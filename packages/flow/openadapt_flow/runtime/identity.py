@@ -1414,8 +1414,40 @@ def identity_evidence_shortfall(
     return needs_second and len(matched_kinds) < 2
 
 
+_MAX_JOIN_TOKENS = 10
+
+
+def _collapse_joined_spans(
+    obs: list[str], joined_spans: list[tuple[int, int]]
+) -> list[str]:
+    """Collapse exact non-standalone-punctuation joined spans for witness checks."""
+    if not joined_spans:
+        return obs
+    by_start: dict[int, int] = {}
+    for start, end in sorted(joined_spans):
+        if start < end and not any(
+            start < prev_end and end > prev_start
+            for prev_start, prev_end in by_start.items()
+        ):
+            by_start[start] = end
+    out: list[str] = []
+    idx = 0
+    while idx < len(obs):
+        end = by_start.get(idx)
+        if end is not None:
+            out.append("".join(obs[idx:end]))
+            idx = end
+        else:
+            out.append(obs[idx])
+            idx += 1
+    return out
+
+
 def _match_tokens(
-    exp: list[str], obs: list[str]
+    exp: list[str],
+    obs: list[str],
+    *,
+    joined_spans: Optional[list[tuple[int, int]]] = None,
 ) -> tuple[list[bool], list[bool], list[bool], list[bool], list[bool]]:
     """Mark matched recorded tokens and explained observed tokens.
 
@@ -1550,14 +1582,17 @@ def _match_tokens(
         if matched[i] or len(exp_c[i]) < MIN_BLOCK:
             continue
         for j in range(len(obs)):
-            for size in (2, 3, 4):
-                if j + size > len(obs):
-                    break
+            max_size = min(len(obs) - j, _MAX_JOIN_TOKENS)
+            for size in range(2, max_size + 1):
                 concat_raw = "".join(obs[j : j + size])
                 if ocr_canonical(concat_raw) == exp_c[i]:
                     mark(i, token, concat_raw)
                     if _glues_digits(obs[j : j + size]):
                         digit_glued.add(i)
+                    if joined_spans is not None and not any(
+                        _standalone_punctuation(o) for o in obs[j : j + size]
+                    ):
+                        joined_spans.append((j, j + size))
                     for m in range(j, j + size):
                         explained[m] = True
                     break
@@ -1695,9 +1730,7 @@ def _glues_digits(fragments: list[str]) -> bool:
     """Whether joining ``fragments`` glues two digit-bearing tokens: OCR's
     split of one id ("100" "512") and two values ("15" "47" beside a record
     whose id is 1547) read alike, so such a match can only abstain."""
-    return any(
-        _has_digit(a) and _has_digit(b) for a, b in zip(fragments, fragments[1:])
-    )
+    return sum(1 for fragment in fragments if _has_digit(fragment)) >= 2
 
 
 def _digit_floor_met(digit: list[bool], raw_matched: list[bool]) -> bool:
@@ -1786,13 +1819,14 @@ def _band_match_normalized(
     obs = [normalizer(tok) for tok in obs_raw]
     exp_c = [ocr_canonical(t) for t in exp]
     obs_c_all = [ocr_canonical(t) for t in obs]
+    joined_spans: list[tuple[int, int]] = []
     (
         matched,
         explained,
         raw_matched,
         suspect_evidence,
         glyph_ambiguous_id,
-    ) = _match_tokens(exp, obs)
+    ) = _match_tokens(exp, obs, joined_spans=joined_spans)
     contradicted = _contradicted(
         exp, obs, matched, explained, contradiction_sim=contradiction_sim
     )
@@ -1891,8 +1925,9 @@ def _band_match_normalized(
     # verify_target_identity reads a positive charge here as ABSTAIN (OCR
     # cannot certify), not verify and not mismatch.
     glyph_ambiguous_id_chars = glyph_id_chars
+    aligned_obs = _collapse_joined_spans(obs, joined_spans)
     evidence_short = (
-        (punctuation_witness and not _punctuation_tokens_agree(exp, obs))
+        (punctuation_witness and not _punctuation_tokens_agree(exp, aligned_obs))
         or identity_evidence_shortfall(
             [identity_kind(t, extra_generic=extra_generic) for t in exp],
             matched,

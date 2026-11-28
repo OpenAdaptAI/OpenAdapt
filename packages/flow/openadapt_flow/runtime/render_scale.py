@@ -426,12 +426,55 @@ def estimate_render_transform(
         )
 
     inliers = [p for p in pairs if residual(p, s0, tx0, ty0) <= tolerance]
+    lw, lh = live_viewport
+    ratio_x, ratio_y = lw / rw, lh / rh
+    used_reordered_snap = False
     if len(inliers) < MIN_LANDMARKS or len(inliers) < MIN_INLIER_FRACTION * located:
-        return None, f"{len(inliers)} of {located} labels agree on one scale"
-    s, tx, ty = _fit(inliers)
-    max_res = max(residual(p, s, tx, ty) for p in inliers)
-    if max_res > tolerance:
-        return None, f"labels disagree by {max_res:.1f}px after the fit"
+        # A reordered worklist at another display scale moves table rows
+        # vertically while keeping static chrome labels pinned at the exact
+        # frame-size ratio and every row's horizontal column aligned at that
+        # same scale. Accept when static 2D inliers span both axes and the
+        # remaining matches are vertical column-aligned permutations whose
+        # widths scale consistently with the frame ratio.
+        if (
+            abs(ratio_x - ratio_y) <= SNAP_TOLERANCE * ratio_x
+            and abs(ratio_x - 1.0) > IDENTITY_SCALE_EPSILON
+            and MIN_SCALE <= ratio_x <= MAX_SCALE
+        ):
+            snapped = (ratio_x + ratio_y) / 2.0
+            inliers_2d = [
+                (m.recorded, m.live)
+                for m in matches
+                if residual((m.recorded, m.live), snapped, 0.0, 0.0) <= tolerance
+            ]
+            x_reordered = sum(
+                1
+                for m in matches
+                if residual((m.recorded, m.live), snapped, 0.0, 0.0) > tolerance
+                and abs(m.live[0] - snapped * m.recorded[0]) / snapped <= tolerance
+                and (
+                    m.recorded_size is None
+                    or m.live_size is None
+                    or m.recorded_size[0] <= 0
+                    or abs((m.live_size[0] / m.recorded_size[0]) / snapped - 1.0)
+                    <= 0.15
+                )
+            )
+            if (
+                len(inliers_2d) >= MIN_LANDMARKS
+                and len(inliers_2d) + x_reordered >= MIN_INLIER_FRACTION * located
+            ):
+                inliers = inliers_2d
+                s, tx, ty = snapped, 0.0, 0.0
+                max_res = max(residual(p, s, tx, ty) for p in inliers)
+                used_reordered_snap = True
+        if not used_reordered_snap:
+            return None, f"{len(inliers)} of {located} labels agree on one scale"
+    if not used_reordered_snap:
+        s, tx, ty = _fit(inliers)
+        max_res = max(residual(p, s, tx, ty) for p in inliers)
+        if max_res > tolerance:
+            return None, f"labels disagree by {max_res:.1f}px after the fit"
 
     rec = np.array([p[0] for p in inliers], dtype=float)
     live = np.array([p[1] for p in inliers], dtype=float)
@@ -448,10 +491,9 @@ def estimate_render_transform(
         return None, "the axes scale differently: not a display-scale change"
     if not (MIN_SCALE <= s <= MAX_SCALE):
         return None, f"scale {s:.3f} is outside {MIN_SCALE}-{MAX_SCALE}"
-    lw, lh = live_viewport
-    ratio_x, ratio_y = lw / rw, lh / rh
     if (
-        abs(ratio_x - ratio_y) <= SNAP_TOLERANCE * ratio_x
+        not used_reordered_snap
+        and abs(ratio_x - ratio_y) <= SNAP_TOLERANCE * ratio_x
         and abs(s - ratio_x) <= SNAP_TOLERANCE * ratio_x
         and math.hypot(tx, ty) <= tolerance * s
     ):
@@ -467,9 +509,8 @@ def estimate_render_transform(
         or ty + s * rh > lh + slack
     ):
         return None, "the recorded frame does not fit inside the live frame"
-    if (
-        abs(s - 1.0) <= IDENTITY_SCALE_EPSILON
-        and math.hypot(tx, ty) <= IDENTITY_OFFSET_PX
+    if abs(s - 1.0) <= IDENTITY_SCALE_EPSILON and (
+        math.hypot(tx, ty) <= IDENTITY_OFFSET_PX or live_viewport == recorded_viewport
     ):
         return None, "recorded geometry"
     return (
@@ -523,15 +564,30 @@ def check_normalized_frame(
         if math.hypot(m.live[0] - m.recorded[0], m.live[1] - m.recorded[1])
         <= landmark_px
     ]
+    x_reordered = [
+        m
+        for m in matches
+        if math.hypot(m.live[0] - m.recorded[0], m.live[1] - m.recorded[1])
+        > landmark_px
+        and abs(m.live[0] - m.recorded[0]) <= landmark_px
+    ]
     details: list[str] = []
-    if len(placed) < MIN_LANDMARKS or len(placed) < MIN_INLIER_FRACTION * len(matches):
+    consistent = (
+        placed + x_reordered
+        if len(placed) >= MIN_LANDMARKS
+        and len(placed) + len(x_reordered) >= MIN_INLIER_FRACTION * len(matches)
+        else placed
+    )
+    if len(placed) < MIN_LANDMARKS or len(consistent) < MIN_INLIER_FRACTION * len(
+        matches
+    ):
         details.append(
             f"{len(placed)} of {len(matches)} labels are where they were recorded"
         )
         return details
     widths = [
         m.live_size[0] / m.recorded_size[0]
-        for m in placed
+        for m in consistent
         if m.recorded_size and m.live_size and m.recorded_size[0] > 0
     ]
     if widths:
@@ -539,6 +595,83 @@ def check_normalized_frame(
         if abs(width - 1.0) > text_height_ratio:
             details.append(f"text is {width:.2f}x the recorded width")
     return details
+
+
+@dataclass(frozen=True)
+class LiveAffineEstimate:
+    """Scale and translation estimated from hashed unique screen landmarks.
+
+    Unlike :class:`RenderTransform`, this estimate does not require the full
+    recorded frame to fit inside the live viewport, so it applies to zoomed or
+    reflowed sessions (e.g. 110%-125% browser zoom, larger fonts, reordered
+    tables) to verify semantic screen identity and map relative boxes.
+    """
+
+    matched: int
+    total: int
+    scale: float
+    offset: tuple[float, float]
+
+    def map_point(self, x: float, y: float) -> Point:
+        return (
+            int(round(self.scale * x + self.offset[0])),
+            int(round(self.scale * y + self.offset[1])),
+        )
+
+    def map_region(self, region: Sequence[int]) -> Region:
+        rx, ry, rw, rh = (float(v) for v in region)
+        x0 = int(round(self.scale * rx + self.offset[0]))
+        y0 = int(round(self.scale * ry + self.offset[1]))
+        return (
+            x0,
+            y0,
+            max(1, int(round(self.scale * rw))),
+            max(1, int(round(self.scale * rh))),
+        )
+
+
+def estimate_live_affine(
+    entries: Sequence[Sequence[Any]],
+    live_lines: Sequence[Any],
+    *,
+    salt_hex: str,
+    min_pair_dist_px: float = 120.0,
+) -> Optional[LiveAffineEstimate]:
+    """Estimate live ``(scale, offset)`` and label presence from hashed landmarks."""
+    landmarks = hashed_landmarks(entries)
+    if len(landmarks) < MIN_LANDMARKS:
+        return None
+    matches = match_landmarks(landmarks, live_lines, salt_hex=salt_hex)
+    if not matches:
+        return LiveAffineEstimate(
+            matched=0, total=len(landmarks), scale=1.0, offset=(0.0, 0.0)
+        )
+    ratios: list[float] = []
+    for i in range(len(matches)):
+        ra, la = matches[i].recorded, matches[i].live
+        for j in range(i + 1, len(matches)):
+            rb, lb = matches[j].recorded, matches[j].live
+            dr = math.hypot(ra[0] - rb[0], ra[1] - rb[1])
+            if dr >= min_pair_dist_px:
+                ratio = math.hypot(la[0] - lb[0], la[1] - lb[1]) / dr
+                if MIN_SCALE <= ratio <= MAX_SCALE:
+                    ratios.append(ratio)
+    scale = statistics.median(ratios) if ratios else 1.0
+    if abs(scale - 1.0) <= IDENTITY_SCALE_EPSILON:
+        scale = 1.0
+    if len(matches) >= MIN_LANDMARKS:
+        tx = statistics.median(m.live[0] - scale * m.recorded[0] for m in matches)
+        ty = statistics.median(m.live[1] - scale * m.recorded[1] for m in matches)
+        if math.hypot(tx, ty) <= IDENTITY_OFFSET_PX:
+            tx, ty = 0.0, 0.0
+    else:
+        tx, ty = 0.0, 0.0
+    return LiveAffineEstimate(
+        matched=len(matches),
+        total=len(landmarks),
+        scale=scale,
+        offset=(tx, ty),
+    )
 
 
 class RenderScaledBackend:

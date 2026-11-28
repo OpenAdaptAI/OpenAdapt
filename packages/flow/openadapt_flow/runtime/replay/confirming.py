@@ -499,11 +499,12 @@ class Confirming(_Base):
         def exact_ocr_value(
             before: bytes, after: bytes, crop: Optional[Region]
         ) -> bool:
-            observed = [
-                identity_mod.comparison_squash(line.text)
+            after_lines = [
+                (line, identity_mod.comparison_squash(line.text))
                 for line in self.vision.ocr(after, region=crop)
                 if identity_mod.comparison_squash(line.text)
             ]
+            observed = [value for _line, value in after_lines]
             if needle and "".join(observed) == needle:
                 return True
             if allow_masked or not needle:
@@ -515,13 +516,32 @@ class Confirming(_Base):
                 identity_mod.comparison_squash(line.text)
                 for line in self.vision.ocr(before, region=crop)
             )
-            added = []
-            for value in observed:
+            added: list[tuple[Any, str]] = []
+            for line, value in after_lines:
                 if previous[value]:
                     previous[value] -= 1
                 else:
-                    added.append(value)
-            return "".join(added) == needle
+                    added.append((line, value))
+            if "".join(value for _line, value in added) == needle:
+                return True
+            # On full-width readback bands, an unrelated label far from the
+            # field can fluctuate by one OCR glyph between frames even though
+            # its pixels never changed. Keep only lines whose own bounding box
+            # actually changed pixels between ``before`` and ``after``; any
+            # real overlay, dialog, or record switch changes pixels and stays
+            # in ``changed_added`` so it still halts.
+            changed_added: list[str] = []
+            for line, value in added:
+                lreg = getattr(line, "region", None)
+                if lreg is None or len(lreg) != 4:
+                    changed_added.append(value)
+                    continue
+                try:
+                    if self.vision.pixels_changed(before, after, region=tuple(lreg)):
+                        changed_added.append(value)
+                except Exception:  # noqa: BLE001 - fail safe: keep line
+                    changed_added.append(value)
+            return "".join(changed_added) == needle
 
         if exact_ocr_value(baseline_png, after_png, region):
             return True, changed
@@ -1184,23 +1204,60 @@ class Confirming(_Base):
         factor, so the recorded region falls outside the search window and
         its content outside the matcher's scale band. When this step's own
         click landed at the recorded point times one uniform factor
-        (:func:`_uniform_page_scale`), look for the same template at that
-        factor (within one percent), at the recorded region times that
-        factor. Thresholds are the unscaled check's: a modal, a missing panel or another layout still
-        fails.
+        (:func:`_uniform_page_scale`), or the step's live affine screen
+        transform established a uniform scale, look for the same template at
+        that factor (within one percent), at the recorded region times that
+        factor. If the zoomed region overhangs the right/bottom viewport edge
+        by less than half its area, match the visible in-viewport crop.
+        Thresholds are the unscaled check's: a modal, a missing panel or
+        another layout still fails.
         """
 
         scale = getattr(self, "_pc_page_scale", None)
         if scale is None:
+            live_affine = self.__dict__.get("_step_live_affine")
+            if live_affine is not None and abs(float(live_affine.scale) - 1.0) > 0.03:
+                scale = float(live_affine.scale)
+        if scale is None:
             return False
         x, y, w, h = region
-        scaled = (
-            int(round(x * scale)),
-            int(round(y * scale)),
-            int(round(w * scale)),
-            int(round(h * scale)),
-        )
-        search = pad_region(scaled, PC_TEMPLATE_SEARCH_PAD, _frame_viewport(frame_png))
+        viewport = _frame_viewport(frame_png)
+        vw, vh = viewport
+        sx0 = int(round(x * scale))
+        sy0 = int(round(y * scale))
+        sw = max(1, int(round(w * scale)))
+        sh = max(1, int(round(h * scale)))
+        eff_template = template_png
+        eff_scaled = (sx0, sy0, sw, sh)
+        if sx0 + sw > vw or sy0 + sh > vh:
+            vis_x0 = max(0, sx0)
+            vis_y0 = max(0, sy0)
+            vis_x1 = min(vw, sx0 + sw)
+            vis_y1 = min(vh, sy0 + sh)
+            vis_w = vis_x1 - vis_x0
+            vis_h = vis_y1 - vis_y0
+            if vis_w < 16 or vis_h < 16 or (vis_w * vis_h) < 0.5 * (sw * sh):
+                return False
+            try:
+                import io
+
+                from PIL import Image
+
+                with Image.open(io.BytesIO(template_png)) as timg:
+                    tw0, th0 = timg.size
+                    cx0 = max(0, int(round((vis_x0 - sx0) / scale)))
+                    cy0 = max(0, int(round((vis_y0 - sy0) / scale)))
+                    cx1 = min(tw0, int(round((vis_x1 - sx0) / scale)))
+                    cy1 = min(th0, int(round((vis_y1 - sy0) / scale)))
+                    if cx1 - cx0 < 12 or cy1 - cy0 < 12:
+                        return False
+                    buf = io.BytesIO()
+                    timg.crop((cx0, cy0, cx1, cy1)).save(buf, format="PNG")
+                    eff_template = buf.getvalue()
+                eff_scaled = (vis_x0, vis_y0, vis_w, vis_h)
+            except Exception:  # noqa: BLE001
+                return False
+        search = pad_region(eff_scaled, PC_TEMPLATE_SEARCH_PAD, viewport)
         matchers = [
             (self.vision.find_template, PC_TEMPLATE_THRESHOLD),
             (
@@ -1214,7 +1271,7 @@ class Confirming(_Base):
             try:
                 match = matcher(
                     frame_png,
-                    template_png,
+                    eff_template,
                     search_region=search,
                     scales=tuple(round(scale * f, 4) for f in _PAGE_SCALE_BAND),
                     threshold=threshold,
@@ -1225,6 +1282,88 @@ class Confirming(_Base):
                 self._pc_scaled_match = True
                 return True
         return False
+
+    def _semantic_region_match(
+        self, frame_png: bytes, template_png: bytes, region: tuple[int, ...]
+    ) -> bool:
+        """Verify a ``region_stable`` box semantically via OCR under theme/font drift.
+
+        When dark theme or font-size reflow prevents pixel/edge templates from
+        matching, compare the text inside the recorded postcondition crop
+        against the live text inside the affine-mapped region. Purely graphical
+        crops (no readable recorded text) return False so synthetic or
+        non-text stability checks remain strictly pixel-verified.
+        """
+        import difflib
+        import re
+
+        ocr = getattr(self.vision, "ocr", None)
+        if not callable(ocr):
+            return False
+        try:
+            rec_lines = ocr(template_png, region=None)
+        except Exception:  # noqa: BLE001
+            return False
+        rec_items: list[tuple[str, list[str], set[str]]] = []
+        polarity_words = frozenset(
+            {"yes", "no", "saved", "draft", "cancelled", "canceled", "error", "failed"}
+        )
+        for line in rec_lines or ():
+            raw = str(getattr(line, "text", "") or "").strip()
+            alnum = "".join(ch for ch in raw.lower() if ch.isalnum())
+            if len(alnum) < 3:
+                continue
+            digits = re.findall(r"\d+", raw)
+            words = {
+                w for w in re.findall(r"[a-z]+", raw.lower()) if w in polarity_words
+            }
+            rec_items.append((alnum, digits, words))
+        if not rec_items:
+            return False
+
+        live_affine = self.__dict__.get("_step_live_affine")
+        if live_affine is not None and hasattr(live_affine, "map_region"):
+            mapped = live_affine.map_region(region)
+        else:
+            mapped = (int(region[0]), int(region[1]), int(region[2]), int(region[3]))
+        viewport = _frame_viewport(frame_png)
+        pad_x = max(48, int(round(mapped[2] * 0.25)))
+        pad_y = max(24, int(round(mapped[3] * 0.30)))
+        vw, vh = viewport
+        sx0 = max(0, mapped[0] - pad_x)
+        sy0 = max(0, mapped[1] - pad_y)
+        sx1 = min(vw, mapped[0] + mapped[2] + pad_x)
+        sy1 = min(vh, mapped[1] + mapped[3] + pad_y)
+        search = (sx0, sy0, max(0, sx1 - sx0), max(0, sy1 - sy0))
+        if search[2] < 4 or search[3] < 4:
+            return False
+        try:
+            live_lines = ocr(frame_png, region=search)
+        except Exception:  # noqa: BLE001
+            return False
+        if not live_lines:
+            return False
+        live_raw = " ".join(
+            str(getattr(line, "text", "") or "").strip() for line in live_lines
+        )
+        live_alnum = "".join(ch for ch in live_raw.lower() if ch.isalnum())
+        if not live_alnum:
+            return False
+        live_words = set(re.findall(r"[a-z]+", live_raw.lower()))
+        for alnum, digits, words in rec_items:
+            for d in digits:
+                if d not in live_alnum:
+                    return False
+            for w in words:
+                if w not in live_words and w not in live_alnum:
+                    return False
+            matcher = difflib.SequenceMatcher(None, alnum, live_alnum, autojunk=False)
+            longest = max(
+                (block.size for block in matcher.get_matching_blocks()), default=0
+            )
+            if longest < 0.85 * len(alnum):
+                return False
+        return True
 
     def _dom_text_visible(self, text: str) -> bool:
         """True only when the backend proves ``text`` is visibly rendered.
@@ -1246,4 +1385,5 @@ class Confirming(_Base):
         rel = getattr(pc, "template", None)
         if not rel:
             return None
-        return self._asset_bytes(bundle_dir, rel)
+        workflow = self.__dict__.get("_execution_workflow_snapshot")
+        return self._asset_bytes(bundle_dir, rel, workflow=workflow)

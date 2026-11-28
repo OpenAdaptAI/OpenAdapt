@@ -602,6 +602,8 @@ def capture_constellation(
     max_radius_norm: float = DEFAULT_MAX_RADIUS_NORM,
     max_tokens: int = DEFAULT_MAX_TOKENS,
     ocr_fn: Optional[OcrFn] = None,
+    exclude_texts: Sequence[str] = (),
+    drop_token: Optional[Callable[[str], bool]] = None,
 ) -> TargetConstellation:
     """Record nearby OCR words around ``target_region`` in scale-normalized units.
 
@@ -614,6 +616,12 @@ def capture_constellation(
     """
     tokens = extract_ocr_tokens(screen_png, ocr_fn=ocr_fn)
     med_h = _median_token_height(tokens)
+    excluded_words = {
+        normalize_token_text(w)
+        for text in exclude_texts
+        for w in re.split(r"\s+", str(text or "").strip())
+        if normalize_token_text(w)
+    }
     tx, ty = (
         (float(target_point[0]), float(target_point[1]))
         if target_point is not None
@@ -627,6 +635,10 @@ def capture_constellation(
     for tok in tokens:
         if _point_in_region(tok.cx, tok.cy, target_region):
             has_inner_tokens = True
+            continue
+        if tok.norm_text in excluded_words:
+            continue
+        if drop_token is not None and drop_token(tok.text):
             continue
         dx_norm = (tok.cx - tx) / med_h
         dy_norm = (tok.cy - ty) / med_h
@@ -1089,3 +1101,54 @@ class ConstellationGrounder:
             region=winner.region,
             confidence=round(float(winner.score), 4),
         )
+
+    def has_constellation(self, intent: str, ocr_text: Optional[str] = None) -> bool:
+        """Whether this grounder holds a constellation for ``intent`` or ``ocr_text``."""
+        return self._resolve_constellation(intent, ocr_text) is not None
+
+    def is_blank_target(self, intent: str, ocr_text: Optional[str] = None) -> bool:
+        """Whether the recorded constellation marked this target as a blank input box."""
+        constellation = self._resolve_constellation(intent, ocr_text)
+        return bool(constellation is not None and constellation.target_is_blank)
+
+
+# ------------------------------------------------------- bundle storage
+
+#: Where the compiler stores per-step OCR constellations. Under ``templates/``
+#: so the bundle manifest hashes it and encrypted bundles seal it alongside
+#: ``layout_fingerprint.json``.
+CONSTELLATION_ASSET = "templates/constellations.json"
+CONSTELLATION_SCHEMA = "openadapt.constellations/v1"
+
+
+def dump_bundle_constellations(
+    steps: Mapping[str, TargetConstellation],
+) -> bytes:
+    """Serialize per-step :class:`TargetConstellation` objects for bundle storage."""
+    import json
+
+    body: dict[str, Any] = {
+        "schema": CONSTELLATION_SCHEMA,
+        "steps": {
+            k: v.model_dump(mode="json") for k, v in sorted(steps.items()) if v.tokens
+        },
+    }
+    return (json.dumps(body, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
+def load_bundle_constellations(raw: Optional[bytes]) -> dict[str, TargetConstellation]:
+    """Load per-step constellations by step id. Empty when absent or unreadable."""
+    import json
+
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw.decode("utf-8"))
+        if data.get("schema") != CONSTELLATION_SCHEMA:
+            return {}
+        return {
+            str(k): TargetConstellation.model_validate(v)
+            for k, v in (data.get("steps") or {}).items()
+        }
+    except Exception:  # noqa: BLE001 - corrupt or legacy asset fails safe
+        return {}

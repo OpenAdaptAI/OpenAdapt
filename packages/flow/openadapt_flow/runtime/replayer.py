@@ -626,6 +626,9 @@ class Replayer(
         self.layout_drift_advisor = layout_drift_advisor
         self._layout_fingerprints: Optional[dict[str, Any]] = None
         self._layout_target_kind: Optional[str] = None
+        self._bundle_constellations: Optional[dict[str, Any]] = None
+        self._cached_effective_grounder: Optional[tuple[Path, Any]] = None
+        self._step_live_affine: Optional[Any] = None
         # Display-scale normalization (runtime.render_scale). At the first
         # step with a recorded fingerprint, a frame that drifted from it gets
         # one scale estimate from the recorded labels; when the estimate
@@ -1410,6 +1413,9 @@ class Replayer(
         # fingerprints for this run.
         self._layout_target_kind = execution_target_kind
         self._layout_fingerprints = None
+        self._bundle_constellations = None
+        self._cached_effective_grounder = None
+        self._step_live_affine = None
         self._reset_render_scale()
         from openadapt_flow.jit.dispatch_authority import claim_program_execution
 
@@ -9137,19 +9143,30 @@ class Replayer(
             and hasattr(self.backend, "locate_structural")
             else None
         )
+        effective_grounder = (
+            self._effective_grounder(bundle_dir, workflow)
+            if allow_grounder and step.native_selection is None
+            else None
+        )
+        live_affine = self.__dict__.get("_step_live_affine")
+        layout_scale = (
+            float(live_affine.scale)
+            if live_affine is not None and getattr(live_affine, "scale", None)
+            else None
+        )
         try:
             resolved = resolve(
                 step.anchor,
                 screen_png,
                 self.vision,
-                self.grounder
-                if allow_grounder and step.native_selection is None
-                else None,
+                effective_grounder,
                 step.intent,
                 template_png=template_png,
                 viewport=_frame_viewport(screen_png),
                 structural=structural,
                 allow_target_ocr=allow_target_ocr,
+                step_id=step.id,
+                layout_scale=layout_scale,
             )
         except StructuralElementNotActionable as exc:
             return (
@@ -12387,6 +12404,12 @@ class Replayer(
                 # scale. The tier's thresholds hold only between matching
                 # renders, so it abstains; the OCR tier decides or halts.
                 return None
+            live_affine = self.__dict__.get("_step_live_affine")
+            if live_affine is not None and abs(float(live_affine.scale) - 1.0) > 0.03:
+                # Zoomed session: live crop pixels are rendered at a different
+                # scale than the 100% recorded crop; abstain so the OCR tier
+                # verifies or halts on the live scaled band.
+                return None
             recorded_png, live_png = identifier_crops()
             return identity_mod.verify_pixel_identity(
                 recorded_png,
@@ -12494,13 +12517,39 @@ class Replayer(
             return census_mod.CensusDecision("cannot_count")
         viewport = self.backend.viewport
         px, py = int(resolution.point[0]), int(resolution.point[1])
+        live_id_region = self._live_identifier_region(anchor, resolution)
         ex, ey = (
             anchor.region[0] - anchor.click_point[0],
             anchor.region[1] - (anchor.click_point[1]),
         )
         run_params = runtime_params_for_gui(params)
 
+        if live_id_region is not None:
+            ix, _iy, iw, _ih = live_id_region
+            other_lines = [
+                line
+                for line in lines
+                if line.region[0] < ix + iw
+                and ix < line.region[0] + line.region[2]
+                and not identity_mod.regions_intersect(line.region, live_id_region)
+            ]
+        else:
+            other_lines = lines
+
         def row_text(y: int) -> str:
+            if live_id_region is not None:
+                # Scope each candidate row to the identifier region's own
+                # column span and height, excluding lines already inside the
+                # target's own live identifier region so a nearby row center
+                # cannot re-read the target's own banner as a second match.
+                ix, _iy, iw, ih = live_id_region
+                row_box = (ix, y - ih // 2, iw, ih)
+                return (
+                    identity_mod.identifier_text_from_lines(
+                        other_lines, region=row_box, reference_date=today
+                    )
+                    or ""
+                )
             band = identity_mod.band_region((px, y), anchor.region[3], viewport)
             exclude = (px + ex, y + ey, anchor.region[2], anchor.region[3])
             kept = [
@@ -12530,17 +12579,24 @@ class Replayer(
                 )
             return verdict.status == "verified"
 
-        target_lines = identity_mod.lines_near_point(lines, py)
+        target_y = (
+            live_id_region[1] + live_id_region[3] // 2
+            if live_id_region is not None
+            else py
+        )
+        target_lines = identity_mod.lines_near_point(lines, target_y)
         heights = sorted(line.region[3] for line in target_lines) or [16]
         same_row_px = max(4, heights[len(heights) // 2])
+        if live_id_region is not None:
+            same_row_px = max(same_row_px, live_id_region[3] // 2)
         centers: list[int] = []
-        for line in sorted(lines, key=lambda item: item.region[1]):
+        for line in sorted(other_lines, key=lambda item: item.region[1]):
             center = line.region[1] + line.region[3] // 2
             if not centers or center - centers[-1] > 3:
                 centers.append(center)
         rows = [(y, row_text(y)) for y in centers]
         count = census_mod.count_matching_rows(
-            rows, target_y=py, verifies=verifies, same_row_px=same_row_px
+            rows, target_y=target_y, verifies=verifies, same_row_px=same_row_px
         )
         if count > 1:
             return census_mod.CensusDecision("ambiguous", count)
@@ -12992,15 +13048,7 @@ class Replayer(
             )
         )
         anchor = step.anchor
-        identifier_region: Optional[Region] = None
-        if anchor.identifier_region is not None:
-            rx, ry, rw, rh = anchor.identifier_region
-            identifier_region = (
-                resolution.point[0] + (rx - anchor.click_point[0]),
-                resolution.point[1] + (ry - anchor.click_point[1]),
-                rw,
-                rh,
-            )
+        identifier_region = self._live_identifier_region(anchor, resolution)
         if identifier_region is not None and not self._identity_input_looks:
             # The check just before the click takes no input. When the step-entry
             # check settled the record with a copy and the identifier shows the
@@ -14798,7 +14846,15 @@ class Replayer(
                     return True
             live = self.vision.phash_png(frame_png, region=region)
             distance = self.vision.phash_distance(live, pc.phash)
-            return distance <= pc.phash_tolerance
+            if distance <= pc.phash_tolerance:
+                return True
+            if (
+                template_png is not None
+                and self._has_semantic_grounder()
+                and self._semantic_region_match(frame_png, template_png, region)
+            ):
+                return True
+            return False
         return False
 
     def _exact_text_holds(self, text: str, frame_png: bytes) -> bool:
@@ -14962,6 +15018,97 @@ class Replayer(
         # font or layout change that is not a pure rescale still stops here.
         return scaled.normalize(frame_png)
 
+    def _has_semantic_grounder(self) -> bool:
+        """Whether a local scale/theme-invariant grounder is configured."""
+        try:
+            grounder = getattr(self, "grounder", None)
+        except AttributeError:
+            grounder = None
+        if grounder is None:
+            return False
+        inner = getattr(grounder, "_inner", grounder)
+        for obj in (grounder, inner):
+            if callable(getattr(obj, "locate_anchor", None)) or callable(
+                getattr(obj, "has_constellation", None)
+            ):
+                return True
+            if callable(getattr(obj, "locate_constellation", None)):
+                return True
+            children = getattr(obj, "_grounders", None)
+            if isinstance(children, (list, tuple)) and any(
+                callable(getattr(g, "locate_anchor", None))
+                or callable(getattr(g, "has_constellation", None))
+                for g in children
+            ):
+                return True
+        return False
+
+    def _effective_grounder(
+        self, bundle_dir: Optional[Path], workflow: Workflow
+    ) -> Optional[Any]:
+        """Pair the caller's grounder with bundle constellations when available."""
+        if self.grounder is None or bundle_dir is None:
+            return self.grounder
+        bdir = Path(bundle_dir)
+        cached = self.__dict__.get("_cached_effective_grounder")
+        if cached is not None and cached[0] == bdir:
+            return cached[1]
+        if callable(getattr(self.grounder, "has_constellation", None)):
+            self._cached_effective_grounder = (bdir, self.grounder)
+            return self.grounder
+        children = getattr(self.grounder, "_grounders", None)
+        if isinstance(children, (list, tuple)) and any(
+            callable(getattr(g, "has_constellation", None)) for g in children
+        ):
+            self._cached_effective_grounder = (bdir, self.grounder)
+            return self.grounder
+        from openadapt_flow.runtime import constellation_grounder as cg_mod
+        from openadapt_flow.runtime.grounder import FallbackGrounder
+
+        if self._bundle_constellations is None:
+            self._bundle_constellations = cg_mod.load_bundle_constellations(
+                self._asset_bytes(bdir, cg_mod.CONSTELLATION_ASSET, workflow=workflow)
+            )
+        if not self._bundle_constellations:
+            self._cached_effective_grounder = (bdir, self.grounder)
+            return self.grounder
+        cg = cg_mod.ConstellationGrounder(
+            self._bundle_constellations,
+            ocr_fn=lambda png: self.vision.ocr(png),
+        )
+        effective = FallbackGrounder([self.grounder, cg])
+        self._cached_effective_grounder = (bdir, effective)
+        return effective
+
+    def _live_identifier_region(
+        self, anchor: Anchor, resolution: Resolution
+    ) -> Optional[Region]:
+        """Project ``anchor.identifier_region`` onto the live frame.
+
+        Applies the step's affine layout scale (default 1.0) to the recorded
+        offset from ``anchor.click_point`` and box dimensions so zoomed and
+        reflowed screens still read the exact banner or row band.
+        """
+        if anchor.identifier_region is None:
+            return None
+        rx, ry, rw, rh = anchor.identifier_region
+        live_affine = self.__dict__.get("_step_live_affine")
+        scale = (
+            float(live_affine.scale)
+            if live_affine is not None
+            and getattr(live_affine, "scale", None)
+            and 0.5 <= float(live_affine.scale) <= 2.5
+            else 1.0
+        )
+        dx = (rx - anchor.click_point[0]) * scale
+        dy = (ry - anchor.click_point[1]) * scale
+        return (
+            int(round(resolution.point[0] + dx)),
+            int(round(resolution.point[1] + dy)),
+            max(1, int(round(rw * scale))),
+            max(1, int(round(rh * scale))),
+        )
+
     def _layout_drift_error(
         self,
         step: Step,
@@ -14975,6 +15122,7 @@ class Replayer(
         are not checked. Model-free: the advisor, when configured, is called
         only after drift is found and never changes the verdict.
         """
+        self._step_live_affine = None
         if bundle_dir is None or not self._layout_drift_on(workflow):
             return None
         from openadapt_flow.runtime import layout_drift as drift_mod
@@ -14996,6 +15144,51 @@ class Replayer(
             viewport = (0, 0)
         lines = self.vision.ocr(frame_png)
         tolerances = self.layout_drift_tolerances or drift_mod.Tolerances()
+        semantic_grounder = self._has_semantic_grounder()
+        if semantic_grounder:
+            if self._session_profile_changed(recorded):
+                return (
+                    f"Layout drift before step '{step.id}' ({step.intent}): "
+                    "session_profile_changed: remote session profile differs — "
+                    "the screen no longer matches the recording; refusing to act."
+                )
+            usable = [
+                ln for ln in lines if len(identity_mod.comparison_squash(ln.text)) >= 3
+            ]
+            if (
+                recorded.lines >= tolerances.min_lines
+                and len(usable) < tolerances.min_lines
+            ):
+                return (
+                    f"Layout drift before step '{step.id}' ({step.intent}): "
+                    f"too_little_text: read {len(usable)} text lines, recorded "
+                    f"{recorded.lines} — the screen no longer matches the "
+                    "recording; refusing to act."
+                )
+            from openadapt_flow.runtime import render_scale as scale_mod
+
+            salt, hashed = drift_mod.load_scale_landmarks(
+                self._asset_bytes(
+                    Path(bundle_dir), drift_mod.FINGERPRINT_ASSET, workflow=workflow
+                )
+            )
+            if salt is not None and hashed.get(step.id):
+                affine = scale_mod.estimate_live_affine(
+                    hashed.get(step.id, []), lines, salt_hex=salt
+                )
+                if affine is not None:
+                    min_matched = max(
+                        scale_mod.MIN_LANDMARKS, int(math.ceil(0.4 * affine.total))
+                    )
+                    if affine.matched < min_matched:
+                        return (
+                            f"Layout drift before step '{step.id}' ({step.intent}): "
+                            f"landmark_missing: matched {affine.matched} of "
+                            f"{affine.total} recorded screen labels — the screen "
+                            "no longer matches the recording; refusing to act."
+                        )
+                    self._step_live_affine = affine
+                    return None
         if self._render_scale_inner is not None and not self._session_profile_changed(
             recorded
         ):

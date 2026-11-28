@@ -3110,9 +3110,11 @@ def _compile_recording(
 
     # Each recording frame is OCRed at most once across both passes.
     ocr_cache: dict[tuple[int, str], list[OcrLine]] = {}
+    from openadapt_flow.runtime import constellation_grounder as _constellation
     from openadapt_flow.runtime import layout_drift as _layout
 
     layout_fingerprints: dict[str, "_layout.LayoutFingerprint"] = {}
+    constellations: dict[str, "_constellation.TargetConstellation"] = {}
     from openadapt_flow.runtime import render_scale as _render_scale
 
     scale_salt = _render_scale.new_salt_hex()
@@ -3229,6 +3231,23 @@ def _compile_recording(
                 click,
                 exclude_texts=exclude_texts,
                 reference_date=reference_date,
+            )
+            # Scale-normalized surrounding OCR-word constellation for pixel-only
+            # replay under zoom, font-size, or dark-theme drift. Reuses the
+            # already-computed ``frame_lines`` and excludes param/secret/PHI
+            # text so no extra OCR pass or plaintext PHI leak is introduced.
+            from openadapt_flow.runtime.resolver import _is_text_label
+
+            constellation_label = ocr_text if _is_text_label(ocr_text) else None
+            constellations[step_id] = _constellation.capture_constellation(
+                before_png,
+                crop_region,
+                target_point=click,
+                label=constellation_label,
+                intent=step_id,
+                ocr_fn=lambda _png, _lines=frame_lines: _lines,
+                exclude_texts=(*exclude_texts, *secret_exclude_values),
+                drop_token=_text_carries_phi,
             )
             # Identity evidence: the target's row text OUTSIDE its own crop
             # (a table row's discriminative name column sits outside the
@@ -4814,6 +4833,14 @@ def _compile_recording(
                 layout_fingerprints,
                 scale_landmarks={"salt": scale_salt, "steps": scale_landmarks},
             ),
+        )
+    constellations = {k: v for k, v in constellations.items() if k in kept and v.tokens}
+    if constellations:
+        cg_path = bundle / _constellation.CONSTELLATION_ASSET
+        cg_path.parent.mkdir(parents=True, exist_ok=True)
+        _sealed.write_bytes(
+            cg_path,
+            _constellation.dump_bundle_constellations(constellations),
         )
 
     write_compile_notes(bundle, compile_notes)

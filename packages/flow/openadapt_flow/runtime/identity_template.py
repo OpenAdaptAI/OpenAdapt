@@ -530,10 +530,49 @@ def _keyfn(salt: bytes):
     return canon, raw
 
 
+_MAX_JOIN_TOKENS = 10
+
+
+def _collapse_joined_spans(
+    obs: list[str], joined_spans: list[tuple[int, int]]
+) -> list[str]:
+    """Collapse exact hash-matched multi-token joins for punctuation comparison.
+
+    OCR frequently glues a multi-word banner into one token at 100% light theme
+    (e.g. ``'Activerecord:AdaLovelaceMRN36428'``) and splits the exact same
+    characters across 2-6 tokens in dark mode, scaled, or JPEG frames. Because
+    ``comparison_squash`` preserves punctuation verbatim, collapsing only exact
+    hash-matched spans that contain no standalone punctuation keeps every
+    character and separator witness intact without relaxing punctuation safety.
+    """
+    if not joined_spans:
+        return obs
+    by_start: dict[int, int] = {}
+    for start, end in sorted(joined_spans):
+        if start < end and not any(
+            start < prev_end and end > prev_start
+            for prev_start, prev_end in by_start.items()
+        ):
+            by_start[start] = end
+    out: list[str] = []
+    idx = 0
+    while idx < len(obs):
+        end = by_start.get(idx)
+        if end is not None:
+            out.append("".join(obs[idx:end]))
+            idx = end
+        else:
+            out.append(obs[idx])
+            idx += 1
+    return out
+
+
 def _match_tokens_template(
     tmpl: IdentityTemplate,
     salt: bytes,
     obs: list[str],
+    *,
+    joined_spans: Optional[list[tuple[int, int]]] = None,
 ) -> tuple[list[bool], list[bool], list[bool], list[bool], list[bool]]:
     """Key-space port of :func:`identity._match_tokens`.
 
@@ -617,14 +656,17 @@ def _match_tokens_template(
             continue
         done = False
         for j in range(no):
-            for size in (2, 3, 4):
-                if j + size > no:
-                    break
+            max_size = min(no - j, _MAX_JOIN_TOKENS)
+            for size in range(2, max_size + 1):
                 concat_raw = "".join(obs[j : j + size])
                 if canon(concat_raw) == t.c:
                     mark(i, raw(concat_raw), concat_raw)
                     if _id._glues_digits(obs[j : j + size]):
                         digit_glued.add(i)
+                    if joined_spans is not None and not any(
+                        _id._standalone_punctuation(o) for o in obs[j : j + size]
+                    ):
+                        joined_spans.append((j, j + size))
                     for m in range(j, j + size):
                         explained[m] = True
                     done = True
@@ -726,8 +768,9 @@ def _band_match_template_normalized(
     obs_raw = [tok for tok in observed_text.split() if normalizer(tok)]
     obs = [normalizer(tok) for tok in obs_raw]
 
+    joined_spans: list[tuple[int, int]] = []
     matched, explained, raw_matched, suspect_evidence, glyph_ambiguous_id = (
-        _match_tokens_template(tmpl, salt, obs)
+        _match_tokens_template(tmpl, salt, obs, joined_spans=joined_spans)
     )
     contradicted = _contradicted_template(tmpl, obs, matched, explained)
 
@@ -795,8 +838,9 @@ def _band_match_template_normalized(
     )
 
     extra_generic_keys = frozenset(tmpl.sibling_generic_hashes)
+    aligned_obs = _collapse_joined_spans(obs, joined_spans)
     evidence_short = (
-        (punctuation_witness and not _template_punctuation_agrees(tmpl, obs))
+        (punctuation_witness and not _template_punctuation_agrees(tmpl, aligned_obs))
         or _id.identity_evidence_shortfall(
             [_template_identity_kind(t, canon, extra_generic_keys) for t in toks],
             matched,
