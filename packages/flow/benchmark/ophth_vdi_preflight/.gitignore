@@ -1,0 +1,6 @@
+results.json
+output/
+work/
+*.db
+*.sqlite
+*.png
