@@ -508,7 +508,11 @@ def frame_max_tile_delta(
     # Image.reduce box-averages each tile_px x tile_px block (partial edge
     # blocks are averaged over the pixels they contain).
     tiles = diff.reduce(tile_px) if tile_px > 1 else diff
-    return float(max(band.getextrema()[1] for band in tiles.split()))
+    peak = 0.0
+    for band in tiles.split():
+        hi = band.getextrema()[1]
+        peak = max(peak, float(max(hi)) if isinstance(hi, tuple) else float(hi))
+    return peak
 
 
 def wait_for_frame_settle(
