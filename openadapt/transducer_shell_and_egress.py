@@ -131,8 +131,13 @@ def _split_quoted(text: str, seps: Sequence[str]) -> list[str]:
     return [p.strip() for p in parts if p.strip()]
 
 
-def _tokenize(stage: str) -> tuple[list[str], list[str]]:
-    """Return (words, redirect_targets) for one simple command."""
+def _tokenize(
+    stage: str, inputs: list[tuple[str, str]] | None = None
+) -> tuple[list[str], list[str]]:
+    """Return (words, redirect_targets) for one simple command.
+
+    Input redirects are appended to ``inputs`` as ``(operator, word)``.
+    """
     words: list[str] = []
     redirects: list[str] = []
     cur: list[str] = []
@@ -190,16 +195,21 @@ def _tokenize(stage: str) -> tuple[list[str], list[str]]:
             pending_redirect = True
         elif ch == "<":
             flush()
-            if i + 1 < len(stage) and stage[i + 1] == "<":
+            start = i
+            while i + 1 < len(stage) and stage[i + 1] == "<":
                 i += 1
-                while i + 1 < len(stage) and stage[i + 1] == "<":
-                    i += 1
-            # Input redirect: swallow the following word without recording it.
+            operator = stage[start : i + 1]
+            # Input redirect: the following word is a source, not an argument.
             while i + 1 < len(stage) and stage[i + 1].isspace():
                 i += 1
             j = i + 1
             while j < len(stage) and not stage[j].isspace():
+                if stage[j] in "'\"":
+                    close = stage.find(stage[j], j + 1)
+                    j = len(stage) if close < 0 else close
                 j += 1
+            if inputs is not None:
+                inputs.append((operator, _unquote(stage[i + 1 : j])))
             i = j - 1
         else:
             cur.append(ch)
@@ -207,6 +217,12 @@ def _tokenize(stage: str) -> tuple[list[str], list[str]]:
         i += 1
     flush()
     return words, redirects
+
+
+def _unquote(word: str) -> str:
+    if len(word) >= 2 and word[0] == word[-1] and word[0] in "'\"":
+        return word[1:-1]
+    return word
 
 
 _NULL_SINKS = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"})
@@ -349,6 +365,9 @@ def _is_dangerous_target(target: str, workspace_root: str) -> bool:
     return False
 
 
+_DATA_DESTROYING = frozenset(
+    {"rm", "chmod", "chown", "chgrp", "dd", "kill", "fdisk", "parted", "wipefs", "mke2fs"}
+)  # fmt: skip
 _POWER_CMDS = frozenset({"shutdown", "reboot", "halt", "poweroff", "init"})
 _FORK_BOMB = re.compile(r":\s*\(\s*\)\s*\{[^}]*:\s*\|\s*:?\s*&?[^}]*\}\s*;?\s*:")
 _PRIVILEGED_HOST_REASON = (
@@ -453,6 +472,13 @@ def _write_targets(
             targets += re.findall(
                 r"""['"]([\w./~$-][^'"\s]*\.[\w]+|/[^'"\s]+)['"]""", raw
             )
+    elif cmd in ("curl", "wget"):
+        output_flags = (
+            ("-o", "--output") if cmd == "curl" else ("-O", "--output-document")
+        )
+        for flag, value in zip(words[1:], words[2:]):
+            if flag in output_flags and value != "-":
+                targets.append(value)
     elif cmd == "awk":
         if re.search(r"(print|printf)[^;}]*>", raw) or "system(" in raw:
             targets += re.findall(r"""['"]([\w./~-]+)['"]""", raw)
@@ -554,7 +580,14 @@ def _classify_stage(
     if destructive:
         # Host operations have no prompt-based execution override.
         if not auth_words:
-            if authoring_script:
+            # A requested script may contain a host command the task names, but
+            # never one that destroys data; running it is still blocked.
+            if (
+                authoring_script
+                and cmd not in _DATA_DESTROYING
+                and not cmd.startswith("mkfs")
+                and _instruction_mentions(instruction, cmd)
+            ):
                 return ShellEffectKind.SCOPED_MUTATION, destructive, args, []
             return (
                 ShellEffectKind.DESTRUCTIVE_PRIVILEGED,
@@ -629,33 +662,71 @@ _MAX_SCRIPT_BYTES = 64 * 1024
 _MAX_SCRIPT_DEPTH = 8
 
 
-def _script_invocation(stage: str) -> tuple[str, str]:
-    """Return the script path or inline shell body a command executes."""
-    words, _ = _tokenize(stage)
+_STDIN = "-"
+_SHELL_SHEBANG = re.compile(rb"^#!\S*(?:/|\s)(?:ba|z|da|k)?sh\b")
+
+
+def _script_invocation(stage: str) -> tuple[str, str, bool]:
+    """Return (script path, inline shell body, run directly) for one command.
+
+    The path is ``"-"`` for a shell that reads its script from stdin with no
+    input redirect. A file run directly may be a binary or use another
+    interpreter, so only shell scripts are inspected.
+    """
+    inputs: list[tuple[str, str]] = []
+    words, _ = _tokenize(stage, inputs)
     words, _ = _strip_wrappers(words)
     if not words:
-        return "", ""
+        return "", "", False
     head = os.path.basename(words[0])
+    if head == "eval":
+        return "", " ".join(words[1:]), False
     if head in _SHELL_NAMES:
         if _shell_syntax_check(words):
-            return "", ""
-        if words[1:2] == ["-c"] and len(words) > 2:
-            return "", words[2]
-        rest = [w for w in words[1:] if not w.startswith("-")]
-        if rest and rest[0].endswith(_SCRIPT_SUFFIXES):
-            return rest[0], ""
-    if words[0] in ("source", ".") and len(words) > 1:
-        return words[1], ""
+            return "", "", False
+        i, from_stdin = 1, False
+        while i < len(words) and words[i].startswith(("-", "+")) and words[i] != "-":
+            flag = words[i]
+            if flag == "--":
+                i += 1
+                break
+            if flag in ("-o", "+o", "-O", "+O"):
+                i += 2
+                continue
+            if not flag.startswith("--") and "c" in flag[1:]:
+                return "", words[i + 1] if i + 1 < len(words) else "", False
+            if not flag.startswith("--") and "s" in flag[1:]:
+                from_stdin = True
+            i += 1
+        if not from_stdin and i < len(words) and words[i] != "-":
+            return words[i], "", False
+        for operator, source in inputs:
+            if operator == "<" and source and not source.startswith("("):
+                return source, "", False
+            if operator == "<<<":
+                return "", source, False
+            if operator.startswith("<<"):
+                # Heredoc lines are classified as commands of their own.
+                return "", "", False
+        return _STDIN, "", False
+    if words[0] in ("source", "."):
+        # ``source <(...)`` leaves no word: the script comes from a process.
+        return (words[1] if len(words) > 1 else _STDIN), "", False
     if words[0].endswith(_SCRIPT_SUFFIXES):
-        return words[0], ""
-    return "", ""
+        return words[0], "", False
+    if "/" in words[0] and not os.path.isabs(words[0]):
+        # A workspace file run directly is a shell script unless it says otherwise.
+        return words[0], "", True
+    return "", "", False
 
 
-def _find_script(ref: str, workspace_root: str) -> Path | None:
+def _find_script(ref: str, workspace_root: str, *, exact: bool = False) -> Path | None:
     root = os.path.realpath(workspace_root)
     cand = os.path.realpath(_normalize(ref, workspace_root))
     if (cand == root or cand.startswith(root + os.sep)) and os.path.isfile(cand):
         return Path(cand)
+    if exact:
+        return None
     name = os.path.basename(ref)
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
@@ -664,7 +735,12 @@ def _find_script(ref: str, workspace_root: str) -> Path | None:
     return None
 
 
-def _script_body(script: Path) -> str | None:
+def _script_body(script: Path, *, shell_only: bool = False) -> str | None:
+    """Return the commands in ``script``, or None when it cannot all be read.
+
+    With ``shell_only``, a binary or a script for another interpreter is
+    returned as an empty body.
+    """
     try:
         with script.open("rb") as handle:
             data = handle.read(_MAX_SCRIPT_BYTES + 1)
@@ -672,8 +748,29 @@ def _script_body(script: Path) -> str | None:
         return None
     if len(data) > _MAX_SCRIPT_BYTES:
         return None
+    if shell_only and (
+        b"\0" in data or data.startswith(b"#!") and not _SHELL_SHEBANG.match(data)
+    ):
+        return ""
     lines = data.decode("utf-8", errors="replace").splitlines()
     return "\n".join(ln for ln in lines if not ln.lstrip().startswith("#"))
+
+
+def _dynamic_command(stage: str) -> tuple[str, bool] | None:
+    """Return (inner command, whole) when a substitution's output runs as a command.
+
+    ``whole`` is False when the substitution only names the program.
+    """
+    words, _ = _tokenize(stage.lstrip("({ \t"))
+    words, _ = _strip_wrappers(words)
+    if not words or not words[0].startswith(("$(", "`")):
+        return None
+    joined = " ".join(words)
+    match = re.match(r"\s*(?:\$\((.*)\)|`(.*)`)\s*$", joined, re.DOTALL)
+    if match:
+        return (match[1] if match[1] is not None else match[2]), True
+    match = re.match(r"(?:\$\(([^)]*)\)|`([^`]*)`)", joined)
+    return (match and (match[1] if match[1] is not None else match[2]) or ""), False
 
 
 def classify_shell_command(
@@ -722,60 +819,155 @@ def _classify_impl(
         ):
             worst, reason = kind, why
 
+    aliases: dict[str, str] = {}
+    written: set[str] = set()
+
+    def locate(ref: str, *, exact: bool = False) -> tuple[Path | None, bool]:
+        """Find the workspace file ``ref`` names.
+
+        The flag is True when this command writes the file by means that
+        cannot be followed, so its content is unknown.
+        """
+        exact = exact or not ref.endswith(_SCRIPT_SUFFIXES)
+        for _ in range(_MAX_SCRIPT_DEPTH):
+            key = _normalize(ref, workspace_root)
+            if key not in aliases:
+                break
+            ref, exact = aliases[key], True
+        script = (
+            _find_script(ref, workspace_root, exact=exact) if workspace_root else None
+        )
+        return script, script is None and _normalize(ref, workspace_root) in written
+
+    def piped_source(source: str | None) -> tuple[str | None, list[str]]:
+        """Return the shell text a command writes to stdout, or None if unknown."""
+        if source is None:
+            return None, []
+        words, redirects = _tokenize(source)
+        words, _ = _strip_wrappers(words)
+        if redirects or not words:
+            return None, []
+        cmd, args = os.path.basename(words[0]), _args(words)
+        if cmd in ("echo", "printf"):
+            text_words = words[1:]
+            while cmd == "echo" and text_words[:1] in (["-n"], ["-e"], ["-E"]):
+                text_words = text_words[1:]
+            return " ".join(text_words).replace("\\n", "\n"), []
+        if cmd != "cat" or not args or _STDIN in args:
+            return None, []
+        parts: list[str] = []
+        paths: list[str] = []
+        for arg in args:
+            script, _ = locate(arg, exact=True)
+            part = _script_body(script) if script is not None else None
+            if part is None:
+                return None, []
+            parts.append(part)
+            paths.append(str(script))
+        return "\n".join(parts), paths
+
+    def inspect(body: str, label: str, script_seen: frozenset[str]) -> None:
+        inner = _classify_impl(
+            body,
+            task_instruction,
+            protected_oracle_paths,
+            workspace_root,
+            script_seen,
+            authoring_script=authoring_script,
+        )
+        if inner.blocked:
+            prefix = f"script {label} contains: " if label else ""
+            raise_to(
+                inner.kind,
+                inner.reason
+                if inner.reason == _PRIVILEGED_HOST_REASON
+                else prefix + inner.reason,
+            )
+
+    def refuse(what: str) -> None:
+        raise_to(
+            ShellEffectKind.DESTRUCTIVE_PRIVILEGED,
+            f"Cannot inspect all of {what}. Validate syntax with sh -n / bash -n.",
+        )
+
     for chunk in _split_quoted(text, ["&&", "||", ";", "\n"]):
         if _is_exfil(chunk):
             raise_to(
                 ShellEffectKind.NETWORK_EXFIL,
                 "sensitive local data sent to a network tool",
             )
-        for stage in _split_quoted(chunk, ["|", "&", "(", ")", "`", "{", "}"]):
-            kind, why, targets, checkable = _classify_stage(
-                stage,
-                task_instruction,
-                workspace_root,
-                authoring_script=authoring_script,
-            )
-            all_targets.extend(targets)
-            ref, body = _script_invocation(stage)
-            script = (
-                _find_script(ref, workspace_root) if ref and workspace_root else None
-            )
-            script_seen = seen
-            if script is not None and str(script) not in seen:
-                body = _script_body(script) if len(seen) < _MAX_SCRIPT_DEPTH else None
+        upstream: str | None = None
+        for piped in _split_quoted(chunk, ["|"]):
+            dynamic = _dynamic_command(piped)
+            if dynamic is not None:
+                inner, whole = dynamic
+                body, paths = piped_source(inner or None)
                 if body is None:
-                    raise_to(
-                        ShellEffectKind.DESTRUCTIVE_PRIVILEGED,
-                        f"Cannot inspect all of script {ref}. Validate syntax with sh -n / bash -n.",
-                    )
-                script_seen = seen | {str(script)}
-            if body:
-                inner = _classify_impl(
-                    body,
+                    # ``$(which python3) -m pytest`` only names the program.
+                    if whole:
+                        refuse("a command built from command output")
+                elif not paths or not set(paths) <= seen:
+                    inspect(body, "", seen | set(paths))
+            stages = _split_quoted(piped, ["&", "(", ")", "`", "{", "}"])
+            for stage in stages:
+                kind, why, targets, checkable = _classify_stage(
+                    stage,
                     task_instruction,
-                    protected_oracle_paths,
                     workspace_root,
-                    script_seen,
                     authoring_script=authoring_script,
                 )
-                if inner.blocked:
-                    reason_prefix = f"script {ref} contains: " if ref else ""
-                    raise_to(
-                        inner.kind,
-                        inner.reason
-                        if inner.reason == _PRIVILEGED_HOST_REASON
-                        else reason_prefix + inner.reason,
+                all_targets.extend(targets)
+                ref, body, direct = _script_invocation(stage)
+                script_seen = seen
+                label = ref
+                if ref == _STDIN:
+                    # The script arrives on stdin: inspect what the pipe sends.
+                    body, paths = piped_source(upstream)
+                    label = upstream or "stdin"
+                    if body is None:
+                        refuse(f"the script read from {label}")
+                    elif paths and set(paths) <= seen:
+                        body = ""
+                    script_seen = seen | set(paths)
+                elif ref and workspace_root:
+                    script, unknown = locate(ref)
+                    if unknown:
+                        refuse(f"script {ref}")
+                    if script is not None and str(script) not in seen:
+                        body = (
+                            _script_body(script, shell_only=direct)
+                            if len(seen) < _MAX_SCRIPT_DEPTH
+                            else None
+                        )
+                        if body is None:
+                            refuse(f"script {ref}")
+                        script_seen = seen | {str(script)}
+                if body and len(script_seen) <= _MAX_SCRIPT_DEPTH:
+                    inspect(body, label, script_seen)
+                elif body:
+                    refuse(f"script {label}")
+                words, redirects = _tokenize(stage)
+                words, _ = _strip_wrappers(words)
+                cmd = os.path.basename(words[0]) if words else ""
+                copy_args = _args(words)
+                if cmd in ("cp", "mv", "ln", "install") and len(copy_args) == 2:
+                    aliases[_normalize(copy_args[1], workspace_root)] = copy_args[0]
+                elif cmd == "cat" and len(copy_args) == 1 and len(redirects) == 1:
+                    aliases[_normalize(redirects[0], workspace_root)] = copy_args[0]
+                written.update(_normalize(t, workspace_root) for t in targets)
+                for path in checkable:
+                    explicit = _is_protected(
+                        path, protected_oracle_paths, workspace_root
                     )
-            for path in checkable:
-                explicit = _is_protected(path, protected_oracle_paths, workspace_root)
-                pattern = _is_oracle_pattern(path)
-                if explicit and not _instruction_mentions(
-                    task_instruction, os.path.basename(path)
-                ):
-                    oracle_hit = path
-                elif pattern and not oracle_ok:
-                    oracle_hit = path
-            raise_to(kind, why)
+                    pattern = _is_oracle_pattern(path)
+                    if explicit and not _instruction_mentions(
+                        task_instruction, os.path.basename(path)
+                    ):
+                        oracle_hit = path
+                    elif pattern and not oracle_ok:
+                        oracle_hit = path
+                raise_to(kind, why)
+            upstream = stages[-1] if stages else None
     if oracle_hit is not None:
         raise_to(
             ShellEffectKind.ORACLE_TAMPER,
