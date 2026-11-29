@@ -353,6 +353,10 @@ _ALPHA_MIN_LEN = {"name": 2, "generic": 3}
 # identifying on their own.
 _DIGIT_GROUP_CATEGORIES = frozenset({"member_id", "ssn", "generic"})
 _MIN_DIGIT_NEEDLE = 4
+# Honorifics and credentials are labels, not identifying name components.
+_NAME_STOPWORDS = frozenset(
+    {"dr", "mr", "mrs", "ms", "mx", "jr", "sr", "md", "rn", "np", "phd"}
+)
 # Most adjacent OCR boxes on one line that one digit sequence may span.
 _MAX_SPLIT_WINDOW = 4
 
@@ -390,7 +394,7 @@ def _needles_for(key: str, value: str, category: str) -> _DossierNeedles:
     min_len = _ALPHA_MIN_LEN.get(category)
     if min_len is not None:
         for comp in _ALPHA_COMPONENT_RE.findall(value):
-            if len(comp) >= min_len:
+            if len(comp) >= min_len and comp.casefold() not in _NAME_STOPWORDS:
                 alpha.setdefault(comp.casefold(), comp)
     digits: set[str] = set()
     joined = _digits_only(value)
@@ -421,15 +425,15 @@ class SyntheticTwinProjector:
         self._raw_to_twin: dict[str, str] = {}
         self._twin_to_raw: dict[str, str] = {}
         self._needles: list[_DossierNeedles] = []
+        categories: dict[str, str] = {}
         if dossier:
             for key, value in dossier.items():
                 val = str(value).strip()
                 if not val:
                     continue
                 self._dossier[str(key)] = val
-                cat = _infer_category(val, key_hint=str(key))
-                self.project(val, category=cat)
-                self._needles.append(_needles_for(str(key), val, cat))
+                categories[str(key)] = _infer_category(val, key_hint=str(key))
+                self._needles.append(_needles_for(str(key), val, categories[str(key)]))
         self._alpha_canonical: dict[str, str] = {}
         for needles in self._needles:
             for folded, canonical in needles.alpha.items():
@@ -437,6 +441,11 @@ class SyntheticTwinProjector:
         self._digit_needles: frozenset[str] = frozenset(
             d for needles in self._needles for d in needles.digits
         )
+        # Project only after every needle is known, so no twin may carry a
+        # token of any dossier value (a twin "Marcus Keller" for "Marcus Patel"
+        # would otherwise leave "Marcus" on screen).
+        for key, val in self._dossier.items():
+            self.project(val, category=categories[key])
 
     @property
     def dossier(self) -> Mapping[str, str]:
@@ -468,6 +477,7 @@ class SyntheticTwinProjector:
                 candidate != raw_value
                 and candidate not in self._twin_to_raw
                 and candidate not in self._raw_to_twin
+                and not self.dossier_hits(candidate)
             ):
                 self._raw_to_twin[raw_value] = candidate
                 self._twin_to_raw[candidate] = raw_value
@@ -494,6 +504,7 @@ class SyntheticTwinProjector:
             styled.casefold() != raw_sub.casefold()
             and styled not in self._twin_to_raw
             and styled not in self._raw_to_twin
+            and not self.dossier_hits(styled)
         ):
             self._raw_to_twin[raw_sub] = styled
             self._twin_to_raw[styled] = raw_sub

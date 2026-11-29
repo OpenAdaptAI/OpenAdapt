@@ -544,6 +544,44 @@ def test_dossier_hits_ignores_labels_and_substrings() -> None:
     assert projector.dossier_hits("Dr. ADA") == {"patient_name"}
 
 
+@pytest.mark.parametrize("seed", range(40))
+def test_twins_never_carry_a_dossier_token(seed: int) -> None:
+    # Common names share the twin pools; no twin may reuse any dossier token.
+    dossier = {
+        "patient_name": "Marcus Patel",
+        "provider": "Hannah Brooks",
+        "mrn": "MRN-448812",
+    }
+    projector = SyntheticTwinProjector(dossier, seed=seed)
+    for value in dossier.values():
+        assert not projector.dossier_hits(projector.project(value))
+        for variant in (value.upper(), value.lower(), *value.split()):
+            masked, count = projector.mask_text(variant)
+            assert count > 0
+            assert not projector.dossier_hits(masked), (variant, masked)
+
+
+def test_honorifics_are_not_name_needles() -> None:
+    projector = SyntheticTwinProjector({"provider": "Dr. Chen"}, seed=1)
+    assert projector.dossier_hits("Dr. Smith") == set()
+    assert projector.dossier_hits("CHEN") == {"provider"}
+
+
+def test_leak_audit_flags_text_painted_back_over_a_box(monkeypatch: Any) -> None:
+    """A repainted box whose new text still holds a dossier token is a leak."""
+    projector = SyntheticTwinProjector(_REVIEW_DOSSIER, seed=42)
+    monkeypatch.setattr(
+        projector, "mask_text", lambda text, force_digits=False: (text, 1)
+    )
+    boxes = [OcrTextBox("LOVELACE, ADA", (10, 10, 200, 20))]
+    _png, report = mask_screenshot_png(
+        _screen_with_text([("LOVELACE, ADA", (10, 10, 200, 20))]), boxes, projector
+    )
+    assert report.masked_box_count == 1
+    assert report.raw_dossier_leaks == 1
+    assert report.leaked_box_indices == (0,)
+
+
 def test_leak_audit_reads_raw_ocr_not_masked_text() -> None:
     """A dossier token in a box that cannot be repainted is a leak."""
     projector = SyntheticTwinProjector(_REVIEW_DOSSIER, seed=42)
