@@ -5,13 +5,16 @@ numbers, SSNs, emails, currency amounts, member IDs) with format-preserving
 realistic fake values before a screenshot or prompt is sent to an external VLM,
 then translates any returned synthetic tokens back to the local values.
 
-Dossier values are matched on normalized tokens, not only as exact strings:
-case-folded, punctuation-stripped name components in any order (so
+Dossier values are matched by category, not only as exact strings:
+case-folded, accent-stripped name components in any order (so
 ``LOVELACE, ADA`` and an ``Ada`` / ``Lovelace`` pair of OCR boxes both match
-``Ada Lovelace``), and the digit sequence of an ID wherever it appears (so
-``Chart # 448812`` matches ``MRN-448812``). The leak audit in
-:func:`mask_screenshot_png` runs the same token check on the *raw* OCR text and
-compares it against the boxes that were actually repainted.
+``Ada Lovelace``) and their punctuation-joined forms (``OBRIEN`` matches
+``O'Brien``); a date in any common rendering (``Apr 14, 1988``,
+``14.04.1988`` and ``04/14/1988`` all match ``1988-04-14``); and the digit
+sequence of an ID wherever it appears (so ``Chart # 448812`` matches
+``MRN-448812``). The masker and the leak audit in :func:`mask_screenshot_png`
+call one matcher; the audit runs it on the *raw* OCR text and compares the
+result against the boxes that were actually repainted.
 
 Pillow is imported lazily inside :func:`mask_screenshot_png` so the core
 package stays importable without the ``vision`` extra.
@@ -22,10 +25,20 @@ from __future__ import annotations
 import hashlib
 import io
 import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional, Sequence
 
 from openadapt_flow.ir import Region
+from openadapt_flow.runtime.phi_dates import (
+    Reading,
+    find_dates,
+    find_month_names,
+    month_like,
+    parse_date,
+    render_like,
+    same_date,
+)
 
 # Ordered PHI/PII patterns for automatic detection in OCR text and prompts.
 # More specific patterns come first so overlaps resolve to the tightest match.
@@ -159,6 +172,8 @@ def _infer_category(value: str, key_hint: Optional[str] = None) -> str:
         return "iso_date"
     if _US_DATE_RE.fullmatch(value):
         return "us_date"
+    if parse_date(value):
+        return "date"
     if _PHONE_RE.fullmatch(value):
         return "phone"
     if _CURRENCY_RE.fullmatch(value):
@@ -180,7 +195,7 @@ def _infer_category(value: str, key_hint: Optional[str] = None) -> str:
     if "phone" in hint or "tel" in hint:
         return "phone"
     if any(tok in hint for tok in ("dob", "date", "birth")):
-        return "iso_date"
+        return "date"
     if any(tok in hint for tok in ("amount", "copay", "balance", "price", "cost")):
         return "currency"
 
@@ -213,6 +228,14 @@ def _gen_us_date(seed: int, raw: str, nonce: int) -> str:
     m_str = f"{month:02d}" if pad_m else str(month)
     d_str = f"{day:02d}" if pad_d else str(day)
     return f"{m_str}/{d_str}/{year:04d}"
+
+
+def _gen_date(seed: int, raw: str, nonce: int) -> str:
+    """A fake date in ``raw``'s layout (``Apr 14, 1988`` -> ``Jul 3, 1962``)."""
+    h = _hash_int(seed, raw, nonce)
+    reading = (1950 + (h % 50), 1 + ((h >> 8) % 12), 1 + ((h >> 16) % 28))
+    rendered = render_like(raw, reading) or month_like(raw, reading[1])
+    return rendered if rendered is not None else _gen_generic(seed, raw, nonce)
 
 
 def _gen_ssn(seed: int, raw: str, nonce: int) -> str:
@@ -329,6 +352,7 @@ def _gen_generic(seed: int, raw: str, nonce: int) -> str:
 _GENERATORS = {
     "iso_date": _gen_iso_date,
     "us_date": _gen_us_date,
+    "date": _gen_date,
     "ssn": _gen_ssn,
     "phone": _gen_phone,
     "email": _gen_email,
@@ -339,12 +363,13 @@ _GENERATORS = {
 }
 
 
-# Normalized tokens: case-folded runs of letters or of digits. Letter/digit
-# boundaries split, so ``MRN448812`` and ``MRN-448812`` both give
+# Normalized tokens: case-folded, accent-stripped runs of letters or of digits.
+# Letter/digit boundaries split, so ``MRN448812`` and ``MRN-448812`` both give
 # ``["mrn", "448812"]``.
 _NORM_TOKEN_RE = re.compile(r"[^\W\d_]+|\d+")
 _ALPHA_COMPONENT_RE = re.compile(r"[^\W\d_]+")
 _DIGIT_RUN_RE = re.compile(r"\d+")
+_WORD_RE = re.compile(r"\S+")
 
 # Categories whose alphabetic components are identifying on their own. ID-like
 # categories are matched on digits only, so a label such as ``MRN:`` is not PHI.
@@ -357,17 +382,47 @@ _MIN_DIGIT_NEEDLE = 4
 _NAME_STOPWORDS = frozenset(
     {"dr", "mr", "mrs", "ms", "mx", "jr", "sr", "md", "rn", "np", "phd"}
 )
-# Most adjacent OCR boxes on one line that one digit sequence may span.
+# Most adjacent OCR boxes on one line that one dossier value may span.
 _MAX_SPLIT_WINDOW = 4
+# Most letter components one punctuation-joined run may concatenate.
+_MAX_JOINED_COMPONENTS = 4
+
+
+def _fold(text: str) -> str:
+    """Case-fold ``text`` and strip accents (``Lovelacé`` -> ``lovelace``)."""
+    decomposed = unicodedata.normalize("NFKD", text)
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch)).casefold()
 
 
 def normalize_tokens(text: str) -> list[str]:
     """Case-folded letter and digit tokens of ``text``, punctuation dropped."""
-    return _NORM_TOKEN_RE.findall(text.casefold())
+    return [_fold(tok) for tok in _NORM_TOKEN_RE.findall(text)]
 
 
 def _digits_only(text: str) -> str:
     return "".join(_DIGIT_RUN_RE.findall(text))
+
+
+def _joined_runs(word: str, offset: int = 0) -> list[tuple[int, int, str]]:
+    """Punctuation-joined runs of two or more letter components in one word.
+
+    ``O'Brien`` gives ``(0, 7, "obrien")`` and ``Smith-Jones`` gives
+    ``(0, 11, "smithjones")``: the folded concatenation, so a name written
+    with its punctuation matches one shown without it (``OBRIEN``), and the
+    other way round. A digit between components ends the run.
+    """
+    comps = list(_ALPHA_COMPONENT_RE.finditer(word))
+    out: list[tuple[int, int, str]] = []
+    for i in range(len(comps)):
+        joined = comps[i].group(0)
+        for j in range(i + 1, min(len(comps), i + _MAX_JOINED_COMPONENTS)):
+            if _DIGIT_RUN_RE.search(word, comps[j - 1].end(), comps[j].start()):
+                break
+            joined += comps[j].group(0)
+            out.append(
+                (offset + comps[i].start(), offset + comps[j].end(), _fold(joined))
+            )
+    return out
 
 
 def _apply_case_style(template: str, word: str) -> str:
@@ -385,8 +440,27 @@ class _DossierNeedles:
     """Normalized match targets derived from one dossier value."""
 
     key: str
-    alpha: dict[str, str]  # casefolded component -> canonical component
+    alpha: dict[str, str]  # folded component or joined run -> canonical spelling
     digits: frozenset[str]
+    dates: frozenset[Reading]
+
+
+@dataclass(frozen=True)
+class _Hit:
+    """One occurrence of a dossier value in a text.
+
+    ``parts`` are the character spans to replace: one span for a name
+    component or a date, one per digit run for a digit sequence.
+    """
+
+    key: str
+    kind: str  # "component", "date" or "digits"
+    canonical: str
+    parts: tuple[tuple[int, int], ...]
+
+    @property
+    def length(self) -> int:
+        return self.parts[-1][1] - self.parts[0][0]
 
 
 def _needles_for(key: str, value: str, category: str) -> _DossierNeedles:
@@ -394,8 +468,13 @@ def _needles_for(key: str, value: str, category: str) -> _DossierNeedles:
     min_len = _ALPHA_MIN_LEN.get(category)
     if min_len is not None:
         for comp in _ALPHA_COMPONENT_RE.findall(value):
-            if len(comp) >= min_len and comp.casefold() not in _NAME_STOPWORDS:
-                alpha.setdefault(comp.casefold(), comp)
+            folded = _fold(comp)
+            if len(folded) >= min_len and folded not in _NAME_STOPWORDS:
+                alpha.setdefault(folded, comp)
+        for word in _WORD_RE.finditer(value):
+            for start, end, folded in _joined_runs(word.group(0)):
+                if len(folded) >= min_len:
+                    alpha.setdefault(folded, word.group(0)[start:end])
     digits: set[str] = set()
     joined = _digits_only(value)
     if len(joined) >= _MIN_DIGIT_NEEDLE:
@@ -404,7 +483,9 @@ def _needles_for(key: str, value: str, category: str) -> _DossierNeedles:
         digits.update(
             run for run in _DIGIT_RUN_RE.findall(value) if len(run) >= _MIN_DIGIT_NEEDLE
         )
-    return _DossierNeedles(key=key, alpha=alpha, digits=frozenset(digits))
+    return _DossierNeedles(
+        key=key, alpha=alpha, digits=frozenset(digits), dates=parse_date(value)
+    )
 
 
 class SyntheticTwinProjector:
@@ -434,13 +515,7 @@ class SyntheticTwinProjector:
                 self._dossier[str(key)] = val
                 categories[str(key)] = _infer_category(val, key_hint=str(key))
                 self._needles.append(_needles_for(str(key), val, categories[str(key)]))
-        self._alpha_canonical: dict[str, str] = {}
-        for needles in self._needles:
-            for folded, canonical in needles.alpha.items():
-                self._alpha_canonical.setdefault(folded, canonical)
-        self._digit_needles: frozenset[str] = frozenset(
-            d for needles in self._needles for d in needles.digits
-        )
+        self._match_dates = any(needles.dates for needles in self._needles)
         # Project only after every needle is known, so no twin may carry a
         # token of any dossier value (a twin "Marcus Keller" for "Marcus Patel"
         # would otherwise leave "Marcus" on screen).
@@ -509,71 +584,113 @@ class SyntheticTwinProjector:
             self._raw_to_twin[raw_sub] = styled
             self._twin_to_raw[styled] = raw_sub
             return styled
-        return self.project(raw_sub, category="generic")
+        return self.project(raw_sub, category="name")
 
-    def dossier_hits(self, text: str) -> set[str]:
-        """Dossier keys whose normalized tokens appear in ``text``.
+    def _match_hits(self, text: str) -> list[_Hit]:
+        """Every occurrence of a dossier value in ``text``.
 
-        A key hits when any of its name/generic components appears as a whole
-        case-folded token (any order, any punctuation), or when its digit
-        sequence appears among the digits of ``text`` regardless of separators
-        or prefixes.
+        This is the one matcher: :meth:`dossier_hits` (and so the leak audit),
+        :meth:`split_hits` and :meth:`mask_text` all read it. A dossier value
+        occurs when
+        - a name component or punctuation-joined run of components appears as
+          a whole folded token, in any order, case or accent (``LOVELACE, ADA``,
+          ``OBRIEN`` for ``O'Brien``, ``O'Brien`` for ``OBrien``);
+        - a date appears in any rendering :func:`find_dates` reads as the same
+          day (``Apr 14, 1988``, ``14.04.1988``, ``4/14/88`` for ``1988-04-14``);
+        - its digit sequence appears among the digits of ``text`` regardless of
+          separators or prefixes (``Chart # 448812`` for ``MRN-448812``).
         """
         if not text or not self._needles:
-            return set()
-        tokens = set(normalize_tokens(text))
-        digits = _digits_only(text)
-        hits: set[str] = set()
+            return []
+        alpha_spans: list[tuple[int, int, str]] = []
+        for word in _WORD_RE.finditer(text):
+            alpha_spans.extend(_joined_runs(word.group(0), word.start()))
+        alpha_spans.extend(
+            (m.start(), m.end(), _fold(m.group(0)))
+            for m in _ALPHA_COMPONENT_RE.finditer(text)
+        )
+        dates = find_dates(text) if self._match_dates else []
+        runs = list(_DIGIT_RUN_RE.finditer(text))
+        digit_str = ""
+        owner: list[int] = []
+        for run_idx, run in enumerate(runs):
+            digit_str += run.group(0)
+            owner.extend([run_idx] * len(run.group(0)))
+
+        hits: list[_Hit] = []
         for needles in self._needles:
-            if any(tok in tokens for tok in needles.alpha) or any(
-                d in digits for d in needles.digits
-            ):
-                hits.add(needles.key)
+            for start, end, folded in alpha_spans:
+                canonical = needles.alpha.get(folded)
+                if canonical is not None:
+                    hits.append(
+                        _Hit(needles.key, "component", canonical, ((start, end),))
+                    )
+            for span in dates:
+                if any(
+                    same_date(seen, want)
+                    for seen in span.readings
+                    for want in needles.dates
+                ):
+                    hits.append(
+                        _Hit(needles.key, "date", "", ((span.start, span.end),))
+                    )
+            for needle in needles.digits:
+                pos = digit_str.find(needle)
+                while pos != -1:
+                    run_ids = sorted(set(owner[pos : pos + len(needle)]))
+                    parts = tuple(runs[i].span() for i in run_ids)
+                    hits.append(_Hit(needles.key, "digits", "", parts))
+                    pos = digit_str.find(needle, pos + 1)
         return hits
 
-    def split_digit_hits(self, texts: Sequence[str]) -> dict[str, set[int]]:
-        """Dossier digit sequences split across consecutive ``texts``.
+    def dossier_hits(self, text: str) -> set[str]:
+        """Dossier keys that occur in ``text``, per :meth:`_match_hits`."""
+        return {hit.key for hit in self._match_hits(text)}
 
-        Returns ``{key: indices}`` for every dossier key whose digit sequence
-        appears in the joined digits of a window of up to
-        ``_MAX_SPLIT_WINDOW`` consecutive texts but in none of them alone.
+    def split_hits(self, texts: Sequence[str]) -> dict[str, set[int]]:
+        """Dossier values split across consecutive ``texts``.
+
+        ``texts`` are adjacent OCR boxes of one line, in reading order. Returns
+        ``{key: indices}`` for every dossier value that occurs in the
+        space-joined text of a window of up to ``_MAX_SPLIT_WINDOW`` of them
+        and touches more than one: a digit sequence (``448`` | ``812``) or a
+        date (``Apr`` | ``14,`` | ``1988``).
         """
         out: dict[str, set[int]] = {}
-        digits = [_digits_only(t) for t in texts]
-        for needles in self._needles:
-            for needle in needles.digits:
-                for start in range(len(texts)):
-                    if not digits[start] or needle in digits[start]:
-                        continue
-                    joined = digits[start]
-                    for end in range(
-                        start + 1, min(len(texts), start + _MAX_SPLIT_WINDOW)
-                    ):
-                        if not digits[end]:
-                            break
-                        joined += digits[end]
-                        if needle in joined:
-                            out.setdefault(needles.key, set()).update(
-                                range(start, end + 1)
-                            )
-                            break
+        for start in range(len(texts)):
+            joined = texts[start]
+            bounds = [(0, len(joined))]
+            for end in range(start + 1, min(len(texts), start + _MAX_SPLIT_WINDOW)):
+                offset = len(joined) + 1
+                joined = f"{joined} {texts[end]}"
+                bounds.append((offset, offset + len(texts[end])))
+                for hit in self._match_hits(joined):
+                    touched = {
+                        start + i
+                        for i, (lo, hi) in enumerate(bounds)
+                        if any(s < hi and lo < e for s, e in hit.parts)
+                    }
+                    if len(touched) > 1:
+                        out.setdefault(hit.key, set()).update(touched)
         return out
 
     def unproject(self, twin_value: str) -> str:
         """Return the original raw value for ``twin_value``, or ``twin_value`` if unknown."""
         return self._twin_to_raw.get(twin_value, twin_value)
 
-    def mask_text(self, text: str, *, force_digits: bool = False) -> tuple[str, int]:
+    def mask_text(self, text: str, *, force_fragments: bool = False) -> tuple[str, int]:
         """Replace known dossier values and detected PHI patterns in one pass.
 
-        Exact dossier values are replaced first; then case-insensitive name
-        components and digit runs that carry a dossier digit sequence; then
-        regex-detected PHI patterns.
+        Exact registered values are replaced first; then every dossier
+        occurrence found by :meth:`_match_hits` (longest first, digit runs
+        last); then regex-detected PHI patterns and any date with a
+        four-digit year.
 
         Args:
             text: Text to mask.
-            force_digits: Replace every digit run, for text that holds one part
-                of a dossier digit sequence split across adjacent OCR boxes.
+            force_fragments: Replace every digit run and month name, for
+                text that holds one part of a dossier value (a digit sequence
+                or a date) split across adjacent OCR boxes.
 
         Returns:
             A tuple ``(masked_text, replacement_count)``.
@@ -581,11 +698,17 @@ class SyntheticTwinProjector:
         if not text:
             return text, 0
 
-        # Collect non-overlapping spans: (start, end, raw_substring, category).
-        spans: list[tuple[int, int, str, Optional[str]]] = []
+        # Non-overlapping spans: (start, end, raw_substring, category, canonical).
+        spans: list[tuple[int, int, str, Optional[str], str]] = []
 
         def _overlaps(start: int, end: int) -> bool:
-            return any(not (end <= s or start >= e) for s, e, _, _ in spans)
+            return any(not (end <= s or start >= e) for s, e, _, _, _ in spans)
+
+        def _add(
+            start: int, end: int, category: Optional[str], canonical: str = ""
+        ) -> None:
+            if not _overlaps(start, end):
+                spans.append((start, end, text[start:end], category, canonical))
 
         # 1. Known registered raw values (longest first to prefer full names/IDs).
         known_raws = sorted(self._raw_to_twin.keys(), key=len, reverse=True)
@@ -597,49 +720,36 @@ class SyntheticTwinProjector:
                 idx = text.find(raw, search_from)
                 if idx == -1:
                     break
-                end = idx + len(raw)
-                if not _overlaps(idx, end):
-                    spans.append((idx, end, raw, None))
-                search_from = end
+                _add(idx, idx + len(raw), None)
+                search_from = idx + len(raw)
 
-        # 2. Dossier name components as whole tokens, any case or order.
-        component_spans: list[tuple[int, int, str]] = []
-        for match in _ALPHA_COMPONENT_RE.finditer(text):
-            canonical = self._alpha_canonical.get(match.group(0).casefold())
-            start, end = match.span()
-            if canonical is not None and not _overlaps(start, end):
-                spans.append((start, end, match.group(0), "component"))
-                component_spans.append((start, end, canonical))
-        canonical_at = {(s0, e0): c for s0, e0, c in component_spans}
+        # 2. Dossier occurrences from the shared matcher.
+        hits = sorted(
+            self._match_hits(text), key=lambda h: (h.kind == "digits", -h.length)
+        )
+        for hit in hits:
+            category = {"component": "component", "date": "date"}.get(
+                hit.kind, "generic"
+            )
+            for start, end in hit.parts:
+                _add(start, end, category, hit.canonical)
 
-        # 3. Digit runs that carry a dossier digit sequence, across any
-        # separators or prefixes (``Chart # 448812`` for ``MRN-448812``).
-        runs = list(_DIGIT_RUN_RE.finditer(text))
-        if runs and (force_digits or self._digit_needles):
-            digit_str = ""
-            owner: list[int] = []
-            for run_idx, run in enumerate(runs):
-                digit_str += run.group(0)
-                owner.extend([run_idx] * len(run.group(0)))
-            hit_runs: set[int] = set()
-            if force_digits:
-                hit_runs.update(range(len(runs)))
-            for needle in self._digit_needles:
-                pos = digit_str.find(needle)
-                while pos != -1:
-                    hit_runs.update(owner[pos : pos + len(needle)])
-                    pos = digit_str.find(needle, pos + 1)
-            for run_idx in sorted(hit_runs):
-                start, end = runs[run_idx].span()
-                if not _overlaps(start, end):
-                    spans.append((start, end, runs[run_idx].group(0), "generic"))
+        # 3. Every digit run and month name of a box holding part of a split
+        # dossier value.
+        if force_fragments:
+            for run in _DIGIT_RUN_RE.finditer(text):
+                _add(run.start(), run.end(), "generic")
+            for start, end in find_month_names(text):
+                _add(start, end, "date")
 
-        # 4. Regex-detected PHI patterns in uncovered regions.
+        # 4. Regex-detected PHI patterns, then any full-year date, in uncovered
+        # regions.
         for cat, pattern in _PATTERN_SPECS:
             for match in pattern.finditer(text):
-                start, end = match.span()
-                if not _overlaps(start, end):
-                    spans.append((start, end, match.group(0), cat))
+                _add(match.start(), match.end(), cat)
+        for span in find_dates(text):
+            if span.full_year:
+                _add(span.start, span.end, "date")
 
         if not spans:
             return text, 0
@@ -647,13 +757,11 @@ class SyntheticTwinProjector:
         spans.sort(key=lambda item: item[0])
         pieces: list[str] = []
         cursor = 0
-        for start, end, raw_sub, span_cat in spans:
+        for start, end, raw_sub, span_cat, canonical in spans:
             if start > cursor:
                 pieces.append(text[cursor:start])
             if span_cat == "component":
-                pieces.append(
-                    self._project_component(raw_sub, canonical_at[(start, end)])
-                )
+                pieces.append(self._project_component(raw_sub, canonical))
             else:
                 pieces.append(self.project(raw_sub, category=span_cat))
             cursor = end
@@ -782,14 +890,14 @@ def mask_screenshot_png(
     w, h = img.size
     draw = ImageDraw.Draw(img)
 
-    # Required set, from the RAW OCR text: boxes holding any dossier token,
-    # plus boxes holding part of a dossier digit sequence split across
-    # adjacent boxes on one line.
+    # Required set, from the RAW OCR text: boxes holding any dossier value,
+    # plus boxes holding part of a dossier value (a digit sequence or a date)
+    # split across adjacent boxes on one line.
     raw_hits: list[set[str]] = [projector.dossier_hits(box.text) for box in ocr_boxes]
     split_boxes: set[int] = set()
     lines = _reading_lines(ocr_boxes)
     for line in lines:
-        for key, positions in projector.split_digit_hits(
+        for key, positions in projector.split_hits(
             [ocr_boxes[i].text for i in line]
         ).items():
             for pos in positions:
@@ -803,7 +911,7 @@ def mask_screenshot_png(
 
     for idx, box in enumerate(ocr_boxes):
         masked_text, count = projector.mask_text(
-            box.text, force_digits=idx in split_boxes
+            box.text, force_fragments=idx in split_boxes
         )
         if count == 0:
             continue
@@ -843,10 +951,10 @@ def mask_screenshot_png(
         if residual:
             leaked_keys.update(residual)
             leaked_boxes.add(idx)
-    # Re-check split digit sequences on what the VLM will now read per line.
+    # Re-check split dossier values on what the VLM will now read per line.
     for line in lines:
         visible = [painted_texts.get(i, ocr_boxes[i].text) for i in line]
-        for key, positions in projector.split_digit_hits(visible).items():
+        for key, positions in projector.split_hits(visible).items():
             leaked_keys.add(key)
             leaked_boxes.update(line[pos] for pos in positions)
     leaked = [key for key in projector.dossier if key in leaked_keys]

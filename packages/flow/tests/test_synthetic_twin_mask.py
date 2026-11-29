@@ -576,7 +576,7 @@ def test_leak_audit_flags_text_painted_back_over_a_box(monkeypatch: Any) -> None
     """A repainted box whose new text still holds a dossier token is a leak."""
     projector = SyntheticTwinProjector(_REVIEW_DOSSIER, seed=42)
     monkeypatch.setattr(
-        projector, "mask_text", lambda text, force_digits=False: (text, 1)
+        projector, "mask_text", lambda text, force_fragments=False: (text, 1)
     )
     boxes = [OcrTextBox("LOVELACE, ADA", (10, 10, 200, 20))]
     _png, report = mask_screenshot_png(
@@ -765,3 +765,241 @@ def test_grounder_abstains_on_echoed_example_reply() -> None:
     )
     assert grounder.locate(_make_png(640, 400), "Click Submit") is None
     assert len(client.bodies) == 1
+
+
+_DOB_DOSSIER = {**_REVIEW_DOSSIER, "dob": "1988-04-14"}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "DOB Apr 14, 1988",
+        "DOB 14-Apr-1988",
+        "DOB 14 Apr 1988",
+        "DOB: Apr 14 1988",
+        "DOB April 14th 1988",
+        "DOB 1988 Apr 14",
+        "DOB 14.04.1988",
+        "DOB 14/04/1988",
+        "DOB 04/14/1988",
+        "DOB 4/14/1988",
+        "DOB 4/14/88",
+        "DOB 1988.4.14",
+    ],
+)
+def test_dossier_date_matches_every_rendering(text: str) -> None:
+    projector = SyntheticTwinProjector(_DOB_DOSSIER, seed=42)
+    assert projector.dossier_hits(text) == {"dob"}
+
+    masked, count = projector.mask_text(text)
+    assert count > 0
+    assert not projector.dossier_hits(masked)
+    assert unmask_text(masked, projector) == text
+
+    spec = [(text, (10, 10, 220, 20))]
+    raw_png = _screen_with_text(spec)
+    masked_png, report = mask_screenshot_png(
+        raw_png, [OcrTextBox(text, spec[0][1])], projector
+    )
+    assert report.masked_box_count == 1
+    assert report.raw_dossier_leaks == 0
+    assert _region_pixels(raw_png, spec[0][1]) != _region_pixels(masked_png, spec[0][1])
+
+
+def test_dossier_date_in_us_form_matches_other_forms() -> None:
+    projector = SyntheticTwinProjector({"dob": "04/14/1988"}, seed=3)
+    for text in ("DOB: Apr 14 1988", "1988-04-14", "14.04.1988"):
+        assert projector.dossier_hits(text) == {"dob"}, text
+
+
+@pytest.mark.parametrize(
+    "text", ["DOB Apr 15, 1988", "Visit 2024-01-05", "v1.2.3 build 10.0.19045"]
+)
+def test_other_dates_are_not_dossier_hits(text: str) -> None:
+    projector = SyntheticTwinProjector(_DOB_DOSSIER, seed=42)
+    assert projector.dossier_hits(text) == set()
+
+
+def test_leak_audit_flags_an_unrepainted_month_name_date() -> None:
+    projector = SyntheticTwinProjector(_DOB_DOSSIER, seed=42)
+    boxes = [OcrTextBox("DOB Apr 14, 1988", (10, 10, 0, 20))]
+    _png, report = mask_screenshot_png(_make_png(400, 120), boxes, projector)
+    assert report.raw_dossier_leaks == 1
+    assert report.leaked_keys == ("dob",)
+
+
+def test_date_split_across_boxes_is_masked() -> None:
+    projector = SyntheticTwinProjector(_DOB_DOSSIER, seed=42)
+    spec = [
+        ("DOB", (10, 10, 30, 20)),
+        ("Apr", (45, 10, 30, 20)),
+        ("14,", (80, 10, 25, 20)),
+        ("1988", (110, 10, 40, 20)),
+    ]
+    boxes = [OcrTextBox(text, region) for text, region in spec]
+    assert projector.split_hits([b.text for b in boxes]) == {"dob": {1, 2, 3}}
+    _png, report = mask_screenshot_png(_screen_with_text(spec), boxes, projector)
+    assert report.raw_dossier_leaks == 0
+    assert report.masked_box_count == 3
+
+
+@pytest.mark.parametrize(
+    ("name", "text"),
+    [
+        ("Mary O'Brien", "OBRIEN"),
+        ("Mary O'Brien", "MARY OBRIEN"),
+        ("Mary O'Brien", "O'BRIEN, MARY"),
+        ("Mary O'Brien", "O’Brien"),
+        ("Anne Smith-Jones", "SMITHJONES, ANNE"),
+        ("Anne Smith-Jones", "Smith Jones"),
+        ("Mary OBrien", "O'Brien, Mary"),
+    ],
+)
+def test_punctuation_joined_names_are_masked_and_audited(name: str, text: str) -> None:
+    projector = SyntheticTwinProjector({"patient_name": name}, seed=7)
+    assert projector.dossier_hits(text) == {"patient_name"}
+
+    masked, count = projector.mask_text(text)
+    assert count > 0
+    assert not projector.dossier_hits(masked), masked
+    for joined in ("obrien", "smithjones", "brien", "smith", "jones"):
+        assert joined not in masked.casefold().replace("'", "")
+    assert unmask_text(masked, projector) == text
+
+    spec = [(text, (10, 10, 220, 20))]
+    _png, report = mask_screenshot_png(
+        _screen_with_text(spec), [OcrTextBox(text, spec[0][1])], projector
+    )
+    assert report.masked_box_count == 1
+    assert report.raw_dossier_leaks == 0
+
+    _png, unrepainted = mask_screenshot_png(
+        _make_png(400, 120), [OcrTextBox(text, (10, 10, 0, 20))], projector
+    )
+    assert unrepainted.leaked_keys == ("patient_name",)
+
+
+@pytest.mark.parametrize("text", ["DOB Apr 14, 1988", "OBRIEN"])
+def test_grounder_repaints_dates_and_joined_names(text: str) -> None:
+    spec = [(text, (10, 10, 220, 20))]
+    raw_png = _screen_with_text(spec)
+    client = _FakeClient('{"x": 200, "y": 60, "confidence": 0.9}')
+    grounder = ZdrVlmGrounder(
+        endpoint_url="http://vlm.invalid/v1",
+        model="test-vision",
+        projector=SyntheticTwinProjector(
+            {**_DOB_DOSSIER, "patient_name": "Mary O'Brien"}, seed=42
+        ),
+        ocr_provider=lambda _png: [OcrTextBox(text, spec[0][1])],
+        client=client,
+        use_som=False,
+    )
+
+    assert grounder.locate(raw_png, "Click Save") is not None
+    assert len(client.bodies) == 1
+    sent = _sent_png(client.bodies[0])
+    assert _region_pixels(sent, spec[0][1]) != _region_pixels(raw_png, spec[0][1])
+
+
+_OPEN_X = 710
+
+
+def _patient_list(rows: list[str]) -> bytes:
+    """One row per patient, 50 px apart from y=40, each ending in ``Open``."""
+    img = Image.new("RGB", (800, 200), (245, 247, 250))
+    draw = ImageDraw.Draw(img)
+    font = ImageFont.load_default()
+    for i, label in enumerate(rows):
+        cy = 40 + 50 * i
+        draw.text((40, cy - 6), label, fill=(20, 20, 20), font=font)
+        draw.text((420, cy - 6), "Active", fill=(20, 20, 20), font=font)
+        draw.rectangle(
+            (_OPEN_X - 36, cy - 12, _OPEN_X + 36, cy + 12), outline=(20, 20, 20)
+        )
+        draw.text((_OPEN_X - 14, cy - 6), "Open", fill=(20, 20, 20), font=font)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+_ADA = "Ada Lovelace   MRN-448812"
+_BYRON = "Byron Keats   MRN-551203"
+_GRACE = "Grace Hopper   MRN-660917"
+
+
+def _list_grounder(cache: HealedAnchorCache) -> tuple[ZdrVlmGrounder, _FakeClient]:
+    client = _FakeClient('{"x": null, "y": null, "confidence": 0.0}')
+    grounder = ZdrVlmGrounder(
+        endpoint_url="http://vlm.invalid/v1",
+        model="test-vision",
+        healed_anchor_cache=cache,
+        client=client,
+        use_som=False,
+    )
+    return grounder, client
+
+
+def test_healed_anchor_is_not_replayed_onto_another_row() -> None:
+    """Grok's probe: identical ``Open`` buttons, one per patient row."""
+    intent = "open the chart for Ada Lovelace"
+    recorded = _patient_list([_ADA, _BYRON, _GRACE])
+    cache = HealedAnchorCache()
+    grounder, client = _list_grounder(cache)
+    verified = GrounderMatch(
+        point=(_OPEN_X, 40), region=(_OPEN_X - 36, 28, 72, 24), confidence=0.95
+    )
+    assert grounder.record_verified_anchor(recorded, intent, verified)
+
+    # Same screen: hit with zero HTTP calls.
+    assert grounder.locate(recorded, intent) == verified
+    assert grounder.stats.http_calls == 0
+
+    # Rows reordered, Ada now on row 2 (y=90): the cache misses and the VLM
+    # is asked; the recorded point (Byron's row) is not returned.
+    client.content = f'{{"x": {_OPEN_X}, "y": 90, "confidence": 0.9}}'
+    reordered = grounder.locate(_patient_list([_BYRON, _ADA, _GRACE]), intent)
+    assert reordered is not None
+    assert reordered.point == (_OPEN_X, 90)
+    assert grounder.stats.http_calls == 1
+    assert cache.fingerprint_rejects == 1
+
+    # Ada absent: the cache misses, the VLM abstains, nothing is clicked.
+    client.content = '{"x": null, "y": null, "confidence": 0.0}'
+    absent = grounder.locate(_patient_list([_BYRON, _GRACE]), intent)
+    assert absent is None
+    assert grounder.stats.http_calls == 2
+    assert cache.fingerprint_rejects == 2
+    assert grounder.stats.cache_hits == 1
+
+
+def test_healed_anchor_misses_when_the_row_is_not_unique() -> None:
+    """Two rows with the same control and content make the cached point ambiguous."""
+    intent = "open the chart for Ada Lovelace"
+    screen = _patient_list([_ADA, _BYRON, _ADA])
+    cache = HealedAnchorCache()
+    grounder, client = _list_grounder(cache)
+    verified = GrounderMatch(
+        point=(_OPEN_X, 40), region=(_OPEN_X - 36, 28, 72, 24), confidence=0.95
+    )
+    assert grounder.record_verified_anchor(screen, intent, verified)
+
+    assert grounder.locate(screen, intent) is None
+    assert len(client.bodies) == 1
+    assert cache.fingerprint_rejects == 1
+
+
+def test_cache_entry_without_row_band_never_hits(tmp_path: Path) -> None:
+    screen = _patient_list([_ADA, _BYRON])
+    cache_file = tmp_path / "anchors.json"
+    cache = HealedAnchorCache(cache_path=cache_file)
+    verified = GrounderMatch(
+        point=(_OPEN_X, 40), region=(_OPEN_X - 36, 28, 72, 24), confidence=0.95
+    )
+    assert cache.put("open Ada", None, screen, verified)
+    data = json.loads(cache_file.read_text(encoding="utf-8"))
+    for entry in data.values():
+        del entry["fingerprint"]["band"]
+    cache_file.write_text(json.dumps(data), encoding="utf-8")
+    assert (
+        HealedAnchorCache(cache_path=cache_file).get("open Ada", None, screen) is None
+    )

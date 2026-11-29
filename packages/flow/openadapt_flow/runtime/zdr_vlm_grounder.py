@@ -10,14 +10,20 @@ When a :class:`HealedAnchorCache` is attached, unverified VLM predictions are
 not cached automatically by default. Callers commit a grounded target via
 :meth:`ZdrVlmGrounder.record_verified_anchor` after post-action verification
 succeeds so subsequent runs reuse the healed anchor with zero HTTP calls. Each
-cached anchor carries a grayscale crop of the screen around the verified point;
-a later lookup is a hit only when the same crop of the current screen still
-matches it, so an anchor is never replayed onto a different screen.
+cached anchor carries two grayscale fingerprints of the verification screen: a
+crop around the verified point (the control) and the full-width row band
+through it (the record the control belongs to, e.g. the patient's name and ID
+cells in a list row). A later lookup is a hit only when both still match at the
+cached point and no other row on the current screen shows the same control
+with the same band, so an anchor is never replayed onto a different screen,
+onto another record's row after the rows reorder, or onto a row whose record
+is gone.
 """
 
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import io
 import json
@@ -64,6 +70,11 @@ _FINGERPRINT_INK_DELTA = 40
 _FINGERPRINT_MAX_INK_MISMATCH = 0.15
 # Smallest gray-level standard deviation for a crop to identify anything.
 _FINGERPRINT_MIN_STDDEV = 4.0
+# The row band spans the full screen width at the crop's height. Outside the
+# control's own crop it must match exactly (no pixel off by more than
+# ``_FINGERPRINT_INK_DELTA``): it identifies the record, and two records can
+# differ by one glyph (``MRN-1006`` and ``MRN-1008``). A changed band falls
+# through to the VLM.
 _JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL | re.IGNORECASE)
 
 _ZDR_PROMPT = (
@@ -153,23 +164,31 @@ def _extract_json_object(text: str) -> Optional[dict[str, Any]]:
     return found[0]
 
 
-def _gray_crop(
-    screen_png: bytes, point: Point
-) -> tuple[tuple[int, int], tuple[int, int, int, int], bytes]:
-    """Return ``(dims, box, gray_bytes)`` for the fingerprint crop around ``point``."""
+def _gray_screen(screen_png: bytes) -> Any:
+    """Decode ``screen_png`` into a grayscale Pillow image."""
     from PIL import Image
 
     with Image.open(io.BytesIO(screen_png)) as raw_img:
-        img = raw_img.convert("L")
-        w, h = img.size
-        px, py = int(point[0]), int(point[1])
-        box = (
-            max(0, px - _FINGERPRINT_HALF_W),
-            max(0, py - _FINGERPRINT_HALF_H),
-            min(w, px + _FINGERPRINT_HALF_W),
-            min(h, py + _FINGERPRINT_HALF_H),
-        )
-        return (w, h), box, img.crop(box).tobytes()
+        return raw_img.convert("L")
+
+
+def _crop_box(dims: tuple[int, int], point: Point) -> tuple[int, int, int, int]:
+    """The fingerprint crop box around ``point``, clipped to ``dims``."""
+    w, h = dims
+    px, py = int(point[0]), int(point[1])
+    return (
+        max(0, px - _FINGERPRINT_HALF_W),
+        max(0, py - _FINGERPRINT_HALF_H),
+        min(w, px + _FINGERPRINT_HALF_W),
+        min(h, py + _FINGERPRINT_HALF_H),
+    )
+
+
+def _band_box(
+    dims: tuple[int, int], crop: tuple[int, int, int, int]
+) -> tuple[int, int, int, int]:
+    """The full-width row band at the height of ``crop``."""
+    return (0, crop[1], dims[0], crop[3])
 
 
 def _gray_stddev(gray: bytes) -> float:
@@ -179,21 +198,99 @@ def _gray_stddev(gray: bytes) -> float:
     return math.sqrt(sum((v - mean) ** 2 for v in gray) / len(gray))
 
 
-def _ink_mismatch(want: bytes, got: bytes) -> float:
-    """Share of ink pixels that differ between two same-size gray crops."""
-    if not want or len(want) != len(got):
+def _threshold_lut(predicate: Callable[[int], bool]) -> list[int]:
+    return [255 if predicate(v) else 0 for v in range(256)]
+
+
+# Marks a pixel of a difference image as changed.
+_CHANGED_LUT = _threshold_lut(lambda v: v > _FINGERPRINT_INK_DELTA)
+
+
+def _ink_lut(want: Any) -> list[int]:
+    """Marks a pixel as ink: off ``want``'s most common gray level."""
+    hist = want.histogram()
+    background = max(range(256), key=hist.__getitem__)
+    return _ink_luts()[background]
+
+
+@functools.lru_cache(maxsize=1)
+def _ink_luts() -> tuple[list[int], ...]:
+    return tuple(
+        [255 if abs(v - bg) > _FINGERPRINT_INK_DELTA else 0 for v in range(256)]
+        for bg in range(256)
+    )
+
+
+def _ink_mismatch(want: Any, got: Any) -> float:
+    """Share of ink pixels that differ between two same-size gray images.
+
+    Ink is any pixel more than ``_FINGERPRINT_INK_DELTA`` from ``want``'s most
+    common gray level in either image. Returns ``inf`` when the sizes differ
+    or neither image has ink.
+    """
+    from PIL import ImageChops
+
+    if want.size != got.size or not want.size[0] or not want.size[1]:
         return math.inf
-    background = max(set(want), key=want.count)
-    ink = changed = 0
-    for a, b in zip(want, got):
-        if (
-            abs(a - background) > _FINGERPRINT_INK_DELTA
-            or abs(b - background) > _FINGERPRINT_INK_DELTA
-        ):
-            ink += 1
-            if abs(a - b) > _FINGERPRINT_INK_DELTA:
-                changed += 1
-    return changed / ink if ink else math.inf
+    ink_lut = _ink_lut(want)
+    ink = ImageChops.lighter(want.point(ink_lut), got.point(ink_lut))
+    changed = ImageChops.darker(
+        ImageChops.difference(want, got).point(_CHANGED_LUT), ink
+    )
+    ink_count = ink.histogram()[255]
+    return changed.histogram()[255] / ink_count if ink_count else math.inf
+
+
+def _band_matches(want: Any, got: Any, crop_x: tuple[int, int]) -> bool:
+    """Whether a row band matches exactly outside the control's crop columns."""
+    from PIL import ImageChops
+
+    if want.size != got.size:
+        return False
+    w, h = want.size
+    changed = ImageChops.difference(want, got).point(_CHANGED_LUT)
+    for x0, x1 in ((0, crop_x[0]), (crop_x[1], w)):
+        if x1 > x0 and changed.crop((x0, 0, x1, h)).getbbox() is not None:
+            return False
+    return True
+
+
+def _target_matches(
+    screen: Any,
+    crop_box: tuple[int, int, int, int],
+    want_crop: Any,
+    want_band: Any,
+) -> bool:
+    """Whether ``screen`` shows the recorded control and row band at ``crop_box``."""
+    return _ink_mismatch(
+        want_crop, screen.crop(crop_box)
+    ) <= _FINGERPRINT_MAX_INK_MISMATCH and _band_matches(
+        want_band,
+        screen.crop(_band_box(screen.size, crop_box)),
+        (crop_box[0], crop_box[2]),
+    )
+
+
+def _other_row_matches(
+    screen: Any,
+    crop_box: tuple[int, int, int, int],
+    want_crop: Any,
+    want_band: Any,
+) -> bool:
+    """Whether another row of ``screen`` shows the same control and row band.
+
+    Scans every vertical offset of the crop at the cached ``x`` that does not
+    overlap the cached row. Two rows with the same control and identical row
+    content cannot be told apart, so the cached point is ambiguous.
+    """
+    x0, y0, x1, y1 = crop_box
+    height = y1 - y0
+    for top in range(0, screen.size[1] - height + 1):
+        if abs(top - y0) < height:
+            continue
+        if _target_matches(screen, (x0, top, x1, top + height), want_crop, want_band):
+            return True
+    return False
 
 
 def _openai_message_text(data: dict[str, Any]) -> str:
@@ -281,10 +378,16 @@ class HealedAnchorCache:
 
     Once a shifted target is grounded by the VLM and verified, subsequent runs
     with the same ``(intent, ocr_text, width, height)`` reuse the cached
-    :class:`GrounderMatch` locally at zero API cost, but only when a grayscale
-    crop of the current screen around the cached point still matches the crop
-    recorded at verification time. Entries without a fingerprint (older cache
-    files) never hit.
+    :class:`GrounderMatch` locally at zero API cost, but only when, on the
+    current screen, the grayscale crop around the cached point and the
+    full-width row band through it both still match what was recorded at
+    verification time, and no other row shows the same crop and band. A
+    reordered list or a missing record therefore misses and falls through to
+    the VLM. Entries without both fingerprints (older cache files) never hit.
+
+    The cache file stores those grayscale pixels, and a row band usually holds
+    the record's identifying cells, so treat the file as PHI: keep it on the
+    local machine with the same protection as the screenshots themselves.
     """
 
     def __init__(self, cache_path: Optional[Path | str] = None) -> None:
@@ -332,13 +435,32 @@ class HealedAnchorCache:
                 self.misses += 1
             return None
         try:
+            from PIL import Image
+
             point = (int(entry["point"][0]), int(entry["point"][1]))
             fingerprint = entry["fingerprint"]
             want_box = tuple(int(v) for v in fingerprint["box"])
-            want_gray = base64.standard_b64decode(fingerprint["gray"])
-            _, box, gray = _gray_crop(screen_png, point)
-            matched = box == want_box and (
-                _ink_mismatch(want_gray, gray) <= _FINGERPRINT_MAX_INK_MISMATCH
+            want_band_box = tuple(int(v) for v in fingerprint["band"]["box"])
+            screen = _gray_screen(screen_png)
+            box = _crop_box(screen.size, point)
+            want_crop = Image.frombytes(
+                "L",
+                (want_box[2] - want_box[0], want_box[3] - want_box[1]),
+                base64.standard_b64decode(fingerprint["gray"]),
+            )
+            want_band = Image.frombytes(
+                "L",
+                (
+                    want_band_box[2] - want_band_box[0],
+                    want_band_box[3] - want_band_box[1],
+                ),
+                base64.standard_b64decode(fingerprint["band"]["gray"]),
+            )
+            matched = (
+                box == want_box
+                and want_band_box == _band_box(screen.size, box)
+                and _target_matches(screen, box, want_crop, want_band)
+                and not _other_row_matches(screen, box, want_crop, want_band)
             )
             match = GrounderMatch(
                 point=point,
@@ -367,15 +489,20 @@ class HealedAnchorCache:
         screen_png: bytes,
         match: GrounderMatch,
     ) -> bool:
-        """Store ``match`` with a fingerprint of ``screen_png`` around its point.
+        """Store ``match`` with fingerprints of ``screen_png`` at its point.
 
-        Returns ``False`` without storing when the crop is featureless (a blank
-        area would re-match any other blank area).
+        The fingerprints are the crop around the point and the full-width row
+        band through it. Returns ``False`` without storing when the crop is
+        featureless (a blank area would re-match any other blank area).
         """
-        dims, box, gray = _gray_crop(screen_png, match.point)
+        screen = _gray_screen(screen_png)
+        box = _crop_box(screen.size, match.point)
+        gray = screen.crop(box).tobytes()
         if _gray_stddev(gray) < _FINGERPRINT_MIN_STDDEV:
             return False
-        key = self.make_key(intent, ocr_text, dims)
+        band_box = _band_box(screen.size, box)
+        band = screen.crop(band_box).tobytes()
+        key = self.make_key(intent, ocr_text, screen.size)
         record = {
             "point": list(match.point),
             "region": list(match.region),
@@ -383,6 +510,10 @@ class HealedAnchorCache:
             "fingerprint": {
                 "box": list(box),
                 "gray": base64.standard_b64encode(gray).decode("ascii"),
+                "band": {
+                    "box": list(band_box),
+                    "gray": base64.standard_b64encode(band).decode("ascii"),
+                },
             },
         }
         with self._lock:
