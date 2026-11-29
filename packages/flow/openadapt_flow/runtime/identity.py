@@ -1076,6 +1076,7 @@ _LABEL_WORDS = frozenset(
         "last",
         "first",
         "middle",
+        "suffix",
         "preferred",
         "phone",
         "home",
@@ -1164,6 +1165,33 @@ def identity_bearing(
         and canon not in _LABEL_CANON
         and canon not in extra_generic
     )
+
+
+def _is_clipped_label_fragment(label_word: str, observed_token: str) -> bool:
+    """Whether ``observed_token`` is a clipped fragment of a static UI label.
+
+    Strictly restricted to purely alphabetic static UI vocabulary words
+    (``len >= 4`` in :data:`_LABEL_WORDS`) clipped inside narrow input
+    placeholders (e.g. ``"Name"`` -> ``"Na"`` / ``"Nam"`` / ``"Ne"``,
+    ``"Suffix"`` -> ``"Suf"`` / ``"Suff"`` / ``"Sufi"``). Never applies to
+    digits, identifiers, or patient names.
+    """
+    if (
+        len(label_word) < 4
+        or not label_word.isalpha()
+        or len(observed_token) < 2
+        or len(observed_token) >= len(label_word)
+        or not observed_token.isalpha()
+    ):
+        return False
+    lw = label_word.lower()
+    ot = observed_token.lower()
+    if lw.startswith(ot):
+        return True
+    if ot[0] != lw[0]:
+        return False
+    it = iter(lw)
+    return all(ch in it for ch in ot)
 
 
 def generic_label_role(
@@ -1597,6 +1625,36 @@ def _match_tokens(
                         explained[m] = True
                     break
             if matched[i]:
+                break
+
+    # Clipped static UI placeholder labels (e.g. "Middle Name" -> "Middle Ne"
+    # or "Middle Na" inside a narrow input box). Strictly limited to purely
+    # alphabetic static UI vocabulary words (never digits, IDs, or patient
+    # names) when >= 75% of the other static tokens in the band matched
+    # verbatim.
+    static_indices = [
+        k
+        for k, tok in enumerate(exp)
+        if not _has_digit(tok) and generic_label_role(tok, tok)
+    ]
+    for i, token in enumerate(exp):
+        if matched[i] or not token.isalpha() or len(token) < 4:
+            continue
+        if token not in _LABEL_WORDS:
+            continue
+        other_static = [k for k in static_indices if k != i]
+        if (
+            len(other_static) < 2
+            or sum(1 for k in other_static if raw_matched[k]) / len(other_static) < 0.75
+        ):
+            continue
+        for j, obs_tok in enumerate(obs):
+            if explained[j]:
+                continue
+            if _is_clipped_label_fragment(token, obs_tok):
+                matched[i] = True
+                raw_matched[i] = True
+                explained[j] = True
                 break
 
     # Unified glyph-vulnerable-identifier flag (the 9th wrong-patient

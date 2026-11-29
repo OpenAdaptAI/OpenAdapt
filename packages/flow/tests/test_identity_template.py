@@ -318,3 +318,60 @@ def test_too_short_band_is_unreadable_not_stored() -> None:
     # stored) and verification treats a short template as unreadable.
     tmpl = build_identity_template("High 3", param_examples={})
     assert tmpl is None
+
+
+def test_clipped_static_ui_placeholder_allows_label_prefix_not_patient_id() -> None:
+    """Clipped static UI labels ('Middle Ne'/'Middle Na') pass; patient IDs halt."""
+    # (a) Static blank form label band with clipped 'Middle Name' / 'Name Suffix'
+    for recorded, observed in (
+        ("Name: First Middle Name", "Name: First Middle Na"),
+        ("Name: First Middle Name", "Name: First Middle Ne"),
+        (
+            "Name: Middle Name First Name Last Name",
+            "Name: Middle Ne First Name Last Name",
+        ),
+        (
+            "Name: Middle Name First Name Last Name Name Suffix",
+            "Name: Middle Ne First Name Last Name Name Sufi",
+        ),
+    ):
+        tmpl = build_identity_template(recorded, param_examples={})
+        assert tmpl is not None
+        plain = I.verify_target_identity(recorded, observed)
+        hashed = verify_template_identity(tmpl, observed)
+        assert plain.status != "mismatch", (recorded, observed, plain)
+        assert hashed.status != "mismatch", (recorded, observed, hashed)
+        assert plain.coverage == 1.0
+        assert hashed.coverage == 1.0
+
+    # (b) Clipped patient surname MUST still strictly halt
+    rec_patient = "Name: Ada Lovelace Active Patient"
+    obs_clipped = "Name: Ada Love Active Patient"
+    tmpl_patient = build_identity_template(rec_patient, param_examples={})
+    assert tmpl_patient is not None
+    assert I.verify_target_identity(rec_patient, obs_clipped).status == "mismatch"
+    assert verify_template_identity(tmpl_patient, obs_clipped).status == "mismatch"
+
+    # (c) Clipped or altered MRN/digits MUST still strictly halt
+    rec_mrn = "Patient: Ada Lovelace MRN-482910 Active"
+    obs_mrn = "Patient: Ada Lovelace MRN-48291 Active"
+    tmpl_mrn = build_identity_template(rec_mrn, param_examples={})
+    assert tmpl_mrn is not None
+    assert I.verify_target_identity(rec_mrn, obs_mrn).status == "mismatch"
+    assert verify_template_identity(tmpl_mrn, obs_mrn).status == "mismatch"
+
+    # (d) Parameterized patient surname clipped MUST still strictly halt
+    rec_param = "Name: Lovelace First Middle Active"
+    tmpl_param = build_identity_template(
+        rec_param, param_examples={"last_name": "Lovelace"}
+    )
+    assert tmpl_param is not None
+    assert (
+        verify_template_identity(
+            tmpl_param,
+            "Name: Love First Middle Active",
+            params={"last_name": "Lovelace"},
+            param_examples={"last_name": "Lovelace"},
+        ).status
+        == "mismatch"
+    )

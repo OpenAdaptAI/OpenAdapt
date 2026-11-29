@@ -674,6 +674,49 @@ def _match_tokens_template(
             if done:
                 break
 
+    # Clipped static UI placeholder labels (e.g. "Middle Name" -> "Middle Ne"
+    # or "Middle Na" inside a narrow input box). Strictly limited to purely
+    # alphabetic static UI vocabulary words (never digits, IDs, or patient
+    # names) when >= 75% of the other static tokens in the band matched
+    # verbatim.
+    static_indices = [
+        k
+        for k, tk in enumerate(toks)
+        if tk.label is True and tk.bearing is False and not tk.digit
+    ]
+    label_by_raw: Optional[dict[str, str]] = None
+    label_by_canon: Optional[dict[str, str]] = None
+    for i, t in enumerate(toks):
+        if (
+            matched[i]
+            or t.label is not True
+            or t.bearing is not False
+            or t.digit
+            or t.n < 4
+        ):
+            continue
+        other_static = [k for k in static_indices if k != i]
+        if (
+            len(other_static) < 2
+            or sum(1 for k in other_static if raw_matched[k]) / len(other_static) < 0.75
+        ):
+            continue
+        if label_by_raw is None or label_by_canon is None:
+            alpha_labels = [w for w in _id._LABEL_WORDS if len(w) >= 4 and w.isalpha()]
+            label_by_raw = {raw(w): w for w in alpha_labels}
+            label_by_canon = {canon(w): w for w in alpha_labels}
+        label_word = label_by_raw.get(t.r) or label_by_canon.get(t.c)
+        if label_word is None:
+            continue
+        for j, obs_tok in enumerate(obs):
+            if explained[j]:
+                continue
+            if _id._is_clipped_label_fragment(label_word, obs_tok):
+                matched[i] = True
+                raw_matched[i] = True
+                explained[j] = True
+                break
+
     # Unified glyph-vulnerable-identifier flag (raw match + recorded glyph shape)
     for i, t in enumerate(toks):
         if raw_matched[i] and t.glyph:

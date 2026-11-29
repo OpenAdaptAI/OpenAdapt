@@ -1150,5 +1150,5 @@ def load_bundle_constellations(raw: Optional[bytes]) -> dict[str, TargetConstell
             str(k): TargetConstellation.model_validate(v)
             for k, v in (data.get("steps") or {}).items()
         }
-    except Exception:  # noqa: BLE001 - corrupt or legacy asset fails safe
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return {}

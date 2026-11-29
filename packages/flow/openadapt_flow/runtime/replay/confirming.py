@@ -539,7 +539,7 @@ class Confirming(_Base):
                 try:
                     if self.vision.pixels_changed(before, after, region=tuple(lreg)):
                         changed_added.append(value)
-                except Exception:  # noqa: BLE001 - fail safe: keep line
+                except (OSError, ValueError, RuntimeError, TypeError):
                     changed_added.append(value)
             return "".join(changed_added) == needle
 
@@ -1255,7 +1255,7 @@ class Confirming(_Base):
                     timg.crop((cx0, cy0, cx1, cy1)).save(buf, format="PNG")
                     eff_template = buf.getvalue()
                 eff_scaled = (vis_x0, vis_y0, vis_w, vis_h)
-            except Exception:  # noqa: BLE001
+            except (OSError, ValueError):
                 return False
         search = pad_region(eff_scaled, PC_TEMPLATE_SEARCH_PAD, viewport)
         matchers = [
@@ -1302,7 +1302,7 @@ class Confirming(_Base):
             return False
         try:
             rec_lines = ocr(template_png, region=None)
-        except Exception:  # noqa: BLE001
+        except (OSError, ValueError, RuntimeError):
             return False
         rec_items: list[tuple[str, list[str], set[str]]] = []
         polarity_words = frozenset(
@@ -1339,7 +1339,7 @@ class Confirming(_Base):
             return False
         try:
             live_lines = ocr(frame_png, region=search)
-        except Exception:  # noqa: BLE001
+        except (OSError, ValueError, RuntimeError):
             return False
         if not live_lines:
             return False
