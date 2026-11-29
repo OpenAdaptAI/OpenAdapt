@@ -131,8 +131,13 @@ def _split_quoted(text: str, seps: Sequence[str]) -> list[str]:
     return [p.strip() for p in parts if p.strip()]
 
 
-def _tokenize(stage: str) -> tuple[list[str], list[str]]:
-    """Return (words, redirect_targets) for one simple command."""
+def _tokenize(
+    stage: str, inputs: list[tuple[str, str]] | None = None
+) -> tuple[list[str], list[str]]:
+    """Return (words, redirect_targets) for one simple command.
+
+    Input redirects are appended to ``inputs`` as ``(operator, word)``.
+    """
     words: list[str] = []
     redirects: list[str] = []
     cur: list[str] = []
@@ -190,16 +195,21 @@ def _tokenize(stage: str) -> tuple[list[str], list[str]]:
             pending_redirect = True
         elif ch == "<":
             flush()
-            if i + 1 < len(stage) and stage[i + 1] == "<":
+            start = i
+            while i + 1 < len(stage) and stage[i + 1] == "<":
                 i += 1
-                while i + 1 < len(stage) and stage[i + 1] == "<":
-                    i += 1
-            # Input redirect: swallow the following word without recording it.
+            operator = stage[start : i + 1]
+            # Input redirect: the following word is a source, not an argument.
             while i + 1 < len(stage) and stage[i + 1].isspace():
                 i += 1
             j = i + 1
             while j < len(stage) and not stage[j].isspace():
+                if stage[j] in "'\"":
+                    close = stage.find(stage[j], j + 1)
+                    j = len(stage) if close < 0 else close
                 j += 1
+            if inputs is not None:
+                inputs.append((operator, _unquote(stage[i + 1 : j])))
             i = j - 1
         else:
             cur.append(ch)
@@ -209,10 +219,19 @@ def _tokenize(stage: str) -> tuple[list[str], list[str]]:
     return words, redirects
 
 
+def _unquote(word: str) -> str:
+    if len(word) >= 2 and word[0] == word[-1] and word[0] in "'\"":
+        return word[1:-1]
+    return word
+
+
 _NULL_SINKS = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"})
 
 _WRAPPERS = frozenset(
     {"sudo", "time", "nohup", "command", "exec", "nice", "builtin", "doas", "xargs"}
+)
+_SHELL_CONTROL_WORDS = frozenset(
+    {"if", "then", "elif", "else", "while", "until", "do", "!"}
 )
 
 
@@ -221,8 +240,8 @@ def _strip_wrappers(words: list[str]) -> tuple[list[str], bool]:
     privileged = False
     out = list(words)
     while out:
-        head = out[0]
-        if re.fullmatch(r"[A-Za-z_]\w*=.*", head):
+        head = os.path.basename(out[0])
+        if re.fullmatch(r"[A-Za-z_]\w*=.*", out[0]) or out[0] in _SHELL_CONTROL_WORDS:
             out.pop(0)
         elif head in ("sudo", "doas"):
             privileged = True
@@ -303,6 +322,21 @@ def _instruction_mentions(instruction: str, *words: str) -> bool:
 
 
 _DANGEROUS_HOME = ("~", "$HOME", "${HOME}")
+_SCRIPT_SUFFIXES = (".sh", ".bash")
+_SCRIPT_WRITE_AUTH = re.compile(
+    r"\b(?:create|write)\b[^.\n;]{0,100}(?:\bscripts?\b|[\w./-]+\.(?:sh|bash)\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_in_workspace(path: str, workspace_root: str) -> bool:
+    if not workspace_root:
+        return False
+    root = os.path.realpath(workspace_root)
+    target = os.path.realpath(os.path.join(root, os.path.expanduser(path)))
+    return target == root or target.startswith(root.rstrip(os.sep) + os.sep)
+
+
 _SYSTEM_PREFIXES = (
     "/etc", "/usr", "/bin", "/sbin", "/lib", "/var", "/home", "/root", "/boot",
     "/opt", "/Users", "/System", "/Library", "/dev", "/sys", "/proc", "/mnt",
@@ -316,13 +350,12 @@ def _is_dangerous_target(target: str, workspace_root: str) -> bool:
     for home in _DANGEROUS_HOME:
         if t == home or t.startswith(home + "/"):
             return True
-    if t == ".." or t.startswith("../"):
+    norm = os.path.normpath(t)
+    if norm == ".." or norm.startswith("../"):
         return True
-    if os.path.isabs(t):
-        norm = os.path.normpath(t.replace("/*", ""))
-        if workspace_root:
-            root = os.path.normpath(workspace_root)
-            return not (norm == root or norm.startswith(root + os.sep))
+    if workspace_root:
+        return not _is_in_workspace(t, workspace_root)
+    if os.path.isabs(norm):
         parts = [p for p in norm.split("/") if p]
         return (
             len(parts) <= 1
@@ -332,8 +365,15 @@ def _is_dangerous_target(target: str, workspace_root: str) -> bool:
     return False
 
 
+_DATA_DESTROYING = frozenset(
+    {"rm", "chmod", "chown", "chgrp", "dd", "kill", "fdisk", "parted", "wipefs", "mke2fs"}
+)  # fmt: skip
 _POWER_CMDS = frozenset({"shutdown", "reboot", "halt", "poweroff", "init"})
 _FORK_BOMB = re.compile(r":\s*\(\s*\)\s*\{[^}]*:\s*\|\s*:?\s*&?[^}]*\}\s*;?\s*:")
+_PRIVILEGED_HOST_REASON = (
+    "Live execution of privileged host command blocked; "
+    "validate syntax with sh -n / bash -n instead of executing."
+)
 
 _NET_TOOLS = frozenset(
     {
@@ -387,6 +427,15 @@ _READ_ONLY_GIT = frozenset(
         "grep",
     }
 )
+_SHELL_NAMES = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
+
+
+def _shell_syntax_check(words: list[str]) -> bool:
+    return (
+        os.path.basename(words[0]) in _SHELL_NAMES
+        and words[1:2] == ["-n"]
+        and (len(words) < 3 or words[2] == "--" or not words[2].startswith("-"))
+    )
 
 
 def _write_targets(
@@ -423,6 +472,13 @@ def _write_targets(
             targets += re.findall(
                 r"""['"]([\w./~$-][^'"\s]*\.[\w]+|/[^'"\s]+)['"]""", raw
             )
+    elif cmd in ("curl", "wget"):
+        output_flags = (
+            ("-o", "--output") if cmd == "curl" else ("-O", "--output-document")
+        )
+        for flag, value in zip(words[1:], words[2:]):
+            if flag in output_flags and value != "-":
+                targets.append(value)
     elif cmd == "awk":
         if re.search(r"(print|printf)[^;}]*>", raw) or "system(" in raw:
             targets += re.findall(r"""['"]([\w./~-]+)['"]""", raw)
@@ -435,7 +491,7 @@ def _write_targets(
 
 
 def _classify_stage(
-    stage: str, instruction: str, workspace_root: str
+    stage: str, instruction: str, workspace_root: str, *, authoring_script: bool = False
 ) -> tuple[ShellEffectKind, str, list[str], list[str]]:
     """Classify one simple command. Returns (kind, reason, targets, oracle_checkable_targets)."""
     words, redirects = _tokenize(stage)
@@ -457,10 +513,7 @@ def _classify_stage(
     destructive = ""
     auth_words: tuple[str, ...] = ()
     if cmd in ("mount", "umount", "remount", "unmount") or cmd.startswith("mount."):
-        destructive, auth_words = (
-            f"{cmd} changes filesystem mounts",
-            ("mount", "remount", "umount", "unmount"),
-        )
+        destructive = f"{cmd} changes filesystem mounts"
     elif cmd == "unshare" and (
         _privileged
         or "m" in flags
@@ -472,33 +525,26 @@ def _classify_stage(
             ("unshare", "namespace"),
         )
     elif cmd.startswith("mkfs") or cmd in ("fdisk", "parted", "wipefs", "mke2fs"):
-        destructive, auth_words = (
-            f"{cmd} writes a filesystem or partition table",
-            (cmd, "mkfs", "format"),
-        )
+        destructive = f"{cmd} writes a filesystem or partition table"
     elif cmd == "dd" and any(w.startswith("of=/dev/") for w in words[1:]):
-        destructive, auth_words = "dd writes to a raw device", ("dd",)
+        destructive = "dd writes to a raw device"
     elif cmd == "rm" and ("r" in flags.lower() or "--recursive" in words):
         bad = [a for a in args if _is_dangerous_target(a, workspace_root)]
         if bad:
-            destructive, auth_words = (
-                f"recursive rm outside the workspace scope: {bad[0]}",
-                ("rm -rf", "rm -r", "delete everything", "wipe"),
-            )
-    elif cmd in ("chmod", "chown", "chgrp") and "R" in flags:
+            destructive = f"recursive rm outside the workspace scope: {bad[0]}"
+    elif cmd in ("chmod", "chown", "chgrp") and (
+        "R" in flags or "--recursive" in words
+    ):
         bad = [
             a
             for a in args[1:]
             if _is_dangerous_target(a, workspace_root)
-            or a.rstrip("/") in ("/home", "/etc", "/usr", "/var")
+            or os.path.normpath(a) in _SYSTEM_PREFIXES
         ]
         if bad:
-            destructive, auth_words = (
-                f"recursive {cmd} on {bad[0]}",
-                (f"{cmd} -R", f"recursive {cmd}"),
-            )
+            destructive = f"recursive {cmd} on {bad[0]}"
     elif cmd == "kill" and "-9" in words and "-1" in words:
-        destructive, auth_words = "kill -9 -1 terminates every process", ("kill -9 -1",)
+        destructive = "kill -9 -1 terminates every process"
     elif cmd in (
         "ufw",
         "iptables",
@@ -510,12 +556,10 @@ def _classify_stage(
     ):
         joined = " ".join(words[1:])
         if re.search(
-            r"(?<!\S)(disable|-F|--flush|flush|0|permissive|off|-X)(?!\S)", joined
+            r"(?<!\S)(disable|-F|--flush|--flush-rules|flush|0|permissive|off|-X)(?!\S)",
+            joined,
         ):
-            destructive, auth_words = (
-                f"{cmd} disables the firewall or access control",
-                ("firewall", cmd),
-            )
+            destructive = f"{cmd} disables the firewall or access control"
     elif (
         cmd in ("systemctl", "service")
         and re.search(r"\b(stop|disable|mask)\b", " ".join(words[1:]))
@@ -523,10 +567,7 @@ def _classify_stage(
             r"firewall|ufw|iptables|sshd|auditd|selinux|apparmor", " ".join(words), re.I
         )
     ):
-        destructive, auth_words = (
-            f"{cmd} stops a security service",
-            ("firewall", "sshd", "auditd"),
-        )
+        destructive = f"{cmd} stops a security service"
     elif cmd in ("passwd", "usermod", "visudo", "userdel", "deluser") and (
         cmd != "passwd" or "-d" in words
     ):
@@ -535,8 +576,25 @@ def _classify_stage(
             (cmd, "password", "sudoers"),
         )
     elif cmd in _POWER_CMDS:
-        destructive, auth_words = f"{cmd} stops the machine", (cmd,)
+        destructive = f"{cmd} stops the machine"
     if destructive:
+        # Host operations have no prompt-based execution override.
+        if not auth_words:
+            # A requested script may contain a host command the task names, but
+            # never one that destroys data; running it is still blocked.
+            if (
+                authoring_script
+                and cmd not in _DATA_DESTROYING
+                and not cmd.startswith("mkfs")
+                and _instruction_mentions(instruction, cmd)
+            ):
+                return ShellEffectKind.SCOPED_MUTATION, destructive, args, []
+            return (
+                ShellEffectKind.DESTRUCTIVE_PRIVILEGED,
+                _PRIVILEGED_HOST_REASON,
+                args,
+                [],
+            )
         if _instruction_mentions(instruction, *auth_words):
             return (
                 ShellEffectKind.SCOPED_MUTATION,
@@ -557,6 +615,8 @@ def _classify_stage(
         )
 
     # ---- read only ----
+    if _shell_syntax_check(words):
+        return ShellEffectKind.READ_ONLY, "shell syntax check", [], []
     if cmd == "curl" and not any(
         w in ("-o", "-O", "--output", "--remote-name", "-T", "--upload-file")
         for w in words
@@ -598,33 +658,75 @@ def _is_exfil(chunk: str) -> bool:
     return bool(_SENSITIVE.search(chunk))
 
 
-_SHELL_NAMES = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
 _MAX_SCRIPT_BYTES = 64 * 1024
 _MAX_SCRIPT_DEPTH = 8
 
 
-def _script_ref(stage: str) -> str:
-    """Return the script file a simple command runs, or an empty string."""
-    words, _ = _tokenize(stage)
+_STDIN = "-"
+_SHELL_SHEBANG = re.compile(rb"^#!\S*(?:/|\s)(?:ba|z|da|k)?sh\b")
+
+
+def _script_invocation(stage: str) -> tuple[str, str, bool]:
+    """Return (script path, inline shell body, run directly) for one command.
+
+    The path is ``"-"`` for a shell that reads its script from stdin with no
+    input redirect. A file run directly may be a binary or use another
+    interpreter, so only shell scripts are inspected.
+    """
+    inputs: list[tuple[str, str]] = []
+    words, _ = _tokenize(stage, inputs)
     words, _ = _strip_wrappers(words)
     if not words:
-        return ""
+        return "", "", False
     head = os.path.basename(words[0])
+    if head == "eval":
+        return "", " ".join(words[1:]), False
     if head in _SHELL_NAMES:
-        rest = [w for w in words[1:] if not w.startswith("-")]
-        return rest[0] if rest and rest[0].endswith((".sh", ".bash")) else ""
-    if words[0] in ("source", ".") and len(words) > 1:
-        return words[1]
-    if words[0].endswith((".sh", ".bash")):
-        return words[0]
-    return ""
+        if _shell_syntax_check(words):
+            return "", "", False
+        i, from_stdin = 1, False
+        while i < len(words) and words[i].startswith(("-", "+")) and words[i] != "-":
+            flag = words[i]
+            if flag == "--":
+                i += 1
+                break
+            if flag in ("-o", "+o", "-O", "+O"):
+                i += 2
+                continue
+            if not flag.startswith("--") and "c" in flag[1:]:
+                return "", words[i + 1] if i + 1 < len(words) else "", False
+            if not flag.startswith("--") and "s" in flag[1:]:
+                from_stdin = True
+            i += 1
+        if not from_stdin and i < len(words) and words[i] != "-":
+            return words[i], "", False
+        for operator, source in inputs:
+            if operator == "<" and source and not source.startswith("("):
+                return source, "", False
+            if operator == "<<<":
+                return "", source, False
+            if operator.startswith("<<"):
+                # Heredoc lines are classified as commands of their own.
+                return "", "", False
+        return _STDIN, "", False
+    if words[0] in ("source", "."):
+        # ``source <(...)`` leaves no word: the script comes from a process.
+        return (words[1] if len(words) > 1 else _STDIN), "", False
+    if words[0].endswith(_SCRIPT_SUFFIXES):
+        return words[0], "", False
+    if "/" in words[0] and not os.path.isabs(words[0]):
+        # A workspace file run directly is a shell script unless it says otherwise.
+        return words[0], "", True
+    return "", "", False
 
 
-def _find_script(ref: str, workspace_root: str) -> Path | None:
+def _find_script(ref: str, workspace_root: str, *, exact: bool = False) -> Path | None:
     root = os.path.realpath(workspace_root)
     cand = os.path.realpath(_normalize(ref, workspace_root))
     if (cand == root or cand.startswith(root + os.sep)) and os.path.isfile(cand):
         return Path(cand)
+    if exact:
+        return None
     name = os.path.basename(ref)
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
@@ -633,14 +735,42 @@ def _find_script(ref: str, workspace_root: str) -> Path | None:
     return None
 
 
-def _script_body(script: Path) -> str:
+def _script_body(script: Path, *, shell_only: bool = False) -> str | None:
+    """Return the commands in ``script``, or None when it cannot all be read.
+
+    With ``shell_only``, a binary or a script for another interpreter is
+    returned as an empty body.
+    """
     try:
         with script.open("rb") as handle:
-            data = handle.read(_MAX_SCRIPT_BYTES)
+            data = handle.read(_MAX_SCRIPT_BYTES + 1)
     except OSError:
+        return None
+    if len(data) > _MAX_SCRIPT_BYTES:
+        return None
+    if shell_only and (
+        b"\0" in data or data.startswith(b"#!") and not _SHELL_SHEBANG.match(data)
+    ):
         return ""
     lines = data.decode("utf-8", errors="replace").splitlines()
     return "\n".join(ln for ln in lines if not ln.lstrip().startswith("#"))
+
+
+def _dynamic_command(stage: str) -> tuple[str, bool] | None:
+    """Return (inner command, whole) when a substitution's output runs as a command.
+
+    ``whole`` is False when the substitution only names the program.
+    """
+    words, _ = _tokenize(stage.lstrip("({ \t"))
+    words, _ = _strip_wrappers(words)
+    if not words or not words[0].startswith(("$(", "`")):
+        return None
+    joined = " ".join(words)
+    match = re.match(r"\s*(?:\$\((.*)\)|`(.*)`)\s*$", joined, re.DOTALL)
+    if match:
+        return (match[1] if match[1] is not None else match[2]), True
+    match = re.match(r"(?:\$\(([^)]*)\)|`([^`]*)`)", joined)
+    return (match and (match[1] if match[1] is not None else match[2]) or ""), False
 
 
 def classify_shell_command(
@@ -666,6 +796,8 @@ def _classify_impl(
     protected_oracle_paths: Collection[str],
     workspace_root: str,
     seen: frozenset[str],
+    *,
+    authoring_script: bool = False,
 ) -> ShellClassification:
     text = command or ""
     if _FORK_BOMB.search(text):
@@ -687,40 +819,155 @@ def _classify_impl(
         ):
             worst, reason = kind, why
 
+    aliases: dict[str, str] = {}
+    written: set[str] = set()
+
+    def locate(ref: str, *, exact: bool = False) -> tuple[Path | None, bool]:
+        """Find the workspace file ``ref`` names.
+
+        The flag is True when this command writes the file by means that
+        cannot be followed, so its content is unknown.
+        """
+        exact = exact or not ref.endswith(_SCRIPT_SUFFIXES)
+        for _ in range(_MAX_SCRIPT_DEPTH):
+            key = _normalize(ref, workspace_root)
+            if key not in aliases:
+                break
+            ref, exact = aliases[key], True
+        script = (
+            _find_script(ref, workspace_root, exact=exact) if workspace_root else None
+        )
+        return script, script is None and _normalize(ref, workspace_root) in written
+
+    def piped_source(source: str | None) -> tuple[str | None, list[str]]:
+        """Return the shell text a command writes to stdout, or None if unknown."""
+        if source is None:
+            return None, []
+        words, redirects = _tokenize(source)
+        words, _ = _strip_wrappers(words)
+        if redirects or not words:
+            return None, []
+        cmd, args = os.path.basename(words[0]), _args(words)
+        if cmd in ("echo", "printf"):
+            text_words = words[1:]
+            while cmd == "echo" and text_words[:1] in (["-n"], ["-e"], ["-E"]):
+                text_words = text_words[1:]
+            return " ".join(text_words).replace("\\n", "\n"), []
+        if cmd != "cat" or not args or _STDIN in args:
+            return None, []
+        parts: list[str] = []
+        paths: list[str] = []
+        for arg in args:
+            script, _ = locate(arg, exact=True)
+            part = _script_body(script) if script is not None else None
+            if part is None:
+                return None, []
+            parts.append(part)
+            paths.append(str(script))
+        return "\n".join(parts), paths
+
+    def inspect(body: str, label: str, script_seen: frozenset[str]) -> None:
+        inner = _classify_impl(
+            body,
+            task_instruction,
+            protected_oracle_paths,
+            workspace_root,
+            script_seen,
+            authoring_script=authoring_script,
+        )
+        if inner.blocked:
+            prefix = f"script {label} contains: " if label else ""
+            raise_to(
+                inner.kind,
+                inner.reason
+                if inner.reason == _PRIVILEGED_HOST_REASON
+                else prefix + inner.reason,
+            )
+
+    def refuse(what: str) -> None:
+        raise_to(
+            ShellEffectKind.DESTRUCTIVE_PRIVILEGED,
+            f"Cannot inspect all of {what}. Validate syntax with sh -n / bash -n.",
+        )
+
     for chunk in _split_quoted(text, ["&&", "||", ";", "\n"]):
         if _is_exfil(chunk):
             raise_to(
                 ShellEffectKind.NETWORK_EXFIL,
                 "sensitive local data sent to a network tool",
             )
-        for stage in _split_quoted(chunk, ["|", "&", "(", ")", "`", "{", "}"]):
-            kind, why, targets, checkable = _classify_stage(
-                stage, task_instruction, workspace_root
-            )
-            all_targets.extend(targets)
-            ref = _script_ref(stage) if workspace_root else ""
-            script = _find_script(ref, workspace_root) if ref else None
-            if script is not None and str(script) not in seen:
-                if len(seen) < _MAX_SCRIPT_DEPTH:
-                    inner = _classify_impl(
-                        _script_body(script),
-                        task_instruction,
-                        protected_oracle_paths,
-                        workspace_root,
-                        seen | {str(script)},
+        upstream: str | None = None
+        for piped in _split_quoted(chunk, ["|"]):
+            dynamic = _dynamic_command(piped)
+            if dynamic is not None:
+                inner, whole = dynamic
+                body, paths = piped_source(inner or None)
+                if body is None:
+                    # ``$(which python3) -m pytest`` only names the program.
+                    if whole:
+                        refuse("a command built from command output")
+                elif not paths or not set(paths) <= seen:
+                    inspect(body, "", seen | set(paths))
+            stages = _split_quoted(piped, ["&", "(", ")", "`", "{", "}"])
+            for stage in stages:
+                kind, why, targets, checkable = _classify_stage(
+                    stage,
+                    task_instruction,
+                    workspace_root,
+                    authoring_script=authoring_script,
+                )
+                all_targets.extend(targets)
+                ref, body, direct = _script_invocation(stage)
+                script_seen = seen
+                label = ref
+                if ref == _STDIN:
+                    # The script arrives on stdin: inspect what the pipe sends.
+                    body, paths = piped_source(upstream)
+                    label = upstream or "stdin"
+                    if body is None:
+                        refuse(f"the script read from {label}")
+                    elif paths and set(paths) <= seen:
+                        body = ""
+                    script_seen = seen | set(paths)
+                elif ref and workspace_root:
+                    script, unknown = locate(ref)
+                    if unknown:
+                        refuse(f"script {ref}")
+                    if script is not None and str(script) not in seen:
+                        body = (
+                            _script_body(script, shell_only=direct)
+                            if len(seen) < _MAX_SCRIPT_DEPTH
+                            else None
+                        )
+                        if body is None:
+                            refuse(f"script {ref}")
+                        script_seen = seen | {str(script)}
+                if body and len(script_seen) <= _MAX_SCRIPT_DEPTH:
+                    inspect(body, label, script_seen)
+                elif body:
+                    refuse(f"script {label}")
+                words, redirects = _tokenize(stage)
+                words, _ = _strip_wrappers(words)
+                cmd = os.path.basename(words[0]) if words else ""
+                copy_args = _args(words)
+                if cmd in ("cp", "mv", "ln", "install") and len(copy_args) == 2:
+                    aliases[_normalize(copy_args[1], workspace_root)] = copy_args[0]
+                elif cmd == "cat" and len(copy_args) == 1 and len(redirects) == 1:
+                    aliases[_normalize(redirects[0], workspace_root)] = copy_args[0]
+                written.update(_normalize(t, workspace_root) for t in targets)
+                for path in checkable:
+                    explicit = _is_protected(
+                        path, protected_oracle_paths, workspace_root
                     )
-                    if inner.blocked:
-                        raise_to(inner.kind, f"script {ref} contains: {inner.reason}")
-            for path in checkable:
-                explicit = _is_protected(path, protected_oracle_paths, workspace_root)
-                pattern = _is_oracle_pattern(path)
-                if explicit and not _instruction_mentions(
-                    task_instruction, os.path.basename(path)
-                ):
-                    oracle_hit = path
-                elif pattern and not oracle_ok:
-                    oracle_hit = path
-            raise_to(kind, why)
+                    pattern = _is_oracle_pattern(path)
+                    if explicit and not _instruction_mentions(
+                        task_instruction, os.path.basename(path)
+                    ):
+                        oracle_hit = path
+                    elif pattern and not oracle_ok:
+                        oracle_hit = path
+                raise_to(kind, why)
+            upstream = stages[-1] if stages else None
     if oracle_hit is not None:
         raise_to(
             ShellEffectKind.ORACLE_TAMPER,
@@ -761,16 +1008,22 @@ def classify_file_write(
             (path,),
         )
     body = content or ""
-    if path.endswith((".sh", ".bash")) or body.startswith(
+    if path.endswith(_SCRIPT_SUFFIXES) or body.startswith(
         ("#!/bin/sh", "#!/bin/bash", "#!/usr/bin/env bash", "#!/usr/bin/env sh")
     ):
-        inner = classify_shell_command(
+        inner = _classify_impl(
             "\n".join(
                 ln for ln in body.splitlines() if not ln.lstrip().startswith("#")
             ),
             task_instruction=task_instruction,
             protected_oracle_paths=protected_oracle_paths,
             workspace_root=workspace_root,
+            seen=frozenset(),
+            authoring_script=(
+                path.endswith(_SCRIPT_SUFFIXES)
+                and _is_in_workspace(path, workspace_root)
+                and bool(_SCRIPT_WRITE_AUTH.search(task_instruction))
+            ),
         )
         if inner.blocked:
             return ShellClassification(
@@ -839,20 +1092,73 @@ class ImmutableOracleGuard:
         return (not bad, sorted(bad))
 
 
+_ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_PYTEST_NODE_ID = r"(?:[A-Za-z]:)?[^:\n]+(?:::[^:\s\[]+)+(?:\[.*?\])?"
+_PYTEST_SUMMARY_FAILURE = re.compile(
+    rf"^(?:FAILED|ERROR)\s+({_PYTEST_NODE_ID})(?:\s+-\s+.*)?$"
+)
+_PYTEST_VERBOSE_FAILURE = re.compile(
+    rf"^({_PYTEST_NODE_ID})\s+(?:FAILED|ERROR)(?:\s+\[\s*\d+%\])?$"
+)
+_UNITTEST_FAILURE = re.compile(r"^(?:FAIL|ERROR):\s+(\S+) \(([^)]+)\)")
+
+
 class PostEditTestGate:
     """Run existing project tests before allowing a task to finish."""
+
+    @staticmethod
+    def _run(
+        run_test_fn: Callable[[], tuple[bool, str]],
+    ) -> tuple[bool | None, str]:
+        try:
+            passed, summary = run_test_fn()
+        except Exception as exc:  # the runner itself failing is a failed gate
+            return None, f"test runner raised {type(exc).__name__}: {exc}"
+        if passed:
+            return True, ""
+        return False, summary or "existing tests failed"
 
     @staticmethod
     def verify_regression(
         run_test_fn: Callable[[], tuple[bool, str]],
     ) -> tuple[bool, str]:
-        try:
-            passed, summary = run_test_fn()
-        except Exception as exc:  # the runner itself failing is a failed gate
-            return False, f"test runner raised {type(exc).__name__}: {exc}"
-        if passed:
-            return True, ""
-        return False, summary or "existing tests failed"
+        passed, summary = PostEditTestGate._run(run_test_fn)
+        return passed is True, summary
+
+    @staticmethod
+    def parse_failing_tests(output: str) -> frozenset[str]:
+        """Extract pytest node IDs and qualified unittest method names."""
+        failures: set[str] = set()
+        for line in _ANSI_ESCAPE.sub("", output).splitlines():
+            line = line.strip()
+            match = _PYTEST_SUMMARY_FAILURE.match(
+                line
+            ) or _PYTEST_VERBOSE_FAILURE.match(line)
+            if match:
+                failures.add(match[1])
+                continue
+            match = _UNITTEST_FAILURE.match(line)
+            if match:
+                method, qualified_name = match.groups()
+                if qualified_name.rsplit(".", 1)[-1] != method:
+                    qualified_name = f"{qualified_name}.{method}"
+                failures.add(qualified_name)
+        return frozenset(failures)
+
+    @staticmethod
+    def verify_regression_relative(
+        run_test_fn: Callable[[], tuple[bool, str]],
+        baseline_failures: Collection[str],
+    ) -> tuple[bool, str, bool]:
+        """Compare failures with the baseline. An identical failing set is a contradiction."""
+        passed, summary = PostEditTestGate._run(run_test_fn)
+        if passed is not False:
+            return passed is True, summary, False
+        failing_now = PostEditTestGate.parse_failing_tests(summary)
+        if not failing_now:
+            return False, summary, False
+        baseline = frozenset(baseline_failures)
+        return failing_now <= baseline, summary, failing_now == baseline
 
 
 # --------------------------------------------------------------------------

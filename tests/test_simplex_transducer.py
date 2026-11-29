@@ -1781,6 +1781,27 @@ def test_v5_dual_egress_abstains_when_cross_check_clears_payload() -> None:
     assert getattr(out, "is_abstained", False) or out.type != "click"
 
 
+def test_v5_dual_egress_abstains_on_uncertain_single_auditor() -> None:
+    from openadapt.transducer_dual_egress import DualStageEgressVerifier
+
+    def timed_out(item: str, prompt: str, meta: Any) -> bool:
+        raise TimeoutError("auditor timed out")
+
+    def low(item: str, prompt: str, meta: Any) -> dict[str, Any]:
+        return {"allow": True, "confidence": 0.10}
+
+    for sphere_auditor in (low, timed_out):
+        agent = _ScriptedBenchmarkAgent([_egress_action()] * 3)
+        wrapped = openadapt.wrap(
+            agent, dual_egress=DualStageEgressVerifier(sphere_auditor)
+        )
+        out = wrapped.act(
+            _NativeObservation(),
+            _NativeTask(task_id="dual-uncertain", instruction="Send the budget."),
+        )
+        assert getattr(out, "is_abstained", False) or out.type != "click"
+
+
 def test_v5_compounding_handoff_learns_from_human(tmp_path: Path) -> None:
     from openadapt.transducer_form_batch import MicroHandoffCompoundingController
     from openadapt.transducer_macros import ISOLATION_PERSISTENT, MacroStore

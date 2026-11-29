@@ -84,6 +84,11 @@ _SESSION_DIGEST_HEX_LENGTH = 64
 DEFAULT_FRAME_SETTLE_MAX_WAIT_S = 0.6
 DEFAULT_FRAME_SETTLE_POLL_S = 0.05
 DEFAULT_FRAME_SETTLE_MAX_MEAN_DELTA = 1.5
+#: Side of the square tiles the settle metric averages over.  A whole-frame
+#: mean hides a small region that is still refining (a 120x30 px button on a
+#: 1920x1080 frame moves the mean by under 0.5), so settle gates on the
+#: worst tile instead.
+DEFAULT_FRAME_SETTLE_TILE_PX = 32
 DEFAULT_HOVER_JITTER_TOLERANCE_PX = 2
 
 _MACOS_CHROME_AX_TITLE_SUFFIXES = {
@@ -447,6 +452,8 @@ class FrameSettleResult:
     frame_png: bytes
     settled: bool
     frames_checked: int
+    #: Largest per-tile mean delta of the last frame pair
+    #: (see :func:`frame_max_tile_delta`).
     last_mean_delta: float
     elapsed_s: float
 
@@ -472,6 +479,42 @@ def frame_mean_abs_delta(frame_a_png: bytes, frame_b_png: bytes) -> float:
     return weighted_sum / float(total_samples)
 
 
+def frame_max_tile_delta(
+    frame_a_png: bytes,
+    frame_b_png: bytes,
+    *,
+    tile_px: int = DEFAULT_FRAME_SETTLE_TILE_PX,
+) -> float:
+    """Return the largest per-tile mean absolute RGB delta in [0, 255].
+
+    The frames are split into ``tile_px`` square tiles (edge tiles may be
+    smaller) and the mean absolute delta of each tile and channel is taken.
+    Progressive AVC444/H.264 refinement is local to the changed regions, so a
+    single tile still refining keeps this metric high even when the rest of
+    the frame is static.  Returns ``float("inf")`` when the decoded frame
+    dimensions differ.
+    """
+    if tile_px < 1:
+        raise ValueError("tile_px must be at least 1")
+    with Image.open(io.BytesIO(frame_a_png)) as img_a:
+        rgb_a = img_a.convert("RGB")
+    with Image.open(io.BytesIO(frame_b_png)) as img_b:
+        rgb_b = img_b.convert("RGB")
+    if rgb_a.size != rgb_b.size:
+        return float("inf")
+    if rgb_a.size[0] == 0 or rgb_a.size[1] == 0:
+        return 0.0
+    diff = ImageChops.difference(rgb_a, rgb_b)
+    # Image.reduce box-averages each tile_px x tile_px block (partial edge
+    # blocks are averaged over the pixels they contain).
+    tiles = diff.reduce(tile_px) if tile_px > 1 else diff
+    peak = 0.0
+    for band in tiles.split():
+        hi = band.getextrema()[1]
+        peak = max(peak, float(max(hi)) if isinstance(hi, tuple) else float(hi))
+    return peak
+
+
 def wait_for_frame_settle(
     capture_fn: Callable[[], bytes],
     *,
@@ -479,14 +522,16 @@ def wait_for_frame_settle(
     poll_interval_s: float = DEFAULT_FRAME_SETTLE_POLL_S,
     max_mean_delta: float = DEFAULT_FRAME_SETTLE_MAX_MEAN_DELTA,
     stable_pairs: int = 1,
+    tile_px: int = DEFAULT_FRAME_SETTLE_TILE_PX,
     sleep_fn: Callable[[float], None] = time.sleep,
     monotonic_fn: Callable[[], float] = time.monotonic,
 ) -> FrameSettleResult:
     """Poll consecutive frames until AVC444/H.264 refinement settles or times out.
 
     Captures an initial frame and compares consecutive frames using
-    :func:`frame_mean_abs_delta`. Returns immediately once ``stable_pairs``
-    consecutive frame pairs stay at or below ``max_mean_delta`` (for the
+    :func:`frame_max_tile_delta`, so a small region that is still refining
+    keeps the frame unsettled. Returns immediately once ``stable_pairs``
+    consecutive frame pairs stay at or below ``max_mean_delta`` in every tile (for the
     default ``stable_pairs=1``, two consecutive stable frames return without
     sleeping). On timeout, returns the latest frame with ``settled=False``
     rather than raising.
@@ -499,6 +544,8 @@ def wait_for_frame_settle(
         raise ValueError("max_mean_delta must be non-negative")
     if stable_pairs < 1:
         raise ValueError("stable_pairs must be at least 1")
+    if tile_px < 1:
+        raise ValueError("tile_px must be at least 1")
 
     start = monotonic_fn()
     deadline = start + max_wait_s
@@ -510,7 +557,7 @@ def wait_for_frame_settle(
     while True:
         curr = capture_fn()
         frames_checked += 1
-        last_delta = frame_mean_abs_delta(prev, curr)
+        last_delta = frame_max_tile_delta(prev, curr, tile_px=tile_px)
         if last_delta <= max_mean_delta:
             consecutive_stable += 1
             if consecutive_stable >= stable_pairs:
@@ -1318,6 +1365,7 @@ class RemoteDisplayBackend:
         poll_interval_s: float = DEFAULT_FRAME_SETTLE_POLL_S,
         max_mean_delta: float = DEFAULT_FRAME_SETTLE_MAX_MEAN_DELTA,
         stable_pairs: int = 1,
+        tile_px: int = DEFAULT_FRAME_SETTLE_TILE_PX,
     ) -> FrameSettleResult:
         """Poll consecutive screenshots until progressive codec refinement settles."""
         return wait_for_frame_settle(
@@ -1326,30 +1374,45 @@ class RemoteDisplayBackend:
             poll_interval_s=poll_interval_s,
             max_mean_delta=max_mean_delta,
             stable_pairs=stable_pairs,
+            tile_px=tile_px,
         )
 
-    def _prepared_point_matches(self, point: tuple[int, int]) -> bool:
-        """Check whether ``point`` matches the pre-positioned pointer point."""
-        if self._prepared_pointer_point is None:
-            return False
-        return points_within_hover_jitter(
-            self._prepared_pointer_point,
+    def _lease_delivery_point(
+        self, point: tuple[int, int]
+    ) -> Optional[tuple[int, int]]:
+        """Return the hovered point a leased button edge must land on.
+
+        ``point`` may differ from the prepared point by at most
+        ``hover_jitter_tolerance_px``.  The jitter only decides whether the
+        lease is accepted; the edge is always delivered at the prepared point,
+        which is the one that was hovered and whose post-hover frame was
+        validated.  Returns ``None`` when the lease does not cover ``point``.
+        """
+        prepared = self._prepared_pointer_point
+        if prepared is None:
+            return None
+        if not points_within_hover_jitter(
+            prepared,
             point,
             max_jitter_px=self._hover_jitter_tolerance_px,
-        )
+        ):
+            return None
+        return prepared
 
     def click(self, x: int, y: int, *, double: bool = False) -> None:
         """Click (or double-click) at captured-pixel coordinates (x, y)."""
         with self._input_lock:
             point = (int(x), int(y))
             if self._actuation_lease_state == _LEASE_ARMED:
-                if not self._prepared_point_matches(point):
+                delivered = self._lease_delivery_point(point)
+                if delivered is None:
                     self._actuation_lease_state = _LEASE_INVALIDATED
                     self._prepared_pointer_point = None
                     raise RemoteDisplayError(
                         "consequential remote click was not pre-positioned at "
                         "the freshly resolved target; refusing pointer delivery"
                     )
+                point = delivered
                 # Exact post-hover frame/context validation happens immediately
                 # before the first button edge.  No cursor move occurs after
                 # this check.
@@ -1373,7 +1436,7 @@ class RemoteDisplayBackend:
                     point=point,
                     operation="remote_double_click" if double else "remote_click",
                 )
-            sx, sy = self._to_screen(int(x), int(y))
+            sx, sy = self._to_screen(*point)
             self._prepared_pointer_point = None
             counts = 2 if double else 1
             for i in range(counts):
@@ -1428,6 +1491,8 @@ class RemoteDisplayBackend:
         point = (int(x), int(y))
         with self._input_lock:
             self._require_exact_actuation_frame(expected_frame_sha256, "click")
+            # The receipt names the point the edge lands on (the hovered one).
+            point = self._lease_delivery_point(point) or point
             self.click(*point, double=double)
         return ActionDeliveryReceipt(
             receipt_id=f"remote-click-{uuid.uuid4().hex}",
@@ -1446,13 +1511,15 @@ class RemoteDisplayBackend:
         with self._input_lock:
             point = (int(x), int(y))
             if self._actuation_lease_state == _LEASE_ARMED:
-                if not self._prepared_point_matches(point):
+                delivered = self._lease_delivery_point(point)
+                if delivered is None:
                     self._actuation_lease_state = _LEASE_INVALIDATED
                     self._prepared_pointer_point = None
                     raise RemoteDisplayError(
                         "consequential remote right click was not pre-positioned "
                         "at the freshly resolved target"
                     )
+                point = delivered
                 self._ensure_input_ready(point=point, operation="remote_right_click")
             else:
                 self._ensure_input_ready(point=point, operation="remote_right_click")
@@ -1513,6 +1580,7 @@ class RemoteDisplayBackend:
                 expected_frame_sha256,
                 "right click",
             )
+            point = self._lease_delivery_point(point) or point
             self.right_click(*point)
         return ActionDeliveryReceipt(
             receipt_id=f"remote-right-click-{uuid.uuid4().hex}",
@@ -1532,13 +1600,15 @@ class RemoteDisplayBackend:
             start = (int(x), int(y))
             end = (int(end_x), int(end_y))
             if self._actuation_lease_state == _LEASE_ARMED:
-                if not self._prepared_point_matches(start):
+                delivered = self._lease_delivery_point(start)
+                if delivered is None:
                     self._actuation_lease_state = _LEASE_INVALIDATED
                     self._prepared_pointer_point = None
                     raise RemoteDisplayError(
                         "consequential remote drag was not pre-positioned at "
                         "the freshly resolved source"
                     )
+                start = delivered
                 self._ensure_input_ready(point=start, operation="remote_drag")
             else:
                 self._ensure_input_ready(point=start, operation="remote_drag")
@@ -1612,6 +1682,7 @@ class RemoteDisplayBackend:
         end = (int(end_x), int(end_y))
         with self._input_lock:
             self._require_exact_actuation_frame(expected_frame_sha256, "drag")
+            start = self._lease_delivery_point(start) or start
             self.drag(*start, *end)
         return ActionDeliveryReceipt(
             receipt_id=f"remote-drag-{uuid.uuid4().hex}",
