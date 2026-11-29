@@ -244,9 +244,9 @@ def _ocr_png_bytes(
     fn = ocr_fn
     if fn is None:
         try:
-            import openadapt_flow.vision as vision_mod
+            from openadapt_flow.vision.ocr import ocr as default_ocr
 
-            fn = getattr(vision_mod, "ocr", None)
+            fn = default_ocr
         except (ImportError, ModuleNotFoundError):
             return ""
     if not callable(fn):
