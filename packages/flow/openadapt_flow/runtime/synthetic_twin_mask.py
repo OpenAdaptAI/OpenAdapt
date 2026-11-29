@@ -516,11 +516,17 @@ class SyntheticTwinProjector:
                 categories[str(key)] = _infer_category(val, key_hint=str(key))
                 self._needles.append(_needles_for(str(key), val, categories[str(key)]))
         self._match_dates = any(needles.dates for needles in self._needles)
+        # One fake day per dossier date, rendered in each on-screen layout, so
+        # ``1988-04-14`` and ``Apr 14, 1988`` share a twin day.
+        self._date_twin_reading: dict[str, Reading] = {}
         # Project only after every needle is known, so no twin may carry a
         # token of any dossier value (a twin "Marcus Keller" for "Marcus Patel"
         # would otherwise leave "Marcus" on screen).
         for key, val in self._dossier.items():
-            self.project(val, category=categories[key])
+            if parse_date(val):
+                self._project_date(val, key)
+            else:
+                self.project(val, category=categories[key])
 
     @property
     def dossier(self) -> Mapping[str, str]:
@@ -586,6 +592,44 @@ class SyntheticTwinProjector:
             return styled
         return self.project(raw_sub, category="name")
 
+    def _project_date(self, raw_sub: str, key: str) -> str:
+        """Twin for a rendering ``raw_sub`` of the dossier date under ``key``.
+
+        Every rendering of one dossier date gets the same fake day, drawn in
+        ``raw_sub``'s layout, and is registered for ``raw_sub`` so
+        :meth:`unmask_text` restores the exact on-screen spelling.
+        """
+        existing = self._raw_to_twin.get(raw_sub)
+        if existing is not None:
+            return existing
+        reading = self._date_twin_reading.get(key)
+        if reading is None:
+            for nonce in range(1024):
+                h = _hash_int(self._seed, f"date:{key}", nonce)
+                candidate = (
+                    1950 + (h % 50),
+                    1 + ((h >> 8) % 12),
+                    1 + ((h >> 16) % 28),
+                )
+                rendered = render_like(raw_sub, candidate)
+                if rendered is not None and not self.dossier_hits(rendered):
+                    reading = candidate
+                    break
+            if reading is None:
+                return self.project(raw_sub, category="date")
+            self._date_twin_reading[key] = reading
+        rendered = render_like(raw_sub, reading)
+        if (
+            rendered is not None
+            and rendered != raw_sub
+            and rendered not in self._twin_to_raw
+            and not self.dossier_hits(rendered)
+        ):
+            self._raw_to_twin[raw_sub] = rendered
+            self._twin_to_raw[rendered] = raw_sub
+            return rendered
+        return self.project(raw_sub, category="date")
+
     def _match_hits(self, text: str) -> list[_Hit]:
         """Every occurrence of a dossier value in ``text``.
 
@@ -632,7 +676,12 @@ class SyntheticTwinProjector:
                     for want in needles.dates
                 ):
                     hits.append(
-                        _Hit(needles.key, "date", "", ((span.start, span.end),))
+                        _Hit(
+                            needles.key,
+                            "date",
+                            needles.key,
+                            ((span.start, span.end),),
+                        )
                     )
             for needle in needles.digits:
                 pos = digit_str.find(needle)
@@ -762,6 +811,8 @@ class SyntheticTwinProjector:
                 pieces.append(text[cursor:start])
             if span_cat == "component":
                 pieces.append(self._project_component(raw_sub, canonical))
+            elif span_cat == "date" and canonical:
+                pieces.append(self._project_date(raw_sub, canonical))
             else:
                 pieces.append(self.project(raw_sub, category=span_cat))
             cursor = end

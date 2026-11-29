@@ -20,6 +20,7 @@ from openadapt_flow.runtime.grounder import (
     GrounderMatch,
     component_may_egress,
 )
+from openadapt_flow.runtime.phi_dates import parse_date
 from openadapt_flow.runtime.synthetic_twin_mask import (
     OcrTextBox,
     SyntheticTwinProjector,
@@ -804,6 +805,14 @@ def test_dossier_date_matches_every_rendering(text: str) -> None:
     assert report.masked_box_count == 1
     assert report.raw_dossier_leaks == 0
     assert _region_pixels(raw_png, spec[0][1]) != _region_pixels(masked_png, spec[0][1])
+
+
+def test_dossier_date_twin_is_one_day_in_every_rendering() -> None:
+    projector = SyntheticTwinProjector(_DOB_DOSSIER, seed=42)
+    twin_iso = projector.project("1988-04-14")
+    for text in ("Apr 14, 1988", "14.04.1988", "04/14/1988"):
+        masked, _ = projector.mask_text(text)
+        assert parse_date(masked) & parse_date(twin_iso), (text, masked, twin_iso)
 
 
 def test_dossier_date_in_us_form_matches_other_forms() -> None:

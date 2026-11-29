@@ -203,19 +203,31 @@ def _styled(template: str, word: str) -> str:
     return word
 
 
+def _ordinal(day: int) -> str:
+    if 10 <= day % 100 <= 20:
+        return "th"
+    return {1: "st", 2: "nd", 3: "rd"}.get(day % 10, "th")
+
+
 def render_like(raw: str, reading: Reading) -> Optional[str]:
     """Render ``reading`` in the layout of the single date ``raw``, or ``None``.
 
-    Field order, separators, zero padding, year width, and the month name's
-    length and letter case are kept.
+    Field order, separators, zero padding (when ``raw`` shows a leading zero),
+    year width, ordinal suffixes, and the month name's length and letter case
+    are kept.
     """
     spans = find_dates(raw)
     if len(spans) != 1 or spans[0].start != 0 or spans[0].end != len(raw):
         return None
+    fields = spans[0].fields
+    zero_padded = any(
+        role in ("m", "d") and raw[start] == "0" and end - start == 2
+        for start, end, role in fields
+    )
     year, month, day = reading
     pieces: list[str] = []
     cursor = 0
-    for start, end, role in spans[0].fields:
+    for start, end, role in fields:
         pieces.append(raw[cursor:start])
         field = raw[start:end]
         if role == "y":
@@ -228,7 +240,11 @@ def render_like(raw: str, reading: Reading) -> Optional[str]:
             pieces.append(_styled(bare, name) + field[len(bare) :])
         else:
             number = month if role == "m" else day
-            pieces.append(f"{number:02d}" if len(field) == 2 else str(number))
+            pieces.append(f"{number:02d}" if zero_padded else str(number))
+            suffix = raw[end : end + 2]
+            if role == "d" and suffix.casefold() in ("st", "nd", "rd", "th"):
+                pieces.append(_styled(suffix, _ordinal(day)))
+                end += 2
         cursor = end
     pieces.append(raw[cursor:])
     return "".join(pieces)
