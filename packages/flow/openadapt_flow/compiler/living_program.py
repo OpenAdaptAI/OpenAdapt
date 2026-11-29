@@ -328,6 +328,98 @@ def _score_constellation_token_against_run2(
     return best_score
 
 
+def _is_dynamic_cell(norm_text: str) -> bool:
+    return _is_dynamic_value_token(norm_text) or _is_table_row_dynamic_cell(norm_text)
+
+
+def _is_name_like_cell(text: str, norm_text: str) -> bool:
+    """Return True for a capitalized alphabetic word typical of an entity name."""
+    raw = text.strip()
+    if len(norm_text) < 2 or not raw or raw.endswith(":"):
+        return False
+    if not raw[0].isupper():
+        return False
+    return norm_text.replace("-", "").replace("'", "").isalpha()
+
+
+def _is_own_row_identity_cell(ct: ConstellationToken) -> bool:
+    """Return True for a value-shaped or name-like cell on the target row."""
+    return _is_dynamic_cell(ct.norm_text) or _is_name_like_cell(ct.text, ct.norm_text)
+
+
+def _tokens_col_aligned(a: OcrToken, b: OcrToken, tol: float) -> bool:
+    return (
+        abs(a.cx - b.cx) <= tol or abs((a.cx - a.w / 2.0) - (b.cx - b.w / 2.0)) <= tol
+    )
+
+
+def _row_matches_target_structure(
+    own_row_tokens: Sequence[OcrToken],
+    candidate_tokens: Sequence[OcrToken],
+    align_tol: float,
+) -> bool:
+    """Return True when ``candidate_tokens`` is a sibling table row."""
+    if not own_row_tokens or not candidate_tokens:
+        return False
+    if any(tok.text.strip().endswith(":") for tok in candidate_tokens):
+        return False
+    for a in own_row_tokens:
+        if not _is_dynamic_cell(a.norm_text):
+            continue
+        for b in candidate_tokens:
+            if _is_dynamic_cell(b.norm_text) and _tokens_col_aligned(a, b, align_tol):
+                return True
+    for a in own_row_tokens:
+        for b in candidate_tokens:
+            if a.norm_text != b.norm_text or not _tokens_col_aligned(a, b, align_tol):
+                continue
+            for a2 in own_row_tokens:
+                if abs(a2.cx - a.cx) <= align_tol:
+                    continue
+                if any(
+                    _tokens_col_aligned(a2, b2, align_tol) for b2 in candidate_tokens
+                ):
+                    return True
+    return False
+
+
+def _constellation_row_matches_target_structure(
+    own_row_tokens: Sequence[ConstellationToken],
+    candidate_tokens: Sequence[ConstellationToken],
+    align_tol_norm: float = 1.5,
+) -> bool:
+    """Return True when a Run 1 constellation row is a sibling table row."""
+    if not own_row_tokens or not candidate_tokens:
+        return False
+    if any(tok.text.strip().endswith(":") for tok in candidate_tokens):
+        return False
+    for a in own_row_tokens:
+        if not _is_dynamic_cell(a.norm_text):
+            continue
+        for b in candidate_tokens:
+            if (
+                _is_dynamic_cell(b.norm_text)
+                and abs(a.dx_norm - b.dx_norm) <= align_tol_norm
+            ):
+                return True
+    for a in own_row_tokens:
+        for b in candidate_tokens:
+            if (
+                a.norm_text != b.norm_text
+                or abs(a.dx_norm - b.dx_norm) > align_tol_norm
+            ):
+                continue
+            for a2 in own_row_tokens:
+                if abs(a2.dx_norm - a.dx_norm) <= align_tol_norm:
+                    continue
+                if any(
+                    abs(a2.dx_norm - b2.dx_norm) <= align_tol_norm
+                    for b2 in candidate_tokens
+                ):
+                    return True
+    return False
+
+
 def _run2_look_alike_rows(
     label_norms: set[str],
     run2_tokens: Sequence[OcrToken],
@@ -335,27 +427,48 @@ def _run2_look_alike_rows(
     tx2: float,
     ty2: float,
     target_region_run2: Region,
+    *,
+    row_band_mode: bool = False,
 ) -> list[set[str]]:
     """Return token-text sets of Run 2 rows holding another copy of the target.
 
-    A look-alike row is a row other than the target's that contains every
-    ``label`` token, one of them in the target's column.
+    A look-alike row is a row other than the target's that either contains
+    every ``label`` token (one in the target's column) or, in row-band mode,
+    shares the target row's repeating table column structure.
     """
-    if not label_norms:
-        return []
     band_px = _ROW_BAND_DY_NORM * run2_med_h
     col_tol = target_region_run2[2] / 2.0 + run2_med_h
+    align_tol = 1.5 * run2_med_h
+    run2_own_row = (
+        [
+            tok
+            for tok in run2_tokens
+            if abs(tok.cy - ty2) <= band_px
+            and not _point_in_region(tok.cx, tok.cy, target_region_run2)
+        ]
+        if row_band_mode
+        else []
+    )
+    if not label_norms and not run2_own_row:
+        return []
     rows: list[set[str]] = []
     for row_cy, members in _group_tokens_by_row(run2_tokens, run2_med_h):
         if abs(row_cy - ty2) <= band_px:
             continue
         norms = {run2_tokens[m].norm_text for m in members}
-        if not label_norms.issubset(norms):
+        if (
+            label_norms
+            and label_norms.issubset(norms)
+            and any(
+                run2_tokens[m].norm_text in label_norms
+                and abs(run2_tokens[m].cx - tx2) <= col_tol
+                for m in members
+            )
+        ):
+            rows.append(norms)
             continue
-        if any(
-            run2_tokens[m].norm_text in label_norms
-            and abs(run2_tokens[m].cx - tx2) <= col_tol
-            for m in members
+        if row_band_mode and _row_matches_target_structure(
+            run2_own_row, [run2_tokens[m] for m in members], align_tol
         ):
             rows.append(norms)
     return rows
@@ -364,14 +477,14 @@ def _run2_look_alike_rows(
 def _classify_row_instance_tokens(
     constellation: TargetConstellation,
     run2_look_alike_rows: Sequence[set[str]] = (),
-) -> tuple[set[int], set[int]]:
+) -> tuple[set[int], set[int], set[str], bool]:
     """Split constellation tokens into instance data and own-row identity.
 
-    Returns ``(instance_ids, own_row_identity)``: indices that are never
-    static (value-shaped tokens off the target row and non-constant cells of
-    look-alike rows), and indices of the target row's own distinguishing cells
-    when the target has look-alike rows in either run (or is a row-band
-    target with no field label on its own row).
+    Returns ``(instance_ids, own_row_identity, row_constant_norms, has_repeated_rows)``:
+    indices that are never static (value-shaped tokens off the target row and
+    non-constant cells of look-alike rows), indices of the target row's own
+    distinguishing cells, constant column tokens shared across repeated rows,
+    and whether repeated sibling rows were detected in either run.
     """
     tokens = constellation.tokens
     instance_ids: set[int] = set()
@@ -382,9 +495,7 @@ def _classify_row_instance_tokens(
     for idx, ct in enumerate(tokens):
         if _own_row(ct):
             continue
-        if _is_dynamic_value_token(ct.norm_text) or _is_table_row_dynamic_cell(
-            ct.norm_text
-        ):
+        if _is_dynamic_cell(ct.norm_text):
             instance_ids.add(idx)
 
     # Group off-target-row tokens into rows by vertical offset.
@@ -405,12 +516,19 @@ def _classify_row_instance_tokens(
             rows.append((ct.dy_norm, [idx]))
 
     label_norms = set(_tokenize_structural_words(constellation.label or ""))
-    look_alike_rows = [
-        members
-        for _row_dy, members in rows
-        if label_norms and label_norms.issubset({tokens[m].norm_text for m in members})
-    ]
     own_row_ids = {idx for idx, ct in enumerate(tokens) if _own_row(ct)}
+    own_row_tokens = [tokens[i] for i in own_row_ids]
+    look_alike_rows: list[list[int]] = []
+    for _row_dy, members in rows:
+        if label_norms and label_norms.issubset({tokens[m].norm_text for m in members}):
+            look_alike_rows.append(members)
+        elif (
+            constellation.row_band_mode
+            and _constellation_row_matches_target_structure(
+                own_row_tokens, [tokens[m] for m in members]
+            )
+        ):
+            look_alike_rows.append(members)
 
     if look_alike_rows or run2_look_alike_rows:
         # Cells present in every look-alike row and in the target's own row
@@ -426,18 +544,30 @@ def _classify_row_instance_tokens(
             for m in members:
                 if tokens[m].norm_text not in constant:
                     instance_ids.add(m)
-        return instance_ids, {
-            i for i in own_row_ids if tokens[i].norm_text not in constant
-        }
+        return (
+            instance_ids,
+            {i for i in own_row_ids if tokens[i].norm_text not in constant},
+            constant,
+            True,
+        )
     # A row-band target without its own field label on the row is located by
-    # its row's cells (capture may already have dropped the sibling rows).  A
-    # labeled form field is located by that label, so its row needs no
-    # identity check.
-    if constellation.row_band_mode and not any(
-        tokens[i].is_immediate_label for i in own_row_ids
-    ):
-        return instance_ids, set(own_row_ids)
-    return instance_ids, set()
+    # its row's cells (capture may already have dropped the sibling rows).
+    # Even when an adjacent column (such as Status="Active") was flagged as an
+    # immediate label, value-shaped or name-like cells to the left on the
+    # target's own row still identify which row to click.
+    if constellation.row_band_mode:
+        if not any(tokens[i].is_immediate_label for i in own_row_ids):
+            return instance_ids, set(own_row_ids), set(), False
+        left_identity = {
+            i
+            for i in own_row_ids
+            if tokens[i].dx_norm < 0
+            and not tokens[i].is_immediate_label
+            and _is_own_row_identity_cell(tokens[i])
+        }
+        if left_identity:
+            return instance_ids, left_identity, set(), False
+    return instance_ids, set(), set(), False
 
 
 def prune_coincidences_from_two_runs(
@@ -555,7 +685,12 @@ def prune_coincidences_from_two_runs(
             skipped_reason=reason,
         )
 
-    instance_ids, own_row_identity = _classify_row_instance_tokens(
+    (
+        instance_ids,
+        own_row_identity,
+        row_constant_norms,
+        has_repeated_rows,
+    ) = _classify_row_instance_tokens(
         constellation,
         _run2_look_alike_rows(
             set(_tokenize_structural_words(constellation.label or "")),
@@ -564,6 +699,7 @@ def prune_coincidences_from_two_runs(
             tx2,
             ty2,
             target_region_run2,
+            row_band_mode=constellation.row_band_mode,
         ),
     )
 
@@ -619,6 +755,19 @@ def prune_coincidences_from_two_runs(
 
     if len(kept) < min_surviving_tokens:
         return _unchanged("insufficient_surviving_tokens")
+
+    if has_repeated_rows or (
+        constellation.row_band_mode
+        and any(abs(ct.dy_norm) <= _ROW_BAND_DY_NORM for ct in run1_tokens)
+    ):
+        surviving_own_row = [
+            ct
+            for ct in kept
+            if abs(ct.dy_norm) <= _ROW_BAND_DY_NORM
+            and ct.norm_text not in row_constant_norms
+        ]
+        if not surviving_own_row:
+            return _unchanged("no_row_identity_surviving")
 
     cleaned = constellation.model_copy(update={"tokens": kept})
     return PruningReport(
