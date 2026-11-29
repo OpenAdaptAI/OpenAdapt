@@ -30,6 +30,14 @@ import httpx
 
 from openadapt_flow.ir import Point, Region
 from openadapt_flow.runtime.grounder import GrounderMatch
+from openadapt_flow.runtime.som_grounder import (
+    DEFAULT_MAX_SOM_CANDIDATES,
+    SomCandidate,
+    build_som_prompt,
+    parse_som_selection,
+    propose_som_candidates,
+    render_som_overlay,
+)
 from openadapt_flow.runtime.synthetic_twin_mask import (
     MaskReport,
     OcrTextBox,
@@ -129,6 +137,55 @@ def _default_ocr_provider(screen_png: bytes) -> Sequence[OcrTextBox]:
 
     lines = ocr(screen_png)
     return [OcrTextBox.from_ocr_line(line) for line in lines]
+
+
+def _scale_ocr_boxes(
+    boxes: Sequence[OcrTextBox],
+    scale: float,
+) -> list[OcrTextBox]:
+    """Scale OCR bounding boxes into downscaled image pixel coordinates."""
+    if scale == 1.0:
+        return list(boxes)
+    scaled: list[OcrTextBox] = []
+    for box in boxes:
+        x, y, w, h = box.region
+        scaled.append(
+            OcrTextBox(
+                text=box.text,
+                region=(
+                    max(0, int(round(x * scale))),
+                    max(0, int(round(y * scale))),
+                    max(1, int(round(w * scale))),
+                    max(1, int(round(h * scale))),
+                ),
+                confidence=box.confidence,
+            )
+        )
+    return scaled
+
+
+def _rescale_match(
+    match: GrounderMatch,
+    *,
+    scale: float,
+    orig_dims: tuple[int, int],
+) -> GrounderMatch:
+    """Map a match from downscaled image coordinates back to original pixels."""
+    if scale == 1.0:
+        return match
+    orig_w, orig_h = orig_dims
+    rx, ry, rw, rh = match.region
+    x0 = max(0, min(orig_w - 1, int(round(rx / scale))))
+    y0 = max(0, min(orig_h - 1, int(round(ry / scale))))
+    w = max(1, min(orig_w - x0, int(round(rw / scale))))
+    h = max(1, min(orig_h - y0, int(round(rh / scale))))
+    px = max(0, min(orig_w - 1, x0 + w // 2))
+    py = max(0, min(orig_h - 1, y0 + h // 2))
+    return GrounderMatch(
+        point=(px, py),
+        region=(x0, y0, w, h),
+        confidence=match.confidence,
+    )
 
 
 class HealedAnchorCache:
@@ -256,9 +313,13 @@ class ZdrVlmGrounder:
     - Automatically downscales screenshots to ``<= max_image_dim`` (default 1600px)
       and maps returned coordinates back to original pixel space.
     - Supports optional :class:`SyntheticTwinProjector` visual + prompt masking.
+    - Defaults to Set-of-Mark (SoM) discrete candidate tagging (``use_som=True``):
+      masks PHI first (if a projector is attached), overlays numbered tags
+      ``[1]..[N]``, asks the VLM for a single tag ID, and maps the tag back to
+      the exact pixel center with zero coordinate-space drift across providers.
     - Supports optional :class:`HealedAnchorCache` for local zero-cost reuse.
     - Returns ``None`` (abstain) on any transport error, timeout, missing ZDR
-      confirmation header, malformed JSON, low confidence, or invalid point.
+      confirmation header, malformed JSON, low confidence, or invalid target.
     """
 
     MAY_EGRESS = True
@@ -277,6 +338,8 @@ class ZdrVlmGrounder:
         min_confidence: float = 0.5,
         healed_anchor_cache: Optional[HealedAnchorCache] = None,
         auto_cache_unverified: bool = False,
+        use_som: bool = True,
+        som_max_candidates: int = DEFAULT_MAX_SOM_CANDIDATES,
         client: Any = None,
     ) -> None:
         if not endpoint_url or not str(endpoint_url).strip():
@@ -287,6 +350,8 @@ class ZdrVlmGrounder:
             raise ValueError("ZdrVlmGrounder timeout must be positive")
         if max_image_dim <= 0:
             raise ValueError("ZdrVlmGrounder max_image_dim must be positive")
+        if som_max_candidates <= 0:
+            raise ValueError("ZdrVlmGrounder som_max_candidates must be positive")
 
         cleaned = endpoint_url.strip().rstrip("/")
         self._url = (
@@ -304,10 +369,13 @@ class ZdrVlmGrounder:
         self._min_confidence = float(min_confidence)
         self._cache = healed_anchor_cache
         self._auto_cache_unverified = bool(auto_cache_unverified)
+        self._use_som = bool(use_som)
+        self._som_max_candidates = int(som_max_candidates)
         self._client = client
         self.stats = ZdrGrounderStats()
         self.last_mask_report: Optional[MaskReport] = None
         self.last_unmasked_reply: Optional[str] = None
+        self.last_som_candidates: tuple[SomCandidate, ...] = ()
 
     def _request_headers(self) -> dict[str, str]:
         headers: dict[str, str] = {
@@ -340,32 +408,10 @@ class ZdrVlmGrounder:
 
         Never raises on network, encoding, masking, or response errors.
         """
+        self.last_som_candidates = ()
         try:
-            prepared_png = screen_png
-            send_intent = intent
-            send_ocr_text = ocr_text
-
-            # Downscale first to inspect dimensions cleanly for cache lookup.
-            # When a projector is active, mask at native resolution BEFORE
-            # downscaling so OCR boxes align with the original pixels.
-            if self._projector is not None:
-                ocr_fn = self._ocr_provider or _default_ocr_provider
-                boxes = ocr_fn(screen_png)
-                prepared_png, report = mask_screenshot_png(
-                    screen_png, boxes, self._projector
-                )
-                self.last_mask_report = report
-                if report.raw_dossier_leaks > 0:
-                    self.stats.abstentions += 1
-                    return None
-                send_intent, _ = self._projector.mask_text(intent)
-                if ocr_text is not None:
-                    send_ocr_text, _ = self._projector.mask_text(ocr_text)
-
-            sent_png, scale, orig_dims, sent_dims = _downscale_png(
-                prepared_png, self._max_image_dim
-            )
-        except Exception:
+            orig_dims = _png_dims(screen_png)
+        except (OSError, ValueError, TypeError, ImportError):
             self.stats.abstentions += 1
             return None
 
@@ -377,13 +423,92 @@ class ZdrVlmGrounder:
                 return cached
 
         try:
-            image_b64 = base64.standard_b64encode(sent_png).decode("utf-8")
-            prompt = _ZDR_PROMPT.format(
-                intent=send_intent,
-                ocr_text=send_ocr_text or "(none)",
-                width=sent_dims[0],
-                height=sent_dims[1],
+            prepared_png = screen_png
+            send_intent = intent
+            send_ocr_text = ocr_text
+            som_ocr_boxes: Optional[list[OcrTextBox]] = None
+
+            # When a projector is active, mask PHI at native resolution BEFORE
+            # downscaling or overlaying Set-of-Mark tags so OCR boxes align
+            # with the original pixels and zero raw PHI can leak into overlays.
+            if self._projector is not None:
+                ocr_fn = self._ocr_provider or _default_ocr_provider
+                raw_boxes = ocr_fn(screen_png)
+                prepared_png, report = mask_screenshot_png(
+                    screen_png, raw_boxes, self._projector
+                )
+                self.last_mask_report = report
+                if report.raw_dossier_leaks > 0:
+                    self.stats.abstentions += 1
+                    return None
+                send_intent, _ = self._projector.mask_text(intent)
+                if ocr_text is not None:
+                    send_ocr_text, _ = self._projector.mask_text(ocr_text)
+                som_ocr_boxes = [
+                    OcrTextBox(
+                        text=self._projector.mask_text(box.text)[0],
+                        region=box.region,
+                        confidence=box.confidence,
+                    )
+                    for box in raw_boxes
+                ]
+
+            sent_png, scale, orig_dims, sent_dims = _downscale_png(
+                prepared_png, self._max_image_dim
             )
+
+            som_candidates: list[SomCandidate] = []
+            som_active = False
+            if self._use_som:
+                if som_ocr_boxes is None:
+                    if self._ocr_provider is not None:
+                        som_ocr_boxes = list(self._ocr_provider(prepared_png))
+                    else:
+                        try:
+                            som_ocr_boxes = list(_default_ocr_provider(prepared_png))
+                        except (
+                            ImportError,
+                            OSError,
+                            RuntimeError,
+                            ValueError,
+                            TypeError,
+                        ):
+                            som_ocr_boxes = []
+                scaled_boxes = _scale_ocr_boxes(som_ocr_boxes, scale)
+                som_candidates = propose_som_candidates(
+                    sent_png,
+                    ocr_boxes=scaled_boxes,
+                    max_candidates=self._som_max_candidates,
+                )
+                self.last_som_candidates = tuple(som_candidates)
+                if som_candidates:
+                    outbound_png = render_som_overlay(sent_png, som_candidates)
+                    prompt = build_som_prompt(
+                        send_intent, send_ocr_text, len(som_candidates)
+                    )
+                    som_active = True
+                else:
+                    outbound_png = sent_png
+                    prompt = _ZDR_PROMPT.format(
+                        intent=send_intent,
+                        ocr_text=send_ocr_text or "(none)",
+                        width=sent_dims[0],
+                        height=sent_dims[1],
+                    )
+            else:
+                outbound_png = sent_png
+                prompt = _ZDR_PROMPT.format(
+                    intent=send_intent,
+                    ocr_text=send_ocr_text or "(none)",
+                    width=sent_dims[0],
+                    height=sent_dims[1],
+                )
+        except Exception:
+            self.stats.abstentions += 1
+            return None
+
+        try:
+            image_b64 = base64.standard_b64encode(outbound_png).decode("utf-8")
             body = {
                 "model": self._model,
                 "max_tokens": 256,
@@ -423,14 +548,23 @@ class ZdrVlmGrounder:
         else:
             self.last_unmasked_reply = raw_text
 
-        payload = _extract_json_object(raw_text)
-        if payload is None:
-            self.stats.abstentions += 1
-            return None
+        if som_active:
+            match = parse_som_selection(
+                raw_text,
+                som_candidates,
+                min_confidence=self._min_confidence,
+            )
+            if match is not None and scale != 1.0:
+                match = _rescale_match(match, scale=scale, orig_dims=orig_dims)
+        else:
+            payload = _extract_json_object(raw_text)
+            if payload is None:
+                self.stats.abstentions += 1
+                return None
+            match = self._parse_match(
+                payload, scale=scale, sent_dims=sent_dims, orig_dims=orig_dims
+            )
 
-        match = self._parse_match(
-            payload, scale=scale, sent_dims=sent_dims, orig_dims=orig_dims
-        )
         if match is None:
             self.stats.abstentions += 1
             return None
@@ -460,7 +594,7 @@ class ZdrVlmGrounder:
             return False
         try:
             orig_dims = _png_dims(screen_png)
-        except Exception:
+        except (OSError, ValueError, TypeError, ImportError):
             return False
         self._cache.put(intent, ocr_text, orig_dims, match)
         return True
@@ -550,6 +684,8 @@ def zdr_grounder_from_env(
     ocr_provider: Optional[Callable[[bytes], Sequence[OcrTextBox]]] = None,
     healed_anchor_cache: Optional[HealedAnchorCache] = None,
     auto_cache_unverified: bool = False,
+    use_som: Optional[bool] = None,
+    som_max_candidates: int = DEFAULT_MAX_SOM_CANDIDATES,
 ) -> Optional[ZdrVlmGrounder]:
     """Build a :class:`ZdrVlmGrounder` from environment variables, or ``None``.
 
@@ -559,6 +695,8 @@ def zdr_grounder_from_env(
     - ``OPENADAPT_ZDR_VLM_API_KEY`` (optional bearer token)
     - ``OPENADAPT_ZDR_VLM_TIMEOUT`` (default ``10.0``)
     - ``OPENADAPT_ZDR_REQUIRE_HEADER`` (default ``1``; set ``0`` to disable)
+    - ``OPENADAPT_ZDR_VLM_USE_SOM`` (default ``1``; set ``0`` to disable Set-of-Mark
+      when ``use_som`` is not explicitly passed)
     """
     src = os.environ if env is None else env
     url = (src.get("OPENADAPT_ZDR_VLM_URL") or "").strip()
@@ -572,6 +710,11 @@ def zdr_grounder_from_env(
         timeout = 10.0
     req_hdr_raw = (src.get("OPENADAPT_ZDR_REQUIRE_HEADER") or "1").strip().lower()
     require_zdr = req_hdr_raw not in ("0", "false", "no")
+    if use_som is None:
+        som_raw = (src.get("OPENADAPT_ZDR_VLM_USE_SOM") or "1").strip().lower()
+        resolved_use_som = som_raw not in ("0", "false", "no")
+    else:
+        resolved_use_som = bool(use_som)
     return ZdrVlmGrounder(
         endpoint_url=url,
         model=model,
@@ -582,4 +725,6 @@ def zdr_grounder_from_env(
         timeout=timeout,
         healed_anchor_cache=healed_anchor_cache,
         auto_cache_unverified=auto_cache_unverified,
+        use_som=resolved_use_som,
+        som_max_candidates=som_max_candidates,
     )
