@@ -10,9 +10,11 @@ LLM calls on the replay hot path:
    static chrome tokens are preserved. Two runs cannot tell a static token from
    a coincidence when table rows shift, so value-shaped tokens (dates, times,
    IDs, counts) off the target's row and the per-row cells of look-alike rows
-   are never kept as static, whatever Run 2 shows. When the target is a row
-   action and its own row changed between runs, pruning is refused rather than
-   leaving a position-only match. Pruning is a hit-rate aid, not PHI removal.
+   are never kept as static, whatever Run 2 shows. When the target sits among
+   repeated rows (with or without a readable label) and its own row changed
+   between runs, or its row has no distinguishing cell, pruning is refused
+   rather than leaving a position-only match. Pruning is a hit-rate aid, not
+   PHI removal.
 2. **Incremental PrepareCard branch splicing** (``splice_prepare_branch`` and
    ``match_branch``): Compiles a signed, zero-PHI operator ``PrepareResolution``
    for an unseen modal or choice dialog into a guarded conditional branch in a
@@ -70,6 +72,10 @@ from openadapt_flow.runtime.constellation_grounder import (
 
 #: Minimum Run 2 spatial-text match score for a Run 1 constellation token to survive.
 DEFAULT_PRUNE_MIN_MATCH_SCORE = 0.35
+
+#: Horizontal tolerance, in median token heights, for two cells to share a
+#: table column.
+_COLUMN_DX_TOL_NORM = 1.0
 
 #: Placeholder for a redacted slot in a stored prompt template.  OCR tokens are
 #: normalized to alphanumeric edges, so no observed token can equal it.
@@ -361,17 +367,72 @@ def _run2_look_alike_rows(
     return rows
 
 
+def _is_value_cell(norm_text: str) -> bool:
+    """Return True for value-shaped cells: dates, times, counts and IDs."""
+    return _is_dynamic_value_token(norm_text) or _is_table_row_dynamic_cell(norm_text)
+
+
+def _same_column_cell(own_norm: str, other_norm: str) -> bool:
+    """Return True when two cells of one column look like the same field.
+
+    Either the same text (a shared status or column chrome) or both
+    value-shaped (each row's own date or ID).
+    """
+    return own_norm == other_norm or (
+        _is_value_cell(own_norm) and _is_value_cell(other_norm)
+    )
+
+
+def _run2_sibling_rows(
+    own_row: Sequence[ConstellationToken],
+    run2_tokens: Sequence[OcrToken],
+    run2_med_h: float,
+    tx2: float,
+    ty2: float,
+) -> list[set[str]]:
+    """Return token-text sets of Run 2 rows that repeat the target row's layout.
+
+    A sibling row is a row other than the target's with a cell in the column
+    of one of the target row's cells and of the same kind (see
+    :func:`_same_column_cell`).  No ``label`` is needed, so icon-only row
+    actions find their sibling rows too.
+    """
+    if not own_row:
+        return []
+    band_px = _ROW_BAND_DY_NORM * run2_med_h
+    col_px = _COLUMN_DX_TOL_NORM * run2_med_h
+    rows: list[set[str]] = []
+    for row_cy, members in _group_tokens_by_row(run2_tokens, run2_med_h):
+        if abs(row_cy - ty2) <= band_px:
+            continue
+        if any(
+            abs(run2_tokens[m].cx - (tx2 + ct.dx_norm * run2_med_h)) <= col_px
+            and _same_column_cell(ct.norm_text, run2_tokens[m].norm_text)
+            for ct in own_row
+            for m in members
+        ):
+            rows.append({run2_tokens[m].norm_text for m in members})
+    return rows
+
+
 def _classify_row_instance_tokens(
     constellation: TargetConstellation,
     run2_look_alike_rows: Sequence[set[str]] = (),
-) -> tuple[set[int], set[int]]:
+    run2_sibling_rows: Sequence[set[str]] = (),
+) -> tuple[set[int], set[int], bool]:
     """Split constellation tokens into instance data and own-row identity.
 
-    Returns ``(instance_ids, own_row_identity)``: indices that are never
-    static (value-shaped tokens off the target row and non-constant cells of
-    look-alike rows), and indices of the target row's own distinguishing cells
-    when the target has look-alike rows in either run (or is a row-band
-    target with no field label on its own row).
+    Returns ``(instance_ids, own_row_identity, repeated_rows)``: indices that
+    are never static (value-shaped tokens off the target row and non-constant
+    cells of repeated rows), indices of the target row's own distinguishing
+    cells, and whether the target sits among repeated rows in either run.
+
+    Repeated rows are look-alike rows (holding every ``label`` token) and
+    sibling rows (sharing a same-kind cell in one of the target row's
+    columns).  Among repeated rows the identity is every own-row cell that is
+    not constant across them, plus every value-shaped own-row cell; without
+    repeated rows a row-band target with no field label on its own row uses
+    its whole row.
     """
     tokens = constellation.tokens
     instance_ids: set[int] = set()
@@ -405,30 +466,49 @@ def _classify_row_instance_tokens(
             rows.append((ct.dy_norm, [idx]))
 
     label_norms = set(_tokenize_structural_words(constellation.label or ""))
-    look_alike_rows = [
-        members
-        for _row_dy, members in rows
-        if label_norms and label_norms.issubset({tokens[m].norm_text for m in members})
-    ]
     own_row_ids = {idx for idx, ct in enumerate(tokens) if _own_row(ct)}
 
-    if look_alike_rows or run2_look_alike_rows:
-        # Cells present in every look-alike row and in the target's own row
+    def _repeats_target_row(members: list[int]) -> bool:
+        if label_norms and label_norms.issubset({tokens[m].norm_text for m in members}):
+            return True
+        return any(
+            abs(tokens[m].dx_norm - tokens[o].dx_norm) <= _COLUMN_DX_TOL_NORM
+            and _same_column_cell(tokens[o].norm_text, tokens[m].norm_text)
+            for o in own_row_ids
+            for m in members
+        )
+
+    repeated_rows = [
+        members for _row_dy, members in rows if _repeats_target_row(members)
+    ]
+    run2_repeated = [*run2_look_alike_rows, *run2_sibling_rows]
+
+    if repeated_rows or run2_repeated:
+        # Cells present in every repeated row and in the target's own row
         # (whose copy of the label sits inside the target region) are column
         # chrome such as a status or the button text itself.  Capture may have
-        # dropped the sibling rows, so Run 2's look-alike rows count too.
+        # dropped the sibling rows, so Run 2's repeated rows count too.
         constant = {tokens[i].norm_text for i in own_row_ids} | label_norms
-        for members in look_alike_rows:
+        for members in repeated_rows:
             constant &= {tokens[m].norm_text for m in members}
-        for norms in run2_look_alike_rows:
+        for norms in run2_repeated:
             constant &= norms
-        for members in look_alike_rows:
+        for members in repeated_rows:
             for m in members:
                 if tokens[m].norm_text not in constant:
                     instance_ids.add(m)
-        return instance_ids, {
-            i for i in own_row_ids if tokens[i].norm_text not in constant
-        }
+        # The other cells, and any date or ID, tell this row from its
+        # siblings whether or not the target has a readable label.
+        return (
+            instance_ids,
+            {
+                i
+                for i in own_row_ids
+                if tokens[i].norm_text not in constant
+                or _is_value_cell(tokens[i].norm_text)
+            },
+            True,
+        )
     # A row-band target without its own field label on the row is located by
     # its row's cells (capture may already have dropped the sibling rows).  A
     # labeled form field is located by that label, so its row needs no
@@ -436,8 +516,8 @@ def _classify_row_instance_tokens(
     if constellation.row_band_mode and not any(
         tokens[i].is_immediate_label for i in own_row_ids
     ):
-        return instance_ids, set(own_row_ids)
-    return instance_ids, set()
+        return instance_ids, set(own_row_ids), False
+    return instance_ids, set(), False
 
 
 def prune_coincidences_from_two_runs(
@@ -460,12 +540,18 @@ def prune_coincidences_from_two_runs(
     Two runs cannot separate a static token from a coincidence when rows shift
     (another record's row can land at the recorded offset), so two classes are
     pruned whatever Run 2 shows: value-shaped tokens (dates, times, IDs,
-    counts) off the target's row, and cells of look-alike rows (rows holding
-    another copy of the target ``label``) that are not constant across all of
-    those rows. When the target sits in such a row (or is a row-band target
-    with no field label on its own row), its own row's cells are its identity:
-    they must match Run 2's target row, otherwise the constellation is
-    returned unchanged with ``skipped_reason="row_identity_changed"``.
+    counts) off the target's row, and cells of repeated rows that are not
+    constant across all of those rows. Repeated rows are rows holding another
+    copy of the target ``label`` or, label or not, a same-kind cell in one of
+    the target row's columns (an icon-only row action has these too). When
+    the target sits among repeated rows (or is a row-band target with no
+    field label on its own row), its own row's distinguishing cells (its
+    non-constant cells and any date or ID) are its identity: they must match
+    Run 2's target row, otherwise the constellation is returned unchanged
+    with ``skipped_reason="row_identity_changed"``. Among repeated rows with
+    no distinguishing own-row cell the result would be position-only, so the
+    constellation is returned unchanged with
+    ``skipped_reason="no_row_identity"``.
 
     If Run 2 produces too few surviving tokens (for example, due to empty OCR
     or misaligned screens), the original constellation is returned unchanged
@@ -555,7 +641,7 @@ def prune_coincidences_from_two_runs(
             skipped_reason=reason,
         )
 
-    instance_ids, own_row_identity = _classify_row_instance_tokens(
+    instance_ids, own_row_identity, repeated_rows = _classify_row_instance_tokens(
         constellation,
         _run2_look_alike_rows(
             set(_tokenize_structural_words(constellation.label or "")),
@@ -565,7 +651,20 @@ def prune_coincidences_from_two_runs(
             ty2,
             target_region_run2,
         ),
+        _run2_sibling_rows(
+            [ct for ct in run1_tokens if abs(ct.dy_norm) <= _ROW_BAND_DY_NORM],
+            run2_tokens,
+            run2_med_h,
+            tx2,
+            ty2,
+        ),
     )
+
+    # Among repeated rows only the target row's own distinguishing cells say
+    # which row the step means.  With none, any pruned constellation is
+    # position-only (headers and shared column chrome), so refuse.
+    if repeated_rows and not own_row_identity:
+        return _unchanged("no_row_identity")
 
     # A row-action target is told apart from its look-alike rows by its own
     # row's cells.  If those changed between runs (a different record), the

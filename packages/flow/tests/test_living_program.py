@@ -1204,3 +1204,120 @@ def test_shifted_rows_same_patient_prunes_other_rows_and_keeps_own_row() -> None
         _locate_delete(report.constellation, _patient_table([_BYRON, _HOPPER, _TURING]))
         is None
     )
+
+
+def _icon_patient_table(rows: Sequence[tuple[str, str]]) -> list[_ProbeLine]:
+    """Grok's #2761 probe: the same table with an icon-only row action."""
+    return [
+        line for line in _patient_table(rows) if line.text not in {"Delete", "Action"}
+    ]
+
+
+def _capture_icon_row_action(exclude_dynamic_tokens: bool):
+    recorded = _icon_patient_table([_ADA, _BYRON, _HOPPER])
+    return capture_constellation(
+        b"run1",
+        _delete_button(0),
+        label=None,
+        intent="delete",
+        exclude_dynamic_tokens=exclude_dynamic_tokens,
+        ocr_fn=lambda _png: recorded,
+    )
+
+
+@pytest.mark.parametrize("exclude_dynamic_tokens", [False, True])
+@pytest.mark.parametrize(
+    ("run2_rows", "run2_target_row"),
+    [
+        ([_CURIE, _TURING, _BYRON, _HOPPER], 1),
+        ([_TURING, _ADA, _BYRON, _HOPPER], 0),
+        ([_BYRON, _HOPPER, _TURING], 2),
+    ],
+)
+def test_icon_only_row_action_keeps_row_identity_when_rows_shift(
+    exclude_dynamic_tokens: bool,
+    run2_rows: list[tuple[str, str]],
+    run2_target_row: int,
+) -> None:
+    constellation = _capture_icon_row_action(exclude_dynamic_tokens)
+    report = prune_coincidences_from_two_runs(
+        constellation,
+        _as_words(_icon_patient_table(run2_rows)),
+        target_region_run2=_delete_button(run2_target_row),
+    )
+    # Run 2 acted on another patient's row: the shared Active cell and the
+    # headers alone would click row 0 for anyone, so refuse.
+    assert report.pruning_applied is False
+    assert report.skipped_reason == "row_identity_changed"
+    assert report.constellation == constellation
+
+    hit = _locate_delete(
+        report.constellation, _icon_patient_table([_BYRON, _ADA, _HOPPER])
+    )
+    assert hit is not None
+    assert _point_in_box(hit.point, _delete_button(1))
+    assert not _point_in_box(hit.point, _delete_button(0))
+    assert (
+        _locate_delete(
+            report.constellation, _icon_patient_table([_BYRON, _HOPPER, _TURING])
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("exclude_dynamic_tokens", [False, True])
+def test_icon_only_row_action_same_patient_prunes_and_keeps_own_row(
+    exclude_dynamic_tokens: bool,
+) -> None:
+    constellation = _capture_icon_row_action(exclude_dynamic_tokens)
+    report = prune_coincidences_from_two_runs(
+        constellation,
+        _as_words(_icon_patient_table([_CURIE, _ADA, _BYRON, _HOPPER])),
+        target_region_run2=_delete_button(1),
+    )
+    assert report.pruning_applied is True
+    kept = {t.norm_text for t in report.kept_tokens}
+    assert {"ada", "lovelace", "1961-03-14"}.issubset(kept)
+    assert not {"1960-01-01", "1967-11-07", "byron", "hopper"} & kept
+
+    # Ada moved to row 1: click row 1, never row 0.
+    hit = _locate_delete(
+        report.constellation, _icon_patient_table([_BYRON, _ADA, _HOPPER])
+    )
+    assert hit is not None
+    assert _point_in_box(hit.point, _delete_button(1))
+    # Ada absent: abstain.
+    assert (
+        _locate_delete(
+            report.constellation, _icon_patient_table([_BYRON, _HOPPER, _TURING])
+        )
+        is None
+    )
+
+
+def test_repeated_rows_without_distinguishing_cell_refuse_pruning() -> None:
+    def table(rows: int) -> list[_ProbeLine]:
+        lines = [_ProbeLine("Status", (360, 80, 60, 18))]
+        for idx in range(rows):
+            lines.append(_ProbeLine("Active", (360, 120 + idx * _ROW_PITCH, 60, 18)))
+        return lines
+
+    recorded = table(3)
+    constellation = capture_constellation(
+        b"run1",
+        _delete_button(0),
+        label=None,
+        intent="delete",
+        exclude_dynamic_tokens=True,
+        ocr_fn=lambda _png: recorded,
+    )
+    report = prune_coincidences_from_two_runs(
+        constellation,
+        _as_words(table(4)),
+        target_region_run2=_delete_button(1),
+    )
+    # Every row reads "Active": nothing on the target row says which one the
+    # step means, so a pruned constellation could only match by position.
+    assert report.pruning_applied is False
+    assert report.skipped_reason == "no_row_identity"
+    assert report.constellation == constellation
