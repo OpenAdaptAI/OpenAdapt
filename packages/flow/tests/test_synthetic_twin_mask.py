@@ -853,6 +853,33 @@ def test_date_split_across_boxes_is_masked() -> None:
 
 
 @pytest.mark.parametrize(
+    "spec",
+    [
+        [("DOB04/14/1988", (10, 10, 160, 20))],
+        [("04141988", (10, 10, 120, 20))],
+        [("04 / 14 / 1988", (10, 10, 160, 20))],
+        [("04/14/", (10, 10, 70, 20)), ("1988", (85, 10, 50, 20))],
+    ],
+)
+def test_dates_without_word_boundaries_are_masked(
+    spec: list[tuple[str, tuple[int, int, int, int]]],
+) -> None:
+    projector = SyntheticTwinProjector(_DOB_DOSSIER, seed=42)
+    boxes = [OcrTextBox(text, region) for text, region in spec]
+    raw_png = _screen_with_text(spec)
+    masked_png, report = mask_screenshot_png(raw_png, boxes, projector)
+    assert report.masked_box_count == len(spec)
+    assert report.raw_dossier_leaks == 0
+    for _text, region in spec:
+        assert _region_pixels(raw_png, region) != _region_pixels(masked_png, region)
+
+    # Left unrepainted, the same boxes are reported as a leak.
+    bare = [OcrTextBox(text, (x, y, 0, h)) for text, (x, y, _w, h) in spec]
+    _png, unrepainted = mask_screenshot_png(_make_png(400, 120), bare, projector)
+    assert unrepainted.leaked_keys == ("dob",)
+
+
+@pytest.mark.parametrize(
     ("name", "text"),
     [
         ("Mary O'Brien", "OBRIEN"),
@@ -993,6 +1020,44 @@ def test_healed_anchor_misses_when_the_row_is_not_unique() -> None:
     assert grounder.record_verified_anchor(screen, intent, verified)
 
     assert grounder.locate(screen, intent) is None
+    assert len(client.bodies) == 1
+    assert cache.fingerprint_rejects == 1
+
+
+def _patient_cards(cards: list[tuple[str, str]]) -> bytes:
+    """Two-line ``(name, button)`` cards: the name 28 px above the button."""
+    img = Image.new("RGB", (800, 240), (245, 247, 250))
+    draw = ImageDraw.Draw(img)
+    font = ImageFont.load_default()
+    for i, (name, button) in enumerate(cards):
+        cy = 70 + 110 * i
+        draw.text((40, cy - 28 - 6), name, fill=(20, 20, 20), font=font)
+        draw.rectangle(
+            (_OPEN_X - 36, cy - 12, _OPEN_X + 36, cy + 12), outline=(20, 20, 20)
+        )
+        draw.text((_OPEN_X - 14, cy - 6), button, fill=(20, 20, 20), font=font)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_healed_anchor_misses_when_the_card_above_the_button_changes() -> None:
+    """The button's row is unique; only the name line 28 px above identifies it."""
+    intent = "open the chart for Ada Lovelace"
+    recorded = _patient_cards([(_ADA, "Open"), (_GRACE, "Resume")])
+    cache = HealedAnchorCache()
+    grounder, client = _list_grounder(cache)
+    verified = GrounderMatch(
+        point=(_OPEN_X, 70), region=(_OPEN_X - 36, 58, 72, 24), confidence=0.95
+    )
+    assert grounder.record_verified_anchor(recorded, intent, verified)
+
+    assert grounder.locate(recorded, intent) == verified
+    assert grounder.stats.http_calls == 0
+
+    # Ada's card now shows Byron; the button and its row are unchanged.
+    replaced = _patient_cards([(_BYRON, "Open"), (_GRACE, "Resume")])
+    assert grounder.locate(replaced, intent) is None
     assert len(client.bodies) == 1
     assert cache.fingerprint_rejects == 1
 

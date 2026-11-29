@@ -10,14 +10,16 @@ When a :class:`HealedAnchorCache` is attached, unverified VLM predictions are
 not cached automatically by default. Callers commit a grounded target via
 :meth:`ZdrVlmGrounder.record_verified_anchor` after post-action verification
 succeeds so subsequent runs reuse the healed anchor with zero HTTP calls. Each
-cached anchor carries two grayscale fingerprints of the verification screen: a
-crop around the verified point (the control) and the full-width row band
+cached anchor carries three grayscale fingerprints of the verification screen:
+a crop around the verified point (the control), the full-width row band
 through it (the record the control belongs to, e.g. the patient's name and ID
-cells in a list row). A later lookup is a hit only when both still match at the
-cached point and no other row on the current screen shows the same control
-with the same band, so an anchor is never replayed onto a different screen,
-onto another record's row after the rows reorder, or onto a row whose record
-is gone.
+cells in a list row), and a taller full-width card band around it (a record
+laid out over several lines, e.g. a name above its ``Open`` button). A later
+lookup is a hit only when all three still match at the cached point and no
+other row on the current screen shows the same control with the same row
+band, so an anchor is never replayed onto a different screen, onto another
+record's row or card after the rows reorder, or onto a row whose record is
+gone.
 """
 
 from __future__ import annotations
@@ -75,6 +77,11 @@ _FINGERPRINT_MIN_STDDEV = 4.0
 # ``_FINGERPRINT_INK_DELTA``): it identifies the record, and two records can
 # differ by one glyph (``MRN-1006`` and ``MRN-1008``). A changed band falls
 # through to the VLM.
+# The card band spans the full screen width at +/- this many pixels around the
+# point, so a record drawn over two or three lines (a name ~28 px above its
+# button) is part of the fingerprint. It too must match exactly outside the
+# control's crop.
+_CARD_HALF_H = 48
 _JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL | re.IGNORECASE)
 
 _ZDR_PROMPT = (
@@ -191,6 +198,13 @@ def _band_box(
     return (0, crop[1], dims[0], crop[3])
 
 
+def _card_box(dims: tuple[int, int], point: Point) -> tuple[int, int, int, int]:
+    """The full-width card band around ``point``, clipped to ``dims``."""
+    w, h = dims
+    py = int(point[1])
+    return (0, max(0, py - _CARD_HALF_H), w, min(h, py + _CARD_HALF_H))
+
+
 def _gray_stddev(gray: bytes) -> float:
     if not gray:
         return 0.0
@@ -253,6 +267,30 @@ def _band_matches(want: Any, got: Any, crop_x: tuple[int, int]) -> bool:
         if x1 > x0 and changed.crop((x0, 0, x1, h)).getbbox() is not None:
             return False
     return True
+
+
+def _card_matches(
+    want: Any,
+    got: Any,
+    card_box: tuple[int, int, int, int],
+    crop_box: tuple[int, int, int, int],
+) -> bool:
+    """Whether a card band matches exactly everywhere but the control's crop."""
+    from PIL import ImageChops
+
+    if want.size != got.size:
+        return False
+    changed = ImageChops.difference(want, got).point(_CHANGED_LUT)
+    changed.paste(
+        0,
+        (
+            crop_box[0] - card_box[0],
+            crop_box[1] - card_box[1],
+            crop_box[2] - card_box[0],
+            crop_box[3] - card_box[1],
+        ),
+    )
+    return changed.getbbox() is None
 
 
 def _target_matches(
@@ -379,11 +417,12 @@ class HealedAnchorCache:
     Once a shifted target is grounded by the VLM and verified, subsequent runs
     with the same ``(intent, ocr_text, width, height)`` reuse the cached
     :class:`GrounderMatch` locally at zero API cost, but only when, on the
-    current screen, the grayscale crop around the cached point and the
-    full-width row band through it both still match what was recorded at
-    verification time, and no other row shows the same crop and band. A
-    reordered list or a missing record therefore misses and falls through to
-    the VLM. Entries without both fingerprints (older cache files) never hit.
+    current screen, the grayscale crop around the cached point, the full-width
+    row band through it and the taller card band around it all still match
+    what was recorded at verification time, and no other row shows the same
+    crop and row band. A reordered list, a changed card, or a missing record
+    therefore misses and falls through to the VLM. Entries without all three
+    fingerprints (older cache files) never hit.
 
     The cache file stores those grayscale pixels, and a row band usually holds
     the record's identifying cells, so treat the file as PHI: keep it on the
@@ -441,6 +480,7 @@ class HealedAnchorCache:
             fingerprint = entry["fingerprint"]
             want_box = tuple(int(v) for v in fingerprint["box"])
             want_band_box = tuple(int(v) for v in fingerprint["band"]["box"])
+            want_card_box = tuple(int(v) for v in fingerprint["card"]["box"])
             screen = _gray_screen(screen_png)
             box = _crop_box(screen.size, point)
             want_crop = Image.frombytes(
@@ -456,10 +496,21 @@ class HealedAnchorCache:
                 ),
                 base64.standard_b64decode(fingerprint["band"]["gray"]),
             )
+            want_card = Image.frombytes(
+                "L",
+                (
+                    want_card_box[2] - want_card_box[0],
+                    want_card_box[3] - want_card_box[1],
+                ),
+                base64.standard_b64decode(fingerprint["card"]["gray"]),
+            )
+            card_box = _card_box(screen.size, point)
             matched = (
                 box == want_box
                 and want_band_box == _band_box(screen.size, box)
+                and want_card_box == card_box
                 and _target_matches(screen, box, want_crop, want_band)
+                and _card_matches(want_card, screen.crop(card_box), card_box, box)
                 and not _other_row_matches(screen, box, want_crop, want_band)
             )
             match = GrounderMatch(
@@ -491,9 +542,10 @@ class HealedAnchorCache:
     ) -> bool:
         """Store ``match`` with fingerprints of ``screen_png`` at its point.
 
-        The fingerprints are the crop around the point and the full-width row
-        band through it. Returns ``False`` without storing when the crop is
-        featureless (a blank area would re-match any other blank area).
+        The fingerprints are the crop around the point, the full-width row
+        band through it and the full-width card band around it. Returns
+        ``False`` without storing when the crop is featureless (a blank area
+        would re-match any other blank area).
         """
         screen = _gray_screen(screen_png)
         box = _crop_box(screen.size, match.point)
@@ -502,6 +554,8 @@ class HealedAnchorCache:
             return False
         band_box = _band_box(screen.size, box)
         band = screen.crop(band_box).tobytes()
+        card_box = _card_box(screen.size, match.point)
+        card = screen.crop(card_box).tobytes()
         key = self.make_key(intent, ocr_text, screen.size)
         record = {
             "point": list(match.point),
@@ -513,6 +567,10 @@ class HealedAnchorCache:
                 "band": {
                     "box": list(band_box),
                     "gray": base64.standard_b64encode(band).decode("ascii"),
+                },
+                "card": {
+                    "box": list(card_box),
+                    "gray": base64.standard_b64encode(card).decode("ascii"),
                 },
             },
         }

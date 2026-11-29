@@ -1,8 +1,8 @@
 """Find calendar dates in text in every common display form.
 
 One date has many renderings: ``1988-04-14``, ``04/14/1988``, ``4/14/88``,
-``14.04.1988``, ``Apr 14, 1988``, ``14-Apr-1988``, ``April 14th 1988``,
-``1988 Apr 14``. :func:`find_dates` returns each date-shaped span in a text
+``14.04.1988``, ``04 / 14 / 1988``, ``Apr 14, 1988``, ``14-Apr-1988``,
+``April 14th 1988``, ``1988 Apr 14``. :func:`find_dates` returns each date-shaped span in a text
 with every ``(year, month, day)`` reading it can have (a numeric date with the
 year last may be month-first or day-first), and the role of each field so a
 twin can be rendered in the same layout. The PHI masker and its leak audit
@@ -58,9 +58,11 @@ _YEAR_FIRST_RE = re.compile(
     rf"(?<!\w)(?P<y>\d{{4}}){_SEP}(?P<mon>{_MON}){_SEP}(?P<d>\d{{1,2}}){_ORD}(?!\w)",
     re.IGNORECASE,
 )
+# A numeric separator may carry one space on either side (``04 / 14 / 1988``);
+# both separators of a date are written the same way.
 _NUMERIC_RE = re.compile(
-    r"(?<![\w./-])(?P<a>\d{1,4})(?P<sep>[./ -])(?P<b>\d{1,2})(?P=sep)(?P<c>\d{1,4})"
-    r"(?![\w]|[./-]\d)"
+    r"(?<![\w./-])(?P<a>\d{1,4})(?P<sep> ?[./-] ?| )(?P<b>\d{1,2})(?P=sep)"
+    r"(?P<c>\d{1,4})(?![\w]|[./-]\d)"
 )
 
 Reading = tuple[int, int, int]  # (year, month, day); a 2-digit year stays < 100
@@ -183,6 +185,24 @@ def parse_date(value: str) -> frozenset[Reading]:
     if len(spans) == 1 and spans[0].start == 0 and spans[0].end == len(stripped):
         return spans[0].readings
     return frozenset()
+
+
+def digit_renderings(reading: Reading) -> frozenset[str]:
+    """Digit sequences of ``reading`` in every numeric layout with a 4-digit year.
+
+    ``(1988, 4, 14)`` gives ``04141988``, ``14041988``, ``19880414`` and their
+    unpadded forms (``4141988``). A date written without separators
+    (``04141988``), glued to a label (``DOB04/14/1988``) or split across OCR
+    boxes (``04/14/`` | ``1988``) still holds one of them among its digits.
+    Empty for a 2-digit year, whose short sequences would match too much.
+    """
+    year, month, day = reading
+    if year < 1000:
+        return frozenset()
+    out: set[str] = set()
+    for m, d in ((f"{month:02d}", f"{day:02d}"), (str(month), str(day))):
+        out.update((f"{m}{d}{year}", f"{d}{m}{year}", f"{year}{m}{d}"))
+    return frozenset(out)
 
 
 def same_date(a: Reading, b: Reading) -> bool:

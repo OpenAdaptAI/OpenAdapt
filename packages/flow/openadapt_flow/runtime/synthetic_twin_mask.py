@@ -32,6 +32,7 @@ from typing import Any, Mapping, Optional, Sequence
 from openadapt_flow.ir import Region
 from openadapt_flow.runtime.phi_dates import (
     Reading,
+    digit_renderings,
     find_dates,
     find_month_names,
     month_like,
@@ -483,9 +484,13 @@ def _needles_for(key: str, value: str, category: str) -> _DossierNeedles:
         digits.update(
             run for run in _DIGIT_RUN_RE.findall(value) if len(run) >= _MIN_DIGIT_NEEDLE
         )
-    return _DossierNeedles(
-        key=key, alpha=alpha, digits=frozenset(digits), dates=parse_date(value)
-    )
+    # A date's numeric renderings are digit needles too, so one with no clean
+    # word boundary (``DOB04/14/1988``, ``04141988``) or split across boxes
+    # (``04/14/`` | ``1988``) is matched like an ID's digit sequence.
+    dates = parse_date(value)
+    for reading in dates:
+        digits.update(digit_renderings(reading))
+    return _DossierNeedles(key=key, alpha=alpha, digits=frozenset(digits), dates=dates)
 
 
 class SyntheticTwinProjector:
@@ -642,7 +647,8 @@ class SyntheticTwinProjector:
         - a date appears in any rendering :func:`find_dates` reads as the same
           day (``Apr 14, 1988``, ``14.04.1988``, ``4/14/88`` for ``1988-04-14``);
         - its digit sequence appears among the digits of ``text`` regardless of
-          separators or prefixes (``Chart # 448812`` for ``MRN-448812``).
+          separators or prefixes (``Chart # 448812`` for ``MRN-448812``,
+          ``DOB04/14/1988`` or ``04141988`` for ``1988-04-14``).
         """
         if not text or not self._needles:
             return []
