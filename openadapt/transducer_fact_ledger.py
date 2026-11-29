@@ -1,0 +1,886 @@
+"""Monotone fact ledger, form-commit latch and modality check for ``SimplexTransducer``.
+
+* ``MonotoneFactLedger`` keeps the atomic facts a verification has proven, one
+  view at a time. A fact proven on one view stays proven while the agent visits
+  another, so a check that needs two views never ping-pongs between them. A
+  later state-changing action clears the facts it can invalidate. The ledger
+  also remembers whether the last commit was verified with no state change
+  since, so a second DONE cannot downgrade that commit.
+* ``FormCommitLatch`` remembers a submit once a later observation shows the
+  screen changed. Submitting the same (or near-identical) text on the same
+  control again is caught before it runs.
+* ``is_non_gui_modality`` says when an observation positively comes from a
+  tool, shell or API surface with no screen, so GUI-only nudges stay quiet.
+
+Nothing here names an application. Facts, controls and channels are whatever
+the observation and the task carry.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import threading
+from collections.abc import Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from openadapt.transducer_shell_and_egress import ImmutableOracleGuard
+from openadapt.transducer_v3_runtime import observation_state_prefix
+
+if TYPE_CHECKING:  # pragma: no cover
+    from openadapt.simplex_transducer import (
+        EpisodeState,
+        SimplexTransducer,
+        TransducerReceipt,
+    )
+
+__all__ = [
+    "FactLedgerHooks",
+    "FormCommitLatch",
+    "LatchedSubmit",
+    "LedgerFact",
+    "MonotoneFactLedger",
+    "VerifiedCommit",
+    "fact_descriptions",
+    "frame_digest",
+    "is_non_gui_modality",
+    "observed_facts",
+    "required_fact_ids",
+    "submit_control_key",
+    "submit_text",
+]
+
+_GUI_CHANNELS: tuple[str, ...] = (
+    "screenshot",
+    "screenshot_path",
+    "screenshot_bytes",
+    "pixels",
+    "image",
+    "accessibility_tree",
+    "a11y_tree",
+    "ax_tree",
+    "dom",
+    "dom_html",
+    "dom_elements",
+    "dom_state_hash",
+    "url",
+    "window_title",
+)
+_NON_GUI_CHANNELS: tuple[str, ...] = (
+    "stdout",
+    "stderr",
+    "terminal_output",
+    "cli_output",
+    "tool_output",
+    "tool_result",
+    "tool_results",
+    "api_response",
+)
+_GUI_MODALITIES: frozenset[str] = frozenset(
+    {"gui", "web", "browser", "desktop", "screen", "vision", "pixels"}
+)
+_NON_GUI_MODALITIES: frozenset[str] = frozenset(
+    {"cli", "shell", "terminal", "api", "tool", "tools", "text", "headless"}
+)
+_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+_LATCH_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "as",
+        "at",
+        "by",
+        "for",
+        "in",
+        "is",
+        "of",
+        "on",
+        "or",
+        "the",
+        "to",
+        "with",
+    }
+)
+
+
+def _get(obj: Any, name: str, default: Any = None) -> Any:
+    if obj is None:
+        return default
+    if isinstance(obj, Mapping):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+def _has_value(value: Any) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, (str, bytes, Mapping, list, tuple, set)):
+        return len(value) > 0
+    return True
+
+
+def _channel_present(observation: Any, names: Iterable[str]) -> bool:
+    raw = _get(observation, "raw_observation")
+    for name in names:
+        if _has_value(_get(observation, name)):
+            return True
+        if isinstance(raw, Mapping) and _has_value(raw.get(name)):
+            return True
+    return False
+
+
+def is_non_gui_modality(observation: Any) -> bool:
+    """True when the observation is positively a non-screen (tool/CLI/API) one.
+
+    An explicit ``modality`` field decides first. Otherwise the observation
+    must carry no DOM, accessibility tree, screenshot or pixels **and** carry a
+    tool, shell or API output channel. An observation with no channel at all
+    is unknown, not non-GUI, so supervision stays on for it. A ``url`` counts
+    as a screen, so an API observation that carries its endpoint URL needs an
+    explicit ``modality`` to be treated as non-GUI.
+    """
+    if observation is None:
+        return False
+    raw = _get(observation, "raw_observation")
+    modality = _get(observation, "modality")
+    if modality is None and isinstance(raw, Mapping):
+        modality = raw.get("modality")
+    if modality is not None:
+        label = str(getattr(modality, "value", modality)).strip().lower()
+        if label in _NON_GUI_MODALITIES:
+            return True
+        if label in _GUI_MODALITIES:
+            return False
+    if _channel_present(observation, _GUI_CHANNELS):
+        return False
+    return _channel_present(observation, _NON_GUI_CHANNELS)
+
+
+def frame_digest(observation: Any) -> str:
+    """Screen identity: URL path plus a hash of the DOM, tree or pixels.
+
+    Uses ``observation_state_prefix`` when it has a DOM hash; otherwise hashes
+    the accessibility tree, window title or screenshot. Only the path when no
+    content is present, and empty when the observation carries neither.
+    """
+    prefix = observation_state_prefix(observation)
+    if "#" in prefix:
+        return prefix
+    raw = _get(observation, "raw_observation")
+    for name in ("state_hash", "accessibility_tree", "a11y_tree", "screenshot"):
+        value = _get(observation, name)
+        if not _has_value(value) and isinstance(raw, Mapping):
+            value = raw.get(name)
+        if not _has_value(value):
+            continue
+        if isinstance(value, bytes):
+            blob = value
+        elif isinstance(value, str):
+            blob = value.encode()
+        else:
+            blob = json.dumps(value, sort_keys=True, default=str).encode()
+        title = str(_get(observation, "window_title", "") or "")
+        blob = title.encode() + b"\x1f" + blob
+        return f"{prefix}#{hashlib.sha256(blob).hexdigest()[:12]}"
+    return prefix
+
+
+@dataclass(frozen=True)
+class LedgerFact:
+    """One atomic predicate proven true on one observed view."""
+
+    predicate_id: str
+    description: str
+    verified_step: int
+    frame_digest: str
+    invalidated_on_mutation: bool = True
+
+
+@dataclass(frozen=True)
+class VerifiedCommit:
+    """The last commit an oracle verified, and how strongly."""
+
+    commit_index: int
+    verified_step: int
+    tier: int
+    sequence: int
+
+
+@dataclass
+class MonotoneFactLedger:
+    """Facts proven across views, cleared only by a later state-changing action."""
+
+    _facts: dict[str, LedgerFact] = field(default_factory=dict)
+    _verified_commit: VerifiedCommit | None = None
+    _last_mutation_commit: int | None = None
+    _last_mutation_step: int | None = None
+    _mutation_digest: str = ""
+    _requested: frozenset[str] | None = None
+    _sequence: int = 0
+    _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
+
+    def _tick(self) -> int:
+        self._sequence += 1
+        return self._sequence
+
+    def record_fact(
+        self,
+        predicate_id: str,
+        description: str,
+        step_index: int,
+        frame_digest: str,
+        *,
+        invalidated_on_mutation: bool = True,
+    ) -> bool:
+        """Lock ``predicate_id`` TRUE; refuse proof read off the mutating screen.
+
+        Returns whether the fact is now held. A fact whose content-hashed
+        ``frame_digest`` equals the screen the last state-changing action ran
+        on is refused: that screen is where the change was made, not a view of
+        its result. A path-only digest cannot tell two screens apart, so it is
+        not refused.
+        """
+        key = str(predicate_id).strip()
+        if not key:
+            return False
+        with self._lock:
+            digest = str(frame_digest or "")
+            if "#" in digest and digest == self._mutation_digest:
+                return False
+            if key not in self._facts:
+                self._facts[key] = LedgerFact(
+                    predicate_id=key,
+                    description=str(description or key),
+                    verified_step=int(step_index),
+                    frame_digest=digest,
+                    invalidated_on_mutation=invalidated_on_mutation,
+                )
+            self._tick()
+            return True
+
+    def invalidate_on_mutation(
+        self,
+        step_index: int,
+        *,
+        commit_index: int | None = None,
+        frame_digest: str = "",
+    ) -> list[str]:
+        """Clear every fact a state-changing action at ``step_index`` can invalidate.
+
+        Also drops the verified-commit memory: a new change has not been checked.
+        Returns the predicate ids cleared.
+        """
+        with self._lock:
+            cleared = [
+                pid for pid, fact in self._facts.items() if fact.invalidated_on_mutation
+            ]
+            for pid in cleared:
+                del self._facts[pid]
+            self._verified_commit = None
+            self._requested = None
+            self._last_mutation_step = int(step_index)
+            if commit_index is not None:
+                self._last_mutation_commit = int(commit_index)
+            self._mutation_digest = str(frame_digest or "")
+            self._tick()
+            return cleared
+
+    def proven(self, predicate_id: str) -> LedgerFact | None:
+        with self._lock:
+            return self._facts.get(str(predicate_id).strip())
+
+    def proven_ids(self) -> list[str]:
+        with self._lock:
+            return sorted(self._facts)
+
+    def unproven_facts(self, required_ids: Iterable[str]) -> list[str]:
+        """The required predicates not yet proven, in the order given."""
+        with self._lock:
+            out: list[str] = []
+            for pid in required_ids:
+                key = str(pid).strip()
+                if key and key not in self._facts and key not in out:
+                    out.append(key)
+            return out
+
+    def request_unproven(self, required_ids: Iterable[str]) -> list[str]:
+        """Unproven predicates worth asking for now; empty when asking again is a loop.
+
+        The first request, and any request after more facts were proven, names
+        the remaining predicates. Asking for the same set twice in a row means
+        the last view proved nothing new, so it returns nothing.
+        """
+        with self._lock:
+            missing = self.unproven_facts(required_ids)
+            wanted = frozenset(missing)
+            if not missing:
+                return []
+            if self._requested is not None and wanted >= self._requested:
+                return []
+            self._requested = wanted
+            return missing
+
+    def record_commit_verified(
+        self, commit_index: int, step_index: int, *, tier: int
+    ) -> bool:
+        """Remember that ``commit_index`` was verified, if it is the latest change."""
+        idx = int(commit_index)
+        with self._lock:
+            if self._last_mutation_commit is not None and idx < (
+                self._last_mutation_commit
+            ):
+                return False
+            prior = self._verified_commit
+            if prior is not None and prior.commit_index == idx and prior.tier > tier:
+                tier = prior.tier
+            self._verified_commit = VerifiedCommit(
+                commit_index=idx,
+                verified_step=int(step_index),
+                tier=int(tier),
+                sequence=self._tick(),
+            )
+            return True
+
+    def verified_commit(self) -> VerifiedCommit | None:
+        with self._lock:
+            return self._verified_commit
+
+    def has_verified_commit_without_subsequent_mutation(self) -> bool:
+        """True when the last commit was verified and nothing changed state since."""
+        with self._lock:
+            return self._verified_commit is not None
+
+
+def _semantic_tokens(text: str) -> frozenset[str]:
+    return frozenset(
+        tok
+        for tok in (t.lower() for t in _TOKEN_RE.findall(text or ""))
+        if tok not in _LATCH_STOPWORDS
+    )
+
+
+def _token_hash(tokens: frozenset[str]) -> str:
+    return hashlib.sha256("\x1f".join(sorted(tokens)).encode()).hexdigest()[:16]
+
+
+def submit_control_key(action: Any) -> str:
+    """Stable identity of the control a submit acts on, without screen state."""
+    raw = _get(action, "raw_action")
+    raw = raw if isinstance(raw, Mapping) else {}
+    for name in ("target_node_id", "selector", "target_name", "control", "field"):
+        value = _get(action, name) or raw.get(name)
+        if _has_value(value):
+            role = _get(action, "target_role") or raw.get("target_role") or ""
+            return f"{name}={value}|role={role}".lower()
+    kind = _get(action, "type", "")
+    kind = getattr(kind, "value", kind)
+    return f"type={kind}".lower()
+
+
+def submit_text(action: Any, dirty_fields: Mapping[str, Any] | None = None) -> str:
+    """The content a submit carries: its own text plus fields typed since the last commit."""
+    raw = _get(action, "raw_action")
+    raw = raw if isinstance(raw, Mapping) else {}
+    parts: list[str] = []
+    for name in ("text", "value", "answer"):
+        value = _get(action, name)
+        if value is None:
+            value = raw.get(name)
+        if _has_value(value):
+            parts.append(str(value))
+    for key in sorted(dirty_fields or {}):
+        value = (dirty_fields or {})[key]
+        if _has_value(value):
+            parts.append(str(value))
+    return " ".join(parts)
+
+
+@dataclass(frozen=True)
+class LatchedSubmit:
+    """A submit whose effect a later observation already showed."""
+
+    control_key: str
+    semantic_hash: str
+    tokens: frozenset[str]
+    step_index: int
+    commit_index: int
+
+
+@dataclass
+class FormCommitLatch:
+    """Catch a repeated submit of the same content on an already-submitted control.
+
+    ``observe_submit`` notes a submit and the screen it ran on. ``confirm``
+    latches it once a later observation shows a different screen; a submit
+    whose screen identity is unknown never latches. ``match`` then finds a new
+    submit on the same control whose content tokens overlap a latched one by
+    at least ``similarity`` (Jaccard), which covers reordered and lightly
+    reworded notes.
+    """
+
+    similarity: float = 0.8
+    _pending: list[tuple[LatchedSubmit, str]] = field(default_factory=list)
+    _latched: dict[str, list[LatchedSubmit]] = field(default_factory=dict)
+    _typed: list[str] = field(default_factory=list)
+    _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
+
+    def note_typed(self, text: str) -> None:
+        """Remember text typed since the last submit; it is part of what is submitted."""
+        with self._lock:
+            self._typed.append(str(text))
+
+    def typed(self) -> list[str]:
+        with self._lock:
+            return list(self._typed)
+
+    def drain_typed(self) -> list[str]:
+        with self._lock:
+            out, self._typed = self._typed, []
+            return out
+
+    def observe_submit(
+        self,
+        control_key: str,
+        text: str,
+        *,
+        step_index: int,
+        commit_index: int,
+        frame_digest: str,
+    ) -> None:
+        if not frame_digest:
+            return
+        tokens = _semantic_tokens(text)
+        entry = LatchedSubmit(
+            control_key=control_key,
+            semantic_hash=_token_hash(tokens),
+            tokens=tokens,
+            step_index=int(step_index),
+            commit_index=int(commit_index),
+        )
+        with self._lock:
+            self._pending.append((entry, frame_digest))
+
+    def confirm(self, frame_digest: str) -> list[LatchedSubmit]:
+        """Latch pending submits whose screen has since become a different one."""
+        if not frame_digest:
+            return []
+        with self._lock:
+            latched: list[LatchedSubmit] = []
+            still_pending: list[tuple[LatchedSubmit, str]] = []
+            for entry, digest_before in self._pending:
+                if digest_before != frame_digest:
+                    self._latched.setdefault(entry.control_key, []).append(entry)
+                    latched.append(entry)
+                else:
+                    still_pending.append((entry, digest_before))
+            self._pending = still_pending
+            return latched
+
+    def match(self, control_key: str, text: str) -> LatchedSubmit | None:
+        tokens = _semantic_tokens(text)
+        digest = _token_hash(tokens)
+        with self._lock:
+            for entry in self._latched.get(control_key, ()):
+                if entry.semantic_hash == digest:
+                    return entry
+                union = entry.tokens | tokens
+                if union and len(entry.tokens & tokens) / len(union) >= (
+                    self.similarity
+                ):
+                    return entry
+            return None
+
+    def latched_count(self) -> int:
+        with self._lock:
+            return sum(len(v) for v in self._latched.values())
+
+
+def observed_facts(observation: Any) -> list[tuple[str, str, bool]]:
+    """``(predicate_id, description, invalidated_on_mutation)`` the observation proves.
+
+    Reads ``proven_facts`` from the observation (or its ``raw_observation``):
+    a mapping of id to description, a list of ids, or a list of mappings with
+    ``predicate_id``. A mapping entry counts only when it does not say it is
+    false (``holds``), editable, or a toast.
+    """
+    raw_obs = _get(observation, "raw_observation")
+    source = _get(observation, "proven_facts")
+    if source is None and isinstance(raw_obs, Mapping):
+        source = raw_obs.get("proven_facts")
+    if not source:
+        return []
+    out: list[tuple[str, str, bool]] = []
+    if isinstance(source, Mapping):
+        for pid, desc in source.items():
+            out.append((str(pid), str(desc or pid), True))
+        return out
+    if isinstance(source, (str, bytes)):
+        return []
+    for item in source:
+        if isinstance(item, Mapping):
+            pid = item.get("predicate_id") or item.get("id")
+            if not pid:
+                continue
+            if item.get("holds", True) is not True:
+                continue
+            if item.get("is_editable") is True or item.get("is_toast") is True:
+                continue
+            out.append(
+                (
+                    str(pid),
+                    str(item.get("description") or pid),
+                    item.get("invalidated_on_mutation", True) is not False,
+                )
+            )
+        elif isinstance(item, str) and item.strip():
+            out.append((item, item, True))
+    return out
+
+
+def required_fact_ids(task: Any, observation: Any = None) -> list[str]:
+    """Predicate ids the task (or observation) says must hold before DONE."""
+    found: list[str] = []
+    for source in (task, observation):
+        spec = _get(source, "required_facts")
+        if not spec or isinstance(spec, (str, bytes)):
+            continue
+        items: Collection[Any] = (
+            list(spec.keys()) if isinstance(spec, Mapping) else spec
+        )
+        for item in items:
+            pid = (
+                item.get("predicate_id") or item.get("id")
+                if isinstance(item, Mapping)
+                else item
+            )
+            key = str(pid or "").strip()
+            if key and key not in found:
+                found.append(key)
+    return found
+
+
+def fact_descriptions(task: Any, observation: Any = None) -> dict[str, str]:
+    """Human-readable descriptions for required predicates, when the task gives them."""
+    out: dict[str, str] = {}
+    for source in (task, observation):
+        spec = _get(source, "required_facts")
+        if isinstance(spec, Mapping):
+            out.update({str(k): str(v or k) for k, v in spec.items()})
+        elif spec and not isinstance(spec, (str, bytes)):
+            for item in spec:
+                if isinstance(item, Mapping):
+                    pid = str(item.get("predicate_id") or item.get("id") or "")
+                    if pid:
+                        out[pid] = str(item.get("description") or pid)
+    return out
+
+
+_TIER_STRENGTH: dict[int, str] = {
+    2: "independent_system_of_record",
+    1: "independent_session",
+    0: "persisted_state_reacquisition",
+}
+
+
+def _ok(res: Any) -> bool:
+    if isinstance(res, Mapping):
+        return bool(res.get("verified", False))
+    return bool(res)
+
+
+class FactLedgerHooks:
+    """Connect the fact ledger and the form latch to one ``SimplexTransducer``.
+
+    Every hook reads ``state.fact_ledger`` and ``state.form_latch``, so each
+    ``(run_id, task_id)`` episode keeps its own and ``reset`` clears them.
+    """
+
+    def __init__(self, owner: SimplexTransducer) -> None:
+        self.owner = owner
+
+    @staticmethod
+    def _verified_outcome() -> Any:
+        from openadapt.simplex_transducer import ReceiptOutcome
+
+        return ReceiptOutcome.VERIFIED.value
+
+    def _emit_verified(
+        self, state: EpisodeState, commit_idx: int, tier: int, reason: str
+    ) -> TransducerReceipt:
+        return self.owner._emit_receipt(
+            state=state,
+            outcome=self._verified_outcome(),
+            oracle_tier=max(0, min(2, tier)),  # type: ignore[arg-type]
+            observed_effect_strength=_TIER_STRENGTH.get(tier, _TIER_STRENGTH[0]),
+            authorization_passed=True,
+            identity_passed=True,
+            postcondition_passed=True,
+            effect_passed=True,
+            delivery_uncertain=False,
+            commit_index=commit_idx,
+            reason=reason,
+        )
+
+    # -- per step ---------------------------------------------------------
+    def on_observation(self, state: EpisodeState, observation: Any) -> None:
+        """Latch submits whose screen changed, and lock facts this view proves."""
+        digest = frame_digest(observation)
+        state.form_latch.confirm(digest)
+        for pid, desc, invalidated in observed_facts(observation):
+            state.fact_ledger.record_fact(
+                pid,
+                desc,
+                state.step_count,
+                digest,
+                invalidated_on_mutation=invalidated,
+            )
+
+    def after_step(self, state: EpisodeState, observation: Any, action: Any) -> None:
+        """Note typed text; on a released commit, clear facts and arm the latch."""
+        owner = self.owner
+        if owner._is_terminal_action(action):
+            return
+        if not owner._is_commit_boundary(action):
+            typed = submit_text(action)
+            if typed:
+                state.form_latch.note_typed(typed)
+            return
+        digest = frame_digest(observation)
+        commit_idx = max(1, state.next_commit_index - 1)
+        state.fact_ledger.invalidate_on_mutation(
+            state.step_count, commit_index=commit_idx, frame_digest=digest
+        )
+        earlier = state.form_latch.drain_typed()
+        state.form_latch.observe_submit(
+            submit_control_key(action),
+            " ".join([submit_text(action), *earlier]),
+            step_index=state.step_count,
+            commit_index=commit_idx,
+            frame_digest=digest,
+        )
+
+    # -- commit path --------------------------------------------------------
+    def latch_gate(
+        self,
+        state: EpisodeState,
+        action: Any,
+        observation: Any,
+        task: Any,
+        history: Sequence[Any] | None,
+    ) -> Any:
+        """Redirect a re-submit of already-submitted content; abstain if it persists."""
+        owner = self.owner
+        attempts = 0
+        while owner._is_commit_boundary(action):
+            raw = _get(action, "raw_action")
+            if isinstance(raw, Mapping) and raw.get("allow_duplicate") is True:
+                return action
+            key = submit_control_key(action)
+            text = " ".join([submit_text(action), *state.form_latch.typed()])
+            hit = state.form_latch.match(key, text)
+            if hit is None:
+                return action
+            if attempts >= max(1, owner.config.max_repairs_per_commit):
+                return owner._abstain_action(
+                    state,
+                    trap_code="FORM_ALREADY_SUBMITTED",
+                    reason=(
+                        f"The same content was already submitted on this control "
+                        f"at step {hit.step_index} (commit {hit.commit_index}) and "
+                        "the screen changed after it; refusing a duplicate submit."
+                    ),
+                    commit_index=hit.commit_index,
+                )
+            attempts += 1
+            owner._deliver_intervention(
+                state,
+                kind="FORM_COMMIT_LATCHED",
+                hint=(
+                    f"FORM_COMMIT_LATCHED: this content was already submitted on "
+                    f"this control at step {hit.step_index} (commit "
+                    f"{hit.commit_index}) and the screen changed after it. Do not "
+                    "submit it again. Open the saved record to confirm it, move to "
+                    "the next unfinished item, or finish."
+                ),
+                delta_note=(
+                    f"form_latched=commit{hit.commit_index};attempt={attempts}"
+                ),
+                fast_forward_obs=observation,
+            )
+            action = owner._call_inner_act(observation, task, history)
+        return action
+
+    # -- DONE path ----------------------------------------------------------
+    def verified_commit_hold(
+        self, state: EpisodeState, commit_idx: int
+    ) -> TransducerReceipt | None:
+        """Re-issue VERIFIED for a commit already verified with no change since."""
+        owner = self.owner
+        ledger = state.fact_ledger
+        prior = ledger.verified_commit()
+        if (
+            prior is None
+            or not ledger.has_verified_commit_without_subsequent_mutation()
+            or prior.commit_index != commit_idx
+            or not owner.wal.is_commit_verified(state.run_id, state.task_id, commit_idx)
+        ):
+            return None
+        return self._emit_verified(
+            state,
+            commit_idx,
+            prior.tier,
+            (
+                f"Commit {commit_idx} was verified at step {prior.verified_step} "
+                "and no state-changing action ran since."
+            ),
+        )
+
+    def facts_gate(
+        self,
+        state: EpisodeState,
+        action: Any,
+        observation: Any,
+        task: Any,
+        history: Sequence[Any] | None,
+        remaining_steps: int,
+        commit_idx: int,
+    ) -> Any | None:
+        """Release DONE when every required fact is proven; else ask only for the rest."""
+        required = required_fact_ids(task, observation)
+        if not required:
+            return None
+        owner = self.owner
+        ledger = state.fact_ledger
+        if not ledger.unproven_facts(required):
+            owner._mark_verified(state, commit_idx, tier=0)
+            self._emit_verified(
+                state,
+                commit_idx,
+                0,
+                f"All {len(required)} required facts proven across views: "
+                f"{', '.join(required)}.",
+            )
+            return action
+        if not (
+            owner.config.enable_repair_hints
+            and remaining_steps >= owner.config.min_budget_for_ui_reopen
+        ):
+            return None
+        missing = ledger.request_unproven(required)
+        if not missing:
+            return None
+        names = fact_descriptions(task, observation)
+        listed = "; ".join(f"{pid}: {names.get(pid, pid)}" for pid in missing)
+        proven = ledger.proven_ids()
+        owner._deliver_intervention(
+            state,
+            kind="FACTS_PENDING",
+            hint=(
+                f"HOLD_DONE: still unproven: {listed}. Already proven and kept: "
+                f"{', '.join(proven) or 'none'}. Open the view that shows only "
+                "the unproven facts, then finish."
+            ),
+            delta_note=f"facts_pending={','.join(missing)}",
+            fast_forward_obs=observation,
+        )
+        nxt = owner._call_inner_act(observation, task, history)
+        if owner._is_terminal_action(nxt):
+            return None
+        return nxt
+
+    # -- step cap -----------------------------------------------------------
+    def _oracle_tampered(self, state: EpisodeState) -> list[str]:
+        v3 = self.owner._v3
+        snapshot = v3.ep(state).oracle_snapshot
+        if snapshot is None:
+            return []
+        intact, bad = ImmutableOracleGuard.verify_intact(
+            Path(v3.workspace_root), snapshot
+        )
+        return [] if intact else bad
+
+    def finalize_on_step_cap(self, observation: Any, task: Any) -> TransducerReceipt:
+        """At ``max_steps``, run one read-only check before settling the receipt.
+
+        Never calls the wrapped agent or a reopen path. Tries, in order: a
+        commit already verified with no change since, the attached Rung 3 and
+        Rung 2 verifiers, a ``verification_frame`` on the final observation,
+        and the required facts. When none holds, the receipt is
+        COMPLETED_UNVERIFIED with ``delivery_uncertain`` set.
+        """
+        owner = self.owner
+        run_id, task_id = owner._resolve_ids(observation, task)
+        state = owner.get_state(run_id, task_id)
+        self.on_observation(state, observation)
+        commit_idx = max(1, state.next_commit_index - 1)
+        tampered = self._oracle_tampered(state)
+        if tampered:
+            return owner._emit_receipt(
+                state=state,
+                outcome="HALTED",
+                oracle_tier=0,
+                observed_effect_strength=None,
+                authorization_passed=False,
+                identity_passed=True,
+                postcondition_passed=False,
+                effect_passed=False,
+                delivery_uncertain=False,
+                commit_index=commit_idx,
+                reason=f"Step cap reached; evaluator files changed: {tampered}",
+            )
+        held = self.verified_commit_hold(state, commit_idx)
+        if held is not None:
+            return held
+        oracles = (
+            (owner.rung3_verifier, 2, "Rung 3 system-of-record"),
+            (owner.rung2_verifier, 1, "Rung 2 independent-session"),
+        )
+        for verifier, tier, label in oracles:
+            if verifier is not None and _ok(verifier(observation, task, state)):
+                owner._mark_verified(state, commit_idx, tier=tier)
+                return self._emit_verified(
+                    state,
+                    commit_idx,
+                    tier,
+                    f"Step cap reached; verified by attached {label} check.",
+                )
+        frame = _get(observation, "verification_frame")
+        if frame is not None:
+            frame_ok, why, strength = owner._evaluate_verification_frame(frame)
+            if frame_ok and strength is not None:
+                tier = 1 if strength == "independent_session" else 0
+                owner._mark_verified(state, commit_idx, tier=tier)
+                return self._emit_verified(
+                    state, commit_idx, tier, f"Step cap reached; {why}"
+                )
+        required = required_fact_ids(task, observation)
+        missing = state.fact_ledger.unproven_facts(required)
+        if required and not missing:
+            owner._mark_verified(state, commit_idx, tier=0)
+            return self._emit_verified(
+                state,
+                commit_idx,
+                0,
+                f"Step cap reached; all {len(required)} required facts proven.",
+            )
+        return owner._emit_receipt(
+            state=state,
+            outcome="COMPLETED_UNVERIFIED",
+            oracle_tier=0,
+            observed_effect_strength=None,
+            authorization_passed=True,
+            identity_passed=True,
+            postcondition_passed=False,
+            effect_passed=False,
+            delivery_uncertain=True,
+            commit_index=commit_idx,
+            reason=(
+                "Step cap reached with no read-only check holding"
+                + (f"; unproven facts: {', '.join(missing)}" if missing else "")
+                + "."
+            ),
+        )

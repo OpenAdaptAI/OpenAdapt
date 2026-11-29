@@ -27,6 +27,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 
+from openadapt.transducer_fact_ledger import (
+    FactLedgerHooks,
+    FormCommitLatch,
+    MonotoneFactLedger,
+    is_non_gui_modality,
+)
 from openadapt.transducer_macros import MacroStore, StallRecoveryPlan
 from openadapt.transducer_obligations import (
     MicroHandoffResolution,
@@ -1668,6 +1674,8 @@ class EpisodeState:
     task_scope_entities: set[str] = field(default_factory=set)
     required_task_anchors: list[str] = field(default_factory=list)
     v3_ep: Any = field(default=None, repr=False)
+    fact_ledger: MonotoneFactLedger = field(default_factory=MonotoneFactLedger)
+    form_latch: FormCommitLatch = field(default_factory=FormCommitLatch)
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
     def record_entity(self, anchor: SpanAnchor) -> None:
@@ -1795,6 +1803,8 @@ class SimplexTransducer:
         self.record_macro_outcome = self._v3.record_macro_outcome
         self.record_macro_verified_receipt = self._v3.record_macro_verified_receipt
         self.finalize_episode = self._v3.finalize_episode
+        self._facts = FactLedgerHooks(self)
+        self.finalize_on_step_cap = self._facts.finalize_on_step_cap
 
     @property
     def last_receipt(self) -> TransducerReceipt | None:
@@ -3097,6 +3107,8 @@ class SimplexTransducer:
         )
         if gated is not None:
             return gated
+        if self._facts.verified_commit_hold(state, commit_idx) is not None:
+            return action
 
         # 1. Check Rung 3 / Rung 2 attached verifiers first
         if self.rung3_verifier is not None:
@@ -3220,21 +3232,28 @@ class SimplexTransducer:
                     repaired = self._call_inner_act(observation, task, history)
                     return repaired
 
+        facts = self._facts.facts_gate(
+            state, action, observation, task, history, int(remaining_steps), commit_idx
+        )
+        if facts is not None:
+            return facts
+
         # 4. If unverified work remains and budget >= min_budget_for_ui_reopen, issue 1-turn VERIFICATION_SUBGOAL
         if (
             has_unverified_work
             and not state.verification_subgoal_issued
             and int(remaining_steps) >= self.config.min_budget_for_ui_reopen
             and not self._v3.skip_ui_reopen(observation, action)
+            and not is_non_gui_modality(observation)
         ):
             state.verification_subgoal_issued = True
             self._deliver_intervention(
                 state,
                 kind="VERIFICATION_SUBGOAL",
                 hint=(
-                    "HOLD_DONE: Before finishing, reopen the affected record "
-                    "in a non-editable view and confirm the persisted state "
-                    "without relying on toast messages."
+                    "HOLD_DONE: Reopen the affected record in a non-editable "
+                    "view and confirm the saved state in the relevant view "
+                    "before finishing."
                 ),
                 delta_note="verification_subgoal_requested",
                 fast_forward_obs=observation,
@@ -3279,6 +3298,9 @@ class SimplexTransducer:
                 ob.fulfilled = True
                 ob.verified = True
                 ob.evidence_tier = max(ob.evidence_tier, tier)
+            state.fact_ledger.record_commit_verified(
+                commit_index, state.step_count, tier=tier
+            )
             existing = self.wal.get(state.run_id, state.task_id, commit_index)
             if existing is not None and existing.state in (
                 SagaState.PENDING_EFFECT,
@@ -3591,9 +3613,9 @@ class SimplexTransducer:
         action = self._act_supervised(observation, task, history)
         if not (isinstance(action, TransducerAction) and action.is_abstained):
             run_id, task_id = self._resolve_ids(observation, task)
-            self._v3.after_step(
-                self.get_state(run_id, task_id), observation, task, action
-            )
+            state = self.get_state(run_id, task_id)
+            self._v3.after_step(state, observation, task, action)
+            self._facts.after_step(state, observation, action)
         return action
 
     def _act_supervised(
@@ -3608,6 +3630,7 @@ class SimplexTransducer:
             state.step_count += 1
         self._ingest_context(state, observation, task)
         self._v3.on_context(state, observation, task)
+        self._facts.on_observation(state, observation)
 
         # Native BenchmarkObservation surface guard: stream/VDI disconnect.
         # Hold commits and return a wait action directly without burning an LLM call.
@@ -3662,6 +3685,13 @@ class SimplexTransducer:
 
         # Commit boundary path
         if self._is_commit_boundary(action):
+            action = self._facts.latch_gate(state, action, observation, task, history)
+            if isinstance(action, TransducerAction) and action.is_abstained:
+                return action
+            if self._is_terminal_action(action):
+                return self._handle_terminal_action(
+                    state, action, observation, task, history
+                )
             # Content-keyed + index-keyed WAL deduplication loop
             skip_attempts = 0
             while self._is_commit_boundary(action):
