@@ -374,3 +374,199 @@ def test_irreversible_save_step_never_suppresses_confirmation_text(
     workflow = compile_recording(recording, tmp_path / "bundle", name="save-confirm")
     save_step = workflow.steps[0]
     assert _text_checks(save_step) == ["Saved note for Neil Sorenson"]
+
+
+def _decoy_evaluator() -> Replayer:
+    evaluator = Replayer.__new__(Replayer)
+    evaluator.backend = object()
+    evaluator.vision = vision
+    evaluator.governed_authorization = None
+    evaluator._pc_page_scale = None
+    return evaluator
+
+
+def _compile_notes(bundle: Path) -> list[dict]:
+    path = bundle / "compile_notes.json"
+    return json.loads(path.read_text())["changes"] if path.exists() else []
+
+
+def test_row_click_with_own_new_text_keeps_selected_header_check(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Grok's repro: the row click also shows a new panel heading."""
+
+    compiler_mod = importlib.import_module("openadapt_flow.compiler.compile")
+    before_type = [
+        _line("Search", 538, 46, w=60),
+        _line("James", 24, 138, w=60),
+        _line("Alvarez", 215, 138, w=80),
+        _line("1981-05-21", 410, 138, w=95),
+        _line("Patient: James Alvarez (1981-05-21)", 230, 319, w=280),
+    ]
+    after_type = [
+        _line("Neil", 20, 46, w=45),
+        _line("Search", 538, 46, w=60),
+        _line("Neil", 24, 138, w=60),
+        _line("Sorenson", 215, 138, w=80),
+        _line("1984-03-12", 410, 138, w=95),
+        _line("Patient: Neil Sorenson (1984-03-12)", 230, 319, w=280),
+    ]
+    after_row = [*after_type, _line("Visit notes", 230, 400, w=120)]
+    f_before = _render_frame(before_type, marker_color=244)
+    f_after = _render_frame(after_type, marker_color=245)
+    f_row = _render_frame(after_row, marker_color=246)
+    _install_controlled_ocr(
+        monkeypatch,
+        compiler_mod,
+        {f_before: before_type, f_after: after_type, f_row: after_row},
+    )
+
+    recording = tmp_path / "recording"
+    (recording / "frames").mkdir(parents=True)
+    for idx, (b, a) in enumerate([(f_before, f_after), (f_after, f_row)]):
+        (recording / "frames" / f"{idx:04d}_before.png").write_bytes(b)
+        (recording / "frames" / f"{idx:04d}_after.png").write_bytes(a)
+    events = [
+        {"i": 0, "kind": "type", "text": "Neil", "t": 1.0},
+        {"i": 1, "kind": "click", "x": 115, "y": 145, "t": 2.0},
+    ]
+    (recording / "events.jsonl").write_text(
+        "\n".join(json.dumps(e) for e in events) + "\n"
+    )
+    (recording / "meta.json").write_text(
+        json.dumps(
+            {
+                "id": "row-click-own-text",
+                "created_at": "2026-11-03T12:00:00+00:00",
+                "viewport": [1280, 800],
+                "params": {},
+            }
+        )
+    )
+
+    bundle = tmp_path / "bundle"
+    workflow = compile_recording(recording, bundle, name="row-own-text")
+    type_step, row_step = workflow.steps
+    header = "Patient: Neil Sorenson (1984-03-12)"
+    assert header not in _text_checks(type_step)
+    row_texts = _text_checks(row_step)
+    assert "Visit notes" in row_texts
+    assert header in row_texts
+    assert any(
+        note["change"] == "selection_check_deferred" and note["step"] == row_step.id
+        for note in _compile_notes(bundle)
+    )
+
+    evaluator = _decoy_evaluator()
+    row_text_pcs = [
+        pc for pc in row_step.expect if pc.kind is PostconditionKind.TEXT_PRESENT
+    ]
+    header_pc = next(pc for pc in row_text_pcs if pc.text == header)
+
+    def screen(header_text: str) -> bytes:
+        return _render_frame(
+            [
+                _line("Neil", 23, 138, w=40),
+                _line("Anderson", 219, 138, w=90),
+                _line("1978-06-04", 414, 136, w=90),
+                _line("Neil", 23, 178, w=40),
+                _line("Sorenson", 219, 178, w=90),
+                _line("1984-03-12", 414, 176, w=90),
+                _line(header_text, 230, 319, w=300),
+                _line("Visit notes", 230, 400, w=120),
+            ]
+        )
+
+    # The recorded selection passes every row-click check.
+    assert all(
+        evaluator._postcondition_passes(pc, f_row, bundle, {}) for pc in row_text_pcs
+    )
+    # Decoy selected with the same panel heading: the row click halts.
+    decoy = screen("Patient: Neil Anderson (1978-06-04)")
+    assert not all(
+        evaluator._postcondition_passes(pc, decoy, bundle, {}) for pc in row_text_pcs
+    )
+    assert not evaluator._postcondition_passes(header_pc, decoy, bundle, {})
+    # Near siblings that the fuzzy match would pass: a different date or a
+    # one-letter name change must halt too.
+    for sibling in (
+        "Patient: Neil Sorenson (1999-01-01)",
+        "Patient: Neil Sorensen (1986-07-09)",
+    ):
+        assert not evaluator._postcondition_passes(
+            header_pc, screen(sibling), bundle, {}
+        ), sibling
+
+
+def test_parameterized_row_click_records_dropped_selection_check(
+    tmp_path: Path, monkeypatch
+) -> None:
+    compiler_mod = importlib.import_module("openadapt_flow.compiler.compile")
+    before_search = [
+        _line("Search", 538, 46, w=60),
+        _line("James", 24, 138, w=60),
+        _line("Alvarez", 215, 138, w=80),
+        _line("1981-05-21", 410, 138, w=95),
+        _line("Patient: James Alvarez (1981-05-21)", 230, 319, w=280),
+    ]
+    after_search = [
+        _line("Search", 538, 46, w=60),
+        _line("Neil", 24, 138, w=60),
+        _line("Sorenson", 215, 138, w=80),
+        _line("1984-03-12", 410, 138, w=95),
+        _line("Patient: Neil Sorenson (1984-03-12)", 230, 319, w=280),
+    ]
+    f_before = _render_frame(before_search, marker_color=244)
+    f_after = _render_frame(after_search, marker_color=245)
+    _install_controlled_ocr(
+        monkeypatch, compiler_mod, {f_before: before_search, f_after: after_search}
+    )
+
+    recording = tmp_path / "recording"
+    (recording / "frames").mkdir(parents=True)
+    for idx, (b, a) in enumerate([(f_before, f_after), (f_after, f_after)]):
+        (recording / "frames" / f"{idx:04d}_before.png").write_bytes(b)
+        (recording / "frames" / f"{idx:04d}_after.png").write_bytes(a)
+    events = [
+        {"i": 0, "kind": "click", "x": 560, "y": 56, "t": 1.0},
+        {"i": 1, "kind": "click", "x": 115, "y": 145, "t": 2.0},
+    ]
+    (recording / "events.jsonl").write_text(
+        "\n".join(json.dumps(e) for e in events) + "\n"
+    )
+    (recording / "meta.json").write_text(
+        json.dumps(
+            {
+                "id": "param-row-click",
+                "created_at": "2026-11-03T12:00:00+00:00",
+                "viewport": [1280, 800],
+                "params": {},
+            }
+        )
+    )
+
+    # Induction sets target_param after compile; set it where the compiler
+    # looks ahead, so the row click is parameterized when the echo is found.
+    real_detect = compiler_mod.auto_selected_detail_lines
+
+    def detect_parameterized(step, event, next_step, *args, **kwargs):
+        if next_step is not None:
+            next_step.target_param = "patient"
+        return real_detect(step, event, next_step, *args, **kwargs)
+
+    monkeypatch.setattr(
+        compiler_mod, "auto_selected_detail_lines", detect_parameterized
+    )
+
+    bundle = tmp_path / "bundle"
+    workflow = compile_recording(recording, bundle, name="param-row")
+    search_step, row_step = workflow.steps
+    header = "Patient: Neil Sorenson (1984-03-12)"
+    assert header not in _text_checks(search_step)
+    assert header not in _text_checks(row_step)
+    assert any(
+        note["change"] == "selection_check_dropped"
+        and note["step"] == search_step.id
+        and note["row_step"] == row_step.id
+        for note in _compile_notes(bundle)
+    )

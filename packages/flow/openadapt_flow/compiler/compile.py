@@ -4001,6 +4001,7 @@ def _compile_recording(
     # Auto-selected detail lines suppressed on a search/filter step and
     # deferred to the immediately following explicit row-selection click.
     deferred_echoes: dict[str, list[OcrLine]] = {}
+    selection_notes: list[dict[str, Any]] = []
     for j, (step, step_before, step_after, event) in enumerate(pending):
         steps.append(step)
         if isinstance(event.get("dialog"), dict):
@@ -4097,21 +4098,34 @@ def _compile_recording(
             dropped_param_regions=step_region_drops,
             **pc_kwargs,
         )
-        if echo_lines and next_step is not None and next_step.target_param is None:
-            deferred_echoes[next_step.id] = echo_lines
-        if (
-            step.id in deferred_echoes
-            and step_after_lines is not None
-            and not any(pc.kind is PostconditionKind.TEXT_PRESENT for pc in step.expect)
-        ):
-            after_hay = _squash(" ".join(line.text for line in step_after_lines))
-            persisting = [
-                line
-                for line in deferred_echoes[step.id]
-                if coverage(_squash(line.text), after_hay) >= PERSISTENCE_RATIO
-            ]
-            if persisting:
-                deferred_pc = _new_text_postcondition(
+        if echo_lines and next_step is not None:
+            if next_step.target_param is None:
+                deferred_echoes[next_step.id] = echo_lines
+            else:
+                selection_notes.append(
+                    {
+                        "change": "selection_check_dropped",
+                        "step": step.id,
+                        "row_step": next_step.id,
+                        "warning": "the auto-selected detail line is not "
+                        "checked: the row click is parameterized, so the "
+                        "recorded selection is not the run's",
+                    }
+                )
+        if step.id in deferred_echoes:
+            # The row click owns the selection check, in addition to any new
+            # text it shows itself (a detail panel heading such as "Visit
+            # notes" does not tell which row is selected).
+            persisting: list[OcrLine] = []
+            if step_after_lines is not None:
+                after_hay = _squash(" ".join(line.text for line in step_after_lines))
+                persisting = [
+                    line
+                    for line in deferred_echoes[step.id]
+                    if coverage(_squash(line.text), after_hay) >= PERSISTENCE_RATIO
+                ]
+            deferred_pc = (
+                _new_text_postcondition(
                     [],
                     persisting,
                     exclude_texts=exclude_texts,
@@ -4122,8 +4136,42 @@ def _compile_recording(
                         step.anchor.click_point if step.anchor is not None else None
                     ),
                 )
-                if deferred_pc is not None:
-                    step.expect = [*step.expect, deferred_pc]
+                if persisting
+                else None
+            )
+            if deferred_pc is not None and deferred_pc.text_clock is None:
+                # Exact: the fuzzy match passes a near-sibling record whose
+                # name or date differs by a character or two.
+                deferred_pc = deferred_pc.model_copy(update={"exact": True})
+                step.expect = [
+                    *(
+                        pc
+                        for pc in step.expect
+                        if not (
+                            pc.kind is PostconditionKind.TEXT_PRESENT
+                            and pc.text == deferred_pc.text
+                        )
+                    ),
+                    deferred_pc,
+                ]
+                selection_notes.append(
+                    {
+                        "change": "selection_check_deferred",
+                        "step": step.id,
+                        "evidence": "the detail line the preceding step "
+                        "auto-selected is checked exactly after this row click",
+                    }
+                )
+            else:
+                selection_notes.append(
+                    {
+                        "change": "selection_check_dropped",
+                        "step": step.id,
+                        "warning": "the auto-selected detail line does not "
+                        "persist after this row click, so no check confirms "
+                        "which row is selected",
+                    }
+                )
         for region, matched in step_region_drops:
             param_region_drops.append((step.id, region, matched))
         # A withheld credential field is blacked out in this and every later
@@ -4524,6 +4572,7 @@ def _compile_recording(
         *compile_notes,
         *guard_notes,
         *native_selection_notes,
+        *selection_notes,
     ]
     for note in compile_notes:
         logger.info("compile-pass %s: %s", note["step"], note["change"])
