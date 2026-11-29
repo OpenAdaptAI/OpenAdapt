@@ -206,6 +206,71 @@ def should_use_semantic_layout_drift(
     return has_semantic_grounder(effective)
 
 
+def apply_or_decline_render_scale(
+    replayer: Any,
+    *,
+    frame_png: bytes,
+    bundle_dir: Path,
+    workflow: Workflow,
+    recorded: Any,
+    live_viewport: tuple[int, int],
+    transform: Any,
+    reason: str,
+    drift_reasons: Sequence[str],
+    salt: Optional[str],
+    hashed_step_landmarks: Sequence[Any],
+    tolerances: Any,
+) -> bytes:
+    """Wrap the backend in ``RenderScaledBackend``, declining spurious reflow scales.
+
+    When an app reflows on a larger viewport (for example 1280x800 to 1440x900)
+    at 1.0x DPI, landmark positions shift while text stays 1.0x. Downscaling by
+    the viewport ratio shrinks text (for example 0.88x) so
+    ``check_normalized_frame`` rejects it. When the bundle has sealed
+    constellations and the viewport changed, declining the spurious rescale
+    keeps the native unscaled frame and hands layout gating to
+    ``check_semantic_layout_drift``.
+    """
+    if transform is None:
+        replayer._render_scale_evidence = {
+            "status": "no_estimate",
+            "reason": reason,
+            "drift": list(drift_reasons),
+        }
+        return frame_png
+    from openadapt_flow.runtime import render_scale as scale_mod
+
+    scaled = scale_mod.render_scaled_backend(replayer.backend, transform)
+    normalized_png = scaled.normalize(frame_png)
+    if (
+        salt is not None
+        and hashed_step_landmarks
+        and live_viewport != recorded.viewport
+        and has_semantic_grounder(
+            resolve_effective_grounder(replayer, bundle_dir, workflow)
+        )
+    ):
+        norm_lines = replayer.vision.ocr(normalized_png)
+        details = scale_mod.check_normalized_frame(
+            hashed_step_landmarks,
+            norm_lines,
+            salt_hex=salt,
+            text_height_ratio=tolerances.text_height_ratio,
+            landmark_px=tolerances.landmark_px,
+        )
+        if details:
+            replayer._render_scale_evidence = {
+                "status": "no_estimate",
+                "reason": "viewport_reflow_not_uniform_scale",
+                "details": list(details),
+            }
+            return frame_png
+    replayer._render_scale_inner = replayer.backend
+    replayer.backend = scaled
+    replayer._render_scale_evidence = {"status": "normalized", **transform.evidence()}
+    return normalized_png
+
+
 def project_live_identifier_region(
     anchor: Anchor, resolution: Resolution, live_affine: Any
 ) -> Optional[Region]:

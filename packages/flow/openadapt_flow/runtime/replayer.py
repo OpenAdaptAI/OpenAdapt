@@ -14926,20 +14926,20 @@ class Replayer(
             recorded_viewport=recorded.viewport,
             live_viewport=viewport,
         )
-        if transform is None:
-            self._render_scale_evidence = {
-                "status": "no_estimate",
-                "reason": reason,
-                "drift": list(verdict.reasons),
-            }
-            return frame_png
-        scaled = scale_mod.render_scaled_backend(self.backend, transform)
-        self._render_scale_inner = self.backend
-        self.backend = cast(Backend, scaled)
-        self._render_scale_evidence = {"status": "normalized", **transform.evidence()}
-        # The layout-drift check below now judges the normalized frame, so a
-        # font or layout change that is not a pure rescale still stops here.
-        return scaled.normalize(frame_png)
+        return _semantic_gates.apply_or_decline_render_scale(
+            self,
+            frame_png=frame_png,
+            bundle_dir=Path(bundle_dir),
+            workflow=workflow,
+            recorded=recorded,
+            live_viewport=viewport,
+            transform=transform,
+            reason=reason,
+            drift_reasons=verdict.reasons,
+            salt=salt,
+            hashed_step_landmarks=hashed.get(step.id, []),
+            tolerances=self.layout_drift_tolerances or drift_mod.Tolerances(),
+        )
 
     def _layout_drift_error(
         self,
