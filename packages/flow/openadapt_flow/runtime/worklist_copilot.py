@@ -2,13 +2,20 @@
 
 Runs a batch of worklist items across DOM backends and pixel/Canvas/RDP/Citrix
 backends (``CanvasBrowserBackend``, ``RemoteDisplayBackend``,
-``CitrixWorkspaceBackend``, or ``MixedCanvasDOMBackend``) under a strict
-draft-only boundary:
+``CitrixWorkspaceBackend``, or ``MixedCanvasDOMBackend``) under a draft-only
+boundary:
 
-1. **Stage Draft:** calls ``stage_fn(item)`` to populate fields into the
-   portal or remote-display draft. The runner enforces ``draft_only=True`` by
-   construction and refuses any stage function that attempts to execute a
-   ``Sign``, ``Submit``, or ``Commit`` action directly.
+1. **Stage Draft:** calls ``stage_fn(item, guarded_backend)`` to populate
+   fields into the portal or remote-display draft. ``guarded_backend`` is a
+   :class:`DraftOnlyBackendProxy` that refuses commit-like labels and methods,
+   submit keys, newlines in typed text, and pixel clicks outside the item's
+   declared draft regions. The runner refuses ``draft_only=False`` at
+   construction and halts any stage outcome that reports a commit action.
+   The proxy guards the calls that go through it. A ``stage_fn`` that closes
+   over the raw backend, or that takes only ``item``, is outside its reach, so
+   the guarantee that nothing is committed without a person rests on the steps
+   below: a physical commit seen by the observer and a read-back of the
+   system of record.
 2. **PrepareCard Exception Pause:** when staging hits an ungrounded choice or
    modal halt, builds a zero-PHI ``PrepareCard`` (via
    :mod:`openadapt_flow.cloud_prepare_bridge` for DOM halts or
@@ -17,16 +24,31 @@ draft-only boundary:
    if rejected).
 3. **Await Physical Human Commit:** transitions to ``AWAITING_HUMAN_COMMIT``
    and polls ``commit_observer(item)`` until the physician or operator
-   physically clicks ``Sign``/``Commit``, skips the item, or times out.
+   physically clicks ``Sign``/``Commit``, skips the item, or times out. A
+   timeout is ``UNKNOWN_TIMEOUT``: the operator may still sign late, so the
+   runner never claims nothing was written, and it stops the batch rather than
+   stage another draft while this one is unresolved.
 4. **Post-Sign Read-Back and Receipt Minting:** runs ``readback_verifier(item)``
-   after the human's physical commit. Only when read-back confirms the
-   committed state does it mint a signed per-item SHA-256/Ed25519 receipt
-   (``VERIFIED_COMMITTED``) and advance immediately to the next item. Any
-   mismatch or indeterminate read-back marks ``RECONCILIATION_REQUIRED`` and
-   stops the batch without minting a verified receipt.
-5. **Batch Summary:** returns a :class:`WorklistBatchResult` with per-item
+   after the human's physical commit. A signed per-item SHA-256/Ed25519
+   receipt (``VERIFIED_COMMITTED``) is minted only when the read-back
+   confirms the record identity (item id or record key), names at least one
+   checked field, reports no mismatch, and both the commit and read-back
+   evidence digests are present. Anything else, including an exception from
+   the observer or verifier, is ``RECONCILIATION_REQUIRED`` and stops the
+   batch with every receipt minted so far kept.
+5. **Journal:** every item outcome is kept in memory and, when ``journal_path``
+   is set, appended to a JSONL journal before the next item is staged. A
+   rerun replays items already ``VERIFIED_COMMITTED`` without staging them
+   again, and stops at any item whose outcome is unresolved.
+6. **Batch Summary:** returns a :class:`WorklistBatchResult` with per-item
    receipts, status counts, and a zero-PHI SHA-256 Merkle batch digest
-   compatible with :mod:`openadapt.cohort_receipt`.
+   compatible with :mod:`openadapt.cohort_receipt`. Items are named by a keyed
+   HMAC reference, never by the raw ``item_id``, so a record number used as an
+   ``item_id`` stays out of every exported or signed value.
+
+Receipts are signed with the ``signing_key`` the caller injects; it must be a
+persistent key whose public half verifiers pin. :func:`verify_item_receipt`
+never trusts the public key embedded in a receipt.
 """
 
 from __future__ import annotations
@@ -36,12 +58,15 @@ import dataclasses
 import hashlib
 import hmac
 import inspect
+import json
+import os
 import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Callable, Literal, Mapping, Optional, Sequence
+from pathlib import Path
+from typing import Any, Callable, Literal, Mapping, Optional, Sequence, Union
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
@@ -68,8 +93,9 @@ from openadapt_flow.pixel_prepare_card import (
     pixel_prepare_card_to_form_halt,
 )
 
-WORKLIST_ITEM_RECEIPT_SCHEMA = "openadapt.worklist-item-receipt/v1"
+WORKLIST_ITEM_RECEIPT_SCHEMA = "openadapt.worklist-item-receipt/v2"
 WORKLIST_BATCH_SCHEMA = "openadapt.worklist-copilot-batch/v1"
+WORKLIST_JOURNAL_SCHEMA = "openadapt.worklist-copilot-journal/v1"
 
 _PIXEL_BACKEND_CLASS_NAMES = frozenset(
     {
@@ -80,22 +106,108 @@ _PIXEL_BACKEND_CLASS_NAMES = frozenset(
     }
 )
 
-_FORBIDDEN_COMMIT_ACTION_RE = re.compile(
-    r"(?:^|[\s:_\-/])(?:sign|submit|commit|finalize|e-?sign|attest|approve_and_sign|send_claim)(?:$|[\s:_\-/])",
-    re.IGNORECASE,
-)
-
-_FORBIDDEN_BACKEND_METHODS = frozenset(
+# Whole-word tokens that name a commit-like control or method. A label is
+# split on non-alphanumerics and camelCase, so "Sign&Close", "e-signature",
+# "approve_and_sign" and "clickSubmit" are all caught while "Assignment" and
+# "Signal" are not.
+_COMMIT_TOKENS = frozenset(
     {
         "sign",
+        "signature",
+        "esign",
+        "esignature",
         "submit",
         "commit",
         "finalize",
-        "click_sign",
-        "click_submit",
-        "click_commit",
-        "execute_commit",
+        "finalise",
+        "attest",
+        "accept",
+        "save",
+        "send",
+        "ok",
+        "okay",
+        "approve",
+        "complete",
+        "confirm",
+        "transmit",
     }
+)
+
+# Read-only backend attributes the proxy passes through. Anything else must be
+# named in ``allowed_methods`` (and still may not be commit-like).
+_PASSTHROUGH_ATTRIBUTES = frozenset(
+    {"screenshot", "current_url", "page_url", "active_mode", "viewport_size"}
+)
+
+# Keys the proxy forwards by default. Enter, Return and Space activate a
+# focused Sign/Submit control, so they are refused even when allow-listed.
+_DEFAULT_ALLOWED_KEYS = frozenset(
+    {
+        "tab",
+        "shift+tab",
+        "up",
+        "down",
+        "left",
+        "right",
+        "arrowup",
+        "arrowdown",
+        "arrowleft",
+        "arrowright",
+        "home",
+        "end",
+        "pageup",
+        "pagedown",
+        "backspace",
+        "delete",
+        "escape",
+        "esc",
+        "ctrl+a",
+        "control+a",
+        "cmd+a",
+        "meta+a",
+    }
+)
+_SUBMIT_KEY_PARTS = frozenset(
+    {"enter", "return", "kpenter", "kp_enter", "numpadenter", "space", "\n", "\r"}
+)
+
+_WORD_RE = re.compile(r"[0-9a-z]+")
+_CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")
+
+# A confirmation phrase preceded (within two words) by one of these, or
+# followed by "draft", does not count: "Not submitted", "isn't signed",
+# "pending signed copy", "Signed draft".
+_NEGATING_WORDS = frozenset(
+    {
+        "not",
+        "no",
+        "never",
+        "un",
+        "non",
+        "pending",
+        "awaiting",
+        "without",
+        "unable",
+        "failed",
+        "cannot",
+        "t",
+        "yet",
+    }
+)
+_DEFAULT_DRAFT_STATE_PHRASES = (
+    "unsigned",
+    "unsaved",
+    "uncommitted",
+    "unsubmitted",
+    "unconfirmed",
+    "not signed",
+    "not submitted",
+    "not saved",
+    "not committed",
+    "signature required",
+    "signature pending",
+    "pending signature",
+    "awaiting signature",
 )
 
 
@@ -111,6 +223,15 @@ class CommitActionRefusedError(RuntimeError):
         )
 
 
+class _CallbackFailedError(RuntimeError):
+    """A caller-supplied callback raised; carries only the stage and type name."""
+
+    def __init__(self, stage: str, error_type: str) -> None:
+        self.stage = stage
+        self.error_type = error_type
+        super().__init__(f"{stage} raised {error_type}")
+
+
 class ItemStatus(str, Enum):
     """Lifecycle status for one item in a draft-to-commit worklist batch."""
 
@@ -120,9 +241,20 @@ class ItemStatus(str, Enum):
     AWAITING_HUMAN_COMMIT = "awaiting_human_commit"
     VERIFIED_COMMITTED = "verified_committed"
     SKIPPED = "skipped"
-    TIMED_OUT_UNCOMMITTED = "timed_out_uncommitted"
+    UNKNOWN_TIMEOUT = "unknown_timeout"
     RECONCILIATION_REQUIRED = "reconciliation_required"
     HALTED = "halted"
+
+
+# A journaled item in one of these states may have been written by a person;
+# the runner will not stage it again until the operator releases it.
+_UNRESOLVED_STATUSES = frozenset(
+    {
+        ItemStatus.AWAITING_HUMAN_COMMIT,
+        ItemStatus.UNKNOWN_TIMEOUT,
+        ItemStatus.RECONCILIATION_REQUIRED,
+    }
+)
 
 
 class SurfaceKind(str, Enum):
@@ -152,24 +284,24 @@ _COHORT_NORMALIZED_STATUS: dict[ItemStatus, str] = {
     ItemStatus.VERIFIED_COMMITTED: "verified",
     ItemStatus.SKIPPED: "silently_dropped",
     ItemStatus.RECONCILIATION_REQUIRED: "reconciliation_required",
+    ItemStatus.UNKNOWN_TIMEOUT: "reconciliation_required",
     ItemStatus.HALTED: "halted_for_human",
-    ItemStatus.TIMED_OUT_UNCOMMITTED: "halted_for_human",
     ItemStatus.PENDING: "halted_for_human",
     ItemStatus.STAGING: "halted_for_human",
     ItemStatus.AWAITING_PREPARE_RESOLUTION: "halted_for_human",
-    ItemStatus.AWAITING_HUMAN_COMMIT: "halted_for_human",
+    ItemStatus.AWAITING_HUMAN_COMMIT: "reconciliation_required",
 }
 
 _COHORT_EXPORT_STATUS: dict[ItemStatus, str] = {
     ItemStatus.VERIFIED_COMMITTED: "committed",
     ItemStatus.SKIPPED: "skipped",
     ItemStatus.RECONCILIATION_REQUIRED: "reconciliation_required",
+    ItemStatus.UNKNOWN_TIMEOUT: "reconciliation_required",
     ItemStatus.HALTED: "halted",
-    ItemStatus.TIMED_OUT_UNCOMMITTED: "halted",
     ItemStatus.PENDING: "halted",
     ItemStatus.STAGING: "halted",
     ItemStatus.AWAITING_PREPARE_RESOLUTION: "halted",
-    ItemStatus.AWAITING_HUMAN_COMMIT: "halted",
+    ItemStatus.AWAITING_HUMAN_COMMIT: "reconciliation_required",
 }
 
 
@@ -185,6 +317,10 @@ def _canonical_bytes(value: Any) -> bytes:
     return canonical_json(value).encode("utf-8")
 
 
+def _same_text(left: str, right: str) -> bool:
+    return hmac.compare_digest(left.encode("utf-8"), right.encode("utf-8"))
+
+
 def _public_key_metadata(public_key: Ed25519PublicKey) -> tuple[str, str, str]:
     """Return ``(fingerprint_sha256, key_id, public_key_b64)`` for an Ed25519 key."""
     raw_pub = public_key.public_bytes(
@@ -197,12 +333,21 @@ def _public_key_metadata(public_key: Ed25519PublicKey) -> tuple[str, str, str]:
     return fingerprint, key_id, pub_b64
 
 
+def ed25519_key_id(public_key: Ed25519PublicKey) -> str:
+    """Return the ``key_id`` a receipt signed by ``public_key`` carries."""
+    return _public_key_metadata(public_key)[1]
+
+
 def compute_cohort_leaf_digest(
     item_id: str,
     status: ItemStatus,
     receipt_digest: str,
 ) -> str:
-    """Compute a zero-PHI SHA-256 leaf digest matching ``openadapt.cohort_receipt``."""
+    """Compute a zero-PHI SHA-256 leaf digest matching ``openadapt.cohort_receipt``.
+
+    ``item_id`` is the exported item reference (the keyed ``item_ref``), the
+    same string :meth:`WorklistBatchResult.to_cohort_worklist_dict` exports.
+    """
     item_id_hash = _sha256_hex(item_id.encode("utf-8"))
     normalized_status = _COHORT_NORMALIZED_STATUS[status]
     leaf_payload = {
@@ -255,31 +400,126 @@ def detect_surface_kind(backend: Any) -> SurfaceKind:
     return SurfaceKind.DOM
 
 
+def _label_tokens(label: str) -> list[str]:
+    spaced = _CAMEL_RE.sub(r"\1 \2", label)
+    return _WORD_RE.findall(spaced.casefold())
+
+
 def is_forbidden_commit_action(action_label: str) -> bool:
-    """Return True when ``action_label`` names a forbidden commit/sign/submit action."""
-    cleaned = action_label.strip()
-    if not cleaned:
-        return False
-    return _FORBIDDEN_COMMIT_ACTION_RE.search(cleaned) is not None
+    """Return True when ``action_label`` names a commit-like control or method.
+
+    Matches whole words (and joined pairs such as ``e`` + ``sign``) against
+    sign, signature, submit, commit, finalize, attest, accept, save, send, OK,
+    approve, complete, confirm and transmit. ``Save Draft`` and ``Save as
+    Draft`` are the one exception: saving a draft is the staging step itself.
+    """
+    tokens = _label_tokens(action_label)
+    for idx, token in enumerate(tokens):
+        joined = token + tokens[idx + 1] if idx + 1 < len(tokens) else ""
+        if token not in _COMMIT_TOKENS and joined not in _COMMIT_TOKENS:
+            continue
+        if token == "save":
+            following = tokens[idx + 1 : idx + 3]
+            if following[:1] == ["draft"] or following == ["as", "draft"]:
+                continue
+        return True
+    return False
 
 
 def assert_draft_only_action(action_label: str) -> None:
-    """Refuse any action label that attempts to click Sign, Submit, or Commit."""
+    """Refuse any action label that names a commit-like control."""
     if is_forbidden_commit_action(action_label):
         raise CommitActionRefusedError(action_label)
 
 
+def _normalize_key(key: str) -> str:
+    if key in ("\n", "\r"):
+        return key
+    return key.strip().casefold().replace(" ", "")
+
+
+Region = tuple[int, int, int, int]
+
+
+def _in_region(x: int, y: int, region: Region) -> bool:
+    rx, ry, rw, rh = region
+    return rx <= x < rx + rw and ry <= y < ry + rh
+
+
 class DraftOnlyBackendProxy:
-    """Wrapper around a DOM or pixel backend that blocks commit/sign actions."""
+    """Wrapper around a DOM or pixel backend that refuses commit-like actions.
+
+    Refuses, before the backend sees the call:
+
+    - ``click_control``/``click_button`` with a commit-like label (see
+      :func:`is_forbidden_commit_action`);
+    - any backend method whose name is commit-like, and any method that is not
+      read-only or listed in ``allowed_methods``;
+    - ``press`` of Enter, Return or Space (in any combination) and of any key
+      outside the default navigation keys plus ``allowed_keys``;
+    - ``type_text`` containing a newline or carriage return;
+    - ``click(x, y)`` inside a ``forbidden_regions`` box, and, unless
+      ``allow_unlisted_clicks`` is set, any click outside
+      ``allowed_click_regions``.
+
+    The raw backend is held in a closure, not an attribute, so
+    ``proxy._backend`` and other private names raise ``AttributeError``.
+    Python cannot make that airtight against code that goes looking for the
+    closure; the proxy stops accidental and casual bypass, and the
+    physical-commit observer and read-back carry the guarantee.
+    """
+
+    __slots__ = (
+        "_dispatch",
+        "_read",
+        "_surface_kind",
+        "_forbidden_regions",
+        "_allowed_click_regions",
+        "_allow_unlisted_clicks",
+        "_allowed_keys",
+        "_allowed_methods",
+        "_action_log",
+    )
 
     def __init__(
         self,
         backend: Any,
         *,
-        forbidden_regions: Sequence[tuple[int, int, int, int]] = (),
+        forbidden_regions: Sequence[Region] = (),
+        allowed_click_regions: Sequence[Region] = (),
+        allow_unlisted_clicks: bool = False,
+        allowed_keys: Sequence[str] = (),
+        allowed_methods: Sequence[str] = (),
     ) -> None:
-        self._backend = backend
-        self._forbidden_regions = tuple(forbidden_regions)
+        def _dispatch(name: str, *args: Any, **kwargs: Any) -> Any:
+            if is_forbidden_commit_action(name):
+                raise CommitActionRefusedError(
+                    name, detail="backend method is blocked by draft-only proxy"
+                )
+            return getattr(backend, name)(*args, **kwargs)
+
+        def _read(name: str) -> Any:
+            if name not in _PASSTHROUGH_ATTRIBUTES:
+                raise AttributeError(name)
+            return getattr(backend, name)
+
+        setter = object.__setattr__
+        setter(self, "_dispatch", _dispatch)
+        setter(self, "_read", _read)
+        setter(self, "_surface_kind", detect_surface_kind(backend))
+        setter(self, "_forbidden_regions", tuple(forbidden_regions))
+        setter(self, "_allowed_click_regions", tuple(allowed_click_regions))
+        setter(self, "_allow_unlisted_clicks", bool(allow_unlisted_clicks))
+        setter(
+            self,
+            "_allowed_keys",
+            _DEFAULT_ALLOWED_KEYS | {_normalize_key(k) for k in allowed_keys},
+        )
+        setter(self, "_allowed_methods", frozenset(allowed_methods))
+        setter(self, "_action_log", [])
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("DraftOnlyBackendProxy is read-only.")
 
     @property
     def draft_only(self) -> Literal[True]:
@@ -287,48 +527,103 @@ class DraftOnlyBackendProxy:
 
     @property
     def surface_kind(self) -> SurfaceKind:
-        return detect_surface_kind(self._backend)
+        return self._surface_kind
+
+    @property
+    def action_log(self) -> tuple[str, ...]:
+        """Actions forwarded to the backend, in order (labels and keys only)."""
+        return tuple(self._action_log)
 
     def _check_point(self, x: int, y: int) -> None:
-        for rx, ry, rw, rh in self._forbidden_regions:
-            if rx <= x < rx + rw and ry <= y < ry + rh:
+        for region in self._forbidden_regions:
+            if _in_region(x, y, region):
                 raise CommitActionRefusedError(
                     f"click({x},{y})",
                     detail="coordinates fall inside the forbidden commit button region",
                 )
+        if any(_in_region(x, y, region) for region in self._allowed_click_regions):
+            return
+        if self._allow_unlisted_clicks:
+            return
+        raise CommitActionRefusedError(
+            f"click({x},{y})",
+            detail="pixel click is outside every allowed draft region",
+        )
 
     def click(self, x: int, y: int, *, double: bool = False) -> None:
         self._check_point(int(x), int(y))
-        self._backend.click(int(x), int(y), double=double)
+        self._action_log.append(f"click:{int(x)},{int(y)}")
+        self._dispatch("click", int(x), int(y), double=double)
 
     def click_control(self, label: str, *args: Any, **kwargs: Any) -> Any:
         assert_draft_only_action(label)
-        return self._backend.click_control(label, *args, **kwargs)
+        self._action_log.append(f"click_control:{label}")
+        return self._dispatch("click_control", label, *args, **kwargs)
 
     def click_button(self, label: str, *args: Any, **kwargs: Any) -> Any:
         assert_draft_only_action(label)
-        return self._backend.click_button(label, *args, **kwargs)
+        self._action_log.append(f"click_button:{label}")
+        return self._dispatch("click_button", label, *args, **kwargs)
 
     def screenshot(self) -> bytes:
-        return self._backend.screenshot()
+        result: bytes = self._dispatch("screenshot")
+        return result
 
     def type_text(self, text: str) -> None:
-        self._backend.type_text(text)
+        if "\n" in text or "\r" in text:
+            raise CommitActionRefusedError(
+                "type_text(newline)",
+                detail="a newline submits the focused form",
+            )
+        self._action_log.append("type_text")
+        self._dispatch("type_text", text)
 
     def press(self, key: str) -> None:
-        self._backend.press(key)
+        normalized = _normalize_key(key)
+        parts = set(normalized.split("+")) | {normalized}
+        if parts & _SUBMIT_KEY_PARTS:
+            raise CommitActionRefusedError(
+                f"press({key!r})",
+                detail="Enter, Return and Space activate the focused control",
+            )
+        if normalized not in self._allowed_keys:
+            raise CommitActionRefusedError(
+                f"press({key!r})",
+                detail="key is not in the draft-only key allow-list",
+            )
+        self._action_log.append(f"press:{normalized}")
+        self._dispatch("press", key)
 
     def scroll(self, dx: int, dy: int) -> None:
-        self._backend.scroll(dx, dy)
+        self._action_log.append("scroll")
+        self._dispatch("scroll", dx, dy)
 
     def __getattr__(self, name: str) -> Any:
-        lower = name.lower()
-        if lower in _FORBIDDEN_BACKEND_METHODS or is_forbidden_commit_action(lower):
+        if name.startswith("_"):
+            raise AttributeError(
+                f"{name!r} is not exposed by DraftOnlyBackendProxy; "
+                "the raw backend is not reachable through the proxy."
+            )
+        if is_forbidden_commit_action(name):
             raise CommitActionRefusedError(
                 name,
                 detail="backend method is blocked by draft-only proxy",
             )
-        return getattr(self._backend, name)
+        if name in _PASSTHROUGH_ATTRIBUTES:
+            return self._read(name)
+        if name in self._allowed_methods:
+            dispatch = self._dispatch
+            log = self._action_log
+
+            def _call(*args: Any, **kwargs: Any) -> Any:
+                log.append(f"method:{name}")
+                return dispatch(name, *args, **kwargs)
+
+            return _call
+        raise CommitActionRefusedError(
+            name,
+            detail="backend method is not on the draft-only allow-list",
+        )
 
 
 @dataclass(frozen=True)
@@ -347,14 +642,21 @@ class PixelHaltContext:
 
 @dataclass(frozen=True)
 class WorklistItem:
-    """One worklist item to stage, hand off for physical human commit, and verify."""
+    """One worklist item to stage, hand off for physical human commit, and verify.
+
+    ``item_id`` and ``record_key`` stay local: receipts and exports carry only
+    keyed HMAC digests of them. ``draft_click_regions`` lists the pixel boxes
+    the guarded backend may click while staging this item.
+    """
 
     item_id: str
     payload: Mapping[str, Any] = field(default_factory=dict)
     portal_origin: str = ""
     workflow_summary: str = ""
     known_phi_values: tuple[str, ...] = ()
-    commit_button_region: Optional[tuple[int, int, int, int]] = None
+    commit_button_region: Optional[Region] = None
+    draft_click_regions: tuple[Region, ...] = ()
+    record_key: str = ""
     metadata: Mapping[str, Any] = field(default_factory=dict)
     resolved_inputs: Mapping[str, Any] = field(default_factory=dict)
     resolutions: tuple[HumanResolutionInput, ...] = ()
@@ -364,7 +666,7 @@ class WorklistItem:
 
 @dataclass(frozen=True)
 class ItemStageOutcome:
-    """Result returned by ``stage_fn(item)`` during draft staging."""
+    """Result returned by ``stage_fn(item, guarded_backend)`` during draft staging."""
 
     staged: bool
     staged_fields: tuple[str, ...] = ()
@@ -394,7 +696,13 @@ class CommitObservation:
 
 @dataclass(frozen=True)
 class ReadbackVerification:
-    """Post-sign read-back verification emitted by ``readback_verifier``."""
+    """Post-sign read-back verification emitted by ``readback_verifier``.
+
+    ``confirmed_item_id`` and ``confirmed_record_key`` are the identity values
+    the verifier read back from the system of record for the row it checked.
+    The runner compares them with the item; at least one must be present and
+    match before a ``VERIFIED_COMMITTED`` receipt is minted.
+    """
 
     verified: bool
     indeterminate: bool = False
@@ -402,13 +710,21 @@ class ReadbackVerification:
     evidence_digest: str = ""
     checked_fields: tuple[str, ...] = ()
     mismatched_fields: tuple[str, ...] = ()
+    confirmed_item_id: str = ""
+    confirmed_record_key: str = ""
 
 
 @dataclass(frozen=True)
 class WorklistItemReceipt:
-    """Per-item zero-PHI outcome and optional SHA-256/Ed25519 signed receipt."""
+    """Per-item zero-PHI outcome and optional SHA-256/Ed25519 signed receipt.
 
-    item_id: str
+    ``item_ref`` and ``item_id_hash`` are keyed HMAC digests of the local
+    ``item_id``; ``record_key_hash`` likewise for the record key when the
+    read-back confirmed it. ``identity_basis`` names which identities the
+    read-back confirmed.
+    """
+
+    item_ref: str
     item_id_hash: str
     status: ItemStatus
     surface: SurfaceKind
@@ -418,6 +734,8 @@ class WorklistItemReceipt:
     commit_evidence_digest: str = ""
     readback_evidence_digest: str = ""
     checked_fields: tuple[str, ...] = ()
+    identity_basis: tuple[str, ...] = ()
+    record_key_hash: str = ""
     receipt_sha256: str = ""
     signature_b64: str = ""
     signature_algorithm: str = ""
@@ -440,6 +758,7 @@ class WorklistItemReceipt:
         return {
             "schema": WORKLIST_ITEM_RECEIPT_SCHEMA,
             "batch_id": self.batch_id,
+            "item_ref": self.item_ref,
             "item_id_hash": self.item_id_hash,
             "status": self.status.value,
             "surface": self.surface.value,
@@ -448,36 +767,70 @@ class WorklistItemReceipt:
             "commit_evidence_digest": self.commit_evidence_digest,
             "readback_evidence_digest": self.readback_evidence_digest,
             "checked_fields": list(self.checked_fields),
+            "identity_basis": list(self.identity_basis),
+            "record_key_hash": self.record_key_hash,
+            "key_id": self.key_id,
             "issued_at_utc": self.issued_at_utc,
         }
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize every field (zero-PHI) for the journal."""
+        data = dataclasses.asdict(self)
+        data["status"] = self.status.value
+        data["surface"] = self.surface.value
+        for key in ("prepare_card_ids", "checked_fields", "identity_basis"):
+            data[key] = list(data[key])
+        return data
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> WorklistItemReceipt:
+        """Rebuild a receipt written by :meth:`to_dict`."""
+        names = {f.name for f in dataclasses.fields(cls)}
+        values: dict[str, Any] = {k: v for k, v in data.items() if k in names}
+        values["status"] = ItemStatus(values["status"])
+        values["surface"] = SurfaceKind(values["surface"])
+        for key in ("prepare_card_ids", "checked_fields", "identity_basis"):
+            values[key] = tuple(values.get(key) or ())
+        return cls(**values)
 
 
 def verify_item_receipt(
     receipt: WorklistItemReceipt,
     *,
     public_key: Optional[Ed25519PublicKey] = None,
+    trusted_keys: Optional[Mapping[str, Ed25519PublicKey]] = None,
 ) -> bool:
-    """Verify a minted ``WorklistItemReceipt`` SHA-256 digest and Ed25519 signature."""
+    """Verify a ``WorklistItemReceipt`` against a pinned Ed25519 public key.
+
+    The caller must pin the signer: pass ``public_key`` or a ``trusted_keys``
+    registry mapping ``key_id`` to public key. The ``public_key_b64`` embedded
+    in the receipt is never used to verify, so a receipt signed by any other
+    key is rejected. Returns False with no pinned key, an unknown ``key_id``,
+    an embedded key that disagrees with the pinned one, a digest mismatch, or
+    a bad signature.
+    """
     if not receipt.is_signed_verified():
         return False
+
+    verify_key: Optional[Ed25519PublicKey] = public_key
+    if verify_key is None and trusted_keys is not None:
+        verify_key = trusted_keys.get(receipt.key_id)
+    if verify_key is None:
+        return False
+
+    _fingerprint, pinned_key_id, pinned_b64 = _public_key_metadata(verify_key)
+    if not _same_text(receipt.key_id, pinned_key_id):
+        return False
+    if receipt.public_key_b64 and not _same_text(receipt.public_key_b64, pinned_b64):
+        return False
+
     payload_bytes = _canonical_bytes(receipt.signed_payload())
     recomputed = _sha256_hex(payload_bytes)
     if not hmac.compare_digest(recomputed, receipt.receipt_sha256.strip().lower()):
         return False
 
-    verify_key = public_key
-    if verify_key is None:
-        if not receipt.public_key_b64:
-            return False
-        try:
-            verify_key = Ed25519PublicKey.from_public_bytes(
-                base64.b64decode(receipt.public_key_b64)
-            )
-        except ValueError:
-            return False
-
     try:
-        sig_bytes = base64.b64decode(receipt.signature_b64)
+        sig_bytes = base64.b64decode(receipt.signature_b64, validate=True)
     except ValueError:
         return False
 
@@ -490,7 +843,12 @@ def verify_item_receipt(
 
 @dataclass(frozen=True)
 class WorklistBatchResult:
-    """Aggregated summary and receipts for a draft-to-commit worklist batch."""
+    """Aggregated summary and receipts for a draft-to-commit worklist batch.
+
+    Every item is named by its keyed ``item_ref``; ``unprocessed_item_refs``
+    lists the items the batch did not reach. ``reconciliation_required``
+    counts ``UNKNOWN_TIMEOUT`` items too.
+    """
 
     batch_id: str
     surface: SurfaceKind
@@ -503,16 +861,15 @@ class WorklistBatchResult:
     halted: int
     batch_halted: bool
     halt_reason: str
-    unprocessed_item_ids: tuple[str, ...]
+    unprocessed_item_refs: tuple[str, ...]
     leaf_digests: tuple[str, ...]
     batch_digest: str
     emitted_prepare_cards: tuple[dict[str, Any], ...] = ()
+    replayed_item_refs: tuple[str, ...] = ()
 
     @property
     def timed_out(self) -> int:
-        return sum(
-            1 for r in self.receipts if r.status is ItemStatus.TIMED_OUT_UNCOMMITTED
-        )
+        return sum(1 for r in self.receipts if r.status is ItemStatus.UNKNOWN_TIMEOUT)
 
     @property
     def counts(self) -> dict[str, int]:
@@ -527,16 +884,16 @@ class WorklistBatchResult:
         """Export a zero-PHI worklist dict directly readable by ``openadapt.cohort_receipt``."""
         exported_items: list[dict[str, Any]] = [
             {
-                "item_id": receipt.item_id,
+                "item_id": receipt.item_ref,
                 "status": _COHORT_EXPORT_STATUS[receipt.status],
                 "receipt_digest": receipt.receipt_sha256,
             }
             for receipt in self.receipts
         ]
-        for pending_id in self.unprocessed_item_ids:
+        for pending_ref in self.unprocessed_item_refs:
             exported_items.append(
                 {
-                    "item_id": pending_id,
+                    "item_id": pending_ref,
                     "status": _COHORT_EXPORT_STATUS[ItemStatus.HALTED],
                     "receipt_digest": "",
                 }
@@ -545,19 +902,33 @@ class WorklistBatchResult:
             "schema": WORKLIST_BATCH_SCHEMA,
             "cohort_id": self.batch_id,
             "pagination_complete": (
-                not self.batch_halted and len(self.unprocessed_item_ids) == 0
+                not self.batch_halted and len(self.unprocessed_item_refs) == 0
             ),
             "items": exported_items,
         }
+
+
+def _url_without_fragment(url: str) -> str:
+    return url.split("#", 1)[0]
 
 
 def make_dom_commit_observer(
     read_state_fn: Callable[[WorklistItem], Mapping[str, Any]],
     *,
     expected_url_substring: Optional[str] = None,
-    confirmation_events: Sequence[str] = ("sign", "signed", "commit", "committed"),
+    confirmation_events: Sequence[str] = ("signed", "committed"),
 ) -> Callable[[WorklistItem], CommitObservation]:
-    """Build a read-only DOM commit observer polling URL transitions or sign events."""
+    """Build a read-only DOM commit observer.
+
+    Reports ``COMMITTED`` only after the page has navigated away from
+    ``item.draft_url`` (fragment ignored) and one of these holds: a
+    confirmation event, ``state["signed"] is True``, or
+    ``expected_url_substring`` appears in the new URL and not in the draft
+    URL. A substring the draft URL already contains cannot tell a commit from
+    the draft. Raises ``ValueError`` when ``item.draft_url`` is missing,
+    because no transition can be observed; the runner turns that into
+    ``RECONCILIATION_REQUIRED``.
+    """
     accepted_events = frozenset(evt.strip().lower() for evt in confirmation_events)
 
     def _observe(item: WorklistItem) -> CommitObservation:
@@ -576,37 +947,80 @@ def make_dom_commit_observer(
                 confirmation_signal="dom_operator_abort",
                 observed_at_utc=_utc_now_iso(),
             )
-
-        current_url = str(state.get("url") or "")
-        event_name = str(state.get("event") or "").strip().lower()
-        url_matched = bool(
-            expected_url_substring and expected_url_substring in current_url
-        )
-        url_transitioned = bool(
-            item.draft_url and current_url and current_url != item.draft_url
-        )
-        event_matched = bool(event_name and event_name in accepted_events)
-
-        if event_matched or url_matched or (url_transitioned and state.get("signed")):
-            evidence = {
-                "signal": "dom_event" if event_matched else "dom_url_transition",
-                "url_sha256": _sha256_hex(current_url.encode("utf-8")),
-                "event": event_name,
-            }
-            return CommitObservation(
-                state=CommitObserverState.COMMITTED,
-                surface=SurfaceKind.DOM,
-                evidence_digest=_sha256_hex(_canonical_bytes(evidence)),
-                confirmation_signal=evidence["signal"],
-                observed_at_utc=_utc_now_iso(),
+        if not item.draft_url:
+            raise ValueError(
+                "make_dom_commit_observer needs item.draft_url to observe a "
+                "transition away from the draft."
             )
-        return CommitObservation(
+
+        waiting = CommitObservation(
             state=CommitObserverState.WAITING,
             surface=SurfaceKind.DOM,
             observed_at_utc=_utc_now_iso(),
         )
+        current_url = str(state.get("url") or "")
+        draft_url = _url_without_fragment(item.draft_url)
+        if not current_url or _url_without_fragment(current_url) == draft_url:
+            return waiting
+
+        event_name = str(state.get("event") or "").strip().lower()
+        event_matched = bool(event_name) and event_name in accepted_events
+        url_matched = bool(
+            expected_url_substring
+            and expected_url_substring in current_url
+            and expected_url_substring not in draft_url
+        )
+        signed_flag = state.get("signed") is True
+        if not (event_matched or url_matched or signed_flag):
+            return waiting
+
+        evidence = {
+            "signal": "dom_event" if event_matched else "dom_url_transition",
+            "draft_url_sha256": _sha256_hex(draft_url.encode("utf-8")),
+            "url_sha256": _sha256_hex(current_url.encode("utf-8")),
+            "event": event_name,
+        }
+        return CommitObservation(
+            state=CommitObserverState.COMMITTED,
+            surface=SurfaceKind.DOM,
+            evidence_digest=_sha256_hex(_canonical_bytes(evidence)),
+            confirmation_signal=evidence["signal"],
+            observed_at_utc=_utc_now_iso(),
+        )
 
     return _observe
+
+
+def _phrase_tokens(phrases: Sequence[str]) -> tuple[tuple[str, ...], ...]:
+    return tuple(
+        tuple(_WORD_RE.findall(p.casefold())) for p in phrases if p and p.strip()
+    )
+
+
+def _contains_phrase(tokens: Sequence[str], phrase: Sequence[str]) -> bool:
+    width = len(phrase)
+    if width == 0:
+        return False
+    return any(
+        tuple(tokens[idx : idx + width]) == tuple(phrase)
+        for idx in range(len(tokens) - width + 1)
+    )
+
+
+def _contains_affirmed_phrase(tokens: Sequence[str], phrase: Sequence[str]) -> bool:
+    """True when ``phrase`` occurs as whole words with no negation around it."""
+    width = len(phrase)
+    if width == 0:
+        return False
+    for idx in range(len(tokens) - width + 1):
+        if tuple(tokens[idx : idx + width]) != tuple(phrase):
+            continue
+        before = tokens[max(0, idx - 2) : idx]
+        after = tokens[idx + width : idx + width + 1]
+        if _NEGATING_WORDS.intersection(before) or after == ["draft"]:
+            continue
+        return True
+    return False
 
 
 def make_pixel_commit_observer(
@@ -617,87 +1031,94 @@ def make_pixel_commit_observer(
         "signed",
         "committed",
         "submitted",
-        "saved",
         "record signed",
     ),
     skip_phrases: Sequence[str] = ("skipped", "item skipped"),
+    draft_state_phrases: Sequence[str] = _DEFAULT_DRAFT_STATE_PHRASES,
     min_area_px: int = 400,
 ) -> Callable[[WorklistItem], CommitObservation]:
     """Build a read-only Canvas/RDP/Citrix pixel+OCR commit observer.
 
-    Detects when the human operator physically clicks Sign/Commit by confirming
-    a visual transition from ``item.draft_frame_png`` (when available) and
-    matching a confirmation phrase via local OCR. Emits only a SHA-256 frame
-    digest (never raw OCR text) in the observation.
+    Reports ``COMMITTED`` only when the current frame differs from
+    ``item.draft_frame_png`` and local OCR shows a confirmation phrase as
+    whole words, with no negation in the two words before it, not followed by
+    "draft", and no draft-state phrase ("Unsigned", "Not submitted", "Unsaved
+    changes", ...) anywhere on the frame. "Assigned" does not match "signed".
+    Raises ``ValueError`` when ``item.draft_frame_png`` is missing, because no
+    frame change can be observed. Emits only a SHA-256 frame digest (never raw
+    OCR text) in the observation.
     """
-    normalized_confirm = tuple(p.strip().casefold() for p in confirmation_phrases if p)
-    normalized_skip = tuple(p.strip().casefold() for p in skip_phrases if p)
+    confirm_tokens = _phrase_tokens(confirmation_phrases)
+    skip_tokens = _phrase_tokens(skip_phrases)
+    draft_tokens = _phrase_tokens(draft_state_phrases)
 
-    def _run_ocr(png_bytes: bytes) -> str:
+    def _run_ocr(png_bytes: bytes) -> list[str]:
         if ocr_fn is not None:
             words = ocr_fn(png_bytes)
-            return " ".join(w.text for w in words).casefold()
-        from openadapt_flow.vision.ocr import ocr as local_ocr
+            text = " ".join(w.text for w in words)
+        else:
+            from openadapt_flow.vision.ocr import ocr as local_ocr
 
-        extracted = local_ocr(png_bytes)
-        return " ".join(entry.text for entry in extracted).casefold()
+            text = " ".join(entry.text for entry in local_ocr(png_bytes))
+        return _WORD_RE.findall(text.casefold())
 
     def _observe(item: WorklistItem) -> CommitObservation:
-        current_png = capture_frame_fn(item)
-        if not current_png:
-            return CommitObservation(
-                state=CommitObserverState.WAITING,
-                surface=SurfaceKind.PIXEL,
-                observed_at_utc=_utc_now_iso(),
+        if item.draft_frame_png is None:
+            raise ValueError(
+                "make_pixel_commit_observer needs item.draft_frame_png to observe "
+                "a frame change from the draft."
             )
-
-        if item.draft_frame_png is not None:
-            popup_box = diff_popup_region(
-                item.draft_frame_png,
-                current_png,
-                min_area_px=min_area_px,
-            )
-            if popup_box is None:
-                return CommitObservation(
-                    state=CommitObserverState.WAITING,
-                    surface=SurfaceKind.PIXEL,
-                    observed_at_utc=_utc_now_iso(),
-                )
-
-        ocr_text = _run_ocr(current_png)
-        for phrase in normalized_skip:
-            if phrase in ocr_text:
-                return CommitObservation(
-                    state=CommitObserverState.SKIPPED,
-                    surface=SurfaceKind.PIXEL,
-                    evidence_digest=_sha256_hex(current_png),
-                    confirmation_signal="pixel_ocr_skip",
-                    post_commit_frame_png=current_png,
-                    observed_at_utc=_utc_now_iso(),
-                )
-
-        for phrase in normalized_confirm:
-            if phrase in ocr_text:
-                return CommitObservation(
-                    state=CommitObserverState.COMMITTED,
-                    surface=SurfaceKind.PIXEL,
-                    evidence_digest=_sha256_hex(current_png),
-                    confirmation_signal="pixel_ocr_confirmation",
-                    post_commit_frame_png=current_png,
-                    observed_at_utc=_utc_now_iso(),
-                )
-
-        return CommitObservation(
+        waiting = CommitObservation(
             state=CommitObserverState.WAITING,
             surface=SurfaceKind.PIXEL,
             observed_at_utc=_utc_now_iso(),
         )
+        current_png = capture_frame_fn(item)
+        if not current_png or current_png == item.draft_frame_png:
+            return waiting
+        popup_box = diff_popup_region(
+            item.draft_frame_png,
+            current_png,
+            min_area_px=min_area_px,
+        )
+        if popup_box is None:
+            return waiting
+
+        tokens = _run_ocr(current_png)
+        if any(_contains_phrase(tokens, phrase) for phrase in draft_tokens):
+            return waiting
+
+        if any(_contains_affirmed_phrase(tokens, phrase) for phrase in skip_tokens):
+            return CommitObservation(
+                state=CommitObserverState.SKIPPED,
+                surface=SurfaceKind.PIXEL,
+                evidence_digest=_sha256_hex(current_png),
+                confirmation_signal="pixel_ocr_skip",
+                post_commit_frame_png=current_png,
+                observed_at_utc=_utc_now_iso(),
+            )
+
+        if any(_contains_affirmed_phrase(tokens, phrase) for phrase in confirm_tokens):
+            evidence = {
+                "draft_frame_sha256": _sha256_hex(item.draft_frame_png),
+                "frame_sha256": _sha256_hex(current_png),
+                "changed_region": list(popup_box),
+            }
+            return CommitObservation(
+                state=CommitObserverState.COMMITTED,
+                surface=SurfaceKind.PIXEL,
+                evidence_digest=_sha256_hex(_canonical_bytes(evidence)),
+                confirmation_signal="pixel_ocr_confirmation",
+                post_commit_frame_png=current_png,
+                observed_at_utc=_utc_now_iso(),
+            )
+        return waiting
 
     return _observe
 
 
 def _invoke_with_arity(fn: Callable[..., Any], *args: Any) -> Any:
-    """Invoke ``fn`` with 1 or 2 positional arguments based on its signature."""
+    """Invoke ``fn`` with as many leading positional arguments as it accepts."""
     sig = inspect.signature(fn)
     positional = 0
     has_varargs = False
@@ -714,6 +1135,20 @@ def _invoke_with_arity(fn: Callable[..., Any], *args: Any) -> Any:
     return fn(*args[:positional])
 
 
+def _call_guarded(stage: str, fn: Callable[..., Any], *args: Any) -> Any:
+    """Call a caller-supplied callback; any error becomes ``_CallbackFailedError``.
+
+    ``CommitActionRefusedError`` passes through unchanged. The exception
+    message is dropped because it may carry PHI; only its type is kept.
+    """
+    try:
+        return _invoke_with_arity(fn, *args)
+    except CommitActionRefusedError:
+        raise
+    except Exception as exc:
+        raise _CallbackFailedError(stage, type(exc).__name__) from exc
+
+
 def _validate_stage_outcome_draft_only(outcome: ItemStageOutcome) -> None:
     """Refuse any stage outcome that reports or requests a direct commit action."""
     if outcome.attempted_commit_action and outcome.attempted_commit_action.strip():
@@ -726,27 +1161,37 @@ def _validate_stage_outcome_draft_only(outcome: ItemStageOutcome) -> None:
 
 
 class WorklistDraftToCommitRunner:
-    """Interactive worklist runner enforcing draft-only staging and physical human commit."""
+    """Interactive worklist runner enforcing draft-only staging and physical human commit.
+
+    ``signing_key`` is required and must be persistent: verifiers pin its
+    public key (see :func:`verify_item_receipt`), so a per-process key would
+    leave receipts unverifiable once the process exits. ``identity_key`` keys
+    the HMAC that names items in receipts and exports; it is required with
+    ``journal_path`` so a rerun recognizes journaled items, and a random key
+    is used otherwise.
+    """
 
     def __init__(
         self,
         *,
-        stage_fn: Callable[[WorklistItem], ItemStageOutcome],
+        stage_fn: Callable[..., ItemStageOutcome],
         commit_observer: Callable[[WorklistItem], CommitObservation],
         readback_verifier: Callable[..., ReadbackVerification],
+        signing_key: Optional[Ed25519PrivateKey] = None,
         prepare_resolver: Optional[
             Callable[..., HumanResolutionInput | Mapping[str, Any] | None]
         ] = None,
         backend: Any = None,
         surface_kind: Optional[SurfaceKind] = None,
         draft_only: bool = True,
-        signing_key: Optional[Ed25519PrivateKey] = None,
+        identity_key: Optional[bytes] = None,
+        journal_path: Optional[Union[str, Path]] = None,
+        allow_unlisted_clicks: bool = False,
         ocr_fn: Optional[Callable[[bytes], Sequence[OcrWord]]] = None,
         commit_timeout_s: float = 300.0,
         commit_poll_interval_s: float = 0.25,
         max_prepare_rounds: int = 5,
         on_prepare_reject: PrepareRejectPolicy = PrepareRejectPolicy.STOP_BATCH,
-        halt_on_timeout: bool = True,
         on_status_change: Optional[Callable[[str, ItemStatus, str], None]] = None,
         clock_fn: Callable[[], float] = time.monotonic,
         sleep_fn: Callable[[float], None] = time.sleep,
@@ -755,6 +1200,17 @@ class WorklistDraftToCommitRunner:
             raise CommitActionRefusedError(
                 "draft_only=False",
                 detail="automatic commit is forbidden by construction",
+            )
+        if signing_key is None:
+            raise ValueError(
+                "signing_key is required: inject a persistent Ed25519 key whose "
+                "public key verifiers pin; receipts from an ephemeral key cannot "
+                "be verified after the process exits."
+            )
+        if journal_path is not None and not identity_key:
+            raise ValueError(
+                "journal_path requires a persistent identity_key so a rerun "
+                "recognizes journaled items."
             )
         if commit_timeout_s < 0:
             raise ValueError("commit_timeout_s must be non-negative.")
@@ -772,20 +1228,28 @@ class WorklistDraftToCommitRunner:
         self._surface_kind = (
             surface_kind if surface_kind is not None else detect_surface_kind(backend)
         )
-        self._signing_key = signing_key or Ed25519PrivateKey.generate()
+        self._signing_key = signing_key
         self._public_key = self._signing_key.public_key()
         self._fingerprint, self._key_id, self._public_key_b64 = _public_key_metadata(
             self._public_key
         )
+        self._identity_key = identity_key or os.urandom(32)
+        self._identity_key_id = hmac.new(
+            self._identity_key, b"openadapt.worklist-identity-key-check", "sha256"
+        ).hexdigest()[:16]
+        self._allow_unlisted_clicks = bool(allow_unlisted_clicks)
         self._ocr_fn = ocr_fn
         self._commit_timeout_s = float(commit_timeout_s)
         self._commit_poll_interval_s = float(commit_poll_interval_s)
         self._max_prepare_rounds = int(max_prepare_rounds)
         self._on_prepare_reject = on_prepare_reject
-        self._halt_on_timeout = bool(halt_on_timeout)
         self._on_status_change = on_status_change
         self._clock_fn = clock_fn
         self._sleep_fn = sleep_fn
+        self._journal_path = Path(journal_path) if journal_path is not None else None
+        self._journal: dict[str, dict[str, Any]] = {}
+        if self._journal_path is not None and self._journal_path.exists():
+            self._load_journal(self._journal_path)
 
     @property
     def draft_only(self) -> Literal[True]:
@@ -803,6 +1267,23 @@ class WorklistDraftToCommitRunner:
     def key_id(self) -> str:
         return self._key_id
 
+    def _keyed_digest(self, label: str, value: str) -> str:
+        message = label.encode("utf-8") + b"\x00" + value.encode("utf-8")
+        return hmac.new(self._identity_key, message, "sha256").hexdigest()
+
+    def item_id_hash(self, item_id: str) -> str:
+        """Keyed HMAC-SHA256 of ``item_id`` (not reversible without the key)."""
+        return self._keyed_digest("item_id", item_id)
+
+    def item_ref(self, item_id: str) -> str:
+        """Zero-PHI reference that names ``item_id`` in receipts and exports."""
+        return f"item_{self.item_id_hash(item_id)[:24]}"
+
+    def journal_status(self, item_id: str) -> Optional[ItemStatus]:
+        """Latest journaled status for ``item_id``, or None when never recorded."""
+        entry = self._journal.get(self.item_ref(item_id))
+        return None if entry is None else ItemStatus(entry["status"])
+
     def guarded_backend(
         self,
         *,
@@ -811,10 +1292,76 @@ class WorklistDraftToCommitRunner:
         """Return a draft-only proxy over the configured backend for ``item``."""
         if self._backend is None:
             raise ValueError("No backend configured on WorklistDraftToCommitRunner.")
-        regions: list[tuple[int, int, int, int]] = []
-        if item is not None and item.commit_button_region is not None:
-            regions.append(item.commit_button_region)
-        return DraftOnlyBackendProxy(self._backend, forbidden_regions=regions)
+        forbidden: list[Region] = []
+        allowed: tuple[Region, ...] = ()
+        if item is not None:
+            if item.commit_button_region is not None:
+                forbidden.append(item.commit_button_region)
+            allowed = item.draft_click_regions
+        return DraftOnlyBackendProxy(
+            self._backend,
+            forbidden_regions=forbidden,
+            allowed_click_regions=allowed,
+            allow_unlisted_clicks=self._allow_unlisted_clicks,
+        )
+
+    def _load_journal(self, path: Path) -> None:
+        with path.open("r", encoding="utf-8") as handle:
+            for line_no, raw in enumerate(handle, start=1):
+                if not raw.strip():
+                    continue
+                try:
+                    entry = json.loads(raw)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(
+                        f"{path}:{line_no}: unreadable journal entry"
+                    ) from exc
+                if not isinstance(entry, dict):
+                    raise ValueError(f"{path}:{line_no}: journal entry is not a dict")
+                if entry.get("identity_key_id") != self._identity_key_id:
+                    raise ValueError(
+                        f"{path}:{line_no}: journal was written with a different "
+                        "identity_key; refusing to match items against it."
+                    )
+                ItemStatus(entry["status"])
+                self._journal[str(entry["item_ref"])] = entry
+
+    def _record(
+        self,
+        item_ref: str,
+        status: ItemStatus,
+        receipt: Optional[WorklistItemReceipt] = None,
+        note: str = "",
+    ) -> None:
+        entry: dict[str, Any] = {
+            "schema": WORKLIST_JOURNAL_SCHEMA,
+            "item_ref": item_ref,
+            "status": status.value,
+            "receipt": receipt.to_dict() if receipt is not None else None,
+            "note": note,
+            "identity_key_id": self._identity_key_id,
+            "recorded_at_utc": _utc_now_iso(),
+        }
+        self._journal[item_ref] = entry
+        if self._journal_path is None:
+            return
+        self._journal_path.parent.mkdir(parents=True, exist_ok=True)
+        with self._journal_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(entry, sort_keys=True) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+
+    def release_reconciliation(self, item_id: str, *, note: str = "") -> None:
+        """Clear an unresolved item so the next run may stage it again.
+
+        Call this only after confirming in the system of record that the item
+        was not written. An item that was written should be removed from the
+        worklist instead. A verified item cannot be released.
+        """
+        status = self.journal_status(item_id)
+        if status is None or status not in _UNRESOLVED_STATUSES:
+            raise ValueError("Only an unresolved journaled item can be released.")
+        self._record(self.item_ref(item_id), ItemStatus.PENDING, note=note)
 
     def _emit_status(self, item_id: str, status: ItemStatus, detail: str = "") -> None:
         if self._on_status_change is not None:
@@ -880,8 +1427,8 @@ class WorklistDraftToCommitRunner:
         checked_fields: Sequence[str] = (),
     ) -> WorklistItemReceipt:
         return WorklistItemReceipt(
-            item_id=item.item_id,
-            item_id_hash=_sha256_hex(item.item_id.encode("utf-8")),
+            item_ref=self.item_ref(item.item_id),
+            item_id_hash=self.item_id_hash(item.item_id),
             status=status,
             surface=self._surface_kind,
             batch_id=batch_id,
@@ -890,14 +1437,42 @@ class WorklistDraftToCommitRunner:
             commit_evidence_digest=commit_evidence_digest,
             readback_evidence_digest=readback_evidence_digest,
             checked_fields=tuple(checked_fields),
-            receipt_sha256="",
-            signature_b64="",
-            signature_algorithm="",
-            key_id="",
-            public_key_b64="",
             issued_at_utc=_utc_now_iso(),
             reason=reason,
         )
+
+    def _readback_gap(
+        self,
+        item: WorklistItem,
+        commit_obs: CommitObservation,
+        readback: ReadbackVerification,
+    ) -> tuple[str, tuple[str, ...]]:
+        """Return ``(reason, identity_basis)``; an empty reason means mint."""
+        if readback.indeterminate:
+            return readback.reason or "readback_indeterminate", ()
+        if readback.verified is not True or readback.mismatched_fields:
+            return readback.reason or "readback_mismatch", ()
+        if not commit_obs.evidence_digest.strip():
+            return "commit_evidence_digest_missing", ()
+        if not readback.evidence_digest.strip():
+            return "readback_evidence_digest_missing", ()
+        if not readback.checked_fields:
+            return "readback_checked_fields_missing", ()
+
+        basis: list[str] = []
+        if readback.confirmed_item_id:
+            if not _same_text(readback.confirmed_item_id, item.item_id):
+                return "readback_identity_mismatch:item_id", ()
+            basis.append("item_id")
+        if readback.confirmed_record_key:
+            if not item.record_key or not _same_text(
+                readback.confirmed_record_key, item.record_key
+            ):
+                return "readback_identity_mismatch:record_key", ()
+            basis.append("record_key")
+        if not basis:
+            return "readback_identity_unconfirmed", ()
+        return "", tuple(basis)
 
     def _mint_verified_receipt(
         self,
@@ -907,12 +1482,15 @@ class WorklistDraftToCommitRunner:
         prepare_card_ids: Sequence[str],
         commit_obs: CommitObservation,
         readback: ReadbackVerification,
+        identity_basis: tuple[str, ...],
     ) -> WorklistItemReceipt:
-        issued_at = _utc_now_iso()
-        item_id_hash = _sha256_hex(item.item_id.encode("utf-8"))
+        if not identity_basis or not readback.checked_fields:
+            raise ValueError("Refusing to mint without confirmed identity and fields.")
+        if not commit_obs.evidence_digest or not readback.evidence_digest:
+            raise ValueError("Refusing to mint without commit and read-back evidence.")
         unsigned = WorklistItemReceipt(
-            item_id=item.item_id,
-            item_id_hash=item_id_hash,
+            item_ref=self.item_ref(item.item_id),
+            item_id_hash=self.item_id_hash(item.item_id),
             status=ItemStatus.VERIFIED_COMMITTED,
             surface=self._surface_kind,
             batch_id=batch_id,
@@ -921,7 +1499,14 @@ class WorklistDraftToCommitRunner:
             commit_evidence_digest=commit_obs.evidence_digest,
             readback_evidence_digest=readback.evidence_digest,
             checked_fields=tuple(readback.checked_fields),
-            issued_at_utc=issued_at,
+            identity_basis=identity_basis,
+            record_key_hash=(
+                self._keyed_digest("record_key", item.record_key)
+                if "record_key" in identity_basis
+                else ""
+            ),
+            key_id=self._key_id,
+            issued_at_utc=_utc_now_iso(),
         )
         payload_bytes = _canonical_bytes(unsigned.signed_payload())
         receipt_sha256 = _sha256_hex(payload_bytes)
@@ -932,7 +1517,6 @@ class WorklistDraftToCommitRunner:
             receipt_sha256=receipt_sha256,
             signature_b64=sig_b64,
             signature_algorithm="Ed25519",
-            key_id=self._key_id,
             public_key_b64=self._public_key_b64,
         )
 
@@ -951,21 +1535,35 @@ class WorklistDraftToCommitRunner:
         current_item = item
         prepare_card_ids: list[str] = []
 
+        def _halted(reason: str) -> WorklistItemReceipt:
+            self._emit_status(current_item.item_id, ItemStatus.HALTED, reason)
+            return self._make_unverified_receipt(
+                batch_id=batch_id,
+                item=current_item,
+                status=ItemStatus.HALTED,
+                prepare_card_ids=prepare_card_ids,
+                reason=reason,
+            )
+
         for _round in range(self._max_prepare_rounds):
             self._emit_status(current_item.item_id, ItemStatus.STAGING, "staging_draft")
+            guarded = (
+                self.guarded_backend(item=current_item)
+                if self._backend is not None
+                else None
+            )
             try:
-                outcome = self._stage_fn(current_item)
+                outcome = _call_guarded(
+                    "stage_fn", self._stage_fn, current_item, guarded
+                )
+                if not isinstance(outcome, ItemStageOutcome):
+                    raise _CallbackFailedError("stage_fn", "invalid_return_type")
                 _validate_stage_outcome_draft_only(outcome)
             except CommitActionRefusedError as exc:
-                reason = f"draft_only_commit_refused: {exc.action}"
-                self._emit_status(current_item.item_id, ItemStatus.HALTED, reason)
-                receipt = self._make_unverified_receipt(
-                    batch_id=batch_id,
-                    item=current_item,
-                    status=ItemStatus.HALTED,
-                    prepare_card_ids=prepare_card_ids,
-                    reason=reason,
-                )
+                receipt = _halted(f"draft_only_commit_refused: {exc.action}")
+                return None, None, prepare_card_ids, receipt, True
+            except _CallbackFailedError as exc:
+                receipt = _halted(f"{exc.stage}_error:{exc.error_type}")
                 return None, None, prepare_card_ids, receipt, True
 
             if outcome.halt is not None or outcome.pixel_halt is not None:
@@ -979,30 +1577,18 @@ class WorklistDraftToCommitRunner:
                 emitted_cards.append(card)
 
                 if self._prepare_resolver is None:
-                    reason = "prepare_resolver_not_configured"
-                    self._emit_status(current_item.item_id, ItemStatus.HALTED, reason)
-                    receipt = self._make_unverified_receipt(
-                        batch_id=batch_id,
-                        item=current_item,
-                        status=ItemStatus.HALTED,
-                        prepare_card_ids=prepare_card_ids,
-                        reason=reason,
-                    )
+                    receipt = _halted("prepare_resolver_not_configured")
                     return None, None, prepare_card_ids, receipt, True
 
-                raw_resolution = _invoke_with_arity(
-                    self._prepare_resolver, card, halt_item
-                )
-                if raw_resolution is None:
-                    reason = "prepare_resolution_missing"
-                    self._emit_status(current_item.item_id, ItemStatus.HALTED, reason)
-                    receipt = self._make_unverified_receipt(
-                        batch_id=batch_id,
-                        item=current_item,
-                        status=ItemStatus.HALTED,
-                        prepare_card_ids=prepare_card_ids,
-                        reason=reason,
+                try:
+                    raw_resolution = _call_guarded(
+                        "prepare_resolver", self._prepare_resolver, card, halt_item
                     )
+                except _CallbackFailedError as exc:
+                    receipt = _halted(f"{exc.stage}_error:{exc.error_type}")
+                    return None, None, prepare_card_ids, receipt, True
+                if raw_resolution is None:
+                    receipt = _halted("prepare_resolution_missing")
                     return None, None, prepare_card_ids, receipt, True
 
                 rejection_mode = ""
@@ -1041,15 +1627,7 @@ class WorklistDraftToCommitRunner:
                             reason=reason,
                         )
                         return None, None, prepare_card_ids, receipt, False
-                    reason = decision.note or "prepare_rejected_abort"
-                    self._emit_status(current_item.item_id, ItemStatus.HALTED, reason)
-                    receipt = self._make_unverified_receipt(
-                        batch_id=batch_id,
-                        item=current_item,
-                        status=ItemStatus.HALTED,
-                        prepare_card_ids=prepare_card_ids,
-                        reason=reason,
-                    )
+                    receipt = _halted(decision.note or "prepare_rejected_abort")
                     return None, None, prepare_card_ids, receipt, True
 
                 updated_inputs = dict(current_item.resolved_inputs)
@@ -1084,26 +1662,10 @@ class WorklistDraftToCommitRunner:
                 )
                 return current_item, outcome, prepare_card_ids, None, False
 
-            reason = outcome.detail or "staging_did_not_complete"
-            self._emit_status(current_item.item_id, ItemStatus.HALTED, reason)
-            receipt = self._make_unverified_receipt(
-                batch_id=batch_id,
-                item=current_item,
-                status=ItemStatus.HALTED,
-                prepare_card_ids=prepare_card_ids,
-                reason=reason,
-            )
+            receipt = _halted(outcome.detail or "staging_did_not_complete")
             return None, None, prepare_card_ids, receipt, True
 
-        reason = "max_prepare_rounds_exceeded"
-        self._emit_status(current_item.item_id, ItemStatus.HALTED, reason)
-        receipt = self._make_unverified_receipt(
-            batch_id=batch_id,
-            item=current_item,
-            status=ItemStatus.HALTED,
-            prepare_card_ids=prepare_card_ids,
-            reason=reason,
-        )
+        receipt = _halted("max_prepare_rounds_exceeded")
         return None, None, prepare_card_ids, receipt, True
 
     def _await_human_commit(
@@ -1115,7 +1677,9 @@ class WorklistDraftToCommitRunner:
         )
         deadline = self._clock_fn() + self._commit_timeout_s
         while True:
-            obs = self._commit_observer(item)
+            obs = _call_guarded("commit_observer", self._commit_observer, item)
+            if not isinstance(obs, CommitObservation):
+                raise _CallbackFailedError("commit_observer", "invalid_return_type")
             if obs.state is not CommitObserverState.WAITING:
                 return obs
             remaining = deadline - self._clock_fn()
@@ -1125,168 +1689,226 @@ class WorklistDraftToCommitRunner:
             if sleep_duration > 0:
                 self._sleep_fn(sleep_duration)
 
+    def _replay_journaled(
+        self, item: WorklistItem, batch_id: str
+    ) -> tuple[Optional[WorklistItemReceipt], bool]:
+        """Handle an item the journal already holds; ``(receipt, halt)``.
+
+        Returns ``(None, False)`` when the item may be staged.
+        """
+        ref = self.item_ref(item.item_id)
+        entry = self._journal.get(ref)
+        if entry is None:
+            return None, False
+        status = ItemStatus(entry["status"])
+        if status is ItemStatus.VERIFIED_COMMITTED:
+            stored = entry.get("receipt")
+            if isinstance(stored, Mapping):
+                prior = WorklistItemReceipt.from_dict(stored)
+                if verify_item_receipt(prior, public_key=self._public_key):
+                    self._emit_status(
+                        item.item_id, status, "journal_replay_already_committed"
+                    )
+                    return prior, False
+            reason = "journal_verified_receipt_unverifiable"
+        elif status in _UNRESOLVED_STATUSES:
+            reason = f"journal_unresolved_prior_outcome:{status.value}"
+        else:
+            return None, False
+
+        self._emit_status(item.item_id, ItemStatus.RECONCILIATION_REQUIRED, reason)
+        receipt = self._make_unverified_receipt(
+            batch_id=batch_id,
+            item=item,
+            status=ItemStatus.RECONCILIATION_REQUIRED,
+            prepare_card_ids=(),
+            reason=reason,
+        )
+        if status is not ItemStatus.RECONCILIATION_REQUIRED:
+            self._record(ref, ItemStatus.RECONCILIATION_REQUIRED, receipt)
+        return receipt, True
+
+    def _process_item(
+        self,
+        batch_id: str,
+        item: WorklistItem,
+        emitted_cards: list[dict[str, Any]],
+    ) -> tuple[WorklistItemReceipt, bool]:
+        """Stage, await commit and verify one item; ``(receipt, halt_batch)``."""
+        (
+            staged_item,
+            _stage_outcome,
+            prepare_card_ids,
+            terminal_receipt,
+            should_halt,
+        ) = self._stage_with_prepare_loop(batch_id, item, emitted_cards)
+        if terminal_receipt is not None:
+            return terminal_receipt, should_halt
+        if staged_item is None:
+            raise RuntimeError("staging returned neither an item nor a receipt")
+
+        ref = self.item_ref(staged_item.item_id)
+        self._record(ref, ItemStatus.AWAITING_HUMAN_COMMIT)
+
+        def _reconcile(
+            status: ItemStatus,
+            reason: str,
+            commit_obs: Optional[CommitObservation] = None,
+            readback: Optional[ReadbackVerification] = None,
+        ) -> tuple[WorklistItemReceipt, bool]:
+            self._emit_status(staged_item.item_id, status, reason)
+            receipt = self._make_unverified_receipt(
+                batch_id=batch_id,
+                item=staged_item,
+                status=status,
+                prepare_card_ids=prepare_card_ids,
+                reason=reason,
+                commit_evidence_digest=commit_obs.evidence_digest if commit_obs else "",
+                readback_evidence_digest=readback.evidence_digest if readback else "",
+                checked_fields=readback.checked_fields if readback else (),
+            )
+            return receipt, True
+
+        try:
+            commit_obs = self._await_human_commit(staged_item)
+        except _CallbackFailedError as exc:
+            return _reconcile(
+                ItemStatus.RECONCILIATION_REQUIRED,
+                f"{exc.stage}_error:{exc.error_type}",
+            )
+
+        if commit_obs is None:
+            return _reconcile(
+                ItemStatus.UNKNOWN_TIMEOUT,
+                f"commit_outcome_unknown_after_{self._commit_timeout_s:g}s",
+            )
+
+        if commit_obs.state is CommitObserverState.SKIPPED:
+            reason = commit_obs.confirmation_signal or "operator_skipped"
+            self._emit_status(staged_item.item_id, ItemStatus.SKIPPED, reason)
+            receipt = self._make_unverified_receipt(
+                batch_id=batch_id,
+                item=staged_item,
+                status=ItemStatus.SKIPPED,
+                prepare_card_ids=prepare_card_ids,
+                reason=reason,
+                commit_evidence_digest=commit_obs.evidence_digest,
+            )
+            return receipt, False
+
+        if commit_obs.state is CommitObserverState.ABORTED:
+            reason = commit_obs.confirmation_signal or "operator_aborted"
+            self._emit_status(staged_item.item_id, ItemStatus.HALTED, reason)
+            receipt = self._make_unverified_receipt(
+                batch_id=batch_id,
+                item=staged_item,
+                status=ItemStatus.HALTED,
+                prepare_card_ids=prepare_card_ids,
+                reason=reason,
+                commit_evidence_digest=commit_obs.evidence_digest,
+            )
+            return receipt, True
+
+        try:
+            readback = _call_guarded(
+                "readback_verifier", self._readback_verifier, staged_item, commit_obs
+            )
+            if not isinstance(readback, ReadbackVerification):
+                raise _CallbackFailedError("readback_verifier", "invalid_return_type")
+        except _CallbackFailedError as exc:
+            return _reconcile(
+                ItemStatus.RECONCILIATION_REQUIRED,
+                f"{exc.stage}_error:{exc.error_type}",
+                commit_obs,
+            )
+
+        gap, identity_basis = self._readback_gap(staged_item, commit_obs, readback)
+        if gap:
+            return _reconcile(
+                ItemStatus.RECONCILIATION_REQUIRED, gap, commit_obs, readback
+            )
+
+        verified_receipt = self._mint_verified_receipt(
+            batch_id=batch_id,
+            item=staged_item,
+            prepare_card_ids=prepare_card_ids,
+            commit_obs=commit_obs,
+            readback=readback,
+            identity_basis=identity_basis,
+        )
+        self._emit_status(
+            staged_item.item_id,
+            ItemStatus.VERIFIED_COMMITTED,
+            verified_receipt.receipt_sha256,
+        )
+        return verified_receipt, False
+
     def run_batch(
         self,
         items: Sequence[WorklistItem],
         *,
         batch_id: Optional[str] = None,
     ) -> WorklistBatchResult:
-        """Execute a worklist batch through draft staging, human commit, and read-back."""
+        """Execute a worklist batch through draft staging, human commit, and read-back.
+
+        Each item's outcome is journaled before the next item is staged. The
+        batch stops at the first item that halts, times out or needs
+        reconciliation, keeping every receipt minted before it.
+        """
+        refs = [self.item_ref(i.item_id) for i in items]
         resolved_batch_id = (
             batch_id.strip()
             if batch_id and batch_id.strip()
-            else f"batch_{_sha256_hex('|'.join(i.item_id for i in items).encode('utf-8'))[:12]}"
+            else f"batch_{_sha256_hex('|'.join(refs).encode('utf-8'))[:12]}"
         )
         receipts: list[WorklistItemReceipt] = []
         emitted_cards: list[dict[str, Any]] = []
         unprocessed: list[str] = []
+        replayed: list[str] = []
         batch_halted = False
         halt_reason = ""
 
-        for item in items:
+        for item, ref in zip(items, refs):
             if batch_halted:
-                unprocessed.append(item.item_id)
+                unprocessed.append(ref)
                 continue
 
-            (
-                staged_item,
-                _stage_outcome,
-                prepare_card_ids,
-                terminal_receipt,
-                should_halt,
-            ) = self._stage_with_prepare_loop(resolved_batch_id, item, emitted_cards)
-
-            if terminal_receipt is not None or staged_item is None:
-                if terminal_receipt is not None:
-                    receipts.append(terminal_receipt)
-                if should_halt:
+            journaled, halt = self._replay_journaled(item, resolved_batch_id)
+            if journaled is not None:
+                receipts.append(journaled)
+                if halt:
                     batch_halted = True
-                    halt_reason = (
-                        terminal_receipt.reason
-                        if terminal_receipt is not None
-                        else "staging_halted"
-                    )
+                    halt_reason = journaled.reason
+                else:
+                    replayed.append(ref)
                 continue
 
-            commit_obs = self._await_human_commit(staged_item)
-            if commit_obs is None:
-                reason = f"commit_timeout_after_{self._commit_timeout_s:g}s"
-                self._emit_status(
-                    staged_item.item_id, ItemStatus.TIMED_OUT_UNCOMMITTED, reason
-                )
-                receipts.append(
-                    self._make_unverified_receipt(
-                        batch_id=resolved_batch_id,
-                        item=staged_item,
-                        status=ItemStatus.TIMED_OUT_UNCOMMITTED,
-                        prepare_card_ids=prepare_card_ids,
-                        reason=reason,
-                    )
-                )
-                if self._halt_on_timeout:
-                    batch_halted = True
-                    halt_reason = reason
-                continue
-
-            if commit_obs.state is CommitObserverState.SKIPPED:
-                reason = commit_obs.confirmation_signal or "operator_skipped"
-                self._emit_status(staged_item.item_id, ItemStatus.SKIPPED, reason)
-                receipts.append(
-                    self._make_unverified_receipt(
-                        batch_id=resolved_batch_id,
-                        item=staged_item,
-                        status=ItemStatus.SKIPPED,
-                        prepare_card_ids=prepare_card_ids,
-                        reason=reason,
-                        commit_evidence_digest=commit_obs.evidence_digest,
-                    )
-                )
-                continue
-
-            if commit_obs.state is CommitObserverState.ABORTED:
-                reason = commit_obs.confirmation_signal or "operator_aborted"
-                self._emit_status(staged_item.item_id, ItemStatus.HALTED, reason)
-                receipts.append(
-                    self._make_unverified_receipt(
-                        batch_id=resolved_batch_id,
-                        item=staged_item,
-                        status=ItemStatus.HALTED,
-                        prepare_card_ids=prepare_card_ids,
-                        reason=reason,
-                        commit_evidence_digest=commit_obs.evidence_digest,
-                    )
-                )
+            receipt, halt = self._process_item(resolved_batch_id, item, emitted_cards)
+            self._record(ref, receipt.status, receipt)
+            receipts.append(receipt)
+            if halt:
                 batch_halted = True
-                halt_reason = reason
-                continue
-
-            readback = _invoke_with_arity(
-                self._readback_verifier, staged_item, commit_obs
-            )
-            readback_ok = (
-                readback.verified is True
-                and not readback.indeterminate
-                and len(readback.mismatched_fields) == 0
-            )
-            if readback_ok:
-                verified_receipt = self._mint_verified_receipt(
-                    batch_id=resolved_batch_id,
-                    item=staged_item,
-                    prepare_card_ids=prepare_card_ids,
-                    commit_obs=commit_obs,
-                    readback=readback,
-                )
-                receipts.append(verified_receipt)
-                self._emit_status(
-                    staged_item.item_id,
-                    ItemStatus.VERIFIED_COMMITTED,
-                    verified_receipt.receipt_sha256,
-                )
-                continue
-
-            reason = readback.reason or (
-                "readback_indeterminate"
-                if readback.indeterminate
-                else "readback_mismatch"
-            )
-            self._emit_status(
-                staged_item.item_id, ItemStatus.RECONCILIATION_REQUIRED, reason
-            )
-            receipts.append(
-                self._make_unverified_receipt(
-                    batch_id=resolved_batch_id,
-                    item=staged_item,
-                    status=ItemStatus.RECONCILIATION_REQUIRED,
-                    prepare_card_ids=prepare_card_ids,
-                    reason=reason,
-                    commit_evidence_digest=commit_obs.evidence_digest,
-                    readback_evidence_digest=readback.evidence_digest,
-                    checked_fields=readback.checked_fields,
-                )
-            )
-            batch_halted = True
-            halt_reason = reason
+                halt_reason = receipt.reason
 
         verified_count = sum(
             1 for r in receipts if r.status is ItemStatus.VERIFIED_COMMITTED
         )
         skipped_count = sum(1 for r in receipts if r.status is ItemStatus.SKIPPED)
         reconciliation_count = sum(
-            1 for r in receipts if r.status is ItemStatus.RECONCILIATION_REQUIRED
-        )
-        halted_count = sum(
             1
             for r in receipts
-            if r.status in {ItemStatus.HALTED, ItemStatus.TIMED_OUT_UNCOMMITTED}
+            if r.status
+            in {ItemStatus.RECONCILIATION_REQUIRED, ItemStatus.UNKNOWN_TIMEOUT}
         )
+        halted_count = sum(1 for r in receipts if r.status is ItemStatus.HALTED)
 
         leaf_digests = [
-            compute_cohort_leaf_digest(r.item_id, r.status, r.receipt_sha256)
+            compute_cohort_leaf_digest(r.item_ref, r.status, r.receipt_sha256)
             for r in receipts
         ]
-        for pending_id in unprocessed:
+        for pending_ref in unprocessed:
             leaf_digests.append(
-                compute_cohort_leaf_digest(pending_id, ItemStatus.HALTED, "")
+                compute_cohort_leaf_digest(pending_ref, ItemStatus.HALTED, "")
             )
         batch_digest = compute_cohort_merkle_root(leaf_digests)
 
@@ -1302,16 +1924,18 @@ class WorklistDraftToCommitRunner:
             halted=halted_count,
             batch_halted=batch_halted,
             halt_reason=halt_reason,
-            unprocessed_item_ids=tuple(unprocessed),
+            unprocessed_item_refs=tuple(unprocessed),
             leaf_digests=tuple(leaf_digests),
             batch_digest=batch_digest,
             emitted_prepare_cards=tuple(emitted_cards),
+            replayed_item_refs=tuple(replayed),
         )
 
 
 __all__ = [
     "WORKLIST_BATCH_SCHEMA",
     "WORKLIST_ITEM_RECEIPT_SCHEMA",
+    "WORKLIST_JOURNAL_SCHEMA",
     "CommitActionRefusedError",
     "CommitObservation",
     "CommitObserverState",
@@ -1330,6 +1954,7 @@ __all__ = [
     "compute_cohort_leaf_digest",
     "compute_cohort_merkle_root",
     "detect_surface_kind",
+    "ed25519_key_id",
     "is_forbidden_commit_action",
     "make_dom_commit_observer",
     "make_pixel_commit_observer",
