@@ -143,7 +143,7 @@ def _stem(word: str) -> str:
     w = word.lower().strip("'-")
     for suffix in ("ations", "ation", "ings", "ing", "ies", "ed", "es", "ly", "s"):
         if len(w) > len(suffix) + 3 and w.endswith(suffix):
-            return w[: -len(suffix)]
+            return w.removesuffix(suffix)
     return w
 
 
@@ -376,7 +376,13 @@ class PromptDeliverableChecker:
                 f"{len(judgment)} obligation(s) need judgment that cannot be "
                 "checked deterministically"
             )
-        outcome: DeliverableOutcome = "COMPLETED_UNVERIFIED" if reasons else "VERIFIED"
+        from openadapt.simplex_transducer import ReceiptOutcome
+
+        outcome: DeliverableOutcome
+        if reasons:
+            outcome = "COMPLETED_UNVERIFIED"
+        else:
+            outcome = ReceiptOutcome.VERIFIED.value  # type: ignore[assignment]
         if not reasons:
             reasons.append("all checkable obligations covered and all claims grounded")
         observations.update(
