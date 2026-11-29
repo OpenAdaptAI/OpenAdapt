@@ -720,7 +720,26 @@ def resolve_paginated_target(
     matched_page: Optional[int] = None
     ambiguous: Optional[str] = None
     want_target = bool(resolved_match or resolved_text)
+    # The target must name every key field: pages are deduplicated on that
+    # key, so only a full-key match is unique across pages (a name alone can
+    # stop on page 0 at a same-name patient whose DOB differs).
+    target_error: Optional[str] = None
+    key_set = {k.casefold() for k in resolved_keys}
     if not want_target and not full_eof_mode:
+        target_error = (
+            "no explicit pagination target (target_match, target_text or "
+            "target_param) configured for this step"
+        )
+    elif resolved_match and not key_set <= {str(k).casefold() for k in resolved_match}:
+        target_error = (
+            f"pagination target_match must name every key field {sorted(resolved_keys)}"
+        )
+    elif not resolved_match and resolved_text and len(resolved_keys) != 1:
+        target_error = (
+            f"a single-value pagination target cannot identify a row keyed on "
+            f"{sorted(resolved_keys)}; use target_match with every key field"
+        )
+    if target_error is not None:
         unconfigured = PaginationResult(
             status=PaginationStatus.RECONCILIATION_REQUIRED,
             rows=(),
@@ -729,10 +748,7 @@ def resolve_paginated_target(
             expected_total=None,
             observed_total=0,
             page_hashes=(),
-            reason=(
-                "no explicit pagination target (target_match, target_text or "
-                "target_param) configured for this step"
-            ),
+            reason=target_error,
         )
         return PaginatedTargetResolution(
             found=False,

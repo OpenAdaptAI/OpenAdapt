@@ -1726,7 +1726,7 @@ class TestPaginationMatchesExactlyAndOnlyWhenConfigured:
         res = resolve_paginated_target(
             object(),
             Step(id="s", intent="Open chart", action=ActionKind.CLICK),
-            key_fields=("patient", "dob"),
+            key_fields=("patient",),
             target_text="Smith, John",
             fetch_page=self._pages(
                 [
@@ -1737,6 +1737,48 @@ class TestPaginationMatchesExactlyAndOnlyWhenConfigured:
         )
         assert res.found is False
         assert "ambiguous" in (res.reason or "")
+
+    def test_name_only_target_on_composite_key_is_refused(self) -> None:
+        # Page 0 holds a same-name patient with another DOB; a name-only
+        # target would stop there.
+        res = resolve_paginated_target(
+            object(),
+            Step(id="s", intent="Open chart", action=ActionKind.CLICK),
+            key_fields=("patient", "dob"),
+            target_text="Smith, John",
+            fetch_page=self._pages(
+                [{"patient": "Smith, John", "dob": "1975-09-03"}],
+                [{"patient": "Smith, John", "dob": "1980-04-12"}],
+            ),
+        )
+        assert res.found is False
+        assert "every key field" in (res.reason or "")
+        assert res.pagination.pages_visited == 0
+
+    def test_partial_key_target_match_is_refused(self) -> None:
+        res = resolve_paginated_target(
+            object(),
+            Step(id="s", intent="Open chart", action=ActionKind.CLICK),
+            key_fields=("patient", "dob"),
+            target_match={"patient": "Smith, John"},
+            fetch_page=self._pages([{"patient": "Smith, John", "dob": "1975-09-03"}]),
+        )
+        assert res.found is False
+        assert "every key field" in (res.reason or "")
+
+    def test_full_key_target_match_finds_the_right_page(self) -> None:
+        res = resolve_paginated_target(
+            object(),
+            Step(id="s", intent="Open chart", action=ActionKind.CLICK),
+            key_fields=("patient", "dob"),
+            target_match={"patient": "Smith, John", "dob": "1980-04-12"},
+            fetch_page=self._pages(
+                [{"patient": "Smith, John", "dob": "1975-09-03"}],
+                [{"patient": "Smith, John", "dob": "1980-04-12"}],
+            ),
+        )
+        assert res.found is True
+        assert res.page_index == 1
 
     def test_anchor_label_is_never_the_target(self) -> None:
         step = Step(
