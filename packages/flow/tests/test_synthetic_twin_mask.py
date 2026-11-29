@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import re
@@ -11,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import pytest
 from PIL import Image, ImageDraw, ImageFont
 
 from openadapt_flow.runtime.grounder import (
@@ -27,6 +29,7 @@ from openadapt_flow.runtime.synthetic_twin_mask import (
 from openadapt_flow.runtime.zdr_vlm_grounder import (
     HealedAnchorCache,
     ZdrVlmGrounder,
+    _extract_json_object,
 )
 
 
@@ -34,6 +37,19 @@ def _make_png(
     width: int, height: int, bg: tuple[int, int, int] = (255, 255, 255)
 ) -> bytes:
     img = Image.new("RGB", (width, height), bg)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _make_screen(width: int, height: int, labels: list[tuple[int, int, str]]) -> bytes:
+    """Light screen with dark-outlined buttons labelled at ``(x, y)`` centers."""
+    img = Image.new("RGB", (width, height), (245, 247, 250))
+    draw = ImageDraw.Draw(img)
+    font = ImageFont.load_default()
+    for cx, cy, label in labels:
+        draw.rectangle((cx - 36, cy - 12, cx + 36, cy + 12), outline=(20, 20, 20))
+        draw.text((cx - 30, cy - 6), label, fill=(20, 20, 20), font=font)
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     return buf.getvalue()
@@ -256,7 +272,7 @@ class _MockVlmServer:
 
 
 def test_zdr_grounder_valid_and_anchor_cache_hit(tmp_path: Path) -> None:
-    png = _make_png(800, 600)
+    png = _make_screen(800, 600, [(320, 240, "Submit")])
     cache_file = tmp_path / "anchors.json"
     cache = HealedAnchorCache(cache_path=cache_file)
 
@@ -318,7 +334,7 @@ def test_zdr_grounder_valid_and_anchor_cache_hit(tmp_path: Path) -> None:
 
 
 def test_zdr_grounder_auto_cache_unverified_opt_in() -> None:
-    png = _make_png(800, 600)
+    png = _make_screen(800, 600, [(320, 240, "Submit")])
     cache = HealedAnchorCache()
 
     with _MockVlmServer() as srv:
@@ -448,3 +464,258 @@ def test_zdr_grounder_fail_safe_abstentions() -> None:
         srv.reply_payload = {"x": 100, "y": 100, "confidence": 0.95}
         assert grounder.locate(png, "Click Submit") is None
         srv.delay_s = 0.0
+
+
+# Regression cases from the #2747 review: dossier values in display formats the
+# exact-string masker missed, which the old audit also missed.
+_REVIEW_DOSSIER = {"patient_name": "Ada Lovelace", "mrn": "MRN-448812"}
+
+_REVIEW_SCREENS: dict[str, list[tuple[str, tuple[int, int, int, int]]]] = {
+    "exact": [("Patient: Ada Lovelace", (10, 10, 220, 20))],
+    "upper_reordered": [("LOVELACE, ADA", (10, 10, 220, 20))],
+    "title_reordered": [("Lovelace, Ada", (10, 10, 220, 20))],
+    "split_boxes": [("Ada", (10, 10, 40, 20)), ("Lovelace", (60, 10, 90, 20))],
+    "lower_case": [("ada lovelace", (10, 10, 220, 20))],
+    "bare_mrn_digits": [("Chart # 448812", (10, 10, 220, 20))],
+    "mrn_digits_split_boxes": [
+        ("Chart # 448", (10, 10, 100, 20)),
+        ("812", (115, 10, 40, 20)),
+    ],
+}
+
+
+def _screen_with_text(boxes: list[tuple[str, tuple[int, int, int, int]]]) -> bytes:
+    img = Image.new("RGB", (400, 120), (255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    font = ImageFont.load_default()
+    for text, (x, y, _w, _h) in boxes:
+        draw.text((x + 2, y + 4), text, fill=(20, 20, 20), font=font)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _region_pixels(png: bytes, region: tuple[int, int, int, int]) -> bytes:
+    x, y, w, h = region
+    img = Image.open(io.BytesIO(png)).convert("RGB")
+    return img.crop((x, y, x + w, y + h)).tobytes()
+
+
+@pytest.mark.parametrize("case", sorted(_REVIEW_SCREENS))
+def test_mask_matches_normalized_dossier_tokens(case: str) -> None:
+    spec = _REVIEW_SCREENS[case]
+    boxes = [OcrTextBox(text, region) for text, region in spec]
+    projector = SyntheticTwinProjector(_REVIEW_DOSSIER, seed=42)
+    raw_png = _screen_with_text(spec)
+
+    masked_png, report = mask_screenshot_png(raw_png, boxes, projector)
+
+    assert report.masked_box_count == len(boxes)
+    assert report.raw_dossier_leaks == 0
+    assert report.leaked_box_indices == ()
+    for box in boxes:
+        assert _region_pixels(raw_png, box.region) != _region_pixels(
+            masked_png, box.region
+        )
+        masked_text, _ = projector.mask_text(box.text)
+        assert not projector.dossier_hits(masked_text)
+        for token in ("ada", "lovelace", "448812", "448", "812"):
+            assert token not in masked_text.casefold()
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["LOVELACE, ADA", "Lovelace, Ada", "ada lovelace", "Chart # 448812"],
+)
+def test_component_twins_unmask_to_on_screen_spelling(text: str) -> None:
+    projector = SyntheticTwinProjector(_REVIEW_DOSSIER, seed=42)
+    masked, count = projector.mask_text(text)
+    assert count > 0
+    assert masked != text
+    assert unmask_text(masked, projector) == text
+
+
+def test_dossier_hits_ignores_labels_and_substrings() -> None:
+    projector = SyntheticTwinProjector(_REVIEW_DOSSIER, seed=42)
+    # ID prefixes are labels, and a name component only hits as a whole token.
+    assert projector.dossier_hits("MRN:") == set()
+    assert projector.dossier_hits("Canada Adapter") == set()
+    assert projector.dossier_hits("MRN448812") == {"mrn"}
+    assert projector.dossier_hits("Dr. ADA") == {"patient_name"}
+
+
+def test_leak_audit_reads_raw_ocr_not_masked_text() -> None:
+    """A dossier token in a box that cannot be repainted is a leak."""
+    projector = SyntheticTwinProjector(_REVIEW_DOSSIER, seed=42)
+    boxes = [
+        OcrTextBox("Patient", (10, 10, 60, 20)),
+        OcrTextBox("LOVELACE, ADA", (80, 10, 0, 20)),
+    ]
+    _png, report = mask_screenshot_png(
+        _screen_with_text([("Patient LOVELACE, ADA", (10, 10, 200, 20))]),
+        boxes,
+        projector,
+    )
+    assert report.masked_box_count == 0
+    assert report.raw_dossier_leaks == 1
+    assert report.leaked_keys == ("patient_name",)
+    assert report.leaked_box_indices == (1,)
+
+
+class _FakeClient:
+    """Records POSTed bodies and answers like a ZDR-confirming VLM endpoint."""
+
+    def __init__(self, content: str) -> None:
+        self.content = content
+        self.bodies: list[dict[str, Any]] = []
+
+    def post(self, url: str, *, json: dict[str, Any], **_: Any) -> Any:
+        self.bodies.append(json)
+        content = self.content
+
+        class _Resp:
+            status_code = 200
+            headers = {"x-zero-data-retention": "true"}
+
+            def json(self) -> dict[str, Any]:
+                return {"choices": [{"message": {"content": content}}]}
+
+        return _Resp()
+
+
+def _sent_png(body: dict[str, Any]) -> bytes:
+    url = body["messages"][0]["content"][0]["image_url"]["url"]
+    return base64.standard_b64decode(url.split(",", 1)[1])
+
+
+@pytest.mark.parametrize("case", sorted(_REVIEW_SCREENS))
+def test_grounder_sends_repainted_pixels_for_review_cases(case: str) -> None:
+    spec = _REVIEW_SCREENS[case]
+    boxes = [OcrTextBox(text, region) for text, region in spec]
+    raw_png = _screen_with_text(spec)
+    client = _FakeClient('{"x": 200, "y": 60, "confidence": 0.9}')
+    grounder = ZdrVlmGrounder(
+        endpoint_url="http://vlm.invalid/v1",
+        model="test-vision",
+        projector=SyntheticTwinProjector(_REVIEW_DOSSIER, seed=42),
+        ocr_provider=lambda _png: boxes,
+        client=client,
+    )
+
+    match = grounder.locate(raw_png, "Open the chart for lovelace", ocr_text="Open")
+
+    assert match is not None
+    assert len(client.bodies) == 1
+    sent = _sent_png(client.bodies[0])
+    for box in boxes:
+        assert _region_pixels(sent, box.region) != _region_pixels(raw_png, box.region)
+    prompt = client.bodies[0]["messages"][0]["content"][1]["text"]
+    assert "lovelace" not in prompt.casefold()
+
+
+def test_grounder_abstains_without_egress_when_a_dossier_box_is_unrepainted() -> None:
+    boxes = [OcrTextBox("LOVELACE, ADA", (10, 10, 0, 20))]
+    client = _FakeClient('{"x": 200, "y": 60, "confidence": 0.9}')
+    grounder = ZdrVlmGrounder(
+        endpoint_url="http://vlm.invalid/v1",
+        model="test-vision",
+        projector=SyntheticTwinProjector(_REVIEW_DOSSIER, seed=42),
+        ocr_provider=lambda _png: boxes,
+        client=client,
+    )
+
+    assert grounder.locate(_make_png(400, 120), "Click Save") is None
+    assert client.bodies == []
+    assert grounder.stats.http_calls == 0
+    assert grounder.last_mask_report is not None
+    assert grounder.last_mask_report.raw_dossier_leaks == 1
+
+
+def test_healed_anchor_is_not_replayed_on_a_different_screen() -> None:
+    save_at = (710, 155)
+    screen_a = _make_screen(800, 200, [(80, 40, "Cancel"), (*save_at, "Save")])
+    # Same size; the cached point now holds "Delete record", Save moved.
+    screen_b = _make_screen(800, 200, [(80, 40, "Save"), (*save_at, "Delete")])
+    cache = HealedAnchorCache()
+    client = _FakeClient('{"x": 80, "y": 40, "confidence": 0.9}')
+    grounder = ZdrVlmGrounder(
+        endpoint_url="http://vlm.invalid/v1",
+        model="test-vision",
+        healed_anchor_cache=cache,
+        client=client,
+    )
+    verified = GrounderMatch(point=save_at, region=(670, 145, 80, 20), confidence=0.95)
+    assert grounder.record_verified_anchor(
+        screen_a, "click Save", verified, ocr_text="Save"
+    )
+
+    # Same screen: the fingerprint re-matches, zero HTTP calls.
+    assert grounder.locate(screen_a, "click Save", ocr_text="Save") == verified
+    assert grounder.stats.http_calls == 0
+
+    # Different screen: the fingerprint misses and the VLM is asked instead.
+    match = grounder.locate(screen_b, "click Save", ocr_text="Save")
+    assert match is not None
+    assert match.point == (80, 40)
+    assert grounder.stats.http_calls == 1
+    assert cache.fingerprint_rejects == 1
+
+
+def test_featureless_anchor_is_not_cached() -> None:
+    grounder = ZdrVlmGrounder(
+        endpoint_url="http://vlm.invalid/v1",
+        model="test-vision",
+        healed_anchor_cache=HealedAnchorCache(),
+        client=_FakeClient("{}"),
+    )
+    blank = GrounderMatch(point=(100, 100), region=(80, 90, 40, 20), confidence=0.9)
+    assert not grounder.record_verified_anchor(_make_png(400, 300), "click", blank)
+
+
+def test_cache_entry_without_fingerprint_never_hits(tmp_path: Path) -> None:
+    png = _make_screen(400, 300, [(100, 100, "Save")])
+    key = HealedAnchorCache.make_key("click Save", None, (400, 300))
+    cache_file = tmp_path / "anchors.json"
+    cache_file.write_text(
+        json.dumps(
+            {key: {"point": [100, 100], "region": [80, 90, 40, 20], "confidence": 0.9}}
+        ),
+        encoding="utf-8",
+    )
+    assert HealedAnchorCache(cache_path=cache_file).get("click Save", None, png) is None
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        (
+            '{"x": 10, "y": 20, "confidence": 0.9}',
+            {"x": 10, "y": 20, "confidence": 0.9},
+        ),
+        ('```json\n{"x": 10, "y": 20}\n```', {"x": 10, "y": 20}),
+        ('The target is at {"x": 10, "y": 20}.', {"x": 10, "y": 20}),
+        (
+            'Per the example {"x": 123, "y": 45, "confidence": 0.92}, '
+            'my answer is {"x": 10, "y": 20, "confidence": 0.9}',
+            None,
+        ),
+        ('[{"x": 10, "y": 20}]', None),
+        ("no json here", None),
+    ],
+)
+def test_extract_json_object_is_strict(
+    reply: str, expected: dict[str, Any] | None
+) -> None:
+    assert _extract_json_object(reply) == expected
+
+
+def test_grounder_abstains_on_echoed_example_reply() -> None:
+    client = _FakeClient(
+        'Example: {"x": 123, "y": 45, "confidence": 0.92}\n'
+        'Answer: {"x": 300, "y": 200, "confidence": 0.9}'
+    )
+    grounder = ZdrVlmGrounder(
+        endpoint_url="http://vlm.invalid/v1", model="test-vision", client=client
+    )
+    assert grounder.locate(_make_png(640, 400), "Click Submit") is None
+    assert len(client.bodies) == 1

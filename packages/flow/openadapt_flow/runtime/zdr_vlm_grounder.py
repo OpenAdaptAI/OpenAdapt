@@ -9,7 +9,10 @@ ladder halts safely instead of clicking an unverified point.
 When a :class:`HealedAnchorCache` is attached, unverified VLM predictions are
 not cached automatically by default. Callers commit a grounded target via
 :meth:`ZdrVlmGrounder.record_verified_anchor` after post-action verification
-succeeds so subsequent runs reuse the healed anchor with zero HTTP calls.
+succeeds so subsequent runs reuse the healed anchor with zero HTTP calls. Each
+cached anchor carries a grayscale crop of the screen around the verified point;
+a later lookup is a hit only when the same crop of the current screen still
+matches it, so an anchor is never replayed onto a different screen.
 """
 
 from __future__ import annotations
@@ -42,6 +45,18 @@ _REGION_HALF_W = 20
 _REGION_HALF_H = 10
 _DEFAULT_MAX_IMAGE_DIM = 1600
 _ZDR_ACCEPTED_VALUES = frozenset({"true", "1", "enforced", "zero", "none", "yes"})
+# Target fingerprint: grayscale crop of +/- these many pixels around the point.
+_FINGERPRINT_HALF_W = 40
+_FINGERPRINT_HALF_H = 16
+# Gray-level step (0-255) that counts a pixel as ink, or as changed.
+_FINGERPRINT_INK_DELTA = 40
+# Largest share of ink pixels (foreground in either crop) that may differ for
+# the crop to still re-match. Measured over ink, not the whole crop, so a
+# different label inside the same button outline does not average away.
+_FINGERPRINT_MAX_INK_MISMATCH = 0.15
+# Smallest gray-level standard deviation for a crop to identify anything.
+_FINGERPRINT_MIN_STDDEV = 4.0
+_JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL | re.IGNORECASE)
 
 _ZDR_PROMPT = (
     "Locate the UI control described below on the screenshot.\n"
@@ -89,15 +104,88 @@ def _downscale_png(
 
 
 def _extract_json_object(text: str) -> Optional[dict[str, Any]]:
-    """Extract the first JSON object embedded in ``text``, if any."""
-    match = re.search(r"\{.*?\}", text, re.DOTALL)
-    if match is None:
-        return None
+    """Parse the reply's single JSON object, or ``None`` when it is not exactly one.
+
+    The whole reply (optionally inside a code fence) is parsed first. Failing
+    that, every top-level JSON value in the text is decoded, and the reply is
+    accepted only when exactly one of them is present and it is an object. A
+    reply that echoes the prompt's example object before its answer therefore
+    abstains instead of being read as the example.
+    """
+    stripped = text.strip()
+    fenced = _JSON_FENCE_RE.match(stripped)
+    if fenced is not None:
+        stripped = fenced.group(1).strip()
     try:
-        parsed = json.loads(match.group(0))
+        parsed = json.loads(stripped)
     except ValueError:
+        pass
+    else:
+        return parsed if isinstance(parsed, dict) else None
+
+    decoder = json.JSONDecoder()
+    found: list[Any] = []
+    pos = 0
+    while True:
+        starts = [
+            i for i in (stripped.find("{", pos), stripped.find("[", pos)) if i != -1
+        ]
+        if not starts:
+            break
+        start = min(starts)
+        try:
+            value, end = decoder.raw_decode(stripped, start)
+        except ValueError:
+            pos = start + 1
+            continue
+        found.append(value)
+        pos = end
+    if len(found) != 1 or not isinstance(found[0], dict):
         return None
-    return parsed if isinstance(parsed, dict) else None
+    return found[0]
+
+
+def _gray_crop(
+    screen_png: bytes, point: Point
+) -> tuple[tuple[int, int], tuple[int, int, int, int], bytes]:
+    """Return ``(dims, box, gray_bytes)`` for the fingerprint crop around ``point``."""
+    from PIL import Image
+
+    with Image.open(io.BytesIO(screen_png)) as raw_img:
+        img = raw_img.convert("L")
+        w, h = img.size
+        px, py = int(point[0]), int(point[1])
+        box = (
+            max(0, px - _FINGERPRINT_HALF_W),
+            max(0, py - _FINGERPRINT_HALF_H),
+            min(w, px + _FINGERPRINT_HALF_W),
+            min(h, py + _FINGERPRINT_HALF_H),
+        )
+        return (w, h), box, img.crop(box).tobytes()
+
+
+def _gray_stddev(gray: bytes) -> float:
+    if not gray:
+        return 0.0
+    mean = sum(gray) / len(gray)
+    return math.sqrt(sum((v - mean) ** 2 for v in gray) / len(gray))
+
+
+def _ink_mismatch(want: bytes, got: bytes) -> float:
+    """Share of ink pixels that differ between two same-size gray crops."""
+    if not want or len(want) != len(got):
+        return math.inf
+    background = max(set(want), key=want.count)
+    ink = changed = 0
+    for a, b in zip(want, got):
+        if (
+            abs(a - background) > _FINGERPRINT_INK_DELTA
+            or abs(b - background) > _FINGERPRINT_INK_DELTA
+        ):
+            ink += 1
+            if abs(a - b) > _FINGERPRINT_INK_DELTA:
+                changed += 1
+    return changed / ink if ink else math.inf
 
 
 def _openai_message_text(data: dict[str, Any]) -> str:
@@ -134,9 +222,12 @@ def _default_ocr_provider(screen_png: bytes) -> Sequence[OcrTextBox]:
 class HealedAnchorCache:
     """In-memory and optional JSON-file cache for VLM-grounded local anchors.
 
-    Once a shifted target is grounded by the VLM, subsequent runs with the same
-    ``(intent, ocr_text, width, height)`` reuse the cached :class:`GrounderMatch`
-    locally at zero API cost.
+    Once a shifted target is grounded by the VLM and verified, subsequent runs
+    with the same ``(intent, ocr_text, width, height)`` reuse the cached
+    :class:`GrounderMatch` locally at zero API cost, but only when a grayscale
+    crop of the current screen around the cached point still matches the crop
+    recorded at verification time. Entries without a fingerprint (older cache
+    files) never hit.
     """
 
     def __init__(self, cache_path: Optional[Path | str] = None) -> None:
@@ -147,6 +238,7 @@ class HealedAnchorCache:
         self._entries: dict[str, dict[str, Any]] = {}
         self.hits: int = 0
         self.misses: int = 0
+        self.fingerprint_rejects: int = 0
         if self._path is not None and self._path.is_file():
             self._load_file()
 
@@ -171,17 +263,28 @@ class HealedAnchorCache:
         self,
         intent: str,
         ocr_text: Optional[str],
-        dims: tuple[int, int],
+        screen_png: bytes,
     ) -> Optional[GrounderMatch]:
+        """Return the cached match if its target fingerprint re-matches ``screen_png``."""
+        dims = _png_dims(screen_png)
         key = self.make_key(intent, ocr_text, dims)
         with self._lock:
             entry = self._entries.get(key)
-            if entry is None:
+        if entry is None:
+            with self._lock:
                 self.misses += 1
-                return None
-            self.hits += 1
-            return GrounderMatch(
-                point=(int(entry["point"][0]), int(entry["point"][1])),
+            return None
+        try:
+            point = (int(entry["point"][0]), int(entry["point"][1]))
+            fingerprint = entry["fingerprint"]
+            want_box = tuple(int(v) for v in fingerprint["box"])
+            want_gray = base64.standard_b64decode(fingerprint["gray"])
+            _, box, gray = _gray_crop(screen_png, point)
+            matched = box == want_box and (
+                _ink_mismatch(want_gray, gray) <= _FINGERPRINT_MAX_INK_MISMATCH
+            )
+            match = GrounderMatch(
+                point=point,
                 region=(
                     int(entry["region"][0]),
                     int(entry["region"][1]),
@@ -190,24 +293,46 @@ class HealedAnchorCache:
                 ),
                 confidence=float(entry["confidence"]),
             )
+        except (KeyError, IndexError, TypeError, ValueError):
+            matched = False
+        with self._lock:
+            if not matched:
+                self.misses += 1
+                self.fingerprint_rejects += 1
+                return None
+            self.hits += 1
+        return match
 
     def put(
         self,
         intent: str,
         ocr_text: Optional[str],
-        dims: tuple[int, int],
+        screen_png: bytes,
         match: GrounderMatch,
-    ) -> None:
+    ) -> bool:
+        """Store ``match`` with a fingerprint of ``screen_png`` around its point.
+
+        Returns ``False`` without storing when the crop is featureless (a blank
+        area would re-match any other blank area).
+        """
+        dims, box, gray = _gray_crop(screen_png, match.point)
+        if _gray_stddev(gray) < _FINGERPRINT_MIN_STDDEV:
+            return False
         key = self.make_key(intent, ocr_text, dims)
         record = {
             "point": list(match.point),
             "region": list(match.region),
             "confidence": float(match.confidence),
+            "fingerprint": {
+                "box": list(box),
+                "gray": base64.standard_b64encode(gray).decode("ascii"),
+            },
         }
         with self._lock:
             self._entries[key] = record
             if self._path is not None:
                 self._save_file()
+        return True
 
     def __len__(self) -> int:
         with self._lock:
@@ -340,12 +465,25 @@ class ZdrVlmGrounder:
 
         Never raises on network, encoding, masking, or response errors.
         """
+        self.last_mask_report = None
+        self.last_unmasked_reply = None
+
+        # Look up a verified anchor first: a hit skips OCR, masking and egress.
+        if self._cache is not None:
+            try:
+                cached = self._cache.get(intent, ocr_text, screen_png)
+            except Exception:
+                cached = None
+            if cached is not None:
+                self.stats.cache_hits += 1
+                self.stats.resolved += 1
+                return cached
+
         try:
             prepared_png = screen_png
             send_intent = intent
             send_ocr_text = ocr_text
 
-            # Downscale first to inspect dimensions cleanly for cache lookup.
             # When a projector is active, mask at native resolution BEFORE
             # downscaling so OCR boxes align with the original pixels.
             if self._projector is not None:
@@ -361,6 +499,11 @@ class ZdrVlmGrounder:
                 send_intent, _ = self._projector.mask_text(intent)
                 if ocr_text is not None:
                     send_ocr_text, _ = self._projector.mask_text(ocr_text)
+                if self._projector.dossier_hits(
+                    send_intent
+                ) or self._projector.dossier_hits(send_ocr_text or ""):
+                    self.stats.abstentions += 1
+                    return None
 
             sent_png, scale, orig_dims, sent_dims = _downscale_png(
                 prepared_png, self._max_image_dim
@@ -368,13 +511,6 @@ class ZdrVlmGrounder:
         except Exception:
             self.stats.abstentions += 1
             return None
-
-        if self._cache is not None:
-            cached = self._cache.get(intent, ocr_text, orig_dims)
-            if cached is not None:
-                self.stats.cache_hits += 1
-                self.stats.resolved += 1
-                return cached
 
         try:
             image_b64 = base64.standard_b64encode(sent_png).decode("utf-8")
@@ -436,7 +572,10 @@ class ZdrVlmGrounder:
             return None
 
         if self._cache is not None and self._auto_cache_unverified:
-            self._cache.put(intent, ocr_text, orig_dims, match)
+            try:
+                self._cache.put(intent, ocr_text, screen_png, match)
+            except Exception:
+                pass
 
         self.stats.resolved += 1
         return match
@@ -452,18 +591,18 @@ class ZdrVlmGrounder:
         """Commit a post-action-verified match to the attached anchor cache.
 
         Call this only after post-action verification confirms that acting on
-        ``match`` produced the expected state change. Returns ``True`` if the
-        anchor was stored, or ``False`` if no cache is attached or ``screen_png``
-        cannot be decoded.
+        ``match`` produced the expected state change. ``screen_png`` is the
+        screen the match was located on; the crop around ``match.point`` becomes
+        the anchor's fingerprint. Returns ``True`` if the anchor was stored, or
+        ``False`` if no cache is attached, ``screen_png`` cannot be decoded, or
+        the crop is too featureless to fingerprint.
         """
         if self._cache is None:
             return False
         try:
-            orig_dims = _png_dims(screen_png)
+            return self._cache.put(intent, ocr_text, screen_png, match)
         except Exception:
             return False
-        self._cache.put(intent, ocr_text, orig_dims, match)
-        return True
 
     def _post(self, body: dict[str, Any]) -> Optional[dict[str, Any]]:
         headers = self._request_headers()

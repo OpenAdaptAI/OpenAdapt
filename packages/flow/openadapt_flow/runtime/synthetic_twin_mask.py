@@ -5,6 +5,14 @@ numbers, SSNs, emails, currency amounts, member IDs) with format-preserving
 realistic fake values before a screenshot or prompt is sent to an external VLM,
 then translates any returned synthetic tokens back to the local values.
 
+Dossier values are matched on normalized tokens, not only as exact strings:
+case-folded, punctuation-stripped name components in any order (so
+``LOVELACE, ADA`` and an ``Ada`` / ``Lovelace`` pair of OCR boxes both match
+``Ada Lovelace``), and the digit sequence of an ID wherever it appears (so
+``Chart # 448812`` matches ``MRN-448812``). The leak audit in
+:func:`mask_screenshot_png` runs the same token check on the *raw* OCR text and
+compares it against the boxes that were actually repainted.
+
 Pillow is imported lazily inside :func:`mask_screenshot_png` so the core
 package stays importable without the ``vision`` extra.
 """
@@ -120,9 +128,11 @@ class MaskReport:
         masked_box_count: Number of OCR boxes repainted with synthetic twin text.
         unmasked_box_count: Number of static OCR boxes left untouched.
         masked_token_count: Total token replacements applied across all boxes.
-        raw_dossier_leaks: Count of raw dossier values still found in the
-            resulting OCR box texts (0 when masking succeeded completely).
-        leaked_keys: Dossier keys whose raw values were still present, if any.
+        raw_dossier_leaks: Count of dossier keys whose tokens appear in the raw
+            OCR text of a box that was not repainted, or survive in the text
+            painted over a repainted box (0 when masking succeeded completely).
+        leaked_keys: Dossier keys that leaked, if any.
+        leaked_box_indices: Indices into ``ocr_boxes`` of the leaking boxes.
     """
 
     total_boxes: int
@@ -131,6 +141,7 @@ class MaskReport:
     masked_token_count: int
     raw_dossier_leaks: int
     leaked_keys: tuple[str, ...] = ()
+    leaked_box_indices: tuple[int, ...] = ()
 
 
 def _hash_int(seed: int, raw: str, nonce: int) -> int:
@@ -328,6 +339,70 @@ _GENERATORS = {
 }
 
 
+# Normalized tokens: case-folded runs of letters or of digits. Letter/digit
+# boundaries split, so ``MRN448812`` and ``MRN-448812`` both give
+# ``["mrn", "448812"]``.
+_NORM_TOKEN_RE = re.compile(r"[^\W\d_]+|\d+")
+_ALPHA_COMPONENT_RE = re.compile(r"[^\W\d_]+")
+_DIGIT_RUN_RE = re.compile(r"\d+")
+
+# Categories whose alphabetic components are identifying on their own. ID-like
+# categories are matched on digits only, so a label such as ``MRN:`` is not PHI.
+_ALPHA_MIN_LEN = {"name": 2, "generic": 3}
+# Categories whose individual digit groups (e.g. the last four of an SSN) are
+# identifying on their own.
+_DIGIT_GROUP_CATEGORIES = frozenset({"member_id", "ssn", "generic"})
+_MIN_DIGIT_NEEDLE = 4
+# Most adjacent OCR boxes on one line that one digit sequence may span.
+_MAX_SPLIT_WINDOW = 4
+
+
+def normalize_tokens(text: str) -> list[str]:
+    """Case-folded letter and digit tokens of ``text``, punctuation dropped."""
+    return _NORM_TOKEN_RE.findall(text.casefold())
+
+
+def _digits_only(text: str) -> str:
+    return "".join(_DIGIT_RUN_RE.findall(text))
+
+
+def _apply_case_style(template: str, word: str) -> str:
+    """Render ``word`` in the letter case of ``template`` (upper, lower, title)."""
+    letters = [ch for ch in template if ch.isalpha()]
+    if letters and all(ch.isupper() for ch in letters) and len(letters) > 1:
+        return word.upper()
+    if letters and all(ch.islower() for ch in letters):
+        return word.lower()
+    return word[:1].upper() + word[1:].lower() if word else word
+
+
+@dataclass(frozen=True)
+class _DossierNeedles:
+    """Normalized match targets derived from one dossier value."""
+
+    key: str
+    alpha: dict[str, str]  # casefolded component -> canonical component
+    digits: frozenset[str]
+
+
+def _needles_for(key: str, value: str, category: str) -> _DossierNeedles:
+    alpha: dict[str, str] = {}
+    min_len = _ALPHA_MIN_LEN.get(category)
+    if min_len is not None:
+        for comp in _ALPHA_COMPONENT_RE.findall(value):
+            if len(comp) >= min_len:
+                alpha.setdefault(comp.casefold(), comp)
+    digits: set[str] = set()
+    joined = _digits_only(value)
+    if len(joined) >= _MIN_DIGIT_NEEDLE:
+        digits.add(joined)
+    if category in _DIGIT_GROUP_CATEGORIES:
+        digits.update(
+            run for run in _DIGIT_RUN_RE.findall(value) if len(run) >= _MIN_DIGIT_NEEDLE
+        )
+    return _DossierNeedles(key=key, alpha=alpha, digits=frozenset(digits))
+
+
 class SyntheticTwinProjector:
     """Bijective mapper between local dossier/PHI values and realistic fake twins.
 
@@ -345,6 +420,7 @@ class SyntheticTwinProjector:
         self._dossier: dict[str, str] = {}
         self._raw_to_twin: dict[str, str] = {}
         self._twin_to_raw: dict[str, str] = {}
+        self._needles: list[_DossierNeedles] = []
         if dossier:
             for key, value in dossier.items():
                 val = str(value).strip()
@@ -353,6 +429,14 @@ class SyntheticTwinProjector:
                 self._dossier[str(key)] = val
                 cat = _infer_category(val, key_hint=str(key))
                 self.project(val, category=cat)
+                self._needles.append(_needles_for(str(key), val, cat))
+        self._alpha_canonical: dict[str, str] = {}
+        for needles in self._needles:
+            for folded, canonical in needles.alpha.items():
+                self._alpha_canonical.setdefault(folded, canonical)
+        self._digit_needles: frozenset[str] = frozenset(
+            d for needles in self._needles for d in needles.digits
+        )
 
     @property
     def dossier(self) -> Mapping[str, str]:
@@ -392,12 +476,93 @@ class SyntheticTwinProjector:
             f"Could not allocate unique synthetic twin for category {cat!r}"
         )
 
+    def _project_component(self, raw_sub: str, canonical: str) -> str:
+        """Twin for a case/format variant ``raw_sub`` of dossier component ``canonical``.
+
+        The twin of ``canonical`` is rendered in ``raw_sub``'s letter case and
+        registered for ``raw_sub`` so :meth:`unmask_text` restores the exact
+        on-screen spelling.
+        """
+        existing = self._raw_to_twin.get(raw_sub)
+        if existing is not None:
+            return existing
+        base = self.project(canonical, category="name")
+        if raw_sub == canonical:
+            return base
+        styled = _apply_case_style(raw_sub, base)
+        if (
+            styled.casefold() != raw_sub.casefold()
+            and styled not in self._twin_to_raw
+            and styled not in self._raw_to_twin
+        ):
+            self._raw_to_twin[raw_sub] = styled
+            self._twin_to_raw[styled] = raw_sub
+            return styled
+        return self.project(raw_sub, category="generic")
+
+    def dossier_hits(self, text: str) -> set[str]:
+        """Dossier keys whose normalized tokens appear in ``text``.
+
+        A key hits when any of its name/generic components appears as a whole
+        case-folded token (any order, any punctuation), or when its digit
+        sequence appears among the digits of ``text`` regardless of separators
+        or prefixes.
+        """
+        if not text or not self._needles:
+            return set()
+        tokens = set(normalize_tokens(text))
+        digits = _digits_only(text)
+        hits: set[str] = set()
+        for needles in self._needles:
+            if any(tok in tokens for tok in needles.alpha) or any(
+                d in digits for d in needles.digits
+            ):
+                hits.add(needles.key)
+        return hits
+
+    def split_digit_hits(self, texts: Sequence[str]) -> dict[str, set[int]]:
+        """Dossier digit sequences split across consecutive ``texts``.
+
+        Returns ``{key: indices}`` for every dossier key whose digit sequence
+        appears in the joined digits of a window of up to
+        ``_MAX_SPLIT_WINDOW`` consecutive texts but in none of them alone.
+        """
+        out: dict[str, set[int]] = {}
+        digits = [_digits_only(t) for t in texts]
+        for needles in self._needles:
+            for needle in needles.digits:
+                for start in range(len(texts)):
+                    if not digits[start] or needle in digits[start]:
+                        continue
+                    joined = digits[start]
+                    for end in range(
+                        start + 1, min(len(texts), start + _MAX_SPLIT_WINDOW)
+                    ):
+                        if not digits[end]:
+                            break
+                        joined += digits[end]
+                        if needle in joined:
+                            out.setdefault(needles.key, set()).update(
+                                range(start, end + 1)
+                            )
+                            break
+        return out
+
     def unproject(self, twin_value: str) -> str:
         """Return the original raw value for ``twin_value``, or ``twin_value`` if unknown."""
         return self._twin_to_raw.get(twin_value, twin_value)
 
-    def mask_text(self, text: str) -> tuple[str, int]:
+    def mask_text(self, text: str, *, force_digits: bool = False) -> tuple[str, int]:
         """Replace known dossier values and detected PHI patterns in one pass.
+
+        Exact dossier values are replaced first; then case-insensitive name
+        components and digit runs that carry a dossier digit sequence; then
+        regex-detected PHI patterns.
+
+        Args:
+            text: Text to mask.
+            force_digits: Replace every digit run, for text that holds one part
+                of a dossier digit sequence split across adjacent OCR boxes.
 
         Returns:
             A tuple ``(masked_text, replacement_count)``.
@@ -426,7 +591,39 @@ class SyntheticTwinProjector:
                     spans.append((idx, end, raw, None))
                 search_from = end
 
-        # 2. Regex-detected PHI patterns in uncovered regions.
+        # 2. Dossier name components as whole tokens, any case or order.
+        component_spans: list[tuple[int, int, str]] = []
+        for match in _ALPHA_COMPONENT_RE.finditer(text):
+            canonical = self._alpha_canonical.get(match.group(0).casefold())
+            start, end = match.span()
+            if canonical is not None and not _overlaps(start, end):
+                spans.append((start, end, match.group(0), "component"))
+                component_spans.append((start, end, canonical))
+        canonical_at = {(s0, e0): c for s0, e0, c in component_spans}
+
+        # 3. Digit runs that carry a dossier digit sequence, across any
+        # separators or prefixes (``Chart # 448812`` for ``MRN-448812``).
+        runs = list(_DIGIT_RUN_RE.finditer(text))
+        if runs and (force_digits or self._digit_needles):
+            digit_str = ""
+            owner: list[int] = []
+            for run_idx, run in enumerate(runs):
+                digit_str += run.group(0)
+                owner.extend([run_idx] * len(run.group(0)))
+            hit_runs: set[int] = set()
+            if force_digits:
+                hit_runs.update(range(len(runs)))
+            for needle in self._digit_needles:
+                pos = digit_str.find(needle)
+                while pos != -1:
+                    hit_runs.update(owner[pos : pos + len(needle)])
+                    pos = digit_str.find(needle, pos + 1)
+            for run_idx in sorted(hit_runs):
+                start, end = runs[run_idx].span()
+                if not _overlaps(start, end):
+                    spans.append((start, end, runs[run_idx].group(0), "generic"))
+
+        # 4. Regex-detected PHI patterns in uncovered regions.
         for cat, pattern in _PATTERN_SPECS:
             for match in pattern.finditer(text):
                 start, end = match.span()
@@ -442,7 +639,12 @@ class SyntheticTwinProjector:
         for start, end, raw_sub, span_cat in spans:
             if start > cursor:
                 pieces.append(text[cursor:start])
-            pieces.append(self.project(raw_sub, category=span_cat))
+            if span_cat == "component":
+                pieces.append(
+                    self._project_component(raw_sub, canonical_at[(start, end)])
+                )
+            else:
+                pieces.append(self.project(raw_sub, category=span_cat))
             cursor = end
         if cursor < len(text):
             pieces.append(text[cursor:])
@@ -550,6 +752,11 @@ def mask_screenshot_png(
     Boxes whose text contains no dossier entries or detected PHI patterns are
     left completely untouched so static UI labels keep their exact pixels.
 
+    The report's leak audit does not trust the masker: it finds every box whose
+    raw OCR text holds a dossier token and counts a leak when that box was not
+    repainted or the text painted over it still holds one. Callers that send
+    the image off the machine must refuse when ``raw_dossier_leaks > 0``.
+
     Args:
         png_bytes: Original screenshot PNG bytes.
         ocr_boxes: OCR text boxes in screenshot pixel coordinates.
@@ -564,13 +771,29 @@ def mask_screenshot_png(
     w, h = img.size
     draw = ImageDraw.Draw(img)
 
+    # Required set, from the RAW OCR text: boxes holding any dossier token,
+    # plus boxes holding part of a dossier digit sequence split across
+    # adjacent boxes on one line.
+    raw_hits: list[set[str]] = [projector.dossier_hits(box.text) for box in ocr_boxes]
+    split_boxes: set[int] = set()
+    lines = _reading_lines(ocr_boxes)
+    for line in lines:
+        for key, positions in projector.split_digit_hits(
+            [ocr_boxes[i].text for i in line]
+        ).items():
+            for pos in positions:
+                raw_hits[line[pos]].add(key)
+                split_boxes.add(line[pos])
+
     masked_box_count = 0
     masked_token_count = 0
-    resulting_texts: list[str] = []
+    repainted: set[int] = set()
+    painted_texts: dict[int, str] = {}
 
-    for box in ocr_boxes:
-        masked_text, count = projector.mask_text(box.text)
-        resulting_texts.append(masked_text)
+    for idx, box in enumerate(ocr_boxes):
+        masked_text, count = projector.mask_text(
+            box.text, force_digits=idx in split_boxes
+        )
         if count == 0:
             continue
 
@@ -590,15 +813,32 @@ def mask_screenshot_png(
         text_y = y0 + max(0, ((y1 - y0) - max(10, int((y1 - y0) * 0.72))) // 2)
         draw.text((x0 + 2, text_y), masked_text, fill=fg, font=font)
 
+        repainted.add(idx)
+        painted_texts[idx] = masked_text
         masked_box_count += 1
         masked_token_count += count
 
-    # Audit that zero raw dossier values remain in any resulting OCR box text.
-    combined_masked = "\n".join(resulting_texts)
-    leaked: list[str] = []
-    for key, raw_val in projector.dossier.items():
-        if raw_val and raw_val in combined_masked:
-            leaked.append(key)
+    # Leak audit: a box that holds a dossier token in its raw OCR text leaks
+    # when it was not repainted, or when the text painted over it still holds
+    # a dossier token (the painter would render PHI back into the image).
+    leaked_keys: set[str] = set()
+    leaked_boxes: set[int] = set()
+    for idx, keys in enumerate(raw_hits):
+        if not keys:
+            continue
+        residual = (
+            projector.dossier_hits(painted_texts[idx]) if idx in repainted else keys
+        )
+        if residual:
+            leaked_keys.update(residual)
+            leaked_boxes.add(idx)
+    # Re-check split digit sequences on what the VLM will now read per line.
+    for line in lines:
+        visible = [painted_texts.get(i, ocr_boxes[i].text) for i in line]
+        for key, positions in projector.split_digit_hits(visible).items():
+            leaked_keys.add(key)
+            leaked_boxes.update(line[pos] for pos in positions)
+    leaked = [key for key in projector.dossier if key in leaked_keys]
 
     out = io.BytesIO()
     img.save(out, format="PNG")
@@ -609,5 +849,28 @@ def mask_screenshot_png(
         masked_token_count=masked_token_count,
         raw_dossier_leaks=len(leaked),
         leaked_keys=tuple(leaked),
+        leaked_box_indices=tuple(sorted(leaked_boxes)),
     )
     return out.getvalue(), report
+
+
+def _reading_lines(ocr_boxes: Sequence[OcrTextBox]) -> list[list[int]]:
+    """Group box indices into text lines (vertical overlap), each sorted by x."""
+    order = sorted(
+        range(len(ocr_boxes)),
+        key=lambda i: (ocr_boxes[i].region[1], ocr_boxes[i].region[0]),
+    )
+    lines: list[list[int]] = []
+    for idx in order:
+        _, y, _, bh = ocr_boxes[idx].region
+        placed = False
+        for line in lines:
+            _, ly, _, lh = ocr_boxes[line[0]].region
+            overlap = min(y + bh, ly + lh) - max(y, ly)
+            if overlap > 0.5 * max(1, min(bh, lh)):
+                line.append(idx)
+                placed = True
+                break
+        if not placed:
+            lines.append([idx])
+    return [sorted(line, key=lambda i: ocr_boxes[i].region[0]) for line in lines]
