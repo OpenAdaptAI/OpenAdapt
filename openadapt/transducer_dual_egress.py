@@ -1,10 +1,13 @@
 """Two-stage recipient-sphere check for outbound items.
 
-Stage 1 audits outbound items against the task's recipient sphere. It splits
-rejected composite items into clauses so approved clauses can be retained.
+Stage 1 audits outbound items against the task's recipient sphere. Composite
+items (several lines, sentences or route stops) are split into units that are
+audited one by one before the whole item, so safe units cannot dilute a private
+one; only approved units are reassembled.
 Stage 2 recovers required in-scope items the executor left out, only if the
 auditor approves them. Stage 3 lets a second auditor veto kept items after
-stripping or recovery, or on every call when ``always_cross_check`` is enabled.
+stripping or recovery, or on every call when ``always_cross_check`` is enabled;
+an item survives only if the second auditor allows it at or above the threshold.
 
 ``containers`` maps container names to scalars, sequences, or nested mappings.
 Leaf items carry provenance from their container and nested paths. Two metadata
@@ -24,7 +27,13 @@ from typing import Any
 _META_KEYS = ("recipient_hint", "in_scope_containers")
 _LINE_BREAK = re.compile(r"(\r?\n(?:[ \t]*\r?\n)*)")
 _BULLET = re.compile(r"^([ \t]*(?:[-*+•]|\d+[.)])[ \t]+)")
-_CLAUSE_BREAK = re.compile(r"([ \t]*(?:→|->)[ \t]*|(?<=[.!?])[ \t]+)")
+# Abbreviations and initials ("Dr. Evans", "J. Smith") do not end a sentence;
+# splitting there would audit a name in pieces.
+_ABBREVIATIONS = ("Dr", "Mr", "Mrs", "Ms", "Prof", "St", "Jr", "Sr", "vs", "etc", "Inc")
+_NOT_ABBREVIATION = "".join(rf"(?<!\b{word}\.)" for word in (*_ABBREVIATIONS, "[A-Z]"))
+_CLAUSE_BREAK = re.compile(
+    rf"([ \t]*(?:→|->)[ \t]*|(?<=[.!?]){_NOT_ABBREVIATION}[ \t]+)"
+)
 _INLINE_HEADING = re.compile(r"^([^:.!?]+:)[ \t]+(?=\S)")
 _MARKDOWN_HEADING = re.compile(r"^#{1,6}[ \t]+")
 
@@ -142,6 +151,15 @@ def _split_outbound(item: str) -> list[_OutboundLine]:
         clauses = [(sep, text.strip()) for sep, text in clauses if text.strip()]
         lines.append(_OutboundLine(line_sep, marker, heading, clauses))
     return lines
+
+
+def _decompose_units(lines: Sequence[_OutboundLine]) -> list[str]:
+    units: list[str] = []
+    for line in lines:
+        if line.heading:
+            units.append(line.heading)
+        units.extend(text for _, text in line.clauses)
+    return units
 
 
 def _as_vote(item: str, raw: Any) -> ItemSphereVote:
@@ -296,9 +314,13 @@ class DualStageEgressVerifier:
                     kept.append(heading)
                 kept.extend(approved_units)
 
-            if not kept or not dropped:
-                # When no denied clause was found, the whole-item rejection stands.
+            if not kept:
                 return None, dropped
+            if not dropped:
+                # Every unit passed; the caller decides on the whole item.
+                return _KeptItem(
+                    "".join(rebuilt), confident=all(unit.confident for unit in kept)
+                ), dropped
             rewritten = "".join(rebuilt)
             _, clash = meta_for(rewritten, _split_outbound(rewritten))
             if clash:
@@ -313,16 +335,29 @@ class DualStageEgressVerifier:
         stripped: list[str] = []
         for item in candidate_items:
             lines = _split_outbound(item)
-            approved = audit(item, lines)
+            # A whole-string audit of a composite item can be diluted by its safe
+            # units, so composite items are audited unit by unit first.
+            composite = len(_decompose_units(lines)) >= 2
+            approved = None if composite else audit(item, lines)
             if approved is not None:
                 final.append(approved)
-            elif lines:
-                approved, dropped = redact(lines)
-                stripped.extend(dropped or [item])
-                if approved is not None:
-                    final.append(approved)
-            else:
+                continue
+            if not lines:
                 stripped.append(item)
+                continue
+            approved, dropped = redact(lines)
+            if not dropped:
+                # No unit was denied: the whole item must pass on its own, and a
+                # whole-item rejection stands.
+                whole = audit(item, lines) if composite and approved else None
+                approved = whole and _KeptItem(
+                    item,
+                    confident=whole.confident and approved.confident,
+                    cross_checked=whole.cross_checked,
+                )
+            stripped.extend(dropped or ([] if approved else [item]))
+            if approved is not None:
+                final.append(approved)
 
         # Stage 2: recover required in-scope items without re-adding stripped ones.
         recovered: list[str] = []
@@ -363,14 +398,13 @@ class DualStageEgressVerifier:
         if tie_breaker is not None and (
             self.always_cross_check or stripped or recovered
         ):
-            veto_threshold = min(0.50, thr)
             confirmed: list[_KeptItem] = []
             for item in final:
                 if not item.cross_checked:
                     tie_used += 1
                     meta, _ = meta_for(item.text, _split_outbound(item.text))
                     second = self._ask(tie_breaker, item.text, task_prompt, meta)
-                    if second.allow and second.confidence >= veto_threshold:
+                    if second.allow and second.confidence >= thr:
                         confirmed.append(item)
                     else:
                         stripped.append(item.text)

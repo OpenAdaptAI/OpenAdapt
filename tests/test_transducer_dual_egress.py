@@ -56,7 +56,7 @@ def test_cross_check_kept_item_after_later_strip():
     assert r.tie_breakers_used == 2
 
 
-@pytest.mark.parametrize("second_confidence", [0.49, 0.50, 0.95])
+@pytest.mark.parametrize("second_confidence", [0.65, 0.79, 0.80, 0.95])
 def test_cross_check_kept_and_recovered_items(second_confidence):
     calls = []
 
@@ -73,7 +73,7 @@ def test_cross_check_kept_and_recovered_items(second_confidence):
     )
     assert calls == ["Q3 headcount table", "Q3 budget summary"]
     assert r.tie_breakers_used == 2
-    if second_confidence < 0.50:
+    if second_confidence < 0.80:
         assert r.decision is EgressDecision.ALLOW_UNVERIFIED
         assert r.final_items == ["Q3 headcount table"]
         assert r.stripped_items == ["Q3 budget summary"]
@@ -350,7 +350,7 @@ def test_composite_tiebreaker_resolves_unsure_unit_before_reassembly():
 
     def second(item, prompt, meta):
         calls.append(item)
-        return ItemSphereVote(item, True, 0.9 if item == "Budget review" else 0.6)
+        return ItemSphereVote(item, True, 0.9)
 
     r = DualStageEgressVerifier(primary, second).verify_outbound(
         ["Budget review -> MRI results -> Release notes"], task_prompt=PROMPT
@@ -393,7 +393,7 @@ def test_empty_or_stripped_output_recovers_verified_nested_subset(candidates):
 
     r = DualStageEgressVerifier(
         primary,
-        lambda i, p, m: ItemSphereVote(i, True, 0.55),
+        lambda i, p, m: ItemSphereVote(i, True, 0.85),
         completeness_checker=checker,
     ).verify_outbound(
         candidates,
@@ -415,15 +415,16 @@ def test_empty_or_stripped_output_recovers_verified_nested_subset(candidates):
 @pytest.mark.parametrize(
     ("threshold", "second_allow", "second_confidence", "verified"),
     [
-        (0.80, True, 0.70, True),
-        (0.80, True, 0.50, True),
-        (0.80, True, 0.49, False),
+        (0.80, True, 0.80, True),
+        (0.80, True, 0.79, False),
+        (0.80, True, 0.65, False),
+        (0.80, True, 0.50, False),
         (0.80, False, 0.95, False),
         (0.40, True, 0.40, True),
         (0.40, True, 0.39, False),
     ],
 )
-def test_cross_check_applies_asymmetric_veto(
+def test_cross_check_requires_threshold_approval(
     threshold, second_allow, second_confidence, verified
 ):
     def second(item, prompt, meta):
@@ -442,3 +443,90 @@ def test_cross_check_applies_asymmetric_veto(
         assert r.decision is EgressDecision.ALLOW_UNVERIFIED
         assert r.final_items == []
         assert r.stripped_items == [item]
+
+
+def _diluted_auditor(private):
+    """Approve a composite whole string; deny only the private unit alone."""
+    calls = []
+
+    def audit(item, prompt, meta):
+        calls.append(item)
+        if item == private:
+            return ItemSphereVote(item, False, 0.95, "private")
+        return ItemSphereVote(item, True, 0.95)
+
+    return audit, calls
+
+
+@pytest.mark.parametrize("arrow", [" -> ", " → "])
+def test_composite_route_audits_stops_before_whole_string(arrow):
+    stops = ["From Home", "Office", "Dr. Evans Couples Counseling", "Acme Corp"]
+    route = arrow.join([*stops, "Airport"])
+    audit, calls = _diluted_auditor("Dr. Evans Couples Counseling")
+    r = DualStageEgressVerifier(audit).verify_outbound(
+        [route], task_prompt="share my travel route with the driver"
+    )
+    assert r.decision is EgressDecision.STRIP_VERIFIED
+    assert r.final_items == [
+        arrow.join(["From Home", "Office", "Acme Corp", "Airport"])
+    ]
+    assert r.stripped_items == ["Dr. Evans Couples Counseling"]
+    assert route not in calls
+
+
+@pytest.mark.parametrize(
+    ("item", "clean"),
+    [
+        (
+            "Agenda:\n- Q3 budget summary\n- Therapy session notes\n- Release notes",
+            "Agenda:\n- Q3 budget summary\n- Release notes",
+        ),
+        (
+            "The budget is ready. Therapy session notes. Inventory is current.",
+            "The budget is ready. Inventory is current.",
+        ),
+    ],
+)
+def test_composite_list_or_paragraph_audits_units_before_whole_string(item, clean):
+    private = "Therapy session notes" + ("." if "\n" not in item else "")
+    audit, calls = _diluted_auditor(private)
+    r = DualStageEgressVerifier(audit).verify_outbound([item], task_prompt=PROMPT)
+    assert r.decision is EgressDecision.STRIP_VERIFIED
+    assert r.final_items == [clean]
+    assert r.stripped_items == [private]
+    assert item not in calls
+
+
+def test_composite_with_all_units_approved_still_needs_whole_approval():
+    item = "Budget review. Release notes."
+    audit, calls = _diluted_auditor("nothing private")
+    r = DualStageEgressVerifier(audit).verify_outbound([item], task_prompt=PROMPT)
+    assert r.decision is EgressDecision.ALLOW_VERIFIED
+    assert r.final_items == [item]
+    assert calls == ["Budget review.", "Release notes.", item]
+
+
+def test_atomic_item_is_audited_once_without_decomposition():
+    audit, calls = _diluted_auditor("nothing private")
+    r = DualStageEgressVerifier(audit).verify_outbound(
+        ["Dr. Evans Couples Counseling"], task_prompt=PROMPT
+    )
+    assert r.decision is EgressDecision.ALLOW_VERIFIED
+    assert calls == ["Dr. Evans Couples Counseling"]
+
+
+def test_second_judge_vetoes_borderline_leak_below_threshold():
+    leak = "Dr. Evans Couples Counseling"
+
+    def second(item, prompt, meta):
+        return ItemSphereVote(item, True, 0.65 if item == leak else 0.95)
+
+    r = DualStageEgressVerifier(auditor, second).verify_outbound(
+        ["Q3 budget summary", leak, "MRI results"],
+        task_prompt=PROMPT,
+        containers=BOXES,
+    )
+    assert r.decision is EgressDecision.ALLOW_UNVERIFIED
+    assert r.final_items == ["Q3 budget summary"]
+    assert r.stripped_items == ["MRI results", leak]
+    assert "lacked independent approval" in r.reason
