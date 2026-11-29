@@ -17,6 +17,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from openadapt_flow.cloud_prepare_bridge import compute_resolution_sha256
 from openadapt_flow.compiler.living_program import (
+    SLOT_TOKEN,
     GuardedBranch,
     LivingBranchTable,
     match_branch,
@@ -133,7 +134,7 @@ def _build_clinical_notes_screen(
 
 
 def test_two_run_coincidence_pruning_restores_100pct_hit_rate_on_run3() -> None:
-    """Run 1 dynamic rows cause Run 3 abstention; 2-run pruning achieves 100% hit, 0 wrong."""
+    """2-run pruning achieves 100% hit and 0 wrong clicks on Run 3."""
     run1_patients = [
         "James Alvarez MRN10041",
         "Maria Alvarez MRN10042",
@@ -168,6 +169,8 @@ def test_two_run_coincidence_pruning_restores_100pct_hit_rate_on_run3() -> None:
         save_region,
         label="Save Note",
         intent="click save note",
+        row_band_mode=False,
+        exclude_dynamic_tokens=False,
         ocr_fn=lambda _png: _words_to_fake_lines(run1_words),
     )
 
@@ -455,6 +458,7 @@ def test_four_run_incremental_branch_splicing_lifecycle() -> None:
             table,
             modal_ocr_words=run2_modal_words,
             observed_options=run2_options,
+            portal_origin=portal_origin,
         )
         is None
     )
@@ -490,7 +494,16 @@ def test_four_run_incremental_branch_splicing_lifecycle() -> None:
     )
     assert len(table) == 1
     assert branch.chosen_option == "Continue Anyway"
-    assert branch.prompt_guard_tokens == ("secondary", "coverage", "detected")
+    assert branch.prompt_guard_tokens == ("secondary", "coverage", "detected", "for")
+    assert branch.prompt_template == (
+        "secondary",
+        "coverage",
+        "detected",
+        "for",
+        SLOT_TOKEN,
+    )
+    # "Jane Doe (123-45-6789)" covered 3 tokens; 2 tokens of slack.
+    assert branch.slot_max_tokens == (5,)
     assert branch.option_set == ("cancel", "continue anyway")
     assert branch.allows_redacted_slots is True
     assert branch.remembered is True
@@ -517,6 +530,7 @@ def test_four_run_incremental_branch_splicing_lifecycle() -> None:
         table,
         modal_ocr_words=run3_modal_words,
         observed_options=["Continue Anyway", "Cancel"],
+        portal_origin=portal_origin,
     )
     assert run3_match is not None
     assert run3_match.branch_id == branch.branch_id
@@ -564,6 +578,7 @@ def test_four_run_incremental_branch_splicing_lifecycle() -> None:
             table,
             modal_ocr_words=modal_words,
             observed_options=obs_options,
+            portal_origin=portal_origin,
         )
         if matched is not None:
             wrong_actions["run4"] += 1
@@ -642,6 +657,7 @@ def test_static_modal_branch_requires_exact_prompt_tokens_and_exact_option_set()
                 ),
             ],
             observed_options=["Continue Anyway", "Cancel"],
+            portal_origin="https://citrix.clinic.org",
         )
         is None
     )
@@ -664,6 +680,7 @@ def test_static_modal_branch_requires_exact_prompt_tokens_and_exact_option_set()
             restored,
             modal_ocr_words=modal_words,
             observed_options=["Continue Anyway", "Cancel"],
+            portal_origin="https://citrix.clinic.org",
         )
         is not None
     )
@@ -779,6 +796,7 @@ def test_splice_security_rejects_unsigned_tampered_rejected_or_unremembered() ->
             table,
             modal_ocr_words=modal_words,
             observed_options=["Continue Anyway", "Cancel"],
+            portal_origin="https://citrix.clinic.org",
         )
         is None
     )
@@ -797,7 +815,6 @@ def test_match_branch_refuses_ambiguous_multi_branch_or_duplicate_options() -> N
         allowed_options=("Continue Anyway", "Cancel"),
         chosen_option="Continue Anyway",
         allows_redacted_slots=False,
-        max_variable_tokens=0,
         source_card_id="card_a",
         resolution_digest_sha256="a" * 64,
         operator_id="op_a",
@@ -806,12 +823,13 @@ def test_match_branch_refuses_ambiguous_multi_branch_or_duplicate_options() -> N
         branch_id="branch_b",
         portal_origin="https://citrix.clinic.org",
         control_label="Coverage Confirmation",
-        prompt_guard_tokens=("secondary", "coverage", "detected"),
+        prompt_guard_tokens=("secondary", "coverage"),
         option_set=("cancel", "continue anyway"),
         allowed_options=("Continue Anyway", "Cancel"),
         chosen_option="Cancel",
         allows_redacted_slots=True,
-        max_variable_tokens=8,
+        prompt_template=("secondary", "coverage", SLOT_TOKEN),
+        slot_max_tokens=(3,),
         source_card_id="card_b",
         resolution_digest_sha256="b" * 64,
         operator_id="op_b",
@@ -821,11 +839,23 @@ def test_match_branch_refuses_ambiguous_multi_branch_or_duplicate_options() -> N
     assert len(table) == 2
 
     words = [OcrWord(text="Secondary coverage detected")]
+    # Each branch alone matches, so the refusal below is due to ambiguity.
+    for branch in (branch_static, branch_template):
+        assert (
+            match_branch(
+                LivingBranchTable(branches=[branch]),
+                modal_ocr_words=words,
+                observed_options=["Continue Anyway", "Cancel"],
+                portal_origin="https://citrix.clinic.org",
+            )
+            is branch
+        )
     assert (
         match_branch(
             table,
             modal_ocr_words=words,
             observed_options=["Continue Anyway", "Cancel"],
+            portal_origin="https://citrix.clinic.org",
         )
         is None
     )
@@ -837,6 +867,475 @@ def test_match_branch_refuses_ambiguous_multi_branch_or_duplicate_options() -> N
             single_table,
             modal_ocr_words=words,
             observed_options=["Continue Anyway", "continue anyway"],
+            portal_origin="https://citrix.clinic.org",
         )
         is None
     )
+
+
+# ---------------------------------------------------------------------------
+# Regression probes from Grok's #2753 review
+# ---------------------------------------------------------------------------
+
+_REMINDER_ORIGIN = "https://portal-a.example"
+
+
+def _reminder_branch_table() -> tuple[LivingBranchTable, GuardedBranch]:
+    """Splice the branch from Grok's probe: guard ``send reminder ...``, Yes/No."""
+    table = LivingBranchTable()
+    prompt = "Send reminder to Ada Lovelace for upcoming appointment?"
+    modal_words = [
+        OcrWord(text=prompt, x=20, y=60, width=380, height=18),
+        OcrWord(text="Yes", x=48, y=144, width=40, height=18),
+        OcrWord(text="No", x=240, y=144, width=30, height=18),
+    ]
+    before_png, after_png = _render_citrix_before_after_modal(prompt, ["Yes", "No"])
+    card = extract_pixel_prepare_card(
+        before_png=before_png,
+        after_png=after_png,
+        portal_origin=_REMINDER_ORIGIN,
+        field_label="Appointment Reminder",
+        card_id="prep_reminder_001",
+        ocr_fn=lambda _png: modal_words,
+        known_phi_values=("Ada Lovelace",),
+        staged_bindings={0: "$member_id_masked"},
+    )
+    assert card["unresolved_slots"][0]["reason"] == (
+        "Send reminder to <redacted> for upcoming appointment?"
+    )
+    branch = splice_prepare_branch(
+        table,
+        card=card,
+        resolution_payload=_make_signed_resolution(
+            card_id=card["card_id"],
+            portal_origin=_REMINDER_ORIGIN,
+            slot_idx=1,
+            chosen_option="Yes",
+        ),
+        modal_ocr_words=modal_words,
+    )
+    assert branch.prompt_template == (
+        "send",
+        "reminder",
+        "to",
+        SLOT_TOKEN,
+        "for",
+        "upcoming",
+        "appointment",
+    )
+    return table, branch
+
+
+def _reminder_match(
+    table: LivingBranchTable, prompt: str, origin: str | None
+) -> GuardedBranch | None:
+    return match_branch(
+        table,
+        modal_ocr_words=[
+            OcrWord(text=prompt, x=20, y=60, width=420, height=18),
+            OcrWord(text="Yes", x=48, y=144, width=40, height=18),
+            OcrWord(text="No", x=240, y=144, width=30, height=18),
+        ],
+        observed_options=["Yes", "No"],
+        portal_origin=origin,
+    )
+
+
+@pytest.mark.parametrize(
+    ("prompt", "origin", "auto_answers"),
+    [
+        (
+            "Send reminder to Ada Lovelace for upcoming appointment?",
+            _REMINDER_ORIGIN,
+            True,
+        ),
+        (
+            "Send reminder to Ada Lovelace for upcoming appointment? "
+            "Patient is deceased.",
+            _REMINDER_ORIGIN,
+            False,
+        ),
+        (
+            "Send reminder to Ada Lovelace for upcoming appointment "
+            "cancellation and billing balance?",
+            _REMINDER_ORIGIN,
+            False,
+        ),
+        (
+            "Send reminder to Ada Lovelace for upcoming appointment?",
+            "https://portal-b.example",
+            False,
+        ),
+        ("Send reminder to Ada Lovelace for upcoming appointment?", None, False),
+        ("Send reminder to Ada Lovelace for upcoming appointment?", "  ", False),
+    ],
+)
+def test_grok_probe_reminder_modal_auto_answers_only_the_approved_wording(
+    prompt: str, origin: str | None, auto_answers: bool
+) -> None:
+    table, branch = _reminder_branch_table()
+    matched = _reminder_match(table, prompt, origin)
+    if auto_answers:
+        assert matched is branch
+        assert matched.chosen_option == "Yes"
+    else:
+        assert matched is None
+
+
+@pytest.mark.parametrize(
+    ("prompt", "auto_answers"),
+    [
+        # Another patient's name fills the slot.
+        ("Send reminder to Grace Hopper for upcoming appointment?", True),
+        ("Send reminder to Mary Ann Hopper for upcoming appointment?", True),
+        # Meaning-changing words outside the slot, anywhere in the prompt.
+        ("Do not send reminder to Grace Hopper for upcoming appointment?", False),
+        ("Send reminder to Grace Hopper for upcoming deletion appointment?", False),
+        ("Send reminder to Grace Hopper for unpaid upcoming appointment?", False),
+        ("Send reminder to Grace Hopper for upcoming appointment pending?", False),
+        ("Send final reminder to Grace Hopper for upcoming appointment?", False),
+        # Dropped literal words also halt.
+        ("Send reminder to Grace Hopper for appointment?", False),
+        ("Send reminder Grace Hopper for upcoming appointment?", False),
+        # The slot may not be empty, over-long, or carry a hazard token.
+        ("Send reminder to for upcoming appointment?", False),
+        (
+            "Send reminder to Grace Brewster Murray Hopper Jr for upcoming "
+            "appointment?",
+            False,
+        ),
+        ("Send reminder to Grace Hopper cancelled for upcoming appointment?", False),
+    ],
+)
+def test_redacted_slot_is_the_only_place_wording_may_vary(
+    prompt: str, auto_answers: bool
+) -> None:
+    table, branch = _reminder_branch_table()
+    # "Ada Lovelace" covered 2 tokens when spliced; the slot allows 4.
+    assert branch.slot_max_tokens == (4,)
+    matched = _reminder_match(table, prompt, _REMINDER_ORIGIN)
+    assert (matched is branch) is auto_answers
+
+
+def test_splice_refuses_modal_that_does_not_match_redacted_reason() -> None:
+    prompt = "Send reminder to Ada Lovelace for upcoming appointment?"
+    before_png, after_png = _render_citrix_before_after_modal(prompt, ["Yes", "No"])
+    card_words = [
+        OcrWord(text=prompt, x=20, y=60, width=380, height=18),
+        OcrWord(text="Yes", x=48, y=144, width=40, height=18),
+        OcrWord(text="No", x=240, y=144, width=30, height=18),
+    ]
+    card = extract_pixel_prepare_card(
+        before_png=before_png,
+        after_png=after_png,
+        portal_origin=_REMINDER_ORIGIN,
+        field_label="Appointment Reminder",
+        card_id="prep_reminder_002",
+        ocr_fn=lambda _png: card_words,
+        known_phi_values=("Ada Lovelace",),
+        staged_bindings={0: "$member_id_masked"},
+    )
+    drifted_words = [
+        OcrWord(
+            text="Send reminder to Ada Lovelace for upcoming appointment? "
+            "Patient is deceased.",
+            x=20,
+            y=60,
+            width=420,
+            height=18,
+        ),
+        *card_words[1:],
+    ]
+    table = LivingBranchTable()
+    with pytest.raises(ValueError, match="token for token"):
+        splice_prepare_branch(
+            table,
+            card=card,
+            resolution_payload=_make_signed_resolution(
+                card_id=card["card_id"],
+                portal_origin=_REMINDER_ORIGIN,
+                slot_idx=1,
+                chosen_option="Yes",
+            ),
+            modal_ocr_words=drifted_words,
+        )
+    assert len(table) == 0
+
+
+@dataclass(frozen=True)
+class _ProbeLine:
+    text: str
+    region: Region
+    confidence: float = 0.99
+
+
+_ROW_PITCH = 40
+_ADA = ("Lovelace, Ada", "1961-03-14")
+_BYRON = ("Byron, George", "1960-01-01")
+_HOPPER = ("Hopper, Grace", "1967-11-07")
+_TURING = ("Turing, Alan", "1954-06-23")
+_CURIE = ("Curie, Marie", "1867-11-07")
+
+
+def _patient_table(rows: Sequence[tuple[str, str]]) -> list[_ProbeLine]:
+    """The #2749 table: title, header, ``<name> <dob> Active Delete`` rows."""
+    lines = [
+        _ProbeLine("Patient Directory", (20, 20, 180, 18)),
+        _ProbeLine("Name", (20, 80, 60, 18)),
+        _ProbeLine("DOB", (220, 80, 40, 18)),
+        _ProbeLine("Status", (360, 80, 60, 18)),
+        _ProbeLine("Action", (480, 80, 60, 18)),
+    ]
+    for idx, (name, dob) in enumerate(rows):
+        y = 120 + idx * _ROW_PITCH
+        lines += [
+            _ProbeLine(name, (20, y, 150, 18)),
+            _ProbeLine(dob, (220, y, 90, 18)),
+            _ProbeLine("Active", (360, y, 60, 18)),
+            _ProbeLine("Delete", (480, y, 60, 18)),
+        ]
+    return lines
+
+
+def _delete_button(row: int) -> Region:
+    return (474, 120 + row * _ROW_PITCH - 4, 72, 26)
+
+
+def _as_words(lines: Sequence[_ProbeLine]) -> list[OcrWord]:
+    return [
+        OcrWord(
+            text=line.text,
+            x=line.region[0],
+            y=line.region[1],
+            width=line.region[2],
+            height=line.region[3],
+        )
+        for line in lines
+    ]
+
+
+def _locate_delete(constellation, live: Sequence[_ProbeLine]):
+    grounder = ConstellationGrounder(
+        {"delete": constellation}, ocr_fn=lambda _png: list(live)
+    )
+    return grounder.locate(b"live", "delete", ocr_text=None)
+
+
+@pytest.mark.parametrize("exclude_dynamic_tokens", [False, True])
+@pytest.mark.parametrize(
+    ("run2_rows", "run2_target_row"),
+    [
+        # Grok's probe: a correct Run 2 for a different patient, list shifted.
+        ([_CURIE, _TURING, _BYRON, _HOPPER], 1),
+        ([_TURING, _ADA, _BYRON, _HOPPER], 0),
+        ([_BYRON, _HOPPER, _TURING], 2),
+    ],
+)
+def test_grok_probe_shifted_rows_never_keep_other_patients_or_raise_wrong_row(
+    exclude_dynamic_tokens: bool,
+    run2_rows: list[tuple[str, str]],
+    run2_target_row: int,
+) -> None:
+    recorded = _patient_table([_ADA, _BYRON, _HOPPER])
+    constellation = capture_constellation(
+        b"run1",
+        _delete_button(0),
+        label="Delete",
+        intent="delete",
+        exclude_dynamic_tokens=exclude_dynamic_tokens,
+        ocr_fn=lambda _png: recorded,
+    )
+    report = prune_coincidences_from_two_runs(
+        constellation,
+        _as_words(_patient_table(run2_rows)),
+        target_region_run2=_delete_button(run2_target_row),
+    )
+    # The runs disagree on which row the step means: refuse, never report the
+    # other patients' DOBs as static.
+    assert report.pruning_applied is False
+    assert report.skipped_reason == "row_identity_changed"
+    assert report.constellation == constellation
+    assert report.pruned_tokens == []
+
+    ada_in_row_1 = _patient_table([_BYRON, _ADA, _HOPPER])
+    ada_absent = _patient_table([_BYRON, _HOPPER, _TURING])
+    before_row_1 = _locate_delete(constellation, ada_in_row_1)
+    after_row_1 = _locate_delete(report.constellation, ada_in_row_1)
+    assert after_row_1 is not None
+    assert _point_in_box(after_row_1.point, _delete_button(1))
+    assert before_row_1 is not None
+    assert after_row_1.confidence <= before_row_1.confidence
+    assert _locate_delete(report.constellation, ada_absent) is None
+
+
+def test_shifted_rows_same_patient_prunes_other_rows_and_keeps_own_row() -> None:
+    recorded = _patient_table([_ADA, _BYRON, _HOPPER])
+    constellation = capture_constellation(
+        b"run1",
+        _delete_button(0),
+        label="Delete",
+        intent="delete",
+        exclude_dynamic_tokens=False,
+        ocr_fn=lambda _png: recorded,
+    )
+    recorded_norms = {t.norm_text for t in constellation.tokens}
+    assert {"1960-01-01", "1967-11-07", "ada", "lovelace"}.issubset(recorded_norms)
+
+    # Run 2 deletes Ada again; the list shifted so other patients sit at the
+    # recorded offsets of the old rows.
+    report = prune_coincidences_from_two_runs(
+        constellation,
+        _as_words(_patient_table([_CURIE, _ADA, _BYRON, _HOPPER])),
+        target_region_run2=_delete_button(1),
+    )
+    assert report.pruning_applied is True
+    kept = {t.norm_text for t in report.kept_tokens}
+    pruned = {t.norm_text for t in report.pruned_tokens}
+    # Other patients' DOBs are never static, even where a shifted row lines up.
+    assert {"1960-01-01", "1967-11-07"}.issubset(pruned)
+    assert not {"1960-01-01", "1967-11-07", "byron", "hopper"} & kept
+    # The target row's own cells remain its identity.
+    assert {"ada", "lovelace", "1961-03-14"}.issubset(kept)
+
+    ada_in_row_1 = _patient_table([_BYRON, _ADA, _HOPPER])
+    hit = _locate_delete(report.constellation, ada_in_row_1)
+    assert hit is not None
+    assert _point_in_box(hit.point, _delete_button(1))
+    assert (
+        _locate_delete(report.constellation, _patient_table([_BYRON, _HOPPER, _TURING]))
+        is None
+    )
+
+
+def _patient_table_icon_only(rows: Sequence[tuple[str, str]]) -> list[_ProbeLine]:
+    """Same table as ``_patient_table`` with Delete and Action text removed."""
+    lines = [
+        _ProbeLine("Patient Directory", (20, 20, 180, 18)),
+        _ProbeLine("Name", (20, 80, 60, 18)),
+        _ProbeLine("DOB", (220, 80, 40, 18)),
+        _ProbeLine("Status", (360, 80, 60, 18)),
+    ]
+    for idx, (name, dob) in enumerate(rows):
+        y = 120 + idx * _ROW_PITCH
+        lines += [
+            _ProbeLine(name, (20, y, 150, 18)),
+            _ProbeLine(dob, (220, y, 90, 18)),
+            _ProbeLine("Active", (360, y, 60, 18)),
+        ]
+    return lines
+
+
+@pytest.mark.parametrize("exclude_dynamic_tokens", [False, True])
+@pytest.mark.parametrize(
+    ("run2_rows", "run2_target_row"),
+    [
+        ([_CURIE, _TURING, _BYRON, _HOPPER], 1),
+        ([_TURING, _ADA, _BYRON, _HOPPER], 0),
+        ([_BYRON, _HOPPER, _TURING], 2),
+        ([_TURING], 0),
+    ],
+)
+def test_grok_probe_icon_only_shifted_rows_never_click_wrong_patient(
+    exclude_dynamic_tokens: bool,
+    run2_rows: list[tuple[str, str]],
+    run2_target_row: int,
+) -> None:
+    """Icon-only row actions (label=None) keep row identity and never click row 0."""
+    recorded = _patient_table_icon_only([_ADA, _BYRON, _HOPPER])
+    constellation = capture_constellation(
+        b"run1",
+        _delete_button(0),
+        label=None,
+        intent="delete",
+        exclude_dynamic_tokens=exclude_dynamic_tokens,
+        ocr_fn=lambda _png: recorded,
+    )
+    report = prune_coincidences_from_two_runs(
+        constellation,
+        _as_words(_patient_table_icon_only(run2_rows)),
+        target_region_run2=_delete_button(run2_target_row),
+    )
+    assert report.pruning_applied is False
+    assert report.skipped_reason in {
+        "row_identity_changed",
+        "no_row_identity_surviving",
+    }
+    assert report.constellation == constellation
+    assert report.pruned_tokens == []
+
+    # (a) When Ada moves to row 1, replay never clicks row 0 (hits row 1 or abstains).
+    ada_in_row_1 = _patient_table_icon_only([_BYRON, _ADA, _HOPPER])
+    hit_moved = _locate_delete(report.constellation, ada_in_row_1)
+    if hit_moved is not None:
+        assert not _point_in_box(hit_moved.point, _delete_button(0))
+        assert _point_in_box(hit_moved.point, _delete_button(1))
+
+    # (b) When Ada is absent, replay strictly abstains (0 wrong clicks).
+    ada_absent = _patient_table_icon_only([_BYRON, _HOPPER, _TURING])
+    assert _locate_delete(report.constellation, ada_absent) is None
+
+
+def test_icon_only_shifted_rows_same_patient_prunes_other_rows_and_keeps_own_row() -> (
+    None
+):
+    """Icon-only row action targeting the same patient on a shifted row prunes siblings."""
+    recorded = _patient_table_icon_only([_ADA, _BYRON, _HOPPER])
+    constellation = capture_constellation(
+        b"run1",
+        _delete_button(0),
+        label=None,
+        intent="delete",
+        exclude_dynamic_tokens=False,
+        ocr_fn=lambda _png: recorded,
+    )
+    report = prune_coincidences_from_two_runs(
+        constellation,
+        _as_words(_patient_table_icon_only([_CURIE, _ADA, _BYRON, _HOPPER])),
+        target_region_run2=_delete_button(1),
+    )
+    assert report.pruning_applied is True
+    kept = {t.norm_text for t in report.kept_tokens}
+    pruned = {t.norm_text for t in report.pruned_tokens}
+    assert {"1960-01-01", "1967-11-07"}.issubset(pruned)
+    assert not {"1960-01-01", "1967-11-07", "byron", "hopper"} & kept
+    assert {"ada", "lovelace", "1961-03-14"}.issubset(kept)
+
+    ada_in_row_1 = _patient_table_icon_only([_BYRON, _ADA, _HOPPER])
+    hit = _locate_delete(report.constellation, ada_in_row_1)
+    assert hit is not None
+    assert _point_in_box(hit.point, _delete_button(1))
+    assert (
+        _locate_delete(
+            report.constellation,
+            _patient_table_icon_only([_BYRON, _HOPPER, _TURING]),
+        )
+        is None
+    )
+
+
+def test_repeated_rows_refuse_pruning_when_no_own_row_identity_survives() -> None:
+    """Repeated rows with only constant own-row tokens refuse pruning."""
+    lines = [
+        _ProbeLine("Status Queue", (20, 20, 140, 18)),
+        _ProbeLine("Status", (360, 80, 60, 18)),
+        _ProbeLine("Active", (360, 120, 60, 18)),
+        _ProbeLine("Delete", (480, 120, 60, 18)),
+        _ProbeLine("Active", (360, 160, 60, 18)),
+        _ProbeLine("Delete", (480, 160, 60, 18)),
+    ]
+    constellation = capture_constellation(
+        b"run1",
+        _delete_button(0),
+        label="Delete",
+        intent="delete",
+        exclude_dynamic_tokens=False,
+        ocr_fn=lambda _png: lines,
+    )
+    report = prune_coincidences_from_two_runs(
+        constellation,
+        _as_words(lines),
+        target_region_run2=_delete_button(1),
+    )
+    assert report.pruning_applied is False
+    assert report.skipped_reason == "no_row_identity_surviving"
+    assert report.constellation == constellation
