@@ -6,16 +6,22 @@ LLM calls on the replay hot path:
 1. **Automatic 2-run coincidence pruning** (``prune_coincidences_from_two_runs``):
    Compares a target's Run 1 scale-normalized OCR constellation against Run 2's
    OCR tokens around the aligned target region. Tokens that vanished or changed
-   between Run 1 and Run 2 (such as dynamic table rows, patient names, or
-   ephemeral IDs) are pruned automatically while invariant immediate field
-   labels and static chrome tokens are preserved.
+   between Run 1 and Run 2 are pruned while invariant immediate field labels and
+   static chrome tokens are preserved. Two runs cannot tell a static token from
+   a coincidence when table rows shift, so value-shaped tokens (dates, times,
+   IDs, counts) off the target's row and the per-row cells of look-alike rows
+   are never kept as static, whatever Run 2 shows. When the target is a row
+   action and its own row changed between runs, pruning is refused rather than
+   leaving a position-only match. Pruning is a hit-rate aid, not PHI removal.
 2. **Incremental PrepareCard branch splicing** (``splice_prepare_branch`` and
    ``match_branch``): Compiles a signed, zero-PHI operator ``PrepareResolution``
    for an unseen modal or choice dialog into a guarded conditional branch in a
-   ``LivingBranchTable``. Subsequent runs auto-resolve that exact modal at $0
-   and 0 human stops only when both the structural prompt guard tokens and the
-   exact option set match with zero ambiguity; novel or unsafe modals return
-   ``None`` so execution halts safely to ``PrepareCard``.
+   ``LivingBranchTable``. Subsequent runs auto-resolve that modal at $0 and 0
+   human stops only when the portal origin matches, the exact option set
+   matches, and the prompt matches the approved wording token for token, with
+   variation allowed only inside the redacted slots (each a bounded span);
+   novel or unsafe modals return ``None`` so execution halts safely to
+   ``PrepareCard``.
 """
 
 from __future__ import annotations
@@ -46,12 +52,16 @@ from openadapt_flow.report_redaction import REDACTED, find_unredacted
 from openadapt_flow.runtime.constellation_grounder import (
     _IMMEDIATE_MAX_DX_ERR_NORM,
     _IMMEDIATE_MAX_DY_ERR_NORM,
+    _ROW_BAND_DY_NORM,
     DEFAULT_MAX_ERR_NORM,
     DEFAULT_SIGMA_NORM,
     ConstellationToken,
     OcrToken,
     TargetConstellation,
+    _group_tokens_by_row,
     _immediate_text_similarity,
+    _is_dynamic_value_token,
+    _is_table_row_dynamic_cell,
     _median_token_height,
     _point_in_region,
     _token_text_similarity,
@@ -61,26 +71,23 @@ from openadapt_flow.runtime.constellation_grounder import (
 #: Minimum Run 2 spatial-text match score for a Run 1 constellation token to survive.
 DEFAULT_PRUNE_MIN_MATCH_SCORE = 0.35
 
-#: Glue words dropped only from redacted-template guards when content tokens remain.
-_GLUE_STOPWORDS = frozenset(
-    {
-        "a",
-        "an",
-        "at",
-        "by",
-        "for",
-        "from",
-        "in",
-        "of",
-        "on",
-        "the",
-        "to",
-        "with",
-    }
-)
+#: Placeholder for a redacted slot in a stored prompt template.  OCR tokens are
+#: normalized to alphanumeric edges, so no observed token can equal it.
+SLOT_TOKEN = "<slot>"
 
-#: Safety-critical negation or hazard tokens that must never appear unexpectedly
-#: inside a redacted-slot match unless they were part of the approved guard.
+#: Extra tokens a redacted slot may take beyond the span it covered when the
+#: branch was spliced (a longer name, an added middle initial).
+_SLOT_SPAN_SLACK = 2
+
+#: Hard cap on the tokens any one redacted slot may consume.
+_MAX_SLOT_TOKENS = 8
+
+#: Minimum literal (non-slot) tokens in a redacted-slot template.
+_MIN_TEMPLATE_LITERALS = 2
+
+#: Safety-critical negation or hazard tokens that must never appear inside a
+#: redacted slot.  This is a second check: every token outside the slots must
+#: already match the approved wording exactly.
 _HAZARD_CONTRADICTION_TOKENS = frozenset(
     {
         "abort",
@@ -159,17 +166,24 @@ class GuardedBranch(BaseModel):
     allowed_options: tuple[str, ...]
     chosen_option: str
     allows_redacted_slots: bool = False
-    max_variable_tokens: int = 0
+    #: Approved prompt wording, with :data:`SLOT_TOKEN` at each redacted slot.
+    #: Empty for branches without redacted slots.
+    prompt_template: tuple[str, ...] = ()
+    #: Maximum observed tokens each slot of ``prompt_template`` may consume.
+    slot_max_tokens: tuple[int, ...] = ()
     source_card_id: str
     resolution_digest_sha256: str
     operator_id: str
     remembered: bool = True
 
-    def guard_key(self) -> tuple[str, tuple[str, ...], tuple[str, ...], bool]:
+    def guard_key(
+        self,
+    ) -> tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...], bool]:
         """Return the canonical uniqueness key for this branch guard."""
         return (
             self.portal_origin.strip().casefold(),
             self.prompt_guard_tokens,
+            self.prompt_template,
             self.option_set,
             self.allows_redacted_slots,
         )
@@ -199,7 +213,10 @@ class LivingBranchTable(BaseModel):
         observed_options: Sequence[str],
         portal_origin: Optional[str] = None,
     ) -> Optional[GuardedBranch]:
-        """Match a live modal against stored guarded branches."""
+        """Match a live modal against stored guarded branches.
+
+        ``portal_origin`` is required for a match; ``None`` always halts.
+        """
         return match_branch(
             self,
             modal_ocr_words=modal_ocr_words,
@@ -311,6 +328,118 @@ def _score_constellation_token_against_run2(
     return best_score
 
 
+def _run2_look_alike_rows(
+    label_norms: set[str],
+    run2_tokens: Sequence[OcrToken],
+    run2_med_h: float,
+    tx2: float,
+    ty2: float,
+    target_region_run2: Region,
+) -> list[set[str]]:
+    """Return token-text sets of Run 2 rows holding another copy of the target.
+
+    A look-alike row is a row other than the target's that contains every
+    ``label`` token, one of them in the target's column.
+    """
+    if not label_norms:
+        return []
+    band_px = _ROW_BAND_DY_NORM * run2_med_h
+    col_tol = target_region_run2[2] / 2.0 + run2_med_h
+    rows: list[set[str]] = []
+    for row_cy, members in _group_tokens_by_row(run2_tokens, run2_med_h):
+        if abs(row_cy - ty2) <= band_px:
+            continue
+        norms = {run2_tokens[m].norm_text for m in members}
+        if not label_norms.issubset(norms):
+            continue
+        if any(
+            run2_tokens[m].norm_text in label_norms
+            and abs(run2_tokens[m].cx - tx2) <= col_tol
+            for m in members
+        ):
+            rows.append(norms)
+    return rows
+
+
+def _classify_row_instance_tokens(
+    constellation: TargetConstellation,
+    run2_look_alike_rows: Sequence[set[str]] = (),
+) -> tuple[set[int], set[int]]:
+    """Split constellation tokens into instance data and own-row identity.
+
+    Returns ``(instance_ids, own_row_identity)``: indices that are never
+    static (value-shaped tokens off the target row and non-constant cells of
+    look-alike rows), and indices of the target row's own distinguishing cells
+    when the target has look-alike rows in either run (or is a row-band
+    target with no field label on its own row).
+    """
+    tokens = constellation.tokens
+    instance_ids: set[int] = set()
+
+    def _own_row(ct: ConstellationToken) -> bool:
+        return abs(ct.dy_norm) <= _ROW_BAND_DY_NORM
+
+    for idx, ct in enumerate(tokens):
+        if _own_row(ct):
+            continue
+        if _is_dynamic_value_token(ct.norm_text) or _is_table_row_dynamic_cell(
+            ct.norm_text
+        ):
+            instance_ids.add(idx)
+
+    # Group off-target-row tokens into rows by vertical offset.
+    rows: list[tuple[float, list[int]]] = []
+    for idx in sorted(range(len(tokens)), key=lambda i: tokens[i].dy_norm):
+        ct = tokens[idx]
+        if _own_row(ct):
+            continue
+        for r_idx, (row_dy, members) in enumerate(rows):
+            if abs(ct.dy_norm - row_dy) <= _ROW_BAND_DY_NORM:
+                members.append(idx)
+                rows[r_idx] = (
+                    sum(tokens[m].dy_norm for m in members) / len(members),
+                    members,
+                )
+                break
+        else:
+            rows.append((ct.dy_norm, [idx]))
+
+    label_norms = set(_tokenize_structural_words(constellation.label or ""))
+    look_alike_rows = [
+        members
+        for _row_dy, members in rows
+        if label_norms and label_norms.issubset({tokens[m].norm_text for m in members})
+    ]
+    own_row_ids = {idx for idx, ct in enumerate(tokens) if _own_row(ct)}
+
+    if look_alike_rows or run2_look_alike_rows:
+        # Cells present in every look-alike row and in the target's own row
+        # (whose copy of the label sits inside the target region) are column
+        # chrome such as a status or the button text itself.  Capture may have
+        # dropped the sibling rows, so Run 2's look-alike rows count too.
+        constant = {tokens[i].norm_text for i in own_row_ids} | label_norms
+        for members in look_alike_rows:
+            constant &= {tokens[m].norm_text for m in members}
+        for norms in run2_look_alike_rows:
+            constant &= norms
+        for members in look_alike_rows:
+            for m in members:
+                if tokens[m].norm_text not in constant:
+                    instance_ids.add(m)
+        return instance_ids, {
+            i for i in own_row_ids if tokens[i].norm_text not in constant
+        }
+    # A row-band target without its own field label on the row is located by
+    # its row's cells (capture may already have dropped the sibling rows).  A
+    # labeled form field is located by that label, so its row needs no
+    # identity check.
+    if constellation.row_band_mode and not any(
+        tokens[i].is_immediate_label for i in own_row_ids
+    ):
+        return instance_ids, set(own_row_ids)
+    return instance_ids, set()
+
+
 def prune_coincidences_from_two_runs(
     constellation: TargetConstellation,
     run2_words: Sequence[OcrWord],
@@ -325,11 +454,22 @@ def prune_coincidences_from_two_runs(
     """Prune dynamic instance tokens by diffing Run 1's constellation against Run 2.
 
     Tokens present in Run 1 that vanished, moved away, or changed text in Run 2
-    (such as patient table rows or session-specific IDs) are removed from the
-    static constellation. Invariant immediate field labels and static UI tokens
-    are preserved. If Run 2 produces too few surviving tokens (for example, due
-    to empty OCR or misaligned screens), the original constellation is returned
-    unchanged with ``pruning_applied=False``.
+    are removed from the static constellation. Invariant immediate field labels
+    and static UI tokens are preserved.
+
+    Two runs cannot separate a static token from a coincidence when rows shift
+    (another record's row can land at the recorded offset), so two classes are
+    pruned whatever Run 2 shows: value-shaped tokens (dates, times, IDs,
+    counts) off the target's row, and cells of look-alike rows (rows holding
+    another copy of the target ``label``) that are not constant across all of
+    those rows. When the target sits in such a row (or is a row-band target
+    with no field label on its own row), its own row's cells are its identity:
+    they must match Run 2's target row, otherwise the constellation is
+    returned unchanged with ``skipped_reason="row_identity_changed"``.
+
+    If Run 2 produces too few surviving tokens (for example, due to empty OCR
+    or misaligned screens), the original constellation is returned unchanged
+    with ``pruning_applied=False``.
     """
     if min_surviving_tokens < 1:
         raise ValueError("min_surviving_tokens must be at least 1.")
@@ -399,11 +539,68 @@ def prune_coincidences_from_two_runs(
             skipped_reason="no_surrounding_run2_tokens",
         )
 
+    def _unchanged(reason: str) -> PruningReport:
+        return PruningReport(
+            constellation=constellation,
+            kept_tokens=run1_tokens,
+            pruned_tokens=[],
+            preserved_immediate_labels=[
+                ct.text for ct in run1_tokens if ct.is_immediate_label
+            ],
+            run1_token_count=len(run1_tokens),
+            run2_token_count=len(run2_tokens),
+            kept_count=len(run1_tokens),
+            pruned_count=0,
+            pruning_applied=False,
+            skipped_reason=reason,
+        )
+
+    instance_ids, own_row_identity = _classify_row_instance_tokens(
+        constellation,
+        _run2_look_alike_rows(
+            set(_tokenize_structural_words(constellation.label or "")),
+            run2_tokens,
+            run2_med_h,
+            tx2,
+            ty2,
+            target_region_run2,
+        ),
+    )
+
+    # A row-action target is told apart from its look-alike rows by its own
+    # row's cells.  If those changed between runs (a different record), the
+    # runs disagree on which row the step means; pruning them would leave a
+    # position-only match, so refuse.  Run 2 evidence for own-row cells must
+    # come from Run 2's target row, not a row above or below it.
+    if own_row_identity:
+        band_px = _ROW_BAND_DY_NORM * run2_med_h
+        run2_own_row = [lt for lt in run2_outside if abs(lt.cy - ty2) <= band_px]
+        for idx in own_row_identity:
+            score = _score_constellation_token_against_run2(
+                run1_tokens[idx],
+                tx2,
+                ty2,
+                run2_own_row,
+                run2_med_h,
+                sigma_norm=sigma_norm,
+                max_err_norm=max_err_norm,
+            )
+            if score < min_token_match_score:
+                return _unchanged("row_identity_changed")
+
     kept: list[ConstellationToken] = []
     pruned: list[ConstellationToken] = []
     preserved_immediate: list[str] = []
 
-    for ct in run1_tokens:
+    for idx, ct in enumerate(run1_tokens):
+        if idx in instance_ids:
+            # Dates, IDs and per-row cells are never static, even when a
+            # shifted Run 2 row puts a look-alike value at the same offset.
+            pruned.append(ct)
+            continue
+        if idx in own_row_identity:
+            kept.append(ct)
+            continue
         score = _score_constellation_token_against_run2(
             ct,
             tx2,
@@ -421,20 +618,7 @@ def prune_coincidences_from_two_runs(
             pruned.append(ct)
 
     if len(kept) < min_surviving_tokens:
-        return PruningReport(
-            constellation=constellation,
-            kept_tokens=run1_tokens,
-            pruned_tokens=[],
-            preserved_immediate_labels=[
-                ct.text for ct in run1_tokens if ct.is_immediate_label
-            ],
-            run1_token_count=len(run1_tokens),
-            run2_token_count=len(run2_tokens),
-            kept_count=len(run1_tokens),
-            pruned_count=0,
-            pruning_applied=False,
-            skipped_reason="insufficient_surviving_tokens",
-        )
+        return _unchanged("insufficient_surviving_tokens")
 
     cleaned = constellation.model_copy(update={"tokens": kept})
     return PruningReport(
@@ -453,6 +637,65 @@ def prune_coincidences_from_two_runs(
 
 def _normalize_option(text: str) -> str:
     return " ".join(text.split()).casefold()
+
+
+_SLOT_MARKER = "\x00"
+
+
+def _tokenize_prompt_template(text: str) -> tuple[str, ...]:
+    """Tokenize a card reason, keeping each redacted run as one slot token."""
+    marked = re.sub(re.escape(REDACTED), f" {_SLOT_MARKER} ", text, flags=re.IGNORECASE)
+    tokens: list[str] = []
+    for match in re.finditer(r"\S+", marked):
+        piece = match.group(0)
+        if piece == _SLOT_MARKER:
+            if not tokens or tokens[-1] != SLOT_TOKEN:
+                tokens.append(SLOT_TOKEN)
+            continue
+        for part in re.split(r"(?<=[a-z])(?=[A-Z])", piece):
+            norm = normalize_token_text(part)
+            if norm:
+                tokens.append(norm)
+    return tuple(tokens)
+
+
+def _align_prompt_template(
+    template: Sequence[str],
+    observed: Sequence[str],
+    slot_max_tokens: Sequence[int],
+) -> Optional[list[int]]:
+    """Align ``observed`` to ``template``; return each slot's consumed span.
+
+    Every literal template token must equal the observed token at its
+    position, with nothing before, after or between them except inside a
+    slot. Each slot consumes between 1 and its bound of observed tokens, none
+    of which may be a hazard token. Returns ``None`` when no alignment exists.
+    """
+    n_slots = sum(1 for tok in template if tok == SLOT_TOKEN)
+    if len(slot_max_tokens) != n_slots:
+        return None
+
+    def _walk(t_idx: int, o_idx: int, slot_idx: int) -> Optional[list[int]]:
+        if t_idx == len(template):
+            return [] if o_idx == len(observed) else None
+        tok = template[t_idx]
+        if tok != SLOT_TOKEN:
+            if o_idx < len(observed) and observed[o_idx] == tok:
+                return _walk(t_idx + 1, o_idx + 1, slot_idx)
+            return None
+        bound = slot_max_tokens[slot_idx]
+        for span in range(1, bound + 1):
+            end = o_idx + span
+            if end > len(observed):
+                break
+            if observed[end - 1] in _HAZARD_CONTRADICTION_TOKENS:
+                break
+            rest = _walk(t_idx + 1, end, slot_idx + 1)
+            if rest is not None:
+                return [span, *rest]
+        return None
+
+    return _walk(0, 0, 0)
 
 
 def _tokenize_structural_words(text: str) -> tuple[str, ...]:
@@ -672,14 +915,35 @@ def splice_prepare_branch(
     modal_prompt_text = _extract_prompt_text_from_ocr(modal_ocr_words, allowed_options)
     modal_prompt_tokens = _tokenize_structural_words(modal_prompt_text)
 
-    shared_tokens = _intersect_ordered_tokens(card_prompt_tokens, modal_prompt_tokens)
+    prompt_template: tuple[str, ...] = ()
+    slot_max_tokens: tuple[int, ...] = ()
     if allows_redacted_slots:
-        content_tokens = tuple(
-            tok for tok in shared_tokens if tok not in _GLUE_STOPWORDS
+        # The card reason is the modal prompt with PHI replaced by redacted
+        # markers.  Store it as a template: every other token must recur
+        # exactly, and each slot is a bounded span sized from this modal.
+        prompt_template = _tokenize_prompt_template(card_reason)
+        guard_tokens = tuple(tok for tok in prompt_template if tok != SLOT_TOKEN)
+        if len(guard_tokens) < _MIN_TEMPLATE_LITERALS:
+            raise ValueError(
+                "Cannot splice branch: the redacted PrepareCard reason has fewer "
+                f"than {_MIN_TEMPLATE_LITERALS} fixed prompt tokens to guard on."
+            )
+        n_slots = sum(1 for tok in prompt_template if tok == SLOT_TOKEN)
+        spans = _align_prompt_template(
+            prompt_template, modal_prompt_tokens, (_MAX_SLOT_TOKENS,) * n_slots
         )
-        guard_tokens = content_tokens if len(content_tokens) >= 2 else shared_tokens
+        if spans is None:
+            raise ValueError(
+                "Cannot splice branch: modal_ocr_words do not match the redacted "
+                "PrepareCard reason token for token outside its redacted slots."
+            )
+        slot_max_tokens = tuple(
+            min(_MAX_SLOT_TOKENS, span + _SLOT_SPAN_SLACK) for span in spans
+        )
     else:
-        guard_tokens = shared_tokens
+        guard_tokens = _intersect_ordered_tokens(
+            card_prompt_tokens, modal_prompt_tokens
+        )
 
     if not guard_tokens:
         raise ValueError(
@@ -700,11 +964,9 @@ def splice_prepare_branch(
         chosen_option=chosen_option,
     )
 
-    extra_in_modal = max(0, len(modal_prompt_tokens) - len(guard_tokens))
-    max_variable_tokens = max(8, extra_in_modal + 4) if allows_redacted_slots else 0
-
     branch_seed = (
         f"{portal_origin.casefold()}|{' '.join(guard_tokens)}|"
+        f"{' '.join(prompt_template)}|"
         f"{'|'.join(option_set)}|{int(allows_redacted_slots)}"
     )
     branch_id = f"branch_{hashlib.sha256(branch_seed.encode('utf-8')).hexdigest()[:12]}"
@@ -718,7 +980,8 @@ def splice_prepare_branch(
         allowed_options=allowed_options,
         chosen_option=chosen_option,
         allows_redacted_slots=allows_redacted_slots,
-        max_variable_tokens=max_variable_tokens,
+        prompt_template=prompt_template,
+        slot_max_tokens=slot_max_tokens,
         source_card_id=card_id,
         resolution_digest_sha256=verified_digest,
         operator_id=decision.actor_id,
@@ -729,24 +992,6 @@ def splice_prepare_branch(
     return branch
 
 
-def _match_subsequence_and_extras(
-    guard_tokens: Sequence[str],
-    observed_tokens: Sequence[str],
-) -> Optional[list[str]]:
-    """Return non-guard tokens when ``guard_tokens`` is an ordered subsequence."""
-    guard_idx = 0
-    guard_len = len(guard_tokens)
-    extras: list[str] = []
-    for tok in observed_tokens:
-        if guard_idx < guard_len and tok == guard_tokens[guard_idx]:
-            guard_idx += 1
-        else:
-            extras.append(tok)
-    if guard_idx != guard_len:
-        return None
-    return extras
-
-
 def _prompt_guard_matches(
     branch: GuardedBranch,
     observed_prompt_tokens: tuple[str, ...],
@@ -754,22 +999,16 @@ def _prompt_guard_matches(
     """Check whether observed modal prompt tokens satisfy ``branch``'s guard."""
     if not branch.allows_redacted_slots:
         return observed_prompt_tokens == branch.prompt_guard_tokens
-
-    extras = _match_subsequence_and_extras(
-        branch.prompt_guard_tokens, observed_prompt_tokens
+    if not branch.prompt_template:
+        return False
+    return (
+        _align_prompt_template(
+            branch.prompt_template,
+            observed_prompt_tokens,
+            branch.slot_max_tokens,
+        )
+        is not None
     )
-    if extras is None:
-        return False
-
-    non_glue_extras = [tok for tok in extras if tok not in _GLUE_STOPWORDS]
-    if len(non_glue_extras) > branch.max_variable_tokens:
-        return False
-
-    guard_set = set(branch.prompt_guard_tokens)
-    for tok in non_glue_extras:
-        if tok in _HAZARD_CONTRADICTION_TOKENS and tok not in guard_set:
-            return False
-    return True
 
 
 def match_branch(
@@ -781,13 +1020,18 @@ def match_branch(
 ) -> Optional[GuardedBranch]:
     """Match a live modal strictly by structural prompt guard and exact option set.
 
-    Returns the single matching :class:`GuardedBranch` only when BOTH the
-    structural prompt guard tokens match AND the exact normalized option set
-    matches with zero ambiguity. Returns ``None`` (safe halt to ``PrepareCard``)
-    when no branch matches, options differ, prompt wording changes, or more than
-    one branch matches.
+    Returns the single matching :class:`GuardedBranch` only when the portal
+    origin matches, the exact normalized option set matches, and the prompt
+    matches the branch guard: token for token for static prompts, and token for
+    token outside bounded redacted slots for redacted ones. Returns ``None``
+    (safe halt to ``PrepareCard``) when ``portal_origin`` is missing, no branch
+    matches, options differ, prompt wording changes, or more than one branch
+    matches.
     """
     if not table.branches:
+        return None
+    origin_cf = (portal_origin or "").strip().casefold()
+    if not origin_cf:
         return None
 
     clean_options = [
@@ -808,14 +1052,9 @@ def match_branch(
     if not observed_prompt_tokens:
         return None
 
-    origin_cf = portal_origin.strip().casefold() if portal_origin else None
-
     matches: list[GuardedBranch] = []
     for branch in table.branches:
-        if (
-            origin_cf is not None
-            and branch.portal_origin.strip().casefold() != origin_cf
-        ):
+        if branch.portal_origin.strip().casefold() != origin_cf:
             continue
         if branch.option_set != observed_option_set:
             continue
@@ -832,6 +1071,7 @@ __all__ = [
     "GuardedBranch",
     "LivingBranchTable",
     "PruningReport",
+    "SLOT_TOKEN",
     "match_branch",
     "prune_coincidences_from_two_runs",
     "splice_prepare_branch",
