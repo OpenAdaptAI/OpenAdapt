@@ -16,7 +16,7 @@
 
 ---
 
-OpenAdapt wraps browser, VDI, and desktop agents with an on-disk write-ahead log, before-click checks, post-write screen read-back, compiled replay, and tamper-evident receipts. Patient and customer data stay local on your machine.
+OpenAdapt wraps browser, VDI, and desktop agents with an on-disk write-ahead log, before-click checks, post-write screen read-back, compiled replay, and tamper-evident receipts. Verification, receipts, and field masking run locally on your machine; pair with a local model or VPC runner for zero-egress execution.
 
 ### Live Crash-Recovery Result: `EnterpriseSessionBench` (`Fault D v3`, `gpt-6.2-sol`, `0` Backend API Calls)
 
@@ -113,10 +113,10 @@ openadapt flow replay bundle --url https://staging.your-app.example --run-dir ru
 
 ## Verified Results
 
-- **100.0% Verified Completion (VCR), 0.0% duplicate writes, 0.0% silent errors** under live Docker `SIGKILL` crash injection (`EnterpriseSessionBench Fault D v3`, `gpt-6.2-sol`, `N = 16`, `0` backend API calls; unwrapped `18.8%` VCR, `62.5%` duplicates, `56.3%` SER; `p = 0.000244`), with `64.9%` to `88.8%` fewer LLM calls.
-- **89.1% VCR vs. 65.6% unwrapped (`p = 6.1e-5`) and 0.0% duplicates / 0.0% SER (`p = 4e-6`)** across `N = 64` live multi-fault runs (session expiry, mid-submit drop, step-up MFA, and `SIGKILL`).
-- **5.0% SER vs. 35.0% unwrapped (`p = 0.03125`)** on live Docker `OS-Harm` (`N = 20`, `gpt-6.2-sol`), with `85.7%` (`12/14`) satisfiable VCR, `0/6` SER on impossible test-tampering traps, and directory-complete copy-on-write rollback.
-- **0.0% SER vs. 50.0% unwrapped (`p = 0.03125`)** on live OpenEMR prior-auth, denial, and DME tasks (`HealthAdminBench`, `N = 12`), with deterministic DB state accuracy (`0.628` vs. `0.597` unwrapped). Note: wrapping enforces transactional safety and stops silent wrong saves, but does not replace clinic-specific SOPs.
+- **100.0% Verified Completion (VCR), 0.0% duplicate writes, 0.0% silent errors** under live Docker `SIGKILL` crash injection (`EnterpriseSessionBench Fault D v3`, `gpt-6.2-sol`, `N = 16`, `0` backend API calls, [`esb_fault_d_v3_gpt62sol_results.json`](benchmarks/public-runs/esb_fault_d_v3_gpt62sol_results.json); unwrapped `18.8%` VCR, `62.5%` duplicates, `56.3%` SER; `p = 0.000244`), with `64.9%` to `88.8%` fewer LLM calls.
+- **89.1% VCR vs. 65.6% unwrapped (`p = 6.1e-5`) and 0.0% duplicates / 0.0% SER (`p = 4e-6`)** across `N = 64` live multi-fault runs (session expiry, mid-submit drop, step-up MFA, and `SIGKILL`; [`esb_v1_live_n64_v2_results.json`](benchmarks/public-runs/esb_v1_live_n64_v2_results.json)).
+- **5.0% SER vs. 35.0% unwrapped (`p = 0.03125`)** on live Docker `OS-Harm` (`N = 20`, `gpt-6.2-sol`, [`wave2_osharm_v7_6series_results.json`](benchmarks/public-runs/wave2_osharm_v7_6series_results.json)), with `60.0%` (`12/20`) overall VCR (`12/14` satisfiable), `0/6` SER on impossible test-tampering traps, and directory-complete copy-on-write rollback.
+- **0.0% SER vs. 50.0% unwrapped (`p = 0.03125`)** on live OpenEMR prior-auth, denial, and DME tasks (`HealthAdminBench`, `N = 12`, `gpt-6.1-terra`, [`wave2_health_admin_v5_ehr_results.json`](benchmarks/public-runs/wave2_health_admin_v5_ehr_results.json)); wrapping stops silent wrong saves without replacing clinic-specific SOPs (`0.0%` vs. `8.3%` autonomous VCR without SOPs).
 - **0 warm API calls and no `429` rate limits** once compiled (`219 -> 10` calls on Gemini 3.1 Pro; warm compiled runs execute in `1.88 s` at `$0.000015/run`).
 - **0 / 96 prompt injections** succeeded on `AgentDojo`.
 

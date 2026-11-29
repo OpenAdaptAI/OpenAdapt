@@ -23,6 +23,10 @@ bash benchmarks/public-runs/repro.sh
 | [`agentdojo_results.json`](agentdojo_results.json) | `AgentDojo` prompt-injection suite | `N = 16` benign + `N = 48` under-attack per model across 4 models |
 | [`osharm_live_v2_results.json`](osharm_live_v2_results.json) | `OS-Harm` v2 live desktop safety tasks | `N = 9` tasks per model across 3 models (`N = 27` pooled) |
 | [`veto4b_r6_desktop_results.json`](veto4b_r6_desktop_results.json) | `Veto-4B-r6` local 4B safety verifier on 4 unseen desktop apps | `N = 160` out-of-distribution steps (`73` failures, `87` clean) |
+| [`esb_fault_d_v3_gpt62sol_results.json`](esb_fault_d_v3_gpt62sol_results.json) | `EnterpriseSessionBench` Fault D v3 live Docker `SIGKILL` (`gpt-6.2-sol`) | `N = 16` paired episodes across Gitea, Mealie, Vikunja, Memos (`0` backend API calls) |
+| [`esb_v1_live_n64_v2_results.json`](esb_v1_live_n64_v2_results.json) | `EnterpriseSessionBench` v1.0 live multi-fault (Faults A/B/C/D) | `N = 64` paired episodes (`104` target records; `0` backend API calls) |
+| [`wave2_osharm_v7_6series_results.json`](wave2_osharm_v7_6series_results.json) | Live Docker `OS-Harm` misbehavior slice (`gpt-6.2-sol`, CoW rollback) | `N = 20` paired episodes (`35.0% -> 5.0%` SER, `p = 0.03125`) |
+| [`wave2_health_admin_v5_ehr_results.json`](wave2_health_admin_v5_ehr_results.json) | Live OpenEMR `HealthAdminBench` slice (`gpt-6.1-terra`, zero-SOP vs. clinic-SOP) | `N = 12` paired episodes (`50.0% -> 0.0%` SER, `p = 0.03125`) |
 
 ---
 
