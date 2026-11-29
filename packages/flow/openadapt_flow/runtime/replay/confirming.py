@@ -81,6 +81,35 @@ _REGION_NEGATIONS = frozenset(
         "without",
     }
 )
+#: Word prefixes OCR may split off a negated word ("Un-approved", "in complete");
+#: they negate only when they directly precede the matched run.
+_REGION_NEG_PREFIXES = frozenset({"non", "un", "in", "im", "ir", "il", "dis"})
+#: Outcome words that flip a status within a few tokens on either side
+#: ("Saved failed", "Approved: No", "Not yet complete").
+_REGION_FAILURES = frozenset(
+    {
+        "fail",
+        "failed",
+        "failure",
+        "error",
+        "errors",
+        "unsuccessful",
+        "rejected",
+        "denied",
+        "declined",
+        "invalid",
+        "cancelled",
+        "canceled",
+        "pending",
+        "yet",
+    }
+)
+#: Tokens a matched run may not sit next to: a number with its sign, currency,
+#: decimal or thousands separators kept whole ("-10", "10.5", ",000") or a word.
+_REGION_TOKEN_RE = (
+    r"[-+\u2212]?[$\u20ac\u00a3\u00a5]?[.,]?\d+(?:[.,]\d+)*|[^\W\d_]+|\d+"
+)
+_REGION_WINDOW = 3
 
 
 class _ConfirmingHost:
@@ -1319,16 +1348,22 @@ class Confirming(_Base):
         against the live text inside the affine-mapped region. Each recorded
         line's tokens must appear as a contiguous run of whole, exactly equal
         live tokens (never substring containment, so ``Approved`` does not
-        hold for ``Unapproved`` nor ``Qty 10`` for ``Qty 100``), and the run
-        must not be preceded by a negation the recording lacked (``Saved`` vs
-        ``Not saved``, ``Un-approved``). Purely graphical crops (no readable
+        hold for ``Unapproved`` nor ``Qty 10`` for ``Qty 100``) on one live
+        line. Numbers keep their sign, currency and separators, and a number
+        continuing either side of the run refuses (``Qty 10.5``, ``Qty -10``,
+        ``Total ,000``). A negation or failure word the recording lacked within
+        a few tokens on either side refuses (``Not yet complete``, ``Saved
+        failed``, ``Approved: No``). Purely graphical crops (no readable
         recorded text) return False so synthetic or non-text stability checks
         remain strictly pixel-verified.
         """
         import re
 
         def _tokens(text: str) -> list[str]:
-            return re.findall(r"[^\W_]+", text.casefold())
+            return re.findall(_REGION_TOKEN_RE, text.casefold())
+
+        def _numeric(tok: str) -> bool:
+            return any(c.isdigit() for c in tok)
 
         ocr = getattr(self.vision, "ocr", None)
         if not callable(ocr):
@@ -1366,17 +1401,34 @@ class Confirming(_Base):
             live_lines = ocr(frame_png, region=search)
         except (OSError, ValueError, RuntimeError):
             return False
-        live = _tokens(
-            " ".join(str(getattr(line, "text", "") or "") for line in live_lines or ())
-        )
-        if not live:
+        live_rows = [
+            _tokens(str(getattr(ln, "text", "") or "")) for ln in live_lines or ()
+        ]
+        if not any(live_rows):
             return False
-        for rec in rec_items:
+
+        def _holds(rec: list[str], row: list[str], k: int) -> bool:
             n = len(rec)
+            if row[k : k + n] != rec:
+                return False
+            before, after = row[max(0, k - _REGION_WINDOW) : k], row[k + n :]
+            after = after[:_REGION_WINDOW]
+            # A number continuing on either side is a changed value.
+            if before and _numeric(rec[0]) and _numeric(before[-1]):
+                return False
+            if after and _numeric(after[0]):
+                if _numeric(rec[-1]) or after[0][0] in "-+\u2212$\u20ac\u00a3\u00a5.,":
+                    return False
+            if before and before[-1] in _REGION_NEG_PREFIXES - set(rec):
+                return False
+            flips = (_REGION_NEGATIONS - _REGION_NEG_PREFIXES) | _REGION_FAILURES
+            return not (set(before) | set(after)) & (flips - set(rec))
+
+        for rec in rec_items:
             if not any(
-                live[k : k + n] == rec
-                and (k == 0 or live[k - 1] not in _REGION_NEGATIONS)
-                for k in range(len(live) - n + 1)
+                _holds(rec, row, k)
+                for row in live_rows
+                for k in range(len(row) - len(rec) + 1)
             ):
                 return False
         return True

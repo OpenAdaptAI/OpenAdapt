@@ -467,6 +467,13 @@ def test_semantic_region_match_checks_digits_polarity_and_non_text_abstention() 
         ("Draft Saved", "Draft not saved"),
         ("Qty 10", "Qty 100"),
         ("Qty 10", "Qty 1"),
+        ("Qty 10", "Qty 10.5"),
+        ("Total ", "Total ,000"),
+        ("Total", "Total ,000"),
+        ("Qty 10", "Qty -10"),
+        ("Saved", "Saved failed"),
+        ("Approved", "Approved: No"),
+        ("Complete", "Not yet complete"),
     ):
         assert not _replayer_for(recorded, live)._semantic_region_match(
             frame, b"TEMPLATE", (655, 280, 602, 80)
@@ -476,6 +483,12 @@ def test_semantic_region_match_checks_digits_polarity_and_non_text_abstention() 
         ("Status Approved", "Order 42 status: APPROVED"),
         ("Task Complete", "Task complete."),
         ("Qty 10", "Item Qty 10 Price 5"),
+        ("Qty 10.5", "Qty 10.5"),
+        ("Total $1,000", "Total: $1,000"),
+        ("Qty -10", "Qty -10"),
+        ("Saved", "Draft saved."),
+        ("Approved", "Approved by Ada"),
+        ("Complete", "Task complete"),
     ):
         assert _replayer_for(recorded, live)._semantic_region_match(
             frame, b"TEMPLATE", (655, 280, 602, 80)
