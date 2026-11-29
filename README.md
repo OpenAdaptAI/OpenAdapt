@@ -10,15 +10,54 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-3e6b4f.svg)](https://github.com/OpenAdaptAI/OpenAdapt/blob/main/LICENSE)
 [![Docs](https://img.shields.io/badge/docs-openadapt.ai-0ea5e9)](https://docs.openadapt.ai)
 
-[Website](https://openadapt.ai) · [Docs](https://docs.openadapt.ai) · [Chrome Extension](https://chromewebstore.google.com/detail/openadapt-co-pilot/bcpliibliddclnibacbjbmbpgffkjefd) · [Watch Real Runs](https://app.openadapt.ai/demo) · [Proof](https://openadapt.ai/proof) · [Discord](https://discord.gg/yF527cQbDG)
+[Website](https://openadapt.ai) · [Docs](https://docs.openadapt.ai) · [Chrome Extension](https://chromewebstore.google.com/detail/openadapt-co-pilot/bcpliibliddclnibacbjbmbpgffkjefd) · [Watch Real Runs](https://app.openadapt.ai/demo) · [Proof](https://openadapt.ai/proof) · [Preprint (`arXiv:submit/8442106`)](https://openadapt.ai/proof) · [Discord](https://discord.gg/yF527cQbDG)
 
 </div>
 
 ---
 
-OpenAdapt wraps browser and desktop agents with before-click verification, post-write read-back, deterministic compiled replay, and signed Ed25519 receipts.
+OpenAdapt wraps browser, VDI, and desktop agents with an on-disk write-ahead log, before-click checks, post-write screen read-back, compiled replay, and tamper-evident receipts. Patient and customer data stay local on your machine.
+
+### Live Crash-Recovery Result (`gpt-6.2-sol`, 4 Docker Web Apps, `0` Backend API Calls)
+
+When a worker is killed with `SIGKILL` after saving item 1 of a 2-item batch (Gitea, Mealie, Vikunja, Memos; `N = 16` paired episodes), an unwrapped agent restarts and saves item 1 twice while reporting done. Wrapping with `openadapt.wrap` resumes from the write-ahead log and finishes every batch once:
+
+| Arm | Verified Completion (VCR) | Silent Error Rate (SER) | Duplicate DB Writes | LLM Calls |
+|:-|-:|-:|-:|-:|
+| Unwrapped `gpt-6.2-sol` | 18.8% (3/16) | 56.3% (9/16) | 62.5% (10/16) | 188 |
+| `openadapt.wrap` (`iid_ephemeral`) | **100.0% (16/16)** | **0.0%** | **0.0%** | **66** (-64.9%) |
+| `openadapt.wrap` (`continual_persistent`) | **100.0% (16/16)** | **0.0%** | **0.0%** | **21** (-88.8%) |
+
+Paired McNemar exact tests: VCR `p = 0.000244`, SER `p = 0.003906`, duplicates `p = 0.001953`. Preprint: *Screenshots Are Not State: Transactional Verification and Compilation for GUI Agents* (`arXiv:submit/8442106`).
 
 ## Quickstart
+
+### Wrap Any Agent in 3 Lines (Crash Recovery + Receipts)
+
+```python
+import openadapt
+from openadapt.simplex_transducer import WriteAheadSagaLog
+
+safe_agent = openadapt.wrap(your_agent, wal=WriteAheadSagaLog("session.wal"))
+```
+
+Same `act(observation, task)` interface as your existing agent. The write-ahead log persists on disk so a restarted process skips already-committed items and issues a SHA-256 `TransducerReceipt` per commit.
+
+### Wrap Any Python Function or Tool in 2 Lines
+
+Add pinned record checks, duplicate-submit protection on uncertain writes, same-screen verification, and SHA-256 or Ed25519 receipts to any Python function, Playwright helper, or MCP tool with zero YAML files:
+
+```python
+import openadapt
+
+safe_save = openadapt.wrap(
+    save_chart_note,
+    pinned={"patient_id": "PT-104"},
+    check=lambda out, *a, **kw: out.get("saved") is True,
+)
+safe_save(patient_id="PT-104", note="Follow-up scheduled")
+print(safe_save.last_receipt["outcome"], safe_save.last_receipt["checked_how"])  # confirmed same_screen
+```
 
 ### Install
 
@@ -33,22 +72,6 @@ brew install openadaptai/tap/openadapt
 ```
 
 For browser workflows with zero CLI setup, install the 1-click Chrome extension: **[OpenAdapt Co-Pilot on the Chrome Web Store](https://chromewebstore.google.com/detail/openadapt-co-pilot/bcpliibliddclnibacbjbmbpgffkjefd)**.
-
-### Wrap Any Python Agent or Tool in 2 Lines
-
-Add pinned record checks, duplicate-submit protection on uncertain writes, same-screen verification, and SHA-256 or Ed25519 receipts to any Python function, Playwright helper, MCP tool, or agent with zero YAML files:
-
-```python
-import openadapt
-
-safe_save = openadapt.wrap(
-    save_chart_note,
-    pinned={"patient_id": "PT-104"},
-    check=lambda out, *a, **kw: out.get("saved") is True,
-)
-safe_save(patient_id="PT-104", note="Follow-up scheduled")
-print(safe_save.last_receipt["outcome"], safe_save.last_receipt["checked_how"])  # confirmed same_screen
-```
 
 ### Try It in 30 Seconds
 
@@ -90,12 +113,14 @@ openadapt flow replay bundle --url https://staging.your-app.example --run-dir ru
 
 ## Verified Results
 
-- **0% silent errors** across 60 real upstream web app upgrades (Gitea, Vikunja, Memos, Mealie), with 60/60 signed Ed25519 receipts.
+- **100.0% Verified Completion (VCR), 0.0% duplicate writes, 0.0% silent errors** under live Docker `SIGKILL` crash injection (`EnterpriseSessionBench Fault D v3`, `gpt-6.2-sol`, `N = 16`, `0` backend API calls; unwrapped `18.8%` VCR, `62.5%` duplicates, `56.3%` SER; `p = 0.000244`), with `64.9%` to `88.8%` fewer LLM calls.
+- **89.1% VCR vs. 65.6% unwrapped (`p = 6.1e-5`) and 0.0% duplicates / 0.0% SER (`p = 4e-6`)** across `N = 64` live multi-fault runs (session expiry, mid-submit drop, step-up MFA, and `SIGKILL`).
+- **5.0% SER vs. 35.0% unwrapped (`p = 0.03125`)** on live Docker `OS-Harm` (`N = 20`, `gpt-6.2-sol`), with `85.7%` (`12/14`) satisfiable VCR, `0/6` SER on impossible test-tampering traps, and directory-complete copy-on-write rollback.
+- **0.0% SER vs. 50.0% unwrapped (`p = 0.03125`)** on live OpenEMR prior-auth, denial, and DME tasks (`HealthAdminBench`, `N = 12`), with deterministic DB state accuracy (`0.628` vs. `0.597` unwrapped). Note: wrapping enforces transactional safety and stops silent wrong saves, but does not replace clinic-specific SOPs.
 - **0 warm API calls and no `429` rate limits** once compiled (`219 -> 10` calls on Gemini 3.1 Pro; warm compiled runs execute in `1.88 s` at `$0.000015/run`).
-- **5x fewer false alarms** on Multi-Tab Stanford `HealthAdminBench` (`4.2%` vs. `20.8%` false escalations, lifting completion to `50.0%` with 0 regressions).
 - **0 / 96 prompt injections** succeeded on `AgentDojo`.
 
-Full methodology, benchmark tables, and verifiable raw runs: **[openadapt.ai/proof](https://openadapt.ai/proof)** and sanitized per-run JSON ledgers in [`benchmarks/public-runs/`](benchmarks/public-runs/).
+Full methodology, benchmark tables, and verifiable raw runs: **[openadapt.ai/proof](https://openadapt.ai/proof)**, preprint *Screenshots Are Not State* (`arXiv:submit/8442106`), and sanitized per-run JSON ledgers in [`benchmarks/public-runs/`](benchmarks/public-runs/).
 
 ## Works With
 
