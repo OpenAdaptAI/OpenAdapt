@@ -263,7 +263,7 @@ def test_census_trace_records_only_the_stopping_stage(monkeypatch, capsys, stage
     request = {"locator": {"automation_id": "field"}}
     monkeypatch.delenv("OAFLOW_AGENT_TRACE_CENSUS", raising=False)
     refusal = perform("read", request)
-    assert refusal["reason"] == "not_unique" and not refusal["complete"]
+    assert refusal["reason"] == "census_incomplete" and not refusal["complete"]
     assert capsys.readouterr().err == ""
     original_calls = list(calls)
     calls.clear()
@@ -356,7 +356,7 @@ def test_native_edit_census_reports_both_decisions(
     request = {"locator": {"automation_id": "field"}}
     monkeypatch.delenv("OAFLOW_AGENT_TRACE_CENSUS", raising=False)
     refusal = perform("read", request)
-    assert refusal["reason"] == "not_unique" and not refusal["complete"]
+    assert refusal["reason"] == "census_incomplete" and not refusal["complete"]
     assert capsys.readouterr().err == ""
     original_calls = list(calls)
     calls.clear()
@@ -740,3 +740,149 @@ def test_non_value_windowless_structural_controls_do_not_abort_strict_census(
     result = perform("read", {"locator": {"automation_id": "field"}})
     assert result["match"] == "unique"
     assert result["complete"] is True and result["text"] == "exact"
+
+
+class _PasswordControl(_Control):
+    """An affirmatively protected field that records any content access."""
+
+    def __init__(self, automation_id, *, children=()):
+        super().__init__(
+            "EditControl", value="synthetic secret", password=True, children=children
+        )
+        self.AutomationId = automation_id
+        self.content_reads = []
+
+    @property
+    def Name(self):
+        self.content_reads.append("Name")
+        return "Password"
+
+    @Name.setter
+    def Name(self, _value):
+        pass
+
+    def GetValuePattern(self):
+        self.content_reads.append("value")
+        return super().GetValuePattern()
+
+
+def _census(monkeypatch, *children):
+    import sys
+
+    window = _window(*children)
+    perform = _agent(monkeypatch, window)
+    sys.modules["uiautomation"].GetRootControl = lambda: window
+    return perform
+
+
+def _protect_natively(monkeypatch, password):
+    """IsPassword unsupported, but the native edit is a password edit."""
+    from openadapt_flow.backends.win_agent import native_value
+    from tests.test_approval_form_fields import _UNSUPPORTED_PROPERTY
+
+    password.IsPassword = _UNSUPPORTED_PROPERTY
+    original = native_value._native_edit_evidence
+    monkeypatch.setattr(
+        native_value,
+        "_native_edit_evidence",
+        lambda control: (
+            native_value.EditEvidence.PROTECTED
+            if control is password
+            else original(control)
+        ),
+    )
+
+
+@pytest.mark.parametrize("protection", ["provider_refusal", "native_edit_protected"])
+def test_one_target_beside_a_password_field_is_unique(monkeypatch, protection):
+    # The hosted Patient Notes failure: one patientHeader, and a password box
+    # elsewhere in the window, refused as match=ambiguous, candidate_count=1.
+    target = _Control("TextControl", value="Patient: Ada Lovelace")
+    target.AutomationId = "field"
+    password = _PasswordControl("secret")
+    if protection == "native_edit_protected":
+        _protect_natively(monkeypatch, password)
+    answer = _census(monkeypatch, target, password)(
+        "read", {"locator": {"automation_id": "field"}}
+    )
+    assert answer["match"] == "unique" and answer["candidate_count"] == 1
+    assert answer["complete"] is True and answer["reason"] is None
+    assert answer["text"] == "Patient: Ada Lovelace"
+    assert password.content_reads == []
+
+
+def test_a_password_field_of_another_role_does_not_stop_the_census(monkeypatch):
+    target = _Control("ButtonControl", name="Save")
+    target.AutomationId = "field"
+    password = _PasswordControl("field")
+    answer = _census(monkeypatch, target, password)(
+        "read", {"locator": {"automation_id": "field", "role": "button"}}
+    )
+    assert answer["match"] == "unique" and answer["candidate_count"] == 1
+    assert answer["reason"] != "census_incomplete"
+    assert password.content_reads == []
+
+
+@pytest.mark.parametrize(
+    "locator,password_id,subtree,stage",
+    [
+        ({"automation_id": "field"}, "field", False, "sensitivity_provider_refusal"),
+        (
+            {"automation_id": "field", "role": "textbox"},
+            "field",
+            False,
+            "sensitivity_provider_refusal",
+        ),
+        (
+            {"role": "textbox", "name": "Password"},
+            "secret",
+            False,
+            "sensitivity_provider_refusal",
+        ),
+        ({"automation_id": "field"}, "secret", True, "sensitivity_provider_refusal"),
+        (
+            {"automation_id": "field"},
+            "field",
+            False,
+            "sensitivity_native_edit/other_type/protected",
+        ),
+    ],
+)
+def test_a_password_field_the_locator_could_name_still_stops_the_census(
+    monkeypatch, capsys, locator, password_id, subtree, stage
+):
+    target = _Control("EditControl", value="exact", name=locator.get("name", ""))
+    target.AutomationId = locator.get("automation_id", "")
+    children = (_Control("TextControl"),) if subtree else ()
+    password = _PasswordControl(password_id, children=children)
+    if stage.startswith("sensitivity_native_edit"):
+        _protect_natively(monkeypatch, password)
+    perform = _census(monkeypatch, target, password)
+    monkeypatch.setenv("OAFLOW_AGENT_TRACE_CENSUS", "1")
+    answer = perform("read", {"locator": locator})
+    # One match seen before the stop: refused, and named as an incomplete
+    # census rather than a duplicate.
+    assert answer["match"] == "ambiguous" and answer["candidate_count"] == 1
+    assert answer["reason"] == "census_incomplete"
+    assert answer["complete"] is False and answer["text"] is None
+    assert answer["point"] is None and answer["preview_text"] is None
+    assert password.content_reads == []
+    assert capsys.readouterr().err.splitlines() == [
+        f"[win-agent] strict census stop: {stage}"
+    ]
+
+
+def test_two_matching_controls_beside_a_password_field_still_refuse(monkeypatch):
+    first = _Control("EditControl", value="first")
+    first.AutomationId = "field"
+    second = _Control("EditControl", value="second")
+    second.AutomationId = "field"
+    password = _PasswordControl("secret")
+    answer = _census(monkeypatch, first, password, second)(
+        "read", {"locator": {"automation_id": "field"}}
+    )
+    assert answer["match"] == "ambiguous" and answer["candidate_count"] == 2
+    assert answer["reason"] == "not_unique"
+    assert answer["complete"] is False and answer["text"] is None
+    assert answer["point"] is None and answer["preview_text"] is None
+    assert password.content_reads == []
