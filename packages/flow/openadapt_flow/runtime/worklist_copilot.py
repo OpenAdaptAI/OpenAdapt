@@ -209,6 +209,20 @@ _DEFAULT_DRAFT_STATE_PHRASES = (
     "pending signature",
     "awaiting signature",
 )
+# Screen chrome that contains a confirmation word but says nothing about the
+# current item: "Signed in as Dr A", "Last signed 11/02 by Dr B",
+# "Submitted for review". A confirmation word inside one of these never counts.
+_DEFAULT_CHROME_PHRASES = (
+    "signed in",
+    "signed on",
+    "signed out",
+    "last signed",
+    "previously signed",
+    "last submitted",
+    "previously submitted",
+    "submitted for review",
+    "last committed",
+)
 
 
 class CommitActionRefusedError(RuntimeError):
@@ -1007,11 +1021,30 @@ def _contains_phrase(tokens: Sequence[str], phrase: Sequence[str]) -> bool:
     )
 
 
-def _contains_affirmed_phrase(tokens: Sequence[str], phrase: Sequence[str]) -> bool:
-    """True when ``phrase`` occurs as whole words with no negation around it."""
+def _chrome_indices(
+    tokens: Sequence[str], chrome: Sequence[Sequence[str]]
+) -> frozenset[int]:
+    """Token positions covered by any screen-chrome phrase."""
+    covered: set[int] = set()
+    for phrase in chrome:
+        width = len(phrase)
+        for idx in range(len(tokens) - width + 1):
+            if width and tuple(tokens[idx : idx + width]) == tuple(phrase):
+                covered.update(range(idx, idx + width))
+    return frozenset(covered)
+
+
+def _count_affirmed_phrase(
+    tokens: Sequence[str],
+    phrase: Sequence[str],
+    chrome: Sequence[Sequence[str]] = (),
+) -> int:
+    """Count whole-word ``phrase`` occurrences not negated or inside chrome."""
     width = len(phrase)
     if width == 0:
-        return False
+        return 0
+    masked = _chrome_indices(tokens, chrome)
+    count = 0
     for idx in range(len(tokens) - width + 1):
         if tuple(tokens[idx : idx + width]) != tuple(phrase):
             continue
@@ -1019,8 +1052,24 @@ def _contains_affirmed_phrase(tokens: Sequence[str], phrase: Sequence[str]) -> b
         after = tokens[idx + width : idx + width + 1]
         if _NEGATING_WORDS.intersection(before) or after == ["draft"]:
             continue
-        return True
-    return False
+        if masked.intersection(range(idx, idx + width)):
+            continue
+        count += 1
+    return count
+
+
+def _newly_affirmed(
+    tokens: Sequence[str],
+    draft_tokens: Sequence[str],
+    phrases: Sequence[Sequence[str]],
+    chrome: Sequence[Sequence[str]],
+) -> bool:
+    """True when some phrase is affirmed more often now than on the draft frame."""
+    return any(
+        _count_affirmed_phrase(tokens, phrase, chrome)
+        > _count_affirmed_phrase(draft_tokens, phrase, chrome)
+        for phrase in phrases
+    )
 
 
 def make_pixel_commit_observer(
@@ -1035,6 +1084,7 @@ def make_pixel_commit_observer(
     ),
     skip_phrases: Sequence[str] = ("skipped", "item skipped"),
     draft_state_phrases: Sequence[str] = _DEFAULT_DRAFT_STATE_PHRASES,
+    chrome_phrases: Sequence[str] = _DEFAULT_CHROME_PHRASES,
     min_area_px: int = 400,
 ) -> Callable[[WorklistItem], CommitObservation]:
     """Build a read-only Canvas/RDP/Citrix pixel+OCR commit observer.
@@ -1044,6 +1094,11 @@ def make_pixel_commit_observer(
     whole words, with no negation in the two words before it, not followed by
     "draft", and no draft-state phrase ("Unsigned", "Not submitted", "Unsaved
     changes", ...) anywhere on the frame. "Assigned" does not match "signed".
+    The phrase must also be newly introduced: it must occur more often on the
+    current frame than on the draft frame, so text already on screen ("Record
+    signed" in a history pane) plus an unrelated change never commits. Words
+    inside screen chrome ("Signed in as ...", "Last signed ... by ...",
+    "Submitted for review") never count.
     Raises ``ValueError`` when ``item.draft_frame_png`` is missing, because no
     frame change can be observed. Emits only a SHA-256 frame digest (never raw
     OCR text) in the observation.
@@ -1051,6 +1106,7 @@ def make_pixel_commit_observer(
     confirm_tokens = _phrase_tokens(confirmation_phrases)
     skip_tokens = _phrase_tokens(skip_phrases)
     draft_tokens = _phrase_tokens(draft_state_phrases)
+    chrome_tokens = _phrase_tokens(chrome_phrases)
 
     def _run_ocr(png_bytes: bytes) -> list[str]:
         if ocr_fn is not None:
@@ -1088,7 +1144,8 @@ def make_pixel_commit_observer(
         if any(_contains_phrase(tokens, phrase) for phrase in draft_tokens):
             return waiting
 
-        if any(_contains_affirmed_phrase(tokens, phrase) for phrase in skip_tokens):
+        baseline = _run_ocr(item.draft_frame_png)
+        if _newly_affirmed(tokens, baseline, skip_tokens, chrome_tokens):
             return CommitObservation(
                 state=CommitObserverState.SKIPPED,
                 surface=SurfaceKind.PIXEL,
@@ -1098,7 +1155,7 @@ def make_pixel_commit_observer(
                 observed_at_utc=_utc_now_iso(),
             )
 
-        if any(_contains_affirmed_phrase(tokens, phrase) for phrase in confirm_tokens):
+        if _newly_affirmed(tokens, baseline, confirm_tokens, chrome_tokens):
             evidence = {
                 "draft_frame_sha256": _sha256_hex(item.draft_frame_png),
                 "frame_sha256": _sha256_hex(current_png),

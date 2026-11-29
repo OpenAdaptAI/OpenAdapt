@@ -26,7 +26,7 @@ from openadapt_flow.copilot_protocol import (
     FormHaltKind,
     ObservedOption,
 )
-from openadapt_flow.pixel_prepare_card import OcrWord
+from openadapt_flow.pixel_prepare_card import OcrWord, diff_popup_region
 from openadapt_flow.runtime.worklist_copilot import (
     CommitActionRefusedError,
     CommitObservation,
@@ -838,7 +838,11 @@ def _pixel_probe(ocr_text: str, *, draft_png: bytes | None) -> CommitObservation
     )
     observer = make_pixel_commit_observer(
         lambda _item: changed,
-        ocr_fn=lambda _png: [OcrWord(text=ocr_text, x=0, y=0, width=10, height=10)],
+        ocr_fn=lambda png: (
+            [OcrWord(text=ocr_text, x=0, y=0, width=10, height=10)]
+            if png == changed
+            else []
+        ),
     )
     item = WorklistItem(
         item_id="px-009",
@@ -873,6 +877,65 @@ def test_pixel_observer_commits_on_whole_word_confirmation() -> None:
     obs = _pixel_probe("Record Signed - Confirmation #A100", draft_png=None)
     assert obs.state is CommitObserverState.COMMITTED
     assert obs.evidence_digest
+
+
+@pytest.mark.parametrize(
+    "chrome_text",
+    [
+        "Signed in as Dr A",
+        "Last signed 11/02 by Dr B",
+        "Submitted for review",
+    ],
+)
+def test_pixel_observer_ignores_preexisting_chrome_on_unrelated_change(
+    chrome_text: str,
+) -> None:
+    """Chrome already on the draft frame plus an unrelated >=400 px^2 change waits."""
+    draft = _render_canvas_draft_frame("Citrix EHR - Encounter PX-011")
+    changed = _render_canvas_draft_frame(
+        "Citrix EHR - Encounter PX-011", status_banner="Loading lab results"
+    )
+    assert diff_popup_region(draft, changed, min_area_px=400) is not None
+    chrome = OcrWord(text=chrome_text, x=0, y=0, width=10, height=10)
+    banner = OcrWord(text="Loading lab results", x=0, y=20, width=10, height=10)
+    observer = make_pixel_commit_observer(
+        lambda _item: changed,
+        ocr_fn=lambda png: [chrome, banner] if png == changed else [chrome],
+    )
+    obs = observer(WorklistItem(item_id="px-011", draft_frame_png=draft))
+    assert obs.state is CommitObserverState.WAITING
+
+    # Chrome alone is never a confirmation, even when it newly appears.
+    fresh = make_pixel_commit_observer(
+        lambda _item: changed,
+        ocr_fn=lambda png: [chrome] if png == changed else [],
+    )
+    obs = fresh(WorklistItem(item_id="px-011", draft_frame_png=draft))
+    assert obs.state is CommitObserverState.WAITING
+
+
+def test_pixel_observer_requires_newly_introduced_confirmation() -> None:
+    """A confirmation already on the draft frame needs a new occurrence to commit."""
+    draft = _render_canvas_draft_frame("Citrix EHR - Encounter PX-012")
+    changed = _render_canvas_draft_frame(
+        "Citrix EHR - Encounter PX-012", status_banner="Record Signed"
+    )
+    history = OcrWord(text="Prior order: Record Signed", x=0, y=0, width=10, height=10)
+    unrelated = OcrWord(text="Loading lab results", x=0, y=20, width=10, height=10)
+    banner = OcrWord(text="Record Signed", x=0, y=40, width=10, height=10)
+    item = WorklistItem(item_id="px-012", draft_frame_png=draft)
+
+    stale = make_pixel_commit_observer(
+        lambda _item: changed,
+        ocr_fn=lambda png: [history, unrelated] if png == changed else [history],
+    )
+    assert stale(item).state is CommitObserverState.WAITING
+
+    fresh = make_pixel_commit_observer(
+        lambda _item: changed,
+        ocr_fn=lambda png: [history, banner] if png == changed else [history],
+    )
+    assert fresh(item).state is CommitObserverState.COMMITTED
 
 
 def test_pixel_observer_requires_draft_frame_and_a_frame_change() -> None:
