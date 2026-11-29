@@ -649,6 +649,7 @@ def test_writing_safe_cleanup_script_is_allowed(tmp_path):
         "sh <<< 'rm -rf /etc'",
         "echo 'rm -rf /etc' | sh",
         "$(echo rm -rf /etc)",
+        "$(cat cleanup.sh) now",
         "printf 'echo hi\\nrm -rf /etc\\n' | sh",
     ],
 )
@@ -708,6 +709,9 @@ def test_syntax_check_of_destructive_script_stays_read_only(tmp_path, command):
         "./tool.py",
         "./binary",
         "cat loop.sh | sh",
+        "$(which python3) -m pytest",
+        "`which python3` tool.py",
+        "$(npm bin)/jest",
     ],
 )
 def test_safe_script_runs_stay_allowed(tmp_path, command):

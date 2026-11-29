@@ -756,18 +756,21 @@ def _script_body(script: Path, *, shell_only: bool = False) -> str | None:
     return "\n".join(ln for ln in lines if not ln.lstrip().startswith("#"))
 
 
-def _dynamic_command(stage: str) -> str | None:
-    """Return the inner command when a substitution's output is run as a command."""
+def _dynamic_command(stage: str) -> tuple[str, bool] | None:
+    """Return (inner command, whole) when a substitution's output runs as a command.
+
+    ``whole`` is False when the substitution only names the program.
+    """
     words, _ = _tokenize(stage.lstrip("({ \t"))
     words, _ = _strip_wrappers(words)
-    if not words:
+    if not words or not words[0].startswith(("$(", "`")):
         return None
-    match = re.match(r"\s*(?:\$\((.*)\)|`(.*)`)\s*$", " ".join(words), re.DOTALL)
+    joined = " ".join(words)
+    match = re.match(r"\s*(?:\$\((.*)\)|`(.*)`)\s*$", joined, re.DOTALL)
     if match:
-        return match[1] if match[1] is not None else match[2]
-    if words[0].startswith(("$(", "`")):
-        return ""
-    return None
+        return (match[1] if match[1] is not None else match[2]), True
+    match = re.match(r"(?:\$\(([^)]*)\)|`([^`]*)`)", joined)
+    return (match and (match[1] if match[1] is not None else match[2]) or ""), False
 
 
 def classify_shell_command(
@@ -897,9 +900,12 @@ def _classify_impl(
         for piped in _split_quoted(chunk, ["|"]):
             dynamic = _dynamic_command(piped)
             if dynamic is not None:
-                body, paths = piped_source(dynamic or None)
+                inner, whole = dynamic
+                body, paths = piped_source(inner or None)
                 if body is None:
-                    refuse("a command built from command output")
+                    # ``$(which python3) -m pytest`` only names the program.
+                    if whole:
+                        refuse("a command built from command output")
                 elif not paths or not set(paths) <= seen:
                     inspect(body, "", seen | set(paths))
             stages = _split_quoted(piped, ["&", "(", ")", "`", "{", "}"])
