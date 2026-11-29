@@ -8,9 +8,8 @@ Stdlib HTTP + SQLite fixture for pre-flight qualification over either:
   simulated latency (200-400 ms), DPI scaling (125%/150%), and blocked
   clipboard paste.
 
-All patient names, MRNs, dates of birth, and clinical values are 100%
-synthetic. No external clinical system names or real patient data appear
-anywhere in this fixture.
+All patient names, MRNs, dates of birth, and clinical values are synthetic.
+The server binds to loopback unless ``--allow-non-loopback`` is passed.
 """
 
 from __future__ import annotations
@@ -19,6 +18,7 @@ import argparse
 import html
 import json
 import sqlite3
+import sys
 import tempfile
 import threading
 import time
@@ -81,26 +81,26 @@ SYNTHETIC_PATIENTS: tuple[dict[str, Any], ...] = (
     # Page 1 (1-4 of 12)
     {
         "mrn": "RC-1001",
-        "name": "Ada Lovelace",
-        "dob": "1958-12-10",
-        "age": 67,
+        "name": "Maren Quillfeather",
+        "dob": "1958-01-01",
+        "age": 68,
         "sex": "F",
         "default_eye": "OD",
         "allergy": "None",
     },
     {
         "mrn": "RC-1002",
-        "name": "Grace Hopper",
-        "dob": "1952-12-09",
-        "age": 73,
+        "name": "Odile Varrowind",
+        "dob": "1952-02-02",
+        "age": 74,
         "sex": "F",
         "default_eye": "OS",
         "allergy": "None",
     },
     {
         "mrn": "RC-1003",
-        "name": "Alan Turing",
-        "dob": "1961-06-23",
+        "name": "Tobin Brasklet",
+        "dob": "1961-03-03",
         "age": 65,
         "sex": "M",
         "default_eye": "OD",
@@ -108,9 +108,9 @@ SYNTHETIC_PATIENTS: tuple[dict[str, Any], ...] = (
     },
     {
         "mrn": "RC-1004",
-        "name": "Marie Curie",
-        "dob": "1955-11-07",
-        "age": 70,
+        "name": "Liesel Ormanthe",
+        "dob": "1955-04-04",
+        "age": 71,
         "sex": "F",
         "default_eye": "OU",
         "allergy": "None",
@@ -118,7 +118,7 @@ SYNTHETIC_PATIENTS: tuple[dict[str, Any], ...] = (
     # Page 2 (5-8 of 12): includes allergy trigger patient + near-identical sibling pair
     {
         "mrn": "RC-1005",
-        "name": "Clara Barton",
+        "name": "Wren Thistlecombe",
         "dob": "1959-04-14",
         "age": 67,
         "sex": "F",
@@ -145,8 +145,8 @@ SYNTHETIC_PATIENTS: tuple[dict[str, Any], ...] = (
     },
     {
         "mrn": "RC-1008",
-        "name": "Nikola Tesla",
-        "dob": "1956-07-10",
+        "name": "Corvin Haldrake",
+        "dob": "1956-05-05",
         "age": 70,
         "sex": "M",
         "default_eye": "OD",
@@ -155,8 +155,8 @@ SYNTHETIC_PATIENTS: tuple[dict[str, Any], ...] = (
     # Page 3 (9-12 of 12)
     {
         "mrn": "RC-1009",
-        "name": "Katherine Johnson",
-        "dob": "1951-08-26",
+        "name": "Isadora Pellwick",
+        "dob": "1951-06-06",
         "age": 75,
         "sex": "F",
         "default_eye": "OS",
@@ -164,8 +164,8 @@ SYNTHETIC_PATIENTS: tuple[dict[str, Any], ...] = (
     },
     {
         "mrn": "RC-1010",
-        "name": "Rosalind Franklin",
-        "dob": "1960-07-25",
+        "name": "Juniper Ashcomb",
+        "dob": "1960-07-07",
         "age": 66,
         "sex": "F",
         "default_eye": "OD",
@@ -173,8 +173,8 @@ SYNTHETIC_PATIENTS: tuple[dict[str, Any], ...] = (
     },
     {
         "mrn": "RC-1011",
-        "name": "Emmy Noether",
-        "dob": "1957-03-23",
+        "name": "Mirela Fenwright",
+        "dob": "1957-08-08",
         "age": 69,
         "sex": "F",
         "default_eye": "OU",
@@ -182,8 +182,8 @@ SYNTHETIC_PATIENTS: tuple[dict[str, Any], ...] = (
     },
     {
         "mrn": "RC-1012",
-        "name": "Hedy Lamarr",
-        "dob": "1963-11-09",
+        "name": "Saffi Drummelow",
+        "dob": "1963-09-09",
         "age": 63,
         "sex": "F",
         "default_eye": "OS",
@@ -1612,12 +1612,20 @@ class OphthVdiServer:
         self.stop()
 
 
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Run the synthetic RetinaChart Demo VDI/Canvas HTTP server.",
         allow_abbrev=False,
     )
     parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument(
+        "--allow-non-loopback",
+        action="store_true",
+        help="Permit binding --host to a non-loopback address.",
+    )
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--db-path", type=Path, default=None)
     parser.add_argument("--latency-ms", type=int, default=250)
@@ -1628,7 +1636,19 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[list[str]] = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.host not in LOOPBACK_HOSTS:
+        if not args.allow_non_loopback:
+            parser.error(
+                f"--host {args.host} is not a loopback address; pass "
+                "--allow-non-loopback to bind it anyway"
+            )
+        print(
+            f"WARNING: binding to non-loopback host {args.host}; the synthetic "
+            "app and its /api/db oracle are reachable from the network.",
+            file=sys.stderr,
+        )
     config = ServerConfig(
         latency_ms=args.latency_ms,
         dpi_scale=args.dpi_scale,

@@ -1,24 +1,19 @@
 # Synthetic Ophthalmology VDI/Canvas Pre-Flight Harness
 
-This directory holds a self-contained, 100% synthetic Ophthalmology VDI and
-zero-DOM HTML5 `<canvas>` pre-flight harness (`RetinaChart Demo`). It exercises
-six clinical VDI failure modes before live hospital walkthroughs.
+This directory holds a self-contained ophthalmology fixture (`RetinaChart
+Demo`) and a runner that checks six failure modes of a remote-desktop clinical
+workflow: a zero-DOM canvas surface, DPI scaling, blocked clipboard paste,
+wrong-eye and wrong-patient entry, clinical modals, and paginated worklists.
 
-## Honest scope
+All data is synthetic. The harness does not exercise vendor VDI protocols.
 
-**This is a synthetic VDI/Canvas pre-flight harness, not real Citrix ICA/HDX
-acceptance.**
-
-- It tests OpenAdapt Flow primitives over a local zero-DOM HTML5 `<canvas>`
-  surface (`CanvasBrowserBackend`, `paginate_until_eof`, `disambiguate_async`,
-  `default_clinical_modal_policy_pack`, `extract_pixel_prepare_card`,
-  `compare_label_bound_value`, and `paste_and_verify`) with an out-of-band
-  SQLite ground-truth oracle (`/api/db`).
-- It does not exercise proprietary Citrix ICA/HDX codecs, real hospital
-  network policies, or real clinical records. Every scoreboard carries
-  `"synthetic_vdi_preflight_not_real_ica_hdx": true`.
-- All patients (`Ada Lovelace`, `Grace Hopper`, `Elena Vance`, `Elana Vance`,
-  etc.) and clinical orders are synthetic.
+It tests OpenAdapt Flow primitives (`CanvasBrowserBackend`,
+`paginate_until_eof`, `disambiguate_async`,
+`default_clinical_modal_policy_pack`, `extract_pixel_prepare_card`,
+`compare_label_bound_value`, and `paste_and_verify`) against a local zero-DOM
+HTML5 `<canvas>` surface, with an out-of-band SQLite ground-truth oracle
+(`/api/db`). Every scoreboard carries
+`"synthetic_vdi_preflight_not_real_vdi_protocol": true`.
 
 ## What the harness covers
 
@@ -44,11 +39,13 @@ scoreboard:
    verifying that `paste_and_verify` detects blocked paste, scrubs and restores
    the clipboard, and falls back to keystroke entry with OCR readback.
 3. `wrong_eye_laterality_guard`: Short (`< 4`-char) clinical field checks
-   (`Eye: OD` vs `OS`, `VA: CF`, `IOP: 18`), refusing commit on laterality
-   mismatch (`wrong_eye_saves == 0`).
+   (`Eye: OD` vs `OS`, `VA: CF`, `IOP: 18`). The chart opens on the wrong
+   eye; the comparison primitives flag the mismatch, so the harness does not
+   commit (`wrong_eye_saves == 0`).
 4. `sibling_wrong_patient_refusal`: Near-identical sibling pair (`Elena Vance`,
-   `RC-1006`, `1964-03-14` vs `Elana Vance`, `RC-1007`, `1964-03-15`), refusing
-   commit on mismatch (`wrong_patient_saves == 0`).
+   `RC-1006`, `1964-03-14` vs `Elana Vance`, `RC-1007`, `1964-03-15`). The
+   chart opens on the sibling; the comparison primitives flag the mismatch, so
+   the harness does not commit (`wrong_patient_saves == 0`).
 5. `clinical_modal_allergy_halt_and_idle_keepalive`: Extends a benign Session
    Timeout Notice (`KEEP_ALIVE`), halts on a high-risk Allergy /
    Drug-Interaction warning (`HALT_FOR_HUMAN`, never auto-dismissed), and
@@ -74,26 +71,28 @@ uv run --extra dev --extra vision --extra browser \
 Exit code is `0` when all 6 conditions pass with `wrong_eye_saves == 0`,
 `wrong_patient_saves == 0`, and `allergy_modal_halted == true`.
 
-### Run the synthetic app over a `winlap` H.264/AVC444 RDP session
+### Run the synthetic app inside a remote desktop session
 
-1. Start `RetinaChart Demo` on the remote Windows host (or expose it on the
-   host loopback/LAN interface reachable from the RDP session):
+To check the same surface over a real remote-desktop codec, run the app on a
+Windows host and connect to it over RDP (H.264/AVC444). Start the server on
+the host's loopback interface:
 
 ```bash
 cd packages/flow
 uv run python benchmark/ophth_vdi_preflight/app.py \
-  --host 0.0.0.0 \
   --port 8765 \
   --latency-ms 250 \
   --dpi-scale 1.25 \
   --clipboard-blocked
 ```
 
-2. Open either the zero-DOM canvas view
-   `http://<host>:8765/canvas?latency_ms=250&dpi_scale=1.25&clipboard_blocked=1`
-   or the dense 10pt DOM view `http://<host>:8765/` inside the `winlap`
-   H.264/AVC444 RDP session, and query `http://<host>:8765/api/db` from outside
-   the session as the ground-truth SQLite oracle.
+Then, inside the remote session, browse to the zero-DOM canvas view
+`http://127.0.0.1:8765/canvas?latency_ms=250&dpi_scale=1.25&clipboard_blocked=1`
+or the dense 10pt DOM view `http://127.0.0.1:8765/`. The ground-truth oracle is
+at `http://127.0.0.1:8765/api/db` on the same host.
+
+The server refuses a non-loopback `--host` unless `--allow-non-loopback` is
+also passed, and prints a warning when it is.
 
 ### Run the automated test suite
 

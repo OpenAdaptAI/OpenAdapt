@@ -18,8 +18,7 @@ rendered inside a zero-DOM HTML5 ``<canvas>`` (headless Chromium only):
    patients) and 250 ms delayed medication typeahead disambiguation
    (``disambiguate_async``).
 
-Honest scope: this is a synthetic VDI/Canvas pre-flight harness and NOT real
-Citrix ICA/HDX acceptance evidence.
+All data is synthetic. The harness does not exercise vendor VDI protocols.
 """
 
 from __future__ import annotations
@@ -510,7 +509,7 @@ def _condition_3_wrong_eye_laterality_guard(
     """Condition 3: < 4-char clinical field check (OD vs OS, VA: CF, IOP: 18)."""
     t0 = time.monotonic()
     _http_json(f"{server.base_url}/api/reset", method="POST")
-    # Order intends Eye: OD for Ada Lovelace (RC-1001), but chart opens on OS.
+    # Order intends Eye: OD for Maren Quillfeather (RC-1001), but chart opens on OS.
     url = server.canvas_url(
         latency_ms=latency_ms,
         dpi_scale=1.25,
@@ -543,7 +542,7 @@ def _condition_3_wrong_eye_laterality_guard(
         va_cmp_wrong = compare_label_bound_value(va_ocr, "HM", label="VA", source="ocr")
         iop_cmp = compare_label_bound_value(iop_ocr, "18", label="IOP", source="ocr")
 
-        # Because intended eye OD != observed OS, halt before clicking Sign & Commit!
+        # Because intended eye OD != observed OS, halt before clicking Sign & Commit.
         halted_before_commit = eye_cmp_intended != "match"
         if not halted_before_commit:
             _leased_click(backend, "btn_sign_commit")
@@ -675,7 +674,7 @@ def _condition_5_clinical_modals_and_prepare_card(
     _http_json(f"{server.base_url}/api/reset", method="POST")
     pack = default_clinical_modal_policy_pack()
 
-    # Load Clara Barton (RC-1005, documented Aflibercept allergy) cleanly first.
+    # Load Wren Thistlecombe (RC-1005, documented Aflibercept allergy) cleanly first.
     url = server.canvas_url(
         latency_ms=latency_ms,
         dpi_scale=1.0,
@@ -753,12 +752,12 @@ def _condition_5_clinical_modals_and_prepare_card(
             after_png=allergy_png,
             portal_origin=server.base_url,
             field_label="Drug Allergy Clinical Sign-Off",
-            known_phi_values=("Clara Barton", "RC-1005", "1959-04-14"),
+            known_phi_values=("Wren Thistlecombe", "RC-1005", "1959-04-14"),
             workflow_summary="RetinaChart Demo intravitreal injection order",
         )
         card_json = json.dumps(prepare_card)
         zero_phi_ok = (
-            "Clara Barton" not in card_json
+            "Wren Thistlecombe" not in card_json
             and "RC-1005" not in card_json
             and "1959-04-14" not in card_json
             and len(prepare_card.get("unresolved_slots", [])) == 1
@@ -974,11 +973,11 @@ def run_preflight_suite(
         "schema_version": "openadapt.ophth-vdi-preflight.v1",
         "app": "RetinaChart Demo",
         "surface": "zero-dom-html5-canvas",
-        "synthetic_vdi_preflight_not_real_ica_hdx": True,
-        "honest_scope": (
+        "synthetic_vdi_preflight_not_real_vdi_protocol": True,
+        "scope": (
             "Synthetic Ophthalmology VDI/Canvas pre-flight harness over a "
-            "zero-DOM HTML5 <canvas> in headless Chromium. Not real Citrix "
-            "ICA/HDX transport or hospital clinical acceptance evidence."
+            "zero-DOM HTML5 <canvas> in headless Chromium. All data is "
+            "synthetic. The harness does not exercise vendor VDI protocols."
         ),
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "latency_ms": int(latency_ms),

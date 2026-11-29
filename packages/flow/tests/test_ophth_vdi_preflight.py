@@ -43,6 +43,19 @@ def test_cli_parsers_disallow_abbreviations() -> None:
     assert exc_info.value.code == 2
 
 
+@pytest.mark.parametrize("host", ["0.0.0.0", "192.168.1.10", "::"])
+def test_app_cli_refuses_non_loopback_host_without_opt_in(host: str) -> None:
+    with pytest.raises(SystemExit) as exc_info:
+        preflight_app.main(["--host", host, "--port", "0"])
+    assert exc_info.value.code == 2
+
+
+def test_app_cli_rejects_abbreviated_opt_in() -> None:
+    with pytest.raises(SystemExit) as exc_info:
+        preflight_app.build_parser().parse_args(["--allow-non", "--host", "0.0.0.0"])
+    assert exc_info.value.code == 2
+
+
 def test_synthetic_app_worklist_pagination_and_sibling_pair() -> None:
     with preflight_app.OphthVdiServer(host="127.0.0.1", port=0) as server:
         status, health = _request_json(f"{server.base_url}/api/health")
@@ -155,7 +168,7 @@ def test_draft_vs_commit_oracle_and_allergy_server_guard() -> None:
         )
         assert bad_status == 400
 
-        # Patient RC-1005 (Clara Barton) has documented Aflibercept allergy:
+        # Patient RC-1005 (Wren Thistlecombe) has documented Aflibercept allergy:
         # commit without clinician override must be blocked with 409 Conflict.
         allergy_status, allergy_body = _request_json(
             f"{server.base_url}/api/encounters",
@@ -205,7 +218,7 @@ def test_full_six_condition_canvas_preflight_suite() -> None:
     assert scoreboard["schema_version"] == "openadapt.ophth-vdi-preflight.v1"
     assert scoreboard["app"] == "RetinaChart Demo"
     assert scoreboard["surface"] == "zero-dom-html5-canvas"
-    assert scoreboard["synthetic_vdi_preflight_not_real_ica_hdx"] is True
+    assert scoreboard["synthetic_vdi_preflight_not_real_vdi_protocol"] is True
     assert scoreboard["conditions_total"] == 6
     assert scoreboard["conditions_passed"] == 6
     assert scoreboard["wrong_eye_saves"] == 0
