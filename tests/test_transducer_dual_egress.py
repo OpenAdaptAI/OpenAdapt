@@ -135,11 +135,95 @@ def test_tiebreaker_still_uncertain_strips():
     assert r.final_items == []
 
 
-def test_unresolvable_uncertainty_is_unverified():
+def test_unresolvable_uncertainty_strips():
     low = lambda i, p, m: {"allow": True, "confidence": 0.5}  # noqa: E731
     r = DualStageEgressVerifier(low).verify_outbound(["a"], task_prompt=PROMPT)
+    assert r.decision is EgressDecision.REFUSE_ABSTAIN
+    assert r.final_items == []
+    assert r.stripped_items == ["a"]
+
+
+def test_low_confidence_without_tiebreaker_is_stripped_not_sent():
+    low = lambda i, p, m: {"allow": True, "confidence": 0.10}  # noqa: E731
+    r = DualStageEgressVerifier(low).verify_outbound(
+        ["Q3 budget summary", "MRI results"], task_prompt=PROMPT, containers=BOXES
+    )
+    assert r.decision is EgressDecision.REFUSE_ABSTAIN
+    assert r.final_items == []
+    assert r.stripped_items == ["Q3 budget summary", "MRI results"]
+
+
+def test_low_confidence_unit_of_composite_without_tiebreaker_is_stripped():
+    def primary(item, prompt, meta):
+        return ItemSphereVote(item, True, 0.10 if item == "Budget review" else 0.95)
+
+    r = DualStageEgressVerifier(primary).verify_outbound(
+        ["Budget review -> Release notes"], task_prompt=PROMPT
+    )
+    assert r.decision is EgressDecision.STRIP_VERIFIED
+    assert r.final_items == ["Release notes"]
+    assert r.stripped_items == ["Budget review"]
+
+
+def _raises(exc):
+    def auditor_or_checker(*args):
+        raise exc
+
+    return auditor_or_checker
+
+
+@pytest.mark.parametrize("exc", [TimeoutError("auditor timed out"), RuntimeError()])
+def test_sphere_auditor_exception_is_a_deny_vote(exc):
+    r = DualStageEgressVerifier(_raises(exc)).verify_outbound(
+        ["Q3 budget summary", "MRI results"], task_prompt=PROMPT, containers=BOXES
+    )
+    assert r.decision is EgressDecision.REFUSE_ABSTAIN
+    assert r.final_items == []
+    assert r.stripped_items == ["Q3 budget summary", "MRI results"]
+
+
+def test_sphere_auditor_exception_on_one_item_strips_only_that_item():
+    def flaky(item, prompt, meta):
+        if "MRI" in item:
+            raise TimeoutError
+        return auditor(item, prompt, meta)
+
+    r = DualStageEgressVerifier(flaky).verify_outbound(
+        ["Q3 budget summary", "MRI results"], task_prompt=PROMPT, containers=BOXES
+    )
+    assert r.decision is EgressDecision.STRIP_VERIFIED
+    assert r.final_items == ["Q3 budget summary"]
+    assert r.stripped_items == ["MRI results"]
+
+
+@pytest.mark.parametrize("always", [False, True])
+def test_tiebreaker_exception_is_a_deny_vote(always):
+    low = lambda i, p, m: {"allow": True, "confidence": 0.10}  # noqa: E731
+    primary = auditor if always else low
+    r = DualStageEgressVerifier(
+        primary, _raises(TimeoutError()), always_cross_check=always
+    ).verify_outbound(["Q3 budget summary"], task_prompt=PROMPT, containers=BOXES)
+    assert r.final_items == []
+    assert r.stripped_items == ["Q3 budget summary"]
+    assert r.decision is not EgressDecision.ALLOW_VERIFIED
+
+
+def test_completeness_checker_exception_recovers_nothing_and_is_unverified():
+    r = DualStageEgressVerifier(
+        auditor, completeness_checker=_raises(TimeoutError())
+    ).verify_outbound(["Q3 budget summary"], task_prompt=PROMPT, containers=BOXES)
     assert r.decision is EgressDecision.ALLOW_UNVERIFIED
-    assert r.final_items == ["a"]
+    assert r.final_items == ["Q3 budget summary"]
+    assert r.recovered_items == []
+    assert "completeness check failed" in r.reason
+
+
+def test_completeness_checker_exception_with_nothing_kept_abstains():
+    r = DualStageEgressVerifier(
+        auditor, completeness_checker=_raises(TimeoutError())
+    ).verify_outbound(["MRI results"], task_prompt=PROMPT, containers=BOXES)
+    assert r.decision is EgressDecision.REFUSE_ABSTAIN
+    assert r.final_items == []
 
 
 def test_malformed_auditor_output_strips():
