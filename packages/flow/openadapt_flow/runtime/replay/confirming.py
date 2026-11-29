@@ -850,7 +850,7 @@ class Confirming(_Base):
         caller passes the one final frame used by all post-action checks.
         """
 
-        if _clinic_hooks.handles_step_action(self, step):
+        if _clinic_hooks.typeahead_owns_step(self, step, workflow):
             return (
                 None
                 if result.input_verified is True

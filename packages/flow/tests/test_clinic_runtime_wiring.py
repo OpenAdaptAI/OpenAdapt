@@ -26,6 +26,8 @@ from openadapt_flow.deployment import DeploymentConfig, EffectsConfig, PolicySec
 from openadapt_flow.ir import (
     ActionKind,
     Anchor,
+    ChoiceOptionShape,
+    OptionChoice,
     Postcondition,
     PostconditionKind,
     Step,
@@ -38,7 +40,9 @@ from openadapt_flow.local_trust import (
     TRUST_METADATA_SCHEMA,
     TRUST_PRIVATE_KEY_FILENAME,
     TRUST_PUBLIC_KEY_FILENAME,
+    canonical_json_bytes,
     sign_local_qualification_certificate,
+    verify_local_qualification_certificate,
 )
 from openadapt_flow.pagination import PageSnapshot, PaginationStatus
 from openadapt_flow.run_gate import (
@@ -46,18 +50,30 @@ from openadapt_flow.run_gate import (
     evaluate_run_gate,
 )
 from openadapt_flow.runtime.clinic_hooks import (
+    MAX_MODAL_DISMISSALS,
     ClinicHooksConfig,
     PaginationHookConfig,
     TypeAheadHookConfig,
     check_clinical_modal_on_frame,
+    handles_step_action,
     resolve_paginated_target,
     select_typeahead_value,
+    typeahead_owns_step,
 )
 from openadapt_flow.runtime.effects import Effect, EffectKind
 from openadapt_flow.runtime.replayer import Replayer
 from openadapt_flow.typeahead import DisambiguationStatus, TypeAheadCandidate
 
 _BUNDLE_KEY = "correct horse battery staple"
+
+
+@pytest.fixture(autouse=True)
+def _no_ambient_trust_dir(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A developer shell's $OPENADAPT_TRUST_DIR must not leak into these tests."""
+    monkeypatch.delenv("OPENADAPT_TRUST_DIR", raising=False)
+
+
+_OPTION_SHAPE = ChoiceOptionShape(role="option", tag="li")
 _PC = [Postcondition(kind=PostconditionKind.TEXT_PRESENT, text="Saved OK")]
 
 
@@ -150,11 +166,16 @@ class _FakeClinicBackend:
         candidates_sequence: Optional[list[list[TypeAheadCandidate]]] = None,
         readback_override: Optional[str] = None,
         stuck_pagination: bool = False,
+        selection_fields_override: Optional[dict[str, Any]] = None,
     ) -> None:
         self._frames = frames or [_FAKE_PNG_1]
         self._pages = pages or []
         self._page_idx = 0
-        self._modal = modal
+        # A list is a modal stack: dismissing the top one reveals the next.
+        self._modal_stack: list[Any] = (
+            list(modal) if isinstance(modal, list) else ([modal] if modal else [])
+        )
+        self._selection_fields_override = selection_fields_override
         self._candidates_seq = candidates_sequence or []
         self._cand_poll = 0
         self._readback_override = readback_override
@@ -166,6 +187,7 @@ class _FakeClinicBackend:
         self.dismissed_modals: list[str] = []
         self.selected_candidates: list[TypeAheadCandidate] = []
         self.focused_value: Optional[str] = None
+        self.choice_calls: list[str] = []
 
     def screenshot(self) -> bytes:
         idx = min(self._page_idx, len(self._frames) - 1)
@@ -186,11 +208,12 @@ class _FakeClinicBackend:
         self.pressed.append(key)
 
     def read_modal(self) -> Any:
-        return self._modal
+        return self._modal_stack[0] if self._modal_stack else None
 
     def dismiss_modal(self, button: str) -> None:
         self.dismissed_modals.append(button)
-        self._modal = None
+        if self._modal_stack:
+            self._modal_stack.pop(0)
 
     def read_table_page(self) -> Optional[PageSnapshot]:
         if not self._pages:
@@ -224,6 +247,24 @@ class _FakeClinicBackend:
 
     def read_typeahead_value(self) -> Optional[str]:
         return self.focused_value
+
+    # ChoiceBackend surface, so a SELECT_OPTION step's own choice contract
+    # holds. Records calls: the guarded choice path, not the typeahead hook.
+    def choose_option(
+        self, contract: Any, wanted: str, *, point: tuple[int, int]
+    ) -> dict[str, Any]:
+        self.choice_calls.append(wanted)
+        return {"shown": wanted, "committed": wanted}
+
+    def confirm_choice(self) -> bool:
+        return True
+
+    def read_typeahead_selection(self) -> Optional[dict[str, Any]]:
+        if self._selection_fields_override is not None:
+            return dict(self._selection_fields_override)
+        if not self.selected_candidates:
+            return None
+        return dict(self.selected_candidates[-1].fields)
 
 
 # ---------------------------------------------------------------------------
@@ -599,8 +640,12 @@ class TestTypeaheadRuntimeWiring:
                     intent="Select patient from typeahead",
                     action=ActionKind.SELECT_OPTION,
                     param="patient_name",
-                    selection_commit_key="Enter",
-                    selection_region=(160, 85, 160, 30),
+                    choice=OptionChoice(
+                        kind="listed_option",
+                        label="Maria Garcia",
+                        readback="control_text",
+                        option=_OPTION_SHAPE,
+                    ),
                     anchor=Anchor(
                         template="picker.png",
                         region=(160, 85, 160, 30),
@@ -636,50 +681,21 @@ class TestTypeaheadRuntimeWiring:
         assert report.success is True
         assert report.results[0].input_verified is True
         assert backend.typed == ["Maria Garcia"]
+        assert backend.choice_calls == []
         assert [c.candidate_id for c in backend.selected_candidates] == ["c1"]
         assert backend.focused_value == "Maria Garcia (04/12/1980)"
 
     def test_replayer_halts_on_typeahead_readback_mismatch(
         self, tmp_path: Path
     ) -> None:
-        c1 = TypeAheadCandidate(
-            label="Maria Garcia (04/12/1980)",
-            fields={"name": "Maria Garcia", "dob": "04/12/1980"},
-            candidate_id="c1",
-        )
         backend = _FakeClinicBackend(
             frames=[_FAKE_PNG_1],
-            candidates_sequence=[[c1], [c1]],
+            candidates_sequence=[[_SMITH_A], [_SMITH_A]],
             readback_override="Wrong Patient (01/01/1970)",
         )
-        wf = Workflow(
-            name="patient-picker-mismatch",
-            steps=[
-                Step(
-                    id="pick_patient",
-                    intent="Select patient",
-                    action=ActionKind.TYPE,
-                    text="Maria Garcia",
-                )
-            ],
-        )
-        replayer = Replayer(
-            backend,
-            vision=_FakeVision(),
-            use_structural=False,
-            clinic_hooks=ClinicHooksConfig(
-                typeahead_by_step={
-                    "pick_patient": TypeAheadHookConfig(
-                        primary_key="name",
-                        secondary_keys={"dob": "1980-04-12"},
-                        timeout_s=1.0,
-                        poll_interval_s=0.005,
-                        settle_polls=2,
-                    )
-                }
-            ),
-        )
-        report = replayer.run(wf, bundle_dir=tmp_path, run_dir=tmp_path / "run")
+        step = _picker_step()
+        hooks = _typeahead_hooks(secondary_keys={"dob": "1980-04-12"})
+        _replayer, report = _run_picker(tmp_path, backend, step, hooks)
 
         assert report.success is False
         assert report.results[0].safety_halt is True
@@ -1073,3 +1089,953 @@ class TestRunGateLocalTrustAndQualification:
         assert "mutable bundle directory" in (
             rep_inside.gate(GATE_LOCAL_QUALIFICATION).detail  # type: ignore[union-attr]
         )
+
+
+# ---------------------------------------------------------------------------
+# 5. Adversarial probes (Grok review of PR #2771)
+# ---------------------------------------------------------------------------
+
+_NOW = datetime(2026, 11, 29, 12, 0, 0, tzinfo=timezone.utc)
+
+
+def _resign(cert: dict[str, Any], private_key: Ed25519PrivateKey) -> dict[str, Any]:
+    """Re-sign ``cert`` as-is (no binding added), as a key holder could."""
+    unsigned = {k: v for k, v in cert.items() if k != "signature"}
+    canonical = canonical_json_bytes(unsigned)
+    signed = dict(unsigned)
+    signed["signature"] = dict(cert["signature"])
+    signed["signature"]["payload_sha256"] = hashlib.sha256(canonical).hexdigest()
+    signed["signature"]["signature_b64"] = base64.b64encode(
+        private_key.sign(canonical)
+    ).decode("ascii")
+    return signed
+
+
+def _gate(wf: Workflow, bundle_dir: Path, **kwargs: Any) -> tuple[bool, str]:
+    report = evaluate_run_gate(
+        wf,
+        bundle_dir=bundle_dir,
+        deployment=_clinical_deployment(),
+        effect_verifier=object(),
+        now=kwargs.pop("now", _NOW + timedelta(minutes=5)),
+        **kwargs,
+    )
+    gate = report.gate(GATE_LOCAL_QUALIFICATION)
+    assert gate is not None
+    return gate.passed, gate.detail
+
+
+def _signed_cert(
+    wf: Workflow, bundle_dir: Path, trust_dir: Path, **payload_overrides: Any
+) -> dict[str, Any]:
+    assert wf.manifest is not None
+    payload = _local_qual_payload(bundle_dir)
+    payload.update(payload_overrides)
+    return sign_local_qualification_certificate(
+        payload,
+        trust_dir=trust_dir,
+        workflow_name=wf.name,
+        bundle_content_digest=wf.manifest.content_digest,
+        now=_NOW,
+    )
+
+
+class TestLocalQualificationGateFailsClosed:
+    """Item 1: a configured trust root makes a missing certificate a refusal."""
+
+    def test_no_trust_config_and_no_cert_is_not_required(self, tmp_path: Path) -> None:
+        wf, bundle_dir = _build_sealed_clinical_bundle(tmp_path)
+        passed, detail = _gate(wf, bundle_dir)
+        assert passed is True
+        assert "no local trust root" in detail
+
+    def test_explicit_trust_dir_without_cert_refuses(self, tmp_path: Path) -> None:
+        wf, bundle_dir = _build_sealed_clinical_bundle(tmp_path)
+        trust_dir = tmp_path / "user-trust"
+        _init_trust_dir(trust_dir)
+        passed, detail = _gate(wf, bundle_dir, trust_dir=trust_dir)
+        assert passed is False
+        assert "missing" in detail
+
+    def test_env_trust_dir_without_cert_refuses(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        wf, bundle_dir = _build_sealed_clinical_bundle(tmp_path)
+        trust_dir = tmp_path / "user-trust"
+        _init_trust_dir(trust_dir)
+        monkeypatch.setenv("OPENADAPT_TRUST_DIR", str(trust_dir))
+        passed, detail = _gate(wf, bundle_dir)
+        assert passed is False
+        assert "missing" in detail
+
+    def test_required_without_trust_or_cert_refuses(self, tmp_path: Path) -> None:
+        wf, bundle_dir = _build_sealed_clinical_bundle(tmp_path)
+        passed, _detail = _gate(wf, bundle_dir, require_local_qualification=True)
+        assert passed is False
+
+    def test_deleting_bundle_cert_cannot_bypass_env_trust_root(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        wf, bundle_dir = _build_sealed_clinical_bundle(tmp_path)
+        trust_dir = tmp_path / "user-trust"
+        _init_trust_dir(trust_dir)
+        monkeypatch.setenv("OPENADAPT_TRUST_DIR", str(trust_dir))
+        cert_path = bundle_dir / DEFAULT_LOCAL_QUALIFICATION_FILENAME
+        cert_path.write_text(
+            json.dumps(_signed_cert(wf, bundle_dir, trust_dir)), encoding="utf-8"
+        )
+        assert _gate(wf, bundle_dir)[0] is True
+        cert_path.unlink()
+        passed, detail = _gate(wf, bundle_dir)
+        assert passed is False
+        assert "missing" in detail
+
+    def test_verify_with_missing_cert_file_refuses(self, tmp_path: Path) -> None:
+        wf, bundle_dir = _build_sealed_clinical_bundle(tmp_path)
+        trust_dir = tmp_path / "user-trust"
+        _init_trust_dir(trust_dir)
+        status = verify_local_qualification_certificate(
+            tmp_path / "absent.json",
+            trust_dir=trust_dir,
+            workflow_name=wf.name,
+            bundle_dir=bundle_dir,
+            bundle_content_digest="abc",
+        )
+        assert status.admitted is False
+
+
+class TestLocalQualificationBindsBundleContent:
+    """Item 2: a certificate admits only the exact sealed bundle content."""
+
+    def test_signing_requires_bundle_content_digest(self, tmp_path: Path) -> None:
+        trust_dir = tmp_path / "user-trust"
+        _init_trust_dir(trust_dir)
+        with pytest.raises(ValueError, match="bundle_content_digest"):
+            sign_local_qualification_certificate(
+                _local_qual_payload(tmp_path), trust_dir=trust_dir, workflow_name="w"
+            )
+
+    def test_name_only_certificate_is_refused(self, tmp_path: Path) -> None:
+        wf, bundle_dir = _build_sealed_clinical_bundle(tmp_path)
+        trust_dir = tmp_path / "user-trust"
+        key = _init_trust_dir(trust_dir)
+        cert = _signed_cert(wf, bundle_dir, trust_dir)
+        del cert["bundle_content_digest"]
+        passed, detail = _gate(
+            wf,
+            bundle_dir,
+            trust_dir=trust_dir,
+            local_qualification_cert=_resign(cert, key),
+        )
+        assert passed is False
+        assert "bundle_content_digest" in detail
+
+    def test_target_basename_certificate_for_other_path_is_refused(
+        self, tmp_path: Path
+    ) -> None:
+        wf, bundle_dir = _build_sealed_clinical_bundle(tmp_path)
+        trust_dir = tmp_path / "user-trust"
+        key = _init_trust_dir(trust_dir)
+        cert = _signed_cert(
+            wf,
+            bundle_dir,
+            trust_dir,
+            target=f"/some/other/host/path/{bundle_dir.name}",
+        )
+        # The shape ``openadapt qualify --local`` writes: target only.
+        del cert["bundle_content_digest"]
+        del cert["workflow_name"]
+        passed, _detail = _gate(
+            wf,
+            bundle_dir,
+            trust_dir=trust_dir,
+            local_qualification_cert=_resign(cert, key),
+        )
+        assert passed is False
+
+    def test_digest_of_other_bundle_is_refused(self, tmp_path: Path) -> None:
+        wf, bundle_dir = _build_sealed_clinical_bundle(tmp_path)
+        trust_dir = tmp_path / "user-trust"
+        _init_trust_dir(trust_dir)
+        cert = sign_local_qualification_certificate(
+            _local_qual_payload(bundle_dir),
+            trust_dir=trust_dir,
+            workflow_name=wf.name,
+            bundle_content_digest="0" * 64,
+            now=_NOW,
+        )
+        passed, detail = _gate(
+            wf, bundle_dir, trust_dir=trust_dir, local_qualification_cert=cert
+        )
+        assert passed is False
+        assert "does not match" in detail
+
+    def test_unsealed_workflow_is_refused(self, tmp_path: Path) -> None:
+        wf, bundle_dir = _build_sealed_clinical_bundle(tmp_path)
+        trust_dir = tmp_path / "user-trust"
+        _init_trust_dir(trust_dir)
+        status = verify_local_qualification_certificate(
+            _signed_cert(wf, bundle_dir, trust_dir),
+            trust_dir=trust_dir,
+            workflow_name=wf.name,
+            bundle_dir=bundle_dir,
+            bundle_content_digest=None,
+            now=_NOW,
+        )
+        assert status.admitted is False
+        assert "sealed manifest" in status.detail
+
+
+class TestMalformedLocalQualificationRefusesCleanly:
+    """Item 3: malformed certificates are refused, never raised."""
+
+    @pytest.mark.parametrize("ttl", [1e20, float("inf"), float("nan"), 1e300])
+    def test_overflowing_or_non_finite_ttl_is_refused(
+        self, tmp_path: Path, ttl: float
+    ) -> None:
+        wf, bundle_dir = _build_sealed_clinical_bundle(tmp_path)
+        trust_dir = tmp_path / "user-trust"
+        _init_trust_dir(trust_dir)
+        assert wf.manifest is not None
+        payload = _local_qual_payload(bundle_dir)
+        payload["bundle_content_digest"] = wf.manifest.content_digest
+        payload["valid_for_seconds"] = ttl
+        # Python's json writes and reads NaN / Infinity; the bundle file can
+        # carry them, unsigned, written by anyone with write access.
+        cert_path = bundle_dir / DEFAULT_LOCAL_QUALIFICATION_FILENAME
+        cert_path.write_text(json.dumps(payload), encoding="utf-8")
+        passed, _detail = _gate(wf, bundle_dir, trust_dir=trust_dir)
+        assert passed is False
+
+    def test_non_list_checks_are_refused(self, tmp_path: Path) -> None:
+        wf, bundle_dir = _build_sealed_clinical_bundle(tmp_path)
+        trust_dir = tmp_path / "user-trust"
+        _init_trust_dir(trust_dir)
+        cert = _signed_cert(
+            wf,
+            bundle_dir,
+            trust_dir,
+            checks={"save_mode_contract": {"passed": False}},
+        )
+        passed, detail = _gate(
+            wf, bundle_dir, trust_dir=trust_dir, local_qualification_cert=cert
+        )
+        assert passed is False
+        assert "must be a list" in detail
+
+    def test_missing_checks_are_refused(self, tmp_path: Path) -> None:
+        wf, bundle_dir = _build_sealed_clinical_bundle(tmp_path)
+        trust_dir = tmp_path / "user-trust"
+        key = _init_trust_dir(trust_dir)
+        cert = _signed_cert(wf, bundle_dir, trust_dir)
+        del cert["checks"]
+        passed, _detail = _gate(
+            wf,
+            bundle_dir,
+            trust_dir=trust_dir,
+            local_qualification_cert=_resign(cert, key),
+        )
+        assert passed is False
+
+    def test_future_generated_at_is_refused(self, tmp_path: Path) -> None:
+        wf, bundle_dir = _build_sealed_clinical_bundle(tmp_path)
+        trust_dir = tmp_path / "user-trust"
+        _init_trust_dir(trust_dir)
+        cert = _signed_cert(
+            wf,
+            bundle_dir,
+            trust_dir,
+            generated_at="2099-01-01T00:00:00Z",
+            expires_at="2099-02-01T00:00:00Z",
+        )
+        passed, detail = _gate(
+            wf, bundle_dir, trust_dir=trust_dir, local_qualification_cert=cert
+        )
+        assert passed is False
+        assert "future" in detail
+
+    def test_small_clock_skew_is_tolerated(self, tmp_path: Path) -> None:
+        wf, bundle_dir = _build_sealed_clinical_bundle(tmp_path)
+        trust_dir = tmp_path / "user-trust"
+        _init_trust_dir(trust_dir)
+        cert = _signed_cert(wf, bundle_dir, trust_dir)
+        passed, detail = _gate(
+            wf,
+            bundle_dir,
+            trust_dir=trust_dir,
+            local_qualification_cert=cert,
+            now=_NOW - timedelta(seconds=60),
+        )
+        assert passed is True, detail
+
+
+def _picker_step(**overrides: Any) -> Step:
+    fields: dict[str, Any] = dict(
+        id="pick_patient",
+        intent="Select patient from typeahead",
+        action=ActionKind.SELECT_OPTION,
+        param="patient_name",
+        choice=OptionChoice(
+            kind="listed_option",
+            label="Smith, John",
+            readback="control_text",
+            option=_OPTION_SHAPE,
+        ),
+        anchor=Anchor(
+            template="picker.png",
+            region=(160, 85, 160, 30),
+            click_point=(200, 100),
+            ocr_text="Patient",
+        ),
+    )
+    fields.update(overrides)
+    return Step(**fields)
+
+
+def _typeahead_hooks(**cfg: Any) -> ClinicHooksConfig:
+    base: dict[str, Any] = dict(
+        primary_key="name",
+        secondary_keys={"dob": "1980-04-12"},
+        timeout_s=1.0,
+        poll_interval_s=0.005,
+        settle_polls=2,
+    )
+    base.update(cfg)
+    return ClinicHooksConfig(
+        typeahead_by_step={"pick_patient": TypeAheadHookConfig(**base)}
+    )
+
+
+_SMITH_A = TypeAheadCandidate(
+    label="Smith, John",
+    fields={"name": "Smith, John", "dob": "1980-04-12", "mrn": "1023"},
+    candidate_id="a",
+    index=0,
+)
+_SMITH_B = TypeAheadCandidate(
+    label="Smith, John",
+    fields={"name": "Smith, John", "dob": "1975-09-03", "mrn": "10234"},
+    candidate_id="b",
+    index=1,
+)
+
+
+def _run_picker(
+    tmp_path: Path, backend: Any, step: Step, hooks: ClinicHooksConfig
+) -> tuple[Replayer, Any]:
+    replayer = Replayer(
+        backend,
+        vision=_FakeVision(
+            text_positions_by_frame={_FAKE_PNG_1: {"Patient": (200, 100)}}
+        ),
+        use_structural=False,
+        clinic_hooks=hooks,
+    )
+    report = replayer.run(
+        Workflow(name="picker", steps=[step]),
+        params={"patient_name": "Smith, John"},
+        bundle_dir=tmp_path,
+        run_dir=tmp_path / "run",
+    )
+    return replayer, report
+
+
+class TestTypeaheadKeepsSelectionContract:
+    """Item 4: the hook never bypasses contracts or guarded delivery."""
+
+    def test_choice_contract_refusal_survives_typeahead_entry(self) -> None:
+        backend = _FakeClinicBackend()
+        step = _picker_step()
+        wf = Workflow(name="picker", steps=[step])
+        plain = Replayer(backend, vision=_FakeVision(), use_structural=False)
+        hooked = Replayer(
+            backend,
+            vision=_FakeVision(),
+            use_structural=False,
+            clinic_hooks=_typeahead_hooks(),
+        )
+        for replayer in (plain, hooked):
+            replayer.production_qualification_guard = object()
+        expected = plain._selection_contract_error(step, wf)
+        assert expected is not None
+        assert "typed delivery receipt" in expected
+        assert hooked._selection_contract_error(step, wf) == expected
+
+    @pytest.mark.parametrize("action", [ActionKind.CLICK, ActionKind.TYPE])
+    def test_hook_never_owns_non_select_steps(self, action: ActionKind) -> None:
+        replayer = Replayer(
+            _FakeClinicBackend(),
+            vision=_FakeVision(),
+            use_structural=False,
+            clinic_hooks=_typeahead_hooks(),
+        )
+        step = _picker_step(action=action, param=None, text="Smith, John", choice=None)
+        wf = Workflow(name="picker", steps=[step])
+        assert handles_step_action(replayer, step, wf) is False
+
+    def test_type_step_in_config_runs_plain_type_path(self, tmp_path: Path) -> None:
+        backend = _FakeClinicBackend(candidates_sequence=[[_SMITH_A]])
+        step = Step(
+            id="pick_patient",
+            intent="Type patient name",
+            action=ActionKind.TYPE,
+            text="Smith, John",
+        )
+        replayer = Replayer(
+            backend,
+            vision=_FakeVision(),
+            use_structural=False,
+            clinic_hooks=_typeahead_hooks(),
+        )
+        replayer.run(
+            Workflow(name="picker", steps=[step]),
+            bundle_dir=tmp_path,
+            run_dir=tmp_path / "run",
+        )
+        assert backend.selected_candidates == []
+        assert getattr(replayer, "_last_typeahead_selection", None) is None
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [{"risk": "irreversible"}, {"identity_armed": True}],
+        ids=["consequential", "identity_armed"],
+    )
+    def test_consequential_or_identity_armed_steps_take_guarded_path(
+        self, tmp_path: Path, overrides: dict[str, Any]
+    ) -> None:
+        backend = _FakeClinicBackend(
+            frames=[_FAKE_PNG_1], candidates_sequence=[[_SMITH_A, _SMITH_B]]
+        )
+        step = _picker_step(**overrides)
+        replayer, report = _run_picker(tmp_path, backend, step, _typeahead_hooks())
+        wf = Workflow(name="picker", steps=[step])
+        assert typeahead_owns_step(replayer, step, wf) is False
+        del report
+        # The hook never typed, clicked or selected anything raw; the step
+        # went to the Replayer's own guarded choice path.
+        assert getattr(replayer, "_last_typeahead_selection", None) is None
+        assert backend.typed == []
+        assert backend.clicks == []
+        assert backend.selected_candidates == []
+
+    def test_owned_step_refuses_under_production_guard(self) -> None:
+        replayer = Replayer(
+            _FakeClinicBackend(),
+            vision=_FakeVision(),
+            use_structural=False,
+            clinic_hooks=_typeahead_hooks(),
+        )
+        replayer.production_qualification_guard = object()
+        step = _picker_step()
+        wf = Workflow(name="picker", steps=[step])
+        assert typeahead_owns_step(replayer, step, wf) is True
+        error = replayer._selection_contract_error(step, wf)
+        assert error is not None
+        assert "typed delivery receipt" in error
+
+
+class TestTypeaheadCatchesWrongPatient:
+    """Item 5: read-back verifies identifying keys and the list before click."""
+
+    def test_click_landing_on_same_name_other_patient_is_refused(self) -> None:
+        backend = _FakeClinicBackend(candidates_sequence=[[_SMITH_A, _SMITH_B]])
+        landed: list[TypeAheadCandidate] = []
+
+        def misdirected_select(_wanted: TypeAheadCandidate) -> None:
+            landed.append(_SMITH_B)
+            backend.focused_value = _SMITH_B.label
+
+        res = select_typeahead_value(
+            backend,
+            _picker_step(),
+            "Smith, John",
+            primary_key="name",
+            secondary_keys={"dob": "1980-04-12"},
+            timeout_s=1.0,
+            poll_interval_s=0.005,
+            settle_polls=2,
+            select_candidate=misdirected_select,
+            read_selected_fields=lambda: dict(landed[-1].fields),
+        )
+        assert landed == [_SMITH_B]
+        assert res.readback_value == "Smith, John"
+        assert res.ok is False
+        assert "wrong record" in res.reason
+
+    def test_replayer_halts_on_wrong_patient_dob_after_selection(
+        self, tmp_path: Path
+    ) -> None:
+        backend = _FakeClinicBackend(
+            frames=[_FAKE_PNG_1],
+            candidates_sequence=[[_SMITH_A, _SMITH_B]],
+            selection_fields_override=dict(_SMITH_B.fields),
+        )
+        _replayer, report = _run_picker(
+            tmp_path, backend, _picker_step(), _typeahead_hooks()
+        )
+        assert report.success is False
+        assert report.results[0].safety_halt is True
+        assert report.results[0].input_verified is False
+
+    def test_candidates_changing_before_click_are_refused(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import openadapt_flow.runtime.clinic_hooks as hooks_mod
+        from openadapt_flow.typeahead import DisambiguationResult
+
+        # Disambiguation settled on candidate A; the list then re-renders
+        # (A moves down a row) before the click is committed.
+        settled = DisambiguationResult(
+            status=DisambiguationStatus.SELECTED,
+            selected=_SMITH_A,
+            matched_candidates=(_SMITH_A,),
+            attempts=2,
+            reason="unique primary and secondary key match",
+        )
+        monkeypatch.setattr(
+            hooks_mod, "_run_disambiguate_sync", lambda *a, **k: settled
+        )
+        moved = TypeAheadCandidate(
+            label=_SMITH_A.label,
+            fields=dict(_SMITH_A.fields),
+            candidate_id="a",
+            index=1,
+        )
+        backend = _FakeClinicBackend()
+        res = select_typeahead_value(
+            backend,
+            _picker_step(),
+            "Smith, John",
+            primary_key="name",
+            secondary_keys={"dob": "1980-04-12"},
+            fetch_candidates=lambda: [_SMITH_B, moved],
+        )
+        assert res.ok is False
+        assert "changed" in res.reason
+        assert backend.selected_candidates == []
+
+    def test_coordinate_fallback_is_refused(self) -> None:
+        with_xy = TypeAheadCandidate(
+            label="Smith, John",
+            fields={"name": "Smith, John", "dob": "1980-04-12", "x": 10, "y": 20},
+        )
+
+        class _NoSelector:
+            clicks: list[tuple[int, int]] = []
+
+            def click(self, x: int, y: int) -> None:
+                self.clicks.append((x, y))
+
+            def type_text(self, _text: str) -> None:
+                return None
+
+            def read_typeahead_candidates(self) -> list[TypeAheadCandidate]:
+                return [with_xy]
+
+        backend = _NoSelector()
+        res = select_typeahead_value(
+            backend,
+            _picker_step(),
+            "Smith, John",
+            primary_key="name",
+            secondary_keys={"dob": "1980-04-12"},
+            timeout_s=1.0,
+            poll_interval_s=0.005,
+            settle_polls=2,
+        )
+        assert res.ok is False
+        assert backend.clicks == []
+
+    def test_identity_keys_without_structured_readback_are_refused(self) -> None:
+        class _LabelOnly(_FakeClinicBackend):
+            read_typeahead_selection = None  # type: ignore[assignment]
+
+        backend = _LabelOnly(candidates_sequence=[[_SMITH_A, _SMITH_B]])
+        res = select_typeahead_value(
+            backend,
+            _picker_step(),
+            "Smith, John",
+            primary_key="name",
+            secondary_keys={"dob": "1980-04-12"},
+            timeout_s=1.0,
+            poll_interval_s=0.005,
+            settle_polls=2,
+        )
+        assert res.ok is False
+        assert "structured read-back" in res.reason
+        assert backend.selected_candidates == []
+
+    def test_correct_patient_verifies_identity(self, tmp_path: Path) -> None:
+        backend = _FakeClinicBackend(
+            frames=[_FAKE_PNG_1], candidates_sequence=[[_SMITH_A, _SMITH_B]]
+        )
+        replayer, report = _run_picker(
+            tmp_path, backend, _picker_step(), _typeahead_hooks()
+        )
+        assert report.success is True, report.results[0].error
+        assert [c.candidate_id for c in backend.selected_candidates] == ["a"]
+        assert replayer._last_typeahead_selection.identity_verified is True
+
+
+class TestPaginationMatchesExactlyAndOnlyWhenConfigured:
+    """Item 6: exact, unique matches on key fields; explicit steps only."""
+
+    @staticmethod
+    def _pages(*pages: list[dict[str, Any]]) -> Any:
+        snaps = [
+            PageSnapshot(rows=rows, has_next=i + 1 < len(pages))
+            for i, rows in enumerate(pages)
+        ]
+        return lambda idx: snaps[idx] if idx < len(snaps) else None
+
+    def test_name_target_does_not_stop_on_prefix_match(self) -> None:
+        res = resolve_paginated_target(
+            object(),
+            Step(id="s", intent="Open chart", action=ActionKind.CLICK),
+            key_fields=("patient",),
+            target_text="Smith, John",
+            fetch_page=self._pages(
+                [{"patient": "Smith, Johnathan"}], [{"patient": "Smith, John"}]
+            ),
+        )
+        assert res.found is True
+        assert res.page_index == 1
+        assert res.matched_row == {"patient": "Smith, John"}
+
+    def test_mrn_target_does_not_match_longer_mrn(self) -> None:
+        res = resolve_paginated_target(
+            object(),
+            Step(id="s", intent="Open chart", action=ActionKind.CLICK),
+            key_fields=("mrn",),
+            target_match={"mrn": "1023"},
+            fetch_page=self._pages([{"mrn": "10234"}], [{"mrn": "51023"}]),
+        )
+        assert res.found is False
+
+    def test_target_text_ignores_non_key_columns(self) -> None:
+        res = resolve_paginated_target(
+            object(),
+            Step(id="s", intent="Open chart", action=ActionKind.CLICK),
+            key_fields=("mrn",),
+            target_text="1023",
+            fetch_page=self._pages([{"mrn": "999", "note": "1023"}]),
+        )
+        assert res.found is False
+
+    def test_duplicate_matches_on_a_page_are_refused(self) -> None:
+        res = resolve_paginated_target(
+            object(),
+            Step(id="s", intent="Open chart", action=ActionKind.CLICK),
+            key_fields=("patient", "dob"),
+            target_text="Smith, John",
+            fetch_page=self._pages(
+                [
+                    {"patient": "Smith, John", "dob": "1980-04-12"},
+                    {"patient": "Smith, John", "dob": "1975-09-03"},
+                ]
+            ),
+        )
+        assert res.found is False
+        assert "ambiguous" in (res.reason or "")
+
+    def test_anchor_label_is_never_the_target(self) -> None:
+        step = Step(
+            id="s",
+            intent="Click Open",
+            action=ActionKind.CLICK,
+            anchor=Anchor(
+                template="t.png",
+                region=(0, 0, 10, 10),
+                click_point=(5, 5),
+                ocr_text="Open",
+            ),
+        )
+        res = resolve_paginated_target(
+            object(),
+            step,
+            config=PaginationHookConfig(key_fields=("action",)),
+            fetch_page=self._pages([{"action": "Open"}]),
+        )
+        assert res.found is False
+        assert "no explicit pagination target" in (res.reason or "")
+
+    def test_unconfigured_step_never_paginates(self, tmp_path: Path) -> None:
+        pages = [
+            PageSnapshot(rows=[{"mrn": "M1"}], has_next=True),
+            PageSnapshot(rows=[{"mrn": "M2"}], has_next=False),
+        ]
+        backend = _FakeClinicBackend(frames=[_FAKE_PNG_1, _FAKE_PNG_2], pages=pages)
+        step = Step(
+            id="open_row",
+            intent="Click Open",
+            action=ActionKind.CLICK,
+            timeout_s=0.05,
+            anchor=Anchor(
+                template="row.png",
+                region=(40, 100, 100, 30),
+                click_point=(60, 120),
+                ocr_text="Open",
+            ),
+        )
+        replayer = Replayer(
+            backend,
+            vision=_FakeVision(),
+            use_structural=False,
+            clinic_hooks=ClinicHooksConfig(
+                pagination_by_step={
+                    "other_step": PaginationHookConfig(
+                        key_fields=("mrn",), target_match={"mrn": "M2"}
+                    )
+                }
+            ),
+        )
+        report = replayer.run(
+            Workflow(name="w", steps=[step]),
+            bundle_dir=tmp_path,
+            run_dir=tmp_path / "run",
+        )
+        assert report.success is False
+        assert backend._page_idx == 0
+        assert "Paginated target resolution" not in (report.results[0].error or "")
+        assert getattr(replayer, "_last_pagination_resolution", None) is None
+
+    def test_retry_ladder_runs_before_pagination(self, tmp_path: Path) -> None:
+        class _SlowRender(_FakeClinicBackend):
+            shots = 0
+
+            def screenshot(self) -> bytes:
+                self.shots += 1
+                return _FAKE_PNG_1 if self.shots <= 2 else _FAKE_PNG_2
+
+        pages = [
+            PageSnapshot(rows=[{"mrn": "M1"}], has_next=True),
+            PageSnapshot(rows=[{"mrn": "M2"}], has_next=False),
+        ]
+        backend = _SlowRender(pages=pages)
+        step = Step(
+            id="open_row",
+            intent="Open M2",
+            action=ActionKind.CLICK,
+            timeout_s=2.0,
+            anchor=Anchor(
+                template="row.png",
+                region=(40, 100, 100, 30),
+                click_point=(60, 120),
+                ocr_text="M2",
+            ),
+        )
+        replayer = Replayer(
+            backend,
+            # The row appears on a later settled frame of the SAME page.
+            vision=_FakeVision(
+                text_positions_by_frame={_FAKE_PNG_2: {"M2": (60, 120)}}
+            ),
+            use_structural=False,
+            poll_interval_s=0.005,
+            clinic_hooks=ClinicHooksConfig(
+                pagination_by_step={
+                    "open_row": PaginationHookConfig(
+                        key_fields=("mrn",), target_match={"mrn": "M2"}
+                    )
+                }
+            ),
+        )
+        report = replayer.run(
+            Workflow(name="w", steps=[step]),
+            bundle_dir=tmp_path,
+            run_dir=tmp_path / "run",
+        )
+        assert report.success is True, report.results[0].error
+        assert backend._page_idx == 0
+        assert getattr(replayer, "_last_pagination_resolution", None) is None
+        assert backend.clicks == [(60, 120)]
+
+
+def _open_chart_workflow() -> Workflow:
+    return Workflow(
+        name="chart-nav",
+        steps=[
+            Step(
+                id="open_chart",
+                intent="Click Open Chart",
+                action=ActionKind.CLICK,
+                anchor=Anchor(
+                    template="open.png",
+                    region=(120, 70, 80, 40),
+                    click_point=(150, 90),
+                    ocr_text="Open Chart",
+                ),
+            )
+        ],
+    )
+
+
+class _NoModalReaderBackend(_FakeClinicBackend):
+    read_modal = None  # type: ignore[assignment]
+
+
+class _OcrVision(_FakeVision):
+    def __init__(self, ocr: Any) -> None:
+        super().__init__(
+            text_positions_by_frame={_FAKE_PNG_1: {"Open Chart": (150, 90)}}
+        )
+        self._ocr_impl = ocr
+
+    def ocr(self, png: bytes, **_kwargs: Any) -> Any:
+        return self._ocr_impl(png)
+
+
+_TIMEOUT_MODAL = ModalSnapshot(
+    title="Session Timeout",
+    body="Session expiring due to inactivity.",
+    buttons=("Log Out", "Stay Signed In"),
+)
+
+
+class TestModalGuardFailsClosed:
+    """Item 7: unobservable frames refuse; dismissal only from snapshots."""
+
+    def _run(
+        self, tmp_path: Path, backend: Any, vision: Any, **hook_kwargs: Any
+    ) -> Any:
+        replayer = Replayer(
+            backend,
+            vision=vision,
+            use_structural=False,
+            clinic_hooks=ClinicHooksConfig(check_clinical_modals=True, **hook_kwargs),
+        )
+        return replayer.run(
+            _open_chart_workflow(), bundle_dir=tmp_path, run_dir=tmp_path / "run"
+        )
+
+    @pytest.mark.parametrize(
+        "ocr",
+        [
+            lambda _png: (_ for _ in ()).throw(RuntimeError("ocr down")),
+            lambda _png: "",
+            lambda _png: None,
+            lambda _png: (_ for _ in ()).throw(ImportError("no vision extra")),
+        ],
+        ids=["raises", "empty", "none", "import_error"],
+    )
+    def test_unobservable_frame_refuses(self, tmp_path: Path, ocr: Any) -> None:
+        backend = _NoModalReaderBackend(frames=[_FAKE_PNG_1])
+        report = self._run(tmp_path, backend, _OcrVision(ocr))
+        assert report.success is False
+        assert report.results[0].safety_halt is True
+        assert backend.clicks == []
+
+    def test_non_callable_ocr_refuses(self) -> None:
+        outcome = check_clinical_modal_on_frame(_FAKE_PNG_1, ocr_fn="not-callable")  # type: ignore[arg-type]
+        assert outcome.should_halt is True
+
+    def test_raising_modal_reader_refuses(self, tmp_path: Path) -> None:
+        def broken_reader(_png: bytes) -> Any:
+            raise RuntimeError("accessibility tree unavailable")
+
+        backend = _FakeClinicBackend(frames=[_FAKE_PNG_1])
+        report = self._run(
+            tmp_path,
+            backend,
+            _FakeVision(
+                text_positions_by_frame={_FAKE_PNG_1: {"Open Chart": (150, 90)}}
+            ),
+            modal_reader=broken_reader,
+        )
+        assert report.success is False
+        assert "could not observe" in (report.results[0].error or "")
+        assert backend.clicks == []
+
+    def test_allergy_alert_behind_session_timeout_is_caught(
+        self, tmp_path: Path
+    ) -> None:
+        backend = _FakeClinicBackend(
+            frames=[_FAKE_PNG_1],
+            modal=[
+                _TIMEOUT_MODAL,
+                ModalSnapshot(
+                    title="Alert",
+                    body="Patient is allergic to penicillin: severe reaction.",
+                    buttons=("Override", "Cancel"),
+                ),
+            ],
+        )
+        report = self._run(
+            tmp_path,
+            backend,
+            _FakeVision(
+                text_positions_by_frame={_FAKE_PNG_1: {"Open Chart": (150, 90)}}
+            ),
+            allow_dismiss_benign_modals=True,
+        )
+        assert backend.dismissed_modals == ["Stay Signed In"]
+        assert report.success is False
+        assert report.results[0].safety_halt is True
+        assert backend.clicks == []
+
+    def test_full_frame_ocr_never_dismisses(self, tmp_path: Path) -> None:
+        frame_text = (
+            "Session Timeout Your session will expire. Continue Session Log Out "
+            "Patient is allergic to penicillin - severe reaction recorded"
+        )
+        outcome = check_clinical_modal_on_frame(frame_text, allow_dismiss_benign=True)
+        assert outcome.can_dismiss is False
+        assert outcome.should_halt is True
+
+        backend = _NoModalReaderBackend(frames=[_FAKE_PNG_1])
+        report = self._run(
+            tmp_path,
+            backend,
+            _OcrVision(lambda _png: frame_text),
+            allow_dismiss_benign_modals=True,
+        )
+        assert report.success is False
+        assert backend.dismissed_modals == []
+        assert backend.clicks == []
+
+    def test_benign_text_only_frame_never_dismisses(self) -> None:
+        outcome = check_clinical_modal_on_frame(
+            "Session Timeout Your session will expire. Stay Signed In Log Out",
+            allow_dismiss_benign=True,
+        )
+        assert outcome.can_dismiss is False
+        assert outcome.should_halt is True
+
+    def test_structured_timeout_with_clinical_vocabulary_is_not_dismissed(
+        self,
+    ) -> None:
+        outcome = check_clinical_modal_on_frame(
+            ModalSnapshot(
+                title="Session Timeout",
+                body="Session expiring. Patient allergic to penicillin.",
+                buttons=("Log Out", "Stay Signed In"),
+            ),
+            allow_dismiss_benign=True,
+        )
+        assert outcome.can_dismiss is False
+        assert outcome.should_halt is True
+
+    def test_mapping_without_explicit_buttons_is_not_dismissed(self) -> None:
+        outcome = check_clinical_modal_on_frame(
+            {"title": "Session Timeout", "body": "Stay Signed In or Log Out"},
+            allow_dismiss_benign=True,
+        )
+        assert outcome.can_dismiss is False
+
+    def test_dismissals_are_bounded(self, tmp_path: Path) -> None:
+        class _Sticky(_FakeClinicBackend):
+            def dismiss_modal(self, button: str) -> None:
+                self.dismissed_modals.append(button)
+
+        backend = _Sticky(frames=[_FAKE_PNG_1], modal=_TIMEOUT_MODAL)
+        report = self._run(
+            tmp_path,
+            backend,
+            _FakeVision(
+                text_positions_by_frame={_FAKE_PNG_1: {"Open Chart": (150, 90)}}
+            ),
+            allow_dismiss_benign_modals=True,
+        )
+        assert report.success is False
+        assert len(backend.dismissed_modals) == MAX_MODAL_DISMISSALS
+        assert backend.clicks == []

@@ -6969,20 +6969,6 @@ class Replayer(
             resolution, matched_region, error = self._resolve_step_target(
                 step, before_png, bundle_dir, workflow, target_missed
             )
-            if error is not None and resolution is None and self.clinic_hooks:
-                resolution, matched_region, before_png, error = self._paginate_target(
-                    step,
-                    before_png,
-                    bundle_dir,
-                    workflow,
-                    params,
-                    target_missed,
-                    result,
-                    error,
-                    run_dir,
-                    evidence_step_id,
-                )
-                last_frame = before_png
             # Retry ladder failures with fresh settled frames until
             # ``step.timeout_s``: a remote app can present a settled-looking
             # but still-loading frame (wait_settled times out), and the
@@ -6992,7 +6978,6 @@ class Replayer(
             while (
                 error is not None
                 and resolution is None
-                and not result.safety_halt
                 and step.anchor is not None
                 and time.monotonic() < deadline
             ):
@@ -7005,6 +6990,23 @@ class Replayer(
                 resolution, matched_region, error = self._resolve_step_target(
                     step, before_png, bundle_dir, workflow, target_missed
                 )
+            if self.clinic_hooks and error is not None and resolution is None:
+                if not isinstance(error, _NotActionableError):  # off-page only
+                    resolution, matched_region, before_png, error = (
+                        self._paginate_target(
+                            step,
+                            before_png,
+                            bundle_dir,
+                            workflow,
+                            params,
+                            target_missed,
+                            result,
+                            error,
+                            run_dir,
+                            evidence_step_id,
+                        )
+                    )
+                    last_frame = before_png
             if (
                 error is not None
                 and resolution is None
@@ -10336,8 +10338,10 @@ class Replayer(
             )
         if step.action is ActionKind.SECOND_FACTOR:  # bind, ask, type once
             return second_factor_step.act(self, step, workflow, params, result)
-        if _clinic_hooks.handles_step_action(self, step):
-            return _clinic_hooks.act_clinic_step(self, step, resolution, params, result)
+        if _clinic_hooks.handles_step_action(self, step, workflow):
+            return _clinic_hooks.act_clinic_step(
+                self, step, resolution, params, result, workflow
+            )
         if step.action in (ActionKind.CLICK, ActionKind.DOUBLE_CLICK):
             assert resolution is not None  # guaranteed by _resolve_step
             x, y = resolution.point

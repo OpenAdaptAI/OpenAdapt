@@ -11,6 +11,7 @@ integration for:
 from __future__ import annotations
 
 import asyncio
+import inspect
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -25,6 +26,7 @@ from typing import (
     Union,
 )
 
+from openadapt_flow.backend import RemoteActuationBackend
 from openadapt_flow.clinical_modals import (
     ModalCategory,
     ModalClassification,
@@ -46,12 +48,14 @@ from openadapt_flow.typeahead import (
     DisambiguationStatus,
     TypeAheadCandidate,
     disambiguate_async,
+    disambiguate_candidates,
 )
 
 if TYPE_CHECKING:
     from openadapt_flow.runtime.authorization import RuntimeParamScalar
 
 __all__ = [
+    "MAX_MODAL_DISMISSALS",
     "ClinicHooksConfig",
     "ClinicalModalCheckResult",
     "PaginatedTargetResolution",
@@ -66,6 +70,8 @@ __all__ = [
     "runtime_clinical_modal_policy_pack",
     "select_typeahead_value",
     "try_paginated_resolve",
+    "typeahead_contract_error",
+    "typeahead_owns_step",
 ]
 
 _KNOWN_BENIGN_BUTTON_LABELS: tuple[str, ...] = (
@@ -85,6 +91,58 @@ _KNOWN_BENIGN_BUTTON_LABELS: tuple[str, ...] = (
     "Stay",
     "Yes",
     "OK",
+)
+
+#: Stems of clinical and safety vocabulary. A structured modal whose title,
+#: body or buttons contain any of them is never auto-dismissed, whatever the
+#: policy pack classified it as (an allergy alert worded outside the pack's
+#: term list must not ride along with a session-timeout classification).
+_CLINICAL_VOCABULARY_STEMS: tuple[str, ...] = (
+    "allerg",
+    "anaphyla",
+    "reaction",
+    "interaction",
+    "contraindicat",
+    "duplicate",
+    "patient",
+    "medication",
+    "medicine",
+    "drug",
+    "dose",
+    "dosage",
+    "prescri",
+    "order",
+    "chart",
+    "critical",
+    "lab result",
+    "safety",
+    "warning",
+    "alert",
+    "adverse",
+    "override",
+    "unsaved",
+    "discard",
+    "delete",
+    "mismatch",
+)
+
+#: Bound on benign-modal dismissals before a step: after each dismissal the
+#: guard re-observes, so a second dialog stacked behind the first is
+#: classified before the action; still a modal after this many is refused.
+MAX_MODAL_DISMISSALS = 3
+
+#: Failures of an observation seam (OCR, modal reader, candidate list) that
+#: mean "could not observe": the caller refuses. Anything else propagates and
+#: fails the step.
+_OBSERVATION_ERRORS: tuple[type[BaseException], ...] = (
+    ImportError,
+    OSError,
+    RuntimeError,
+    ValueError,
+    TypeError,
+    AttributeError,
+    LookupError,
+    TimeoutError,
 )
 
 _UNKNOWN_MODAL_CUES: tuple[str, ...] = (
@@ -154,6 +212,10 @@ class TypeAheadHookConfig:
     ] = None
     select_candidate: Optional[Callable[[TypeAheadCandidate], None]] = None
     read_value: Optional[Callable[[], Optional[str]]] = None
+    #: Structured read of the committed selection's identifying fields
+    #: (e.g. DOB, MRN). Required whenever ``secondary_keys`` names anything
+    #: beyond ``label``; falls back to ``backend.read_typeahead_selection``.
+    read_selected_fields: Optional[Callable[[], Optional[Mapping[str, Any]]]] = None
 
 
 @dataclass(frozen=True)
@@ -167,6 +229,7 @@ class TypeAheadSelectionResult:
     readback_matched: bool
     disambiguation: DisambiguationResult
     reason: str
+    identity_verified: bool = False
 
 
 @dataclass(frozen=True)
@@ -180,8 +243,9 @@ class ClinicHooksConfig:
         Callable[[bytes], Union[str, bytes, ModalSnapshot, Mapping[str, Any], None]]
     ] = None
     dismiss_modal_button: Optional[Callable[[str], None]] = None
+    #: Pagination runs only on the step ids named here (after the target
+    #: retry ladder misses), never on other steps.
     pagination_by_step: Mapping[str, PaginationHookConfig] = field(default_factory=dict)
-    default_pagination: Optional[PaginationHookConfig] = None
     typeahead_by_step: Mapping[str, TypeAheadHookConfig] = field(default_factory=dict)
 
 
@@ -240,7 +304,12 @@ def _infer_buttons_from_text(text: str) -> tuple[str, ...]:
 def _ocr_png_bytes(
     png_bytes: bytes,
     ocr_fn: Optional[Callable[[bytes], Any]],
-) -> str:
+) -> Optional[str]:
+    """OCR ``png_bytes``; ``None`` when the frame could not be observed.
+
+    A missing vision extra, a non-callable OCR function, an OCR exception
+    and an empty result are all "could not observe", never "no modal".
+    """
     fn = ocr_fn
     if fn is None:
         try:
@@ -248,16 +317,17 @@ def _ocr_png_bytes(
 
             fn = default_ocr
         except (ImportError, ModuleNotFoundError):
-            return ""
+            return None
     if not callable(fn):
-        return ""
+        return None
     try:
         raw = fn(png_bytes)
-    except (OSError, ValueError, RuntimeError, TypeError):
-        return ""
+    except _OBSERVATION_ERRORS:  # any OCR failure means unobserved
+        return None
+    text: str
     if isinstance(raw, str):
-        return raw
-    if isinstance(raw, Sequence):
+        text = raw
+    elif isinstance(raw, Sequence):
         parts: list[str] = []
         for item in raw:
             if isinstance(item, str):
@@ -266,8 +336,29 @@ def _ocr_png_bytes(
                 parts.append(str(getattr(item, "text")))
             elif isinstance(item, Mapping) and "text" in item:
                 parts.append(str(item["text"]))
-        return " ".join(p for p in parts if p.strip())
-    return str(raw) if raw is not None else ""
+        text = " ".join(p for p in parts if p.strip())
+    else:
+        text = str(raw) if raw is not None else ""
+    return text if text.strip() else None
+
+
+def _has_clinical_vocabulary(snapshot: ModalSnapshot) -> Optional[str]:
+    low = _norm_text(f"{snapshot.title} {snapshot.body} {' '.join(snapshot.buttons)}")
+    for stem in _CLINICAL_VOCABULARY_STEMS:
+        if stem in low:
+            return stem
+    return None
+
+
+def _unobserved_result(reason: str) -> ClinicalModalCheckResult:
+    return ClinicalModalCheckResult(
+        modal_detected=False,
+        should_halt=True,
+        can_dismiss=False,
+        dismiss_button=None,
+        classification=None,
+        reason=reason,
+    )
 
 
 def check_clinical_modal_on_frame(
@@ -284,22 +375,34 @@ def check_clinical_modal_on_frame(
     Clinical safety alerts (allergy, drug interaction, duplicate order, wrong
     patient, unsaved changes, and unknown dialogs) always set ``should_halt=True``
     and ``can_dismiss=False``, even when ``allow_dismiss_benign=True``.
+
+    Only a structured modal snapshot (a :class:`ModalSnapshot`, or a mapping
+    with an explicit ``buttons`` list) can ever be dismissed, and only when no
+    clinical or safety vocabulary appears anywhere in it. Full-frame text or
+    OCR can halt or report no modal, never dismiss: it cannot tell which
+    dialog a button belongs to. A frame whose OCR is unavailable or empty
+    halts (the guard could not observe it).
     """
     pack = policy_pack or runtime_clinical_modal_policy_pack()
     explicit_modal = False
+    structured = False
 
     if isinstance(frame_text_or_png, ModalSnapshot):
         snapshot = frame_text_or_png
         explicit_modal = True
+        structured = True
     elif isinstance(frame_text_or_png, Mapping):
         snap_title = str(frame_text_or_png.get("title") or title)
         snap_body = str(
             frame_text_or_png.get("body") or frame_text_or_png.get("text") or ""
         )
         raw_btns = frame_text_or_png.get("buttons")
+        structured = isinstance(raw_btns, Sequence) and not isinstance(
+            raw_btns, (str, bytes)
+        )
         snap_buttons = (
             tuple(str(b) for b in raw_btns)
-            if isinstance(raw_btns, Sequence) and not isinstance(raw_btns, (str, bytes))
+            if structured and raw_btns is not None
             else tuple(str(b) for b in buttons)
         )
         if not snap_buttons and (snap_title or snap_body):
@@ -315,18 +418,19 @@ def check_clinical_modal_on_frame(
         )
     else:
         if isinstance(frame_text_or_png, bytes):
-            observed_text = _ocr_png_bytes(frame_text_or_png, ocr_fn)
+            ocr_text = _ocr_png_bytes(frame_text_or_png, ocr_fn)
+            if ocr_text is None:
+                return _unobserved_result(
+                    "clinical modal guard could not observe the frame "
+                    "(OCR unavailable, failed or returned no text); refusing"
+                )
+            observed_text = ocr_text
         else:
             observed_text = str(frame_text_or_png)
         cleaned = observed_text.strip()
         if not cleaned and not title.strip():
-            return ClinicalModalCheckResult(
-                modal_detected=False,
-                should_halt=False,
-                can_dismiss=False,
-                dismiss_button=None,
-                classification=None,
-                reason="no modal text observed on frame",
+            return _unobserved_result(
+                "clinical modal guard observed no frame text; refusing"
             )
         inferred_buttons = (
             tuple(str(b) for b in buttons)
@@ -387,13 +491,36 @@ def check_clinical_modal_on_frame(
         and classification.disposition in benign_dispositions
         and classification.recommended_button is not None
     ):
+        refusal: Optional[str] = None
+        clinical_stem = _has_clinical_vocabulary(snapshot)
+        if not structured:
+            refusal = (
+                "benign-looking modal seen only in full-frame text; auto-dismiss "
+                "needs a structured modal snapshot"
+            )
+        elif clinical_stem is not None:
+            refusal = (
+                f"modal contains clinical/safety vocabulary ({clinical_stem!r}); "
+                "never auto-dismissed"
+            )
+        elif classification.recommended_button not in snapshot.buttons:
+            refusal = "recommended button is not one of the modal's own buttons"
+        if refusal is None:
+            return ClinicalModalCheckResult(
+                modal_detected=True,
+                should_halt=False,
+                can_dismiss=True,
+                dismiss_button=classification.recommended_button,
+                classification=classification,
+                reason=classification.reason,
+            )
         return ClinicalModalCheckResult(
             modal_detected=True,
-            should_halt=False,
-            can_dismiss=True,
-            dismiss_button=classification.recommended_button,
+            should_halt=True,
+            can_dismiss=False,
+            dismiss_button=None,
             classification=classification,
-            reason=classification.reason,
+            reason=f"{classification.reason} ({refusal}; halting for operator review)",
         )
 
     return ClinicalModalCheckResult(
@@ -409,25 +536,34 @@ def check_clinical_modal_on_frame(
     )
 
 
+def _row_value(row: Mapping[str, Any], key: str) -> Any:
+    if key in row:
+        return row[key]
+    key_low = key.casefold()
+    for rk, rv in row.items():
+        if str(rk).casefold() == key_low:
+            return rv
+    return None
+
+
 def _row_matches_target(
     row: Mapping[str, Any],
     *,
     target_match: Optional[Mapping[str, Any]],
     target_text: Optional[str],
+    key_fields: Sequence[str],
 ) -> bool:
+    """Exact normalized match on configured key fields only (never substring).
+
+    ``target_match`` requires every named field to equal its expected value.
+    ``target_text`` must equal the value of one of ``key_fields``; other
+    columns are never searched, so a label in a free-text column cannot
+    select a row.
+    """
     if target_match:
         for key, expected in target_match.items():
             exp_norm = _norm_text(expected)
-            if not exp_norm:
-                return False
-            actual = row.get(key)
-            if actual is None:
-                key_low = key.casefold()
-                for rk, rv in row.items():
-                    if str(rk).casefold() == key_low:
-                        actual = rv
-                        break
-            if _norm_text(actual) != exp_norm:
+            if not exp_norm or _norm_text(_row_value(row, key)) != exp_norm:
                 return False
         return True
 
@@ -435,11 +571,7 @@ def _row_matches_target(
         needle = _norm_text(target_text)
         if not needle:
             return False
-        for rv in row.values():
-            hay = _norm_text(rv)
-            if hay == needle or needle in hay:
-                return True
-        return False
+        return any(_norm_text(_row_value(row, key)) == needle for key in key_fields)
 
     return False
 
@@ -450,6 +582,11 @@ def _derive_target_text(
     config: Optional[PaginationHookConfig],
     explicit_target_text: Optional[str],
 ) -> Optional[str]:
+    """The pagination target from explicit configuration or a bound parameter.
+
+    Never from the step's anchor label or literal text: an anchor such as
+    "Open" names a control, not the row to find.
+    """
     if explicit_target_text is not None:
         return explicit_target_text
     if config is not None and config.target_text is not None:
@@ -461,10 +598,6 @@ def _derive_target_text(
     )
     if param_name and params and param_name in params:
         return str(params[param_name])
-    if step.anchor is not None and step.anchor.ocr_text:
-        return step.anchor.ocr_text
-    if step.text:
-        return step.text
     return None
 
 
@@ -585,30 +718,64 @@ def resolve_paginated_target(
 
     matched_row: Optional[dict[str, Any]] = None
     matched_page: Optional[int] = None
+    ambiguous: Optional[str] = None
     want_target = bool(resolved_match or resolved_text)
+    if not want_target and not full_eof_mode:
+        unconfigured = PaginationResult(
+            status=PaginationStatus.RECONCILIATION_REQUIRED,
+            rows=(),
+            pages_visited=0,
+            duplicate_rows_skipped=0,
+            expected_total=None,
+            observed_total=0,
+            page_hashes=(),
+            reason=(
+                "no explicit pagination target (target_match, target_text or "
+                "target_param) configured for this step"
+            ),
+        )
+        return PaginatedTargetResolution(
+            found=False,
+            status=unconfigured.status,
+            matched_row=None,
+            page_index=None,
+            pagination=unconfigured,
+            reason=unconfigured.reason,
+        )
 
     def _guarded_fetch(page_index: int) -> Optional[PageSnapshot]:
-        nonlocal matched_row, matched_page
-        if matched_row is not None:
+        nonlocal matched_row, matched_page, ambiguous
+        if matched_row is not None or ambiguous is not None:
             return None
         snap = fetcher(page_index)
         if snap is None:
             return None
         if want_target:
-            for row in snap.rows:
+            hits = [
+                row
+                for row in snap.rows
                 if _row_matches_target(
                     row,
                     target_match=resolved_match,
                     target_text=resolved_text,
-                ):
-                    matched_row = dict(row)
-                    matched_page = page_index
-                    return PageSnapshot(
-                        rows=snap.rows,
-                        header_text=None,
-                        has_next=False,
-                        page_index=page_index,
-                    )
+                    key_fields=resolved_keys,
+                )
+            ]
+            if len(hits) > 1:
+                ambiguous = (
+                    f"{len(hits)} rows on page {page_index} match the pagination "
+                    "target exactly; refusing an ambiguous row"
+                )
+            elif hits:
+                matched_row = dict(hits[0])
+                matched_page = page_index
+            if hits:
+                return PageSnapshot(
+                    rows=snap.rows,
+                    header_text=None,
+                    has_next=False,
+                    page_index=page_index,
+                )
         return snap
 
     pag_res = paginate_until_eof(
@@ -628,6 +795,16 @@ def resolve_paginated_target(
             page_index=None,
             pagination=pag_res,
             reason=pag_res.reason,
+        )
+
+    if ambiguous is not None:
+        return PaginatedTargetResolution(
+            found=False,
+            status=PaginationStatus.RECONCILIATION_REQUIRED,
+            matched_row=None,
+            page_index=None,
+            pagination=pag_res,
+            reason=ambiguous,
         )
 
     if want_target:
@@ -712,9 +889,17 @@ def select_typeahead_value(
     ] = None,
     select_candidate: Optional[Callable[[TypeAheadCandidate], None]] = None,
     read_value: Optional[Callable[[], Optional[str]]] = None,
+    read_selected_fields: Optional[Callable[[], Optional[Mapping[str, Any]]]] = None,
     focus_point: Optional[tuple[int, int]] = None,
 ) -> TypeAheadSelectionResult:
-    """Type query, disambiguate dropdown options, select canonical item, and check read-back."""
+    """Type query, disambiguate options, select the canonical one, and read back.
+
+    Before the selection is committed the candidate list is re-read and must
+    still yield the same unique candidate. After it, the displayed value must
+    equal the expected label and, when ``secondary_keys`` carry identifying
+    fields (DOB, MRN, ...), a structured read of the selected record must
+    match every one of them. There is no coordinate-click fallback.
+    """
     resolved_primary_key = (
         primary_key
         if primary_key is not None
@@ -757,23 +942,54 @@ def select_typeahead_value(
         or getattr(backend, "read_typeahead_candidates", None)
         or getattr(backend, "typeahead_candidates", None)
     )
+    identity_keys = {k: v for k, v in resolved_secondary.items() if k != "label"}
+    selector = (
+        select_candidate
+        or (config.select_candidate if config is not None else None)
+        or getattr(backend, "select_typeahead_candidate", None)
+    )
+    fields_reader = (
+        read_selected_fields
+        or (config.read_selected_fields if config is not None else None)
+        or getattr(backend, "read_typeahead_selection", None)
+    )
+    pre_input_refusal: Optional[str] = None
+    pre_input_status = DisambiguationStatus.HALT_NO_MATCH
     if not callable(candidate_provider):
-        no_provider = DisambiguationResult(
-            status=DisambiguationStatus.HALT_TIMEOUT,
+        pre_input_refusal = (
+            "no typeahead candidate provider configured on backend or hook"
+        )
+        pre_input_status = DisambiguationStatus.HALT_TIMEOUT
+    elif not callable(selector):
+        # No coordinate-click fallback: a stored x/y can land on a different
+        # same-name row once the list re-renders.
+        pre_input_refusal = (
+            "no typeahead selection handler available on backend or hook"
+        )
+    elif identity_keys and not callable(fields_reader):
+        pre_input_refusal = (
+            "typeahead selection carries identifying keys "
+            f"{sorted(identity_keys)} but no structured read-back of the "
+            "selected record is available; refusing"
+        )
+    if pre_input_refusal is not None:
+        refused = DisambiguationResult(
+            status=pre_input_status,
             selected=None,
             matched_candidates=(),
             attempts=0,
-            reason="no typeahead candidate provider configured on backend or hook",
+            reason=pre_input_refusal,
         )
         return TypeAheadSelectionResult(
             ok=False,
-            status=no_provider.status,
+            status=refused.status,
             selected=None,
             readback_value=None,
             readback_matched=False,
-            disambiguation=no_provider,
-            reason=no_provider.reason,
+            disambiguation=refused,
+            reason=pre_input_refusal,
         )
+    assert callable(candidate_provider) and callable(selector)
 
     if focus_point is not None and callable(getattr(backend, "click", None)):
         backend.click(int(focus_point[0]), int(focus_point[1]))
@@ -824,29 +1040,44 @@ def select_typeahead_value(
         )
 
     selected = disambiguation.selected
-    selector = (
-        select_candidate
-        or (config.select_candidate if config is not None else None)
-        or getattr(backend, "select_typeahead_candidate", None)
-    )
-    if callable(selector):
-        selector(selected)
-    elif (
-        "x" in selected.fields
-        and "y" in selected.fields
-        and callable(getattr(backend, "click", None))
-    ):
-        backend.click(int(selected.fields["x"]), int(selected.fields["y"]))
-    else:
+
+    def halt(
+        reason: str,
+        *,
+        readback: Optional[str] = None,
+        status: DisambiguationStatus = DisambiguationStatus.HALT_NO_MATCH,
+    ) -> TypeAheadSelectionResult:
         return TypeAheadSelectionResult(
             ok=False,
-            status=DisambiguationStatus.HALT_NO_MATCH,
+            status=status,
             selected=selected,
-            readback_value=None,
+            readback_value=readback,
             readback_matched=False,
             disambiguation=disambiguation,
-            reason="no typeahead selection handler available on backend or hook",
+            reason=reason,
         )
+
+    # Re-read the list immediately before committing: the candidate must
+    # still be the unique match and unchanged (fields, id and position).
+    try:
+        fresh = _fetch_candidates_now(candidate_provider)
+    except _OBSERVATION_ERRORS:  # an unreadable list is not the same list
+        return halt("typeahead candidates could not be re-read before selection")
+    recheck = disambiguate_candidates(
+        fresh,
+        primary_key=resolved_primary_key,
+        primary_value=value,
+        secondary_keys=resolved_secondary,
+    )
+    if recheck.status is not DisambiguationStatus.SELECTED or recheck.selected != (
+        selected
+    ):
+        return halt(
+            "typeahead candidates changed between disambiguation and selection "
+            f"({recheck.reason}); refusing"
+        )
+
+    selector(selected)
 
     reader = (
         read_value
@@ -864,30 +1095,43 @@ def select_typeahead_value(
 
     expected_text = resolved_expected_readback or selected.label
     if observed is None:
-        return TypeAheadSelectionResult(
-            ok=False,
+        return halt(
+            "typeahead read-back value was unavailable after selection",
             status=disambiguation.status,
-            selected=selected,
-            readback_value=None,
-            readback_matched=False,
-            disambiguation=disambiguation,
-            reason="typeahead read-back value was unavailable after selection",
         )
 
-    matched = _norm_text(observed) == _norm_text(expected_text)
-    if not matched:
-        return TypeAheadSelectionResult(
-            ok=False,
+    if _norm_text(observed) != _norm_text(expected_text):
+        return halt(
+            f"typeahead read-back mismatch on step '{step.id}': "
+            f"expected {expected_text!r}, observed {observed!r}",
+            readback=observed,
             status=disambiguation.status,
-            selected=selected,
-            readback_value=observed,
-            readback_matched=False,
-            disambiguation=disambiguation,
-            reason=(
-                f"typeahead read-back mismatch on step '{step.id}': "
-                f"expected {expected_text!r}, observed {observed!r}"
-            ),
         )
+
+    if identity_keys:
+        assert callable(fields_reader)
+        raw_fields = fields_reader()
+        if not isinstance(raw_fields, Mapping):
+            return halt(
+                "typeahead selected-record read-back was unavailable after "
+                "selection; refusing",
+                readback=observed,
+                status=disambiguation.status,
+            )
+        committed = disambiguate_candidates(
+            [TypeAheadCandidate(label=observed, fields=dict(raw_fields))],
+            primary_key=resolved_primary_key,
+            primary_value=value,
+            secondary_keys=identity_keys,
+        )
+        if committed.status is not DisambiguationStatus.SELECTED:
+            return halt(
+                f"typeahead selected record on step '{step.id}' does not carry "
+                f"the expected identifying keys {sorted(identity_keys)} "
+                f"({committed.reason}); wrong record selected",
+                readback=observed,
+                status=disambiguation.status,
+            )
 
     return TypeAheadSelectionResult(
         ok=True,
@@ -896,8 +1140,31 @@ def select_typeahead_value(
         readback_value=observed,
         readback_matched=True,
         disambiguation=disambiguation,
-        reason="selected canonical typeahead option and read-back matched",
+        reason="selected canonical typeahead option; read-back and identifying keys matched",
+        identity_verified=bool(identity_keys),
     )
+
+
+def _fetch_candidates_now(
+    provider: Callable[
+        [], Sequence[TypeAheadCandidate] | Awaitable[Sequence[TypeAheadCandidate]]
+    ],
+) -> list[TypeAheadCandidate]:
+    raw = provider()
+    if inspect.isawaitable(raw):
+        awaitable = raw
+
+        async def _await() -> Sequence[TypeAheadCandidate]:
+            return await awaitable
+
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            raw = asyncio.run(_await())
+        else:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                raw = pool.submit(asyncio.run, _await()).result()
+    return list(raw)
 
 
 # ---------------------------------------------------------------------------
@@ -912,72 +1179,111 @@ def _get_clinic_hooks(replayer: Any) -> Optional[ClinicHooksConfig]:
     return None
 
 
+def _observe_modal(
+    replayer: Any,
+    hooks: ClinicHooksConfig,
+    frame_png: bytes,
+) -> tuple[bool, Union[str, bytes, ModalSnapshot, Mapping[str, Any], None]]:
+    """Read the current modal: ``(observed, payload)``.
+
+    A structured reader (``hooks.modal_reader`` or ``backend.read_modal``)
+    returning ``None`` is an observation that no modal is open. A reader that
+    raises is unobserved. Without a reader the full frame goes to OCR.
+    """
+    reader: Optional[Callable[[], Any]] = None
+    if callable(hooks.modal_reader):
+        modal_reader = hooks.modal_reader
+
+        def reader() -> Any:
+            return modal_reader(frame_png)
+
+    else:
+        backend_reader = getattr(replayer.backend, "read_modal", None)
+        if callable(backend_reader):
+            reader = backend_reader
+    if reader is None:
+        return True, frame_png
+    try:
+        return True, reader()
+    except _OBSERVATION_ERRORS:  # an unreadable modal is unobserved
+        return False, None
+
+
 def run_clinical_modal_guard(
     replayer: Any,
     step: Step,
     before_png: bytes,
     result: StepResult,
 ) -> tuple[bytes, Optional[str]]:
-    """Pre-step clinical modal check invoked by Replayer before acting."""
+    """Pre-step clinical modal check invoked by Replayer before acting.
+
+    Fails closed: when the guard is enabled and the frame or modal cannot be
+    observed, the step is refused. After each benign dismissal the guard
+    re-observes (at most :data:`MAX_MODAL_DISMISSALS` times), so a dialog
+    stacked behind a dismissed one is classified before the action.
+    """
     hooks = _get_clinic_hooks(replayer)
     if hooks is None or not (
         hooks.check_clinical_modals or hooks.clinical_modal_policy is not None
     ):
         return before_png, None
 
-    payload: Union[str, bytes, ModalSnapshot, Mapping[str, Any], None] = None
-    if callable(hooks.modal_reader):
-        payload = hooks.modal_reader(before_png)
-    else:
-        backend_reader = getattr(replayer.backend, "read_modal", None)
-        if callable(backend_reader):
-            payload = backend_reader()
-        else:
-            payload = before_png
-
-    if payload is None:
-        return before_png, None
-
-    vision_ocr = getattr(getattr(replayer, "vision", None), "ocr", None)
-    modal_outcome = check_clinical_modal_on_frame(
-        payload,
-        allow_dismiss_benign=hooks.allow_dismiss_benign_modals,
-        policy_pack=hooks.clinical_modal_policy,
-        ocr_fn=vision_ocr if callable(vision_ocr) else None,
-    )
-    replayer._last_clinical_modal_check = modal_outcome
-
-    if modal_outcome.should_halt:
+    def halt(message: str) -> tuple[bytes, Optional[str]]:
         result.safety_halt = True
         result.failure_category = "safety_halt"
-        cat = (
-            modal_outcome.classification.category.value
-            if modal_outcome.classification is not None
-            else "unknown"
-        )
-        return (
-            before_png,
-            f"Clinical modal guard halted step '{step.id}' ({cat}): "
-            f"{modal_outcome.reason}",
-        )
+        return before_png, message
 
-    if modal_outcome.can_dismiss and modal_outcome.dismiss_button is not None:
+    vision_ocr = getattr(getattr(replayer, "vision", None), "ocr", None)
+    frame = before_png
+    dismissals = 0
+    while True:
+        observed, payload = _observe_modal(replayer, hooks, frame)
+        if not observed:
+            return halt(
+                f"Clinical modal guard could not observe the modal state before "
+                f"step '{step.id}'; refusing"
+            )
+        if payload is None:
+            return frame, None
+
+        modal_outcome = check_clinical_modal_on_frame(
+            payload,
+            allow_dismiss_benign=hooks.allow_dismiss_benign_modals,
+            policy_pack=hooks.clinical_modal_policy,
+            ocr_fn=vision_ocr if callable(vision_ocr) else None,
+        )
+        replayer._last_clinical_modal_check = modal_outcome
+
+        if modal_outcome.should_halt:
+            cat = (
+                modal_outcome.classification.category.value
+                if modal_outcome.classification is not None
+                else "unobserved"
+            )
+            return halt(
+                f"Clinical modal guard halted step '{step.id}' ({cat}): "
+                f"{modal_outcome.reason}"
+            )
+
+        if not (modal_outcome.can_dismiss and modal_outcome.dismiss_button):
+            return frame, None
+
+        if dismissals >= MAX_MODAL_DISMISSALS:
+            return halt(
+                f"Clinical modal guard halted step '{step.id}': a modal is still "
+                f"open after {dismissals} dismissal(s)"
+            )
         dismisser = hooks.dismiss_modal_button or getattr(
             replayer.backend, "dismiss_modal", None
         )
         if not callable(dismisser):
-            result.safety_halt = True
-            result.failure_category = "safety_halt"
-            return (
-                before_png,
+            return halt(
                 f"Clinical modal guard cannot dismiss benign modal on step "
-                f"'{step.id}' (no dismiss_modal handler configured)",
+                f"'{step.id}' (no dismiss_modal handler configured)"
             )
         dismisser(modal_outcome.dismiss_button)
-        fresh = replayer.backend.screenshot()
-        return fresh, None
-
-    return before_png, None
+        dismissals += 1
+        frame = replayer.backend.screenshot()
 
 
 def try_paginated_resolve(
@@ -991,11 +1297,15 @@ def try_paginated_resolve(
     result: StepResult,
     prior_error: Optional[str],
 ) -> tuple[Optional[Resolution], Optional[Region], bytes, Optional[str]]:
-    """Traverse paginated pages when a step's target is off-page."""
+    """Traverse paginated pages when a configured step's target is off-page.
+
+    Runs only for step ids in ``pagination_by_step``; the Replayer calls it
+    after its target retry ladder has missed.
+    """
     hooks = _get_clinic_hooks(replayer)
     if hooks is None:
         return None, None, before_png, prior_error
-    cfg = hooks.pagination_by_step.get(step.id) or hooks.default_pagination
+    cfg = hooks.pagination_by_step.get(step.id)
     if cfg is None:
         return None, None, before_png, prior_error
 
@@ -1024,14 +1334,63 @@ def try_paginated_resolve(
     return resolution, matched_region, fresh_png, err
 
 
-def handles_step_action(replayer: Any, step: Step) -> bool:
+def typeahead_owns_step(replayer: Any, step: Step, workflow: Workflow) -> bool:
+    """Whether the typeahead hook delivers ``step``.
+
+    Only a ``SELECT_OPTION`` step listed in ``typeahead_by_step`` that is
+    neither consequential nor identity-armed. A configured step that fails
+    these conditions runs the Replayer's own guarded selection path. Owning
+    a step never waives its selection contract: the Replayer evaluates the
+    step's own contract first (see ``_selection_contract_error``) and the
+    hook adds :func:`typeahead_contract_error` on top.
+    """
+    hooks = _get_clinic_hooks(replayer)
+    if hooks is None or step.id not in hooks.typeahead_by_step:
+        return False
+    if step.action is not ActionKind.SELECT_OPTION or step.identity_armed:
+        return False
+    return not replayer._step_is_consequential(step, workflow)
+
+
+def typeahead_contract_error(
+    replayer: Any, step: Step, workflow: Workflow
+) -> Optional[str]:
+    """Fail-closed refusal for a typeahead-owned step before any input.
+
+    Applies in addition to the step's own selection contract. The hook's
+    evidence is disambiguation plus structured read-back; it carries no typed
+    delivery receipt, so it refuses under production qualification guards,
+    qualification observers and fault drills, and on remote actuation
+    backends, exactly as an untyped dropdown choice does.
+    """
+    hooks = _get_clinic_hooks(replayer)
+    if hooks is None or step.id not in hooks.typeahead_by_step:
+        return None
+    cfg = hooks.typeahead_by_step[step.id]
+    if (
+        replayer._typed_remote_receipt_required()
+        or getattr(replayer, "production_qualification_guard", None) is not None
+        or getattr(replayer, "qualification_environment_observer", None) is not None
+        or getattr(replayer, "qualification_fault_driver", None) is not None
+        or isinstance(replayer.backend, RemoteActuationBackend)
+    ):
+        return (
+            f"Step '{step.id}' selects a typeahead option without a typed "
+            "delivery receipt; refusing before input"
+        )
+    if not cfg.secondary_keys and not cfg.expected_readback:
+        return (
+            f"Step '{step.id}' typeahead hook has no secondary keys to "
+            "disambiguate candidates; refusing before input"
+        )
+    return None
+
+
+def handles_step_action(replayer: Any, step: Step, workflow: Workflow) -> bool:
     """Return True when clinic_hooks owns execution for ``step``."""
     if step.action is ActionKind.PAGINATE_UNTIL_EOF:
         return True
-    hooks = _get_clinic_hooks(replayer)
-    if hooks is None:
-        return False
-    return step.id in hooks.typeahead_by_step
+    return typeahead_owns_step(replayer, step, workflow)
 
 
 def act_clinic_step(
@@ -1040,16 +1399,18 @@ def act_clinic_step(
     resolution: Optional[Resolution],
     params: Mapping[str, RuntimeParamScalar],
     result: StepResult,
+    workflow: Workflow,
 ) -> Optional[str]:
-    """Execute a PAGINATE_UNTIL_EOF or typeahead-configured step on Replayer."""
+    """Execute a PAGINATE_UNTIL_EOF or typeahead-owned step on Replayer."""
     hooks = _get_clinic_hooks(replayer)
 
+    def halt(message: str) -> str:
+        result.safety_halt = True
+        result.failure_category = "safety_halt"
+        return message
+
     if step.action is ActionKind.PAGINATE_UNTIL_EOF:
-        cfg = (
-            hooks.pagination_by_step.get(step.id) or hooks.default_pagination
-            if hooks is not None
-            else None
-        )
+        cfg = hooks.pagination_by_step.get(step.id) if hooks is not None else None
         pag = resolve_paginated_target(
             replayer.backend,
             step,
@@ -1058,47 +1419,51 @@ def act_clinic_step(
         )
         replayer._last_pagination_resolution = pag
         if not pag.found:
-            result.safety_halt = True
-            result.failure_category = "safety_halt"
-            return (
+            return halt(
                 f"Pagination step '{step.id}' halted ({pag.status.value}): {pag.reason}"
             )
         return None
 
-    if hooks is not None and step.id in hooks.typeahead_by_step:
-        ta_cfg = hooks.typeahead_by_step[step.id]
-        if step.param is not None and step.param in params:
-            raw_val = str(params[step.param])
-        elif step.text is not None:
-            raw_val = step.text
-        elif ta_cfg.query_value is not None:
-            raw_val = ta_cfg.query_value
-        else:
-            result.safety_halt = True
-            result.failure_category = "safety_halt"
-            return f"Typeahead step '{step.id}' has no query value or parameter"
+    if hooks is None or not typeahead_owns_step(replayer, step, workflow):
+        return halt(f"Step '{step.id}' has no active clinic hook handler")
 
-        focus_pt = (
-            (int(resolution.point[0]), int(resolution.point[1]))
-            if resolution is not None
-            else None
-        )
-        ta_out = select_typeahead_value(
+    contract_error = replayer._selection_contract_error(step, workflow)
+    if contract_error is not None:
+        return halt(contract_error)
+    ta_cfg = hooks.typeahead_by_step[step.id]
+    if step.param is not None and step.param in params:
+        raw_val = str(params[step.param])
+    elif step.text is not None:
+        raw_val = step.text
+    elif ta_cfg.query_value is not None:
+        raw_val = ta_cfg.query_value
+    else:
+        return halt(f"Typeahead step '{step.id}' has no query value or parameter")
+
+    refusal = replayer._delivery_authorization_refusal(workflow, params, step, result)
+    if refusal is not None:
+        return refusal
+    replayer._require_qualification_environment_current()
+    focus_pt = (
+        (int(resolution.point[0]), int(resolution.point[1]))
+        if resolution is not None
+        else None
+    )
+    ta_out = replayer._deliver_backend_call(
+        result,
+        lambda: select_typeahead_value(
             replayer.backend,
             step,
             raw_val,
             config=ta_cfg,
             focus_point=focus_pt,
+        ),
+    )
+    replayer._last_typeahead_selection = ta_out
+    result.input_verified = ta_out.ok
+    if not ta_out.ok:
+        return halt(
+            f"Typeahead step '{step.id}' halted ({ta_out.status.value}): "
+            f"{ta_out.reason}"
         )
-        replayer._last_typeahead_selection = ta_out
-        result.input_verified = ta_out.readback_matched
-        if not ta_out.ok:
-            result.safety_halt = True
-            result.failure_category = "safety_halt"
-            return (
-                f"Typeahead step '{step.id}' halted ({ta_out.status.value}): "
-                f"{ta_out.reason}"
-            )
-        return None
-
-    return f"Step '{step.id}' has no active clinic hook handler"
+    return None

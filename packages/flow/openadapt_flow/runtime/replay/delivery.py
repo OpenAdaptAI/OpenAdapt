@@ -180,8 +180,16 @@ class ConsequentialDelivery(_Base):
 
         if step.action is not ActionKind.SELECT_OPTION:
             return None
-        if _clinic_hooks.handles_step_action(self, step):
-            return None
+        error = self._exact_selection_contract_error(step, workflow)
+        if error is None and _clinic_hooks.typeahead_owns_step(self, step, workflow):
+            error = _clinic_hooks.typeahead_contract_error(self, step, workflow)
+        return error
+
+    def _exact_selection_contract_error(
+        self, step: Step, workflow: Workflow
+    ) -> Optional[str]:
+        """The step's own choice, native or remote selection contract."""
+
         if step.choice is not None:
             if (
                 self._typed_remote_receipt_required()

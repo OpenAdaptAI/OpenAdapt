@@ -77,7 +77,7 @@ from openadapt_flow.ir import (
 from openadapt_flow.local_trust import (
     DEFAULT_LOCAL_QUALIFICATION_FILENAME,
     LOCAL_QUALIFICATION_SCHEMA,  # noqa: F401
-    load_local_trust_root,
+    configured_trust_dir,
     sign_local_qualification_certificate,  # noqa: F401
     verify_local_qualification_certificate,
 )
@@ -1565,53 +1565,38 @@ def _gate_local_qualification(
 ) -> GateResult:
     """Gate 9: validate customer trust root and local qualification certificate.
 
-    Enforces ``openadapt.trust-key/v1`` trust root integrity and signed
-    ``openadapt.local-qualification/v1`` certificates whenever a certificate is
-    supplied or present in the bundle directory, or when local qualification is
-    explicitly required.
+    Enforcement is decided by configuration, never by files inside the
+    mutable bundle: a trust root (``trust_dir`` or ``$OPENADAPT_TRUST_DIR``)
+    or ``require_local_qualification`` makes a signed
+    ``openadapt.local-qualification/v1`` certificate bound to this sealed
+    bundle mandatory, so deleting ``local_qualification.json`` refuses the
+    run. A certificate found without that configuration is still verified
+    (and so refused without a trust root); its presence can only refuse.
     """
+    effective_trust = configured_trust_dir(trust_dir)
+    enforced = require_local_qualification or effective_trust is not None
     cert_source: Optional[Path | str | Mapping[str, Any]] = local_qualification_cert
     if cert_source is None:
         default_cert_path = bundle / DEFAULT_LOCAL_QUALIFICATION_FILENAME
         if default_cert_path.is_file():
             cert_source = default_cert_path
 
-    if (
-        profile_contract is not None
-        and not profile_contract.production
-        and cert_source is None
-        and not require_local_qualification
-        and trust_dir is None
-    ):
-        return _not_required(
-            GATE_LOCAL_QUALIFICATION,
-            "not required by the Demo profile",
+    if cert_source is None and not enforced:
+        reason = (
+            "not required by the Demo profile"
+            if profile_contract is not None and not profile_contract.production
+            else "no local trust root or local qualification requirement configured"
         )
-
-    if cert_source is None and not require_local_qualification:
-        if trust_dir is not None:
-            trust_root, trust_err = load_local_trust_root(trust_dir, bundle_dir=bundle)
-            if trust_err is not None or trust_root is None:
-                return _result(
-                    GATE_LOCAL_QUALIFICATION,
-                    False,
-                    f"local trust root invalid: {trust_err}",
-                )
-            return _result(
-                GATE_LOCAL_QUALIFICATION,
-                True,
-                f"local trust root valid ({trust_root.key_id}); no local qualification certificate present",
-            )
-        return _not_required(
-            GATE_LOCAL_QUALIFICATION,
-            "no local qualification certificate configured or present",
-        )
+        return _not_required(GATE_LOCAL_QUALIFICATION, reason)
 
     if cert_source is None:
+        source = "trust root configured" if effective_trust else "required"
         return _result(
             GATE_LOCAL_QUALIFICATION,
             False,
-            "local qualification certificate is required but missing",
+            f"local qualification certificate missing ({source}); a signed "
+            f"{DEFAULT_LOCAL_QUALIFICATION_FILENAME} bound to this sealed "
+            "bundle is mandatory",
         )
 
     bundle_digest = (
@@ -1619,7 +1604,7 @@ def _gate_local_qualification(
     )
     status = verify_local_qualification_certificate(
         cert_source,
-        trust_dir=trust_dir,
+        trust_dir=effective_trust,
         workflow_name=workflow.name,
         bundle_dir=bundle,
         bundle_content_digest=bundle_digest,

@@ -12,6 +12,7 @@ import base64
 import binascii
 import hashlib
 import json
+import math
 import os
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -31,17 +32,26 @@ TRUST_METADATA_FILENAME = "trust.json"
 TRUST_PUBLIC_KEY_FILENAME = "ed25519.pub.pem"
 TRUST_PRIVATE_KEY_FILENAME = "ed25519.key.pem"
 DEFAULT_LOCAL_QUALIFICATION_FILENAME = "local_qualification.json"
+TRUST_DIR_ENV = "OPENADAPT_TRUST_DIR"
+
+#: How far a certificate's ``generated_at`` may sit ahead of the verifier clock.
+MAX_CLOCK_SKEW_SECONDS = 300
+#: Upper bound on a certificate lifetime given as ``valid_for_seconds``.
+MAX_VALID_FOR_SECONDS = 86400 * 366 * 10
 
 __all__ = [
     "DEFAULT_LOCAL_QUALIFICATION_FILENAME",
     "LOCAL_QUALIFICATION_SCHEMA",
     "LocalQualificationCertStatus",
     "LocalTrustRoot",
+    "MAX_CLOCK_SKEW_SECONDS",
+    "TRUST_DIR_ENV",
     "TRUST_METADATA_FILENAME",
     "TRUST_METADATA_SCHEMA",
     "TRUST_PRIVATE_KEY_FILENAME",
     "TRUST_PUBLIC_KEY_FILENAME",
     "canonical_json_bytes",
+    "configured_trust_dir",
     "load_local_trust_root",
     "sign_local_qualification_certificate",
     "verify_local_qualification_certificate",
@@ -108,6 +118,22 @@ def _parse_utc_timestamp(raw: Any) -> Optional[datetime]:
     if parsed.tzinfo is None:
         return None
     return parsed.astimezone(timezone.utc)
+
+
+def configured_trust_dir(
+    trust_dir: Optional[Path | str] = None,
+) -> Optional[Path | str]:
+    """Return the explicit ``trust_dir``, else ``$OPENADAPT_TRUST_DIR``, else None.
+
+    A configured trust root, by either route, makes a local qualification
+    certificate mandatory at the run gate.
+    """
+    if trust_dir is not None and str(trust_dir).strip():
+        return trust_dir
+    env_trust = os.environ.get(TRUST_DIR_ENV)
+    if env_trust and env_trust.strip():
+        return env_trust
+    return None
 
 
 def load_local_trust_root(
@@ -199,7 +225,16 @@ def sign_local_qualification_certificate(
     valid_for_seconds: int = 86400 * 30,
     now: Optional[datetime] = None,
 ) -> dict[str, Any]:
-    """Attach workflow binding, expiry, digest, and Ed25519 signature to a local qualification cert."""
+    """Attach bundle binding, expiry and an Ed25519 signature to a local qualification cert.
+
+    ``bundle_content_digest`` (the sealed manifest's content digest) is
+    required: a certificate that does not name the exact bundle content it
+    qualified can never be verified.
+    """
+    if not isinstance(bundle_content_digest, str) or not bundle_content_digest:
+        raise ValueError(
+            "bundle_content_digest (the sealed manifest content digest) is required"
+        )
     signing_key = private_key
     if signing_key is None:
         if trust_dir is None:
@@ -223,8 +258,7 @@ def sign_local_qualification_certificate(
     unsigned.setdefault("schema", LOCAL_QUALIFICATION_SCHEMA)
     if workflow_name is not None:
         unsigned["workflow_name"] = workflow_name
-    if bundle_content_digest is not None:
-        unsigned["bundle_content_digest"] = bundle_content_digest
+    unsigned["bundle_content_digest"] = bundle_content_digest
     if not unsigned.get("generated_at"):
         unsigned["generated_at"] = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
     if expires_at is not None:
@@ -291,8 +325,18 @@ def _resolve_cert_expiry(
         and isinstance(raw_ttl, (int, float))
         and not isinstance(raw_ttl, bool)
     ):
-        if raw_ttl <= 0:
-            return None, None, "certificate ttl/valid_for_seconds must be positive"
+        if not math.isfinite(raw_ttl) or raw_ttl <= 0:
+            return (
+                None,
+                None,
+                "certificate ttl/valid_for_seconds must be a finite positive number",
+            )
+        if raw_ttl > MAX_VALID_FOR_SECONDS:
+            return (
+                None,
+                None,
+                "certificate ttl/valid_for_seconds exceeds the maximum lifetime",
+            )
         parsed_gen = _parse_utc_timestamp(raw_gen)
         if parsed_gen is None:
             return (
@@ -300,7 +344,10 @@ def _resolve_cert_expiry(
                 None,
                 "certificate generated_at is not a valid timezone-aware ISO-8601 timestamp",
             )
-        computed = parsed_gen + timedelta(seconds=float(raw_ttl))
+        try:
+            computed = parsed_gen + timedelta(seconds=float(raw_ttl))
+        except (OverflowError, ValueError, TypeError):
+            return None, None, "certificate ttl/valid_for_seconds is out of range"
         return computed, computed.strftime("%Y-%m-%dT%H:%M:%SZ"), None
 
     return None, None, "certificate is missing required expires_at timestamp"
@@ -317,14 +364,40 @@ def verify_local_qualification_certificate(
 ) -> LocalQualificationCertStatus:
     """Validate an ``openadapt.local-qualification/v1`` certificate against a trust root.
 
-    Checks schema, qualified status, workflow and digest match, expiry,
-    trust-root key binding, payload SHA-256 digest, and Ed25519 signature.
+    Checks schema, qualified status, the ``checks`` list, the exact sealed
+    bundle content digest (and workflow name when the certificate names one),
+    issue time and expiry, trust-root key binding, payload SHA-256 digest, and
+    the Ed25519 signature. A malformed certificate is refused, never raised.
     """
-    resolved_trust_dir: Optional[Path | str] = trust_dir
-    if resolved_trust_dir is None:
-        env_trust = os.environ.get("OPENADAPT_TRUST_DIR")
-        if env_trust:
-            resolved_trust_dir = env_trust
+    try:
+        return _verify_local_qualification_certificate(
+            cert_source,
+            trust_dir=trust_dir,
+            workflow_name=workflow_name,
+            bundle_dir=bundle_dir,
+            bundle_content_digest=bundle_content_digest,
+            now=now,
+        )
+    except (OverflowError, ValueError, TypeError) as exc:
+        return LocalQualificationCertStatus(
+            admitted=False,
+            detail=(
+                "malformed local qualification certificate "
+                f"({type(exc).__name__}); refusing"
+            ),
+        )
+
+
+def _verify_local_qualification_certificate(
+    cert_source: Path | str | Mapping[str, Any],
+    *,
+    trust_dir: Optional[Path | str],
+    workflow_name: str,
+    bundle_dir: Path | str,
+    bundle_content_digest: Optional[str],
+    now: Optional[datetime],
+) -> LocalQualificationCertStatus:
+    resolved_trust_dir = configured_trust_dir(trust_dir)
     if resolved_trust_dir is None:
         return LocalQualificationCertStatus(
             admitted=False,
@@ -340,91 +413,57 @@ def verify_local_qualification_certificate(
             detail=f"trust root invalid: {trust_err}",
         )
 
-    cert, load_err = _load_cert_document(cert_source)
-    if load_err is not None or cert is None:
+    def refuse(detail: str) -> LocalQualificationCertStatus:
         return LocalQualificationCertStatus(
-            admitted=False,
-            detail=load_err or "could not load local qualification certificate",
-            key_id=trust_root.key_id,
+            admitted=False, detail=detail, key_id=trust_root.key_id
         )
 
+    cert, load_err = _load_cert_document(cert_source)
+    if load_err is not None or cert is None:
+        return refuse(load_err or "could not load local qualification certificate")
+
     if cert.get("schema") != LOCAL_QUALIFICATION_SCHEMA:
-        return LocalQualificationCertStatus(
-            admitted=False,
-            detail=(
-                f"unsupported local qualification schema {cert.get('schema')!r}; "
-                f"expected {LOCAL_QUALIFICATION_SCHEMA!r}"
-            ),
-            key_id=trust_root.key_id,
+        return refuse(
+            f"unsupported local qualification schema {cert.get('schema')!r}; "
+            f"expected {LOCAL_QUALIFICATION_SCHEMA!r}"
         )
 
     if cert.get("qualified") is not True:
-        return LocalQualificationCertStatus(
-            admitted=False,
-            detail="local qualification certificate reports qualified=False",
-            key_id=trust_root.key_id,
-        )
+        return refuse("local qualification certificate reports qualified=False")
 
     raw_items = cert.get("checks")
-    if isinstance(raw_items, list):
-        for entry in raw_items:
-            if not isinstance(entry, dict) or entry.get("passed") is not True:
-                item_name = (
-                    entry.get("name") if isinstance(entry, dict) else "<invalid>"
-                )
-                return LocalQualificationCertStatus(
-                    admitted=False,
-                    detail=f"local qualification certificate contains failed item {item_name!r}",
-                    key_id=trust_root.key_id,
-                )
+    if not isinstance(raw_items, list):
+        return refuse("local qualification certificate 'checks' must be a list")
+    for entry in raw_items:
+        if not isinstance(entry, dict) or entry.get("passed") is not True:
+            item_name = entry.get("name") if isinstance(entry, dict) else "<invalid>"
+            return refuse(
+                f"local qualification certificate contains failed item {item_name!r}"
+            )
 
-    cert_workflow = cert.get("workflow_name")
-    cert_digest = cert.get("bundle_content_digest") or cert.get("content_digest")
-    cert_target = cert.get("target")
-
-    if cert_workflow is not None and cert_workflow != workflow_name:
-        return LocalQualificationCertStatus(
-            admitted=False,
-            detail=(
-                f"certificate workflow_name {cert_workflow!r} does not match "
-                f"workflow {workflow_name!r}"
-            ),
-            key_id=trust_root.key_id,
+    if not bundle_content_digest:
+        return refuse(
+            "workflow has no sealed manifest content digest; a local "
+            "qualification certificate can only admit a sealed bundle"
+        )
+    cert_digest = cert.get("bundle_content_digest")
+    if not isinstance(cert_digest, str) or not cert_digest:
+        return refuse(
+            "certificate does not bind a bundle_content_digest; it cannot "
+            "admit any bundle"
+        )
+    if cert_digest != bundle_content_digest:
+        return refuse(
+            f"certificate bundle digest {cert_digest[:16]}... does not match "
+            f"workflow digest {bundle_content_digest[:16]}..."
         )
 
-    if cert_digest is not None:
-        if not bundle_content_digest:
-            return LocalQualificationCertStatus(
-                admitted=False,
-                detail="certificate binds a bundle_content_digest, but workflow has no sealed manifest digest",
-                key_id=trust_root.key_id,
-            )
-        if str(cert_digest) != bundle_content_digest:
-            return LocalQualificationCertStatus(
-                admitted=False,
-                detail=(
-                    f"certificate bundle digest {str(cert_digest)[:16]}... does not match "
-                    f"workflow digest {bundle_content_digest[:16]}..."
-                ),
-                key_id=trust_root.key_id,
-            )
-
-    if cert_workflow is None and cert_digest is None:
-        bundle_path = Path(bundle_dir).expanduser().resolve(strict=False)
-        target_matches = False
-        if isinstance(cert_target, str) and cert_target.strip():
-            target_path = Path(cert_target).expanduser().resolve(strict=False)
-            target_matches = (
-                target_path == bundle_path
-                or target_path.name == bundle_path.name
-                or cert_target.strip() == workflow_name
-            )
-        if not target_matches:
-            return LocalQualificationCertStatus(
-                admitted=False,
-                detail="certificate does not bind workflow_name, bundle_content_digest, or matching target",
-                key_id=trust_root.key_id,
-            )
+    cert_workflow = cert.get("workflow_name")
+    if cert_workflow is not None and cert_workflow != workflow_name:
+        return refuse(
+            f"certificate workflow_name {cert_workflow!r} does not match "
+            f"workflow {workflow_name!r}"
+        )
 
     now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     if cert.get("generated_at") is not None:
@@ -443,6 +482,17 @@ def verify_local_qualification_certificate(
         return LocalQualificationCertStatus(
             admitted=False,
             detail=exp_err or "certificate expiry is invalid",
+            key_id=trust_root.key_id,
+        )
+    if generated_dt is not None and generated_dt > now_utc + timedelta(
+        seconds=MAX_CLOCK_SKEW_SECONDS
+    ):
+        return LocalQualificationCertStatus(
+            admitted=False,
+            detail=(
+                "certificate generated_at lies in the future beyond the "
+                f"{MAX_CLOCK_SKEW_SECONDS}s clock skew allowance"
+            ),
             key_id=trust_root.key_id,
         )
     if generated_dt is not None and expires_dt <= generated_dt:
