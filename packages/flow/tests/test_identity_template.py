@@ -334,6 +334,14 @@ def test_clipped_static_ui_placeholder_allows_label_prefix_not_patient_id() -> N
             "Name: Middle Name First Name Last Name Name Suffix",
             "Name: Middle Ne First Name Last Name Name Sufi",
         ),
+        (
+            "Name: First Name Middle Na Last Name Name Sufi",
+            "Name: Middle Ne First Name Last Name",
+        ),
+        (
+            "Name: First Name Middle Na Last Name Name Sufi",
+            "Name: Last Name Middle Na First Name",
+        ),
     ):
         tmpl = build_identity_template(recorded, param_examples={})
         assert tmpl is not None
@@ -341,8 +349,20 @@ def test_clipped_static_ui_placeholder_allows_label_prefix_not_patient_id() -> N
         hashed = verify_template_identity(tmpl, observed)
         assert plain.status != "mismatch", (recorded, observed, plain)
         assert hashed.status != "mismatch", (recorded, observed, hashed)
-        assert plain.coverage == 1.0
-        assert hashed.coverage == 1.0
+        assert plain.coverage >= I.COVERAGE_THRESHOLD
+        assert hashed.coverage >= I.COVERAGE_THRESHOLD
+
+    # Colon-preceded value 'Name: Sufi' is a patient name, NOT a clipped placeholder
+    rec_colon = "Name: Sufi Active Patient"
+    tmpl_colon = build_identity_template(rec_colon, param_examples={})
+    assert tmpl_colon is not None
+    assert (
+        I.verify_target_identity(rec_colon, "Name: Active Patient").status == "mismatch"
+    )
+    assert (
+        verify_template_identity(tmpl_colon, "Name: Active Patient").status
+        == "mismatch"
+    )
 
     # (b) Clipped patient surname MUST still strictly halt
     rec_patient = "Name: Ada Lovelace Active Patient"

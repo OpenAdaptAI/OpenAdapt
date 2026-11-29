@@ -1167,6 +1167,64 @@ def identity_bearing(
     )
 
 
+_CLIPPABLE_LABEL_SUFFIXES = frozenset(
+    (
+        "name",
+        "suffix",
+        "number",
+        "address",
+        "date",
+    )
+)
+
+
+def _clipped_label_fragments(word: str) -> set[str]:
+    """Return valid clipped prefixes and ordered contractions of a static UI word."""
+    end = len(word)
+    frags: set[str] = set()
+    for k in range(2, end):
+        frags.add(word[:k])
+    for k in range(1, end):
+        frags.add(word[0] + word[k])
+    for k in range(2, end):
+        for m in range(k + 1, end):
+            frags.add(word[:k] + word[m])
+    return frags
+
+
+def _clipped_label_parent(token: str) -> Optional[str]:
+    """Return the static UI suffix word ``token`` is a clipped fragment of, if any."""
+    if not token.isalpha() or len(token) < 2:
+        return None
+    for word in _CLIPPABLE_LABEL_SUFFIXES:
+        if _is_clipped_label_fragment(word, token):
+            return word
+    return None
+
+
+def _is_clipped_placeholder_at(
+    raw_tokens: Sequence[str],
+    squashed_tokens: Sequence[str],
+    index: int,
+) -> bool:
+    """Whether ``squashed_tokens[index]`` is a clipped UI placeholder fragment.
+
+    Matches only purely alphabetic fragments of :data:`_CLIPPABLE_LABEL_SUFFIXES`
+    (e.g. ``Middle Na`` / ``Middle Ne`` / ``Middle Nam`` or ``Name Suf`` /
+    ``Name Sufi``) immediately preceded by a non-colon static UI label word
+    (never ``Name: Sufi``, where the colon introduces a patient value).
+    """
+    if index <= 0:
+        return False
+    prev_raw = raw_tokens[index - 1]
+    if prev_raw.rstrip().endswith(":"):
+        return False
+    prev_sq = squashed_tokens[index - 1]
+    if not prev_sq.isalpha() or ocr_canonical(prev_sq) not in _LABEL_CANON:
+        return False
+    return _clipped_label_parent(squashed_tokens[index]) is not None
+
+
 def _is_clipped_label_fragment(label_word: str, observed_token: str) -> bool:
     """Whether ``observed_token`` is a clipped fragment of a static UI label.
 
@@ -1628,19 +1686,27 @@ def _match_tokens(
                 break
 
     # Clipped static UI placeholder labels (e.g. "Middle Name" -> "Middle Ne"
-    # or "Middle Na" inside a narrow input box). Strictly limited to purely
-    # alphabetic static UI vocabulary words (never digits, IDs, or patient
-    # names) when >= 75% of the other static tokens in the band matched
-    # verbatim.
+    # or "Middle Na", or "Middle Na" -> "Middle Ne" inside a narrow input box).
+    # Strictly limited to purely alphabetic static UI vocabulary words and
+    # their clipped fragments (never digits, IDs, or patient names) when >= 75%
+    # of the other static tokens in the band matched verbatim.
     static_indices = [
         k
         for k, tok in enumerate(exp)
         if not _has_digit(tok) and generic_label_role(tok, tok)
     ]
     for i, token in enumerate(exp):
-        if matched[i] or not token.isalpha() or len(token) < 4:
+        if matched[i] or not token.isalpha() or len(token) < 2:
             continue
-        if token not in _LABEL_WORDS:
+        if token in _LABEL_WORDS and len(token) >= 4:
+            parent_word: Optional[str] = token
+        elif (
+            i > 0 and exp[i - 1].isalpha() and ocr_canonical(exp[i - 1]) in _LABEL_CANON
+        ):
+            parent_word = _clipped_label_parent(token)
+        else:
+            parent_word = None
+        if parent_word is None:
             continue
         other_static = [k for k in static_indices if k != i]
         if (
@@ -1651,7 +1717,9 @@ def _match_tokens(
         for j, obs_tok in enumerate(obs):
             if explained[j]:
                 continue
-            if _is_clipped_label_fragment(token, obs_tok):
+            if obs_tok == parent_word or _is_clipped_label_fragment(
+                parent_word, obs_tok
+            ):
                 matched[i] = True
                 raw_matched[i] = True
                 explained[j] = True
@@ -1909,6 +1977,11 @@ def _band_match_normalized(
     max_absent_alpha = 0
     uncovered_runs: list[int] = []
     current_run = 0
+    bearing_flags = [
+        identity_bearing(r, t, extra_generic=extra_generic)
+        and not _is_clipped_placeholder_at(exp_raw, exp, idx)
+        for idx, (r, t) in enumerate(zip(exp_raw, exp))
+    ]
     for i, token in enumerate(exp):
         total_chars += len(token)
         if matched[i]:
@@ -1933,7 +2006,11 @@ def _band_match_normalized(
             current_run += len(token)
             if contradicted[i]:
                 contradicted_chars += len(token)
-            if _alpha_dominated(token) and _name_plausible(token):
+            if (
+                _alpha_dominated(token)
+                and _name_plausible(token)
+                and not _is_clipped_placeholder_at(exp_raw, exp, i)
+            ):
                 # Absent name-like token (Major 4): identity must not
                 # verify when its identity token was never read.
                 max_absent_alpha = max(max_absent_alpha, len(token))
@@ -1956,10 +2033,18 @@ def _band_match_normalized(
     # Absence alone (OCR dropped a short token) stays tolerated: a
     # replacement needs a missing copy AND a same-length foreign copy.
     exp_short = Counter(
-        exp_c[i] for i, t in enumerate(exp) if len(t) < MIN_BLOCK and t.isalpha()
+        exp_c[i]
+        for i, t in enumerate(exp)
+        if len(t) < MIN_BLOCK
+        and t.isalpha()
+        and not (matched[i] and _is_clipped_placeholder_at(exp_raw, exp, i))
     )
     obs_short = Counter(
-        obs_c_all[j] for j, o in enumerate(obs) if len(o) < MIN_BLOCK and o.isalpha()
+        obs_c_all[j]
+        for j, o in enumerate(obs)
+        if len(o) < MIN_BLOCK
+        and o.isalpha()
+        and not (explained[j] and _clipped_label_parent(o) is not None)
     )
     missing_short = exp_short - obs_short
     excess_short = obs_short - exp_short
@@ -1999,10 +2084,7 @@ def _band_match_normalized(
     coverage, no_bearing = identity_coverage(
         [len(t) for t in exp],
         matched,
-        [
-            identity_bearing(r, t, extra_generic=extra_generic)
-            for r, t in zip(exp_raw, exp)
-        ],
+        bearing_flags,
     )
     if no_bearing or not _digit_floor_met([_has_digit(t) for t in exp], raw_matched):
         evidence_short = True
