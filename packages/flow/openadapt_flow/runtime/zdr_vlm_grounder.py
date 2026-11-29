@@ -472,7 +472,7 @@ class ZdrVlmGrounder:
         if self._cache is not None:
             try:
                 cached = self._cache.get(intent, ocr_text, screen_png)
-            except Exception:
+            except (OSError, ValueError, TypeError, KeyError, IndexError, ImportError):
                 cached = None
             if cached is not None:
                 self.stats.cache_hits += 1
@@ -574,7 +574,7 @@ class ZdrVlmGrounder:
         if self._cache is not None and self._auto_cache_unverified:
             try:
                 self._cache.put(intent, ocr_text, screen_png, match)
-            except Exception:
+            except (OSError, ValueError, TypeError, ImportError):
                 pass
 
         self.stats.resolved += 1
@@ -601,7 +601,7 @@ class ZdrVlmGrounder:
             return False
         try:
             return self._cache.put(intent, ocr_text, screen_png, match)
-        except Exception:
+        except (OSError, ValueError, TypeError, ImportError):
             return False
 
     def _post(self, body: dict[str, Any]) -> Optional[dict[str, Any]]:
