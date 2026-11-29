@@ -106,6 +106,7 @@ def test_tutorial_then_demo_app_replay_verifies_effects_in_empty_home(
 ) -> None:
     """`flow tutorial` -> `flow replay tut/bundle --demo-app` completes in empty HOME."""
     pytest.importorskip("playwright")
+    from openadapt_flow import sealed_set
     from openadapt_flow.__main__ import main as cli_main
     from openadapt_flow.ir import RunReport
 
@@ -131,7 +132,7 @@ def test_tutorial_then_demo_app_replay_verifies_effects_in_empty_home(
     )
 
     report = RunReport.model_validate_json(
-        (run_dir / "report.json").read_text(encoding="utf-8")
+        sealed_set.read_text(run_dir / "report.json")
     )
     assert report.success is True
     assert report.execution_profile == "demo"
