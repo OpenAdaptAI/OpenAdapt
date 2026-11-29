@@ -248,11 +248,10 @@ def _populate_band(
         _token_template(
             salt,
             token,
-            _id.identity_bearing(raw, token, extra_generic=extra_generic)
-            and not _id._is_clipped_placeholder_at(raw_words, words, idx),
+            _id.identity_bearing(raw, token, extra_generic=extra_generic),
             _id.generic_label_role(raw, token),
         )
-        for idx, (raw, token) in enumerate(zip(raw_words, words))
+        for raw, token in zip(raw_words, words)
     ]
     tmpl.sibling_generic_hashes = (
         sorted(_hash(salt, word) for word in extra_generic) if extra_generic else []
@@ -676,10 +675,10 @@ def _match_tokens_template(
                 break
 
     # Clipped static UI placeholder labels (e.g. "Middle Name" -> "Middle Ne"
-    # or "Middle Na", or "Middle Na" -> "Middle Ne" inside a narrow input box).
-    # Strictly limited to purely alphabetic static UI vocabulary words and
-    # their clipped fragments (never digits, IDs, or patient names) when >= 75%
-    # of the other static tokens in the band matched verbatim.
+    # or "Middle Na" inside a narrow input box). Strictly limited to purely
+    # alphabetic static UI vocabulary words (never digits, IDs, or patient
+    # names) when >= 75% of the other static tokens in the band matched
+    # verbatim.
     static_indices = [
         k
         for k, tk in enumerate(toks)
@@ -687,10 +686,14 @@ def _match_tokens_template(
     ]
     label_by_raw: Optional[dict[str, str]] = None
     label_by_canon: Optional[dict[str, str]] = None
-    frag_by_raw: Optional[dict[str, str]] = None
-    frag_by_canon: Optional[dict[str, str]] = None
     for i, t in enumerate(toks):
-        if matched[i] or t.bearing is not False or t.digit or t.n < 2:
+        if (
+            matched[i]
+            or t.label is not True
+            or t.bearing is not False
+            or t.digit
+            or t.n < 4
+        ):
             continue
         other_static = [k for k in static_indices if k != i]
         if (
@@ -698,32 +701,17 @@ def _match_tokens_template(
             or sum(1 for k in other_static if raw_matched[k]) / len(other_static) < 0.75
         ):
             continue
-        label_word: Optional[str] = None
-        if t.label is True and t.n >= 4:
-            if label_by_raw is None or label_by_canon is None:
-                alpha_labels = [
-                    w for w in _id._LABEL_WORDS if len(w) >= 4 and w.isalpha()
-                ]
-                label_by_raw = {raw(w): w for w in alpha_labels}
-                label_by_canon = {canon(w): w for w in alpha_labels}
-            label_word = label_by_raw.get(t.r) or label_by_canon.get(t.c)
-        elif i > 0 and toks[i - 1].label is True and not toks[i - 1].digit:
-            if frag_by_raw is None or frag_by_canon is None:
-                frag_by_raw = {}
-                frag_by_canon = {}
-                for word in _id._CLIPPABLE_LABEL_SUFFIXES:
-                    for f in _id._clipped_label_fragments(word):
-                        frag_by_raw.setdefault(raw(f), word)
-                        frag_by_canon.setdefault(canon(f), word)
-            label_word = frag_by_raw.get(t.r) or frag_by_canon.get(t.c)
+        if label_by_raw is None or label_by_canon is None:
+            alpha_labels = [w for w in _id._LABEL_WORDS if len(w) >= 4 and w.isalpha()]
+            label_by_raw = {raw(w): w for w in alpha_labels}
+            label_by_canon = {canon(w): w for w in alpha_labels}
+        label_word = label_by_raw.get(t.r) or label_by_canon.get(t.c)
         if label_word is None:
             continue
         for j, obs_tok in enumerate(obs):
             if explained[j]:
                 continue
-            if obs_tok == label_word or _id._is_clipped_label_fragment(
-                label_word, obs_tok
-            ):
+            if _id._is_clipped_label_fragment(label_word, obs_tok):
                 matched[i] = True
                 raw_matched[i] = True
                 explained[j] = True
@@ -837,7 +825,6 @@ def _band_match_template_normalized(
     max_absent_alpha = 0
     uncovered_runs: list[int] = []
     current_run = 0
-    frag_keys: Optional[set[str]] = None
     for i, t in enumerate(toks):
         total_chars += t.n
         if matched[i]:
@@ -854,25 +841,7 @@ def _band_match_template_normalized(
             if contradicted[i]:
                 contradicted_chars += t.n
             if t.alpha and t.name:
-                is_clipped_placeholder = False
-                if (
-                    t.bearing is False
-                    and t.label is False
-                    and not t.digit
-                    and i > 0
-                    and toks[i - 1].label is True
-                    and not toks[i - 1].digit
-                ):
-                    if frag_keys is None:
-                        canon_fn, raw_fn = _keyfn(salt)
-                        frag_keys = set()
-                        for word in _id._CLIPPABLE_LABEL_SUFFIXES:
-                            for f in _id._clipped_label_fragments(word):
-                                frag_keys.add(raw_fn(f))
-                                frag_keys.add(canon_fn(f))
-                    is_clipped_placeholder = t.r in frag_keys or t.c in frag_keys
-                if not is_clipped_placeholder:
-                    max_absent_alpha = max(max_absent_alpha, t.n)
+                max_absent_alpha = max(max_absent_alpha, t.n)
     if current_run:
         uncovered_runs.append(current_run)
 
@@ -887,20 +856,10 @@ def _band_match_template_normalized(
     # Short-token replacement, multiset accounting (key space): a missing short
     # recorded token AND an excess short observed token of the same length.
     canon, _raw = _keyfn(salt)
-    exp_short = Counter(
-        t.c
-        for i, t in enumerate(toks)
-        if t.n < _id.MIN_BLOCK and t.alpha and not (matched[i] and t.bearing is False)
-    )
+    exp_short = Counter(t.c for t in toks if t.n < _id.MIN_BLOCK and t.alpha)
     # length lookup by canonical-hash key for the same-length pairing.
     exp_short_len = {t.c: t.n for t in toks if t.n < _id.MIN_BLOCK and t.alpha}
-    obs_short = Counter(
-        canon(o)
-        for j, o in enumerate(obs)
-        if len(o) < _id.MIN_BLOCK
-        and o.isalpha()
-        and not (explained[j] and _id._clipped_label_parent(o) is not None)
-    )
+    obs_short = Counter(canon(o) for o in obs if len(o) < _id.MIN_BLOCK and o.isalpha())
     obs_short_len = {
         canon(o): len(o) for o in obs if len(o) < _id.MIN_BLOCK and o.isalpha()
     }

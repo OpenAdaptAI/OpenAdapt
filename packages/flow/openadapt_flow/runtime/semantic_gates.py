@@ -17,17 +17,28 @@ from openadapt_flow.ir import ActionKind, Anchor, Region, Resolution, Step, Work
 from openadapt_flow.runtime import identity as identity_mod
 from openadapt_flow.runtime import identity_census as census_mod
 
-_MASKED_FIELD_TOKENS = frozenset(
-    {"password", "passwd", "pwd", "passcode", "passphrase"}
+#: Structural control roles that render their value masked (ARIA has no
+#: password role; native accessibility layers name these explicitly).
+_MASKED_CONTROL_ROLES = frozenset(
+    {"password", "passwordbox", "password_text", "passwordtext", "passwordedit"}
 )
-_MASKED_PARAM_TOKENS = _MASKED_FIELD_TOKENS | frozenset({"pin", "secret"})
+_PASSWORD_INPUT_SELECTOR = re.compile(
+    r"""\[\s*type\s*=\s*["']?password["']?\s*(?:i\s*)?\]""", re.IGNORECASE
+)
 
 
-def _text_mentions_password(text: Optional[str]) -> bool:
-    if not text:
+def _structural_masked_input(anchor: Any) -> bool:
+    """Whether ``anchor``'s recorded structural locator is a password input."""
+    locator = getattr(anchor, "structural", None) if anchor is not None else None
+    if locator is None:
         return False
-    tokens = [tok for tok in re.split(r"[^a-z0-9]+", text.casefold()) if tok]
-    return any(tok in _MASKED_FIELD_TOKENS for tok in tokens)
+    role = getattr(locator, "role", None)
+    if isinstance(role, str) and role.strip().casefold().replace(" ", "") in (
+        _MASKED_CONTROL_ROLES
+    ):
+        return True
+    selector = getattr(locator, "selector", None)
+    return isinstance(selector, str) and bool(_PASSWORD_INPUT_SELECTOR.search(selector))
 
 
 def is_masked_type_step(
@@ -37,36 +48,26 @@ def is_masked_type_step(
 ) -> bool:
     """Return True when a TYPE step targets a masked password/secret field.
 
-    Explicit ``step.secret`` always qualifies. Bundles recorded or
-    parameterized over pixel-only remote desktops may omit ``step.secret``
-    even when the parameter name, step intent, or preceding click target
-    clearly identifies a password input. Non-password fields keep strict
-    plaintext OCR verification.
+    Only explicit or structural evidence qualifies: ``step.secret``, a param
+    the workflow declares in ``secret_params``, or a recorded structural
+    locator (on the TYPE step or the click that focused the field) whose
+    control role or selector is a password input. Wording never qualifies:
+    "Forgot password?", "Password hint", a ``pin_code`` param or a nearby
+    "Password" label sit beside plaintext fields, and inferring masking from
+    them would accept a mistyped value on pixel change alone.
     """
     if getattr(step, "secret", False):
         return True
     param = getattr(step, "param", None)
-    if isinstance(param, str) and param:
-        ptoks = [tok for tok in re.split(r"[^a-z0-9]+", param.casefold()) if tok]
-        if any(tok in _MASKED_PARAM_TOKENS for tok in ptoks):
-            return True
-    if _text_mentions_password(getattr(step, "intent", None)):
+    if isinstance(param, str) and param in (workflow.secret_params or ()):
         return True
-    anchor = getattr(step, "anchor", None)
-    if anchor is not None:
-        for attr in ("ocr_text", "context_text"):
-            if _text_mentions_password(getattr(anchor, attr, None)):
-                return True
+    if _structural_masked_input(getattr(step, "anchor", None)):
+        return True
     if 0 < step_index <= len(workflow.steps):
         prev_step = workflow.steps[step_index - 1]
         if prev_step.action in (ActionKind.CLICK, ActionKind.DOUBLE_CLICK):
-            if _text_mentions_password(getattr(prev_step, "intent", None)):
+            if _structural_masked_input(getattr(prev_step, "anchor", None)):
                 return True
-            prev_anchor = getattr(prev_step, "anchor", None)
-            if prev_anchor is not None:
-                for attr in ("ocr_text", "context_text"):
-                    if _text_mentions_password(getattr(prev_anchor, attr, None)):
-                        return True
     return False
 
 

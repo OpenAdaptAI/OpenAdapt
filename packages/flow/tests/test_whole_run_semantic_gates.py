@@ -32,6 +32,7 @@ from openadapt_flow.ir import (
     Anchor,
     Resolution,
     Step,
+    StructuralLocator,
     Workflow,
 )
 from openadapt_flow.runtime import constellation_grounder as cg_mod
@@ -457,6 +458,28 @@ def test_semantic_region_match_checks_digits_polarity_and_non_text_abstention() 
     assert not _replayer_for("", "anything")._semantic_region_match(
         frame, b"TEMPLATE", (40, 120, 520, 260)
     )
+    # Whole-token equality: a changed value never holds by substring/polarity.
+    for recorded, live in (
+        ("Status Approved", "Status Unapproved"),
+        ("Status Approved", "Status Un-approved"),
+        ("Task Complete", "Task Incomplete"),
+        ("Saved", "Not saved"),
+        ("Draft Saved", "Draft not saved"),
+        ("Qty 10", "Qty 100"),
+        ("Qty 10", "Qty 1"),
+    ):
+        assert not _replayer_for(recorded, live)._semantic_region_match(
+            frame, b"TEMPLATE", (655, 280, 602, 80)
+        ), (recorded, live)
+    # Unchanged values hold under case/punctuation drift and padded context.
+    for recorded, live in (
+        ("Status Approved", "Order 42 status: APPROVED"),
+        ("Task Complete", "Task complete."),
+        ("Qty 10", "Item Qty 10 Price 5"),
+    ):
+        assert _replayer_for(recorded, live)._semantic_region_match(
+            frame, b"TEMPLATE", (655, 280, 602, 80)
+        ), (recorded, live)
 
 
 def test_typed_input_landed_ignores_unchanged_pixel_ocr_jitter_but_halts_on_real_change() -> (
@@ -617,6 +640,7 @@ def test_masked_password_step_passes_pixel_delta_while_normal_field_requires_ocr
             region=(100, 100, 120, 28),
             click_point=(160, 114),
             ocr_text="Password",
+            structural=StructuralLocator(selector="input[type=password]"),
         ),
     )
     type_pw_param = Step(
@@ -652,6 +676,8 @@ def test_masked_password_step_passes_pixel_delta_while_normal_field_requires_ocr
     assert sg_mod.is_masked_type_step(
         type_pw_param, Workflow(name="wf", steps=[click_pw, type_pw_param]), 1
     )
+    # A "password" param name alone is wording, not structural evidence.
+    assert not sg_mod.is_masked_type_step(type_pw_param, Workflow(name="wf"), 0)
     assert sg_mod.is_masked_type_step(
         type_pw_after_click,
         Workflow(name="wf", steps=[click_pw, type_pw_after_click]),
@@ -727,3 +753,233 @@ def test_masked_password_step_passes_pixel_delta_while_normal_field_requires_ocr
     ).run(note_wf, params={"note": "pass"}, bundle_dir=bdir, run_dir=tmp_path / "r2")
     assert not note_report.success
     assert note_report.results[1].input_verified is False
+
+
+def _png_with_text_box(fill: tuple[int, int, int]) -> bytes:
+    im = Image.new("RGB", (400, 240), (255, 255, 255))
+    ImageDraw.Draw(im).rectangle((120, 105, 200, 125), fill=fill)
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize(
+    "click_ocr,click_intent,param,typed,observed",
+    [
+        # Recovery email field after a "Forgot password?" link.
+        (
+            "Forgot password?",
+            "click 'Forgot password?'",
+            "email",
+            "new@example.com",
+            "nex@example.com",
+        ),
+        ("Password hint", "click 'Password hint'", "hint", "Smith", "Smyth"),
+        (
+            "PIN code",
+            "click 'PIN code'",
+            "pin_code",
+            "new@example.com",
+            "nex@example.com",
+        ),
+        # Username field whose surrounding context mentions "Password".
+        ("Username", "click 'Username' above Password", "username", "Smith", "Smyth"),
+    ],
+)
+def test_masked_readback_never_inferred_from_wording(
+    click_ocr: str, click_intent: str, param: str, typed: str, observed: str
+) -> None:
+    from openadapt_flow.runtime import semantic_gates as sg_mod
+    from openadapt_flow.vision import pixels_changed as real_pixels_changed
+
+    click = Step(
+        id="step_000",
+        intent=click_intent,
+        action=ActionKind.CLICK,
+        anchor=Anchor(
+            template="templates/f.png",
+            region=(100, 100, 120, 28),
+            click_point=(160, 114),
+            ocr_text=click_ocr,
+            context_text="Username Password Forgot password? Password hint",
+        ),
+    )
+    type_step = Step(
+        id="step_001",
+        intent=f"type <{param}> (password reset)",
+        action=ActionKind.TYPE,
+        param=param,
+        anchor=Anchor(
+            template="templates/f.png",
+            region=(100, 100, 120, 28),
+            click_point=(160, 114),
+            context_text="Password",
+        ),
+    )
+    allow_masked = sg_mod.is_masked_type_step(
+        type_step, Workflow(name="wf", steps=[click, type_step]), 1
+    )
+    assert allow_masked is False
+
+    before_png = _png_with_text_box((240, 240, 240))
+    after_png = _png_with_text_box((20, 20, 20))
+
+    class _Vision:
+        def ocr(self, png: bytes, region: Any = None) -> list[OcrLine]:
+            text = observed if png == after_png else "old@example.com"
+            return [OcrLine(text=text, region=(120, 105, 80, 20), confidence=0.99)]
+
+        def pixels_changed(
+            self, b: bytes, a: bytes, *, region: Any = None, **k: Any
+        ) -> bool:
+            return real_pixels_changed(b, a, region=region)
+
+        def wait_settled(self, backend: Any, *a: Any, **k: Any) -> bytes:
+            return after_png
+
+    backend = SimpleNamespace(viewport=(400, 240), screenshot=lambda: after_png)
+    landed, _changed = Replayer(backend, vision=_Vision())._typed_input_landed(
+        typed, (160, 114), before_png, allow_masked=allow_masked
+    )
+    assert landed is False
+
+
+def test_masked_readback_allowed_only_on_structural_password_evidence() -> None:
+    from openadapt_flow.runtime import semantic_gates as sg_mod
+
+    def _type(**kw: Any) -> Step:
+        return Step(id="step_000", intent="type", action=ActionKind.TYPE, **kw)
+
+    def _anchor(**kw: Any) -> Anchor:
+        return Anchor(template="t.png", region=(0, 0, 10, 10), click_point=(5, 5), **kw)
+
+    assert sg_mod.is_masked_type_step(_type(secret=True), Workflow(name="w"), 0)
+    st = _type(param="pw")
+    assert sg_mod.is_masked_type_step(
+        st, Workflow(name="w", secret_params=["pw"], steps=[st]), 0
+    )
+    for locator in (
+        StructuralLocator(selector="#login input[type='password']"),
+        StructuralLocator(role="PasswordBox", name="Credential"),
+    ):
+        st = _type(param="v", anchor=_anchor(structural=locator))
+        assert sg_mod.is_masked_type_step(st, Workflow(name="w", steps=[st]), 0)
+    for locator in (
+        StructuralLocator(selector="#password-hint"),
+        StructuralLocator(role="textbox", name="Password hint"),
+        StructuralLocator(selector="input[type=email]", name="Forgot password?"),
+    ):
+        st = _type(param="password", anchor=_anchor(structural=locator))
+        assert not sg_mod.is_masked_type_step(st, Workflow(name="w", steps=[st]), 0)
+
+
+# ---------------------------------------------------------------------------
+# Rung 3d row identity: icon-only row actions on repeating table rows
+# ---------------------------------------------------------------------------
+
+_ROW_PATIENTS = {
+    "ada": ("Ada Lovelace", "1961-03-14"),
+    "byron": ("George Byron", "1960-01-01"),
+    "hopper": ("Grace Hopper", "1967-11-07"),
+    "turing": ("Alan Turing", "1954-06-07"),
+}
+
+
+def _icon_row_table(rows: list[str]) -> list[OcrLine]:
+    """Patient table whose row action (x=735) is an icon with no OCR text."""
+    lines = [
+        OcrLine(text="Patient Directory", region=(20, 20, 180, 18), confidence=0.99),
+        OcrLine(text="Name", region=(20, 60, 60, 18), confidence=0.99),
+        OcrLine(text="DOB", region=(260, 60, 40, 18), confidence=0.99),
+        OcrLine(text="Status", region=(420, 60, 60, 18), confidence=0.99),
+        OcrLine(text="Actions", region=(700, 60, 70, 18), confidence=0.99),
+    ]
+    for i, key in enumerate(rows):
+        y = 91 + i * 50
+        name, dob = _ROW_PATIENTS[key]
+        lines += [
+            OcrLine(text=name, region=(20, y, 150, 18), confidence=0.99),
+            OcrLine(text=dob, region=(260, y, 100, 18), confidence=0.99),
+            OcrLine(text="Active", region=(420, y, 60, 18), confidence=0.99),
+        ]
+    return lines
+
+
+def _icon_box(row: int) -> tuple[int, int, int, int]:
+    return (720, 85 + row * 50, 30, 30)
+
+
+def _resolve_icon_row(constellation: Any, live: list[OcrLine]) -> Any:
+    grounder = cg_mod.ConstellationGrounder(
+        {"step_002": constellation}, ocr_fn=lambda _png: live
+    )
+    vision = SimpleNamespace(
+        find_template=lambda *a, **k: None,
+        find_text=lambda *a, **k: None,
+        find_all_text=lambda *a, **k: [],
+        ocr=lambda *a, **k: live,
+    )
+    return resolve(
+        Anchor(template="t.png", region=(695, 70, 80, 60), click_point=(735, 100)),
+        b"live",
+        vision,
+        grounder,
+        "click row action",
+        template_png=b"crop",
+        viewport=(1280, 800),
+        step_id="step_002",
+    )
+
+
+@pytest.mark.parametrize("strip_dates", [False, True])
+def test_rung_3d_icon_row_action_never_clicks_wrong_row(strip_dates: bool) -> None:
+    """Names (and optionally dates) are stripped from the constellation, as the
+    compiler does; the grounder must still never click Ada's recorded row 1
+    when Ada moved to row 2 or is absent."""
+    from openadapt_flow.compiler.compile import _text_carries_phi
+
+    def _drop(text: str) -> bool:
+        return _text_carries_phi(text) or (strip_dates and text[:1].isdigit())
+
+    recorded = _icon_row_table(["ada", "byron", "hopper"])
+    constellation = cg_mod.capture_constellation(
+        b"rec",
+        _icon_box(0),
+        target_point=(735, 100),
+        label=None,
+        intent="step_002",
+        ocr_fn=lambda _png: recorded,
+        exclude_texts=("Ada Lovelace",),
+        drop_token=_drop,
+    )
+    assert constellation.row_band_mode
+    assert not {"ada", "lovelace"} & {t.norm_text for t in constellation.tokens}
+    assert "active" in constellation.row_constant_tokens
+
+    on_row_1 = _resolve_icon_row(constellation, recorded)
+    if strip_dates:
+        # No row-identity evidence survives: Rung 3d refuses instead of
+        # matching the row by its offset from the headers.
+        assert on_row_1 is None
+    else:
+        assert on_row_1 is not None
+        assert on_row_1[0].rung == "grounder"
+        assert on_row_1[0].point == (735, 100)
+
+    moved = _resolve_icon_row(
+        constellation, _icon_row_table(["byron", "ada", "hopper"])
+    )
+    if moved is not None:
+        assert not _point_in_box(moved[0].point, _icon_box(0))
+        assert _point_in_box(moved[0].point, _icon_box(1))
+
+    assert (
+        _resolve_icon_row(constellation, _icon_row_table(["byron", "hopper", "turing"]))
+        is None
+    )
+    assert _resolve_icon_row(constellation, _icon_row_table(["turing"])) is None
+
+
+def _point_in_box(point: tuple[int, int], box: tuple[int, int, int, int]) -> bool:
+    x, y, w, h = box
+    return x <= point[0] <= x + w and y <= point[1] <= y + h

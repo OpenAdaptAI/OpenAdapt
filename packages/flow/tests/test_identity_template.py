@@ -334,14 +334,6 @@ def test_clipped_static_ui_placeholder_allows_label_prefix_not_patient_id() -> N
             "Name: Middle Name First Name Last Name Name Suffix",
             "Name: Middle Ne First Name Last Name Name Sufi",
         ),
-        (
-            "Name: First Name Middle Na Last Name Name Sufi",
-            "Name: Middle Ne First Name Last Name",
-        ),
-        (
-            "Name: First Name Middle Na Last Name Name Sufi",
-            "Name: Last Name Middle Na First Name",
-        ),
     ):
         tmpl = build_identity_template(recorded, param_examples={})
         assert tmpl is not None
@@ -349,20 +341,8 @@ def test_clipped_static_ui_placeholder_allows_label_prefix_not_patient_id() -> N
         hashed = verify_template_identity(tmpl, observed)
         assert plain.status != "mismatch", (recorded, observed, plain)
         assert hashed.status != "mismatch", (recorded, observed, hashed)
-        assert plain.coverage >= I.COVERAGE_THRESHOLD
-        assert hashed.coverage >= I.COVERAGE_THRESHOLD
-
-    # Colon-preceded value 'Name: Sufi' is a patient name, NOT a clipped placeholder
-    rec_colon = "Name: Sufi Active Patient"
-    tmpl_colon = build_identity_template(rec_colon, param_examples={})
-    assert tmpl_colon is not None
-    assert (
-        I.verify_target_identity(rec_colon, "Name: Active Patient").status == "mismatch"
-    )
-    assert (
-        verify_template_identity(tmpl_colon, "Name: Active Patient").status
-        == "mismatch"
-    )
+        assert plain.coverage == 1.0
+        assert hashed.coverage == 1.0
 
     # (b) Clipped patient surname MUST still strictly halt
     rec_patient = "Name: Ada Lovelace Active Patient"
@@ -395,3 +375,30 @@ def test_clipped_static_ui_placeholder_allows_label_prefix_not_patient_id() -> N
         ).status
         == "mismatch"
     )
+
+
+@pytest.mark.parametrize(
+    ("recorded", "observed"),
+    [
+        ("Last Name Nam DOB 1961-03-14 Active", "Last Name Na DOB 1961-03-14 Active"),
+        ("Last Name Nam DOB 1961-03-14 Active", "Last Name Ne DOB 1961-03-14 Active"),
+        ("First Name Dae Last Name Kim", "First Name Da Last Name Kim"),
+        ("First Name Dae DOB 1961-03-14 Active", "First Name Da DOB 1961-03-14 Active"),
+        ("Last Name Nam Active Patient", "Last Name Na Active Patient"),
+        ("Last Name Su Active Patient", "Last Name Sui Active Patient"),
+        ("Last Name Su DOB 1961-03-14 Active", "Last Name Sui DOB 1961-03-14 Active"),
+    ],
+)
+def test_short_name_after_colonless_label_is_never_a_clipped_placeholder(
+    recorded: str, observed: str
+) -> None:
+    """A short patient name that is a fragment of a placeholder word is identity.
+
+    ``Nam``/``Dae``/``Su`` after ``Last Name``/``First Name`` (OCR often drops
+    the colon) are different patients from ``Na``/``Ne``/``Da``/``Sui``, not
+    clipped ``Name``/``Date``/``Suffix`` placeholders.
+    """
+    tmpl = build_identity_template(recorded, param_examples={})
+    assert tmpl is not None
+    assert I.verify_target_identity(recorded, observed).status == "mismatch"
+    assert verify_template_identity(tmpl, observed).status == "mismatch"

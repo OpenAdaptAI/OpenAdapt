@@ -56,6 +56,32 @@ if TYPE_CHECKING:
     )
     from openadapt_flow.runtime.replay._shared import _DeliveryResultT
 
+#: Words that, directly before a recorded ``region_stable`` text run, flip
+#: its meaning ("Not saved", "Un-approved", "No errors"). A live run preceded
+#: by one the recording lacked does not hold.
+_REGION_NEGATIONS = frozenset(
+    {
+        "not",
+        "no",
+        "non",
+        "un",
+        "in",
+        "im",
+        "ir",
+        "il",
+        "dis",
+        "never",
+        "cannot",
+        "cant",
+        "isnt",
+        "wasnt",
+        "arent",
+        "dont",
+        "didnt",
+        "without",
+    }
+)
+
 
 class _ConfirmingHost:
     _asset_bytes: Any
@@ -1290,12 +1316,19 @@ class Confirming(_Base):
 
         When dark theme or font-size reflow prevents pixel/edge templates from
         matching, compare the text inside the recorded postcondition crop
-        against the live text inside the affine-mapped region. Purely graphical
-        crops (no readable recorded text) return False so synthetic or
-        non-text stability checks remain strictly pixel-verified.
+        against the live text inside the affine-mapped region. Each recorded
+        line's tokens must appear as a contiguous run of whole, exactly equal
+        live tokens (never substring containment, so ``Approved`` does not
+        hold for ``Unapproved`` nor ``Qty 10`` for ``Qty 100``), and the run
+        must not be preceded by a negation the recording lacked (``Saved`` vs
+        ``Not saved``, ``Un-approved``). Purely graphical crops (no readable
+        recorded text) return False so synthetic or non-text stability checks
+        remain strictly pixel-verified.
         """
-        import difflib
         import re
+
+        def _tokens(text: str) -> list[str]:
+            return re.findall(r"[^\W_]+", text.casefold())
 
         ocr = getattr(self.vision, "ocr", None)
         if not callable(ocr):
@@ -1304,20 +1337,12 @@ class Confirming(_Base):
             rec_lines = ocr(template_png, region=None)
         except (OSError, ValueError, RuntimeError):
             return False
-        rec_items: list[tuple[str, list[str], set[str]]] = []
-        polarity_words = frozenset(
-            {"yes", "no", "saved", "draft", "cancelled", "canceled", "error", "failed"}
-        )
+        rec_items: list[list[str]] = []
         for line in rec_lines or ():
-            raw = str(getattr(line, "text", "") or "").strip()
-            alnum = "".join(ch for ch in raw.lower() if ch.isalnum())
-            if len(alnum) < 3:
+            toks = _tokens(str(getattr(line, "text", "") or ""))
+            if sum(len(t) for t in toks) < 3:
                 continue
-            digits = re.findall(r"\d+", raw)
-            words = {
-                w for w in re.findall(r"[a-z]+", raw.lower()) if w in polarity_words
-            }
-            rec_items.append((alnum, digits, words))
+            rec_items.append(toks)
         if not rec_items:
             return False
 
@@ -1341,27 +1366,18 @@ class Confirming(_Base):
             live_lines = ocr(frame_png, region=search)
         except (OSError, ValueError, RuntimeError):
             return False
-        if not live_lines:
-            return False
-        live_raw = " ".join(
-            str(getattr(line, "text", "") or "").strip() for line in live_lines
+        live = _tokens(
+            " ".join(str(getattr(line, "text", "") or "") for line in live_lines or ())
         )
-        live_alnum = "".join(ch for ch in live_raw.lower() if ch.isalnum())
-        if not live_alnum:
+        if not live:
             return False
-        live_words = set(re.findall(r"[a-z]+", live_raw.lower()))
-        for alnum, digits, words in rec_items:
-            for d in digits:
-                if d not in live_alnum:
-                    return False
-            for w in words:
-                if w not in live_words and w not in live_alnum:
-                    return False
-            matcher = difflib.SequenceMatcher(None, alnum, live_alnum, autojunk=False)
-            longest = max(
-                (block.size for block in matcher.get_matching_blocks()), default=0
-            )
-            if longest < 0.85 * len(alnum):
+        for rec in rec_items:
+            n = len(rec)
+            if not any(
+                live[k : k + n] == rec
+                and (k == 0 or live[k - 1] not in _REGION_NEGATIONS)
+                for k in range(len(live) - n + 1)
+            ):
                 return False
         return True
 
