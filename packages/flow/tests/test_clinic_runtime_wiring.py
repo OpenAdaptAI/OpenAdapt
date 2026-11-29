@@ -109,9 +109,11 @@ class _FakeVision:
             dict[bytes, dict[str, tuple[int, int]]]
         ] = None,
         ocr_by_frame: Optional[dict[bytes, str]] = None,
+        lines_by_frame: Optional[dict[bytes, list[tuple[str, tuple[int, int]]]]] = None,
     ) -> None:
         self._positions = text_positions_by_frame or {}
         self._ocr = ocr_by_frame or {}
+        self._lines = lines_by_frame or {}
 
     def wait_settled(self, backend: Any, **_kwargs: Any) -> bytes:
         return backend.screenshot()
@@ -144,7 +146,13 @@ class _FakeVision:
             return True
         return text.casefold() in self._ocr.get(png, "").casefold()
 
-    def ocr(self, png: bytes, **_kwargs: Any) -> str:
+    def ocr(self, png: bytes, **_kwargs: Any) -> Any:
+        if png in self._lines:
+            # One OCR line per (text, (x, y)): a 20px-high box starting at x.
+            return [
+                SimpleNamespace(text=text, region=(x, y - 10, 300, 20))
+                for text, (x, y) in self._lines[png]
+            ]
         return self._ocr.get(png, "")
 
     def phash_png(self, png: bytes) -> str:
@@ -156,6 +164,8 @@ class _FakeVision:
 
 class _FakeClinicBackend:
     """Fake backend supporting clinical modals, pagination, and typeahead."""
+
+    viewport = (400, 300)
 
     def __init__(
         self,
@@ -448,7 +458,13 @@ class TestPaginationRuntimeWiring:
             text_positions_by_frame={
                 _FAKE_PNG_1: {"MRN-101": (50, 40), "MRN-102": (50, 80)},
                 _FAKE_PNG_2: {"MRN-202": (60, 120), "MRN-203": (60, 160)},
-            }
+            },
+            lines_by_frame={
+                _FAKE_PNG_2: [
+                    ("MRN-202 Maria Garcia", (40, 120)),
+                    ("MRN-203 Lee Chen", (40, 160)),
+                ]
+            },
         )
         wf = Workflow(
             name="worklist-click",
@@ -490,6 +506,90 @@ class TestPaginationRuntimeWiring:
         assert pag_res.found is True
         assert pag_res.page_index == 1
         assert pag_res.matched_row == {"mrn": "MRN-202", "patient": "Maria Garcia"}
+
+    @pytest.mark.parametrize(
+        ("open_y", "clicked"),
+        [(120, False), (160, True)],
+        ids=["resolver-picks-row-1-refused", "resolver-picks-row-2-clicks"],
+    )
+    def test_per_row_open_click_is_bound_to_the_found_row(
+        self, tmp_path: Path, open_y: int, clicked: bool
+    ) -> None:
+        """Target on page 2, row 2: an "Open" that resolves on row 1 is refused."""
+        pages = [
+            PageSnapshot(
+                rows=[
+                    {"mrn": "MRN-101", "patient": "Alice Smith"},
+                    {"mrn": "MRN-102", "patient": "Bob Jones"},
+                ],
+                header_text="1-2 of 4",
+                has_next=True,
+            ),
+            PageSnapshot(
+                rows=[
+                    {"mrn": "MRN-301", "patient": "Ann Lee"},
+                    {"mrn": "MRN-302", "patient": "Maria Garcia"},
+                ],
+                header_text="3-4 of 4",
+                has_next=False,
+            ),
+        ]
+        backend = _FakeClinicBackend(frames=[_FAKE_PNG_1, _FAKE_PNG_2], pages=pages)
+        vision = _FakeVision(
+            # The per-row anchor has no row identity: the resolver picks one
+            # "Open" on the new page, row 1 (y=120) or row 2 (y=160).
+            text_positions_by_frame={_FAKE_PNG_2: {"Open": (300, open_y)}},
+            lines_by_frame={
+                _FAKE_PNG_2: [
+                    ("MRN-301 Ann Lee Open", (40, 120)),
+                    ("MRN-302 Maria Garcia Open", (40, 160)),
+                ]
+            },
+        )
+        wf = Workflow(
+            name="worklist-open",
+            steps=[
+                Step(
+                    id="open_row",
+                    intent="Open the chart of patient MRN-302",
+                    action=ActionKind.CLICK,
+                    timeout_s=0.1,
+                    anchor=Anchor(
+                        template="open.png",
+                        region=(280, 145, 40, 30),
+                        click_point=(300, 160),
+                        ocr_text="Open",
+                    ),
+                )
+            ],
+        )
+        replayer = Replayer(
+            backend,
+            vision=vision,
+            use_structural=False,
+            clinic_hooks=ClinicHooksConfig(
+                pagination_by_step={
+                    "open_row": PaginationHookConfig(
+                        key_fields=("mrn",),
+                        max_pages=5,
+                        target_match={"mrn": "MRN-302"},
+                    )
+                }
+            ),
+        )
+        report = replayer.run(wf, bundle_dir=tmp_path, run_dir=tmp_path / "run")
+
+        pag_res = replayer._last_pagination_resolution
+        assert pag_res.found is True
+        assert pag_res.page_index == 1
+        assert report.success is clicked
+        if clicked:
+            assert backend.clicks == [(300, 160)]
+        else:
+            assert backend.clicks == []
+            step_result = report.results[0]
+            assert step_result.safety_halt is True
+            assert "does not show the found row" in (step_result.error or "")
 
     def test_replayer_halts_on_pagination_cycle_with_zero_clicks(
         self, tmp_path: Path

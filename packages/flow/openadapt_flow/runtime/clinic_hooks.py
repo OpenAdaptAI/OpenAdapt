@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -43,6 +44,7 @@ from openadapt_flow.pagination import (
     PaginationStatus,
     paginate_until_eof,
 )
+from openadapt_flow.runtime import identity as identity_mod
 from openadapt_flow.typeahead import (
     DisambiguationResult,
     DisambiguationStatus,
@@ -1347,7 +1349,70 @@ def try_paginated_resolve(
     resolution, matched_region, err = replayer._resolve_step_target(
         step, fresh_png, bundle_dir, workflow, target_missed
     )
+    if resolution is None or err is not None:
+        return resolution, matched_region, fresh_png, err
+    band_error = _matched_row_band_error(
+        replayer, step, fresh_png, resolution, pag.matched_row, cfg.key_fields
+    )
+    if band_error is not None:
+        result.safety_halt = True
+        result.failure_category = "safety_halt"
+        return None, None, fresh_png, band_error
     return resolution, matched_region, fresh_png, err
+
+
+def _matched_row_band_error(
+    replayer: Any,
+    step: Step,
+    png: bytes,
+    resolution: Resolution,
+    matched_row: Optional[Mapping[str, Any]],
+    key_fields: Sequence[str],
+) -> Optional[str]:
+    """Refuse unless the resolved point's row shows the matched row's keys.
+
+    Pagination finds the row by its key fields, but the click goes where the
+    recorded anchor re-resolves on the new page; a per-row "Open" anchor can
+    resolve on any row. The click is bound to the found row by reading the
+    resolved point's own text row and requiring every key value in it.
+    """
+    refuse = f"Paginated target on step '{step.id}' "
+    if not matched_row:
+        return refuse + "has no matched row to bind the click to; refusing"
+    values = [_norm_text(_row_value(matched_row, key)) for key in key_fields]
+    if not all(values):
+        return refuse + "matched row lacks a key field value; refusing"
+    ocr = getattr(getattr(replayer, "vision", None), "ocr", None)
+    try:
+        lines = list(ocr(png, region=None)) if callable(ocr) else []
+        px, py = int(resolution.point[0]), int(resolution.point[1])
+        band_height = step.anchor.region[3] if step.anchor is not None else 32
+        band = identity_mod.band_region(
+            (px, py), band_height, replayer.backend.viewport
+        )
+        row_lines = identity_mod.lines_near_point(
+            [
+                line
+                for line in lines
+                if str(line.text).strip()
+                and identity_mod.regions_intersect(tuple(line.region), band)
+            ],
+            py,
+        )
+    except Exception as exc:  # noqa: BLE001 - any read failure fails closed
+        return refuse + f"could not read the resolved row ({exc}); refusing"
+    row_text = f" {_norm_text(' '.join(str(line.text) for line in row_lines))} "
+    missing = [
+        key
+        for key, value in zip(key_fields, values)
+        if not re.search(rf"(?<!\w){re.escape(value)}(?!\w)", row_text)
+    ]
+    if missing:
+        return (
+            refuse + f"resolved to a row that does not show the found row's "
+            f"{sorted(missing)}; refusing a click on another row"
+        )
+    return None
 
 
 def typeahead_owns_step(replayer: Any, step: Step, workflow: Workflow) -> bool:
