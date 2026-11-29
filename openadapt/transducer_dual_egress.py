@@ -8,6 +8,8 @@ Stage 2 recovers required in-scope items the executor left out, only if the
 auditor approves them. Stage 3 lets a second auditor veto kept items after
 stripping or recovery, or on every call when ``always_cross_check`` is enabled;
 an item survives only if the second auditor allows it at or above the threshold.
+An item approved below the threshold is stripped unless the second auditor
+approves it, and an auditor that raises or times out counts as a deny vote.
 
 ``containers`` maps container names to scalars, sequences, or nested mappings.
 Leaf items carry provenance from their container and nested paths. Two metadata
@@ -67,7 +69,6 @@ class DualEgressReport:
 @dataclass(frozen=True)
 class _KeptItem:
     text: str
-    confident: bool
     cross_checked: bool = False
 
 
@@ -195,7 +196,11 @@ class DualStageEgressVerifier:
     def _ask(
         self, auditor: Auditor, item: str, task_prompt: str, meta: Mapping[str, Any]
     ) -> ItemSphereVote:
-        return _as_vote(item, auditor(item, task_prompt, meta))
+        try:
+            raw = auditor(item, task_prompt, meta)
+        except Exception as exc:  # a failed or timed-out auditor is a deny vote
+            return ItemSphereVote(item, False, 0.0, f"auditor raised {exc!r}")
+        return _as_vote(item, raw)
 
     def verify_outbound(
         self,
@@ -262,11 +267,13 @@ class DualStageEgressVerifier:
                     and second.allow
                     and second.confidence >= thr
                 ):
-                    return _KeptItem(item, confident=True, cross_checked=True)
+                    return _KeptItem(item, cross_checked=True)
                 return None
-            if clash or not vote.allow:
+            # Without a second auditor, an approval below the threshold is not
+            # enough to send the item.
+            if clash or not vote.allow or not sure:
                 return None
-            return _KeptItem(item, confident=sure)
+            return _KeptItem(item)
 
         def redact(
             lines: Sequence[_OutboundLine],
@@ -318,18 +325,14 @@ class DualStageEgressVerifier:
                 return None, dropped
             if not dropped:
                 # Every unit passed; the caller decides on the whole item.
-                return _KeptItem(
-                    "".join(rebuilt), confident=all(unit.confident for unit in kept)
-                ), dropped
+                return _KeptItem("".join(rebuilt)), dropped
             rewritten = "".join(rebuilt)
             _, clash = meta_for(rewritten, _split_outbound(rewritten))
             if clash:
                 return None, [*dropped, rewritten]
             if len(kept) == 1 and rewritten == kept[0].text:
                 return kept[0], dropped
-            return _KeptItem(
-                rewritten, confident=all(unit.confident for unit in kept)
-            ), dropped
+            return _KeptItem(rewritten), dropped
 
         final: list[_KeptItem] = []
         stripped: list[str] = []
@@ -350,11 +353,7 @@ class DualStageEgressVerifier:
                 # No unit was denied: the whole item must pass on its own, and a
                 # whole-item rejection stands.
                 whole = audit(item, lines) if composite and approved else None
-                approved = whole and _KeptItem(
-                    item,
-                    confident=whole.confident and approved.confident,
-                    cross_checked=whole.cross_checked,
-                )
+                approved = whole and _KeptItem(item, cross_checked=whole.cross_checked)
             stripped.extend(dropped or ([] if approved else [item]))
             if approved is not None:
                 final.append(approved)
@@ -365,15 +364,20 @@ class DualStageEgressVerifier:
             pool.pop(item, None)
         final_texts = [item.text for item in final]
         wanted: list[str] = []
+        completeness_failed = False
         if self.completeness_checker is not None:
-            wanted.extend(
-                str(w)
-                for w in self.completeness_checker(
-                    task_prompt,
-                    list(final_texts),
-                    {"in_scope_source_items": list(pool)},
+            try:
+                wanted.extend(
+                    str(w)
+                    for w in self.completeness_checker(
+                        task_prompt,
+                        list(final_texts),
+                        {"in_scope_source_items": list(pool)},
+                    )
                 )
-            )
+            except Exception:  # recover nothing; the answer may be incomplete
+                wanted.clear()
+                completeness_failed = True
         anchors = [a for a in required_anchors if a and a in task_prompt]
 
         def anchor_missing(a: str) -> bool:
@@ -388,7 +392,7 @@ class DualStageEgressVerifier:
             meta, clash = meta_for(cand, _split_outbound(cand))
             vote = self._ask(self.sphere_auditor, cand, task_prompt, meta)
             if vote.allow and vote.confidence >= thr and not clash:
-                final.append(_KeptItem(cand, confident=True))
+                final.append(_KeptItem(cand))
                 final_texts.append(cand)
                 recovered.append(cand)
 
@@ -416,7 +420,7 @@ class DualStageEgressVerifier:
             recovered = [item for item in recovered if item in final_texts]
         missing = [a for a in anchors if anchor_missing(a)]
 
-        ratio = sum(item.confident for item in final) / total if total else 0.0
+        ratio = len(final) / total if total else 0.0
         common = dict(
             final_items=final_texts,
             stripped_items=stripped,
@@ -428,13 +432,12 @@ class DualStageEgressVerifier:
             return DualEgressReport(
                 EgressDecision.REFUSE_ABSTAIN, reason="no items left to send", **common
             )
-        weak_kept = any(not item.confident for item in final)
-        if weak_kept or missing or cross_check_failed:
+        if missing or cross_check_failed or completeness_failed:
             why = []
             if cross_check_failed:
                 why.append("kept items lacked independent approval")
-            if weak_kept:
-                why.append("kept item below confidence threshold")
+            if completeness_failed:
+                why.append("completeness check failed")
             if missing:
                 why.append("missing anchors: " + ", ".join(missing))
             return DualEgressReport(
