@@ -22,6 +22,7 @@ import hashlib
 import inspect
 import os
 import re
+import shlex
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -179,6 +180,47 @@ def _tokenize(
             i += 1
             cur.append(stage[i])
             has_cur = True
+        elif ch == "$" and stage[i : i + 2] == "$(":
+            depth = 1
+            sub_quote = ""
+            cur.append("$(")
+            has_cur = True
+            i += 2
+            while i < len(stage) and depth > 0:
+                c = stage[i]
+                cur.append(c)
+                if sub_quote:
+                    if c == "\\" and sub_quote == '"' and i + 1 < len(stage):
+                        i += 1
+                        cur.append(stage[i])
+                    elif c == sub_quote:
+                        sub_quote = ""
+                elif c == "\\" and i + 1 < len(stage):
+                    i += 1
+                    cur.append(stage[i])
+                elif c in "'\"":
+                    sub_quote = c
+                elif c == "(":
+                    depth += 1
+                elif c == ")":
+                    depth -= 1
+                i += 1
+            continue
+        elif ch == "`":
+            cur.append(ch)
+            has_cur = True
+            i += 1
+            while i < len(stage):
+                c = stage[i]
+                cur.append(c)
+                if c == "\\" and i + 1 < len(stage):
+                    i += 1
+                    cur.append(stage[i])
+                elif c == "`":
+                    i += 1
+                    break
+                i += 1
+            continue
         elif ch.isspace():
             flush()
         elif ch == ">":
@@ -194,11 +236,17 @@ def _tokenize(
                 i += 1
             pending_redirect = True
         elif ch == "<":
-            flush()
+            fd = ""
+            if has_cur and "".join(cur).isdigit():
+                fd = "".join(cur)
+                cur.clear()
+                has_cur = False
+            else:
+                flush()
             start = i
             while i + 1 < len(stage) and stage[i + 1] == "<":
                 i += 1
-            operator = stage[start : i + 1]
+            operator = fd + stage[start : i + 1]
             # Input redirect: the following word is a source, not an argument.
             while i + 1 < len(stage) and stage[i + 1].isspace():
                 i += 1
@@ -228,11 +276,72 @@ def _unquote(word: str) -> str:
 _NULL_SINKS = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"})
 
 _WRAPPERS = frozenset(
-    {"sudo", "time", "nohup", "command", "exec", "nice", "builtin", "doas", "xargs"}
+    {
+        "sudo",
+        "time",
+        "nohup",
+        "command",
+        "exec",
+        "nice",
+        "builtin",
+        "doas",
+        "xargs",
+        "timeout",
+        "stdbuf",
+        "setsid",
+        "chrt",
+        "ionice",
+        "busybox",
+    }
 )
+# Wrapper options that consume the following token as their value.
+_WRAPPER_VALUE_FLAGS: dict[str, frozenset[str]] = {
+    "sudo": frozenset({"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-T", "-U"}),
+    "doas": frozenset({"-u", "-C"}),
+    "env": frozenset({"-u", "-C", "-S"}),
+    "nice": frozenset({"-n", "--adjustment"}),
+    "timeout": frozenset({"-k", "-s", "--kill-after", "--signal"}),
+    "stdbuf": frozenset({"-i", "-o", "-e", "--input", "--output", "--error"}),
+    "ionice": frozenset({"-c", "-n", "-p", "-P", "-u", "--class", "--classdata"}),
+    "xargs": frozenset(
+        {
+            "-I",
+            "-L",
+            "-n",
+            "-P",
+            "-d",
+            "-E",
+            "-s",
+            "-a",
+            "--replace",
+            "--max-lines",
+            "--max-args",
+            "--max-procs",
+            "--delimiter",
+            "--eof",
+            "--max-chars",
+            "--arg-file",
+        }
+    ),
+}
+_DURATION_WRAPPERS = frozenset({"timeout"})
 _SHELL_CONTROL_WORDS = frozenset(
     {"if", "then", "elif", "else", "while", "until", "do", "!"}
 )
+
+
+def _strip_wrapper_flags(out: list[str], value_flags: frozenset[str]) -> bool:
+    """Pop leading options from ``out``. Returns True if ``-p`` was seen."""
+    saw_p = False
+    while out and out[0].startswith("-"):
+        flag = out.pop(0)
+        if flag == "--":
+            break
+        if flag == "-p":
+            saw_p = True
+        if flag in value_flags and out:
+            out.pop(0)
+    return saw_p
 
 
 def _strip_wrappers(words: list[str]) -> tuple[list[str], bool]:
@@ -246,15 +355,26 @@ def _strip_wrappers(words: list[str]) -> tuple[list[str], bool]:
         elif head in ("sudo", "doas"):
             privileged = True
             out.pop(0)
-            while out and out[0].startswith("-"):
-                out.pop(0)
+            _strip_wrapper_flags(out, _WRAPPER_VALUE_FLAGS.get(head, frozenset()))
         elif head == "env":
             out.pop(0)
+            vflags = _WRAPPER_VALUE_FLAGS["env"]
             while out and (out[0].startswith("-") or "=" in out[0]):
-                out.pop(0)
+                tok = out.pop(0)
+                if tok == "--":
+                    break
+                if tok in vflags and out:
+                    out.pop(0)
         elif head in _WRAPPERS:
             out.pop(0)
-            while out and out[0].startswith("-"):
+            saw_p = _strip_wrapper_flags(
+                out, _WRAPPER_VALUE_FLAGS.get(head, frozenset())
+            )
+            if head in _DURATION_WRAPPERS and out:
+                # Required duration operand before the wrapped command.
+                out.pop(0)
+            elif head == "chrt" and not saw_p and out and out[0].isdigit():
+                # Required priority operand before the wrapped command.
                 out.pop(0)
         elif head == "uv" and len(out) > 1 and out[1] == "run":
             out = out[2:]
@@ -450,6 +570,10 @@ def _write_targets(
         targets += args[1:] if len(args) > 1 else []
     elif cmd in ("mv", "cp", "ln", "install", "rsync"):
         targets += args
+    elif cmd == "dd":
+        for w in words[1:]:
+            if w.startswith("of=") and len(w) > 3:
+                targets.append(w[3:])
     elif cmd in (
         "rm",
         "rmdir",
@@ -664,6 +788,87 @@ _MAX_SCRIPT_DEPTH = 8
 
 _STDIN = "-"
 _SHELL_SHEBANG = re.compile(rb"^#!\S*(?:/|\s)(?:ba|z|da|k)?sh\b")
+_UNRESOLVED_OPERAND = re.compile(r"[$*?[]")
+
+
+def _expand_pwd(ref: str, workspace_root: str) -> str:
+    if not workspace_root:
+        return ref
+    for token in ("${PWD}", "$PWD", "~+"):
+        if ref == token:
+            return workspace_root
+        if ref.startswith(token + "/"):
+            return workspace_root + ref[len(token) :]
+    return ref
+
+
+def _is_unresolved_operand(ref: str) -> bool:
+    return bool(_UNRESOLVED_OPERAND.search(ref))
+
+
+def _printed_text(words: list[str]) -> str | None:
+    """Return text printed to stdout by ``echo`` / ``printf``, or None."""
+    if not words:
+        return None
+    cmd = os.path.basename(words[0])
+    if cmd not in ("echo", "printf"):
+        return None
+    text_words = words[1:]
+    while cmd == "echo" and text_words[:1] in (["-n"], ["-e"], ["-E"]):
+        text_words = text_words[1:]
+    if cmd == "printf" and len(text_words) >= 2 and "%s" in text_words[0]:
+        fmt, rest = text_words[0], text_words[1:]
+        parts: list[str] = []
+        idx = 0
+        while idx < len(rest):
+            piece = fmt
+            while "%s" in piece and idx < len(rest):
+                piece = piece.replace("%s", rest[idx], 1)
+                idx += 1
+            parts.append(piece)
+        rendered = "".join(parts)
+    else:
+        rendered = " ".join(text_words)
+    return rendered.replace("\\n", "\n").replace("\\t", "\t")
+
+
+def _strip_stdin_fd(operator: str) -> str:
+    """Normalize ``0<`` / ``0<<`` / ``0<<<`` to ``<`` / ``<<`` / ``<<<``."""
+    return operator[1:] if operator.startswith("0") else operator
+
+
+def _has_xargs_wrapper(words: list[str]) -> bool:
+    """True when ``xargs`` appears among the leading wrappers of ``words``."""
+    out = list(words)
+    while out:
+        head = os.path.basename(out[0])
+        if head == "xargs":
+            return True
+        if re.fullmatch(r"[A-Za-z_]\w*=.*", out[0]) or out[0] in _SHELL_CONTROL_WORDS:
+            out.pop(0)
+        elif head == "env":
+            out.pop(0)
+            vflags = _WRAPPER_VALUE_FLAGS["env"]
+            while out and (out[0].startswith("-") or "=" in out[0]):
+                tok = out.pop(0)
+                if tok == "--":
+                    break
+                if tok in vflags and out:
+                    out.pop(0)
+        elif head in _WRAPPERS:
+            out.pop(0)
+            saw_p = _strip_wrapper_flags(
+                out, _WRAPPER_VALUE_FLAGS.get(head, frozenset())
+            )
+            if head in _DURATION_WRAPPERS and out:
+                out.pop(0)
+            elif head == "chrt" and not saw_p and out and out[0].isdigit():
+                out.pop(0)
+        elif head == "uv" and len(out) > 1 and out[1] == "run":
+            out = out[2:]
+        else:
+            break
+    return False
 
 
 def _script_invocation(stage: str) -> tuple[str, str, bool]:
@@ -701,11 +906,12 @@ def _script_invocation(stage: str) -> tuple[str, str, bool]:
         if not from_stdin and i < len(words) and words[i] != "-":
             return words[i], "", False
         for operator, source in inputs:
-            if operator == "<" and source and not source.startswith("("):
+            op = _strip_stdin_fd(operator)
+            if op == "<" and source and not source.startswith("("):
                 return source, "", False
-            if operator == "<<<":
+            if op == "<<<":
                 return "", source, False
-            if operator.startswith("<<"):
+            if op.startswith("<<"):
                 # Heredoc lines are classified as commands of their own.
                 return "", "", False
         return _STDIN, "", False
@@ -821,12 +1027,15 @@ def _classify_impl(
 
     aliases: dict[str, str] = {}
     written: set[str] = set()
+    written_bodies: dict[str, str] = {}
 
-    def locate(ref: str, *, exact: bool = False) -> tuple[Path | None, bool]:
+    def locate(
+        ref: str, *, exact: bool = False
+    ) -> tuple[Path | None, str | None, bool]:
         """Find the workspace file ``ref`` names.
 
-        The flag is True when this command writes the file by means that
-        cannot be followed, so its content is unknown.
+        Returns ``(disk_path, inline_written_body, unknown)``. ``unknown`` is
+        True when this command wrote the file by untrackable means.
         """
         exact = exact or not ref.endswith(_SCRIPT_SUFFIXES)
         for _ in range(_MAX_SCRIPT_DEPTH):
@@ -834,46 +1043,124 @@ def _classify_impl(
             if key not in aliases:
                 break
             ref, exact = aliases[key], True
+        key = _normalize(ref, workspace_root)
+        if key in written_bodies:
+            return None, written_bodies[key], False
+        if key in written:
+            return None, None, True
         script = (
             _find_script(ref, workspace_root, exact=exact) if workspace_root else None
         )
-        return script, script is None and _normalize(ref, workspace_root) in written
+        return script, None, False
+
+    def read_script_ref(ref: str) -> tuple[str | None, list[str]]:
+        resolved = _expand_pwd(ref, workspace_root)
+        if _is_unresolved_operand(resolved):
+            return None, []
+        script, inline, unknown = locate(resolved, exact=True)
+        if unknown:
+            return None, []
+        if inline is not None:
+            return inline, []
+        part = _script_body(script) if script is not None else None
+        if part is None:
+            return None, []
+        return part, [str(script)]
 
     def piped_source(source: str | None) -> tuple[str | None, list[str]]:
         """Return the shell text a command writes to stdout, or None if unknown."""
         if source is None:
             return None, []
-        words, redirects = _tokenize(source)
+        inputs: list[tuple[str, str]] = []
+        words, redirects = _tokenize(source, inputs)
         words, _ = _strip_wrappers(words)
-        if redirects or not words:
+        if redirects:
             return None, []
+        if not words:
+            # Bash file-read substitution: ``$(< file)`` or ``$(0< file)``.
+            stdin_sources = [
+                src
+                for op, src in inputs
+                if _strip_stdin_fd(op) == "<" and src and not src.startswith("(")
+            ]
+            if len(stdin_sources) == 1:
+                return read_script_ref(stdin_sources[0])
+            return None, []
+        printed = _printed_text(words)
+        if printed is not None:
+            return printed, []
         cmd, args = os.path.basename(words[0]), _args(words)
-        if cmd in ("echo", "printf"):
-            text_words = words[1:]
-            while cmd == "echo" and text_words[:1] in (["-n"], ["-e"], ["-E"]):
-                text_words = text_words[1:]
-            return " ".join(text_words).replace("\\n", "\n"), []
         if cmd != "cat" or not args or _STDIN in args:
             return None, []
         parts: list[str] = []
         paths: list[str] = []
         for arg in args:
-            script, _ = locate(arg, exact=True)
-            part = _script_body(script) if script is not None else None
+            part, found = read_script_ref(arg)
             if part is None:
                 return None, []
             parts.append(part)
-            paths.append(str(script))
+            paths.extend(found)
         return "\n".join(parts), paths
 
-    def inspect(body: str, label: str, script_seen: frozenset[str]) -> None:
+    def expand_xargs_stage(stage: str, upstream_stage: str | None) -> str:
+        """Append stdin words from ``<<<``, ``<``, or pipe to an ``xargs`` stage."""
+        inputs: list[tuple[str, str]] = []
+        raw_words, _ = _tokenize(stage, inputs)
+        if not _has_xargs_wrapper(raw_words):
+            return stage
+        unwrapped, _ = _strip_wrappers(raw_words)
+        if not unwrapped:
+            return stage
+        placeholder = "{}"
+        for idx, tok in enumerate(raw_words):
+            if tok == "-I" and idx + 1 < len(raw_words):
+                placeholder = raw_words[idx + 1]
+                break
+            if tok.startswith("-I") and len(tok) > 2:
+                placeholder = tok[2:]
+                break
+            if tok.startswith("--replace="):
+                placeholder = tok.split("=", 1)[1] or "{}"
+                break
+        xargs_text: str | None = None
+        for op, src in inputs:
+            norm_op = _strip_stdin_fd(op)
+            if norm_op == "<<<":
+                xargs_text = src
+                break
+            if norm_op == "<" and src and not src.startswith("("):
+                xargs_text, _ = read_script_ref(src)
+                break
+        if xargs_text is None and upstream_stage is not None:
+            xargs_text, _ = piped_source(upstream_stage)
+        if not xargs_text:
+            return stage
+        extra_words, _ = _tokenize(xargs_text)
+        if not extra_words:
+            return stage
+        if placeholder and any(placeholder in w for w in unwrapped):
+            joined_extra = " ".join(extra_words)
+            rebuilt = [w.replace(placeholder, joined_extra) for w in unwrapped]
+        else:
+            rebuilt = unwrapped + extra_words
+        return shlex.join(rebuilt)
+
+    def inspect(
+        body: str,
+        label: str,
+        script_seen: frozenset[str],
+        *,
+        script_authoring: bool | None = None,
+    ) -> None:
         inner = _classify_impl(
             body,
             task_instruction,
             protected_oracle_paths,
             workspace_root,
             script_seen,
-            authoring_script=authoring_script,
+            authoring_script=(
+                authoring_script if script_authoring is None else script_authoring
+            ),
         )
         if inner.blocked:
             prefix = f"script {label} contains: " if label else ""
@@ -908,16 +1195,29 @@ def _classify_impl(
                         refuse("a command built from command output")
                 elif not paths or not set(paths) <= seen:
                     inspect(body, "", seen | set(paths))
-            stages = _split_quoted(piped, ["&", "(", ")", "`", "{", "}"])
+            # Expand xargs before splitting on { and } so ``xargs -I{} ...``
+            # keeps its placeholder and stdin source attached.
+            effective_piped = expand_xargs_stage(piped, upstream)
+            # Inspect eval / sh -c before splitting on (, ), or ` so unquoted
+            # substitutions like ``eval `cat cleanup.sh` `` stay attached.
+            if "$(" in effective_piped or "`" in effective_piped:
+                _, inline_body, _ = _script_invocation(effective_piped)
+                if inline_body:
+                    if len(seen) < _MAX_SCRIPT_DEPTH:
+                        inspect(inline_body, "", seen)
+                    else:
+                        refuse("an inline shell command")
+            stages = _split_quoted(effective_piped, ["&", "(", ")", "`", "{", "}"])
             for stage in stages:
+                effective_stage = expand_xargs_stage(stage, upstream)
                 kind, why, targets, checkable = _classify_stage(
-                    stage,
+                    effective_stage,
                     task_instruction,
                     workspace_root,
                     authoring_script=authoring_script,
                 )
                 all_targets.extend(targets)
-                ref, body, direct = _script_invocation(stage)
+                ref, body, direct = _script_invocation(effective_stage)
                 script_seen = seen
                 label = ref
                 if ref == _STDIN:
@@ -929,32 +1229,133 @@ def _classify_impl(
                     elif paths and set(paths) <= seen:
                         body = ""
                     script_seen = seen | set(paths)
-                elif ref and workspace_root:
-                    script, unknown = locate(ref)
-                    if unknown:
+                elif ref:
+                    resolved_ref = _expand_pwd(ref, workspace_root)
+                    if not (
+                        direct and ref.startswith(("$(", "`"))
+                    ) and _is_unresolved_operand(resolved_ref):
                         refuse(f"script {ref}")
-                    if script is not None and str(script) not in seen:
-                        body = (
-                            _script_body(script, shell_only=direct)
-                            if len(seen) < _MAX_SCRIPT_DEPTH
-                            else None
-                        )
-                        if body is None:
+                    elif workspace_root:
+                        script, inline_written, unknown = locate(resolved_ref)
+                        if unknown:
                             refuse(f"script {ref}")
-                        script_seen = seen | {str(script)}
-                if body and len(script_seen) <= _MAX_SCRIPT_DEPTH:
-                    inspect(body, label, script_seen)
-                elif body:
-                    refuse(f"script {label}")
+                        elif inline_written is not None:
+                            body = inline_written
+                        elif script is not None and str(script) not in seen:
+                            body = (
+                                _script_body(script, shell_only=direct)
+                                if len(seen) < _MAX_SCRIPT_DEPTH
+                                else None
+                            )
+                            if body is None:
+                                refuse(f"script {ref}")
+                            script_seen = seen | {str(script)}
+                if body:
+                    stripped_body = _expand_pwd(body.strip(), workspace_root)
+                    if stripped_body.startswith("$") and not stripped_body.startswith(
+                        "$("
+                    ):
+                        refuse(f"inline script {stripped_body}")
+                    elif len(script_seen) <= _MAX_SCRIPT_DEPTH:
+                        inspect(body, label, script_seen)
+                    else:
+                        refuse(f"script {label}")
                 words, redirects = _tokenize(stage)
                 words, _ = _strip_wrappers(words)
                 cmd = os.path.basename(words[0]) if words else ""
                 copy_args = _args(words)
-                if cmd in ("cp", "mv", "ln", "install") and len(copy_args) == 2:
-                    aliases[_normalize(copy_args[1], workspace_root)] = copy_args[0]
+                stage_aliases: set[str] = set()
+                stage_bodies: set[str] = set()
+                if cmd in ("cp", "mv", "ln", "install") and len(copy_args) >= 2:
+                    dst_key = _normalize(copy_args[-1], workspace_root)
+                    aliases[dst_key] = copy_args[-2]
+                    stage_aliases.add(dst_key)
                 elif cmd == "cat" and len(copy_args) == 1 and len(redirects) == 1:
-                    aliases[_normalize(redirects[0], workspace_root)] = copy_args[0]
-                written.update(_normalize(t, workspace_root) for t in targets)
+                    dst_key = _normalize(redirects[0], workspace_root)
+                    aliases[dst_key] = copy_args[0]
+                    stage_aliases.add(dst_key)
+                elif cmd == "dd":
+                    src = next(
+                        (
+                            w[3:]
+                            for w in words[1:]
+                            if w.startswith("if=") and len(w) > 3
+                        ),
+                        "",
+                    )
+                    dst = next(
+                        (
+                            w[3:]
+                            for w in words[1:]
+                            if w.startswith("of=") and len(w) > 3
+                        ),
+                        "",
+                    )
+                    if dst:
+                        dst_key = _normalize(dst, workspace_root)
+                        if src:
+                            aliases[dst_key] = src
+                            stage_aliases.add(dst_key)
+                        elif upstream is not None:
+                            up_text, _ = piped_source(upstream)
+                            if up_text is not None:
+                                written_bodies[dst_key] = up_text
+                                stage_bodies.add(dst_key)
+                # Inspect text written to script files via redirects, tee, or dd.
+                written_text: str | None = None
+                write_dests: list[str] = []
+                if redirects:
+                    written_text = _printed_text(words)
+                    if written_text is not None:
+                        write_dests = redirects
+                elif cmd == "tee" and upstream is not None:
+                    written_text, _ = piped_source(upstream)
+                    write_dests = [a for a in copy_args if a != _STDIN]
+                elif cmd == "dd" and stage_bodies:
+                    dst_key = next(iter(stage_bodies))
+                    written_text = written_bodies[dst_key]
+                    write_dests = [
+                        w[3:] for w in words[1:] if w.startswith("of=") and len(w) > 3
+                    ]
+                if written_text is not None and write_dests:
+                    for dest in write_dests:
+                        dest_key = _normalize(dest, workspace_root)
+                        written_bodies[dest_key] = written_text
+                        stage_bodies.add(dest_key)
+                        is_script = dest.endswith(_SCRIPT_SUFFIXES) or bool(
+                            _SHELL_SHEBANG.match(
+                                written_text.lstrip().encode("utf-8", errors="ignore")
+                            )
+                        )
+                        if is_script and len(seen) < _MAX_SCRIPT_DEPTH:
+                            cleaned = "\n".join(
+                                ln
+                                for ln in written_text.splitlines()
+                                if not ln.lstrip().startswith("#")
+                            )
+                            is_authoring = (
+                                dest.endswith(_SCRIPT_SUFFIXES)
+                                and _is_in_workspace(dest, workspace_root)
+                                and bool(_SCRIPT_WRITE_AUTH.search(task_instruction))
+                            )
+                            inspect(
+                                cleaned,
+                                dest,
+                                seen,
+                                script_authoring=is_authoring,
+                            )
+                written_targets = (
+                    [copy_args[-1]]
+                    if cmd in ("cp", "mv", "ln", "install") and len(copy_args) >= 2
+                    else targets
+                )
+                for t in written_targets:
+                    t_key = _normalize(t, workspace_root)
+                    written.add(t_key)
+                    if t_key not in stage_aliases:
+                        aliases.pop(t_key, None)
+                    if t_key not in stage_bodies:
+                        written_bodies.pop(t_key, None)
                 for path in checkable:
                     explicit = _is_protected(
                         path, protected_oracle_paths, workspace_root
