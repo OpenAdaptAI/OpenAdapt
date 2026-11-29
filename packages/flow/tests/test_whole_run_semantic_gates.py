@@ -520,3 +520,210 @@ def test_typed_input_landed_ignores_unchanged_pixel_ocr_jitter_but_halts_on_real
         "Intake consultation", (400, 115), before_png
     )
     assert landed_modal is False and changed_modal is True
+
+
+# ---------------------------------------------------------------------------
+# 6. Auto-loaded bundle ConstellationGrounder and masked password readback
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_effective_grounder_autoloads_bundle_constellations_when_grounder_is_none(
+    tmp_path: Any,
+) -> None:
+    from openadapt_flow.runtime import semantic_gates as sg_mod
+
+    constellation = cg_mod.TargetConstellation(
+        tokens=[
+            cg_mod.ConstellationToken(
+                text="Password",
+                norm_text="password",
+                dx_norm=-4.0,
+                dy_norm=0.0,
+                weight=0.9,
+                is_immediate_label=True,
+            )
+        ],
+        median_token_height=16.0,
+        target_w_norm=8.0,
+        target_h_norm=2.0,
+        intent="step_000",
+    )
+    with_cg = tmp_path / "with_cg"
+    (with_cg / "templates").mkdir(parents=True)
+    (with_cg / cg_mod.CONSTELLATION_ASSET).write_bytes(
+        cg_mod.dump_bundle_constellations({"step_000": constellation})
+    )
+    without_cg = tmp_path / "without_cg"
+    (without_cg / "templates").mkdir(parents=True)
+
+    vision = SimpleNamespace(ocr=lambda png, region=None: [])
+    wf = Workflow(name="wf")
+
+    rep_with = Replayer(SimpleNamespace(viewport=(1440, 900)), vision=vision)
+    assert rep_with.grounder is None
+    eff = sg_mod.resolve_effective_grounder(rep_with, with_cg, wf)
+    assert isinstance(eff, cg_mod.ConstellationGrounder)
+    assert sg_mod.has_semantic_grounder(eff)
+    assert sg_mod.effective_grounder_for_replayer(rep_with, with_cg) is eff
+    # Viewport reflow enables semantic layout drift; same viewport or render_scale=False stays strict.
+    assert sg_mod.should_use_semantic_layout_drift(
+        rep_with,
+        with_cg,
+        wf,
+        recorded_viewport=(1280, 800),
+        live_viewport=(1440, 900),
+    )
+    assert not sg_mod.should_use_semantic_layout_drift(
+        rep_with,
+        with_cg,
+        wf,
+        recorded_viewport=(1280, 800),
+        live_viewport=(1280, 800),
+    )
+    rep_opt_out = Replayer(
+        SimpleNamespace(viewport=(1440, 900)), vision=vision, render_scale=False
+    )
+    assert not sg_mod.should_use_semantic_layout_drift(
+        rep_opt_out,
+        with_cg,
+        wf,
+        recorded_viewport=(1280, 800),
+        live_viewport=(1440, 900),
+    )
+
+    rep_without = Replayer(SimpleNamespace(viewport=(1440, 900)), vision=vision)
+    assert sg_mod.resolve_effective_grounder(rep_without, without_cg, wf) is None
+    assert not sg_mod.should_use_semantic_layout_drift(
+        rep_without,
+        without_cg,
+        wf,
+        recorded_viewport=(1280, 800),
+        live_viewport=(1440, 900),
+    )
+
+
+def test_masked_password_step_passes_pixel_delta_while_normal_field_requires_ocr(
+    tmp_path: Any,
+) -> None:
+    from openadapt_flow.runtime import semantic_gates as sg_mod
+    from openadapt_flow.vision import pixels_changed as real_pixels_changed
+
+    click_pw = Step(
+        id="step_000",
+        intent="click 'Password'",
+        action=ActionKind.CLICK,
+        anchor=Anchor(
+            template="templates/pw.png",
+            region=(100, 100, 120, 28),
+            click_point=(160, 114),
+            ocr_text="Password",
+        ),
+    )
+    type_pw_param = Step(
+        id="step_001",
+        intent="type <password>",
+        action=ActionKind.TYPE,
+        param="password",
+    )
+    type_pw_after_click = Step(
+        id="step_001",
+        intent="type value",
+        action=ActionKind.TYPE,
+        param="val",
+    )
+    click_note = Step(
+        id="step_000",
+        intent="click 'Note'",
+        action=ActionKind.CLICK,
+        anchor=Anchor(
+            template="templates/note.png",
+            region=(100, 100, 120, 28),
+            click_point=(160, 114),
+            ocr_text="Note",
+        ),
+    )
+    type_note = Step(
+        id="step_001",
+        intent="type <note>",
+        action=ActionKind.TYPE,
+        param="note",
+    )
+
+    assert sg_mod.is_masked_type_step(
+        type_pw_param, Workflow(name="wf", steps=[click_pw, type_pw_param]), 1
+    )
+    assert sg_mod.is_masked_type_step(
+        type_pw_after_click,
+        Workflow(name="wf", steps=[click_pw, type_pw_after_click]),
+        1,
+    )
+    assert not sg_mod.is_masked_type_step(
+        type_note, Workflow(name="wf", steps=[click_note, type_note]), 1
+    )
+
+    before_im = Image.new("RGB", (400, 240), (255, 255, 255))
+    after_im = before_im.copy()
+    # Masked password dots rendered inside the field box: pixels change, no readable words.
+    ImageDraw.Draw(after_im).ellipse((135, 110, 143, 118), fill=(10, 10, 10))
+    ImageDraw.Draw(after_im).ellipse((148, 110, 156, 118), fill=(10, 10, 10))
+    ImageDraw.Draw(after_im).ellipse((161, 110, 169, 118), fill=(10, 10, 10))
+    ImageDraw.Draw(after_im).ellipse((174, 110, 182, 118), fill=(10, 10, 10))
+
+    def _to_bytes(im: Image.Image) -> bytes:
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+        return buf.getvalue()
+
+    before_png = _to_bytes(before_im)
+    after_png = _to_bytes(after_im)
+
+    class _MaskBackend:
+        viewport = (400, 240)
+
+        def __init__(self) -> None:
+            self.typed = False
+
+        def screenshot(self) -> bytes:
+            return after_png if self.typed else before_png
+
+        def click(self, x: int, y: int, *, double: bool = False) -> None:
+            return None
+
+        def type_text(self, text: str) -> None:
+            self.typed = True
+
+    class _MaskVision:
+        def find_template(self, *a: Any, **k: Any) -> Any:
+            return SimpleNamespace(
+                point=(160, 114), region=(100, 100, 120, 28), confidence=0.99
+            )
+
+        def ocr(self, png: bytes, region: Any = None) -> list[OcrLine]:
+            return []
+
+        def pixels_changed(
+            self, b: bytes, a: bytes, *, region: Any = None, **k: Any
+        ) -> bool:
+            return real_pixels_changed(b, a, region=region)
+
+        def wait_settled(self, backend: Any, *a: Any, **k: Any) -> bytes:
+            return backend.screenshot()
+
+    bdir = tmp_path / "bundle"
+    (bdir / "templates").mkdir(parents=True)
+    (bdir / "templates" / "pw.png").write_bytes(_png(120, 28))
+    (bdir / "templates" / "note.png").write_bytes(_png(120, 28))
+
+    pw_wf = Workflow(name="pw", steps=[click_pw, type_pw_param])
+    pw_report = Replayer(_MaskBackend(), vision=_MaskVision(), poll_interval_s=0.0).run(
+        pw_wf, params={"password": "pass"}, bundle_dir=bdir, run_dir=tmp_path / "r1"
+    )
+    assert pw_report.success, [r.error for r in pw_report.results if r.error]
+    assert pw_report.results[1].input_verified is True
+
+    note_wf = Workflow(name="note", steps=[click_note, type_note])
+    note_report = Replayer(
+        _MaskBackend(), vision=_MaskVision(), poll_interval_s=0.0
+    ).run(note_wf, params={"note": "pass"}, bundle_dir=bdir, run_dir=tmp_path / "r2")
+    assert not note_report.success
+    assert note_report.results[1].input_verified is False

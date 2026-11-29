@@ -628,7 +628,7 @@ class Replayer(
         self._layout_fingerprints: Optional[dict[str, Any]] = None
         self._layout_target_kind: Optional[str] = None
         self._bundle_constellations: Optional[dict[str, Any]] = None
-        self._cached_effective_grounder: Optional[tuple[Path, Any]] = None
+        self._cached_effective_grounder: Optional[tuple[Path, Any, Any]] = None
         self._step_live_affine: Optional[Any] = None
         # Display-scale normalization (runtime.render_scale). At the first
         # step with a recorded fingerprint, a frame that drifted from it gets
@@ -11223,7 +11223,9 @@ class Replayer(
                 resolution=resolution,
                 field_region=field_region,
                 baseline_field_value=baseline_field_value,
-                allow_masked=step.secret,
+                allow_masked=_semantic_gates.is_masked_type_step(
+                    step, workflow, step_index
+                ),
                 allow_retry=not guarded_type,
             )
 
@@ -14772,7 +14774,7 @@ class Replayer(
             return (
                 template_png is not None
                 and _semantic_gates.has_semantic_grounder(
-                    getattr(self, "grounder", None)
+                    _semantic_gates.effective_grounder_for_replayer(self, bundle_dir)
                 )
                 and self._semantic_region_match(frame_png, template_png, region)
             )
@@ -14974,7 +14976,13 @@ class Replayer(
             viewport = (0, 0)
         lines = self.vision.ocr(frame_png)
         tolerances = self.layout_drift_tolerances or drift_mod.Tolerances()
-        if _semantic_gates.has_semantic_grounder(getattr(self, "grounder", None)):
+        if _semantic_gates.should_use_semantic_layout_drift(
+            self,
+            Path(bundle_dir),
+            workflow,
+            recorded_viewport=recorded.viewport,
+            live_viewport=viewport,
+        ):
             handled, err, affine = _semantic_gates.check_semantic_layout_drift(
                 step=step,
                 recorded=recorded,

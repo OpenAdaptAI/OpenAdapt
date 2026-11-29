@@ -8,13 +8,66 @@ wrong-record, session-profile, and duplicate-row safety checks.
 from __future__ import annotations
 
 import math
+import re
 from datetime import date
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 
-from openadapt_flow.ir import Anchor, Region, Resolution, Step, Workflow
+from openadapt_flow.ir import ActionKind, Anchor, Region, Resolution, Step, Workflow
 from openadapt_flow.runtime import identity as identity_mod
 from openadapt_flow.runtime import identity_census as census_mod
+
+_MASKED_FIELD_TOKENS = frozenset(
+    {"password", "passwd", "pwd", "passcode", "passphrase"}
+)
+_MASKED_PARAM_TOKENS = _MASKED_FIELD_TOKENS | frozenset({"pin", "secret"})
+
+
+def _text_mentions_password(text: Optional[str]) -> bool:
+    if not text:
+        return False
+    tokens = [tok for tok in re.split(r"[^a-z0-9]+", text.casefold()) if tok]
+    return any(tok in _MASKED_FIELD_TOKENS for tok in tokens)
+
+
+def is_masked_type_step(
+    step: Step,
+    workflow: Workflow,
+    step_index: int,
+) -> bool:
+    """Return True when a TYPE step targets a masked password/secret field.
+
+    Explicit ``step.secret`` always qualifies. Bundles recorded or
+    parameterized over pixel-only remote desktops may omit ``step.secret``
+    even when the parameter name, step intent, or preceding click target
+    clearly identifies a password input. Non-password fields keep strict
+    plaintext OCR verification.
+    """
+    if getattr(step, "secret", False):
+        return True
+    param = getattr(step, "param", None)
+    if isinstance(param, str) and param:
+        ptoks = [tok for tok in re.split(r"[^a-z0-9]+", param.casefold()) if tok]
+        if any(tok in _MASKED_PARAM_TOKENS for tok in ptoks):
+            return True
+    if _text_mentions_password(getattr(step, "intent", None)):
+        return True
+    anchor = getattr(step, "anchor", None)
+    if anchor is not None:
+        for attr in ("ocr_text", "context_text"):
+            if _text_mentions_password(getattr(anchor, attr, None)):
+                return True
+    if 0 < step_index <= len(workflow.steps):
+        prev_step = workflow.steps[step_index - 1]
+        if prev_step.action in (ActionKind.CLICK, ActionKind.DOUBLE_CLICK):
+            if _text_mentions_password(getattr(prev_step, "intent", None)):
+                return True
+            prev_anchor = getattr(prev_step, "anchor", None)
+            if prev_anchor is not None:
+                for attr in ("ocr_text", "context_text"):
+                    if _text_mentions_password(getattr(prev_anchor, attr, None)):
+                        return True
+    return False
 
 
 def has_semantic_grounder(grounder: Any) -> bool:
@@ -55,23 +108,36 @@ def is_zoomed_affine(live_affine: Any, *, tol: float = 0.03) -> bool:
 def resolve_effective_grounder(
     replayer: Any, bundle_dir: Optional[Path], workflow: Workflow
 ) -> Optional[Any]:
-    """Pair the caller's grounder with bundle constellations when available."""
+    """Pair the caller's grounder with bundle constellations when available.
+
+    When ``replayer.grounder`` is None and the bundle ships sealed
+    ``templates/constellations.json``, auto-load ``ConstellationGrounder``
+    (zero model calls, local CPU only) so default ``Replayer(backend)`` gets
+    reflow and resolution-change support out of the box. Bundles without
+    sealed constellations keep returning None.
+    """
     grounder = replayer.grounder
-    if grounder is None or bundle_dir is None:
+    if bundle_dir is None:
         return grounder
     bdir = Path(bundle_dir)
     cached = replayer.__dict__.get("_cached_effective_grounder")
-    if cached is not None and cached[0] == bdir:
-        return cached[1]
-    if callable(getattr(grounder, "has_constellation", None)):
-        replayer._cached_effective_grounder = (bdir, grounder)
-        return grounder
-    children = getattr(grounder, "_grounders", None)
-    if isinstance(children, (list, tuple)) and any(
-        callable(getattr(g, "has_constellation", None)) for g in children
+    if (
+        cached is not None
+        and len(cached) == 3
+        and cached[0] == bdir
+        and cached[1] is grounder
     ):
-        replayer._cached_effective_grounder = (bdir, grounder)
-        return grounder
+        return cached[2]
+    if grounder is not None:
+        if callable(getattr(grounder, "has_constellation", None)):
+            replayer._cached_effective_grounder = (bdir, grounder, grounder)
+            return grounder
+        children = getattr(grounder, "_grounders", None)
+        if isinstance(children, (list, tuple)) and any(
+            callable(getattr(g, "has_constellation", None)) for g in children
+        ):
+            replayer._cached_effective_grounder = (bdir, grounder, grounder)
+            return grounder
 
     from openadapt_flow.runtime import constellation_grounder as cg_mod
     from openadapt_flow.runtime.grounder import FallbackGrounder
@@ -81,15 +147,63 @@ def resolve_effective_grounder(
             replayer._asset_bytes(bdir, cg_mod.CONSTELLATION_ASSET, workflow=workflow)
         )
     if not replayer._bundle_constellations:
-        replayer._cached_effective_grounder = (bdir, grounder)
+        replayer._cached_effective_grounder = (bdir, grounder, grounder)
         return grounder
     cg = cg_mod.ConstellationGrounder(
         replayer._bundle_constellations,
         ocr_fn=lambda png: replayer.vision.ocr(png),
     )
-    effective = FallbackGrounder([grounder, cg])
-    replayer._cached_effective_grounder = (bdir, effective)
+    effective: Any = cg if grounder is None else FallbackGrounder([grounder, cg])
+    replayer._cached_effective_grounder = (bdir, grounder, effective)
     return effective
+
+
+def effective_grounder_for_replayer(
+    replayer: Any,
+    bundle_dir: Optional[Path] = None,
+) -> Optional[Any]:
+    """Return the active effective grounder, including cached bundle constellations."""
+    grounder = getattr(replayer, "grounder", None)
+    cached = replayer.__dict__.get("_cached_effective_grounder")
+    if cached is not None:
+        if len(cached) == 3:
+            c_bdir, c_raw, c_eff = cached
+            if (bundle_dir is None or c_bdir == Path(bundle_dir)) and c_raw is grounder:
+                return c_eff
+        elif len(cached) == 2:
+            c_bdir, c_eff = cached
+            if bundle_dir is None or c_bdir == Path(bundle_dir):
+                return c_eff
+    return grounder
+
+
+def should_use_semantic_layout_drift(
+    replayer: Any,
+    bundle_dir: Path,
+    workflow: Workflow,
+    *,
+    recorded_viewport: tuple[int, int],
+    live_viewport: tuple[int, int],
+) -> bool:
+    """Return True when semantic landmark/affine layout gating should apply.
+
+    Always True when the caller explicitly configured a semantic grounder.
+    When ``replayer.grounder`` is None, auto-loaded bundle constellations
+    enable semantic layout gating for viewport/reflow changes unless the
+    caller opted out of scaling (``render_scale=False``) or the session is
+    already wrapped in a ``RenderScaledBackend`` (whose normalized frames are
+    checked by ``check_normalized_frame``).
+    """
+    if has_semantic_grounder(getattr(replayer, "grounder", None)):
+        return True
+    if getattr(replayer, "render_scale", None) is False:
+        return False
+    if getattr(replayer, "_render_scale_inner", None) is not None:
+        return False
+    if live_viewport == recorded_viewport:
+        return False
+    effective = resolve_effective_grounder(replayer, bundle_dir, workflow)
+    return has_semantic_grounder(effective)
 
 
 def project_live_identifier_region(
