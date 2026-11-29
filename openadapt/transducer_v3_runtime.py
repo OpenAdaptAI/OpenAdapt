@@ -606,6 +606,10 @@ class TransducerV3Hooks:
         plan: StallRecoveryPlan,
     ) -> None:
         ep.stalls.append(plan)
+        from openadapt.transducer_fact_ledger import is_non_gui_modality
+
+        if is_non_gui_modality(observation):
+            return
         hint = plan.hint
         if plan.surfaced_form_candidates:
             names = [

@@ -214,6 +214,17 @@ from openadapt_kernel.nav_graph import (
     WatchedReconciliationItem,
     sanitize_url_to_view_pattern,
 )
+from openadapt_kernel.nondom_adapter import (
+    GroundedPoint,
+    GroundedStepRecord,
+    NonDomActionKind,
+    NonDomExecutionResult,
+    NonDomKernelExecutor,
+    NonDomReadbackChannel,
+    NonDomStep,
+    PixelGrounder,
+    PixelSurfaceBackend,
+)
 from openadapt_kernel.oracles import (
     OracleVerdict,
     extract_pdf_visible_text,
@@ -258,6 +269,15 @@ from openadapt_kernel.providers import (
     ProviderRegistry,
     ProviderSpec,
     is_loopback_url,
+)
+from openadapt_kernel.receipt_bridge import (
+    DSSE_PAYLOAD_TYPE_RECORD_RUN_V1,
+    IN_TOTO_STATEMENT_TYPE,
+    RECORD_RUN_V1_PREDICATE_TYPE,
+    dsse_key_id,
+    dsse_pae,
+    kernel_receipt_to_dsse_record,
+    verify_unified_dsse_receipt,
 )
 from openadapt_kernel.registry import (
     SignedPackEnvelope,
@@ -375,4 +395,9 @@ __all__ = [
     "probe_reversible_evidence_controls_in_twin", "verify_span_anchor",
     "BatchSagaCheckpoint", "DefeasibleVerdict", "OrderPreservingRankCodec",
     "evaluate_defeasible_branch", "reconcile_batch_after_reauth", "verify_per_artifact_note_citations",
+    "DSSE_PAYLOAD_TYPE_RECORD_RUN_V1", "IN_TOTO_STATEMENT_TYPE", "RECORD_RUN_V1_PREDICATE_TYPE",
+    "dsse_key_id", "dsse_pae", "kernel_receipt_to_dsse_record", "verify_unified_dsse_receipt",
+    "GroundedPoint", "GroundedStepRecord", "NonDomActionKind", "NonDomExecutionResult",
+    "NonDomKernelExecutor", "NonDomReadbackChannel", "NonDomStep", "PixelGrounder",
+    "PixelSurfaceBackend",
 ]
