@@ -31,6 +31,7 @@ from openadapt_flow.ir import ActionKind, Point, Region, SafetyRefusalEvidence, 
 from openadapt_flow.privacy import scrub_text as _scrub_phi
 from openadapt_flow.qualification_faults import sha256_bytes
 from openadapt_flow.run_gate import is_consequential
+from openadapt_flow.runtime import clinic_hooks as _clinic_hooks
 from openadapt_flow.runtime.authorization import runtime_inputs_digest
 from openadapt_flow.runtime.replay._shared import (
     _NotActionableError,
@@ -178,6 +179,8 @@ class ConsequentialDelivery(_Base):
         """Return a fail-closed error for an unusable composite selection."""
 
         if step.action is not ActionKind.SELECT_OPTION:
+            return None
+        if _clinic_hooks.handles_step_action(self, step):
             return None
         if step.choice is not None:
             if (

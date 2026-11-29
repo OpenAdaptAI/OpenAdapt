@@ -183,6 +183,7 @@ from openadapt_flow.run_invocation import (
     initial_run_report,
     invocation_kwargs,
 )
+from openadapt_flow.runtime import clinic_hooks as _clinic_hooks
 from openadapt_flow.runtime import clock_checks as _clock_checks
 from openadapt_flow.runtime import heal as heal_mod
 from openadapt_flow.runtime import healing as healing_mod  # noqa: F401
@@ -558,7 +559,9 @@ class Replayer(
         secret_env_overrides: Optional[Mapping[str, str]] = None,
         readback_pipeline: Optional["ReadbackPipeline"] = None,
         render_scale: Optional[bool] = None,
+        clinic_hooks: Optional[Any] = None,
     ) -> None:
+        self.clinic_hooks = clinic_hooks
         # Per-run secret sources (worklist workers): secret param name -> the
         # NAME of the env var holding its value, so each worker signs in with
         # its own account. Values are never stored here.
@@ -6966,6 +6969,20 @@ class Replayer(
             resolution, matched_region, error = self._resolve_step_target(
                 step, before_png, bundle_dir, workflow, target_missed
             )
+            if error is not None and resolution is None and self.clinic_hooks:
+                resolution, matched_region, before_png, error = self._paginate_target(
+                    step,
+                    before_png,
+                    bundle_dir,
+                    workflow,
+                    params,
+                    target_missed,
+                    result,
+                    error,
+                    run_dir,
+                    evidence_step_id,
+                )
+                last_frame = before_png
             # Retry ladder failures with fresh settled frames until
             # ``step.timeout_s``: a remote app can present a settled-looking
             # but still-loading frame (wait_settled times out), and the
@@ -6975,6 +6992,7 @@ class Replayer(
             while (
                 error is not None
                 and resolution is None
+                and not result.safety_halt
                 and step.anchor is not None
                 and time.monotonic() < deadline
             ):
@@ -10318,6 +10336,8 @@ class Replayer(
             )
         if step.action is ActionKind.SECOND_FACTOR:  # bind, ask, type once
             return second_factor_step.act(self, step, workflow, params, result)
+        if _clinic_hooks.handles_step_action(self, step):
+            return _clinic_hooks.act_clinic_step(self, step, resolution, params, result)
         if step.action in (ActionKind.CLICK, ActionKind.DOUBLE_CLICK):
             assert resolution is not None  # guaranteed by _resolve_step
             x, y = resolution.point
@@ -11293,30 +11313,6 @@ class Replayer(
             )
 
         return f"Step '{step.id}' has unsupported action {step.action!r}"
-
-    @staticmethod
-    def _prev_was_click(
-        workflow: Workflow,
-        step_index: int,
-        graph_ctx: Optional["_GraphStepContext"],
-    ) -> bool:
-        """Whether the step executed just before this TYPE step was a click.
-
-        Linear mode reads ``workflow.steps[step_index - 1]`` exactly as before;
-        program mode reads the interpreter-supplied ``graph_ctx.prev_action``
-        (the previously EXECUTED action state -- the graph has no positional
-        predecessor). The click-to-focus-then-type heuristic is thereby
-        identical on both paths.
-        """
-        if graph_ctx is not None:
-            return graph_ctx.prev_action in (
-                ActionKind.CLICK,
-                ActionKind.DOUBLE_CLICK,
-            )
-        return step_index > 0 and workflow.steps[step_index - 1].action in (
-            ActionKind.CLICK,
-            ActionKind.DOUBLE_CLICK,
-        )
 
     # -- state-dependency robustness: readiness + interstitials -----------------
 

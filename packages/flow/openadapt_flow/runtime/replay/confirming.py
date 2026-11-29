@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Optional  # noqa: F401
 
 from openadapt_flow.backend import NativeSelectBackend, StructuralBackend
 from openadapt_flow.ir import ActionDeliveryUncertainty, ActionKind, Region
+from openadapt_flow.runtime import clinic_hooks as _clinic_hooks
 from openadapt_flow.runtime import identity as identity_mod
 from openadapt_flow.runtime.authorization import runtime_params_for_gui
 from openadapt_flow.runtime.program_predicates import evaluate_program_predicate
@@ -141,6 +142,9 @@ class _ConfirmingHost:
 
     _settle_seeded: Any
 
+    def _save_step_png(
+        self, run_dir: Path, step_id: str, suffix: str, png: bytes
+    ) -> str: ...
     def _stamp_duplicate_check(self, result: Any, failed_pcs: Any) -> None: ...
     def _step_needs_consequential_revalidation(
         self, step: Step, workflow: Workflow
@@ -240,6 +244,13 @@ class Confirming(_Base):
             # successful outcome after an uncertain/blocked pre-action state.
             result.safety_halt = True
             return False, interstitial_error, before_png
+
+        before_png, modal_error = _clinic_hooks.run_clinical_modal_guard(
+            self, step, before_png, result
+        )
+        if modal_error is not None:
+            result.safety_halt = True
+            return False, modal_error, before_png
 
         # Guard (precondition) on the entry frame.
         guard_holds = step.guard is None or self._predicate_holds(
@@ -839,6 +850,12 @@ class Confirming(_Base):
         caller passes the one final frame used by all post-action checks.
         """
 
+        if _clinic_hooks.handles_step_action(self, step):
+            return (
+                None
+                if result.input_verified is True
+                else f"Step '{step.id}' typeahead selection read-back did not match"
+            )
         if step.choice is not None:
             confirm = getattr(self.backend, "confirm_choice", None)
             cause_type = "choice_unverified"
@@ -1247,3 +1264,51 @@ class Confirming(_Base):
         if not rel:
             return None
         return self._asset_bytes(bundle_dir, rel)
+
+    @staticmethod
+    def _prev_was_click(
+        workflow: Workflow,
+        step_index: int,
+        graph_ctx: Optional[Any],
+    ) -> bool:
+        """Whether the step executed just before this TYPE step was a click."""
+        if graph_ctx is not None:
+            return graph_ctx.prev_action in (
+                ActionKind.CLICK,
+                ActionKind.DOUBLE_CLICK,
+            )
+        return step_index > 0 and workflow.steps[step_index - 1].action in (
+            ActionKind.CLICK,
+            ActionKind.DOUBLE_CLICK,
+        )
+
+    def _paginate_target(
+        self,
+        step: Step,
+        before_png: bytes,
+        bundle_dir: Path,
+        workflow: Workflow,
+        params: Mapping[str, RuntimeParamScalar],
+        target_missed: Optional[str],
+        result: StepResult,
+        prior_error: Optional[str],
+        run_dir: Path,
+        evidence_step_id: str,
+    ) -> tuple[Optional[Resolution], Optional[Region], bytes, Optional[str]]:
+        """Delegate off-page target resolution to clinic_hooks pagination."""
+        resolution, region, fresh_png, err = _clinic_hooks.try_paginated_resolve(
+            self,
+            step,
+            before_png,
+            bundle_dir,
+            workflow,
+            params,
+            target_missed,
+            result,
+            prior_error,
+        )
+        if fresh_png is not before_png:
+            result.before_png = self._save_step_png(
+                run_dir, evidence_step_id, "before", fresh_png
+            )
+        return resolution, region, fresh_png, err
