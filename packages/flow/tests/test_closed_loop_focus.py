@@ -15,6 +15,7 @@ from openadapt_flow.pixel_prepare_card import OcrWord
 from openadapt_flow.runtime.closed_loop_focus import (
     ClosedLoopFieldWriter,
     CommitProbingRefusedError,
+    _readback_matches,
     diff_focus_region,
     verify_focus_target,
 )
@@ -657,6 +658,175 @@ def test_closed_loop_writer_self_corrects_via_reground_fallback_and_retries_drop
     # Zero characters typed into Member ID!
     assert sim.fields[0].value == ""
     assert sim.fields[1].value == "1988-07-14"
+
+
+@pytest.mark.parametrize(
+    ("typed", "read_back"),
+    [
+        # Grok #2754 probe: one dropped letter in an 8+ letter value.
+        ("Lovelace", "Lovelce"),
+        ("Margaret", "Margret"),
+        ("penicillin", "penicilin"),
+        ("Smith", "Smyth"),
+        # Insertions, transpositions and dropped punctuation or spaces.
+        ("Lovelace", "Loveelace"),
+        ("Lovelace", "Lovelcae"),
+        ("O'Neil", "ONeil"),
+        ("Ada Lovelace", "AdaLovelace"),
+        ("1988-07-14", "1988-0714"),
+        ("1988-07-14", "1988-07-41"),
+        # Digits never trade places with confusable letters.
+        ("GRP-4821", "GRP-482l"),
+        ("Room 10", "Room lO"),
+        # Caret stripping must not eat real trailing letters.
+        ("Abiga", "Abigall|"),
+        ("Ada", "Ada ll"),
+        # Doubled value left by a retry without clearing.
+        ("Penicillin", "PenicillinPenicillin"),
+        ("Lovelace", ""),
+    ],
+)
+def test_readback_refuses_dropped_inserted_or_changed_characters(
+    typed: str, read_back: str
+) -> None:
+    assert _readback_matches(typed, read_back) is False
+
+
+@pytest.mark.parametrize(
+    ("typed", "read_back"),
+    [
+        ("Lovelace", "Lovelace"),
+        ("Lovelace", "lovelace"),
+        ("Ada  Lovelace", " Ada Lovelace "),
+        ("Lovelace", "Lovelace|"),
+        ("Lovelace", "Lovelace |"),
+        ("Lovelace", "Lovelace I"),
+        ("Lovelace", "LoveIace"),
+        ("Penicillin", "PeniciIIin"),
+        ("Oscar", "oscar"),
+        ("1988-07-14", "1988-07-14"),
+        ("", ""),
+        ("", "|"),
+    ],
+)
+def test_readback_accepts_exact_text_with_case_caret_and_ocr_confusables(
+    typed: str, read_back: str
+) -> None:
+    assert _readback_matches(typed, read_back) is True
+
+
+def _readback_crop_ocr(
+    sim: _InteractiveFormSim, field_idx: int, misreads: list[str]
+) -> Callable[[bytes], list[OcrWord]]:
+    """Fake OCR: full frames via the sim, tight crops return the field value.
+
+    Each entry in ``misreads`` replaces one tight-crop read-back in order.
+    """
+
+    def _ocr(png_bytes: bytes) -> list[OcrWord]:
+        with Image.open(io.BytesIO(png_bytes)) as img:
+            w, h = img.size
+        if w < sim.width or h < sim.height:
+            val = misreads.pop(0) if misreads else sim.fields[field_idx].value
+            return [OcrWord(text=val, x=4, y=4, width=max(10, len(val) * 8), height=16)]
+        return _fake_ocr_for_sim(sim)(png_bytes)
+
+    return _ocr
+
+
+def test_closed_loop_writer_refuses_dropped_letter_in_long_name() -> None:
+    # Grok #2754 probe 1 end to end: every attempt drops the "a" of "Lovelace".
+    sim, target_box, _ = _make_standard_form(target_label="Last Name")
+    writer = ClosedLoopFieldWriter(
+        screenshot_fn=sim.screenshot,
+        click_fn=sim.click,
+        type_fn=lambda text: sim.type_text(text.replace("lace", "lce")),
+        clear_fn=sim.clear_focused,
+        ocr_fn=_readback_crop_ocr(sim, 0, []),
+        max_type_retries=1,
+    )
+    result = writer.write_field(
+        expected_label="Last Name",
+        value="Lovelace",
+        candidates=[_center(target_box)],
+    )
+    assert result.succeeded is False
+    assert result.readback_verified is False
+    assert result.reason == "readback_mismatch"
+    assert result.readback_text == "Lovelce"
+    assert result.typing_attempts == 2
+    assert sim.fields[0].value == "Lovelce"
+
+
+def test_closed_loop_writer_without_clear_fn_halts_without_retyping() -> None:
+    # Grok #2754 probe 2: first read-back misreads and no clear_fn is given.
+    sim, target_box, _ = _make_standard_form(target_label="Allergies")
+    writer = ClosedLoopFieldWriter(
+        screenshot_fn=sim.screenshot,
+        click_fn=sim.click,
+        type_fn=sim.type_text,
+        ocr_fn=_readback_crop_ocr(sim, 0, ["Penicilin"]),
+        max_type_retries=1,
+    )
+    result = writer.write_field(
+        expected_label="Allergies",
+        value="Penicillin",
+        candidates=[_center(target_box)],
+    )
+    assert result.succeeded is False
+    assert result.reason == "readback_mismatch"
+    assert result.typing_attempts == 1
+    assert result.readback_text == "Penicilin"
+    assert sim.fields[0].value == "Penicillin"
+    assert sim.typed_log == [("Allergies", "Penicillin")]
+
+
+def test_closed_loop_writer_halts_when_clear_does_not_empty_field() -> None:
+    # A clear_fn that silently fails (e.g. a dropped select-all) must not
+    # lead to a second copy being appended.
+    sim, target_box, _ = _make_standard_form(target_label="Allergies")
+    writer = ClosedLoopFieldWriter(
+        screenshot_fn=sim.screenshot,
+        click_fn=sim.click,
+        type_fn=sim.type_text,
+        clear_fn=lambda: None,
+        ocr_fn=_readback_crop_ocr(sim, 0, ["Penicilin"]),
+        max_type_retries=1,
+    )
+    result = writer.write_field(
+        expected_label="Allergies",
+        value="Penicillin",
+        candidates=[_center(target_box)],
+    )
+    assert result.succeeded is False
+    assert result.reason == "readback_mismatch:clear_unverified"
+    assert result.typing_attempts == 1
+    assert result.readback_text == "Penicillin"
+    assert sim.fields[0].value == "Penicillin"
+    assert sim.typed_log == [("Allergies", "Penicillin")]
+
+
+def test_closed_loop_writer_with_clear_fn_retries_once_into_empty_field() -> None:
+    sim, target_box, _ = _make_standard_form(
+        target_label="Allergies", drop_char_once=True
+    )
+    writer = ClosedLoopFieldWriter(
+        screenshot_fn=sim.screenshot,
+        click_fn=sim.click,
+        type_fn=sim.type_text,
+        clear_fn=sim.clear_focused,
+        ocr_fn=_readback_crop_ocr(sim, 0, []),
+        max_type_retries=1,
+    )
+    result = writer.write_field(
+        expected_label="Allergies",
+        value="Penicillin",
+        candidates=[_center(target_box)],
+    )
+    assert result.succeeded is True
+    assert result.readback_verified is True
+    assert result.typing_attempts == 2
+    assert sim.fields[0].value == "Penicillin"
 
 
 # ---------------------------------------------------------------------------
