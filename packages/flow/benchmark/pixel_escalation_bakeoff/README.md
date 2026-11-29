@@ -1,13 +1,14 @@
 # Pixel-Only Grounding Escalation Bakeoff
 
-Reproducible 4-arm harness comparing local pixel grounding against LAN and ZDR/BAA VLM escalation on pixel-only UI fixtures.
+Reproducible 5-arm harness comparing local pixel grounding (`Template + DINOv2` and `Constellation + DINOv2`) against LAN and ZDR/BAA VLM escalation (with Set-of-Mark candidate tagging by default) on pixel-only UI fixtures.
 
 ## Arms
 
 1. **Arm A (`arm_a_local_template_dinov2`)**: Local OpenCV template matching plus `LocalGroundingModel` (DINOv2-small int8 ONNX) with strict count-never-pick look-alike abstention. Runs locally with zero network egress.
-2. **Arm C (`arm_c_lan_remote_vlm`)**: On-prem LAN `RemoteGrounder` (`openadapt_flow.runtime.remote_vlm`). Active when `OPENADAPT_VLM_URL` (or `OPENADAPT_FLOW_VLM_URL`) is set; otherwise reported as `skipped_no_credentials`.
-3. **Arm D Raw (`arm_d_zdr_vlm_raw`)**: `ZdrVlmGrounder` (`openadapt_flow.runtime.zdr_vlm_grounder`) without visual masking, with `HealedAnchorCache`. Active when `OPENADAPT_ZDR_VLM_URL` is set; otherwise reported as `skipped_no_credentials`.
-4. **Arm D Masked (`arm_d_zdr_vlm_masked`)**: `ZdrVlmGrounder` paired with `SyntheticTwinProjector` visual masking (`openadapt_flow.runtime.synthetic_twin_mask`) and `HealedAnchorCache`. Active when `OPENADAPT_ZDR_VLM_URL` is set; otherwise reported as `skipped_no_credentials`.
+2. **Arm B (`arm_b_constellation_dinov2`)**: Local `ConstellationGrounder` (`openadapt_flow.runtime.constellation_grounder`) surrounding-OCR constellation matching with `LocalGroundingModel` fallback for icon-only targets without text labels. Runs locally with zero network egress.
+3. **Arm C (`arm_c_lan_remote_vlm`)**: On-prem LAN `RemoteGrounder` (`openadapt_flow.runtime.remote_vlm`). Active when `OPENADAPT_VLM_URL` (or `OPENADAPT_FLOW_VLM_URL`) is set; otherwise reported as `skipped_no_credentials`.
+4. **Arm D Raw (`arm_d_zdr_vlm_raw`)**: `ZdrVlmGrounder` (`openadapt_flow.runtime.zdr_vlm_grounder`) in Set-of-Mark (`use_som=True`) mode by default (pass `--no-som` for raw coordinates), without visual masking, with `HealedAnchorCache`. Active when `OPENADAPT_ZDR_VLM_URL` is set; otherwise reported as `skipped_no_credentials`.
+5. **Arm D Masked (`arm_d_zdr_vlm_masked`)**: `ZdrVlmGrounder` paired with `SyntheticTwinProjector` visual masking (`openadapt_flow.runtime.synthetic_twin_mask`), Set-of-Mark tagging (`use_som=True` by default), and `HealedAnchorCache`. Active when `OPENADAPT_ZDR_VLM_URL` is set; otherwise reported as `skipped_no_credentials`.
 
 ## Fixtures
 
@@ -38,7 +39,7 @@ Every measured arm reports:
 From `packages/flow`:
 
 ```bash
-uv run --extra dev python benchmark/pixel_escalation_bakeoff/run_bakeoff.py
+uv run --extra dev --extra vision python benchmark/pixel_escalation_bakeoff/run_bakeoff.py
 ```
 
 To include Arm C (LAN appliance) and Arm D (ZDR/BAA endpoint):
@@ -48,5 +49,11 @@ OPENADAPT_VLM_URL=http://10.0.0.10:8080 \
 OPENADAPT_ZDR_VLM_URL=https://zdr.example.internal/v1 \
 OPENADAPT_ZDR_VLM_MODEL=gpt-4o \
 OPENADAPT_ZDR_VLM_API_KEY=... \
-uv run --extra dev python benchmark/pixel_escalation_bakeoff/run_bakeoff.py --output /tmp/bakeoff_scoreboard.json
+uv run --extra dev --extra vision python benchmark/pixel_escalation_bakeoff/run_bakeoff.py --output /tmp/bakeoff_scoreboard.json
 ```
+
+Pass `--no-som` to compare Arm D raw coordinate replies against Set-of-Mark tagging.
+
+## Self-Hosted Qwen3-VL on Google Colab ($0)
+
+Open [qwen3_vl_colab.ipynb](qwen3_vl_colab.ipynb) in Google Colab on an L4 (`Qwen/Qwen3-VL-8B-Instruct`) or A100 (`Qwen/Qwen3-VL-32B-Instruct-AWQ`) runtime to serve an OpenAI-compatible vLLM endpoint behind a `cloudflared` quick tunnel with a random bearer token and benchmark it locally with `run_bakeoff.py` on synthetic fixtures.
