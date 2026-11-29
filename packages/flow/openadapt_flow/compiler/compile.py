@@ -91,7 +91,13 @@ from openadapt_flow.runtime.identity import (
 )
 from openadapt_flow.vision import imgops
 from openadapt_flow.vision.hashing import phash_distance, phash_png
-from openadapt_flow.vision.ocr import OcrLine, normalize_text, ocr
+from openadapt_flow.vision.ocr import (
+    OcrLine,
+    normalize_text,
+    ocr,
+    text_key,
+    wrapped_readings,
+)
 
 # Template crop size around a click target (clamped to the frame).
 TEMPLATE_W = 160
@@ -1491,6 +1497,27 @@ def _text_carries_phi(text: str) -> bool:
         return False
     scrubbed = privacy.scrub_text(text)
     return bool(scrubbed) and scrubbed != text
+
+
+def _read_exactly_once(text: Optional[str], lines: list[OcrLine]) -> bool:
+    """Whether ``lines`` read ``text`` exactly once, as the exact check does.
+
+    Mirrors :func:`openadapt_flow.vision.ocr.exact_text_count` on recorded
+    OCR lines: an exact check the recorded screen itself fails (the text read
+    twice, or only fuzzily) would halt every faithful replay.
+    """
+
+    key = text_key(text or "")
+    if not key:
+        return False
+    return (
+        sum(
+            1
+            for readings in wrapped_readings(lines, min_confidence=0.8)
+            if any(text_key(reading) == key for reading in readings)
+        )
+        == 1
+    )
 
 
 def _new_text_postcondition(
@@ -4139,10 +4166,19 @@ def _compile_recording(
                 if persisting
                 else None
             )
-            if deferred_pc is not None and deferred_pc.text_clock is None:
-                # Exact: the fuzzy match passes a near-sibling record whose
-                # name or date differs by a character or two.
-                deferred_pc = deferred_pc.model_copy(update={"exact": True})
+            if deferred_pc is not None:
+                if (
+                    deferred_pc.text_clock is None
+                    and step_after_lines is not None
+                    and _read_exactly_once(deferred_pc.text, step_after_lines)
+                ):
+                    # Exact: the fuzzy match passes a near-sibling record
+                    # whose name or date differs by a character or two. Only
+                    # when the recorded screen reads the line exactly once,
+                    # as the exact check requires: a label every card repeats
+                    # ("Visit note") does not tell which row is selected, and
+                    # stays a fuzzy presence check.
+                    deferred_pc = deferred_pc.model_copy(update={"exact": True})
                 step.expect = [
                     *(
                         pc
@@ -4159,7 +4195,8 @@ def _compile_recording(
                         "change": "selection_check_deferred",
                         "step": step.id,
                         "evidence": "the detail line the preceding step "
-                        "auto-selected is checked exactly after this row click",
+                        "auto-selected is checked after this row click"
+                        + (", exactly" if deferred_pc.exact else ""),
                     }
                 )
             else:

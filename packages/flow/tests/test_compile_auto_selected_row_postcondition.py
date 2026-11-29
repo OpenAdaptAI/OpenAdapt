@@ -17,6 +17,7 @@ import cv2
 import numpy as np
 
 import openadapt_flow.vision as vision
+from openadapt_flow import sealed_set
 from openadapt_flow.compiler import compile_recording
 from openadapt_flow.ir import PostconditionKind
 from openadapt_flow.runtime.identity_template import verify_template_identity
@@ -386,8 +387,8 @@ def _decoy_evaluator() -> Replayer:
 
 
 def _compile_notes(bundle: Path) -> list[dict]:
-    path = bundle / "compile_notes.json"
-    return json.loads(path.read_text())["changes"] if path.exists() else []
+    # Under OPENADAPT_TEST_DEFAULT_AT_REST=1 the bundle is sealed at rest.
+    return json.loads(sealed_set.read_text(bundle / "compile_notes.json"))["changes"]
 
 
 def test_row_click_with_own_new_text_keeps_selected_header_check(
