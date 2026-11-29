@@ -173,7 +173,11 @@ def _read(backend, automation_id: str) -> str:
     if match != "unique" or count != 1:
         # WindowsBackend validated the match and count. Keep provider text,
         # previews and unrecognized reason strings out of the failure report.
-        reason = "not_unique" if result["reason"] == "not_unique" else "unclassified"
+        reason = (
+            result["reason"]
+            if result["reason"] in {"not_unique", "census_incomplete"}
+            else "unclassified"
+        )
         pytest.fail(
             f"UIA census refused (match={match}, candidate_count={count}, reason={reason})",
             pytrace=False,
@@ -198,7 +202,11 @@ def _read_label(backend, automation_id: str) -> str:
         pytest.fail("UIA structural read unavailable", pytrace=False)
     match, count = result["match"], result["candidate_count"]
     if match != "unique" or count != 1:
-        reason = "not_unique" if result["reason"] == "not_unique" else "unclassified"
+        reason = (
+            result["reason"]
+            if result["reason"] in {"not_unique", "census_incomplete"}
+            else "unclassified"
+        )
         pytest.fail(
             f"UIA census refused (match={match}, candidate_count={count}, reason={reason})",
             pytrace=False,

@@ -57,7 +57,7 @@ _OVERLAP_MERGE_THRESHOLD = 0.25
 
 #: Maximum horizontal gap (in median token heights) from the target's left edge
 #: to its immediate left-hand label token.
-_IMMEDIATE_LEFT_MAX_GAP_NORM = 3.5
+_IMMEDIATE_LEFT_MAX_GAP_NORM = 5.5
 #: Maximum vertical gap (in median token heights) above the target's top edge
 #: to a stacked immediate label token.
 _IMMEDIATE_ABOVE_MAX_GAP_NORM = 2.5

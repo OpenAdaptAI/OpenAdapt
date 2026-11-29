@@ -267,6 +267,7 @@ def test_zdr_grounder_valid_and_anchor_cache_hit(tmp_path: Path) -> None:
             model="test-vision-model",
             api_key="test-key",
             healed_anchor_cache=cache,
+            use_som=False,
         )
         assert isinstance(grounder, Grounder)
         assert component_may_egress(grounder) is True
@@ -311,6 +312,7 @@ def test_zdr_grounder_valid_and_anchor_cache_hit(tmp_path: Path) -> None:
             endpoint_url=srv.url,
             model="test-vision-model",
             healed_anchor_cache=reloaded,
+            use_som=False,
         )
         match4 = grounder2.locate(png, "Click Submit", ocr_text="Submit")
         assert match4 == match1
@@ -328,6 +330,7 @@ def test_zdr_grounder_auto_cache_unverified_opt_in() -> None:
             model="test-vision-model",
             healed_anchor_cache=cache,
             auto_cache_unverified=True,
+            use_som=False,
         )
         match1 = grounder.locate(png, "Click Submit", ocr_text="Submit")
         assert match1 is not None
@@ -348,7 +351,7 @@ def test_zdr_grounder_downscales_large_png_and_maps_coordinates() -> None:
     with _MockVlmServer() as srv:
         srv.reply_payload = {"x": 800, "y": 400, "confidence": 0.88}
         grounder = ZdrVlmGrounder(
-            endpoint_url=srv.url, model="test-vision", max_image_dim=1600
+            endpoint_url=srv.url, model="test-vision", max_image_dim=1600, use_som=False
         )
         match = grounder.locate(large_png, "Click Submit")
         assert match is not None
@@ -378,6 +381,7 @@ def test_zdr_grounder_with_synthetic_twin_masking_scrubs_request() -> None:
             model="test-vision",
             projector=projector,
             ocr_provider=lambda _png: boxes,
+            use_som=False,
         )
         match = grounder.locate(
             png,
@@ -409,6 +413,7 @@ def test_zdr_grounder_fail_safe_abstentions() -> None:
             require_zdr_header=True,
             timeout=0.3,
             min_confidence=0.6,
+            use_som=False,
         )
 
         # 1. Missing ZDR confirmation header -> abstain
