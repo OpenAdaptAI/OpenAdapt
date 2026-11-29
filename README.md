@@ -18,7 +18,7 @@
 
 OpenAdapt wraps browser, VDI, and desktop agents with an on-disk write-ahead log, before-click checks, post-write screen read-back, compiled replay, and tamper-evident receipts. Patient and customer data stay local on your machine.
 
-### Live Crash-Recovery Result (`gpt-6.2-sol`, 4 Docker Web Apps, `0` Backend API Calls)
+### Live Crash-Recovery Result: `EnterpriseSessionBench` (`Fault D v3`, `gpt-6.2-sol`, `0` Backend API Calls)
 
 When a worker is killed with `SIGKILL` after saving item 1 of a 2-item batch (Gitea, Mealie, Vikunja, Memos; `N = 16` paired episodes), an unwrapped agent restarts and saves item 1 twice while reporting done. Wrapping with `openadapt.wrap` resumes from the write-ahead log and finishes every batch once:
 
