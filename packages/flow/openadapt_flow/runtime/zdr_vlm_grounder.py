@@ -411,7 +411,7 @@ class ZdrVlmGrounder:
         self.last_som_candidates = ()
         try:
             orig_dims = _png_dims(screen_png)
-        except Exception:
+        except (OSError, ValueError, TypeError, ImportError):
             self.stats.abstentions += 1
             return None
 
@@ -466,7 +466,13 @@ class ZdrVlmGrounder:
                     else:
                         try:
                             som_ocr_boxes = list(_default_ocr_provider(prepared_png))
-                        except Exception:
+                        except (
+                            ImportError,
+                            OSError,
+                            RuntimeError,
+                            ValueError,
+                            TypeError,
+                        ):
                             som_ocr_boxes = []
                 scaled_boxes = _scale_ocr_boxes(som_ocr_boxes, scale)
                 som_candidates = propose_som_candidates(
@@ -588,7 +594,7 @@ class ZdrVlmGrounder:
             return False
         try:
             orig_dims = _png_dims(screen_png)
-        except Exception:
+        except (OSError, ValueError, TypeError, ImportError):
             return False
         self._cache.put(intent, ocr_text, orig_dims, match)
         return True

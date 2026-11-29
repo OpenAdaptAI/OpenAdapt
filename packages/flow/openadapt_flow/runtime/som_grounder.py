@@ -127,7 +127,7 @@ def _detect_widgets_pillow_numpy(png_bytes: bytes) -> list[Region]:
         with Image.open(io.BytesIO(png_bytes)) as raw_img:
             gray = raw_img.convert("L")
             arr = np.asarray(gray, dtype=np.int16)
-    except Exception:  # noqa: BLE001 - safe abstention on undecodable bytes
+    except (OSError, ValueError, TypeError):
         return []
 
     h, w = arr.shape
