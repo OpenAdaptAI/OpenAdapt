@@ -169,6 +169,8 @@ def test_two_run_coincidence_pruning_restores_100pct_hit_rate_on_run3() -> None:
         save_region,
         label="Save Note",
         intent="click save note",
+        row_band_mode=False,
+        exclude_dynamic_tokens=False,
         ocr_fn=lambda _png: _words_to_fake_lines(run1_words),
     )
 
@@ -199,8 +201,7 @@ def test_two_run_coincidence_pruning_restores_100pct_hit_rate_on_run3() -> None:
             else:
                 unpruned_wrong += 1
 
-    # Capture-time dynamic-row exclusion (#2755) may already resolve some
-    # scenarios before pruning; none may resolve to the wrong button.
+    assert unpruned_hits == 0
     assert unpruned_wrong == 0
 
     # Run 2: align against different patients and prune dynamic coincidences.
@@ -1204,3 +1205,137 @@ def test_shifted_rows_same_patient_prunes_other_rows_and_keeps_own_row() -> None
         _locate_delete(report.constellation, _patient_table([_BYRON, _HOPPER, _TURING]))
         is None
     )
+
+
+def _patient_table_icon_only(rows: Sequence[tuple[str, str]]) -> list[_ProbeLine]:
+    """Same table as ``_patient_table`` with Delete and Action text removed."""
+    lines = [
+        _ProbeLine("Patient Directory", (20, 20, 180, 18)),
+        _ProbeLine("Name", (20, 80, 60, 18)),
+        _ProbeLine("DOB", (220, 80, 40, 18)),
+        _ProbeLine("Status", (360, 80, 60, 18)),
+    ]
+    for idx, (name, dob) in enumerate(rows):
+        y = 120 + idx * _ROW_PITCH
+        lines += [
+            _ProbeLine(name, (20, y, 150, 18)),
+            _ProbeLine(dob, (220, y, 90, 18)),
+            _ProbeLine("Active", (360, y, 60, 18)),
+        ]
+    return lines
+
+
+@pytest.mark.parametrize("exclude_dynamic_tokens", [False, True])
+@pytest.mark.parametrize(
+    ("run2_rows", "run2_target_row"),
+    [
+        ([_CURIE, _TURING, _BYRON, _HOPPER], 1),
+        ([_TURING, _ADA, _BYRON, _HOPPER], 0),
+        ([_BYRON, _HOPPER, _TURING], 2),
+        ([_TURING], 0),
+    ],
+)
+def test_grok_probe_icon_only_shifted_rows_never_click_wrong_patient(
+    exclude_dynamic_tokens: bool,
+    run2_rows: list[tuple[str, str]],
+    run2_target_row: int,
+) -> None:
+    """Icon-only row actions (label=None) keep row identity and never click row 0."""
+    recorded = _patient_table_icon_only([_ADA, _BYRON, _HOPPER])
+    constellation = capture_constellation(
+        b"run1",
+        _delete_button(0),
+        label=None,
+        intent="delete",
+        exclude_dynamic_tokens=exclude_dynamic_tokens,
+        ocr_fn=lambda _png: recorded,
+    )
+    report = prune_coincidences_from_two_runs(
+        constellation,
+        _as_words(_patient_table_icon_only(run2_rows)),
+        target_region_run2=_delete_button(run2_target_row),
+    )
+    assert report.pruning_applied is False
+    assert report.skipped_reason in {
+        "row_identity_changed",
+        "no_row_identity_surviving",
+    }
+    assert report.constellation == constellation
+    assert report.pruned_tokens == []
+
+    # (a) When Ada moves to row 1, replay never clicks row 0 (hits row 1 or abstains).
+    ada_in_row_1 = _patient_table_icon_only([_BYRON, _ADA, _HOPPER])
+    hit_moved = _locate_delete(report.constellation, ada_in_row_1)
+    if hit_moved is not None:
+        assert not _point_in_box(hit_moved.point, _delete_button(0))
+        assert _point_in_box(hit_moved.point, _delete_button(1))
+
+    # (b) When Ada is absent, replay strictly abstains (0 wrong clicks).
+    ada_absent = _patient_table_icon_only([_BYRON, _HOPPER, _TURING])
+    assert _locate_delete(report.constellation, ada_absent) is None
+
+
+def test_icon_only_shifted_rows_same_patient_prunes_other_rows_and_keeps_own_row() -> (
+    None
+):
+    """Icon-only row action targeting the same patient on a shifted row prunes siblings."""
+    recorded = _patient_table_icon_only([_ADA, _BYRON, _HOPPER])
+    constellation = capture_constellation(
+        b"run1",
+        _delete_button(0),
+        label=None,
+        intent="delete",
+        exclude_dynamic_tokens=False,
+        ocr_fn=lambda _png: recorded,
+    )
+    report = prune_coincidences_from_two_runs(
+        constellation,
+        _as_words(_patient_table_icon_only([_CURIE, _ADA, _BYRON, _HOPPER])),
+        target_region_run2=_delete_button(1),
+    )
+    assert report.pruning_applied is True
+    kept = {t.norm_text for t in report.kept_tokens}
+    pruned = {t.norm_text for t in report.pruned_tokens}
+    assert {"1960-01-01", "1967-11-07"}.issubset(pruned)
+    assert not {"1960-01-01", "1967-11-07", "byron", "hopper"} & kept
+    assert {"ada", "lovelace", "1961-03-14"}.issubset(kept)
+
+    ada_in_row_1 = _patient_table_icon_only([_BYRON, _ADA, _HOPPER])
+    hit = _locate_delete(report.constellation, ada_in_row_1)
+    assert hit is not None
+    assert _point_in_box(hit.point, _delete_button(1))
+    assert (
+        _locate_delete(
+            report.constellation,
+            _patient_table_icon_only([_BYRON, _HOPPER, _TURING]),
+        )
+        is None
+    )
+
+
+def test_repeated_rows_refuse_pruning_when_no_own_row_identity_survives() -> None:
+    """Repeated rows with only constant own-row tokens refuse pruning."""
+    lines = [
+        _ProbeLine("Status Queue", (20, 20, 140, 18)),
+        _ProbeLine("Status", (360, 80, 60, 18)),
+        _ProbeLine("Active", (360, 120, 60, 18)),
+        _ProbeLine("Delete", (480, 120, 60, 18)),
+        _ProbeLine("Active", (360, 160, 60, 18)),
+        _ProbeLine("Delete", (480, 160, 60, 18)),
+    ]
+    constellation = capture_constellation(
+        b"run1",
+        _delete_button(0),
+        label="Delete",
+        intent="delete",
+        exclude_dynamic_tokens=False,
+        ocr_fn=lambda _png: lines,
+    )
+    report = prune_coincidences_from_two_runs(
+        constellation,
+        _as_words(lines),
+        target_region_run2=_delete_button(1),
+    )
+    assert report.pruning_applied is False
+    assert report.skipped_reason == "no_row_identity_surviving"
+    assert report.constellation == constellation

@@ -1182,6 +1182,54 @@ def _candidate(
     return candidate
 
 
+def _affirmatively_protected(native_api: Any, error: Exception) -> bool:
+    """True only for a positive password verdict, never an unknown status."""
+    # Identity with the helper's own enum members; an older helper without
+    # them never qualifies, so its stops are unchanged.
+    stage = getattr(error, "census_stage", None)
+    stages = getattr(native_api, "SensitivityStage", None)
+    protected = getattr(getattr(native_api, "EditEvidence", None), "PROTECTED", None)
+    if stage is None or stages is None:
+        return False
+    if stage is getattr(stages, "PROVIDER_REFUSAL", None):
+        return True
+    return (
+        protected is not None
+        and stage is getattr(stages, "NATIVE_EDIT", None)
+        and getattr(error, "edit_evidence", None) is protected
+    )
+
+
+def _protected_node_excluded(locator: dict[str, Any], control: object) -> bool:
+    """Whether a password control provably cannot match ``locator``.
+
+    Only AutomationId and control type are read: neither is field content. A
+    locator that could still name the control (role+name only, or a matching
+    id and role) cannot rule it out, and neither can an unreadable selector or
+    a subtree, so those keep the census incomplete.
+    """
+    automation_id = _control_value(control, "AutomationId", None)
+    type_name = _control_value(control, "ControlTypeName", None)
+    if not isinstance(automation_id, str) or not isinstance(type_name, str):
+        return False
+    role = (
+        "button"
+        if type_name == "SplitButtonControl"
+        else _CONTROL_TO_ROLE.get(type_name)
+    )
+    expected_id, expected_role = locator.get("automation_id"), locator.get("role")
+    if not (
+        (expected_id is not None and (automation_id or None) != expected_id)
+        or (expected_role is not None and role != expected_role)
+    ):
+        return False
+    children = _control_value(control, "GetChildren", None)
+    try:
+        return callable(children) and not list(children())
+    except Exception:  # noqa: BLE001 - an unknown subtree may hide a match
+        return False
+
+
 def _find_candidates(
     locator: dict[str, Any], auto: Any, *, strict_walk: bool = False
 ) -> tuple[list[tuple[Any, dict[str, Any]]], bool]:
@@ -1238,7 +1286,17 @@ def _find_candidates(
             # turn a partial query into unique value authority.
             try:
                 native_api = _native_value_api()
-                native_api.require_non_sensitive_structure(control)
+                try:
+                    native_api.require_non_sensitive_structure(control)
+                except native_api.ValueUnavailable as exc:
+                    if not (
+                        _affirmatively_protected(native_api, exc)
+                        and _protected_node_excluded(locator, control)
+                    ):
+                        raise
+                    # A password field the locator provably cannot name is
+                    # no candidate. Its Name and value are never read.
+                    continue
                 facts = {
                     key: _read_control_value(control, key, None)
                     for key in ("AutomationId", "Name", "ControlTypeName")
@@ -1980,7 +2038,9 @@ def _perform_uia_initialized(
             "value_identity": None,
             "read_scope": read_locator,
             "preview_text": None,
-            "reason": "not_unique",
+            # A census cut short is not evidence of a second match: keep the
+            # refusal, but name it so one candidate never reads as a duplicate.
+            "reason": "census_incomplete" if truncated else "not_unique",
         }
         if unique:
             control, candidate = found[0]

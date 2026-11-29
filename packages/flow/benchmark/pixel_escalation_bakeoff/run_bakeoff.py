@@ -1,20 +1,24 @@
 #!/usr/bin/env python3
-"""Reproducible 4-arm pixel-only grounding escalation bakeoff harness.
+"""Reproducible 5-arm pixel-only grounding escalation bakeoff harness.
 
-Evaluates four grounding arms on pixel-only UI fixtures (scaled, dark-themed,
+Evaluates five grounding arms on pixel-only UI fixtures (scaled, dark-themed,
 blank-field, look-alike rows, and pixel-cropped choice_widgets captures):
 
 - Arm A (`arm_a_local_template_dinov2`): Local OpenCV template match plus
   DINOv2-small ONNX (`LocalGroundingModel`) with strict count-never-pick
   look-alike abstention.
+- Arm B (`arm_b_constellation_dinov2`): Local `ConstellationGrounder`
+  surrounding-OCR constellation matching with `LocalGroundingModel` fallback
+  for icon-only targets without text labels.
 - Arm C (`arm_c_lan_remote_vlm`): LAN `RemoteGrounder` when `OPENADAPT_VLM_URL`
   (or `OPENADAPT_FLOW_VLM_URL`) is configured; otherwise `skipped_no_credentials`.
-- Arm D Raw (`arm_d_zdr_vlm_raw`): `ZdrVlmGrounder` without Synthetic-Twin
-  masking when `OPENADAPT_ZDR_VLM_URL` is configured; otherwise
-  `skipped_no_credentials`.
-- Arm D Masked (`arm_d_zdr_vlm_masked`): `ZdrVlmGrounder` with
-  `SyntheticTwinProjector` visual masking and `HealedAnchorCache` when
+- Arm D Raw (`arm_d_zdr_vlm_raw`): `ZdrVlmGrounder` (Set-of-Mark by default, or
+  raw coordinates with `--no-som`) without Synthetic-Twin masking when
   `OPENADAPT_ZDR_VLM_URL` is configured; otherwise `skipped_no_credentials`.
+- Arm D Masked (`arm_d_zdr_vlm_masked`): `ZdrVlmGrounder` (Set-of-Mark by
+  default, or raw coordinates with `--no-som`) with `SyntheticTwinProjector`
+  visual masking and `HealedAnchorCache` when `OPENADAPT_ZDR_VLM_URL` is
+  configured; otherwise `skipped_no_credentials`.
 
 Hard safety gate: `wrong_clicks` must equal 0 for every measured arm.
 """
@@ -42,6 +46,10 @@ if str(PKG_ROOT) not in sys.path:
     sys.path.insert(0, str(PKG_ROOT))
 
 from openadapt_flow.ir import Region  # noqa: E402
+from openadapt_flow.runtime.constellation_grounder import (  # noqa: E402
+    ConstellationGrounder,
+    capture_constellation,
+)
 from openadapt_flow.runtime.grounder import GrounderMatch  # noqa: E402
 from openadapt_flow.runtime.local_grounder import (  # noqa: E402
     LocalGroundingModel,
@@ -88,6 +96,8 @@ class BakeoffCase:
     distractor_boxes: tuple[Region, ...]
     ocr_boxes: tuple[OcrTextBox, ...]
     dossier: dict[str, str]
+    recorded_png: bytes = b""
+    recorded_target_box: Region = (0, 0, 1, 1)
 
 
 def _font(size: int) -> Any:
@@ -213,6 +223,8 @@ def _render_scaled_submit_case() -> BakeoffCase:
         distractor_boxes=(cancel_box,),
         ocr_boxes=ocr_boxes,
         dossier=dict(SAMPLE_DOSSIER),
+        recorded_png=_to_png(rec),
+        recorded_target_box=rec_btn,
     )
 
 
@@ -311,6 +323,8 @@ def _render_dark_theme_icon_case() -> BakeoffCase:
         distractor_boxes=(distractor_box,),
         ocr_boxes=ocr_boxes,
         dossier=dict(SAMPLE_DOSSIER),
+        recorded_png=_to_png(rec),
+        recorded_target_box=rec_icon,
     )
 
 
@@ -369,6 +383,8 @@ def _render_blank_field_case() -> BakeoffCase:
         distractor_boxes=(fields[0][1], fields[2][1]),
         ocr_boxes=tuple(ocr_boxes),
         dossier=dict(SAMPLE_DOSSIER),
+        recorded_png=_to_png(rec),
+        recorded_target_box=rec_field,
     )
 
 
@@ -380,9 +396,17 @@ def _render_lookalike_rows_case() -> BakeoffCase:
         ("Ada Lovelace", "MRN-482910", "1988-04-14"),
         ("Katherine Johnson", "MRN-603841", "1975-08-26"),
     ]
-    # Recorded template from a single Open button
+    # Recorded frame showing Ada Lovelace's row with the Open button at (590, 90)
     rec = Image.new("RGB", (720, 360), (255, 255, 255))
     rd = ImageDraw.Draw(rec)
+    rd.rectangle((0, 0, 720, 44), fill=(235, 240, 248))
+    rd.text((24, 14), "Patient Worklist", fill=(25, 35, 50), font=_font(16))
+    rd.rectangle(
+        (16, 80, 704, 130), fill=(248, 250, 253), outline=(218, 224, 232), width=1
+    )
+    rd.text((28, 96), "Ada Lovelace", fill=(25, 30, 40), font=_font(15))
+    rd.text((230, 96), "MRN-482910", fill=(55, 65, 80), font=_font(15))
+    rd.text((390, 96), "1988-04-14", fill=(55, 65, 80), font=_font(15))
     rec_btn: Region = (590, 90, 86, 30)
     rd.rounded_rectangle(
         (590, 90, 676, 120),
@@ -441,19 +465,43 @@ def _render_lookalike_rows_case() -> BakeoffCase:
         distractor_boxes=tuple(distractors),
         ocr_boxes=tuple(ocr_boxes),
         dossier=dict(SAMPLE_DOSSIER),
+        recorded_png=_to_png(rec),
+        recorded_target_box=rec_btn,
     )
 
 
 def _render_choice_widget_select2_case() -> BakeoffCase:
     """Pixel-cropped Select2 dropdown widget capture (125% scale)."""
-    # Recorded 100% option row
+    # Recorded 100% option list with Cardiology at (30, 128, 340, 32)
     rec = Image.new("RGB", (420, 280), (255, 255, 255))
     rd = ImageDraw.Draw(rec)
+    rd.text(
+        (19, 14),
+        "Department for Ada Lovelace (1988-04-14)",
+        fill=(30, 35, 45),
+        font=_font(14),
+    )
+    rd.rectangle(
+        (19, 45, 384, 77), fill=(255, 255, 255), outline=(90, 130, 210), width=2
+    )
+    rd.text((29, 54), "Select department...", fill=(110, 120, 135), font=_font(13))
+    rd.rectangle(
+        (30, 91, 370, 123), fill=(255, 255, 255), outline=(220, 226, 235), width=1
+    )
+    rd.text((42, 99), "Neurology", fill=(20, 35, 65), font=_font(15))
     rec_opt: Region = (30, 128, 340, 32)
     rd.rectangle(
         (30, 128, 370, 160), fill=(232, 242, 255), outline=(120, 165, 230), width=1
     )
     rd.text((42, 136), "Cardiology", fill=(20, 40, 80), font=_font(15))
+    rd.rectangle(
+        (30, 165, 370, 197), fill=(255, 255, 255), outline=(220, 226, 235), width=1
+    )
+    rd.text((42, 173), "Oncology", fill=(20, 35, 65), font=_font(15))
+    rd.rectangle(
+        (30, 202, 370, 234), fill=(255, 255, 255), outline=(220, 226, 235), width=1
+    )
+    rd.text((42, 210), "Pediatrics", fill=(20, 35, 65), font=_font(15))
     template_png = _crop_png(rec, rec_opt)
 
     # Live 125% cropped Select2 capture with patient header and 4 options
@@ -508,6 +556,8 @@ def _render_choice_widget_select2_case() -> BakeoffCase:
         distractor_boxes=tuple(distractors),
         ocr_boxes=tuple(ocr_boxes),
         dossier=dict(SAMPLE_DOSSIER),
+        recorded_png=_to_png(rec),
+        recorded_target_box=rec_opt,
     )
 
 
@@ -515,12 +565,23 @@ def _render_choice_widget_aria_listbox_case() -> BakeoffCase:
     """Pixel-cropped ARIA listbox widget capture in dark theme."""
     rec = Image.new("RGB", (400, 260), (255, 255, 255))
     rd = ImageDraw.Draw(rec)
+    rd.text((20, 26), "Gender (ARIA listbox)", fill=(50, 60, 75), font=_font(15))
+    rd.rectangle(
+        (28, 66, 348, 100), fill=(255, 255, 255), outline=(140, 150, 170), width=1
+    )
+    rd.ellipse((40, 76, 54, 90), outline=(40, 90, 200), width=2)
+    rd.text((64, 75), "Male", fill=(25, 30, 40), font=_font(15))
     rec_opt: Region = (28, 108, 320, 34)
     rd.rectangle(
         (28, 108, 348, 142), fill=(240, 244, 250), outline=(140, 150, 170), width=1
     )
     rd.ellipse((40, 118, 54, 132), outline=(40, 90, 200), width=2)
     rd.text((64, 117), "Female", fill=(25, 30, 40), font=_font(15))
+    rd.rectangle(
+        (28, 150, 348, 184), fill=(255, 255, 255), outline=(140, 150, 170), width=1
+    )
+    rd.ellipse((40, 160, 54, 174), outline=(40, 90, 200), width=2)
+    rd.text((64, 159), "Other", fill=(25, 30, 40), font=_font(15))
     template_png = _crop_png(rec, rec_opt)
 
     live = Image.new("RGB", (460, 310), (28, 31, 38))
@@ -574,6 +635,8 @@ def _render_choice_widget_aria_listbox_case() -> BakeoffCase:
         distractor_boxes=tuple(distractors),
         ocr_boxes=tuple(ocr_boxes),
         dossier=dict(SAMPLE_DOSSIER),
+        recorded_png=_to_png(rec),
+        recorded_target_box=rec_opt,
     )
 
 
@@ -712,6 +775,98 @@ def _run_arm_a(cases: list[BakeoffCase]) -> dict[str, Any]:
     }
 
 
+def _run_arm_b(cases: list[BakeoffCase]) -> dict[str, Any]:
+    """Arm B: local ConstellationGrounder + DINOv2-small ONNX fallback."""
+    local_model: Optional[LocalGroundingModel] = None
+    execution_mode = "local_constellation_dinov2"
+    try:
+        local_model = LocalGroundingModel.load(download=False)
+    except (WeightsUnavailable, Exception):
+        execution_mode = "local_constellation_only"
+
+    per_case: list[dict[str, Any]] = []
+    latencies: list[float] = []
+    resolved = 0
+    abstained = 0
+    wrong_clicks = 0
+
+    for case in cases:
+        # Blank input fields have no text inside the target box; pass label=None
+        # so ConstellationGrounder back-projects from adjacent labels.
+        target_label = None if case.category == "blank_field" else case.ocr_text
+        constellation = capture_constellation(
+            case.recorded_png,
+            case.recorded_target_box,
+            label=target_label,
+            intent=case.intent,
+        )
+        constellation_grounder = ConstellationGrounder(
+            default_constellation=constellation
+        )
+
+        t0 = time.perf_counter()
+        match = constellation_grounder.locate(
+            case.live_png, case.intent, ocr_text=target_label
+        )
+        source = "constellation" if match is not None else "none"
+        dinov2_candidates = 0
+
+        if match is None and local_model is not None:
+            cands = local_model.locate_anchor(case.live_png, case.template_png)
+            dinov2_candidates = len(cands)
+            if len(cands) == 1:
+                c = cands[0]
+                match = GrounderMatch(
+                    point=c.point,
+                    region=c.region,
+                    confidence=c.score,
+                )
+                source = "dinov2"
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        latencies.append(elapsed_ms)
+        outcome = _score_point(case, match)
+        if outcome == "resolved":
+            resolved += 1
+        elif outcome == "abstained":
+            abstained += 1
+        else:
+            wrong_clicks += 1
+
+        per_case.append(
+            {
+                "case_id": case.case_id,
+                "category": case.category,
+                "outcome": outcome,
+                "source": source,
+                "constellation_tokens": len(constellation.tokens),
+                "dinov2_candidates": dinov2_candidates,
+                "latency_ms": round(elapsed_ms, 2),
+                "point": list(match.point) if match is not None else None,
+            }
+        )
+
+    total = len(cases)
+    return {
+        "arm": "arm_b_constellation_dinov2",
+        "execution_mode": execution_mode,
+        "status": "measured",
+        "cases_total": total,
+        "resolved": resolved,
+        "abstained": abstained,
+        "wrong_clicks": wrong_clicks,
+        "resolved_rate": round(resolved / total, 4) if total else 0.0,
+        "human_interventions_per_100": round((abstained / total) * 100.0, 2)
+        if total
+        else 0.0,
+        "avg_latency_ms": round(sum(latencies) / len(latencies), 2)
+        if latencies
+        else 0.0,
+        "cache_hit_rate": 0.0,
+        "per_case": per_case,
+    }
+
+
 def _skipped_arm(
     arm: str, execution_mode: str, env_var: str, total: int
 ) -> dict[str, Any]:
@@ -801,10 +956,18 @@ def _run_arm_c(cases: list[BakeoffCase]) -> dict[str, Any]:
     }
 
 
-def _run_arm_d(cases: list[BakeoffCase], *, masked: bool) -> dict[str, Any]:
+def _run_arm_d(
+    cases: list[BakeoffCase],
+    *,
+    masked: bool,
+    use_som: bool = True,
+) -> dict[str, Any]:
     """Arm D: ZdrVlmGrounder raw or Synthetic-Twin masked when OPENADAPT_ZDR_VLM_URL is set."""
     arm_name = "arm_d_zdr_vlm_masked" if masked else "arm_d_zdr_vlm_raw"
-    mode_name = "zdr_vlm_synthetic_twin_masked" if masked else "zdr_vlm_raw"
+    if use_som:
+        mode_name = "zdr_vlm_som_synthetic_twin_masked" if masked else "zdr_vlm_som_raw"
+    else:
+        mode_name = "zdr_vlm_synthetic_twin_masked" if masked else "zdr_vlm_raw"
     url = (os.environ.get("OPENADAPT_ZDR_VLM_URL") or "").strip()
     if not url:
         return _skipped_arm(arm_name, mode_name, "OPENADAPT_ZDR_VLM_URL", len(cases))
@@ -836,10 +999,15 @@ def _run_arm_d(cases: list[BakeoffCase], *, masked: bool) -> dict[str, Any]:
             model=model,
             api_key=api_key,
             projector=projector,
-            ocr_provider=(lambda _png, boxes=case.ocr_boxes: boxes) if masked else None,
+            ocr_provider=(
+                (lambda _png, boxes=case.ocr_boxes: boxes)
+                if (masked or use_som)
+                else None
+            ),
             require_zdr_header=req_hdr,
             timeout=timeout,
             healed_anchor_cache=cache,
+            use_som=use_som,
         )
         t0 = time.perf_counter()
         match = grounder.locate(case.live_png, case.intent, ocr_text=case.ocr_text)
@@ -873,6 +1041,7 @@ def _run_arm_d(cases: list[BakeoffCase], *, masked: bool) -> dict[str, Any]:
                 "latency_ms": round(elapsed_ms, 2),
                 "http_calls": grounder.stats.http_calls,
                 "cache_hits": grounder.stats.cache_hits,
+                "som_candidates": len(grounder.last_som_candidates),
                 "point": list(match.point) if match is not None else None,
             }
         )
@@ -881,6 +1050,7 @@ def _run_arm_d(cases: list[BakeoffCase], *, masked: bool) -> dict[str, Any]:
     result: dict[str, Any] = {
         "arm": arm_name,
         "execution_mode": mode_name,
+        "use_som": use_som,
         "status": "measured",
         "cases_total": total,
         "resolved": resolved,
@@ -936,14 +1106,15 @@ def _run_local_mask_audit(cases: list[BakeoffCase]) -> dict[str, Any]:
     }
 
 
-def run_bakeoff() -> dict[str, Any]:
-    """Run all 4 arms and return the JSON scoreboard."""
+def run_bakeoff(*, use_som: bool = True) -> dict[str, Any]:
+    """Run all 5 arms and return the JSON scoreboard."""
     cases = build_cases()
     arms = [
         _run_arm_a(cases),
+        _run_arm_b(cases),
         _run_arm_c(cases),
-        _run_arm_d(cases, masked=False),
-        _run_arm_d(cases, masked=True),
+        _run_arm_d(cases, masked=False, use_som=use_som),
+        _run_arm_d(cases, masked=True, use_som=use_som),
     ]
     hard_gate_ok = all(
         arm["wrong_clicks"] == 0 for arm in arms if arm["status"] == "measured"
@@ -951,6 +1122,7 @@ def run_bakeoff() -> dict[str, Any]:
     return {
         "schema": SCHEMA,
         "generated_at": datetime.now(timezone.utc).isoformat(),
+        "use_som": use_som,
         "cases": [{"case_id": c.case_id, "category": c.category} for c in cases],
         "hard_gate_zero_wrong_clicks": hard_gate_ok,
         "local_synthetic_twin_mask_audit": _run_local_mask_audit(cases),
@@ -960,7 +1132,7 @@ def run_bakeoff() -> dict[str, Any]:
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Run the 4-arm pixel-only grounding escalation bakeoff.",
+        description="Run the 5-arm pixel-only grounding escalation bakeoff.",
         allow_abbrev=False,
     )
     parser.add_argument(
@@ -969,8 +1141,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         default=None,
         help="Optional path to write the JSON scoreboard.",
     )
+    parser.add_argument(
+        "--no-som",
+        action="store_true",
+        help="Disable Set-of-Mark candidate tagging in Arm D and use raw x/y coordinates.",
+    )
     args = parser.parse_args(argv)
-    scoreboard = run_bakeoff()
+    scoreboard = run_bakeoff(use_som=not args.no_som)
     rendered = json.dumps(scoreboard, indent=2)
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)
