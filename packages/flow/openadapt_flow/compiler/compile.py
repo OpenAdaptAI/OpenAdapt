@@ -3239,13 +3239,19 @@ def _compile_recording(
             from openadapt_flow.runtime.resolver import _is_text_label
 
             constellation_label = ocr_text if _is_text_label(ocr_text) else None
+
+            def _constellation_ocr(
+                _png: bytes, _lines: list[OcrLine] = frame_lines
+            ) -> list[OcrLine]:
+                return _lines
+
             constellations[step_id] = _constellation.capture_constellation(
                 before_png,
                 crop_region,
                 target_point=click,
                 label=constellation_label,
                 intent=step_id,
-                ocr_fn=lambda _png, _lines=frame_lines: _lines,
+                ocr_fn=_constellation_ocr,
                 exclude_texts=(*exclude_texts, *secret_exclude_values),
                 drop_token=_text_carries_phi,
             )

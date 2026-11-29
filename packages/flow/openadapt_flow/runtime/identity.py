@@ -1433,10 +1433,10 @@ def _collapse_joined_spans(
     out: list[str] = []
     idx = 0
     while idx < len(obs):
-        end = by_start.get(idx)
-        if end is not None:
-            out.append("".join(obs[idx:end]))
-            idx = end
+        span_end = by_start.get(idx)
+        if span_end is not None:
+            out.append("".join(obs[idx:span_end]))
+            idx = span_end
         else:
             out.append(obs[idx])
             idx += 1
