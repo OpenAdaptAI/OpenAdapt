@@ -45,6 +45,7 @@ from openadapt_flow.compiler.empty_result_guard import (
     is_empty_result_statement,
     mine_empty_result_guard,
 )
+from openadapt_flow.compiler.selection_echo import auto_selected_detail_lines
 from openadapt_flow.ir import (
     ActionKind,
     Anchor,
@@ -1501,6 +1502,7 @@ def _new_text_postcondition(
     next_lines: Optional[list[OcrLine]] = None,
     reference_date: Optional[date] = None,
     click_point: Optional[Point] = None,
+    suppress_line_ids: frozenset[int] = frozenset(),
 ) -> Optional[Postcondition]:
     """TEXT_PRESENT for the most STABLE new OCR text after the action.
 
@@ -1569,6 +1571,8 @@ def _new_text_postcondition(
     clock_templates: dict[int, str] = {}
     for line in after_lines:
         if line.confidence < MIN_OCR_CONFIDENCE:
+            continue
+        if id(line) in suppress_line_ids:
             continue
         text = line.text.strip()
         norm = normalize_text(text)
@@ -1653,6 +1657,7 @@ def _postconditions(
     reference_date: Optional[date] = None,
     click_point: Optional[Point] = None,
     dropped_param_regions: Optional[list[tuple[Region, str]]] = None,
+    suppress_lines: Sequence[OcrLine] = (),
 ) -> list[Postcondition]:
     """Derive postconditions from a step's before/after frames.
 
@@ -1747,6 +1752,18 @@ def _postconditions(
                     changed, padded = None, None
                     if dropped_param_regions is not None:
                         dropped_param_regions.append((contaminated, evidence))
+    if changed is not None and padded is not None and suppress_lines:
+        overlapping = [
+            line for line in suppress_lines if _regions_intersect(line.region, padded)
+        ]
+        if overlapping:
+            band = _param_free_band(padded, overlapping, after_lines)
+            if band is not None and not any(
+                _regions_intersect(line.region, band) for line in suppress_lines
+            ):
+                padded = band
+            else:
+                changed, padded = None, None
     if changed is not None and padded is not None:
         if (
             next_before_png is not None
@@ -1782,6 +1799,7 @@ def _postconditions(
         next_lines=next_lines,
         reference_date=reference_date,
         click_point=click_point,
+        suppress_line_ids=frozenset(id(line) for line in suppress_lines),
     )
     if text_pc is not None:
         expect.append(text_pc)
@@ -3980,6 +3998,9 @@ def _compile_recording(
     # controls only), attached once every risk decision is final.
     binding_observations: dict[str, object] = {}
     form_values: dict[str, object] = {}
+    # Auto-selected detail lines suppressed on a search/filter step and
+    # deferred to the immediately following explicit row-selection click.
+    deferred_echoes: dict[str, list[OcrLine]] = {}
     for j, (step, step_before, step_after, event) in enumerate(pending):
         steps.append(step)
         if isinstance(event.get("dialog"), dict):
@@ -4032,6 +4053,28 @@ def _compile_recording(
                     int(pending[j + 1][3]["i"]), "before", next_before
                 )
         i = int(event["i"])
+        step_before_lines = (
+            cached_lines(i, "before", step_before) if step_before is not None else None
+        )
+        step_after_lines = (
+            cached_lines(i, "after", step_after) if step_after is not None else None
+        )
+        next_step = pending[j + 1][0] if j + 1 < len(pending) else None
+        echo_lines = (
+            auto_selected_detail_lines(
+                step,
+                event,
+                next_step,
+                step_before_lines,
+                step_after_lines,
+                min_confidence=MIN_OCR_CONFIDENCE,
+            )
+            if step_before_lines is not None and step_after_lines is not None
+            else []
+        )
+        pc_kwargs: dict[str, Any] = {}
+        if echo_lines:
+            pc_kwargs["suppress_lines"] = echo_lines
         step.expect = _postconditions(
             step_before,
             step_after,
@@ -4045,20 +4088,42 @@ def _compile_recording(
                 step.action in (ActionKind.TYPE, ActionKind.SELECT_OPTION)
                 and (step.param is not None or step.secret)
             ),
-            before_lines=(
-                cached_lines(i, "before", step_before)
-                if step_before is not None
-                else None
-            ),
-            after_lines=(
-                cached_lines(i, "after", step_after) if step_after is not None else None
-            ),
+            before_lines=step_before_lines,
+            after_lines=step_after_lines,
             next_lines=next_lines,
             next_before_png=next_before,
             reference_date=reference_date,
             click_point=(step.anchor.click_point if step.anchor is not None else None),
             dropped_param_regions=step_region_drops,
+            **pc_kwargs,
         )
+        if echo_lines and next_step is not None and next_step.target_param is None:
+            deferred_echoes[next_step.id] = echo_lines
+        if (
+            step.id in deferred_echoes
+            and step_after_lines is not None
+            and not any(pc.kind is PostconditionKind.TEXT_PRESENT for pc in step.expect)
+        ):
+            after_hay = _squash(" ".join(line.text for line in step_after_lines))
+            persisting = [
+                line
+                for line in deferred_echoes[step.id]
+                if coverage(_squash(line.text), after_hay) >= PERSISTENCE_RATIO
+            ]
+            if persisting:
+                deferred_pc = _new_text_postcondition(
+                    [],
+                    persisting,
+                    exclude_texts=exclude_texts,
+                    avoid_labels=anchor_labels,
+                    next_lines=next_lines,
+                    reference_date=reference_date,
+                    click_point=(
+                        step.anchor.click_point if step.anchor is not None else None
+                    ),
+                )
+                if deferred_pc is not None:
+                    step.expect = [*step.expect, deferred_pc]
         for region, matched in step_region_drops:
             param_region_drops.append((step.id, region, matched))
         # A withheld credential field is blacked out in this and every later
