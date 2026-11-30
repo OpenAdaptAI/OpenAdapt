@@ -605,12 +605,35 @@ class UnverifiedValue:
         return None
 
 
+_NO_ELEMENT = object()
+
+
+def has_no_native_window(control: Any) -> bool:
+    """True only when UI Automation answers that the control has no window.
+
+    Read from the raw element: uiautomation's ``NativeWindowHandle``
+    property also answers 0 when the read itself fails, and a failed read
+    must never make a windowed control look windowless. A COM null (None)
+    or 0 is no window; an error or any other answer is not.
+    """
+    try:
+        element: Any = getattr(control, "Element", _NO_ELEMENT)
+        if element is _NO_ELEMENT:
+            # Not a uiautomation Control (an in-process provider or a test
+            # double): only an exact integer 0 counts.
+            raw = control.NativeWindowHandle
+            return type(raw) is int and raw == 0
+        raw = element.CurrentNativeWindowHandle
+    except Exception:
+        return False
+    return raw is None or (type(raw) is int and raw == 0)
+
+
 def _windowless_identity(control: Any) -> tuple[int, tuple[int, ...]]:
-    hwnd, pid = control.NativeWindowHandle, control.ProcessId
+    pid = control.ProcessId
     runtime = control.GetRuntimeId()
     if (
-        type(hwnd) is not int
-        or hwnd != 0
+        not has_no_native_window(control)
         or not _positive_int(pid)
         or not isinstance(runtime, (tuple, list))
         or not 1 <= len(runtime) <= 64

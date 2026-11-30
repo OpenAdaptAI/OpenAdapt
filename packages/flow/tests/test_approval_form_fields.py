@@ -1249,3 +1249,36 @@ def test_a_password_status_that_appears_between_reads_refuses(monkeypatch):
     observed = native.observe_uia_only_value(cell, identity=lambda: "scope")
     assert observed.value is None
     assert observed.reason == "password_or_password_status_unavailable"
+
+
+def test_a_failed_handle_read_never_makes_a_control_windowless(monkeypatch):
+    # uiautomation's NativeWindowHandle answers 0 when the COM read fails.
+    # The agent reads the raw element instead, so a windowed control whose
+    # handle it cannot read still owes a full proof.
+    import openadapt_flow.backends.win_agent.native_value as native
+
+    class Element:
+        def __init__(self, raw):
+            self.raw = raw
+
+        @property
+        def CurrentNativeWindowHandle(self):  # noqa: N802 - UIA naming
+            if isinstance(self.raw, Exception):
+                raise self.raw
+            return self.raw
+
+    cell = _windowless("DataItemControl", "Neil", bounds=(20, 140, 220, 180))
+    for raw, windowless in (
+        (None, True),
+        (0, True),
+        (OSError("COM"), False),
+        (5, False),
+    ):
+        cell.Element = Element(raw)
+        assert native.has_no_native_window(cell) is windowless
+    cell.Element = Element(OSError("COM"))
+    # It takes the strict path, which has no proof for it, and refuses.
+    assert _refusal(monkeypatch, cell) in {
+        "bound_identity_unavailable",
+        "native_identity_unavailable",
+    }

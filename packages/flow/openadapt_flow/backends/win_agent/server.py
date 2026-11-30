@@ -3027,8 +3027,7 @@ def _form_windowless_identity(
     try:
         if not scope() or _control_value(window, "NativeWindowHandle", None) != hwnd:
             return None
-        native = _control_value(control, "NativeWindowHandle", None)
-        if type(native) is not int or native != 0:
+        if not _native_value_api().has_no_native_window(control):
             return None
         pid = _control_value(window, "ProcessId", None)
         root_id, field_id = _runtime_id(window), _runtime_id(control)
@@ -3481,12 +3480,12 @@ def _window_form_fields(
                     }
                 )
 
-        native_handle = (
-            _control_value(control, "NativeWindowHandle", None)
-            if on_screen and exposes and bounds is not None
-            else None
-        )
-        if type(native_handle) is int and native_handle == 0:
+        if (
+            on_screen
+            and exposes
+            and bounds is not None
+            and _native_value_api().has_no_native_window(control)
+        ):
             # No window of its own (a grid cell or column header, a title
             # bar): no second source can prove its value complete. A
             # read-only, non-password value read twice through UIA enters the

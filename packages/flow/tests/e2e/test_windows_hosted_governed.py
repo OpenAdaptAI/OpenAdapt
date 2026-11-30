@@ -463,6 +463,7 @@ def _projection_probe(backend, run_dir: Path) -> dict[str, Any]:
         out["refusal"] = payload.get("refusal")
         out["field_kinds"] = [f.get("kind") for f in payload.get("fields") or []]
         out["census"] = _type_census(hwnd)
+        out["windowless_checks"] = _windowless_checks(hwnd)
     except Exception as exc:  # noqa: BLE001 - diagnostics never fail the test
         out["probe_error"] = f"{type(exc).__name__}: {exc}"
     return out
@@ -504,6 +505,64 @@ def _type_census(hwnd: int, limit: int = 120) -> list[Any]:
                 ]
             )
             stack.extend((c, depth + 1) for c in reversed(children))
+    return rows
+
+
+def _windowless_checks(hwnd: int, limit: int = 8) -> list[Any]:
+    """Each windowless value control's identity checks, as booleans only.
+
+    The agent binds a control with no window of its own by its process, its
+    RuntimeId chain up to the window, its geometry and being on screen
+    (``_form_windowless_identity``). This records which of those hold for
+    each such control, to show which one a refusal came from.
+    """
+
+    import uiautomation as auto  # noqa: PLC0415 - Windows-only diagnostics
+
+    from openadapt_flow.backends.win_agent import native_value
+    from openadapt_flow.backends.win_agent import server as agent
+
+    rows: list[Any] = []
+    with auto.UIAutomationInitializerInThread():
+        window = auto.ControlFromHandle(hwnd)
+        pid = window.ProcessId
+        root_id = agent._runtime_id(window)
+        stack = list(reversed(window.GetChildren()))
+        while stack and len(rows) < limit:
+            control = stack.pop()
+            stack.extend(reversed(control.GetChildren()))
+            if not native_value.has_no_native_window(control):
+                continue
+            try:
+                if control.GetPropertyValueEx(30043, 1) is not True:
+                    continue
+            except Exception:  # noqa: BLE001
+                continue
+            chain_ok, node = False, control
+            for _ in range(agent._MAX_UIA_DEPTH):
+                runtime = agent._runtime_id(node)
+                if not runtime or getattr(node, "ProcessId", None) != pid:
+                    break
+                if runtime == root_id:
+                    chain_ok = True
+                    break
+                node = node.GetParentControl()
+            offscreen = getattr(control, "IsOffscreen", None)
+            rows.append(
+                {
+                    "type": control.ControlTypeName,
+                    "pid_matches": control.ProcessId == pid,
+                    "runtime_id": bool(agent._runtime_id(control)),
+                    "chain_reaches_window": chain_ok,
+                    "bounds": agent._bounds(control) is not None,
+                    "offscreen_is_false": offscreen is False,
+                    "offscreen_type": type(offscreen).__name__,
+                    "identity": agent._form_windowless_identity(
+                        control, window, hwnd, lambda: True
+                    )
+                    is not None,
+                }
+            )
     return rows
 
 
