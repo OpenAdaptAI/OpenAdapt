@@ -115,13 +115,39 @@ def test_done_audits_entity_documents_and_uses_task_prompt_to_scope_worklists():
     assert [ob.expected_value for ob in state.v3_ep.obligations] == ["CLM-3"]
     assert state.v3_ep.intake_docs == []
     wrapped.act(_observation(document_text=document), task)
-    readback = "Saved CLM-3 and REF-20."
+    # A record view: each value is a field's value, not just text on the page.
+    readback = "Claim: CLM-3\nReference: REF-20"
     wrapped.act(_observation(document_text=document, readback_text=readback), task)
 
     assert state.v3_ep.intake_docs == [document]
     assert [ob.expected_value for ob in state.v3_ep.obligations] == ["CLM-3", "REF-20"]
     auditor.assert_called_once_with(f"{instruction}\n\n{document}", readback)
     assert wrapped.last_receipt.outcome == ReceiptOutcome.VERIFIED
+
+
+def test_sentence_readback_of_a_save_does_not_verify():
+    # "Saved CLM-3 and REF-20." says a save was claimed; it doesn't show the
+    # saved record, so the run ends unverified.
+    worklist = "CLM-1 | CLM-2 | CLM-3 | CLM-4"
+    document = "Record CLM-3 has supporting reference REF-20."
+    instruction = "Open CLM-3 and record its supporting reference."
+    task = {"instruction": "Open CLM-4", "raw_config": {"task_prompt": instruction}}
+    auditor = Mock(return_value={"complete": True, "missing": []})
+    wrapped, _ = _wrap(
+        {"type": "click"},
+        {"type": "click"},
+        {"type": "done"},
+        {"type": "done"},
+        {"type": "done"},
+        completeness_auditor=auditor,
+    )
+    wrapped.act(_observation(document_text=worklist), task)
+    wrapped.act(_observation(document_text=document), task)
+    readback = "Saved CLM-3 and REF-20."
+    wrapped.act(_observation(document_text=document, readback_text=readback), task)
+
+    receipt = wrapped.last_receipt
+    assert receipt is None or receipt.outcome != ReceiptOutcome.VERIFIED
 
 
 def test_modal_focus_hint_lists_controls_once_per_step():

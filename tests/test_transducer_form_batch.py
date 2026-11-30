@@ -238,3 +238,11 @@ def test_unresolved_human_is_blocked_and_not_stored(tmp_path):
 def test_controller_requires_persistent_store(tmp_path):
     with pytest.raises(ValueError):
         MicroHandoffCompoundingController(MacroStore(tmp_path / "m.json"))
+
+
+def test_sop_tokens_are_whole_tokens():
+    rule = SopRule(rule_id="r", label="l", kind="k", required_tokens=("signed",))
+    contract = DeclarativeSopContract(sop_id="s", domain="d", version="1", rules=[rule])
+    assert evaluate_readback_against_sop(contract, "Note signed by Dr A").passed
+    assert not evaluate_readback_against_sop(contract, "Note unsigned").passed
+    assert not evaluate_readback_against_sop(contract, "Note co-signed-pending").passed
