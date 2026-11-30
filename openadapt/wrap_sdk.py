@@ -1,10 +1,17 @@
 """Two-line Python SDK wrapper for action functions, tools, and agents.
 
 ``openadapt.wrap`` adds identity pinning, uncertain-write retry protection,
-post-action verification (defaulting to ``same_screen`` with no reload or API
-requirement, or delegating to an ``openadapt.verify.Contract`` when supplied),
-and SHA-256 or Ed25519 receipts to any Python callable or agent object without
-requiring YAML configuration files.
+post-action verification (a ``check=`` callable is recorded as
+``caller_check``; an ``openadapt.verify.Contract`` records how its read-back
+reads), and a receipt to any Python callable or agent object without requiring
+YAML configuration files.
+
+Receipts are signed with Ed25519 by default, using this computer's key from
+``openadapt trust init`` (or ``signing_key=``). Without a key a receipt carries
+``integrity: "digest_only"``: its SHA-256 shows the receipt is intact, not who
+wrote it, because anyone can recompute it. ``verify_wrap_receipt`` accepts a
+receipt only when its signature verifies against a key the caller trusts,
+never the key the receipt carries.
 
 Example::
 
@@ -26,6 +33,7 @@ import functools
 import hashlib
 import inspect
 import json
+import logging
 import os
 import tempfile
 import threading
@@ -44,8 +52,10 @@ __all__ = [
     "WrapOutcome",
     "WrapReceipt",
     "WrapResult",
+    "WrapReceiptCheck",
     "WrapVerificationError",
     "WrappedAgentProxy",
+    "check_wrap_receipt",
     "verify_wrap_receipt",
     "wrap",
 ]
@@ -55,7 +65,10 @@ F = TypeVar("F", bound=Callable[..., Any])
 RECEIPT_SCHEMA = "openadapt.wrap_receipt/v1"
 SIGNING_DOMAIN = b"openadapt.wrap_receipt/v1\n"
 
+#: How a post-action check read the result. ``caller_check`` is a plain
+#: ``check=`` callable: OpenAdapt ran it but didn't see what it read.
 VALID_CHECKED_HOW: tuple[str, ...] = (
+    "caller_check",
     "same_screen",
     "reopened",
     "separate_session",
@@ -119,6 +132,14 @@ _CONTRACT_CHECKED_HOW: dict[str, str] = {
     "onscreen": "same_screen",
     "desktop_readback": "same_screen",
 }
+
+
+#: ``integrity`` on a receipt with no signature.
+DIGEST_ONLY = "digest_only"
+#: ``integrity`` on a receipt signed with Ed25519.
+SIGNED_ED25519 = "ed25519"
+
+_log = logging.getLogger("openadapt.wrap")
 
 
 def _utc_now_iso() -> str:
@@ -275,6 +296,14 @@ class WrapReceipt(Mapping[str, Any]):
     sha256: str
     signature: str | None = None
     public_key: str | None = None
+    integrity: str = DIGEST_ONLY
+    key_id: str | None = None
+    key_fingerprint: str | None = None
+
+    @property
+    def signed(self) -> bool:
+        """True when ``wrap`` signed this receipt. Says nothing about whether you trust the key."""
+        return bool(self.signature)
 
     @property
     def ok(self) -> bool:
@@ -311,16 +340,36 @@ class WrapReceipt(Mapping[str, Any]):
         }
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize the full receipt including digest and optional signature."""
+        """Serialize the full receipt including digest and optional signature.
+
+        ``integrity``, ``signed``, ``key_id`` and ``key_fingerprint`` sit
+        outside the signed payload. They are labels for people and tools; a
+        verifier decides "signed" only by checking the signature.
+        """
         body = self.payload_for_digest()
         body["sha256"] = self.sha256
         body["signature"] = self.signature
         body["public_key"] = self.public_key
+        body["integrity"] = self.integrity
+        body["signed"] = self.signed
+        body["key_id"] = self.key_id
+        body["key_fingerprint"] = self.key_fingerprint
         return body
 
-    def verify(self, public_key: Any = None) -> bool:
-        """Verify ``sha256`` integrity and optional Ed25519 ``signature``."""
-        return verify_wrap_receipt(self, public_key=public_key)
+    def verify(
+        self,
+        public_key: Any = None,
+        *,
+        trusted_keys: Any = None,
+        allow_digest_only: bool = False,
+    ) -> bool:
+        """Verify this receipt; see :func:`verify_wrap_receipt`."""
+        return verify_wrap_receipt(
+            self,
+            public_key=public_key,
+            trusted_keys=trusted_keys,
+            allow_digest_only=allow_digest_only,
+        )
 
     def __getitem__(self, key: str) -> Any:
         return self.to_dict()[key]
@@ -369,17 +418,17 @@ def _build_receipt(
     digest = hashlib.sha256(canonical).hexdigest()
     signature_b64: str | None = None
     public_hex: str | None = None
+    integrity = DIGEST_ONLY
+    key_id: str | None = None
+    fingerprint: str | None = None
     if signing_key is not None:
-        from cryptography.hazmat.primitives import serialization
-
         priv = _load_signing_key(signing_key)
         sig_bytes = priv.sign(SIGNING_DOMAIN + canonical)
         signature_b64 = base64.b64encode(sig_bytes).decode("ascii")
-        pub_bytes = priv.public_key().public_bytes(
-            encoding=serialization.Encoding.Raw,
-            format=serialization.PublicFormat.Raw,
-        )
+        pub_bytes = _raw_public_bytes(priv.public_key())
         public_hex = pub_bytes.hex()
+        integrity = SIGNED_ED25519
+        key_id, fingerprint = _key_id_and_fingerprint(pub_bytes)
     return WrapReceipt(
         schema=RECEIPT_SCHEMA,
         outcome=outcome.value,
@@ -397,20 +446,121 @@ def _build_receipt(
         sha256=digest,
         signature=signature_b64,
         public_key=public_hex,
+        integrity=integrity,
+        key_id=key_id,
+        key_fingerprint=fingerprint,
     )
 
 
-def verify_wrap_receipt(
-    receipt: WrapReceipt | Mapping[str, Any],
-    *,
-    public_key: Any = None,
-) -> bool:
-    """Verify the SHA-256 digest (and Ed25519 signature when present or required)."""
-    data = receipt.to_dict() if isinstance(receipt, WrapReceipt) else dict(receipt)
-    claimed_sha = data.get("sha256")
-    if not isinstance(claimed_sha, str) or len(claimed_sha) != 64:
-        return False
-    payload = {
+def _raw_public_bytes(public_key: Any) -> bytes:
+    from cryptography.hazmat.primitives import serialization
+
+    return bytes(
+        public_key.public_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PublicFormat.Raw,
+        )
+    )
+
+
+def _key_id_and_fingerprint(raw_public: bytes) -> tuple[str, str]:
+    """``(key_id, fingerprint)``: the id form ``openadapt verify`` pins, and the full SHA-256."""
+    fingerprint = hashlib.sha256(raw_public).hexdigest()
+    return f"seal-ed25519-{fingerprint[:16]}", fingerprint
+
+
+_DEFAULT_KEY_LOCK = threading.Lock()
+_DEFAULT_KEY_CACHE: dict[str, tuple[int, Any]] = {}
+_UNSIGNED_WARNED = False
+
+
+def _warn_unsigned_once(why: str) -> None:
+    global _UNSIGNED_WARNED
+    with _DEFAULT_KEY_LOCK:
+        if _UNSIGNED_WARNED:
+            return
+        _UNSIGNED_WARNED = True
+    _log.warning(
+        "openadapt.wrap receipts are not signed (%s). They carry a SHA-256 "
+        "digest only, which shows a receipt is intact but not who wrote it. "
+        "Run `openadapt trust init` to create this computer's signing key; "
+        "wrap() then signs every receipt.",
+        why,
+    )
+
+
+def _default_signing_key() -> Any:
+    """This computer's ``openadapt trust init`` key, or None (with a one-time warning).
+
+    Never creates a key: a missing or unreadable key means digest-only
+    receipts, said once in the log.
+    """
+    try:
+        from openadapt.trust_init import (
+            METADATA_FILENAME,
+            TrustInitError,
+            default_trust_dir,
+            load_private_key,
+        )
+    except ImportError as exc:
+        _warn_unsigned_once(f"signing needs the cryptography package: {exc}")
+        return None
+    key_dir = default_trust_dir().expanduser().resolve(strict=False)
+    try:
+        stamp = (key_dir / METADATA_FILENAME).stat().st_mtime_ns
+    except OSError:
+        _warn_unsigned_once(f"no signing key in {key_dir}")
+        return None
+    with _DEFAULT_KEY_LOCK:
+        cached = _DEFAULT_KEY_CACHE.get(str(key_dir))
+        if cached is not None and cached[0] == stamp:
+            return cached[1]
+    try:
+        key = load_private_key(key_dir)
+    except (TrustInitError, OSError, ValueError, TypeError) as exc:
+        _warn_unsigned_once(f"the signing key in {key_dir} couldn't be opened: {exc}")
+        return None
+    with _DEFAULT_KEY_LOCK:
+        _DEFAULT_KEY_CACHE[str(key_dir)] = (stamp, key)
+    return key
+
+
+def _local_trusted_keys() -> list[Any]:
+    """This computer's ``openadapt trust init`` public key, when there is one.
+
+    Reads the public key file only; never the keystore, never a new key.
+    """
+    try:
+        from openadapt.trust_init import TrustInitError, load_public_key
+    except ImportError:
+        return []
+    try:
+        return [load_public_key()]
+    except (TrustInitError, OSError, ValueError, TypeError):
+        return []
+
+
+@dataclass(frozen=True)
+class WrapReceiptCheck:
+    """What :func:`check_wrap_receipt` found.
+
+    ``reason`` is one of ``signed`` (signature verifies against a trusted
+    key), ``digest_only`` (digest matches; integrity only, asked for with
+    ``allow_digest_only=True``), ``unsigned``, ``unknown_signer``,
+    ``revoked_key``, ``bad_signature``, ``bad_digest`` or ``malformed``.
+    """
+
+    ok: bool
+    reason: str
+    detail: str = ""
+    signed: bool = False
+    #: The trusted key entry that verified the signature, as it was passed in.
+    key: Any = None
+    key_id: str | None = None
+
+
+def _digest_payload(data: Mapping[str, Any]) -> dict[str, Any]:
+    return {
         "schema": data.get("schema"),
         "outcome": data.get("outcome"),
         "checked_how": data.get("checked_how"),
@@ -425,26 +575,192 @@ def verify_wrap_receipt(
         "reason": data.get("reason") or "",
         "contract_receipt_sha256": data.get("contract_receipt_sha256"),
     }
-    canonical = _canonical_bytes(payload)
-    if hashlib.sha256(canonical).hexdigest() != claimed_sha:
-        return False
-    signature = data.get("signature")
-    if public_key is None and signature is None:
-        return True
-    if not isinstance(signature, str) or not signature:
-        return False
-    key_source = public_key if public_key is not None else data.get("public_key")
-    if key_source is None:
-        return False
-    from cryptography.exceptions import InvalidSignature
+
+
+_UNTRUSTED_ROLES = frozenset({"demo", "public_log"})
+
+
+def _trusted_entry(entry: Any) -> tuple[Any, bytes, bool] | None:
+    """``(public_key, raw_bytes, active)`` for one trusted key, or None if it can't be read.
+
+    Takes a public key (object, raw bytes, hex, base64 or PEM), a key-registry
+    entry (``RoleKey``), or a mapping with ``public_key`` (and optionally
+    ``status`` and ``role``). A demo or public-log key never signs a receipt.
+    """
+    status = "active"
+    role = None
+    source = entry
+    if isinstance(entry, Mapping):
+        source = entry.get("public_key")
+        status = str(entry.get("status") or "active")
+        role = entry.get("role")
+    elif hasattr(entry, "public_key") and hasattr(entry, "key_id"):
+        source = entry.public_key
+        status = str(getattr(entry, "status", "active") or "active")
+        role = getattr(entry, "role", None)
+    if role in _UNTRUSTED_ROLES:
+        return None
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
     try:
-        pub = _load_public_key(key_source)
+        pub = _load_public_key(source)
+        if not isinstance(pub, Ed25519PublicKey):
+            return None
+        raw = _raw_public_bytes(pub)
+    except (TypeError, ValueError):
+        return None
+    return pub, raw, status == "active"
+
+
+def _receipt_names(data: Mapping[str, Any]) -> set[str]:
+    """Fingerprints the receipt claims for its signer. Hints only, never trusted."""
+    names: set[str] = set()
+    fp = data.get("key_fingerprint")
+    if isinstance(fp, str):
+        names.add(fp.lower())
+    embedded = data.get("public_key")
+    if isinstance(embedded, str):
+        try:
+            names.add(hashlib.sha256(bytes.fromhex(embedded)).hexdigest())
+        except ValueError:
+            pass
+    return names
+
+
+def check_wrap_receipt(
+    receipt: WrapReceipt | Mapping[str, Any],
+    *,
+    public_key: Any = None,
+    trusted_keys: Any = None,
+    allow_digest_only: bool = False,
+) -> WrapReceiptCheck:
+    """Check a wrap receipt and say why it does or doesn't verify.
+
+    A receipt verifies only when its Ed25519 signature verifies against
+    ``public_key`` or one of ``trusted_keys``. With neither, the trusted set is
+    this computer's ``openadapt trust init`` public key (deprecated: pass the
+    keys you trust). The key a receipt carries (``public_key``,
+    ``key_fingerprint``) is never trusted: anyone can sign a receipt with a key
+    they made and attach it.
+
+    ``allow_digest_only=True`` checks the SHA-256 digest and nothing else. A
+    digest shows the receipt wasn't altered after someone computed it; anyone
+    can recompute it, so it proves nothing about who wrote the receipt. It
+    can't be combined with keys.
+    """
+    if allow_digest_only and (public_key is not None or trusted_keys is not None):
+        raise ValueError(
+            "allow_digest_only checks the digest only; don't pass keys with it"
+        )
+    default_keys = not allow_digest_only and public_key is None and trusted_keys is None
+    if default_keys:
+        import warnings
+
+        warnings.warn(
+            "verify_wrap_receipt() without public_key= or trusted_keys= trusts "
+            "only this computer's `openadapt trust init` key; pass the keys "
+            "you trust",
+            DeprecationWarning,
+            stacklevel=3,
+        )
+    if isinstance(receipt, WrapReceipt):
+        data: Mapping[str, Any] = receipt.to_dict()
+    elif isinstance(receipt, Mapping):
+        data = receipt
+    else:
+        return WrapReceiptCheck(False, "malformed", "a receipt is a mapping")
+    if data.get("schema") != RECEIPT_SCHEMA:
+        return WrapReceiptCheck(False, "malformed", f"schema is not {RECEIPT_SCHEMA}")
+    claimed_sha = data.get("sha256")
+    if not isinstance(claimed_sha, str) or len(claimed_sha) != 64:
+        return WrapReceiptCheck(False, "malformed", "no sha256 digest")
+    canonical = _canonical_bytes(_digest_payload(data))
+    if hashlib.sha256(canonical).hexdigest() != claimed_sha:
+        return WrapReceiptCheck(
+            False, "bad_digest", "the digest doesn't match the receipt"
+        )
+    if allow_digest_only:
+        return WrapReceiptCheck(
+            True, "digest_only", "digest matches; integrity only, not who signed it"
+        )
+    signature = data.get("signature")
+    if not isinstance(signature, str) or not signature:
+        return WrapReceiptCheck(False, "unsigned", "the receipt has no signature")
+    try:
         sig_bytes = base64.b64decode(signature, validate=True)
-        pub.verify(sig_bytes, SIGNING_DOMAIN + canonical)
-    except (InvalidSignature, ValueError, TypeError):
-        return False
-    return True
+    except ValueError:
+        return WrapReceiptCheck(False, "malformed", "the signature isn't base64")
+
+    if default_keys:
+        entries: list[Any] = _local_trusted_keys()
+    else:
+        entries = [] if public_key is None else [public_key]
+        if trusted_keys is not None:
+            if isinstance(trusted_keys, (str, bytes, bytearray, Mapping)):
+                entries.append(trusted_keys)
+            else:
+                try:
+                    entries.extend(trusted_keys)
+                except TypeError:
+                    entries.append(trusted_keys)
+
+    from cryptography.exceptions import InvalidSignature
+
+    message = SIGNING_DOMAIN + canonical
+    names = _receipt_names(data)
+    trusted = [(e, t) for e in entries if (t := _trusted_entry(e)) is not None]
+    # Lost-revocation class: a key listed twice, once revoked, stays revoked.
+    revoked = {raw for _, (_, raw, active) in trusted if not active}
+    named_but_failed = False
+    revoked_hit = False
+    for entry, (pub, raw, active) in trusted:
+        try:
+            pub.verify(sig_bytes, message)
+        except InvalidSignature:
+            if hashlib.sha256(raw).hexdigest() in names:
+                named_but_failed = True
+            continue
+        if not active or raw in revoked:
+            revoked_hit = True
+            continue
+        kid, _ = _key_id_and_fingerprint(raw)
+        return WrapReceiptCheck(True, "signed", "", signed=True, key=entry, key_id=kid)
+    if revoked_hit:
+        return WrapReceiptCheck(False, "revoked_key", "the signing key was revoked")
+    if named_but_failed:
+        return WrapReceiptCheck(
+            False, "bad_signature", "the signature doesn't match the trusted key"
+        )
+    kid = data.get("key_id")
+    return WrapReceiptCheck(
+        False,
+        "unknown_signer",
+        f"key {kid} isn't trusted here" if kid else "no trusted key signed it",
+    )
+
+
+def verify_wrap_receipt(
+    receipt: WrapReceipt | Mapping[str, Any],
+    *,
+    public_key: Any = None,
+    trusted_keys: Any = None,
+    allow_digest_only: bool = False,
+) -> bool:
+    """True only when the receipt's signature verifies against a key you trust.
+
+    ``public_key`` is one trusted Ed25519 public key; ``trusted_keys`` is a
+    list of them (keys, PEM/hex/base64 strings, or ``openadapt verify``
+    registry entries). The key embedded in the receipt is never trusted.
+    Unsigned receipts return False unless ``allow_digest_only=True``, which
+    checks integrity only, not authenticity. See :func:`check_wrap_receipt`
+    for the reason behind a False.
+    """
+    return check_wrap_receipt(
+        receipt,
+        public_key=public_key,
+        trusted_keys=trusted_keys,
+        allow_digest_only=allow_digest_only,
+    ).ok
 
 
 @dataclass(frozen=True)
@@ -867,13 +1183,13 @@ def _interpret_check_output(
         )
 
     if isinstance(raw, Mapping):
-        how = str(raw.get("checked_how") or default_checked_how)
-        if how not in VALID_CHECKED_HOW:
-            return (
-                WrapOutcome.UNCERTAIN,
-                default_checked_how,
-                f"invalid checked_how {how!r}",
-            )
+        # A check can't vouch for its own strength: a returned checked_how
+        # (say "system_of_record") is ignored. Declare it with
+        # wrap(checked_how=...) or a Contract. A check may still say it
+        # checked nothing ("unchecked"), which can only lower the result.
+        how = default_checked_how
+        if str(raw.get("checked_how") or "") == "unchecked":
+            how = "unchecked"
         reason = str(raw.get("reason") or raw.get("detail") or "")
         if "outcome" in raw:
             token = str(raw.get("outcome") or "").strip().lower()
@@ -1199,7 +1515,8 @@ class _CallableGuard:
         elif contract_bridge is not None:
             self.default_checked_how = contract_bridge.checked_how
         elif check_fn is not None:
-            self.default_checked_how = "same_screen"
+            # A plain callable: OpenAdapt ran it, but didn't see what it read.
+            self.default_checked_how = "caller_check"
         else:
             self.default_checked_how = "unchecked"
         self.pinned = dict(pinned)
@@ -1740,7 +2057,7 @@ class _CallableGuard:
                     value,
                     plan.call_args,
                     plan.call_kwargs,
-                    "same_screen"
+                    "caller_check"
                     if self.default_checked_how == "unchecked"
                     else self.default_checked_how,
                 )
@@ -1833,7 +2150,7 @@ class _CallableGuard:
                     value,
                     plan.call_args,
                     plan.call_kwargs,
-                    "same_screen"
+                    "caller_check"
                     if self.default_checked_how == "unchecked"
                     else self.default_checked_how,
                 )
@@ -2127,6 +2444,17 @@ def wrap(
     syntax (``@openadapt.wrap`` or ``@openadapt.wrap(pinned=...)``),
     ``.run``/``.step`` agent objects, and ``BenchmarkAgent`` objects exposing
     ``.act(observation, task, history)`` (backed by ``SimplexTransducer``).
+
+    Receipts are signed with ``signing_key`` when given, else with this
+    computer's ``openadapt trust init`` key when one exists
+    (``last_receipt.key_id`` names it). With no key, a receipt is
+    ``integrity="digest_only"`` and ``last_receipt["signed"]`` is False;
+    ``wrap`` logs once how to create a key and never creates one itself.
+    Pass ``signing_key=False`` to opt out of signing without the warning.
+
+    ``checked_how`` declares how ``check`` reads the result. Without it a
+    ``check`` is recorded as ``caller_check``; a value the check returns in a
+    mapping is ignored, so a check can't claim ``system_of_record`` for itself.
     """
     if check is not None and expect is not None:
         raise ValueError("pass either check= or expect=, not both")
@@ -2167,8 +2495,22 @@ def wrap(
             raise ValueError("on_unverified must be 'raise' or 'return'")
         unverified_mode = maybe_mode
 
-    if signing_key is not None:
-        signing_key = _load_signing_key(signing_key)
+    # signing_key: a key signs every receipt; None (the default) uses this
+    # computer's `openadapt trust init` key when there is one; False never
+    # signs. Without a key, receipts are digest-only and wrap() says so once.
+    explicit_key = None
+    if signing_key is not None and signing_key is not False:
+        explicit_key = _load_signing_key(signing_key)
+    resolved_key: list[Any] = []
+
+    def _receipt_key() -> Any:
+        if signing_key is False:
+            return None
+        if explicit_key is not None:
+            return explicit_key
+        if not resolved_key:
+            resolved_key.append(_default_signing_key())
+        return resolved_key[0]
 
     resolved_ledger = _resolve_ledger(ledger)
     contract_bridge = (
@@ -2232,7 +2574,7 @@ def wrap(
                 return_receipt=return_receipt,
                 block_mode=block_mode,
                 unverified_mode=unverified_mode,
-                signing_key=signing_key,
+                signing_key=_receipt_key(),
             )
         base_name = name or type(obj).__qualname__
         return WrappedAgentProxy(
@@ -2249,7 +2591,7 @@ def wrap(
             return_receipt=return_receipt,
             block_mode=block_mode,
             unverified_mode=unverified_mode,
-            signing_key=signing_key,
+            signing_key=_receipt_key(),
         )
 
     if target is not None:

@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Sequence
+from urllib.parse import urlsplit
 
 from openadapt_kernel.aci import OnlineACICalibrator
 from openadapt_kernel.app_cartridge import AppCartridge, evaluate_cartridge_ood_support
@@ -29,22 +30,21 @@ from openadapt_kernel.ledger import (
 )
 from openadapt_kernel.macro import (
     detect_opaque_visual_surfaces,
-    lift_distilled_repair_to_pack,
     observe_schema,
     stage_form,
 )
 from openadapt_kernel.oracles import verify_cross_tab_dom, verify_pdf_readback, verify_sqlite_ro
 from openadapt_kernel.prepare import (
     PrepareCard,
-    PrepareResolution,
     PrepareResumeResponse,
     UnresolvedSlot,
-    qualify_and_promote_pack,
     resume_from_prepare_card,
 )
 from openadapt_kernel.probe import probe_before_click
-from openadapt_kernel.registry import publish_signed_pack
-from openadapt_kernel.zero_phi_repair import replay_distilled_zero_phi_repair
+from openadapt_kernel.registry import (
+    portal_pack_from_dict,
+    pull_verified_pack,
+)
 
 RunMode = Literal["draft", "autopilot"]
 
@@ -66,6 +66,44 @@ class RunResult:
     closure_passed: bool = False
     aci_alpha_t: Optional[float] = None
     aci_threshold: Optional[float] = None
+    heal_proposed: bool = False
+    uncertain_write: bool = False
+
+
+_HEAL_PROPOSED = "self_heal_proposed_not_applied"
+_ORIGIN_NOT_SIGNED = "autopilot_origin_not_signed"
+_UNCERTAIN_WRITE = "uncertain_write_reconcile"
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _origin_tuple(value: str) -> Optional[tuple[str, str, int]]:
+    """Return ``(scheme, host, port)`` for an http(s) URL, else ``None``.
+
+    The port is explicit or the scheme default, so ``https://a`` and
+    ``https://a:443`` are the same origin and ``http://a:8080`` is not
+    ``http://a``. Anything that is not http or https (``about:blank``,
+    ``data:``, ``file:``) has no origin here.
+    """
+    try:
+        parts = urlsplit(str(value or "").strip())
+        scheme = parts.scheme.lower()
+        host = (parts.hostname or "").lower()
+        port = parts.port
+    except ValueError:
+        return None
+    if scheme not in _DEFAULT_PORTS or not host:
+        return None
+    return scheme, host, port if port is not None else _DEFAULT_PORTS[scheme]
+
+
+def _origin_refusal(signed_origin: str, observed_url: str) -> str:
+    """Return a refusal reason unless ``observed_url`` is on the signed origin."""
+    signed = _origin_tuple(signed_origin)
+    if signed is None:
+        return f"{_ORIGIN_NOT_SIGNED}:pack_origin_invalid"
+    if _origin_tuple(observed_url) != signed:
+        return f"{_ORIGIN_NOT_SIGNED}:page_origin_mismatch"
+    return ""
 
 
 def _sign_terminal_receipt(
@@ -94,18 +132,36 @@ def _sign_terminal_receipt(
 
 
 def _load_portal_pack(path: Path) -> PortalPack:
+    """Load a pack for draft mode, from a flat JSON pack or a signed envelope.
+
+    No signature is checked here. Autopilot never uses this loader; it goes
+    through :func:`_load_autopilot_pack`.
+    """
     data = json.loads(path.read_text(encoding="utf-8"))
-    return PortalPack(
-        pack_id=data["pack_id"],
-        portal_origin=data["portal_origin"],
-        variable_fields=list(data.get("variable_fields") or []),
-        static_defaults=dict(data.get("static_defaults") or {}),
-        provenance_map=dict(data.get("provenance_map") or {}),
-        readback_url_pattern=str(data.get("readback_url_pattern") or ""),
-        stage=data.get("stage", "SHADOW"),
-        shadow_passes=int(data.get("shadow_passes", 0)),
-        edge_branches=dict(data.get("edge_branches") or {}),
-    )
+    if isinstance(data, dict) and isinstance(data.get("pack"), dict) and "signature_b64" in data:
+        data = data["pack"]
+    return portal_pack_from_dict(data)
+
+
+def _load_autopilot_pack(
+    path: Path, trusted_public_key: Optional[bytes]
+) -> tuple[Optional[PortalPack], str]:
+    """Return the pack only if it is signed by the trusted key and promoted.
+
+    Fails closed: any missing key, unsigned file, bad digest, bad signature,
+    PII hit or stage other than VERIFIED_AUTOPILOT returns ``(None, reason)``.
+    """
+    if not trusted_public_key:
+        return None, "autopilot_requires_trusted_pack_key"
+    try:
+        pack = pull_verified_pack(path, trusted_public_key)
+    except Exception as exc:  # noqa: BLE001 - every failure must refuse autopilot
+        return None, f"autopilot_pack_signature_invalid:{type(exc).__name__}:{exc}"
+    if pack.stage != "VERIFIED_AUTOPILOT":
+        return None, f"autopilot_pack_stage_not_verified:{pack.stage}"
+    if _origin_tuple(pack.portal_origin) is None:
+        return None, f"{_ORIGIN_NOT_SIGNED}:pack_origin_invalid"
+    return pack, ""
 
 
 def _compute_bindings(pack: PortalPack, dossier: Dict[str, str]) -> Dict[str, str]:
@@ -138,24 +194,23 @@ def _verify_post_commit_readback(
     )
 
 
-def _attempt_twin_self_heal_and_publish(
+def _propose_twin_heal(
     page: Any,
-    pack: PortalPack,
     bindings: Dict[str, str],
-    working_dossier: Dict[str, str],
     *,
     coding_agent_fn: Callable[..., str],
     structural_error: str,
     egress_ledger_path: Optional[Path],
-    sqlite_db_path: Optional[Path],
-    sqlite_query: Optional[str],
-    pdf_readback_path: Optional[Path],
-    auto_publish_on_heal: bool,
-    registry_dir: Optional[Path],
-    signing_key: Optional[bytes],
-    private_key_path: Optional[Path],
     use_bijective_twin_symbols: bool = False,
-) -> tuple[bool, Any, str, Optional[str]]:
+) -> tuple[bool, str]:
+    """Ask the coding agent for a repair inside the zero-PHI twin only.
+
+    The repair is never replayed on the live page. Its selectors were never
+    qualified, and the pack's signed VERIFIED_AUTOPILOT stage covers the pack
+    as signed, not an in-memory repair, so applying it could click an
+    unqualified control. The caller escalates and records the proposal.
+    Returns ``(verified_in_twin, egress_ledger_entry_sha256)``.
+    """
     symbol_codec = BijectiveSymbolCodec() if use_bijective_twin_symbols else None
     var_map = {f"${k}": str(v) for k, v in bindings.items()}
     egress_pol = EgressPolicy(allowed_var_keys=frozenset(var_map.keys()))
@@ -177,65 +232,7 @@ def _attempt_twin_self_heal_and_publish(
             structural_error=structural_error,
             symbol_codec=symbol_codec,
         ).result()
-    if not heal_res.verified:
-        return False, None, heal_res.egress_ledger_entry_sha256, None
-
-    replayed = replay_distilled_zero_phi_repair(
-        page,
-        heal_res.distilled_steps,
-        private_vars=var_map,
-        readback_oracle=lambda _p: True,
-    )
-    if not replayed:
-        return False, None, heal_res.egress_ledger_entry_sha256, None
-
-    lift_distilled_repair_to_pack(heal_res.distilled_steps, working_dossier)
-    expected_vars = {k: bindings[k] for k in pack.variable_fields if k in bindings}
-    verdict = _verify_post_commit_readback(
-        page,
-        expected_vars,
-        sqlite_db_path=sqlite_db_path,
-        sqlite_query=sqlite_query,
-        pdf_readback_path=pdf_readback_path,
-        reload_active=False,
-    )
-    if not verdict.verified:
-        return False, verdict, heal_res.egress_ledger_entry_sha256, None
-
-    published_path: Optional[str] = None
-    key_bytes = signing_key or (private_key_path.read_bytes() if private_key_path else None)
-    if auto_publish_on_heal and registry_dir is not None and key_bytes is not None:
-        schemas = {
-            k: DossierVariableSchema(var_name=k, field_type="casefold_ws", role_tokens=tokenize_role_label(k))
-            for k in expected_vars
-        }
-        staged_map = {i: k for i, k in enumerate(expected_vars.keys())}
-        card = PrepareCard(
-            card_id=f"heal-{pack.pack_id}",
-            portal_origin=pack.portal_origin,
-            staged_bindings=staged_map,
-            control_labels=dict(staged_map),
-        )
-        resolution = PrepareResolution(
-            card_id=card.card_id,
-            operator_id="auto_twin_healer",
-            slot_bindings=staged_map,
-            approve_all=False,
-        )
-        promo = qualify_and_promote_pack(
-            pack_id=pack.pack_id,
-            card=card,
-            resolution=resolution,
-            variable_schemas=schemas,
-            dossier_values=expected_vars,
-            observed_readback=expected_vars,
-        )
-        if promo.qualified:
-            pack.stage = "VERIFIED_AUTOPILOT"
-            pub_file = publish_signed_pack(pack, key_bytes, Path(registry_dir))
-            published_path = str(pub_file)
-
-    return True, verdict, heal_res.egress_ledger_entry_sha256, published_path
+    return bool(heal_res.verified), heal_res.egress_ledger_entry_sha256
 
 
 def run_portal_pack(
@@ -279,11 +276,56 @@ def run_portal_pack(
     settle_timeout_ms: int = 5000,
     aci_calibrator: Optional[OnlineACICalibrator] = None,
     include_plaintext_values: bool = False,
+    trusted_pack_public_key: Optional[bytes] = None,
 ) -> RunResult:
-    """Execute a PortalPack in Draft-to-Commit, Verified Autopilot, or Self-Healing mode."""
+    """Execute a PortalPack in Draft-to-Commit, Verified Autopilot, or Self-Healing mode.
+
+    ``mode="autopilot"`` submits only when ``pack_path`` is a signed
+    ``openadapt.kernel.pack/v1`` envelope that verifies against
+    ``trusted_pack_public_key`` (Ed25519 public key PEM) and whose signed stage
+    is ``VERIFIED_AUTOPILOT``. Otherwise the run returns ``ESCALATED`` before
+    any browser work. Draft mode accepts flat or signed packs unverified, since
+    it stops before the commit control.
+
+    The signature also binds the run to ``pack.portal_origin``. Autopilot
+    refuses with ``autopilot_origin_not_signed`` unless the page (and any
+    popup it stages) has exactly that scheme, host and port: before the
+    browser opens when ``url`` is elsewhere, after navigation or CDP attach,
+    and again right before the commit click.
+
+    Once the commit control is clicked the write may have landed, so every
+    exit that does not end ``VERIFIED`` (including an exception after the
+    click) adds an ``uncertain_write_reconcile`` obligation to the ledger and
+    the signed receipt and sets ``RunResult.uncertain_write``.
+
+    ``coding_agent_fn`` never repairs and commits within the same run. When
+    staging fails or the commit control is blocked, the agent may propose a
+    repair inside the zero-PHI twin; the run still returns ``ESCALATED`` with
+    ``heal_proposed`` set and nothing clicked on the live page. When read-back
+    refutes persistence after the commit click, the run escalates with
+    ``readback_refuted_after_commit`` and records an uncertain write in the
+    ledger; it never heals, re-clicks or re-submits.
+
+    ``registry_dir`` and ``auto_publish_on_heal`` are accepted for
+    compatibility but publish nothing: a run cannot promote its own pack.
+    """
+    if mode == "autopilot":
+        verified_pack, refusal = _load_autopilot_pack(pack_path, trusted_pack_public_key)
+        if verified_pack is None:
+            return RunResult(mode=mode, outcome="ESCALATED", reason=refusal)
+        pack = verified_pack
+        # The signature approves one origin. Refuse a url elsewhere before the
+        # browser loads it; the page origin is checked again after navigation.
+        url_refusal = _origin_refusal(pack.portal_origin, url) if url else ""
+        if url_refusal:
+            return RunResult(mode=mode, outcome="ESCALATED", reason=url_refusal)
+    elif mode == "draft":
+        pack = _load_portal_pack(pack_path)
+    else:
+        return RunResult(mode=mode, outcome="ESCALATED", reason=f"unknown_run_mode:{mode}")
+
     from playwright.sync_api import sync_playwright
 
-    pack = _load_portal_pack(pack_path)
     working_dossier: Dict[str, str] = dict(dossier)
     required_params = [k for k in pack.variable_fields if k not in pack.static_defaults]
 
@@ -380,6 +422,9 @@ def run_portal_pack(
         ledger.record_ssa_literal(k, str(v), source_window="dossier", turn=0)
 
     interceptor = CommitInterceptor()
+    # Set just before the commit click. From then on the write may have landed,
+    # so every exit that is not VERIFIED records an uncertain write (in _finish).
+    commit_clicked = [False]
 
     def _finish(
         outcome: str,
@@ -395,7 +440,16 @@ def run_portal_pack(
         published_pack_path: Optional[str] = None,
         egress_ledger_entry_sha256: str = "",
         closure_passed: bool = False,
+        heal_proposed: bool = False,
     ) -> RunResult:
+        uncertain_write = commit_clicked[0] and outcome != "VERIFIED"
+        if uncertain_write and _UNCERTAIN_WRITE not in ledger.obligations:
+            ledger.add_obligation(
+                _UNCERTAIN_WRITE,
+                f"Commit was clicked but the run ended {outcome} ({reason}). The write "
+                "may have landed; reconcile with the system of record before any retry.",
+                target_system=pack.portal_origin,
+            )
         rpath = _sign_terminal_receipt(
             ledger,
             pack.pack_id,
@@ -421,7 +475,19 @@ def run_portal_pack(
             closure_passed=closure_passed,
             aci_alpha_t=calibrator.alpha_t if with_aci else None,
             aci_threshold=calibrator.threshold() if with_aci else None,
+            heal_proposed=heal_proposed,
+            uncertain_write=uncertain_write,
         )
+
+    def _refuse_off_origin(target: Any, staged_fields: Optional[Dict[str, str]] = None) -> Optional[RunResult]:
+        """In autopilot, refuse unless ``target`` is on the signed pack origin."""
+        if mode != "autopilot":
+            return None
+        refusal = _origin_refusal(pack.portal_origin, str(getattr(target, "url", "") or ""))
+        if not refusal:
+            return None
+        ledger.finalize("error", dirty_fields=list(interceptor.dirty_fields.keys()), error_detail=refusal)
+        return _finish("ESCALATED", staged_fields=staged_fields, reason=refusal)
 
     with sync_playwright() as pw:
         if cdp_url:
@@ -438,6 +504,11 @@ def run_portal_pack(
             interceptor.attach_playwright_page(page)
             if url:
                 page.goto(url, wait_until="domcontentloaded")
+            # After navigation, redirects or CDP attach: stage nothing on a page
+            # the pack signature does not cover.
+            off_origin = _refuse_off_origin(page)
+            if off_origin is not None:
+                return off_origin
 
             init_controls = observe_schema(page)
             opaque = detect_opaque_visual_surfaces(page)
@@ -501,60 +572,27 @@ def run_portal_pack(
                     reason="ssa_provenance_violation",
                 )
 
-            healed = False
             egress_entry_sha = ""
-            published_pack_path: Optional[str] = None
 
             if not staged.ok:
+                heal_proposed = False
                 if coding_agent_fn is not None and mode == "autopilot":
-                    healed_ok, heal_verdict, egress_entry_sha, published_pack_path = _attempt_twin_self_heal_and_publish(
+                    heal_proposed, egress_entry_sha = _propose_twin_heal(
                         page,
-                        pack,
                         bindings,
-                        working_dossier,
                         coding_agent_fn=coding_agent_fn,
                         structural_error=f"stage_failed:{staged.unmatched}",
                         egress_ledger_path=egress_ledger_path,
-                        sqlite_db_path=sqlite_db_path,
-                        sqlite_query=sqlite_query,
-                        pdf_readback_path=pdf_readback_path,
-                        auto_publish_on_heal=auto_publish_on_heal,
-                        registry_dir=registry_dir,
-                        signing_key=signing_key,
-                        private_key_path=private_key_path,
                         use_bijective_twin_symbols=use_bijective_twin_symbols,
                     )
-                    if healed_ok and heal_verdict is not None:
-                        healed = True
-                        interceptor.clear_dirty_fields()
-                        ledger.mark_committed("primary_commit", heal_verdict.to_proof())
-                        decision = ledger.finalize("done", dirty_fields=list(interceptor.dirty_fields.keys()))
-                        saved_receipt: Optional[str] = None
-                        key_bytes = signing_key or (private_key_path.read_bytes() if private_key_path else None)
-                        if decision.outcome == "VERIFIED" and key_bytes and receipt_out:
-                            receipt = mint_receipt(ledger, pack.pack_id, key_bytes)
-                            receipt_out.parent.mkdir(parents=True, exist_ok=True)
-                            receipt_out.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
-                            saved_receipt = str(receipt_out)
-                        return RunResult(
-                            mode="autopilot",
-                            outcome=decision.outcome,
-                            staged_fields=bindings,
-                            commit_detected=True,
-                            readback_verified=True,
-                            receipt_path=saved_receipt,
-                            reason=decision.reason,
-                            healed=True,
-                            published_pack_path=published_pack_path,
-                            egress_ledger_entry_sha256=egress_entry_sha,
-                            closure_passed=True,
-                        )
                 ledger.finalize("error", dirty_fields=list(interceptor.dirty_fields.keys()), error_detail="stage_mismatch")
+                stage_reason = f"stage_failed(unmatched={staged.unmatched}, mismatched={staged.mismatched})"
                 return _finish(
                     "ESCALATED",
                     staged_fields=staged.staged,
-                    reason=f"stage_failed(unmatched={staged.unmatched}, mismatched={staged.mismatched})",
+                    reason=f"{stage_reason};{_HEAL_PROPOSED}" if heal_proposed else stage_reason,
                     egress_ledger_entry_sha256=egress_entry_sha,
+                    heal_proposed=heal_proposed,
                 )
 
             # Optional child popup workflow
@@ -563,6 +601,9 @@ def run_portal_pack(
                     page.locator(popup_trigger_selector).first.click()
                 popup_page = pop_info.value
                 popup_page.wait_for_load_state("domcontentloaded")
+                off_origin = _refuse_off_origin(popup_page, staged.staged)
+                if off_origin is not None:
+                    return off_origin
                 pop_staged = stage_form(
                     popup_page,
                     popup_bindings,
@@ -605,57 +646,31 @@ def run_portal_pack(
                 detail = f"commit_control_blocked:{probe.reason}"
                 if probe.top_blocker:
                     detail = f"{detail}({probe.top_blocker})"
+                heal_proposed = False
                 if coding_agent_fn is not None:
-                    healed_ok, heal_verdict, egress_entry_sha, published_pack_path = _attempt_twin_self_heal_and_publish(
+                    heal_proposed, egress_entry_sha = _propose_twin_heal(
                         page,
-                        pack,
                         bindings,
-                        working_dossier,
                         coding_agent_fn=coding_agent_fn,
                         structural_error=detail,
                         egress_ledger_path=egress_ledger_path,
-                        sqlite_db_path=sqlite_db_path,
-                        sqlite_query=sqlite_query,
-                        pdf_readback_path=pdf_readback_path,
-                        auto_publish_on_heal=auto_publish_on_heal,
-                        registry_dir=registry_dir,
-                        signing_key=signing_key,
-                        private_key_path=private_key_path,
                         use_bijective_twin_symbols=use_bijective_twin_symbols,
                     )
-                    if healed_ok and heal_verdict is not None:
-                        interceptor.clear_dirty_fields()
-                        ledger.mark_committed("primary_commit", heal_verdict.to_proof())
-                        decision = ledger.finalize("done", dirty_fields=list(interceptor.dirty_fields.keys()))
-                        saved_receipt = None
-                        key_bytes = signing_key or (private_key_path.read_bytes() if private_key_path else None)
-                        if decision.outcome == "VERIFIED" and key_bytes and receipt_out:
-                            receipt = mint_receipt(ledger, pack.pack_id, key_bytes)
-                            receipt_out.parent.mkdir(parents=True, exist_ok=True)
-                            receipt_out.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
-                            saved_receipt = str(receipt_out)
-                        return RunResult(
-                            mode="autopilot",
-                            outcome=decision.outcome,
-                            staged_fields=staged.staged,
-                            commit_detected=True,
-                            readback_verified=True,
-                            receipt_path=saved_receipt,
-                            reason=decision.reason,
-                            healed=True,
-                            published_pack_path=published_pack_path,
-                            egress_ledger_entry_sha256=egress_entry_sha,
-                            closure_passed=True,
-                        )
                 ledger.finalize("error", dirty_fields=list(interceptor.dirty_fields.keys()), error_detail=detail)
                 return _finish(
                     "ESCALATED",
                     staged_fields=staged.staged,
-                    reason=detail,
+                    reason=f"{detail};{_HEAL_PROPOSED}" if heal_proposed else detail,
                     egress_ledger_entry_sha256=egress_entry_sha,
+                    heal_proposed=heal_proposed,
                 )
 
+            off_origin = _refuse_off_origin(page, staged.staged)
+            if off_origin is not None:
+                return off_origin
+
             interceptor.begin_step()
+            commit_clicked[0] = True
             page.locator(commit_selector).first.click()
             interceptor.wait_for_commit_settle(
                 page, target_origin=target_origin, timeout_ms=settle_timeout_ms
@@ -673,33 +688,11 @@ def run_portal_pack(
                 target_origin=target_origin,
             )
 
-            if not verdict.verified and coding_agent_fn is not None:
-                healed_ok, heal_verdict, egress_entry_sha, published_pack_path = _attempt_twin_self_heal_and_publish(
-                    page,
-                    pack,
-                    bindings,
-                    working_dossier,
-                    coding_agent_fn=coding_agent_fn,
-                    structural_error="readback_refuted_persistence",
-                    egress_ledger_path=egress_ledger_path,
-                    sqlite_db_path=sqlite_db_path,
-                    sqlite_query=sqlite_query,
-                    pdf_readback_path=pdf_readback_path,
-                    auto_publish_on_heal=auto_publish_on_heal,
-                    registry_dir=registry_dir,
-                    signing_key=signing_key,
-                    private_key_path=private_key_path,
-                    use_bijective_twin_symbols=use_bijective_twin_symbols,
-                )
-                if healed_ok and heal_verdict is not None:
-                    healed = True
-                    verdict = heal_verdict
-
             has_transition = (not pre_present) and verdict.verified
-            commit_confirmed = has_2xx_mut or has_transition or healed
+            commit_confirmed = has_2xx_mut or has_transition
 
             # Online ACI update from Level-2/3 read-back ground truth Y_t
-            anomaly_score = 0.0 if (has_2xx_mut and probe.focus_responded) else (1.0 if (has_transition or healed) else 3.0)
+            anomaly_score = 0.0 if (has_2xx_mut and probe.focus_responded) else (1.0 if has_transition else 3.0)
             flagged = calibrator.should_flag(anomaly_score)
             realized_error = flagged != (not (verdict.verified and commit_confirmed))
             calibrator.update_from_readback(anomaly_score, realized_error=realized_error)
@@ -717,17 +710,20 @@ def run_portal_pack(
                 )
 
             if not verdict.verified:
+                # The commit click may have landed. Never heal, re-click or
+                # re-submit here: a second write could duplicate the first.
+                # _finish records the uncertain write so it is reconciled.
                 ledger.finalize(
                     "error",
                     dirty_fields=list(interceptor.dirty_fields.keys()),
-                    error_detail="readback_refuted_persistence",
+                    error_detail="readback_refuted_after_commit",
                 )
                 return _finish(
                     "ESCALATED",
                     staged_fields=staged.staged,
                     commit_detected=commit_confirmed,
                     readback_verified=False,
-                    reason="readback_refuted_persistence",
+                    reason="readback_refuted_after_commit",
                     egress_ledger_entry_sha256=egress_entry_sha,
                     with_aci=True,
                 )
@@ -766,8 +762,6 @@ def run_portal_pack(
                     commit_detected=commit_confirmed,
                     readback_verified=True,
                     reason=f"completion_closure_failed:{closure.reason}",
-                    healed=healed,
-                    published_pack_path=published_pack_path,
                     egress_ledger_entry_sha256=egress_entry_sha,
                     closure_passed=False,
                     with_aci=True,
@@ -780,12 +774,17 @@ def run_portal_pack(
                 commit_detected=commit_confirmed,
                 readback_verified=True,
                 reason=decision.reason,
-                healed=healed,
-                published_pack_path=published_pack_path,
                 egress_ledger_entry_sha256=egress_entry_sha,
                 closure_passed=closure.allowed,
                 with_aci=True,
             )
+        except Exception as exc:
+            if not commit_clicked[0]:
+                raise
+            # A failure after the click cannot show the write did not land.
+            detail = f"post_commit_error:{type(exc).__name__}"
+            ledger.finalize("error", dirty_fields=list(interceptor.dirty_fields.keys()), error_detail=detail)
+            return _finish("ESCALATED", reason=detail)
         finally:
             if close_browser:
                 browser.close()

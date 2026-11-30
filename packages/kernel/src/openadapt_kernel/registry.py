@@ -19,6 +19,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, List
 
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import load_pem_private_key, load_pem_public_key
 
@@ -65,7 +66,8 @@ def publish_signed_pack(
     digest = hashlib.sha256(canonical).hexdigest()
 
     priv = load_pem_private_key(private_key_pem, password=None)
-    assert isinstance(priv, Ed25519PrivateKey)
+    if not isinstance(priv, Ed25519PrivateKey):
+        raise ValueError("PortalPack signing key must be an Ed25519 private key")
     sig_b64 = base64.b64encode(priv.sign(canonical)).decode("ascii")
 
     envelope = SignedPackEnvelope(
@@ -80,19 +82,9 @@ def publish_signed_pack(
     return out
 
 
-def pull_verified_pack(pack_file: Path, public_key_pem: bytes) -> PortalPack:
-    """Verify Ed25519 signature, SHA-256 digest, and zero-PII invariant before loading."""
-    data = json.loads(pack_file.read_text(encoding="utf-8"))
-    pack_dict = data["pack"]
-    canonical = json.dumps(pack_dict, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    if hashlib.sha256(canonical).hexdigest() != data.get("pack_sha256"):
-        raise ValueError("PortalPack SHA-256 digest mismatch")
-
-    pub = load_pem_public_key(public_key_pem)
-    assert isinstance(pub, Ed25519PublicKey)
-    pub.verify(base64.b64decode(data["signature_b64"]), canonical)
-
-    pack = PortalPack(
+def portal_pack_from_dict(pack_dict: Dict[str, Any]) -> PortalPack:
+    """Build a PortalPack from its JSON form. Does not check any signature."""
+    return PortalPack(
         pack_id=pack_dict["pack_id"],
         portal_origin=pack_dict["portal_origin"],
         variable_fields=list(pack_dict.get("variable_fields") or []),
@@ -103,6 +95,32 @@ def pull_verified_pack(pack_file: Path, public_key_pem: bytes) -> PortalPack:
         shadow_passes=int(pack_dict.get("shadow_passes", 0)),
         edge_branches=dict(pack_dict.get("edge_branches") or {}),
     )
+
+
+def pull_verified_pack(pack_file: Path, public_key_pem: bytes) -> PortalPack:
+    """Verify Ed25519 signature, SHA-256 digest, and zero-PII invariant before loading.
+
+    Raises on any failure, including a file that is not a signed envelope.
+    """
+    data = json.loads(pack_file.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.get("schema") != "openadapt.kernel.pack/v1":
+        raise ValueError("PortalPack file is not a signed openadapt.kernel.pack/v1 envelope")
+    pack_dict = data["pack"]
+    if not isinstance(pack_dict, dict):
+        raise ValueError("Signed PortalPack envelope has no pack object")
+    canonical = json.dumps(pack_dict, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    if hashlib.sha256(canonical).hexdigest() != data.get("pack_sha256"):
+        raise ValueError("PortalPack SHA-256 digest mismatch")
+
+    pub = load_pem_public_key(public_key_pem)
+    if not isinstance(pub, Ed25519PublicKey):
+        raise ValueError("Trusted PortalPack key must be an Ed25519 public key")
+    try:
+        pub.verify(base64.b64decode(data["signature_b64"], validate=True), canonical)
+    except InvalidSignature as exc:
+        raise ValueError("PortalPack Ed25519 signature does not verify") from exc
+
+    pack = portal_pack_from_dict(pack_dict)
     if scan_pack_for_pii(pack):
         raise ValueError("Pulled PortalPack failed zero-PII check")
     return pack
