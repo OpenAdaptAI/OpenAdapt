@@ -881,10 +881,13 @@ class FactLedgerHooks:
                 reason="Step cap reached before any save; nothing to verify.",
             )
         # Never promote to VERIFIED at step cap if compiled obligations are still open.
-        v3 = getattr(owner, "_v3_runtime", None)
+        # The obligations live on this episode's v3 state (``owner._v3.ep``), the
+        # same accessor ``_oracle_tampered`` uses; reading them anywhere else
+        # silently skips this guard.
+        v3 = owner._v3
         if v3 is not None:
-            ep = v3._episodes.get((run_id, task_id))
-            if ep is not None and getattr(ep, "obligations", None):
+            ep = v3.ep(state)
+            if getattr(ep, "obligations", None):
                 from openadapt.transducer_obligations import ObligationStatus
 
                 unmet = [
