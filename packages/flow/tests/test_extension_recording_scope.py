@@ -323,11 +323,11 @@ def test_closing_the_recorded_tab_revokes_its_popups() -> None:
         stops = {
             m["type"]
             for m in out["tabMessages"]
-            if m["tabId"] == tab_id and m["active"] is False
+            if m["tabId"] == tab_id and m.get("active") is False
         }
         assert stops == {"SET_RECORDING", "SET_RUN_ACTIVE"}, tab_id
     assert not any(
-        m["tabId"] == 10 and m["active"] is False for m in out["tabMessages"]
+        m["tabId"] == 10 and m.get("active") is False for m in out["tabMessages"]
     )
 
 
@@ -423,6 +423,14 @@ def test_run_end_during_a_recording_revokes_the_run_tab_and_its_popups() -> None
     assert ended["activeRunTabId"] is None and ended["popups"] == []
     assert r[7]["captured"] is False and r[8]["captured"] is False
     assert r[9]["captured"] is True
+    # The former run tab and its popup are told to stop in the page as well;
+    # the recording's own tab is not.
+    stops = {
+        (m["tabId"], m["type"]) for m in out["tabMessages"] if m.get("active") is False
+    }
+    for tab_id in (30, 31):
+        assert {(tab_id, "SET_RECORDING"), (tab_id, "SET_RUN_ACTIVE")} <= stops
+    assert not any(tab_id == 10 for tab_id, _ in stops)
 
 
 def test_stopping_the_recording_revokes_its_popups() -> None:
