@@ -348,7 +348,7 @@ def _print_diagnostics(phase: str, record: dict[str, Any]) -> None:
     """Print the halts and the form-state probe in full; pytest's assertion
     message shortens a long dict."""
 
-    for key in ("halts", "form_state_probe"):
+    for key in ("halts", "form_state_probe", "projection_probe"):
         print(f"{phase} {key}: {json.dumps(record.get(key), default=str)}")
 
 
@@ -424,6 +424,82 @@ def _form_state_probe(backend, run_dir: Path, frame_png: bytes) -> dict[str, Any
     except Exception as exc:  # noqa: BLE001 - diagnostics never fail the test
         out["probe_error"] = f"{type(exc).__name__}: {exc}"
     return out
+
+
+def _projection_probe(backend, run_dir: Path) -> dict[str, Any]:
+    """Why the approval's native field read refused, when no request exists.
+
+    Diagnostics only. A halt before the approval request leaves no request
+    file and no save frame, so :func:`_form_state_probe` cannot run. This
+    records the window lookup under the earlier steps' points, the agent's
+    closed refusal receipt for that window (stage, channel, reason, the
+    walk ordinal; never field text), and a type-only census of the window's
+    UIA tree in the agent's walk order (no names or values).
+    """
+
+    from openadapt_flow.backends.windows_backend import CLIENT_VALUE_READ_CONTRACT
+
+    out: dict[str, Any] = {}
+    try:
+        report = _report(run_dir)
+        save = report.results[-1].step_id
+        points = [
+            (int(r.resolution.point[0]), int(r.resolution.point[1]))
+            for r in report.results
+            if r.step_id != save and r.resolution is not None
+        ]
+        roots = [backend.window_root_at(x, y) for x, y in points]
+        out["root_at"] = roots
+        named = {root for root in roots if root is not None}
+        if len(named) != 1 or None in roots:
+            out["window"] = "not one window"
+            return out
+        hwnd, pid = next(iter(named))
+        typed = backend._post_typed_read(
+            "/window/form-fields",
+            {"hwnd": hwnd, "pid": pid, "value_contract": CLIENT_VALUE_READ_CONTRACT},
+        )
+        payload = typed.payload or {}
+        out["refusal"] = payload.get("refusal")
+        out["field_kinds"] = [f.get("kind") for f in payload.get("fields") or []]
+        out["census"] = _type_census(hwnd)
+    except Exception as exc:  # noqa: BLE001 - diagnostics never fail the test
+        out["probe_error"] = f"{type(exc).__name__}: {exc}"
+    return out
+
+
+def _type_census(hwnd: int, limit: int = 120) -> list[Any]:
+    """``[ordinal, depth, type, has_hwnd, value_pattern, children]`` per node.
+
+    Preorder, the order the agent's walk pops nodes (its ordinal counts
+    from 1). Type and capability only: no names, values or text.
+    """
+
+    import uiautomation as auto  # noqa: PLC0415 - Windows-only diagnostics
+
+    rows: list[Any] = []
+    with auto.UIAutomationInitializerInThread():
+        window = auto.ControlFromHandle(hwnd)
+        stack = [(c, 1) for c in reversed(window.GetChildren())]
+        while stack and len(rows) < limit:
+            control, depth = stack.pop()
+            children = control.GetChildren()
+            try:
+                value = control.GetPropertyValueEx(30043, 1)
+            except Exception as exc:  # noqa: BLE001
+                value = type(exc).__name__
+            rows.append(
+                [
+                    len(rows) + 1,
+                    depth,
+                    control.ControlTypeName,
+                    int(control.NativeWindowHandle or 0) > 0,
+                    value if isinstance(value, bool) else repr(type(value)),
+                    len(children),
+                ]
+            )
+            stack.extend((c, depth + 1) for c in reversed(children))
+    return rows
 
 
 def _request_frame(run_dir: Path) -> bytes:
@@ -640,6 +716,7 @@ def _governed(host, tmp_path, evidence: dict[str, Any]) -> None:
             )
         except Exception as exc:  # noqa: BLE001 - diagnostics never fail the test
             evidence["approved"]["form_state_probe"] = {"probe_error": repr(exc)}
+        evidence["approved"]["projection_probe"] = _projection_probe(backend, run_dir)
         _print_diagnostics("approved", evidence["approved"])
     assert person.errors == [], evidence["approved"]
     assert done.returncode == 0, (
