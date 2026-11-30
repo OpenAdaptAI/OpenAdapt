@@ -10,6 +10,7 @@ import requests
 
 from openadapt_flow.backends.win_agent import AgentConfig, create_server
 from openadapt_flow.backends.win_agent.qualification_faults import (
+    STAGED_KINDS,
     FaultStagingError,
     QualificationFaultController,
 )
@@ -50,7 +51,7 @@ class Surface:
     process = None
 
     def launch(self, payload):
-        assert payload["kind"] in {"ambiguity", "wrong_identity", "stale_identity"}
+        assert payload["kind"] in STAGED_KINDS
         self.staged = True
         self.process = Process()
         return self.process
@@ -79,9 +80,20 @@ class Surface:
         )
 
 
-@pytest.mark.parametrize("kind", ["ambiguity", "wrong_identity", "stale_identity"])
+# A stale surface is click-through: the same control stays under the point
+# (UIA unchanged) while the pixels change. Every other overlay changes both.
+CHANGES_UIA = {
+    "ambiguity": True,
+    "wrong_identity": True,
+    "occlusion": True,
+    "stale_identity": False,
+}
+
+
+@pytest.mark.parametrize("kind", sorted(CHANGES_UIA))
 def test_staging_requires_changed_surface_and_uia_then_cleans_only_its_process(kind):
     surface = Surface()
+    surface.change_uia = CHANGES_UIA[kind]
     controller = surface.controller()
     receipt = controller.stage(kind, LOCATOR)
     assert receipt["kind"] == kind
@@ -94,10 +106,16 @@ def test_staging_requires_changed_surface_and_uia_then_cleans_only_its_process(k
 
 
 @pytest.mark.parametrize("missing", ["change_pixels", "change_uia"])
-@pytest.mark.parametrize("kind", ["ambiguity", "wrong_identity", "stale_identity"])
+@pytest.mark.parametrize("kind", sorted(CHANGES_UIA))
 def test_unobserved_mutation_declines_and_removes_overlay(kind, missing):
     surface = Surface()
-    setattr(surface, missing, False)
+    surface.change_uia = CHANGES_UIA[kind]
+    if missing == "change_pixels":
+        surface.change_pixels = False
+    else:
+        # The UIA side does the opposite of what this overlay must show: a
+        # stale surface that covers the control, or a fault that left it.
+        surface.change_uia = not CHANGES_UIA[kind]
     with pytest.raises(FaultStagingError, match="not_observed"):
         surface.controller().stage(kind, LOCATOR)
     assert surface.process.stopped

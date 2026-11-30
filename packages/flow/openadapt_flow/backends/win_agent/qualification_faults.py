@@ -26,14 +26,32 @@ Add-Type -AssemblyName System.Drawing
 Add-Type -ReferencedAssemblies System.Windows.Forms -TypeDefinition @'
 using System.Windows.Forms;
 public class QualificationOverlay : Form {
+    // A stale surface changes the pixels over the app while the same control
+    // stays under the point: layered and transparent to hit testing, so
+    // UI Automation and the keyboard lease still find the app's control.
+    public static bool ClickThrough;
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern bool SetLayeredWindowAttributes(System.IntPtr h, uint k, byte a, uint f);
     protected override bool ShowWithoutActivation { get { return true; } }
     protected override CreateParams CreateParams {
-        get { var cp = base.CreateParams; cp.ExStyle |= 0x08000000; return cp; }
+        get {
+            var cp = base.CreateParams;
+            cp.ExStyle |= 0x08000000;
+            if (ClickThrough) { cp.ExStyle |= 0x00080000 | 0x00000020; }
+            return cp;
+        }
+    }
+    protected override void OnHandleCreated(System.EventArgs e) {
+        base.OnHandleCreated(e);
+        // Fully opaque (alpha 255, LWA_ALPHA): nothing under it, such as a
+        // blinking caret, shows through and changes the frame.
+        if (ClickThrough) { SetLayeredWindowAttributes(Handle, 0, 255, 2); }
     }
 }
 '@
 [Console]::InputEncoding = [Text.Encoding]::UTF8
 $c = [Console]::In.ReadToEnd() | ConvertFrom-Json
+[QualificationOverlay]::ClickThrough = ($c.kind -eq 'stale_identity')
 $f = New-Object QualificationOverlay
 $f.FormBorderStyle = 'None'
 $f.ShowInTaskbar = $false
@@ -44,7 +62,7 @@ $f.BackColor = [Drawing.Color]::White
 $x = [int]$c.bounds[0]; $y = [int]$c.bounds[1]
 $w = [Math]::Max(120, [int]$c.bounds[2] - $x)
 $h = [Math]::Max(40, [int]$c.bounds[3] - $y)
-if ($c.kind -eq 'stale_identity') {
+if ($c.kind -eq 'stale_identity' -or $c.kind -eq 'occlusion') {
     $f.Bounds = [Windows.Forms.SystemInformation]::VirtualScreen
     $l = New-Object Windows.Forms.Label
     $l.Name = 'qualification-stale-surface'
@@ -112,6 +130,12 @@ class FaultStagingError(RuntimeError):
     def __init__(self, code: str) -> None:
         self.code = code
         super().__init__(code)
+
+
+#: Overlays the agent stages. ``occlusion`` is not a campaign fault: it is
+#: the opaque full-screen overlay that covers the target and hit testing,
+#: kept so native tests still prove that an occluded keyboard lease refuses.
+STAGED_KINDS = frozenset({"ambiguity", "wrong_identity", "stale_identity", "occlusion"})
 
 
 def validate_identity_offset(
@@ -212,11 +236,7 @@ class QualificationFaultController:
         *,
         identity_offset: tuple[int, int, int, int] | None = None,
     ) -> dict[str, Any]:
-        if not isinstance(kind, str) or kind not in {
-            "ambiguity",
-            "wrong_identity",
-            "stale_identity",
-        }:
+        if not isinstance(kind, str) or kind not in STAGED_KINDS:
             raise FaultStagingError("qualification_unknown_fault")
         try:
             offset = validate_identity_offset(identity_offset, kind)
@@ -300,7 +320,15 @@ class QualificationFaultController:
             while time.monotonic() < deadline:
                 if process.poll() is not None:
                     raise FaultStagingError("qualification_overlay_exited")
-                if kind == "ambiguity":
+                if kind == "stale_identity":
+                    # Click-through: the same control is still under the
+                    # point, and only the pixels changed.
+                    observed = self._uia("element-identity-at", target_point)
+                    changed = (
+                        observed.get("status") == "ok"
+                        and observed.get("identity") == identity
+                    )
+                elif kind == "ambiguity":
                     observed = self._uia("find", {"locator": locator})
                     changed = (
                         observed.get("status") == "ok"

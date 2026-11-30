@@ -4620,10 +4620,13 @@ def make_handler_class(
                                 label="qualification fault",
                             )
                             kind_value = data["kind"]
+                            # "occlusion" is a native test overlay, not a
+                            # campaign fault (see qualification_faults).
                             if not isinstance(kind_value, str) or kind_value not in {
                                 "ambiguity",
                                 "wrong_identity",
                                 "stale_identity",
+                                "occlusion",
                             }:
                                 raise AgentRequestError(
                                     400, "invalid_schema", "unknown qualification fault"
