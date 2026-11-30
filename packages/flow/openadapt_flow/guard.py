@@ -193,8 +193,9 @@ def load_task(path: str | Path) -> GuardTask:
 #: A colon joins only two digits (``10:30``), so ``MRN:P1`` still reads.
 _JOINERS = frozenset("-‐‑–,./\\'’@&+_")
 #: Minus signs as people type them: hyphen-minus, minus, hyphen, non-breaking
-#: hyphen and en dash.
-_MINUS = "-\u2212\u2010\u2011\u2013"
+#: hyphen, figure dash, en dash, em dash, and the small and full-width
+#: hyphen-minus.
+_MINUS = "-\u2212\u2010\u2011\u2012\u2013\u2014\ufe63\uff0d"
 #: The same, escaped for a regex character class.
 _MINUS_CLASS = re.escape(_MINUS)
 #: A currency sign, a sign or a decimal point right before a number is part
@@ -214,12 +215,15 @@ _PLAIN_NUMBER = re.compile(r"[$€£¥(+" + _MINUS_CLASS + r"]?\d[\d,.]*")
 _LABEL_SEPARATOR = re.compile(r"[^\S\n]*[:=#][^\S\n]*")
 #: ... or only whitespace.
 _LABEL_SPACE = re.compile(r"\s+")
+#: A generational suffix: ``John Smith, Jr.`` is not ``John Smith``.
+_NAME_SUFFIX = r"[^\S\n]*(?:jr|sr|ii|iii|iv|v|vi)\b"
 #: What may follow a labelled text value on its line: the line's end, a
 #: separator, or the next one-word label (``Name: Jane Sample DOB: ...``).
-#: Anything else (``Name: John Smith Jones``) means the label shows a
-#: longer value.
+#: Anything else (``Name: John Smith Jones``, ``Name: John Smith, Jr.``)
+#: means the label shows a longer value.
 _VALUE_END = re.compile(
-    r"[^\S\n]*(?:\n|$|[|;,(\u2013\u2014]|-(?:\s|$)|[^\s:=#]+[^\S\n]*[:=#])"
+    r"[^\S\n]*(?:\n|$|[|;\u2013\u2014]|,(?!" + _NAME_SUFFIX + r")"
+    r"|\((?!" + _NAME_SUFFIX + r")|-(?:\s|$)|[^\s:=#]+[^\S\n]*[:=#])"
 )
 
 
@@ -368,7 +372,8 @@ def _bindings(
     ``other``: the label shows a different value. A label followed only by
     whitespace, or by its value on the next line, may show ``other`` but
     never ``bound``: a search echo (``Results for MRN MRN-104``) or a column
-    heading reads the same way.
+    heading reads the same way. It shows ``other`` only for a value of the
+    same kind (a date, number or code), never a word.
     """
 
     found: set[str] = set()
@@ -387,13 +392,19 @@ def _bindings(
                     found.add("other")  # "Name: John Smith Jones"
                 else:
                     found.add("bound")
-            # "Name:" then a line break: the value may be on the next line,
-            # or the field may be blank (a form input innerText leaves out).
-            continue
-        space = _LABEL_SPACE.match(text, m.end())
-        if space is None:
-            continue  # "MRN-104": the label is part of a token
-        at = space.end()
+                continue
+            if at >= len(text) or text[at] == "|":
+                continue  # "MRN: |": a blank field
+            # "DOB:" then a line break: the value is on the next line, or the
+            # field is blank (innerText leaves out a form input's value) and
+            # the next line is another label. Judge the next line like a
+            # label followed only by whitespace.
+            at = _LABEL_SPACE.match(text, at).end()  # type: ignore[union-attr]
+        else:
+            space = _LABEL_SPACE.match(text, m.end())
+            if space is None:
+                continue  # "MRN-104": the label is part of a token
+            at = space.end()
         if at in occurrences:
             continue
         candidate = " ".join(text[at:].split()[:width]).strip(".,;:)")
@@ -441,10 +452,11 @@ def check_identity(
       ``MRN = ...``, ``MRN # ...``), whatever follows on the line is the
       shown value; for a name or other text it must end where the expected
       value ends (the line's end, a separator, or the next ``Label:``), so
-      ``Name: John Smith Jones`` refuses ``John Smith``. A label followed
-      only by whitespace shows another value only when that value is of the
-      same kind (another date, number or code), never a word, which may be a
-      column heading.
+      ``Name: John Smith Jones`` and ``Name: John Smith, Jr.`` refuse ``John
+      Smith``. A label followed only by whitespace, or by its separator and
+      a line break (``DOB:`` above ``1975-05-05``), shows another value only
+      when that value is of the same kind (another date, number or code),
+      never a word, which may be a column heading or the next label.
     * A code that mixes letters and digits (``MRN-104``, ``p1``, ``MRN 104``)
       is a mismatch when another code of its shape (``MRN-207``) also stands
       on screen, as in a worklist row beside the open chart. Only the field's
@@ -457,7 +469,11 @@ def check_identity(
     numbers or two names for one field are told apart only by their labels.
     An explicit label on something other than the open record still wins:
     ``Results for MRN: MRN-104`` above an open chart for ``MRN-207``
-    verifies ``MRN-104``.
+    verifies ``MRN-104``. Any word followed by a colon ends a labelled
+    name (``Name: John Smith Jones: ...`` verifies ``John Smith``). A code
+    written with a hyphen and one written with a space (``MRN-207``,
+    ``MRN 104``) are different shapes. A credit or debit marker after a
+    number (``250 CR``) is not read as a sign.
 
     Returns the status and the names of the fields that were not found.
     Values are never returned.

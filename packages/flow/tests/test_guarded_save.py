@@ -371,6 +371,16 @@ def test_identity_does_not_match_a_longer_name():
         ({"amount": "250"}, "Balance \u2013250"),
         ({"amount": "250"}, "Balance \u2010250"),
         ({"amount": "250"}, "Balance \u2011250"),
+        ({"amount": "250"}, "Balance \u2012250"),
+        ({"amount": "250"}, "Balance \u2014250"),
+        # A colon label with the value on the next line shows that value.
+        ({"dob": "1980-01-01"}, "DOB:\n1975-05-05\nVisit 1980-01-01"),
+        ({"amount": "250"}, "Amount:\n300\nOther 250"),
+        # A generational suffix is a different person.
+        ({"name": "John Smith"}, "Name: John Smith, Jr."),
+        ({"name": "John Smith"}, "Name: John Smith (Jr)"),
+        ({"name": "John Smith"}, "Name: John Smith, III"),
+        ({"name": "John Smith"}, "Name: John Smith Jr."),
     ],
 )
 def test_identity_refuses_a_lookalike_before_the_write(expected, screen):
@@ -410,6 +420,13 @@ def test_identity_refuses_a_lookalike_before_the_write(expected, screen):
         ({"name": "John Smith"}, "Name: John Smith DOB: 1970-01-01"),
         ({"name": "John Smith"}, "Name: John Smith | MRN: 5"),
         ({"name": "John Smith"}, "Name: John Smith (M, 56)"),
+        ({"name": "John Smith"}, "Name: John Smith, MRN: 5"),
+        (
+            {"name": "Jane Sample", "dob": "1980-01-01"},
+            "Name:\nJane Sample\nDOB:\n1980-01-01",
+        ),
+        ({"name": "Jane Sample"}, "Name:\nDOB:\nJane Sample"),
+        ({"mrn": "MRN-104"}, "MRN: |\nChart MRN-104"),
         ({"mrn": "MRN 104"}, "Chart MRN 104 Jane Doe"),
         ({"amount": "250"}, "Total 250 visits"),
         ({"patient_id": "p1"}, "Chart p1 123 Main St"),
@@ -420,6 +437,17 @@ def test_identity_refuses_a_lookalike_before_the_write(expected, screen):
 )
 def test_identity_verifies_the_record_as_shown(expected, screen):
     assert check_identity(expected, screen) == ("verified", [])
+
+
+def test_identity_reads_a_value_below_its_colon_label():
+    # The worklist shows the expected patient; the open chart is someone
+    # else's. The name is text, so only the date of birth tells them apart.
+    screen = (
+        "Worklist\nJane Sample 1980-01-01\nBob Roe 1975-05-05\n"
+        "Open chart\nName:\nBob Roe\nDOB:\n1975-05-05"
+    )
+    expected = {"name": "Jane Sample", "dob": "1980-01-01"}
+    assert check_identity(expected, screen) == ("mismatch", ["dob"])
 
 
 def test_identity_verifies_the_mockmed_chart_page(agent):

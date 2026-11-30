@@ -125,8 +125,10 @@ of is a mismatch:
   minus) or `250 000`. `0012` matches only `0012`.
 - The field's name is its label: `patient_id` reads `Patient ID:`. If that
   label shows another value, the check fails, wherever else the expected value
-  appears. After `Name:`, the name must end where the expected one does, so
-  `Name: John Smith Jones` refuses `John Smith`.
+  appears, including when the value is on the line below (`DOB:` above
+  `1975-05-05`). After `Name:`, the name must end where the expected one
+  does, so `Name: John Smith Jones` and `Name: John Smith, Jr.` refuse
+  `John Smith`.
 - If a code that mixes letters and digits (`MRN-104`, `MRN 104`) shows beside
   another code of the same shape (`MRN-207`), the check fails. The only
   exception is the field's label with a separator on the same line
