@@ -35,16 +35,26 @@ a write; the server answers `TaskNotCancelableError`.
 ## When a run has no receipt
 
 Flow writes `receipt.json` after every `openadapt-flow run` and `replay`.
-Three kinds of run have none:
+Two kinds of run have none:
 
-- **Sandbox runs.** `--mode sandbox` runs on a synthetic app, not through
-  the Flow CLI.
-- **Encrypted runs.** With `OPENADAPT_FLOW_AT_REST=strict`, the run folder is
-  encrypted at rest and Flow writes no receipt.
+- **Sandbox runs.** `--mode sandbox` runs on MockMed, a synthetic app, not
+  through the Flow CLI. `get_handoff` refuses any result whose `mode` is
+  `sandbox`, before it reads the run folder. A `record/run/v1` receipt has no
+  field that marks a run as synthetic, and the receiver's key registry, not
+  the signed statement, decides what a key means. A sandbox receipt signed
+  with this computer's key would therefore read like proof about a real
+  system. The result's `mode: "sandbox"` is the marker instead.
 - **Runs with receipts off.** Runs with `OPENADAPT_RECEIPT=off`.
 
 For these, `get_handoff` refuses, and the A2A artifact carries the run result
-without a handoff.
+with a text part that says why, and no handoff.
+
+Encrypted runs do have one. With `OPENADAPT_FLOW_AT_REST=strict` the run
+folder is encrypted at rest, and the receipt is still written: `receipt.json`
+stays plaintext beside the run, and the public card (`receipt.card.json`) is
+sealed with it ([phi_at_rest.md](phi_at_rest.md), "Receipts"). `get_handoff`
+reads both through the run's sealed set, in memory, and writes nothing. The
+signed statement is the same as for a plaintext run of the same report.
 
 ## Same rules as MCP
 

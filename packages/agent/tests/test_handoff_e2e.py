@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import json
 import socket
@@ -107,6 +108,13 @@ def _free_port() -> int:
 
 @pytest.fixture()
 def a2a_url(bridge):
+    with _serve_a2a(bridge) as url:
+        yield url
+
+
+@contextlib.contextmanager
+def _serve_a2a(bridge):
+    """Serve ``bridge`` over A2A on a free local port; yield its base URL."""
     config = a2a_server.A2AConfig(port=_free_port())
     server = uvicorn.Server(
         uvicorn.Config(

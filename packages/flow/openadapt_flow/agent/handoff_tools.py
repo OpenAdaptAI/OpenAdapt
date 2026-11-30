@@ -25,6 +25,17 @@ _RUN_ID_PATTERN = r"^run-[A-Za-z0-9._-]{1,124}$"
 
 HANDOFF_TOOLS = ("get_handoff", "verify_handoff")
 
+#: Why a sandbox run never carries a receipt. A ``record/run/v1`` receipt has
+#: no field that marks a run as synthetic, and the receiver's key registry,
+#: not the signed statement, decides a key's role. So a receipt for a sandbox
+#: run, signed with this computer's key, would read like proof about a real
+#: system. Sandbox results say ``mode: "sandbox"`` instead.
+SANDBOX_NO_RECEIPT = (
+    "sandbox runs carry no receipt: they run on a synthetic app, and a signed "
+    "receipt has no field that marks a run as synthetic, so it could pass for "
+    "proof about a real system. The result's mode says sandbox."
+)
+
 
 class HandoffTools:
     """The handoff tool surface over one bridge's runs folder."""
@@ -136,6 +147,10 @@ class HandoffTools:
         from openadapt_flow.handoff import HandoffError, make_handoff, receipt_for_run
 
         result = result_for(run_id)
+        if result.get("mode") == "sandbox":
+            # Checked before any run folder is read, so a sandbox run that
+            # somehow has a receipt file still never travels with one.
+            raise BridgeError(f"no handoff for this run: {SANDBOX_NO_RECEIPT}")
         if result.get("outcome") == "running":
             raise BridgeError("the run is still running; it has no receipt yet")
         try:
