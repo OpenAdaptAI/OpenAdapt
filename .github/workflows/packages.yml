@@ -67,6 +67,12 @@
 # from the push-to-main run, so no Desktop release ships without the
 # installers having built and passed their smoke tests.
 #
+# openadapt-kernel (packages/kernel), the optional alpha commit-boundary
+# runtime, keeps its own uv.lock and runs `uv sync --locked` against it: ruff,
+# mypy and its whole suite, headless Chromium tests included, on Python 3.12
+# for a PR and in the queue, plus 3.11 on main. It depends on no other
+# package here, so only its own files select it.
+#
 # openadapt-tray (packages/tray) keeps its own uv.lock and runs `uv sync
 # --locked` against it: its suite on Linux with Python 3.12 for a PR and in
 # the queue, plus 3.11, macOS and Windows on main; ruff, the version and changelog
@@ -122,6 +128,7 @@ jobs:
       agent: ${{ steps.classify.outputs.agent }}
       eligibility: ${{ steps.classify.outputs.eligibility }}
       verify: ${{ steps.classify.outputs.verify }}
+      kernel: ${{ steps.classify.outputs.kernel }}
       capture: ${{ steps.classify.outputs.capture }}
       privacy: ${{ steps.classify.outputs.privacy }}
       desktop: ${{ steps.classify.outputs.desktop }}
@@ -149,7 +156,7 @@ jobs:
           if [ "$EVENT_NAME" = pull_request ]; then unit_shards=4; else unit_shards=2; fi
           echo "flow_unit_shards=$unit_shards" >> "$GITHUB_OUTPUT"
           all() {
-            for pkg in flow flow_at_rest flow_onprem flow_agent_frameworks types agent eligibility verify capture privacy desktop tray program_graph seal_view weight fast_checks; do echo "$pkg=true" >> "$GITHUB_OUTPUT"; done
+            for pkg in flow flow_at_rest flow_onprem flow_agent_frameworks types agent eligibility verify kernel capture privacy desktop tray program_graph seal_view weight fast_checks; do echo "$pkg=true" >> "$GITHUB_OUTPUT"; done
             exit 0
           }
           case "$EVENT_NAME" in
@@ -213,6 +220,7 @@ jobs:
           # The optional eligibility connector is tested against the in-tree core.
           eligibility="$(hit "^packages/(connectors/eligibility|flow|types)/|$wf")"
           verify="$(hit "^packages/(verify|flow|types)/|$wf")"
+          kernel="$(hit "^packages/kernel/|$wf")"
           capture="$(hit "^packages/capture/|$wf")"
           privacy="$(hit "^packages/privacy/|$wf")"
           # Desktop bundles the program map from packages/program-graph.
@@ -241,6 +249,7 @@ jobs:
             echo "agent=$agent"
             echo "eligibility=$eligibility"
             echo "verify=$verify"
+            echo "kernel=$kernel"
             echo "capture=$capture"
             echo "privacy=$privacy"
             echo "desktop=$desktop"
@@ -760,8 +769,8 @@ jobs:
             packages/capture/uv.lock
           cache-suffix: flow-default-at-rest
       - name: Install from the locks
-        # Root's lock first (for `--editable .` dependencies such as
-        # openadapt-kernel), then Flow's, then Capture's: the in-tree Capture
+        # Root's lock first (for dependencies only `--editable .` declares),
+        # then Flow's, then Capture's: the in-tree Capture
         # can need newer dependencies than the published one Flow's lock names.
         run: >-
           python ../../scripts/ci/locked_install.py --lock . --lock 'packages/flow[dev,capture,agent]' --lock packages/capture
@@ -935,8 +944,8 @@ jobs:
             packages/capture/uv.lock
           cache-suffix: flow-unit
       - name: Install from the locks
-        # Root's lock first (for `--editable .` dependencies such as
-        # openadapt-kernel), then Flow's, then Capture's: the in-tree Capture
+        # Root's lock first (for dependencies only `--editable .` declares),
+        # then Flow's, then Capture's: the in-tree Capture
         # can need newer dependencies than the published one Flow's lock names.
         run: >-
           python ../../scripts/ci/locked_install.py --lock . --lock 'packages/flow[dev,capture,agent]' --lock packages/capture
@@ -1780,6 +1789,43 @@ jobs:
       - name: Test
         run: uv run --no-sync pytest tests/ -v
 
+  kernel:
+    name: kernel (py${{ matrix.python-version }})
+    needs: scope
+    if: github.event.pull_request.draft != true && (needs.scope.outputs.kernel == 'true')
+    runs-on: ubuntu-latest
+    # About two minutes on ubuntu-latest (Nov 2026), most of it the suite.
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # PR and queue tiers: one Python; main adds the oldest.
+        python-version: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'merge_group') && '["3.12"]' || '["3.11", "3.12"]') }}
+    defaults:
+      run:
+        working-directory: packages/kernel
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: "packages/kernel/uv.lock"
+          cache-suffix: kernel-py${{ matrix.python-version }}
+      - name: Set up Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+      - name: Install from the lock, with headless Chromium
+        run: |
+          uv sync --locked --python ${{ matrix.python-version }} --extra browser --extra dev
+          uv run --no-sync python -m playwright install chromium
+      - name: Ruff
+        run: uv run --no-sync ruff check src tests
+      - name: Mypy
+        run: uv run --no-sync mypy --ignore-missing-imports src
+      - name: Test (unit, boundary, CLI and headless Chromium)
+        run: uv run --no-sync pytest tests -q
+
   desktop-test:
     name: desktop test
     needs: scope
@@ -2080,6 +2126,7 @@ jobs:
       - eligibility
       - verify
       - verify-clean-install
+      - kernel
       - flow-lint
       - flow-unit
       - flow-default-at-rest
@@ -2135,6 +2182,7 @@ jobs:
               "eligibility": "eligibility",
               "verify": "verify",
               "verify-clean-install": "verify",
+              "kernel": "kernel",
               "flow-lint": "flow",
               "flow-unit": "flow",
               "flow-default-at-rest": "flow_at_rest",
