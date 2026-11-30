@@ -1,0 +1,15 @@
+{
+  "about": "One post-save screen check, the word and basis every path must give it. Read by the types, Flow, kernel and launcher tests.",
+  "cases": [
+    {"name": "complete", "check": {"fields_intended": 3, "fields_read": 3, "fields_matched": 3, "left_edit_mode": true, "error_shown": false}, "level": "same_screen", "word": "VERIFIED", "basis": "post_save_screen"},
+    {"name": "complete_after_reopen", "check": {"fields_intended": 2, "fields_read": 2, "fields_matched": 2, "left_edit_mode": true, "error_shown": false, "reopened": true}, "level": "reopened", "word": "VERIFIED", "basis": "reopened_record"},
+    {"name": "one_field_not_read", "check": {"fields_intended": 3, "fields_read": 2, "fields_matched": 2, "left_edit_mode": true, "error_shown": false}, "level": "same_screen", "word": "RECORDED", "basis": null},
+    {"name": "one_field_differs", "check": {"fields_intended": 3, "fields_read": 3, "fields_matched": 2, "left_edit_mode": true, "error_shown": false}, "level": "same_screen", "word": "RECORDED", "basis": null},
+    {"name": "form_still_open", "check": {"fields_intended": 1, "fields_read": 1, "fields_matched": 1, "left_edit_mode": false, "error_shown": false}, "level": "same_screen", "word": "RECORDED", "basis": null},
+    {"name": "error_on_screen", "check": {"fields_intended": 1, "fields_read": 1, "fields_matched": 1, "left_edit_mode": true, "error_shown": true}, "level": "same_screen", "word": "RECORDED", "basis": null},
+    {"name": "nobody_looked_for_an_error", "check": {"fields_intended": 1, "fields_read": 1, "fields_matched": 1, "left_edit_mode": true, "error_shown": null}, "level": "same_screen", "word": "RECORDED", "basis": null},
+    {"name": "banner_only", "check": {"fields_intended": 1, "fields_read": 1, "fields_matched": 1, "left_edit_mode": true, "error_shown": false, "banner_only": true}, "level": "same_screen", "word": "RECORDED", "basis": null},
+    {"name": "no_intended_fields", "check": {"fields_intended": 0, "fields_read": 0, "fields_matched": 0, "left_edit_mode": true, "error_shown": false}, "level": "same_screen", "word": "RECORDED", "basis": null},
+    {"name": "malformed_count", "check": {"fields_intended": "3", "fields_read": 3, "fields_matched": 3, "left_edit_mode": true, "error_shown": false}, "level": "same_screen", "word": "RECORDED", "basis": null}
+  ]
+}

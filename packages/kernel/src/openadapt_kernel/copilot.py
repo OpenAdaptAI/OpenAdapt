@@ -294,6 +294,8 @@ def mint_receipt(
                 ),
                 "observed_at_utc": ob.readback_proof.observed_at_utc,
             }
+            if ob.readback_proof.screen_check is not None:
+                proof_obj["screen_check"] = dict(ob.readback_proof.screen_check)
         target_sys = ob.target_system if include_plaintext_values else _origin_host_only(ob.target_system)
         obligations_payload[oid] = {
             "state": ob.state,

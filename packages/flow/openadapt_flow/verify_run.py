@@ -67,7 +67,7 @@ from openadapt_types.approval import (
 
 from openadapt_flow.check_level import (
     CONFIRMED_WORD,
-    VERIFIED_LEVELS,
+    INDEPENDENT_LEVELS,
     VERIFIED_WORD,
     CheckLevel,
     from_effect_strength,
@@ -3574,7 +3574,7 @@ def verify_run(
     minimum_level = from_effect_strength(cfg.minimum_effect_strength)
     read_proves_delta = (
         delta_verdict == "CONFIRMED"
-        and level in VERIFIED_LEVELS
+        and level in INDEPENDENT_LEVELS
         and level >= minimum_level
         and strong_enough
     )

@@ -109,11 +109,19 @@ except ImportError:  # pragma: no cover - pre-0.24.3 published openadapt-types s
         return None
 
 
+try:
+    from openadapt_types.check_level import (  # type: ignore[attr-defined]
+        INDEPENDENT_LEVELS as INDEPENDENT_LEVELS,
+    )
+except ImportError:  # pragma: no cover - openadapt-types before 0.25
+    INDEPENDENT_LEVELS = (CheckLevel.SEPARATE_SESSION, CheckLevel.SYSTEM_OF_RECORD)
+
 __all__ = [
     "Basis",
     "CONFIRMED_WORD",
     "CheckLevel",
     "ReadbackLabel",
+    "INDEPENDENT_LEVELS",
     "VERIFIED_LEVELS",
     "VERIFIED_WORD",
     "from_effect_strength",

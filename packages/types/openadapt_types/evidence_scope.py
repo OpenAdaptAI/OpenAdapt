@@ -5,9 +5,12 @@ that check did not see:
 
 - ``check_level``: the level on the one ladder
   (:mod:`openadapt_types.check_level`).
-- ``word``: the receipt word (``VERIFIED``, ``SHOWN``, ``CONFIRMED``,
-  ``ATTESTED`` or ``RECORDED``), from :func:`~openadapt_types.check_level.outcome_word`.
-- ``basis``: who produced the evidence. Required for ``VERIFIED``.
+- ``word``: the receipt word (``VERIFIED``, ``CONFIRMED``, ``ATTESTED`` or
+  ``RECORDED``), from :func:`~openadapt_types.check_level.outcome_word`.
+  Older receipts may carry ``SHOWN`` for a level 1 or 2 re-read; they still
+  verify, and :func:`legacy_word` names them as the older format.
+- ``basis``: who produced the evidence. Required for ``VERIFIED``; at level 1
+  it is ``post_save_screen``, the check a careful person does after a save.
 - ``wire``: the channel the run observed and the protocols it parsed.
   Watching the wire is not a read-back: it never makes a word stronger.
 - ``read_back_at``: when the read-back ran. ``VERIFIED`` means "as of this
@@ -41,6 +44,7 @@ from pydantic import (
 )
 
 from openadapt_types.check_level import (
+    LEGACY_WORDS,
     Basis,
     CheckLevel,
     OutcomeWord,
@@ -60,6 +64,7 @@ __all__ = [
     "WireScope",
     "build_evidence_scope",
     "evidence_scope_problem",
+    "legacy_word",
     "predicate_evidence_scope_problem",
     "with_evidence_scope",
 ]
@@ -155,13 +160,16 @@ class EvidenceScopeV1(_Closed):
             raise ValueError(f"basis {self.basis} does not reach {self.check_level}")
         if self.word == "VERIFIED":
             if level not in VERIFIED_LEVELS or self.basis is None:
-                raise ValueError("VERIFIED needs level 3 or 4 and a basis")
+                raise ValueError("VERIFIED needs level 1 to 4 and a basis")
             if self.read_back_at is None and "read_back_time" not in self.not_covered:
                 raise ValueError("VERIFIED needs read_back_at, or says it has none")
         if self.word == "SHOWN" and not (
             CheckLevel.SAME_SCREEN <= level <= CheckLevel.REOPENED
         ):
+            # The older word, kept so receipts written before 0.25 verify.
             raise ValueError("SHOWN is a level 1 or 2 re-read of the acting screen")
+        if self.word == "SHOWN" and self.basis is not None:
+            raise ValueError("an older SHOWN block names no basis")
         if self.word == "CONFIRMED" and level is not CheckLevel.COUNTERPARTY_CONFIRMED:
             raise ValueError("CONFIRMED is level 5, the counterparty's acknowledgment")
         if self.read_back_at is not None and "read_back_time" in self.not_covered:
@@ -186,7 +194,7 @@ def build_evidence_scope(
     basis: Optional[str] = None,
     confirmed: bool = True,
     attested: bool = False,
-    minimum: CheckLevel = CheckLevel.SEPARATE_SESSION,
+    minimum: CheckLevel = CheckLevel.SAME_SCREEN,
     wire_channel: str = "none",
     protocols_parsed: Iterable[str] = (),
     read_back_at: Optional[str] = None,
@@ -230,6 +238,21 @@ def build_evidence_scope(
     except ValidationError as error:
         raise ValueError(f"invalid evidence scope: {error}") from None
     return block.wire_dict()
+
+
+def legacy_word(block: object) -> Optional[str]:
+    """The older word a block carries (``SHOWN``), or None.
+
+    Receipts written before ``post_save_screen`` existed call a re-read of
+    the acting screen ``SHOWN``. They still verify; a tool that prints the
+    word says it is the older format.
+    """
+
+    if isinstance(block, Mapping):
+        word = block.get("word")
+        if isinstance(word, str) and word in LEGACY_WORDS:
+            return word
+    return None
 
 
 def evidence_scope_problem(block: object) -> Optional[str]:

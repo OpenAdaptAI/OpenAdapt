@@ -192,7 +192,7 @@ def _level_and_basis(
 ) -> tuple[CheckLevel, Optional[str]]:
     """The level and basis a held check reaches from ``start``.
 
-    A fresh navigation is level 2 (``reopened``, SHOWN) unless the adapter
+    A fresh navigation is level 2 (``reopened``, no basis) unless the adapter
     names the ``fresh_reload`` basis and the ladder lists it at level 3;
     then it is level 3, which the ladder words VERIFIED. Another channel is
     level 4 with the basis the adapter names, if the ladder lists that basis

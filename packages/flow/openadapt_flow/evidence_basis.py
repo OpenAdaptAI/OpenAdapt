@@ -14,13 +14,18 @@ same level, basis and receipt word whichever path produced it:
   basis ``system_api`` (:mod:`openadapt_flow.tx.api_readback`);
 - an atomic SQLite row read by the ``tx`` engine is level 4, basis
   ``owned_connection``;
-- tiers 3 and 4 (the acting session) have no basis and are never
-  ``VERIFIED``.
+- tiers 3 and 4 (the acting session's screen) earn a basis only from a
+  complete post-save screen check (:class:`~openadapt_types.check_level.ScreenCheck`):
+  the form left edit mode, no error is shown, and every intended value was
+  read field by field and matched. Then it is ``post_save_screen`` at level 1,
+  or ``reopened_record`` at level 2. The tier alone never earns it: other
+  evidence also lands at tier 4 (a server's answer, an artifact's default
+  provenance), so without the per-save record the check is ``RECORDED``.
 """
 
 from __future__ import annotations
 
-from typing import Any, Iterable, Mapping, Optional
+from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from openadapt_flow.check_level import (
     Basis,
@@ -34,6 +39,7 @@ __all__ = [
     "basis_for_tier",
     "evidence_scope_for_run",
     "level_and_basis",
+    "screen_basis",
 ]
 
 #: Verifier kinds that read the database directly.
@@ -75,11 +81,47 @@ def level_and_basis(
     return level, basis_for_tier(tier, kinds)
 
 
+def screen_basis(level: CheckLevel, checks: Sequence[Any]) -> Optional[Basis]:
+    """The basis a level 1 or 2 run earns from its saves' screen checks.
+
+    ``checks`` holds one :class:`~openadapt_types.check_level.ScreenCheck`
+    (or a mapping of one) per save. The basis is earned only when there is
+    one per save, every one is complete, and they all name ``level``
+    (``post_save_screen`` at level 1, ``reopened_record`` at level 2). None
+    otherwise, and None when the installed ``openadapt-types`` predates the
+    screen bases.
+    """
+
+    try:
+        from openadapt_types.check_level import (  # type: ignore[attr-defined]
+            ScreenCheck,
+            level_for_basis,
+            post_save_screen_basis,
+        )
+    except ImportError:  # pragma: no cover - older openadapt-types
+        return None
+    level = CheckLevel(level)
+    if level not in (CheckLevel.SAME_SCREEN, CheckLevel.REOPENED) or not checks:
+        return None
+    bases = set()
+    for item in checks:
+        check = item if isinstance(item, ScreenCheck) else ScreenCheck.from_mapping(item)
+        basis = post_save_screen_basis(check)
+        if basis is None:
+            return None
+        bases.add(basis)
+    if len(bases) != 1:
+        return None
+    basis = bases.pop()
+    return basis if level_for_basis(basis) == level else None  # type: ignore[return-value]
+
+
 def evidence_scope_for_run(
     readback: Optional[Mapping[str, Any]],
     outcome: str,
     *,
     read_back_at: Optional[str] = None,
+    screen_checks: Sequence[Any] = (),
 ) -> dict[str, Any]:
     """The evidence-scope block for a Flow run, from its ``report.json``.
 
@@ -88,8 +130,10 @@ def evidence_scope_for_run(
     run that made no save; ``outcome`` is the run's ``ExecutionOutcome``
     value. The receipt for the run (``record/run/v1``) carries this block as
     ``evidence_scope``. Only a ``VERIFIED`` run names a basis, so only a
-    ``VERIFIED`` run gets the word ``VERIFIED``; a confirmed level 1 or 2
-    re-read is ``SHOWN`` whatever the run's outcome.
+    ``VERIFIED`` run gets the word ``VERIFIED``. A level 1 or 2 run names
+    ``post_save_screen`` or ``reopened_record`` only with a complete
+    ``screen_checks`` entry for every save (:func:`screen_basis`); without
+    them it is ``RECORDED``.
     """
 
     from openadapt_types.check_level import VERIFIED_WORD
@@ -106,7 +150,11 @@ def evidence_scope_for_run(
         except ValueError:
             level = CheckLevel.UNCHECKED
     verified = str(outcome).upper() == VERIFIED_WORD
-    basis = basis_for_tier(to_verification_tier(level)) if verified else None
+    basis: Optional[Basis] = None
+    if verified:
+        basis = basis_for_tier(to_verification_tier(level))
+        if basis is None:
+            basis = screen_basis(level, screen_checks)
     return build_evidence_scope(
         level,
         basis=basis,
@@ -117,7 +165,22 @@ def evidence_scope_for_run(
         read_back_at=read_back_at if level > CheckLevel.UNCHECKED else None,
         not_covered=(
             "changes_after_read_back",
+            *(("fields_not_read",) if _any_field_not_read(screen_checks) else ()),
             # A run report records no per-read time yet.
             *(("read_back_time",) if read_back_at is None else ()),
         ),
     )
+
+
+def _any_field_not_read(checks: Sequence[Any]) -> bool:
+    """Whether a screen check says an intended value was not read."""
+
+    try:
+        from openadapt_types.check_level import ScreenCheck  # type: ignore[attr-defined]
+    except ImportError:  # pragma: no cover - older openadapt-types
+        return False
+    for item in checks:
+        check = item if isinstance(item, ScreenCheck) else ScreenCheck.from_mapping(item)
+        if check is None or check.fields_not_read:
+            return True
+    return False
