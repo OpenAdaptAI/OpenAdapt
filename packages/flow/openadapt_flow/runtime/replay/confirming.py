@@ -139,10 +139,8 @@ class _ConfirmingHost:
         interstitial: bool = False,
         api_delivery: bool = False,
     ) -> Optional[str]: ...
-    def _describe_postcondition(self, pc: Any) -> str: ...
     @staticmethod
     def _describe_predicate(pred: Predicate) -> str: ...
-    def _exact_text_holds(self, text: str, frame_png: bytes) -> bool: ...
     def _fresh_actuation_authorization_refusal(
         self, workflow: Workflow, params: Mapping[str, RuntimeParamScalar], step: Step
     ) -> Optional[str]: ...
@@ -155,29 +153,8 @@ class _ConfirmingHost:
     _pc_page_scale: Any
     _pc_scaled_match: Any
 
-    def _poll_postconditions(
-        self,
-        step: Step,
-        frame_png: bytes,
-        bundle_dir: Path,
-        start_state: dict[str, Any],
-    ) -> tuple[bool, bytes]: ...
-    @staticmethod
-    def _postcondition_confirms_a_write(
-        step: Step, workflow: Optional[Workflow]
-    ) -> bool: ...
-    def _postcondition_passes(
-        self,
-        pc: Any,
-        frame_png: bytes,
-        bundle_dir: Path,
-        start_state: Optional[dict[str, Any]] = None,
-    ) -> bool: ...
     def _profile_runtime_refusal(self, workflow: Workflow) -> Optional[str]: ...
     def _record_dry_run_preconditions(self, step: Step, result: StepResult) -> None: ...
-    def _require_locale_invariants_before_keyboard(
-        self, workflow: Workflow
-    ) -> Optional[str]: ...
 
     _require_qualification_environment_current: Any
 
@@ -211,13 +188,9 @@ class _ConfirmingHost:
     def _save_step_png(
         self, run_dir: Path, step_id: str, suffix: str, png: bytes
     ) -> str: ...
-    def _stamp_duplicate_check(self, result: Any, failed_pcs: Any) -> None: ...
     def _step_needs_consequential_revalidation(
         self, step: Step, workflow: Workflow
     ) -> bool: ...
-    def _wait_starting_state_settled(
-        self, before_png: bytes
-    ) -> tuple[bytes, Optional[str], Optional[bool]]: ...
 
     backend: Backend
     clock: Optional[Callable[[], datetime]]
