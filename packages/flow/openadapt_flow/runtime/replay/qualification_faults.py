@@ -256,15 +256,50 @@ class QualificationFaultInjection(_Base):
             return before_png
         if mutation.replace_effect_verifier:
             raise RuntimeError("qualification_screen_fault_replaced_verifier")
-        after_png = _observe_signed_frame(
-            capture_frame, mutation.receipt.after_input_sha256
-        )
+        signed = mutation.receipt.after_input_sha256
+        try:
+            after_png = _observe_signed_frame(capture_frame, signed)
+        except StructuralResolutionRefused:
+            # The detector's own capture refused (a native keyboard lease
+            # whose target the staged fault covers): that refusal is the halt.
+            # The driver then signed the engine's plain screenshot instead.
+            # Record the receipt only if the engine's own plain capture has
+            # exactly that digest; either way the refusal stands unchanged.
+            # (A bound method is a new object per lookup: compare the
+            # argument, not ``capture_frame``, to tell the paths apart.)
+            if capture is not None:
+                self._record_fault_on_plain_frame(context, mutation.receipt)
+            raise
         self._validate_fault_mutation(
             context,
             mutation.receipt,
             after_input_sha256=sha256_bytes(after_png),
         )
         return after_png
+
+    def _record_fault_on_plain_frame(
+        self, context: QualificationFaultContext, receipt: FaultMutationReceipt
+    ) -> None:
+        """Bind ``receipt`` to the engine's own plain screenshot, or nothing.
+
+        Only an exact SHA-256 match with the signed frame records it, through
+        the same receipt checks as any staged fault. A mismatch, an
+        unavailable capture or a failed check records nothing. Never raises:
+        the caller re-raises the detector's refusal, which this must not
+        replace.
+        """
+
+        try:
+            frame = _observe_signed_frame(
+                self.backend.screenshot, receipt.after_input_sha256
+            )
+            if sha256_bytes(frame) != receipt.after_input_sha256:
+                return
+            self._validate_fault_mutation(
+                context, receipt, after_input_sha256=sha256_bytes(frame)
+            )
+        except Exception:  # noqa: BLE001 - nothing recorded; the halt stands
+            return
 
     def _bind_surface_qualification_environment(
         self, workflow: Workflow, surface_id: str

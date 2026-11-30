@@ -25,6 +25,27 @@ are part of the qualification boundary, so this does not qualify arbitrary
 fresh workers. A script-hosted application's own code is covered by its
 declared version, not the host executable's hash.
 
+## Windows approval: controls without their own window
+
+Before a save, an approval on Windows reads the app window to check that
+nothing changed while the person decided. A text box or label with its own
+window is read through two independent sources that must agree, so a value
+cut short by the app's accessibility provider stops the item. A control drawn
+by its parent, such as a grid cell, a grid column header or the title bar,
+has no second source. Its UI Automation value is read twice and must match,
+and the screen text over it is still read. If the provider cuts that value
+short, a change in the hidden part that also leaves the visible text the same
+is not detected. This value is used only for that check: it is never a
+complete value, read-back evidence or the basis of a VERIFIED result. An
+editable control, a password field, a control whose password status is
+unknown, or one whose two reads differ still stops the item.
+
+A native Windows stale-identity fault covers the whole screen, so the
+keyboard lease that checks the target refuses and the save halts. The fault
+receipt then binds to the engine's own plain screenshot, and only when its
+SHA-256 equals the frame the fault driver signed. Otherwise no receipt is
+recorded and the campaign rejects the case.
+
 ## Validated on
 
 Every published result used synthetic patients, claims and records.
