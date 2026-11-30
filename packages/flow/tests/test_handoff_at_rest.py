@@ -54,23 +54,28 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, s
     at_rest._reset_for_tests()
 
 
-def _report_bytes() -> bytes:
-    return json.dumps(REPORT, indent=2).encode("utf-8")
+def _report_bytes(**changes: Any) -> bytes:
+    return json.dumps({**REPORT, **changes}, indent=2).encode("utf-8")
 
 
-def _sealed_run(root: Path) -> Path:
-    run = root / "run-handoff-1"
+def _sealed_run(root: Path, name: str = "run-handoff-1", **changes: Any) -> Path:
+    run = root / name
     with sealed_set.writing(run, "run", crypto.resolve_key(None)):
-        sealed_set.write_bytes(run / "report.json", _report_bytes())
+        sealed_set.write_bytes(run / "report.json", _report_bytes(**changes))
     assert sealed_set.is_sealed(run)
     return run
 
 
-def _plain_run(root: Path) -> Path:
-    run = root / "run-handoff-1"
+def _plain_run(root: Path, name: str = "run-handoff-1", **changes: Any) -> Path:
+    run = root / name
     run.mkdir(parents=True)
-    (run / "report.json").write_bytes(_report_bytes())
+    (run / "report.json").write_bytes(_report_bytes(**changes))
     return run
+
+
+def _finished(mode: str = "production") -> Any:
+    """``record_for``: the stored record of a finished run in ``mode``."""
+    return lambda run_id: {"run_id": run_id, "state": "finished", "mode": mode}
 
 
 def _statement(receipt: dict[str, Any]) -> dict[str, Any]:
@@ -157,6 +162,7 @@ def test_a_strict_run_gets_the_same_receipt_and_a_handoff_that_verifies(
         public=public,
         result_for=lambda _run_id: result,
         run_dir_for=lambda _run_id: sealed,
+        record_for=_finished(),
     )
     verdict = h.verify_handoff(doc, _registry(signer))
     assert verdict.ok, verdict.to_dict()
@@ -168,10 +174,11 @@ def test_a_strict_run_gets_the_same_receipt_and_a_handoff_that_verifies(
     _assert_no_plaintext_leak(sealed)
 
 
-def test_a_strict_run_without_the_at_rest_key_still_hands_off_its_receipt(
+def test_a_strict_run_without_the_at_rest_key_refuses_its_receipt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, env: dict[str, str]
 ) -> None:
-    signer = signer_for(Path(env["OPENADAPT_SEAL_HOME"]))
+    """Without the key nothing authenticates which run's report the plaintext
+    receipt.json is over, so it is refused rather than attached unbound."""
     monkeypatch.setenv(at_rest.MODE_ENV, "strict")
     at_rest._reset_for_tests()
     sealed = _sealed_run(tmp_path / "sealed")
@@ -187,11 +194,19 @@ def test_a_strict_run_without_the_at_rest_key_still_hands_off_its_receipt(
             public=public,
             result_for=lambda _run_id: {"outcome": "done", "mode": "production"},
             run_dir_for=lambda _run_id: sealed,
+            record_for=_finished(),
         )
 
-    # receipt.json is plaintext on disk: it travels without the key.
-    verdict = h.verify_handoff(get(False), _registry(signer))
-    assert verdict.ok and verdict.outcome == "VERIFIED"
+    # receipt.json is plaintext on disk, but the report it must match is not
+    # readable without the key: refused, with a closed code underneath.
+    with pytest.raises(BridgeError) as caught:
+        get(False)
+    assert str(caught.value).startswith(
+        "no handoff for this run: this run's report can't be read"
+    )
+    with pytest.raises(h.HandoffError) as direct:
+        h.receipt_for_run(sealed)
+    assert direct.value.code == "run_report_unreadable"
     # The card is sealed with the run: without the key, a clear refusal.
     with pytest.raises(BridgeError) as caught:
         get(True)
@@ -214,9 +229,70 @@ def test_a_tampered_receipt_in_a_strict_run_is_refused_not_passed_on(
         HandoffTools().get(
             sealed.name,
             public=False,
-            result_for=lambda _run_id: {"outcome": "done"},
+            result_for=lambda _run_id: {"outcome": "done", "mode": "production"},
             run_dir_for=lambda _run_id: sealed,
+            record_for=_finished(),
         )
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("public", [False, True])
+def test_a_receipt_from_another_run_signed_by_the_same_key_is_refused(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    env: dict[str, str],
+    strict: bool,
+    public: bool,
+) -> None:
+    """Two runs, two different reports, one key: each receipt is genuine, but
+    a receipt moved into the other run's folder must not travel with it."""
+    signer = signer_for(Path(env["OPENADAPT_SEAL_HOME"]))
+    run_env = dict(env)
+    if strict:
+        monkeypatch.setenv(at_rest.MODE_ENV, "strict")
+        at_rest._reset_for_tests()
+        run_env[at_rest.MODE_ENV] = "strict"
+    make = _sealed_run if strict else _plain_run
+    first = make(tmp_path / "a", "run-a", run_id="run-a")
+    second = make(
+        tmp_path / "b",
+        "run-b",
+        run_id="run-b",
+        started_at="2026-11-22T04:05:06Z",
+        workflow_name="Another workflow",
+    )
+    for run in (first, second):
+        assert receipt_after_run(run, env=run_env)
+
+    def get(run: Path) -> dict[str, Any]:
+        return HandoffTools(signer=signer).get(
+            run.name,
+            public=public,
+            result_for=lambda _run_id: {"outcome": "done", "mode": "production"},
+            run_dir_for=lambda _run_id: run,
+            record_for=_finished(),
+        )
+
+    # Each run's own receipt hands off and verifies.
+    for run in (first, second):
+        assert h.verify_handoff(get(run), _registry(signer)).ok
+
+    # Move run-b's receipt into run-a's folder: same key, wrong run.
+    name = r.CARD_FILE if public else r.RECEIPT_FILE
+    if public and strict:
+        # The card is sealed with the run: move it through the sealed set.
+        sealed_set.write_bytes(first / name, sealed_set.read_bytes(second / name))
+    else:
+        (first / name).write_bytes((second / name).read_bytes())
+    with pytest.raises(BridgeError) as caught:
+        get(first)
+    assert str(caught.value) == (
+        "no handoff for this run: the receipt in that run folder is for a "
+        "different run's report"
+    )
+    with pytest.raises(h.HandoffError) as direct:
+        h.receipt_for_run(first, public=public)
+    assert direct.value.code == "receipt_run_mismatch"
 
 
 def test_an_encrypted_tutorial_run_s_card_opens_the_same_fields(
