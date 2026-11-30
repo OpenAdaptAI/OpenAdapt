@@ -426,7 +426,11 @@ def kernel_receipt_to_dsse_record(
             else:
                 level_tuple = _CHANNEL_LEVEL_AND_BASIS.get(channel)
         not_checked: List[str]
-        if state in ("COMMITTED", "EXEMPT") and level_tuple is not None:
+        if (
+            state in ("COMMITTED", "EXEMPT")
+            and level_tuple is not None
+            and proof_summary is not None
+        ):
             check = "confirmed"
             strength = "same_screen" if level_tuple[0] <= 2 else "read_back"
             not_checked = []

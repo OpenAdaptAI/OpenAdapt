@@ -50,7 +50,9 @@ def test_each_case_gets_its_word_and_basis(case) -> None:
 
 
 def test_a_banner_alone_never_qualifies() -> None:
-    banner = ScreenCheck(1, 1, 1, left_edit_mode=True, error_shown=False, banner_only=True)
+    banner = ScreenCheck(
+        1, 1, 1, left_edit_mode=True, error_shown=False, banner_only=True
+    )
     assert not banner.complete
     assert post_save_screen_basis(banner) is None
 
@@ -58,7 +60,9 @@ def test_a_banner_alone_never_qualifies() -> None:
 def test_an_unread_field_says_so() -> None:
     check = ScreenCheck(3, 2, 2, left_edit_mode=True, error_shown=False)
     assert check.fields_not_read
-    assert not ScreenCheck(3, 3, 2, left_edit_mode=True, error_shown=False).fields_not_read
+    assert not ScreenCheck(
+        3, 3, 2, left_edit_mode=True, error_shown=False
+    ).fields_not_read
 
 
 def test_only_the_predicate_hands_out_screen_bases() -> None:
@@ -88,10 +92,22 @@ def test_one_word_every_basis(level, basis) -> None:
 def test_a_policy_floor_keeps_the_screen_check_from_verified() -> None:
     # A regulated policy requires a separate session or the system of record.
     regulated = CheckLevel.SEPARATE_SESSION
-    assert outcome_word(CheckLevel.SAME_SCREEN, "post_save_screen", minimum=regulated) == "RECORDED"
-    assert outcome_word(CheckLevel.REOPENED, "reopened_record", minimum=regulated) == "RECORDED"
-    assert outcome_word(CheckLevel.SEPARATE_SESSION, "separate_session", minimum=regulated) == "VERIFIED"
-    assert outcome_word(CheckLevel.SYSTEM_OF_RECORD, "db_frame", minimum=regulated) == "VERIFIED"
+    assert (
+        outcome_word(CheckLevel.SAME_SCREEN, "post_save_screen", minimum=regulated)
+        == "RECORDED"
+    )
+    assert (
+        outcome_word(CheckLevel.REOPENED, "reopened_record", minimum=regulated)
+        == "RECORDED"
+    )
+    assert (
+        outcome_word(CheckLevel.SEPARATE_SESSION, "separate_session", minimum=regulated)
+        == "VERIFIED"
+    )
+    assert (
+        outcome_word(CheckLevel.SYSTEM_OF_RECORD, "db_frame", minimum=regulated)
+        == "VERIFIED"
+    )
 
 
 def test_shown_is_never_written() -> None:
@@ -106,14 +122,30 @@ def test_an_older_shown_block_still_verifies_and_is_labelled() -> None:
         "check_level": "same_screen",
         "word": "SHOWN",
         "wire": {"channel": "none", "protocols_parsed": []},
-        "not_covered": ["server_side_async_effects", "outbound_effects", "read_back_time"],
+        "not_covered": [
+            "server_side_async_effects",
+            "outbound_effects",
+            "read_back_time",
+        ],
     }
     assert "SHOWN" in LEGACY_WORDS
     assert evidence_scope_problem(older) is None
-    assert predicate_evidence_scope_problem({"outcome": "UNKNOWN", "evidence_scope": older}) is None
+    assert (
+        predicate_evidence_scope_problem(
+            {"outcome": "UNKNOWN", "evidence_scope": older}
+        )
+        is None
+    )
     assert legacy_word(older) == "SHOWN"
     # SHOWN never meant VERIFIED and never names a basis.
-    assert predicate_evidence_scope_problem({"outcome": "VERIFIED", "evidence_scope": older})
-    assert evidence_scope_problem(dict(older, basis="post_save_screen")) == "evidence_scope"
-    current = build_evidence_scope(CheckLevel.SAME_SCREEN, basis="post_save_screen", read_back_at=T)
+    assert predicate_evidence_scope_problem(
+        {"outcome": "VERIFIED", "evidence_scope": older}
+    )
+    assert (
+        evidence_scope_problem(dict(older, basis="post_save_screen"))
+        == "evidence_scope"
+    )
+    current = build_evidence_scope(
+        CheckLevel.SAME_SCREEN, basis="post_save_screen", read_back_at=T
+    )
     assert legacy_word(current) is None

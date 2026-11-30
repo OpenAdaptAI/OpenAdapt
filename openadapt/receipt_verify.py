@@ -95,8 +95,7 @@ def _check_line(scope: dict[str, Any]) -> str:
     level = _one_line(scope.get("check_level"))
     if legacy_word(scope) is not None:
         return (
-            f"Check: {word} ({OLDER}: the acting screen was read again; "
-            f"level {level})"
+            f"Check: {word} ({OLDER}: the acting screen was read again; level {level})"
         )
     basis = scope.get("basis")
     return f"Check: {word} (level {level}" + (

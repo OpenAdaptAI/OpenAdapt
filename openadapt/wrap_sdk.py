@@ -648,7 +648,10 @@ def wrap_receipt_word(
     """
 
     data = receipt.to_dict() if isinstance(receipt, WrapReceipt) else receipt
-    if not isinstance(data, Mapping) or data.get("outcome") != WrapOutcome.CONFIRMED.value:
+    if (
+        not isinstance(data, Mapping)
+        or data.get("outcome") != WrapOutcome.CONFIRMED.value
+    ):
         return "RECORDED"
     digest = data.get("contract_receipt_sha256")
     if not isinstance(contract_receipt, Mapping) or not isinstance(digest, str):

@@ -38,7 +38,9 @@ def _floor(profile: ExecutionProfile) -> str:
 
 def _scope(level: str, checks, minimum: str = "same_screen", outcome: str = "VERIFIED"):
     readback = {"checked_how": level, "minimum": minimum}
-    return evidence_scope_for_run(readback, outcome, read_back_at=T, screen_checks=checks)
+    return evidence_scope_for_run(
+        readback, outcome, read_back_at=T, screen_checks=checks
+    )
 
 
 @pytest.mark.parametrize("case", CASES, ids=[c["name"] for c in CASES])

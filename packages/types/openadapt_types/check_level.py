@@ -387,15 +387,24 @@ class ScreenCheck:
 
         if not isinstance(data, Mapping):
             return None
-        counts = [data.get(k) for k in ("fields_intended", "fields_read", "fields_matched")]
-        if not all(isinstance(c, int) and not isinstance(c, bool) and c >= 0 for c in counts):
-            return None
-        flags = [data.get(k) for k in ("left_edit_mode", "error_shown")]
-        if not all(f is None or isinstance(f, bool) for f in flags):
-            return None
-        extra = [data.get(k, False) for k in ("banner_only", "reopened")]
-        if not all(isinstance(f, bool) for f in extra):
-            return None
+        counts: list[int] = []
+        for key in ("fields_intended", "fields_read", "fields_matched"):
+            value = data.get(key)
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                return None
+            counts.append(value)
+        flags: list[Optional[bool]] = []
+        for key in ("left_edit_mode", "error_shown"):
+            flag = data.get(key)
+            if flag is not None and not isinstance(flag, bool):
+                return None
+            flags.append(flag)
+        extra: list[bool] = []
+        for key in ("banner_only", "reopened"):
+            mark = data.get(key, False)
+            if not isinstance(mark, bool):
+                return None
+            extra.append(mark)
         return cls(
             fields_intended=counts[0],
             fields_read=counts[1],

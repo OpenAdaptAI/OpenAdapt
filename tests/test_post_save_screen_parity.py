@@ -155,7 +155,10 @@ def test_verify_prints_the_check_and_labels_shown_as_older() -> None:
     current = build_evidence_scope(
         CheckLevel.SAME_SCREEN, basis="post_save_screen", read_back_at=T
     )
-    assert _check_line(current) == "Check: VERIFIED (level same_screen, basis post_save_screen)"
+    assert (
+        _check_line(current)
+        == "Check: VERIFIED (level same_screen, basis post_save_screen)"
+    )
     older = dict(
         build_evidence_scope(CheckLevel.SAME_SCREEN, read_back_at=T), word="SHOWN"
     )

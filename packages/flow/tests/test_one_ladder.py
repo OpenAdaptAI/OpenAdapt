@@ -16,7 +16,6 @@ from openadapt_types.check_level import (
     INDEPENDENT_LEVELS,
     VERIFIED_LEVELS,
     CheckLevel,
-    ScreenCheck,
     from_effect_strength,
     level_for_basis,
     outcome_word,
@@ -35,7 +34,6 @@ from openadapt_flow.evidence_basis import (
     basis_for_tier,
     evidence_scope_for_run,
     level_and_basis,
-    screen_basis,
 )
 from openadapt_flow.readback_ladder import summarize_report, tier_floor
 from openadapt_flow.tx.api_readback import (
@@ -134,7 +132,9 @@ def test_a_raised_minimum_keeps_a_separate_session_read_from_verified() -> None:
         == "RECORDED"
     )
     assert (
-        outcome_word(CheckLevel.SAME_SCREEN, "post_save_screen", minimum=CheckLevel.SAME_SCREEN)
+        outcome_word(
+            CheckLevel.SAME_SCREEN, "post_save_screen", minimum=CheckLevel.SAME_SCREEN
+        )
         == "VERIFIED"
     )
 

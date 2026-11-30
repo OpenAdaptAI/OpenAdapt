@@ -29,7 +29,12 @@ from openadapt_kernel import (
 )
 
 _VECTORS = (
-    Path(__file__).resolve().parents[2] / "types" / "tests" / "vectors" / "screen-check" / "cases.json"
+    Path(__file__).resolve().parents[2]
+    / "types"
+    / "tests"
+    / "vectors"
+    / "screen-check"
+    / "cases.json"
 )
 CASES = json.loads(_VECTORS.read_text())["cases"] if _VECTORS.is_file() else []
 COMPLETE = {

@@ -105,7 +105,9 @@ def screen_basis(level: CheckLevel, checks: Sequence[Any]) -> Optional[Basis]:
         return None
     bases = set()
     for item in checks:
-        check = item if isinstance(item, ScreenCheck) else ScreenCheck.from_mapping(item)
+        check = (
+            item if isinstance(item, ScreenCheck) else ScreenCheck.from_mapping(item)
+        )
         basis = post_save_screen_basis(check)
         if basis is None:
             return None
@@ -180,7 +182,9 @@ def _any_field_not_read(checks: Sequence[Any]) -> bool:
     except ImportError:  # pragma: no cover - older openadapt-types
         return False
     for item in checks:
-        check = item if isinstance(item, ScreenCheck) else ScreenCheck.from_mapping(item)
+        check = (
+            item if isinstance(item, ScreenCheck) else ScreenCheck.from_mapping(item)
+        )
         if check is None or check.fields_not_read:
             return True
     return False
