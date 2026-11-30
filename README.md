@@ -16,7 +16,7 @@
 
 ---
 
-OpenAdapt wraps browser and desktop agents with before-click verification, post-write read-back, an on-disk write-ahead log, deterministic compiled replay, and Ed25519-signed receipts.
+OpenAdapt wraps browser and desktop agents with before-click verification, post-write read-back, an on-disk write-ahead log, deterministic compiled replay, and a receipt for each write that records how it was checked.
 
 ## Quickstart
 
@@ -61,7 +61,7 @@ from openadapt.simplex_transducer import WriteAheadSagaLog
 safe_agent = openadapt.wrap(your_agent, wal=WriteAheadSagaLog("session.wal"))
 ```
 
-`safe_agent` keeps your agent's `act(observation, task)` interface. The log is written to disk before and after each save. If the process crashes and restarts with the same `run_id` and `task_id` on the task, it skips the saves the log already records as verified instead of making them again.
+`safe_agent` keeps your agent's `act(observation, task)` interface. The log is written to disk before and after each save. If the process crashes and restarts with the same `run_id` and `task_id` on the task, it skips the saves the log already records as verified instead of making them again. The log keys its records on those two fields, so give every task its own pair; tasks without them share one key.
 
 ### Try It in 30 Seconds
 
