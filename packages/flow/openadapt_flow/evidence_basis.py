@@ -169,6 +169,9 @@ def evidence_scope_for_run(
         except ValueError:
             level = CheckLevel.UNCHECKED
     verified = str(outcome).upper() == VERIFIED_WORD
+    # Checks are keyed by step_id; any other shape earns nothing.
+    if not isinstance(screen_checks, Mapping):
+        screen_checks = {}
     saves = readback.get("saves") if isinstance(readback, Mapping) else None
     basis: Optional[Basis] = None
     if verified:

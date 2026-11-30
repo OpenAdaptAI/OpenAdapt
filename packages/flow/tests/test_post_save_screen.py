@@ -144,3 +144,15 @@ def test_standard_accepts_the_screen_check_and_regulated_does_not() -> None:
     # Under Regulated, a separate-session read still verifies.
     stronger = _scope("separate_session", [], minimum=regulated)
     assert (stronger["word"], stronger["basis"]) == ("VERIFIED", "separate_session")
+
+
+def test_checks_not_keyed_by_step_earn_nothing() -> None:
+    readback = {
+        "checked_how": "same_screen",
+        "minimum": "same_screen",
+        "saves": _saves("same_screen"),
+    }
+    scope = evidence_scope_for_run(
+        readback, "VERIFIED", read_back_at=T, screen_checks=[CASES[0]["check"]]
+    )
+    assert scope["word"] == "RECORDED"

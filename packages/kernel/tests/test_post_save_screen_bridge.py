@@ -217,3 +217,28 @@ def test_the_kernel_verifier_agrees_with_the_shared_vectors(name: str, ok: bool)
         vector["document"], base64.b64decode(key["public_key"])
     )
     assert got is ok, reason
+
+
+def test_minting_refuses_a_missing_proof() -> None:
+    priv, _ = generate_ephemeral_ed25519_keypair()
+    ledger = ObligationLedger(episode_id="ep-missing")
+    ledger.add_obligation("save", "Save", target_system="https://records.example.test")
+    ledger.mark_committed("save", _proof("post_save_screen", dict(COMPLETE)))
+    ledger.finalize("done")
+    ledger.obligations["save"].readback_proof = None
+    with pytest.raises(ValueError):
+        mint_receipt(ledger, "screen-save-v1", priv)
+
+
+def test_a_malformed_screen_receipt_is_refused_not_raised() -> None:
+    from openadapt_kernel.receipt_bridge import _validate_statement_consistency
+
+    priv, pub = generate_ephemeral_ed25519_keypair()
+    envelope = kernel_receipt_to_dsse_record(_complete_receipt(priv), priv, surface="dom")
+    statement = json.loads(base64.b64decode(envelope["payload"]))
+    odd = copy.deepcopy(statement)
+    odd["predicate"]["evidence_scope"]["basis"] = ["post_save_screen"]
+    _validate_statement_consistency(odd)  # no exception
+    odd = copy.deepcopy(statement)
+    odd["predicate"]["lines"][0]["not_checked"] = 7
+    assert _validate_statement_consistency(odd) is not None

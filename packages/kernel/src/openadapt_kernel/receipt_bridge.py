@@ -723,15 +723,20 @@ def _validate_statement_consistency(statement: Mapping[str, Any]) -> Optional[st
             return "evidence_scope_outcome_mismatch"
         if outcome != "VERIFIED" and word in _VERIFIED_WORDS:
             return "evidence_scope_outcome_mismatch"
-        if scope.get("basis") in _SCREEN_BASES:
+        basis = scope.get("basis")
+        if isinstance(basis, str) and basis in _SCREEN_BASES:
             # A screen check confirms every write it covers and reads every
             # intended field (openadapt_types.evidence_scope).
             for line in lines:
-                if line.get("check") != "confirmed" or "field_values" in (
-                    line.get("not_checked") or ()
+                skipped = line.get("not_checked")
+                if (
+                    line.get("check") != "confirmed"
+                    or not isinstance(skipped, list)
+                    or "field_values" in skipped
                 ):
                     return "evidence_scope_lines"
-            if "fields_not_read" in (scope.get("not_covered") or ()):
+            not_covered = scope.get("not_covered")
+            if not isinstance(not_covered, list) or "fields_not_read" in not_covered:
                 return "evidence_scope_lines"
 
     return None
