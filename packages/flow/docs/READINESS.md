@@ -5,9 +5,12 @@ a compiled program, is allowed to save anything: on the tasks your people
 already do, how often would it have saved exactly what they saved?
 
 1. A person does 20 to 50 real tasks with the browser recording's network
-   capture on (`record --backend web --capture-network`, see
-   [BROWSER_RECORDING.md](BROWSER_RECORDING.md) and
-   [NETWORK_CAPTURE.md](NETWORK_CAPTURE.md)).
+   capture on, declaring each field the save carries
+   (`record --backend web --capture-network --identifier patient_id --param type --param note`,
+   see [BROWSER_RECORDING.md](BROWSER_RECORDING.md) and
+   [NETWORK_CAPTURE.md](NETWORK_CAPTURE.md)). Captures keep only declared
+   values, so `readiness import` refuses a task whose compared fields were
+   withheld (`save_fields_withheld`) instead of comparing part of the save.
 2. `readiness import` turns each recorded task into a reference episode.
 3. `readiness run` gives the candidate the same tasks on a guarded browser
    tab. It navigates and fills every field; the shadow hold stops it before

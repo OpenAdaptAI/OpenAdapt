@@ -269,15 +269,21 @@ def _from_network(
         return None
     rows = network_capture.load(recording)
     line = _save_line(rows, raw, app_origin)
+    body = line.get("body")
+    minimized = line.get("body_minimized")
+    secrets_withheld = 0
+    if body is None and isinstance(minimized, Mapping):
+        body, secrets_withheld = _kept_body(minimized, raw)
     fields, withheld = parse_body_fields(
         method=str(line.get("method")),
         url=str(line.get("url")),
         content_type=str(line.get("request_type") or ""),
-        body=line.get("body"),
+        body=body,
         lens=lens,
         form_pairs=line.get("form"),
         body_omitted=bool(line.get("body_omitted") or line.get("request_truncated")),
     )
+    withheld += secrets_withheld
     if any(f.name == "<body>" for f in fields):
         raise ReferenceRefused(
             "save_unreadable", "the capture did not keep the save's body"
@@ -322,6 +328,56 @@ def _from_network(
             "url_path": network_capture_path(url),
         },
     }
+
+
+def _kept_body(minimized: Mapping[str, Any], raw: Mapping[str, Any]) -> tuple[str, int]:
+    """The save's body rebuilt from a minimized capture's kept fields.
+
+    Since captures keep only declared fields by default, a save recorded
+    without declaring its fields has every value withheld (hashed). The
+    comparison needs the person's values, so a field it compares must have
+    been kept: the task's ``fields`` when it names them, else every field of
+    the save. A withheld one refuses the task, naming the field and the
+    recording flag that keeps it, instead of comparing part of the save.
+    Session tokens and secrets are never compared, so their being withheld
+    is expected; they are counted, as for a raw body. Returns the rebuilt
+    body and that count.
+    """
+    from openadapt_flow.agent_guard.shadow_hold import is_withheld_name
+    from openadapt_flow.capture_privacy import restore_kept_json
+
+    kept = {
+        str(item[0]).rsplit(".", 1)[-1].lower()
+        for item in minimized.get("kept") or []
+        if isinstance(item, list) and len(item) == 2
+    }
+    withheld_paths = [
+        str(item[0])
+        for item in minimized.get("withheld") or []
+        if isinstance(item, list) and item
+    ]
+    secrets = [w for w in withheld_paths if is_withheld_name(w)]
+    withheld = [w for w in withheld_paths if not is_withheld_name(w)]
+    wanted = raw.get("fields")
+    if isinstance(wanted, list) and wanted:
+        needed = {str(name).lower() for name in wanted}
+        missing = sorted(n for n in needed if n not in kept)
+    else:
+        missing = sorted({w.rsplit(".", 1)[-1] for w in withheld})
+    if missing or not kept:
+        names = ", ".join(missing) or "every field"
+        raise ReferenceRefused(
+            "save_fields_withheld",
+            f"the capture withheld the save's {names}; record with each field "
+            "declared (--param or --identifier), or with "
+            "--capture-network-bodies raw on a sealed recording",
+        )
+    restored = restore_kept_json(minimized)
+    if not restored:
+        raise ReferenceRefused(
+            "save_unreadable", "the capture did not keep the save's body"
+        )
+    return restored.decode("utf-8"), len(secrets)
 
 
 def network_capture_path(url: str) -> str:

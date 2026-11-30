@@ -261,3 +261,67 @@ def test_readback_through_the_verify_config(tmp_path: Path) -> None:
         ]
     finally:
         app.stop()
+
+
+def _minimized_save(kept: list[list[Any]], withheld: list[str]) -> dict[str, Any]:
+    """A save as the default (minimized) network capture writes it."""
+    line = {k: v for k, v in _save().items() if k != "body"}
+    line["body_minimized"] = {
+        "schema": "openadapt.capture-minimized/1",
+        "format": "json",
+        "bytes": 90,
+        "hmac": "hmac-sha256:" + "0" * 64,
+        "kept": kept,
+        "withheld": [[name, "hmac-sha256:" + "1" * 64] for name in withheld],
+    }
+    return line
+
+
+def test_import_reads_declared_fields_of_a_minimized_capture(tmp_path: Path) -> None:
+    folder = _task(tmp_path / "src" / "a")
+    _capture(
+        folder,
+        [
+            _minimized_save(
+                [["patient_id", "p1"], ["type", "Triage"], ["note", "Cough, 3 days"]],
+                ["csrf_token"],
+            )
+        ],
+    )
+    result = import_episodes(tmp_path / "src", tmp_path / "eps", app_url=APP + "/")
+    assert result.imported == ["ref-task-0001"] and result.refused == []
+    ep = json.loads(
+        (tmp_path / "eps" / "ref-task-0001" / "reference_episode.json").read_text()
+    )
+    assert {f["name"]: f["value"] for f in ep["human_fields"]} == {
+        "patient_id": "p1",
+        "type": "Triage",
+        "note": "Cough, 3 days",
+    }
+    assert ep["withheld_fields"] == 1  # the session token, as with a raw body
+
+
+def test_import_refuses_a_save_whose_fields_were_not_declared(tmp_path: Path) -> None:
+    folder = _task(tmp_path / "src" / "a")
+    _capture(
+        folder,
+        [_minimized_save([["patient_id", "p1"]], ["type", "note", "csrf_token"])],
+    )
+    result = import_episodes(tmp_path / "src", tmp_path / "eps", app_url=APP + "/")
+    assert result.imported == []
+    [refusal] = result.refused
+    assert refusal["code"] == "save_fields_withheld"
+    assert "note, type" in refusal["why"] and "--param" in refusal["why"]
+
+
+def test_import_of_a_minimized_capture_needs_only_the_named_fields(
+    tmp_path: Path,
+) -> None:
+    folder = _task(tmp_path / "src" / "a", fields=["note"])
+    _capture(
+        folder,
+        [_minimized_save([["note", "Cough, 3 days"]], ["type", "csrf_token"])],
+    )
+    result = import_episodes(tmp_path / "src", tmp_path / "eps", app_url=APP + "/")
+    # The task names the fields it compares; only those must have been kept.
+    assert result.refused == [] and result.imported == ["ref-task-0001"]
