@@ -223,6 +223,26 @@ def signer_for(
         raise LocalSealError(exc.code, str(exc)) from exc
 
 
+#: Where the demo key lives under the Seal home. It is a different key from
+#: the Seal key, so a receiver that pins this computer's key never accepts a
+#: receipt for a run on a synthetic app.
+DEMO_KEY_DIR = "demo"
+
+
+def demo_signer_for(home: Optional[Path] = None) -> "SealSigner":
+    """The demo key that signs receipts for runs on synthetic apps.
+
+    Generated on first use under ``<seal home>/demo``. It is never the Seal key
+    and never a key from ``OPENADAPT_SEAL_KEY``: whoever pins it does so with
+    the ``demo`` role, whose verdict says it checks only inside that demo.
+    """
+    from openadapt_flow.execute.keys import load_or_create_private_key
+    from openadapt_flow.seal_keys import SoftwareSigner
+
+    root = (home or seal_home()) / DEMO_KEY_DIR
+    return SoftwareSigner(load_or_create_private_key(root), "generated", "demo")
+
+
 def public_key_entry(
     home: Optional[Path] = None, *, signer: Optional["SealSigner"] = None
 ) -> dict[str, str]:

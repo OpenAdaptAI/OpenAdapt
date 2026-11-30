@@ -91,6 +91,22 @@ OpenAdapt Cloud countersigns the same envelope; it doesn't issue a separate
 object. An unknown key, role or schema fails closed, even beside a valid
 signature, and so does a demo key next to a real one.
 
+### Runs on a synthetic app use the demo key
+
+The tutorial and `replay --demo-app` run on MockMed, a synthetic app. Their
+`receipt.json` is signed with this computer's **demo key**, kept under
+`<seal home>/demo`. It is never the Seal key, and never a key named by
+`OPENADAPT_SEAL_KEY`. A receipt has no field that marks a run as synthetic,
+and the receiver's registry decides what a key means. So a synthetic run
+signed with this computer's key would read like proof about a real system.
+
+- A receiver that pins this computer's key refuses the receipt
+  (`unknown_signer`), and so does `openadapt verify` by default.
+- A receiver that pins the demo key with the role `demo` sees "Demo key:
+  checks only in this demo".
+- Adding this computer's signature to it is refused as a mixed demo
+  signature.
+
 ## Check one
 
 ```bash

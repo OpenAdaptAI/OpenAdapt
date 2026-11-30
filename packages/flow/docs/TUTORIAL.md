@@ -117,6 +117,11 @@ free-form halt reason. It carries the bundle digest, so anyone can run the same
 public tutorial and compare. The complete field set is in
 [`RECEIPTS.md`](RECEIPTS.md).
 
+The tutorial's signed `receipt.json` is signed with the demo key, not this
+computer's Seal key, because MockMed is a synthetic app. A receiver that pins
+this computer's key refuses it, so it can't pass for proof about a real
+system. See [`RECEIPTS.md`](RECEIPTS.md#runs-on-a-synthetic-app-use-the-demo-key).
+
 ## Drive the same stages by hand
 
 ```bash

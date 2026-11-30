@@ -1,0 +1,161 @@
+"""Runs on a synthetic app are signed with the demo key, never the Seal key.
+
+A ``record/run/v1`` receipt has no field that marks a run as synthetic, and a
+key's role comes from the receiver's registry. So a tutorial or ``replay
+--demo-app`` receipt signed with this computer's Seal key would read like
+proof about a real system to anyone who pins that key. These runs are signed
+with a separate demo key: a receiver that pins this computer refuses them,
+and one that pins the demo key (role ``demo``) gets a verdict that says it
+checks only inside that demo.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+from pathlib import Path
+
+import pytest
+
+pytest.importorskip("cryptography")
+
+from cryptography.hazmat.primitives import serialization  # noqa: E402
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey  # noqa: E402
+from openadapt_types import receipt as r  # noqa: E402
+
+from openadapt_flow import handoff as h  # noqa: E402
+from openadapt_flow.offline_seal import demo_signer_for, signer_for  # noqa: E402
+from openadapt_flow.receipt_record import (  # noqa: E402
+    ReceiptRecordError,
+    local_registry,
+    receipt_after_run,
+    verify_run_receipt,
+    write_receipt_record,
+)
+from openadapt_flow.seal_keys import SoftwareSigner  # noqa: E402
+
+from .test_handoff import REPORT  # noqa: E402
+
+
+@pytest.fixture()
+def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home = tmp_path / "seal-home"
+    monkeypatch.setenv("OPENADAPT_SEAL_HOME", str(home))
+    monkeypatch.delenv("OPENADAPT_SEAL_KEY", raising=False)
+    monkeypatch.delenv("OPENADAPT_SEAL_KEY_FILE", raising=False)
+    monkeypatch.delenv("OPENADAPT_RECEIPT", raising=False)
+    return home
+
+
+def _run(tmp_path: Path, name: str) -> Path:
+    run = tmp_path / name
+    run.mkdir()
+    (run / "report.json").write_text(json.dumps(REPORT, indent=2))
+    return run
+
+
+def _signer_ids(run: Path) -> list[str]:
+    envelope = json.loads((run / "receipt.json").read_text())
+    return [s["keyid"] for s in envelope["signatures"]]
+
+
+def _demo_registry(home: Path) -> list[r.RoleKey]:
+    entry = demo_signer_for(home).registry_entry()
+    return r.parse_registry(
+        {"schema": r.REGISTRY_SCHEMA, "keys": [{**entry, "role": "demo"}]}
+    )
+
+
+def test_a_synthetic_run_is_signed_by_the_demo_key_not_the_seal_key(home, tmp_path):
+    run = _run(tmp_path, "run-tutorial")
+    note = receipt_after_run(run, synthetic=True)
+    assert note is not None and "demo key" in note and "proves nothing" in note
+
+    seal, demo = signer_for(home), demo_signer_for(home)
+    assert seal.key_id != demo.key_id
+    assert _signer_ids(run) == [demo.key_id]
+
+    # A receiver that pins this computer's key refuses it.
+    refused = verify_run_receipt(run, local_registry(home))
+    assert not refused.ok and refused.reason == "unknown_signer"
+    # One that pins the demo key gets a demo verdict.
+    shown = verify_run_receipt(run, _demo_registry(home))
+    assert shown.ok and shown.demo
+    assert shown.signer_lines == (r.SIGNER_LINES["demo"],)
+
+
+def test_a_synthetic_handoff_says_demo_and_is_refused_by_a_real_pin(home, tmp_path):
+    run = _run(tmp_path, "run-tutorial")
+    receipt_after_run(run, synthetic=True)
+    demo = demo_signer_for(home)
+    doc = h.make_handoff({"outcome": "done"}, h.receipt_for_run(run), signer=demo)
+
+    verdict = h.verify_handoff(doc, _demo_registry(home))
+    assert verdict.ok and verdict.demo
+    assert any("demo key" in line for line in verdict.what_this_proves)
+    real = h.verify_handoff(doc, local_registry(home))
+    assert real.reason == "unknown_signer"
+
+
+def test_a_real_run_is_still_signed_by_the_seal_key(home, tmp_path):
+    run = _run(tmp_path, "run-real")
+    note = receipt_after_run(run)
+    assert note is not None and "demo" not in note
+    assert _signer_ids(run) == [signer_for(home).key_id]
+    checked = verify_run_receipt(run, local_registry(home))
+    assert checked.ok and not checked.demo and checked.outcome == "VERIFIED"
+
+
+def test_a_configured_seal_key_never_signs_a_synthetic_run(home, tmp_path, monkeypatch):
+    key = Ed25519PrivateKey.generate()
+    path = tmp_path / "configured.pem"
+    path.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    path.chmod(0o600)
+    monkeypatch.setenv("OPENADAPT_SEAL_KEY", f"file:{path}")
+    configured = signer_for(home)
+    assert configured.source == "file"
+
+    run = _run(tmp_path, "run-tutorial")
+    receipt_after_run(run, synthetic=True)
+    assert _signer_ids(run) == [demo_signer_for(home).key_id]
+    assert configured.key_id not in _signer_ids(run)
+
+
+def test_a_synthetic_run_refuses_any_other_signer(home, tmp_path):
+    run = _run(tmp_path, "run-tutorial")
+    other = SoftwareSigner(Ed25519PrivateKey.generate(), "generated")
+    with pytest.raises(ReceiptRecordError, match="demo key"):
+        write_receipt_record(run, signer=other, synthetic=True)
+    assert not (run / "receipt.json").exists()
+
+
+def test_the_demo_key_is_stable_and_private(home):
+    first, again = demo_signer_for(home), demo_signer_for(home)
+    assert first.key_id == again.key_id
+    (pem,) = (home / "demo" / "keys").glob("*.pem")
+    assert pem.stat().st_mode & 0o077 == 0
+
+
+def test_a_demo_signature_beside_a_real_one_is_refused(home, tmp_path):
+    """A demo receipt can't be upgraded by adding this computer's signature."""
+    run = _run(tmp_path, "run-tutorial")
+    receipt_after_run(run, synthetic=True)
+    envelope = json.loads((run / "receipt.json").read_text())
+    seal = signer_for(home)
+    both = r.add_signature(envelope, seal.key_id, seal.sign)
+    registry = _demo_registry(home) + local_registry(home)
+    checked = r.verify_receipt(
+        both,
+        registry,
+        openings=json.loads((run / "receipt.private.json").read_text()),
+    )
+    assert not checked.ok and checked.reason == "mixed_demo"
+    # The payload still names the run's own report: nothing else changed.
+    statement = json.loads(base64.b64decode(both["payload"]))
+    assert statement["subject"][0]["name"] == "report.json"

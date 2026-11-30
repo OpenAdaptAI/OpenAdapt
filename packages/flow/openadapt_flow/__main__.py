@@ -1116,12 +1116,15 @@ def _undo_run_target_problem(args: argparse.Namespace, workflow) -> Optional[str
 
 
 def _print_terminal_receipt(
-    run_dir: Path, report, *, require_opt_in: bool = False
+    run_dir: Path, report, *, require_opt_in: bool = False, synthetic: bool = False
 ) -> None:
     from openadapt_flow.receipt_record import receipt_after_run
 
     note = receipt_after_run(
-        run_dir, require_opt_in=require_opt_in, expected_report=report
+        run_dir,
+        require_opt_in=require_opt_in,
+        expected_report=report,
+        synthetic=synthetic,
     )
     if note:
         print(note, file=sys.stderr)
@@ -1174,7 +1177,10 @@ def _finish_replay(
     _maybe_report_break(run_dir, report)
     _maybe_report_run(run_dir, report, args, backend_kind=backend_kind)
     if args is not None:
-        _print_terminal_receipt(run_dir, report)
+        # --demo-app replays run on the bundled synthetic app: demo key.
+        _print_terminal_receipt(
+            run_dir, report, synthetic=bool(getattr(args, "demo_app", False))
+        )
     _maybe_attest_run(run_dir, report, args)
     if getattr(report, "execution_profile", None) in {"standard", "regulated"}:
         return 0 if outcome == "VERIFIED" else 1
