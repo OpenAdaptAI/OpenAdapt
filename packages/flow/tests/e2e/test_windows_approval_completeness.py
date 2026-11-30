@@ -109,7 +109,9 @@ def _command(root: Path, command: str) -> dict:
     temporary = root / "approval-command.tmp"
     temporary.write_text(command)
     temporary.replace(root / "approval-command")
-    deadline = time.monotonic() + 15
+    # A cold Windows PowerShell WinForms start on a hosted runner can take
+    # longer than 15 s before its timer answers the first command.
+    deadline = time.monotonic() + 60
     while not ack.is_file():
         assert time.monotonic() < deadline, "synthetic approval fixture timed out"
         time.sleep(0.05)
@@ -297,7 +299,9 @@ def test_native_approval_completeness_refuses_a_provider_prefix(tmp_path, monkey
                     int((rect.left + rect.right) / 2),
                     int((rect.top + rect.bottom) / 2),
                 )
-            assert backend.record_verified_window("probe", *point)
+            # One verified step per phase: the "long" phase relaunches the app
+            # in a new window, and a step seen in two windows is never trusted.
+            assert backend.record_verified_window(f"probe-{name}", *point)
             fields = backend.approval_form_fields("save")
             # Already retained response only: never run another source getter
             # to identify a refused control/channel after this request.
