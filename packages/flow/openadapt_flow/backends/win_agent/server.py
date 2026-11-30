@@ -99,7 +99,7 @@ import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, TypeVar
 
 # PNG magic used to validate/return frames.
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -586,6 +586,34 @@ def _perform_input(
     if horizontal:
         pyautogui.hscroll(horizontal)
     return _delivery_receipt("physical_scroll", native=False)
+
+
+class _NotChecked:
+    """What a provider read that raised hands back: nothing was read."""
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "NOT_CHECKED"
+
+
+#: A probe that raised. It is never a value; every caller maps it to its own
+#: refusal. (Same rule as native_value.probe; this file runs copied, alone.)
+NOT_CHECKED = _NotChecked()
+_T = TypeVar("_T")
+
+
+def _probe(read: Callable[[], _T]) -> _T | _NotChecked:
+    """Run one accessibility-provider read; any ``Exception`` is NOT_CHECKED.
+
+    The agent runs from copied stdlib files, so it cannot import
+    ``openadapt_flow.verdict.observe``; this is the same rule. A failure
+    never becomes a default value here, and no exception text crosses it.
+    """
+    try:
+        return read()
+    except Exception:  # noqa: BLE001 - every provider failure is NOT_CHECKED
+        return NOT_CHECKED
 
 
 def _control_value(control: object, attr: str, default: object = "") -> object:
@@ -3034,7 +3062,8 @@ def _windowless_cell_in_scope(
     detection to the approval digest: it is never complete, never read-back
     evidence, and read-back, not the digest, verifies what a save wrote.
     """
-    try:
+
+    def read() -> bool:
         control_type = _control_value(control, "ControlTypeName", None)
         if control_type == "TitleBarControl":
             parent = control.GetParentControl()  # type: ignore[attr-defined]
@@ -3056,8 +3085,9 @@ def _windowless_cell_in_scope(
                     in _CELL_CONTAINER_TYPES
                 )
         return False
-    except Exception:  # noqa: BLE001 - unknown scope keeps read-only required
-        return False
+
+    # An unknown scope keeps read-only required.
+    return _probe(read) is True
 
 
 def _raw_runtime(control: object) -> Optional[tuple[int, ...]]:
@@ -3067,10 +3097,9 @@ def _raw_runtime(control: object) -> Optional[tuple[int, ...]]:
     never an empty RuntimeId, so a read failure cannot select the structural
     path.
     """
-    try:
-        method = getattr(control, "GetRuntimeId")
-        value = method()
-    except Exception:  # noqa: BLE001 - unreadable is not empty
+    value = _probe(lambda: getattr(control, "GetRuntimeId")())
+    if isinstance(value, _NotChecked):
+        # Unreadable is not empty.
         return None
     if not isinstance(value, (tuple, list)) or len(value) > 64:
         return None
@@ -3081,11 +3110,15 @@ def _raw_runtime(control: object) -> Optional[tuple[int, ...]]:
 
 def _child_index(parent: object, node: object, auto: Any) -> Optional[int]:
     """The one position of ``node`` among ``parent``'s children, or None."""
-    try:
+
+    def read() -> list[int]:
         same = auto.ControlsAreSame
         children = list(parent.GetChildren())  # type: ignore[attr-defined]
-        matches = [i for i, child in enumerate(children) if same(child, node)]
-    except Exception:  # noqa: BLE001 - an unknown position is no path
+        return [i for i, child in enumerate(children) if same(child, node)]
+
+    matches = _probe(read)
+    if isinstance(matches, _NotChecked):
+        # An unknown position is no path.
         return None
     return matches[0] if len(matches) == 1 else None
 
@@ -3109,7 +3142,8 @@ def _form_windowless_path(
     approval digest's change detection (``uia_only_structural``); it is
     never used for actions, focus, read-back, edit baselines or VERIFIED.
     """
-    try:
+
+    def read() -> Optional[str]:
         if not scope() or _control_value(window, "NativeWindowHandle", None) != hwnd:
             return None
         if not _native_value_api().has_no_native_window(control):
@@ -3166,8 +3200,10 @@ def _form_windowless_path(
                 separators=(",", ":"),
             ).encode("utf-8")
         ).hexdigest()
-    except Exception:  # noqa: BLE001 - a missing scope is never complete
-        return None
+
+    # A missing scope is never complete.
+    result = _probe(read)
+    return None if isinstance(result, _NotChecked) else result
 
 
 def _form_windowless_identity(
@@ -3181,7 +3217,8 @@ def _form_windowless_identity(
     it must have none. A control with a handle is not windowless and gets
     no answer here.
     """
-    try:
+
+    def read() -> Optional[str]:
         if not scope() or _control_value(window, "NativeWindowHandle", None) != hwnd:
             return None
         if not _native_value_api().has_no_native_window(control):
@@ -3224,8 +3261,10 @@ def _form_windowless_identity(
                 separators=(",", ":"),
             ).encode("utf-8")
         ).hexdigest()
-    except Exception:  # noqa: BLE001 - a missing scope is never complete
-        return None
+
+    # A missing scope is never complete.
+    result = _probe(read)
+    return None if isinstance(result, _NotChecked) else result
 
 
 @dataclass(frozen=True)

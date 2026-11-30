@@ -21,6 +21,7 @@ from openadapt_flow.qualification_faults import (
     sha256_bytes,
     verify_fault_mutation_receipt,
 )
+from openadapt_flow.verdict import observe
 
 if TYPE_CHECKING:
     from typing import Callable, Literal, Optional
@@ -289,7 +290,7 @@ class QualificationFaultInjection(_Base):
         replace.
         """
 
-        try:
+        def record() -> None:
             frame = _observe_signed_frame(
                 self.backend.screenshot, receipt.after_input_sha256
             )
@@ -298,8 +299,9 @@ class QualificationFaultInjection(_Base):
             self._validate_fault_mutation(
                 context, receipt, after_input_sha256=sha256_bytes(frame)
             )
-        except Exception:  # noqa: BLE001 - nothing recorded; the halt stands
-            return
+
+        # An Errored observation records nothing; the halt stands either way.
+        observe(record)
 
     def _bind_surface_qualification_environment(
         self, workflow: Workflow, surface_id: str

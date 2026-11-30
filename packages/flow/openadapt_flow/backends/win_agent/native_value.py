@@ -11,7 +11,7 @@ import hashlib
 import time
 from dataclasses import asdict, dataclass
 from enum import Enum
-from typing import Any, Callable, Protocol
+from typing import Any, Callable, Protocol, TypeVar
 
 MAX_UTF16_UNITS = 65536
 PROOF_SCHEMA = "openadapt.native-value-completeness/v3"
@@ -609,6 +609,36 @@ class UnverifiedValue:
 _NO_ELEMENT = object()
 
 
+_T = TypeVar("_T")
+
+
+class _NotChecked:
+    """What a provider read that raised hands back: nothing was read."""
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "NOT_CHECKED"
+
+
+#: A probe that raised. It is never a value; every caller maps it to its own
+#: refusal (None, not windowless, a fixed reason).
+NOT_CHECKED = _NotChecked()
+
+
+def probe(read: Callable[[], _T]) -> _T | _NotChecked:
+    """Run one accessibility-provider read; any ``Exception`` is NOT_CHECKED.
+
+    The agent runs from copied stdlib files, so it cannot import
+    ``openadapt_flow.verdict.observe``; this is the same rule. A failure
+    never becomes a default value here, and no exception text crosses it.
+    """
+    try:
+        return read()
+    except Exception:  # noqa: BLE001 - every provider failure is NOT_CHECKED
+        return NOT_CHECKED
+
+
 def has_no_native_window(control: Any) -> bool:
     """True only when UI Automation answers that the control has no window.
 
@@ -617,7 +647,8 @@ def has_no_native_window(control: Any) -> bool:
     must never make a windowed control look windowless. A COM null (None)
     or 0 is no window; an error or any other answer is not.
     """
-    try:
+
+    def read() -> bool:
         element: Any = getattr(control, "Element", _NO_ELEMENT)
         if element is _NO_ELEMENT:
             # Not a uiautomation Control (an in-process provider or a test
@@ -625,9 +656,9 @@ def has_no_native_window(control: Any) -> bool:
             raw = control.NativeWindowHandle
             return type(raw) is int and raw == 0
         raw = element.CurrentNativeWindowHandle
-    except Exception:
-        return False
-    return raw is None or (type(raw) is int and raw == 0)
+        return raw is None or (type(raw) is int and raw == 0)
+
+    return probe(read) is True
 
 
 def _windowless_identity(
@@ -679,6 +710,30 @@ def observe_uia_only_value(
     complete. Anything else returns ``value=None`` with a fixed reason; no
     provider text or exception crosses this boundary.
     """
+    result = probe(
+        lambda: _read_uia_only_value(
+            control,
+            identity=identity,
+            structural=structural,
+            allow_editable=allow_editable,
+            clock=clock,
+        )
+    )
+    if isinstance(result, UnverifiedValue):
+        return result
+    # COM/ctypes/provider errors never expose a partial value or a Name.
+    return UnverifiedValue(None, "value_observation_unavailable")
+
+
+def _read_uia_only_value(
+    control: Any,
+    *,
+    identity: Callable[[], str | None],
+    structural: bool,
+    allow_editable: bool,
+    clock: Callable[[], float],
+) -> UnverifiedValue:
+    """:func:`observe_uia_only_value` without its provider-error boundary."""
     try:
         require_non_sensitive_value(control)
         deadline = clock() + 5.0
@@ -742,8 +797,6 @@ def observe_uia_only_value(
         return UnverifiedValue(first, None)
     except ValueUnavailable as exc:
         return UnverifiedValue(None, str(exc))
-    except Exception:
-        return UnverifiedValue(None, "value_observation_unavailable")
 
 
 def valid_value_proof(value: str, proof: object) -> bool:
