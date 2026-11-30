@@ -390,3 +390,20 @@ def test_a_truncated_minimized_body_is_unreadable_not_undeclared(
     result = import_episodes(tmp_path / "src", tmp_path / "eps", app_url=APP + "/")
     [refusal] = result.refused
     assert refusal["code"] == "save_unreadable", minimized.get("body_minimized")
+
+
+@pytest.mark.parametrize("minimized", [False, True])
+def test_a_task_field_named_in_another_case_refuses_instead_of_dropping(
+    tmp_path: Path, minimized: bool
+) -> None:
+    # The save carries "note"; the task names "Note". Field names are
+    # case-sensitive, so "Note" is absent: refuse, never compare without it.
+    folder = _task(tmp_path / "src" / "a", fields=["type", "Note"])
+    line = _save()
+    if minimized:
+        line = _real_minimized(line, ["patient_id", "type", "note"])
+    _capture(folder, [line])
+    result = import_episodes(tmp_path / "src", tmp_path / "eps", app_url=APP + "/")
+    assert result.imported == []
+    [refusal] = result.refused
+    assert refusal["code"] == "save_fields_withheld" and "Note" in refusal["why"]

@@ -305,8 +305,10 @@ def _from_network(
         )
     wanted = raw.get("fields")
     if isinstance(wanted, list) and wanted:
-        present = {f.name.lower() for f in fields}
-        absent = sorted(str(n) for n in wanted if str(n).lower() not in present)
+        # JSON and form field names are case-sensitive: compare them exactly,
+        # the same way the filter below keeps them.
+        present = {f.name for f in fields}
+        absent = sorted(str(n) for n in wanted if str(n) not in present)
         if absent:
             # A compared field the save doesn't carry can't be compared.
             raise ReferenceRefused(
@@ -384,7 +386,7 @@ def _kept_fields(
         for item in minimized.get("kept") or []
         if isinstance(item, list) and len(item) == 2
     ]
-    kept_paths = {path.lower() for path, _ in kept}
+    kept_paths = {path for path, _ in kept}
     withheld_paths = [
         str(item[0])
         for item in minimized.get("withheld") or []
@@ -394,9 +396,7 @@ def _kept_fields(
     withheld = [w for w in withheld_paths if not is_withheld_name(w)]
     wanted = raw.get("fields")
     if isinstance(wanted, list) and wanted:
-        missing = sorted(
-            str(name) for name in wanted if str(name).lower() not in kept_paths
-        )
+        missing = sorted(str(name) for name in wanted if str(name) not in kept_paths)
     else:
         missing = sorted(set(withheld))
     if missing or not kept:
