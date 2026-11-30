@@ -14,8 +14,11 @@ on its own:
 
 Every answer carries the request id the window showed. If a second, different
 link arrives while one is waiting, Desktop drops both rather than swap the
-question the person is reading. These commands are served on the window wire
-only: the loopback socket refuses them.
+question the person is reading. A link that arrives after that asks a fresh
+question, marked as coming right after two links; nothing can tell it from the
+person's own link, which is why Switch names the workspace by id and account.
+These commands are served on the window wire only: the loopback socket refuses
+them.
 """
 
 from __future__ import annotations
@@ -93,6 +96,8 @@ class PairingConfirmation:
         self._after_connect = after_connect
         self._pending_connect: dict[str, Any] | None = None
         self._pending_switch: dict[str, Any] | None = None
+        # Until when a new question is marked as following two links.
+        self._conflict_until = 0.0
 
     def connect_uri(self, **params: Any) -> dict:
         """Stage a validated ``openadapt://connect`` link for an in-app Allow.
@@ -140,6 +145,7 @@ class PairingConfirmation:
             # drop both and ask them to start again.
             self._pending_connect = None
             self._discard_pending_switch()
+            self._conflict_until = time.monotonic() + PAIRING_CONFIRM_TTL_S
             message = TWO_LINKS_MESSAGE if switch is None else TWO_LINKS_AFTER_ALLOW_MESSAGE
             self._emit("pairing_state", {"status": "error", "error": message})
             raise PairingError(message)
@@ -150,6 +156,7 @@ class PairingConfirmation:
                 "host": host,
                 "destination_kind": request.get("destination_kind"),
                 "expires_at": time.monotonic() + PAIRING_CONFIRM_TTL_S,
+                "after_conflict": time.monotonic() < self._conflict_until,
             }
             prompt = self._pairing_prompt(self._pending_connect)
         self._emit("pairing_state", prompt)
@@ -180,6 +187,7 @@ class PairingConfirmation:
             # needs Allow. The Switch question after it shows the name.
             "workspace": None,
             "account": None,
+            "after_conflict": pending.get("after_conflict") is True,
             **self._current_pairing(),
         }
 
@@ -261,6 +269,7 @@ class PairingConfirmation:
             # Kept to recognize a repeat delivery of this link, never shown.
             "pairing": pending["pairing"],
             "host": pending["host"],
+            "after_conflict": pending.get("after_conflict") is True,
         }
         prompt = self._switch_prompt(self._pending_switch)
         self._emit("pairing_state", prompt)
@@ -309,6 +318,7 @@ class PairingConfirmation:
             "account": review["account"],
             "same_workspace": same,
             "same_name": same_name,
+            "after_conflict": pending.get("after_conflict") is True,
             **current,
         }
 

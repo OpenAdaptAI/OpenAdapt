@@ -159,6 +159,17 @@ def _isolated_flow_at_rest(tmp_path_factory, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolated_desktop_config(tmp_path_factory, monkeypatch):
+    """Keep tests from reading or writing the developer's ~/.openadapt/config.toml.
+
+    Sign-in, sign-out and Switch persist ``[hosted]`` keys; a test that wants a
+    specific file still sets ``OPENADAPT_CONFIG_TOML`` itself.
+    """
+    path = tmp_path_factory.mktemp("desktop-config") / "config.toml"
+    monkeypatch.setenv("OPENADAPT_CONFIG_TOML", str(path))
+
+
+@pytest.fixture(autouse=True)
 def no_usage_stats_or_update_check(monkeypatch):
     """Keep the suite from sending usage stats or asking GitHub for releases.
 

@@ -2838,10 +2838,32 @@ class TestAuthCommands:
         with pytest.raises(RuntimeError, match="isn't waiting"):
             disp.dispatch("pairing_allow", {"request_id": first["request_id"]})
 
-        # Opening the person's own link again starts a fresh question.
+        # Opening the person's own link again starts a fresh question,
+        # marked as following two links.
         fresh = disp.dispatch("connect_uri", {"uri": _CONNECT_URI})
         assert fresh["status"] == "pending_confirm"
         assert fresh["request_id"] != first["request_id"]
+        assert fresh["after_conflict"] is True
+        assert first["after_conflict"] is False
+
+    def test_a_link_fired_twice_after_a_conflict_is_marked_through_switch(
+        self, deps, monkeypatch
+    ) -> None:
+        """A, then B (both dropped), then B again: a new question, never a quiet one."""
+        disp, _db, _events = deps
+        cloud = _FakeCloud(identity=_IDENTITY)
+        cloud.install(monkeypatch)
+        disp.dispatch("connect_uri", {"uri": _CONNECT_URI})
+        other = _CONNECT_URI.replace(_PAIRING_SECRET, "oap_" + "B" * 43)
+        with pytest.raises(RuntimeError, match="Two different connect links arrived"):
+            disp.dispatch("connect_uri", {"uri": other})
+
+        again = disp.dispatch("connect_uri", {"uri": other})
+
+        assert disp.dispatch("pairing_status", {}) == again
+        assert again["after_conflict"] is True
+        question = disp.dispatch("pairing_allow", {"request_id": again["request_id"]})
+        assert question["after_conflict"] is True
 
     def test_an_expired_request_does_not_block_a_new_link(self, deps, monkeypatch) -> None:
         import openadapt_desktop.pairing_confirm as confirm_module

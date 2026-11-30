@@ -5,7 +5,8 @@
 // redeemed, and no credential or Cloud address changes, until the person
 // clicks Allow here. If a second, different link arrives while this question
 // is waiting, the engine drops both and the window shows an error instead of
-// swapping the question in place.
+// swapping the question in place. A question that comes right after that is
+// marked, because it may not be the person's own link.
 //
 // Cloud can't look up a pairing code without redeeming it, so the first
 // question names only the host. After Allow, the engine claims and checks the
@@ -24,7 +25,12 @@ export type PairingPrompt = {
   account?: string | null;
   already_paired?: boolean;
   current_host?: string | null;
+  after_conflict?: boolean;
 };
+
+/** Said on a question that arrives right after two different links. */
+export const AFTER_CONFLICT =
+  " Two different connect links arrived a moment ago. Continue only if you just opened your own link again.";
 
 function hostLabel(origin: string): string {
   try {
@@ -52,6 +58,7 @@ export function pairingQuestion(prompt: PairingPrompt): string {
   return (
     `Connect this computer to OpenAdapt Cloud at ${target}${who}.` +
     replaces +
+    (prompt.after_conflict ? AFTER_CONFLICT : "") +
     " Only allow a link you just created yourself."
   );
 }
@@ -94,6 +101,7 @@ export type PairingSwitchPrompt = {
   account?: { email: string } | null;
   same_workspace?: boolean;
   same_name?: boolean;
+  after_conflict?: boolean;
   already_paired?: boolean;
   current_host?: string | null;
   current_workspace?: Workspace | null;
@@ -111,8 +119,9 @@ function named(workspace: Workspace): string {
 export function switchQuestion(prompt: PairingSwitchPrompt): string {
   const account = prompt.account?.email ? ` as ${prompt.account.email}` : "";
   const target = `This link connects this computer to the workspace ${named(prompt.workspace)}${account} on ${hostLabel(prompt.host)}.`;
+  const warning = prompt.after_conflict ? AFTER_CONFLICT : "";
   if (!prompt.already_paired) {
-    return `${target} Switch only if this is the workspace you meant.`;
+    return `${target}${warning} Switch only if this is the workspace you meant.`;
   }
   const known = prompt.current_workspace;
   const current = !known
@@ -122,7 +131,7 @@ export function switchQuestion(prompt: PairingSwitchPrompt): string {
       : prompt.same_name
         ? ` This is a different workspace that is also named ${prompt.workspace.name}. This computer is connected to ${named(known)}. Switching replaces that connection.`
         : ` This computer is connected to ${named(known)}. Switching replaces that connection.`;
-  return `${target}${current} Switch only if this is the workspace you meant.`;
+  return `${target}${current}${warning} Switch only if this is the workspace you meant.`;
 }
 
 export function switchLabel(prompt: PairingSwitchPrompt): string {

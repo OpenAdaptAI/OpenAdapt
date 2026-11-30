@@ -136,6 +136,16 @@ describe("PairingSwitch", () => {
     expect(switchQuestion(same)).not.toMatch(/different workspace/);
   });
 
+  it("marks a question that comes right after two different links", () => {
+    expect(switchQuestion({ ...switchPrompt, after_conflict: true })).toContain(
+      "Two different connect links arrived a moment ago.",
+    );
+    expect(pairingQuestion({ ...prompt, after_conflict: true })).toContain(
+      "Continue only if you just opened your own link again.",
+    );
+    expect(pairingQuestion(prompt)).not.toMatch(/arrived a moment ago/);
+  });
+
   it("shortens a workspace ID to its first 8 characters", () => {
     expect(shortId("6f9d2c1e-0b7a-4c3e-9a51-2d8f4b6e7a10")).toBe("6f9d2c1e");
   });
