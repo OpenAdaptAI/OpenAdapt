@@ -18,6 +18,8 @@ NETWORK_SCHEMA = "openadapt.network-capture/1"
 
 def network_capture_entries_to_har(
     entries: Sequence[Mapping[str, Any]],
+    *,
+    raw_capture: bool = False,
 ) -> dict[str, Any]:
     """Convert ``openadapt.network-capture/1`` exchange dicts into a HAR 1.2 document.
 
@@ -36,8 +38,8 @@ def network_capture_entries_to_har(
         if not url:
             continue
         for side, hidden in (
-            ("request", request_hidden(item)),
-            ("response", response_hidden(item)),
+            ("request", request_hidden(item, raw_capture=raw_capture)),
+            ("response", response_hidden(item, raw_capture=raw_capture)),
         ):
             if hidden:
                 raise ValueError(
@@ -155,4 +157,6 @@ def load_network_capture_as_har(path: Union[str, Path]) -> dict[str, Any]:
         )
 
     exchanges = [json.loads(line) for line in lines[1:]]
-    return network_capture_entries_to_har(exchanges)
+    # A header without ``bodies`` predates minimization: raw.
+    raw = str(header.get("bodies") or "raw") == "raw"
+    return network_capture_entries_to_har(exchanges, raw_capture=raw)

@@ -165,6 +165,11 @@ def body_template(
     kept: the proof sends this body, so a withheld field would be a field the
     save sent and the proof doesn't. A write whose body the capture withheld,
     or kept nothing of, refuses the proof instead of proving a default body.
+
+    A rebuilt body loses key order and empty objects or lists. That is
+    acceptable here, unlike for an API step: this template is already a flat
+    rendering of the save (top-level keys, every value as text), and it is
+    sent only to the caller's local proof fixture, never to the recorded app.
     """
 
     import json

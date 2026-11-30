@@ -485,6 +485,16 @@ def cover(
     if not is_local_origin(base):
         none(f"{urlsplit(base).hostname} is not the local machine")
         return None
+    unreadable = [
+        why
+        for line in writes
+        if (why := rcs._write_unreadable(line, raw_capture=search.raw_capture))
+    ]
+    if unreadable:
+        # The values a write sent are what a covering read must hold; a
+        # write the capture kept nothing of can't be checked against one.
+        none(unreadable[0])
+        return None
     sent = _sent_params(writes[0], params) if writes else {}
     for line in writes[1:]:
         sent.update(_sent_params(line, params))

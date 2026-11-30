@@ -287,9 +287,12 @@ def e2e_service(tmp_path):
     handle.stop()
 
 
-def _rewrite(rec: Path, change) -> Path:
+def _rewrite(rec: Path, change, *, bodies: str = "minimized") -> Path:
+    """Apply ``change`` to each capture line; the header says ``bodies`` as
+    the recorder's does."""
     path = rec / "network.jsonl"
     header, *lines = [json.loads(x) for x in path.read_text().splitlines()]
+    header["bodies"] = bodies
     path.write_text(
         "".join(json.dumps(x) + "\n" for x in [header, *map(change, lines)])
     )
@@ -373,10 +376,10 @@ def test_synthesis_from_a_fully_minimized_capture_says_it_needs_raw(
 # -- compiler/api_proposal ------------------------------------------------------
 
 
-def _json_recording(tmp_path: Path, change) -> Path:
+def _json_recording(tmp_path: Path, change, *, bodies: str = "minimized") -> Path:
     from tests.test_api_step_json import BODY, _recording
 
-    return _rewrite(_recording(tmp_path, BODY), change)
+    return _rewrite(_recording(tmp_path, BODY), change, bodies=bodies)
 
 
 @pytest.mark.parametrize(
@@ -428,7 +431,7 @@ def test_api_step_from_a_raw_json_save_is_still_proposed(tmp_path) -> None:
     from openadapt_flow.compiler.api_proposal import propose_api_step
     from tests.test_api_step_json import _workflow
 
-    rec = _json_recording(tmp_path, lambda line: line)
+    rec = _json_recording(tmp_path, lambda line: line, bodies="raw")
     _wf, step, reasons = propose_api_step(_workflow(), rec)
     assert step is not None, reasons
 
@@ -448,3 +451,122 @@ def test_network_bridge_refuses_a_minimized_body_and_converts_a_raw_one() -> Non
     cut = _minimized(_save_line(request_truncated=True), ["patient_id"])
     with pytest.raises(ValueError, match="request body"):
         network_capture_entries_to_har([cut])
+
+
+# -- raw captures also write opaque bodies: those are not "hidden" -------------
+
+
+def _raw_opaque_shapes() -> list[dict[str, Any]]:
+    """Lines a raw capture writes with an opaque descriptor, as
+    ``network_capture`` does: a multipart body with a file, a binary body
+    and response over the size cap, and a response type it keeps as bytes."""
+    m = BodyMinimizer()
+    base = {"t": 3.0, "method": "POST", "url": "http://127.0.0.1:1/upload"}
+    return [
+        {
+            **base,
+            "request_type": "multipart/form-data",
+            "body_omitted": "multipart",
+            "body_minimized": m.opaque(b"--b\r\nfile", "multipart/form-data"),
+            "status": 200,
+        },
+        {
+            **base,
+            "request_type": "application/octet-stream",
+            "request_truncated": True,
+            "body_minimized": m.opaque(
+                b"\x00" * 8, "application/octet-stream", truncated=True
+            ),
+            "status": 200,
+            "response_type": "application/pdf",
+            "response_truncated": True,
+            "response_minimized": m.opaque(b"%PDF", "application/pdf", truncated=True),
+        },
+        {
+            **base,
+            "method": "GET",
+            "url": "http://127.0.0.1:1/feed.xml",
+            "status": 200,
+            "response_type": "text/xml",
+            "response_minimized": m.opaque(b"<a/>", "text/xml"),
+        },
+    ]
+
+
+@pytest.mark.parametrize("shape", range(3))
+def test_raw_capture_opaque_shapes_are_not_hidden(shape: int) -> None:
+    from openadapt_flow.record_check_synthesis import _write_unseen
+    from openadapt_flow.tx.network_bridge import network_capture_entries_to_har
+
+    line = _raw_opaque_shapes()[shape]
+    assert not request_hidden(line) and not response_hidden(line)
+    assert _write_unseen(line) is None
+    network_capture_entries_to_har([line])  # does not raise, as on main
+
+
+@pytest.mark.parametrize("shape", range(3))
+def test_raw_capture_opaque_shapes_leave_undo_and_proof_as_on_main(shape) -> None:
+    other = _raw_opaque_shapes()[shape]
+    [candidate], note = _undo([_save_line(), other])
+    assert note == "" and candidate.undo.steps[0].api_binding.method == "DELETE"
+    assert _template([other, _save_line()]) == {
+        "patient_id": "{patient_id}",
+        "type": "Triage",
+        "note": "{note}",
+    }
+
+
+@pytest.mark.parametrize("shape", range(2))
+def test_raw_capture_opaque_write_is_not_called_minimized_by_api_step(
+    tmp_path, shape
+) -> None:
+    from openadapt_flow.compiler.api_proposal import propose_api_step
+    from tests.test_api_step_json import BODY, _recording, _workflow
+
+    rec = _recording(tmp_path, BODY)
+    path = rec / "network.jsonl"
+    extra = {**_raw_opaque_shapes()[shape], "t": 7.3}
+    path.write_text(path.read_text() + json.dumps(extra) + "\n")
+    _wf, step, reasons = propose_api_step(_workflow(), rec)
+    # As on main: the extra write refuses the JSON step, for that reason.
+    assert step is None and "also sent POST /upload" in reasons[0]
+
+
+def test_undo_refuses_a_later_write_whose_withheld_values_may_match() -> None:
+    # A form names its fields its own way: the match falls back to values,
+    # and a later form whose value fields were withheld might be the save.
+    later = {
+        "t": 3.0,
+        "method": "POST",
+        "url": "http://127.0.0.1:1/encounter.php",
+        "request_type": "application/x-www-form-urlencoded",
+        "form": [["form_pid", "p1"], ["form_type", "Triage"]],
+        "status": 200,
+    }
+    lines = [
+        _minimized(_save_line(), ["patient_id", "type", "id"]),
+        _minimized(later, ["form_pid"]),
+    ]
+    candidates, note = _undo(lines)
+    assert candidates == [] and "form_type" in note and "record values" in note
+
+
+def test_read_cover_refuses_a_write_it_kept_nothing_of() -> None:
+    from types import SimpleNamespace
+
+    from openadapt_flow import record_check_synthesis as rcs
+    from openadapt_flow.read_discovery import cover
+
+    cut = _minimized(_save_line(request_truncated=True), ["patient_id"])
+    search = rcs.ReadSearch(write_requests=[cut], read_discovery={})
+    promoted = SimpleNamespace(
+        config={"records_path": "/api/encounter", "base_url": "http://127.0.0.1:1"}
+    )
+
+    def no_probe(url: str) -> Any:
+        raise AssertionError(f"probed {url}")
+
+    assert (
+        cover({"patient_id": "p1"}, search, promoted, captured=[], get=no_probe) is None
+    )
+    assert "did not keep" in search.read_discovery["covering_read"]["reason"]

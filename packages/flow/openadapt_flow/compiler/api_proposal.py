@@ -599,6 +599,7 @@ def propose_api_step(
     lines = nc.load(recording)
     if not lines:
         return workflow, None, ["the recording has no network capture"]
+    raw_capture = nc.bodies_mode(recording) == "raw"
     if workflow.program is not None:
         return (
             workflow,
@@ -650,7 +651,7 @@ def propose_api_step(
         if ln["method"] in ("POST", "PUT", "PATCH")
         and t_prev < float(ln["t"]) <= t_end
         and not ln.get("failed")
-        and request_hidden(ln)
+        and request_hidden(ln, raw_capture=raw_capture)
     ]
     if hidden:
         what = f"{hidden[0]['method']} {_path(hidden[0]['url'])}"
@@ -675,7 +676,15 @@ def propose_api_step(
         ]
         if json_saves:
             return _propose_json(
-                workflow, steps, save, events, lines, params, by_value, json_saves
+                workflow,
+                steps,
+                save,
+                events,
+                lines,
+                params,
+                by_value,
+                json_saves,
+                raw_capture=raw_capture,
             )
         return workflow, None, ["no form request was sent by the save step"]
     # The save is the last request that carries the most recorded values: a
@@ -1171,6 +1180,8 @@ def _propose_json(
     params: dict[str, str],
     by_value: dict[str, list[str]],
     candidates: list[dict[str, Any]],
+    *,
+    raw_capture: bool = False,
 ) -> tuple[Workflow, Optional[Step], list[str]]:
     """A save the page's script sent as JSON (a GraphQL mutation included).
 
@@ -1323,7 +1334,7 @@ def _propose_json(
             if lo < float(ln["t"]) <= hi
             and (ln["method"] == "GET" or _graphql_read(ln))
         ]
-        if texts and any(response_hidden(ln) for ln in reads):
+        if texts and any(response_hidden(ln, raw_capture=raw_capture) for ln in reads):
             # Whether the server answered the check can't be told.
             return refuse(
                 f"{step.id} checks text on screen, and the capture kept only "

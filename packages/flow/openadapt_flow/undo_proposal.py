@@ -428,7 +428,11 @@ def _save_request(
     record selector values, and the later writes whose body the capture
     withheld (``(index, why)``): any of those could be the save instead, so
     the caller refuses rather than pick an earlier request."""
-    from openadapt_flow.capture_bodies import RECORD_HINT, CaptureBodyRefused
+    from openadapt_flow.capture_bodies import (
+        RECORD_HINT,
+        CaptureBodyRefused,
+        is_withheld_name,
+    )
 
     found = None
     unseen: list[tuple[int, str]] = []
@@ -460,6 +464,20 @@ def _save_request(
             continue
         if _explains(items, wanted):
             found = index
+            continue
+        # A form names its fields its own way (``form_lname`` for
+        # ``lname``), so the match falls back to the values; a withheld value
+        # (not a session token or secret) may be one of the selector's.
+        values = sorted(w for w in withheld if not is_withheld_name(w))
+        if values and wanted and not any(key in items for key in wanted):
+            unseen.append(
+                (
+                    index,
+                    f"the capture withheld the {line.get('method')} request's "
+                    f"{', '.join(values)}, which may hold the save's record "
+                    f"values; {RECORD_HINT}",
+                )
+            )
     return found, [u for u in unseen if found is None or u[0] > found]
 
 

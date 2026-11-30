@@ -25,7 +25,7 @@ either kind of line:
 
 A rebuilt JSON body is the kept fields only. Empty objects and lists, and the
 order of keys, are not kept, so a rebuilt body is fit for finding and matching
-a request, not for sending it again as recorded.
+a request, not for sending it again as the recorded request (an API step).
 """
 
 from __future__ import annotations
@@ -44,12 +44,8 @@ RECORD_HINT = (
     "--capture-network-bodies raw on a sealed recording"
 )
 
-#: Response types a raw capture keeps as text (``network_capture._TEXT_MIME``).
-_TEXT_TYPE = re.compile(
-    r"text/|application/json|application/xhtml|\+json|"
-    r"application/x-www-form-urlencoded|multipart/form-data",
-    re.I,
-)
+#: Request types whose UTF-8 body a raw capture keeps as text.
+_TEXT_REQUEST = re.compile(r"^text/|json|xml|javascript|graphql", re.I)
 
 
 class CaptureBodyRefused(ValueError):
@@ -181,35 +177,56 @@ def response_body(
     return _rebuild(minimized, need, what, form=minimized.get("format") == "form")
 
 
-def request_hidden(line: Mapping[str, Any]) -> bool:
+def request_hidden(line: Mapping[str, Any], *, raw_capture: bool = False) -> bool:
     """Whether the capture minimized away a request body a raw capture keeps.
 
-    A raw capture also writes an opaque ``body_minimized`` for a binary body
-    or one carrying a file; that one is not hidden (a raw capture has no more
-    of it). Every other minimized request body is.
+    A raw capture keeps a readable body as ``body`` or ``form``. It also
+    writes an opaque ``body_minimized``, for a body that isn't UTF-8 or a
+    multipart body with a file (``body_omitted``); a raw capture has no more
+    of that one, so it is not hidden. A minimized form or JSON body always
+    is. An opaque body is hidden when a raw capture would have kept it as
+    text: a textual or unlabelled type, not a form (a readable form is always
+    ``form_minimized``). ``raw_capture``: the capture header says raw, so
+    nothing is hidden.
     """
-    if "form" in line or "body" in line:
+    if raw_capture or "form" in line or "body" in line:
         return False
     if isinstance(line.get("form_minimized"), Mapping):
         return True
-    return _hidden(line.get("body_minimized"), str(line.get("request_type") or ""))
-
-
-def response_hidden(line: Mapping[str, Any]) -> bool:
-    """Whether the capture minimized away a response a raw capture keeps as
-    text (HTML, JSON, plain text). A binary response is not hidden."""
-    if "response_text" in line:
-        return False
-    return _hidden(line.get("response_minimized"), str(line.get("response_type") or ""))
-
-
-def _hidden(minimized: Any, content_type: str) -> bool:
+    minimized = line.get("body_minimized")
     if not isinstance(minimized, Mapping):
         return False
-    if minimized.get("format") != "opaque" or minimized.get("truncated"):
+    if minimized.get("format") != "opaque":
         return True
-    ctype = str(minimized.get("content_type") or content_type or "")
-    return bool(_TEXT_TYPE.search(ctype))
+    if line.get("body_omitted"):
+        return False
+    ctype = _ctype(minimized.get("content_type") or line.get("request_type"))
+    if ctype.startswith("multipart/") or ctype == "application/x-www-form-urlencoded":
+        return False
+    return ctype == "" or bool(_TEXT_REQUEST.search(ctype))
+
+
+def response_hidden(line: Mapping[str, Any], *, raw_capture: bool = False) -> bool:
+    """Whether the capture minimized away a response a raw capture keeps as
+    text: a minimized JSON or form response, or an opaque one of a type a raw
+    capture writes as text (``network_capture._TEXT_MIME``: HTML, JSON, plain
+    text). Any other response (binary, ``text/xml``) is opaque in a raw
+    capture too, so it is not hidden."""
+    from openadapt_flow.network_capture import _TEXT_MIME
+
+    if raw_capture or "response_text" in line:
+        return False
+    minimized = line.get("response_minimized")
+    if not isinstance(minimized, Mapping):
+        return False
+    if minimized.get("format") != "opaque":
+        return True
+    ctype = _ctype(minimized.get("content_type") or line.get("response_type"))
+    return bool(_TEXT_MIME.search(ctype))
+
+
+def _ctype(value: Any) -> str:
+    return str(value or "").split(";")[0].strip().lower()
 
 
 def _the(what: str) -> str:
