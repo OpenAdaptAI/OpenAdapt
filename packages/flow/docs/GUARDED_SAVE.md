@@ -113,11 +113,31 @@ result.receipt_path  # runs/guarded/<guard_id>/effect-receipt.json
 
 `screen_text` is the open record's text as your harness reads it: the
 accessibility tree, the DOM text, or OCR. It shouldn't be the model's own
-description of the screen. Each expected value must appear as a whole token
-after whitespace and case are normalized, so `p1` doesn't match `p12` and
-`Jane Sample` doesn't match `Jane Sampleton`. Pass the open record's text,
-not a whole screen that lists several patients: a list that includes the
-expected patient passes the check.
+description of the screen. The check is strict, and anything it is unsure
+of is a mismatch:
+
+- Each expected value must appear as whole tokens after whitespace and case
+  are normalized. Punctuation that joins it to a neighbour ends the match, so
+  `p1` doesn't match `p12`, `Jane Sample` doesn't match `Jane Sampleton` or
+  `Jane Sample-Jones`, and `250` doesn't match `$1,250.00`.
+- A number matches only the same number, with its sign and currency: `1250`
+  matches `$1,250.00`, but `250` doesn't match `-250`, `–250` (an en dash as
+  minus) or `250 000`. `0012` matches only `0012`.
+- The field's name is its label: `patient_id` reads `Patient ID:`. If that
+  label shows another value, the check fails, wherever else the expected value
+  appears, including when the value is on the line below (`DOB:` above
+  `1975-05-05`). After `Name:`, the name must end where the expected one
+  does, so `Name: John Smith Jones` and `Name: John Smith, Jr.` refuse
+  `John Smith`.
+- If a code that mixes letters and digits (`MRN-104`, `MRN 104`) shows beside
+  another code of the same shape (`MRN-207`), the check fails. The only
+  exception is the field's label with a separator on the same line
+  (`MRN: MRN-104`). A search echo or a column heading isn't enough.
+
+Pass the open record's text, not a whole screen that lists several patients.
+The check tells two names or two plain numbers apart only by their labels, and
+an explicit label anywhere on screen wins: `Results for MRN: MRN-104` above an
+open chart for `MRN-207` still verifies `MRN-104`.
 
 ## MCP tools
 

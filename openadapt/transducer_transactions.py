@@ -23,7 +23,8 @@ def _files(root: Path) -> set[str]:
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d not in _IGNORED_DIRS]
         for name in filenames:
-            if name.endswith(".pyc"):
+            # ``.git`` is a file in a linked worktree; never snapshot or touch it.
+            if name.endswith(".pyc") or name in _IGNORED_DIRS:
                 continue
             out.add((Path(dirpath) / name).relative_to(root).as_posix())
     return out
@@ -91,11 +92,26 @@ class TransactionalWorkspaceGuard:
             if not dst.is_file() or not filecmp.cmp(src, dst, shallow=False):
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, dst)
-        # remove directories that did not exist in the snapshot
-        for dirpath, dirnames, _ in os.walk(root, topdown=False):
+        # Remove directories that did not exist in the snapshot. Walk top-down
+        # so ignored directories (``.git``) are pruned before they are visited:
+        # pruning ``dirnames`` has no effect in a bottom-up walk, which used to
+        # delete the repository's ``.git``.
+        new_dirs: list[Path] = []
+        for dirpath, dirnames, _ in os.walk(root, topdown=True):
             dirnames[:] = [d for d in dirnames if d not in _IGNORED_DIRS]
-            d = Path(dirpath)
-            if d != root and not (snap / d.relative_to(root)).exists():
+            here = Path(dirpath)
+            kept = []
+            for name in dirnames:
+                d = here / name
+                if (snap / d.relative_to(root)).exists():
+                    kept.append(name)
+                else:
+                    new_dirs.append(d)
+            dirnames[:] = kept
+        for d in new_dirs:
+            if d.is_symlink():
+                d.unlink(missing_ok=True)
+            else:
                 shutil.rmtree(d, ignore_errors=True)
         return True
 

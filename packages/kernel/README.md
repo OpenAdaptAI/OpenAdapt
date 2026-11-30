@@ -9,6 +9,25 @@ Self-contained runtime kernel (zero `openadapt-flow` dependencies, zero per-app 
 5. **Reversible Pre-Click Probe & Online ACI Calibration (`probe.py`, `aci.py`):** Hit-tests commit controls via `elementsFromPoint` plus an 80ms hover/focus probe to block transparent-overlay click-jacking (`probe_before_click`), and calibrates anomaly thresholds across shifting UI themes via `SessionStartNormalizer` and Gibbs-Candes `OnlineACICalibrator`.
 6. **Shadow-to-Autopilot, 4-Mutant Offline Qualification, Micro-Handoff, Live Runner, and MCP Server (`copilot.py`, `extension_bridge.py`, `runner.py`, `mcp_server.py`, `cli.py`):** Induces zero-PII `PortalPack` specs from live Chrome Co-Pilot `extension_evidence.jsonl` recordings, qualifies verifiers offline against four counterfactual mutants (zero staging DB), runs `Draft-to-Commit` or `Verified Autopilot` across main and child popup windows via Playwright or `--cdp-url`, signs `openadapt.kernel.receipt/v1` Ed25519 receipts, and serves tools over stdio JSON-RPC 2.0 MCP.
 
+## Install
+
+openadapt-kernel is an alpha, and `pip install openadapt` does not include it.
+Install it as the launcher's optional extra, which runs it as
+`openadapt kernel ...`:
+
+```bash
+pip install 'openadapt[kernel]'
+```
+
+Or install it on its own, which gives you the `openadapt-kernel` command:
+
+```bash
+pip install openadapt-kernel
+```
+
+Its API can change in any minor release before 1.0, so the launcher's extra is
+capped below the next minor version.
+
 ## CLI Quickstart
 
 ```bash

@@ -345,6 +345,7 @@
       "forbid": [
         "openadapt-desktop",
         "openadapt-capture",
+        "openadapt-kernel",
         "matplotlib"
       ],
       "allow": [
@@ -380,7 +381,6 @@
         "openadapt",
         "openadapt-agent",
         "openadapt-flow",
-        "openadapt-kernel",
         "openadapt-types",
         "opencv-python",
         "opentelemetry-api",

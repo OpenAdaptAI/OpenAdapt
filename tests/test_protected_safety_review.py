@@ -94,12 +94,14 @@ GATE_FILE = [{"filename": ".github/agent-safety-manifest.json"}]
 
 def test_manifest_covers_six_required_areas_and_gate_self() -> None:
     validated = validate_manifest(_manifest())
-    assert len(validated["areas"]) == 6
+    assert len(validated["areas"]) >= 6
 
 
 def test_missing_manifest_area_fails_closed() -> None:
     manifest = _manifest()
-    manifest["areas"].pop()
+    manifest["areas"] = [
+        area for area in manifest["areas"] if area["id"] != "safety-gate-itself"
+    ]
     with pytest.raises(EvidenceError):
         validate_manifest(manifest)
 

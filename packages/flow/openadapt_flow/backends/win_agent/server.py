@@ -51,11 +51,12 @@ Hardening (vs the original ``scripts/desktop/waa_shim.py``)
   refused with HTTP 400.
 * **Loopback by default.** The default bind is ``127.0.0.1``. Exposing the
   agent on the guest LAN interface is an explicit opt-in.
-* **Optional bearer token.** The PHI at-rest audit flagged this shim as
-  unauthenticated. When a token is configured (``--token`` or the
-  ``OAFLOW_AGENT_TOKEN`` env var) every ``/screenshot`` and ``/execute_windows``
-  request must carry ``Authorization: Bearer <token>`` or is rejected 401. The
-  comparison is constant-time. ``/health`` stays unauthenticated (liveness only,
+* **Bearer token, required off loopback.** The PHI at-rest audit flagged this
+  shim as unauthenticated. When a token is configured (``--token`` or the
+  ``OAFLOW_AGENT_TOKEN`` env var) every input, observation and
+  ``/execute_windows`` request must carry ``Authorization: Bearer <token>`` or
+  is rejected 401. The comparison is constant-time. Binding any non-loopback
+  address without a token is refused at startup. ``/health`` stays unauthenticated (liveness only,
   no desktop bytes, no input).
 * **TLS in transit (encryption + pinned server identity).** The channel carries
   PHI (screenshots of the patient chart, the commands that read/write it), so
@@ -1336,14 +1337,26 @@ def _find_candidates(
                         return incomplete("ancestor_depth")
             except Exception as exc:  # noqa: BLE001 - unknown query scope is incomplete
                 return incomplete("selector", exc)
-        try:
-            candidate = _candidate(
-                control, get=_read_control_value if strict_walk else _control_value
-            )
-        except Exception as exc:  # noqa: BLE001 - changing sensitive metadata is no complete census
-            if strict_walk:
-                return incomplete("candidate_properties", exc)
-            raise
+        if strict_walk and not possible:
+            # The guarded facts above already rule this control out: its
+            # AutomationId, Name and role are the same values _candidate would
+            # compare, so it can't match. Skipping the second, guarded read of
+            # its metadata, bounds and window ancestry changes no match set,
+            # and keeps a census of a large window inside the client's
+            # timeout. (A control whose guard starts refusing after its facts
+            # were read no longer marks the census incomplete; its facts
+            # already ruled it out.)
+            candidate = None
+        else:
+            try:
+                candidate = _candidate(
+                    control,
+                    get=_read_control_value if strict_walk else _control_value,
+                )
+            except Exception as exc:  # noqa: BLE001 - changing sensitive metadata is no complete census
+                if strict_walk:
+                    return incomplete("candidate_properties", exc)
+                raise
         if strict_walk and possible and candidate is None:
             return incomplete("candidate_unavailable")
         if candidate is not None:
@@ -3681,6 +3694,23 @@ def _perform_uia(operation: str, payload: dict[str, Any]) -> dict[str, Any]:
         ) from exc
 
 
+def is_loopback_host(host: str) -> bool:
+    """True for ``localhost`` and loopback IP literals (``127.0.0.0/8``, ``::1``).
+
+    Anything else, including ``0.0.0.0``, ``::`` and the empty string (which
+    binds every interface), is treated as exposed.
+    """
+    import ipaddress
+
+    value = (host or "").strip().strip("[]")
+    if value.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(value).is_loopback
+    except ValueError:
+        return False
+
+
 @dataclass
 class AgentConfig:
     """Runtime configuration for the in-guest agent server.
@@ -3690,10 +3720,9 @@ class AgentConfig:
             input endpoints are not exposed off-host unless this is set to
             ``0.0.0.0`` (or the guest IP) explicitly.
         port: TCP port (matches the WAA default the SSH tunnel expects).
-        token: Optional bearer token. When set, ``/screenshot`` and
-            ``/execute_windows`` require ``Authorization: Bearer <token>``.
-            When None the server is unauthenticated (loopback-only is then the
-            only safeguard).
+        token: Bearer token. When set, every POST route and ``/screenshot``
+            require ``Authorization: Bearer <token>``. It may be None only for
+            a loopback bind; any other ``host`` without a token is refused.
         certfile: PEM certificate path. When set (with ``keyfile``) the listener
             serves **HTTPS** -- the PHI-bearing channel is encrypted in transit
             and the client pins this cert's fingerprint. Provisioned per run by
@@ -3724,7 +3753,13 @@ class AgentConfig:
         return bool(self.certfile and self.keyfile)
 
     def __post_init__(self) -> None:
-        """Reject a half-configured TLS pair (fail closed, never silent HTTP)."""
+        """Fail closed on an exposed bind without a token or a half TLS pair."""
+        if not self.token and not is_loopback_host(self.host):
+            raise ValueError(
+                f"refusing to bind {self.host!r} without a token: the agent "
+                "takes screenshots and drives input, so any non-loopback bind "
+                "needs --token (or $OAFLOW_AGENT_TOKEN)"
+            )
         if self.allow_qualification_faults and not self.token:
             raise ValueError("qualification faults require an authenticated agent")
         if bool(self.certfile) != bool(self.keyfile):
@@ -4886,15 +4921,18 @@ def main(argv: Optional[list[str]] = None) -> None:
         help="TEST ONLY: authenticated, bounded native qualification overlays",
     )
     args = parser.parse_args(argv)
-    config = AgentConfig(
-        host=args.host,
-        port=args.port,
-        token=args.token,
-        certfile=args.certfile,
-        keyfile=args.keyfile,
-        allow_legacy_exec=args.allow_legacy_exec,
-        allow_qualification_faults=args.allow_qualification_faults,
-    )
+    try:
+        config = AgentConfig(
+            host=args.host,
+            port=args.port,
+            token=args.token,
+            certfile=args.certfile,
+            keyfile=args.keyfile,
+            allow_legacy_exec=args.allow_legacy_exec,
+            allow_qualification_faults=args.allow_qualification_faults,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     server = create_server(config)
     scheme = "https" if config.tls_enabled() else "http"
     print(

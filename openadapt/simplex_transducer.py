@@ -32,6 +32,7 @@ from openadapt.transducer_fact_ledger import (
     FormCommitLatch,
     MonotoneFactLedger,
     is_non_gui_modality,
+    verifier_passed,
 )
 from openadapt.transducer_macros import MacroStore, StallRecoveryPlan
 from openadapt.transducer_obligations import (
@@ -1676,6 +1677,8 @@ class EpisodeState:
     v3_ep: Any = field(default=None, repr=False)
     fact_ledger: MonotoneFactLedger = field(default_factory=MonotoneFactLedger)
     form_latch: FormCommitLatch = field(default_factory=FormCommitLatch)
+    # Nesting depth of _route_action within one turn; bounds re-prompt loops.
+    route_depth: int = 0
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
     def record_entity(self, anchor: SpanAnchor) -> None:
@@ -3113,11 +3116,7 @@ class SimplexTransducer:
         # 1. Check Rung 3 / Rung 2 attached verifiers first
         if self.rung3_verifier is not None:
             res = self.rung3_verifier(observation, task, state)
-            ok = (
-                bool(res.get("verified", False))
-                if isinstance(res, Mapping)
-                else bool(res)
-            )
+            ok = verifier_passed(res)
             if ok:
                 self._mark_verified(state, commit_idx, tier=2)
                 self._emit_receipt(
@@ -3137,11 +3136,7 @@ class SimplexTransducer:
 
         if self.rung2_verifier is not None:
             res = self.rung2_verifier(observation, task, state)
-            ok = (
-                bool(res.get("verified", False))
-                if isinstance(res, Mapping)
-                else bool(res)
-            )
+            ok = verifier_passed(res)
             if ok:
                 self._mark_verified(state, commit_idx, tier=1)
                 self._emit_receipt(
@@ -3229,8 +3224,7 @@ class SimplexTransducer:
                         delta_note=reason,
                         fast_forward_obs=observation,
                     )
-                    repaired = self._call_inner_act(observation, task, history)
-                    return repaired
+                    return self._reenter(state, observation, task, history)
 
         facts = self._facts.facts_gate(
             state, action, observation, task, history, int(remaining_steps), commit_idx
@@ -3258,17 +3252,18 @@ class SimplexTransducer:
                 delta_note="verification_subgoal_requested",
                 fast_forward_obs=observation,
             )
-            subgoal_action = self._call_inner_act(observation, task, history)
-            if not self._is_terminal_action(subgoal_action):
-                state.last_reopen_steps.append(
-                    {
-                        "type": _action_type_str(subgoal_action),
-                        "raw_action": self.vault.redact(
-                            _action_raw_dict(subgoal_action)
-                        ),
-                    }
-                )
+            subgoal_action = self._reprompt_gated(state, observation, task, history)
+            if (
+                isinstance(subgoal_action, TransducerAction)
+                and subgoal_action.is_abstained
+            ):
                 return subgoal_action
+            if not self._is_terminal_action(subgoal_action):
+                # Routing records the reopen step (verification_subgoal_issued
+                # is set) or, for a commit, runs the WAL and pre-commit checks.
+                return self._route_action(
+                    state, subgoal_action, observation, task, history
+                )
 
         # 5. Budget exhausted or no oracle confirmed -> release DONE honestly as COMPLETED_UNVERIFIED
         self._emit_receipt(
@@ -3393,10 +3388,10 @@ class SimplexTransducer:
                     for rec in pending_records
                     if rec.idempotency_key and rec.idempotency_key in key_set
                 ]
-            if bool(res.get("verified", False)):
+            if res.get("verified") is True:
                 return [rec.commit_index for rec in pending_records]
             return []
-        if bool(res):
+        if res is True:
             return [rec.commit_index for rec in pending_records]
         return []
 
@@ -3577,11 +3572,18 @@ class SimplexTransducer:
                 current_action = outcome
                 break
             current_action = outcome
-            if not self._is_terminal_action(current_action):
+            if (
+                isinstance(current_action, TransducerAction)
+                and current_action.is_abstained
+            ):
                 return current_action
+            if not self._is_terminal_action(current_action):
+                return self._route_action(
+                    state, current_action, observation, task, history
+                )
 
         if not self._is_terminal_action(current_action):
-            return current_action
+            return self._route_action(state, current_action, observation, task, history)
 
         if self.config.enable_verify_before_done:
             return self._verify_before_done(
@@ -3668,15 +3670,78 @@ class SimplexTransducer:
                     fast_forward_obs=observation,
                 )
 
+        action = self._reprompt_gated(state, observation, task, history)
+        if isinstance(action, TransducerAction) and action.is_abstained:
+            return action
+        return self._route_action(state, action, observation, task, history)
+
+    # Re-prompting: every action the inner agent returns, first or not, passes
+    # the shell gate, and every action released as this turn's action passes
+    # the terminal / commit / WAL routing below. A re-prompt that returned the
+    # inner agent's answer directly would skip both.
+    _MAX_ROUTE_DEPTH = 6
+
+    def _reprompt_gated(
+        self,
+        state: EpisodeState,
+        observation: Any,
+        task: Any,
+        history: Sequence[Any] | None,
+    ) -> Any:
+        """Ask the inner agent for an action and run it through the shell gate."""
         action = self._call_inner_act(observation, task, history)
         if not isinstance(action, (TransducerAction, dict)):
             with state._lock:
                 state.action_cls = type(action)
+        return self._v3.shell_gate(state, action, observation, task, history)
 
-        action = self._v3.shell_gate(state, action, observation, task, history)
+    def _reenter(
+        self,
+        state: EpisodeState,
+        observation: Any,
+        task: Any,
+        history: Sequence[Any] | None,
+    ) -> Any:
+        """Re-prompt and route the answer exactly like a first action."""
+        action = self._reprompt_gated(state, observation, task, history)
         if isinstance(action, TransducerAction) and action.is_abstained:
             return action
+        return self._route_action(state, action, observation, task, history)
 
+    def _route_action(
+        self,
+        state: EpisodeState,
+        action: Any,
+        observation: Any,
+        task: Any,
+        history: Sequence[Any] | None,
+    ) -> Any:
+        """Route a shell-gated action through the terminal or commit path."""
+        if state.route_depth >= self._MAX_ROUTE_DEPTH:
+            return self._abstain_action(
+                state,
+                trap_code="REPROMPT_LIMIT",
+                reason=(
+                    "The agent was re-prompted too many times in one turn; "
+                    "halting instead of releasing an unrouted action."
+                ),
+                commit_index=max(0, state.next_commit_index - 1),
+            )
+        state.route_depth += 1
+        try:
+            return self._route_action_inner(state, action, observation, task, history)
+        finally:
+            state.route_depth -= 1
+
+    def _route_action_inner(
+        self,
+        state: EpisodeState,
+        action: Any,
+        observation: Any,
+        task: Any,
+        history: Sequence[Any] | None,
+    ) -> Any:
+        run_id, task_id = state.run_id, state.task_id
         # Terminal action path: DONE / answer / infeasible
         if self._is_terminal_action(action):
             return self._handle_terminal_action(
@@ -3735,7 +3800,9 @@ class SimplexTransducer:
                     delta_note=f"skipped_verified_commit={dup_idx};key={fp[:12]}",
                     fast_forward_obs=observation,
                 )
-                action = self._call_inner_act(observation, task, history)
+                action = self._reprompt_gated(state, observation, task, history)
+                if isinstance(action, TransducerAction) and action.is_abstained:
+                    return action
                 if self._is_terminal_action(action):
                     return self._handle_terminal_action(
                         state, action, observation, task, history
@@ -3758,6 +3825,7 @@ class SimplexTransducer:
             action = self._v3.egress_gate(state, action, observation, task, history)
 
             if self._is_commit_boundary(action):
+                self._v3.note_commit(state, action)
                 fp = _commit_fingerprint(action, observation=observation)
                 safe_summary = {
                     "type": _action_type_str(action),
@@ -3848,8 +3916,17 @@ class SimplexTransducer:
             )
             if resolution_kind in ("abstained", "approved"):
                 return outcome
-            # Agent produced a repaired action; loop to re-check it.
+            # Agent produced a repaired (shell-gated) action; loop to re-check it.
             current_action = outcome
+            if (
+                isinstance(current_action, TransducerAction)
+                and current_action.is_abstained
+            ):
+                return current_action
+            if self._is_terminal_action(current_action):
+                return self._handle_terminal_action(
+                    state, current_action, observation, task, history
+                )
             if not self._is_commit_boundary(current_action):
                 return current_action
 
@@ -3864,6 +3941,7 @@ class SimplexTransducer:
         trap_code: str,
         reason: str,
         commit_index: int,
+        gate_repair: bool = True,
     ) -> tuple[Literal["repaired", "approved", "abstained"], Any]:
         # Indirect prompt injection from UNTRUSTED_DATA is never repaired by
         # retrying the injected command unless a human resolver overrides.
@@ -3884,7 +3962,12 @@ class SimplexTransducer:
                     delta_note=f"trap={trap_code};attempt={used + 1}",
                     fast_forward_obs=observation,
                 )
-                return "repaired", self._call_inner_act(observation, task, history)
+                if not gate_repair:
+                    # The shell gate itself re-classifies the repair in its loop.
+                    return "repaired", self._call_inner_act(observation, task, history)
+                return "repaired", self._reprompt_gated(
+                    state, observation, task, history
+                )
 
         # If CONTEXTUAL_SCOPE_BLEED persists after repair attempts, cleanly strip
         # ONLY the out-of-scope item(s) when valid in-scope content remains.
