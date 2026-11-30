@@ -16,6 +16,7 @@ Schema ``openadapt.extension-evidence/1``. Secret field values are withheld
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -254,10 +255,8 @@ def _write_owner_only(path: Path, text: str) -> None:
             os.fsync(handle.fileno())
         os.replace(tmp_name, path)
     except BaseException:
-        try:
+        with contextlib.suppress(FileNotFoundError):
             os.unlink(tmp_name)
-        except FileNotFoundError:
-            pass
         raise
 
 
