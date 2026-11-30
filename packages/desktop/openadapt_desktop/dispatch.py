@@ -6034,7 +6034,6 @@ class EngineDispatcher:
             "host": self.config.hosted_host,
             "hosted_host": self.config.hosted_host,
             "deployment_lane": self.config.deployment_lane,
-            "phi_mode": self.config.phi_mode,
             "poll_interval_s": self.config.poll_interval_s,
         }
 
@@ -6047,7 +6046,7 @@ class EngineDispatcher:
         value = params.get("value")
         if key == "host":
             key = "hosted_host"
-        allowed = {"hosted_host", "deployment_lane", "phi_mode", "poll_interval_s"}
+        allowed = {"hosted_host", "deployment_lane", "poll_interval_s"}
         if key not in allowed:
             return {"ok": False, "error": f"Unknown or non-settable key: {key}"}
         if key == "hosted_host":
