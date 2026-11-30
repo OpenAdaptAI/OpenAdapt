@@ -151,6 +151,37 @@ def test_real_chrome_save_is_captured_with_secrets_withheld(extension, server):
         assert secret not in blob, secret
 
 
+def _tab_id(worker, url: str) -> int:
+    return worker.evaluate(
+        """async (url) => (await chrome.tabs.query({})).find((t) => t.url === url).id""",
+        url,
+    )
+
+
+def test_real_chrome_other_tabs_are_not_captured_while_recording(extension, server):
+    """A save in a tab the recording was not started on never leaves the browser."""
+    context, worker = extension
+    recorded = context.new_page()
+    recorded.goto(server + "/form")
+    other = context.new_page()  # e.g. webmail opened mid-recording
+    other.goto(server + "/form?other=1")
+    recorded_id = _tab_id(worker, server + "/form")
+    bound = worker.evaluate(
+        "(id) => __openadaptExtensionBackground.setRecording(true, id)", recorded_id
+    )
+    assert bound == recorded_id
+    _post(other, server)
+    other.wait_for_timeout(500)
+    assert worker.evaluate("() => globalThis.__posted") == []
+    _post(recorded, server)
+    saves = [
+        m["evidence"]
+        for m in _posted(worker, 1, recorded)
+        if m["evidence"].get("kind") == "network_save"
+    ]
+    assert len(saves) == 1
+
+
 def test_real_chrome_nothing_is_captured_while_idle(extension, server):
     context, worker = extension
     page = context.new_page()

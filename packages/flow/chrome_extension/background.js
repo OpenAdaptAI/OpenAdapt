@@ -1,5 +1,6 @@
 // OpenAdapt optional extension evidence (service worker).
-// Relays content-script evidence to the local native host only while recording.
+// Relays content-script evidence to the local native host only while recording,
+// and only from the recording's tab, the run tab and the popups they open.
 // Shows a visible REC badge. No remote endpoints.
 'use strict';
 
@@ -24,6 +25,10 @@ let copilotHaltCount = 0;
 let lastCopilotHighlights = [];
 let copilotRunActive = false;
 let activeRunTabId = null;
+// The tab a side-panel recording started on. A recording captures only this
+// tab, the active run tab and the popups they open: webmail or banking opened
+// in another tab mid-recording must never reach extension_evidence.jsonl.
+let recordingTabId = null;
 // Ephemeral MV3 service worker state is mirrored into chrome.storage.session
 // whenever available so popup tracking & per-tab auth pauses survive worker sleep.
 let trackedPopups = new Map(); // childTabId -> { childTabId, childWindowId, parentTabId, parentWindowId, focused, openedAt }
@@ -42,6 +47,18 @@ const EXPECTED_REPLY_TYPES = {
 
 function hasActiveRun() {
   return Boolean(recording || copilotRunActive || Number.isInteger(activeRunTabId));
+}
+
+// Whether evidence from this tab may be captured: the recording's own tab, the
+// Co-Pilot run tab, or a popup one of them opened. Every other tab is out of
+// scope, whatever its content script sends.
+function isCaptureTab(tabId) {
+  if (!Number.isInteger(tabId)) return false;
+  return (
+    tabId === recordingTabId ||
+    tabId === activeRunTabId ||
+    trackedPopups.has(tabId)
+  );
 }
 
 function isTabAuthPaused(tabId) {
@@ -208,9 +225,15 @@ async function trackOpenedChildTab(tab) {
   // Never track popups or steal focus outside an active OpenAdapt run or recording.
   if (!hasActiveRun()) return null;
   if (!tab || !Number.isInteger(tab.id) || !Number.isInteger(tab.openerTabId)) return null;
-  const openerMatchesActiveRun =
-    Number.isInteger(activeRunTabId) && tab.openerTabId === activeRunTabId;
-  if (!openerMatchesActiveRun && !recording) {
+  // Only popups opened by the run tab or the recording's tab (or, while
+  // recording, by a popup already tracked) join the capture scope.
+  const opener = tab.openerTabId;
+  const openerInScope =
+    (Number.isInteger(activeRunTabId) && opener === activeRunTabId) ||
+    (recording &&
+      ((Number.isInteger(recordingTabId) && opener === recordingTabId) ||
+        trackedPopups.has(opener)));
+  if (!openerInScope) {
     return null;
   }
   let parentWindowId = tab.windowId;
@@ -252,6 +275,8 @@ async function trackOpenedChildTab(tab) {
       }
     );
   } catch (e) {}
+  // The recording broadcast went out before this popup existed.
+  if (recording) sendRecordingToTab(tab.id, true);
   return entry;
 }
 
@@ -275,6 +300,7 @@ function clearAuthStateForTab(tabId) {
 async function handleClosedChildTab(tabId) {
   clearAuthStateForTab(tabId);
   if (activeRunTabId === tabId) activeRunTabId = null;
+  if (recordingTabId === tabId) recordingTabId = null;
   if (!trackedPopups.has(tabId)) return false;
   const entry = trackedPopups.get(tabId);
   trackedPopups.delete(tabId);
@@ -318,10 +344,11 @@ async function recordAuthInterstitial(msg, sender) {
   if (Number.isInteger(sender.frameId) && sender.frameId !== 0) {
     return { ok: true, ignored: true, reason: 'subframe_ignored' };
   }
-  // Pause on active run tab, during user-started recording, or in a tracked SSO/child popup tab.
+  // Pause on the active run tab, the recording's tab, or a tracked SSO/child popup tab.
   const onActiveRunTab = Number.isInteger(activeRunTabId) && tabId === activeRunTabId;
+  const onRecordingTab = recording && Number.isInteger(recordingTabId) && tabId === recordingTabId;
   const onTrackedPopup = trackedPopups.has(tabId);
-  if (!onActiveRunTab && !recording && !onTrackedPopup) {
+  if (!onActiveRunTab && !onRecordingTab && !onTrackedPopup) {
     return { ok: true, ignored: true, reason: 'no_active_run_on_tab' };
   }
 
@@ -884,13 +911,27 @@ function deliver(evidence) {
   }
 }
 
+function sendRecordingToTab(tabId, active) {
+  if (!Number.isInteger(tabId)) return;
+  try {
+    chrome.tabs.sendMessage(tabId, { type: 'SET_RECORDING', active }, () => {
+      void (chrome.runtime && chrome.runtime.lastError);
+    });
+  } catch (e) {}
+}
+
+// Start only goes to the tabs in capture scope, so other tabs never attach
+// their input listeners. Stop goes to every tab.
 function broadcastRecording(active) {
+  if (active) {
+    const tabs = new Set([recordingTabId, activeRunTabId, ...trackedPopups.keys()]);
+    for (const tabId of tabs) sendRecordingToTab(tabId, true);
+    return;
+  }
   chrome.tabs.query({}, (tabs) => {
     for (const tab of tabs || []) {
       if (!tab.id) continue;
-      try {
-        chrome.tabs.sendMessage(tab.id, { type: 'SET_RECORDING', active });
-      } catch (e) {}
+      sendRecordingToTab(tab.id, false);
     }
   });
 }
@@ -901,15 +942,38 @@ function clearTrackedPopupsIfIdle() {
   persistSession(SESSION_POPUPS_KEY, serializePopups());
 }
 
-function setRecording(active) {
+function bindRecordingTab(tabId) {
+  const prev = recordingTabId;
+  recordingTabId = Number.isInteger(tabId) ? tabId : null;
+  if (Number.isInteger(prev) && prev !== recordingTabId && !isCaptureTab(prev)) {
+    sendRecordingToTab(prev, false);
+  }
+  broadcastRecording(true);
+  return recordingTabId;
+}
+
+// Start or stop a recording. Starting binds it to `tabId`, or else to the
+// active web tab of the last-focused window (the one showing the side panel).
+// Returns a promise for the bound tab id; with no web tab it is null and
+// nothing is captured.
+function setRecording(active, tabId) {
   recording = Boolean(active);
   setBadge(recording);
-  broadcastRecording(recording);
   if (!recording) {
+    recordingTabId = null;
+    broadcastRecording(false);
     queued = [];
     pendingSaves.clear();
     clearTrackedPopupsIfIdle();
+    return Promise.resolve(null);
   }
+  if (Number.isInteger(tabId)) return Promise.resolve(bindRecordingTab(tabId));
+  return queryActiveWebTab().then((info) => {
+    if (!recording) return null;
+    // queryActiveWebTab already refuses chrome:// and other non-web pages.
+    const found = info && Number.isInteger(info.tabId) ? info.tabId : null;
+    return bindRecordingTab(found);
+  });
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
@@ -935,8 +999,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse({ ok: false, error: 'recording_requires_sidepanel' });
       return true;
     }
-    setRecording(Boolean(msg.active));
-    sendResponse({ ok: true, active: recording });
+    setRecording(Boolean(msg.active)).then((tabId) => {
+      sendResponse({ ok: true, active: recording, tabId });
+    });
     return true;
   }
   if (msg.type === 'CONTENT_READY') {
@@ -967,7 +1032,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       (hasActiveRun() && Number.isInteger(activeRunTabId) && senderTabId === activeRunTabId) ||
       isTrackedPopup;
     sendResponse({
-      active: recording,
+      active: recording && isCaptureTab(senderTabId),
       runActive: runActiveForTab,
       authPaused: isTabAuthPaused(senderTabId),
     });
@@ -979,8 +1044,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse({ ok: true, active: recording, paused: true });
       return true;
     }
-    if (recording && msg.evidence) deliver(stampSender(msg.evidence, sender));
-    sendResponse({ ok: true, active: recording });
+    const inScope = isCaptureTab(senderTabId);
+    if (recording && inScope && msg.evidence) deliver(stampSender(msg.evidence, sender));
+    sendResponse({ ok: true, active: recording && inScope });
     return true;
   }
   if (msg.type === 'GET_STATE') {
@@ -1131,7 +1197,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 });
 
 // --- Network saves (chrome.webRequest, observe only) -----------------------
-// Only state-changing requests from tabs, only while recording. Cookies are
+// Only state-changing requests from tabs in capture scope (isCaptureTab), only
+// while recording. Cookies are
 // not requested (no 'extraHeaders'), and every record passes the fail-closed
 // redactor before it is queued or sent. A record it cannot redact is dropped.
 const SAVE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
@@ -1148,6 +1215,7 @@ function isTrackedSave(details) {
   if (!SAVE_METHODS.has(String(details.method || '').toUpperCase())) return false;
   // tabId -1: the extension's own or browser-internal traffic.
   if (!Number.isInteger(details.tabId) || details.tabId < 0) return false;
+  if (!isCaptureTab(details.tabId)) return false;
   if (isTabAuthPaused(details.tabId)) return false;
   return true;
 }
@@ -1176,7 +1244,8 @@ function onSaveCompleted(details) {
   if (!pending) return;
   pendingSaves.delete(details.requestId);
   const redactor = networkRedactor();
-  if (!recording || !redactor || isTabAuthPaused(pending.tabId)) return;
+  if (!recording || !redactor || !isCaptureTab(pending.tabId)) return;
+  if (isTabAuthPaused(pending.tabId)) return;
   const record = redactor.redactNetworkSave(
     Object.assign({}, pending, {
       statusCode: details.statusCode,
@@ -1229,6 +1298,9 @@ if (typeof globalThis !== 'undefined') {
     get activeRunTabId() {
       return activeRunTabId;
     },
+    get recordingTabId() {
+      return recordingTabId;
+    },
     get queued() {
       return queued.slice();
     },
@@ -1254,6 +1326,7 @@ if (typeof globalThis !== 'undefined') {
       recording = false;
       copilotRunActive = false;
       activeRunTabId = null;
+      recordingTabId = null;
       queued = [];
       pendingSaves.clear();
       port = null;

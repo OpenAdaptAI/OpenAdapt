@@ -194,6 +194,10 @@ def test_evidence_sent_only_while_recording():
     assert click_after["sent"] == []
 
 
+# The harness binds a recording to tab 7 (see chrome_extension_harness.js).
+RECORDED_TAB = {"tab": {"id": 7}, "frameId": 0}
+
+
 def test_background_queues_evidence_only_while_recording():
     evidence = {
         "schema": "openadapt.extension-evidence/1",
@@ -206,13 +210,13 @@ def test_background_queues_evidence_only_while_recording():
         "background",
         BACKGROUND,
         [
-            {"evidence": evidence},
+            {"evidence": evidence, "sender": RECORDED_TAB},
             {"state": True},
             {"mode": "record"},
-            {"evidence": evidence},
+            {"evidence": evidence, "sender": RECORDED_TAB},
             {"state": True},
             {"mode": "idle"},
-            {"evidence": evidence},
+            {"evidence": evidence, "sender": RECORDED_TAB},
             {"state": True},
         ],
     )
@@ -405,3 +409,31 @@ def test_background_stamps_frame_identity_from_sender_not_page():
         "origin": "https://child.example",
     }
     assert "SENDER-TOKEN" not in json.dumps(queued)
+
+
+def test_background_drops_evidence_from_tabs_outside_the_recording():
+    """Webmail or banking typed into another tab mid-recording is not captured."""
+    evidence = {
+        "schema": "openadapt.extension-evidence/1",
+        "kind": "target",
+        "event": "input",
+        "path": "input#to",
+        "value": "someone@mail.example",
+    }
+    results = _run(
+        "background",
+        BACKGROUND,
+        [
+            {"mode": "record", "tabId": 7},
+            {"evidence": evidence, "sender": {"tab": {"id": 8}, "frameId": 0}},
+            {"evidence": evidence, "sender": {"frameId": 0}},  # no tab at all
+            {"state": True},
+            {"evidence": evidence, "sender": {"tab": {"id": 7}, "frameId": 2}},
+            {"state": True},
+        ],
+    )
+    states = [r for r in results if "queued" in r]
+    assert states[0]["queued"] == []
+    # A subframe of the recorded tab (an EMR iframe) is still in scope.
+    assert len(states[1]["queued"]) == 1
+    assert states[1]["queued"][0]["frame"]["tab_id"] == 7
