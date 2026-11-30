@@ -2386,12 +2386,15 @@ def _optional_engine_entrypoint(command_ctx: click.Context, modules: tuple[str, 
 )
 @click.pass_context
 def kernel(command_ctx: click.Context) -> None:
-    """Run the minimal commit-boundary and shadow-to-autopilot runtime."""
+    """Run the minimal commit-boundary and shadow-to-autopilot runtime.
+
+    An optional alpha extra: pip install 'openadapt[kernel]'
+    """
     kernel_main = _optional_engine_entrypoint(command_ctx, ("openadapt_kernel.cli",))
     if kernel_main is None:
         click.echo(
-            "Error: openadapt-kernel is not installed. "
-            "Install with: pip install openadapt-kernel",
+            "Error: openadapt-kernel is not installed. It is an optional "
+            "alpha extra. Install with: pip install 'openadapt[kernel]'",
             err=True,
         )
         sys.exit(2)
