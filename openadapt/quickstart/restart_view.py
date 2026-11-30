@@ -55,7 +55,10 @@ def copies_line(facts: RestartFacts) -> str:
     for index, count in enumerate(facts.copies, 1):
         noun = "record" if count == 1 else "records"
         parts.append(f"note {index}: {count} {noun}")
-    if facts.copies and all(count == 1 for count in facts.copies):
+    # MockMed drops a save whose key it already holds, so a count of 1 alone
+    # can't rule out a resend. Say "saved once" only when the restart report
+    # shows note 1 skipped with no actions (``held``).
+    if facts.held and all(count == 1 for count in facts.copies):
         return "each note saved once (" + ", ".join(parts) + ")"
     return ", ".join(parts)
 

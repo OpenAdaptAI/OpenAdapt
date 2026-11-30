@@ -110,6 +110,7 @@ class RestartFacts:
             first.checked
             and again.skipped
             and again.actions == 0
+            and again.ledger_outcome == "VERIFIED"
             and second.checked
             and not second.skipped
             and self.copies == [1, 1]
@@ -448,7 +449,7 @@ def crash_and_restart(
         try:
             facts.before.append(worker.first_note(jobs, bundle_dir, ledger_path))
         except RuntimeError as error:
-            facts.error = f"the runner process stopped early: {error}"
+            facts.error = f"the runner process didn't finish note 1: {error}"
             return facts
         facts.killed = worker.kill()
         facts.signal = "SIGKILL" if hasattr(signal, "SIGKILL") else ""
