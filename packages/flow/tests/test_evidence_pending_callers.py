@@ -34,40 +34,12 @@ REFUSED_PHRASES = [
     c for c in CORPUS if c["fn"] == "phrase_affirmed" and c["verdict"] != "match"
 ]
 
-GUARD_REASON = (
-    "guard.check_identity ends a token at - , . / and finds values anywhere on "
-    "the screen; fixed by the field-bound identity guard change (PR #2786)"
-)
 GUARD_STILL_LOOSE_REASON = (
     "guard.check_identity accepts a value found in longer text or with words "
-    "around it; the field-bound identity guard change (PR #2786, head "
-    "1ee554d86) still passes this case, so no fix yet"
+    "around it; the field-bound identity guard (PR #2786, merged) still "
+    "passes this case, so no fix yet"
 )
-#: check_identity passes these today; PR #2786 refuses them.
-GUARD_FIXED_ON_BRANCH = {
-    "accounting-negative",
-    "amount-inside-larger-total",
-    "amount-inside-larger-total-labelled",
-    "comparator-about",
-    "comparator-at-least",
-    "comparator-at-most",
-    "comparator-greater-than",
-    "comparator-less-than",
-    "hour-of-a-time",
-    "label-bound-to-another-value",
-    "local-part-of-email",
-    "mrn-on-worklist-unlabelled",
-    "mrn-on-worklist-with-other-mrn",
-    "name-with-hyphenated-suffix",
-    "name-with-hyphenated-suffix-unlabelled",
-    "name-with-suffix-word",
-    "negative-balance",
-    "one-label-two-names",
-    "one-label-two-values",
-    "partial-date",
-    "partial-date-on-page",
-}
-#: check_identity passes these today, and PR #2786 passes them too.
+#: check_identity still passes these after PR #2786.
 GUARD_STILL_LOOSE = {
     "bound-amount-failed",
     "bound-amount-pending",
@@ -158,10 +130,7 @@ def _params(cases: list[dict], failing: dict[str, str]) -> list:
     "case",
     _params(
         REFUSED_FIELDS,
-        {
-            **dict.fromkeys(GUARD_FIXED_ON_BRANCH, GUARD_REASON),
-            **dict.fromkeys(GUARD_STILL_LOOSE, GUARD_STILL_LOOSE_REASON),
-        },
+        dict.fromkeys(GUARD_STILL_LOOSE, GUARD_STILL_LOOSE_REASON),
     ),
 )
 def test_guard_check_identity_refuses(case: dict) -> None:

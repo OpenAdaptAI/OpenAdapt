@@ -76,13 +76,12 @@ A pre-write identity gate. It searches the whole screen with a `\w` boundary,
 so `-`, `,`, `.` and `/` end a token. It verifies 57 of the 68 field refusal
 cases.
 
-The field-bound identity guard change (PR #2786, measured at `1ee554d86`)
-refuses 21 of them: the larger-total, partial-date, hyphenated-name,
+The field-bound identity guard (PR #2786, merged) refuses 21 of them: the larger-total, partial-date, hyphenated-name,
 worklist, negative-number, two-values, time, email and
 label-bound-to-another-value cases, `name-with-suffix-word`, and the
 `<`, `>`, `~`, `≤` and `≥` comparators.
 
-It still verifies the other 36, which have no fix yet:
+Their markers are deleted. It still verifies the other 36, which have no fix yet:
 
 - Words beside the value in its field: `bound-dose-not-saved`,
   `bound-dose-rejected`, `bound-amount-failed`, `bound-amount-pending`,
