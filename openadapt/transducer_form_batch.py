@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from openadapt._evidence import occurrences
 from openadapt.transducer_macros import (
     ISOLATION_PERSISTENT,
     CompiledCommitMacro,
@@ -256,9 +257,9 @@ class SopEvaluationResult:
 def _rule_satisfied(rule: SopRule, text: str) -> bool:
     if len(text.strip()) < rule.min_length:
         return False
-    low = text.lower()
     for token in rule.required_tokens:
-        if token.lower() not in low:
+        # Whole tokens (openadapt._evidence): "signed" is not in "unsigned".
+        if occurrences(token, text, kind="text") == 0:
             return False
     for pattern in rule.required_patterns:
         try:

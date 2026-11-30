@@ -1407,15 +1407,13 @@ class WindowsBackend:
         identity_offset: tuple[int, int, int, int] | None = None,
     ) -> str:
         """Stage one opt-in native test fault; absence never counts as success."""
-        if not isinstance(kind, str) or kind not in {
-            "ambiguity",
-            "wrong_identity",
-            "stale_identity",
-        }:
-            raise ValueError("unknown Windows qualification fault")
         from openadapt_flow.backends.win_agent.qualification_faults import (
+            STAGED_KINDS,
             validate_identity_offset,
         )
+
+        if not isinstance(kind, str) or kind not in STAGED_KINDS:
+            raise ValueError("unknown Windows qualification fault")
 
         offset = validate_identity_offset(identity_offset, kind)
         payload: dict[str, Any] = {

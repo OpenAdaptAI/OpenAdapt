@@ -1353,7 +1353,7 @@ def test_v3_compiled_obligations_hold_done_until_full_readback() -> None:
     )
     partial = _NativeObservation(raw_observation={"readback_text": "CLM-1234 saved"})
     full = _NativeObservation(
-        raw_observation={"readback_text": "CLM-1234 saved, total $1,250.00"}
+        raw_observation={"readback_text": "Claim: CLM-1234\nTotal: $1,250.00"}
     )
     agent = _ScriptedBenchmarkAgent(
         [
@@ -1369,6 +1369,28 @@ def test_v3_compiled_obligations_hold_done_until_full_readback() -> None:
     agent._script = [_NativeAction(type="done")]
     wrapped.act(full, task)
     assert wrapped.last_receipt.outcome == "VERIFIED"
+
+
+def test_v3_sentence_readback_of_a_save_does_not_verify() -> None:
+    # "CLM-1234 saved, total $1,250.00" reports a claimed save, not the saved
+    # record: the run holds and never mints a VERIFIED receipt.
+    task = _v3_task(
+        "File claim CLM-1234 with amount $1,250.00.",
+        structured_fields={"claim": "CLM-1234"},
+    )
+    sentence = _NativeObservation(
+        raw_observation={"readback_text": "CLM-1234 saved, total $1,250.00"}
+    )
+    agent = _ScriptedBenchmarkAgent(
+        [
+            _NativeAction(type="done"),
+            _NativeAction(type="done"),
+        ]
+    )
+    wrapped = openadapt.wrap(agent)
+    wrapped.act(sentence, task)
+    assert any("HOLD_DONE" in i["hint"] for i in agent.interventions)
+    assert wrapped.last_receipt is None or wrapped.last_receipt.outcome != "VERIFIED"
 
 
 def test_v3_stall_detector_escalates_then_micro_handoff_and_macros(

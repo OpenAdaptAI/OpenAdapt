@@ -243,3 +243,241 @@ def test_native_environment_refuses_agent_without_real_keyboard_receipts():
     }
     with pytest.raises(ValueError, match="native keyboard lease"):
         surfaces.environment_payload(native, native_config())
+
+
+class _FaultHost:
+    """The replayer's screen-fault path, with the run's binding stubbed."""
+
+    def __init__(self, driver, backend):
+        from openadapt_flow.runtime.replay.qualification_faults import (
+            QualificationFaultInjection,
+        )
+
+        self._mixin = QualificationFaultInjection
+        self.backend = backend
+        self.qualification_fault_driver = driver
+        self.governed_authorization = SimpleNamespace(
+            qualification_fault_driver_id=driver.driver_id,
+            qualification_fault_driver_contract_sha256=driver.contract_sha256,
+            qualification_fault_driver_key_id=driver.attestation_key_id,
+        )
+        self._qualification_fault_public_key = driver.public_key_base64
+        self._qualification_fault_mutations = []
+
+    context_kind = "ambiguity"
+    detector_capture = None
+
+    def _qualification_fault_context(self, **_kwargs):
+        if self.context_kind == "stale_identity":
+            context = _context("stale_identity", backend=self.backend)
+            context.gate = "actuation_revalidation"
+            context.capture_frame = self.detector_capture
+            return context
+        return _ambiguity(self.backend)
+
+    def __getattr__(self, name):
+        return getattr(self._mixin, name).__get__(self)
+
+    def apply(self, before, capture=None):
+        return self._mixin._apply_screen_fault_mutation(
+            self,
+            gate=(
+                "actuation_revalidation"
+                if self.context_kind == "stale_identity"
+                else "target_resolution"
+            ),
+            step=SimpleNamespace(id="s3"),
+            before_png=before,
+            effect_verifier=None,
+            capture=capture,
+        )
+
+
+def _ambiguity(backend=None):
+    context = _context("ambiguity", backend=backend)
+    context.gate = "target_resolution"
+    return context
+
+
+def _native_save_workflow():
+    workflow = _workflow()
+    workflow.steps[-1].anchor.structural = StructuralLocator(
+        automation_id="commit", role="button"
+    )
+    workflow.steps[-1].anchor.identifier_region = (10, 10, 100, 30)
+    return workflow
+
+
+def _screens(frames, then):
+    shots = list(frames)
+    return lambda: shots.pop(0) if shots else then
+
+
+def test_a_caret_blink_after_staging_still_binds_the_signed_frame(monkeypatch):
+    # Hosted Windows, fault-ambiguity trial 3: the driver signed a settled
+    # frame, then the caret in the note box toggled before the engine's own
+    # capture, and identical staging read as a receipt for another frame.
+    # The engine now captures until its frame is the one signed.
+    from openadapt_flow.runtime.replay import qualification_faults as faults
+
+    monkeypatch.setattr(faults, "SIGNED_FRAME_INTERVAL_S", 0.0)
+    caret_on, caret_off = b"overlay, caret on", b"overlay, caret off"
+    backend = SimpleNamespace(
+        stage_qualification_fault=lambda kind, locator, **kw: "owned-id",
+        clear_qualification_fault=lambda _id: None,
+        # Driver settles on caret_on (three equal frames), the engine's
+        # first two captures see caret_off, its third caret_on again.
+        screenshot=_screens([caret_on] * 3 + [caret_off] * 2, caret_on),
+    )
+    host = _FaultHost(WindowsFaultDriver(_native_save_workflow()), backend)
+    assert host.apply(b"before") == caret_on
+    assert len(host._qualification_fault_mutations) == 1
+
+
+def test_a_frame_the_driver_did_not_sign_is_never_staged(monkeypatch):
+    from openadapt_flow.runtime.replay import qualification_faults as faults
+
+    monkeypatch.setattr(faults, "SIGNED_FRAME_INTERVAL_S", 0.0)
+    signed, other = b"overlay as signed", b"something else on screen"
+    backend = SimpleNamespace(
+        stage_qualification_fault=lambda kind, locator, **kw: "owned-id",
+        clear_qualification_fault=lambda _id: None,
+        screenshot=_screens([signed] * 3, other),
+    )
+    host = _FaultHost(WindowsFaultDriver(_native_save_workflow()), backend)
+    with pytest.raises(RuntimeError) as raised:
+        host.apply(b"before")
+    # The refusal names the differing key, never a bound value.
+    assert str(raised.value) == (
+        "qualification_fault_receipt_binding_invalid: after_input_sha256"
+    )
+    assert hashlib.sha256(signed).hexdigest() not in str(raised.value)
+    assert host._qualification_fault_mutations == []
+
+
+def test_a_receipt_bound_to_another_run_names_only_the_differing_keys():
+    from openadapt_flow.runtime.replay.qualification_faults import (
+        QualificationFaultInjection,
+    )
+
+    driver = WindowsFaultDriver(_native_save_workflow())
+    frame = b"overlay"
+    backend = SimpleNamespace(
+        stage_qualification_fault=lambda kind, locator, **kw: "owned-id",
+        clear_qualification_fault=lambda _id: None,
+        screenshot=lambda: frame,
+    )
+    receipt = driver.mutate(_ambiguity(backend)).receipt
+    host = _FaultHost(driver, backend)
+    context = SimpleNamespace(
+        **{
+            **vars(_ambiguity()),
+            "run_id_sha256": "b" * 64,
+            "gate": "identity_verification",
+        }
+    )
+    with pytest.raises(RuntimeError) as raised:
+        QualificationFaultInjection._validate_fault_mutation(
+            host,
+            context,
+            receipt,
+            after_input_sha256=hashlib.sha256(frame).hexdigest(),
+        )
+    assert str(raised.value) == (
+        "qualification_fault_receipt_binding_invalid: gate,run_id_sha256"
+    )
+    assert host._qualification_fault_mutations == []
+
+
+def _refusing_lease():
+    from openadapt_flow.backend import StructuralResolutionRefused
+
+    def capture():
+        raise StructuralResolutionRefused(
+            "native keyboard lease observation unavailable"
+        )
+
+    return capture
+
+
+@pytest.mark.parametrize("plain_matches", [True, False], ids=["match", "differs"])
+def test_a_stale_surface_that_refuses_the_lease_keeps_the_halt(
+    monkeypatch, plain_matches
+):
+    # Hosted Windows, fault-stale-identity: the staged overlay covers the
+    # focused note box, so the consequential click's revalidation capture
+    # (a native keyboard lease) refuses. That refusal is the halt. The driver
+    # then signs the plain screenshot. The receipt is recorded only when the
+    # engine's own plain capture has exactly that digest; the refusal stands
+    # either way, unchanged.
+    from openadapt_flow.backend import StructuralResolutionRefused
+    from openadapt_flow.runtime.replay import qualification_faults as faults
+
+    monkeypatch.setattr(faults, "SIGNED_FRAME_INTERVAL_S", 0.0)
+    signed, other = b"stale surface as signed", b"a different frame"
+    backend = SimpleNamespace(
+        stage_qualification_fault=lambda kind, locator, **kw: "owned-id",
+        clear_qualification_fault=lambda _id: None,
+        # The driver settles on ``signed``; the engine then sees ``signed``
+        # again or only ``other``.
+        screenshot=_screens([signed] * 3, signed if plain_matches else other),
+    )
+    host = _FaultHost(WindowsFaultDriver(_native_save_workflow()), backend)
+    host.context_kind = "stale_identity"
+    host.detector_capture = lease = _refusing_lease()
+    with pytest.raises(StructuralResolutionRefused) as raised:
+        host.apply(b"before", capture=lease)
+    assert str(raised.value) == "native keyboard lease observation unavailable"
+    recorded = host._qualification_fault_mutations
+    if plain_matches:
+        assert len(recorded) == 1
+        assert recorded[0].after_input_sha256 == hashlib.sha256(signed).hexdigest()
+        assert recorded[0].fault_kind == "stale_identity"
+    else:
+        assert recorded == []
+
+
+def test_a_rejected_stale_surface_case_has_no_receipt_to_certify(monkeypatch):
+    # The campaign certifies a fault case only from the run report's exact
+    # signed receipt; with the digests apart the report has none, so the
+    # case evidence is refused ("requires exactly one fault_receipt").
+    from openadapt_flow.backend import StructuralResolutionRefused
+    from openadapt_flow.runtime.replay import qualification_faults as faults
+
+    monkeypatch.setattr(faults, "SIGNED_FRAME_INTERVAL_S", 0.0)
+    backend = SimpleNamespace(
+        stage_qualification_fault=lambda kind, locator, **kw: "owned-id",
+        clear_qualification_fault=lambda _id: None,
+        screenshot=_screens([b"signed"] * 3, b"moved on"),
+    )
+    host = _FaultHost(WindowsFaultDriver(_native_save_workflow()), backend)
+    host.context_kind = "stale_identity"
+    host.detector_capture = lease = _refusing_lease()
+    with pytest.raises(StructuralResolutionRefused):
+        host.apply(b"before", capture=lease)
+    assert host._qualification_fault_mutations == []
+
+
+def test_a_plain_capture_refusal_is_never_rebound(monkeypatch):
+    # Without a separate detector capture there is nothing to fall back to:
+    # a refusal from the plain screenshot itself records nothing.
+    from openadapt_flow.backend import StructuralResolutionRefused
+    from openadapt_flow.runtime.replay import qualification_faults as faults
+
+    monkeypatch.setattr(faults, "SIGNED_FRAME_INTERVAL_S", 0.0)
+    shots = [b"signed"] * 3
+
+    def screenshot():
+        if shots:
+            return shots.pop(0)
+        raise StructuralResolutionRefused("plain capture refused")
+
+    backend = SimpleNamespace(
+        stage_qualification_fault=lambda kind, locator, **kw: "owned-id",
+        clear_qualification_fault=lambda _id: None,
+        screenshot=screenshot,
+    )
+    host = _FaultHost(WindowsFaultDriver(_native_save_workflow()), backend)
+    with pytest.raises(StructuralResolutionRefused):
+        host.apply(b"before")
+    assert host._qualification_fault_mutations == []

@@ -1,11 +1,19 @@
 # CHANGELOG
 
 
-## v0.35.2 (2026-11-30)
+## v0.35.4 (2026-11-30)
 
 ### Bug Fixes
 
 - **desktop**: send engine events only to clients that sent the session token
+
+
+
+## v0.35.3 (2026-11-30)
+
+### Bug Fixes
+
+- **desktop**: remove the PHI mode switch from Settings; it was saved but never read, so it changed nothing
 
 
 
