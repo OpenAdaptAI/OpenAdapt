@@ -1515,8 +1515,12 @@ def _wrap_files(
                         "row_band_mode": False,
                         "row_constant_tokens": ["notes"],
                         "target_edge_density": None,
+                        "target_frame_contrast": None,
                         "target_h_norm": 2.7,
+                        "target_ink_density": 0.12,
                         "target_is_blank": False,
+                        "target_luma_std": None,
+                        "target_w_norm": 8.0,
                         "tokens": [
                             {
                                 "dx_norm": -1.5,
@@ -2428,3 +2432,35 @@ def test_auth_reference_document_keeps_unambiguous_alias_bytes():
         known_paths=set(),
     )
     assert result is not None and result[0] == raw
+
+
+class FieldNameNerScrubber(PresidioLikeScrubber):
+    """Real NER tags generated field names as entities (``dx_norm`` as an
+    organization); a declared file must not let that change it."""
+
+    def scrub_text(self, text: str, is_separated: bool = False) -> str:
+        for name in ("dx_norm", "dy_norm", "median_token_height", "target_w_norm"):
+            text = text.replace(name, "<ORGANIZATION>")
+        return super().scrub_text(text, is_separated)
+
+
+def test_constellation_field_names_survive_ner_false_positives(tmp_path):
+    from openadapt_flow.runtime.constellation_grounder import (
+        ConstellationToken,
+        TargetConstellation,
+    )
+
+    privacy.set_text_scrubber(FieldNameNerScrubber())
+    bundle, keys = tmp_path / "bundle", tmp_path / "keys"
+    _wrap_files(bundle, keys=keys)
+    source = _tree(bundle)
+    # Every field the writer's models carry is in the fixture, so a field
+    # added to them later shows up here.
+    written = json.loads(source["templates/constellations.json"])["steps"]["step_002"]
+    assert set(written) == set(TargetConstellation.model_fields)
+    assert set(written["tokens"][0]) == set(ConstellationToken.model_fields)
+
+    manifest = sanitize_artifact(bundle, tmp_path / "sanitized", kind="bundle")
+
+    assert manifest["execution_semantics"] == "preserved"
+    assert _tree(tmp_path / "sanitized") == source
