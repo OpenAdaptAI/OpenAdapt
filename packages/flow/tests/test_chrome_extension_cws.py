@@ -1057,7 +1057,7 @@ const chromeMock = {{
     onCreated: {{ addListener: (fn) => listeners.tabsCreated.push(fn) }},
     onUpdated: {{ addListener: (fn) => listeners.tabsUpdated.push(fn) }},
     onRemoved: {{ addListener: () => {{}} }},
-    query: (q, cb) => cb([{{ id: 77, windowId: 1 }}]),
+    query: (q, cb) => cb([{{ id: 77, windowId: 1, active: true, url: 'https://sso.example.com/login' }}]),
     sendMessage: (tabId, msg, cb) => {{ tabMessages.push({{ tabId, msg }}); if (cb) cb(); }},
   }},
   windows: {{
@@ -1162,7 +1162,10 @@ const chromeBg = {{
     onCreated: {{ addListener: (fn) => tabCreatedListeners.push(fn) }},
     onUpdated: {{ addListener: () => {{}} }},
     onRemoved: {{ addListener: () => {{}} }},
-    query: (_q, cb) => cb([{{ id: 10, windowId: 1 }}, {{ id: 99, windowId: 2 }}]),
+    query: (_q, cb) => cb([
+      {{ id: 10, windowId: 1, active: true, url: 'https://portal.example.com/quote' }},
+      {{ id: 99, windowId: 2, active: true, url: 'https://other.example.com/' }},
+    ]),
     get: async (id) => ({{ id, windowId: id === 10 ? 1 : 2 }}),
     sendMessage: (tabId, msg, cb) => {{
       tabMessages.push({{ tabId, msg }});
