@@ -242,6 +242,13 @@ def _upload_wrap_receipt(
         return False
 
 
+def _stderr_input(prompt: str) -> str:
+    """Ask on stderr, so stdout stays the run's JSON result."""
+
+    print(prompt, end="", file=sys.stderr, flush=True)
+    return sys.stdin.readline().rstrip("\n")
+
+
 def _params(rows: Sequence[str]) -> dict[str, str]:
     values: dict[str, str] = {}
     for row in rows:
@@ -352,6 +359,38 @@ def _task(
     else:
         cached = setup.cache.server(setup.instruction, names)
         halted = False
+    common = getattr(setup.cache, "common", None)
+    if (
+        args.person
+        and cached is None
+        and not halted
+        and not replay_only
+        and isinstance(common, dict)
+        and common.get("teach_authorization") is None
+    ):
+        # Every agent-taught draft needs a person's signed teach authorization
+        # before run 1, or admission refuses it (teach_auth_not_recorded).
+        # The person is already at this terminal, so offer to sign one now,
+        # before any model spend.
+        from pathlib import Path
+
+        from openadapt_flow.wrap.person_authorization import (
+            PersonAuthorizationError,
+            person_teach_authority,
+        )
+
+        try:
+            common["teach_authorization"] = person_teach_authority(
+                setup,
+                _params(args.param or []),
+                person=args.person,
+                key_dir=Path(args.key_dir) if args.key_dir else None,
+                approver_root=args.approver_root,
+                input_fn=_stderr_input,
+                out=lambda line: print(line, file=sys.stderr),
+            )
+        except PersonAuthorizationError as exc:
+            parser.exit(2, f"openadapt wrap: {exc}\n")
     agent = None
     if cached is None and not halted and replay_only:
         compiler, _key = setup.cache._compiler(setup.instruction, names)

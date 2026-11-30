@@ -70,9 +70,21 @@ openadapt wrap --task task.json --request-id first-run \
   --param note="hello from the agent" --max-cost-usd 2 --person "Your Name"
 ```
 
-The agent does the task once. Confirm the proposed read-back checks, review
-the steps and attend the canary when the terminal asks. The program is then
-admitted, and later calls run it with no model calls.
+Before the agent starts, `wrap` asks you to sign a teach authorization: a
+statement of what the agent may do on this run (the task, the app's origin,
+the input values and the one record it may write). Every agent-taught program
+needs one, or admission refuses it with `teach_auth_not_recorded`. On a fresh
+key directory, `wrap` first offers to create your encrypted approver key and
+an approver list with you as its first approver. It asks for a passphrase, or
+reads `OPENADAPT_JIT_KEY_PASSPHRASE`. `wrap` shows the statement and signs
+it only when you type `yes`. If the key directory already has an approver list
+that doesn't include you, `wrap` stops and prints the command an approver on
+that list runs to add you. To use a statement signed elsewhere, pass
+`--teach-authorization` and `--approver-root` instead.
+
+The agent then does the task once. Confirm the proposed read-back checks,
+review the steps and attend the canary when the terminal asks. The program is
+then admitted, and later calls run it with no model calls.
 
 `--person` needs an interactive terminal: the person's typed confirmations are
 the admission evidence, so `wrap` refuses `--person` when input is piped or
