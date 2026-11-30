@@ -39,16 +39,23 @@ FLOW_LOOSER = {
     "two-numbers-in-one-field": "compare_label_bound_value compares only the "
     "first token of a value of three characters or fewer, so 'Dose: 5 mg then "
     "10 mg' passes 5",
+    "bound-dose-not-saved": "the same first-token rule passes 'Dose: 5 mg was "
+    "not saved' for 5",
+    "bound-dose-rejected": "the same first-token rule passes 'Dose: 5 mg "
+    "(rejected)' for 5",
+    "label-after-previous": "Flow's label extraction binds a label after a "
+    "modifier word ('Previous Patient ID:')",
+    "label-after-former": "Flow binds 'Name' in 'Former Name:'",
+    "label-after-previous-name": "Flow binds 'Name' in 'Previous Name:'",
+    "label-after-error": "Flow binds 'Claim ID' in 'Error: Claim ID:'",
+    "label-after-error-dash": "Flow binds 'Claim ID' in 'Error - Claim ID:'",
 }
 
 #: The shared module passes, Flow refuses (Flow is stricter here).
 SHARED_LOOSER = {
     "labelled-name-then-next-label": "Flow's label extraction runs to the end of "
     "the line, so a second label on it makes a mismatch",
-    "labelled-name-with-aside": "Flow compares the whole bound value; the shared "
-    "module accepts a bracketed aside after the value",
-    "labelled-code-first-token": "Flow compares the whole bound value for codes "
-    "longer than three characters",
+    "json-second-key": "Flow's label extraction doesn't read a quoted JSON key",
     "labelled-total-by-value": "Flow's label extraction stops at the thousands comma",
     "labelled-currency": "Flow's label extraction stops at the thousands comma",
     "labelled-month-name-date": "Flow's label extraction stops at the comma",

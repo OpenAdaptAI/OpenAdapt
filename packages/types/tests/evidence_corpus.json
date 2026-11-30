@@ -209,7 +209,7 @@
       "observed": "Patient: John Smith Jr",
       "label": "Patient",
       "kind": "name",
-      "verdict": "mismatch",
+      "verdict": "ambiguous",
       "note": ""
     },
     {
@@ -379,8 +379,8 @@
       "observed": "Patient: John Smith (MRN 104)",
       "label": "Patient",
       "kind": "name",
-      "verdict": "match",
-      "note": ""
+      "verdict": "ambiguous",
+      "note": "an aside can say the value belongs to another record"
     },
     {
       "id": "labelled-dose-with-unit",
@@ -439,8 +439,8 @@
       "observed": "MRN: MRN-104 (Jane Doe)",
       "label": "MRN",
       "kind": "code",
-      "verdict": "match",
-      "note": ""
+      "verdict": "ambiguous",
+      "note": "only unit words may share a field with the value"
     },
     {
       "id": "labelled-icd-code",
@@ -531,6 +531,296 @@
       "kind": "number",
       "verdict": "match",
       "note": ""
+    },
+    {
+      "id": "bound-dose-not-saved",
+      "fn": "match_field",
+      "expected": "5",
+      "observed": "Dose: 5 mg was not saved",
+      "label": "Dose",
+      "kind": "number",
+      "verdict": "ambiguous",
+      "note": "only unit words may follow the value"
+    },
+    {
+      "id": "bound-dose-rejected",
+      "fn": "match_field",
+      "expected": "5",
+      "observed": "Dose: 5 mg (rejected)",
+      "label": "Dose",
+      "kind": "number",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "bound-amount-failed",
+      "fn": "match_field",
+      "expected": "$250.00",
+      "observed": "Amount: $250.00 failed to post",
+      "label": "Amount",
+      "kind": "currency",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "bound-amount-pending",
+      "fn": "match_field",
+      "expected": "250.00",
+      "observed": "Amount: 250.00 USD (pending)",
+      "label": "Amount",
+      "kind": "currency",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "bound-claim-not-found",
+      "fn": "match_field",
+      "expected": "CLM-1",
+      "observed": "Claim: CLM-1 not found",
+      "label": "Claim",
+      "kind": "code",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "bound-claim-void",
+      "fn": "match_field",
+      "expected": "CLM-1",
+      "observed": "Claim: CLM-1 (void)",
+      "label": "Claim",
+      "kind": "code",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "bound-diagnosis-ruled-out",
+      "fn": "match_field",
+      "expected": "E11.9",
+      "observed": "Diagnosis: E11.9 ruled out",
+      "label": "Diagnosis",
+      "kind": "code",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "comparator-less-than",
+      "fn": "match_field",
+      "expected": "5",
+      "observed": "Dose: <5",
+      "label": "Dose",
+      "kind": "number",
+      "verdict": "ambiguous",
+      "note": "a comparator is not the value"
+    },
+    {
+      "id": "comparator-greater-than",
+      "fn": "match_field",
+      "expected": "5",
+      "observed": "Dose: >5",
+      "label": "Dose",
+      "kind": "number",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "comparator-about",
+      "fn": "match_field",
+      "expected": "5",
+      "observed": "Dose: ~5",
+      "label": "Dose",
+      "kind": "number",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "comparator-plus-suffix",
+      "fn": "match_field",
+      "expected": "5",
+      "observed": "Dose: 5+",
+      "label": "Dose",
+      "kind": "number",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "comparator-at-most",
+      "fn": "match_field",
+      "expected": "5",
+      "observed": "Dose: ≤5",
+      "label": "Dose",
+      "kind": "number",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "comparator-at-least",
+      "fn": "match_field",
+      "expected": "5",
+      "observed": "Dose: ≥5",
+      "label": "Dose",
+      "kind": "number",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "trailing-minus",
+      "fn": "match_field",
+      "expected": "250.00",
+      "observed": "Balance: 250.00-",
+      "label": "Balance",
+      "kind": "number",
+      "verdict": "ambiguous",
+      "note": "a trailing sign makes it negative"
+    },
+    {
+      "id": "credit-suffix",
+      "fn": "match_field",
+      "expected": "250.00",
+      "observed": "Balance: 250.00 CR",
+      "label": "Balance",
+      "kind": "number",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "debit-suffix",
+      "fn": "match_field",
+      "expected": "250.00",
+      "observed": "Balance: 250.00 DR",
+      "label": "Balance",
+      "kind": "number",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "name-aside-another-patient",
+      "fn": "match_field",
+      "expected": "Jane Sample",
+      "observed": "Name: Jane Sample (not this patient)",
+      "label": "Name",
+      "kind": "name",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "label-after-previous",
+      "fn": "match_field",
+      "expected": "MRN-104",
+      "observed": "Previous Patient ID: MRN-104",
+      "label": "Patient ID",
+      "kind": "code",
+      "verdict": "ambiguous",
+      "note": "a word before the label names another field"
+    },
+    {
+      "id": "label-after-former",
+      "fn": "match_field",
+      "expected": "Jane Sample",
+      "observed": "Former Name: Jane Sample",
+      "label": "Name",
+      "kind": "name",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "label-after-previous-name",
+      "fn": "match_field",
+      "expected": "Smith",
+      "observed": "Previous Name: Smith",
+      "label": "Name",
+      "kind": "name",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "label-after-error",
+      "fn": "match_field",
+      "expected": "CLM-1234",
+      "observed": "Error: Claim ID: CLM-1234",
+      "label": "Claim ID",
+      "kind": "code",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "label-after-error-dash",
+      "fn": "match_field",
+      "expected": "CLM-1234",
+      "observed": "Error - Claim ID: CLM-1234",
+      "label": "Claim ID",
+      "kind": "code",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "bound-dose-with-unit",
+      "fn": "match_field",
+      "expected": "5",
+      "observed": "Dose: 5 mg",
+      "label": "Dose",
+      "kind": "number",
+      "verdict": "match",
+      "note": ""
+    },
+    {
+      "id": "bound-dose-with-compound-unit",
+      "fn": "match_field",
+      "expected": "5",
+      "observed": "Glucose: 5 mmol/L",
+      "label": "Glucose",
+      "kind": "number",
+      "verdict": "match",
+      "note": ""
+    },
+    {
+      "id": "label-after-another-field",
+      "fn": "match_field",
+      "expected": "1990-01-01",
+      "observed": "Patient: John Smith DOB: 1990-01-01",
+      "label": "DOB",
+      "kind": "date",
+      "verdict": "match",
+      "note": "a label after a whole earlier field binds"
+    },
+    {
+      "id": "label-after-bullet",
+      "fn": "match_field",
+      "expected": "CLM-1234",
+      "observed": "- Claim ID: CLM-1234",
+      "label": "Claim ID",
+      "kind": "code",
+      "verdict": "match",
+      "note": ""
+    },
+    {
+      "id": "json-second-key",
+      "fn": "match_field",
+      "expected": "B2",
+      "observed": "{\"id\": \"A1\", \"code\": \"B2\"}",
+      "label": "code",
+      "kind": "code",
+      "verdict": "match",
+      "note": ""
+    },
+    {
+      "id": "icd-code-without-dot",
+      "fn": "match_field",
+      "expected": "E119",
+      "observed": "Diagnosis: E11.9",
+      "label": "Diagnosis",
+      "kind": "code",
+      "verdict": "match",
+      "note": "deliberate: separators are ignored when one side has none (ICD-10 is written with or without the dot)"
+    },
+    {
+      "id": "code-without-separator",
+      "fn": "match_field",
+      "expected": "AB12",
+      "observed": "Code: A-B12",
+      "label": "Code",
+      "kind": "code",
+      "verdict": "match",
+      "note": "deliberate, as above"
     },
     {
       "id": "confirm-dialog-question",
@@ -702,6 +992,105 @@
       "phrase": "saved",
       "verdict": "match",
       "note": "a Save button is not a control label for this check"
+    },
+    {
+      "id": "negation-line-below",
+      "fn": "phrase_affirmed",
+      "before": "Edit note",
+      "after": "Saved\nError: record locked",
+      "phrase": "Saved",
+      "verdict": "ambiguous",
+      "note": "a failure on the line below"
+    },
+    {
+      "id": "negation-two-lines-above",
+      "fn": "phrase_affirmed",
+      "before": "Edit note",
+      "after": "Not\n\nSaved",
+      "phrase": "Saved",
+      "verdict": "ambiguous",
+      "note": "a failure on a new line of the second frame"
+    },
+    {
+      "id": "nothing-saved",
+      "fn": "phrase_affirmed",
+      "before": "Edit note",
+      "after": "Nothing saved",
+      "phrase": "saved",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "none-saved",
+      "fn": "phrase_affirmed",
+      "before": "Edit note",
+      "after": "None saved",
+      "phrase": "saved",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "saved-zero-of-three",
+      "fn": "phrase_affirmed",
+      "before": "Edit note",
+      "after": "Saved 0 of 3",
+      "phrase": "Saved",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "saved-zero-records",
+      "fn": "phrase_affirmed",
+      "before": "Edit note",
+      "after": "SAVED: 0 records",
+      "phrase": "saved",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "saved-then-rolled-back",
+      "fn": "phrase_affirmed",
+      "before": "Edit note",
+      "after": "Saved — rolled back",
+      "phrase": "Saved",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "saved-then-reverted",
+      "fn": "phrase_affirmed",
+      "before": "Edit note",
+      "after": "Saved. Reverted.",
+      "phrase": "Saved",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "saved-as-draft",
+      "fn": "phrase_affirmed",
+      "before": "Edit note",
+      "after": "Saved as draft",
+      "phrase": "Saved",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "saved-by-another-user",
+      "fn": "phrase_affirmed",
+      "before": "Edit note",
+      "after": "Note saved by another user",
+      "phrase": "saved",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "saved-with-claim-number",
+      "fn": "phrase_affirmed",
+      "before": "Edit claim",
+      "after": "Claim No.: CLM-1\nChanges saved",
+      "phrase": "saved",
+      "verdict": "match",
+      "note": "No. meaning number is not a negation"
     }
   ]
 }

@@ -91,7 +91,7 @@ def test_full_coverage_verifies_with_normalised_free_text():
     obs = compile_obligations_from_spec(PROMPT)
     text = (
         "Reference: REF-2024-0017\nMRN: MRN-889123\nCPT: 99213 | HCPCS: J1745\n"
-        "Diagnosis: e11.9\nService date: 2025-03-04\nSubmitted: 03/05/2025\n"
+        "Diagnosis: e11.9\nService date: 2025-03-04\nEncounter date: 03/05/2025\n"
         "Cost: $1,250.00\nNote: Failed Conservative Therapy"
     )
     r = diff_readback_against_obligations(obs, text)
@@ -136,6 +136,7 @@ def test_values_only_found_in_page_text_are_not_verified():
         ("File CLM-1234.", None, "Previous claim: CLM-1234"),
         ("Open MRN-104.", None, "Worklist: MRN-104 Jane Doe"),
         ("Code E11.9.", None, "Diagnosis: E11.9 I10"),
+        ("Open MRN-104.", None, "Chart\nMRN: MRN-104 (Jane Doe)"),
     ],
 )
 def test_loose_matches_never_verify(spec, fields, readback):
@@ -152,7 +153,10 @@ def test_loose_matches_never_verify(spec, fields, readback):
         ("Charge $250.", None, "Charge: $250.00"),
         ("Visit on 2026-11-29.", None, "Visit: Nov 29, 2026"),
         ("", {"patient": "John Smith"}, "Patient: John Smith\nDOB: 1990-01-01"),
-        ("Open MRN-104.", None, "Chart\nMRN: MRN-104 (Jane Doe)"),
+        ("Open MRN-104.", None, "Chart\nMRN: MRN-104"),
+        ("Open MRN-104.", None, "Medical Record Number: MRN-104"),
+        ("File CLM-1234.", None, "Claim No.: CLM-1234"),
+        ("Charge $250.00.", None, "Total charge: $250.00"),
         ("", {"dose": "5"}, "Dose: 5 mg"),
         ("", {"patient_name": "Jane Roe"}, "Patient name: Jane Roe"),
     ],
@@ -344,3 +348,47 @@ def test_completeness_pass_and_exception_and_toast():
         completeness_auditor=lambda c, r: called.append(1) or {"complete": True},
     )
     assert not toast.all_verified and not called
+
+
+@pytest.mark.parametrize(
+    "spec, readback",
+    [
+        # Failure context before the label, on the same line.
+        ("File CLM-1234.", "Error: Claim ID: CLM-1234 already exists"),
+        ("File CLM-1234.", "Error - Claim ID: CLM-1234"),
+        # Failure words after the value.
+        ("File CLM-1234.", "Claim ID: CLM-1234 not found"),
+        ("File CLM-1234.", "Claim ID: CLM-1234 rejected by payer"),
+        ("Charge $250.00.", "Charge: $250.00 failed"),
+        ("Charge $250.00.", "Copay: $250.00 not posted"),
+        # Page labels that don't name the obligation.
+        ("Charge $250.00.", "Unable to post: $250.00"),
+        ("File CLM-1234.", "Warning: CLM-1234"),
+        ("File CLM-1234.", "Filter: CLM-1234"),
+        ("File CLM-1234.", "Find: CLM-1234"),
+        ("File CLM-1234.", "Expected: CLM-1234"),
+        ("File CLM-1234.", "Task: CLM-1234"),
+        ("File CLM-1234.", "Prev claim: CLM-1234"),
+        ("File CLM-1234.", "Earlier claim: CLM-1234"),
+        ("File CLM-1234.", "Superseded by: CLM-1234"),
+        ("Code E11.9.", "Excluded: E11.9"),
+        ("File CLM-1234.", "Locked: CLM-1234"),
+        ("File CLM-1234.", "Undo: CLM-1234"),
+        ("Visit on 2026-11-29.", "Due: 2026-11-29"),
+        ("Visit on 2026-11-29.", "Today: 2026-11-29"),
+        ("Charge $250.00.", "Balance due: $250.00"),
+        ("Charge $250.00.", "Requested: $250.00"),
+        ("Charge $250.00.", "Copay: $250.00"),
+        # Context inside the bound value.
+        ("Charge $250.00.", "Charge: $250.00 (pending)"),
+        ("File CLM-1234.", "Claim ID: CLM-1234 (void)"),
+        ("Code E11.9.", "Diagnosis: E11.9 ruled out"),
+        ("Visit on 2026-11-29.", "Visit date: 2026-11-29 (if confirmed)"),
+    ],
+)
+def test_page_labels_must_name_the_obligation_and_carry_no_failure(spec, readback):
+    obs = compile_obligations_from_spec(spec)
+    assert obs
+    r = diff_readback_against_obligations(obs, readback)
+    assert not r.all_verified
+    assert all(o.status is not ObligationStatus.VERIFIED for o in obs)

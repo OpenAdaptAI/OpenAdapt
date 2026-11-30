@@ -15,19 +15,28 @@ Rules for :func:`match_field`:
 
 1. A value bound to its label (``Dose: 5 mg``) is tried before the whole
    text. When the label is present, its bound value decides, and a second,
-   different value for the same label is ``AMBIGUOUS``.
-2. Without a label binding, ``MATCH`` needs the whole text to equal the value
+   different value for the same label is ``AMBIGUOUS``. A label binds only at
+   the start of a field: at the start of a line, after ``|``, ``;``, a tab or
+   two spaces, or after another field's value. A word before it in the same
+   field (``Previous Patient ID:``, ``Error: Claim ID:``) means the field
+   names something else, so the label doesn't bind there.
+2. The bound value must be the value and nothing more, except unit words
+   after a number (``5 mg``, ``250.00 USD``). Anything else in it is
+   ``AMBIGUOUS``: a status (``CLM-1 not found``, ``(void)``), a comparator
+   (``<5``, ``5+``), a trailing sign or ``CR``/``DR``, or an aside
+   (``Jane Sample (not this patient)``).
+3. Without a label binding, ``MATCH`` needs the whole text to equal the value
    under its kind. A value found inside longer text, as whole tokens, is
    ``AMBIGUOUS``. A value found only inside a longer token is ``MISMATCH``.
-3. A token boundary excludes joining punctuation: ``-``, ``,``, ``.``, ``/``
+4. A token boundary excludes joining punctuation: ``-``, ``,``, ``.``, ``/``
    or ``@`` with a letter or digit on the far side, and ``:`` between digits.
    So ``2026-11`` is not in ``2026-11-29`` and ``John Smith`` is not in
    ``John Smith-Jones``.
-4. Numbers compare as whole numeric tokens, with sign, currency and thousands
+5. Numbers compare as whole numeric tokens, with sign, currency and thousands
    separators, by value. ``250`` never matches ``1,250.00`` and ``5`` never
    matches ``50 mg``. A value with a leading zero (``007``) is an identifier
    and compares as written.
-5. Names and text compare as whole tokens, ignoring case and runs of spaces.
+6. Names and text compare as whole tokens, ignoring case and runs of spaces.
 
 Kinds (``kind=``): ``text``, ``name``, ``code`` (case, spaces, ``-``, ``.``
 and ``/`` ignored, but separators must line up when both sides have them),
@@ -38,9 +47,11 @@ conservatively with :func:`infer_kind`.
 ``Signed`` across two frames. The phrase must be absent before and present
 after, as whole tokens. A question mark, a modal, future or conditional form
 (``should``, ``will``, ``must``, ``can``, ``to be``, ``are you sure``, ``if``,
-``once``), a negation or failure word (``Not`` on the line above ``Saved``,
-``Error``), or a control label (``Confirm``, ``Cancel``, ``OK``, ``Sign``)
-next to the phrase makes it ``AMBIGUOUS``.
+``once``) or a negation or failure word (``Not``, ``Error``, ``rolled
+back``, ``draft``, ``0 records``) on the phrase's line or the lines next to
+it, a negation or failure word on any line that is new since the first
+frame, or a control label (``Confirm``, ``Cancel``, ``OK``, ``Sign``) next to
+the phrase makes it ``AMBIGUOUS``.
 
 The canonical copy is ``openadapt_types/evidence.py`` in the openadapt-types
 package. The launcher (``openadapt/_evidence.py``) and the kernel
@@ -65,6 +76,7 @@ __all__ = [
     "FieldEvidence",
     "Verdict",
     "evaluate_field",
+    "has_negation_or_modal",
     "infer_kind",
     "match_field",
     "occurrences",
@@ -384,7 +396,11 @@ def _numeric_tokens(text: str) -> list[str]:
     """Every whole numeric token in ``text``: ``50`` in ``50 mg``, but not
     ``250`` in ``1,250.00`` or ``11`` in ``2026-11-29``."""
 
-    out: list[str] = []
+    return [token for token, _, _ in _numeric_spans(text)]
+
+
+def _numeric_spans(text: str) -> list[tuple[str, int, int]]:
+    out: list[tuple[str, int, int]] = []
     for m in _NUMERIC_TOKEN.finditer(text):
         token, start, end = m.group(), m.start(), m.end()
         if (
@@ -399,7 +415,7 @@ def _numeric_tokens(text: str) -> list[str]:
             and _right_ok(text, end)
             and _amount(token) is not None
         ):
-            out.append(token)
+            out.append((token, start, end))
     return out
 
 
@@ -458,12 +474,40 @@ def _label_pattern(label: str) -> Optional[re.Pattern[str]]:
     )
 
 
+#: A field that ends before the label: a separator and a value, then a
+#: space or a comma (``Patient: John Smith DOB:``, ``"id": "A1", "code":``).
+_PRIOR_FIELD = re.compile(r"[:=#][ \t]*[^\s:=#][^\n]*[\s,][\"'{\[(]*$")
+
+
+def _field_start(text: str, start: int) -> bool:
+    """Whether a label at ``start`` begins a field.
+
+    The text between the last hard separator (a line break, ``|``, ``;``, a
+    tab or two spaces) and the label must hold no word, or end with a whole
+    earlier field. ``Previous Patient ID:`` and ``Error: Claim ID:`` name
+    another field.
+    """
+
+    seg_start = max(text.rfind(c, 0, start) for c in "\n\r|;\t") + 1
+    gap = text.rfind("  ", seg_start, start)
+    if gap >= 0:
+        seg_start = gap + 2
+    segment = text[seg_start:start]
+    if not re.search(r"[^\W_]", segment):
+        return True
+    return bool(_PRIOR_FIELD.search(segment)) and not _NEGATION.search(
+        _abbreviations(segment)
+    )
+
+
 def _bound_values(text: str, label: str) -> list[str]:
     pattern = _label_pattern(label)
     if pattern is None or not text:
         return []
     values: list[str] = []
     for m in pattern.finditer(text):
+        if not _field_start(text, m.start()):
+            continue
         if "\n" in m.group():
             # The label alone on its line, the value on the next one.
             line_start = text.rfind("\n", 0, m.start()) + 1
@@ -480,32 +524,65 @@ def _bound_values(text: str, label: str) -> list[str]:
     return values
 
 
+#: Words that may follow a number in its field: units of measure, count and
+#: time, and currency codes. Nothing else may share the field with the value.
+_UNITS = frozenset(
+    {
+        "mg", "mcg", "ug", "µg", "g", "kg", "lb", "lbs", "oz", "ml", "l", "dl",
+        "cc", "u", "iu", "unit", "units", "mmol", "meq", "%", "tab", "tabs",
+        "tablet", "tablets", "cap", "caps", "capsule", "capsules", "dose",
+        "doses", "puff", "puffs", "drop", "drops", "h", "hr", "hrs", "hour",
+        "hours", "min", "mins", "minute", "minutes", "d", "day", "days", "wk",
+        "week", "weeks", "mo", "month", "months", "yr", "yrs", "year", "years",
+        "mm", "cm", "m", "km", "in", "ft", "m2", "mmhg", "bpm", "ea", "each",
+        "usd", "cad", "eur", "gbp",
+    }
+)  # fmt: skip
+
+
+def _units_only(rest: str) -> bool:
+    """Whether ``rest`` holds only unit words (``mg``, ``mg/dL``, ``USD``)."""
+
+    rest = rest.strip()
+    if rest.endswith("."):
+        rest = rest[:-1]
+    return all(
+        part in _UNITS for tok in rest.lower().split() for part in tok.split("/")
+    )
+
+
 def _compare_bound(bound: str, expected: str, kind: _Resolved) -> Verdict:
+    """One bound value against ``expected``: the value and nothing more,
+    except unit words after a number."""
+
     if kind in ("number", "currency"):
-        numbers = _numeric_tokens(bound)
+        numbers = _numeric_spans(bound)
         if not numbers:
             return Verdict.MISMATCH
-        verdicts = [_same_number(tok, expected, kind) for tok in numbers]
-        if len(numbers) == 1:
-            return verdicts[0]
-        return Verdict.AMBIGUOUS if Verdict.MATCH in verdicts else Verdict.MISMATCH
+        verdicts = [_same_number(tok, expected, kind) for tok, _, _ in numbers]
+        if len(numbers) > 1:
+            return Verdict.AMBIGUOUS if Verdict.MATCH in verdicts else Verdict.MISMATCH
+        _, start, end = numbers[0]
+        if verdicts[0] is Verdict.MATCH and not _units_only(
+            bound[:start] + " " + bound[end:]
+        ):
+            # "5 mg was not saved", "<5", "250.00 CR", "250.00-".
+            return Verdict.AMBIGUOUS
+        return verdicts[0]
     whole = _compare_whole(bound, expected, kind)
     if whole is not Verdict.MISMATCH:
         return whole
     if kind == "code" and len(expected.split()) == 1:
-        # "MRN: MRN-104 (Jane Doe)": the code, then words. Another token with
-        # a digit ("Diagnosis: E11.9 I10") is a second code in the field.
+        # "CLM-1." is the code; "CLM-1 not found" or "MRN-104 (Jane Doe)" is
+        # the code and something else in the field.
         first, *rest = bound.split()
         verdict = _compare_whole(first.strip(".,:;!?()[]{}\"'"), expected, kind)
-        if verdict is Verdict.MATCH and any(c.isdigit() for c in "".join(rest)):
+        if verdict is Verdict.MATCH and rest:
             return Verdict.AMBIGUOUS
-        return verdict
-    if kind in ("text", "name"):
-        # "John Smith (MRN 104)": the value, then an aside in brackets.
-        want = _text(expected)
-        seen = _text(bound)
-        if seen.startswith(want + " (") or seen.startswith(want + " ["):
-            return Verdict.MATCH
+        if verdict is Verdict.MATCH:
+            return verdict
+    if _token_count(expected, bound, kind):
+        return Verdict.AMBIGUOUS  # "Jane Sample (not this patient)"
     return Verdict.MISMATCH
 
 
@@ -533,13 +610,15 @@ def evaluate_field(
     if label is not None and label.strip():
         bound = _bound_values(observed, label)
         if bound:
-            verdicts = [_compare_bound(b, expected, resolved) for b in bound]
-            if all(v is Verdict.MATCH for v in verdicts):
+            verdicts = {_compare_bound(b, expected, resolved) for b in bound}
+            if verdicts == {Verdict.MATCH}:
                 verdict = Verdict.MATCH
             elif len({_text(b) for b in bound}) > 1:
                 verdict = Verdict.AMBIGUOUS  # one label, two values
+            elif Verdict.AMBIGUOUS in verdicts:
+                verdict = Verdict.AMBIGUOUS
             else:
-                verdict = verdicts[0]
+                verdict = Verdict.MISMATCH
             return FieldEvidence(verdict, "label", resolved, tuple(bound))
     whole = _compare_whole(observed, expected, resolved)
     if whole is not Verdict.MISMATCH:
@@ -564,16 +643,36 @@ def match_field(
 #: A question, a modal or future form, a condition, or a request: the phrase
 #: is asked about, required or expected, not stated as done.
 _MODAL = re.compile(
-    r"\?|\b(?:should|will|would|shall|must|can|could|may|might|need|needs|"
+    r"\?|\b(?:should|will|would|shall|must|can|could|may(?!\s+\d)|might|need|needs|"
     r"needed|to be|are you sure|going to|about to|ready to|pending|awaiting|"
     r"waiting|required|requires|please|if|once|when|unless|until)\b",
     re.IGNORECASE,
 )
 _NEGATION = re.compile(
-    r"\b(?:not|no|never|cannot|unable|failed|failure|without|error|missing|"
-    r"invalid)\b|n't\b",
+    r"\b(?:not|no|never|none|nothing|cannot|unable|fail|fails|failed|failure|"
+    r"without|error|errors|missing|invalid|rejected|denied|declined|void|"
+    r"voided|cancelled|canceled|reverted|rolled back|undone|discarded|aborted|"
+    r"draft|by another)\b|n't\b|\b0\s+(?:of|records?|items?|rows?|changes?)\b",
     re.IGNORECASE,
 )
+#: ``No.`` / ``No:`` / ``No #`` as the abbreviation of number, not a negation.
+_NUMBER_ABBREVIATION = re.compile(r"\bno\b\.?(?=\s*[:#=.]|\.)", re.IGNORECASE)
+
+
+def _abbreviations(text: str) -> str:
+    return _NUMBER_ABBREVIATION.sub("number", text)
+
+
+def has_negation_or_modal(text: str) -> bool:
+    """Whether ``text`` holds a negation or failure word (``not``, ``Error``,
+    ``rejected``, ``void``), or a question, modal, future or conditional form
+    (``?``, ``will``, ``pending``, ``if``). ``No.`` meaning number doesn't
+    count."""
+
+    cleaned = _abbreviations(str(text or ""))
+    return bool(_NEGATION.search(cleaned) or _MODAL.search(cleaned))
+
+
 _CONTROL = re.compile(r"\b(?:confirm|cancel|ok|sign|yes)\b", re.IGNORECASE)
 
 
@@ -600,9 +699,11 @@ def phrase_affirmed(before_text: str, after_text: str, phrase: str) -> Verdict:
 
     ``MATCH`` only when the phrase is absent from ``before_text``, present in
     ``after_text`` as whole tokens, and every appearance is a statement: no
-    question mark, modal or future form, or negation on its line or the line
-    above, and no control label (``Confirm``, ``Cancel``, ``OK``, ``Sign``,
-    ``Yes``) on its line or the lines next to it.
+    question mark, modal or future form, or negation on its line or the lines
+    next to it, no control label (``Confirm``, ``Cancel``, ``OK``, ``Sign``,
+    ``Yes``) on those lines, and no negation or failure word on any line of
+    ``after_text`` that isn't in ``before_text`` (``Saved`` then ``Error:
+    record locked``).
     """
 
     before = str(before_text or "")
@@ -619,10 +720,11 @@ def phrase_affirmed(before_text: str, after_text: str, phrase: str) -> Verdict:
         same_line = after[line_start:start] + " " + after[end:line_end]
         above = _neighbour(after, line_start, line_end, up=True)
         below = _neighbour(after, line_start, line_end, up=False)
-        for context in (same_line, above):
-            if _MODAL.search(context) or _NEGATION.search(context):
-                return Verdict.AMBIGUOUS
         for context in (same_line, above, below):
-            if _CONTROL.search(context):
+            if has_negation_or_modal(context) or _CONTROL.search(context):
                 return Verdict.AMBIGUOUS
+    old_lines = {_text(line) for line in before.splitlines()}
+    for line in after.splitlines():
+        if _text(line) not in old_lines and _NEGATION.search(_abbreviations(line)):
+            return Verdict.AMBIGUOUS  # a failure shown with the phrase
     return Verdict.MATCH

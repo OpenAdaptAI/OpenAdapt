@@ -2,7 +2,10 @@
 
 `openadapt_types.evidence` decides whether text on a screen or page proves a
 value or a commit. Only a `MATCH` verdict may pass. A value found inside
-longer text is `AMBIGUOUS`, never proof. The rules are in the module
+longer text is `AMBIGUOUS`, never proof. So is a bound value with anything
+but unit words beside it (`CLM-1 not found`, `<5`, `250.00 CR`), and a label
+with a word before it in its field (`Previous Patient ID:`, `Error: Claim
+ID:`) doesn't bind. The rules are in the module
 docstring. `packages/types/tests/evidence_corpus.json` pins the verdicts on
 adversarial cases and true positives.
 
@@ -26,9 +29,9 @@ To change the matcher, edit the canonical file and copy it over the other two.
 
 | Caller | Change |
 | --- | --- |
-| `openadapt/transducer_obligations.py:155` `_value_in_text`, used by `diff_readback_against_obligations` (line 373) and `evaluate_readback_with_completeness` | Read-back now needs `MATCH`. The value must be bound to the obligation's label or be the whole read-back. An obligation whose label came from the prompt (`date`, `CPT code`, an ID's own prefix) must be the whole value of some `Label: value` field on the page, and that label must not refuse it. A label with words such as `Error`, `Not`, `Missing`, `Required`, `Previous` or `Worklist` refuses it. An ID whose only label is its prefix (`CLM`) must be the value of the one field on the page that holds an ID with that prefix. With two such fields, as on a worklist, it isn't verified. A sentence or toast read-back such as `Saved CLM-3 and REF-20.` reports a claimed save, not the saved record, and no longer verifies. This page-label rule is looser than a binding to the field's own label: `Copay: $250.00` verifies an amount obligation of `$250.00`. `mark_drafted_from_action` only locates values, now on whole tokens. |
+| `openadapt/transducer_obligations.py` `_value_in_text`, used by `diff_readback_against_obligations` and `evaluate_readback_with_completeness` | Read-back now needs `MATCH`. The value must be bound to the obligation's label or be the whole read-back. An obligation whose label came from the prompt (`date`, `CPT code`, an ID's own prefix) must be the whole value of a `Label: value` field on the page, and three things must hold. Every word of that page label must name the obligation's kind (`Charge`, `Total`, `Amount` for an amount; `Visit date`, `Date of service` for a date; `Diagnosis`, `ICD-10 code` for a diagnosis), or, for an ID, name its prefix (`Claim ID` or `Claim No.` for `CLM-…`, `Medical Record Number` for `MRN-…`). The label's line must hold no negation, failure or modal word (`Error`, `not found`, `Unable`, `pending`, `if`). And an ID whose only label is its prefix must be the value of the one field on the page that holds an ID with that prefix; with two such fields, as on a worklist, it isn't verified. So `Copay:`, `Balance due:`, `Requested:`, `Filter:`, `Expected:`, `Due:`, `Today:`, `Prev claim:` and `Superseded by:` don't verify. The label list is small on purpose: a true label it doesn't list (`Supporting reference`, `Submitted`) leaves the value unverified, not verified. A sentence or toast read-back such as `Saved CLM-3 and REF-20.` reports a claimed save, not the saved record, and no longer verifies. `mark_drafted_from_action` only locates values, now on whole tokens. |
 | `openadapt/transducer_form_batch.py:257` `_rule_satisfied` | SOP tokens match whole tokens, so `signed` no longer matches `unsigned`. |
-| `packages/kernel/src/openadapt_kernel/oracles.py:172` `token_boundary_check`, used by `verify_sqlite_ro`, `verify_pdf_readback`, `verify_cross_tab_dom` and `nondom_adapter` | A value is cited only on `MATCH`. It must equal a structured binding (DOM field, table row, SQLite column), be bound to its key or an alias in the text, or be the whole text. Of the DOM bindings, only those that name the key best count. A select's option text is a separate candidate, not glued to its value. |
+| `packages/kernel/src/openadapt_kernel/oracles.py` `token_boundary_check`, used by `verify_sqlite_ro`, `verify_pdf_readback`, `verify_cross_tab_dom` and `nondom_adapter` | A value is cited only on `MATCH`. It must equal a structured binding (DOM field, table row, SQLite column), be bound to its key or an alias in the text, or be the whole text. Of the DOM bindings, only those that name the key best count, and a binding key names the key only when it starts with the key's words: `Previous Member ID` is not `member_id`. An input's name, id, test id and label are scored apart. A select's option text is a separate candidate, not glued to its value. |
 
 ## Flow's `compare_value`
 
@@ -37,16 +40,21 @@ To change the matcher, edit the canonical file and copy it over the other two.
 fails when Flow passes a case the shared module refuses, unless the case is
 listed there.
 
-- **Flow is looser on one case.** `two-numbers-in-one-field`: for a value of
-  three characters or fewer, `compare_label_bound_value`
-  (`readback_values.py:346`) compares only the first token of the bound
-  value, so `Dose: 5 mg then 10 mg` passes `5`. This needs a Flow follow-up.
-- **Flow is stricter on eight cases.** Its label extraction stops at the
-  first comma (`Total: $1,250.00`, `DOB: Nov 29, 2026`) and runs to the end
-  of the line (`Patient: John Smith DOB: …`). Its number kind needs a plain
-  number (`(250.00)`). It compares a longer code against the whole bound
-  value (`MRN: MRN-104 (Jane Doe)`). And it calls an ambiguous date
-  ambiguous even when both strings are identical. These are false refusals,
+- **Flow is looser on seven cases.**
+  - For a value of three characters or fewer, `compare_label_bound_value`
+    (`readback_values.py`) compares only the first token of the bound value.
+    So `Dose: 5 mg then 10 mg`, `Dose: 5 mg was not saved` and `Dose: 5 mg
+    (rejected)` pass `5`.
+  - Flow's label extraction binds a label after a modifier word:
+    `Previous Patient ID:`, `Former Name:`, `Previous Name:`, `Error: Claim
+    ID:` and `Error - Claim ID:`.
+
+  These need a Flow follow-up.
+- **Flow is stricter on seven cases.** Its label extraction stops at the
+  first comma (`Total: $1,250.00`, `DOB: Nov 29, 2026`), runs to the end of
+  the line (`Patient: John Smith DOB: …`), and doesn't read a quoted JSON
+  key. Its number kind needs a plain number (`(250.00)`). And it calls an
+  ambiguous date ambiguous even when both strings are identical. These are false refusals,
   not false passes. The test lists each one.
 
 ## Not migrated yet
@@ -61,36 +69,44 @@ into a failure. Delete the marker then.
 ### `packages/flow/openadapt_flow/guard.py:187` `check_identity`
 
 A pre-write identity gate. It searches the whole screen with a `\w` boundary,
-so `-`, `,`, `.` and `/` end a token. It verifies 21 of the 32 field refusal
+so `-`, `,`, `.` and `/` end a token. It verifies 45 of the 56 field refusal
 cases.
 
-The field-bound identity guard change (branch `claude/gallant-williams-db2f9a`,
-no PR yet) refuses 15 of them:
+The field-bound identity guard change (PR #2786, measured at `bf5176107`)
+refuses 21 of them: the larger-total, partial-date, hyphenated-name,
+worklist, negative-number, two-values, time, email and
+label-bound-to-another-value cases, `name-with-suffix-word`, and the
+`<`, `>`, `~`, `≤` and `≥` comparators.
 
-- `amount-inside-larger-total`, `amount-inside-larger-total-labelled`
-- `partial-date`, `partial-date-on-page`
-- `name-with-hyphenated-suffix`, `name-with-hyphenated-suffix-unlabelled`
-- `mrn-on-worklist-with-other-mrn`, `mrn-on-worklist-unlabelled`
-- `negative-balance`, `accounting-negative`
-- `one-label-two-values`, `one-label-two-names`
-- `hour-of-a-time`, `local-part-of-email`, `label-bound-to-another-value`
+It still verifies the other 24, which have no fix yet:
 
-That branch still verifies the other 6, which have no fix yet:
-
-- `code-then-second-code`, `mrn-then-second-mrn`, `two-numbers-in-one-field`
-- `name-inside-page-text`, `name-with-suffix-word`, `short-code-in-prose`
+- Words beside the value in its field: `bound-dose-not-saved`,
+  `bound-dose-rejected`, `bound-amount-failed`, `bound-amount-pending`,
+  `bound-claim-not-found`, `bound-claim-void`, `bound-diagnosis-ruled-out`,
+  `labelled-code-first-token`, `labelled-name-with-aside`,
+  `name-aside-another-patient`
+- Signs and suffixes: `comparator-plus-suffix`, `trailing-minus`,
+  `credit-suffix`, `debit-suffix`
+- A label after a modifier word: `label-after-previous`,
+  `label-after-former`, `label-after-previous-name`, `label-after-error`,
+  `label-after-error-dash`
+- `code-then-second-code`, `mrn-then-second-mrn`, `two-numbers-in-one-field`,
+  `name-inside-page-text`, `short-code-in-prose`
 
 ### `packages/flow/openadapt_flow/runtime/worklist_copilot.py:1010` `_contains_affirmed_phrase`
 
 Used by `make_pixel_commit_observer` (line 1026). It checks only for negating
 words in the two tokens before the phrase. Questions, modal, future and
 conditional forms, control labels, and text already on the draft frame all
-pass. It affirms 10 of the 17 phrase refusal cases:
+pass. It affirms 19 of the 27 phrase refusal cases:
 
 - `confirm-dialog-question`, `future-tense`, `to-be-signed`
 - `must-be-signed`, `can-be-signed`, `conditional-if`, `conditional-once`
 - `toast-with-ok-button`, `menu-item-in-both-frames`
 - `previous-signature-in-both-frames`
+- `negation-line-below`, `nothing-saved`, `none-saved`, `saved-zero-of-three`,
+  `saved-zero-records`, `saved-then-rolled-back`, `saved-then-reverted`,
+  `saved-as-draft`, `saved-by-another-user`
 
 There is no fix yet. PR #2778 changes the pixel observer so it reads only new
 text in the changed region, which addresses the cases where the phrase was
@@ -104,7 +120,7 @@ the tests don't cover it.
 
 It accepts any non-empty status string that isn't on its denylist, so `Not
 saved`, `Saving...` and `Note will be signed by Dr A` all verify. It verifies
-all 17 phrase refusal cases.
+all 27 phrase refusal cases.
 
 There is no fix yet. PR #2776 edits this file but leaves this check as it is.
 
@@ -113,6 +129,6 @@ There is no fix yet. PR #2776 edits this file but leaves this check as it is.
 These need a browser or OCR, or they aren't proof checks. They're listed so
 nobody counts them as migrated.
 
-- **`packages/flow/openadapt_flow/runtime/replay/confirming.py:1246` `_dom_text_visible`.** It calls `backends/playwright_backend.py:5689` `visible_text_present`, which removes everything but letters and digits and then does a substring test on one element's `innerText`. So `250` is found in `$1,250.00` and `John Smith` in `John Smith-Jones`. This needs a headless browser to test. No PR yet. `confirming.py` is also being changed in PR #2756.
+- **`packages/flow/openadapt_flow/runtime/replay/confirming.py:1453` `_dom_text_visible`.** It calls `backends/playwright_backend.py:5689` `visible_text_present`, which removes everything but letters and digits and then does a substring test on one element's `innerText`. So `250` is found in `$1,250.00` and `John Smith` in `John Smith-Jones`. This needs a headless browser to test. No PR yet.
 - **`packages/flow/openadapt_flow/runtime/program_predicates.py:269` `evaluate_program_predicate`.** Its `text_present` predicate uses the vision tier's fuzzy OCR match (80% contiguous). No PR yet.
-- **`openadapt/simplex_transducer.py:785` `_normalize_anchor_for_match`.** Used as a plain substring test at lines 2285, 2758 and 2823, for task scope and leak checks rather than for proof of a write. 26 of the 32 field refusal cases count as present there. It is left for PR #2776's area.
+- **`openadapt/simplex_transducer.py:785` `_normalize_anchor_for_match`.** Used as a plain substring test at lines 2285, 2758 and 2823, for task scope and leak checks rather than for proof of a write. 50 of the 56 field refusal cases count as present there. It is left for PR #2776's area.

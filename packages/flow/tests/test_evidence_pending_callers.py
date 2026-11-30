@@ -36,19 +36,23 @@ REFUSED_PHRASES = [
 
 GUARD_REASON = (
     "guard.check_identity ends a token at - , . / and finds values anywhere on "
-    "the screen; fixed by the field-bound identity guard change "
-    "(branch claude/gallant-williams-db2f9a, no PR yet)"
+    "the screen; fixed by the field-bound identity guard change (PR #2786)"
 )
 GUARD_STILL_LOOSE_REASON = (
-    "guard.check_identity accepts a value found in longer text; the "
-    "field-bound identity guard change (branch claude/gallant-williams-db2f9a) "
-    "still passes this case, so no fix yet"
+    "guard.check_identity accepts a value found in longer text or with words "
+    "around it; the field-bound identity guard change (PR #2786, head "
+    "bf5176107) still passes this case, so no fix yet"
 )
-#: check_identity passes these today; the guard branch refuses them.
+#: check_identity passes these today; PR #2786 refuses them.
 GUARD_FIXED_ON_BRANCH = {
     "accounting-negative",
     "amount-inside-larger-total",
     "amount-inside-larger-total-labelled",
+    "comparator-about",
+    "comparator-at-least",
+    "comparator-at-most",
+    "comparator-greater-than",
+    "comparator-less-than",
     "hour-of-a-time",
     "label-bound-to-another-value",
     "local-part-of-email",
@@ -56,19 +60,38 @@ GUARD_FIXED_ON_BRANCH = {
     "mrn-on-worklist-with-other-mrn",
     "name-with-hyphenated-suffix",
     "name-with-hyphenated-suffix-unlabelled",
+    "name-with-suffix-word",
     "negative-balance",
     "one-label-two-names",
     "one-label-two-values",
     "partial-date",
     "partial-date-on-page",
 }
-#: check_identity passes these today, and the guard branch passes them too.
+#: check_identity passes these today, and PR #2786 passes them too.
 GUARD_STILL_LOOSE = {
+    "bound-amount-failed",
+    "bound-amount-pending",
+    "bound-claim-not-found",
+    "bound-claim-void",
+    "bound-diagnosis-ruled-out",
+    "bound-dose-not-saved",
+    "bound-dose-rejected",
     "code-then-second-code",
+    "comparator-plus-suffix",
+    "credit-suffix",
+    "debit-suffix",
+    "label-after-error",
+    "label-after-error-dash",
+    "label-after-former",
+    "label-after-previous",
+    "label-after-previous-name",
+    "labelled-code-first-token",
+    "labelled-name-with-aside",
     "mrn-then-second-mrn",
+    "name-aside-another-patient",
     "name-inside-page-text",
-    "name-with-suffix-word",
     "short-code-in-prose",
+    "trailing-minus",
     "two-numbers-in-one-field",
 }
 
@@ -86,7 +109,16 @@ WORKLIST_PASSES_TODAY = {
     "future-tense",
     "menu-item-in-both-frames",
     "must-be-signed",
+    "negation-line-below",
+    "none-saved",
+    "nothing-saved",
     "previous-signature-in-both-frames",
+    "saved-as-draft",
+    "saved-by-another-user",
+    "saved-then-reverted",
+    "saved-then-rolled-back",
+    "saved-zero-of-three",
+    "saved-zero-records",
     "to-be-signed",
     "toast-with-ok-button",
 }

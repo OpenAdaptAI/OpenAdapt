@@ -15,7 +15,13 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Iterator
 
-from openadapt._evidence import EvidenceKind, Verdict, evaluate_field, occurrences
+from openadapt._evidence import (
+    EvidenceKind,
+    Verdict,
+    evaluate_field,
+    has_negation_or_modal,
+    occurrences,
+)
 
 __all__ = [
     "CompiledFieldObligation",
@@ -135,27 +141,104 @@ _PAGE_LABEL_RE = re.compile(
 )
 
 
-#: Words that make a page label say the value is not this record's saved
-#: value: an error, a missing or required field, another or earlier record,
-#: or a list of records.
-_REFUSING_LABEL_WORDS = frozenset(
-    {
-        "not", "no", "never", "error", "errors", "failed", "failure", "missing",
-        "invalid", "required", "unsaved", "draft", "pending", "previous", "prior",
-        "former", "old", "original", "last", "other", "worklist", "queue", "list",
-        "search", "recent", "history", "rejected", "denied", "cancelled",
-        "canceled", "void", "voided", "deleted", "removed", "duplicate",
-    }
-)  # fmt: skip
+#: The page-label words that name each prompt kind. A value whose label came
+#: from the prompt verifies on a page field only when every word of that
+#: field's label is here, in the obligation's own label, or (for an ID) names
+#: the ID's prefix. ``Copay:``, ``Balance due:``, ``Filter:``, ``Expected:``,
+#: ``Due:`` and ``Prev claim:`` don't name the obligation.
+_KIND_LABEL_WORDS: dict[str, frozenset[str]] = {
+    "amount": frozenset(
+        {
+            "amount",
+            "charge",
+            "charges",
+            "total",
+            "fee",
+            "fees",
+            "price",
+            "cost",
+            "billed",
+        }
+    ),
+    "date": frozenset({"date", "service", "visit", "encounter", "dos", "of"}),
+    "cpt": frozenset({"cpt", "code", "procedure", "proc", "px"}),
+    "hcpcs": frozenset({"hcpcs", "code", "procedure", "proc", "px", "supply"}),
+    "icd10": frozenset({"icd", "code", "diagnosis", "diag", "dx"}),
+    "identifier": frozenset({"id", "number", "num", "ref", "reference", "record"}),
+    "phrase": frozenset(
+        {
+            "note",
+            "notes",
+            "comment",
+            "comments",
+            "text",
+            "description",
+            "reason",
+            "narrative",
+            "summary",
+            "remark",
+            "remarks",
+            "memo",
+            "message",
+            "details",
+        }
+    ),  # fmt: skip
+}
+_KIND_LABEL_WORDS["narrative_criterion"] = _KIND_LABEL_WORDS["phrase"]
+
+
+def _names_prefix(word: str, prefix: str) -> bool:
+    """``claim`` names ``CLM`` and ``reference`` names ``REF``: the word starts
+    with the prefix's first letter and holds its letters in order."""
+
+    prefix = prefix.lower()
+    if word == prefix:
+        return True
+    if not prefix.isalpha() or word[:1] != prefix[:1]:
+        return False
+    rest = iter(word)
+    return all(char in rest for char in prefix)
+
+
+def _label_names_obligation(ob: CompiledFieldObligation, label: str) -> bool:
+    words = re.findall(r"[a-z]+", _abbreviated_label(label))
+    if not words:
+        return False
+    allowed = _KIND_LABEL_WORDS.get(ob.kind, frozenset()) | set(
+        re.findall(r"[a-z]+", (ob.label or "").lower())
+    )
+    prefix = _id_prefix(ob)
+    if prefix is not None and "".join(w[0] for w in words) == prefix.lower():
+        return True  # "Medical Record Number" for MRN
+    return all(
+        word in allowed or (prefix is not None and _names_prefix(word, prefix))
+        for word in words
+    )
+
+
+def _abbreviated_label(label: str) -> str:
+    """``Claim No.`` / ``Claim #`` read as ``claim number``."""
+
+    return re.sub(r"\bno\b\.?|#", " number ", label.lower())
+
+
+def _label_lines(label: str, text: str) -> list[str]:
+    pattern = re.compile(rf"(?<![\w-]){re.escape(label)}[\"']?[ \t]*[:=#]", re.I)
+    return [line for line in text.splitlines() if pattern.search(line)]
 
 
 def _labelled_by_page(ob: CompiledFieldObligation, text: str) -> bool:
-    """The value is the whole bound value of some ``Label: value`` field
-    whose label doesn't refuse it (``Error:``, ``Previous claim:``).
+    """The value is the whole bound value of a ``Label: value`` field whose
+    label names the obligation (``Charge:`` for an amount, ``Visit date:`` for
+    a date, ``Claim ID:`` for ``CLM-1234``), on a line with no negation,
+    failure or modal word (``Error``, ``not found``, ``Unable``, ``pending``).
 
-    An ID whose only label is its own prefix (``CLM``) must be the value of
-    the one field on the page that holds an ID with that prefix: with two
-    such fields (a worklist, a header for another record) it can't verify.
+    A page label is evidence of position, so it must also name what the value
+    is: ``Copay: $250.00`` doesn't verify a charge, and ``Due: 2026-11-29``
+    doesn't verify a visit date. An ID whose only label is its own prefix
+    (``CLM``) must be the value of the one field on the page that holds an
+    ID with that prefix: with two such fields (a worklist, a header for
+    another record) it can't verify.
     """
 
     kind = _evidence_kind(ob)
@@ -169,20 +252,26 @@ def _labelled_by_page(ob: CompiledFieldObligation, text: str) -> bool:
         carrying = [
             label
             for label, result in results.items()
-            if any(
-                p == prefix
-                for value in result.bound_values
-                for p, _ in _structured_ids(value)
-            )
+            if prefix
+            in {p for value in result.bound_values for p, _ in _structured_ids(value)}
         ]
         if len(carrying) != 1:
             return False
         results = {carrying[0]: results[carrying[0]]}
     for label, result in results.items():
-        words = set(re.findall(r"[a-z]+", label.lower()))
-        if words & _REFUSING_LABEL_WORDS:
+        if result.basis != "label" or result.verdict is not Verdict.MATCH:
             continue
-        if result.basis == "label" and result.verdict is Verdict.MATCH:
+        if not _label_names_obligation(ob, label):
+            continue
+        lines = _label_lines(label, text)
+        refusing = [
+            line
+            for line in lines
+            if has_negation_or_modal(
+                re.sub(re.escape(ob.expected_value), " ", line, flags=re.IGNORECASE)
+            )
+        ]
+        if lines and not refusing:
             return True
     return False
 
@@ -235,9 +324,9 @@ def _value_in_text(ob: CompiledFieldObligation, text: str) -> bool:
         evaluate_field(ob.expected_value, text, label=label, kind=kind)
         for label in _labels(ob) or [None]
     ]
-    bound = [r for r in results if r.basis == "label"]
+    bound = {r.verdict for r in results if r.basis == "label"}
     if bound:
-        return all(r.verdict is Verdict.MATCH for r in bound)
+        return bound == {Verdict.MATCH}
     return results[0].verdict is Verdict.MATCH
 
 

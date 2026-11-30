@@ -43,7 +43,8 @@ _DOM_EXTRACT_JS = """() => {
   for (const el of document.querySelectorAll('input,textarea,select')) {
     const opt = el.tagName === 'SELECT' && el.selectedOptions && el.selectedOptions[0];
     const alt = opt ? String(opt.text || '').trim() : '';
-    bindings.push({key: [el.name, el.id, el.getAttribute('data-testid'), labelFor(el)].filter(Boolean).join(' '), val: String(el.value || ''), alt});
+    const keys = [el.name, el.id, el.getAttribute('data-testid'), labelFor(el)].filter(Boolean);
+    bindings.push({key: keys.join(' '), keys, val: String(el.value || ''), alt});
   }
   for (const dt of document.querySelectorAll('dt')) {
     const dd = dt.nextElementSibling;
@@ -93,18 +94,31 @@ def _key_aliases(key: str) -> List[str]:
 
 
 def _binding_key_score(key: str, binding_key: str) -> float:
-    """How well a binding's key names ``key``: 2 when it contains the key (or
-    the key with ``_`` read as a space), else the share of the key's tokens it
-    has, if at least half, else 0."""
-    bk = binding_key.lower()
-    if key.lower() in bk or key.lower().replace("_", " ") in bk:
-        return 2.0
-    key_toks = {t for t in re.findall(r"[a-z0-9]+", key.lower()) if len(t) >= 2}
-    btoks = set(re.findall(r"[a-z0-9]+", bk))
-    if not key_toks:
+    """How well a binding's key names ``key``: 2 when it starts with the key's
+    words (``member_id``, ``Member ID (required)``), else the share of the
+    key's words it has, if at least half and it starts with one of them, else
+    0. A word before the key names another field: ``Previous Member ID`` is
+    not ``member_id``."""
+    btoks = re.findall(r"[a-z0-9]+", binding_key.lower())
+    ktoks = re.findall(r"[a-z0-9]+", key.lower())
+    if not btoks or not ktoks:
         return 0.0
-    share = len(key_toks & btoks) / len(key_toks)
+    if btoks[: len(ktoks)] == ktoks:
+        return 2.0
+    key_set = {t for t in ktoks if len(t) >= 2}
+    if btoks[0] not in key_set:
+        return 0.0
+    share = len(key_set & set(btoks)) / len(key_set)
     return share if share >= 0.5 else 0.0
+
+
+def _binding_keys(binding: Dict[str, Any]) -> List[str]:
+    """A binding's key names: ``keys`` when the page gave each one apart (an
+    input's name, id, test id and label), else ``key``."""
+    keys = binding.get("keys")
+    if isinstance(keys, (list, tuple)) and keys:
+        return [str(k) for k in keys if k]
+    return [str(binding.get("key") or "")]
 
 
 def _binding_verdict(key: str, val: str, field_bindings: Sequence[Dict[str, str]]) -> Optional[Verdict]:
@@ -116,12 +130,12 @@ def _binding_verdict(key: str, val: str, field_bindings: Sequence[Dict[str, str]
     """
     scored: List[tuple[float, List[str]]] = []
     for b in field_bindings:
-        bk = str(b.get("key") or "")
+        names = [k for k in _binding_keys(b) if k]
         candidates = [
             " ".join(str(c).split()) for c in (b.get("val"), b.get("alt")) if c is not None
         ]
         candidates = [c for c in candidates if c]
-        score = _binding_key_score(key, bk) if bk else 0.0
+        score = max((_binding_key_score(key, k) for k in names), default=0.0)
         if candidates and score:
             scored.append((score, candidates))
     best = max((score for score, _ in scored), default=0.0)
@@ -136,7 +150,7 @@ def _binding_verdict(key: str, val: str, field_bindings: Sequence[Dict[str, str]
     ]
     if not verdicts:
         return None
-    if all(v is Verdict.MATCH for v in verdicts):
+    if set(verdicts) == {Verdict.MATCH}:
         return Verdict.MATCH
     return Verdict.AMBIGUOUS if len(set(seen)) > 1 else Verdict.MISMATCH
 

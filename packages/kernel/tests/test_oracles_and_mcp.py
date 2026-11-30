@@ -54,8 +54,8 @@ def test_sqlite_ro_oracle_verifies_and_refutes(tmp_path: Path) -> None:
 def test_pdf_stream_oracle_reads_flate_and_blocks_invisible_3tr_spoof(tmp_path: Path) -> None:
     # Real FlateDecode PDF stream containing visible text AND invisible 3 Tr spoofed text
     content_stream = (
-        b"BT /F1 12 Tf 0 Tr (Confirmation REF=PA-7741 Member: MEM-442 Code: D2740) Tj "
-        b"3 Tr (SPOOFED_CODE D9999) Tj 0 Tr (Approved) Tj ET"
+        b"BT /F1 12 Tf 0 Tr (Approved) Tj 3 Tr (SPOOFED_CODE D9999) Tj "
+        b"0 Tr (Confirmation REF=PA-7741 Member: MEM-442 Code: D2740) Tj ET"
     )
     compressed = zlib.compress(content_stream)
     pdf_bytes = b"%PDF-1.4\n1 0 obj\n<< /Filter /FlateDecode >>\nstream\n" + compressed + b"\nendstream\nendobj\n%%EOF"
@@ -245,3 +245,18 @@ def test_shadow_sync_and_stdio_mcp_server_roundtrip(tmp_path: Path) -> None:
     qual_payload = json.loads(lines[1]["result"]["content"][0]["text"])
     assert qual_payload["ok"] is True
     assert qual_payload["report"]["qualified"] is True
+
+
+def test_field_verdict_refuses_a_modifier_or_a_status_in_the_field() -> None:
+    from openadapt_kernel._evidence import Verdict
+    from openadapt_kernel.oracles import field_verdict
+
+    previous = [{"key": "Previous Member ID", "val": "MEM-442"}]
+    assert field_verdict("member_id", "MEM-442", "", field_bindings=previous) is not Verdict.MATCH
+    assert field_verdict("member_id", "MEM-442", "Previous Member ID: MEM-442") is not Verdict.MATCH
+    assert field_verdict("code", "D2740", "Code: D2740 Approved") is not Verdict.MATCH
+    split = [{"key": "prev_member_id Previous Member ID", "keys": ["prev_member_id", "Previous Member ID"], "val": "MEM-442"}]
+    assert field_verdict("member_id", "MEM-442", "", field_bindings=split) is not Verdict.MATCH
+    own = [{"key": "member_id Member ID", "keys": ["member_id", "Member ID"], "val": "MEM-442"}]
+    assert field_verdict("member_id", "MEM-442", "", field_bindings=own) is Verdict.MATCH
+    assert field_verdict("member_id", "MEM-442", "Member ID: MEM-442") is Verdict.MATCH
