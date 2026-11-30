@@ -14,16 +14,21 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# The dispatch authenticates with DOCS_DISPATCH_TOKEN, not this token.
+permissions:
+  contents: read
+
 jobs:
   notify:
     runs-on: ubuntu-latest
     steps:
-      # Pinned to v3.0.0 by commit. v4 (v4.0.1) sends a mismatched
-      # Content-Length for this payload on GitHub-hosted runners and fails with
-      # "Request body length does not match content-length header". #1053 pinned
-      # this back once already; a Dependabot bump (#1079) reverted it to v4 and
-      # broke the docs dispatch again. The ignore rule in dependabot.yml keeps
-      # that from recurring. Revisit when upstream ships a fixed v4.
+      # Starts openadapt-ops's sync.yml (on: repository_dispatch, types
+      # [repo-updated]), which re-syncs this repo's README and changelog into
+      # docs.openadapt.ai. DOCS_DISPATCH_TOKEN is a token with access to
+      # openadapt-ops; this run's own GITHUB_TOKEN cannot reach another repo.
+      # In August, v4 failed here with a mismatched Content-Length, and #1098
+      # pinned v3. Since #1732 moved to v4.0.1 on 2026-11-04, the dispatch has
+      # worked; its only failures were API rate limits on the token's user.
       - uses: peter-evans/repository-dispatch@28959ce8df70de7be546dd1250a005dd32156697 # v4.0.1
         with:
           token: ${{ secrets.DOCS_DISPATCH_TOKEN }}

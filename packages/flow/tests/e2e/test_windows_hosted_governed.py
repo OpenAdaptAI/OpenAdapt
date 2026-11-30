@@ -348,7 +348,7 @@ def _print_diagnostics(phase: str, record: dict[str, Any]) -> None:
     """Print the halts and the form-state probe in full; pytest's assertion
     message shortens a long dict."""
 
-    for key in ("halts", "form_state_probe"):
+    for key in ("halts", "form_state_probe", "projection_probe"):
         print(f"{phase} {key}: {json.dumps(record.get(key), default=str)}")
 
 
@@ -424,6 +424,188 @@ def _form_state_probe(backend, run_dir: Path, frame_png: bytes) -> dict[str, Any
     except Exception as exc:  # noqa: BLE001 - diagnostics never fail the test
         out["probe_error"] = f"{type(exc).__name__}: {exc}"
     return out
+
+
+def _projection_probe(backend, run_dir: Path) -> dict[str, Any]:
+    """Why the approval's native field read refused, when no request exists.
+
+    Diagnostics only. A halt before the approval request leaves no request
+    file and no save frame, so :func:`_form_state_probe` cannot run. This
+    records the window lookup under the earlier steps' points, the agent's
+    closed refusal receipt for that window (stage, channel, reason, the
+    walk ordinal; never field text), and a type-only census of the window's
+    UIA tree in the agent's walk order (no names or values).
+    """
+
+    from openadapt_flow.backends.windows_backend import CLIENT_VALUE_READ_CONTRACT
+
+    out: dict[str, Any] = {}
+    try:
+        report = _report(run_dir)
+        save = report.results[-1].step_id
+        points = [
+            (int(r.resolution.point[0]), int(r.resolution.point[1]))
+            for r in report.results
+            if r.step_id != save and r.resolution is not None
+        ]
+        roots = [backend.window_root_at(x, y) for x, y in points]
+        out["root_at"] = roots
+        named = {root for root in roots if root is not None}
+        if len(named) != 1 or None in roots:
+            out["window"] = "not one window"
+            return out
+        hwnd, pid = next(iter(named))
+        typed = backend._post_typed_read(
+            "/window/form-fields",
+            {"hwnd": hwnd, "pid": pid, "value_contract": CLIENT_VALUE_READ_CONTRACT},
+        )
+        payload = typed.payload or {}
+        out["refusal"] = payload.get("refusal")
+        out["field_kinds"] = [f.get("kind") for f in payload.get("fields") or []]
+        out["census"] = _type_census(hwnd)
+        out["windowless_checks"] = _windowless_checks(hwnd)
+    except Exception as exc:  # noqa: BLE001 - diagnostics never fail the test
+        out["probe_error"] = f"{type(exc).__name__}: {exc}"
+    return out
+
+
+def _type_census(hwnd: int, limit: int = 120) -> list[Any]:
+    """``[ordinal, depth, type, has_hwnd, value_pattern, children, password]``.
+
+    Preorder, the order the agent's walk pops nodes (its ordinal counts
+    from 1). Type and capability only: no names, values or text.
+    """
+
+    import uiautomation as auto  # noqa: PLC0415 - Windows-only diagnostics
+
+    rows: list[Any] = []
+    with auto.UIAutomationInitializerInThread():
+        window = auto.ControlFromHandle(hwnd)
+        stack = [(c, 1) for c in reversed(window.GetChildren())]
+        while stack and len(rows) < limit:
+            control, depth = stack.pop()
+            children = control.GetChildren()
+            try:
+                value = control.GetPropertyValueEx(30043, 1)
+            except Exception as exc:  # noqa: BLE001
+                value = type(exc).__name__
+            try:
+                password = control.GetPropertyValueEx(30019, 1)
+            except Exception as exc:  # noqa: BLE001
+                password = type(exc).__name__
+            rows.append(
+                [
+                    len(rows) + 1,
+                    depth,
+                    control.ControlTypeName,
+                    int(control.NativeWindowHandle or 0) > 0,
+                    value if isinstance(value, bool) else repr(type(value)),
+                    len(children),
+                    password if isinstance(password, bool) else "not-bool",
+                ]
+            )
+            stack.extend((c, depth + 1) for c in reversed(children))
+    return rows
+
+
+def _windowless_checks(hwnd: int, limit: int = 8) -> list[Any]:
+    """Each windowless value control's identity checks, as booleans only.
+
+    The agent binds a control with no window of its own by its process, its
+    RuntimeId chain up to the window, its geometry and being on screen
+    (``_form_windowless_identity``). This records which of those hold for
+    each such control, to show which one a refusal came from.
+    """
+
+    import uiautomation as auto  # noqa: PLC0415 - Windows-only diagnostics
+
+    from openadapt_flow.backends.win_agent import native_value
+    from openadapt_flow.backends.win_agent import server as agent
+
+    rows: list[Any] = []
+    with auto.UIAutomationInitializerInThread():
+        window = auto.ControlFromHandle(hwnd)
+        pid = window.ProcessId
+        root_id = agent._runtime_id(window)
+        stack = list(reversed(window.GetChildren()))
+        while stack and len(rows) < limit:
+            control = stack.pop()
+            stack.extend(reversed(control.GetChildren()))
+            if not native_value.has_no_native_window(control):
+                continue
+            try:
+                if control.GetPropertyValueEx(30043, 1) is not True:
+                    continue
+            except Exception:  # noqa: BLE001
+                continue
+            chain_ok, node = False, control
+            for _ in range(agent._MAX_UIA_DEPTH):
+                runtime = agent._runtime_id(node)
+                if not runtime or getattr(node, "ProcessId", None) != pid:
+                    break
+                if runtime == root_id:
+                    chain_ok = True
+                    break
+                node = node.GetParentControl()
+            offscreen = getattr(control, "IsOffscreen", None)
+            try:
+                raw = control.GetRuntimeId()
+                runtime_shape: Any = {
+                    "type": type(raw).__name__,
+                    "length": len(raw) if raw is not None else None,
+                    "item_types": sorted({type(item).__name__ for item in raw or ()}),
+                }
+            except Exception as exc:  # noqa: BLE001
+                runtime_shape = {"error": type(exc).__name__}
+            value_read: dict[str, Any] = {}
+            try:
+                legacy = control.GetLegacyIAccessiblePattern()
+                value_read["legacy_read_only"] = bool(int(legacy.State) & 0x40)
+            except Exception as exc:  # noqa: BLE001
+                value_read["legacy_read_only"] = type(exc).__name__
+            try:
+                stage = "GetValuePattern"
+                getter = getattr(control, "GetValuePattern", None)
+                pattern = getter() if callable(getter) else control.GetPattern(10002)
+                value_read["pattern"] = type(pattern).__name__
+                stage = "IsReadOnly"
+                read_only = pattern.IsReadOnly
+                value_read["read_only"] = (
+                    read_only
+                    if isinstance(read_only, bool)
+                    else type(read_only).__name__
+                )
+                stage = "Value"
+                value = pattern.Value
+                value_read["value"] = (
+                    {"length": len(value)}
+                    if isinstance(value, str)
+                    else type(value).__name__
+                )
+            except Exception as exc:  # noqa: BLE001
+                value_read["error"] = [stage, type(exc).__name__]
+            rows.append(
+                {
+                    "type": control.ControlTypeName,
+                    "value_read": value_read,
+                    "structural_identity": agent._form_windowless_path(
+                        control, window, hwnd, lambda: True, auto
+                    )
+                    is not None,
+                    "runtime_shape": runtime_shape,
+                    "pid_matches": control.ProcessId == pid,
+                    "runtime_id": bool(agent._runtime_id(control)),
+                    "chain_reaches_window": chain_ok,
+                    "bounds": agent._bounds(control) is not None,
+                    "offscreen_is_false": offscreen is False,
+                    "offscreen_type": type(offscreen).__name__,
+                    "identity": agent._form_windowless_identity(
+                        control, window, hwnd, lambda: True
+                    )
+                    is not None,
+                }
+            )
+    return rows
 
 
 def _request_frame(run_dir: Path) -> bytes:
@@ -640,6 +822,7 @@ def _governed(host, tmp_path, evidence: dict[str, Any]) -> None:
             )
         except Exception as exc:  # noqa: BLE001 - diagnostics never fail the test
             evidence["approved"]["form_state_probe"] = {"probe_error": repr(exc)}
+        evidence["approved"]["projection_probe"] = _projection_probe(backend, run_dir)
         _print_diagnostics("approved", evidence["approved"])
     assert person.errors == [], evidence["approved"]
     assert done.returncode == 0, (

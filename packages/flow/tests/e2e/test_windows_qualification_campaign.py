@@ -148,6 +148,28 @@ def test_native_windows_campaign_reads_back_normal_and_all_faults(
                 assert report.execution_outcome == "HALTED"
             assert after == expected
 
+        # Occlusion, kept apart from the stale-identity fault (now a
+        # click-through surface): an opaque overlay over the focused field
+        # and hit testing makes the native keyboard lease refuse before any
+        # input, and nothing is saved.
+        from openadapt_flow.backend import StructuralResolutionRefused
+
+        reset()
+        assert save.anchor is not None and save.anchor.structural is not None
+        occlusion = backend.stage_qualification_fault(
+            "occlusion", save.anchor.structural
+        )
+        try:
+            with pytest.raises(
+                StructuralResolutionRefused,
+                match="native keyboard lease observation unavailable",
+            ):
+                backend.guarded_keyboard_frame()
+        finally:
+            backend.clear_qualification_fault(occlusion)
+        assert host.rows() == baseline
+        evidence["occlusion_refused_before_input"] = True
+
         result = qualify(
             bundle,
             config,
