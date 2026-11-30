@@ -94,21 +94,25 @@ def _key_aliases(key: str) -> List[str]:
 
 
 def _binding_key_score(key: str, binding_key: str) -> float:
-    """How well a binding's key names ``key``: 2 when it starts with the key's
-    words (``member_id``, ``Member ID (required)``), else the share of the
-    key's words it has, if at least half and it starts with one of them, else
-    0. A word before the key names another field: ``Previous Member ID`` is
-    not ``member_id``."""
+    """How well a binding's key names ``key``.
+
+    2 when its words are exactly the key's words (``member_id``, ``Member
+    ID``). Otherwise, when every one of its words is one of the key's, the
+    share of the key's words it has, if at least half (``State`` for
+    ``state_code``). A word that isn't the key's names another field, before
+    or after it: ``Previous Member ID``, ``member_id_old`` and ``Member ID
+    (previous)`` are not ``member_id`` and score 0.
+    """
     btoks = re.findall(r"[a-z0-9]+", binding_key.lower())
     ktoks = re.findall(r"[a-z0-9]+", key.lower())
     if not btoks or not ktoks:
         return 0.0
-    if btoks[: len(ktoks)] == ktoks:
+    if btoks == ktoks:
         return 2.0
-    key_set = {t for t in ktoks if len(t) >= 2}
-    if btoks[0] not in key_set:
+    key_set = set(ktoks)
+    if not set(btoks) <= key_set:
         return 0.0
-    share = len(key_set & set(btoks)) / len(key_set)
+    share = len(set(btoks)) / len(key_set)
     return share if share >= 0.5 else 0.0
 
 

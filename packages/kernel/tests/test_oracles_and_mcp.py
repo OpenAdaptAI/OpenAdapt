@@ -57,7 +57,7 @@ def test_pdf_stream_oracle_reads_flate_and_blocks_invisible_3tr_spoof(tmp_path: 
     # Real FlateDecode PDF stream containing visible text AND invisible 3 Tr spoofed text
     content_stream = (
         b"BT /F1 12 Tf 0 Tr (Approved) Tj 3 Tr (SPOOFED_CODE D9999) Tj "
-        b"0 Tr (Confirmation REF=PA-7741 Member: MEM-442 Code: D2740) Tj ET"
+        b"0 Tr (Confirmation REF=PA-7741 | Member: MEM-442 | Code: D2740) Tj ET"
     )
     compressed = zlib.compress(content_stream)
     pdf_bytes = b"%PDF-1.4\n1 0 obj\n<< /Filter /FlateDecode >>\nstream\n" + compressed + b"\nendstream\nendobj\n%%EOF"
@@ -262,6 +262,12 @@ def test_field_verdict_refuses_a_modifier_or_a_status_in_the_field() -> None:
     assert field_verdict("code", "D2740", "Code: D2740 Approved") is not Verdict.MATCH
     split = [{"key": "prev_member_id Previous Member ID", "keys": ["prev_member_id", "Previous Member ID"], "val": "MEM-442"}]
     assert field_verdict("member_id", "MEM-442", "", field_bindings=split) is not Verdict.MATCH
+    for after in ("member_id_old", "Member ID (previous)", "Member Previous ID"):
+        binding = [{"key": after, "val": "MEM-442"}]
+        assert field_verdict("member_id", "MEM-442", "", field_bindings=binding) is not Verdict.MATCH, after
+    assert field_verdict("member_id", "MEM-442", "Name: Jane Doe Previous Member ID: MEM-442") is not Verdict.MATCH
+    state = [{"key": "State", "val": "CA"}]
+    assert field_verdict("state_code", "CA", "", field_bindings=state) is Verdict.MATCH
     own = [{"key": "member_id Member ID", "keys": ["member_id", "Member ID"], "val": "MEM-442"}]
     assert field_verdict("member_id", "MEM-442", "", field_bindings=own) is Verdict.MATCH
     assert field_verdict("member_id", "MEM-442", "Member ID: MEM-442") is Verdict.MATCH

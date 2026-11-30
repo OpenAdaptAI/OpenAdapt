@@ -16,10 +16,11 @@ Rules for :func:`match_field`:
 1. A value bound to its label (``Dose: 5 mg``) is tried before the whole
    text. When the label is present, its bound value decides, and a second,
    different value for the same label is ``AMBIGUOUS``. A label binds only at
-   the start of a field: at the start of a line, after ``|``, ``;``, a tab or
-   two spaces, or after another field's value. A word before it in the same
-   field (``Previous Patient ID:``, ``Error: Claim ID:``) means the field
-   names something else, so the label doesn't bind there.
+   the start of a line or after ``|``, ``;`` or a tab, with only punctuation
+   between. A word before it (``Previous Patient ID:``, ``Error: Claim
+   ID:``, ``Name: Jane Doe Previous MRN:``) may name another record, so the
+   label doesn't bind there. A single-line ``Patient: X DOB: Y`` therefore
+   binds ``Patient`` but not ``DOB``.
 2. The bound value must be the value and nothing more, except unit words
    after a number (``5 mg``, ``250.00 USD``). Anything else in it is
    ``AMBIGUOUS``: a status (``CLM-1 not found``, ``(void)``), a comparator
@@ -474,30 +475,37 @@ def _label_pattern(label: str) -> Optional[re.Pattern[str]]:
     )
 
 
-#: A field that ends before the label: a separator and a value, then a
-#: space or a comma (``Patient: John Smith DOB:``, ``"id": "A1", "code":``).
-_PRIOR_FIELD = re.compile(r"[:=#][ \t]*[^\s:=#][^\n]*[\s,][\"'{\[(]*$")
+#: Where a field starts: a line break, ``|``, ``;``, a tab, or a JSON key
+#: after ``{`` or ``",``.
+_HARD_SEPARATOR = re.compile(r"[\n\r|;\t]|\{|[\"'][ \t]*,")
+#: A whole earlier field in a cell: a separator, then a value.
+_FIELD_CELL = re.compile(r"[:=#][ \t]*[^\s:=#]")
 
 
 def _field_start(text: str, start: int) -> bool:
     """Whether a label at ``start`` begins a field.
 
-    The text between the last hard separator (a line break, ``|``, ``;``, a
-    tab or two spaces) and the label must hold no word, or end with a whole
-    earlier field. ``Previous Patient ID:`` and ``Error: Claim ID:`` name
-    another field.
+    Only punctuation may come between the last hard separator (a line break,
+    ``|``, ``;``, a tab, or a JSON key's ``{`` / ``",``) and the label.
+    Anything else may be a modifier: ``Previous Patient ID:``, ``Error:
+    Claim ID:``, and also ``Name: Jane Doe Previous MRN:``, where the text
+    can't tell the end of one value from a modifier on the next label. So a
+    single-line ``Patient: X DOB: Y`` doesn't bind ``DOB``. After ``|``,
+    ``;`` or a tab, the cell before must be empty or a whole field (``Name:
+    Jane | MRN:``): a bare word (``Previous | MRN:``) or a heading with no
+    value (``Previous: | MRN:``) may name the next cell's record.
     """
 
-    seg_start = max(text.rfind(c, 0, start) for c in "\n\r|;\t") + 1
-    gap = text.rfind("  ", seg_start, start)
-    if gap >= 0:
-        seg_start = gap + 2
-    segment = text[seg_start:start]
-    if not re.search(r"[^\W_]", segment):
-        return True
-    return bool(_PRIOR_FIELD.search(segment)) and not _NEGATION.search(
-        _abbreviations(segment)
-    )
+    seps = list(_HARD_SEPARATOR.finditer(text, 0, start))
+    seg_start = seps[-1].end() if seps else 0
+    if re.search(r"[^\W_]", text[seg_start:start]):
+        return False
+    if seps and seps[-1].group() in "|;\t":
+        cell_start = seps[-2].end() if len(seps) > 1 else 0
+        cell = text[cell_start : seps[-1].start()]
+        if re.search(r"[^\W_]", cell) and not _FIELD_CELL.search(cell):
+            return False  # "Previous | MRN: MRN-1", "Previous: | MRN: MRN-1"
+    return True
 
 
 def _bound_values(text: str, label: str) -> list[str]:
@@ -652,7 +660,7 @@ _NEGATION = re.compile(
     r"\b(?:not|no|never|none|nothing|cannot|unable|fail|fails|failed|failure|"
     r"without|error|errors|missing|invalid|rejected|denied|declined|void|"
     r"voided|cancelled|canceled|reverted|rolled back|undone|discarded|aborted|"
-    r"draft|by another)\b|n't\b|\b0\s+(?:of|records?|items?|rows?|changes?)\b",
+    r"draft|by another|undo|previously|before|outbox|queued)\b|n't\b|\b0\s+(?:of|records?|items?|rows?|changes?)\b",
     re.IGNORECASE,
 )
 #: ``No.`` / ``No:`` / ``No #`` as the abbreviation of number, not a negation.

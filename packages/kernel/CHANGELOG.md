@@ -11,8 +11,10 @@
   (`250` in `$1,250.00`), or under a key with two values is now missing. Only
   the DOM bindings that name a key best count, and a select's option text is
   a separate candidate. SQLite rows bind by column. A binding key names a
-  key only when it starts with the key's words, so `Previous Member ID` is
-  not `member_id`; an input's name, id, test id and label are scored apart.
+  key only when its words are the key's words, so `Previous Member ID`,
+  `member_id_old` and `Member ID (previous)` are not `member_id`; an input's
+  name, id, test id and label are scored apart. Fields on one line need a
+  `|`, `;` or tab between them to bind.
 
 ## v0.2.0 (2026-11-29)
 

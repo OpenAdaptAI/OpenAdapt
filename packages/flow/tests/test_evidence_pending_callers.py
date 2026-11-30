@@ -41,7 +41,7 @@ GUARD_REASON = (
 GUARD_STILL_LOOSE_REASON = (
     "guard.check_identity accepts a value found in longer text or with words "
     "around it; the field-bound identity guard change (PR #2786, head "
-    "bf5176107) still passes this case, so no fix yet"
+    "1ee554d86) still passes this case, so no fix yet"
 )
 #: check_identity passes these today; PR #2786 refuses them.
 GUARD_FIXED_ON_BRANCH = {
@@ -80,6 +80,9 @@ GUARD_STILL_LOOSE = {
     "comparator-plus-suffix",
     "credit-suffix",
     "debit-suffix",
+    "heading-cell-pipe",
+    "heading-two-spaces",
+    "label-after-another-field",
     "label-after-error",
     "label-after-error-dash",
     "label-after-former",
@@ -87,10 +90,19 @@ GUARD_STILL_LOOSE = {
     "label-after-previous-name",
     "labelled-code-first-token",
     "labelled-name-with-aside",
+    "modifier-after-field-claim",
+    "modifier-after-field-mrn",
+    "modifier-after-field-name",
+    "modifier-cell-pipe",
+    "modifier-cell-semicolon",
+    "modifier-cell-tab",
+    "modifier-two-spaces",
+    "mother-name-after-field",
     "mrn-then-second-mrn",
     "name-aside-another-patient",
     "name-inside-page-text",
     "short-code-in-prose",
+    "status-before-label",
     "trailing-minus",
     "two-numbers-in-one-field",
 }
@@ -114,9 +126,13 @@ WORKLIST_PASSES_TODAY = {
     "nothing-saved",
     "previous-signature-in-both-frames",
     "saved-as-draft",
+    "saved-before",
     "saved-by-another-user",
+    "saved-previously",
     "saved-then-reverted",
     "saved-then-rolled-back",
+    "saved-then-undo",
+    "saved-to-outbox",
     "saved-zero-of-three",
     "saved-zero-records",
     "to-be-signed",

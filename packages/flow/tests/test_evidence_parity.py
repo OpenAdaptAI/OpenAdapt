@@ -49,6 +49,24 @@ FLOW_LOOSER = {
     "label-after-previous-name": "Flow binds 'Name' in 'Previous Name:'",
     "label-after-error": "Flow binds 'Claim ID' in 'Error: Claim ID:'",
     "label-after-error-dash": "Flow binds 'Claim ID' in 'Error - Claim ID:'",
+    **dict.fromkeys(
+        (
+            "label-after-another-field",
+            "modifier-after-field-mrn",
+            "modifier-after-field-claim",
+            "modifier-after-field-name",
+            "mother-name-after-field",
+            "status-before-label",
+            "modifier-two-spaces",
+            "modifier-cell-pipe",
+            "modifier-cell-tab",
+            "modifier-cell-semicolon",
+            "heading-two-spaces",
+            "heading-cell-pipe",
+        ),
+        "Flow binds a label after other words in its field or in the cell "
+        "before it ('Name: Jane Doe Previous MRN:', 'Previous | MRN:')",
+    ),
 }
 
 #: The shared module passes, Flow refuses (Flow is stricter here).

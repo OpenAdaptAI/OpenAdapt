@@ -779,8 +779,8 @@
       "observed": "Patient: John Smith DOB: 1990-01-01",
       "label": "DOB",
       "kind": "date",
-      "verdict": "match",
-      "note": "a label after a whole earlier field binds"
+      "verdict": "ambiguous",
+      "note": "fails closed: the text can't tell the end of one value from a modifier on the next label"
     },
     {
       "id": "label-after-bullet",
@@ -821,6 +821,136 @@
       "kind": "code",
       "verdict": "match",
       "note": "deliberate, as above"
+    },
+    {
+      "id": "modifier-after-field-mrn",
+      "fn": "match_field",
+      "expected": "MRN-1",
+      "observed": "Name: Jane Doe Previous MRN: MRN-1",
+      "label": "MRN",
+      "kind": "code",
+      "verdict": "ambiguous",
+      "note": "a word before the label may be a modifier"
+    },
+    {
+      "id": "modifier-after-field-claim",
+      "fn": "match_field",
+      "expected": "CLM-1",
+      "observed": "Patient: Jane Doe Old Claim ID: CLM-1",
+      "label": "Claim ID",
+      "kind": "code",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "status-before-label",
+      "fn": "match_field",
+      "expected": "CLM-1",
+      "observed": "Status: superseded Claim ID: CLM-1",
+      "label": "Claim ID",
+      "kind": "code",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "modifier-after-field-name",
+      "fn": "match_field",
+      "expected": "Joan",
+      "observed": "Patient: Jane Former Name: Joan",
+      "label": "Name",
+      "kind": "name",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "mother-name-after-field",
+      "fn": "match_field",
+      "expected": "Jane Doe",
+      "observed": "Patient: Baby Boy Mother Name: Jane Doe",
+      "label": "Name",
+      "kind": "name",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "modifier-two-spaces",
+      "fn": "match_field",
+      "expected": "MRN-1",
+      "observed": "Previous  MRN: MRN-1",
+      "label": "MRN",
+      "kind": "code",
+      "verdict": "ambiguous",
+      "note": "two spaces don't start a field"
+    },
+    {
+      "id": "modifier-cell-pipe",
+      "fn": "match_field",
+      "expected": "MRN-1",
+      "observed": "Previous | MRN: MRN-1",
+      "label": "MRN",
+      "kind": "code",
+      "verdict": "ambiguous",
+      "note": "a bare word in the cell before may name the next cell's record"
+    },
+    {
+      "id": "modifier-cell-tab",
+      "fn": "match_field",
+      "expected": "MRN-1",
+      "observed": "Previous\tMRN: MRN-1",
+      "label": "MRN",
+      "kind": "code",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "modifier-cell-semicolon",
+      "fn": "match_field",
+      "expected": "MRN-1",
+      "observed": "Previous; MRN: MRN-1",
+      "label": "MRN",
+      "kind": "code",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "heading-two-spaces",
+      "fn": "match_field",
+      "expected": "MRN-1",
+      "observed": "Previous:  MRN: MRN-1",
+      "label": "MRN",
+      "kind": "code",
+      "verdict": "ambiguous",
+      "note": "a heading, not a field"
+    },
+    {
+      "id": "heading-cell-pipe",
+      "fn": "match_field",
+      "expected": "MRN-1",
+      "observed": "Previous: | MRN: MRN-1",
+      "label": "MRN",
+      "kind": "code",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "label-after-field-cell",
+      "fn": "match_field",
+      "expected": "MRN-1",
+      "observed": "Name: Jane | MRN: MRN-1",
+      "label": "MRN",
+      "kind": "code",
+      "verdict": "match",
+      "note": "a whole field in the cell before"
+    },
+    {
+      "id": "label-on-next-line",
+      "fn": "match_field",
+      "expected": "MRN-1",
+      "observed": "Name: Jane\nMRN: MRN-1",
+      "label": "MRN",
+      "kind": "code",
+      "verdict": "match",
+      "note": ""
     },
     {
       "id": "confirm-dialog-question",
@@ -1091,6 +1221,42 @@
       "phrase": "saved",
       "verdict": "match",
       "note": "No. meaning number is not a negation"
+    },
+    {
+      "id": "saved-then-undo",
+      "fn": "phrase_affirmed",
+      "before": "Edit note",
+      "after": "Saved\nUndo",
+      "phrase": "Saved",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "saved-to-outbox",
+      "fn": "phrase_affirmed",
+      "before": "Edit note",
+      "after": "Saved to outbox",
+      "phrase": "saved",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "saved-previously",
+      "fn": "phrase_affirmed",
+      "before": "Edit note",
+      "after": "Saved previously",
+      "phrase": "Saved",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "saved-before",
+      "fn": "phrase_affirmed",
+      "before": "Edit note",
+      "after": "Was saved before",
+      "phrase": "saved",
+      "verdict": "ambiguous",
+      "note": ""
     }
   ]
 }

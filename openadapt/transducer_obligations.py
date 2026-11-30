@@ -187,20 +187,28 @@ _KIND_LABEL_WORDS: dict[str, frozenset[str]] = {
 _KIND_LABEL_WORDS["narrative_criterion"] = _KIND_LABEL_WORDS["phrase"]
 
 
-def _names_prefix(word: str, prefix: str) -> bool:
-    """``claim`` names ``CLM`` and ``reference`` names ``REF``: the word starts
-    with the prefix's first letter and holds its letters in order."""
-
-    prefix = prefix.lower()
-    if word == prefix:
-        return True
-    if not prefix.isalpha() or word[:1] != prefix[:1]:
-        return False
-    rest = iter(word)
-    return all(char in rest for char in prefix)
+#: What each listed ID prefix (``_ID_RE``) is called on a page. A page label
+#: names an ID only through its prefix itself, these words, or the generic ID
+#: words, never by sharing letters: ``Claimant ID``, ``Maternal MRN`` and
+#: ``Mother Record Number`` name another record.
+_PREFIX_WORDS: dict[str, frozenset[str]] = {
+    "REF": frozenset({"reference"}),
+    "CLM": frozenset({"claim"}),
+    "PA": frozenset({"prior", "authorization", "auth"}),
+    "ORD": frozenset({"order"}),
+    "MRN": frozenset({"medical", "record", "number"}),
+    "POL": frozenset({"policy"}),
+    "DEN": frozenset({"denial"}),
+    "FAX": frozenset({"fax"}),
+    "AUTH": frozenset({"authorization", "auth"}),
+}
 
 
 def _label_names_obligation(ob: CompiledFieldObligation, label: str) -> bool:
+    """Every word of the page label names the obligation: a word of its kind
+    (``_KIND_LABEL_WORDS``), of its own label, or, for an ID, its prefix or
+    a listed name for it (``_PREFIX_WORDS``)."""
+
     words = re.findall(r"[a-z]+", _abbreviated_label(label))
     if not words:
         return False
@@ -208,12 +216,9 @@ def _label_names_obligation(ob: CompiledFieldObligation, label: str) -> bool:
         re.findall(r"[a-z]+", (ob.label or "").lower())
     )
     prefix = _id_prefix(ob)
-    if prefix is not None and "".join(w[0] for w in words) == prefix.lower():
-        return True  # "Medical Record Number" for MRN
-    return all(
-        word in allowed or (prefix is not None and _names_prefix(word, prefix))
-        for word in words
-    )
+    if prefix is not None:
+        allowed |= {prefix.lower()} | _PREFIX_WORDS.get(prefix, frozenset())
+    return set(words) <= allowed
 
 
 def _abbreviated_label(label: str) -> str:

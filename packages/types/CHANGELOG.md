@@ -8,9 +8,10 @@
   or `AMBIGUOUS`, and only `MATCH` may pass. A value bound to its label is
   tried before the whole text. A value merely found in longer text is
   `AMBIGUOUS`, and a token never ends at joining punctuation, so `2026-11`
-  is not in `2026-11-29`. A label binds only at the start of its field, so
-  `Previous Patient ID:` and `Error: Claim ID:` don't bind `Patient ID` or
-  `Claim ID`. A bound value may hold only unit words beside the value:
+  is not in `2026-11-29`. A label binds only at the start of a line or after
+  `|`, `;` or a tab, with only punctuation between, so `Previous Patient
+  ID:`, `Error: Claim ID:` and `Name: Jane Doe Previous MRN:` don't bind,
+  and neither does `DOB` in a single-line `Patient: X DOB: Y`. A bound value may hold only unit words beside the value:
   `CLM-1 not found`, `Dose: <5`, `250.00 CR` and `Jane Sample (not this
   patient)` are `AMBIGUOUS`. Numbers compare as whole numeric tokens by value,
   so `250` never matches `$1,250.00` and `5` never matches `50 mg`. One

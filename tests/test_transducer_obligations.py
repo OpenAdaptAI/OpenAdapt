@@ -384,6 +384,18 @@ def test_completeness_pass_and_exception_and_toast():
         ("File CLM-1234.", "Claim ID: CLM-1234 (void)"),
         ("Code E11.9.", "Diagnosis: E11.9 ruled out"),
         ("Visit on 2026-11-29.", "Visit date: 2026-11-29 (if confirmed)"),
+        # Labels that share an ID prefix's letters or initials but name
+        # another record.
+        ("Open chart MRN-104.", "Maternal MRN: MRN-104"),
+        ("Open chart MRN-104.", "Mother Record Number: MRN-104"),
+        ("File claim CLM-1234.", "Claimant ID: CLM-1234"),
+        ("Open chart MRN-104.", "Merged MRN: MRN-104"),
+        # A modifier after an earlier field on the same line.
+        ("Open chart MRN-1.", "Name: Jane Doe Previous MRN: MRN-1"),
+        ("File claim CLM-1.", "Patient: Jane Doe Old Claim ID: CLM-1"),
+        ("File claim CLM-1.", "Status: superseded Claim ID: CLM-1"),
+        ("Open chart MRN-1.", "Previous | MRN: MRN-1"),
+        ("Open chart MRN-1.", "Previous:  MRN: MRN-1"),
     ],
 )
 def test_page_labels_must_name_the_obligation_and_carry_no_failure(spec, readback):
