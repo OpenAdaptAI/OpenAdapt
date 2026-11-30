@@ -9,7 +9,15 @@ from typing import Any
 FIELD_KEYS = frozenset(
     {"kind", "rect", "text", "state", "value_proof", "value_identity"}
 )
-FIELD_KINDS = frozenset({"title_bar", "edit", "value", "text", "state"})
+#: A windowless, read-only control's UIA value read twice (no second source).
+#: It enters the approval digest only, never masks pixels, and never counts
+#: as a complete value or as read-back evidence.
+UIA_ONLY_UNVERIFIED = "uia_only_unverified"
+FIELD_KINDS = frozenset(
+    {"title_bar", "edit", "value", "text", "state", UIA_ONLY_UNVERIFIED}
+)
+#: Kinds whose rectangle is never painted out of the OCR read.
+UNMASKED_KINDS = frozenset({"state", "value", UIA_ONLY_UNVERIFIED})
 FIELD_STATES = frozenset({None, "on", "off", "indeterminate", "selected", "unselected"})
 
 # The host checks the format it understands, independently of the deployed
@@ -64,7 +72,9 @@ def valid_form_field(field: Any, *, pid: int | None = None) -> bool:
 
     ``text`` without a value proof is the established visible-label channel;
     value-backed cells must carry a proof. Containers and empty values enter
-    the digest but leave their pixels visible. A proof is observation metadata,
+    the digest but leave their pixels visible. ``uia_only_unverified`` (a
+    windowless control's value) never carries a proof, never masks, and is
+    never a complete value. A proof is observation metadata,
     not a signature or caller-provided authorization.
     """
     try:
@@ -83,7 +93,10 @@ def valid_form_field(field: Any, *, pid: int | None = None) -> bool:
             or rect[2] <= 0
             or rect[3] <= 0
             or (kind in {"edit", "value"} and (proof is None or state is not None))
-            or (kind in {"title_bar", "state"} and proof is not None)
+            or (
+                kind in {"title_bar", "state", UIA_ONLY_UNVERIFIED}
+                and proof is not None
+            )
             or (kind == "state" and (text != "" or state is None))
         ):
             return False

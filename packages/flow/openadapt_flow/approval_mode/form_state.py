@@ -24,6 +24,13 @@ the pause halts the item before the save").
   caret blinking in a text box, a hovered title-bar button or a selection
   highlight that dims when the window loses focus then reads the same every
   time, while a changed value changes the digest through either channel.
+- A control with no window of its own (a grid cell or column header, a
+  title bar) has no second source to prove its value complete. When it is
+  read-only and not a password field, its UI Automation value, read twice
+  and equal, enters the digest as ``uia_only_unverified``; its pixels are
+  never painted out, so OCR still reads them, and the read is never a
+  complete value. Limit: a provider that truncates the value could hide a
+  suffix that changes while OCR sees nothing change either.
 
 Only a digest leaves this module. The digest stays in the run directory; it
 never enters the report or anything sent to Cloud.
@@ -37,7 +44,11 @@ import json
 import re
 from typing import Any, Optional, Sequence
 
-from openadapt_flow.approval_mode.window_fields import valid_form_field
+from openadapt_flow.approval_mode.window_fields import (
+    UIA_ONLY_UNVERIFIED,
+    UNMASKED_KINDS,
+    valid_form_field,
+)
 
 #: (kind, "sha256:<hex>")
 FormState = tuple[str, str]
@@ -209,11 +220,12 @@ def window_fields_state(
             rows.append(
                 [kind, [fx, fy, fw, fh], text, state, proof, field["value_identity"]]
             )
-            # State, container and empty values leave pixels visible. Only
-            # complete nonempty leaves or visible labels authorize a mask.
+            # State, container, unverified and empty values leave pixels
+            # visible. Only complete nonempty leaves or visible labels
+            # authorize a mask.
             inside = (
                 None
-                if kind in {"state", "value"} or not text
+                if kind in UNMASKED_KINDS or not text
                 else _clamp((fx - x0, fy - y0, fw, fh), w, h)
             )
             if inside is not None:
@@ -226,9 +238,14 @@ def window_fields_state(
         return None
     if not words and not any(row[2] for row in rows):
         return None
-    return _digest(
-        "window_fields", {"window": list(window), "fields": rows, "words": words}
+    # A read that includes an unverified (windowless) value is its own kind,
+    # so its digest never equals one from a read that proved every value.
+    kind = (
+        "window_fields_uia_only_unverified"
+        if any(row[0] == UIA_ONLY_UNVERIFIED for row in rows)
+        else "window_fields"
     )
+    return _digest(kind, {"window": list(window), "fields": rows, "words": words})
 
 
 def capture_form_state(

@@ -574,6 +574,121 @@ def observe_complete_value(
         return CompleteValue(False, None, "value_observation_unavailable", None)
 
 
+@dataclass(frozen=True)
+class UnverifiedValue:
+    """A windowless, read-only control's UIA value, read twice. Never complete.
+
+    A control drawn by its parent (a DataGridView cell or column header, a
+    title bar) has no window of its own, so there is no second source to
+    read it from: no ``WM_GETTEXT`` and no :class:`ValueProof`. This class
+    carries what UI Automation says, read twice under the same identity
+    guard and equal byte for byte. It is evidence that the provider's value
+    did not change, never that the value is complete: a provider that
+    truncates could hide a suffix that changes while both reads still agree.
+    Only the approval form-state digest may use it, never masked, so OCR
+    still reads the control's pixels. It is not read-back evidence, an edit
+    baseline, or anything that yields VERIFIED, and it has no proof to pass
+    :func:`valid_value_proof`.
+    """
+
+    value: str | None
+    reason: str | None
+
+    @property
+    def complete(self) -> bool:
+        """Always False: there is no independent second source."""
+        return False
+
+    @property
+    def proof(self) -> None:
+        """Always None: no :class:`ValueProof` exists for this read."""
+        return None
+
+
+def _windowless_identity(control: Any) -> tuple[int, tuple[int, ...]]:
+    hwnd, pid = control.NativeWindowHandle, control.ProcessId
+    runtime = control.GetRuntimeId()
+    if (
+        type(hwnd) is not int
+        or hwnd != 0
+        or not _positive_int(pid)
+        or not isinstance(runtime, (tuple, list))
+        or not 1 <= len(runtime) <= 64
+        or any(type(item) is not int for item in runtime)
+    ):
+        raise ValueUnavailable("windowless_identity_unavailable")
+    return pid, tuple(runtime)
+
+
+def observe_uia_only_value(
+    control: Any,
+    *,
+    identity: Callable[[], str | None],
+    clock: Callable[[], float] = time.monotonic,
+) -> UnverifiedValue:
+    """Read a windowless, read-only, non-password control's UIA value twice.
+
+    The control must have no native window of its own (``NativeWindowHandle``
+    exactly 0); a control with a window must prove its value through
+    :func:`observe_complete_value` instead. The sensitivity guard runs
+    first and is the last check before every provider access, exactly as for
+    a complete read, so a password or unknown status refuses. The
+    ValuePattern must say read-only before and after each read. Both reads
+    are bracketed by the caller's bound scope (``identity``) and must agree.
+    Anything else returns ``value=None`` with a fixed reason; no provider
+    text or exception crosses this boundary.
+    """
+    try:
+        require_non_sensitive_value(control)
+        deadline = clock() + 5.0
+        binding = identity()
+        if not isinstance(binding, str) or not 1 <= len(binding) <= 256:
+            raise ValueUnavailable("bound_identity_unavailable")
+        bound = _windowless_identity(control)
+
+        def guard(*, scope: bool = False) -> None:
+            if clock() >= deadline:
+                raise ValueUnavailable("value_observation_deadline")
+            if (scope and identity() != binding) or _windowless_identity(
+                control
+            ) != bound:
+                raise ValueUnavailable("value_identity_changed")
+            # This MUST be last, as in observe_complete_value.
+            require_non_sensitive_value(control)
+
+        def uia() -> str:
+            guard()
+            method = control.GetValuePattern
+            guard()
+            pattern = method()
+            guard()
+            read_only = getattr(pattern, "IsReadOnly", None)
+            guard()
+            if read_only is not True:
+                raise ValueUnavailable("value_not_read_only")
+            value = getattr(pattern, "Value", None)
+            guard()
+            if not isinstance(value, str):
+                raise ValueUnavailable("value_pattern_unavailable")
+            if len(utf16_bytes(value)) // 2 > MAX_UTF16_UNITS:
+                raise ValueUnavailable("value_exceeds_limit")
+            if getattr(pattern, "IsReadOnly", None) is not True:
+                raise ValueUnavailable("value_readability_changed")
+            guard(scope=True)
+            return value
+
+        first = uia()
+        second = uia()
+        guard(scope=True)
+        if utf16_bytes(first) != utf16_bytes(second):
+            raise ValueUnavailable("value_observation_changed")
+        return UnverifiedValue(first, None)
+    except ValueUnavailable as exc:
+        return UnverifiedValue(None, str(exc))
+    except Exception:
+        return UnverifiedValue(None, "value_observation_unavailable")
+
+
 def valid_value_proof(value: str, proof: object) -> bool:
     """Strict shared wire validation; a legacy complete flag is insufficient."""
     if not isinstance(proof, dict) or set(proof) != set(

@@ -3013,6 +3013,65 @@ def _form_value_identity(
         return None
 
 
+def _form_windowless_identity(
+    control: object, window: object, hwnd: int, scope: Callable[[], bool]
+) -> Optional[str]:
+    """Fresh scope of a control with no window of its own, or None.
+
+    The same scope :func:`_form_value_identity` binds (the bound window, the
+    process, the RuntimeId chain up to the window, geometry, type, on
+    screen), except that the control cannot be reopened from its own handle:
+    it must have none. A control with a handle is not windowless and gets
+    no answer here.
+    """
+    try:
+        if not scope() or _control_value(window, "NativeWindowHandle", None) != hwnd:
+            return None
+        native = _control_value(control, "NativeWindowHandle", None)
+        if type(native) is not int or native != 0:
+            return None
+        pid = _control_value(window, "ProcessId", None)
+        root_id, field_id = _runtime_id(window), _runtime_id(control)
+        if (
+            not root_id
+            or not field_id
+            or not isinstance(pid, int)
+            or isinstance(pid, bool)
+            or _control_value(control, "ProcessId", None) != pid
+        ):
+            return None
+        chain = []
+        node: Any = control
+        for _ in range(_MAX_UIA_DEPTH):
+            runtime = _runtime_id(node)
+            if not runtime or _control_value(node, "ProcessId", None) != pid:
+                return None
+            chain.append(runtime)
+            if runtime == root_id:
+                break
+            node = node.GetParentControl()
+        else:
+            return None
+        bounds = _bounds(control)
+        if bounds is None or _control_value(control, "IsOffscreen", None) is not False:
+            return None
+        return hashlib.sha256(
+            json.dumps(
+                [
+                    "windowless",
+                    hwnd,
+                    pid,
+                    chain,
+                    bounds,
+                    _control_value(control, "ControlTypeName", None),
+                ],
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+    except Exception:  # noqa: BLE001 - a missing scope is never complete
+        return None
+
+
 @dataclass(frozen=True)
 class _FormStateObservation:
     complete: bool
@@ -3121,6 +3180,8 @@ _FORM_VALUE_REFUSAL_REASONS = frozenset(
         "provider_native_value_disagreement",
         "value_observation_unavailable",
         "value_identity_changed",
+        "windowless_identity_unavailable",
+        "value_not_read_only",
     }
 )
 # One closed model binds reason to its stage/channel. No free-text diagnostic
@@ -3420,7 +3481,59 @@ def _window_form_fields(
                     }
                 )
 
-        if on_screen and exposes and bounds is not None:
+        native_handle = (
+            _control_value(control, "NativeWindowHandle", None)
+            if on_screen and exposes and bounds is not None
+            else None
+        )
+        if type(native_handle) is int and native_handle == 0:
+            # No window of its own (a grid cell or column header, a title
+            # bar): no second source can prove its value complete. A
+            # read-only, non-password value read twice through UIA enters the
+            # digest as its own kind, never masked, so OCR still reads its
+            # pixels, and never counts as complete (UnverifiedValue).
+            # Limit: a provider that truncates could hide a suffix that
+            # changes while OCR also sees nothing change.
+            def windowless(c: object = control) -> Optional[str]:
+                return _form_windowless_identity(c, window, hwnd, scope)
+
+            bound_scope = windowless()
+            unverified = _native_value_api().observe_uia_only_value(
+                control, identity=windowless
+            )
+            if unverified.value is None:
+                reason = (
+                    unverified.reason
+                    if type(unverified.reason) is str
+                    and unverified.reason in _FORM_REFUSAL_REASONS
+                    else "value_unavailable"
+                )
+                return _form_refused("observation", "value", reason, visited)
+            if bound_scope is None:
+                return _form_refused(
+                    "observation",
+                    "value_identity",
+                    "value_identity_unavailable",
+                    visited,
+                )
+            if windowless() != bound_scope:
+                return _form_refused(
+                    "observation", "value_identity", "value_identity_changed", visited
+                )
+            assert bounds is not None
+            fields.append(
+                {
+                    "kind": "uia_only_unverified",
+                    "rect": _rect(bounds),
+                    "text": unverified.value,
+                    "state": state,
+                    "value_proof": None,
+                    "value_identity": None,
+                }
+            )
+            if not children:
+                continue
+        elif on_screen and exposes and bounds is not None:
             # A real value capability owns a complete-value obligation on ANY
             # control type. Containers and generic value controls stay unmasked;
             # no Edit/Document or nominal label type may hide an unread value.

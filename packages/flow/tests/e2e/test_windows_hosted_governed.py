@@ -469,7 +469,7 @@ def _projection_probe(backend, run_dir: Path) -> dict[str, Any]:
 
 
 def _type_census(hwnd: int, limit: int = 120) -> list[Any]:
-    """``[ordinal, depth, type, has_hwnd, value_pattern, children]`` per node.
+    """``[ordinal, depth, type, has_hwnd, value_pattern, children, password]``.
 
     Preorder, the order the agent's walk pops nodes (its ordinal counts
     from 1). Type and capability only: no names, values or text.
@@ -488,6 +488,10 @@ def _type_census(hwnd: int, limit: int = 120) -> list[Any]:
                 value = control.GetPropertyValueEx(30043, 1)
             except Exception as exc:  # noqa: BLE001
                 value = type(exc).__name__
+            try:
+                password = control.GetPropertyValueEx(30019, 1)
+            except Exception as exc:  # noqa: BLE001
+                password = type(exc).__name__
             rows.append(
                 [
                     len(rows) + 1,
@@ -496,6 +500,7 @@ def _type_census(hwnd: int, limit: int = 120) -> list[Any]:
                     int(control.NativeWindowHandle or 0) > 0,
                     value if isinstance(value, bool) else repr(type(value)),
                     len(children),
+                    password if isinstance(password, bool) else "not-bool",
                 ]
             )
             stack.extend((c, depth + 1) for c in reversed(children))

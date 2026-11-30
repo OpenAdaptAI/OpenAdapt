@@ -515,7 +515,9 @@ class _Control:
     def GetValuePattern(self):
         if self._value is None:
             raise RuntimeError("no value pattern")
-        return SimpleNamespace(Value=self._value, IsReadOnly=False)
+        return SimpleNamespace(
+            Value=self._value, IsReadOnly=getattr(self, "read_only", False)
+        )
 
     def GetSelectionItemPattern(self):
         if self._selected is None:
@@ -770,35 +772,265 @@ def test_the_agent_refuses_a_window_uia_cannot_open(monkeypatch):
     assert perform("window-form-fields", {"hwnd": 7, "pid": 11})["window"] is None
 
 
-@pytest.mark.parametrize("cell_hwnd", ["none", "grid"], ids=["no-hwnd", "grid-hwnd"])
-def test_a_windowless_grid_cell_value_refuses_the_projection(monkeypatch, cell_hwnd):
-    # A WinForms DataGridView draws its cells itself: each cell is a UIA
-    # DataItem with a value pattern but no window of its own (handle 0), or
-    # at most the grid's. WM_GETTEXT cannot read the cell, so its value has
-    # no second, independent source. The projection refuses; the cell is
-    # neither passed as proven, nor masked, nor left to OCR (#2291). The
-    # fixture's other controls each own a handle, which is why the hosted
-    # Patient Notes approval was the first to meet this.
-    cells = [
-        _Control("DataItemControl", bounds=(20, 140, 220, 180), value="Neil"),
-        _Control("DataItemControl", bounds=(220, 140, 420, 180), value="Sorenson"),
+def _windowless(control_type, value, *, read_only=True, **kwargs):
+    """A control drawn by its parent: UIA value, no window of its own."""
+    control = _Control(control_type, value=value, **kwargs)
+    control.NativeWindowHandle = 0
+    control.read_only = read_only
+    return control
+
+
+def _census_window():
+    """The hosted Patient Notes window as UIA showed it (run 46355293928):
+    the grid's header row and data row, and the title bar, have no window
+    of their own; the text boxes, buttons and labels each have one."""
+
+    headers = [
+        _windowless(
+            "HeaderControl", name, bounds=(20 + 200 * i, 60, 220 + 200 * i, 100)
+        )
+        for i, name in enumerate(("first", "last", "dob"))
     ]
-    row = _Control(
-        "CustomControl", bounds=(20, 140, 620, 180), selected=True, children=cells
+    cells = [
+        _windowless(
+            "DataItemControl", value, bounds=(20 + 200 * i, 100, 220 + 200 * i, 140)
+        )
+        for i, value in enumerate(("Neil", "Sorenson", "1984-03-12"))
+    ]
+    header_row = _Control("CustomControl", bounds=(20, 60, 620, 100), children=headers)
+    data_row = _Control(
+        "CustomControl", bounds=(20, 100, 620, 140), selected=True, children=cells
     )
-    grid = _Control("TableControl", bounds=(20, 60, 630, 280), children=[row])
-    search = _Control("EditControl", bounds=(20, 20, 500, 43), value="Neil")
-    perform = _agent(monkeypatch, _window(search, grid))
-    shared = 0 if cell_hwnd == "none" else grid.NativeWindowHandle
-    for control in (row, *cells):
-        control.NativeWindowHandle = shared
-        # The grid's own window text is not the cell's value.
-        control.native_override = ""
+    for row in (header_row, data_row):
+        row.NativeWindowHandle = 0
+    grid = _Control(
+        "TableControl", bounds=(20, 60, 630, 280), children=[header_row, data_row]
+    )
+    title = _windowless(
+        "TitleBarControl",
+        "Patient Notes - Benchmark Harness",
+        bounds=(0, 0, 1024, 30),
+        children=[
+            _Control("ButtonControl", bounds=(900, 0, 940, 30), name="Minimize"),
+            _Control("ButtonControl", bounds=(980, 0, 1020, 30), name="Close"),
+        ],
+    )
+    for button in title._children:
+        button.NativeWindowHandle = 0
+    window = _window(
+        _Control("EditControl", bounds=(20, 30, 500, 53), value="Neil"),
+        _Control("ButtonControl", bounds=(510, 28, 610, 58), name="searchButton"),
+        grid,
+        _Control("TextControl", bounds=(20, 295, 220, 317), name="Clinical note:"),
+        _Control("EditControl", bounds=(20, 320, 610, 440), value="BP 128/82"),
+        _Control("ButtonControl", bounds=(510, 450, 610, 484), name="saveButton"),
+        title,
+    )
+    return window, headers, cells, title
+
+
+def test_the_patient_notes_census_projects_its_windowless_values_unverified(
+    monkeypatch,
+):
+    # #2291 made every value-capable control prove its value through a second
+    # source on its own window. The grid's three column headers and three
+    # cells and the title bar have no window, so the whole read refused
+    # (bound_identity_unavailable) and every governed approval on this app
+    # halted. Their UIA values now enter the digest as their own kind,
+    # unmasked and never complete; every control with a window still proves.
+    window, headers, cells, title = _census_window()
+    perform = _agent(monkeypatch, window)
+    answer = perform("window-form-fields", {"hwnd": 7, "pid": 10})
+    assert answer["refusal"] is None
+    fields = answer["fields"]
+    unverified = [f for f in fields if f["kind"] == "uia_only_unverified"]
+    assert [f["text"] for f in unverified] == [
+        "first",
+        "last",
+        "dob",
+        "Neil",
+        "Sorenson",
+        "1984-03-12",
+        "Patient Notes - Benchmark Harness",
+    ]
+    assert all(
+        f["value_proof"] is None and f["value_identity"] is None for f in unverified
+    )
+    edits = [f for f in fields if f["kind"] == "edit"]
+    assert [f["text"] for f in edits] == ["Neil", "BP 128/82"]
+    assert all(valid_value_proof(f["text"], f["value_proof"]) for f in edits)
+    # The title bar's buttons still read by name under it.
+    assert ("text", "Close") in [(f["kind"], f["text"]) for f in fields]
+
+
+@pytest.mark.parametrize(
+    "control_type", ["HeaderControl", "DataItemControl", "TitleBarControl"]
+)
+def test_each_windowless_kind_is_unverified_and_never_masked(monkeypatch, control_type):
+    control = _windowless(control_type, "shown", bounds=(20, 140, 220, 180))
+    perform = _agent(monkeypatch, _window(control))
+    answer = perform("window-form-fields", {"hwnd": 7, "pid": 10})
+    assert _without_proofs(answer["fields"]) == [
+        {
+            "kind": "uia_only_unverified",
+            "rect": [20, 140, 200, 40],
+            "text": "shown",
+            "state": None,
+        }
+    ]
+    # Its pixels stay in the OCR read: nothing is painted over its rect.
+    seen = []
+
+    def ocr(png):
+        with Image.open(io.BytesIO(png)) as image:
+            seen.append(image.convert("RGB").getpixel((100, 160)))
+        return []
+
+    frame = io.BytesIO()
+    Image.new("RGB", SIZE, (10, 20, 30)).save(frame, format="PNG")
+    state = window_fields_state(
+        SimpleNamespace(ocr=ocr),
+        frame.getvalue(),
+        {"bounds": (0, 0, 1024, 720), "fields": answer["fields"]},
+    )
+    assert seen == [(10, 20, 30)]
+    assert state is not None and state[0] == "window_fields_uia_only_unverified"
+
+
+def _refusal(monkeypatch, control):
+    perform = _agent(monkeypatch, _window(control))
     answer = perform("window-form-fields", {"hwnd": 7, "pid": 10})
     assert answer["window"] is None and answer["fields"] == []
-    refusal = answer["refusal"]
-    assert (refusal["stage"], refusal["channel"]) == ("observation", "value")
-    assert refusal["reason"] == "bound_identity_unavailable"
+    return answer["refusal"]["reason"]
+
+
+@pytest.mark.parametrize(
+    "password",
+    [True, _UNSUPPORTED_PROPERTY, None],
+    ids=["password", "status-unsupported", "status-missing"],
+)
+def test_a_windowless_password_or_unknown_status_still_refuses(monkeypatch, password):
+    # The sensitivity guard runs before any probe of the control; a password
+    # or an unknown status refuses at the first one, before any value read.
+    class Unread(_Control):
+        def GetValuePattern(self):
+            raise AssertionError("no value read on a sensitive control")
+
+    control = Unread("DataItemControl", value="secret", password=password)
+    control.NativeWindowHandle = 0
+    control.read_only = True
+    assert _refusal(monkeypatch, control) in {
+        "visibility_unknown",
+        "password_or_password_status_unavailable",
+    }
+
+
+def test_a_windowless_editable_value_still_refuses(monkeypatch):
+    control = _windowless("DataItemControl", "Neil", read_only=False)
+    assert _refusal(monkeypatch, control) == "value_not_read_only"
+
+
+def test_two_windowless_reads_that_disagree_refuse(monkeypatch):
+    class Flicker(_Control):
+        reads = 0
+
+        def GetValuePattern(self):
+            self.reads += 1
+            return SimpleNamespace(
+                Value="Neil" if self.reads == 1 else "Neil Sorenson", IsReadOnly=True
+            )
+
+    control = Flicker("DataItemControl", value="Neil")
+    control.NativeWindowHandle = 0
+    assert _refusal(monkeypatch, control) == "value_observation_changed"
+
+
+def test_a_cell_sharing_its_grids_window_still_needs_a_proof(monkeypatch):
+    # Only a control with no window at all is windowless. A cell that reports
+    # its grid's window still owes a complete-value proof, and the grid's
+    # window text is not the cell's value.
+    cell = _Control("DataItemControl", bounds=(20, 140, 220, 180), value="Neil")
+    cell.read_only = True
+    grid = _Control("TableControl", bounds=(20, 60, 630, 280), children=[cell])
+    perform = _agent(monkeypatch, _window(grid))
+    cell.NativeWindowHandle = grid.NativeWindowHandle
+    cell.native_override = ""
+    answer = perform("window-form-fields", {"hwnd": 7, "pid": 10})
+    assert answer["window"] is None
+    assert answer["refusal"]["reason"] == "bound_identity_unavailable"
+
+
+def test_an_unverified_value_is_never_a_complete_value_or_read_back(monkeypatch):
+    import openadapt_flow.backends.win_agent.native_value as native
+    from openadapt_flow.approval_mode.window_fields import (
+        valid_form_field,
+        valid_value_observation,
+    )
+
+    cell = _windowless("DataItemControl", "Neil", bounds=(20, 140, 220, 180))
+    cell.AutomationId = "cell"
+    window = _window(cell)
+    perform = _agent(monkeypatch, window)
+    unverified = native.observe_uia_only_value(cell, identity=lambda: "scope")
+    assert unverified.value == "Neil"
+    assert unverified.complete is False and unverified.proof is None
+    assert not valid_value_proof("Neil", unverified.proof)
+    assert not valid_value_observation("Neil", unverified.proof, None)
+    # The complete-value reader, which read-back and edit baselines use,
+    # still refuses the same control.
+    assert not native.observe_complete_value(cell, identity=lambda: "scope").complete
+    sys.modules["uiautomation"].GetRootControl = lambda: window
+    read = perform("read", {"locator": {"automation_id": "cell"}})
+    assert not read.get("complete")
+    # The wire format refuses an unverified field that claims a proof.
+    field = {
+        "kind": "uia_only_unverified",
+        "rect": [20, 140, 200, 40],
+        "text": "Neil",
+        "state": None,
+        "value_proof": _proof("Neil"),
+        "value_identity": "a" * 64,
+    }
+    assert not valid_form_field(field)
+    assert valid_form_field({**field, "value_proof": None, "value_identity": None})
+
+
+def test_an_unverified_read_never_matches_a_proved_one():
+    frame = io.BytesIO()
+    Image.new("RGB", SIZE, "white").save(frame, format="PNG")
+    no_words = SimpleNamespace(ocr=lambda _png: [])
+    base = {
+        "rect": [20, 140, 200, 40],
+        "text": "Neil",
+        "state": None,
+        "value_proof": None,
+        "value_identity": None,
+    }
+    unverified = window_fields_state(
+        no_words,
+        frame.getvalue(),
+        {
+            "bounds": (0, 0, 1024, 720),
+            "fields": [{**base, "kind": "uia_only_unverified"}],
+        },
+    )
+    proved = window_fields_state(
+        no_words,
+        frame.getvalue(),
+        {
+            "bounds": (0, 0, 1024, 720),
+            "fields": [
+                {
+                    **base,
+                    "kind": "edit",
+                    "value_proof": _proof("Neil"),
+                    "value_identity": "a" * 64,
+                }
+            ],
+        },
+    )
+    assert unverified is not None and proved is not None
+    assert unverified[0] != proved[0] and unverified[1] != proved[1]
 
 
 @pytest.mark.parametrize(
@@ -1000,3 +1232,20 @@ def test_an_unreadable_title_never_hides_the_title_bar(monkeypatch):
     window.Name = ""
     perform = _agent(monkeypatch, window)
     assert perform("window-form-fields", {"hwnd": 7, "pid": 10})["fields"] == []
+
+
+def test_a_password_status_that_appears_between_reads_refuses(monkeypatch):
+    import openadapt_flow.backends.win_agent.native_value as native
+
+    class Turns(_Control):
+        def GetValuePattern(self):
+            # After the first read, the provider starts reporting a password.
+            self.IsPassword = True
+            return SimpleNamespace(Value="Neil", IsReadOnly=True)
+
+    cell = Turns("DataItemControl", value="Neil")
+    cell.NativeWindowHandle = 0
+    _agent(monkeypatch, _window(cell))
+    observed = native.observe_uia_only_value(cell, identity=lambda: "scope")
+    assert observed.value is None
+    assert observed.reason == "password_or_password_status_unavailable"
