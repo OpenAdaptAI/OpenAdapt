@@ -36,10 +36,11 @@ conservatively with :func:`infer_kind`.
 
 :func:`phrase_affirmed` checks a commit confirmation such as ``Saved`` or
 ``Signed`` across two frames. The phrase must be absent before and present
-after, as whole tokens. A question mark, a modal or future form (``should``,
-``will``, ``to be``, ``would``, ``are you sure``), a negation (``Not`` on the
-line above ``Saved``), or a control label (``Confirm``, ``Cancel``, ``OK``,
-``Sign``) next to the phrase makes it ``AMBIGUOUS``.
+after, as whole tokens. A question mark, a modal, future or conditional form
+(``should``, ``will``, ``must``, ``can``, ``to be``, ``are you sure``, ``if``,
+``once``), a negation or failure word (``Not`` on the line above ``Saved``,
+``Error``), or a control label (``Confirm``, ``Cancel``, ``OK``, ``Sign``)
+next to the phrase makes it ``AMBIGUOUS``.
 
 The canonical copy is ``openadapt_types/evidence.py`` in the openadapt-types
 package. The launcher (``openadapt/_evidence.py``) and the kernel
@@ -492,8 +493,13 @@ def _compare_bound(bound: str, expected: str, kind: _Resolved) -> Verdict:
     if whole is not Verdict.MISMATCH:
         return whole
     if kind == "code" and len(expected.split()) == 1:
-        first = bound.split()[0].strip(".,:;!?()[]{}\"'")
-        return _compare_whole(first, expected, kind)
+        # "MRN: MRN-104 (Jane Doe)": the code, then words. Another token with
+        # a digit ("Diagnosis: E11.9 I10") is a second code in the field.
+        first, *rest = bound.split()
+        verdict = _compare_whole(first.strip(".,:;!?()[]{}\"'"), expected, kind)
+        if verdict is Verdict.MATCH and any(c.isdigit() for c in "".join(rest)):
+            return Verdict.AMBIGUOUS
+        return verdict
     if kind in ("text", "name"):
         # "John Smith (MRN 104)": the value, then an aside in brackets.
         want = _text(expected)
@@ -555,13 +561,18 @@ def match_field(
     return evaluate_field(expected, observed_text, label=label, kind=kind).verdict
 
 
+#: A question, a modal or future form, a condition, or a request: the phrase
+#: is asked about, required or expected, not stated as done.
 _MODAL = re.compile(
-    r"\?|\b(?:should|will|would|shall|to be|are you sure|going to|about to|"
-    r"ready to|pending|awaiting)\b",
+    r"\?|\b(?:should|will|would|shall|must|can|could|may|might|need|needs|"
+    r"needed|to be|are you sure|going to|about to|ready to|pending|awaiting|"
+    r"waiting|required|requires|please|if|once|when|unless|until)\b",
     re.IGNORECASE,
 )
 _NEGATION = re.compile(
-    r"\b(?:not|no|never|cannot|unable|failed|without)\b|n't\b", re.IGNORECASE
+    r"\b(?:not|no|never|cannot|unable|failed|failure|without|error|missing|"
+    r"invalid)\b|n't\b",
+    re.IGNORECASE,
 )
 _CONTROL = re.compile(r"\b(?:confirm|cancel|ok|sign|yes)\b", re.IGNORECASE)
 

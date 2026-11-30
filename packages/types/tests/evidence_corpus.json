@@ -293,6 +293,26 @@
       "note": "the value elsewhere on the page doesn't count once the label binds"
     },
     {
+      "id": "code-then-second-code",
+      "fn": "match_field",
+      "expected": "E11.9",
+      "observed": "Diagnosis: E11.9 I10",
+      "label": "Diagnosis",
+      "kind": "code",
+      "verdict": "ambiguous",
+      "note": "a second code in the same field"
+    },
+    {
+      "id": "mrn-then-second-mrn",
+      "fn": "match_field",
+      "expected": "MRN-104",
+      "observed": "MRN: MRN-104 MRN-207",
+      "label": "MRN",
+      "kind": "code",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
       "id": "empty-expected",
       "fn": "match_field",
       "expected": "",
@@ -589,6 +609,51 @@
       "fn": "phrase_affirmed",
       "before": "Saved searches | Reports",
       "after": "Saved searches | Reports",
+      "phrase": "Saved",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "must-be-signed",
+      "fn": "phrase_affirmed",
+      "before": "Edit note",
+      "after": "Must be signed by attending",
+      "phrase": "signed",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "can-be-signed",
+      "fn": "phrase_affirmed",
+      "before": "Edit note",
+      "after": "Can be signed",
+      "phrase": "signed",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "conditional-if",
+      "fn": "phrase_affirmed",
+      "before": "Edit note",
+      "after": "If signed, the note locks",
+      "phrase": "signed",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "conditional-once",
+      "fn": "phrase_affirmed",
+      "before": "Edit note",
+      "after": "Once signed, send to billing",
+      "phrase": "signed",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "error-line-above",
+      "fn": "phrase_affirmed",
+      "before": "Edit note",
+      "after": "Error\nSaved draft could not sync",
       "phrase": "Saved",
       "verdict": "ambiguous",
       "note": ""

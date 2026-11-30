@@ -31,7 +31,8 @@ REFUSED_PHRASES = [
 
 FRAME_REASON = (
     "SimplexTransducer._evaluate_verification_frame accepts any status string "
-    "not on its denylist; PR #2776 (false VERIFIED paths in the transducer)"
+    "not on its denylist; no fix yet (PR #2776 edits this file but leaves "
+    "this check as it is)"
 )
 FRAME_PASSES_TODAY = {c["id"] for c in REFUSED_PHRASES}
 

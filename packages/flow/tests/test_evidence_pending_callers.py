@@ -19,11 +19,12 @@ import pytest
 from openadapt_flow.guard import check_identity
 from openadapt_flow.runtime import worklist_copilot
 
-CORPUS = json.loads(
-    (
-        Path(__file__).resolve().parents[2] / "types" / "tests" / "evidence_corpus.json"
-    ).read_text(encoding="utf-8")
-)["cases"]
+CORPUS_PATH = (
+    Path(__file__).resolve().parents[2] / "types" / "tests" / "evidence_corpus.json"
+)
+if not CORPUS_PATH.exists():  # an sdist outside the monorepo
+    pytest.skip("shared evidence corpus not available", allow_module_level=True)
+CORPUS = json.loads(CORPUS_PATH.read_text(encoding="utf-8"))["cases"]
 REFUSED_FIELDS = [
     c
     for c in CORPUS
@@ -36,51 +37,68 @@ REFUSED_PHRASES = [
 GUARD_REASON = (
     "guard.check_identity ends a token at - , . / and finds values anywhere on "
     "the screen; fixed by the field-bound identity guard change "
-    "(branch claude/gallant-williams-db2f9a)"
+    "(branch claude/gallant-williams-db2f9a, no PR yet)"
 )
-GUARD_PASSES_TODAY = {
+GUARD_STILL_LOOSE_REASON = (
+    "guard.check_identity accepts a value found in longer text; the "
+    "field-bound identity guard change (branch claude/gallant-williams-db2f9a) "
+    "still passes this case, so no fix yet"
+)
+#: check_identity passes these today; the guard branch refuses them.
+GUARD_FIXED_ON_BRANCH = {
+    "accounting-negative",
     "amount-inside-larger-total",
     "amount-inside-larger-total-labelled",
-    "partial-date",
-    "partial-date-on-page",
+    "hour-of-a-time",
+    "label-bound-to-another-value",
+    "local-part-of-email",
+    "mrn-on-worklist-unlabelled",
+    "mrn-on-worklist-with-other-mrn",
     "name-with-hyphenated-suffix",
     "name-with-hyphenated-suffix-unlabelled",
-    "mrn-on-worklist-with-other-mrn",
-    "mrn-on-worklist-unlabelled",
     "negative-balance",
-    "accounting-negative",
-    "one-label-two-values",
     "one-label-two-names",
-    "two-numbers-in-one-field",
+    "one-label-two-values",
+    "partial-date",
+    "partial-date-on-page",
+}
+#: check_identity passes these today, and the guard branch passes them too.
+GUARD_STILL_LOOSE = {
+    "code-then-second-code",
+    "mrn-then-second-mrn",
     "name-inside-page-text",
     "name-with-suffix-word",
-    "hour-of-a-time",
-    "local-part-of-email",
     "short-code-in-prose",
-    "label-bound-to-another-value",
+    "two-numbers-in-one-field",
 }
 
 WORKLIST_REASON = (
-    "worklist_copilot._contains_affirmed_phrase ignores questions, modal and "
-    "future forms, control labels and text already on the draft frame; "
-    "PR #2778 fixes the pixel commit observer"
+    "worklist_copilot._contains_affirmed_phrase ignores questions, modal, "
+    "future and conditional forms, control labels and text already on the "
+    "draft frame; no fix yet (PR #2778 changes the pixel observer around it, "
+    "not this helper)"
 )
 WORKLIST_PASSES_TODAY = {
+    "can-be-signed",
+    "conditional-if",
+    "conditional-once",
     "confirm-dialog-question",
     "future-tense",
+    "menu-item-in-both-frames",
+    "must-be-signed",
     "previous-signature-in-both-frames",
     "to-be-signed",
     "toast-with-ok-button",
-    "menu-item-in-both-frames",
 }
 
 
-def _params(cases: list[dict], failing: set[str], reason: str) -> list:
+def _params(cases: list[dict], failing: dict[str, str]) -> list:
+    """One param per case; a case the caller passes today is a strict xfail."""
     return [
         pytest.param(
             c,
             id=c["id"],
-            marks=[pytest.mark.xfail(strict=True, reason=reason)]
+            marks=[pytest.mark.xfail(strict=True, reason=failing[c["id"]])]
             if c["id"] in failing
             else [],
         )
@@ -89,7 +107,14 @@ def _params(cases: list[dict], failing: set[str], reason: str) -> list:
 
 
 @pytest.mark.parametrize(
-    "case", _params(REFUSED_FIELDS, GUARD_PASSES_TODAY, GUARD_REASON)
+    "case",
+    _params(
+        REFUSED_FIELDS,
+        {
+            **dict.fromkeys(GUARD_FIXED_ON_BRANCH, GUARD_REASON),
+            **dict.fromkeys(GUARD_STILL_LOOSE, GUARD_STILL_LOOSE_REASON),
+        },
+    ),
 )
 def test_guard_check_identity_refuses(case: dict) -> None:
     verdict, _ = check_identity(
@@ -103,7 +128,8 @@ def _tokens(text: str) -> list[str]:
 
 
 @pytest.mark.parametrize(
-    "case", _params(REFUSED_PHRASES, WORKLIST_PASSES_TODAY, WORKLIST_REASON)
+    "case",
+    _params(REFUSED_PHRASES, dict.fromkeys(WORKLIST_PASSES_TODAY, WORKLIST_REASON)),
 )
 def test_worklist_affirmed_phrase_refuses(case: dict) -> None:
     # The helper sees only the new frame's tokens; the caller compares frames.

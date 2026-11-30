@@ -25,6 +25,8 @@ from openadapt_flow.runtime.effects.readback_values import compare_value
 CORPUS_PATH = (
     Path(__file__).resolve().parents[2] / "types" / "tests" / "evidence_corpus.json"
 )
+if not CORPUS_PATH.exists():  # an sdist outside the monorepo
+    pytest.skip("shared evidence corpus not available", allow_module_level=True)
 CASES = [
     c
     for c in json.loads(CORPUS_PATH.read_text(encoding="utf-8"))["cases"]

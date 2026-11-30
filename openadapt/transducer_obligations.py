@@ -135,12 +135,30 @@ _PAGE_LABEL_RE = re.compile(
 )
 
 
+#: Words that make a page label say the value is not this record's saved
+#: value: an error, a missing or required field, another or earlier record,
+#: or a list of records.
+_REFUSING_LABEL_WORDS = frozenset(
+    {
+        "not", "no", "never", "error", "errors", "failed", "failure", "missing",
+        "invalid", "required", "unsaved", "draft", "pending", "previous", "prior",
+        "former", "old", "original", "last", "other", "worklist", "queue", "list",
+        "search", "recent", "history", "rejected", "denied", "cancelled",
+        "canceled", "void", "voided", "deleted", "removed", "duplicate",
+    }
+)  # fmt: skip
+
+
 def _labelled_by_page(ob: CompiledFieldObligation, text: str) -> bool:
-    """The value is the whole bound value of some ``Label: value`` field."""
+    """The value is the whole bound value of some ``Label: value`` field
+    whose label doesn't refuse it (``Error:``, ``Previous claim:``)."""
 
     kind = _evidence_kind(ob)
     labels = dict.fromkeys(m.group(1).strip() for m in _PAGE_LABEL_RE.finditer(text))
     for label in labels:
+        words = set(re.findall(r"[a-z]+", label.lower()))
+        if words & _REFUSING_LABEL_WORDS:
+            continue
         result = evaluate_field(ob.expected_value, text, label=label, kind=kind)
         if result.basis == "label" and result.verdict is Verdict.MATCH:
             return True

@@ -125,6 +125,17 @@ def test_values_only_found_in_page_text_are_not_verified():
         ("", {"dose": "5"}, "Dose: 50 mg"),
         ("", {"mrn": "1234"}, "MRN: 12345"),
         ("", {"dose": "5"}, "Dose: 5 mg\nDose: 10 mg"),
+        # A label that says the value isn't this record's saved value.
+        ("File CLM-1234.", None, "Error: CLM-1234"),
+        ("Charge $250.00.", None, "Not saved: $250.00"),
+        (
+            'Note "failed conservative therapy".',
+            None,
+            "Required phrase missing: failed conservative therapy",
+        ),
+        ("File CLM-1234.", None, "Previous claim: CLM-1234"),
+        ("Open MRN-104.", None, "Worklist: MRN-104 Jane Doe"),
+        ("Code E11.9.", None, "Diagnosis: E11.9 I10"),
     ],
 )
 def test_loose_matches_never_verify(spec, fields, readback):

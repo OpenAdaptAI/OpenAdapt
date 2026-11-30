@@ -26,7 +26,7 @@ To change the matcher, edit the canonical file and copy it over the other two.
 
 | Caller | Change |
 | --- | --- |
-| `openadapt/transducer_obligations.py:155` `_value_in_text`, used by `diff_readback_against_obligations` (line 373) and `evaluate_readback_with_completeness` | Read-back now needs `MATCH`. The value must be bound to the obligation's label or be the whole read-back. An obligation whose label came from the prompt (`date`, `CPT code`, an ID's own prefix) must be the whole value of some `Label: value` field on the page. An ID next to another ID with the same prefix is never verified. `mark_drafted_from_action` only locates values, now on whole tokens. |
+| `openadapt/transducer_obligations.py:155` `_value_in_text`, used by `diff_readback_against_obligations` (line 373) and `evaluate_readback_with_completeness` | Read-back now needs `MATCH`. The value must be bound to the obligation's label or be the whole read-back. An obligation whose label came from the prompt (`date`, `CPT code`, an ID's own prefix) must be the whole value of some `Label: value` field on the page, and that label must not refuse it. A label with words such as `Error`, `Not`, `Missing`, `Required`, `Previous` or `Worklist` refuses it. An ID next to another ID with the same prefix is never verified. This page-label rule is looser than a binding to the field's own label: `Copay: $250.00` verifies an amount obligation of `$250.00`. `mark_drafted_from_action` only locates values, now on whole tokens. |
 | `openadapt/transducer_form_batch.py:257` `_rule_satisfied` | SOP tokens match whole tokens, so `signed` no longer matches `unsigned`. |
 | `packages/kernel/src/openadapt_kernel/oracles.py:172` `token_boundary_check`, used by `verify_sqlite_ro`, `verify_pdf_readback`, `verify_cross_tab_dom` and `nondom_adapter` | A value is cited only on `MATCH`. It must equal a structured binding (DOM field, table row, SQLite column), be bound to its key or an alias in the text, or be the whole text. Of the DOM bindings, only those that name the key best count. A select's option text is a separate candidate, not glued to its value. |
 
@@ -61,43 +61,52 @@ into a failure. Delete the marker then.
 ### `packages/flow/openadapt_flow/guard.py:187` `check_identity`
 
 A pre-write identity gate. It searches the whole screen with a `\w` boundary,
-so `-`, `,`, `.` and `/` end a token. The field-bound identity guard change
-on branch `claude/gallant-williams-db2f9a` fixes it (no PR yet).
+so `-`, `,`, `.` and `/` end a token. It verifies 21 of the 32 field refusal
+cases.
 
-It verifies 19 refusal cases:
+The field-bound identity guard change (branch `claude/gallant-williams-db2f9a`,
+no PR yet) refuses 15 of them:
 
 - `amount-inside-larger-total`, `amount-inside-larger-total-labelled`
 - `partial-date`, `partial-date-on-page`
 - `name-with-hyphenated-suffix`, `name-with-hyphenated-suffix-unlabelled`
 - `mrn-on-worklist-with-other-mrn`, `mrn-on-worklist-unlabelled`
 - `negative-balance`, `accounting-negative`
-- `one-label-two-values`, `one-label-two-names`, `two-numbers-in-one-field`
-- `name-inside-page-text`, `name-with-suffix-word`, `hour-of-a-time`
-- `local-part-of-email`, `short-code-in-prose`, `label-bound-to-another-value`
+- `one-label-two-values`, `one-label-two-names`
+- `hour-of-a-time`, `local-part-of-email`, `label-bound-to-another-value`
+
+That branch still verifies the other 6, which have no fix yet:
+
+- `code-then-second-code`, `mrn-then-second-mrn`, `two-numbers-in-one-field`
+- `name-inside-page-text`, `name-with-suffix-word`, `short-code-in-prose`
 
 ### `packages/flow/openadapt_flow/runtime/worklist_copilot.py:1010` `_contains_affirmed_phrase`
 
-Used by `make_pixel_commit_observer` (line 1026). It checks only negating
-words in the two tokens before the phrase. Questions, modal and future forms,
-control labels and text already on the draft frame all pass. PR #2778 fixes
-the pixel commit observer.
+Used by `make_pixel_commit_observer` (line 1026). It checks only for negating
+words in the two tokens before the phrase. Questions, modal, future and
+conditional forms, control labels, and text already on the draft frame all
+pass. It affirms 10 of the 17 phrase refusal cases:
 
-It affirms 6 refusal cases: `confirm-dialog-question`, `future-tense`,
-`previous-signature-in-both-frames` (the observer's frame diff is meant to
-catch this one), `to-be-signed`, `toast-with-ok-button`,
-`menu-item-in-both-frames`.
+- `confirm-dialog-question`, `future-tense`, `to-be-signed`
+- `must-be-signed`, `can-be-signed`, `conditional-if`, `conditional-once`
+- `toast-with-ok-button`, `menu-item-in-both-frames`
+- `previous-signature-in-both-frames`
+
+There is no fix yet. PR #2778 changes the pixel observer so it reads only new
+text in the changed region, which addresses the cases where the phrase was
+already on the draft frame. It doesn't change this helper's verdicts.
 
 `make_dom_commit_observer` (line 915) also treats a plain substring of the
 URL as a commit (`expected_url_substring`). The corpus has no URL cases, so
-the test doesn't cover it.
+the tests don't cover it.
 
 ### `openadapt/simplex_transducer.py:2989` `_evaluate_verification_frame`
 
 It accepts any non-empty status string that isn't on its denylist, so `Not
-saved`, `Saving...` and `Note will be signed by Dr A` all verify. PR #2776
-removes false VERIFIED paths in the transducer.
+saved`, `Saving...` and `Note will be signed by Dr A` all verify. It verifies
+all 17 phrase refusal cases.
 
-It verifies all 12 phrase refusal cases.
+There is no fix yet. PR #2776 edits this file but leaves this check as it is.
 
 ### Not covered by the pending tests
 
@@ -106,4 +115,4 @@ nobody counts them as migrated.
 
 - **`packages/flow/openadapt_flow/runtime/replay/confirming.py:1246` `_dom_text_visible`.** It calls `backends/playwright_backend.py:5689` `visible_text_present`, which removes everything but letters and digits and then does a substring test on one element's `innerText`. So `250` is found in `$1,250.00` and `John Smith` in `John Smith-Jones`. This needs a headless browser to test. No PR yet. `confirming.py` is also being changed in PR #2756.
 - **`packages/flow/openadapt_flow/runtime/program_predicates.py:269` `evaluate_program_predicate`.** Its `text_present` predicate uses the vision tier's fuzzy OCR match (80% contiguous). No PR yet.
-- **`openadapt/simplex_transducer.py:785` `_normalize_anchor_for_match`.** Used as a plain substring test at lines 2285, 2758 and 2823, for task scope and leak checks rather than for proof of a write. 24 of the 30 field refusal cases count as present there. It is left for PR #2776's area.
+- **`openadapt/simplex_transducer.py:785` `_normalize_anchor_for_match`.** Used as a plain substring test at lines 2285, 2758 and 2823, for task scope and leak checks rather than for proof of a write. 26 of the 32 field refusal cases count as present there. It is left for PR #2776's area.
