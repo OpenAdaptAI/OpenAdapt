@@ -668,9 +668,19 @@ class NonDomKernelExecutor:
                 )
             )
 
-        # 6. Post-commit independent OCR read-back verification
-        if post_commit_refresh is not None:
-            post_commit_refresh()
+        # 6. Post-commit independent OCR read-back verification. The proof
+        # names a reload channel (``fresh_reload``, ``cross_tab``), which the
+        # receipt bridge grades as a level 3 read, so it may only be claimed
+        # when a reload ran. Without one, OCR reads the editor the commit left
+        # on screen, which can show values that never persisted: hand it to a
+        # person instead of signing VERIFIED.
+        if post_commit_refresh is None:
+            return _halt(
+                "ESCALATED",
+                "readback_without_reload",
+                commit_executed=True,
+            )
+        post_commit_refresh()
 
         expected_check = (
             dict(expected_fields)

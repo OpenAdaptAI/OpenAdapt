@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Fix: the non-DOM executor no longer signs `VERIFIED` without a reload.
+  Its read-back proof names a reload channel (`fresh_reload` or
+  `cross_tab`), which the receipt bridge grades as level 3, but it used that
+  channel by default even when no `post_commit_refresh` ran. Then OCR read
+  the editor the commit left on screen, so a save that never persisted could
+  get a `VERIFIED` receipt with basis `fresh_reload`. Now a commit with no
+  `post_commit_refresh` ends `ESCALATED` (`readback_without_reload`) and a
+  person checks it. Callers that reload after the commit pass the reload as
+  `post_commit_refresh`.
+
 - `token_boundary_check`, and through it `verify_sqlite_ro`,
   `verify_pdf_readback`, `verify_cross_tab_dom` and the non-DOM adapter, uses
   the shared strict evidence matcher (`openadapt_kernel._evidence`, a copy of
