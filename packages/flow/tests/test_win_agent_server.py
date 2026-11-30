@@ -2155,3 +2155,28 @@ def test_authoring_tree_without_a_foreground_window_is_empty(monkeypatch) -> Non
         "window": None,
         "truncated": False,
     }
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", "", "10.211.55.3", "guest.local"])
+def test_exposed_bind_without_token_is_refused(host):
+    with pytest.raises(ValueError, match="without a token"):
+        AgentConfig(host=host, port=0)
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "127.0.0.2", "localhost", "::1"])
+def test_loopback_bind_without_token_is_allowed(host):
+    assert AgentConfig(host=host, port=0).authed() is False
+
+
+def test_exposed_bind_with_token_is_allowed():
+    assert AgentConfig(host="0.0.0.0", port=0, token="secret").authed() is True
+
+
+def test_cli_refuses_exposed_bind_without_token(monkeypatch, capsys):
+    from openadapt_flow.backends.win_agent import server as srv
+
+    monkeypatch.delenv(srv.TOKEN_ENV_VAR, raising=False)
+    with pytest.raises(SystemExit) as exc:
+        srv.main(["--host", "0.0.0.0", "--port", "0"])
+    assert exc.value.code == 2
+    assert "without a token" in capsys.readouterr().err
