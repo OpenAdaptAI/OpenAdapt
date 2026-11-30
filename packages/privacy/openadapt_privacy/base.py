@@ -8,12 +8,15 @@ from __future__ import annotations
 
 import importlib
 from importlib import metadata
-from typing import Any, List, Optional
+from typing import TYPE_CHECKING, Any, List, Optional
 
 from PIL import Image
 from pydantic import BaseModel
 
 from openadapt_privacy.config import effective_config
+
+if TYPE_CHECKING:
+    from openadapt_privacy.image_review import ImageScrubReport
 
 # Provider modules that must be imported before the subclass registry is read.
 # ``ScrubbingProvider.__subclasses__()`` only sees classes whose module has been
@@ -117,6 +120,31 @@ class ScrubbingProvider(BaseModel):
             NotImplementedError: If the provider doesn't support image scrubbing.
         """
         raise NotImplementedError
+
+    def scrub_image_report(
+        self,
+        image: Image.Image,
+        fill_color: int | None = None,
+    ) -> "ImageScrubReport":
+        """Scrub an image and say whether the clean result can be trusted.
+
+        This default runs :meth:`scrub_image` and marks the result as needing
+        review, because a provider that returns pixels only cannot show that
+        its text detection read anything. Providers that can should override
+        it (see :mod:`openadapt_privacy.image_review`).
+
+        Args:
+            image: PIL Image object to be scrubbed.
+            fill_color: BGR color value for redacted regions.
+
+        Returns:
+            The scrubbed image with its review status.
+        """
+        from openadapt_privacy.image_review import unreported
+
+        if fill_color is None:
+            return unreported(self.scrub_image(image))
+        return unreported(self.scrub_image(image, fill_color))
 
     def scrub_pdf(self, path_to_pdf: str) -> str:
         """Scrub PII/PHI from a PDF file.
