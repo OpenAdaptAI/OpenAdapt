@@ -124,4 +124,4 @@ Source file: [`veto4b_r6_desktop_results.json`](veto4b_r6_desktop_results.json).
 | Arm | OOD AUROC | OOD False Positive Rate (`N = 87` clean) | 95% CP CI | OOD True Positive Rate (`N = 73` failures) | 95% CP CI |
 |---|---|---|---|---|---|
 | Base 4B VLM (`r5` zero-shot) | 0.627 | 37.9% (`33/87`) | `[27.7%, 49.0%]` | 56.2% (`41/73`) | `[44.1%, 67.8%]` |
-| **`Veto-4B-r6` (session-start `z05`)** | **0.786** (raw **0.791**, DeLong `p = 0.0051`) | **6.9%** (`6/87`) | `[2.6%, 14.4%]` | 52.1% (`38/73`) | `[40.0%, 63.9%]` |
+| **`Veto-4B-r6` (session-start `z05`)** | **0.785** (raw **0.791**, DeLong `p = 0.0051`) | **6.9%** (`6/87`) | `[2.6%, 14.4%]` | 52.1% (`38/73`) | `[40.0%, 63.9%]` |

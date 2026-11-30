@@ -28,7 +28,7 @@ import argparse
 import json
 import sys
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -56,6 +56,9 @@ class Arm:
     name: str
     reports_done_when: str
     runs: tuple[Run, ...]
+    # False when the arm's own read-back is the check that scores the run. Its
+    # silent-error count is then zero by construction, not a measurement.
+    independent_check: bool = True
 
     @property
     def n(self) -> int:
@@ -74,7 +77,8 @@ class Arm:
         return sum(1 for r in self.runs if not r.reported_done)
 
     def cell(self) -> str:
-        return f"{self.verified} / {self.silent_errors} / {self.halted}"
+        silent = str(self.silent_errors) if self.independent_check else "not measured"
+        return f"{self.verified} / {silent} / {self.halted}"
 
 
 @dataclass(frozen=True)
@@ -148,10 +152,13 @@ def ui_drift_row() -> TaskRow:
         benchmark="Real web app upgrades (Gitea, Vikunja, Memos, Mealie)",
         ledgers=(UI_DRIFT, ASI),
         checker="a read of the app's backend through its REST API after the run",
-        wrapped=arm(
-            "arm4_commitjit",
-            "OpenAdapt",
-            "its read-back found the record through the same REST API check the benchmark scores with",
+        wrapped=replace(
+            arm(
+                "arm4_commitjit",
+                "OpenAdapt",
+                "its read-back found the record through the app's REST API",
+            ),
+            independent_check=False,
         ),
         baselines=(
             arm(
@@ -196,14 +203,20 @@ def gemini_row() -> TaskRow:
         )
 
     return TaskRow(
-        benchmark="Real web app upgrades, paired gemini-3.1-pro-preview",
+        benchmark=(
+            f"Real web app upgrades, paired gemini-3.1-pro-preview "
+            f"({g['n_completed_paired']} of {g['n_target']} planned tasks; the run stopped at the API's daily quota)"
+        ),
         ledgers=(GEMINI,),
         checker="a read of the app's backend through its REST API after the run",
-        wrapped=arm(
-            "episodes_kernel",
-            "OpenAdapt",
-            "its read-back found the record through the same REST API check the benchmark scores with, "
-            "and it issued a signed receipt",
+        wrapped=replace(
+            arm(
+                "episodes_kernel",
+                "OpenAdapt",
+                "its read-back found the record through the app's REST API, "
+                "and it issued a signed receipt",
+            ),
+            independent_check=False,
         ),
         baselines=(
             arm(
@@ -237,7 +250,9 @@ def hab_row(filename: str, mode: str, wrapped_prefix: str) -> TaskRow:
         ),
         baselines=(
             Arm(
-                "Unwrapped, same models", "the agent ended the run", pooled("baseline")
+                "Unwrapped, same models",
+                "every run; it never escalated",
+                pooled("baseline"),
             ),
         ),
     )
@@ -265,7 +280,11 @@ def stweb_row() -> TaskRow:
             "the run ended without OpenAdapt escalating it to a person",
         ),
         baselines=(
-            arm("arm0_unwrapped_gpt54", "Unwrapped gpt-5.4", "the agent ended the run"),
+            arm(
+                "arm0_unwrapped_gpt54",
+                "Unwrapped gpt-5.4",
+                "every run; it never escalated",
+            ),
         ),
     )
 
@@ -372,7 +391,8 @@ def render() -> str:
         "Each arm's N runs split three ways. **Verified**: the arm reported the run done and the "
         "benchmark's own checker agrees. **Silent error**: the arm reported the run done and the "
         "checker disagrees. **Halted**: the arm stopped without reporting the run done. "
-        "The strongest baseline is the baseline arm, run on the same tasks, with the most verified runs.",
+        "The strongest baseline is the baseline arm, run on the same tasks, with the most verified runs. "
+        "A silent-error count reads *not measured* when the arm's own read-back is the check that scores the run.",
         "",
         "| Benchmark | N | OpenAdapt: verified / silent errors / halted | Strongest baseline "
         "| Baseline: verified / silent errors / halted | The baseline reports a run done when |",
@@ -393,6 +413,12 @@ def render() -> str:
         lines.append(
             f"- {row.benchmark}: the checker is {row.checker}. "
             f"OpenAdapt reports a run done when {row.wrapped.reports_done_when}."
+            + (
+                ""
+                if row.wrapped.independent_check
+                else " In this run OpenAdapt's read-back used the same backend check that scores the run, "
+                "so its silent-error count is not independent and is shown as not measured."
+            )
         )
     lines += [
         "",

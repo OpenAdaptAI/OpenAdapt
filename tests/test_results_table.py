@@ -40,7 +40,9 @@ def test_check_mode_reports_drift(
 ) -> None:
     readme = table.README.read_text(encoding="utf-8")
     drifted = tmp_path / "README.md"
-    drifted.write_text(readme.replace("42 / 0 / 18", "60 / 0 / 0"), encoding="utf-8")
+    drifted.write_text(
+        readme.replace(table.BEGIN, table.BEGIN + "\nhand edit", 1), encoding="utf-8"
+    )
     monkeypatch.setattr(table, "README", drifted)
     assert table.main(["--check"]) == 1
     assert table.main([]) == 0
@@ -142,3 +144,12 @@ def test_ledger_has_no_internal_paths_or_labels(path: Path) -> None:
         {m.group(0) for m in INTERNAL.finditer(path.read_text(encoding="utf-8"))}
     )
     assert not hits, f"{path.name} carries internal paths or labels: {hits}"
+
+
+def test_self_scored_silent_errors_are_not_published_as_zero() -> None:
+    """A read-back that is also the scoring check can't measure silent errors."""
+    rows = {row.ledgers[0]: row for row in table.task_rows()}
+    for name in (table.UI_DRIFT, table.GEMINI):
+        assert rows[name].wrapped.cell().split(" / ")[1] == "not measured"
+    block = table.render()
+    assert "not measured" in block
