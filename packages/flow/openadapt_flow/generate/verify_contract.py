@@ -298,22 +298,35 @@ def open_questions_for_kind(manifest: Mapping[str, Any], kind: str) -> list[str]
     A question scoped to another kind does not block ``kind``. Any global,
     shared, or ambiguous question (no explicit ``kinds`` scope and not
     uniquely naming another declared kind) blocks ``kind``.
+
+    Scoping fails closed: a ``kinds`` scope narrows a question only when
+    every entry names a declared kind and the question's key appears once.
+    A misspelled or undeclared kind, or a key given twice, blocks every kind.
     """
     open_keys = list(manifest.get("questions_open") or [])
     if not open_keys:
         return []
     declared_kinds = set(manifest.get("kinds") or {})
-    meta_by_key = {
-        str(q["key"]): q
-        for q in (manifest.get("questions") or [])
-        if isinstance(q, Mapping) and "key" in q
-    }
+    meta_by_key: dict[str, Any] = {}
+    duplicated: set[str] = set()
+    for q in manifest.get("questions") or []:
+        if not (isinstance(q, Mapping) and "key" in q):
+            continue
+        qkey = str(q["key"])
+        if qkey in meta_by_key:
+            duplicated.add(qkey)
+        meta_by_key[qkey] = q
     blocking: list[str] = []
     for key in open_keys:
+        if str(key) in duplicated:
+            blocking.append(key)
+            continue
         meta = meta_by_key.get(key)
         scoped_kinds = meta.get("kinds") if isinstance(meta, Mapping) else None
         if isinstance(scoped_kinds, list) and scoped_kinds:
-            if kind in scoped_kinds:
+            if kind in scoped_kinds or not all(
+                isinstance(k, str) and k in declared_kinds for k in scoped_kinds
+            ):
                 blocking.append(key)
             continue
         if isinstance(key, str) and key.startswith("locations."):
