@@ -1,6 +1,14 @@
 # CHANGELOG
 
 
+## v0.35.2 (2026-11-30)
+
+### Bug Fixes
+
+- **desktop**: send engine events only to clients that sent the session token
+
+
+
 ## v0.35.1 (2026-11-29)
 
 ### Features
