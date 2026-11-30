@@ -6,6 +6,14 @@ Cursor, or custom agent loops) without importing openadapt-flow:
   - kernel_qualify_offline
   - kernel_run_pack (draft or verified autopilot)
   - kernel_verify_receipt
+
+The model calling these tools does not choose how far a run may go. The
+autopilot ceiling, the receipt signing key, the trusted pack key and the
+output root are server configuration (:class:`McpServerConfig`, set from
+``openadapt-kernel serve-mcp`` flags). A tool call may lower a run to draft,
+and every file it writes must resolve under the output root. Tool calls do
+choose ``url`` and ``commit_selector``, but autopilot only clicks on the
+origin the trusted pack is signed for.
 """
 
 from __future__ import annotations
@@ -13,7 +21,7 @@ from __future__ import annotations
 import json
 import re
 import sys
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, TextIO
 
@@ -24,7 +32,35 @@ from openadapt_kernel.extension_bridge import (
 )
 from openadapt_kernel.runner import run_portal_pack
 
-SERVER_INFO = {"name": "openadapt-kernel", "version": "0.1.0"}
+SERVER_INFO = {"name": "openadapt-kernel", "version": "0.2.0"}
+
+DEFAULT_OUTPUT_ROOT = Path.home() / ".openadapt" / "kernel" / "mcp"
+
+
+@dataclass(frozen=True)
+class McpServerConfig:
+    """Operator-set limits for tool calls. Tool arguments cannot widen them.
+
+    Defaults are the safe ones: draft only, no signing key, writes confined to
+    ``DEFAULT_OUTPUT_ROOT``.
+    """
+
+    allow_autopilot: bool = False
+    trusted_pack_public_key_path: Optional[Path] = None
+    private_key_path: Optional[Path] = None
+    output_root: Path = DEFAULT_OUTPUT_ROOT
+
+
+def _sandboxed_output_path(config: McpServerConfig, requested: str) -> Path:
+    """Resolve a tool-supplied output path; refuse anything outside the root."""
+    root = Path(config.output_root).expanduser().resolve()
+    candidate = Path(requested).expanduser()
+    if not candidate.is_absolute():
+        candidate = root / candidate
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(root):
+        raise ValueError(f"output path {requested!r} is outside the server output root {str(root)!r}")
+    return resolved
 
 TOOLS_SPEC: List[Dict[str, Any]] = [
     {
@@ -65,7 +101,12 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
     },
     {
         "name": "kernel_run_pack",
-        "description": "Execute a PortalPack in draft (stop before submit) or verified autopilot mode with fresh-reload/cross-tab read-back.",
+        "description": (
+            "Execute a PortalPack in draft (stop before submit) or, when the server "
+            "enables it, verified autopilot with fresh-reload/cross-tab read-back. "
+            "Autopilot needs a pack signed by the server's trusted key at stage "
+            "VERIFIED_AUTOPILOT."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -75,7 +116,6 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
                 "url": {"type": "string"},
                 "cdp_url": {"type": "string"},
                 "commit_selector": {"type": "string"},
-                "private_key_path": {"type": "string"},
                 "receipt_out": {"type": "string"},
                 "episode_id": {"type": "string"},
             },
@@ -106,14 +146,49 @@ def _token_boundary_verifier(fields: Dict[str, str], text: str) -> bool:
     )
 
 
-def dispatch_tool_call(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+_TOOL_ARGS: Dict[str, frozenset[str]] = {
+    spec["name"]: frozenset(spec["inputSchema"]["properties"]) for spec in TOOLS_SPEC
+}
+
+
+def _check_arguments(name: str, arguments: Dict[str, Any]) -> None:
+    allowed = _TOOL_ARGS.get(name)
+    if allowed is None:
+        raise ValueError(f"Unknown tool: {name}")
+    extra = sorted(set(arguments) - allowed)
+    if extra:
+        raise ValueError(
+            f"{name} does not accept {', '.join(extra)}; signing keys, trusted keys "
+            "and the autopilot ceiling are server configuration"
+        )
+
+
+def _resolve_run_mode(config: McpServerConfig, requested: Any) -> str:
+    mode = "draft" if requested is None else str(requested)
+    if mode not in ("draft", "autopilot"):
+        raise ValueError(f"unknown mode {mode!r}")
+    if mode == "autopilot" and not config.allow_autopilot:
+        raise ValueError(
+            "mode 'autopilot' is not enabled by the MCP server configuration; "
+            "tool calls may only run in draft"
+        )
+    return mode
+
+
+def dispatch_tool_call(
+    name: str,
+    arguments: Dict[str, Any],
+    config: Optional[McpServerConfig] = None,
+) -> Dict[str, Any]:
+    cfg = config if config is not None else McpServerConfig()
+    _check_arguments(name, arguments)
     if name == "kernel_induce_pack":
         sessions = [
             (Path(s["evidence_path"]), dict(s["dossier"]), None)
             for s in arguments["sessions"]
         ]
+        out = _sandboxed_output_path(cfg, str(arguments["out_path"]))
         pack = induce_pack_from_extension_recordings(arguments["pack_id"], sessions)
-        out = Path(arguments["out_path"])
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(asdict(pack), indent=2), encoding="utf-8")
         return {"ok": True, "pack": asdict(pack), "out_path": str(out)}
@@ -137,17 +212,29 @@ def dispatch_tool_call(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
         return {"ok": report.qualified, "report": asdict(report)}
 
     if name == "kernel_run_pack":
+        mode = _resolve_run_mode(cfg, arguments.get("mode"))
+        receipt_out = (
+            _sandboxed_output_path(cfg, str(arguments["receipt_out"]))
+            if arguments.get("receipt_out")
+            else None
+        )
+        trusted_pub = (
+            Path(cfg.trusted_pack_public_key_path).read_bytes()
+            if mode == "autopilot" and cfg.trusted_pack_public_key_path
+            else None
+        )
         res = run_portal_pack(
             pack_path=Path(arguments["pack_path"]),
             dossier={str(k): str(v) for k, v in arguments["dossier"].items()},
-            mode=arguments.get("mode", "draft"),
+            mode=mode,  # type: ignore[arg-type]
             url=arguments.get("url"),
             cdp_url=arguments.get("cdp_url"),
             commit_selector=arguments.get("commit_selector"),
-            private_key_path=Path(arguments["private_key_path"]) if arguments.get("private_key_path") else None,
-            receipt_out=Path(arguments["receipt_out"]) if arguments.get("receipt_out") else None,
+            private_key_path=cfg.private_key_path,
+            receipt_out=receipt_out,
             episode_id=arguments.get("episode_id") or None,
             headless=True,
+            trusted_pack_public_key=trusted_pub,
         )
         return {"ok": res.outcome in ("READY_FOR_HUMAN_COMMIT", "VERIFIED"), "result": asdict(res)}
 
@@ -160,7 +247,9 @@ def dispatch_tool_call(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
     raise ValueError(f"Unknown tool: {name}")
 
 
-def handle_jsonrpc_message(msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def handle_jsonrpc_message(
+    msg: Dict[str, Any], config: Optional[McpServerConfig] = None
+) -> Optional[Dict[str, Any]]:
     req_id = msg.get("id")
     method = str(msg.get("method") or "")
     params = msg.get("params") or {}
@@ -183,7 +272,7 @@ def handle_jsonrpc_message(msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         try:
             tool_name = str(params.get("name") or "")
             tool_args = dict(params.get("arguments") or {})
-            payload = dispatch_tool_call(tool_name, tool_args)
+            payload = dispatch_tool_call(tool_name, tool_args, config)
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -208,7 +297,11 @@ def handle_jsonrpc_message(msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     }
 
 
-def serve_stdio(stdin: TextIO = sys.stdin, stdout: TextIO = sys.stdout) -> None:
+def serve_stdio(
+    stdin: TextIO = sys.stdin,
+    stdout: TextIO = sys.stdout,
+    config: Optional[McpServerConfig] = None,
+) -> None:
     """Line-delimited JSON-RPC 2.0 stdio loop."""
     for raw in stdin:
         line = raw.strip()
@@ -216,7 +309,7 @@ def serve_stdio(stdin: TextIO = sys.stdin, stdout: TextIO = sys.stdout) -> None:
             continue
         try:
             msg = json.loads(line)
-            reply = handle_jsonrpc_message(msg)
+            reply = handle_jsonrpc_message(msg, config)
         except Exception as exc:
             reply = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}}
         if reply is not None:
