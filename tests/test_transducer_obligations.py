@@ -163,6 +163,39 @@ def test_bound_values_verify(spec, fields, readback):
     assert r.all_verified, r.reason
 
 
+@pytest.mark.parametrize(
+    "readback, verified",
+    [
+        # A worklist: two claim IDs, so the page doesn't show which was saved.
+        ("Claim ID: CLM-1234 | Claim ID: CLM-5678", False),
+        ("Open: CLM-1234\nNext: CLM-5678", False),
+        # The same ID in two fields is still two fields carrying the prefix.
+        ("Claim ID: CLM-1234\nParent claim: CLM-1234", False),
+        # One field holds the ID.
+        ("Claim ID: CLM-1234", True),
+        ("Claim ID: CLM-1234\nStatus: Filed", True),
+    ],
+)
+def test_prefix_labelled_id_needs_the_one_field_with_its_prefix(readback, verified):
+    obs = compile_obligations_from_spec("File claim CLM-1234.")
+    assert [o.label for o in obs] == ["CLM"]
+    assert diff_readback_against_obligations(obs, readback).all_verified is verified
+
+
+@pytest.mark.parametrize(
+    "readback",
+    [
+        # Sentences and toasts report that a save was claimed, not the record.
+        "Saved CLM-3 and REF-20.",
+        "CLM-1234 saved, total $1,250.00",
+    ],
+)
+def test_sentence_readbacks_do_not_verify(readback):
+    obs = compile_obligations_from_spec("File CLM-1234 and CLM-3, REF-20, $1,250.00.")
+    r = diff_readback_against_obligations(obs, readback)
+    assert not r.all_verified
+
+
 def test_empty_obligations_vacuous():
     assert diff_readback_against_obligations([], "x").all_verified
 

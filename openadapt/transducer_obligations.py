@@ -151,18 +151,49 @@ _REFUSING_LABEL_WORDS = frozenset(
 
 def _labelled_by_page(ob: CompiledFieldObligation, text: str) -> bool:
     """The value is the whole bound value of some ``Label: value`` field
-    whose label doesn't refuse it (``Error:``, ``Previous claim:``)."""
+    whose label doesn't refuse it (``Error:``, ``Previous claim:``).
+
+    An ID whose only label is its own prefix (``CLM``) must be the value of
+    the one field on the page that holds an ID with that prefix: with two
+    such fields (a worklist, a header for another record) it can't verify.
+    """
 
     kind = _evidence_kind(ob)
     labels = dict.fromkeys(m.group(1).strip() for m in _PAGE_LABEL_RE.finditer(text))
-    for label in labels:
+    results = {
+        label: evaluate_field(ob.expected_value, text, label=label, kind=kind)
+        for label in labels
+    }
+    prefix = _id_prefix(ob)
+    if prefix is not None:
+        carrying = [
+            label
+            for label, result in results.items()
+            if any(
+                p == prefix
+                for value in result.bound_values
+                for p, _ in _structured_ids(value)
+            )
+        ]
+        if len(carrying) != 1:
+            return False
+        results = {carrying[0]: results[carrying[0]]}
+    for label, result in results.items():
         words = set(re.findall(r"[a-z]+", label.lower()))
         if words & _REFUSING_LABEL_WORDS:
             continue
-        result = evaluate_field(ob.expected_value, text, label=label, kind=kind)
         if result.basis == "label" and result.verdict is Verdict.MATCH:
             return True
     return False
+
+
+def _id_prefix(ob: CompiledFieldObligation) -> str | None:
+    """The prefix of a structured-ID obligation (``CLM`` for ``CLM-1234``)."""
+
+    if ob.kind != "identifier":
+        return None
+    match = _STRUCTURED_ID_RE.fullmatch(ob.expected_value.strip())
+    return match.group(1).upper() if match else None
 
 
 def _other_ids_with_prefix(ob: CompiledFieldObligation, text: str) -> bool:
