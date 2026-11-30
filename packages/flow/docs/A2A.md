@@ -20,6 +20,7 @@ openadapt agent serve --bundles ./bundles --mode production --a2a
 | A2A | OpenAdapt |
 |---|---|
 | Agent Card at `/.well-known/agent-card.json` | Built from the same public workflow list `list_workflows` returns. It never includes step text, recorded values or paths. |
+| `signatures` | One JWS signature (`EdDSA`) by this computer's Seal key, the key that signs its run receipts. The extended card is signed too. See [The signed Agent Card](#the-signed-agent-card). |
 | `supportedInterfaces` | `JSONRPC` at `/a2a/jsonrpc` and `HTTP+JSON` at `/a2a/rest`, protocol version 1.0. |
 | One skill per workflow | Send a data part `{"skill": NAME, "inputs": {...}, "request_id": ID}`. |
 | Skill `verify_handoff` | Send another agent's handoff and get the verdict ([HANDOFFS.md](HANDOFFS.md)). |
@@ -31,6 +32,44 @@ Only outcome `done` is `TASK_STATE_COMPLETED`. `needs_review` is
 that task only re-checks the run; it never approves it. Every other outcome
 is `TASK_STATE_FAILED`. Cancelling a task never stops a run part way through
 a write; the server answers `TaskNotCancelableError`.
+
+## The signed Agent Card
+
+Both cards carry a signature as A2A 1.0 section 8.4 describes: a JWS
+(RFC 7515) over the card's RFC 8785 canonical form, with `signatures` left
+out and empty values removed.
+
+- **The key.** The card is signed with this computer's Seal key, the same
+  Ed25519 key that signs its run receipts. The protected header is
+  `{"alg": "EdDSA", "kid": "seal-ed25519-…", "typ": "JOSE"}`, and the `kid` is
+  the key id in your handoff key registry. If you already pin this computer's
+  receipt key, the same entry checks its card.
+- **The `jwk` header is a convenience.** The unprotected header carries the
+  public key as a JWK. Don't trust it. Trust the key you pinned, looked up by
+  `kid`.
+- **No key, no server.** If the configured Seal key can't be opened,
+  `serve --a2a` doesn't start. It never serves an unsigned card instead.
+
+Check a card with the official SDK (`pip install 'a2a-sdk[signing]'`):
+
+```python
+from a2a.utils.signing import create_signature_verifier
+
+verify = create_signature_verifier(lambda kid, jku: pinned[kid], ["EdDSA"])
+verify(card)  # raises InvalidSignaturesError unless a pinned key signed it
+```
+
+Or without PyJWT, from the served JSON:
+
+```python
+from openadapt_flow.agent.a2a_server import verify_agent_card
+
+kid = verify_agent_card(card_json, {key_id: raw_public_key})
+```
+
+A valid card signature proves who published the card and that it hasn't
+changed: its skills, its interface URLs and its security requirements. It
+says nothing about any run. That is what the run's receipt is for.
 
 ## When a run has no receipt
 
@@ -84,6 +123,10 @@ against this server over HTTP on 127.0.0.1. A program run goes through the
 governed runner with Flow's run process stubbed, and Flow's receipt writer
 signs the report. The tests cover:
 
+- the signed Agent Card: verified by `verify_agent_card` and by the
+  `a2a-sdk` verifier, refused when changed, signed by an unpinned key, unsigned
+  or relabelled to another algorithm, and no server when the key can't be
+  opened;
 - the receipt in the task artifact;
 - a good handoff, verified;
 - tampered, unknown-signer and re-stapled handoffs;
@@ -96,5 +139,6 @@ The same file covers the MCP tools.
 
 The official A2A TCK was run against the sandbox server. 110 automated checks
 passed and 11 failed. The Agent Card checks passed 9 of 11, with 0 failed and
-2 skipped. For what failed and why, see
+2 skipped. That run was before the card was signed; the TCK marks card
+signing for manual checking. For what failed and why, see
 [benchmark/a2a_tck](../benchmark/a2a_tck/README.md).

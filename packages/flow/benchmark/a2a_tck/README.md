@@ -51,8 +51,12 @@ Before two fixes in this pull request, the TCK found two more failures:
 The Agent Card also now sends `Cache-Control`.
 
 The TCK also lists checks it can't automate, which it marks for manual
-verification. Two of them don't apply to this server:
+verification. Two of them didn't apply to this server at the time:
 
-- **Agent Card signing.** The card is not signed.
+- **Agent Card signing.** The card was not signed when this run was made.
+  It is signed now (EdDSA with this computer's Seal key; see
+  [A2A.md](../../docs/A2A.md#the-signed-agent-card)). The TCK leaves
+  `CARD-SIGN-*` to manual checking; `test_handoff_e2e.py` verifies the
+  signature with the `a2a-sdk` verifier.
 - **TLS.** The server listens on loopback over HTTP. Off loopback it needs a
   bearer token, and TLS is the deployment's job.

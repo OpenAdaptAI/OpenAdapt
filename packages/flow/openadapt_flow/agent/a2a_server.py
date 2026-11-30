@@ -19,6 +19,8 @@ Agent2Agent (A2A) protocol, using the official ``a2a-sdk`` (Apache-2.0,
 * A finished run's receipt travels as an ``openadapt.handoff-document/v1`` artifact
   part (exact bytes, so its digests hold), marked with the handoff-receipt
   extension URI.
+* The Agent Card (and the extended card) is signed with this computer's Seal
+  key, the key that signs its receipts (A2A 1.0 section 8.4).
 * It listens on 127.0.0.1 by default. Any other address needs a bearer token.
   Every request with a browser ``Origin`` header, or a ``Host`` it doesn't
   serve, is refused, so a web page can't reach the port (DNS rebinding).
@@ -257,6 +259,139 @@ def build_agent_card(
         requirement.schemes["bearer"].CopyFrom(StringList())
         card.security_requirements.append(requirement)
     return card
+
+
+# -- signing the Agent Card -----------------------------------------------------------
+#
+# A2A 1.0 section 8.4: a card carries JWS signatures (RFC 7515) over its RFC 8785
+# canonical form, with ``signatures`` left out and empty values removed. The
+# card is signed with this computer's Seal key, the same Ed25519 key that signs
+# its run receipts, so the ``kid`` is the receipt key id a receiver already
+# pins. The signer may live in a keychain or a PKCS#11 token, so the JWS is
+# built here from ``signer.sign`` rather than by a JOSE library that wants the
+# private key.
+
+CARD_SIGNATURE_ALG = "EdDSA"
+
+
+def _b64url(data: bytes) -> str:
+    import base64
+
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(text: str) -> bytes:
+    import base64
+
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def _clean_empty(value: Any) -> Any:
+    if isinstance(value, dict):
+        cleaned = {k: c for k, v in value.items() if (c := _clean_empty(v)) is not None}
+        return cleaned or None
+    if isinstance(value, list):
+        items = [c for v in value if (c := _clean_empty(v)) is not None]
+        return items or None
+    if isinstance(value, str) and not value:
+        return None
+    return value
+
+
+def canonical_card_bytes(card: Any) -> bytes:
+    """The bytes an Agent Card signature covers (A2A 1.0 section 8.4.1).
+
+    ``card`` is an ``AgentCard`` message or its JSON object.
+    """
+    from openadapt_types.receipt import jcs
+
+    if isinstance(card, dict):
+        data = dict(card)
+    else:
+        from google.protobuf.json_format import MessageToDict
+
+        data = MessageToDict(card)
+    data.pop("signatures", None)
+    return jcs(_clean_empty(data) or {}).encode("utf-8")
+
+
+def sign_agent_card(card: Any, signer: Any) -> Any:
+    """Add a detached-payload JWS signature by ``signer`` (a Seal signer).
+
+    The protected header names ``alg`` EdDSA and ``kid`` the Seal key id. The
+    unprotected header carries the public key as a JWK for convenience only;
+    a receiver trusts the key it pinned, never the one the card names.
+    """
+    from a2a.types import AgentCardSignature
+    from google.protobuf import struct_pb2
+    from google.protobuf.json_format import ParseDict
+
+    header = {"alg": CARD_SIGNATURE_ALG, "kid": signer.key_id, "typ": "JOSE"}
+    protected = _b64url(json.dumps(header, separators=(",", ":")).encode("utf-8"))
+    signing_input = f"{protected}.{_b64url(canonical_card_bytes(card))}".encode("ascii")
+    signature = _b64url(signer.sign(signing_input))
+    jwk = {"kty": "OKP", "crv": "Ed25519", "x": _b64url(signer.public_raw())}
+    card.signatures.append(
+        AgentCardSignature(
+            protected=protected,
+            signature=signature,
+            header=ParseDict({"jwk": jwk}, struct_pb2.Struct()),
+        )
+    )
+    return card
+
+
+class CardSignatureError(ValueError):
+    """An Agent Card has no signature by a key the receiver trusts."""
+
+
+def verify_agent_card(card: dict[str, Any], trusted: dict[str, bytes]) -> str:
+    """Check ``card`` (the served JSON) against pinned Ed25519 public keys.
+
+    ``trusted`` maps a key id to its raw 32-byte public key, for example from
+    the receiver's handoff key registry. Returns the key id of the first valid
+    signature. Raises :class:`CardSignatureError` when none is valid. Only
+    ``EdDSA`` is accepted, and the key comes from ``trusted`` by ``kid``,
+    never from the card's own ``jwk`` header.
+    """
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    signatures = card.get("signatures") or []
+    if not signatures:
+        raise CardSignatureError("the Agent Card is not signed")
+    payload = _b64url(canonical_card_bytes(card))
+    for item in signatures:
+        try:
+            protected = str(item["protected"])
+            header = json.loads(_b64url_decode(protected))
+            if not isinstance(header, dict) or header.get("alg") != CARD_SIGNATURE_ALG:
+                continue
+            raw = trusted.get(str(header.get("kid")))
+            if raw is None:
+                continue
+            Ed25519PublicKey.from_public_bytes(raw).verify(
+                _b64url_decode(str(item["signature"])),
+                f"{protected}.{payload}".encode("ascii"),
+            )
+            return str(header["kid"])
+        except (InvalidSignature, KeyError, TypeError, ValueError):
+            continue
+    raise CardSignatureError("no signature on the Agent Card is by a trusted key")
+
+
+def card_signer(bridge: AgentBridge) -> Any:
+    """The key that signs the card: the bridge's receipt key, else the Seal key.
+
+    Raises when the configured key can't be opened; it never falls back to
+    serving an unsigned card.
+    """
+    handoffs = getattr(bridge, "handoffs", None)
+    if handoffs is not None:
+        return handoffs.signer()
+    from openadapt_flow.offline_seal import seal_home, signer_for
+
+    return signer_for(seal_home())
 
 
 # -- requests ---------------------------------------------------------------------
@@ -527,7 +662,10 @@ class GuardMiddleware:
 
 
 def build_app(bridge: AgentBridge, config: A2AConfig) -> Any:
-    """The ASGI app: Agent Card, JSON-RPC and HTTP+JSON bindings."""
+    """The ASGI app: Agent Card, JSON-RPC and HTTP+JSON bindings.
+
+    Both cards are signed with :func:`card_signer`'s key.
+    """
     from a2a.server.request_handlers import DefaultRequestHandler
     from a2a.server.routes import (
         create_agent_card_routes,
@@ -537,9 +675,10 @@ def build_app(bridge: AgentBridge, config: A2AConfig) -> Any:
     from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
     from starlette.applications import Starlette
 
-    card = build_agent_card(bridge, config)
+    signer = card_signer(bridge)
+    card = sign_agent_card(build_agent_card(bridge, config), signer)
     extended = (
-        build_agent_card(bridge, config, extended=True)
+        sign_agent_card(build_agent_card(bridge, config, extended=True), signer)
         if card.capabilities.extended_agent_card
         else None
     )
@@ -581,14 +720,25 @@ def serve(bridge: AgentBridge, config: A2AConfig) -> None:
 
     import uvicorn
 
+    from openadapt_flow.offline_seal import LocalSealError
+
+    try:
+        app = build_app(bridge, config)
+    except LocalSealError as exc:
+        # Never serve an unsigned card in place of a signed one.
+        raise SystemExit(
+            f"openadapt-agent: the Agent Card can't be signed, so A2A was not "
+            f"started: {exc}"
+        ) from exc
     print(
         f"openadapt-agent: serving over A2A at {config.base_url} (Agent Card "
-        f"{config.base_url}/.well-known/agent-card.json); "
+        f"{config.base_url}/.well-known/agent-card.json, signed by "
+        f"{card_signer(bridge).key_id}); "
         + ("bearer token required" if config.token else "loopback only"),
         file=sys.stderr,
     )
     uvicorn.run(
-        build_app(bridge, config),
+        app,
         host=config.host,
         port=config.port,
         log_level="warning",

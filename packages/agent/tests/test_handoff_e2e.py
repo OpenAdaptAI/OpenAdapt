@@ -10,8 +10,8 @@ uses the official ``a2a-sdk`` client against our server over real HTTP on
 Covered: a real run's receipt in the A2A artifact and the MCP tool result;
 verification of a good, a tampered, an unknown-signer and a swapped-payload
 handoff; the A2A and MCP gates refusing the same things; no browser Origin
-or foreign Host; the extensions header echo; and a follow-up message that
-can't approve a run waiting for a person.
+or foreign Host; the extensions header echo; a follow-up message that
+can't approve a run waiting for a person; and the signed Agent Card.
 """
 
 from __future__ import annotations
@@ -244,7 +244,12 @@ def test_a2a_run_carries_its_receipt_and_verifies_good_tampered_unknown_and_swap
     handoff, good, tampered, swapped = asyncio.run(scenario())
     assert good["integrity"] == "intact"
     assert good["signer_roles"] == ["this_computer"]
-    assert good["outcome"] == "VERIFIED"
+    # The stubbed run has no read-back, so its receipt says UNKNOWN (receipts
+    # say VERIFIED only on a level 3 or 4 read). The verdict copies the
+    # receipt's outcome and never upgrades it.
+    statement = json.loads(base64.b64decode(handoff["receipt"]["payload"]))
+    assert statement["predicate"]["outcome"] == "UNKNOWN"
+    assert good["outcome"] == "UNKNOWN"
     assert good["what_this_proves"][0] == h.WHAT_A_SIGNATURE_PROVES
     assert tampered["integrity"] == "refused" and tampered["reason"] == "bad_signature"
     assert good["payload"]["bound"] is True
@@ -309,7 +314,7 @@ def test_a2a_refuses_browsers_and_foreign_hosts_and_echoes_extensions(a2a_url):
     assert "a2a-extensions" not in httpx.get(card).headers
 
 
-def test_a2a_off_loopback_needs_a_token_and_hides_workflows(bridge, tmp_path):
+def test_a2a_off_loopback_needs_a_token_and_hides_workflows(bridge, signer, tmp_path):
     with pytest.raises(ValueError, match="needs --a2a-token-file"):
         a2a_server.A2AConfig(host="0.0.0.0")
     config = a2a_server.A2AConfig(host="0.0.0.0", port=_free_port(), token="t" * 40)
@@ -333,6 +338,11 @@ def test_a2a_off_loopback_needs_a_token_and_hides_workflows(bridge, tmp_path):
         headers={"Authorization": "Bearer " + "t" * 40, "A2A-Version": "1.0"},
     )
     assert ok.status_code == 200
+    # Both cards carry a signature by this computer's receipt key.
+    keys = {signer.key_id: signer.public_raw()}
+    served = client.get("/.well-known/agent-card.json").json()
+    assert a2a_server.verify_agent_card(served, keys) == signer.key_id
+    assert a2a_server.verify_agent_card(ok.json()["result"], keys) == signer.key_id
 
 
 def test_a2a_follow_up_cannot_approve_a_run_waiting_for_a_person(
@@ -546,3 +556,95 @@ def test_two_party_twenty_handoffs_receiver_reads_its_own_record(a2a_url, bridge
     # Without its own read, the receiver never accepts on the signature.
     unchecked = h.decide(h.make_handoff({"ref": "x"}, receipts[0][0], signer=signer), registry)
     assert unchecked.ok and unchecked.decision == "unchecked"
+
+
+# -- the signed Agent Card --------------------------------------------------------
+
+
+def _jws_header(signature: dict) -> dict:
+    protected = signature["protected"]
+    return json.loads(base64.urlsafe_b64decode(protected + "=" * (-len(protected) % 4)))
+
+
+def test_a2a_agent_card_is_signed_by_the_receipt_key(a2a_url, bridge, signer):
+    """The served card verifies against the key a receiver pins for receipts."""
+    card = httpx.get(a2a_url + "/.well-known/agent-card.json").json()
+    (signature,) = card["signatures"]
+    header = _jws_header(signature)
+    assert header == {"alg": "EdDSA", "kid": signer.key_id, "typ": "JOSE"}
+    # The kid is the receipt registry's key id, so one pinned key covers both.
+    assert header["kid"] == bridge.handoffs.registry()[0].key_id
+    assert a2a_server.verify_agent_card(card, {signer.key_id: signer.public_raw()}) == signer.key_id
+
+
+def test_a2a_agent_card_signature_verifies_with_the_official_sdk(a2a_url, signer):
+    """Interop: a2a-sdk's own verifier (PyJWT, RFC 8785) accepts the card."""
+    pytest.importorskip("jwt")
+    from a2a.types import AgentCard
+    from a2a.utils.signing import InvalidSignaturesError, create_signature_verifier
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    from google.protobuf.json_format import ParseDict
+
+    data = httpx.get(a2a_url + "/.well-known/agent-card.json").json()
+    public = Ed25519PublicKey.from_public_bytes(signer.public_raw())
+
+    def key_for(kid, jku):
+        assert jku is None
+        if kid != signer.key_id:
+            raise KeyError(kid)
+        return public
+
+    verify = create_signature_verifier(key_for, ["EdDSA"])
+    verify(ParseDict(data, AgentCard(), ignore_unknown_fields=True))
+    changed = dict(data, description=data["description"] + " (changed)")
+    with pytest.raises(InvalidSignaturesError):
+        verify(ParseDict(changed, AgentCard(), ignore_unknown_fields=True))
+
+
+def test_a2a_agent_card_refuses_tampered_unknown_unsigned_and_wrong_alg(a2a_url, signer):
+    card = httpx.get(a2a_url + "/.well-known/agent-card.json").json()
+    keys = {signer.key_id: signer.public_raw()}
+    other = SoftwareSigner(Ed25519PrivateKey.generate(), "generated")
+
+    tampered = json.loads(json.dumps(card))
+    tampered["supportedInterfaces"][0]["url"] = "http://evil.example/a2a/jsonrpc"
+    with pytest.raises(a2a_server.CardSignatureError):
+        a2a_server.verify_agent_card(tampered, keys)
+    # A receiver that pins another key refuses the same card, even though the
+    # card's own jwk header names the real signer's public key.
+    with pytest.raises(a2a_server.CardSignatureError):
+        a2a_server.verify_agent_card(card, {other.key_id: other.public_raw()})
+    with pytest.raises(a2a_server.CardSignatureError, match="not signed"):
+        a2a_server.verify_agent_card({k: v for k, v in card.items() if k != "signatures"}, keys)
+    # Re-label the signature as another algorithm: refused, never downgraded.
+    forged = json.loads(json.dumps(card))
+    header = dict(_jws_header(forged["signatures"][0]), alg="none")
+    forged["signatures"][0]["protected"] = (
+        base64.urlsafe_b64encode(json.dumps(header).encode()).rstrip(b"=").decode()
+    )
+    with pytest.raises(a2a_server.CardSignatureError):
+        a2a_server.verify_agent_card(forged, keys)
+    # A signature by an untrusted key beside a valid one doesn't stop the valid one.
+    extra = a2a_server.sign_agent_card(_card_message(card), other)
+    from google.protobuf.json_format import MessageToDict
+
+    both = MessageToDict(extra)
+    assert len(both["signatures"]) == 2
+    assert a2a_server.verify_agent_card(both, keys) == signer.key_id
+
+
+def _card_message(card: dict):
+    from a2a.types import AgentCard
+    from google.protobuf.json_format import ParseDict
+
+    return ParseDict(card, AgentCard(), ignore_unknown_fields=True)
+
+
+def test_a2a_will_not_serve_an_unsigned_card_when_the_key_is_unavailable(bridge):
+    class BrokenHandoffs:
+        def signer(self):
+            raise RuntimeError("key_unavailable: the configured Seal key can't be opened")
+
+    bridge.handoffs = BrokenHandoffs()
+    with pytest.raises(RuntimeError, match="key_unavailable"):
+        a2a_server.build_app(bridge, a2a_server.A2AConfig(port=_free_port()))
