@@ -3,6 +3,28 @@
 
 ## Unreleased
 
+- `evidence`: one strict matcher for deciding whether text on a screen or
+  page proves a value or a commit. `match_field` returns `MATCH`, `MISMATCH`
+  or `AMBIGUOUS`, and only `MATCH` may pass. A value bound to its label is
+  tried before the whole text. A value merely found in longer text is
+  `AMBIGUOUS`, and a token never ends at joining punctuation, so `2026-11`
+  is not in `2026-11-29`. A label binds only at the start of a line or after
+  `|`, `;` or a tab, with only punctuation between, so `Previous Patient
+  ID:`, `Error: Claim ID:` and `Name: Jane Doe Previous MRN:` don't bind,
+  and neither does `DOB` in a single-line `Patient: X DOB: Y`. A bound value may hold only unit words beside the value:
+  `CLM-1 not found`, `Dose: <5`, `250.00 CR` and `Jane Sample (not this
+  patient)` are `AMBIGUOUS`. Numbers compare as whole numeric tokens by value,
+  so `250` never matches `$1,250.00` and `5` never matches `50 mg`. One
+  label with two values is `AMBIGUOUS`. `phrase_affirmed` checks a commit
+  confirmation across two frames. It refuses a phrase already present
+  before, a question, a modal or future form, a negation, or a control
+  label next to it, and a failure word (`Error`, `rolled back`, `draft`,
+  `0 records`) on any line new since the first frame.
+  `has_negation_or_modal` exposes the word check. The module is standard library only. The launcher and
+  the kernel carry byte-identical copies, and a test fails when the copies
+  drift. `tests/evidence_corpus.json` pins the verdicts on adversarial
+  cases and true positives. `docs/evidence-migration.md` lists which
+  callers use it.
 - `check_level`: a `fresh_reload` basis at level 3. It is a new navigation in
   the acting session that is proven to have fetched from the server (cache
   bypassed, the request kept as evidence). With it a level 3 check is
