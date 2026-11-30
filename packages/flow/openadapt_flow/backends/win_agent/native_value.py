@@ -477,11 +477,23 @@ def observe_complete_value(
         ):
             raise ValueUnavailable("native_owner_disagreement")
 
-        def guard() -> None:
+        def guard(*, scope: bool = False) -> None:
+            """Recheck the bound control before the next provider access.
+
+            Every call rechecks the deadline, the UIA HWND/PID/RuntimeId, the
+            native owner and (last) the sensitive status. ``scope=True`` also
+            re-reads the caller's bound target scope (``identity``), which for
+            editable input means a strict census and a hit test: that runs
+            before and after each whole source read and at the end, not
+            between the property getters of one read. Running it around every
+            getter made one value read cost dozens of ElementFromPoint calls,
+            slow enough to time out and, on hosted Windows, enough to hit an
+            access violation inside UI Automation.
+            """
             if clock() >= deadline:
                 raise ValueUnavailable("value_observation_deadline")
             if (
-                identity() != binding
+                (scope and identity() != binding)
                 or _identity(control) != bound
                 or reader.owner(bound[0]) != owner
             ):
@@ -496,6 +508,7 @@ def observe_complete_value(
             require_non_sensitive_value(control)
 
         def uia() -> str:
+            # The previous source read ended with a scope check.
             guard()
             method = control.GetValuePattern
             guard()
@@ -513,13 +526,15 @@ def observe_complete_value(
                 raise ValueUnavailable("value_exceeds_limit")
             if getattr(pattern, "IsReadOnly", None) is not read_only:
                 raise ValueUnavailable("value_readability_changed")
-            guard()
+            guard(scope=True)
             return value
 
         def native() -> NativeRead:
+            # The binding read above, or the previous source read, ended with
+            # a scope check: each source read is bracketed by two.
             guard()
             result = reader.read(owner, guard=guard)
-            guard()
+            guard(scope=True)
             units = len(utf16_bytes(result.value)) // 2
             if not 0 <= result.extent <= MAX_UTF16_UNITS:
                 raise ValueUnavailable("value_exceeds_limit")
@@ -537,7 +552,7 @@ def observe_complete_value(
         first = uia()
         after = native()
         second = uia()
-        guard()
+        guard(scope=True)
         if before != after or first != second:
             raise ValueUnavailable("value_observation_changed")
         if utf16_bytes(first) != utf16_bytes(before.value):
