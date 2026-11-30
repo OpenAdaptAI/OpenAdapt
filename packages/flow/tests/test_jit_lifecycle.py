@@ -954,3 +954,39 @@ def test_cli_review_names_the_idempotency_key(tmp_path: Path, capsys) -> None:
         == 0
     )
     assert jit.status()["idempotency_keys"][0]["param"] == "claim_no"
+
+
+def test_confirming_parameters_recompiles_the_draft_in_plaintext(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under the default at-rest mode (no opt-out), confirming a parameter
+    recompiles the plaintext draft in plaintext, as the capture compiled it.
+    Sealing into the plaintext bundle refused, so every wrap with an input
+    ended RECONCILIATION_REQUIRED at the person's "ok"."""
+
+    from openadapt_flow import at_rest
+    from openadapt_flow.compiler import param_confirm
+
+    jit = _jit(tmp_path, task=TaskSignature("t.p", "Add {note}", {"note": str}))
+    monkeypatch.delenv(at_rest.OPT_OUT_ENV, raising=False)
+    monkeypatch.delenv(at_rest.ENCRYPT_ENV, raising=False)
+    monkeypatch.delenv(at_rest.MODE_ENV, raising=False)
+    assert at_rest.seal_new("a compiled bundle", jit.program_dir / "bundle")
+    sealed: list[bool] = []
+    monkeypatch.setattr(
+        param_confirm,
+        "decisions_from_accept_list",
+        lambda proposals, accept: [SimpleNamespace(step_id="step_000", name="note")],
+    )
+
+    def recompile(recording: Any, bundle: Path, **_kw: Any) -> None:
+        sealed.append(at_rest.seal_new("a compiled bundle", bundle))
+
+    monkeypatch.setattr(param_confirm, "apply_decisions", recompile)
+    # The stub doesn't add the parameter, so the step after it refuses; what
+    # matters is how the recompile was asked to write.
+    with pytest.raises(AdmissionError, match="parameters"):
+        jit.confirm_params(principal_id=REVIEWER, accept_params=["note"], confirm="ok")
+    assert sealed == [False]
+    # The opt-out lasted for the recompile only.
+    assert at_rest.seal_new("a compiled bundle", jit.program_dir / "bundle")

@@ -261,9 +261,19 @@ class WrappedTask:
                         "status": "REFUSED",
                         "reason": "RECEIPT_BINDING_UNAVAILABLE",
                     }
-        except Exception:  # noqa: BLE001 - preserve uncertain writes without reflecting values
+        except Exception as exc:  # noqa: BLE001 - preserve uncertain writes without reflecting values
             # The call may have written before failing. A terminal, nonretryable
-            # result keeps this request from being sent again.
+            # result keeps this request from being sent again. Name the error's
+            # type (never its message, which can hold values) so the person can
+            # find the cause.
+            import sys
+
+            print(
+                f"openadapt wrap: request {request_id} stopped with "
+                f"{type(exc).__module__}.{type(exc).__name__} before it had a "
+                "result; it may have written, so it is RECONCILIATION_REQUIRED",
+                file=sys.stderr,
+            )
             result = dict(envelope, status="RECONCILIATION_REQUIRED", verified=False)
         if "receipt_binding" not in result:
             result["receipt_binding"] = unbound("NO_RECEIPT")

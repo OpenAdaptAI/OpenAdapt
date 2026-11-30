@@ -1006,14 +1006,25 @@ def confirm_params(
         except ValueError as exc:
             raise AdmissionError(str(exc)) from exc
         if decisions:
-            apply_decisions(
-                candidate["compiled_recording"],
-                bundle,
-                name=candidate["task"]["task_id"],
-                decisions=decisions,
-                mine_effects=bool(candidate.get("mine_effects", True)),
-                bind_effect_params=True,
+            from openadapt_flow import at_rest
+
+            # The draft is plaintext by design (mark_draft refuses a sealed
+            # one), like the capture that compiled it first. Recompile it the
+            # same way: under the default mode the compiler would otherwise
+            # try to seal into the plaintext bundle and refuse.
+            at_rest.unsealed_write(
+                "a JIT draft (its recording and bundle are plaintext by design)",
+                program,
             )
+            with at_rest.opted_out("a JIT draft"):
+                apply_decisions(
+                    candidate["compiled_recording"],
+                    bundle,
+                    name=candidate["task"]["task_id"],
+                    decisions=decisions,
+                    mine_effects=bool(candidate.get("mine_effects", True)),
+                    bind_effect_params=True,
+                )
             mark_draft(bundle)
         candidate["params_applied"] = sorted(accept_params)
         # The recompiled bundle has a new digest; the recorder is unchanged.
