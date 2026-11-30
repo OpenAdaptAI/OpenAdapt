@@ -81,41 +81,28 @@ def level_and_basis(
     return level, basis_for_tier(tier, kinds)
 
 
-def screen_basis(level: CheckLevel, checks: Sequence[Any]) -> Optional[Basis]:
+def screen_basis(
+    level: CheckLevel, checks: Sequence[Any], saves: Optional[int] = None
+) -> Optional[Basis]:
     """The basis a level 1 or 2 run earns from its saves' screen checks.
 
     ``checks`` holds one :class:`~openadapt_types.check_level.ScreenCheck`
-    (or a mapping of one) per save. The basis is earned only when there is
-    one per save, every one is complete, and they all name ``level``
-    (``post_save_screen`` at level 1, ``reopened_record`` at level 2). None
-    otherwise, and None when the installed ``openadapt-types`` predates the
-    screen bases.
+    (or a mapping of one) per save, and ``saves`` is how many saves the run
+    made: a check count that differs earns nothing. The rule is
+    ``openadapt_types.check_level.screen_basis_for``: every check complete
+    and reaching ``level``. None when the installed ``openadapt-types``
+    predates the screen bases.
     """
 
     try:
         from openadapt_types.check_level import (  # type: ignore[attr-defined]
-            ScreenCheck,
-            level_for_basis,
-            post_save_screen_basis,
+            screen_basis_for,
         )
     except ImportError:  # pragma: no cover - older openadapt-types
         return None
-    level = CheckLevel(level)
-    if level not in (CheckLevel.SAME_SCREEN, CheckLevel.REOPENED) or not checks:
+    if saves is not None and len(checks) != saves:
         return None
-    bases = set()
-    for item in checks:
-        check = (
-            item if isinstance(item, ScreenCheck) else ScreenCheck.from_mapping(item)
-        )
-        basis = post_save_screen_basis(check)
-        if basis is None:
-            return None
-        bases.add(basis)
-    if len(bases) != 1:
-        return None
-    basis = bases.pop()
-    return basis if level_for_basis(basis) == level else None  # type: ignore[return-value]
+    return screen_basis_for(level, checks)  # type: ignore[no-any-return]
 
 
 def evidence_scope_for_run(
@@ -133,9 +120,10 @@ def evidence_scope_for_run(
     value. The receipt for the run (``record/run/v1``) carries this block as
     ``evidence_scope``. Only a ``VERIFIED`` run names a basis, so only a
     ``VERIFIED`` run gets the word ``VERIFIED``. A level 1 or 2 run names
-    ``post_save_screen`` or ``reopened_record`` only with a complete
-    ``screen_checks`` entry for every save (:func:`screen_basis`); without
-    them it is ``RECORDED``.
+    ``post_save_screen`` or ``reopened_record`` only with one complete
+    ``screen_checks`` entry for each save in ``readback["saves"]``
+    (:func:`screen_basis`); without them it is ``RECORDED``, also under an
+    ``openadapt-types`` that predates the screen bases.
     """
 
     from openadapt_types.check_level import VERIFIED_WORD
@@ -152,17 +140,24 @@ def evidence_scope_for_run(
         except ValueError:
             level = CheckLevel.UNCHECKED
     verified = str(outcome).upper() == VERIFIED_WORD
+    saves = readback.get("saves") if isinstance(readback, Mapping) else None
     basis: Optional[Basis] = None
     if verified:
         basis = basis_for_tier(to_verification_tier(level))
-        if basis is None:
-            basis = screen_basis(level, screen_checks)
+        if basis is None and isinstance(saves, list):
+            basis = screen_basis(level, screen_checks, saves=len(saves))
+    screen = level in (CheckLevel.SAME_SCREEN, CheckLevel.REOPENED)
+    extra: dict[str, Any] = {}
+    if basis is not None and screen:
+        extra["screen_checks"] = screen_checks
     return build_evidence_scope(
         level,
         basis=basis,
         # ``checked_how`` is the weakest save's level and is ``unchecked``
-        # when any save did not confirm, so any higher level confirmed.
-        confirmed=level > CheckLevel.UNCHECKED,
+        # when any save did not confirm, so any higher level confirmed. A
+        # screen read without its basis claims no check (never the older
+        # ``SHOWN``, whatever openadapt-types is installed).
+        confirmed=level > CheckLevel.UNCHECKED and not (screen and basis is None),
         minimum=minimum,
         read_back_at=read_back_at if level > CheckLevel.UNCHECKED else None,
         not_covered=(
@@ -171,6 +166,7 @@ def evidence_scope_for_run(
             # A run report records no per-read time yet.
             *(("read_back_time",) if read_back_at is None else ()),
         ),
+        **extra,
     )
 
 

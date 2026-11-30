@@ -125,3 +125,48 @@ def test_stronger_channels_keep_their_bases() -> None:
         receipt = _with_proof(_complete_receipt(priv), channel=channel)
         scope = _scope(receipt, priv, pub)
         assert (scope["word"], scope["check_level"], scope["basis"]) == ("VERIFIED", level, basis)
+
+
+def test_a_redacted_receipt_carries_only_the_counts_and_flags() -> None:
+    priv, _ = generate_ephemeral_ed25519_keypair()
+    ledger = ObligationLedger(episode_id="ep-screen-redact")
+    ledger.add_obligation("save", "Save", target_system="https://records.example.test")
+    ledger.mark_committed("save", _proof("post_save_screen", dict(COMPLETE)))
+    ledger.finalize("done")
+    # A caller adds a key the check does not define after the proof was made.
+    proof = ledger.obligations["save"].readback_proof
+    assert proof is not None and proof.screen_check is not None
+    proof.screen_check["note"] = "Jane Doe"
+    receipt = mint_receipt(ledger, "screen-save-v1", priv)
+    raw = json.dumps(receipt)
+    assert "Jane Doe" not in raw
+    ob = next(iter(receipt["payload"]["obligations"].values()))
+    # The unexpected key makes the check unreadable, so nothing is carried.
+    assert ob["proof"]["screen_check"] is None
+
+
+def test_the_ledger_refuses_an_unknown_channel() -> None:
+    assert not _proof("screen_glance").is_valid()
+    ledger = ObligationLedger(episode_id="ep-unknown")
+    ledger.add_obligation("save", "Save", target_system="https://records.example.test")
+    with pytest.raises(ValueError):
+        ledger.mark_committed("save", _proof("screen_glance"))
+
+
+def test_a_policy_floor_keeps_a_screen_check_from_verified() -> None:
+    priv, pub = generate_ephemeral_ed25519_keypair()
+    receipt = _complete_receipt(priv)
+    standard = _scope(receipt, priv, pub)
+    assert (standard["outcome"], standard["word"]) == ("VERIFIED", "VERIFIED")
+    envelope = kernel_receipt_to_dsse_record(receipt, priv, surface="dom", minimum_level=3)
+    ok, statement, reason = verify_unified_dsse_receipt(envelope, pub)
+    assert ok, reason
+    predicate = statement["predicate"]
+    assert predicate["outcome"] == "UNKNOWN"
+    assert predicate["reason_code"] == "below_verified_level"
+    assert predicate["evidence_scope"]["word"] == "RECORDED"
+    # A separate-session read meets the regulated floor.
+    cross_tab = _with_proof(receipt, channel="cross_tab")
+    envelope = kernel_receipt_to_dsse_record(cross_tab, priv, surface="dom", minimum_level=3)
+    ok, statement, _ = verify_unified_dsse_receipt(envelope, pub)
+    assert ok and statement["predicate"]["outcome"] == "VERIFIED"

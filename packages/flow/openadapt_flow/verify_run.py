@@ -3805,7 +3805,12 @@ def verify_run(
             level,
             # Only a verified receipt names a basis, so only it reads VERIFIED.
             basis=basis if verified else None,
-            confirmed=delta_verdict == CONFIRMED_WORD,
+            # A screen read has no basis here, so it claims no check (never
+            # the older SHOWN, whatever openadapt-types is installed).
+            confirmed=delta_verdict == CONFIRMED_WORD
+            and not (
+                CheckLevel.SAME_SCREEN <= level <= CheckLevel.REOPENED and basis is None
+            ),
             minimum=minimum_level,
             read_back_at=read_at if not unread else None,
             recheck_window_s=(

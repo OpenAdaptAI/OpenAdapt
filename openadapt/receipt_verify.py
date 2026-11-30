@@ -89,11 +89,11 @@ def _check_line(scope: dict[str, Any]) -> str:
     evidence-scope block. An older ``SHOWN`` block says it is the older
     format."""
 
-    from openadapt_types.evidence_scope import legacy_word
-
     word = _one_line(scope.get("word"))
     level = _one_line(scope.get("check_level"))
-    if legacy_word(scope) is not None:
+    # The one older word, named here so the label works with any installed
+    # openadapt-types (``openadapt_types.evidence_scope.LEGACY_WORDS``).
+    if scope.get("word") == "SHOWN":
         return (
             f"Check: {word} ({OLDER}: the acting screen was read again; level {level})"
         )

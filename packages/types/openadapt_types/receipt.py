@@ -445,10 +445,18 @@ def _check_consistent(statement: RunStatementV1) -> Optional[str]:
         return "check counts disagree with the lines"
     if p.outcome == "VERIFIED" and tally["refuted"]:
         return "a VERIFIED receipt has a refuted line"
-    if p.evidence_scope is not None and predicate_evidence_scope_problem(
-        {"outcome": p.outcome, EVIDENCE_SCOPE_FIELD: p.evidence_scope.wire_dict()}
-    ):
-        return "the evidence scope's word disagrees with the outcome"
+    if p.evidence_scope is not None:
+        scope_problem = predicate_evidence_scope_problem(
+            {
+                "outcome": p.outcome,
+                "lines": [line.model_dump(mode="json") for line in p.lines],
+                EVIDENCE_SCOPE_FIELD: p.evidence_scope.wire_dict(),
+            }
+        )
+        if scope_problem == "evidence_scope_lines":
+            return "a screen check says every field was read, a line says not"
+        if scope_problem:
+            return "the evidence scope's word disagrees with the outcome"
     steps = [line.step for line in p.lines]
     if steps != sorted(set(steps)):
         return "lines are not in step order, or repeat a step"

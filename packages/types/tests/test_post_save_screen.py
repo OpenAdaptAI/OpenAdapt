@@ -34,6 +34,7 @@ CASES = json.loads(
     (Path(__file__).parent / "vectors" / "screen-check" / "cases.json").read_text()
 )["cases"]
 T = "2026-11-30T12:00:00Z"
+COMPLETE = ScreenCheck(2, 2, 2, left_edit_mode=True, error_shown=False)
 
 
 @pytest.mark.parametrize("case", CASES, ids=[c["name"] for c in CASES])
@@ -43,7 +44,12 @@ def test_each_case_gets_its_word_and_basis(case) -> None:
     level = CheckLevel.from_label(case["level"])
     assert basis == case["basis"]
     assert outcome_word(level, basis) == case["word"]
-    block = build_evidence_scope(level, basis=basis, read_back_at=T)
+    block = build_evidence_scope(
+        level,
+        basis=basis,
+        read_back_at=T,
+        screen_checks=[check] if basis else (),
+    )
     assert (block["word"], block.get("basis")) == (case["word"], case["basis"])
     # Every receipt still lists what no read-back sees.
     assert block["not_covered"][:2] == ["server_side_async_effects", "outbound_effects"]
@@ -146,6 +152,82 @@ def test_an_older_shown_block_still_verifies_and_is_labelled() -> None:
         == "evidence_scope"
     )
     current = build_evidence_scope(
-        CheckLevel.SAME_SCREEN, basis="post_save_screen", read_back_at=T
+        CheckLevel.SAME_SCREEN,
+        basis="post_save_screen",
+        read_back_at=T,
+        screen_checks=[COMPLETE],
     )
     assert legacy_word(current) is None
+
+
+def test_a_screen_basis_is_never_named_without_its_record() -> None:
+    with pytest.raises(ValueError):
+        build_evidence_scope(
+            CheckLevel.SAME_SCREEN, basis="post_save_screen", read_back_at=T
+        )
+    unread = ScreenCheck(2, 1, 1, left_edit_mode=True, error_shown=False)
+    with pytest.raises(ValueError):
+        build_evidence_scope(
+            CheckLevel.SAME_SCREEN,
+            basis="post_save_screen",
+            read_back_at=T,
+            screen_checks=[COMPLETE, unread],
+        )
+
+
+def test_a_screen_basis_with_unread_fields_does_not_validate() -> None:
+    block = build_evidence_scope(
+        CheckLevel.SAME_SCREEN,
+        basis="post_save_screen",
+        read_back_at=T,
+        screen_checks=[COMPLETE],
+    )
+    assert evidence_scope_problem(block) is None
+    contradicts = dict(block, not_covered=[*block["not_covered"], "fields_not_read"])
+    assert evidence_scope_problem(contradicts) == "evidence_scope"
+    unread_line = [{"not_checked": ["field_values"]}]
+    assert (
+        predicate_evidence_scope_problem(
+            {"outcome": "VERIFIED", "lines": unread_line, "evidence_scope": block}
+        )
+        == "evidence_scope_lines"
+    )
+    read_line = [{"not_checked": []}]
+    assert (
+        predicate_evidence_scope_problem(
+            {"outcome": "VERIFIED", "lines": read_line, "evidence_scope": block}
+        )
+        is None
+    )
+
+
+_BASE = dict(
+    fields_intended=1,
+    fields_read=1,
+    fields_matched=1,
+    left_edit_mode=True,
+    error_shown=False,
+)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"fields_read": True},
+        {"fields_matched": True},
+        {"fields_intended": -1},
+        {"left_edit_mode": "yes"},
+        {"error_shown": 0},
+        {"reopened": "false"},
+        {"banner_only": None},
+    ],
+)
+def test_a_screen_check_refuses_values_that_are_not_counts_or_flags(kwargs) -> None:
+    with pytest.raises(ValueError):
+        ScreenCheck(**{**_BASE, **kwargs})
+    assert ScreenCheck.from_mapping({**_BASE, **kwargs}) is None
+
+
+def test_a_screen_check_mapping_with_other_keys_is_refused() -> None:
+    assert ScreenCheck.from_mapping(_BASE) is not None
+    assert ScreenCheck.from_mapping({**_BASE, "value": "Jane Doe"}) is None

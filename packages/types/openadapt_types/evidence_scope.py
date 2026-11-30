@@ -45,12 +45,14 @@ from pydantic import (
 
 from openadapt_types.check_level import (
     LEGACY_WORDS,
+    SCREEN_BASES,
     Basis,
     CheckLevel,
     OutcomeWord,
     VERIFIED_LEVELS,
     level_for_basis,
     outcome_word,
+    screen_basis_for,
 )
 
 __all__ = [
@@ -163,6 +165,10 @@ class EvidenceScopeV1(_Closed):
                 raise ValueError("VERIFIED needs level 1 to 4 and a basis")
             if self.read_back_at is None and "read_back_time" not in self.not_covered:
                 raise ValueError("VERIFIED needs read_back_at, or says it has none")
+            if self.basis in SCREEN_BASES and "fields_not_read" in self.not_covered:
+                raise ValueError(
+                    "a screen check that did not read every field is not VERIFIED"
+                )
         if self.word == "SHOWN" and not (
             CheckLevel.SAME_SCREEN <= level <= CheckLevel.REOPENED
         ):
@@ -202,6 +208,7 @@ def build_evidence_scope(
     not_covered: Iterable[str] = (),
     agent_used: Optional[str] = None,
     verifier_adapter: Optional[str] = None,
+    screen_checks: Iterable[Any] = (),
 ) -> dict[str, Any]:
     """The evidence-scope block for one check, as a wire dict.
 
@@ -213,6 +220,9 @@ def build_evidence_scope(
     """
 
     level = CheckLevel(level)
+    if basis in SCREEN_BASES and screen_basis_for(level, screen_checks) != basis:
+        # A screen basis is earned from its record, never named on its own.
+        raise ValueError(f"basis {basis} needs a complete screen check per save")
     word = outcome_word(
         level, basis, confirmed=confirmed, attested=attested, minimum=minimum
     )
@@ -295,6 +305,14 @@ def predicate_evidence_scope_problem(predicate: Mapping[str, Any]) -> Optional[s
     allowed = _PREDICATE_OUTCOMES[block["word"]]
     if predicate.get("outcome") not in allowed:
         return "evidence_scope_outcome"
+    if block.get("basis") in SCREEN_BASES:
+        # A screen check reads every intended field, so no line may say
+        # its field values went unchecked.
+        for line in predicate.get("lines") or ():
+            if isinstance(line, Mapping) and "field_values" in (
+                line.get("not_checked") or ()
+            ):
+                return "evidence_scope_lines"
     return None
 
 

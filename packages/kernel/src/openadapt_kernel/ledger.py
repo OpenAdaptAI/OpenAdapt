@@ -83,13 +83,17 @@ class ReadBackProof:
     def is_valid(self) -> bool:
         if not (self.url_or_locator and any(len(s.strip()) >= 2 for s in self.cited_substrings)):
             return False
+        from openadapt_kernel.receipt_bridge import (
+            KNOWN_CHANNELS,
+            _screen_check_summary,
+            _screen_level_and_basis,
+        )
+
+        if self.channel not in KNOWN_CHANNELS:
+            # A channel the receipt bridge does not grade proves nothing.
+            return False
         if self.channel == "post_save_screen":
             # A screen check proves the save only when it is complete.
-            from openadapt_kernel.receipt_bridge import (
-                _screen_check_summary,
-                _screen_level_and_basis,
-            )
-
             return _screen_level_and_basis(_screen_check_summary(self.screen_check)) is not None
         return True
 

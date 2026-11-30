@@ -36,8 +36,19 @@ def _floor(profile: ExecutionProfile) -> str:
     return VerificationTier(int(verified_tier_floor(None, profile))).check_level.label
 
 
-def _scope(level: str, checks, minimum: str = "same_screen", outcome: str = "VERIFIED"):
-    readback = {"checked_how": level, "minimum": minimum}
+def _scope(
+    level: str,
+    checks,
+    minimum: str = "same_screen",
+    outcome: str = "VERIFIED",
+    saves: int | None = None,
+):
+    count = len(checks) if saves is None else saves
+    readback = {
+        "checked_how": level,
+        "minimum": minimum,
+        "saves": [{"step_id": f"s{i}", "checked_how": level} for i in range(count)],
+    }
     return evidence_scope_for_run(
         readback, outcome, read_back_at=T, screen_checks=checks
     )
@@ -60,10 +71,26 @@ def test_every_save_needs_a_complete_check() -> None:
     assert "fields_not_read" in mixed["not_covered"]
     # No record at all: the tier alone earns nothing.
     assert _scope("same_screen", [])["word"] == "RECORDED"
-    # A reopen check can't stand in for a same-screen level, or the reverse.
+    assert _scope("same_screen", [], saves=1)["word"] == "RECORDED"
+    # One check per save: one complete check can't cover two saves.
+    assert _scope("same_screen", [good], saves=2)["word"] == "RECORDED"
+    # A report without its saves list earns nothing either.
+    no_saves = evidence_scope_for_run(
+        {"checked_how": "same_screen", "minimum": "same_screen"},
+        "VERIFIED",
+        read_back_at=T,
+        screen_checks=[good],
+    )
+    assert no_saves["word"] == "RECORDED"
+    # A reopen check also reaches level 1, so a level 1 run with one save
+    # checked each way earns post_save_screen (the weakest level wins); a
+    # same-screen check never reaches level 2.
     reopened = next(c["check"] for c in CASES if c["name"] == "complete_after_reopen")
-    assert screen_basis(CheckLevel.SAME_SCREEN, [reopened]) is None
+    mixed_ok = _scope("same_screen", [good, reopened])
+    assert (mixed_ok["word"], mixed_ok["basis"]) == ("VERIFIED", "post_save_screen")
+    assert screen_basis(CheckLevel.SAME_SCREEN, [reopened]) == "post_save_screen"
     assert screen_basis(CheckLevel.REOPENED, [good]) is None
+    assert screen_basis(CheckLevel.REOPENED, [reopened, good]) is None
 
 
 def test_a_run_that_did_not_verify_names_no_basis() -> None:

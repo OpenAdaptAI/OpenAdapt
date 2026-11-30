@@ -109,6 +109,7 @@ __all__ = [
     "level_for_basis",
     "outcome_word",
     "post_save_screen_basis",
+    "screen_basis_for",
     "to_effect_strength",
     "to_oracle_tier",
     "to_readback_label",
@@ -329,6 +330,19 @@ INDEPENDENT_LEVELS: tuple[CheckLevel, ...] = (
 )
 
 
+_SCREEN_CHECK_KEYS = frozenset(
+    {
+        "fields_intended",
+        "fields_read",
+        "fields_matched",
+        "left_edit_mode",
+        "error_shown",
+        "banner_only",
+        "reopened",
+    }
+)
+
+
 @dataclass(frozen=True)
 class ScreenCheck:
     """What a post-save screen check saw, for one save.
@@ -354,15 +368,26 @@ class ScreenCheck:
     banner_only: bool = False
     reopened: bool = False
 
+    def __post_init__(self) -> None:
+        for name in ("fields_intended", "fields_read", "fields_matched"):
+            value = getattr(self, name)
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                raise ValueError(f"{name} must be a count, not {value!r}")
+        for name in ("left_edit_mode", "error_shown"):
+            value = getattr(self, name)
+            if value is not None and not isinstance(value, bool):
+                raise ValueError(f"{name} must be True, False or None")
+        for name in ("banner_only", "reopened"):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"{name} must be True or False")
+
     @property
     def complete(self) -> bool:
         """Every intended value was read and matched, with the form closed
         and no error shown."""
 
         return (
-            not isinstance(self.fields_intended, bool)
-            and isinstance(self.fields_intended, int)
-            and self.fields_intended >= 1
+            self.fields_intended >= 1
             and self.fields_read == self.fields_intended
             and self.fields_matched == self.fields_intended
             and self.left_edit_mode is True
@@ -375,9 +400,7 @@ class ScreenCheck:
         """Some intended value was not read on the screen."""
 
         return not (
-            isinstance(self.fields_intended, int)
-            and self.fields_intended >= 1
-            and self.fields_read >= self.fields_intended
+            self.fields_intended >= 1 and self.fields_read >= self.fields_intended
         )
 
     @classmethod
@@ -386,6 +409,8 @@ class ScreenCheck:
         one (a missing or mistyped key)."""
 
         if not isinstance(data, Mapping):
+            return None
+        if set(data) - _SCREEN_CHECK_KEYS:
             return None
         counts: list[int] = []
         for key in ("fields_intended", "fields_read", "fields_matched"):
@@ -428,6 +453,33 @@ def post_save_screen_basis(check: Optional[ScreenCheck]) -> Optional[Basis]:
     if not isinstance(check, ScreenCheck) or not check.complete:
         return None
     return "reopened_record" if check.reopened else "post_save_screen"
+
+
+def screen_basis_for(level: CheckLevel, checks: Iterable[object]) -> Optional[Basis]:
+    """The basis a level 1 or 2 result earns from one screen check per save.
+
+    ``checks`` holds one :class:`ScreenCheck` (or a ``screen_check`` mapping)
+    for each save the result covers; the caller passes exactly one per save.
+    The basis is earned only when there is at least one, every one is
+    complete, and every one reaches ``level`` (a reopen check also reaches
+    level 1). Then it is the basis of ``level``: ``post_save_screen`` at
+    level 1, ``reopened_record`` at level 2. None otherwise.
+    """
+
+    level = CheckLevel(level)
+    if level not in (CheckLevel.SAME_SCREEN, CheckLevel.REOPENED):
+        return None
+    items = list(checks)
+    if not items:
+        return None
+    for item in items:
+        check = (
+            item if isinstance(item, ScreenCheck) else ScreenCheck.from_mapping(item)
+        )
+        basis = post_save_screen_basis(check)
+        if basis is None or _BASIS_LEVEL[basis] < level:
+            return None
+    return "post_save_screen" if level is CheckLevel.SAME_SCREEN else "reopened_record"
 
 
 def level_for_basis(basis: str) -> CheckLevel:

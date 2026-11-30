@@ -640,9 +640,12 @@ def wrap_receipt_word(
     receipt (``contract_receipt``, a ``verify-run`` receipt whose digest is the
     wrap receipt's ``contract_receipt_sha256``) and the word is the one its
     evidence-scope block states, for example ``VERIFIED`` with basis
-    ``post_save_screen`` or ``system_api``. Anything else is ``RECORDED``: an
-    outcome other than confirmed, no contract receipt, a digest that does not
-    match, or a block that does not validate.
+    ``system_api``. Anything else is ``RECORDED``: a wrap receipt whose own
+    digest does not match its fields, an outcome other than confirmed, no
+    contract receipt, a contract digest that does not match, a contract
+    receipt that fails ``verify-run``'s own checks, or a block that does not
+    validate. This checks integrity, not who signed: use
+    :func:`check_wrap_receipt` for that.
 
     The word is derived, never signed, so receipts keep their exact bytes.
     """
@@ -653,18 +656,25 @@ def wrap_receipt_word(
         or data.get("outcome") != WrapOutcome.CONFIRMED.value
     ):
         return "RECORDED"
+    try:
+        if _sha256_hex(_digest_payload(data)) != data.get("sha256"):
+            return "RECORDED"
+    except (TypeError, ValueError):
+        return "RECORDED"
     digest = data.get("contract_receipt_sha256")
     if not isinstance(contract_receipt, Mapping) or not isinstance(digest, str):
         return "RECORDED"
     try:
-        from openadapt_flow.verify_run import receipt_sha256
+        from openadapt_flow.verify_run import receipt_problem, receipt_sha256
         from openadapt_types.evidence_scope import evidence_scope_problem
     except ImportError:  # pragma: no cover - the flow extra is not installed
         return "RECORDED"
     try:
         if receipt_sha256(contract_receipt) != digest:
             return "RECORDED"
-    except (TypeError, ValueError):
+        if receipt_problem(contract_receipt) is not None:
+            return "RECORDED"
+    except (TypeError, ValueError, KeyError, AttributeError):
         return "RECORDED"
     block = contract_receipt.get("evidence_scope")
     if evidence_scope_problem(block) is not None:

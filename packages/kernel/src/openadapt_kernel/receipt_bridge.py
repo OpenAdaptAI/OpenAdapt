@@ -83,6 +83,25 @@ _CHANNEL_LEVEL_AND_BASIS: Final[Mapping[str, Tuple[int, str, str]]] = {
 #: ``post_save_screen``, or ``reopened_record`` after a reopen).
 POST_SAVE_SCREEN_CHANNEL: Final = "post_save_screen"
 _SCREEN_COUNTS: Final = ("fields_intended", "fields_read", "fields_matched")
+_SCREEN_KEYS: Final = (
+    *_SCREEN_COUNTS,
+    "left_edit_mode",
+    "error_shown",
+    "banner_only",
+    "reopened",
+)
+#: The proof channels the bridge grades; any other earns nothing.
+KNOWN_CHANNELS: Final = frozenset(
+    {
+        "fresh_reload",
+        "cross_tab",
+        "api_read",
+        "sql_read",
+        "pdf_stream",
+        "artifact_file",
+        "post_save_screen",
+    }
+)
 
 
 def _screen_check_summary(raw: Any) -> Optional[Dict[str, Any]]:
@@ -93,6 +112,8 @@ def _screen_check_summary(raw: Any) -> Optional[Dict[str, Any]]:
 
     if not isinstance(raw, Mapping):
         return None
+    if set(raw) - set(_SCREEN_KEYS):
+        return None  # an unexpected key may hold a value; never carry it
     out: Dict[str, Any] = {}
     for key in _SCREEN_COUNTS:
         value = raw.get(key)
@@ -348,8 +369,14 @@ def kernel_receipt_to_dsse_record(
     surface: str = "dom",
     pack_digest: Optional[str] = None,
     model_calls: int = 0,
+    minimum_level: int = 1,
 ) -> Dict[str, Any]:
     """Convert an ``openadapt.kernel.receipt/v1`` receipt into a signed DSSE ``record/run/v1`` envelope.
+
+    ``minimum_level`` is the weakest check level (``openadapt_types.check_level``)
+    the caller's policy accepts for ``VERIFIED``: 1, the post-save screen
+    check, by default; a regulated caller passes 3 (a separate session). A
+    run whose weakest read is below it is ``UNKNOWN`` (``below_verified_level``).
 
     The resulting envelope uses ``payloadType`` :data:`DSSE_PAYLOAD_TYPE_RECORD_RUN_V1`,
     wraps a canonical in-toto ``Statement/v1`` with ``predicateType``
@@ -491,6 +518,13 @@ def kernel_receipt_to_dsse_record(
     if mapped_outcome == "VERIFIED" and lines and confirmed_count != len(lines):
         mapped_outcome = "UNKNOWN"
         reason_code = "unverified_write"
+    if (
+        mapped_outcome == "VERIFIED"
+        and weakest_proof_level is not None
+        and weakest_proof_level[0] < max(1, int(minimum_level))
+    ):
+        mapped_outcome = "UNKNOWN"
+        reason_code = "below_verified_level"
 
     total_steps = len(lines)
     ok_steps = confirmed_count

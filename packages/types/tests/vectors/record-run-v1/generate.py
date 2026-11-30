@@ -245,6 +245,14 @@ def build() -> dict[str, dict]:
     screen = copy.deepcopy(scoped)
     screen["predicate"]["evidence_scope"].update(
         {"check_level": "same_screen", "basis": "post_save_screen"})
+    for line in screen["predicate"]["lines"]:
+        line.update(strength="same_screen", not_checked=[])
+    unread = copy.deepcopy(screen)
+    unread["predicate"]["lines"][1]["not_checked"] = ["field_values"]
+    add("evidence-scope-screen-with-unread-fields",
+        "A VERIFIED post_save_screen record whose own line says a field value went unchecked: refused.",
+        _signed_raw(unread), {"ok": False, "reason": "inconsistent",
+                              "signer_lines": [r.refusal_line("inconsistent")]})
     add("valid-evidence-scope-post-save-screen",
         "A run checked the way a careful person checks: after the save the form closed, no error "
         "showed and every value was read on the screen. VERIFIED with basis post_save_screen.",

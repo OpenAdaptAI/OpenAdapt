@@ -14,7 +14,13 @@
   refuses a `post_save_screen` proof whose check is incomplete.
 - Receipt bridge: a proof channel the bridge does not know no longer counts
   as a level 3 `fresh_reload` read. Its line is not checked, so the receipt
-  is not `VERIFIED`.
+  is not `VERIFIED`. `ReadBackProof.is_valid()` refuses such a channel too,
+  so the native kernel receipt and the bridge agree.
+- Receipt bridge: `minimum_level` (default 1) sets the weakest check level
+  the caller's policy accepts. A regulated caller passes 3; a run whose
+  weakest read is below it is `UNKNOWN` (`below_verified_level`).
+- A redacted receipt carries only the screen check's counts and flags; a
+  check with any other key is not carried and does not count.
 
 - `token_boundary_check`, and through it `verify_sqlite_ro`,
   `verify_pdf_readback`, `verify_cross_tab_dom` and the non-DOM adapter, uses

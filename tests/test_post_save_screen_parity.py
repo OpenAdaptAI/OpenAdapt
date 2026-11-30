@@ -40,7 +40,11 @@ def _types_path(case):
 def _flow_path(case):
     flow = pytest.importorskip("openadapt_flow.evidence_basis")
     scope = flow.evidence_scope_for_run(
-        {"checked_how": case["level"], "minimum": "same_screen"},
+        {
+            "checked_how": case["level"],
+            "minimum": "same_screen",
+            "saves": [{"step_id": "save", "checked_how": case["level"]}],
+        },
         "VERIFIED",
         read_back_at=T,
         screen_checks=[case["check"]],
@@ -93,7 +97,12 @@ def _wrap_path(case):
     level = CheckLevel.from_label(case["level"])
     contract = {
         "schema_version": "test",
-        "evidence_scope": build_evidence_scope(level, basis=basis, read_back_at=T),
+        "evidence_scope": build_evidence_scope(
+            level,
+            basis=basis,
+            read_back_at=T,
+            screen_checks=[case["check"]] if basis else (),
+        ),
     }
     receipt = _build_receipt(
         outcome=WrapOutcome.CONFIRMED,
@@ -109,7 +118,13 @@ def _wrap_path(case):
 
 
 @pytest.mark.parametrize("case", CASES, ids=[c["name"] for c in CASES])
-def test_every_path_gives_the_same_word(case) -> None:
+def test_every_path_gives_the_same_word(case, monkeypatch) -> None:
+    # The wrap path relays a Contract receipt's word. Here the Contract
+    # receipt is a stand-in, so verify-run's own schema check is stubbed;
+    # test_a_wrap_word_needs_a_valid_contract_receipt runs it for real.
+    import openadapt_flow.verify_run as verify_run_mod
+
+    monkeypatch.setattr(verify_run_mod, "receipt_problem", lambda receipt: None)
     expected = (case["word"], case["basis"])
     assert _types_path(case) == expected
     assert _flow_path(case) == expected
@@ -153,7 +168,10 @@ def test_verify_prints_the_check_and_labels_shown_as_older() -> None:
     from openadapt.receipt_verify import _check_line
 
     current = build_evidence_scope(
-        CheckLevel.SAME_SCREEN, basis="post_save_screen", read_back_at=T
+        CheckLevel.SAME_SCREEN,
+        basis="post_save_screen",
+        read_back_at=T,
+        screen_checks=[CASES[0]["check"]],
     )
     assert (
         _check_line(current)
@@ -165,3 +183,66 @@ def test_verify_prints_the_check_and_labels_shown_as_older() -> None:
     assert evidence_scope_problem(older) is None
     line = _check_line(older)
     assert line.startswith("Check: SHOWN (older format")
+
+
+def test_a_wrap_word_needs_a_valid_contract_receipt() -> None:
+    from openadapt_flow.verify_run import receipt_sha256
+
+    from openadapt.wrap_sdk import WrapOutcome, _build_receipt, wrap_receipt_word
+
+    # Not a verify-run receipt: verify-run's own checks refuse it.
+    contract = {
+        "schema_version": "test",
+        "evidence_scope": build_evidence_scope(
+            CheckLevel.SYSTEM_OF_RECORD, basis="system_api", read_back_at=T
+        ),
+    }
+    receipt = _build_receipt(
+        outcome=WrapOutcome.CONFIRMED,
+        checked_how="system_of_record",
+        action="save",
+        request_key="k",
+        arguments_sha256="0" * 64,
+        dispatched=True,
+        contract_receipt_sha256=receipt_sha256(contract),
+    )
+    assert wrap_receipt_word(receipt, contract) == "RECORDED"
+
+
+def test_a_wrap_word_needs_an_intact_wrap_receipt(monkeypatch) -> None:
+    import openadapt_flow.verify_run as verify_run_mod
+    from openadapt_flow.verify_run import receipt_sha256
+
+    from openadapt.wrap_sdk import WrapOutcome, _build_receipt, wrap_receipt_word
+
+    monkeypatch.setattr(verify_run_mod, "receipt_problem", lambda receipt: None)
+    contract = {
+        "evidence_scope": build_evidence_scope(
+            CheckLevel.SYSTEM_OF_RECORD, basis="system_api", read_back_at=T
+        )
+    }
+    receipt = _build_receipt(
+        outcome=WrapOutcome.CONFIRMED,
+        checked_how="system_of_record",
+        action="save",
+        request_key="k",
+        arguments_sha256="0" * 64,
+        dispatched=True,
+        contract_receipt_sha256=receipt_sha256(contract),
+    )
+    assert wrap_receipt_word(receipt, contract) == "VERIFIED"
+    # Only the outcome and the contract digest: the wrap digest doesn't match.
+    bare = {
+        "outcome": "confirmed",
+        "contract_receipt_sha256": receipt_sha256(contract),
+    }
+    assert wrap_receipt_word(bare, contract) == "RECORDED"
+    edited = dict(receipt.to_dict(), action="other")
+    assert wrap_receipt_word(edited, contract) == "RECORDED"
+
+
+def test_the_launcher_names_the_same_older_word_as_types() -> None:
+    # receipt_verify names SHOWN itself so it works with older openadapt-types.
+    from openadapt_types.check_level import LEGACY_WORDS
+
+    assert LEGACY_WORDS == frozenset({"SHOWN"})
