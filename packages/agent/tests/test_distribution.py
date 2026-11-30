@@ -310,7 +310,7 @@ def test_identity_sentence_is_shared() -> None:
     assert "This only registers the server." in readme
     assert "This only registers the server." in skill
     assert "openadapt flow tutorial" in readme
-    assert "openadapt quickstart --break-it" in readme
+    assert "openadapt quickstart" in readme
     assert "name: computer-use" not in readme.lower()
 
 

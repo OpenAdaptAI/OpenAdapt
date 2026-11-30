@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from openadapt.quickstart.restart import NoteRun, RestartFacts
+from openadapt.quickstart.restart import NoteRun, RestartFacts, says_verified
 
 #: Width of the note column, so the statuses line up.
 NOTE_WIDTH = 34
@@ -22,7 +22,7 @@ def note_status(run: NoteRun, marks: Any) -> str:
     """One note's result: checked, skipped by the ledger, or what stopped it."""
 
     if run.skipped:
-        done = run.ledger_outcome == "VERIFIED"
+        done = says_verified(run.ledger_outcome)
         why = "the ledger has it as done" if done else "the ledger has it as started"
         return f"{marks.dot} Skipped: {why}, no save sent"
     if run.checked:

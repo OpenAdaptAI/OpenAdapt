@@ -21,6 +21,8 @@ the run reports, the ledger and the databases; nothing is scripted output.
 
 from __future__ import annotations
 
+import contextlib
+import logging
 import multiprocessing
 import os
 import signal
@@ -41,6 +43,19 @@ RUN_TIMEOUT_S = 60.0
 
 #: Where Act 3 writes, under the quickstart's output folder.
 RESTART_DIR = "restart"
+
+
+_log = logging.getLogger(__name__)
+
+
+def says_verified(value: object) -> bool:
+    """True when an outcome the engine already settled reads ``VERIFIED``.
+
+    The act only reads verdicts the replayer, the record check and the ledger
+    settled; it never decides one. One comparison, used everywhere.
+    """
+
+    return str(value) == "VERIFIED"
 
 
 @dataclass
@@ -110,7 +125,7 @@ class RestartFacts:
             first.checked
             and again.skipped
             and again.actions == 0
-            and again.ledger_outcome == "VERIFIED"
+            and says_verified(again.ledger_outcome)
             and second.checked
             and not second.skipped
             and self.copies == [1, 1]
@@ -240,8 +255,9 @@ def run_note(
         from openadapt_flow.report import render_run_report
 
         render_run_report(run_dir)
-    except Exception:  # noqa: BLE001 - report.json is the record either way
-        pass
+    except (ImportError, OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+        # REPORT.md is a convenience; report.json is the record either way.
+        _log.debug("REPORT.md not rendered for %s: %s", run_dir, exc)
     record = ledger.lookup(key)
     ledger.close()
     envelope = getattr(report, "outcome_envelope", None)
@@ -255,8 +271,8 @@ def run_note(
     )
     checked = (
         not skipped
-        and str(report.execution_outcome) == "VERIFIED"
-        and report.transaction_outcome == "VERIFIED"
+        and says_verified(report.execution_outcome)
+        and says_verified(report.transaction_outcome)
         and required > 0
         and confirmed == required
         and note_count(base_url, note) >= 1
@@ -333,10 +349,10 @@ def _worker_main(conn: Connection, visible: bool, browser: str = "") -> None:
     except (EOFError, KeyboardInterrupt, BrokenPipeError):
         return
     except Exception as exc:  # noqa: BLE001 - reported to the parent
-        try:
+        with contextlib.suppress(BrokenPipeError, OSError):
             conn.send(("broken", f"{type(exc).__name__}: {exc}"))
-        except (BrokenPipeError, OSError):
-            pass
+        # The parent shows the error; exit the worker without a traceback.
+        raise SystemExit(1) from exc
     finally:
         conn.close()
 
