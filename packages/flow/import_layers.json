@@ -116,6 +116,7 @@
       "name": "surfaces",
       "modules": [
         "openadapt_flow.__main__",
+        "openadapt_flow.cli",
         "openadapt_flow.cli_*",
         "openadapt_flow.console",
         "openadapt_flow.services"

@@ -76,7 +76,7 @@ def _card_key(seal_home: Path) -> dict:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--out", default=dt.date.today().isoformat())
     args = parser.parse_args()
     node = shutil.which("node")

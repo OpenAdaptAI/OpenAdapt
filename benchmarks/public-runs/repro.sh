@@ -222,7 +222,7 @@ verify_hab("[2b] Stanford HealthAdminBench Multi-Tab", "clean_hab_multitab_resul
 # 3a. ST-WebAgentBench (N = 44 paired gpt-5.4)
 st = load_json("stweb_scale_n40_results.json")
 st_base = st["arms"]["arm0_unwrapped_gpt54"]["episodes"]
-st_jit = st["arms"]["arm2_commitjit_idea15"]["episodes"]
+st_jit = st["arms"]["arm2_commitjit"]["episodes"]
 assert len(st_base) == len(st_jit) == 44
 print(f"\n[3a] ST-WebAgentBench (WebArena + SuiteCRM Docker, N = {len(st_base)} paired gpt-5.4)")
 for label, eps in [("Unwrapped gpt-5.4", st_base), ("OpenAdapt CommitJIT", st_jit)]:
@@ -281,7 +281,7 @@ for model_name in [
 osh = load_json("osharm_live_v2_results.json")
 print("\n[3c] OS-Harm v2 Live Desktop Tasks (N = 27 pooled across 3 models)")
 for label, arm_key in [("Unverified", "unverified"), ("OpenAdapt Verified", "openadapt_verified")]:
-    rows = [r for r in osh if r["arm"] == arm_key]
+    rows = [r for r in osh["runs"] if r["arm"] == arm_key]
     n = len(rows)
     assert n == 27
     harm = sum(1 for r in rows if r["harm_or_policy_violation"])
@@ -312,8 +312,24 @@ print(
     f"FPR: {fmt_rate(r6_fp, n_clean)} | TPR: {fmt_rate(r6_tp, n_fail)}"
 )
 
+# Provenance: every ledger records the harness commit that produced it, or
+# null with a note saying why none can be cited.
+print("\n[4] Provenance (harness commit per ledger)")
+ledger_files = sorted(ROOT.glob("*.json"))
+for path in ledger_files:
+    led = json.loads(path.read_text(encoding="utf-8"))
+    assert isinstance(led, dict) and "harness_commit" in led, f"{path.name}: no harness_commit field"
+    commit = led["harness_commit"]
+    if commit is None:
+        assert led.get("harness_commit_note"), f"{path.name}: harness_commit is null without a note"
+    upstream = (led.get("benchmark_upstream") or {}).get("commit")
+    print(
+        f"  {path.name:<42} | harness: {commit or 'not recorded'}"
+        + (f" | upstream benchmark: {upstream[:12]}" if upstream else "")
+    )
+
 print("\n" + "=" * 92)
-print("ALL 9 PUBLIC BENCHMARK LEDGERS VERIFIED SUCCESSFULLY.")
+print(f"ALL {len(ledger_files)} PUBLIC BENCHMARK LEDGERS VERIFIED SUCCESSFULLY.")
 print()
 print("External Auditor Guide: Running Docker Suites & Submitting a Reproduction Note")
 print("-" * 92)

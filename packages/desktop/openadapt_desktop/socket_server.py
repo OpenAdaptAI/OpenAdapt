@@ -15,7 +15,9 @@ Contract (spec 3d, matched to the tray's ``ipc.py`` EXACTLY):
     * dispatch command ``type``\\ s to engine actions via the shared
       :class:`~engine.dispatch.EngineDispatcher` (same dispatcher the Tauri
       stdin/stdout wire uses, so the two never drift);
-    * stream engine events back to every connected client as ``{"type", "data"}``.
+    * stream engine events back as ``{"type", "data"}`` only to clients that
+      have sent at least one frame carrying the session token. A connection
+      that never authenticates receives no broadcast.
 
 Only the events the tray's ``IPCMessageType`` enum knows are forwarded; other
 dispatcher events (``replay_progress``/``log_line``/``open_window`` ...) are
@@ -123,6 +125,9 @@ class DesktopSocketServer:
             self.dispatcher.emit = self._fanout
         self._server: socket.socket | None = None
         self._clients: list[socket.socket] = []
+        # Connections that have sent a frame with the session token. Only
+        # these receive broadcast engine events.
+        self._authenticated: set[socket.socket] = set()
         self._clients_lock = threading.Lock()
         self._send_lock = threading.Lock()
         self._accept_thread: threading.Thread | None = None
@@ -156,6 +161,7 @@ class DesktopSocketServer:
         with self._clients_lock:
             clients = list(self._clients)
             self._clients.clear()
+            self._authenticated.clear()
         for c in clients:
             try:
                 c.close()
@@ -218,9 +224,7 @@ class DesktopSocketServer:
         except OSError:
             pass
         finally:
-            with self._clients_lock:
-                if conn in self._clients:
-                    self._clients.remove(conn)
+            self._forget(conn)
             try:
                 conn.close()
             except Exception:
@@ -238,6 +242,10 @@ class DesktopSocketServer:
             logger.warning("Tray frame rejected: bad/missing session token")
             self._send(conn, "recording_error", {"error": "unauthorized"})
             return
+        # Subscribe before dispatch so events the first command emits reach it.
+        with self._clients_lock:
+            if conn in self._clients:
+                self._authenticated.add(conn)
         cmd = frame.get("type")
         if cmd not in _SOCKET_COMMANDS:
             logger.warning("Tray sent unsupported command: {c}", c=cmd)
@@ -293,12 +301,12 @@ class DesktopSocketServer:
         return payload
 
     def _broadcast(self, event: str, data: dict) -> None:
-        """Emit an engine event to every connected tray client (filtered)."""
+        """Emit an engine event to every authenticated client (filtered)."""
         if event not in _TRAY_EVENTS:
             return
         tray_data = self._tray_event_data(event, data)
         with self._clients_lock:
-            clients = list(self._clients)
+            clients = list(self._authenticated)
         for conn in clients:
             self._send(conn, event, tray_data)
 
@@ -308,6 +316,10 @@ class DesktopSocketServer:
             with self._send_lock:
                 conn.sendall(frame.encode("utf-8"))
         except OSError:
-            with self._clients_lock:
-                if conn in self._clients:
-                    self._clients.remove(conn)
+            self._forget(conn)
+
+    def _forget(self, conn: socket.socket) -> None:
+        with self._clients_lock:
+            if conn in self._clients:
+                self._clients.remove(conn)
+            self._authenticated.discard(conn)

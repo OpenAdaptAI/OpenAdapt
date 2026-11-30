@@ -38,6 +38,27 @@ def _read_frame(sock: socket.socket) -> dict:
     return json.loads(buf.split("\n", 1)[0])
 
 
+def _send_frame(sock: socket.socket, token: str) -> None:
+    frame = {"type": "get_status", "data": {}, "token": token}
+    sock.sendall((json.dumps(frame) + "\n").encode())
+
+
+def _connect_authenticated(server: DesktopSocketServer) -> socket.socket:
+    """Connect and send one frame with the session token, as the tray does."""
+    sock = _connect(server)
+    _send_frame(sock, server.token)
+    assert _read_frame(sock)["type"] == "status_update"
+    return sock
+
+
+def _receives_nothing(sock: socket.socket) -> bool:
+    sock.settimeout(0.3)
+    try:
+        return sock.recv(4096) == b""
+    except TimeoutError:
+        return True
+
+
 class TestDiscoveryFile:
     def test_discovery_file_shape(self, server) -> None:
         """The tray reads the versioned endpoint and token from discovery."""
@@ -86,9 +107,7 @@ class TestCommandDispatch:
 
     def test_engine_event_broadcast_to_client(self, server) -> None:
         """A tray-known engine event is streamed to the connected client."""
-        sock = _connect(server)
-        # Give the accept loop a moment to register the client.
-        time.sleep(0.2)
+        sock = _connect_authenticated(server)
         try:
             server._broadcast("sync_state", {"state": "pushing", "queued": 1})
             event = _read_frame(sock)
@@ -101,8 +120,7 @@ class TestCommandDispatch:
     def test_compile_terminal_states_use_the_current_tray_contract(
         self, server, state: str
     ) -> None:
-        sock = _connect(server)
-        time.sleep(0.2)
+        sock = _connect_authenticated(server)
         try:
             server._broadcast(
                 "compile_progress",
@@ -115,14 +133,32 @@ class TestCommandDispatch:
         assert event["data"]["name"] == "capture-1"
 
     def test_recording_started_preserves_capture_identity_for_tray(self, server) -> None:
-        sock = _connect(server)
-        time.sleep(0.2)
+        sock = _connect_authenticated(server)
         try:
             server._broadcast("recording_started", {"capture_id": "capture-1"})
             event = _read_frame(sock)
         finally:
             sock.close()
         assert event["data"] == {"capture_id": "capture-1", "name": "capture-1"}
+
+    def test_unauthenticated_clients_receive_no_broadcast(self, server) -> None:
+        """Only a client that sent the session token gets engine events."""
+        silent = _connect(server)
+        wrong = _connect(server)
+        try:
+            _send_frame(wrong, "wrong")
+            assert _read_frame(wrong)["data"]["error"] == "unauthorized"
+            authed = _connect_authenticated(server)
+            try:
+                server._broadcast("sync_state", {"state": "pushing", "queued": 1})
+                assert _read_frame(authed)["type"] == "sync_state"
+            finally:
+                authed.close()
+            assert _receives_nothing(silent)
+            assert _receives_nothing(wrong)
+        finally:
+            silent.close()
+            wrong.close()
 
     def test_injected_dispatcher_fans_out_without_sending_unknown_tray_events(
         self, tmp_path: Path
