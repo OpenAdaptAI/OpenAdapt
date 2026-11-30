@@ -108,7 +108,9 @@ why; none reads a withheld body as an empty one
   values and notes the withheld ones. A write it can't read is listed as
   not covered, with that reason. It does not build a check from the app's
   reads, since a minimized response keeps only declared fields (a page,
-  nothing).
+  nothing). Read discovery (`--probe-reads`) refuses when the capture
+  withheld any field of a write, since a withheld value would count as
+  not sent.
 - **`--prove`** sends the save's body, so it refuses unless every field was
   kept.
 - **Reference import** (`readiness import`) compares only fields that were

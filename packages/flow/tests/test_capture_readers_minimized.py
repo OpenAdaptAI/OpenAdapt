@@ -572,3 +572,46 @@ def test_read_cover_refuses_a_write_it_kept_nothing_of() -> None:
     )
     assert search.read_discovery is not None
     assert "did not keep" in search.read_discovery["covering_read"]["reason"]
+
+
+# -- read discovery: a withheld sent value is not "not sent" ---------------------
+
+
+def _partly_kept_search() -> Any:
+    from openadapt_flow import record_check_synthesis as rcs
+
+    # The save sent patient_id and type; the capture kept only patient_id.
+    line = _minimized(_save_line(), ["patient_id"])
+    return rcs.ReadSearch(write_requests=[line], read_discovery={})
+
+
+def _no_probe(url: str) -> Any:
+    raise AssertionError(f"probed {url}")
+
+
+def test_read_cover_refuses_a_write_whose_sent_fields_were_withheld() -> None:
+    from types import SimpleNamespace
+
+    from openadapt_flow.read_discovery import cover
+
+    search = _partly_kept_search()
+    promoted: Any = SimpleNamespace(
+        config={"records_path": "/api/encounter", "base_url": "http://127.0.0.1:1"}
+    )
+    params = {"patient_id": "p1", "type": "Triage"}
+    assert cover(params, search, promoted, captured=[], get=_no_probe) is None
+    assert search.read_discovery is not None
+    reason = search.read_discovery["covering_read"]["reason"]
+    assert "withheld the POST request's" in reason and "type" in reason
+
+
+def test_read_discover_refuses_a_write_whose_sent_fields_were_withheld() -> None:
+    from openadapt_flow.read_discovery import discover
+
+    search = _partly_kept_search()
+    params = {"patient_id": "p1", "type": "Triage"}
+    assert discover(params, search, get=_no_probe) is None
+    assert search.read_discovery is not None
+    assert search.read_discovery["status"] == "unavailable"
+    assert "type" in search.read_discovery["reason"]
+    assert search.read_discovery["probes"] == []
