@@ -33,7 +33,7 @@ import re
 import statistics
 from typing import Any, Callable, Mapping, Optional, Sequence
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from openadapt_flow.ir import Point, Region
 from openadapt_flow.runtime.grounder import GrounderMatch
@@ -176,6 +176,9 @@ class TargetConstellation(BaseModel):
     target_luma_std: Optional[float] = None
     target_frame_contrast: Optional[float] = None
     row_band_mode: bool = False
+    #: Normalized texts of own-row cells repeated in the same column of a
+    #: recorded sibling row: constant column values, never row identity.
+    row_constant_tokens: list[str] = Field(default_factory=list)
 
 
 class CandidateScore(BaseModel):
@@ -944,6 +947,8 @@ def capture_constellation(
     exclude_dynamic_tokens: bool = True,
     entity_values: Optional[Sequence[str]] = None,
     ocr_fn: Optional[OcrFn] = None,
+    exclude_texts: Sequence[str] = (),
+    drop_token: Optional[Callable[[str], bool]] = None,
 ) -> TargetConstellation:
     """Record nearby OCR words around ``target_region`` in scale-normalized units.
 
@@ -971,6 +976,12 @@ def capture_constellation(
 
     tokens = extract_ocr_tokens(screen_png, ocr_fn=ocr_fn)
     med_h = _median_token_height(tokens)
+    excluded_words = {
+        normalize_token_text(w)
+        for text in exclude_texts
+        for w in re.split(r"\s+", str(text or "").strip())
+        if normalize_token_text(w)
+    }
     tx, ty = (
         (float(target_point[0]), float(target_point[1]))
         if target_point is not None
@@ -985,6 +996,10 @@ def capture_constellation(
     for tok_idx, tok in enumerate(tokens):
         if _point_in_region(tok.cx, tok.cy, target_region):
             has_inner_tokens = True
+            continue
+        if tok.norm_text in excluded_words:
+            continue
+        if drop_token is not None and drop_token(tok.text):
             continue
         dx_norm = (tok.cx - tx) / med_h
         dy_norm = (tok.cy - ty) / med_h
@@ -1122,6 +1137,27 @@ def capture_constellation(
     nearby.sort(key=lambda item: (item[0], item[1]))
     kept = [item[2] for item in nearby[:max_tokens]]
 
+    # Own-row cells repeated in the same column of a recorded sibling row
+    # (a Status "Active" column) identify no row; replay must not treat them
+    # as row identity even when the live table shows a single row.
+    row_constant: list[str] = []
+    if row_band_active:
+        align_tol = 1.5 * med_h
+        for ct in kept:
+            if abs(ct.dy_norm) > _ROW_BAND_DY_NORM or ct.norm_text in row_constant:
+                continue
+            cx_rec = tx + ct.dx_norm * med_h
+            cy_rec = ty + ct.dy_norm * med_h
+            if any(
+                tok.norm_text == ct.norm_text
+                and abs(tok.cx - cx_rec) <= align_tol
+                and _ROW_BAND_SIBLING_MIN_DY_NORM * med_h
+                <= abs(tok.cy - cy_rec)
+                <= _ROW_BAND_SIBLING_MAX_DY_NORM * med_h
+                for tok in tokens
+            ):
+                row_constant.append(ct.norm_text)
+
     return TargetConstellation(
         tokens=kept,
         median_token_height=med_h,
@@ -1135,6 +1171,7 @@ def capture_constellation(
         target_luma_std=target_luma_std,
         target_frame_contrast=target_frame_contrast,
         row_band_mode=row_band_active,
+        row_constant_tokens=row_constant,
     )
 
 
@@ -1203,6 +1240,73 @@ def _score_point(
     )
 
 
+def _is_row_value_cell(norm_text: str) -> bool:
+    return _is_dynamic_value_token(norm_text) or _is_table_row_dynamic_cell(norm_text)
+
+
+def _row_identity_supported(
+    cx: float,
+    cy: float,
+    live_tokens: Sequence[OcrToken],
+    unit_h: float,
+    constellation: TargetConstellation,
+    *,
+    max_err_norm: float = DEFAULT_MAX_ERR_NORM,
+) -> bool:
+    """Whether the candidate's own row carries the recorded row identity.
+
+    A target on a repeating table row (``row_band_mode``, or live sibling rows
+    sharing the candidate row's column structure) is identified by its own
+    row's cells, not by its offset from headers. Sibling rows lie within
+    table row pitch. Recorded own-row tokens that sat in the same column of
+    a recorded sibling row (``row_constant_tokens``) or sit there on a live
+    sibling row (``Active``) are constant and identify nothing. Every remaining own-row token must be read
+    exactly, in its column, on the candidate's row; with none surviving (the
+    compiler stripped the name and date of an icon-only row action) the
+    candidate is refused rather than matched by position.
+    """
+    band = _ROW_BAND_DY_NORM * unit_h
+    align = 1.5 * unit_h
+    cand_row = [lt for lt in live_tokens if abs(lt.cy - cy) <= band]
+    siblings: list[list[OcrToken]] = []
+    for row_cy, members in _group_tokens_by_row(live_tokens, unit_h):
+        if not (
+            _ROW_BAND_SIBLING_MIN_DY_NORM * unit_h
+            <= abs(row_cy - cy)
+            <= _ROW_BAND_SIBLING_MAX_DY_NORM * unit_h
+        ):
+            continue
+        row = [live_tokens[m] for m in members]
+        if any(
+            abs(a.cx - b.cx) <= align
+            and (
+                a.norm_text == b.norm_text
+                or (_is_row_value_cell(a.norm_text) and _is_row_value_cell(b.norm_text))
+            )
+            for a in cand_row
+            for b in row
+        ):
+            siblings.append(row)
+    if not constellation.row_band_mode and not siblings:
+        return True
+
+    def _read_at(ct: ConstellationToken, row: Sequence[OcrToken]) -> bool:
+        ex = cx + ct.dx_norm * unit_h
+        tol = max(align, max_err_norm * (1.0 + 0.08 * abs(ct.dx_norm)) * unit_h)
+        return any(
+            lt.norm_text == ct.norm_text and abs(lt.cx - ex) <= tol for lt in row
+        )
+
+    identity = [
+        ct
+        for ct in constellation.tokens
+        if abs(ct.dy_norm) <= _ROW_BAND_DY_NORM
+        and ct.norm_text not in constellation.row_constant_tokens
+        and not any(_read_at(ct, row) for row in siblings)
+    ]
+    return bool(identity) and all(_read_at(ct, cand_row) for ct in identity)
+
+
 def _dedupe_overlapping(scored: Sequence[CandidateScore]) -> list[CandidateScore]:
     """Keep the highest-scoring box among overlapping proposals of one control."""
     kept: list[CandidateScore] = []
@@ -1236,6 +1340,7 @@ def disambiguate_candidates(
     - no candidates or constellation tokens are provided,
     - OCR produces no live tokens,
     - a candidate fails the recorded immediate adjacent label check,
+    - a candidate on a repeating table row lacks the recorded row identity,
     - the best candidate scores below ``min_score``,
     - the second-best distinct candidate is within ``tie_margin`` of the best, or
     - a recorded blank input box is occluded on the live frame.
@@ -1268,6 +1373,10 @@ def disambiguate_candidates(
             unit_h,
             constellation,
             sigma_norm=sigma_norm,
+        ):
+            continue
+        if not _row_identity_supported(
+            cx, cy, live_tokens, unit_h, constellation, max_err_norm=max_err_norm
         ):
             continue
         scored.append(
@@ -1593,3 +1702,54 @@ class ConstellationGrounder:
             region=winner.region,
             confidence=round(float(winner.score), 4),
         )
+
+    def has_constellation(self, intent: str, ocr_text: Optional[str] = None) -> bool:
+        """Whether this grounder holds a constellation for ``intent`` or ``ocr_text``."""
+        return self._resolve_constellation(intent, ocr_text) is not None
+
+    def is_blank_target(self, intent: str, ocr_text: Optional[str] = None) -> bool:
+        """Whether the recorded constellation marked this target as a blank input box."""
+        constellation = self._resolve_constellation(intent, ocr_text)
+        return bool(constellation is not None and constellation.target_is_blank)
+
+
+# ------------------------------------------------------- bundle storage
+
+#: Where the compiler stores per-step OCR constellations. Under ``templates/``
+#: so the bundle manifest hashes it and encrypted bundles seal it alongside
+#: ``layout_fingerprint.json``.
+CONSTELLATION_ASSET = "templates/constellations.json"
+CONSTELLATION_SCHEMA = "openadapt.constellations/v1"
+
+
+def dump_bundle_constellations(
+    steps: Mapping[str, TargetConstellation],
+) -> bytes:
+    """Serialize per-step :class:`TargetConstellation` objects for bundle storage."""
+    import json
+
+    body: dict[str, Any] = {
+        "schema": CONSTELLATION_SCHEMA,
+        "steps": {
+            k: v.model_dump(mode="json") for k, v in sorted(steps.items()) if v.tokens
+        },
+    }
+    return (json.dumps(body, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
+def load_bundle_constellations(raw: Optional[bytes]) -> dict[str, TargetConstellation]:
+    """Load per-step constellations by step id. Empty when absent or unreadable."""
+    import json
+
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw.decode("utf-8"))
+        if data.get("schema") != CONSTELLATION_SCHEMA:
+            return {}
+        return {
+            str(k): TargetConstellation.model_validate(v)
+            for k, v in (data.get("steps") or {}).items()
+        }
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}
