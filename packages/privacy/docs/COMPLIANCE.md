@@ -53,8 +53,9 @@ left out on purpose. For other workflows, `ScrubbingProvider.evidence()`
 returns the same fields except `omitted_modalities`.
 
 When screenshots were scrubbed, the entry also has
-`screenshots_needing_review`: the ids of screenshots the provider could not
-vouch for. The Presidio provider lists a screenshot when its OCR read no
+`screenshots_needing_review`: the positions (indexes into
+`Recording.screenshots`) of screenshots the provider could not vouch for. It
+records positions, not ids, because an imported id can carry a description. The Presidio provider lists a screenshot when its OCR read no
 words, because an unchanged image with zero redacted regions could mean
 either "nothing sensitive" or "the text was not read". A provider that
 returns pixels only lists every screenshot. If the list is not empty,

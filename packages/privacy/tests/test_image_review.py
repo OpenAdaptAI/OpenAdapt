@@ -81,20 +81,41 @@ def test_recording_scrub_flags_images_ocr_could_not_read() -> None:
     scrubbed = _recording().scrub(_ReportingScrubber(words=0))
     evidence = scrubbed.metadata["_openadapt_privacy"]
     assert evidence["status"] == "needs_review"
-    assert evidence["screenshots_needing_review"] == [1, 2]
+    assert evidence["screenshots_needing_review"] == [0, 1]
     assert all(s.image is not None and s.path is None for s in scrubbed.screenshots)
 
 
 def test_recording_scrub_flags_pixels_only_providers() -> None:
     evidence = _recording().scrub(_PixelsOnlyScrubber()).metadata["_openadapt_privacy"]
     assert evidence["status"] == "needs_review"
-    assert evidence["screenshots_needing_review"] == [1, 2]
+    assert evidence["screenshots_needing_review"] == [0, 1]
 
 
 def test_recording_scrub_is_completed_when_text_was_read() -> None:
     evidence = _recording().scrub(_ReportingScrubber(words=5)).metadata["_openadapt_privacy"]
     assert evidence["status"] == "completed"
     assert evidence["screenshots_needing_review"] == []
+
+
+def test_review_list_holds_positions_not_imported_ids() -> None:
+    from openadapt_privacy.loaders import DictRecordingLoader
+
+    label = "jane-doe-chart-4471"
+    recording = DictRecordingLoader().load_from_dict(
+        {
+            "task_description": "synthetic",
+            "screenshots": [
+                {"id": label, "action_id": 1, "timestamp": 0.0},
+                {"id": "second", "action_id": 2, "timestamp": 1.0},
+            ],
+        }
+    )
+    for screenshot in recording.screenshots:
+        screenshot.image = Image.new("RGB", (8, 8))
+    scrubbed = recording.scrub(_ReportingScrubber(words=0))
+    evidence = scrubbed.metadata["_openadapt_privacy"]
+    assert evidence["screenshots_needing_review"] == [0, 1]
+    assert label not in repr(scrubbed.metadata)
 
 
 def test_screenshot_scrub_keeps_its_contract() -> None:

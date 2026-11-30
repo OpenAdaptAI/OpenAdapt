@@ -225,9 +225,9 @@ class Recording:
 
         Returns:
             New Recording instance with all content scrubbed. When screenshots
-            were scrubbed, ``metadata["_openadapt_privacy"]`` lists the ids of
-            those the provider could not vouch for in
-            ``screenshots_needing_review``; if any are listed, its ``status`` is
+            were scrubbed, ``metadata["_openadapt_privacy"]`` lists the
+            positions (indexes into ``screenshots``) of those the provider
+            could not vouch for in ``screenshots_needing_review``; if any are listed, its ``status`` is
             ``"needs_review"`` rather than ``"completed"``.
         """
         with privacy_operation() as policy:
@@ -241,14 +241,16 @@ class Recording:
                 scrubber.scrub_text(self.task_description) if self.task_description else None
             )
             scrubbed_actions = [action.scrub(scrubber) for action in self.actions]
-            needs_review: list[Any] = []
+            needs_review: list[int] = []
             if scrub_images:
                 scrubbed_screenshots = []
-                for screenshot in self.screenshots:
+                for position, screenshot in enumerate(self.screenshots):
                     scrubbed, review = screenshot.scrub_with_review(scrubber)
                     scrubbed_screenshots.append(scrubbed)
                     if review:
-                        needs_review.append(screenshot.id)
+                        # The position in ``screenshots``, never the id: an
+                        # imported id can be a descriptive string.
+                        needs_review.append(position)
             else:
                 scrubbed_screenshots = [
                     Screenshot(
