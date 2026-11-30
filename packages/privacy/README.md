@@ -129,7 +129,10 @@ A screenshot must have its pixels loaded in `Screenshot.image`. One that has
 only a `path` raises `UnscrubbedScreenshot` instead of passing through
 unredacted; pass `scrub_images=False` to leave screenshots out on purpose. The
 scrubbed recording's `metadata["_openadapt_privacy"]` records the provider, the
-package version, and a hash of the settings used.
+package version, and a hash of the settings used. It also lists, in
+`screenshots_needing_review`, any screenshot whose text the provider could not
+read; then its `status` is `"needs_review"` and a person must check those
+screenshots (see [docs/COMPLIANCE.md](docs/COMPLIANCE.md#provenance-record)).
 
 `DictRecordingLoader` also reads and writes JSON files with `load` and `save`.
 For your own storage, subclass `RecordingLoader` and implement `load` and

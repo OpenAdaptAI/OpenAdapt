@@ -177,3 +177,37 @@ def test_presidio_report_redacts_and_vouches_when_ocr_reads_text(presidio_image)
     assert report.image.getpixel((2, 4)) == (255, 255, 255)
     # The caller's image is not modified.
     assert image.getpixel((12, 4)) == (255, 255, 255)
+
+
+def test_presidio_report_pixels_match_presidio_redact(presidio_image) -> None:
+    from presidio_image_redactor import ImageAnalyzerEngine, ImageRedactorEngine
+
+    image = Image.new("RGB", (60, 10), (255, 255, 255))
+    words = ["Dr", "Smith", "today"]
+    expected = ImageRedactorEngine(
+        ImageAnalyzerEngine(_FakeAnalyzer(), ocr=_FakeOCR(words))
+    ).redact(image, fill=0, entities=["PERSON"])
+    report = presidio_image.redact_with_report(
+        image, analyzer=_FakeAnalyzer(), entities=["PERSON"], fill=0, ocr=_FakeOCR(words)
+    )
+    assert report.image.tobytes() == expected.tobytes()
+    assert report.image.tobytes() != image.tobytes()
+
+
+@pytest.mark.parametrize(("words", "needs_review"), [([], True), (["Smith"], False)])
+def test_presidio_provider_scrub_image_report(
+    presidio_image, monkeypatch, words, needs_review
+) -> None:
+    import presidio_image_redactor
+
+    from openadapt_privacy.providers import presidio
+
+    monkeypatch.setattr(presidio, "_get_analyzer_engine", lambda: _FakeAnalyzer())
+    monkeypatch.setattr(presidio, "_get_scrubbing_entities", lambda: ["PERSON"])
+    monkeypatch.setattr(presidio_image_redactor, "TesseractOCR", lambda: _FakeOCR(words))
+
+    report = presidio.PresidioScrubbingProvider().scrub_image_report(
+        Image.new("RGB", (20, 10), (255, 255, 255))
+    )
+    assert report.needs_review is needs_review
+    assert report.regions_redacted == (0 if needs_review else 1)
