@@ -1340,9 +1340,11 @@ def _find_candidates(
             # The guarded facts above already rule this control out: its
             # AutomationId, Name and role are the same values _candidate would
             # compare, so it can't match. Skipping the second, guarded read of
-            # its metadata, bounds and window ancestry changes no match and no
-            # uniqueness verdict, and keeps a census of a large window inside
-            # the client's timeout.
+            # its metadata, bounds and window ancestry changes no match set,
+            # and keeps a census of a large window inside the client's
+            # timeout. (A control whose guard starts refusing after its facts
+            # were read no longer marks the census incomplete; its facts
+            # already ruled it out.)
             candidate = None
         else:
             try:
