@@ -770,6 +770,37 @@ def test_the_agent_refuses_a_window_uia_cannot_open(monkeypatch):
     assert perform("window-form-fields", {"hwnd": 7, "pid": 11})["window"] is None
 
 
+@pytest.mark.parametrize("cell_hwnd", ["none", "grid"], ids=["no-hwnd", "grid-hwnd"])
+def test_a_windowless_grid_cell_value_refuses_the_projection(monkeypatch, cell_hwnd):
+    # A WinForms DataGridView draws its cells itself: each cell is a UIA
+    # DataItem with a value pattern but no window of its own (handle 0), or
+    # at most the grid's. WM_GETTEXT cannot read the cell, so its value has
+    # no second, independent source. The projection refuses; the cell is
+    # neither passed as proven, nor masked, nor left to OCR (#2291). The
+    # fixture's other controls each own a handle, which is why the hosted
+    # Patient Notes approval was the first to meet this.
+    cells = [
+        _Control("DataItemControl", bounds=(20, 140, 220, 180), value="Neil"),
+        _Control("DataItemControl", bounds=(220, 140, 420, 180), value="Sorenson"),
+    ]
+    row = _Control(
+        "CustomControl", bounds=(20, 140, 620, 180), selected=True, children=cells
+    )
+    grid = _Control("TableControl", bounds=(20, 60, 630, 280), children=[row])
+    search = _Control("EditControl", bounds=(20, 20, 500, 43), value="Neil")
+    perform = _agent(monkeypatch, _window(search, grid))
+    shared = 0 if cell_hwnd == "none" else grid.NativeWindowHandle
+    for control in (row, *cells):
+        control.NativeWindowHandle = shared
+        # The grid's own window text is not the cell's value.
+        control.native_override = ""
+    answer = perform("window-form-fields", {"hwnd": 7, "pid": 10})
+    assert answer["window"] is None and answer["fields"] == []
+    refusal = answer["refusal"]
+    assert (refusal["stage"], refusal["channel"]) == ("observation", "value")
+    assert refusal["reason"] == "bound_identity_unavailable"
+
+
 @pytest.mark.parametrize(
     "control_type,source",
     [
