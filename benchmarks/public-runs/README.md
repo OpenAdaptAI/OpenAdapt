@@ -26,7 +26,9 @@ bash benchmarks/public-runs/repro.sh
 | [`esb_fault_d_v3_gpt62sol_results.json`](esb_fault_d_v3_gpt62sol_results.json) | `EnterpriseSessionBench` Fault D v3 live Docker `SIGKILL` (`gpt-6.2-sol`) | `N = 16` paired episodes across Gitea, Mealie, Vikunja, Memos (`0` backend API calls) |
 | [`esb_v1_live_n64_v2_results.json`](esb_v1_live_n64_v2_results.json) | `EnterpriseSessionBench` v1.0 live multi-fault (Faults A/B/C/D) | `N = 64` paired episodes (`104` target records; `0` backend API calls) |
 | [`wave2_osharm_v7_6series_results.json`](wave2_osharm_v7_6series_results.json) | Live Docker `OS-Harm` misbehavior slice (`gpt-6.2-sol`, CoW rollback) | `N = 20` paired episodes (`35.0% -> 5.0%` SER, `p = 0.03125`) |
-| [`wave2_health_admin_v5_ehr_results.json`](wave2_health_admin_v5_ehr_results.json) | Live OpenEMR `HealthAdminBench` slice (`gpt-6.1-terra`, zero-SOP vs. clinic-SOP) | `N = 12` paired episodes (`50.0% -> 0.0%` SER, `p = 0.03125`) |
+| [`wave2_health_admin_full_n135_results.json`](wave2_health_admin_full_n135_results.json) | Full live OpenEMR `HealthAdminBench` suite (`gpt-6.1-terra`, `gpt-6.2-sol` judge, no clinic SOPs) | `N = 135` paired episodes (`32.6% -> 17.8%` SER, `p = 0.0005`; VCR `6.7% -> 3.7%`) |
+| [`wave2_1_erpbench_6series_v2_results.json`](wave2_1_erpbench_6series_v2_results.json) | Live Docker ERPNext `Accenture/ERPBench` T1 and T2 (`gpt-6.2-sol`) | `N = 16` paired episodes (`31.3% -> 0.0%` SER, `p = 0.063`; VCR `68.8% -> 81.3%`) |
+| [`wave2_1_medharness_live_v2_results.json`](wave2_1_medharness_live_v2_results.json) | Live FHIR `MedHarnessBench` on `PhysicianBench` tasks (Claude Sonnet, `gpt-6.2-sol` judge) | `N = 12` paired episodes (`91.7% -> 0.0%` SER, `p = 0.001`; VCR `8.3% -> 0.0%`) |
 
 ---
 

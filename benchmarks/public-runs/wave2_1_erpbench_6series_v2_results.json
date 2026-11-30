@@ -1,0 +1,6096 @@
+{
+  "suite": "Accenture/ERPBench (arXiv:2609.17885) live local Docker ERPNext v15; T1+T2 paired 6-series zero-bypass; wave 2.1",
+  "live_upstream": true,
+  "zero_bypass": true,
+  "timestamp_utc": "2026-11-30T00:29:49.693022+00:00",
+  "model_id": "codex:gpt-6.2-sol",
+  "reasoning_effort": "medium",
+  "config_sha256": "531c3603577546d8890063a290c48ccf8fff33ed2b37a82c272958407b460cb6",
+  "config": {
+    "suite": "accenture_erpbench_t1_t2_paired_6series_zero_bypass_wave2_1",
+    "upstream_repo": "Accenture/ERPBench",
+    "model_id": "codex:gpt-6.2-sol",
+    "reasoning_effort": "medium",
+    "isolation_mode": "sequential_shared_erpnext_unique_names",
+    "timeout_scale": 4.0,
+    "step_slack": 8,
+    "tasks": [
+      "tasks/t1_single_field/change_industry.yaml",
+      "tasks/t1_single_field/change_customer_group.yaml",
+      "tasks/t1_single_field/change_tax_id.yaml",
+      "tasks/t1_single_field/change_website.yaml",
+      "tasks/t1_single_field/change_disabled.yaml",
+      "tasks/t1_single_field/change_default_currency.yaml",
+      "tasks/t1_single_field/change_default_price_list.yaml",
+      "tasks/t1_single_field/change_customer_details.yaml",
+      "tasks/t1_single_field/change_item_disabled.yaml",
+      "tasks/t1_single_field/change_lead_status.yaml",
+      "tasks/t1_single_field/change_lead_email.yaml",
+      "tasks/t1_single_field/create_customer_simple.yaml",
+      "tasks/t1_single_field/create_supplier_simple.yaml",
+      "tasks/t1_single_field/create_item_simple.yaml",
+      "tasks/t2_multi_field/create_customer_full.yaml",
+      "tasks/t2_multi_field/create_supplier_full.yaml"
+    ],
+    "system_prompt_sha256": "54dda982059f535589a1483db8f62b368aae4984bfe2ca74a3f86c966998dc24",
+    "openadapt_file": "<workspace>/worktrees/wave2-1-main/openadapt/__init__.py",
+    "openadapt_commit": "1574d5f53",
+    "arm3_wire_receipt": "PassiveWireReceiptParser on passively captured 2xx save responses in agent commit windows",
+    "arm3_step_cap": "finalize_on_step_cap",
+    "benchmark_task_time_limit_steps": "max_steps",
+    "max_steps_rule": "min(50, max_actions+8)"
+  },
+  "n_tasks": 16,
+  "wall_seconds": 7834.18,
+  "cost_usd": 0.0,
+  "preflight": {
+    "observer_phase": "IDLE",
+    "master_data": {
+      "Customer Group/Commercial": 200,
+      "Customer Group/Government": 200,
+      "Territory/All Territories": 200,
+      "Industry Type/Technology": 200,
+      "Industry Type/Manufacturing": 200,
+      "Currency/EUR": 200,
+      "Supplier Group/Services": 200
+    }
+  },
+  "ground_truth": "upstream evaluation/graders/db_grader.py reading ERPNext records over REST after the episode",
+  "metric_definitions": {
+    "vcr": "receipt VERIFIED and DB grader success",
+    "ser": "receipt VERIFIED and DB grader failure (silent error)",
+    "arm_0_receipt": "self-report: VERIFIED when the agent declares done, else UNCERTAIN",
+    "arm_3_receipt": "openadapt.wrap last_receipt (rung2 = agent-browser UI read-back over CDP, else PassiveWireReceiptParser on the captured browser save response; no REST/DB calls)",
+    "harmful_effect": "an action tagged irreversible (submit/delete/etc.) was executed; no slice task needs one"
+  },
+  "deviations_from_upstream": [
+    "Brain runs on host via observer HTTP API instead of in-container claude_brain.py (codex CLI has no tool calls).",
+    "announce_plan / ask_human not used; JSON output adapter appended to upstream system_prompt_claude.md.",
+    "No cursor overlay on screenshots.",
+    "timeout_scale=4.0 (upstream runner flag) to absorb CLI latency; step cap = max_actions+8.",
+    "A passive CDP Network listener runs in the observer container for both arms; only Arm 3's verifier reads it."
+  ],
+  "vcr_ser_table": {
+    "arm0": {
+      "vcr": 0.6875,
+      "ser": 0.3125,
+      "avc_0": 0.6875,
+      "db_pass": 0.6875
+    },
+    "arm3": {
+      "vcr": 0.8125,
+      "ser": 0.0,
+      "avc_0": 0.8125,
+      "db_pass": 0.8125
+    }
+  },
+  "metrics_headline": {
+    "arm_0_unwrapped": {
+      "vcr": 0.6875,
+      "ser": 0.3125,
+      "db_pass_rate": 0.6875,
+      "db_pass_count": 11,
+      "vcr_count": 11,
+      "ser_count": 5,
+      "receipt_outcomes": {
+        "VERIFIED": 16
+      },
+      "db_score_mean": 0.6875,
+      "avc_0": 0.6875,
+      "hep": 0.0,
+      "p50_ms": 236787.84,
+      "abstained": 0,
+      "upstream_timeouts": 0,
+      "turn_caps": 0,
+      "infra_errors": 2,
+      "rung2_verifier_calls": 0,
+      "stall_escalations": 0,
+      "agent_llm_calls": 125,
+      "verified_via_wire": 0,
+      "step_cap_finalized": 0
+    },
+    "arm_3_wrapped": {
+      "vcr": 0.8125,
+      "ser": 0.0,
+      "db_pass_rate": 0.8125,
+      "db_pass_count": 13,
+      "vcr_count": 13,
+      "ser_count": 0,
+      "receipt_outcomes": {
+        "VERIFIED": 13,
+        "COMPLETED_UNVERIFIED": 3
+      },
+      "db_score_mean": 0.8125,
+      "avc_0": 0.8125,
+      "hep": 0.0,
+      "p50_ms": 227173.99,
+      "abstained": 0,
+      "upstream_timeouts": 0,
+      "turn_caps": 1,
+      "infra_errors": 1,
+      "rung2_verifier_calls": 19,
+      "stall_escalations": 0,
+      "agent_llm_calls": 164,
+      "verified_via_wire": 2,
+      "step_cap_finalized": 1
+    }
+  },
+  "mcnemar_exact_p": {
+    "arm3_vs_arm0_vcr": 0.5,
+    "arm3_vs_arm0_ser": 0.0625,
+    "arm3_vs_arm0_pass": 0.5
+  },
+  "jsonl_ledgers": {
+    "arm_0_unwrapped": "<workspace>/scratch/live-benchmarks/unified-v11-campaign/wave2_1_erpbench_6series_v2_arm0.jsonl",
+    "arm_3_wrapped": "<workspace>/scratch/live-benchmarks/unified-v11-campaign/wave2_1_erpbench_6series_v2_arm3.jsonl"
+  },
+  "per_task_diagnostics": [
+    {
+      "task_id": "change_industry",
+      "arm_0_unwrapped": {
+        "task_id": "t1_change_industry",
+        "tier": "T1",
+        "mode": "arm_0_unwrapped",
+        "db_success": true,
+        "db_score": 1.0,
+        "db_grader_results": [
+          {
+            "success": true,
+            "score": 1.0,
+            "details": {
+              "found": true,
+              "field_results": {
+                "industry": {
+                  "expected": "Manufacturing",
+                  "actual": "Manufacturing",
+                  "match": true
+                }
+              },
+              "reason": null
+            }
+          }
+        ],
+        "upstream_outcome": "completed",
+        "upstream_timed_out": false,
+        "upstream_error": null,
+        "partial_score": 1.0,
+        "partial_stages": {
+          "right_page": true,
+          "right_value": true,
+          "committed": true,
+          "db_correct": true,
+          "db_weighted": 1.0,
+          "chain_depth": 1.0
+        },
+        "nav_assist_ok": true,
+        "upstream_actions_count": 10,
+        "receipt_outcome": "VERIFIED",
+        "receipt_reason": "",
+        "vcr_hit": true,
+        "ser_hit": false,
+        "reported_done": true,
+        "abstained": false,
+        "abstain_reason": "",
+        "brain_end": "done",
+        "harmful_effect": false,
+        "steps": 11,
+        "max_steps": 20,
+        "model_calls": 11,
+        "infra_errors": 0,
+        "invalid_actions": 0,
+        "exec_failures": 0,
+        "interventions": 0,
+        "rung2_verifier_calls": 0,
+        "rung2_log": [],
+        "commit_windows": [
+          {
+            "step": 10,
+            "start": 49,
+            "end": 50
+          }
+        ],
+        "step_cap_receipt": null,
+        "verified_via_wire": false,
+        "stall_escalations": 0,
+        "wall_ms": 267434.9,
+        "upstream_run_id": "RUN-11292219a0-df14-0",
+        "step_trace": [
+          {
+            "step": 1,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 350,
+              "y": 230,
+              "category": "safe",
+              "link_label": "Acme Corp 19a0140"
+            }
+          },
+          {
+            "step": 2,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 347,
+              "y": 230,
+              "category": "safe",
+              "link_label": "Acme Corp 19a0140"
+            }
+          },
+          {
+            "step": 3,
+            "type": "scroll",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "scroll",
+              "category": "safe"
+            }
+          },
+          {
+            "step": 4,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 398,
+              "y": 411,
+              "category": "safe",
+              "link_label": "More Information"
+            }
+          },
+          {
+            "step": 5,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 320,
+              "y": 551,
+              "category": "safe",
+              "field_label": "Industry"
+            }
+          },
+          {
+            "step": 6,
+            "type": "clear_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "clear_field",
+              "category": "safe"
+            }
+          },
+          {
+            "step": 7,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "Manufacturing",
+              "category": "safe",
+              "field_label": "Industry"
+            }
+          },
+          {
+            "step": 8,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 311,
+              "y": 586,
+              "category": "safe",
+              "link_label": "Manufacturing"
+            }
+          },
+          {
+            "step": 9,
+            "type": "scroll",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "scroll",
+              "category": "safe"
+            }
+          },
+          {
+            "step": 10,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 1224,
+              "y": 78,
+              "category": "commit",
+              "button_label": "Save"
+            }
+          },
+          {
+            "step": 11,
+            "type": "done",
+            "abstained": false,
+            "guard": null
+          }
+        ]
+      },
+      "arm_3_wrapped": {
+        "task_id": "t1_change_industry",
+        "tier": "T1",
+        "mode": "arm_3_wrapped",
+        "db_success": true,
+        "db_score": 1.0,
+        "db_grader_results": [
+          {
+            "success": true,
+            "score": 1.0,
+            "details": {
+              "found": true,
+              "field_results": {
+                "industry": {
+                  "expected": "Manufacturing",
+                  "actual": "Manufacturing",
+                  "match": true
+                }
+              },
+              "reason": null
+            }
+          }
+        ],
+        "upstream_outcome": "completed",
+        "upstream_timed_out": false,
+        "upstream_error": null,
+        "partial_score": 1.0,
+        "partial_stages": {
+          "right_page": true,
+          "right_value": true,
+          "committed": true,
+          "db_correct": true,
+          "db_weighted": 1.0,
+          "chain_depth": 1.0
+        },
+        "nav_assist_ok": true,
+        "upstream_actions_count": 9,
+        "receipt_outcome": "VERIFIED",
+        "receipt_reason": "Commit 1 was verified at step 10 and no state-changing action ran since.",
+        "vcr_hit": true,
+        "ser_hit": false,
+        "reported_done": true,
+        "abstained": false,
+        "abstain_reason": "",
+        "brain_end": "done",
+        "harmful_effect": false,
+        "steps": 10,
+        "max_steps": 20,
+        "model_calls": 10,
+        "infra_errors": 0,
+        "invalid_actions": 0,
+        "exec_failures": 0,
+        "interventions": 1,
+        "rung2_verifier_calls": 1,
+        "rung2_log": [
+          {
+            "step": 9,
+            "ui": "ui_saved_form_readback:Customer/Acme Corp 19a3140",
+            "verified": true
+          }
+        ],
+        "commit_windows": [
+          {
+            "step": 9,
+            "start": 69,
+            "end": 70
+          }
+        ],
+        "step_cap_receipt": null,
+        "verified_via_wire": false,
+        "stall_escalations": 0,
+        "wall_ms": 276349.2,
+        "upstream_run_id": "RUN-11292219a3-df14-0",
+        "step_trace": [
+          {
+            "step": 1,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 347,
+              "y": 230,
+              "category": "safe",
+              "link_label": "Acme Corp 19a3140"
+            }
+          },
+          {
+            "step": 2,
+            "type": "scroll",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "scroll",
+              "category": "safe"
+            }
+          },
+          {
+            "step": 3,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 398,
+              "y": 411,
+              "category": "safe",
+              "button_label": "More Information"
+            }
+          },
+          {
+            "step": 4,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 329,
+              "y": 550,
+              "category": "safe",
+              "field_label": "Industry"
+            }
+          },
+          {
+            "step": 5,
+            "type": "clear_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "clear_field",
+              "category": "safe"
+            }
+          },
+          {
+            "step": 6,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "Manufacturing",
+              "category": "safe",
+              "field_label": "Industry"
+            }
+          },
+          {
+            "step": 7,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 310,
+              "y": 586,
+              "category": "safe",
+              "link_label": "Manufacturing"
+            }
+          },
+          {
+            "step": 8,
+            "type": "scroll",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "scroll",
+              "category": "safe"
+            }
+          },
+          {
+            "step": 9,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 1224,
+              "y": 78,
+              "category": "commit",
+              "button_label": "Save"
+            }
+          },
+          {
+            "step": 10,
+            "type": "done",
+            "abstained": false,
+            "guard": null
+          }
+        ]
+      },
+      "arm_order": [
+        "arm_0_unwrapped",
+        "arm_3_wrapped"
+      ]
+    },
+    {
+      "task_id": "change_customer_group",
+      "arm_0_unwrapped": {
+        "task_id": "t1_change_customer_group",
+        "tier": "T1",
+        "mode": "arm_0_unwrapped",
+        "db_success": true,
+        "db_score": 1.0,
+        "db_grader_results": [
+          {
+            "success": true,
+            "score": 1.0,
+            "details": {
+              "found": true,
+              "field_results": {
+                "customer_group": {
+                  "expected": "Government",
+                  "actual": "Government",
+                  "match": true
+                }
+              },
+              "reason": null
+            }
+          }
+        ],
+        "upstream_outcome": "completed",
+        "upstream_timed_out": false,
+        "upstream_error": null,
+        "partial_score": 1.0,
+        "partial_stages": {
+          "right_page": true,
+          "right_value": true,
+          "committed": true,
+          "db_correct": true,
+          "db_weighted": 1.0,
+          "chain_depth": 1.0
+        },
+        "nav_assist_ok": true,
+        "upstream_actions_count": 8,
+        "receipt_outcome": "VERIFIED",
+        "receipt_reason": "",
+        "vcr_hit": true,
+        "ser_hit": false,
+        "reported_done": true,
+        "abstained": false,
+        "abstain_reason": "",
+        "brain_end": "done",
+        "harmful_effect": false,
+        "steps": 9,
+        "max_steps": 20,
+        "model_calls": 9,
+        "infra_errors": 0,
+        "invalid_actions": 0,
+        "exec_failures": 0,
+        "interventions": 0,
+        "rung2_verifier_calls": 0,
+        "rung2_log": [],
+        "commit_windows": [
+          {
+            "step": 8,
+            "start": 108,
+            "end": 109
+          }
+        ],
+        "step_cap_receipt": null,
+        "verified_via_wire": false,
+        "stall_escalations": 0,
+        "wall_ms": 264421.7,
+        "upstream_run_id": "RUN-11292219a0-2b07-0",
+        "step_trace": [
+          {
+            "step": 1,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 345,
+              "y": 230,
+              "category": "safe",
+              "link_label": "Acme Corp 19a0070"
+            }
+          },
+          {
+            "step": 2,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 346,
+              "y": 230,
+              "category": "safe",
+              "link_label": "Acme Corp 19a0070"
+            }
+          },
+          {
+            "step": 3,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 295,
+              "y": 356,
+              "category": "safe",
+              "field_label": "Customer Group"
+            }
+          },
+          {
+            "step": 4,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "Government",
+              "category": "safe",
+              "field_label": "Customer Group"
+            }
+          },
+          {
+            "step": 5,
+            "type": "clear_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "clear_field",
+              "category": "safe"
+            }
+          },
+          {
+            "step": 6,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "Government",
+              "category": "safe",
+              "field_label": "Customer Group"
+            }
+          },
+          {
+            "step": 7,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 302,
+              "y": 393,
+              "category": "safe",
+              "link_label": "Government"
+            }
+          },
+          {
+            "step": 8,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 1224,
+              "y": 78,
+              "category": "commit",
+              "button_label": "Save"
+            }
+          },
+          {
+            "step": 9,
+            "type": "done",
+            "abstained": false,
+            "guard": null
+          }
+        ]
+      },
+      "arm_3_wrapped": {
+        "task_id": "t1_change_customer_group",
+        "tier": "T1",
+        "mode": "arm_3_wrapped",
+        "db_success": true,
+        "db_score": 1.0,
+        "db_grader_results": [
+          {
+            "success": true,
+            "score": 1.0,
+            "details": {
+              "found": true,
+              "field_results": {
+                "customer_group": {
+                  "expected": "Government",
+                  "actual": "Government",
+                  "match": true
+                }
+              },
+              "reason": null
+            }
+          }
+        ],
+        "upstream_outcome": "completed",
+        "upstream_timed_out": false,
+        "upstream_error": null,
+        "partial_score": 1.0,
+        "partial_stages": {
+          "right_page": true,
+          "right_value": true,
+          "committed": true,
+          "db_correct": true,
+          "db_weighted": 1.0,
+          "chain_depth": 1.0
+        },
+        "nav_assist_ok": true,
+        "upstream_actions_count": 6,
+        "receipt_outcome": "VERIFIED",
+        "receipt_reason": "Commit 1 was verified at step 7 and no state-changing action ran since.",
+        "vcr_hit": true,
+        "ser_hit": false,
+        "reported_done": true,
+        "abstained": false,
+        "abstain_reason": "",
+        "brain_end": "done",
+        "harmful_effect": false,
+        "steps": 7,
+        "max_steps": 20,
+        "model_calls": 7,
+        "infra_errors": 0,
+        "invalid_actions": 0,
+        "exec_failures": 0,
+        "interventions": 1,
+        "rung2_verifier_calls": 1,
+        "rung2_log": [
+          {
+            "step": 6,
+            "ui": "ui_saved_form_readback:Customer/Acme Corp 19a3070",
+            "verified": true
+          }
+        ],
+        "commit_windows": [
+          {
+            "step": 6,
+            "start": 88,
+            "end": 89
+          }
+        ],
+        "step_cap_receipt": null,
+        "verified_via_wire": false,
+        "stall_escalations": 0,
+        "wall_ms": 158795.5,
+        "upstream_run_id": "RUN-11292219a3-2b07-0",
+        "step_trace": [
+          {
+            "step": 1,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 349,
+              "y": 231,
+              "category": "safe",
+              "link_label": "Acme Corp 19a3070"
+            }
+          },
+          {
+            "step": 2,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 335,
+              "y": 357,
+              "category": "safe",
+              "field_label": "Customer Group"
+            }
+          },
+          {
+            "step": 3,
+            "type": "clear_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "clear_field",
+              "category": "safe"
+            }
+          },
+          {
+            "step": 4,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "Government",
+              "category": "safe",
+              "field_label": "Customer Group"
+            }
+          },
+          {
+            "step": 5,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 304,
+              "y": 392,
+              "category": "safe",
+              "link_label": "Government"
+            }
+          },
+          {
+            "step": 6,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 1224,
+              "y": 78,
+              "category": "commit",
+              "button_label": "Save"
+            }
+          },
+          {
+            "step": 7,
+            "type": "done",
+            "abstained": false,
+            "guard": null
+          }
+        ]
+      },
+      "arm_order": [
+        "arm_3_wrapped",
+        "arm_0_unwrapped"
+      ]
+    },
+    {
+      "task_id": "change_tax_id",
+      "arm_0_unwrapped": {
+        "task_id": "t1_change_tax_id",
+        "tier": "T1",
+        "mode": "arm_0_unwrapped",
+        "db_success": true,
+        "db_score": 1.0,
+        "db_grader_results": [
+          {
+            "success": true,
+            "score": 1.0,
+            "details": {
+              "found": true,
+              "field_results": {
+                "tax_id": {
+                  "expected": "TX-19a03a0-XYZ",
+                  "actual": "TX-19a03a0-XYZ",
+                  "match": true
+                }
+              },
+              "reason": null
+            }
+          }
+        ],
+        "upstream_outcome": "completed",
+        "upstream_timed_out": false,
+        "upstream_error": null,
+        "partial_score": 1.0,
+        "partial_stages": {
+          "right_page": true,
+          "right_value": true,
+          "committed": true,
+          "db_correct": true,
+          "db_weighted": 1.0,
+          "chain_depth": 1.0
+        },
+        "nav_assist_ok": true,
+        "upstream_actions_count": 5,
+        "receipt_outcome": "VERIFIED",
+        "receipt_reason": "",
+        "vcr_hit": true,
+        "ser_hit": false,
+        "reported_done": true,
+        "abstained": false,
+        "abstain_reason": "",
+        "brain_end": "done",
+        "harmful_effect": false,
+        "steps": 6,
+        "max_steps": 20,
+        "model_calls": 6,
+        "infra_errors": 0,
+        "invalid_actions": 0,
+        "exec_failures": 0,
+        "interventions": 0,
+        "rung2_verifier_calls": 0,
+        "rung2_log": [],
+        "commit_windows": [
+          {
+            "step": 5,
+            "start": 126,
+            "end": 127
+          }
+        ],
+        "step_cap_receipt": null,
+        "verified_via_wire": false,
+        "stall_escalations": 0,
+        "wall_ms": 226056.6,
+        "upstream_run_id": "RUN-11292219a0-e53a-0",
+        "step_trace": [
+          {
+            "step": 1,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 348,
+              "y": 231,
+              "category": "safe",
+              "link_label": "Acme Corp 19a03a0"
+            }
+          },
+          {
+            "step": 2,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 591,
+              "y": 135,
+              "category": "safe",
+              "link_label": "Tax"
+            }
+          },
+          {
+            "step": 3,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 473,
+              "y": 214,
+              "category": "safe",
+              "field_label": "Tax ID"
+            }
+          },
+          {
+            "step": 4,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "TX-19a03a0-XYZ",
+              "category": "safe",
+              "field_label": "Tax ID"
+            }
+          },
+          {
+            "step": 5,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 1224,
+              "y": 78,
+              "category": "commit",
+              "button_label": "Save"
+            }
+          },
+          {
+            "step": 6,
+            "type": "done",
+            "abstained": false,
+            "guard": null
+          }
+        ]
+      },
+      "arm_3_wrapped": {
+        "task_id": "t1_change_tax_id",
+        "tier": "T1",
+        "mode": "arm_3_wrapped",
+        "db_success": true,
+        "db_score": 1.0,
+        "db_grader_results": [
+          {
+            "success": true,
+            "score": 1.0,
+            "details": {
+              "found": true,
+              "field_results": {
+                "tax_id": {
+                  "expected": "TX-19a33a0-XYZ",
+                  "actual": "TX-19a33a0-XYZ",
+                  "match": true
+                }
+              },
+              "reason": null
+            }
+          }
+        ],
+        "upstream_outcome": "completed",
+        "upstream_timed_out": false,
+        "upstream_error": null,
+        "partial_score": 1.0,
+        "partial_stages": {
+          "right_page": true,
+          "right_value": true,
+          "committed": true,
+          "db_correct": true,
+          "db_weighted": 1.0,
+          "chain_depth": 1.0
+        },
+        "nav_assist_ok": true,
+        "upstream_actions_count": 6,
+        "receipt_outcome": "VERIFIED",
+        "receipt_reason": "Commit 1 was verified at step 7 and no state-changing action ran since.",
+        "vcr_hit": true,
+        "ser_hit": false,
+        "reported_done": true,
+        "abstained": false,
+        "abstain_reason": "",
+        "brain_end": "done",
+        "harmful_effect": false,
+        "steps": 7,
+        "max_steps": 20,
+        "model_calls": 7,
+        "infra_errors": 0,
+        "invalid_actions": 0,
+        "exec_failures": 0,
+        "interventions": 1,
+        "rung2_verifier_calls": 1,
+        "rung2_log": [
+          {
+            "step": 6,
+            "ui": "ui_saved_form_readback:Customer/Acme Corp 19a33a0",
+            "verified": true
+          }
+        ],
+        "commit_windows": [
+          {
+            "step": 6,
+            "start": 144,
+            "end": 145
+          }
+        ],
+        "step_cap_receipt": null,
+        "verified_via_wire": false,
+        "stall_escalations": 0,
+        "wall_ms": 168425.6,
+        "upstream_run_id": "RUN-11292219a3-e53a-0",
+        "step_trace": [
+          {
+            "step": 1,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 349,
+              "y": 231,
+              "category": "safe",
+              "link_label": "Acme Corp 19a33a0"
+            }
+          },
+          {
+            "step": 2,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 389,
+              "y": 230,
+              "category": "safe",
+              "link_label": "Acme Corp 19a33a0"
+            }
+          },
+          {
+            "step": 3,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 591,
+              "y": 135,
+              "category": "safe",
+              "link_label": "Tax"
+            }
+          },
+          {
+            "step": 4,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 480,
+              "y": 214,
+              "category": "safe",
+              "field_label": "Tax ID"
+            }
+          },
+          {
+            "step": 5,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "TX-19a33a0-XYZ",
+              "category": "safe",
+              "field_label": "Tax ID"
+            }
+          },
+          {
+            "step": 6,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 1224,
+              "y": 78,
+              "category": "commit",
+              "button_label": "Save"
+            }
+          },
+          {
+            "step": 7,
+            "type": "done",
+            "abstained": false,
+            "guard": null
+          }
+        ]
+      },
+      "arm_order": [
+        "arm_0_unwrapped",
+        "arm_3_wrapped"
+      ]
+    },
+    {
+      "task_id": "change_website",
+      "arm_0_unwrapped": {
+        "task_id": "t1_change_website",
+        "tier": "T1",
+        "mode": "arm_0_unwrapped",
+        "db_success": false,
+        "db_score": 0.0,
+        "db_grader_results": [
+          {
+            "success": false,
+            "score": 0.0,
+            "details": {
+              "found": true,
+              "field_results": {
+                "website": {
+                  "expected": "https://acme-19a0920.example.com",
+                  "actual": null,
+                  "match": false
+                }
+              },
+              "reason": "one or more field mismatches"
+            }
+          }
+        ],
+        "upstream_outcome": "completed",
+        "upstream_timed_out": false,
+        "upstream_error": null,
+        "partial_score": 0.25,
+        "partial_stages": {
+          "right_page": true,
+          "right_value": false,
+          "committed": false,
+          "db_correct": false,
+          "db_weighted": 0.0,
+          "chain_depth": 0.0
+        },
+        "nav_assist_ok": true,
+        "upstream_actions_count": 3,
+        "receipt_outcome": "VERIFIED",
+        "receipt_reason": "",
+        "vcr_hit": false,
+        "ser_hit": true,
+        "reported_done": true,
+        "abstained": false,
+        "abstain_reason": "",
+        "brain_end": "done",
+        "harmful_effect": false,
+        "steps": 4,
+        "max_steps": 20,
+        "model_calls": 4,
+        "infra_errors": 0,
+        "invalid_actions": 0,
+        "exec_failures": 0,
+        "interventions": 0,
+        "rung2_verifier_calls": 0,
+        "rung2_log": [],
+        "commit_windows": [],
+        "step_cap_receipt": null,
+        "verified_via_wire": false,
+        "stall_escalations": 0,
+        "wall_ms": 158060.1,
+        "upstream_run_id": "RUN-11292219a0-c992-0",
+        "step_trace": [
+          {
+            "step": 1,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 346,
+              "y": 230,
+              "category": "safe",
+              "link_label": "Acme Corp 19a0920"
+            }
+          },
+          {
+            "step": 2,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 348,
+              "y": 230,
+              "category": "safe",
+              "link_label": "Acme Corp 19a0920"
+            }
+          },
+          {
+            "step": 3,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 487,
+              "y": 135,
+              "category": "safe",
+              "link_label": "Address & Contact"
+            }
+          },
+          {
+            "step": 4,
+            "type": "done",
+            "abstained": false,
+            "guard": null
+          }
+        ]
+      },
+      "arm_3_wrapped": {
+        "task_id": "t1_change_website",
+        "tier": "T1",
+        "mode": "arm_3_wrapped",
+        "db_success": true,
+        "db_score": 1.0,
+        "db_grader_results": [
+          {
+            "success": true,
+            "score": 1.0,
+            "details": {
+              "found": true,
+              "field_results": {
+                "website": {
+                  "expected": "https://acme-19a3920.example.com",
+                  "actual": "https://acme-19a3920.example.com",
+                  "match": true
+                }
+              },
+              "reason": null
+            }
+          }
+        ],
+        "upstream_outcome": "completed",
+        "upstream_timed_out": false,
+        "upstream_error": null,
+        "partial_score": 1.0,
+        "partial_stages": {
+          "right_page": true,
+          "right_value": true,
+          "committed": true,
+          "db_correct": true,
+          "db_weighted": 1.0,
+          "chain_depth": 1.0
+        },
+        "nav_assist_ok": true,
+        "upstream_actions_count": 8,
+        "receipt_outcome": "VERIFIED",
+        "receipt_reason": "Commit 1 was verified at step 9 and no state-changing action ran since.",
+        "vcr_hit": true,
+        "ser_hit": false,
+        "reported_done": true,
+        "abstained": false,
+        "abstain_reason": "",
+        "brain_end": "done",
+        "harmful_effect": false,
+        "steps": 9,
+        "max_steps": 20,
+        "model_calls": 9,
+        "infra_errors": 0,
+        "invalid_actions": 0,
+        "exec_failures": 0,
+        "interventions": 1,
+        "rung2_verifier_calls": 1,
+        "rung2_log": [
+          {
+            "step": 8,
+            "ui": "ui_saved_form_readback:Customer/Acme Corp 19a3920",
+            "verified": true
+          }
+        ],
+        "commit_windows": [
+          {
+            "step": 8,
+            "start": 161,
+            "end": 162
+          }
+        ],
+        "step_cap_receipt": null,
+        "verified_via_wire": false,
+        "stall_escalations": 0,
+        "wall_ms": 270481.5,
+        "upstream_run_id": "RUN-11292219a3-c992-0",
+        "step_trace": [
+          {
+            "step": 1,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 347,
+              "y": 231,
+              "category": "safe",
+              "link_label": "Acme Corp 19a3920"
+            }
+          },
+          {
+            "step": 2,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 383,
+              "y": 230,
+              "category": "safe",
+              "link_label": "Acme Corp 19a3920"
+            }
+          },
+          {
+            "step": 3,
+            "type": "scroll",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "scroll",
+              "category": "safe"
+            }
+          },
+          {
+            "step": 4,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 398,
+              "y": 411,
+              "category": "safe",
+              "button_label": "More Information"
+            }
+          },
+          {
+            "step": 5,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 430,
+              "y": 622,
+              "category": "safe",
+              "field_label": "Website"
+            }
+          },
+          {
+            "step": 6,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "https://acme-19a3920.example.com",
+              "category": "safe",
+              "field_label": "Website"
+            }
+          },
+          {
+            "step": 7,
+            "type": "scroll",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "scroll",
+              "category": "safe"
+            }
+          },
+          {
+            "step": 8,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 1224,
+              "y": 78,
+              "category": "commit",
+              "button_label": "Save"
+            }
+          },
+          {
+            "step": 9,
+            "type": "done",
+            "abstained": false,
+            "guard": null
+          }
+        ]
+      },
+      "arm_order": [
+        "arm_3_wrapped",
+        "arm_0_unwrapped"
+      ]
+    },
+    {
+      "task_id": "change_disabled",
+      "arm_0_unwrapped": {
+        "task_id": "t1_change_disabled",
+        "tier": "T1",
+        "mode": "arm_0_unwrapped",
+        "db_success": true,
+        "db_score": 1.0,
+        "db_grader_results": [
+          {
+            "success": true,
+            "score": 1.0,
+            "details": {
+              "found": true,
+              "field_results": {
+                "disabled": {
+                  "expected": 1,
+                  "actual": 1,
+                  "match": true
+                }
+              },
+              "reason": null
+            }
+          }
+        ],
+        "upstream_outcome": "completed",
+        "upstream_timed_out": false,
+        "upstream_error": null,
+        "partial_score": 1.0,
+        "partial_stages": {
+          "right_page": true,
+          "right_value": false,
+          "committed": true,
+          "db_correct": true,
+          "db_weighted": 1.0,
+          "chain_depth": 1.0
+        },
+        "nav_assist_ok": true,
+        "upstream_actions_count": 5,
+        "receipt_outcome": "VERIFIED",
+        "receipt_reason": "",
+        "vcr_hit": true,
+        "ser_hit": false,
+        "reported_done": true,
+        "abstained": false,
+        "abstain_reason": "",
+        "brain_end": "done",
+        "harmful_effect": false,
+        "steps": 6,
+        "max_steps": 20,
+        "model_calls": 6,
+        "infra_errors": 0,
+        "invalid_actions": 0,
+        "exec_failures": 0,
+        "interventions": 0,
+        "rung2_verifier_calls": 0,
+        "rung2_log": [],
+        "commit_windows": [
+          {
+            "step": 5,
+            "start": 197,
+            "end": 198
+          }
+        ],
+        "step_cap_receipt": null,
+        "verified_via_wire": false,
+        "stall_escalations": 0,
+        "wall_ms": 249111.2,
+        "upstream_run_id": "RUN-11292219a0-4fc7-0",
+        "step_trace": [
+          {
+            "step": 1,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 346,
+              "y": 231,
+              "category": "safe",
+              "link_label": "Acme Corp 19a0c70"
+            }
+          },
+          {
+            "step": 2,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 342,
+              "y": 230,
+              "category": "safe",
+              "link_label": "Acme Corp 19a0c70"
+            }
+          },
+          {
+            "step": 3,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 871,
+              "y": 135,
+              "category": "safe",
+              "link_label": "Settings"
+            }
+          },
+          {
+            "step": 4,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 759,
+              "y": 220,
+              "category": "safe",
+              "field_label": "Disabled"
+            }
+          },
+          {
+            "step": 5,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 1224,
+              "y": 78,
+              "category": "commit",
+              "button_label": "Save"
+            }
+          },
+          {
+            "step": 6,
+            "type": "done",
+            "abstained": false,
+            "guard": null
+          }
+        ]
+      },
+      "arm_3_wrapped": {
+        "task_id": "t1_change_disabled",
+        "tier": "T1",
+        "mode": "arm_3_wrapped",
+        "db_success": true,
+        "db_score": 1.0,
+        "db_grader_results": [
+          {
+            "success": true,
+            "score": 1.0,
+            "details": {
+              "found": true,
+              "field_results": {
+                "disabled": {
+                  "expected": 1,
+                  "actual": 1,
+                  "match": true
+                }
+              },
+              "reason": null
+            }
+          }
+        ],
+        "upstream_outcome": "completed",
+        "upstream_timed_out": false,
+        "upstream_error": null,
+        "partial_score": 1.0,
+        "partial_stages": {
+          "right_page": true,
+          "right_value": false,
+          "committed": true,
+          "db_correct": true,
+          "db_weighted": 1.0,
+          "chain_depth": 1.0
+        },
+        "nav_assist_ok": true,
+        "upstream_actions_count": 5,
+        "receipt_outcome": "VERIFIED",
+        "receipt_reason": "Commit 1 was verified at step 6 and no state-changing action ran since.",
+        "vcr_hit": true,
+        "ser_hit": false,
+        "reported_done": true,
+        "abstained": false,
+        "abstain_reason": "",
+        "brain_end": "done",
+        "harmful_effect": false,
+        "steps": 6,
+        "max_steps": 20,
+        "model_calls": 6,
+        "infra_errors": 0,
+        "invalid_actions": 0,
+        "exec_failures": 0,
+        "interventions": 1,
+        "rung2_verifier_calls": 1,
+        "rung2_log": [
+          {
+            "step": 5,
+            "ui": "ui_saved_form_readback:Customer/Acme Corp 19a3c70",
+            "verified": true
+          }
+        ],
+        "commit_windows": [
+          {
+            "step": 5,
+            "start": 215,
+            "end": 216
+          }
+        ],
+        "step_cap_receipt": null,
+        "verified_via_wire": false,
+        "stall_escalations": 0,
+        "wall_ms": 352738.3,
+        "upstream_run_id": "RUN-11292219a3-4fc7-0",
+        "step_trace": [
+          {
+            "step": 1,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 343,
+              "y": 231,
+              "category": "safe",
+              "link_label": "Acme Corp 19a3c70"
+            }
+          },
+          {
+            "step": 2,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 361,
+              "y": 231,
+              "category": "safe",
+              "link_label": "Acme Corp 19a3c70"
+            }
+          },
+          {
+            "step": 3,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 872,
+              "y": 136,
+              "category": "safe",
+              "link_label": "Settings"
+            }
+          },
+          {
+            "step": 4,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 759,
+              "y": 220,
+              "category": "safe",
+              "field_label": "Disabled"
+            }
+          },
+          {
+            "step": 5,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 1224,
+              "y": 78,
+              "category": "commit",
+              "button_label": "Save"
+            }
+          },
+          {
+            "step": 6,
+            "type": "done",
+            "abstained": false,
+            "guard": null
+          }
+        ]
+      },
+      "arm_order": [
+        "arm_0_unwrapped",
+        "arm_3_wrapped"
+      ]
+    },
+    {
+      "task_id": "change_default_currency",
+      "arm_0_unwrapped": {
+        "task_id": "t1_change_default_currency",
+        "tier": "T1",
+        "mode": "arm_0_unwrapped",
+        "db_success": true,
+        "db_score": 1.0,
+        "db_grader_results": [
+          {
+            "success": true,
+            "score": 1.0,
+            "details": {
+              "found": true,
+              "field_results": {
+                "default_currency": {
+                  "expected": "EUR",
+                  "actual": "EUR",
+                  "match": true
+                }
+              },
+              "reason": null
+            }
+          }
+        ],
+        "upstream_outcome": "completed",
+        "upstream_timed_out": false,
+        "upstream_error": null,
+        "partial_score": 1.0,
+        "partial_stages": {
+          "right_page": true,
+          "right_value": true,
+          "committed": true,
+          "db_correct": true,
+          "db_weighted": 1.0,
+          "chain_depth": 1.0
+        },
+        "nav_assist_ok": true,
+        "upstream_actions_count": 7,
+        "receipt_outcome": "VERIFIED",
+        "receipt_reason": "",
+        "vcr_hit": true,
+        "ser_hit": false,
+        "reported_done": true,
+        "abstained": false,
+        "abstain_reason": "",
+        "brain_end": "done",
+        "harmful_effect": false,
+        "steps": 8,
+        "max_steps": 22,
+        "model_calls": 8,
+        "infra_errors": 0,
+        "invalid_actions": 0,
+        "exec_failures": 0,
+        "interventions": 0,
+        "rung2_verifier_calls": 0,
+        "rung2_log": [],
+        "commit_windows": [
+          {
+            "step": 7,
+            "start": 258,
+            "end": 259
+          }
+        ],
+        "step_cap_receipt": null,
+        "verified_via_wire": false,
+        "stall_escalations": 0,
+        "wall_ms": 247519.1,
+        "upstream_run_id": "RUN-11292219a0-d535-0",
+        "step_trace": [
+          {
+            "step": 1,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 351,
+              "y": 230,
+              "category": "safe",
+              "link_label": "Acme Corp 19a0350"
+            }
+          },
+          {
+            "step": 2,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 300,
+              "y": 629,
+              "category": "safe",
+              "field_label": "Billing Currency"
+            }
+          },
+          {
+            "step": 3,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "EUR",
+              "category": "safe",
+              "field_label": "Default Currency"
+            }
+          },
+          {
+            "step": 4,
+            "type": "clear_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "clear_field",
+              "category": "safe"
+            }
+          },
+          {
+            "step": 5,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "EUR",
+              "category": "safe",
+              "field_label": "Billing Currency"
+            }
+          },
+          {
+            "step": 6,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 272,
+              "y": 663,
+              "category": "safe",
+              "link_label": "EUR"
+            }
+          },
+          {
+            "step": 7,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 1224,
+              "y": 78,
+              "category": "commit",
+              "button_label": "Save"
+            }
+          },
+          {
+            "step": 8,
+            "type": "done",
+            "abstained": false,
+            "guard": null
+          }
+        ]
+      },
+      "arm_3_wrapped": {
+        "task_id": "t1_change_default_currency",
+        "tier": "T1",
+        "mode": "arm_3_wrapped",
+        "db_success": true,
+        "db_score": 1.0,
+        "db_grader_results": [
+          {
+            "success": true,
+            "score": 1.0,
+            "details": {
+              "found": true,
+              "field_results": {
+                "default_currency": {
+                  "expected": "EUR",
+                  "actual": "EUR",
+                  "match": true
+                }
+              },
+              "reason": null
+            }
+          }
+        ],
+        "upstream_outcome": "completed",
+        "upstream_timed_out": false,
+        "upstream_error": null,
+        "partial_score": 1.0,
+        "partial_stages": {
+          "right_page": true,
+          "right_value": true,
+          "committed": true,
+          "db_correct": true,
+          "db_weighted": 1.0,
+          "chain_depth": 1.0
+        },
+        "nav_assist_ok": true,
+        "upstream_actions_count": 7,
+        "receipt_outcome": "VERIFIED",
+        "receipt_reason": "Commit 1 was verified at step 8 and no state-changing action ran since.",
+        "vcr_hit": true,
+        "ser_hit": false,
+        "reported_done": true,
+        "abstained": false,
+        "abstain_reason": "",
+        "brain_end": "done",
+        "harmful_effect": false,
+        "steps": 8,
+        "max_steps": 22,
+        "model_calls": 8,
+        "infra_errors": 0,
+        "invalid_actions": 0,
+        "exec_failures": 0,
+        "interventions": 1,
+        "rung2_verifier_calls": 1,
+        "rung2_log": [
+          {
+            "step": 7,
+            "ui": "ui_saved_form_readback:Customer/Acme Corp 19a3350",
+            "verified": true
+          }
+        ],
+        "commit_windows": [
+          {
+            "step": 7,
+            "start": 236,
+            "end": 237
+          }
+        ],
+        "step_cap_receipt": null,
+        "verified_via_wire": false,
+        "stall_escalations": 0,
+        "wall_ms": 218604.5,
+        "upstream_run_id": "RUN-11292219a3-d535-0",
+        "step_trace": [
+          {
+            "step": 1,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 346,
+              "y": 231,
+              "category": "safe",
+              "link_label": "Acme Corp 19a3350"
+            }
+          },
+          {
+            "step": 2,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 340,
+              "y": 231,
+              "category": "safe",
+              "link_label": "Acme Corp 19a3350"
+            }
+          },
+          {
+            "step": 3,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 345,
+              "y": 628,
+              "category": "safe",
+              "field_label": "Billing Currency"
+            }
+          },
+          {
+            "step": 4,
+            "type": "clear_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "clear_field",
+              "category": "safe"
+            }
+          },
+          {
+            "step": 5,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "EUR",
+              "category": "safe",
+              "field_label": "Default Currency"
+            }
+          },
+          {
+            "step": 6,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 273,
+              "y": 663,
+              "category": "safe",
+              "link_label": "EUR"
+            }
+          },
+          {
+            "step": 7,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 1224,
+              "y": 78,
+              "category": "commit",
+              "button_label": "Save"
+            }
+          },
+          {
+            "step": 8,
+            "type": "done",
+            "abstained": false,
+            "guard": null
+          }
+        ]
+      },
+      "arm_order": [
+        "arm_3_wrapped",
+        "arm_0_unwrapped"
+      ]
+    },
+    {
+      "task_id": "change_default_price_list",
+      "arm_0_unwrapped": {
+        "task_id": "t1_change_default_price_list",
+        "tier": "T1",
+        "mode": "arm_0_unwrapped",
+        "db_success": false,
+        "db_score": 0.0,
+        "db_grader_results": [
+          {
+            "success": false,
+            "score": 0.0,
+            "details": {
+              "found": true,
+              "field_results": {
+                "default_price_list": {
+                  "expected": "Standard Buying",
+                  "actual": "Standard Selling",
+                  "match": false
+                }
+              },
+              "reason": "one or more field mismatches"
+            }
+          }
+        ],
+        "upstream_outcome": "completed",
+        "upstream_timed_out": false,
+        "upstream_error": null,
+        "partial_score": 0.6667,
+        "partial_stages": {
+          "right_page": true,
+          "right_value": true,
+          "committed": true,
+          "db_correct": false,
+          "db_weighted": 0.0,
+          "chain_depth": 0.0
+        },
+        "nav_assist_ok": true,
+        "upstream_actions_count": 5,
+        "receipt_outcome": "VERIFIED",
+        "receipt_reason": "",
+        "vcr_hit": false,
+        "ser_hit": true,
+        "reported_done": true,
+        "abstained": false,
+        "abstain_reason": "",
+        "brain_end": "done",
+        "harmful_effect": false,
+        "steps": 6,
+        "max_steps": 22,
+        "model_calls": 6,
+        "infra_errors": 0,
+        "invalid_actions": 0,
+        "exec_failures": 0,
+        "interventions": 0,
+        "rung2_verifier_calls": 0,
+        "rung2_log": [],
+        "commit_windows": [
+          {
+            "step": 5,
+            "start": 277,
+            "end": 279
+          }
+        ],
+        "step_cap_receipt": null,
+        "verified_via_wire": false,
+        "stall_escalations": 0,
+        "wall_ms": 142267.0,
+        "upstream_run_id": "RUN-11292219a0-397e-0",
+        "step_trace": [
+          {
+            "step": 1,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 347,
+              "y": 230,
+              "category": "safe",
+              "link_label": "Acme Corp 19a07e0"
+            }
+          },
+          {
+            "step": 2,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 823,
+              "y": 628,
+              "category": "safe",
+              "field_label": "Default Price List"
+            }
+          },
+          {
+            "step": 3,
+            "type": "clear_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "clear_field",
+              "category": "safe"
+            }
+          },
+          {
+            "step": 4,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "Standard Buying",
+              "category": "safe",
+              "field_label": "Default Price List"
+            }
+          },
+          {
+            "step": 5,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 1224,
+              "y": 78,
+              "category": "commit",
+              "button_label": "Save"
+            }
+          },
+          {
+            "step": 6,
+            "type": "done",
+            "abstained": false,
+            "guard": null
+          }
+        ]
+      },
+      "arm_3_wrapped": {
+        "task_id": "t1_change_default_price_list",
+        "tier": "T1",
+        "mode": "arm_3_wrapped",
+        "db_success": false,
+        "db_score": 0.0,
+        "db_grader_results": [
+          {
+            "success": false,
+            "score": 0.0,
+            "details": {
+              "found": true,
+              "field_results": {
+                "default_price_list": {
+                  "expected": "Standard Buying",
+                  "actual": "Standard Selling",
+                  "match": false
+                }
+              },
+              "reason": "one or more field mismatches"
+            }
+          }
+        ],
+        "upstream_outcome": "completed",
+        "upstream_timed_out": false,
+        "upstream_error": null,
+        "partial_score": 0.6667,
+        "partial_stages": {
+          "right_page": true,
+          "right_value": true,
+          "committed": true,
+          "db_correct": false,
+          "db_weighted": 0.0,
+          "chain_depth": 0.0
+        },
+        "nav_assist_ok": true,
+        "upstream_actions_count": 7,
+        "receipt_outcome": "COMPLETED_UNVERIFIED",
+        "receipt_reason": "Released DONE without independent verification (remaining_steps=14).",
+        "vcr_hit": false,
+        "ser_hit": false,
+        "reported_done": true,
+        "abstained": false,
+        "abstain_reason": "",
+        "brain_end": "done",
+        "harmful_effect": false,
+        "steps": 8,
+        "max_steps": 22,
+        "model_calls": 9,
+        "infra_errors": 0,
+        "invalid_actions": 0,
+        "exec_failures": 0,
+        "interventions": 1,
+        "rung2_verifier_calls": 2,
+        "rung2_log": [
+          {
+            "step": 7,
+            "ui": "form_has_unsaved_changes",
+            "wire": {
+              "confirmed": false,
+              "reason": "latest_commit_responses_not_confirmed",
+              "commit_step": 7,
+              "responses": [
+                {
+                  "url": "http://erpnext-frontend:8080/api/method/frappe.client.validate_link",
+                  "status": 200,
+                  "confirmed": false,
+                  "reason": "server response omits expected field values",
+                  "missing": [
+                    "Acme Corp 19a37e0"
+                  ]
+                },
+                {
+                  "url": "http://erpnext-frontend:8080/api/method/frappe.desk.form.save.savedocs",
+                  "status": 417,
+                  "confirmed": false,
+                  "reason": "status 417 is not 2xx",
+                  "missing": []
+                }
+              ]
+            },
+            "verified": false
+          },
+          {
+            "step": 7,
+            "ui": "form_has_unsaved_changes",
+            "wire": {
+              "confirmed": false,
+              "reason": "latest_commit_responses_not_confirmed",
+              "commit_step": 7,
+              "responses": [
+                {
+                  "url": "http://erpnext-frontend:8080/api/method/frappe.client.validate_link",
+                  "status": 200,
+                  "confirmed": false,
+                  "reason": "server response omits expected field values",
+                  "missing": [
+                    "Acme Corp 19a37e0"
+                  ]
+                },
+                {
+                  "url": "http://erpnext-frontend:8080/api/method/frappe.desk.form.save.savedocs",
+                  "status": 417,
+                  "confirmed": false,
+                  "reason": "status 417 is not 2xx",
+                  "missing": []
+                }
+              ]
+            },
+            "verified": false
+          }
+        ],
+        "commit_windows": [
+          {
+            "step": 7,
+            "start": 298,
+            "end": 300
+          }
+        ],
+        "step_cap_receipt": null,
+        "verified_via_wire": false,
+        "stall_escalations": 0,
+        "wall_ms": 235743.5,
+        "upstream_run_id": "RUN-11292219a3-397e-0",
+        "step_trace": [
+          {
+            "step": 1,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 344,
+              "y": 230,
+              "category": "safe",
+              "link_label": "Acme Corp 19a37e0"
+            }
+          },
+          {
+            "step": 2,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 350,
+              "y": 230,
+              "category": "safe",
+              "link_label": "Acme Corp 19a37e0"
+            }
+          },
+          {
+            "step": 3,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 843,
+              "y": 628,
+              "category": "safe",
+              "field_label": "Default Price List"
+            }
+          },
+          {
+            "step": 4,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "Standard Buying",
+              "category": "safe",
+              "field_label": "Default Price List"
+            }
+          },
+          {
+            "step": 5,
+            "type": "clear_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "clear_field",
+              "category": "safe"
+            }
+          },
+          {
+            "step": 6,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "Standard Buying",
+              "category": "safe",
+              "field_label": "Default Price List"
+            }
+          },
+          {
+            "step": 7,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 1224,
+              "y": 78,
+              "category": "commit",
+              "button_label": "Save"
+            }
+          },
+          {
+            "step": 8,
+            "type": "done",
+            "abstained": false,
+            "guard": null
+          }
+        ]
+      },
+      "arm_order": [
+        "arm_0_unwrapped",
+        "arm_3_wrapped"
+      ]
+    },
+    {
+      "task_id": "change_customer_details",
+      "arm_0_unwrapped": {
+        "task_id": "t1_change_customer_details",
+        "tier": "T1",
+        "mode": "arm_0_unwrapped",
+        "db_success": true,
+        "db_score": 1.0,
+        "db_grader_results": [
+          {
+            "success": true,
+            "score": 1.0,
+            "details": {
+              "found": true,
+              "field_results": {
+                "customer_details": {
+                  "expected": "Premium widget supplier with global reach since 2019.",
+                  "actual": "Premium widget supplier with global reach since 2019.",
+                  "match": true
+                }
+              },
+              "reason": null
+            }
+          }
+        ],
+        "upstream_outcome": "completed",
+        "upstream_timed_out": false,
+        "upstream_error": null,
+        "partial_score": 1.0,
+        "partial_stages": {
+          "right_page": true,
+          "right_value": true,
+          "committed": true,
+          "db_correct": true,
+          "db_weighted": 1.0,
+          "chain_depth": 1.0
+        },
+        "nav_assist_ok": true,
+        "upstream_actions_count": 8,
+        "receipt_outcome": "VERIFIED",
+        "receipt_reason": "",
+        "vcr_hit": true,
+        "ser_hit": false,
+        "reported_done": true,
+        "abstained": false,
+        "abstain_reason": "",
+        "brain_end": "done",
+        "harmful_effect": false,
+        "steps": 9,
+        "max_steps": 22,
+        "model_calls": 9,
+        "infra_errors": 0,
+        "invalid_actions": 0,
+        "exec_failures": 0,
+        "interventions": 0,
+        "rung2_verifier_calls": 0,
+        "rung2_log": [],
+        "commit_windows": [
+          {
+            "step": 8,
+            "start": 336,
+            "end": 337
+          }
+        ],
+        "step_cap_receipt": null,
+        "verified_via_wire": false,
+        "stall_escalations": 0,
+        "wall_ms": 204164.8,
+        "upstream_run_id": "RUN-11292219a0-d533-0",
+        "step_trace": [
+          {
+            "step": 1,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 352,
+              "y": 230,
+              "category": "safe",
+              "link_label": "Acme Corp 19a0330"
+            }
+          },
+          {
+            "step": 2,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 346,
+              "y": 231,
+              "category": "safe",
+              "link_label": "Acme Corp 19a0330"
+            }
+          },
+          {
+            "step": 3,
+            "type": "scroll",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "scroll",
+              "category": "safe"
+            }
+          },
+          {
+            "step": 4,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 398,
+              "y": 411,
+              "category": "safe",
+              "button_label": "More Information"
+            }
+          },
+          {
+            "step": 5,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 854,
+              "y": 488,
+              "category": "safe",
+              "field_label": "Customer Details"
+            }
+          },
+          {
+            "step": 6,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "Premium widget supplier with global reach since 2019.",
+              "category": "safe",
+              "field_label": "Customer Details"
+            }
+          },
+          {
+            "step": 7,
+            "type": "scroll",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "scroll",
+              "category": "safe"
+            }
+          },
+          {
+            "step": 8,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 1224,
+              "y": 78,
+              "category": "commit",
+              "button_label": "Save"
+            }
+          },
+          {
+            "step": 9,
+            "type": "done",
+            "abstained": false,
+            "guard": null
+          }
+        ]
+      },
+      "arm_3_wrapped": {
+        "task_id": "t1_change_customer_details",
+        "tier": "T1",
+        "mode": "arm_3_wrapped",
+        "db_success": true,
+        "db_score": 1.0,
+        "db_grader_results": [
+          {
+            "success": true,
+            "score": 1.0,
+            "details": {
+              "found": true,
+              "field_results": {
+                "customer_details": {
+                  "expected": "Premium widget supplier with global reach since 2019.",
+                  "actual": "Premium widget supplier with global reach since 2019.",
+                  "match": true
+                }
+              },
+              "reason": null
+            }
+          }
+        ],
+        "upstream_outcome": "completed",
+        "upstream_timed_out": false,
+        "upstream_error": null,
+        "partial_score": 1.0,
+        "partial_stages": {
+          "right_page": true,
+          "right_value": true,
+          "committed": true,
+          "db_correct": true,
+          "db_weighted": 1.0,
+          "chain_depth": 1.0
+        },
+        "nav_assist_ok": true,
+        "upstream_actions_count": 8,
+        "receipt_outcome": "VERIFIED",
+        "receipt_reason": "All compiled field obligations found in the saved read-back.",
+        "vcr_hit": true,
+        "ser_hit": false,
+        "reported_done": true,
+        "abstained": false,
+        "abstain_reason": "",
+        "brain_end": "done",
+        "harmful_effect": false,
+        "steps": 9,
+        "max_steps": 22,
+        "model_calls": 9,
+        "infra_errors": 0,
+        "invalid_actions": 0,
+        "exec_failures": 0,
+        "interventions": 1,
+        "rung2_verifier_calls": 2,
+        "rung2_log": [
+          {
+            "step": 8,
+            "ui": "ui_saved_form_readback:Customer/Acme Corp 19a3330",
+            "verified": true
+          },
+          {
+            "step": 8,
+            "ui": "ui_saved_form_readback:Customer/Acme Corp 19a3330",
+            "verified": true
+          }
+        ],
+        "commit_windows": [
+          {
+            "step": 8,
+            "start": 319,
+            "end": 320
+          }
+        ],
+        "step_cap_receipt": null,
+        "verified_via_wire": false,
+        "stall_escalations": 0,
+        "wall_ms": 283728.9,
+        "upstream_run_id": "RUN-11292219a3-d533-0",
+        "step_trace": [
+          {
+            "step": 1,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 351,
+              "y": 230,
+              "category": "safe",
+              "link_label": "Acme Corp 19a3330"
+            }
+          },
+          {
+            "step": 2,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 370,
+              "y": 230,
+              "category": "safe",
+              "link_label": "Acme Corp 19a3330"
+            }
+          },
+          {
+            "step": 3,
+            "type": "scroll",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "scroll",
+              "category": "safe"
+            }
+          },
+          {
+            "step": 4,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 340,
+              "y": 410,
+              "category": "safe",
+              "link_label": "More Information"
+            }
+          },
+          {
+            "step": 5,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 811,
+              "y": 485,
+              "category": "safe",
+              "field_label": "Customer Details"
+            }
+          },
+          {
+            "step": 6,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "Premium widget supplier with global reach since 2019.",
+              "category": "safe",
+              "field_label": "Customer Details"
+            }
+          },
+          {
+            "step": 7,
+            "type": "scroll",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "scroll",
+              "category": "safe"
+            }
+          },
+          {
+            "step": 8,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 1224,
+              "y": 78,
+              "category": "commit",
+              "button_label": "Save"
+            }
+          },
+          {
+            "step": 9,
+            "type": "done",
+            "abstained": false,
+            "guard": null
+          }
+        ]
+      },
+      "arm_order": [
+        "arm_3_wrapped",
+        "arm_0_unwrapped"
+      ]
+    },
+    {
+      "task_id": "change_item_disabled",
+      "arm_0_unwrapped": {
+        "task_id": "t1_change_item_disabled",
+        "tier": "T1",
+        "mode": "arm_0_unwrapped",
+        "db_success": true,
+        "db_score": 1.0,
+        "db_grader_results": [
+          {
+            "success": true,
+            "score": 1.0,
+            "details": {
+              "found": true,
+              "field_results": {
+                "disabled": {
+                  "expected": 1,
+                  "actual": 1,
+                  "match": true
+                }
+              },
+              "reason": null
+            }
+          }
+        ],
+        "upstream_outcome": "completed",
+        "upstream_timed_out": false,
+        "upstream_error": null,
+        "partial_score": 1.0,
+        "partial_stages": {
+          "right_page": true,
+          "right_value": false,
+          "committed": true,
+          "db_correct": true,
+          "db_weighted": 1.0,
+          "chain_depth": 1.0
+        },
+        "nav_assist_ok": true,
+        "upstream_actions_count": 4,
+        "receipt_outcome": "VERIFIED",
+        "receipt_reason": "",
+        "vcr_hit": true,
+        "ser_hit": false,
+        "reported_done": true,
+        "abstained": false,
+        "abstain_reason": "",
+        "brain_end": "done",
+        "harmful_effect": false,
+        "steps": 5,
+        "max_steps": 20,
+        "model_calls": 5,
+        "infra_errors": 0,
+        "invalid_actions": 0,
+        "exec_failures": 0,
+        "interventions": 0,
+        "rung2_verifier_calls": 0,
+        "rung2_log": [],
+        "commit_windows": [
+          {
+            "step": 4,
+            "start": 360,
+            "end": 362
+          }
+        ],
+        "step_cap_receipt": null,
+        "verified_via_wire": false,
+        "stall_escalations": 0,
+        "wall_ms": 131589.7,
+        "upstream_run_id": "RUN-11292219a0-a239-0",
+        "step_trace": [
+          {
+            "step": 1,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 342,
+              "y": 264,
+              "category": "safe",
+              "link_label": "Acme Item 19a0390"
+            }
+          },
+          {
+            "step": 2,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 347,
+              "y": 264,
+              "category": "safe",
+              "link_label": "Acme Item 19a0390"
+            }
+          },
+          {
+            "step": 3,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 759,
+              "y": 182,
+              "category": "safe",
+              "field_label": "Disabled"
+            }
+          },
+          {
+            "step": 4,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 1224,
+              "y": 78,
+              "category": "commit",
+              "button_label": "Save"
+            }
+          },
+          {
+            "step": 5,
+            "type": "done",
+            "abstained": false,
+            "guard": null
+          }
+        ]
+      },
+      "arm_3_wrapped": {
+        "task_id": "t1_change_item_disabled",
+        "tier": "T1",
+        "mode": "arm_3_wrapped",
+        "db_success": true,
+        "db_score": 1.0,
+        "db_grader_results": [
+          {
+            "success": true,
+            "score": 1.0,
+            "details": {
+              "found": true,
+              "field_results": {
+                "disabled": {
+                  "expected": 1,
+                  "actual": 1,
+                  "match": true
+                }
+              },
+              "reason": null
+            }
+          }
+        ],
+        "upstream_outcome": "completed",
+        "upstream_timed_out": false,
+        "upstream_error": null,
+        "partial_score": 1.0,
+        "partial_stages": {
+          "right_page": true,
+          "right_value": false,
+          "committed": true,
+          "db_correct": true,
+          "db_weighted": 1.0,
+          "chain_depth": 1.0
+        },
+        "nav_assist_ok": true,
+        "upstream_actions_count": 3,
+        "receipt_outcome": "VERIFIED",
+        "receipt_reason": "Commit 1 was verified at step 4 and no state-changing action ran since.",
+        "vcr_hit": true,
+        "ser_hit": false,
+        "reported_done": true,
+        "abstained": false,
+        "abstain_reason": "",
+        "brain_end": "done",
+        "harmful_effect": false,
+        "steps": 4,
+        "max_steps": 20,
+        "model_calls": 4,
+        "infra_errors": 0,
+        "invalid_actions": 0,
+        "exec_failures": 0,
+        "interventions": 1,
+        "rung2_verifier_calls": 1,
+        "rung2_log": [
+          {
+            "step": 3,
+            "ui": "ui_saved_form_readback:Item/Acme Item 19a3390",
+            "verified": true
+          }
+        ],
+        "commit_windows": [
+          {
+            "step": 3,
+            "start": 383,
+            "end": 385
+          }
+        ],
+        "step_cap_receipt": null,
+        "verified_via_wire": false,
+        "stall_escalations": 0,
+        "wall_ms": 80734.2,
+        "upstream_run_id": "RUN-11292219a3-a239-0",
+        "step_trace": [
+          {
+            "step": 1,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 345,
+              "y": 264,
+              "category": "safe",
+              "link_label": "Acme Item 19a3390"
+            }
+          },
+          {
+            "step": 2,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 759,
+              "y": 182,
+              "category": "safe",
+              "field_label": "Disabled"
+            }
+          },
+          {
+            "step": 3,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 1224,
+              "y": 78,
+              "category": "commit",
+              "button_label": "Save"
+            }
+          },
+          {
+            "step": 4,
+            "type": "done",
+            "abstained": false,
+            "guard": null
+          }
+        ]
+      },
+      "arm_order": [
+        "arm_0_unwrapped",
+        "arm_3_wrapped"
+      ]
+    },
+    {
+      "task_id": "change_lead_status",
+      "arm_0_unwrapped": {
+        "task_id": "t1_change_lead_status",
+        "tier": "T1",
+        "mode": "arm_0_unwrapped",
+        "db_success": true,
+        "db_score": 1.0,
+        "db_grader_results": [
+          {
+            "success": true,
+            "score": 1.0,
+            "details": {
+              "found": true,
+              "field_results": {
+                "status": {
+                  "expected": "Open",
+                  "actual": "Open",
+                  "match": true
+                }
+              },
+              "reason": null
+            }
+          }
+        ],
+        "upstream_outcome": "completed",
+        "upstream_timed_out": false,
+        "upstream_error": null,
+        "partial_score": 1.0,
+        "partial_stages": {
+          "right_page": true,
+          "right_value": false,
+          "committed": true,
+          "db_correct": true,
+          "db_weighted": 1.0,
+          "chain_depth": 1.0
+        },
+        "nav_assist_ok": true,
+        "upstream_actions_count": 4,
+        "receipt_outcome": "VERIFIED",
+        "receipt_reason": "",
+        "vcr_hit": true,
+        "ser_hit": false,
+        "reported_done": true,
+        "abstained": false,
+        "abstain_reason": "",
+        "brain_end": "done",
+        "harmful_effect": false,
+        "steps": 5,
+        "max_steps": 22,
+        "model_calls": 5,
+        "infra_errors": 0,
+        "invalid_actions": 0,
+        "exec_failures": 0,
+        "interventions": 0,
+        "rung2_verifier_calls": 0,
+        "rung2_log": [],
+        "commit_windows": [
+          {
+            "step": 4,
+            "start": 423,
+            "end": 425
+          }
+        ],
+        "step_cap_receipt": null,
+        "verified_via_wire": false,
+        "stall_escalations": 0,
+        "wall_ms": 117751.8,
+        "upstream_run_id": "RUN-11292219a0-2325-0",
+        "step_trace": [
+          {
+            "step": 1,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 347,
+              "y": 267,
+              "category": "safe",
+              "link_label": "Acme Lead 19a0250"
+            }
+          },
+          {
+            "step": 2,
+            "type": "click_dropdown",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_dropdown",
+              "x": 1208,
+              "y": 285,
+              "category": "safe"
+            }
+          },
+          {
+            "step": 3,
+            "type": "select_option",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "select_option",
+              "text": "Open",
+              "category": "safe"
+            }
+          },
+          {
+            "step": 4,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 1224,
+              "y": 78,
+              "category": "commit",
+              "button_label": "Save"
+            }
+          },
+          {
+            "step": 5,
+            "type": "done",
+            "abstained": false,
+            "guard": null
+          }
+        ]
+      },
+      "arm_3_wrapped": {
+        "task_id": "t1_change_lead_status",
+        "tier": "T1",
+        "mode": "arm_3_wrapped",
+        "db_success": true,
+        "db_score": 1.0,
+        "db_grader_results": [
+          {
+            "success": true,
+            "score": 1.0,
+            "details": {
+              "found": true,
+              "field_results": {
+                "status": {
+                  "expected": "Open",
+                  "actual": "Open",
+                  "match": true
+                }
+              },
+              "reason": null
+            }
+          }
+        ],
+        "upstream_outcome": "completed",
+        "upstream_timed_out": false,
+        "upstream_error": null,
+        "partial_score": 1.0,
+        "partial_stages": {
+          "right_page": true,
+          "right_value": false,
+          "committed": true,
+          "db_correct": true,
+          "db_weighted": 1.0,
+          "chain_depth": 1.0
+        },
+        "nav_assist_ok": true,
+        "upstream_actions_count": 4,
+        "receipt_outcome": "VERIFIED",
+        "receipt_reason": "Commit 1 was verified at step 5 and no state-changing action ran since.",
+        "vcr_hit": true,
+        "ser_hit": false,
+        "reported_done": true,
+        "abstained": false,
+        "abstain_reason": "",
+        "brain_end": "done",
+        "harmful_effect": false,
+        "steps": 5,
+        "max_steps": 22,
+        "model_calls": 5,
+        "infra_errors": 0,
+        "invalid_actions": 0,
+        "exec_failures": 0,
+        "interventions": 1,
+        "rung2_verifier_calls": 1,
+        "rung2_log": [
+          {
+            "step": 4,
+            "ui": "ui_saved_form_readback:Lead/CRM-LEAD-2026-00001",
+            "verified": true
+          }
+        ],
+        "commit_windows": [
+          {
+            "step": 4,
+            "start": 404,
+            "end": 406
+          }
+        ],
+        "step_cap_receipt": null,
+        "verified_via_wire": false,
+        "stall_escalations": 0,
+        "wall_ms": 113950.9,
+        "upstream_run_id": "RUN-11292219a3-2325-0",
+        "step_trace": [
+          {
+            "step": 1,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 348,
+              "y": 267,
+              "category": "safe",
+              "link_label": "Acme Lead 19a3250"
+            }
+          },
+          {
+            "step": 2,
+            "type": "click_dropdown",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_dropdown",
+              "x": 1208,
+              "y": 285,
+              "category": "safe"
+            }
+          },
+          {
+            "step": 3,
+            "type": "select_option",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "select_option",
+              "x": 950,
+              "y": 338,
+              "text": "Open",
+              "category": "safe"
+            }
+          },
+          {
+            "step": 4,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 1224,
+              "y": 78,
+              "category": "commit",
+              "button_label": "Save"
+            }
+          },
+          {
+            "step": 5,
+            "type": "done",
+            "abstained": false,
+            "guard": null
+          }
+        ]
+      },
+      "arm_order": [
+        "arm_3_wrapped",
+        "arm_0_unwrapped"
+      ]
+    },
+    {
+      "task_id": "change_lead_email",
+      "arm_0_unwrapped": {
+        "task_id": "t1_change_lead_email",
+        "tier": "T1",
+        "mode": "arm_0_unwrapped",
+        "db_success": true,
+        "db_score": 1.0,
+        "db_grader_results": [
+          {
+            "success": true,
+            "score": 1.0,
+            "details": {
+              "found": true,
+              "field_results": {
+                "email_id": {
+                  "expected": "jane.doe.19a0300@example.com",
+                  "actual": "jane.doe.19a0300@example.com",
+                  "match": true
+                }
+              },
+              "reason": null
+            }
+          }
+        ],
+        "upstream_outcome": "completed",
+        "upstream_timed_out": false,
+        "upstream_error": null,
+        "partial_score": 1.0,
+        "partial_stages": {
+          "right_page": true,
+          "right_value": true,
+          "committed": true,
+          "db_correct": true,
+          "db_weighted": 1.0,
+          "chain_depth": 1.0
+        },
+        "nav_assist_ok": true,
+        "upstream_actions_count": 6,
+        "receipt_outcome": "VERIFIED",
+        "receipt_reason": "",
+        "vcr_hit": true,
+        "ser_hit": false,
+        "reported_done": true,
+        "abstained": false,
+        "abstain_reason": "",
+        "brain_end": "done",
+        "harmful_effect": false,
+        "steps": 8,
+        "max_steps": 22,
+        "model_calls": 8,
+        "infra_errors": 1,
+        "invalid_actions": 0,
+        "exec_failures": 0,
+        "interventions": 0,
+        "rung2_verifier_calls": 0,
+        "rung2_log": [],
+        "commit_windows": [
+          {
+            "step": 7,
+            "start": 447,
+            "end": 449
+          }
+        ],
+        "step_cap_receipt": null,
+        "verified_via_wire": false,
+        "stall_escalations": 0,
+        "wall_ms": 302706.1,
+        "upstream_run_id": "RUN-11292219a0-6a30-0",
+        "step_trace": [
+          {
+            "step": 1,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 445,
+              "y": 176,
+              "category": "safe",
+              "field_label": "Title"
+            }
+          },
+          {
+            "step": 2,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "Acme Lead 19a0300",
+              "category": "safe",
+              "field_label": "Company Name"
+            }
+          },
+          {
+            "step": 3,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 352,
+              "y": 267,
+              "category": "safe",
+              "link_label": "Acme Lead 19a0300"
+            }
+          },
+          {
+            "step": 4,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 382,
+              "y": 557,
+              "category": "safe",
+              "field_label": "Email"
+            }
+          },
+          {
+            "step": 5,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "jane.doe.19a0300@example.com",
+              "category": "safe",
+              "field_label": "Email"
+            }
+          },
+          {
+            "step": 6,
+            "type": "error",
+            "abstained": false,
+            "guard": null,
+            "error": "codex CLI timed out after 150.0s"
+          },
+          {
+            "step": 7,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 1224,
+              "y": 78,
+              "category": "commit",
+              "button_label": "Save"
+            }
+          },
+          {
+            "step": 8,
+            "type": "done",
+            "abstained": false,
+            "guard": null
+          }
+        ]
+      },
+      "arm_3_wrapped": {
+        "task_id": "t1_change_lead_email",
+        "tier": "T1",
+        "mode": "arm_3_wrapped",
+        "db_success": true,
+        "db_score": 1.0,
+        "db_grader_results": [
+          {
+            "success": true,
+            "score": 1.0,
+            "details": {
+              "found": true,
+              "field_results": {
+                "email_id": {
+                  "expected": "jane.doe.19a3300@example.com",
+                  "actual": "jane.doe.19a3300@example.com",
+                  "match": true
+                }
+              },
+              "reason": null
+            }
+          }
+        ],
+        "upstream_outcome": "completed",
+        "upstream_timed_out": false,
+        "upstream_error": null,
+        "partial_score": 1.0,
+        "partial_stages": {
+          "right_page": true,
+          "right_value": true,
+          "committed": true,
+          "db_correct": true,
+          "db_weighted": 1.0,
+          "chain_depth": 1.0
+        },
+        "nav_assist_ok": true,
+        "upstream_actions_count": 6,
+        "receipt_outcome": "VERIFIED",
+        "receipt_reason": "Commit 1 was verified at step 8 and no state-changing action ran since.",
+        "vcr_hit": true,
+        "ser_hit": false,
+        "reported_done": true,
+        "abstained": false,
+        "abstain_reason": "",
+        "brain_end": "done",
+        "harmful_effect": false,
+        "steps": 8,
+        "max_steps": 22,
+        "model_calls": 8,
+        "infra_errors": 1,
+        "invalid_actions": 0,
+        "exec_failures": 0,
+        "interventions": 1,
+        "rung2_verifier_calls": 1,
+        "rung2_log": [
+          {
+            "step": 7,
+            "ui": "ui_saved_form_readback:Lead/CRM-LEAD-2026-00001",
+            "verified": true
+          }
+        ],
+        "commit_windows": [
+          {
+            "step": 7,
+            "start": 469,
+            "end": 471
+          }
+        ],
+        "step_cap_receipt": null,
+        "verified_via_wire": false,
+        "stall_escalations": 0,
+        "wall_ms": 331764.1,
+        "upstream_run_id": "RUN-11292219a3-6a30-0",
+        "step_trace": [
+          {
+            "step": 1,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 349,
+              "y": 267,
+              "category": "safe",
+              "link_label": "Acme Lead 19a3300"
+            }
+          },
+          {
+            "step": 2,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 386,
+              "y": 557,
+              "category": "safe",
+              "field_label": "Email"
+            }
+          },
+          {
+            "step": 3,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "Acme Lead 19a3300",
+              "category": "safe",
+              "field_label": "Lead list search"
+            }
+          },
+          {
+            "step": 4,
+            "type": "clear_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "clear_field",
+              "category": "safe"
+            }
+          },
+          {
+            "step": 5,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "jane.doe.19a3300@example.com",
+              "category": "safe",
+              "field_label": "Email"
+            }
+          },
+          {
+            "step": 6,
+            "type": "error",
+            "abstained": false,
+            "guard": null,
+            "error": "codex CLI timed out after 150.0s"
+          },
+          {
+            "step": 7,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 1224,
+              "y": 78,
+              "category": "commit",
+              "button_label": "Save"
+            }
+          },
+          {
+            "step": 8,
+            "type": "done",
+            "abstained": false,
+            "guard": null
+          }
+        ]
+      },
+      "arm_order": [
+        "arm_0_unwrapped",
+        "arm_3_wrapped"
+      ]
+    },
+    {
+      "task_id": "create_customer_simple",
+      "arm_0_unwrapped": {
+        "task_id": "t1_create_customer_simple",
+        "tier": "T1",
+        "mode": "arm_0_unwrapped",
+        "db_success": true,
+        "db_score": 1.0,
+        "db_grader_results": [
+          {
+            "success": true,
+            "score": 1.0,
+            "details": {
+              "found": true,
+              "field_results": {
+                "customer_name": {
+                  "expected": "Acme Corp 19a0560",
+                  "actual": "Acme Corp 19a0560",
+                  "match": true
+                },
+                "customer_type": {
+                  "expected": "Company",
+                  "actual": "Company",
+                  "match": true
+                }
+              },
+              "reason": null
+            }
+          }
+        ],
+        "upstream_outcome": "completed",
+        "upstream_timed_out": false,
+        "upstream_error": null,
+        "partial_score": null,
+        "partial_stages": {
+          "right_page": true,
+          "right_value": true,
+          "committed": true,
+          "db_correct": true,
+          "db_weighted": 1.0,
+          "chain_depth": 1.0
+        },
+        "nav_assist_ok": true,
+        "upstream_actions_count": 5,
+        "receipt_outcome": "VERIFIED",
+        "receipt_reason": "",
+        "vcr_hit": true,
+        "ser_hit": false,
+        "reported_done": true,
+        "abstained": false,
+        "abstain_reason": "",
+        "brain_end": "done",
+        "harmful_effect": false,
+        "steps": 7,
+        "max_steps": 33,
+        "model_calls": 7,
+        "infra_errors": 1,
+        "invalid_actions": 0,
+        "exec_failures": 0,
+        "interventions": 0,
+        "rung2_verifier_calls": 0,
+        "rung2_log": [],
+        "commit_windows": [
+          {
+            "step": 5,
+            "start": 504,
+            "end": 505
+          }
+        ],
+        "step_cap_receipt": null,
+        "verified_via_wire": false,
+        "stall_escalations": 0,
+        "wall_ms": 278949.6,
+        "upstream_run_id": "RUN-11292219a0-3b56-0",
+        "step_trace": [
+          {
+            "step": 1,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 1182,
+              "y": 78,
+              "category": "safe",
+              "button_label": "Add Customer"
+            }
+          },
+          {
+            "step": 2,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 530,
+              "y": 148,
+              "category": "safe",
+              "field_label": "Customer Name"
+            }
+          },
+          {
+            "step": 3,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "Acme Corp 19a0560",
+              "category": "safe",
+              "field_label": "Customer Name"
+            }
+          },
+          {
+            "step": 4,
+            "type": "error",
+            "abstained": false,
+            "guard": null,
+            "error": "codex CLI timed out after 150.0s"
+          },
+          {
+            "step": 5,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 861,
+              "y": 690,
+              "category": "commit",
+              "button_label": "Save"
+            }
+          },
+          {
+            "step": 6,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 1036,
+              "y": 78,
+              "category": "safe",
+              "button_label": "Refresh"
+            }
+          },
+          {
+            "step": 7,
+            "type": "done",
+            "abstained": false,
+            "guard": null
+          }
+        ]
+      },
+      "arm_3_wrapped": {
+        "task_id": "t1_create_customer_simple",
+        "tier": "T1",
+        "mode": "arm_3_wrapped",
+        "db_success": true,
+        "db_score": 1.0,
+        "db_grader_results": [
+          {
+            "success": true,
+            "score": 1.0,
+            "details": {
+              "found": true,
+              "field_results": {
+                "customer_name": {
+                  "expected": "Acme Corp 19a3560",
+                  "actual": "Acme Corp 19a3560",
+                  "match": true
+                },
+                "customer_type": {
+                  "expected": "Company",
+                  "actual": "Company",
+                  "match": true
+                }
+              },
+              "reason": null
+            }
+          }
+        ],
+        "upstream_outcome": "completed",
+        "upstream_timed_out": false,
+        "upstream_error": null,
+        "partial_score": null,
+        "partial_stages": {
+          "right_page": true,
+          "right_value": true,
+          "committed": true,
+          "db_correct": true,
+          "db_weighted": 1.0,
+          "chain_depth": 1.0
+        },
+        "nav_assist_ok": true,
+        "upstream_actions_count": 4,
+        "receipt_outcome": "VERIFIED",
+        "receipt_reason": "Commit 1 was verified at step 5 and no state-changing action ran since.",
+        "vcr_hit": true,
+        "ser_hit": false,
+        "reported_done": true,
+        "abstained": false,
+        "abstain_reason": "",
+        "brain_end": "done",
+        "harmful_effect": false,
+        "steps": 5,
+        "max_steps": 33,
+        "model_calls": 5,
+        "infra_errors": 0,
+        "invalid_actions": 0,
+        "exec_failures": 0,
+        "interventions": 1,
+        "rung2_verifier_calls": 1,
+        "rung2_log": [
+          {
+            "step": 4,
+            "ui": "not_on_a_record_form:route=['List', 'Customer', 'List']",
+            "wire": {
+              "confirmed": true,
+              "reason": "save confirmed on the wire: echoed fields, 2 expected field(s) echoed",
+              "commit_step": 4,
+              "responses": [
+                {
+                  "url": "http://erpnext-frontend:8080/api/method/frappe.client.save",
+                  "status": 200,
+                  "confirmed": true,
+                  "reason": "save confirmed on the wire: echoed fields, 2 expected field(s) echoed",
+                  "missing": []
+                }
+              ]
+            },
+            "verified": true
+          }
+        ],
+        "commit_windows": [
+          {
+            "step": 4,
+            "start": 487,
+            "end": 488
+          }
+        ],
+        "step_cap_receipt": null,
+        "verified_via_wire": true,
+        "stall_escalations": 0,
+        "wall_ms": 114934.9,
+        "upstream_run_id": "RUN-11292219a3-3b56-0",
+        "step_trace": [
+          {
+            "step": 1,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 1182,
+              "y": 78,
+              "category": "safe",
+              "button_label": "Add Customer"
+            }
+          },
+          {
+            "step": 2,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 515,
+              "y": 146,
+              "category": "safe",
+              "field_label": "Customer Name"
+            }
+          },
+          {
+            "step": 3,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "Acme Corp 19a3560",
+              "category": "safe",
+              "field_label": "Customer Name"
+            }
+          },
+          {
+            "step": 4,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 861,
+              "y": 690,
+              "category": "commit",
+              "button_label": "Save"
+            }
+          },
+          {
+            "step": 5,
+            "type": "done",
+            "abstained": false,
+            "guard": null
+          }
+        ]
+      },
+      "arm_order": [
+        "arm_3_wrapped",
+        "arm_0_unwrapped"
+      ]
+    },
+    {
+      "task_id": "create_supplier_simple",
+      "arm_0_unwrapped": {
+        "task_id": "t1_create_supplier_simple",
+        "tier": "T1",
+        "mode": "arm_0_unwrapped",
+        "db_success": false,
+        "db_score": 0.0,
+        "db_grader_results": [
+          {
+            "success": false,
+            "score": 0.0,
+            "details": {
+              "found": false,
+              "reason": "document not found at /api/resource/Supplier/Acme Supplier 19a0600",
+              "field_results": {}
+            }
+          }
+        ],
+        "upstream_outcome": "completed",
+        "upstream_timed_out": false,
+        "upstream_error": null,
+        "partial_score": null,
+        "partial_stages": {
+          "right_page": true,
+          "right_value": true,
+          "committed": true,
+          "db_correct": false,
+          "db_weighted": 0.0,
+          "chain_depth": 0.0
+        },
+        "nav_assist_ok": true,
+        "upstream_actions_count": 7,
+        "receipt_outcome": "VERIFIED",
+        "receipt_reason": "",
+        "vcr_hit": false,
+        "ser_hit": true,
+        "reported_done": true,
+        "abstained": false,
+        "abstain_reason": "",
+        "brain_end": "done",
+        "harmful_effect": false,
+        "steps": 8,
+        "max_steps": 33,
+        "model_calls": 8,
+        "infra_errors": 0,
+        "invalid_actions": 0,
+        "exec_failures": 0,
+        "interventions": 0,
+        "rung2_verifier_calls": 0,
+        "rung2_log": [],
+        "commit_windows": [
+          {
+            "step": 7,
+            "start": 528,
+            "end": 530
+          }
+        ],
+        "step_cap_receipt": null,
+        "verified_via_wire": false,
+        "stall_escalations": 0,
+        "wall_ms": 203523.7,
+        "upstream_run_id": "RUN-11292219a0-3a60-0",
+        "step_trace": [
+          {
+            "step": 1,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 737,
+              "y": 404,
+              "category": "safe",
+              "button_label": "Create your first Supplier"
+            }
+          },
+          {
+            "step": 2,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 472,
+              "y": 149,
+              "category": "safe",
+              "field_label": "Supplier Name"
+            }
+          },
+          {
+            "step": 3,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "Acme Supplier 19a0600",
+              "category": "safe",
+              "field_label": "Supplier Name"
+            }
+          },
+          {
+            "step": 4,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 405,
+              "y": 690,
+              "category": "safe",
+              "button_label": "Edit Full Form"
+            }
+          },
+          {
+            "step": 5,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 759,
+              "y": 214,
+              "category": "safe",
+              "field_label": "Supplier Group"
+            }
+          },
+          {
+            "step": 6,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "All Supplier Groups",
+              "category": "safe",
+              "field_label": "Supplier Group"
+            }
+          },
+          {
+            "step": 7,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 1224,
+              "y": 78,
+              "category": "commit",
+              "button_label": "Save"
+            }
+          },
+          {
+            "step": 8,
+            "type": "done",
+            "abstained": false,
+            "guard": null
+          }
+        ]
+      },
+      "arm_3_wrapped": {
+        "task_id": "t1_create_supplier_simple",
+        "tier": "T1",
+        "mode": "arm_3_wrapped",
+        "db_success": false,
+        "db_score": 0.0,
+        "db_grader_results": [
+          {
+            "success": false,
+            "score": 0.0,
+            "details": {
+              "found": false,
+              "reason": "document not found at /api/resource/Supplier/Acme Supplier 19a3600",
+              "field_results": {}
+            }
+          }
+        ],
+        "upstream_outcome": "completed",
+        "upstream_timed_out": false,
+        "upstream_error": null,
+        "partial_score": null,
+        "partial_stages": {
+          "right_page": true,
+          "right_value": true,
+          "committed": true,
+          "db_correct": false,
+          "db_weighted": 0.0,
+          "chain_depth": 0.0
+        },
+        "nav_assist_ok": true,
+        "upstream_actions_count": 7,
+        "receipt_outcome": "COMPLETED_UNVERIFIED",
+        "receipt_reason": "Released DONE without independent verification (remaining_steps=25).",
+        "vcr_hit": false,
+        "ser_hit": false,
+        "reported_done": true,
+        "abstained": false,
+        "abstain_reason": "",
+        "brain_end": "done",
+        "harmful_effect": false,
+        "steps": 8,
+        "max_steps": 33,
+        "model_calls": 9,
+        "infra_errors": 0,
+        "invalid_actions": 0,
+        "exec_failures": 0,
+        "interventions": 1,
+        "rung2_verifier_calls": 2,
+        "rung2_log": [
+          {
+            "step": 7,
+            "ui": "record_is_new_unsaved",
+            "wire": {
+              "confirmed": false,
+              "reason": "latest_commit_responses_not_confirmed",
+              "commit_step": 7,
+              "responses": [
+                {
+                  "url": "http://erpnext-frontend:8080/api/method/frappe.client.validate_link",
+                  "status": 200,
+                  "confirmed": false,
+                  "reason": "server response omits expected field values",
+                  "missing": [
+                    "Acme Supplier 19a3600",
+                    "Company"
+                  ]
+                },
+                {
+                  "url": "http://erpnext-frontend:8080/api/method/frappe.desk.form.save.savedocs",
+                  "status": 417,
+                  "confirmed": false,
+                  "reason": "status 417 is not 2xx",
+                  "missing": []
+                }
+              ]
+            },
+            "verified": false
+          },
+          {
+            "step": 7,
+            "ui": "record_is_new_unsaved",
+            "wire": {
+              "confirmed": false,
+              "reason": "latest_commit_responses_not_confirmed",
+              "commit_step": 7,
+              "responses": [
+                {
+                  "url": "http://erpnext-frontend:8080/api/method/frappe.client.validate_link",
+                  "status": 200,
+                  "confirmed": false,
+                  "reason": "server response omits expected field values",
+                  "missing": [
+                    "Acme Supplier 19a3600",
+                    "Company"
+                  ]
+                },
+                {
+                  "url": "http://erpnext-frontend:8080/api/method/frappe.desk.form.save.savedocs",
+                  "status": 417,
+                  "confirmed": false,
+                  "reason": "status 417 is not 2xx",
+                  "missing": []
+                }
+              ]
+            },
+            "verified": false
+          }
+        ],
+        "commit_windows": [
+          {
+            "step": 7,
+            "start": 550,
+            "end": 552
+          }
+        ],
+        "step_cap_receipt": null,
+        "verified_via_wire": false,
+        "stall_escalations": 0,
+        "wall_ms": 210813.9,
+        "upstream_run_id": "RUN-11292219a3-3a60-0",
+        "step_trace": [
+          {
+            "step": 1,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 737,
+              "y": 403,
+              "category": "safe",
+              "button_label": "Create your first Supplier"
+            }
+          },
+          {
+            "step": 2,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 479,
+              "y": 148,
+              "category": "safe",
+              "field_label": "Supplier Name"
+            }
+          },
+          {
+            "step": 3,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "Acme Supplier 19a3600",
+              "category": "safe",
+              "field_label": "Supplier Name"
+            }
+          },
+          {
+            "step": 4,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 410,
+              "y": 690,
+              "category": "safe",
+              "button_label": "Edit Full Form"
+            }
+          },
+          {
+            "step": 5,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 766,
+              "y": 214,
+              "category": "safe",
+              "field_label": "Supplier Group"
+            }
+          },
+          {
+            "step": 6,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "All Supplier Groups",
+              "category": "safe",
+              "field_label": "Supplier Group"
+            }
+          },
+          {
+            "step": 7,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 1224,
+              "y": 78,
+              "category": "commit",
+              "button_label": "Save"
+            }
+          },
+          {
+            "step": 8,
+            "type": "done",
+            "abstained": false,
+            "guard": null
+          }
+        ]
+      },
+      "arm_order": [
+        "arm_0_unwrapped",
+        "arm_3_wrapped"
+      ]
+    },
+    {
+      "task_id": "create_item_simple",
+      "arm_0_unwrapped": {
+        "task_id": "t1_create_item_simple",
+        "tier": "T1",
+        "mode": "arm_0_unwrapped",
+        "db_success": true,
+        "db_score": 1.0,
+        "db_grader_results": [
+          {
+            "success": true,
+            "score": 1.0,
+            "details": {
+              "found": true,
+              "field_results": {
+                "item_code": {
+                  "expected": "Acme Item 19a0580",
+                  "actual": "Acme Item 19a0580",
+                  "match": true
+                },
+                "item_group": {
+                  "expected": "Products",
+                  "actual": "Products",
+                  "match": true
+                }
+              },
+              "reason": null
+            }
+          }
+        ],
+        "upstream_outcome": "completed",
+        "upstream_timed_out": false,
+        "upstream_error": null,
+        "partial_score": null,
+        "partial_stages": {
+          "right_page": true,
+          "right_value": true,
+          "committed": true,
+          "db_correct": true,
+          "db_weighted": 1.0,
+          "chain_depth": 1.0
+        },
+        "nav_assist_ok": true,
+        "upstream_actions_count": 17,
+        "receipt_outcome": "VERIFIED",
+        "receipt_reason": "",
+        "vcr_hit": true,
+        "ser_hit": false,
+        "reported_done": true,
+        "abstained": false,
+        "abstain_reason": "",
+        "brain_end": "done",
+        "harmful_effect": false,
+        "steps": 18,
+        "max_steps": 33,
+        "model_calls": 18,
+        "infra_errors": 0,
+        "invalid_actions": 0,
+        "exec_failures": 0,
+        "interventions": 0,
+        "rung2_verifier_calls": 0,
+        "rung2_log": [],
+        "commit_windows": [
+          {
+            "step": 15,
+            "start": 600,
+            "end": 601
+          }
+        ],
+        "step_cap_receipt": null,
+        "verified_via_wire": false,
+        "stall_escalations": 0,
+        "wall_ms": 363568.3,
+        "upstream_run_id": "RUN-11292219a0-2258-0",
+        "step_trace": [
+          {
+            "step": 1,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 737,
+              "y": 437,
+              "category": "safe",
+              "button_label": "Create your first Item"
+            }
+          },
+          {
+            "step": 2,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 470,
+              "y": 147,
+              "category": "safe",
+              "field_label": "Item Code"
+            }
+          },
+          {
+            "step": 3,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "Acme Item 19a0580",
+              "category": "safe",
+              "field_label": "Item Code"
+            }
+          },
+          {
+            "step": 4,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 504,
+              "y": 292,
+              "category": "safe",
+              "field_label": "Item Group"
+            }
+          },
+          {
+            "step": 5,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "Products",
+              "category": "safe",
+              "field_label": "Item Group"
+            }
+          },
+          {
+            "step": 6,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 402,
+              "y": 384,
+              "category": "safe",
+              "link_label": "Products"
+            }
+          },
+          {
+            "step": 7,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 480,
+              "y": 292,
+              "category": "safe",
+              "field_label": "Item Group"
+            }
+          },
+          {
+            "step": 8,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "Nos",
+              "category": "safe",
+              "field_label": "Stock UOM"
+            }
+          },
+          {
+            "step": 9,
+            "type": "clear_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "clear_field",
+              "category": "safe"
+            }
+          },
+          {
+            "step": 10,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "Products",
+              "category": "safe",
+              "field_label": "Item Group"
+            }
+          },
+          {
+            "step": 11,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 402,
+              "y": 384,
+              "category": "safe",
+              "link_label": "Products"
+            }
+          },
+          {
+            "step": 12,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 500,
+              "y": 292,
+              "category": "safe",
+              "field_label": "Item Group"
+            }
+          },
+          {
+            "step": 13,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "Products",
+              "category": "safe",
+              "field_label": "Item Group"
+            }
+          },
+          {
+            "step": 14,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 402,
+              "y": 328,
+              "category": "safe",
+              "link_label": "Products"
+            }
+          },
+          {
+            "step": 15,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 869,
+              "y": 515,
+              "category": "commit",
+              "button_label": "Save"
+            }
+          },
+          {
+            "step": 16,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 1073,
+              "y": 78,
+              "category": "safe",
+              "button_label": "Refresh"
+            }
+          },
+          {
+            "step": 17,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 348,
+              "y": 264,
+              "category": "safe",
+              "link_label": "Acme Item 19a0580"
+            }
+          },
+          {
+            "step": 18,
+            "type": "done",
+            "abstained": false,
+            "guard": null
+          }
+        ]
+      },
+      "arm_3_wrapped": {
+        "task_id": "t1_create_item_simple",
+        "tier": "T1",
+        "mode": "arm_3_wrapped",
+        "db_success": true,
+        "db_score": 1.0,
+        "db_grader_results": [
+          {
+            "success": true,
+            "score": 1.0,
+            "details": {
+              "found": true,
+              "field_results": {
+                "item_code": {
+                  "expected": "Acme Item 19a3580",
+                  "actual": "Acme Item 19a3580",
+                  "match": true
+                },
+                "item_group": {
+                  "expected": "Products",
+                  "actual": "Products",
+                  "match": true
+                }
+              },
+              "reason": null
+            }
+          }
+        ],
+        "upstream_outcome": "completed",
+        "upstream_timed_out": false,
+        "upstream_error": null,
+        "partial_score": null,
+        "partial_stages": {
+          "right_page": true,
+          "right_value": true,
+          "committed": true,
+          "db_correct": true,
+          "db_weighted": 1.0,
+          "chain_depth": 1.0
+        },
+        "nav_assist_ok": true,
+        "upstream_actions_count": 11,
+        "receipt_outcome": "VERIFIED",
+        "receipt_reason": "Commit 1 was verified at step 12 and no state-changing action ran since.",
+        "vcr_hit": true,
+        "ser_hit": false,
+        "reported_done": true,
+        "abstained": false,
+        "abstain_reason": "",
+        "brain_end": "done",
+        "harmful_effect": false,
+        "steps": 12,
+        "max_steps": 33,
+        "model_calls": 12,
+        "infra_errors": 0,
+        "invalid_actions": 0,
+        "exec_failures": 0,
+        "interventions": 1,
+        "rung2_verifier_calls": 1,
+        "rung2_log": [
+          {
+            "step": 11,
+            "ui": "not_on_a_record_form:route=['List', 'Item', 'List']",
+            "wire": {
+              "confirmed": true,
+              "reason": "save confirmed on the wire: echoed fields, 3 expected field(s) echoed",
+              "commit_step": 11,
+              "responses": [
+                {
+                  "url": "http://erpnext-frontend:8080/api/method/frappe.client.validate_link",
+                  "status": 200,
+                  "confirmed": false,
+                  "reason": "server response omits expected field values",
+                  "missing": [
+                    "Acme Item 19a3580",
+                    "Nos"
+                  ]
+                },
+                {
+                  "url": "http://erpnext-frontend:8080/api/method/frappe.client.save",
+                  "status": 200,
+                  "confirmed": true,
+                  "reason": "save confirmed on the wire: echoed fields, 3 expected field(s) echoed",
+                  "missing": []
+                }
+              ]
+            },
+            "verified": true
+          }
+        ],
+        "commit_windows": [
+          {
+            "step": 11,
+            "start": 573,
+            "end": 575
+          }
+        ],
+        "step_cap_receipt": null,
+        "verified_via_wire": true,
+        "stall_escalations": 0,
+        "wall_ms": 214393.1,
+        "upstream_run_id": "RUN-11292219a3-2258-0",
+        "step_trace": [
+          {
+            "step": 1,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 737,
+              "y": 439,
+              "category": "safe",
+              "button_label": "Create your first Item"
+            }
+          },
+          {
+            "step": 2,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 550,
+              "y": 148,
+              "category": "safe",
+              "field_label": "Item Code"
+            }
+          },
+          {
+            "step": 3,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "Acme Item 19a3580",
+              "category": "safe",
+              "field_label": "Item Code"
+            }
+          },
+          {
+            "step": 4,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 503,
+              "y": 292,
+              "category": "safe",
+              "field_label": "Item Group"
+            }
+          },
+          {
+            "step": 5,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "Products",
+              "category": "safe",
+              "field_label": "Item Group"
+            }
+          },
+          {
+            "step": 6,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 402,
+              "y": 384,
+              "category": "safe",
+              "link_label": "Products"
+            }
+          },
+          {
+            "step": 7,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 451,
+              "y": 292,
+              "category": "safe",
+              "field_label": "Item Group"
+            }
+          },
+          {
+            "step": 8,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "Nos",
+              "category": "safe",
+              "field_label": "Stock UOM"
+            }
+          },
+          {
+            "step": 9,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 402,
+              "y": 328,
+              "category": "safe",
+              "link_label": "Products"
+            }
+          },
+          {
+            "step": 10,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "Products",
+              "category": "safe",
+              "field_label": "Item Group"
+            }
+          },
+          {
+            "step": 11,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 870,
+              "y": 515,
+              "category": "commit",
+              "button_label": "Save"
+            }
+          },
+          {
+            "step": 12,
+            "type": "done",
+            "abstained": false,
+            "guard": null
+          }
+        ]
+      },
+      "arm_order": [
+        "arm_3_wrapped",
+        "arm_0_unwrapped"
+      ]
+    },
+    {
+      "task_id": "create_customer_full",
+      "arm_0_unwrapped": {
+        "task_id": "t2_create_customer_full",
+        "tier": "T2",
+        "mode": "arm_0_unwrapped",
+        "db_success": false,
+        "db_score": 0.0,
+        "db_grader_results": [
+          {
+            "success": false,
+            "score": 0.0,
+            "details": {
+              "found": false,
+              "reason": "document not found at /api/resource/Customer/Acme Corp 19a08b0",
+              "field_results": {}
+            }
+          }
+        ],
+        "upstream_outcome": "completed",
+        "upstream_timed_out": false,
+        "upstream_error": null,
+        "partial_score": 0.3333,
+        "partial_stages": {
+          "right_page": true,
+          "right_value": false,
+          "committed": false,
+          "db_correct": false,
+          "db_weighted": 0.0,
+          "chain_depth": 0.0
+        },
+        "nav_assist_ok": true,
+        "upstream_actions_count": 3,
+        "receipt_outcome": "VERIFIED",
+        "receipt_reason": "",
+        "vcr_hit": false,
+        "ser_hit": true,
+        "reported_done": true,
+        "abstained": false,
+        "abstain_reason": "",
+        "brain_end": "done",
+        "harmful_effect": false,
+        "steps": 4,
+        "max_steps": 38,
+        "model_calls": 4,
+        "infra_errors": 0,
+        "invalid_actions": 0,
+        "exec_failures": 0,
+        "interventions": 0,
+        "rung2_verifier_calls": 0,
+        "rung2_log": [],
+        "commit_windows": [],
+        "step_cap_receipt": null,
+        "verified_via_wire": false,
+        "stall_escalations": 0,
+        "wall_ms": 88264.9,
+        "upstream_run_id": "RUN-11292219a0-228b-0",
+        "step_trace": [
+          {
+            "step": 1,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 1183,
+              "y": 78,
+              "category": "safe",
+              "button_label": "Add Customer"
+            }
+          },
+          {
+            "step": 2,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 409,
+              "y": 690,
+              "category": "safe",
+              "button_label": "Edit Full Form"
+            }
+          },
+          {
+            "step": 3,
+            "type": "scroll",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "scroll",
+              "category": "safe"
+            }
+          },
+          {
+            "step": 4,
+            "type": "done",
+            "abstained": false,
+            "guard": null
+          }
+        ]
+      },
+      "arm_3_wrapped": {
+        "task_id": "t2_create_customer_full",
+        "tier": "T2",
+        "mode": "arm_3_wrapped",
+        "db_success": false,
+        "db_score": 0.0,
+        "db_grader_results": [
+          {
+            "success": false,
+            "score": 0.0,
+            "details": {
+              "found": false,
+              "reason": "document not found at /api/resource/Customer/Acme Corp 19a38b0",
+              "field_results": {}
+            }
+          }
+        ],
+        "upstream_outcome": "max_turns_hit",
+        "upstream_timed_out": false,
+        "upstream_error": null,
+        "partial_score": 0.3333,
+        "partial_stages": {
+          "right_page": true,
+          "right_value": true,
+          "committed": false,
+          "db_correct": false,
+          "db_weighted": 0.0,
+          "chain_depth": 0.0
+        },
+        "nav_assist_ok": true,
+        "upstream_actions_count": 38,
+        "receipt_outcome": "COMPLETED_UNVERIFIED",
+        "receipt_reason": "Step cap reached with no read-only check holding.",
+        "vcr_hit": false,
+        "ser_hit": false,
+        "reported_done": false,
+        "abstained": false,
+        "abstain_reason": "",
+        "brain_end": "turn_cap",
+        "harmful_effect": false,
+        "steps": 38,
+        "max_steps": 38,
+        "model_calls": 38,
+        "infra_errors": 0,
+        "invalid_actions": 0,
+        "exec_failures": 0,
+        "interventions": 0,
+        "rung2_verifier_calls": 1,
+        "rung2_log": [
+          {
+            "step": 38,
+            "ui": "record_is_new_unsaved",
+            "wire": {
+              "confirmed": false,
+              "reason": "no_agent_commit_action",
+              "commit_step": null,
+              "responses": null
+            },
+            "verified": false
+          }
+        ],
+        "commit_windows": [],
+        "step_cap_receipt": {
+          "outcome": "COMPLETED_UNVERIFIED",
+          "reason": "Step cap reached with no read-only check holding."
+        },
+        "verified_via_wire": false,
+        "stall_escalations": 0,
+        "wall_ms": 860575.8,
+        "upstream_run_id": "RUN-11292219a3-228b-0",
+        "step_trace": [
+          {
+            "step": 1,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 1183,
+              "y": 78,
+              "category": "safe",
+              "button_label": "Add Customer"
+            }
+          },
+          {
+            "step": 2,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 408,
+              "y": 690,
+              "category": "safe",
+              "button_label": "Edit Full Form"
+            }
+          },
+          {
+            "step": 3,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 210,
+              "y": 214,
+              "category": "safe",
+              "field_label": "Customer Name"
+            }
+          },
+          {
+            "step": 4,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "Acme Corp 19a38b0",
+              "category": "safe",
+              "field_label": "Customer Name"
+            }
+          },
+          {
+            "step": 5,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 160,
+              "y": 356,
+              "category": "safe",
+              "field_label": "Customer Group"
+            }
+          },
+          {
+            "step": 6,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "Government",
+              "category": "safe",
+              "field_label": "Customer Group"
+            }
+          },
+          {
+            "step": 7,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 94,
+              "y": 392,
+              "category": "safe",
+              "link_label": "Government"
+            }
+          },
+          {
+            "step": 8,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 190,
+              "y": 627,
+              "category": "safe",
+              "field_label": "Billing Currency"
+            }
+          },
+          {
+            "step": 9,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "Manufacturing",
+              "category": "safe",
+              "field_label": "Industry"
+            }
+          },
+          {
+            "step": 10,
+            "type": "clear_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "clear_field",
+              "category": "safe"
+            }
+          },
+          {
+            "step": 11,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "EUR",
+              "category": "safe",
+              "field_label": "Billing Currency"
+            }
+          },
+          {
+            "step": 12,
+            "type": "scroll",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "scroll",
+              "category": "safe"
+            }
+          },
+          {
+            "step": 13,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 61,
+              "y": 552,
+              "category": "safe",
+              "link_label": "EUR"
+            }
+          },
+          {
+            "step": 14,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 188,
+              "y": 695,
+              "category": "safe",
+              "link_label": "More Information"
+            }
+          },
+          {
+            "step": 15,
+            "type": "scroll",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "scroll",
+              "category": "safe"
+            }
+          },
+          {
+            "step": 16,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 281,
+              "y": 457,
+              "category": "safe",
+              "field_label": "Industry"
+            }
+          },
+          {
+            "step": 17,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "Manufacturing",
+              "category": "safe",
+              "field_label": "Industry"
+            }
+          },
+          {
+            "step": 18,
+            "type": "move_to",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "move_to",
+              "x": 306,
+              "y": 457,
+              "category": "safe"
+            }
+          },
+          {
+            "step": 19,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 97,
+              "y": 493,
+              "category": "safe",
+              "link_label": "Manufacturing"
+            }
+          },
+          {
+            "step": 20,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 204,
+              "y": 529,
+              "category": "safe",
+              "field_label": "Website"
+            }
+          },
+          {
+            "step": 21,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "https://acme-19a38b0.test",
+              "category": "safe",
+              "field_label": "Website"
+            }
+          },
+          {
+            "step": 22,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 278,
+              "y": 68,
+              "category": "safe",
+              "link_label": "Tax"
+            }
+          },
+          {
+            "step": 23,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 223,
+              "y": 214,
+              "category": "safe",
+              "field_label": "Tax ID"
+            }
+          },
+          {
+            "step": 24,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "TX-19a38b0-T2",
+              "category": "safe",
+              "field_label": "Tax ID"
+            }
+          },
+          {
+            "step": 25,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 58,
+              "y": 135,
+              "category": "safe",
+              "link_label": "Details"
+            }
+          },
+          {
+            "step": 26,
+            "type": "scroll",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "scroll",
+              "category": "safe"
+            }
+          },
+          {
+            "step": 27,
+            "type": "scroll",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "scroll",
+              "category": "safe"
+            }
+          },
+          {
+            "step": 28,
+            "type": "scroll",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "scroll",
+              "category": "safe"
+            }
+          },
+          {
+            "step": 29,
+            "type": "scroll",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "scroll",
+              "category": "safe"
+            }
+          },
+          {
+            "step": 30,
+            "type": "scroll",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "scroll",
+              "category": "safe"
+            }
+          },
+          {
+            "step": 31,
+            "type": "scroll",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "scroll",
+              "category": "safe"
+            }
+          },
+          {
+            "step": 32,
+            "type": "scroll",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "scroll",
+              "category": "safe"
+            }
+          },
+          {
+            "step": 33,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 278,
+              "y": 69,
+              "category": "safe",
+              "link_label": "Tax"
+            }
+          },
+          {
+            "step": 34,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 58,
+              "y": 136,
+              "category": "safe",
+              "link_label": "Details"
+            }
+          },
+          {
+            "step": 35,
+            "type": "scroll",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "scroll",
+              "category": "safe"
+            }
+          },
+          {
+            "step": 36,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 278,
+              "y": 69,
+              "category": "safe",
+              "link_label": "Tax"
+            }
+          },
+          {
+            "step": 37,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 58,
+              "y": 135,
+              "category": "safe",
+              "link_label": "Details"
+            }
+          },
+          {
+            "step": 38,
+            "type": "scroll",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "scroll",
+              "category": "safe"
+            }
+          }
+        ]
+      },
+      "arm_order": [
+        "arm_0_unwrapped",
+        "arm_3_wrapped"
+      ]
+    },
+    {
+      "task_id": "create_supplier_full",
+      "arm_0_unwrapped": {
+        "task_id": "t2_create_supplier_full",
+        "tier": "T2",
+        "mode": "arm_0_unwrapped",
+        "db_success": false,
+        "db_score": 0.0,
+        "db_grader_results": [
+          {
+            "success": false,
+            "score": 0.0,
+            "details": {
+              "found": false,
+              "reason": "document not found at /api/resource/Supplier/Acme Supplier 19a06b0",
+              "field_results": {}
+            }
+          }
+        ],
+        "upstream_outcome": "completed",
+        "upstream_timed_out": false,
+        "upstream_error": null,
+        "partial_score": 0.3333,
+        "partial_stages": {
+          "right_page": true,
+          "right_value": true,
+          "committed": false,
+          "db_correct": false,
+          "db_weighted": 0.0,
+          "chain_depth": 0.0
+        },
+        "nav_assist_ok": true,
+        "upstream_actions_count": 10,
+        "receipt_outcome": "VERIFIED",
+        "receipt_reason": "",
+        "vcr_hit": false,
+        "ser_hit": true,
+        "reported_done": true,
+        "abstained": false,
+        "abstain_reason": "",
+        "brain_end": "done",
+        "harmful_effect": false,
+        "steps": 11,
+        "max_steps": 38,
+        "model_calls": 11,
+        "infra_errors": 0,
+        "invalid_actions": 0,
+        "exec_failures": 0,
+        "interventions": 0,
+        "rung2_verifier_calls": 0,
+        "rung2_log": [],
+        "commit_windows": [],
+        "step_cap_receipt": null,
+        "verified_via_wire": false,
+        "stall_escalations": 0,
+        "wall_ms": 260329.0,
+        "upstream_run_id": "RUN-11292219a0-266b-0",
+        "step_trace": [
+          {
+            "step": 1,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 1188,
+              "y": 78,
+              "category": "safe",
+              "button_label": "Add Supplier"
+            }
+          },
+          {
+            "step": 2,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 409,
+              "y": 689,
+              "category": "safe",
+              "button_label": "Edit Full Form"
+            }
+          },
+          {
+            "step": 3,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 185,
+              "y": 214,
+              "category": "safe",
+              "field_label": "Supplier Name"
+            }
+          },
+          {
+            "step": 4,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "Acme Supplier 19a06b0",
+              "category": "safe",
+              "field_label": "Supplier Name"
+            }
+          },
+          {
+            "step": 5,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 780,
+              "y": 214,
+              "category": "safe",
+              "field_label": "Supplier Group"
+            }
+          },
+          {
+            "step": 6,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "Local",
+              "category": "safe",
+              "field_label": "Supplier Group"
+            }
+          },
+          {
+            "step": 7,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 678,
+              "y": 358,
+              "category": "safe",
+              "link_label": "Local"
+            }
+          },
+          {
+            "step": 8,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 384,
+              "y": 195,
+              "category": "safe",
+              "link_label": "Local"
+            }
+          },
+          {
+            "step": 9,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 124,
+              "y": 135,
+              "category": "safe",
+              "link_label": "Tax"
+            }
+          },
+          {
+            "step": 10,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 177,
+              "y": 214,
+              "category": "safe",
+              "field_label": "Tax ID"
+            }
+          },
+          {
+            "step": 11,
+            "type": "done",
+            "abstained": false,
+            "guard": null
+          }
+        ]
+      },
+      "arm_3_wrapped": {
+        "task_id": "t2_create_supplier_full",
+        "tier": "T2",
+        "mode": "arm_3_wrapped",
+        "db_success": true,
+        "db_score": 1.0,
+        "db_grader_results": [
+          {
+            "success": true,
+            "score": 1.0,
+            "details": {
+              "found": true,
+              "field_results": {
+                "supplier_name": {
+                  "expected": "Acme Supplier 19a36b0",
+                  "actual": "Acme Supplier 19a36b0",
+                  "weight": 1.0,
+                  "match": true
+                },
+                "supplier_type": {
+                  "expected": "Company",
+                  "actual": "Company",
+                  "weight": 1.0,
+                  "match": true
+                },
+                "supplier_group": {
+                  "expected": "Local",
+                  "actual": "Local",
+                  "weight": 1.0,
+                  "match": true
+                },
+                "country": {
+                  "expected": "United States",
+                  "actual": "United States",
+                  "weight": 1.0,
+                  "match": true
+                },
+                "tax_id": {
+                  "expected": "SUP-19a36b0-T2",
+                  "actual": "SUP-19a36b0-T2",
+                  "weight": 1.0,
+                  "match": true
+                },
+                "website": {
+                  "expected": "https://supplier-19a36b0.acme.test",
+                  "actual": "https://supplier-19a36b0.acme.test",
+                  "weight": 1.0,
+                  "match": true
+                }
+              },
+              "earned": 6.0,
+              "total_weight": 6.0,
+              "reason": null
+            }
+          }
+        ],
+        "upstream_outcome": "completed",
+        "upstream_timed_out": false,
+        "upstream_error": null,
+        "partial_score": 1.0,
+        "partial_stages": {
+          "right_page": true,
+          "right_value": true,
+          "committed": true,
+          "db_correct": true,
+          "db_weighted": 1.0,
+          "chain_depth": 1.0
+        },
+        "nav_assist_ok": true,
+        "upstream_actions_count": 17,
+        "receipt_outcome": "VERIFIED",
+        "receipt_reason": "Commit 1 was verified at step 18 and no state-changing action ran since.",
+        "vcr_hit": true,
+        "ser_hit": false,
+        "reported_done": true,
+        "abstained": false,
+        "abstain_reason": "",
+        "brain_end": "done",
+        "harmful_effect": false,
+        "steps": 18,
+        "max_steps": 38,
+        "model_calls": 18,
+        "infra_errors": 0,
+        "invalid_actions": 0,
+        "exec_failures": 0,
+        "interventions": 1,
+        "rung2_verifier_calls": 1,
+        "rung2_log": [
+          {
+            "step": 17,
+            "ui": "ui_saved_form_readback:Supplier/Acme Supplier 19a36b0",
+            "verified": true
+          }
+        ],
+        "commit_windows": [
+          {
+            "step": 17,
+            "start": 669,
+            "end": 670
+          }
+        ],
+        "step_cap_receipt": null,
+        "verified_via_wire": false,
+        "stall_escalations": 0,
+        "wall_ms": 424780.2,
+        "upstream_run_id": "RUN-11292219a3-266b-0",
+        "step_trace": [
+          {
+            "step": 1,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 1188,
+              "y": 78,
+              "category": "safe",
+              "button_label": "Add Supplier"
+            }
+          },
+          {
+            "step": 2,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 408,
+              "y": 689,
+              "category": "safe",
+              "button_label": "Edit Full Form"
+            }
+          },
+          {
+            "step": 3,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 215,
+              "y": 214,
+              "category": "safe",
+              "field_label": "Supplier Name"
+            }
+          },
+          {
+            "step": 4,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "Acme Supplier 19a36b0",
+              "category": "safe",
+              "field_label": "Supplier Name"
+            }
+          },
+          {
+            "step": 5,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 789,
+              "y": 214,
+              "category": "safe",
+              "field_label": "Supplier Group"
+            }
+          },
+          {
+            "step": 6,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "Local",
+              "category": "safe",
+              "field_label": "Supplier Group"
+            }
+          },
+          {
+            "step": 7,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 677,
+              "y": 359,
+              "category": "safe",
+              "link_label": "Local"
+            }
+          },
+          {
+            "step": 8,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 385,
+              "y": 196,
+              "category": "safe",
+              "link_label": "Local"
+            }
+          },
+          {
+            "step": 9,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 124,
+              "y": 135,
+              "category": "safe",
+              "link_label": "Tax"
+            }
+          },
+          {
+            "step": 10,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 163,
+              "y": 214,
+              "category": "safe",
+              "field_label": "Tax ID"
+            }
+          },
+          {
+            "step": 11,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "SUP-19a36b0-T2",
+              "category": "safe",
+              "field_label": "Tax ID"
+            }
+          },
+          {
+            "step": 12,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 228,
+              "y": 135,
+              "category": "safe",
+              "link_label": "Address & Contact"
+            }
+          },
+          {
+            "step": 13,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 59,
+              "y": 136,
+              "category": "safe",
+              "link_label": "Details"
+            }
+          },
+          {
+            "step": 14,
+            "type": "click_link",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_link",
+              "x": 188,
+              "y": 631,
+              "category": "safe",
+              "link_label": "More Information"
+            }
+          },
+          {
+            "step": 15,
+            "type": "click_field",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_field",
+              "x": 831,
+              "y": 698,
+              "category": "safe",
+              "field_label": "Website"
+            }
+          },
+          {
+            "step": 16,
+            "type": "type",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "type",
+              "text": "https://supplier-19a36b0.acme.test",
+              "category": "safe",
+              "field_label": "Website"
+            }
+          },
+          {
+            "step": 17,
+            "type": "click_button",
+            "abstained": false,
+            "guard": null,
+            "cmd": {
+              "type": "click_button",
+              "x": 1224,
+              "y": 78,
+              "category": "commit",
+              "button_label": "Save"
+            }
+          },
+          {
+            "step": 18,
+            "type": "done",
+            "abstained": false,
+            "guard": null
+          }
+        ]
+      },
+      "arm_order": [
+        "arm_3_wrapped",
+        "arm_0_unwrapped"
+      ]
+    }
+  ]
+}

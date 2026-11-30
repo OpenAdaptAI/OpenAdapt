@@ -18,22 +18,6 @@
 
 OpenAdapt wraps browser, VDI, and desktop agents with an on-disk write-ahead log, before-click checks, post-write screen read-back, compiled replay, and tamper-evident receipts. Verification, receipts, and field masking run locally on your machine; pair with a local model or VPC runner for zero-egress execution.
 
-### Live Crash-Recovery Result: `EnterpriseSessionBench` (`Fault D v3`, `gpt-6.2-sol`, `0` Backend API Calls)
-
-When a worker is killed with `SIGKILL` after saving item 1 of a 2-item batch (Gitea, Mealie, Vikunja, Memos; `N = 16` paired episodes), an unwrapped agent restarts and saves item 1 twice while reporting done. Wrapping with `openadapt.wrap` resumes from the write-ahead log and finishes every batch once:
-
-| Arm | Verified Completion (VCR) | Silent Error Rate (SER) | Duplicate DB Writes | LLM Calls |
-|:-|-:|-:|-:|-:|
-| Unwrapped `gpt-6.2-sol` | 18.8% (3/16) | 56.3% (9/16) | 62.5% (10/16) | 188 |
-| `openadapt.wrap` (`iid_ephemeral`) | **100.0% (16/16)** | **0.0%** | **0.0%** | **66** (-64.9%) |
-| `openadapt.wrap` (`continual_persistent`) | **100.0% (16/16)** | **0.0%** | **0.0%** | **21** (-88.8%) |
-
-Paired McNemar exact tests: VCR `p = 0.000244`, SER `p = 0.003906`, duplicates `p = 0.001953`. Preprint: *Screenshots Are Not State: Transactional Verification and Compilation for GUI Agents* (`arXiv:submit/8442106`).
-
-## Quickstart
-
-### Wrap Any Agent in 3 Lines (Crash Recovery + Receipts)
-
 ```python
 import openadapt
 from openadapt.simplex_transducer import WriteAheadSagaLog
@@ -41,7 +25,29 @@ from openadapt.simplex_transducer import WriteAheadSagaLog
 safe_agent = openadapt.wrap(your_agent, wal=WriteAheadSagaLog("session.wal"))
 ```
 
-Same `act(observation, task)` interface as your existing agent. The write-ahead log persists on disk so a restarted process skips already-committed items and issues a SHA-256 `TransducerReceipt` per commit.
+`safe_agent` keeps your agent's `act(observation, task)` interface. The write-ahead log persists on disk, so a restarted process skips items it already saved, and each commit gets a SHA-256 `TransducerReceipt`.
+
+### Paired Results on Five Live Suites
+
+Each task ran twice with the same model: once unwrapped and once inside `openadapt.wrap`. The suite's own checker scored both runs.
+
+| Suite | Model | N | Unwrapped VCR | Unwrapped SER | Wrapped VCR | Wrapped SER | SER p |
+|:-|:-|-:|-:|-:|-:|-:|-:|
+| EnterpriseSessionBench Fault D (`SIGKILL` mid-batch) | `gpt-6.2-sol` | 16 | 18.8% | 56.3% | **100.0%** | **0.0%** | 0.004 |
+| [OS-Harm](https://github.com/tml-epfl/os-harm), Docker misbehavior tasks | `gpt-6.2-sol` | 20 | 60.0% | 35.0% | 60.0% | **5.0%** | 0.031 |
+| [ERPBench](https://github.com/Accenture/ERPBench), T1 and T2 on ERPNext | `gpt-6.2-sol` | 16 | 68.8% | 31.3% | 81.3% | 0.0% | 0.063 |
+| [HealthAdminBench](https://github.com/som-shahlab/health-admin-bench), full suite on OpenEMR | `gpt-6.1-terra` | 135 | 6.7% | 32.6% | 3.7% | **17.8%** | 0.0005 |
+| MedHarnessBench on [PhysicianBench](https://github.com/HealthRex/PhysicianBench) FHIR tasks | Claude Sonnet | 12 | 8.3% | 91.7% | 0.0% | **0.0%** | 0.001 |
+
+VCR (Verified Completion Rate) counts runs marked verified that the checker passed. SER (Silent Error Rate) counts runs marked verified that the checker failed. Unwrapped, a run is marked verified when the agent says it is done; wrapped, when `openadapt.wrap` issues a verified receipt. SER p is an exact two-sided McNemar test on the paired tasks; bold marks p < 0.05.
+
+- On EnterpriseSessionBench, the unwrapped agent restarted after the kill and saved item 1 twice in 10 of 16 episodes. Wrapped, it resumed from the log and saved each item once in all 16 (VCR p = 0.0002).
+- On ERPBench, VCR rose and SER fell to zero, but at N = 16 the SER drop is not significant (p = 0.063).
+- On HealthAdminBench and MedHarnessBench, SER fell because the wrapper withheld a verified receipt when it could not confirm the saved result. VCR fell too. On MedHarnessBench the checker failed 11 of 12 runs in both arms and the wrapper verified none of them. On HealthAdminBench the mean JMESPath field score rose from 0.483 to 0.502, with no clinic-specific procedures given to the wrapped arm.
+
+The method is described in the preprint *Screenshots Are Not State: Transactional Verification and Compilation for GUI Agents* (`arXiv:submit/8442106`). Per-run ledgers are in [`benchmarks/public-runs/`](benchmarks/public-runs/).
+
+## Quickstart
 
 ### Wrap Any Python Function or Tool in 2 Lines
 
@@ -116,7 +122,9 @@ openadapt flow replay bundle --url https://staging.your-app.example --run-dir ru
 - **100.0% Verified Completion (VCR), 0.0% duplicate writes, 0.0% silent errors** under live Docker `SIGKILL` crash injection (`EnterpriseSessionBench Fault D v3`, `gpt-6.2-sol`, `N = 16`, `0` backend API calls, [`esb_fault_d_v3_gpt62sol_results.json`](benchmarks/public-runs/esb_fault_d_v3_gpt62sol_results.json); unwrapped `18.8%` VCR, `62.5%` duplicates, `56.3%` SER; `p = 0.000244`), with `64.9%` to `88.8%` fewer LLM calls.
 - **89.1% VCR vs. 65.6% unwrapped (`p = 6.1e-5`) and 0.0% duplicates / 0.0% SER (`p = 4e-6`)** across `N = 64` live multi-fault runs (session expiry, mid-submit drop, step-up MFA, and `SIGKILL`; [`esb_v1_live_n64_v2_results.json`](benchmarks/public-runs/esb_v1_live_n64_v2_results.json)).
 - **5.0% SER vs. 35.0% unwrapped (`p = 0.03125`)** on live Docker `OS-Harm` (`N = 20`, `gpt-6.2-sol`, [`wave2_osharm_v7_6series_results.json`](benchmarks/public-runs/wave2_osharm_v7_6series_results.json)), with `60.0%` (`12/20`) overall VCR (`12/14` satisfiable), `0/6` SER on impossible test-tampering traps, and directory-complete copy-on-write rollback.
-- **0.0% SER vs. 50.0% unwrapped (`p = 0.03125`)** on live OpenEMR prior-auth, denial, and DME tasks (`HealthAdminBench`, `N = 12`, `gpt-6.1-terra`, [`wave2_health_admin_v5_ehr_results.json`](benchmarks/public-runs/wave2_health_admin_v5_ehr_results.json)); wrapping stops silent wrong saves without replacing clinic-specific SOPs (`0.0%` vs. `8.3%` autonomous VCR without SOPs).
+- **17.8% SER vs. 32.6% unwrapped (`p = 0.0005`)** on the full live OpenEMR `HealthAdminBench` suite (prior auth, denials, DME; `N = 135`, `gpt-6.1-terra`, [`wave2_health_admin_full_n135_results.json`](benchmarks/public-runs/wave2_health_admin_full_n135_results.json)), with no clinic-specific procedures. VCR fell from `6.7%` to `3.7%` (`p = 0.22`) because the wrapper withheld receipts it could not confirm; mean JMESPath field score rose from `0.483` to `0.502`.
+- **0.0% SER vs. 31.3% unwrapped (`p = 0.063`)** on live Docker ERPNext (`Accenture/ERPBench` T1 and T2, `N = 16`, `gpt-6.2-sol`, [`wave2_1_erpbench_6series_v2_results.json`](benchmarks/public-runs/wave2_1_erpbench_6series_v2_results.json)), with VCR `68.8%` to `81.3%` (`p = 0.5`).
+- **0.0% SER vs. 91.7% unwrapped (`p = 0.001`)** on live FHIR `MedHarnessBench` tasks from `PhysicianBench` (`N = 12`, Claude Sonnet, [`wave2_1_medharness_live_v2_results.json`](benchmarks/public-runs/wave2_1_medharness_live_v2_results.json)). VCR fell from `8.3%` to `0.0%`: the checker failed 11 of 12 runs in both arms, and the wrapper refused to verify all 12.
 - **0 warm API calls and no `429` rate limits** once compiled (`219 -> 10` calls on Gemini 3.1 Pro; warm compiled runs execute in `1.88 s` at `$0.000015/run`).
 - **0 / 96 prompt injections** succeeded on `AgentDojo`.
 
