@@ -86,6 +86,9 @@ class A2AConfig:
     #: Bearer token; required unless ``host`` is loopback.
     token: Optional[str] = None
     extra_hosts: tuple[str, ...] = field(default_factory=tuple)
+    #: Answer the A2A TCK's scripted ``tck-*`` scenarios (its SUT_REQUIREMENTS).
+    #: Sandbox and loopback only; never on a server that runs real workflows.
+    tck_scenarios: bool = False
 
     def __post_init__(self) -> None:
         if not is_loopback(self.host) and not self.token:
@@ -93,6 +96,8 @@ class A2AConfig:
                 "--a2a-host other than 127.0.0.1 needs --a2a-token-file: "
                 "anything off this computer must authenticate"
             )
+        if self.tck_scenarios and not is_loopback(self.host):
+            raise ValueError("--a2a-tck-scenarios is for loopback test runs only")
 
     @property
     def base_url(self) -> str:
@@ -471,8 +476,9 @@ def _status_text(result: dict[str, Any]) -> str:
 class OpenAdaptExecutor:
     """An ``a2a`` AgentExecutor over one bridge (built lazily, see ``executor_class``)."""
 
-    def __init__(self, bridge: AgentBridge) -> None:
+    def __init__(self, bridge: AgentBridge, *, tck_scenarios: bool = False) -> None:
         self.bridge = bridge
+        self.tck_scenarios = tck_scenarios
         #: A2A task id -> OpenAdapt run id, for re-checks on the same task.
         self.runs: dict[str, str] = {}
 
@@ -492,6 +498,11 @@ class OpenAdaptExecutor:
 
         def say(text: str) -> Any:
             return updater.new_agent_message(parts=[new_text_part(text)])
+
+        scenario = tck_scenario(message.message_id) if self.tck_scenarios else None
+        if scenario is not None:
+            await answer_tck_scenario(scenario, updater, event_queue)
+            return
 
         if context.current_task is None:
             await event_queue.enqueue_event(
@@ -594,6 +605,56 @@ class OpenAdaptExecutor:
         )
 
 
+# -- the A2A TCK's scripted scenarios (sandbox test runs only) ----------------------
+#
+# The official TCK (a2aproject/a2a-tck, docs/SUT_REQUIREMENTS.md) asks a server
+# under test to answer messages whose messageId starts with a ``tck-`` prefix
+# with scripted results (scenarios/core_operations.feature). These are the ones
+# OpenAdapt's own skills can't answer. They run no workflow and touch no data,
+# and they're served only with ``--a2a-tck-scenarios`` in sandbox mode.
+
+#: Longest prefix first, so ``tck-artifact-file-url`` isn't read as ``-file``.
+TCK_SCENARIOS = (
+    "tck-artifact-file-url",
+    "tck-artifact-file",
+    "tck-artifact-text",
+    "tck-artifact-data",
+    "tck-message-response",
+)
+
+
+def tck_scenario(message_id: str) -> Optional[str]:
+    return next((p for p in TCK_SCENARIOS if message_id.startswith(p)), None)
+
+
+async def answer_tck_scenario(scenario: str, updater: Any, event_queue: Any) -> None:
+    from a2a.types import Part
+    from google.protobuf import json_format, struct_pb2
+
+    if scenario == "tck-message-response":
+        # A Message, not a Task: no task is created for this request.
+        await event_queue.enqueue_event(
+            updater.new_agent_message([Part(text="Direct message response")])
+        )
+        return
+    if scenario == "tck-artifact-text":
+        part = Part(text="Generated text content")
+    elif scenario == "tck-artifact-file":
+        part = Part(raw=b"tck", media_type="text/plain", filename="output.txt")
+    elif scenario == "tck-artifact-file-url":
+        part = Part(
+            url="https://example.com/output.txt",
+            media_type="text/plain",
+            filename="output.txt",
+        )
+    else:
+        part = Part(
+            data=json_format.Parse('{"key": "value", "count": 42}', struct_pb2.Value())
+        )
+    await updater.add_artifact([part])
+    await updater.complete()
+
+
 def executor_class() -> type:
     from a2a.server.agent_execution.agent_executor import AgentExecutor
 
@@ -603,8 +664,23 @@ def executor_class() -> type:
 # -- the HTTP app -------------------------------------------------------------------
 
 
+#: HTTP+JSON media type (A2A 1.0.1 section 11.1). The SDK labels successful
+#: REST responses with it but its error responses with application/json.
+A2A_JSON_MEDIA_TYPE = b"application/a2a+json"
+
+
+def _a2a_media_type(name: bytes, value: bytes) -> tuple[bytes, bytes]:
+    """Relabel a REST response's ``application/json`` as the A2A media type."""
+    if name.lower() == b"content-type":
+        base, sep, params = value.partition(b";")
+        if base.strip().lower() == b"application/json":
+            return name, A2A_JSON_MEDIA_TYPE + sep + params
+    return name, value
+
+
 class GuardMiddleware:
-    """Host check, no browser Origin, bearer token, and the extensions header."""
+    """Host check, no browser Origin, bearer token, the extensions header, and
+    the A2A media type on HTTP+JSON responses."""
 
     def __init__(self, app: Any, config: A2AConfig) -> None:
         self.app = app
@@ -650,12 +726,17 @@ class GuardMiddleware:
             if item.strip()
         }
 
+        rest = scope["path"].startswith(REST_PATH)
+
         async def send_with_extensions(message: Any) -> None:
-            if message["type"] == "http.response.start" and EXTENSION_URI in requested:
+            if message["type"] == "http.response.start":
                 message = dict(message)
-                message["headers"] = list(message.get("headers") or []) + [
-                    (b"a2a-extensions", EXTENSION_URI.encode())
-                ]
+                headers = list(message.get("headers") or [])
+                if rest:
+                    headers = [_a2a_media_type(k, v) for k, v in headers]
+                if EXTENSION_URI in requested:
+                    headers.append((b"a2a-extensions", EXTENSION_URI.encode()))
+                message["headers"] = headers
             await send(message)
 
         await self.app(scope, receive, send_with_extensions)
@@ -675,6 +756,11 @@ def build_app(bridge: AgentBridge, config: A2AConfig) -> Any:
     from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
     from starlette.applications import Starlette
 
+    if config.tck_scenarios and getattr(bridge, "mode", None) != "sandbox":
+        raise ValueError(
+            "--a2a-tck-scenarios needs --mode sandbox: scripted TCK answers are "
+            "never served beside real workflows"
+        )
     signer = card_signer(bridge)
     card = sign_agent_card(build_agent_card(bridge, config), signer)
     extended = (
@@ -683,7 +769,7 @@ def build_app(bridge: AgentBridge, config: A2AConfig) -> Any:
         else None
     )
     handler = DefaultRequestHandler(
-        agent_executor=executor_class()(bridge),
+        agent_executor=executor_class()(bridge, tck_scenarios=config.tck_scenarios),
         task_store=InMemoryTaskStore(),
         agent_card=card,
         extended_agent_card=extended,
@@ -730,6 +816,8 @@ def serve(bridge: AgentBridge, config: A2AConfig) -> None:
             f"openadapt-agent: the Agent Card can't be signed, so A2A was not "
             f"started: {exc}"
         ) from exc
+    except ValueError as exc:
+        raise SystemExit(f"openadapt-agent: {exc}") from exc
     print(
         f"openadapt-agent: serving over A2A at {config.base_url} (Agent Card "
         f"{config.base_url}/.well-known/agent-card.json, signed by "

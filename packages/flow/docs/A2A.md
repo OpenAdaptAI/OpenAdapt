@@ -112,6 +112,9 @@ serve them. `--authoring`, `--guard`, `--verify`, `--teach`,
   Off loopback, the public card lists only `verify_handoff`, and the
   workflows are in the authenticated extended card. Set `--a2a-public-url`
   to the address other agents use.
+- **The A2A media type.** HTTP+JSON responses, errors included, are
+  `application/a2a+json`, as specification 1.0.1 recommends. JSON-RPC and
+  the Agent Card are `application/json`.
 - **No browser requests.** A request with a browser `Origin` header, or a
   `Host` the server doesn't answer for, is refused. A web page can't reach
   the port, even through DNS rebinding.
@@ -137,8 +140,20 @@ signs the report. The tests cover:
 
 The same file covers the MCP tools.
 
-The official A2A TCK was run against the sandbox server. 110 automated checks
-passed and 11 failed. The Agent Card checks passed 9 of 11, with 0 failed and
-2 skipped. That run was before the card was signed; the TCK marks card
-signing for manual checking. For what failed and why, see
-[benchmark/a2a_tck](../benchmark/a2a_tck/README.md).
+The official A2A TCK was run against the sandbox server on 2026-11-30: 121
+automated checks passed, 0 failed and 142 were skipped (gRPC, push
+notifications, cancel and authentication scenarios the server doesn't offer).
+The TCK leaves card signing to manual checking. For the details and the
+earlier run, see [benchmark/a2a_tck](../benchmark/a2a_tck/README.md).
+
+### Running the TCK
+
+The TCK asks the server under test to answer messages whose `messageId`
+starts with `tck-` with scripted results. `--a2a-tck-scenarios` turns those
+answers on. They run no workflow and touch no data. The flag needs
+`--mode sandbox` and loopback, so a server that runs real workflows never
+serves them:
+
+```bash
+openadapt-agent serve --a2a --a2a-port 9999 --sandbox-engine simulated --a2a-tck-scenarios
+```

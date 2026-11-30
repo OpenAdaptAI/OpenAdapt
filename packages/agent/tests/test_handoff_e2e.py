@@ -648,3 +648,65 @@ def test_a2a_will_not_serve_an_unsigned_card_when_the_key_is_unavailable(bridge)
     bridge.handoffs = BrokenHandoffs()
     with pytest.raises(RuntimeError, match="key_unavailable"):
         a2a_server.build_app(bridge, a2a_server.A2AConfig(port=_free_port()))
+
+
+def test_a2a_rest_errors_use_the_a2a_media_type(a2a_url):
+    """TCK HTTP_JSON-SVC-001: HTTP+JSON errors are application/a2a+json (1.0.1)."""
+    missing = httpx.get(
+        a2a_url + "/a2a/rest/tasks/no-such-task", headers={"A2A-Version": "1.0"}
+    )
+    assert missing.status_code >= 400
+    assert missing.headers["content-type"].split(";")[0] == "application/a2a+json"
+    assert "error" in missing.json()
+    # JSON-RPC keeps application/json, and the card is plain JSON.
+    card = httpx.get(a2a_url + "/.well-known/agent-card.json")
+    assert card.headers["content-type"].split(";")[0] == "application/json"
+
+
+# -- the A2A TCK's scripted scenarios ---------------------------------------------
+
+
+def test_tck_scenarios_need_sandbox_and_loopback(bridge):
+    with pytest.raises(ValueError, match="loopback"):
+        a2a_server.A2AConfig(host="0.0.0.0", token="t" * 40, tck_scenarios=True)
+    # The fixture's bridge runs real workflows (production): refused.
+    with pytest.raises(ValueError, match="--mode sandbox"):
+        a2a_server.build_app(bridge, a2a_server.A2AConfig(port=_free_port(), tck_scenarios=True))
+
+
+def _jsonrpc_send(client, message_id):
+    body = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "SendMessage",
+        "params": {
+            "message": {"messageId": message_id, "role": "ROLE_USER", "parts": [{"text": "x"}]}
+        },
+    }
+    response = client.post("/a2a/jsonrpc", json=body, headers={"A2A-Version": "1.0"})
+    assert response.status_code == 200
+    return response.json()["result"]
+
+
+def test_tck_scenarios_answer_only_when_turned_on(bridge, monkeypatch):
+    from starlette.testclient import TestClient
+
+    monkeypatch.setattr(bridge, "mode", "sandbox")
+    config = a2a_server.A2AConfig(port=_free_port(), tck_scenarios=True)
+    client = TestClient(a2a_server.build_app(bridge, config), base_url=config.base_url)
+    task = _jsonrpc_send(client, "tck-artifact-text-001")["task"]
+    assert task["status"]["state"] == "TASK_STATE_COMPLETED"
+    assert task["artifacts"][0]["parts"][0]["text"] == "Generated text content"
+    url = _jsonrpc_send(client, "tck-artifact-file-url-001")["task"]["artifacts"][0]["parts"][0]
+    assert url["url"] == "https://example.com/output.txt" and url["filename"] == "output.txt"
+    data = _jsonrpc_send(client, "tck-artifact-data-001")["task"]["artifacts"][0]["parts"][0]
+    assert data["data"] == {"key": "value", "count": 42}
+    message = _jsonrpc_send(client, "tck-message-response-001")
+    assert "task" not in message
+    assert message["message"]["parts"][0]["text"] == "Direct message response"
+
+    # Off by default: the same message is an ordinary request, not a script.
+    off = a2a_server.A2AConfig(port=_free_port())
+    plain = TestClient(a2a_server.build_app(bridge, off), base_url=off.base_url)
+    task = _jsonrpc_send(plain, "tck-artifact-text-001")["task"]
+    assert "Generated text content" not in json.dumps(task)
