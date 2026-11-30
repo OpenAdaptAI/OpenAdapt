@@ -78,6 +78,18 @@ def test_blank_value_rejected():
     assert not r.ok and r.blank_fields == ["Note"]
 
 
+def test_blank_value_without_submit_is_a_clear_not_a_problem():
+    # Clearing a search box inside a fill that does not save writes nothing durable.
+    plan = FormSubmitPlan(
+        [
+            FormFieldWrite("#name", "Search by name", ""),
+            FormFieldWrite("#dob", "DOB", "1959-08-03"),
+        ]
+    )
+    r = validate_form_plan(plan)
+    assert r.ok and r.blank_fields == ["Search by name"]
+
+
 def test_missing_required_obligation():
     obs = [
         CompiledFieldObligation("npi", "id", "NPI", "1234567890"),
