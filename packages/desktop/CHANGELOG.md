@@ -1,6 +1,14 @@
 # CHANGELOG
 
 
+## v0.35.3 (2026-11-30)
+
+### Bug Fixes
+
+- **desktop**: remove the PHI mode switch from Settings; it was saved but never read, so it changed nothing
+
+
+
 ## v0.35.1 (2026-11-29)
 
 ### Features
