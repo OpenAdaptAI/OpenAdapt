@@ -142,6 +142,7 @@ def visual_resolution_evaluator_contract_sha256() -> str:
     from being accepted as if the current evaluator produced it.
     """
 
+    from openadapt_flow.vision import polarity_match
     from openadapt_flow.vision.match import (
         AMBIGUITY_SUSPICION_SCORE,
         DEFAULT_TEMPLATE_SCALES,
@@ -167,6 +168,17 @@ def visual_resolution_evaluator_contract_sha256() -> str:
         "identity_armed_template_landmark_binding": "corroborate-and-snap",
         "ocr_font_tolerant": "glyph-confusion-canonical-unique-in-local-region",
         "ocr_click_point": "row-locator-offset-scaled-by-text-width",
+        "template_across_theme": {
+            "applies_to": "unlabeled-anchor-after-grayscale-template-miss",
+            "locality_min_px": LOCALITY_MIN_PX,
+            "luminance_shift_min": polarity_match.LUMINANCE_SHIFT_MIN,
+            "edge_magnitude_min": polarity_match.EDGE_MAGNITUDE_MIN,
+            "edge_match_threshold": polarity_match.EDGE_MATCH_THRESHOLD,
+            "edge_uniqueness_margin": polarity_match.EDGE_UNIQUENESS_MARGIN,
+            "core_match_threshold": polarity_match.CORE_MATCH_THRESHOLD,
+            "core_share": polarity_match.CORE_SHARE,
+            "live_explained_min": polarity_match.LIVE_EXPLAINED_MIN,
+        },
     }
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -1196,6 +1208,46 @@ def resolve(
                     resolution_evidence_regions=(full_frame_region,),
                 )
                 return resolution, tuple(match.region)
+
+        # Rung 2b: the same crop on a screen drawn in another theme (recorded
+        # light, replayed dark, or the reverse), matched by edge orientation
+        # with the sign removed. Unlabeled anchors only: a labeled target is
+        # left to OCR, which reads text in either theme, and a renamed label
+        # must still fall through to be healed. The matcher refuses unless
+        # the crop is the one strong match on the whole frame, sits where it
+        # was recorded, and the control under the click point matches too.
+        # Like rung 1 it is a match in place, so it takes rung 1's name and
+        # its identity binding.
+        across_theme = getattr(vision, "find_template_across_theme", None)
+        if across_theme is not None and not _is_text_label(anchor.ocr_text):
+            ax, ay, aw, ah = anchor.region
+            expected_region = (
+                int(round(ax * effective_scale)),
+                int(round(ay * effective_scale)),
+                max(1, int(round(aw * effective_scale))),
+                max(1, int(round(ah * effective_scale))),
+            )
+            match = across_theme(
+                screen_png,
+                template_png,
+                expected_region=expected_region,
+                click_offset=(anchor.click_point[0] - ax, anchor.click_point[1] - ay),
+                scale=effective_scale,
+            )
+            if match is not None:
+                bound_point = identity_bound_template_point(
+                    _scaled_click_point(anchor, tuple(match.region)),
+                    tuple(match.region),
+                )
+                if bound_point is not None:
+                    resolution = Resolution(
+                        rung="template",
+                        point=bound_point,
+                        confidence=float(match.confidence),
+                        elapsed_ms=elapsed_ms(),
+                        resolution_evidence_regions=(full_frame_region,),
+                    )
+                    return resolution, tuple(match.region)
 
     # Rung 3: OCR text match. Recognize the full frame once: cropped OCR can
     # omit a competing label that the same engine sees in full-frame context.

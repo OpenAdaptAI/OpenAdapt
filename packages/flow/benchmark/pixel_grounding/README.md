@@ -199,39 +199,54 @@ not yet measured, and only after the accuracy probe passes again.
 
 ### Whole runs
 
-[`run_sweep.py`](run_sweep.py), 39 runs per arm:
+[`run_sweep.py`](run_sweep.py), 39 runs per arm. The template ladder was
+rerun on 2026-11-29 after the theme-change match below was added; the model
+arm is from the earlier run and was not rerun.
 
-| | Template ladder | With the grounding model |
-|---|---|---|
-| Healthy runs that saved correctly | 2 of 13 | 2 of 13 |
-| Reordered runs that saved correctly | 2 of 13 | 2 of 13 |
-| Wrong-record runs that stopped with nothing saved | 13 of 13 | 13 of 13 |
-| Wrong targets, wrong saves, false completions, crashes | 0 | 0 |
-| Steps resolved by the model | – | 0 |
+| | Template ladder, before | Template ladder, now | With the grounding model (earlier run) |
+|---|---|---|---|
+| Healthy runs that saved correctly | 6 of 13 | 8 of 13 | 2 of 13 |
+| Reordered runs that saved correctly | 5 of 13 | 7 of 13 | 2 of 13 |
+| Wrong-record runs that stopped with nothing saved | 13 of 13 | 13 of 13 | 13 of 13 |
+| Wrong targets, wrong saves, false completions, crashes | 0 | 0 | 0 |
+| Dead clicks (a press on plain text in Ada's row) | 1 | 1 | not counted |
 
 Per run, with the step and check that stopped it:
 [`results_template.json`](results_template.json),
 [`results_model.json`](results_model.json).
 
-The runs pass at 100%, plain and through the codec, in both arms. Everywhere
-else a check stops the run before the rung is needed:
+The runs pass at every display scale (except reordered at 200%), through
+the codec at 100% and 150%, and in the dark theme at 100% and 150%. Where
+they stop:
 
-- **Display scaling.** The display-scale estimate resamples each frame to the
-  recorded size, and the template rungs then find every target up to the
-  attach icon. There, the look-alike census counts Ada's name twice (in the
-  active-record banner the step's identity is bound to, and in her worklist
-  row) and halts.
 - **Zoom and font size.** The layout check stops the first step: the text is
   1.1x to 1.5x its recorded height, which it treats as a changed screen.
-- **Dark theme, and the codec at 150%.** The identity check of the first form
-  field cannot match the recorded identity template of the banner and stops
-  the run.
-- **Reordered rows at another scale.** The layout check stops the first step.
+- **Reordered rows at 200%.** The row click landed on plain text in Ada's
+  row (the one dead click) and opened nothing, so the identity check of the
+  first form field reads "No record selected" and stops the run.
 
-So on this fixture the model's ability to find icons is not yet what limits a
-whole run on Citrix or RDP. The layout check, the identity template and the
-census decide first, and they fail closed. Each is a separate change with its
-own safety review.
+**Dark theme.** Before, the attach icon (which the compiler marks
+irreversible) was found only by the geometry rung, below OCR, and the risk
+gate stopped the run. The grayscale template rungs miss it: in the dark
+theme the panel goes dark while the toolbar and the Save button keep their
+colours, so neither the recorded crop nor its negative correlates. The
+template rung now tries one more match when the live pixels at the recorded
+place differ in mean brightness from the crop by 40 grey levels or more
+([`vision/polarity_match.py`](../../openadapt_flow/vision/polarity_match.py)).
+It compares edge orientation with the sign removed, so it does not care
+which side of an edge is lighter, and it accepts only when the whole crop
+scores 0.75 or more, no other place on the frame scores within 0.3 of it,
+the match sits where the crop was recorded, a window around the click
+point (the control itself) scores 0.85 or more, and the crop explains at
+least 0.65 of the live edge pixels under it (whole crop and click window),
+so a control that gained many new marks is refused. One small added mark,
+such as a badge on an icon, can still pass that last check. Recorded light and replayed
+dark, the attach crop scored 0.80 to 0.81 and the Save crop 0.98 against at
+most 0.52 elsewhere. A crop of the Save button alone is refused: the Save
+draft button has the same glyph and scored 0.77 against 0.999. Labeled
+targets are left to OCR. In the wrong-record campaign the identity check
+now reads Grace Hopper on the banner and stops the run, where before the
+risk gate stopped it first.
 
 ## What this does and does not show
 
@@ -244,6 +259,10 @@ own safety review.
   and landmark tolerance). Its first version picked a wrong target on a blank
   input field 4 times in 65 here; the self-similar-crop check and the stricter
   landmark rule removed them. A new fixture can show cases this one does not.
+- The theme-change match's thresholds (0.75, the 0.3 margin, 0.85 for the
+  click window, 0.65 of live edges explained, 40 grey levels) were chosen from scores on this fixture's two
+  icons. A light theme drawn by another toolkit, or a theme that changes
+  more than colours, can score differently.
 - Latency is from one M2 Max, shared with other jobs; no x86 CPU or Windows
   host was measured.
 
