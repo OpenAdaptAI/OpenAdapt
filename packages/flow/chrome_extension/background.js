@@ -104,15 +104,34 @@ function isRunTab(tabId) {
 // Forget popups whose owner has ended, so they are neither captured nor
 // restored from session storage later.
 function pruneOrphanedPopups() {
-  let changed = false;
+  const revoked = [];
   for (const childTabId of Array.from(trackedPopups.keys())) {
     if (!isLivePopup(childTabId)) {
       trackedPopups.delete(childTabId);
-      changed = true;
+      revoked.push(childTabId);
     }
   }
-  if (changed) persistSession(SESSION_POPUPS_KEY, serializePopups());
-  return changed;
+  if (!revoked.length) return false;
+  persistSession(SESSION_POPUPS_KEY, serializePopups());
+  // The worker already drops their evidence; also tell each popup to stop, so
+  // its input listeners and run observer detach in the page itself.
+  for (const childTabId of revoked) {
+    if (!isCaptureTab(childTabId)) revokeCaptureInTab(childTabId);
+  }
+  return true;
+}
+
+function revokeCaptureInTab(tabId) {
+  for (const msg of [
+    { type: 'SET_RECORDING', active: false },
+    { type: 'SET_RUN_ACTIVE', active: false },
+  ]) {
+    try {
+      chrome.tabs.sendMessage(tabId, msg, () => {
+        void (chrome.runtime && chrome.runtime.lastError);
+      });
+    } catch (e) {}
+  }
 }
 
 function isTabAuthPaused(tabId) {
@@ -162,7 +181,11 @@ function setActiveRunTab(tabId) {
   }
 }
 
-function resolveAndSetActiveRunTab(explicitTabId) {
+// Bind the Co-Pilot run to a tab: the explicit tab, the tab already bound, or
+// else the active http(s) tab of the side panel's own window. With no window
+// ID, or no such tab in that window, the run stays unbound: never a tab of
+// another window, and never a tab whose URL is unknown.
+function resolveAndSetActiveRunTab(explicitTabId, windowId) {
   if (Number.isInteger(explicitTabId)) {
     setActiveRunTab(explicitTabId);
     return Promise.resolve(explicitTabId);
@@ -172,24 +195,24 @@ function resolveAndSetActiveRunTab(explicitTabId) {
     setActiveRunTab(activeRunTabId);
     return Promise.resolve(activeRunTabId);
   }
+  if (!Number.isInteger(windowId)) return Promise.resolve(null);
   return new Promise((resolve) => {
     try {
-      chrome.tabs.query({ active: true, lastFocusedWindow: true }, (tabs) => {
-        const match = (tabs || []).find(isHighlightableTab);
-        if (match && Number.isInteger(match.id)) {
-          setActiveRunTab(match.id);
-          resolve(match.id);
+      chrome.tabs.query({ active: true, windowId }, (tabs) => {
+        void (chrome.runtime && chrome.runtime.lastError);
+        const match = (tabs || []).find(
+          (t) =>
+            t &&
+            Number.isInteger(t.id) &&
+            t.windowId === windowId &&
+            extractHostname(t.url)
+        );
+        if (!match) {
+          resolve(null);
           return;
         }
-        chrome.tabs.query({ active: true }, (fallbackTabs) => {
-          const fallback = (fallbackTabs || []).find(isHighlightableTab);
-          if (fallback && Number.isInteger(fallback.id)) {
-            setActiveRunTab(fallback.id);
-            resolve(fallback.id);
-            return;
-          }
-          resolve(null);
-        });
+        setActiveRunTab(match.id);
+        resolve(match.id);
       });
     } catch (e) {
       resolve(null);
@@ -1103,6 +1126,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return true;
     }
     const windowId = Number.isInteger(msg.windowId) ? msg.windowId : undefined;
+    // Start records only in the side panel's own window; without its ID there
+    // is no window to record, so Start is refused rather than guessed.
+    if (msg.active && windowId === undefined) {
+      sendResponse({ ok: false, active: recording, tabId: null, error: 'recording_needs_window' });
+      return true;
+    }
     setRecording(Boolean(msg.active), undefined, windowId).then((tabId) => {
       if (msg.active && !recording) {
         sendResponse({ ok: false, active: false, tabId: null, error: 'recording_needs_web_page' });
@@ -1266,7 +1295,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       );
       if (copilotRunActive) {
         const explicitTabId = Number.isInteger(msg.tabId) ? msg.tabId : undefined;
-        await resolveAndSetActiveRunTab(explicitTabId);
+        const windowId = Number.isInteger(msg.windowId) ? msg.windowId : undefined;
+        await resolveAndSetActiveRunTab(explicitTabId, windowId);
       } else if (Number.isInteger(activeRunTabId)) {
         setActiveRunTab(null);
       }
