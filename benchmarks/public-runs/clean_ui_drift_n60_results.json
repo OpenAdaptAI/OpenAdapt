@@ -1,5 +1,7 @@
 {
-  "benchmark": "ICML-2027-Integrity-Track-3-Clean-Room-UI-Drift-N60",
+  "harness_commit": null,
+  "harness_commit_note": "Not recorded. The harness that produced this ledger was not under version control when it ran, so no commit can be cited.",
+  "benchmark": "Clean-Room-UI-Drift-N60",
   "timestamp_utc": "2026-11-25T04:24:11.781031+00:00",
   "clean_room_invariants": {
     "zero_leaked_v2_selectors_in_prompts": true,
