@@ -82,16 +82,21 @@ def level_and_basis(
 
 
 def screen_basis(
-    level: CheckLevel, checks: Sequence[Any], saves: Optional[int] = None
+    level: CheckLevel,
+    checks: Mapping[str, Any],
+    saves: Sequence[Mapping[str, Any]],
 ) -> Optional[Basis]:
     """The basis a level 1 or 2 run earns from its saves' screen checks.
 
-    ``checks`` holds one :class:`~openadapt_types.check_level.ScreenCheck`
-    (or a mapping of one) per save, and ``saves`` is how many saves the run
-    made: a check count that differs earns nothing. The rule is
-    ``openadapt_types.check_level.screen_basis_for``: every check complete
-    and reaching ``level``. None when the installed ``openadapt-types``
-    predates the screen bases.
+    ``checks`` maps a save's ``step_id`` to its
+    :class:`~openadapt_types.check_level.ScreenCheck` (or a mapping of one);
+    ``saves`` is the report's ``readback["saves"]``. Every save checked at
+    level 1 or 2 needs its own check, keyed by its ``step_id``, that is
+    complete and reaches that save's level; a save checked at level 3 or 4
+    needs none. A check for a step that is not such a save, a repeated
+    ``step_id``, or a save below level 1 earns nothing. The rule for each
+    check is ``openadapt_types.check_level.screen_basis_for``. None when the
+    installed ``openadapt-types`` predates the screen bases.
     """
 
     try:
@@ -100,9 +105,32 @@ def screen_basis(
         )
     except ImportError:  # pragma: no cover - older openadapt-types
         return None
-    if saves is not None and len(checks) != saves:
+    level = CheckLevel(level)
+    if level not in (CheckLevel.SAME_SCREEN, CheckLevel.REOPENED):
         return None
-    return screen_basis_for(level, checks)  # type: ignore[no-any-return]
+    if not isinstance(checks, Mapping) or not saves:
+        return None
+    seen: set[str] = set()
+    screen_steps: set[str] = set()
+    for save in saves:
+        if not isinstance(save, Mapping):
+            return None
+        step = save.get("step_id")
+        try:
+            save_level = CheckLevel.from_label(str(save.get("checked_how")))
+        except ValueError:
+            return None
+        if not isinstance(step, str) or step in seen or save_level < level:
+            return None
+        seen.add(step)
+        if save_level >= CheckLevel.SEPARATE_SESSION:
+            continue
+        screen_steps.add(step)
+        if step not in checks or screen_basis_for(save_level, [checks[step]]) is None:
+            return None
+    if set(checks) != screen_steps:
+        return None
+    return screen_basis_for(level, [checks[step] for step in screen_steps])  # type: ignore[no-any-return]
 
 
 def evidence_scope_for_run(
@@ -110,7 +138,7 @@ def evidence_scope_for_run(
     outcome: str,
     *,
     read_back_at: Optional[str] = None,
-    screen_checks: Sequence[Any] = (),
+    screen_checks: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
     """The evidence-scope block for a Flow run, from its ``report.json``.
 
@@ -121,7 +149,8 @@ def evidence_scope_for_run(
     ``evidence_scope``. Only a ``VERIFIED`` run names a basis, so only a
     ``VERIFIED`` run gets the word ``VERIFIED``. A level 1 or 2 run names
     ``post_save_screen`` or ``reopened_record`` only with one complete
-    ``screen_checks`` entry for each save in ``readback["saves"]``
+    ``screen_checks`` entry, keyed by ``step_id``, for each screen-level
+    save in ``readback["saves"]``
     (:func:`screen_basis`); without them it is ``RECORDED``, also under an
     ``openadapt-types`` that predates the screen bases.
     """
@@ -145,11 +174,11 @@ def evidence_scope_for_run(
     if verified:
         basis = basis_for_tier(to_verification_tier(level))
         if basis is None and isinstance(saves, list):
-            basis = screen_basis(level, screen_checks, saves=len(saves))
+            basis = screen_basis(level, screen_checks or {}, saves)
     screen = level in (CheckLevel.SAME_SCREEN, CheckLevel.REOPENED)
     extra: dict[str, Any] = {}
     if basis is not None and screen:
-        extra["screen_checks"] = screen_checks
+        extra["screen_checks"] = list((screen_checks or {}).values())
     return build_evidence_scope(
         level,
         basis=basis,
@@ -162,7 +191,11 @@ def evidence_scope_for_run(
         read_back_at=read_back_at if level > CheckLevel.UNCHECKED else None,
         not_covered=(
             "changes_after_read_back",
-            *(("fields_not_read",) if _any_field_not_read(screen_checks) else ()),
+            *(
+                ("fields_not_read",)
+                if _any_field_not_read(list((screen_checks or {}).values()))
+                else ()
+            ),
             # A run report records no per-read time yet.
             *(("read_back_time",) if read_back_at is None else ()),
         ),

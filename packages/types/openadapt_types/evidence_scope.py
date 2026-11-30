@@ -160,15 +160,15 @@ class EvidenceScopeV1(_Closed):
             )
         if self.basis is not None and level_for_basis(self.basis) != level:
             raise ValueError(f"basis {self.basis} does not reach {self.check_level}")
+        if self.basis in SCREEN_BASES and "fields_not_read" in self.not_covered:
+            raise ValueError(
+                "a screen check that did not read every field earns no basis"
+            )
         if self.word == "VERIFIED":
             if level not in VERIFIED_LEVELS or self.basis is None:
                 raise ValueError("VERIFIED needs level 1 to 4 and a basis")
             if self.read_back_at is None and "read_back_time" not in self.not_covered:
                 raise ValueError("VERIFIED needs read_back_at, or says it has none")
-            if self.basis in SCREEN_BASES and "fields_not_read" in self.not_covered:
-                raise ValueError(
-                    "a screen check that did not read every field is not VERIFIED"
-                )
         if self.word == "SHOWN" and not (
             CheckLevel.SAME_SCREEN <= level <= CheckLevel.REOPENED
         ):
@@ -306,12 +306,13 @@ def predicate_evidence_scope_problem(predicate: Mapping[str, Any]) -> Optional[s
     if predicate.get("outcome") not in allowed:
         return "evidence_scope_outcome"
     if block.get("basis") in SCREEN_BASES:
-        # A screen check reads every intended field, so no line may say
-        # its field values went unchecked.
+        # A screen check confirms every write it covers and reads every
+        # intended field: each line is confirmed, and none says its field
+        # values went unchecked.
         for line in predicate.get("lines") or ():
-            if isinstance(line, Mapping) and "field_values" in (
-                line.get("not_checked") or ()
-            ):
+            if not isinstance(line, Mapping) or line.get("check") != "confirmed":
+                return "evidence_scope_lines"
+            if "field_values" in (line.get("not_checked") or ()):
                 return "evidence_scope_lines"
     return None
 

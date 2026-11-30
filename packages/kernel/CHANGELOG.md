@@ -19,8 +19,14 @@
 - Receipt bridge: `minimum_level` (default 1) sets the weakest check level
   the caller's policy accepts. A regulated caller passes 3; a run whose
   weakest read is below it is `UNKNOWN` (`below_verified_level`).
-- A redacted receipt carries only the screen check's counts and flags; a
-  check with any other key is not carried and does not count.
+- A redacted receipt carries only the screen check's counts and flags. A
+  check with any other key does not count, and `mint_receipt` refuses to
+  sign a result whose accepted proof no longer validates.
+- `verify_unified_dsse_receipt` refuses a receipt with a screen basis
+  unless every line is confirmed, no line lists `field_values` and the block
+  does not list `fields_not_read`, the same rule as the types and JavaScript
+  verifiers (checked on the shared signed vectors). With `minimum_level`
+  above 1, a run with no proof is not `VERIFIED`.
 
 - `token_boundary_check`, and through it `verify_sqlite_ro`,
   `verify_pdf_readback`, `verify_cross_tab_dom` and the non-DOM adapter, uses

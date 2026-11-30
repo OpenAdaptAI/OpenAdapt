@@ -185,20 +185,31 @@ def test_a_screen_basis_with_unread_fields_does_not_validate() -> None:
     assert evidence_scope_problem(block) is None
     contradicts = dict(block, not_covered=[*block["not_covered"], "fields_not_read"])
     assert evidence_scope_problem(contradicts) == "evidence_scope"
-    unread_line = [{"not_checked": ["field_values"]}]
+    unread_line = [{"check": "confirmed", "not_checked": ["field_values"]}]
     assert (
         predicate_evidence_scope_problem(
             {"outcome": "VERIFIED", "lines": unread_line, "evidence_scope": block}
         )
         == "evidence_scope_lines"
     )
-    read_line = [{"not_checked": []}]
+    read_line = [{"check": "confirmed", "not_checked": []}]
     assert (
         predicate_evidence_scope_problem(
             {"outcome": "VERIFIED", "lines": read_line, "evidence_scope": block}
         )
         is None
     )
+    # Every write the screen check covers must be confirmed.
+    unchecked = [*read_line, {"check": "not_checked", "not_checked": ["uncertain"]}]
+    assert (
+        predicate_evidence_scope_problem(
+            {"outcome": "VERIFIED", "lines": unchecked, "evidence_scope": block}
+        )
+        == "evidence_scope_lines"
+    )
+    # Even a RECORDED block may not name a screen basis and unread fields.
+    recorded = dict(contradicts, word="RECORDED")
+    assert evidence_scope_problem(recorded) == "evidence_scope"
 
 
 _BASE = dict(

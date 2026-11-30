@@ -137,12 +137,23 @@ def test_a_redacted_receipt_carries_only_the_counts_and_flags() -> None:
     proof = ledger.obligations["save"].readback_proof
     assert proof is not None and proof.screen_check is not None
     proof.screen_check["note"] = "Jane Doe"
+    # The check no longer validates, so nothing is signed at all.
+    with pytest.raises(ValueError):
+        mint_receipt(ledger, "screen-save-v1", priv)
+    # A complete check is carried as counts and flags only.
+    del proof.screen_check["note"]
     receipt = mint_receipt(ledger, "screen-save-v1", priv)
-    raw = json.dumps(receipt)
-    assert "Jane Doe" not in raw
     ob = next(iter(receipt["payload"]["obligations"].values()))
-    # The unexpected key makes the check unreadable, so nothing is carried.
-    assert ob["proof"]["screen_check"] is None
+    assert set(ob["proof"]["screen_check"]) <= {
+        "fields_intended",
+        "fields_read",
+        "fields_matched",
+        "left_edit_mode",
+        "error_shown",
+        "banner_only",
+        "reopened",
+    }
+    assert "Jane Doe" not in json.dumps(receipt)
 
 
 def test_the_ledger_refuses_an_unknown_channel() -> None:
@@ -170,3 +181,39 @@ def test_a_policy_floor_keeps_a_screen_check_from_verified() -> None:
     envelope = kernel_receipt_to_dsse_record(cross_tab, priv, surface="dom", minimum_level=3)
     ok, statement, _ = verify_unified_dsse_receipt(envelope, pub)
     assert ok and statement["predicate"]["outcome"] == "VERIFIED"
+
+
+def test_a_policy_floor_needs_a_proof() -> None:
+    priv, pub = generate_ephemeral_ed25519_keypair()
+    receipt = _complete_receipt(priv)
+    empty = copy.deepcopy(receipt)
+    empty.pop("sha256", None)
+    empty["payload"]["obligations"] = {}
+    envelope = kernel_receipt_to_dsse_record(empty, priv, surface="dom", minimum_level=3)
+    ok, statement, _ = verify_unified_dsse_receipt(envelope, pub)
+    assert ok and statement["predicate"]["outcome"] == "UNKNOWN"
+
+
+_RECORD_VECTORS = (
+    Path(__file__).resolve().parents[2] / "types" / "tests" / "vectors" / "record-run-v1"
+)
+
+
+@pytest.mark.skipif(not _RECORD_VECTORS.is_dir(), reason="shared vectors not present")
+@pytest.mark.parametrize(
+    ("name", "ok"),
+    [
+        ("valid-evidence-scope-post-save-screen", True),
+        ("older-evidence-scope-shown", True),
+        ("evidence-scope-screen-with-unread-fields", False),
+        ("evidence-scope-screen-with-unchecked-write", False),
+    ],
+)
+def test_the_kernel_verifier_agrees_with_the_shared_vectors(name: str, ok: bool) -> None:
+    vector = json.loads((_RECORD_VECTORS / f"{name}.json").read_text())
+    registry = json.loads((_RECORD_VECTORS / "registry.json").read_text())
+    key = next(k for k in registry["keys"] if k["role"] == "this_computer")
+    got, _, reason = verify_unified_dsse_receipt(
+        vector["document"], base64.b64decode(key["public_key"])
+    )
+    assert got is ok, reason

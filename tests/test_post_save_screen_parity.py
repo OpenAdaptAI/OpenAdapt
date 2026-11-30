@@ -14,6 +14,10 @@ from pathlib import Path
 import pytest
 
 openadapt_types = pytest.importorskip("openadapt_types")
+if not hasattr(
+    pytest.importorskip("openadapt_types.check_level"), "ScreenCheck"
+):  # the launcher's lock pins an openadapt-types from before the screen bases
+    pytest.skip("openadapt-types predates post_save_screen", allow_module_level=True)
 from openadapt_types.check_level import (  # noqa: E402
     CheckLevel,
     ScreenCheck,
@@ -47,7 +51,7 @@ def _flow_path(case):
         },
         "VERIFIED",
         read_back_at=T,
-        screen_checks=[case["check"]],
+        screen_checks={"save": case["check"]},
     )
     assert evidence_scope_problem(scope) is None
     return scope["word"], scope.get("basis")
@@ -97,6 +101,7 @@ def _wrap_path(case):
     level = CheckLevel.from_label(case["level"])
     contract = {
         "schema_version": "test",
+        "outcome": "verified",
         "evidence_scope": build_evidence_scope(
             level,
             basis=basis,
@@ -217,9 +222,10 @@ def test_a_wrap_word_needs_an_intact_wrap_receipt(monkeypatch) -> None:
 
     monkeypatch.setattr(verify_run_mod, "receipt_problem", lambda receipt: None)
     contract = {
+        "outcome": "verified",
         "evidence_scope": build_evidence_scope(
             CheckLevel.SYSTEM_OF_RECORD, basis="system_api", read_back_at=T
-        )
+        ),
     }
     receipt = _build_receipt(
         outcome=WrapOutcome.CONFIRMED,
@@ -239,6 +245,21 @@ def test_a_wrap_word_needs_an_intact_wrap_receipt(monkeypatch) -> None:
     assert wrap_receipt_word(bare, contract) == "RECORDED"
     edited = dict(receipt.to_dict(), action="other")
     assert wrap_receipt_word(edited, contract) == "RECORDED"
+    # A verified rollback does not support a confirmed write.
+    rollback = dict(contract, outcome="rolled_back_verified")
+    rolled = _build_receipt(
+        outcome=WrapOutcome.CONFIRMED,
+        checked_how="system_of_record",
+        action="save",
+        request_key="k",
+        arguments_sha256="0" * 64,
+        dispatched=True,
+        contract_receipt_sha256=receipt_sha256(rollback),
+    )
+    assert wrap_receipt_word(rolled, rollback) == "RECORDED"
+    # A parent with another schema is not a wrap receipt.
+    other = dict(receipt.to_dict(), schema="openadapt.wrap_receipt/v9")
+    assert wrap_receipt_word(other, contract) == "RECORDED"
 
 
 def test_the_launcher_names_the_same_older_word_as_types() -> None:

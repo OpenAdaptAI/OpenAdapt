@@ -280,6 +280,14 @@ def mint_receipt(
 
     obligations_payload: Dict[str, Any] = {}
     for oid, ob in ledger.obligations.items():
+        if (
+            ob.state in ("COMMITTED", "EXEMPT")
+            and ob.readback_proof is not None
+            and not ob.readback_proof.is_valid()
+        ):
+            # The proof changed after it was accepted (a screen check that is
+            # no longer complete): never sign a result it no longer supports.
+            raise ValueError(f"read-back proof for {oid!r} is no longer valid")
         if ob.readback_proof is None:
             proof_obj: Optional[Dict[str, Any]] = None
         elif include_plaintext_values:

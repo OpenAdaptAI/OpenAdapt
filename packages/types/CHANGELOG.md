@@ -24,14 +24,16 @@
   reaches that level. `SHOWN` is kept in `OutcomeWord` and still validates at
   levels 1 and 2 so older receipts verify; it may not name a basis.
   `legacy_word` and `LEGACY_WORDS` let tools label it as the older format.
-  A screen basis with `fields_not_read` in `not_covered` does not validate,
-  and a `record/run/v1` receipt with a screen basis is refused when one of
-  its lines lists `field_values` as not checked.
+  A block that names a screen basis and lists `fields_not_read` does not
+  validate, whatever its word. A `record/run/v1` receipt with a screen basis
+  is refused unless every line is confirmed and none lists `field_values` as
+  not checked.
   A block with a new basis does not validate under openadapt-types 0.24.x.
 - Test vectors: `valid-evidence-scope-post-save-screen` (a signed
   `VERIFIED` receipt with basis `post_save_screen`) and
   `older-evidence-scope-shown` (an older `SHOWN` receipt that still
-  verifies), `evidence-scope-screen-with-unread-fields` (refused), plus `vectors/screen-check/cases.json`, shared by the types,
+  verifies), `evidence-scope-screen-with-unread-fields` and
+  `evidence-scope-screen-with-unchecked-write` (both refused), plus `vectors/screen-check/cases.json`, shared by the types,
   Flow, kernel and launcher tests.
 
 - `evidence`: one strict matcher for deciding whether text on a screen or

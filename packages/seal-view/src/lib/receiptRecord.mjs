@@ -283,8 +283,8 @@ function validateStatement(s) {
         if (es.word === 'VERIFIED') {
             if (!['same_screen', 'reopened', 'separate_session', 'system_of_record'].includes(es.check_level) || es.basis == null) throw new Refusal('malformed', 'VERIFIED needs level 1 to 4 and a basis')
             if (es.read_back_at == null && !es.not_covered.includes('read_back_time')) throw new Refusal('malformed', 'VERIFIED needs read_back_at, or says it has none')
-            if (SCREEN_BASES.includes(es.basis) && es.not_covered.includes('fields_not_read')) throw new Refusal('malformed', 'a screen check that did not read every field is not VERIFIED')
         }
+        if (SCREEN_BASES.includes(es.basis) && es.not_covered.includes('fields_not_read')) throw new Refusal('malformed', 'a screen check that did not read every field earns no basis')
         if (es.word === 'SHOWN' && !['same_screen', 'reopened'].includes(es.check_level)) throw new Refusal('malformed', 'SHOWN is a level 1 or 2 re-read of the acting screen')
         // SHOWN is the older word; receipts that carry it still verify.
         if (es.word === 'SHOWN' && es.basis != null) throw new Refusal('malformed', 'an older SHOWN block names no basis')
@@ -321,7 +321,7 @@ function inconsistency(s) {
     if (p.checks.lines_confirmed !== tally.confirmed || p.checks.lines_refuted !== tally.refuted || p.checks.lines_not_checked !== tally.not_checked) return 'check counts disagree with the lines'
     if (p.outcome === 'VERIFIED' && tally.refuted) return 'a VERIFIED receipt has a refuted line'
     if (p.evidence_scope && !EVIDENCE_SCOPE_OUTCOMES[p.evidence_scope.word].includes(p.outcome)) return "the evidence scope's word disagrees with the outcome"
-    if (p.evidence_scope && SCREEN_BASES.includes(p.evidence_scope.basis) && p.lines.some((l) => l.not_checked.includes('field_values'))) return 'a screen check says every field was read, a line says not'
+    if (p.evidence_scope && SCREEN_BASES.includes(p.evidence_scope.basis) && p.lines.some((l) => l.check !== 'confirmed' || l.not_checked.includes('field_values'))) return 'a screen check says every field was read, a line says not'
     const steps = p.lines.map((l) => l.step)
     for (let i = 1; i < steps.length; i += 1) if (steps[i] <= steps[i - 1]) return 'lines are not in step order, or repeat a step'
     for (const c of p.confirmations || []) {

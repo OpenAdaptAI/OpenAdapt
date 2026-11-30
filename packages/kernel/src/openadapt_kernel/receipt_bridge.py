@@ -50,6 +50,7 @@ _VALID_OUTCOMES = frozenset({"VERIFIED", "STOPPED", "UNKNOWN", "FAILED"})
 _VALID_CHECKS = frozenset({"confirmed", "refuted", "not_checked"})
 _VALID_STRENGTHS = frozenset({"read_back", "same_screen", "none"})
 _VERIFIED_WORDS = frozenset({"VERIFIED", "CONFIRMED"})
+_SCREEN_BASES = frozenset({"post_save_screen", "reopened_record"})
 
 _KERNEL_OUTCOME_MAP: Final[Mapping[str, str]] = {
     "VERIFIED": "VERIFIED",
@@ -520,8 +521,8 @@ def kernel_receipt_to_dsse_record(
         reason_code = "unverified_write"
     if (
         mapped_outcome == "VERIFIED"
-        and weakest_proof_level is not None
-        and weakest_proof_level[0] < max(1, int(minimum_level))
+        and int(minimum_level) > 1
+        and (weakest_proof_level is None or weakest_proof_level[0] < int(minimum_level))
     ):
         mapped_outcome = "UNKNOWN"
         reason_code = "below_verified_level"
@@ -722,6 +723,16 @@ def _validate_statement_consistency(statement: Mapping[str, Any]) -> Optional[st
             return "evidence_scope_outcome_mismatch"
         if outcome != "VERIFIED" and word in _VERIFIED_WORDS:
             return "evidence_scope_outcome_mismatch"
+        if scope.get("basis") in _SCREEN_BASES:
+            # A screen check confirms every write it covers and reads every
+            # intended field (openadapt_types.evidence_scope).
+            for line in lines:
+                if line.get("check") != "confirmed" or "field_values" in (
+                    line.get("not_checked") or ()
+                ):
+                    return "evidence_scope_lines"
+            if "fields_not_read" in (scope.get("not_covered") or ()):
+                return "evidence_scope_lines"
 
     return None
 

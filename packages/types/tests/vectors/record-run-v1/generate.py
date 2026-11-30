@@ -249,6 +249,14 @@ def build() -> dict[str, dict]:
         line.update(strength="same_screen", not_checked=[])
     unread = copy.deepcopy(screen)
     unread["predicate"]["lines"][1]["not_checked"] = ["field_values"]
+    unchecked = copy.deepcopy(screen)
+    unchecked["predicate"]["lines"][1].update(check="not_checked", strength="none", not_checked=["uncertain"])
+    unchecked["predicate"]["checks"].update(lines_confirmed=1, lines_not_checked=1,
+                                            effects={"required": 2, "confirmed": 1})
+    add("evidence-scope-screen-with-unchecked-write",
+        "A VERIFIED post_save_screen record with a write it did not check: refused.",
+        _signed_raw(unchecked), {"ok": False, "reason": "inconsistent",
+                                 "signer_lines": [r.refusal_line("inconsistent")]})
     add("evidence-scope-screen-with-unread-fields",
         "A VERIFIED post_save_screen record whose own line says a field value went unchecked: refused.",
         _signed_raw(unread), {"ok": False, "reason": "inconsistent",

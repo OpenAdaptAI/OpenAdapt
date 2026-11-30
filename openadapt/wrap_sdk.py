@@ -643,8 +643,8 @@ def wrap_receipt_word(
     ``system_api``. Anything else is ``RECORDED``: a wrap receipt whose own
     digest does not match its fields, an outcome other than confirmed, no
     contract receipt, a contract digest that does not match, a contract
-    receipt that fails ``verify-run``'s own checks, or a block that does not
-    validate. This checks integrity, not who signed: use
+    receipt that fails ``verify-run``'s own checks or whose outcome is not
+    ``verified``, or a block that does not validate. This checks integrity, not who signed: use
     :func:`check_wrap_receipt` for that.
 
     The word is derived, never signed, so receipts keep their exact bytes.
@@ -653,6 +653,7 @@ def wrap_receipt_word(
     data = receipt.to_dict() if isinstance(receipt, WrapReceipt) else receipt
     if (
         not isinstance(data, Mapping)
+        or data.get("schema") != RECEIPT_SCHEMA
         or data.get("outcome") != WrapOutcome.CONFIRMED.value
     ):
         return "RECORDED"
@@ -673,6 +674,10 @@ def wrap_receipt_word(
         if receipt_sha256(contract_receipt) != digest:
             return "RECORDED"
         if receipt_problem(contract_receipt) is not None:
+            return "RECORDED"
+        # Only a verified write supports the wrapper's "confirmed" (a
+        # verified rollback, for one, does not).
+        if contract_receipt.get("outcome") != "verified":
             return "RECORDED"
     except (TypeError, ValueError, KeyError, AttributeError):
         return "RECORDED"
