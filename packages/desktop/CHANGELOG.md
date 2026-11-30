@@ -10,6 +10,7 @@
 ### Bug Fixes
 
 - **desktop**: ask before a connect link pairs this computer
+- **desktop**: show the workspace and switch only on the person's say-so
 
 
 
