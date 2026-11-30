@@ -146,6 +146,13 @@ notifications, cancel and authentication scenarios the server doesn't offer).
 The TCK leaves card signing to manual checking. For the details and the
 earlier run, see [benchmark/a2a_tck](../benchmark/a2a_tck/README.md).
 
+A second implementation was also run against the server. The official A2A
+JavaScript SDK ran a workflow and sent another party's handoff to
+`verify_handoff` over both bindings. It also checked the card signature with
+`jose` and `canonicalize`, which share no code with OpenAdapt or the Python
+SDK. Every check passed. See
+[benchmark/a2a_interop](../benchmark/a2a_interop/README.md).
+
 ### Running the TCK
 
 The TCK asks the server under test to answer messages whose `messageId`
