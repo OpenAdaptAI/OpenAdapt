@@ -10,6 +10,12 @@ To recompute every count, percentage, 95% Clopper-Pearson CI, McNemar exact p-va
 bash benchmarks/public-runs/repro.sh
 ```
 
+## Provenance
+
+Each ledger records `harness_commit`, the commit of the harness that produced it. For the ledgers here the field is `null`, with a `harness_commit_note`: the harnesses were not under version control when they ran, so no commit can be cited. `osharm_live_v2_results.json` also records, under `benchmark_upstream`, the OS-Harm commit its tasks came from.
+
+The "Verified Results" block in the top-level [`README.md`](../../README.md) is generated from these files by [`scripts/build_results_table.py`](../../scripts/build_results_table.py). [`tests/test_results_table.py`](../../tests/test_results_table.py) fails when the README block disagrees with the ledgers, when a ledger is added without a row, when a ledger lacks `harness_commit`, or when a ledger carries internal paths or labels.
+
 ## Files
 
 | File | Benchmark | Scope |
