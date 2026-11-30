@@ -74,10 +74,12 @@ def test_rejects_toast_and_editable(kw):
 def test_partial_coverage_refused_and_prompt_lists_only_missing():
     obs = compile_obligations_from_spec(PROMPT)
     mark_drafted_from_action(obs, "99213")
-    r = diff_readback_against_obligations(obs, "REF-2024-0017 MRN-889123 e11.9")
+    r = diff_readback_against_obligations(
+        obs, "Reference: REF-2024-0017\nPatient MRN: MRN-889123\nSeen for e11.9"
+    )
     assert not r.all_verified and r.coverage_ratio < 1.0
     miss = {o.expected_value for o in r.missing_obligations}
-    assert "E11.9" in miss  # codes are case-sensitive
+    assert "E11.9" in miss  # in the text, but not the value of any field
     assert "REF-2024-0017" not in miss and "REF-2024-0017" not in r.reason
     assert "HOLD_DONE" in r.reason and "99213" in r.reason
     cpt = next(o for o in obs if o.kind == "cpt")
@@ -88,12 +90,66 @@ def test_partial_coverage_refused_and_prompt_lists_only_missing():
 def test_full_coverage_verifies_with_normalised_free_text():
     obs = compile_obligations_from_spec(PROMPT)
     text = (
-        "REF-2024-0017 MRN-889123 99213 J1745 E11.9 2025-03-04 03/05/2025 "
-        "$1,250.00 Failed   Conservative Therapy"
+        "Reference: REF-2024-0017\nMRN: MRN-889123\nCPT: 99213 | HCPCS: J1745\n"
+        "Diagnosis: e11.9\nService date: 2025-03-04\nSubmitted: 03/05/2025\n"
+        "Cost: $1,250.00\nNote: Failed Conservative Therapy"
     )
     r = diff_readback_against_obligations(obs, text)
     assert r.all_verified and r.coverage_ratio == 1.0 and not r.missing_obligations
     assert all(o.status is ObligationStatus.VERIFIED for o in obs)
+
+
+def test_values_only_found_in_page_text_are_not_verified():
+    # The same values as above, run together with no labels: each one is
+    # present, none is shown to be a field's value.
+    obs = compile_obligations_from_spec(PROMPT)
+    text = (
+        "REF-2024-0017 MRN-889123 99213 J1745 E11.9 2025-03-04 03/05/2025 "
+        "$1,250.00 Failed   Conservative Therapy"
+    )
+    r = diff_readback_against_obligations(obs, text)
+    assert not r.all_verified and r.coverage_ratio == 0.0
+
+
+@pytest.mark.parametrize(
+    "spec, fields, readback",
+    [
+        ("Charge $250.", None, "Charge: $1,250.00"),
+        ("Visit on 2026-11-29.", None, "Visit: 2026-11"),
+        ("", {"patient": "John Smith"}, "Patient: John Smith-Jones"),
+        (
+            "Open MRN-104.",
+            None,
+            "Worklist: MRN-104 Jane Doe | Open chart: MRN-207 Bob Roe",
+        ),
+        ("", {"dose": "5"}, "Dose: 50 mg"),
+        ("", {"mrn": "1234"}, "MRN: 12345"),
+        ("", {"dose": "5"}, "Dose: 5 mg\nDose: 10 mg"),
+    ],
+)
+def test_loose_matches_never_verify(spec, fields, readback):
+    obs = compile_obligations_from_spec(spec, fields)
+    assert obs
+    r = diff_readback_against_obligations(obs, readback)
+    assert not r.all_verified
+    assert all(o.status is not ObligationStatus.VERIFIED for o in obs)
+
+
+@pytest.mark.parametrize(
+    "spec, fields, readback",
+    [
+        ("Charge $250.", None, "Charge: $250.00"),
+        ("Visit on 2026-11-29.", None, "Visit: Nov 29, 2026"),
+        ("", {"patient": "John Smith"}, "Patient: John Smith\nDOB: 1990-01-01"),
+        ("Open MRN-104.", None, "Chart\nMRN: MRN-104 (Jane Doe)"),
+        ("", {"dose": "5"}, "Dose: 5 mg"),
+        ("", {"patient_name": "Jane Roe"}, "Patient name: Jane Roe"),
+    ],
+)
+def test_bound_values_verify(spec, fields, readback):
+    obs = compile_obligations_from_spec(spec, fields)
+    r = diff_readback_against_obligations(obs, readback)
+    assert r.all_verified, r.reason
 
 
 def test_empty_obligations_vacuous():

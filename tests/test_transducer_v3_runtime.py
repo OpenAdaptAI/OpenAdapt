@@ -115,7 +115,8 @@ def test_done_audits_entity_documents_and_uses_task_prompt_to_scope_worklists():
     assert [ob.expected_value for ob in state.v3_ep.obligations] == ["CLM-3"]
     assert state.v3_ep.intake_docs == []
     wrapped.act(_observation(document_text=document), task)
-    readback = "Saved CLM-3 and REF-20."
+    # A record view: each value is a field's value, not just text on the page.
+    readback = "Claim: CLM-3\nSupporting reference: REF-20"
     wrapped.act(_observation(document_text=document, readback_text=readback), task)
 
     assert state.v3_ep.intake_docs == [document]

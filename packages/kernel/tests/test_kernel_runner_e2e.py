@@ -20,7 +20,7 @@ def _start_portal_server(drop_writes: bool = False) -> tuple[ThreadingHTTPServer
 
         def do_GET(self) -> None:
             rows = "".join(
-                f"<li>REF={r['ref']} POLICY={r['policy_number']} ZIP={r['postal_code']}</li>"
+                f"<li>REF={r['ref']} POLICY={r['policy_number']} POSTAL_CODE={r['postal_code']}</li>"
                 for r in saved_records
             )
             html = f"""<!doctype html>

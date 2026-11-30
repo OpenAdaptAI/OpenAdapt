@@ -1,0 +1,617 @@
+"""Decide whether text on a screen or page proves a value or a commit.
+
+This is the one strict matcher OpenAdapt's verifiers share. It answers with
+three verdicts, and only ``MATCH`` may count as proof:
+
+- ``MATCH``: the text shows the expected value as the whole field, or bound
+  to its label;
+- ``MISMATCH``: the text is legible and doesn't show the value;
+- ``AMBIGUOUS``: the text holds the value but doesn't prove the field holds
+  it. Examples are the value inside longer text, one label with two values,
+  and a date that reads two ways. Treat it like ``MISMATCH`` when deciding
+  whether to pass, and report it as unproven.
+
+Rules for :func:`match_field`:
+
+1. A value bound to its label (``Dose: 5 mg``) is tried before the whole
+   text. When the label is present, its bound value decides, and a second,
+   different value for the same label is ``AMBIGUOUS``.
+2. Without a label binding, ``MATCH`` needs the whole text to equal the value
+   under its kind. A value found inside longer text, as whole tokens, is
+   ``AMBIGUOUS``. A value found only inside a longer token is ``MISMATCH``.
+3. A token boundary excludes joining punctuation: ``-``, ``,``, ``.``, ``/``
+   or ``@`` with a letter or digit on the far side, and ``:`` between digits.
+   So ``2026-11`` is not in ``2026-11-29`` and ``John Smith`` is not in
+   ``John Smith-Jones``.
+4. Numbers compare as whole numeric tokens, with sign, currency and thousands
+   separators, by value. ``250`` never matches ``1,250.00`` and ``5`` never
+   matches ``50 mg``. A value with a leading zero (``007``) is an identifier
+   and compares as written.
+5. Names and text compare as whole tokens, ignoring case and runs of spaces.
+
+Kinds (``kind=``): ``text``, ``name``, ``code`` (case, spaces, ``-``, ``.``
+and ``/`` ignored, but separators must line up when both sides have them),
+``date``, ``number``, ``currency``, and ``auto``, which guesses
+conservatively with :func:`infer_kind`.
+
+:func:`phrase_affirmed` checks a commit confirmation such as ``Saved`` or
+``Signed`` across two frames. The phrase must be absent before and present
+after, as whole tokens. A question mark, a modal or future form (``should``,
+``will``, ``to be``, ``would``, ``are you sure``), a negation (``Not`` on the
+line above ``Saved``), or a control label (``Confirm``, ``Cancel``, ``OK``,
+``Sign``) next to the phrase makes it ``AMBIGUOUS``.
+
+The canonical copy is ``openadapt_types/evidence.py`` in the openadapt-types
+package. The launcher (``openadapt/_evidence.py``) and the kernel
+(``openadapt_kernel/_evidence.py``) carry byte-identical copies, so neither
+needs a new dependency; a test fails when the copies drift. The corpus in
+``packages/types/tests/evidence_corpus.json`` pins the verdicts.
+
+Standard library only: ``re``, ``datetime`` and ``decimal``. No model calls.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
+from enum import Enum
+from typing import Literal, Optional
+
+__all__ = [
+    "EvidenceKind",
+    "FieldEvidence",
+    "Verdict",
+    "evaluate_field",
+    "infer_kind",
+    "match_field",
+    "occurrences",
+    "phrase_affirmed",
+]
+
+EvidenceKind = Literal["auto", "text", "name", "code", "date", "number", "currency"]
+_Resolved = Literal["text", "name", "code", "date", "number", "currency"]
+_KINDS = frozenset({"auto", "text", "name", "code", "date", "number", "currency"})
+
+
+class Verdict(str, Enum):
+    """The answer for one value. Only ``MATCH`` may pass."""
+
+    MATCH = "match"
+    MISMATCH = "mismatch"
+    AMBIGUOUS = "ambiguous"
+
+    @property
+    def passes(self) -> bool:
+        return self is Verdict.MATCH
+
+
+@dataclass(frozen=True)
+class FieldEvidence:
+    """A verdict with what it rests on.
+
+    ``basis`` is ``label`` (the value bound to its label decided), ``whole``
+    (the whole text equals the value), ``contained`` (the value is inside
+    longer text, never proof) or ``absent``.
+    """
+
+    verdict: Verdict
+    basis: Literal["label", "whole", "contained", "absent"]
+    kind: str
+    bound_values: tuple[str, ...] = ()
+
+
+# --- token boundaries -------------------------------------------------------
+
+#: Punctuation that joins two tokens into one when a letter or digit is on
+#: the far side: ``Smith-Jones``, ``1,250``, ``2026-11-29``, ``a/b``, ``x@y``.
+_JOINERS = frozenset("-,./@")
+
+
+def _wordish(ch: str) -> bool:
+    return ch.isalnum() or ch == "_"
+
+
+def _left_ok(text: str, start: int) -> bool:
+    if start <= 0:
+        return True
+    prev = text[start - 1]
+    if _wordish(prev):
+        return False
+    if start >= 2 and _wordish(text[start - 2]):
+        if prev in _JOINERS:
+            return False
+        if (
+            prev == ":"
+            and text[start - 2].isdigit()
+            and text[start : start + 1].isdigit()
+        ):
+            return False
+    return True
+
+
+def _right_ok(text: str, end: int) -> bool:
+    if end >= len(text):
+        return True
+    nxt = text[end]
+    if _wordish(nxt):
+        return False
+    if end + 1 < len(text) and _wordish(text[end + 1]):
+        if nxt in _JOINERS:
+            return False
+        if nxt == ":" and text[end + 1].isdigit() and text[end - 1 : end].isdigit():
+            return False
+    return True
+
+
+def _phrase_regex(value: str) -> Optional[re.Pattern[str]]:
+    parts = value.split()
+    if not parts:
+        return None
+    return re.compile(r"\s+".join(re.escape(p) for p in parts), re.IGNORECASE)
+
+
+def _spans(value: str, text: str) -> list[tuple[int, int]]:
+    """Where ``value`` appears in ``text`` as whole tokens (case ignored)."""
+
+    pattern = _phrase_regex(value)
+    if pattern is None or not text:
+        return []
+    found: list[tuple[int, int]] = []
+    pos = 0
+    while True:
+        m = pattern.search(text, pos)
+        if m is None:
+            return found
+        if (
+            m.end() > m.start()
+            and _left_ok(text, m.start())
+            and _right_ok(text, m.end())
+        ):
+            found.append((m.start(), m.end()))
+        pos = m.start() + 1
+
+
+# --- normalization by kind (after Flow's readback_values) -------------------
+
+_CODE_SEPARATORS = re.compile(r"[\s\-./]+")
+_CODE_PARTS = re.compile(r"[^\s\-./]+")
+_STRICT_AMOUNT = re.compile(
+    r"^(?P<pre>[$€£¥]|USD|CAD|EUR|GBP)?\s?(?P<open>\()?(?P<sign>[+-])?\s?"
+    r"(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|\d+,\d{2})"
+    r"(?P<close>\))?\s?(?P<post>USD|CAD|EUR|GBP)?$",
+    re.IGNORECASE | re.ASCII,
+)
+_PLAIN_NUMBER = re.compile(r"^[+-]?(\d{1,3}(,\d{3})+|\d+)(\.\d+)?$", re.ASCII)
+_CURRENCY_NAMES = {"$": "USD", "€": "EUR", "£": "GBP", "¥": "JPY"}
+#: A numeric token inside longer text: optional currency and sign, digits
+#: with optional grouping and decimals, optional currency code.
+_NUMERIC_TOKEN = re.compile(
+    r"(?:[$€£¥]\s?)?[+-]?(?:[$€£¥]\s?)?\d+(?:,\d+)*(?:\.\d+)?"
+    r"(?:\s?(?:USD|CAD|EUR|GBP)(?![A-Za-z]))?",
+    re.ASCII,
+)
+_DATE_FORMATS = (
+    "%Y-%m-%d",
+    "%Y/%m/%d",
+    "%b %d, %Y",
+    "%B %d, %Y",
+    "%d %b %Y",
+    "%d %B %Y",
+    "%b %d %Y",
+    "%B %d %Y",
+    "%d-%b-%Y",
+    "%Y%m%d",
+)
+_DAY_MONTH = ("%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y")
+_MONTH_DAY = ("%m/%d/%Y", "%m-%d-%Y", "%m.%d.%Y")
+_ISO_WITH_TIME = re.compile(
+    r"^(\d{4}-\d{2}-\d{2})(?:[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?)?$"
+)
+_ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_NUMERIC_DATE = re.compile(r"^\d{1,2}[/.\-]\d{1,2}[/.\-]\d{4}$")
+_NAMED_DATE = re.compile(
+    r"^(?:\d{1,2}[ -])?[A-Za-z]{3,9}\.?[ -]\d{1,2}(?:,)?[ -]\d{4}$|"
+    r"^\d{1,2} [A-Za-z]{3,9} \d{4}$"
+)
+_MONEY = re.compile(
+    r"^[$€£¥]\s?-?[\d,]+(\.\d+)?$|^-?[\d,]+(\.\d+)?\s?(USD|CAD|EUR|GBP)$", re.ASCII
+)
+_CODE_SHAPE = re.compile(r"^(?=.*\d)[A-Za-z0-9][A-Za-z0-9\-./#]*$")
+
+
+def _text(value: str) -> str:
+    return " ".join(value.lower().split())
+
+
+def _code(value: str) -> str:
+    return _CODE_SEPARATORS.sub("", value.lower())
+
+
+def _code_edges(value: str) -> tuple[str, str]:
+    text = value.strip()
+    lead = re.match(r"^[\-./]*", text)
+    trail = re.search(r"[\-./]*$", text)
+    return (lead.group() if lead else "", trail.group() if trail else "")
+
+
+def _same_code_layout(a: str, b: str) -> bool:
+    """``AC1042`` is ``AC-1042``, but ``12-345`` is not ``123-45``."""
+
+    if _code_edges(a) != _code_edges(b):
+        return False
+    parts_a = _CODE_PARTS.findall(a.lower())
+    parts_b = _CODE_PARTS.findall(b.lower())
+    if len(parts_a) < 2 or len(parts_b) < 2:
+        return True
+    return parts_a == parts_b
+
+
+def _dates(value: str) -> set[date]:
+    """Every calendar date ``value`` can mean (``03/04/2026`` means two)."""
+
+    cleaned = " ".join(value.split())
+    stamped = _ISO_WITH_TIME.match(cleaned)
+    if stamped:
+        cleaned = stamped.group(1)
+    found: set[date] = set()
+    for layout in _DATE_FORMATS + _DAY_MONTH + _MONTH_DAY:
+        try:
+            found.add(datetime.strptime(cleaned, layout).date())
+        except ValueError:
+            continue
+    return found
+
+
+def _amount(value: str) -> Optional[Decimal]:
+    match = _STRICT_AMOUNT.match(value.strip())
+    if match is None or bool(match["open"]) != bool(match["close"]):
+        return None
+    if match["pre"] and match["post"]:
+        return None
+    num = match["num"]
+    if re.fullmatch(r"\d+,\d{2}", num):
+        num = num.replace(",", ".")
+    else:
+        num = num.replace(",", "")
+    try:
+        amount = Decimal(num)
+    except InvalidOperation:
+        return None
+    negative = match["sign"] == "-" or bool(match["open"])
+    return -amount if negative else amount
+
+
+def _currency(value: str) -> Optional[str]:
+    match = _STRICT_AMOUNT.match(value.strip())
+    if match is None:
+        return None
+    name = (match["pre"] or match["post"] or "").upper()
+    return _CURRENCY_NAMES.get(name, name) or None
+
+
+def _leading_zero(value: str) -> bool:
+    return re.match(r"^\(?[$€£¥]?\s?[+-]?0\d", value.strip()) is not None
+
+
+def infer_kind(value: str) -> _Resolved:
+    """Guess a value's kind from clear shapes only; anything else is text.
+
+    An ISO, numeric or month-name date is ``date``; an amount with a currency
+    symbol or code is ``currency``; a plain number without a leading zero is
+    ``number``; one token holding a digit (``MRN-104``, ``E11.9``, ``007``)
+    is ``code``.
+    """
+
+    stripped = " ".join(str(value).split())
+    if _ISO_DATE.match(stripped) or _NUMERIC_DATE.match(stripped):
+        return "date"
+    if _NAMED_DATE.match(stripped) and _dates(stripped):
+        return "date"
+    if _MONEY.match(stripped) and _amount(stripped) is not None:
+        return "currency"
+    if _PLAIN_NUMBER.match(stripped) and not _leading_zero(stripped):
+        return "number"
+    if " " not in stripped and _CODE_SHAPE.match(stripped):
+        return "code"
+    return "text"
+
+
+def _resolve(kind: str, expected: str) -> _Resolved:
+    if kind not in _KINDS:
+        raise ValueError(f"unknown evidence kind: {kind!r}")
+    if kind == "auto":
+        return infer_kind(expected)
+    return kind  # type: ignore[return-value]
+
+
+# --- comparing one whole value ----------------------------------------------
+
+
+def _same_number(observed: str, expected: str, kind: str) -> Verdict:
+    if _leading_zero(observed) or _leading_zero(expected):
+        # "007" is an identifier: its characters, not its value.
+        return (
+            Verdict.MATCH if observed.strip() == expected.strip() else Verdict.MISMATCH
+        )
+    want = _amount(expected)
+    seen = _amount(observed)
+    if want is None or seen is None:
+        return Verdict.MISMATCH
+    if kind == "number" and not _PLAIN_NUMBER.match(expected.strip()):
+        if _currency(expected) is None:
+            return Verdict.MISMATCH
+    names = {_currency(observed), _currency(expected)} - {None}
+    if seen != want or len(names) > 1:
+        return Verdict.MISMATCH
+    return Verdict.MATCH
+
+
+def _compare_whole(observed: str, expected: str, kind: _Resolved) -> Verdict:
+    """The whole of ``observed`` against ``expected``, normalized by kind."""
+
+    if not observed.strip() or not expected.strip():
+        return Verdict.MISMATCH
+    if kind == "date":
+        if _text(observed) == _text(expected):
+            return Verdict.MATCH  # the same characters, however they read
+        seen, want = _dates(observed), _dates(expected)
+        if not seen or not want or not seen & want:
+            return Verdict.MISMATCH
+        # A read that can mean the expected date or another proves nothing.
+        if len(seen) == 1 and len(want) == 1:
+            return Verdict.MATCH
+        return Verdict.AMBIGUOUS
+    if kind in ("number", "currency"):
+        return _same_number(observed, expected, kind)
+    if kind == "code":
+        seen_code, want_code = _code(observed), _code(expected)
+        if (
+            want_code
+            and seen_code == want_code
+            and _same_code_layout(observed, expected)
+        ):
+            return Verdict.MATCH
+        return Verdict.MISMATCH
+    if _text(observed) == _text(expected):
+        return Verdict.MATCH
+    return Verdict.MISMATCH
+
+
+def _numeric_tokens(text: str) -> list[str]:
+    """Every whole numeric token in ``text``: ``50`` in ``50 mg``, but not
+    ``250`` in ``1,250.00`` or ``11`` in ``2026-11-29``."""
+
+    out: list[str] = []
+    for m in _NUMERIC_TOKEN.finditer(text):
+        token, start, end = m.group(), m.start(), m.end()
+        if (
+            start > 0
+            and end < len(text)
+            and text[start - 1] == "("
+            and text[end] == ")"
+        ):
+            token, start, end = f"({token})", start - 1, end + 1  # (250.00) is -250
+        if (
+            _left_ok(text, start)
+            and _right_ok(text, end)
+            and _amount(token) is not None
+        ):
+            out.append(token)
+    return out
+
+
+def _token_count(expected: str, text: str, kind: _Resolved) -> int:
+    """How many times ``expected`` appears in ``text`` as whole tokens."""
+
+    if kind in ("number", "currency"):
+        return sum(
+            1
+            for tok in _numeric_tokens(text)
+            if _same_number(tok, expected, kind).passes
+        )
+    if kind == "date":
+        want = _dates(expected)
+        tokens = sum(
+            1
+            for m in re.finditer(r"[^\W_]+(?:[-./][^\W_]+)*", text)
+            if want & _dates(m.group())
+        )
+        return max(tokens, len(_spans(expected, text)))
+    return len(_spans(expected, text))
+
+
+def occurrences(expected: str, text: str, *, kind: EvidenceKind = "auto") -> int:
+    """How many times ``expected`` appears in ``text`` as whole tokens.
+
+    This locates a value; it never proves a field holds the value.
+    """
+
+    return _token_count(str(expected), str(text or ""), _resolve(kind, str(expected)))
+
+
+# --- label binding ----------------------------------------------------------
+
+#: Where a bound value ends: a line break, a pipe, a semicolon, a tab, two
+#: spaces, or the next ``Label:`` / ``key=`` on the same line. A quoted value
+#: ends at its closing quote.
+_VALUE_END = re.compile(
+    r"[\r\n|;\t]| {2,}|\s+(?=[A-Za-z_][\w./#-]*\s?[:=](?:\s|$|[^=\s]))"
+)
+
+
+def _label_pattern(label: str) -> Optional[re.Pattern[str]]:
+    clean = " ".join(label.strip().rstrip(":=#").split())
+    if not clean:
+        return None
+    body = r"\s+".join(re.escape(p) for p in clean.split())
+    # "<label>: value", "<label> = value", "<label> # value", "<label>\tvalue",
+    # '"<label>": "value"', or the label alone on its line with the value
+    # below. Two spaces don't bind: a form heading row ("Policy Number  Submit")
+    # would bind its next heading.
+    return re.compile(
+        rf"(?<![\w-]){body}(?![\w-])"
+        r"(?:[\"']?[ \t]*[:=#][ \t]*|\t[ \t]*|[ \t]*\n[ \t]*)",
+        re.IGNORECASE,
+    )
+
+
+def _bound_values(text: str, label: str) -> list[str]:
+    pattern = _label_pattern(label)
+    if pattern is None or not text:
+        return []
+    values: list[str] = []
+    for m in pattern.finditer(text):
+        if "\n" in m.group():
+            # The label alone on its line, the value on the next one.
+            line_start = text.rfind("\n", 0, m.start()) + 1
+            if text[line_start : m.start()].strip():
+                continue
+        rest = text[m.end() :]
+        if rest[:1] in ('"', "'") and rest.find(rest[0], 1) > 0:
+            value = rest[1 : rest.find(rest[0], 1)].strip()  # a quoted value
+        else:
+            end = _VALUE_END.search(rest)
+            value = (rest[: end.start()] if end else rest).strip()
+        if value:
+            values.append(value)
+    return values
+
+
+def _compare_bound(bound: str, expected: str, kind: _Resolved) -> Verdict:
+    if kind in ("number", "currency"):
+        numbers = _numeric_tokens(bound)
+        if not numbers:
+            return Verdict.MISMATCH
+        verdicts = [_same_number(tok, expected, kind) for tok in numbers]
+        if len(numbers) == 1:
+            return verdicts[0]
+        return Verdict.AMBIGUOUS if Verdict.MATCH in verdicts else Verdict.MISMATCH
+    whole = _compare_whole(bound, expected, kind)
+    if whole is not Verdict.MISMATCH:
+        return whole
+    if kind == "code" and len(expected.split()) == 1:
+        first = bound.split()[0].strip(".,:;!?()[]{}\"'")
+        return _compare_whole(first, expected, kind)
+    if kind in ("text", "name"):
+        # "John Smith (MRN 104)": the value, then an aside in brackets.
+        want = _text(expected)
+        seen = _text(bound)
+        if seen.startswith(want + " (") or seen.startswith(want + " ["):
+            return Verdict.MATCH
+    return Verdict.MISMATCH
+
+
+# --- public API -------------------------------------------------------------
+
+
+def evaluate_field(
+    expected: str,
+    observed_text: str,
+    *,
+    label: Optional[str] = None,
+    kind: EvidenceKind = "auto",
+) -> FieldEvidence:
+    """Judge one expected value against observed text, with the basis.
+
+    See the module docstring for the rules. ``observed_text`` may be one
+    field's read or a whole page.
+    """
+
+    expected = str(expected if expected is not None else "")
+    observed = str(observed_text if observed_text is not None else "")
+    resolved = _resolve(kind, expected)
+    if not expected.strip():
+        return FieldEvidence(Verdict.MISMATCH, "absent", resolved)
+    if label is not None and label.strip():
+        bound = _bound_values(observed, label)
+        if bound:
+            verdicts = [_compare_bound(b, expected, resolved) for b in bound]
+            if all(v is Verdict.MATCH for v in verdicts):
+                verdict = Verdict.MATCH
+            elif len({_text(b) for b in bound}) > 1:
+                verdict = Verdict.AMBIGUOUS  # one label, two values
+            else:
+                verdict = verdicts[0]
+            return FieldEvidence(verdict, "label", resolved, tuple(bound))
+    whole = _compare_whole(observed, expected, resolved)
+    if whole is not Verdict.MISMATCH:
+        return FieldEvidence(whole, "whole", resolved)
+    if _token_count(expected, observed, resolved):
+        return FieldEvidence(Verdict.AMBIGUOUS, "contained", resolved)
+    return FieldEvidence(Verdict.MISMATCH, "absent", resolved)
+
+
+def match_field(
+    expected: str,
+    observed_text: str,
+    *,
+    label: Optional[str] = None,
+    kind: EvidenceKind = "auto",
+) -> Verdict:
+    """``MATCH``, ``MISMATCH`` or ``AMBIGUOUS``; only ``MATCH`` may pass."""
+
+    return evaluate_field(expected, observed_text, label=label, kind=kind).verdict
+
+
+_MODAL = re.compile(
+    r"\?|\b(?:should|will|would|shall|to be|are you sure|going to|about to|"
+    r"ready to|pending|awaiting)\b",
+    re.IGNORECASE,
+)
+_NEGATION = re.compile(
+    r"\b(?:not|no|never|cannot|unable|failed|without)\b|n't\b", re.IGNORECASE
+)
+_CONTROL = re.compile(r"\b(?:confirm|cancel|ok|sign|yes)\b", re.IGNORECASE)
+
+
+def _line_bounds(text: str, pos: int) -> tuple[int, int]:
+    start = text.rfind("\n", 0, pos) + 1
+    end = text.find("\n", pos)
+    return start, (len(text) if end == -1 else end)
+
+
+def _neighbour(text: str, line_start: int, line_end: int, up: bool) -> str:
+    if up:
+        if line_start == 0:
+            return ""
+        prev_start, _ = _line_bounds(text, line_start - 1)
+        return text[prev_start : line_start - 1]
+    if line_end >= len(text):
+        return ""
+    _, next_end = _line_bounds(text, line_end + 1)
+    return text[line_end + 1 : next_end]
+
+
+def phrase_affirmed(before_text: str, after_text: str, phrase: str) -> Verdict:
+    """Whether ``after_text`` affirms ``phrase`` as a new, plain statement.
+
+    ``MATCH`` only when the phrase is absent from ``before_text``, present in
+    ``after_text`` as whole tokens, and every appearance is a statement: no
+    question mark, modal or future form, or negation on its line or the line
+    above, and no control label (``Confirm``, ``Cancel``, ``OK``, ``Sign``,
+    ``Yes``) on its line or the lines next to it.
+    """
+
+    before = str(before_text or "")
+    after = str(after_text or "")
+    if not str(phrase or "").strip():
+        return Verdict.MISMATCH
+    if _spans(phrase, before):
+        return Verdict.AMBIGUOUS  # already there: it doesn't show this commit
+    spans = _spans(phrase, after)
+    if not spans:
+        return Verdict.MISMATCH
+    for start, end in spans:
+        line_start, line_end = _line_bounds(after, start)
+        same_line = after[line_start:start] + " " + after[end:line_end]
+        above = _neighbour(after, line_start, line_end, up=True)
+        below = _neighbour(after, line_start, line_end, up=False)
+        for context in (same_line, above):
+            if _MODAL.search(context) or _NEGATION.search(context):
+                return Verdict.AMBIGUOUS
+        for context in (same_line, above, below):
+            if _CONTROL.search(context):
+                return Verdict.AMBIGUOUS
+    return Verdict.MATCH

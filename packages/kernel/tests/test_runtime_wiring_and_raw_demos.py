@@ -259,7 +259,7 @@ def test_runner_bijective_symbols_ood_halt_and_canvas_servo(tmp_path: Path) -> N
         '<input id="f_de" type="text" required />'
         '<button id="go" type="submit">Absenden 送信</button>'
         "</form>"
-        '<div id="out"></div>'
+        '<div id="out" data-field="antrag_code"></div>'
         "</body></html>"
     )
     canvas_html = (

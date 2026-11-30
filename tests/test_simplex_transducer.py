@@ -1353,7 +1353,7 @@ def test_v3_compiled_obligations_hold_done_until_full_readback() -> None:
     )
     partial = _NativeObservation(raw_observation={"readback_text": "CLM-1234 saved"})
     full = _NativeObservation(
-        raw_observation={"readback_text": "CLM-1234 saved, total $1,250.00"}
+        raw_observation={"readback_text": "Claim: CLM-1234\nTotal: $1,250.00"}
     )
     agent = _ScriptedBenchmarkAgent(
         [

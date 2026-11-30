@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 from urllib.parse import urlparse
 
+from openadapt_kernel._evidence import Verdict, evaluate_field, match_field
 from openadapt_kernel.ledger import ReadBackProof
 
 _STREAM_RE = re.compile(rb"stream\r?\n(.*?)\r?\nendstream", re.DOTALL)
@@ -40,9 +41,9 @@ _DOM_EXTRACT_JS = """() => {
     return p ? (p.innerText || p.textContent || '').trim() : '';
   };
   for (const el of document.querySelectorAll('input,textarea,select')) {
-    const val = el.tagName === 'SELECT' && el.selectedOptions && el.selectedOptions[0]
-      ? `${el.value} ${el.selectedOptions[0].text || ''}`.trim() : String(el.value || '');
-    bindings.push({key: [el.name, el.id, el.getAttribute('data-testid'), labelFor(el)].filter(Boolean).join(' '), val});
+    const opt = el.tagName === 'SELECT' && el.selectedOptions && el.selectedOptions[0];
+    const alt = opt ? String(opt.text || '').trim() : '';
+    bindings.push({key: [el.name, el.id, el.getAttribute('data-testid'), labelFor(el)].filter(Boolean).join(' '), val: String(el.value || ''), alt});
   }
   for (const dt of document.querySelectorAll('dt')) {
     const dd = dt.nextElementSibling;
@@ -91,22 +92,81 @@ def _key_aliases(key: str) -> List[str]:
     return [a for a in out if a]
 
 
-def _field_bound_match(key: str, val: str, compact: str, field_bindings: Sequence[Dict[str, str]]) -> bool:
-    v_re = rf"(?<!\w){re.escape(val)}(?!\w)"
-    aliases = _key_aliases(key)
-    key_toks = {t.lower() for t in re.findall(r"[a-z0-9]+", key) if len(t) >= 2}
+def _binding_key_score(key: str, binding_key: str) -> float:
+    """How well a binding's key names ``key``: 2 when it contains the key (or
+    the key with ``_`` read as a space), else the share of the key's tokens it
+    has, if at least half, else 0."""
+    bk = binding_key.lower()
+    if key.lower() in bk or key.lower().replace("_", " ") in bk:
+        return 2.0
+    key_toks = {t for t in re.findall(r"[a-z0-9]+", key.lower()) if len(t) >= 2}
+    btoks = set(re.findall(r"[a-z0-9]+", bk))
+    if not key_toks:
+        return 0.0
+    share = len(key_toks & btoks) / len(key_toks)
+    return share if share >= 0.5 else 0.0
+
+
+def _binding_verdict(key: str, val: str, field_bindings: Sequence[Dict[str, str]]) -> Optional[Verdict]:
+    """The verdict from structured key/value bindings, or None if none name ``key``.
+
+    Each binding's value is one whole field: it matches only when it equals the
+    expected value (a select's option text counts as its value). Two bindings
+    for the key with different values are ``AMBIGUOUS``.
+    """
+    scored: List[tuple[float, List[str]]] = []
     for b in field_bindings:
         bk = str(b.get("key") or "")
-        bv = " ".join(str(b.get("val") or "").split())
-        if not bk or not bv:
-            continue
-        btoks = {t.lower() for t in re.findall(r"[a-z0-9]+", bk)}
-        if (key.lower() in bk.lower() or (key_toks and len(key_toks & btoks) / len(key_toks) >= 0.5)) and re.search(v_re, bv):
-            return True
-    for alias in aliases:
-        if re.search(rf"(?<!\w){re.escape(alias)}[\s\"']{{0,3}}[:=][\s\"']{{0,3}}{re.escape(val)}(?!\w)", compact, re.IGNORECASE):
-            return True
-    return False
+        candidates = [
+            " ".join(str(c).split()) for c in (b.get("val"), b.get("alt")) if c is not None
+        ]
+        candidates = [c for c in candidates if c]
+        score = _binding_key_score(key, bk) if bk else 0.0
+        if candidates and score:
+            scored.append((score, candidates))
+    best = max((score for score, _ in scored), default=0.0)
+    # Only the bindings that name the key best: "Claim Code", not "Member Code".
+    chosen = [candidates for score, candidates in scored if score == best]
+    seen = [candidates[0].lower() for candidates in chosen]
+    verdicts = [
+        Verdict.MATCH
+        if any(match_field(val, c) is Verdict.MATCH for c in candidates)
+        else Verdict.MISMATCH
+        for candidates in chosen
+    ]
+    if not verdicts:
+        return None
+    if all(v is Verdict.MATCH for v in verdicts):
+        return Verdict.MATCH
+    return Verdict.AMBIGUOUS if len(set(seen)) > 1 else Verdict.MISMATCH
+
+
+def field_verdict(
+    key: str,
+    val: str,
+    text: str,
+    *,
+    field_bindings: Sequence[Dict[str, str]] = (),
+) -> Verdict:
+    """Judge one expected field with the shared strict matcher (``_evidence``).
+
+    Structured bindings decide first. Then the value bound to the key, or to
+    one of its aliases (``state_code`` -> ``State``), in ``text``. Without a
+    binding the whole text must equal the value; a value merely found in the
+    text is ``AMBIGUOUS`` and never cited.
+    """
+    bound = _binding_verdict(key, val, field_bindings)
+    if bound is not None:
+        return bound
+    results = [evaluate_field(val, text, label=alias) for alias in _key_aliases(key)]
+    labelled = [r for r in results if r.basis == "label"]
+    if labelled:
+        if all(r.verdict is Verdict.MATCH for r in labelled):
+            return Verdict.MATCH
+        return Verdict.AMBIGUOUS if any(
+            r.verdict is not Verdict.MISMATCH for r in labelled
+        ) else Verdict.MISMATCH
+    return evaluate_field(val, text).verdict
 
 
 def token_boundary_check(
@@ -115,17 +175,22 @@ def token_boundary_check(
     *,
     field_bindings: Sequence[Dict[str, str]] = (),
 ) -> tuple[List[str], List[str]]:
-    """Return (cited_values, missing_keys) with field-bound matching; bare 1-2 char values require binding."""
-    compact = " ".join((text or "").split())
+    """Return (cited_values, missing_keys) under the shared strict matcher.
+
+    A value is cited only on ``MATCH``: bound to its key or an alias
+    (``State: CA``, ``quantity=1``), equal to a structured binding, or the
+    whole text. A value found inside longer text, a key with two values, or a
+    value inside a longer token (``250`` in ``$1,250.00``, ``John Smith`` in
+    ``John Smith-Jones``) is missing.
+    """
+    raw = text or ""
     cited: List[str] = []
     missing: List[str] = []
     for key, val in expected_fields.items():
         v = str(val).strip()
         if not v:
             continue
-        if _field_bound_match(key, v, compact, field_bindings):
-            cited.append(v)
-        elif len(v) >= 3 and re.search(rf"(?<!\w){re.escape(v)}(?!\w)", compact):
+        if field_verdict(key, v, raw, field_bindings=field_bindings) is Verdict.MATCH:
             cited.append(v)
         else:
             missing.append(key)
@@ -160,7 +225,8 @@ def verify_sqlite_ro(
 
     latest = rows[-1]
     row_text = " ".join(f"{k}={v}" for k, v in latest.items() if v is not None)
-    cited, missing = token_boundary_check(expected_fields, row_text)
+    columns = [{"key": str(k), "val": str(v)} for k, v in latest.items() if v is not None]
+    cited, missing = token_boundary_check(expected_fields, row_text, field_bindings=columns)
     ext_ref = str(latest[ref_column]) if ref_column and ref_column in latest and latest[ref_column] is not None else None
     return OracleVerdict(
         verified=(len(missing) == 0 and len(cited) > 0),

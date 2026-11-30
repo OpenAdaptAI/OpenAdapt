@@ -54,7 +54,7 @@ def test_sqlite_ro_oracle_verifies_and_refutes(tmp_path: Path) -> None:
 def test_pdf_stream_oracle_reads_flate_and_blocks_invisible_3tr_spoof(tmp_path: Path) -> None:
     # Real FlateDecode PDF stream containing visible text AND invisible 3 Tr spoofed text
     content_stream = (
-        b"BT /F1 12 Tf 0 Tr (Confirmation REF=PA-7741 Member MEM-442 Code D2740) Tj "
+        b"BT /F1 12 Tf 0 Tr (Confirmation REF=PA-7741 Member: MEM-442 Code: D2740) Tj "
         b"3 Tr (SPOOFED_CODE D9999) Tj 0 Tr (Approved) Tj ET"
     )
     compressed = zlib.compress(content_stream)
@@ -73,6 +73,16 @@ def test_pdf_stream_oracle_reads_flate_and_blocks_invisible_3tr_spoof(tmp_path: 
 
     v_spoof = verify_pdf_readback(pdf_path, {"code": "D9999"})
     assert v_spoof.verified is False
+
+    # A value merely present in the text, not bound to its label, is no proof.
+    unbound = zlib.compress(b"BT /F1 12 Tf 0 Tr (Confirmation Member MEM-442 Code D2740) Tj ET")
+    unbound_path = tmp_path / "unbound.pdf"
+    unbound_path.write_bytes(
+        b"%PDF-1.4\n1 0 obj\n<< /Filter /FlateDecode >>\nstream\n" + unbound + b"\nendstream\nendobj\n%%EOF"
+    )
+    v_unbound = verify_pdf_readback(unbound_path, {"member": "MEM-442", "code": "D2740"})
+    assert v_unbound.verified is False
+    assert v_unbound.missing_fields == ["member", "code"]
 
 
 def test_runner_multi_window_child_popup_and_sqlite_cross_rail(tmp_path: Path) -> None:

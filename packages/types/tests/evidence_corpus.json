@@ -1,0 +1,642 @@
+{
+  "version": 1,
+  "description": "Adversarial cases for openadapt_types.evidence. Only verdict 'match' may pass.",
+  "cases": [
+    {
+      "id": "amount-inside-larger-total",
+      "fn": "match_field",
+      "expected": "250",
+      "observed": "Total $1,250.00",
+      "label": null,
+      "kind": "auto",
+      "verdict": "mismatch",
+      "note": "250 is not a numeric token of $1,250.00"
+    },
+    {
+      "id": "amount-inside-larger-total-labelled",
+      "fn": "match_field",
+      "expected": "250",
+      "observed": "Total: $1,250.00",
+      "label": "Total",
+      "kind": "number",
+      "verdict": "mismatch",
+      "note": ""
+    },
+    {
+      "id": "partial-date",
+      "fn": "match_field",
+      "expected": "2026-11",
+      "observed": "2026-11-29",
+      "label": null,
+      "kind": "auto",
+      "verdict": "mismatch",
+      "note": "a hyphen followed by a digit joins tokens"
+    },
+    {
+      "id": "partial-date-on-page",
+      "fn": "match_field",
+      "expected": "2026-11",
+      "observed": "Visit date: 2026-11-29",
+      "label": null,
+      "kind": "auto",
+      "verdict": "mismatch",
+      "note": ""
+    },
+    {
+      "id": "name-with-hyphenated-suffix",
+      "fn": "match_field",
+      "expected": "John Smith",
+      "observed": "Patient: John Smith-Jones",
+      "label": "Patient",
+      "kind": "name",
+      "verdict": "mismatch",
+      "note": ""
+    },
+    {
+      "id": "name-with-hyphenated-suffix-unlabelled",
+      "fn": "match_field",
+      "expected": "John Smith",
+      "observed": "Patient: John Smith-Jones",
+      "label": null,
+      "kind": "name",
+      "verdict": "mismatch",
+      "note": ""
+    },
+    {
+      "id": "mrn-on-worklist-with-other-mrn",
+      "fn": "match_field",
+      "expected": "MRN-104",
+      "observed": "Worklist: MRN-104 Jane Doe | Open chart: MRN-207 Bob Roe",
+      "label": "MRN",
+      "kind": "code",
+      "verdict": "ambiguous",
+      "note": "found on a list, not bound to the open record"
+    },
+    {
+      "id": "mrn-on-worklist-unlabelled",
+      "fn": "match_field",
+      "expected": "MRN-104",
+      "observed": "Worklist: MRN-104 Jane Doe | Open chart: MRN-207 Bob Roe",
+      "label": null,
+      "kind": "auto",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "dose-prefix-of-larger-dose",
+      "fn": "match_field",
+      "expected": "5",
+      "observed": "Dose: 50 mg",
+      "label": "Dose",
+      "kind": "number",
+      "verdict": "mismatch",
+      "note": ""
+    },
+    {
+      "id": "dose-prefix-unlabelled",
+      "fn": "match_field",
+      "expected": "5",
+      "observed": "Dose: 50 mg",
+      "label": null,
+      "kind": "auto",
+      "verdict": "mismatch",
+      "note": ""
+    },
+    {
+      "id": "mrn-prefix-of-longer-mrn",
+      "fn": "match_field",
+      "expected": "1234",
+      "observed": "12345",
+      "label": null,
+      "kind": "auto",
+      "verdict": "mismatch",
+      "note": ""
+    },
+    {
+      "id": "mrn-prefix-of-longer-mrn-labelled",
+      "fn": "match_field",
+      "expected": "1234",
+      "observed": "MRN: 12345",
+      "label": "MRN",
+      "kind": "auto",
+      "verdict": "mismatch",
+      "note": ""
+    },
+    {
+      "id": "negative-balance",
+      "fn": "match_field",
+      "expected": "250",
+      "observed": "Balance: -250",
+      "label": "Balance",
+      "kind": "number",
+      "verdict": "mismatch",
+      "note": ""
+    },
+    {
+      "id": "accounting-negative",
+      "fn": "match_field",
+      "expected": "250",
+      "observed": "Balance: (250.00)",
+      "label": "Balance",
+      "kind": "number",
+      "verdict": "mismatch",
+      "note": ""
+    },
+    {
+      "id": "other-currency",
+      "fn": "match_field",
+      "expected": "$250",
+      "observed": "Amount: €250",
+      "label": "Amount",
+      "kind": "currency",
+      "verdict": "mismatch",
+      "note": ""
+    },
+    {
+      "id": "one-label-two-values",
+      "fn": "match_field",
+      "expected": "5",
+      "observed": "Dose: 5 mg\nDose: 10 mg",
+      "label": "Dose",
+      "kind": "number",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "one-label-two-names",
+      "fn": "match_field",
+      "expected": "John Smith",
+      "observed": "Patient: John Smith\nPatient: Bob Roe",
+      "label": "Patient",
+      "kind": "name",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "two-numbers-in-one-field",
+      "fn": "match_field",
+      "expected": "5",
+      "observed": "Dose: 5 mg then 10 mg",
+      "label": "Dose",
+      "kind": "number",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "name-inside-page-text",
+      "fn": "match_field",
+      "expected": "John Smith",
+      "observed": "Saved. Seen today: John Smith, MRN 104",
+      "label": null,
+      "kind": "name",
+      "verdict": "ambiguous",
+      "note": "located, not bound to a field"
+    },
+    {
+      "id": "name-prefix-of-longer-name",
+      "fn": "match_field",
+      "expected": "Ann Smith",
+      "observed": "Name: Ann Smithers",
+      "label": "Name",
+      "kind": "name",
+      "verdict": "mismatch",
+      "note": ""
+    },
+    {
+      "id": "name-with-suffix-word",
+      "fn": "match_field",
+      "expected": "John Smith",
+      "observed": "Patient: John Smith Jr",
+      "label": "Patient",
+      "kind": "name",
+      "verdict": "mismatch",
+      "note": ""
+    },
+    {
+      "id": "code-split-differently",
+      "fn": "match_field",
+      "expected": "12-345",
+      "observed": "Claim: 123-45",
+      "label": "Claim",
+      "kind": "code",
+      "verdict": "mismatch",
+      "note": ""
+    },
+    {
+      "id": "leading-zero-identifier",
+      "fn": "match_field",
+      "expected": "007",
+      "observed": "Code: 7",
+      "label": "Code",
+      "kind": "auto",
+      "verdict": "mismatch",
+      "note": ""
+    },
+    {
+      "id": "hour-of-a-time",
+      "fn": "match_field",
+      "expected": "10",
+      "observed": "Time: 10:30",
+      "label": "Time",
+      "kind": "number",
+      "verdict": "mismatch",
+      "note": ""
+    },
+    {
+      "id": "local-part-of-email",
+      "fn": "match_field",
+      "expected": "john",
+      "observed": "Email: john@example.com",
+      "label": "Email",
+      "kind": "text",
+      "verdict": "mismatch",
+      "note": ""
+    },
+    {
+      "id": "date-reads-two-ways",
+      "fn": "match_field",
+      "expected": "2026-03-04",
+      "observed": "Date: 03/04/2026",
+      "label": "Date",
+      "kind": "date",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "date-off-by-one",
+      "fn": "match_field",
+      "expected": "2026-11-29",
+      "observed": "DOB: 2026-11-28",
+      "label": "DOB",
+      "kind": "date",
+      "verdict": "mismatch",
+      "note": ""
+    },
+    {
+      "id": "short-code-in-prose",
+      "fn": "match_field",
+      "expected": "CA",
+      "observed": "Step 1: Welcome to CA portal dashboard.",
+      "label": null,
+      "kind": "auto",
+      "verdict": "ambiguous",
+      "note": "whole token, but not bound to a field"
+    },
+    {
+      "id": "label-bound-to-another-value",
+      "fn": "match_field",
+      "expected": "E11.9",
+      "observed": "Problem list: E11.9, I10 | Diagnosis: I10",
+      "label": "Diagnosis",
+      "kind": "code",
+      "verdict": "mismatch",
+      "note": "the value elsewhere on the page doesn't count once the label binds"
+    },
+    {
+      "id": "empty-expected",
+      "fn": "match_field",
+      "expected": "",
+      "observed": "Anything",
+      "label": null,
+      "kind": "auto",
+      "verdict": "mismatch",
+      "note": ""
+    },
+    {
+      "id": "sign-only-differs",
+      "fn": "match_field",
+      "expected": "-250",
+      "observed": "Total: 250",
+      "label": "Total",
+      "kind": "number",
+      "verdict": "mismatch",
+      "note": ""
+    },
+    {
+      "id": "whole-field-code",
+      "fn": "match_field",
+      "expected": "MRN-104",
+      "observed": "MRN-104",
+      "label": null,
+      "kind": "auto",
+      "verdict": "match",
+      "note": ""
+    },
+    {
+      "id": "whole-field-name-case",
+      "fn": "match_field",
+      "expected": "John Smith",
+      "observed": "JOHN  SMITH",
+      "label": null,
+      "kind": "name",
+      "verdict": "match",
+      "note": ""
+    },
+    {
+      "id": "labelled-name",
+      "fn": "match_field",
+      "expected": "John Smith",
+      "observed": "Patient: John Smith",
+      "label": "Patient",
+      "kind": "name",
+      "verdict": "match",
+      "note": ""
+    },
+    {
+      "id": "labelled-name-then-next-label",
+      "fn": "match_field",
+      "expected": "John Smith",
+      "observed": "Patient: John Smith DOB: 1990-01-01",
+      "label": "Patient",
+      "kind": "name",
+      "verdict": "match",
+      "note": ""
+    },
+    {
+      "id": "labelled-name-with-aside",
+      "fn": "match_field",
+      "expected": "John Smith",
+      "observed": "Patient: John Smith (MRN 104)",
+      "label": "Patient",
+      "kind": "name",
+      "verdict": "match",
+      "note": ""
+    },
+    {
+      "id": "labelled-dose-with-unit",
+      "fn": "match_field",
+      "expected": "5",
+      "observed": "Dose: 5 mg",
+      "label": "Dose",
+      "kind": "number",
+      "verdict": "match",
+      "note": ""
+    },
+    {
+      "id": "labelled-total-by-value",
+      "fn": "match_field",
+      "expected": "1250",
+      "observed": "Total: $1,250.00",
+      "label": "Total",
+      "kind": "number",
+      "verdict": "match",
+      "note": ""
+    },
+    {
+      "id": "labelled-currency",
+      "fn": "match_field",
+      "expected": "$1,250.00",
+      "observed": "Total: $1,250.00",
+      "label": "Total",
+      "kind": "currency",
+      "verdict": "match",
+      "note": ""
+    },
+    {
+      "id": "labelled-decimal-by-value",
+      "fn": "match_field",
+      "expected": "12.5",
+      "observed": "Dose: 12.50",
+      "label": "Dose",
+      "kind": "number",
+      "verdict": "match",
+      "note": ""
+    },
+    {
+      "id": "accounting-negative-match",
+      "fn": "match_field",
+      "expected": "-250",
+      "observed": "Balance: (250.00)",
+      "label": "Balance",
+      "kind": "number",
+      "verdict": "match",
+      "note": ""
+    },
+    {
+      "id": "labelled-code-first-token",
+      "fn": "match_field",
+      "expected": "MRN-104",
+      "observed": "MRN: MRN-104 (Jane Doe)",
+      "label": "MRN",
+      "kind": "code",
+      "verdict": "match",
+      "note": ""
+    },
+    {
+      "id": "labelled-icd-code",
+      "fn": "match_field",
+      "expected": "E11.9",
+      "observed": "Diagnosis: E11.9",
+      "label": "Diagnosis",
+      "kind": "code",
+      "verdict": "match",
+      "note": ""
+    },
+    {
+      "id": "code-separators-ignored",
+      "fn": "match_field",
+      "expected": "AC1042",
+      "observed": "Order: AC-1042",
+      "label": "Order",
+      "kind": "code",
+      "verdict": "match",
+      "note": ""
+    },
+    {
+      "id": "labelled-month-name-date",
+      "fn": "match_field",
+      "expected": "2026-11-29",
+      "observed": "DOB: Nov 29, 2026",
+      "label": "DOB",
+      "kind": "auto",
+      "verdict": "match",
+      "note": ""
+    },
+    {
+      "id": "label-on-line-above",
+      "fn": "match_field",
+      "expected": "50 mg",
+      "observed": "Dose\n50 mg",
+      "label": "Dose",
+      "kind": "auto",
+      "verdict": "match",
+      "note": ""
+    },
+    {
+      "id": "key-equals-value-row",
+      "fn": "match_field",
+      "expected": "CA",
+      "observed": "state_code=CA quantity=1",
+      "label": "state_code",
+      "kind": "auto",
+      "verdict": "match",
+      "note": ""
+    },
+    {
+      "id": "short-code-bound",
+      "fn": "match_field",
+      "expected": "CA",
+      "observed": "State: CA\nquantity=1",
+      "label": "State",
+      "kind": "auto",
+      "verdict": "match",
+      "note": ""
+    },
+    {
+      "id": "short-number-bound",
+      "fn": "match_field",
+      "expected": "1",
+      "observed": "State: CA\nquantity=1",
+      "label": "quantity",
+      "kind": "auto",
+      "verdict": "match",
+      "note": ""
+    },
+    {
+      "id": "same-date-string-reads-two-ways",
+      "fn": "match_field",
+      "expected": "03/05/2025",
+      "observed": "Submitted: 03/05/2025",
+      "label": "Submitted",
+      "kind": "date",
+      "verdict": "match",
+      "note": "the same characters, though the date reads two ways"
+    },
+    {
+      "id": "same-value-twice",
+      "fn": "match_field",
+      "expected": "5",
+      "observed": "Dose: 5 mg\nDose: 5 mg",
+      "label": "Dose",
+      "kind": "number",
+      "verdict": "match",
+      "note": ""
+    },
+    {
+      "id": "confirm-dialog-question",
+      "fn": "phrase_affirmed",
+      "before": "Draft note",
+      "after": "Are you sure this should be signed? Confirm",
+      "phrase": "signed",
+      "verdict": "ambiguous",
+      "note": "a question and a control label"
+    },
+    {
+      "id": "future-tense",
+      "fn": "phrase_affirmed",
+      "before": "Draft note",
+      "after": "Note will be signed by Dr A",
+      "phrase": "signed",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "previous-signature-in-both-frames",
+      "fn": "phrase_affirmed",
+      "before": "Signed by Dr B on 11/02 (previous visit)",
+      "after": "Signed by Dr B on 11/02 (previous visit)",
+      "phrase": "Signed",
+      "verdict": "ambiguous",
+      "note": "present before the commit"
+    },
+    {
+      "id": "negation-on-line-above",
+      "fn": "phrase_affirmed",
+      "before": "Edit note",
+      "after": "Not\nSaved",
+      "phrase": "Saved",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "negation-same-line",
+      "fn": "phrase_affirmed",
+      "before": "Edit note",
+      "after": "Record could not be saved",
+      "phrase": "saved",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "not-yet",
+      "fn": "phrase_affirmed",
+      "before": "Edit note",
+      "after": "Not yet signed",
+      "phrase": "signed",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "to-be-signed",
+      "fn": "phrase_affirmed",
+      "before": "Edit note",
+      "after": "Notes to be signed: 3",
+      "phrase": "signed",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "toast-with-ok-button",
+      "fn": "phrase_affirmed",
+      "before": "Edit note",
+      "after": "Changes saved\nOK",
+      "phrase": "saved",
+      "verdict": "ambiguous",
+      "note": "a control label next to the phrase"
+    },
+    {
+      "id": "menu-item-in-both-frames",
+      "fn": "phrase_affirmed",
+      "before": "Saved searches | Reports",
+      "after": "Saved searches | Reports",
+      "phrase": "Saved",
+      "verdict": "ambiguous",
+      "note": ""
+    },
+    {
+      "id": "unsigned-is-not-signed",
+      "fn": "phrase_affirmed",
+      "before": "Edit note",
+      "after": "Unsigned",
+      "phrase": "Signed",
+      "verdict": "mismatch",
+      "note": ""
+    },
+    {
+      "id": "saving-is-not-saved",
+      "fn": "phrase_affirmed",
+      "before": "Edit note",
+      "after": "Saving...",
+      "phrase": "Saved",
+      "verdict": "mismatch",
+      "note": ""
+    },
+    {
+      "id": "absent-after",
+      "fn": "phrase_affirmed",
+      "before": "Edit note",
+      "after": "Edit note",
+      "phrase": "Saved",
+      "verdict": "mismatch",
+      "note": ""
+    },
+    {
+      "id": "signed-statement",
+      "fn": "phrase_affirmed",
+      "before": "Edit note\n[Sign]",
+      "after": "Note\nSigned by Dr A on 11/29",
+      "phrase": "Signed",
+      "verdict": "match",
+      "note": ""
+    },
+    {
+      "id": "saved-statement",
+      "fn": "phrase_affirmed",
+      "before": "Edit visit",
+      "after": "Edit | Save\nChanges saved",
+      "phrase": "saved",
+      "verdict": "match",
+      "note": "a Save button is not a control label for this check"
+    }
+  ]
+}
