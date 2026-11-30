@@ -309,13 +309,19 @@ def person_teach_authority(
             Path(kept_dir) / ta.STATEMENT_FILE, key_dir=key_dir, approver_root=root
         )
         try:
-            kept.verify(purpose="teach", task_id=task_id)
+            check = kept.verify(purpose="teach", task_id=task_id)
+            if check.statement is None:
+                raise ta.TeachAuthorizationError("teach_auth_malformed")
+            # It must also allow this run's input values (bound by digest).
+            ta.resolve_inputs(check.statement, values)
         except ta.TeachAuthorizationError as exc:
             raise PersonAuthorizationError(
                 "teach_auth_pending_draft",
                 f"{kept_dir} holds a teach authorization from an earlier attempt that "
-                f"no longer verifies ({exc.code}). That draft can't be admitted; remove "
-                f"{Path(kept_dir).parent} to teach this task again",
+                f"doesn't cover this run ({exc.code}): it expired or names other input "
+                f"values. That draft can't be admitted with these values; rerun with "
+                f"the same values, or remove {Path(kept_dir).parent} to teach this "
+                "task again",
             ) from exc
         out(
             f"Using the teach authorization already kept for this task ({kept.statement})."

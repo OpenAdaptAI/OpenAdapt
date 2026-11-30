@@ -335,3 +335,15 @@ def test_wrap_person_with_a_given_authorization_signs_nothing(
     cli, parser, args = _cli(monkeypatch, setup, signer, "--max-cost-usd", "2")
     cli._task(args, parser)
     assert setup.cache.common["teach_authorization"] is given
+
+
+def test_a_retry_with_other_values_is_not_given_the_old_statement(
+    tmp_path: Path,
+) -> None:
+    first = _sign(tmp_path, "yes", "yes")
+    kept = tmp_path / "program" / "teach-authorization"
+    ta.copy_into(first.statement, kept)
+    with pytest.raises(PersonAuthorizationError) as exc:
+        _sign(tmp_path, kept_dir=kept, values={"note": "another value"})
+    assert exc.value.code == "teach_auth_pending_draft"
+    assert "same values" in exc.value.message
