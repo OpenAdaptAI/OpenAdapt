@@ -1336,14 +1336,24 @@ def _find_candidates(
                         return incomplete("ancestor_depth")
             except Exception as exc:  # noqa: BLE001 - unknown query scope is incomplete
                 return incomplete("selector", exc)
-        try:
-            candidate = _candidate(
-                control, get=_read_control_value if strict_walk else _control_value
-            )
-        except Exception as exc:  # noqa: BLE001 - changing sensitive metadata is no complete census
-            if strict_walk:
-                return incomplete("candidate_properties", exc)
-            raise
+        if strict_walk and not possible:
+            # The guarded facts above already rule this control out: its
+            # AutomationId, Name and role are the same values _candidate would
+            # compare, so it can't match. Skipping the second, guarded read of
+            # its metadata, bounds and window ancestry changes no match and no
+            # uniqueness verdict, and keeps a census of a large window inside
+            # the client's timeout.
+            candidate = None
+        else:
+            try:
+                candidate = _candidate(
+                    control,
+                    get=_read_control_value if strict_walk else _control_value,
+                )
+            except Exception as exc:  # noqa: BLE001 - changing sensitive metadata is no complete census
+                if strict_walk:
+                    return incomplete("candidate_properties", exc)
+                raise
         if strict_walk and possible and candidate is None:
             return incomplete("candidate_unavailable")
         if candidate is not None:
