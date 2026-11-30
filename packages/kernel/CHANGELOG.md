@@ -10,7 +10,11 @@
   get a `VERIFIED` receipt with basis `fresh_reload`. Now a commit with no
   `post_commit_refresh` ends `ESCALATED` (`readback_without_reload`) and a
   person checks it. Callers that reload after the commit pass the reload as
-  `post_commit_refresh`.
+  `post_commit_refresh`. An async `post_commit_refresh` (which the executor
+  can't await) counts as no reload.
+- Fix: the receipt bridge no longer grades a proof channel it does not know
+  as a level 3 `fresh_reload` read. That line is not checked, so the receipt
+  is not `VERIFIED`.
 
 - `token_boundary_check`, and through it `verify_sqlite_ro`,
   `verify_pdf_readback`, `verify_cross_tab_dom` and the non-DOM adapter, uses

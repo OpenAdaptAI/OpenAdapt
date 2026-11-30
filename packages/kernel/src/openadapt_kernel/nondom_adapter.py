@@ -10,6 +10,7 @@ typing (Protocol / duck typing) with zero dependency on ``openadapt_flow``.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import math
 from dataclasses import dataclass, field
 from typing import (
@@ -680,7 +681,18 @@ class NonDomKernelExecutor:
                 "readback_without_reload",
                 commit_executed=True,
             )
-        post_commit_refresh()
+        refreshed = post_commit_refresh()
+        if inspect.isawaitable(refreshed):
+            # An async reload that was never awaited did not run: the screen
+            # still shows the editor.
+            close = getattr(refreshed, "close", None)
+            if callable(close):
+                close()
+            return _halt(
+                "ESCALATED",
+                "readback_without_reload",
+                commit_executed=True,
+            )
 
         expected_check = (
             dict(expected_fields)
