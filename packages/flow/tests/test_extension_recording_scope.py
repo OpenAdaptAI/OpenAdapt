@@ -924,3 +924,104 @@ def test_a_revoked_run_popup_stops_its_observer(bridge) -> None:
     )
     page.wait_for_timeout(500)
     assert page.evaluate("window.__emitted") == []
+
+
+def _highlight_state(run_id: str, outcome: str | None, caption: str) -> dict:
+    return {
+        "run_id": run_id,
+        "outcome": outcome,
+        "halts": [],
+        "field_highlights": [
+            {"dom_selector": "#patient-name", "badge_state": "halt", "caption": caption}
+        ],
+    }
+
+
+def _ready(tab_id: int) -> dict:
+    return {
+        "op": "send",
+        "msg": {"type": "CONTENT_READY"},
+        "sender": {"tab": {"id": tab_id}, "frameId": 0},
+    }
+
+
+def test_a_run_that_cannot_bind_shows_its_captions_nowhere() -> None:
+    # Run A ran on tab 30 and finished. Run B starts while the side panel's
+    # window shows no web page, so B binds no tab: neither A's old tab nor
+    # another window's tab may show B's captions.
+    out = _run(
+        {
+            "lastFocusedWindowId": 2,
+            "hostState": _highlight_state("run-a", None, "A"),
+            "tabs": [
+                {
+                    "id": 30,
+                    "windowId": 1,
+                    "active": True,
+                    "url": "https://emr.example.com/",
+                },
+                {
+                    "id": 40,
+                    "windowId": 2,
+                    "active": True,
+                    "url": "https://crm.example.org/",
+                },
+            ],
+            "steps": [
+                _sync(windowId=1),
+                {
+                    "op": "host",
+                    "state": _highlight_state("run-a", "verified_done", "A"),
+                },
+                _sync(windowId=1),
+                {"op": "host", "state": _highlight_state("run-b", None, "B")},
+                _sync(),
+                _ready(30),
+                _ready(40),
+                _sync(windowId=5),
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[0]["activeRunTabId"] == 30 and r[0]["highlightedTabs"] == [30]
+    assert r[2]["highlightedTabs"] == [30]  # A's final captions stay on A's tab
+    unbound = r[4]
+    assert unbound["activeRunTabId"] is None
+    assert unbound["highlightedTabs"] == []
+    assert sorted(unbound["clearedTabs"]) == [30, 40]
+    assert r[5]["highlightedTabs"] == [] and r[6]["highlightedTabs"] == []
+    assert r[7]["activeRunTabId"] is None and r[7]["highlightedTabs"] == []
+
+
+def test_final_captions_of_an_unseen_run_never_land_on_an_earlier_runs_tab() -> None:
+    # The panel saw run A on tab 30, then first observes run B after B has
+    # already finished. B was never bound here, so its final captions go
+    # nowhere, not to A's tab.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _highlight_state("run-a", None, "A"),
+            "tabs": [
+                {
+                    "id": 30,
+                    "windowId": 1,
+                    "active": True,
+                    "url": "https://emr.example.com/",
+                }
+            ],
+            "steps": [
+                _sync(windowId=1),
+                {
+                    "op": "host",
+                    "state": _highlight_state("run-b", "verified_done", "B"),
+                },
+                _sync(windowId=1),
+                _ready(30),
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[0]["highlightedTabs"] == [30]
+    assert r[2]["activeRunTabId"] is None
+    assert r[2]["highlightedTabs"] == [] and r[2]["clearedTabs"] == [30]
+    assert r[3]["highlightedTabs"] == []

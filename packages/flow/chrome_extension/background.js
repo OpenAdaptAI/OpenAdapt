@@ -29,6 +29,10 @@ let activeRunTabId = null;
 // example the green "filled" badges) stay on this tab until another run starts
 // or the tab closes; no other tab receives them.
 let lastRunTabId = null;
+// The run the side panel last synced, and the run lastRunTabId was bound for.
+// A finished run's captions go only to the tab bound for that same run.
+let copilotRunId = null;
+let lastRunId = null;
 // The tab a side-panel recording started on. A recording captures only this
 // tab, the active run tab and the popups they open: webmail or banking opened
 // in another tab mid-recording must never reach extension_evidence.jsonl.
@@ -97,7 +101,8 @@ function popupOpenedBy(tabId, isOwner) {
 // run ends, only the tab it ran on keeps receiving its final highlights.
 function isRunTab(tabId) {
   if (!Number.isInteger(tabId)) return false;
-  if (!Number.isInteger(activeRunTabId)) return tabId === lastRunTabId;
+  // A live run with no bound tab shows its captions nowhere.
+  if (!Number.isInteger(activeRunTabId)) return !copilotRunActive && tabId === lastRunTabId;
   return tabId === activeRunTabId || popupOpenedBy(tabId, (t) => t === activeRunTabId);
 }
 
@@ -155,7 +160,10 @@ function setActiveRunTab(tabId) {
   const prevTabId = activeRunTabId;
   const nextTabId = Number.isInteger(tabId) ? tabId : null;
   activeRunTabId = nextTabId;
-  if (Number.isInteger(nextTabId)) lastRunTabId = nextTabId;
+  if (Number.isInteger(nextTabId)) {
+    lastRunTabId = nextTabId;
+    lastRunId = copilotRunId;
+  }
   if (prevTabId !== nextTabId) pruneOrphanedPopups();
   if (Number.isInteger(prevTabId) && prevTabId !== nextTabId) {
     try {
@@ -1290,9 +1298,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return;
       }
       const state = reply.state || null;
+      copilotRunId = (state && state.run_id) || null;
       copilotRunActive = Boolean(
         state && state.run_id && state.outcome !== 'verified_done'
       );
+      // A finished run first seen now was never bound here: its final
+      // captions must not land on the tab an earlier run used.
+      if (!copilotRunActive && copilotRunId !== lastRunId) lastRunTabId = null;
       if (copilotRunActive) {
         const explicitTabId = Number.isInteger(msg.tabId) ? msg.tabId : undefined;
         const windowId = Number.isInteger(msg.windowId) ? msg.windowId : undefined;
@@ -1466,6 +1478,8 @@ if (typeof globalThis !== 'undefined') {
       copilotRunActive = false;
       activeRunTabId = null;
       lastRunTabId = null;
+      copilotRunId = null;
+      lastRunId = null;
       recordingTabId = null;
       queued = [];
       pendingSaves.clear();
