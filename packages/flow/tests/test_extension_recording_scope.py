@@ -211,9 +211,11 @@ def test_start_without_a_window_id_never_falls_back_to_other_windows() -> None:
     )
     start, probe = out["results"]
     assert start["reply"]["ok"] is False
+    assert start["reply"]["error"] == "recording_needs_window"
     assert start["recording"] is False and start["recordingTabId"] is None
     assert probe["captured"] is False
-    assert all(q.get("lastFocusedWindow") is True for q in out["queries"])
+    # Refused outright: no window was guessed, so no tab was even looked up.
+    assert out["queries"] == []
 
 
 def test_start_refuses_a_window_with_no_tabs() -> None:
@@ -315,6 +317,18 @@ def test_closing_the_recorded_tab_revokes_its_popups() -> None:
     assert closed["recording"] is True and closed["recordingTabId"] is None
     assert closed["popups"] == []
     assert child["captured"] is False and grandchild["captured"] is False
+    # Each revoked popup is told to stop, so its listeners and run observer
+    # detach in the page too (the browser test checks the page goes quiet).
+    for tab_id in (11, 12):
+        stops = {
+            m["type"]
+            for m in out["tabMessages"]
+            if m["tabId"] == tab_id and m["active"] is False
+        }
+        assert stops == {"SET_RECORDING", "SET_RUN_ACTIVE"}, tab_id
+    assert not any(
+        m["tabId"] == 10 and m["active"] is False for m in out["tabMessages"]
+    )
 
 
 def test_tabs_opened_by_an_out_of_scope_tab_are_not_tracked() -> None:
@@ -449,3 +463,319 @@ def test_stopping_the_recording_revokes_its_popups() -> None:
     assert stopped["popups"] == []
     assert restarted["recordingTabId"] == 10
     assert probe["captured"] is False
+
+
+def _sync(**extra: object) -> dict:
+    return {
+        "op": "send",
+        "msg": {"type": "COPILOT_SYNC_STATE", **extra},
+        "sender": SIDE_PANEL,
+    }
+
+
+RUNNING = {"run_id": "run-1", "outcome": None, "halts": []}
+
+
+def test_sync_without_a_window_id_binds_no_run_tab() -> None:
+    out = _run(
+        {
+            "lastFocusedWindowId": 2,
+            "hostState": RUNNING,
+            "tabs": [OTHER_WINDOW_WEB_TAB],
+            "steps": [_sync(), {"op": "evidence", "tabId": 20}],
+        }
+    )
+    sync, probe = out["results"]
+    assert sync["reply"]["ok"] is True
+    assert sync["activeRunTabId"] is None
+    assert probe["captured"] is False
+    # Only the highlight broadcast lists tabs; no active-tab lookup was made.
+    assert not any(q.get("active") for q in out["queries"])
+
+
+def test_sync_binds_only_a_web_tab_of_its_own_window() -> None:
+    out = _run(
+        {
+            "lastFocusedWindowId": 2,
+            "hostState": RUNNING,
+            "tabs": [
+                {"id": 10, "windowId": 1, "active": True, "url": "chrome://newtab/"},
+                {"id": 11, "windowId": 3, "active": True},
+                OTHER_WINDOW_WEB_TAB,
+            ],
+            "steps": [
+                _sync(windowId=1),
+                _sync(windowId=3),
+                {"op": "evidence", "tabId": 20},
+            ],
+        }
+    )
+    non_web, unknown_url, probe = out["results"]
+    assert non_web["activeRunTabId"] is None
+    assert unknown_url["activeRunTabId"] is None
+    assert probe["captured"] is False
+    lookups = [q for q in out["queries"] if q.get("active")]
+    assert lookups and all(q.get("windowId") in (1, 3) for q in lookups)
+    assert not any(
+        m["type"] == "SET_RUN_ACTIVE" and m["active"] for m in out["tabMessages"]
+    )
+
+
+def test_sync_binds_the_web_tab_of_its_own_window() -> None:
+    out = _run(
+        {
+            "lastFocusedWindowId": 2,
+            "hostState": RUNNING,
+            "tabs": [
+                {
+                    "id": 10,
+                    "windowId": 1,
+                    "active": True,
+                    "url": "https://emr.example.com/chart",
+                },
+                OTHER_WINDOW_WEB_TAB,
+            ],
+            "steps": [_sync(windowId=1)],
+        }
+    )
+    (sync,) = out["results"]
+    assert sync["activeRunTabId"] == 10
+
+
+def test_a_run_overlapping_a_recording_never_adds_another_windows_tab() -> None:
+    out = _run(
+        {
+            "lastFocusedWindowId": 2,
+            "tabs": [
+                {
+                    "id": 10,
+                    "windowId": 1,
+                    "active": True,
+                    "url": "https://emr.example.com/",
+                },
+                OTHER_WINDOW_WEB_TAB,
+            ],
+            "steps": [
+                _start(window_id=1),
+                {"op": "host", "state": RUNNING},
+                _sync(),
+                {"op": "evidence", "tabId": 20},
+                _sync(windowId=1),
+                {"op": "evidence", "tabId": 20},
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[2]["activeRunTabId"] is None and r[3]["captured"] is False
+    assert r[4]["activeRunTabId"] == 10 and r[5]["captured"] is False
+
+
+# --- The revoked popup's own page goes quiet (real Chromium) ----------------
+# background.js runs in a same-origin iframe with its own fake ``chrome``;
+# content.js runs in the top page as popup tab 11. Messages cross between
+# them as Chrome would carry them, so this checks that the page itself stops
+# emitting after revocation, not only that the worker drops what it sends.
+
+_BRIDGE_PAGE = """<!doctype html>
+<iframe id="bg"></iframe>
+<input id="field" name="memo">
+<div id="slot"></div>"""
+
+_BRIDGE_SETUP = r"""
+([bgSource, tabs, hostState]) => {
+  const POPUP = 11;
+  const bgWin = document.getElementById('bg').contentWindow;
+  const listeners = { onMessage: [], tabsCreated: [], tabsRemoved: [] };
+  let contentListener = null;
+  window.__emitted = [];
+  window.__delivered = [];
+  window.__tabs = tabs.slice();
+  window.__hostState = hostState;
+  const REPLY = {
+    COPILOT_GET_STATE: 'COPILOT_STATE',
+    COPILOT_AUTH_PAUSED: 'COPILOT_AUTH_PAUSED_ACK',
+    COPILOT_AUTH_RESUMED: 'COPILOT_AUTH_RESUMED_ACK',
+  };
+  const makePort = () => {
+    const fns = [];
+    return {
+      onMessage: { addListener: (fn) => fns.push(fn) },
+      onDisconnect: { addListener: () => {} },
+      disconnect: () => {},
+      postMessage(msg) {
+        if (msg.type === 'EXTENSION_EVIDENCE') { window.__delivered.push(msg.evidence); return; }
+        if (msg.request_id === undefined) return;
+        const reply = { request_id: msg.request_id, type: REPLY[msg.type] || msg.type,
+                        ok: true, state: window.__hostState };
+        setTimeout(() => fns.forEach((fn) => fn(reply)), 0);
+      },
+    };
+  };
+  const ev = () => ({ addListener: () => {} });
+  bgWin.chrome = {
+    runtime: {
+      lastError: null,
+      getURL: (p) => 'chrome-extension://testext/' + p,
+      onMessage: { addListener: (fn) => listeners.onMessage.push(fn) },
+      onInstalled: ev(),
+      connectNative: makePort,
+    },
+    action: { onClicked: ev(), setBadgeText() {}, setBadgeBackgroundColor() {}, setTitle() {} },
+    sidePanel: { setPanelBehavior: () => Promise.resolve() },
+    storage: { session: { get: () => Promise.resolve({}), set: () => Promise.resolve() } },
+    tabs: {
+      onCreated: { addListener: (fn) => listeners.tabsCreated.push(fn) },
+      onUpdated: ev(),
+      onRemoved: { addListener: (fn) => listeners.tabsRemoved.push(fn) },
+      query(q, cb) {
+        let out = window.__tabs.slice();
+        if (q.active) out = out.filter((t) => t.active);
+        if (Number.isInteger(q.windowId)) out = out.filter((t) => t.windowId === q.windowId);
+        cb(out);
+      },
+      get: (id) => Promise.resolve(window.__tabs.find((t) => t.id === id) || null),
+      update: () => Promise.resolve(),
+      sendMessage(tabId, msg, cb) {
+        if (tabId === POPUP && contentListener) contentListener(msg, {}, () => {});
+        if (cb) cb();
+      },
+    },
+    windows: { onRemoved: ev(), onFocusChanged: ev(), update: () => Promise.resolve() },
+    webRequest: { onBeforeRequest: ev(), onBeforeSendHeaders: ev(), onCompleted: ev(),
+                  onErrorOccurred: ev() },
+  };
+  const script = bgWin.document.createElement('script');
+  script.textContent = bgSource;
+  bgWin.document.head.appendChild(script);
+  const toWorker = (msg, sender) =>
+    new Promise((resolve) => {
+      const keep = listeners.onMessage[0](msg, sender, resolve);
+      if (keep !== true) setTimeout(() => resolve(undefined), 0);
+    });
+  window.chrome = { runtime: {
+    sendMessage(msg, cb) {
+      window.__emitted.push(msg.type);
+      toWorker(msg, { tab: { id: POPUP }, frameId: 0 }).then((r) => { if (cb) cb(r); });
+    },
+    onMessage: { addListener: (fn) => { contentListener = fn; } },
+  } };
+  window.__panel = (msg) =>
+    toWorker(msg, { url: 'chrome-extension://testext/sidepanel.html' });
+  window.__openTab = (tab) => {
+    window.__tabs.push(tab);
+    listeners.tabsCreated.forEach((fn) => fn(tab));
+  };
+  window.__closeTab = (id) => {
+    window.__tabs = window.__tabs.filter((t) => t.id !== id);
+    listeners.tabsRemoved.forEach((fn) => fn(id, {}));
+  };
+}
+"""
+
+_OWNER_TAB = {
+    "id": 10,
+    "windowId": 1,
+    "active": True,
+    "url": "https://emr.example.com/",
+}
+_POPUP_TAB = {
+    "id": 11,
+    "windowId": 3,
+    "active": True,
+    "openerTabId": 10,
+    "url": "https://sso.example.com/login",
+}
+
+
+@pytest.fixture
+def bridge():
+    sync = pytest.importorskip("playwright.sync_api")
+    with sync.sync_playwright() as playwright:
+        try:
+            browser = playwright.chromium.launch(headless=True)
+        except Exception as exc:  # noqa: BLE001 - no browser on this machine
+            pytest.skip(f"chromium unavailable: {exc}")
+        try:
+            page = browser.new_page()
+            page.set_content(_BRIDGE_PAGE)
+
+            def setup(host_state: dict | None) -> None:
+                page.evaluate(
+                    _BRIDGE_SETUP,
+                    [
+                        (EXT_DIR / "background.js").read_text(encoding="utf-8"),
+                        [_OWNER_TAB],
+                        host_state,
+                    ],
+                )
+
+            def load_content() -> None:
+                page.add_script_tag(
+                    content=(EXT_DIR / "content.js").read_text(encoding="utf-8")
+                )
+                page.wait_for_timeout(100)
+
+            yield page, setup, load_content
+        finally:
+            browser.close()
+
+
+def _emitted(page, kind: str) -> int:
+    return sum(1 for t in page.evaluate("window.__emitted") if t == kind)
+
+
+def test_a_revoked_recording_popup_stops_emitting_input(bridge) -> None:
+    page, setup, load_content = bridge
+    setup(None)
+    reply = page.evaluate(
+        "() => window.__panel({type: 'SET_RECORDING', active: true, windowId: 1})"
+    )
+    assert reply["ok"] is True and reply["tabId"] == 10
+    page.evaluate("(tab) => window.__openTab(tab)", _POPUP_TAB)
+    load_content()
+    page.type("#field", "ab")
+    assert _emitted(page, "EXTENSION_EVIDENCE") >= 2
+    assert len(page.evaluate("window.__delivered")) >= 2
+
+    page.evaluate("() => window.__closeTab(10)")
+    page.wait_for_timeout(50)
+    page.evaluate("() => { window.__emitted.length = 0; }")
+    page.type("#field", "cd")
+    page.click("#field")
+    assert page.evaluate("window.__emitted") == []
+    assert page.evaluate("window.__openadaptExtensionContent.attached.document") == 0
+
+
+def test_a_revoked_run_popup_stops_its_observer(bridge) -> None:
+    page, setup, load_content = bridge
+    running = {"run_id": "run-1", "outcome": None, "halts": []}
+    setup(running)
+    synced = page.evaluate(
+        "() => window.__panel({type: 'COPILOT_SYNC_STATE', windowId: 1})"
+    )
+    assert synced["ok"] is True
+    page.evaluate("(tab) => window.__openTab(tab)", _POPUP_TAB)
+    load_content()
+    # While the run is live, the popup's observer reports a sign-in form.
+    page.evaluate(
+        "() => { document.getElementById('slot').innerHTML ="
+        ' \'<input type="password" name="pw">\'; }'
+    )
+    page.wait_for_timeout(500)
+    assert _emitted(page, "AUTH_INTERSTITIAL_DETECTED") >= 1
+    page.evaluate("() => { document.getElementById('slot').innerHTML = ''; }")
+    page.wait_for_timeout(400)
+
+    page.evaluate(
+        "() => { window.__hostState = {run_id: 'run-1',"
+        " outcome: 'verified_done', halts: []}; }"
+    )
+    page.evaluate("() => window.__panel({type: 'COPILOT_SYNC_STATE', windowId: 1})")
+    page.wait_for_timeout(50)
+    page.evaluate("() => { window.__emitted.length = 0; }")
+    page.evaluate(
+        "() => { document.getElementById('slot').innerHTML ="
+        ' \'<input type="password" name="pw2">\'; }'
+    )
+    page.wait_for_timeout(500)
+    assert page.evaluate("window.__emitted") == []
