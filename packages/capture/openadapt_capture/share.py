@@ -51,8 +51,8 @@ def _ensure_wormhole() -> str | None:
     """Return the wormhole executable, or None with install instructions.
 
     Sharing never installs software on its own: a runtime ``pip install``
-    would pull an unpinned package into the user's environment. The ``share``
-    extra declares the supported magic-wormhole version.
+    would change the user's environment without their say. The ``share``
+    extra declares the supported magic-wormhole versions.
 
     Returns:
         Path to wormhole executable, or None if it is not installed.
