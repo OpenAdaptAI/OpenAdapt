@@ -1484,3 +1484,27 @@ def test_the_three_window_read_kinds_never_compare_equal():
         "window_fields",
     ]
     assert len({state[1] for state in states}) == 3
+
+
+@pytest.mark.parametrize("control_type", ["HeaderControl", "TitleBarControl"])
+def test_a_control_class_without_get_value_pattern_reads_through_get_pattern(
+    monkeypatch, control_type
+):
+    # uiautomation's HeaderControl and TitleBarControl have no
+    # GetValuePattern; the generic GetPattern(ValuePattern) reads them.
+    import openadapt_flow.backends.win_agent.native_value as native
+
+    class Generic(_Control):
+        GetValuePattern = None  # type: ignore[assignment]
+
+        def GetPattern(self, pattern_id):
+            assert pattern_id == native.VALUE_PATTERN_ID
+            return SimpleNamespace(Value=self._value, IsReadOnly=True)
+
+    control = Generic(control_type, bounds=(20, 140, 220, 180), value="first")
+    control.NativeWindowHandle = 0
+    perform = _agent(monkeypatch, _window(control))
+    answer = perform("window-form-fields", {"hwnd": 7, "pid": 10})
+    assert [(f["kind"], f["text"]) for f in answer["fields"]] == [
+        ("uia_only_unverified", "first")
+    ]

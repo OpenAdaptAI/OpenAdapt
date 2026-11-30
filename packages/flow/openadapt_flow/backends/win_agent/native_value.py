@@ -16,6 +16,7 @@ from typing import Any, Callable, Protocol
 MAX_UTF16_UNITS = 65536
 PROOF_SCHEMA = "openadapt.native-value-completeness/v3"
 IS_PASSWORD_PROPERTY = 30019
+VALUE_PATTERN_ID = 10002
 # Win32 EDIT password evidence: the ES_PASSWORD style and EM_GETPASSWORDCHAR.
 ES_PASSWORD = 0x0020
 EM_GETPASSWORDCHAR = 0x00D2
@@ -694,10 +695,18 @@ def observe_uia_only_value(
         def uia() -> str:
             # The bound scope is re-read before and after each value read.
             guard(scope=True)
-            method = control.GetValuePattern
+            # uiautomation gives only some control classes GetValuePattern
+            # (not HeaderControl or TitleBarControl); every control has the
+            # generic GetPattern, which answers None when unsupported.
+            method = getattr(control, "GetValuePattern", None)
             guard()
-            pattern = method()
+            if callable(method):
+                pattern = method()
+            else:
+                pattern = control.GetPattern(VALUE_PATTERN_ID)
             guard()
+            if pattern is None:
+                raise ValueUnavailable("value_pattern_unavailable")
             read_only = getattr(pattern, "IsReadOnly", None)
             guard()
             if read_only is not True:

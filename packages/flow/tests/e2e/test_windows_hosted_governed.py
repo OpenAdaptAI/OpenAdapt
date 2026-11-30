@@ -559,8 +559,14 @@ def _windowless_checks(hwnd: int, limit: int = 8) -> list[Any]:
                 runtime_shape = {"error": type(exc).__name__}
             value_read: dict[str, Any] = {}
             try:
+                legacy = control.GetLegacyIAccessiblePattern()
+                value_read["legacy_read_only"] = bool(int(legacy.State) & 0x40)
+            except Exception as exc:  # noqa: BLE001
+                value_read["legacy_read_only"] = type(exc).__name__
+            try:
                 stage = "GetValuePattern"
-                pattern = control.GetValuePattern()
+                getter = getattr(control, "GetValuePattern", None)
+                pattern = getter() if callable(getter) else control.GetPattern(10002)
                 value_read["pattern"] = type(pattern).__name__
                 stage = "IsReadOnly"
                 read_only = pattern.IsReadOnly
