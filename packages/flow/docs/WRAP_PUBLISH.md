@@ -71,15 +71,21 @@ openadapt wrap --task task.json --request-id first-run \
 ```
 
 Before the agent starts, `wrap` asks you to sign a teach authorization: a
-statement of what the agent may do on this run (the task, the app's origin,
-the input values and the one record it may write). Every agent-taught program
-needs one, or admission refuses it with `teach_auth_not_recorded`. On a fresh
-key directory, `wrap` first offers to create your encrypted approver key and
-an approver list with you as its first approver. It asks for a passphrase, or
-reads `OPENADAPT_JIT_KEY_PASSPHRASE`. `wrap` shows the statement and signs
-it only when you type `yes`. If the key directory already has an approver list
-that doesn't include you, `wrap` stops and prints the command an approver on
-that list runs to add you. To use a statement signed elsewhere, pass
+statement of what the agent may do on this run. It names the task, the app's
+origins, the text the task declares, the one record it may write, and the
+input values by digest, so no input value (a password included) is written
+down. Every agent-taught program needs one, or admission refuses it with
+`teach_auth_not_recorded`. On a fresh key directory, `wrap` first offers to
+create your encrypted approver key and an approver list with you as its first
+approver. It asks for a passphrase, or reads `OPENADAPT_JIT_KEY_PASSPHRASE`.
+`wrap` shows the statement and signs it only when you type `yes`. If a first
+run fails and you run `wrap` again, it reuses the statement you signed while
+it is still valid (24 hours).
+
+Without `--approver-root` or `OPENADAPT_APPROVER_ROOT`, `wrap` trusts only an
+approver list rooted in your own key. For a team list, pin its root. If you
+aren't on it, `wrap` stops and prints the command an approver on that list
+runs to add you. To use a statement signed elsewhere, pass
 `--teach-authorization` and `--approver-root` instead.
 
 The agent then does the task once. Confirm the proposed read-back checks,

@@ -304,6 +304,48 @@ def _prices(rows: Sequence[str]) -> dict[str, float] | None:
     return prices
 
 
+def _person_teach_authority(
+    args: argparse.Namespace, parser: argparse.ArgumentParser, setup: Any, names: Any
+) -> None:
+    """Have the ``--person`` at this terminal sign run 1's teach authorization.
+
+    Every agent-taught draft needs one, or admission refuses it
+    (``teach_auth_not_recorded``). This runs after every other check and
+    before the agent starts, so a refusal costs no model spend.
+    """
+
+    from pathlib import Path
+
+    from openadapt_flow.wrap.person_authorization import (
+        PersonAuthorizationError,
+        person_teach_authority,
+    )
+
+    common = getattr(setup.cache, "common", None)
+    if not isinstance(common, dict) or common.get("teach_authorization") is not None:
+        return
+    kept_dir = None
+    compiler_for = getattr(setup.cache, "_compiler", None)
+    if callable(compiler_for):
+        from openadapt_flow.jit.lifecycle import TEACH_AUTHORIZATION_DIR
+
+        compiler, _key = compiler_for(setup.instruction, names)
+        kept_dir = compiler._jit().program_dir / TEACH_AUTHORIZATION_DIR
+    try:
+        common["teach_authorization"] = person_teach_authority(
+            setup,
+            _with_secret_env(_params(args.param or []), setup.parameters),
+            person=args.person,
+            key_dir=Path(args.key_dir) if args.key_dir else None,
+            approver_root=args.approver_root,
+            kept_dir=kept_dir,
+            input_fn=_stderr_input,
+            out=lambda line: print(line, file=sys.stderr),
+        )
+    except PersonAuthorizationError as exc:
+        parser.exit(2, f"openadapt wrap: {exc}\n")
+
+
 def _task(
     args: argparse.Namespace,
     parser: argparse.ArgumentParser,
@@ -359,38 +401,6 @@ def _task(
     else:
         cached = setup.cache.server(setup.instruction, names)
         halted = False
-    common = getattr(setup.cache, "common", None)
-    if (
-        args.person
-        and cached is None
-        and not halted
-        and not replay_only
-        and isinstance(common, dict)
-        and common.get("teach_authorization") is None
-    ):
-        # Every agent-taught draft needs a person's signed teach authorization
-        # before run 1, or admission refuses it (teach_auth_not_recorded).
-        # The person is already at this terminal, so offer to sign one now,
-        # before any model spend.
-        from pathlib import Path
-
-        from openadapt_flow.wrap.person_authorization import (
-            PersonAuthorizationError,
-            person_teach_authority,
-        )
-
-        try:
-            common["teach_authorization"] = person_teach_authority(
-                setup,
-                _params(args.param or []),
-                person=args.person,
-                key_dir=Path(args.key_dir) if args.key_dir else None,
-                approver_root=args.approver_root,
-                input_fn=_stderr_input,
-                out=lambda line: print(line, file=sys.stderr),
-            )
-        except PersonAuthorizationError as exc:
-            parser.exit(2, f"openadapt wrap: {exc}\n")
     agent = None
     if cached is None and not halted and replay_only:
         compiler, _key = setup.cache._compiler(setup.instruction, names)
@@ -442,6 +452,8 @@ def _task(
             if provider != expected:
                 parser.error("provider adapter has no matching model-key provenance")
             setup.cache.model_key = load_customer_model_key(provider)
+    if args.person and agent is not None:
+        _person_teach_authority(args, parser, setup, names)
     return WrappedTask(
         cache=setup.cache,
         agent=agent,
