@@ -242,6 +242,23 @@ def build() -> dict[str, dict]:
         "A run that states what its evidence covered: a separate-session read, VERIFIED with its basis.",
         r.sign_statement(scoped, [signer("this_computer")]),
         {**ok_local, "outcome": "VERIFIED", "disclosed": {}})
+    screen = copy.deepcopy(scoped)
+    screen["predicate"]["evidence_scope"].update(
+        {"check_level": "same_screen", "basis": "post_save_screen"})
+    add("valid-evidence-scope-post-save-screen",
+        "A run checked the way a careful person checks: after the save the form closed, no error "
+        "showed and every value was read on the screen. VERIFIED with basis post_save_screen.",
+        r.sign_statement(screen, [signer("this_computer")]),
+        {**ok_local, "outcome": "VERIFIED", "disclosed": {}})
+    older = statement("UNKNOWN")
+    older["predicate"]["evidence_scope"] = copy.deepcopy(scoped["predicate"]["evidence_scope"])
+    older["predicate"]["evidence_scope"].update({"check_level": "same_screen", "word": "SHOWN"})
+    del older["predicate"]["evidence_scope"]["basis"]
+    add("older-evidence-scope-shown",
+        "An older receipt whose evidence scope says SHOWN (the acting screen re-read, no basis) "
+        "on an UNKNOWN run: still verifies; tools label the word as the older format.",
+        _signed_raw(older),
+        {**ok_local, "outcome": "UNKNOWN", "disclosed": {}})
     shown = copy.deepcopy(scoped)
     shown["predicate"]["evidence_scope"].update(
         {"check_level": "same_screen", "word": "SHOWN"})
