@@ -318,6 +318,7 @@ class RewardWorker:
         *,
         oracle: OracleAdapter | None = None,
         token: str | None = None,
+        key_dir: Path | str | None = None,
     ) -> None:
         self.bundle = (
             bundle if isinstance(bundle, RewardBundle) else RewardBundle.load(bundle)
@@ -325,7 +326,11 @@ class RewardWorker:
         self.data_dir = Path(data_dir).expanduser()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self._key: Ed25519PrivateKey = load_or_create_private_key(self.data_dir)
+        # ``key_dir`` holds the signing key when it isn't the data dir: the
+        # seeded synthetic MockMed contract uses the demo key, so a client that
+        # pins this worker's key never accepts a reward about a synthetic app.
+        self.key_dir = Path(key_dir).expanduser() if key_dir else self.data_dir
+        self._key: Ed25519PrivateKey = load_or_create_private_key(self.key_dir)
         self.token = load_or_create_token(self.data_dir, token)
         self.fingerprint = fingerprint_of(self._key.public_key())
         self.oracle: OracleAdapter = oracle or build_oracle(

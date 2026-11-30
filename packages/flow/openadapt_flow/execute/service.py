@@ -32,6 +32,7 @@ from openadapt_flow.execute.dispatch import (
     default_runner,
 )
 from openadapt_flow.execute.keys import (
+    DEMO_KEY_DIR,
     fingerprint_of,
     load_or_create_private_key,
     load_or_create_token,
@@ -85,6 +86,13 @@ class ExecuteService:
         self._key: Ed25519PrivateKey = load_or_create_private_key(self.data_dir)
         self.token = load_or_create_token(self.data_dir, token)
         self.fingerprint = fingerprint_of(self._key.public_key())
+        # Runs on the bundled demo app (MockMed) are signed with a separate
+        # demo key, so a client that pins this worker's key never accepts a
+        # seal about a synthetic app as proof about a real system.
+        self._demo_key: Ed25519PrivateKey = load_or_create_private_key(
+            self.data_dir / DEMO_KEY_DIR
+        )
+        self.demo_fingerprint = fingerprint_of(self._demo_key.public_key())
         self.runner = runner or functools.partial(
             default_runner,
             deployment=Path(deployment).expanduser() if deployment else None,
@@ -170,6 +178,14 @@ class ExecuteService:
         assert_no_forbidden_keys(payload)
         return ExecuteEvidenceReceiptV1.model_validate(payload)
 
+    def is_demo_execution(self, execution_id: str) -> bool:
+        """Whether this execution's seal was signed with the demo key."""
+        path = self._execution_path(execution_id) / "seal.json"
+        if not path.is_file():
+            return False
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        return payload.get("issuer_key_fingerprint") == self.demo_fingerprint
+
     def get_seal(self, seal_id: str) -> SelfSignedSealV1:
         execution_id = self._execution_id_for_seal(seal_id)
         path = self._execution_path(execution_id) / "seal.json"
@@ -226,22 +242,25 @@ class ExecuteService:
                 if exc.pre_effect
                 else _reconciliation_required_result(request, str(exc))
             )
-            self._finalize_fault(execution_id, request, fault)
+            self._finalize_fault(execution_id, request, fault, demo=admission.synthetic)
             return
         except Exception as exc:
             self._finalize_fault(
                 execution_id,
                 request,
                 _reconciliation_required_result(request, str(exc)),
+                demo=admission.synthetic,
             )
             return
+        demo = admission.synthetic or result.demo_app
         try:
-            self._finalize(execution_id, request, result)
+            self._finalize(execution_id, request, result, demo=demo)
         except Exception as exc:
             self._finalize_fault(
                 execution_id,
                 request,
                 _reconciliation_required_result(request, str(exc)),
+                demo=demo,
             )
 
     def _finalize_fault(
@@ -249,6 +268,8 @@ class ExecuteService:
         execution_id: str,
         request: ExecuteRequestV1,
         fault: DispatchResult,
+        *,
+        demo: bool = False,
     ) -> None:
         """Seal a fault receipt, or hand the run to a person if that fails.
 
@@ -258,7 +279,7 @@ class ExecuteService:
         person has to check the record before anything is retried.
         """
         try:
-            self._finalize(execution_id, request, fault)
+            self._finalize(execution_id, request, fault, demo=demo)
         except Exception:
             logger.exception(
                 "could not seal the fault receipt for %s; waiting for reconciliation",
@@ -283,6 +304,8 @@ class ExecuteService:
         execution_id: str,
         request: ExecuteRequestV1,
         result: DispatchResult,
+        *,
+        demo: bool = False,
     ) -> None:
         receipt_id = _new_id("receipt")
         issued_at = _now()
@@ -316,9 +339,9 @@ class ExecuteService:
         payload = receipt.model_dump(mode="json")
         assert_no_forbidden_keys(payload)
         canonical = _canonical_json(payload)
-        signature = sign_bytes(self._key, canonical)
+        signature = sign_bytes(self._demo_key if demo else self._key, canonical)
         seal = SelfSignedSealV1(
-            issuer_key_fingerprint=self.fingerprint,
+            issuer_key_fingerprint=self.demo_fingerprint if demo else self.fingerprint,
             signature=signature,
             production_seal=False,
             meter_usd=0.0,

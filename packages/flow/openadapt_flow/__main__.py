@@ -13434,14 +13434,19 @@ def _cmd_serve_reward(args: argparse.Namespace) -> int:
     contract = args.contract
     seeded_paths: dict[str, Path] = {}
     seeded_store: Optional[tuple[Path, Path]] = None
+    key_dir: Optional[Path] = None
     if args.seed_mockmed:
         from openadapt_flow.execute.keys import (
+            DEMO_KEY_DIR,
             fingerprint_of,
             load_or_create_private_key,
         )
         from openadapt_flow.tutorial import seed_demo_reward
 
-        key = load_or_create_private_key(data_dir)
+        # The seeded contracts are about synthetic MockMed: the demo key signs
+        # them, never this worker's own key.
+        demo_dir = data_dir / DEMO_KEY_DIR
+        key = load_or_create_private_key(demo_dir)
         issuer_key_id = "self_signed:" + fingerprint_of(key.public_key())
         seeded_paths, store_db, store_screen = seed_demo_reward(
             data_dir, key, issuer_key_id
@@ -13449,9 +13454,12 @@ def _cmd_serve_reward(args: argparse.Namespace) -> int:
         seeded_store = (store_db, store_screen)
         if contract is None:
             contract = str(seeded_paths["tier2"])
+        seeded = {Path(p).resolve() for p in seeded_paths.values()}
+        if Path(contract).resolve() in seeded:
+            key_dir = demo_dir
     if contract is None:
         raise SystemExit("serve-reward needs --contract <bundle dir> or --seed-mockmed")
-    worker = RewardWorker(contract, data_dir, token=args.token)
+    worker = RewardWorker(contract, data_dir, token=args.token, key_dir=key_dir)
     print("openadapt-flow reference reward worker")
     print(f"  http://{args.host}:{args.port}")
     print(f"  data dir     {data_dir}")
@@ -13463,7 +13471,10 @@ def _cmd_serve_reward(args: argparse.Namespace) -> int:
     )
     print(f"  certificate  {'present' if worker.certificate else 'absent'}")
     print(f"  token        {worker.token}")
-    print("  issuer       self_signed")
+    print(
+        "  issuer       self_signed"
+        + (" (demo key: synthetic MockMed contract)" if key_dir is not None else "")
+    )
     print(f"  fingerprint  {worker.fingerprint}")
     print(f"  {REWARD_NOTICE}")
     for label, path in seeded_paths.items():

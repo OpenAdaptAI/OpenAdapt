@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -58,6 +58,9 @@ class DispatchResult:
     compensation_effect_verified: bool
     workflow_digest: str
     evidence_digest: str
+    #: The run was on the worker's bundled demo app (a synthetic projection or
+    #: an in-process replay on MockMed). Its seal is signed with the demo key.
+    demo_app: bool = False
 
 
 def default_runner(
@@ -103,7 +106,7 @@ def synthetic_runner(
 
     strength = EffectStrengthV1(request.minimum_effect_strength)
     if admission.break_it or _request_break_it(request):
-        return _result(
+        result = _result(
             outcome=ExecuteTerminalOutcomeV1.RECONCILIATION_REQUIRED,
             authorization_passed=True,
             identity_passed=True,
@@ -115,7 +118,8 @@ def synthetic_runner(
             workflow_digest=request.workflow_digest,
             evidence_tag="synthetic-banner-lie",
         )
-    return _result(
+        return replace(result, demo_app=True)
+    result = _result(
         outcome=ExecuteTerminalOutcomeV1.VERIFIED,
         authorization_passed=True,
         identity_passed=True,
@@ -127,6 +131,7 @@ def synthetic_runner(
         workflow_digest=request.workflow_digest,
         evidence_tag="synthetic-verified",
     )
+    return replace(result, demo_app=True)
 
 
 def live_replay(
@@ -217,7 +222,11 @@ def live_replay(
     except Exception as exc:
         # The replay may have dispatched a write before it failed.
         raise DispatchError(f"local replay failed: {exc}", pre_effect=False) from exc
-    return project_run_report(report, workflow_digest=request.workflow_digest)
+    # In process, the worker replays only on the demo app it serves itself.
+    return replace(
+        project_run_report(report, workflow_digest=request.workflow_digest),
+        demo_app=True,
+    )
 
 
 def _surface_replay(
