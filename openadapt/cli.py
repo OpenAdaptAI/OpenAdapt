@@ -3354,8 +3354,10 @@ def _verify_receipts(argv: list[str], agent: Callable[[list[str]], int]) -> int:
     if not argv or any(arg in ("-h", "--help") for arg in argv):
         click.echo(
             "Usage: openadapt verify <file|folder|link> [--keys FILE]\n\n"
-            "Checks a receipt and prints who signed it. Fails closed on an "
-            "unknown key, schema or role. Older formats (seal.json, public "
+            "Checks a receipt (a run's receipt.json, or a receipt saved from "
+            "openadapt.wrap) and prints who signed it. Fails closed on an "
+            "unknown key, schema or role, and on an unsigned wrap receipt. "
+            "Older formats (seal.json, public "
             "Seals, run summaries, write and tx receipts) still verify, "
             "labelled older format. --keys pins an openadapt.receipt-keys/v1 "
             "registry beside this computer's own key."

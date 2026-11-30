@@ -10,6 +10,11 @@ Every older artifact still verifies, labelled "older format":
 (a Cloud-signed Execute receipt), ``run-receipt/v2`` (the run summary),
 ``write-receipt/v1`` and ``tx-receipt/v1``-``v3``.
 
+A receipt from ``openadapt.wrap`` (``wrap_receipt/v1``) is checked against the
+same registry plus this computer's ``openadapt trust init`` key. The key a
+receipt carries is never trusted, and a digest-only receipt is "not signed",
+which fails: anyone can recompute a digest.
+
 Signing isn't grading: the outcome is printed as the run recorded it, and a
 stopped run's receipt is still a valid receipt.
 """
@@ -21,6 +26,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 
 OLDER = "older format"
+WRAP_SCHEMA = "openadapt.wrap_receipt/v1"
 
 Say = Callable[[str], None]
 
@@ -165,6 +171,8 @@ def verify_path(
         if isinstance(doc, dict)
         else None
     )
+    if schema == WRAP_SCHEMA:
+        return _verify_wrap_receipt(path, doc, keys, say)
     if schema == OPENINGS_SCHEMA:
         say(
             f"{path} is the receipt's private openings, not a receipt. "
@@ -191,6 +199,76 @@ def verify_path(
         _legacy_label(say, path, "seal-signature/v1")
         return invoke_agent(["seal", "verify", str(path), *extra])
     say(f"{path}  Not verified: unknown receipt format ({schema or 'no schema'})")
+    return 1
+
+
+def _wrap_registry(keys: Optional[Path]) -> list[Any]:
+    """The pinned registry plus this computer's ``openadapt trust init`` key.
+
+    The trust key's public file is read; never its private half. A key the
+    registry already lists keeps its registry entry, so a revocation wins.
+    """
+    from openadapt_types.receipt import RoleKey, key_id
+
+    registry = _registry(keys)
+    try:
+        from openadapt.trust_init import load_public_key
+        from openadapt.wrap_sdk import _raw_public_bytes
+
+        raw = _raw_public_bytes(load_public_key())
+    except (ImportError, OSError, ValueError):  # TrustInitError is a ValueError
+        return registry
+    import base64
+
+    kid = key_id(raw)
+    if kid not in {k.key_id for k in registry}:
+        registry.append(
+            RoleKey(kid, base64.b64encode(raw).decode("ascii"), "this_computer")
+        )
+    return registry
+
+
+def _one_line(value: Any) -> str:
+    """A receipt's own text, printed so it can't add lines to the verdict."""
+    return "".join(c if c.isprintable() else " " for c in str(value))[:200]
+
+
+def _verify_wrap_receipt(path: Path, doc: Any, keys: Optional[Path], say: Say) -> int:
+    """``wrap_receipt/v1``: signed by a pinned key, or not verified."""
+    from openadapt_types.receipt import SIGNER_LINES, UNKNOWN_SIGNER_LINE
+
+    from openadapt.wrap_sdk import check_wrap_receipt
+
+    say(f"{path}  wrap receipt (wrap_receipt/v1)")
+    try:
+        registry = _wrap_registry(keys)
+    except Exception as exc:  # noqa: BLE001 - an unreadable --keys file refuses
+        say(f"  Not verified: the key registry couldn't be read ({exc})")
+        return 1
+    result = check_wrap_receipt(doc, trusted_keys=registry)
+    if result.ok:
+        key = result.key
+        say("  " + SIGNER_LINES[key.role].format(org=key.org or "the customer"))
+        say(f"  Action: {_one_line(doc.get('action'))}")
+        say(
+            f"  Outcome: {_one_line(doc.get('outcome'))} "
+            f"(checked how: {_one_line(doc.get('checked_how'))}), "
+            "as the wrapper recorded it. A receipt doesn't grade the call."
+        )
+        return 0
+    if result.reason == "unsigned":
+        # The digest was checked first, so it matches here.
+        say(
+            "  Not verified: not signed. The digest matches, which shows the "
+            "file is intact, not who wrote it."
+        )
+        say("  (run `openadapt trust init` so openadapt.wrap signs its receipts)")
+        return 1
+    if result.reason == "unknown_signer":
+        say(f"  {UNKNOWN_SIGNER_LINE}")
+        say(f"  ({result.detail}; pin it with --keys FILE)")
+        return 1
+    say(f"  Not verified: {result.detail}")
     return 1
 
 

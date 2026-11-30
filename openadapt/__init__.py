@@ -130,6 +130,8 @@ def __getattr__(name: str):
         "WrapVerificationError",
         "WrapLedger",
         "WrapOutcome",
+        "WrapReceiptCheck",
+        "check_wrap_receipt",
         "verify_wrap_receipt",
     ):
         from openadapt.wrap_sdk import (  # noqa: F401
@@ -138,8 +140,10 @@ def __getattr__(name: str):
             WrapLedger,
             WrapOutcome,
             WrapReceipt,
+            WrapReceiptCheck,
             WrapResult,
             WrapVerificationError,
+            check_wrap_receipt,
             verify_wrap_receipt,
             wrap,
         )
@@ -212,6 +216,8 @@ __all__ = [
     "WrapVerificationError",
     "WrapLedger",
     "WrapOutcome",
+    "WrapReceiptCheck",
+    "check_wrap_receipt",
     "verify_wrap_receipt",
     # Unified SimplexTransducer runtime
     "AppCartridge",
