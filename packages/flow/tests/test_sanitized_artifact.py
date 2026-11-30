@@ -1503,6 +1503,37 @@ def _wrap_files(
         ),
         encoding="utf-8",
     )
+    (bundle / "templates" / "constellations.json").write_text(
+        json.dumps(
+            {
+                "schema": "openadapt.constellations/v1",
+                "steps": {
+                    "step_002": {
+                        "intent": "step_002",
+                        "label": "Save",
+                        "median_token_height": 20.0,
+                        "row_band_mode": False,
+                        "row_constant_tokens": ["notes"],
+                        "target_edge_density": None,
+                        "target_h_norm": 2.7,
+                        "target_is_blank": False,
+                        "tokens": [
+                            {
+                                "dx_norm": -1.5,
+                                "dy_norm": 0.0,
+                                "is_immediate_label": True,
+                                "norm_text": title.lower(),
+                                "text": title,
+                                "weight": 1.0,
+                            }
+                        ],
+                    }
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
     match = {"list": {"literal": literal}, "note": {"param": "note"}}
     import yaml
 
@@ -1634,6 +1665,13 @@ def test_wrap_program_content_fields_are_still_scrubbed(tmp_path):
     sections = json.loads((destination / "sections.json").read_text())
     assert sections["sections"][0]["title"] == "<PERSON>"
     assert sections["context"]["step_002"]["container"] == "<PERSON>"
+    constellations = json.loads(
+        (destination / "templates" / "constellations.json").read_text()
+    )
+    token = constellations["steps"]["step_002"]["tokens"][0]
+    assert token["text"] == "<PERSON>"
+    assert constellations["schema"] == "openadapt.constellations/v1"
+    assert token["dx_norm"] == -1.5
     # Structure around the scrubbed content is untouched.
     assert sections["schema"] == "openadapt.flow.sections/v1"
     assert sections["sections"][0]["steps"] == ["step_000"]
@@ -1761,6 +1799,10 @@ def test_a_wrap_file_with_another_schema_falls_back_to_general_scrubbing(tmp_pat
 
 def test_declared_wrap_file_names_and_schemas_match_their_owners():
     from openadapt_flow.jit import lifecycle
+    from openadapt_flow.runtime.constellation_grounder import (
+        CONSTELLATION_ASSET,
+        CONSTELLATION_SCHEMA,
+    )
     from openadapt_flow.runtime.layout_drift import (
         FINGERPRINT_ASSET,
         FINGERPRINT_SCHEMA,
@@ -1777,6 +1819,7 @@ def test_declared_wrap_file_names_and_schemas_match_their_owners():
         publish.READBACK_PATH: VERIFY_CONFIG_SCHEMA,
         "sections.json": ProgramSections.model_fields["schema_"].default,
         FINGERPRINT_ASSET: FINGERPRINT_SCHEMA,
+        CONSTELLATION_ASSET: CONSTELLATION_SCHEMA,
         lifecycle.DRAFT_MARKER: None,
     }
     assert set(declared) == set(expected)

@@ -1061,6 +1061,21 @@ def _declared_bundle_files() -> dict[str, _DeclaredFields]:
         keys={"scale_landmarks.steps": "step_id", "steps": "step_id"},
         schema=("schema", frozenset({"openadapt.layout-fingerprints/v1"})),
     )
+    # The constellation grounder's per-step text neighbourhoods
+    # (runtime/constellation_grounder.py). The text the app showed is content;
+    # numbers and booleans are not text and pass unchanged.
+    constellations = _DeclaredFields(
+        {
+            "schema": "schema",
+            "steps.*.intent": "step_id",
+            "steps.*.label": _CONTENT,
+            "steps.*.row_constant_tokens.*": _CONTENT,
+            "steps.*.tokens.*.text": _CONTENT,
+            "steps.*.tokens.*.norm_text": _CONTENT,
+        },
+        keys={"steps": "step_id"},
+        schema=("schema", frozenset({"openadapt.constellations/v1"})),
+    )
     draft = _DeclaredFields({"note": _CONTENT, "state": "enum"})
     return {
         "admission.json": admission,
@@ -1068,6 +1083,7 @@ def _declared_bundle_files() -> dict[str, _DeclaredFields]:
         "readback/verify.yaml": readback,
         "sections.json": sections,
         "templates/layout_fingerprint.json": layout,
+        "templates/constellations.json": constellations,
         "jit_draft.json": draft,
     }
 
