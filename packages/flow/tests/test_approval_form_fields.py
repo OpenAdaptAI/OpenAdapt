@@ -1567,3 +1567,52 @@ def test_an_editable_title_bar_of_the_window_binds(monkeypatch):
     assert [(f["kind"], f["text"]) for f in answer["fields"]] == [
         ("uia_only_unverified", "Patient Notes")
     ]
+
+
+def test_every_windowless_probe_maps_a_provider_error_to_its_refusal(monkeypatch):
+    # Each windowless read goes through one probe; a provider error is
+    # NOT_CHECKED, and every caller turns it into the refusal it returned
+    # before (None, not windowless, not in scope, a fixed reason).
+    import openadapt_flow.backends.win_agent.native_value as native
+    from openadapt_flow.backends.win_agent import server
+
+    def boom(*_args, **_kwargs):
+        raise OSError("COM")
+
+    assert native.probe(boom) is native.NOT_CHECKED
+    assert server._probe(boom) is server.NOT_CHECKED
+    assert native.probe(lambda: 0) == 0 and server._probe(lambda: ()) == ()
+
+    cell = _windowless("DataItemControl", "Neil", bounds=(20, 140, 220, 180))
+    cell.AutomationId = "cell"
+    window = _window(cell)
+    _agent(monkeypatch, window)
+
+    # Read failures: an unreadable RuntimeId is never the empty one.
+    broken = SimpleNamespace(GetRuntimeId=boom, GetChildren=boom, GetParentControl=boom)
+    assert server._raw_runtime(broken) is None
+    assert server._child_index(broken, cell, SimpleNamespace()) is None
+    same_raises = SimpleNamespace(ControlsAreSame=boom)
+    assert server._child_index(window, cell, same_raises) is None
+
+    # An unknown scope keeps read-only required.
+    orphan = _windowless("DataItemControl", "Neil", bounds=(20, 140, 220, 180))
+    orphan.GetParentControl = boom
+    assert server._windowless_cell_in_scope(orphan, window, True) is False
+    title = _windowless("TitleBarControl", "Notes", bounds=(0, 0, 640, 30))
+    title.GetParentControl = boom
+    assert server._windowless_cell_in_scope(title, window, False) is False
+
+    # A scope that cannot be read is never a binding.
+    hwnd = window.NativeWindowHandle
+    assert server._form_windowless_path(cell, window, hwnd, boom, None) is None
+    assert server._form_windowless_identity(cell, window, hwnd, boom) is None
+
+    # A provider error mid-read is a fixed reason, never a value.
+    cell.GetValuePattern = boom
+    failed = native.observe_uia_only_value(cell, identity=lambda: "scope")
+    assert failed.value is None
+    assert failed.reason == "value_observation_unavailable"
+    assert native.observe_uia_only_value(cell, identity=boom).reason == (
+        "value_observation_unavailable"
+    )
