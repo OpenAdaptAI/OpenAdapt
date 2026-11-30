@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "status_context": "review-verdict",
+  "protected_paths_manifest": ".github/agent-safety-manifest.json",
+  "sources": ["issue_comment", "pull_request_review"],
+  "authors": [
+    {
+      "login": "abrichr",
+      "reviewers": ["Grok", "Codex"],
+      "native_reviews": false,
+      "note": "Founder account. Grok and Codex post their reviews from it today, so each comment must name its reviewer in a From: line."
+    }
+  ]
+}
