@@ -2,7 +2,19 @@
 
 <!-- version list -->
 
-## Unreleased
+## v1.25.0 (2026-11-30)
+
+### Features
+
+- `openadapt.wrap(agent)` wraps any Python agent callable. It checks only the
+  actions that save or submit something, writes each save to an on-disk
+  write-ahead log, reads the result back, and returns a receipt.
+  `wrap(..., wal=WriteAheadSagaLog("session.wal"))` lets a restarted process
+  skip records it already saved and resume at the first unfinished one.
+- `openadapt.simplex_transducer` adds `SimplexTransducer` and
+  `WriteAheadSagaLog`, which `wrap` uses.
+- A run that reaches its step cap is no longer marked VERIFIED on the strength
+  of intermediate saves alone (#2797).
 
 ### Behavior changes
 
