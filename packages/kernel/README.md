@@ -33,6 +33,12 @@ by another key, an envelope edited after signing, or a `SHADOW` or
 nothing is submitted. Draft mode accepts unsigned packs because it stops
 before the commit control.
 
+The signature also covers where the run may click. Autopilot refuses with
+`autopilot_origin_not_signed` unless the page has exactly the pack's
+`portal_origin` (scheme, host and port), checked before the browser opens,
+after navigation or CDP attach, on any popup, and right before the commit
+click.
+
 Signing with `publish-pack` is the promotion step, so whoever holds the pack
 key approves autopilot. Keep that key apart from the receipt key (`--priv`),
 which the runner holds. A run never publishes or promotes its own pack.
@@ -41,8 +47,10 @@ Autopilot never repairs and commits in the same run. If staging fails or the
 commit control is blocked, a coding agent may propose a repair inside the
 zero-PHI twin; the run escalates with the proposal recorded and clicks nothing.
 If read-back refutes persistence after the commit click, the run escalates with
-`readback_refuted_after_commit` and records an uncertain write for
-reconciliation. It never clicks or submits again.
+`readback_refuted_after_commit` and never clicks or submits again. Any run that
+clicked commit and did not end `VERIFIED` records an `uncertain_write_reconcile`
+obligation in the signed receipt, so the write is reconciled rather than
+retried.
 
 `NonDomKernelExecutor.execute(autonomy_stage=...)` can only lower a pack's
 stage, never raise it.

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
@@ -271,6 +271,9 @@ def test_runner_bijective_symbols_ood_halt_and_canvas_servo(tmp_path: Path) -> N
         "</body></html>"
     )
     server, base_url = _start_local_server({"/intl": intl_html, "/canvas": canvas_html})
+    # Autopilot is bound to the signed origin, so re-sign for this server's port.
+    pack_path.write_text(json.dumps(asdict(replace(pack, portal_origin=base_url))), encoding="utf-8")
+    pack_pub = sign_pack_file(pack_path)
     try:
         seen_html: List[str] = []
 

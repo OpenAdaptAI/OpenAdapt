@@ -500,3 +500,192 @@ def test_autopilot_refuted_readback_after_commit_never_resubmits(tmp_path: Path)
     finally:
         server.shutdown()
         server.server_close()
+
+
+def _start_redirect(target: str) -> Tuple[ThreadingHTTPServer, str]:
+    """An origin whose every GET redirects to ``target`` (a different origin)."""
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            self.send_response(302)
+            self.send_header("Location", target)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"http://127.0.0.1:{int(server.server_address[1])}"
+
+
+def test_autopilot_pack_signed_for_one_origin_never_submits_on_another(tmp_path: Path) -> None:
+    """A signed pack is approval for its own origin only, through the API and MCP."""
+    priv_pem, pub_pem = generate_ephemeral_ed25519_keypair()
+    server_a, origin_a, saved_a = _start_portal()
+    server_b, origin_b, saved_b = _start_portal()
+    redirect, redirect_url = _start_redirect(origin_b)
+    try:
+        signed = publish_signed_pack(
+            _pack(origin_a, "VERIFIED_AUTOPILOT"), priv_pem, tmp_path / "registry"
+        )
+        common: Dict[str, Any] = dict(
+            pack_path=signed,
+            dossier={"member_id": "MEM-3001"},
+            mode="autopilot",
+            commit_selector="#save_btn",
+            trusted_pack_public_key=pub_pem,
+        )
+
+        # The caller's url is on B: refused before the browser loads it.
+        direct = run_portal_pack(url=origin_b, **common)
+        assert direct.outcome == "ESCALATED"
+        assert direct.reason == "autopilot_origin_not_signed:page_origin_mismatch"
+
+        # Same host, scheme default port: still not the signed origin.
+        assert run_portal_pack(url="http://127.0.0.1", **common).reason.startswith(
+            "autopilot_origin_not_signed"
+        )
+
+        # The url is on neither origin but redirects to B: the page origin is
+        # checked after navigation, before anything is staged.
+        redirected = run_portal_pack(url=redirect_url, **common)
+        assert redirected.outcome == "ESCALATED"
+        assert redirected.reason == "autopilot_origin_not_signed:page_origin_mismatch"
+        assert redirected.staged_fields == {}
+
+        # MCP with autopilot enabled: the model picks the url, not the origin.
+        pub_path = tmp_path / "pack_pub.pem"
+        pub_path.write_bytes(pub_pem)
+        config = McpServerConfig(
+            allow_autopilot=True,
+            trusted_pack_public_key_path=pub_path,
+            output_root=tmp_path / "mcp-out",
+        )
+        via_mcp = dispatch_tool_call(
+            "kernel_run_pack",
+            {
+                "pack_path": str(signed),
+                "dossier": {"member_id": "MEM-3002"},
+                "mode": "autopilot",
+                "url": origin_b,
+                "commit_selector": "#save_btn",
+            },
+            config,
+        )
+        assert via_mcp["ok"] is False
+        assert via_mcp["result"]["reason"].startswith("autopilot_origin_not_signed")
+
+        assert saved_b == []
+        assert saved_a == []
+
+        # Positive control: the same signed pack on its own origin submits.
+        own = run_portal_pack(url=origin_a, **common)
+        assert own.outcome == "VERIFIED", own.reason
+        assert saved_a == [{"member_id": "MEM-3001"}]
+        assert saved_b == []
+    finally:
+        for srv in (server_a, server_b, redirect):
+            srv.shutdown()
+            srv.server_close()
+
+
+def _start_rejecting_portal() -> Tuple[ThreadingHTTPServer, str, List[str]]:
+    """Same form; the POST is answered 500 and nothing is stored."""
+    posts: List[str] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            body = _FORM_HTML.replace("<!--SAVED-->", "").encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            posts.append(str(json.loads(self.rfile.read(length).decode("utf-8")).get("member_id")))
+            body = b'{"status":"error"}'
+            self.send_response(500)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"http://127.0.0.1:{int(server.server_address[1])}", posts
+
+
+def test_commit_not_observed_after_click_records_uncertain_write(tmp_path: Path) -> None:
+    priv_pem, pub_pem = generate_ephemeral_ed25519_keypair()
+    receipt_priv, _ = generate_ephemeral_ed25519_keypair()
+    server, base_url, posts = _start_rejecting_portal()
+    try:
+        signed = publish_signed_pack(
+            _pack(base_url, "VERIFIED_AUTOPILOT"), priv_pem, tmp_path / "registry"
+        )
+        receipt_out = tmp_path / "receipt.json"
+        res = run_portal_pack(
+            pack_path=signed,
+            dossier={"member_id": "MEM-4001"},
+            mode="autopilot",
+            url=base_url,
+            commit_selector="#save_btn",
+            trusted_pack_public_key=pub_pem,
+            signing_key=receipt_priv,
+            receipt_out=receipt_out,
+        )
+        assert res.outcome == "ESCALATED"
+        assert res.reason == "commit_not_observed"
+        assert res.uncertain_write is True
+        assert posts == ["MEM-4001"]
+        receipt = json.loads(receipt_out.read_text(encoding="utf-8"))
+        assert receipt["payload"]["outcome"] == "ESCALATED"
+        assert "uncertain_write_reconcile" in receipt["payload"]["obligations"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_error_after_commit_click_escalates_with_uncertain_write(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import openadapt_kernel.runner as runner_mod
+
+    def _broken_readback(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("read-back rail unavailable")
+
+    monkeypatch.setattr(runner_mod, "_verify_post_commit_readback", _broken_readback)
+    priv_pem, pub_pem = generate_ephemeral_ed25519_keypair()
+    receipt_priv, _ = generate_ephemeral_ed25519_keypair()
+    server, base_url, saved = _start_portal()
+    try:
+        signed = publish_signed_pack(
+            _pack(base_url, "VERIFIED_AUTOPILOT"), priv_pem, tmp_path / "registry"
+        )
+        receipt_out = tmp_path / "receipt.json"
+        res = run_portal_pack(
+            pack_path=signed,
+            dossier={"member_id": "MEM-4002"},
+            mode="autopilot",
+            url=base_url,
+            commit_selector="#save_btn",
+            trusted_pack_public_key=pub_pem,
+            signing_key=receipt_priv,
+            receipt_out=receipt_out,
+        )
+        assert res.outcome == "ESCALATED"
+        assert res.reason == "post_commit_error:RuntimeError"
+        assert res.uncertain_write is True
+        assert saved == [{"member_id": "MEM-4002"}]  # the write did land
+        receipt = json.loads(receipt_out.read_text(encoding="utf-8"))
+        assert "uncertain_write_reconcile" in receipt["payload"]["obligations"]
+    finally:
+        server.shutdown()
+        server.server_close()

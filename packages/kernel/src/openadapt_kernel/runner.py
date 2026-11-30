@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Sequence
+from urllib.parse import urlsplit
 
 from openadapt_kernel.aci import OnlineACICalibrator
 from openadapt_kernel.app_cartridge import AppCartridge, evaluate_cartridge_ood_support
@@ -66,9 +67,43 @@ class RunResult:
     aci_alpha_t: Optional[float] = None
     aci_threshold: Optional[float] = None
     heal_proposed: bool = False
+    uncertain_write: bool = False
 
 
 _HEAL_PROPOSED = "self_heal_proposed_not_applied"
+_ORIGIN_NOT_SIGNED = "autopilot_origin_not_signed"
+_UNCERTAIN_WRITE = "uncertain_write_reconcile"
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _origin_tuple(value: str) -> Optional[tuple[str, str, int]]:
+    """Return ``(scheme, host, port)`` for an http(s) URL, else ``None``.
+
+    The port is explicit or the scheme default, so ``https://a`` and
+    ``https://a:443`` are the same origin and ``http://a:8080`` is not
+    ``http://a``. Anything that is not http or https (``about:blank``,
+    ``data:``, ``file:``) has no origin here.
+    """
+    try:
+        parts = urlsplit(str(value or "").strip())
+        scheme = parts.scheme.lower()
+        host = (parts.hostname or "").lower()
+        port = parts.port
+    except ValueError:
+        return None
+    if scheme not in _DEFAULT_PORTS or not host:
+        return None
+    return scheme, host, port if port is not None else _DEFAULT_PORTS[scheme]
+
+
+def _origin_refusal(signed_origin: str, observed_url: str) -> str:
+    """Return a refusal reason unless ``observed_url`` is on the signed origin."""
+    signed = _origin_tuple(signed_origin)
+    if signed is None:
+        return f"{_ORIGIN_NOT_SIGNED}:pack_origin_invalid"
+    if _origin_tuple(observed_url) != signed:
+        return f"{_ORIGIN_NOT_SIGNED}:page_origin_mismatch"
+    return ""
 
 
 def _sign_terminal_receipt(
@@ -124,6 +159,8 @@ def _load_autopilot_pack(
         return None, f"autopilot_pack_signature_invalid:{type(exc).__name__}:{exc}"
     if pack.stage != "VERIFIED_AUTOPILOT":
         return None, f"autopilot_pack_stage_not_verified:{pack.stage}"
+    if _origin_tuple(pack.portal_origin) is None:
+        return None, f"{_ORIGIN_NOT_SIGNED}:pack_origin_invalid"
     return pack, ""
 
 
@@ -250,6 +287,17 @@ def run_portal_pack(
     any browser work. Draft mode accepts flat or signed packs unverified, since
     it stops before the commit control.
 
+    The signature also binds the run to ``pack.portal_origin``. Autopilot
+    refuses with ``autopilot_origin_not_signed`` unless the page (and any
+    popup it stages) has exactly that scheme, host and port: before the
+    browser opens when ``url`` is elsewhere, after navigation or CDP attach,
+    and again right before the commit click.
+
+    Once the commit control is clicked the write may have landed, so every
+    exit that does not end ``VERIFIED`` (including an exception after the
+    click) adds an ``uncertain_write_reconcile`` obligation to the ledger and
+    the signed receipt and sets ``RunResult.uncertain_write``.
+
     ``coding_agent_fn`` never repairs and commits within the same run. When
     staging fails or the commit control is blocked, the agent may propose a
     repair inside the zero-PHI twin; the run still returns ``ESCALATED`` with
@@ -266,6 +314,11 @@ def run_portal_pack(
         if verified_pack is None:
             return RunResult(mode=mode, outcome="ESCALATED", reason=refusal)
         pack = verified_pack
+        # The signature approves one origin. Refuse a url elsewhere before the
+        # browser loads it; the page origin is checked again after navigation.
+        url_refusal = _origin_refusal(pack.portal_origin, url) if url else ""
+        if url_refusal:
+            return RunResult(mode=mode, outcome="ESCALATED", reason=url_refusal)
     elif mode == "draft":
         pack = _load_portal_pack(pack_path)
     else:
@@ -369,6 +422,9 @@ def run_portal_pack(
         ledger.record_ssa_literal(k, str(v), source_window="dossier", turn=0)
 
     interceptor = CommitInterceptor()
+    # Set just before the commit click. From then on the write may have landed,
+    # so every exit that is not VERIFIED records an uncertain write (in _finish).
+    commit_clicked = [False]
 
     def _finish(
         outcome: str,
@@ -386,6 +442,14 @@ def run_portal_pack(
         closure_passed: bool = False,
         heal_proposed: bool = False,
     ) -> RunResult:
+        uncertain_write = commit_clicked[0] and outcome != "VERIFIED"
+        if uncertain_write and _UNCERTAIN_WRITE not in ledger.obligations:
+            ledger.add_obligation(
+                _UNCERTAIN_WRITE,
+                f"Commit was clicked but the run ended {outcome} ({reason}). The write "
+                "may have landed; reconcile with the system of record before any retry.",
+                target_system=pack.portal_origin,
+            )
         rpath = _sign_terminal_receipt(
             ledger,
             pack.pack_id,
@@ -412,7 +476,18 @@ def run_portal_pack(
             aci_alpha_t=calibrator.alpha_t if with_aci else None,
             aci_threshold=calibrator.threshold() if with_aci else None,
             heal_proposed=heal_proposed,
+            uncertain_write=uncertain_write,
         )
+
+    def _refuse_off_origin(target: Any, staged_fields: Optional[Dict[str, str]] = None) -> Optional[RunResult]:
+        """In autopilot, refuse unless ``target`` is on the signed pack origin."""
+        if mode != "autopilot":
+            return None
+        refusal = _origin_refusal(pack.portal_origin, str(getattr(target, "url", "") or ""))
+        if not refusal:
+            return None
+        ledger.finalize("error", dirty_fields=list(interceptor.dirty_fields.keys()), error_detail=refusal)
+        return _finish("ESCALATED", staged_fields=staged_fields, reason=refusal)
 
     with sync_playwright() as pw:
         if cdp_url:
@@ -429,6 +504,11 @@ def run_portal_pack(
             interceptor.attach_playwright_page(page)
             if url:
                 page.goto(url, wait_until="domcontentloaded")
+            # After navigation, redirects or CDP attach: stage nothing on a page
+            # the pack signature does not cover.
+            off_origin = _refuse_off_origin(page)
+            if off_origin is not None:
+                return off_origin
 
             init_controls = observe_schema(page)
             opaque = detect_opaque_visual_surfaces(page)
@@ -521,6 +601,9 @@ def run_portal_pack(
                     page.locator(popup_trigger_selector).first.click()
                 popup_page = pop_info.value
                 popup_page.wait_for_load_state("domcontentloaded")
+                off_origin = _refuse_off_origin(popup_page, staged.staged)
+                if off_origin is not None:
+                    return off_origin
                 pop_staged = stage_form(
                     popup_page,
                     popup_bindings,
@@ -582,7 +665,12 @@ def run_portal_pack(
                     heal_proposed=heal_proposed,
                 )
 
+            off_origin = _refuse_off_origin(page, staged.staged)
+            if off_origin is not None:
+                return off_origin
+
             interceptor.begin_step()
+            commit_clicked[0] = True
             page.locator(commit_selector).first.click()
             interceptor.wait_for_commit_settle(
                 page, target_origin=target_origin, timeout_ms=settle_timeout_ms
@@ -624,14 +712,7 @@ def run_portal_pack(
             if not verdict.verified:
                 # The commit click may have landed. Never heal, re-click or
                 # re-submit here: a second write could duplicate the first.
-                # Record the uncertain write so it is reconciled, not retried.
-                ledger.add_obligation(
-                    "uncertain_write_reconcile",
-                    "Commit was clicked and the target answered, but read-back refuted "
-                    "persistence. The write may have landed; reconcile with the system "
-                    "of record before any retry.",
-                    target_system=pack.portal_origin,
-                )
+                # _finish records the uncertain write so it is reconciled.
                 ledger.finalize(
                     "error",
                     dirty_fields=list(interceptor.dirty_fields.keys()),
@@ -697,6 +778,13 @@ def run_portal_pack(
                 closure_passed=closure.allowed,
                 with_aci=True,
             )
+        except Exception as exc:
+            if not commit_clicked[0]:
+                raise
+            # A failure after the click cannot show the write did not land.
+            detail = f"post_commit_error:{type(exc).__name__}"
+            ledger.finalize("error", dirty_fields=list(interceptor.dirty_fields.keys()), error_detail=detail)
+            return _finish("ESCALATED", reason=detail)
         finally:
             if close_browser:
                 browser.close()

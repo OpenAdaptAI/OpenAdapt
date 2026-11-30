@@ -11,7 +11,9 @@ The model calling these tools does not choose how far a run may go. The
 autopilot ceiling, the receipt signing key, the trusted pack key and the
 output root are server configuration (:class:`McpServerConfig`, set from
 ``openadapt-kernel serve-mcp`` flags). A tool call may lower a run to draft,
-and every file it writes must resolve under the output root.
+and every file it writes must resolve under the output root. Tool calls do
+choose ``url`` and ``commit_selector``, but autopilot only clicks on the
+origin the trusted pack is signed for.
 """
 
 from __future__ import annotations
