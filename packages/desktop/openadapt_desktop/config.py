@@ -35,6 +35,8 @@ _HOSTED_KEY_MAP = {
     "poll_interval_s": "poll_interval_s",
     "runner_enabled": "runner_enabled",
     "allow_local_pairing": "allow_local_pairing",
+    "paired_workspace_id": "paired_workspace_id",
+    "paired_workspace_name": "paired_workspace_name",
 }
 
 
@@ -210,12 +212,20 @@ class EngineConfig(BaseSettings):
             "[hosted] table of config.toml; a link or the window can't turn it on."
         ),
     )
+    paired_workspace_id: str = Field(
+        default="",
+        description=(
+            "Cloud workspace id this computer switched to from a connect link. "
+            "Display only; Cloud decides what the credential can reach."
+        ),
+    )
+    paired_workspace_name: str = Field(
+        default="",
+        description="Cloud workspace name shown with paired_workspace_id.",
+    )
     runner_enabled: bool = Field(
         default=False,
-        description=(
-            "Enable the outbound hosted runner for admitted dispatches. "
-            "Off by default."
-        ),
+        description=("Enable the outbound hosted runner for admitted dispatches. Off by default."),
     )
 
     # --- Mobile attended-decision portal (openadapt_desktop/portal) ---

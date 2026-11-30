@@ -49,7 +49,12 @@ import { deliverAttentionNotification } from "./lib/attentionNotification";
 import { Qualification } from "./screens/Qualification";
 import { clearLocalSession, rememberLocalSession } from "./localSession";
 import { ItemApprovalDialog } from "./ui/ItemApproval";
-import { PairingConfirm, type PairingPrompt } from "./ui/PairingConfirm";
+import {
+  PairingConfirm,
+  PairingSwitch,
+  type PairingPrompt,
+  type PairingSwitchPrompt,
+} from "./ui/PairingConfirm";
 import {
   ShadowModeIndicator,
   ShadowPromptBanner,
@@ -95,8 +100,9 @@ type Route =
 
 type PairingState =
   | PairingPrompt
+  | PairingSwitchPrompt
   | {
-      status: "connecting" | "connected" | "declined" | "error" | "idle";
+      status: "connecting" | "connected" | "declined" | "kept" | "error" | "idle";
       error?: string;
     };
 
@@ -511,7 +517,10 @@ export default function App() {
           {},
           { status: "idle" },
         );
-        if (pairingStatus?.status === "pending_confirm") {
+        if (
+          pairingStatus?.status === "pending_confirm" ||
+          pairingStatus?.status === "pending_switch"
+        ) {
           setPairing(pairingStatus);
         }
         setAtRest(
@@ -570,7 +579,10 @@ export default function App() {
       }),
       onEngineEvent(EVT.PAIRING_STATE, (state: PairingState | null) => {
         setPairing(
-          !state?.status || state.status === "declined" || state.status === "idle"
+          !state?.status ||
+            state.status === "declined" ||
+            state.status === "kept" ||
+            state.status === "idle"
             ? null
             : state,
         );
@@ -622,6 +634,25 @@ export default function App() {
       onDeny={() => {
         setPairing(null);
         void engineTry(CMD.PAIRING_DENY, {}, null);
+      }}
+    />
+  ) : pairing?.status === "pending_switch" ? (
+    <PairingSwitch
+      prompt={pairing}
+      onSwitch={(requestId) => {
+        setPairing({ status: "connecting" });
+        engineInvoke(CMD.PAIRING_SWITCH, { request_id: requestId }).catch(
+          (error: unknown) =>
+            setPairing((current) =>
+              current?.status === "connecting"
+                ? { status: "error", error: String(error) }
+                : current,
+            ),
+        );
+      }}
+      onKeep={() => {
+        setPairing(null);
+        void engineTry(CMD.PAIRING_KEEP, {}, null);
       }}
     />
   ) : pairing &&

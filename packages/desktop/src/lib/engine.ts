@@ -105,6 +105,8 @@ export const CMD = {
   // An openadapt://connect link only stages a request; Allow redeems it.
   PAIRING_STATUS: "pairing_status",
   PAIRING_ALLOW: "pairing_allow",
+  PAIRING_SWITCH: "pairing_switch",
+  PAIRING_KEEP: "pairing_keep",
   PAIRING_DENY: "pairing_deny",
   AUTHORING_ALLOW: "authoring_allow",
   AUTHORING_DENY: "authoring_deny",

@@ -1,6 +1,14 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { PairingConfirm, pairingQuestion, type PairingPrompt } from "./PairingConfirm";
+import {
+  PairingConfirm,
+  PairingSwitch,
+  keepLabel,
+  pairingQuestion,
+  switchQuestion,
+  type PairingPrompt,
+  type PairingSwitchPrompt,
+} from "./PairingConfirm";
 
 afterEach(cleanup);
 
@@ -18,30 +26,30 @@ describe("PairingConfirm", () => {
   it("names the target host and says the workspace isn't known yet", () => {
     const text = pairingQuestion(prompt);
     expect(text).toContain("app.openadapt.ai");
-    expect(text).toMatch(/can't show which workspace/);
-    expect(text).not.toMatch(/replaces/);
+    expect(text).toMatch(/shows which workspace this link belongs to after you allow it/);
+    expect(text).not.toMatch(/already connected/);
   });
 
   it("names the workspace and account when the engine reports them", () => {
     const text = pairingQuestion({ ...prompt, workspace: "Clinic A", account: "pat" });
     expect(text).toContain("(workspace Clinic A, account pat)");
-    expect(text).not.toMatch(/can't show/);
+    expect(text).not.toMatch(/after you allow it/);
   });
 
-  it("says the link replaces the current pairing, even on the same host", () => {
+  it("says the current pairing stays unless the person switches, even on the same host", () => {
     const text = pairingQuestion({
       ...prompt,
       already_paired: true,
       current_host: "https://app.openadapt.ai",
     });
     expect(text).toContain(
-      "This computer is already connected to app.openadapt.ai. Allowing replaces that connection.",
+      "This computer is already connected to app.openadapt.ai. Your connection stays as it is unless you then choose Switch.",
     );
   });
 
-  it("warns about replacing even when the current host is unknown", () => {
+  it("says the computer is paired even when the current host is unknown", () => {
     const text = pairingQuestion({ ...prompt, already_paired: true });
-    expect(text).toMatch(/already connected to OpenAdapt Cloud\. Allowing replaces/);
+    expect(text).toMatch(/already connected to OpenAdapt Cloud\. Your connection stays/);
   });
 
   it("sends Allow with the request id it showed, and Not now without one", () => {
@@ -54,5 +62,45 @@ describe("PairingConfirm", () => {
     expect(onAllow).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Allow" }));
     expect(onAllow).toHaveBeenCalledWith("req-1");
+  });
+});
+
+const switchPrompt: PairingSwitchPrompt = {
+  status: "pending_switch",
+  request_id: "sw-1",
+  host: "https://app.openadapt.ai",
+  workspace: { id: "6f9d2c1e-0b7a-4c3e-9a51-2d8f4b6e7a10", name: "Northside Clinic" },
+  account: { email: "pat@example.com" },
+  same_workspace: false,
+  already_paired: true,
+  current_host: "https://app.openadapt.ai",
+  current_workspace: { id: "11111111-2222-4333-8444-555555555555", name: "Current Clinic" },
+};
+
+describe("PairingSwitch", () => {
+  it("names the new and the current workspace and the account", () => {
+    const text = switchQuestion(switchPrompt);
+    expect(text).toContain("workspace Northside Clinic as pat@example.com on app.openadapt.ai");
+    expect(text).toContain("connected to Current Clinic. Switching replaces that connection.");
+  });
+
+  it("labels the buttons Switch to <new> and Keep <current>", () => {
+    const onSwitch = vi.fn();
+    const onKeep = vi.fn();
+    render(<PairingSwitch prompt={switchPrompt} onSwitch={onSwitch} onKeep={onKeep} />);
+    fireEvent.click(screen.getByRole("button", { name: "Keep Current Clinic" }));
+    expect(onKeep).toHaveBeenCalledTimes(1);
+    expect(onSwitch).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Switch to Northside Clinic" }));
+    expect(onSwitch).toHaveBeenCalledWith("sw-1");
+  });
+
+  it("says when the current workspace wasn't recorded, and when nothing is paired", () => {
+    const unknown = { ...switchPrompt, current_workspace: null };
+    expect(switchQuestion(unknown)).toMatch(/workspace OpenAdapt didn't record/);
+    expect(keepLabel(unknown)).toBe("Keep current connection");
+    const fresh = { ...switchPrompt, already_paired: false, current_workspace: null };
+    expect(keepLabel(fresh)).toBe("Don't connect");
+    expect(switchQuestion(fresh)).not.toMatch(/replaces/);
   });
 });

@@ -92,8 +92,9 @@ def _noop_emit(event: str, data: dict) -> None:
     """Default event sink -- drops events when no emitter is wired."""
 
 
-#: How long a staged ``openadapt://connect`` request waits for Allow.
-PAIRING_CONFIRM_TTL_S = 600.0
+#: How long a staged ``openadapt://connect`` request waits for Allow. Cloud's
+#: pairing codes last five minutes.
+PAIRING_CONFIRM_TTL_S = 300.0
 
 
 def _canonical_hosted_origin(value: Any) -> str:
@@ -284,6 +285,9 @@ class EngineDispatcher:
         # only: the one-use pairing code never reaches disk, the window or a
         # log, and a restart drops it.
         self._pending_connect: dict[str, Any] | None = None
+        # A claimed link waiting for Switch or Keep: the new bearer, in memory
+        # only. Keep, a timeout or a restart discards it.
+        self._pending_switch: dict[str, Any] | None = None
         self._handlers: dict[str, Callable[..., dict | None]] = {}
         self._register()
         from openadapt_desktop.coach import empty_coach
@@ -388,6 +392,8 @@ class EngineDispatcher:
             # the person clicks Allow in the window (window wire only).
             "pairing_status": self.pairing_status,
             "pairing_allow": self.pairing_allow,
+            "pairing_switch": self.pairing_switch,
+            "pairing_keep": self.pairing_keep,
             "pairing_deny": self.pairing_deny,
             "claim_runner_uri": self.claim_runner_uri,
             "authoring_allow": self.authoring_allow,
@@ -5990,6 +5996,8 @@ class EngineDispatcher:
             # both deliver it): keep the request the window is showing.
             prompt = self._pairing_prompt(pending)
         else:
+            # A new link replaces any connection still waiting for Switch.
+            self._discard_pending_switch()
             self._pending_connect = {
                 "request_id": uuid.uuid4().hex,
                 "pairing": request["pairing"],
@@ -6017,32 +6025,25 @@ class EngineDispatcher:
         return time.monotonic() >= float(pending["expires_at"])
 
     def _pairing_prompt(self, pending: dict[str, Any]) -> dict[str, Any]:
-        """What the window shows. Never carries the pairing code."""
-        from openadapt_desktop.auth.store import active_credential, canonical_host_origin
-
-        try:
-            current = active_credential()
-            current_host = (
-                canonical_host_origin(str(current.get("host") or "")) if current else None
-            )
-            already_paired = current is not None
-        except Exception:  # noqa: BLE001 - an unreadable keychain must not hide the warning
-            current_host = None
-            already_paired = True
+        """The Allow question. Never carries the pairing code."""
         return {
             "status": "pending_confirm",
             "request_id": pending["request_id"],
             "host": pending["host"],
-            # Cloud has no way to look up a pairing code without redeeming it,
-            # so Desktop can't name the workspace or account before Allow.
+            # Cloud names the workspace only once the code is claimed, which
+            # needs Allow. The Switch question after it shows the name.
             "workspace": None,
             "account": None,
-            "already_paired": already_paired,
-            "current_host": current_host or None,
+            **self._current_pairing(),
         }
 
     def pairing_status(self, **params: Any) -> dict:
-        """Return the connect request waiting for Allow, or ``idle``."""
+        """Return the connect question waiting in the window, or ``idle``."""
+        switch = self._pending_switch
+        if switch is not None:
+            if time.monotonic() < float(switch["review"]["deadline"]):
+                return self._switch_prompt(switch)
+            self._discard_pending_switch()
         pending = self._pending_connect
         if pending is None:
             return {"status": "idle"}
@@ -6052,12 +6053,18 @@ class EngineDispatcher:
         return self._pairing_prompt(pending)
 
     def pairing_allow(self, **params: Any) -> dict:
-        """Redeem the staged connect request the person allowed in the window.
+        """Claim the connect request the person allowed, for review only.
 
         ``request_id`` must name the request the window showed, so a second
-        link that arrives before the click can't be allowed by it.
+        link that arrives before the click can't be allowed by it. The claim
+        is checked but not made active: the window then shows the workspace
+        Cloud named, and only :meth:`pairing_switch` changes the connection.
         """
-        from openadapt_desktop.auth.pairing import PairingError, claim_pairing
+        from openadapt_desktop.auth.pairing import (
+            PairingError,
+            claim_for_review,
+            discard_reviewed,
+        )
 
         pending = self._pending_connect
         if pending is None or self._pending_connect_expired(pending):
@@ -6076,12 +6083,14 @@ class EngineDispatcher:
             raise PairingError(message)
         # One use: the code is spent or refused below, never offered again.
         self._pending_connect = None
+        self._discard_pending_switch()
         self.emit("pairing_state", {"status": "connecting", "host": pending["host"]})
         try:
-            result = claim_pairing(
+            review = claim_for_review(
                 pending["host"],
                 pending["pairing"],
                 destination_kind=pending.get("destination_kind"),
+                now=time.monotonic(),
             )
         except PairingError as exc:
             self.emit("pairing_state", {"status": "error", "error": str(exc)})
@@ -6092,13 +6101,128 @@ class EngineDispatcher:
                 {"status": "error", "error": "The secure connection could not be completed."},
             )
             raise
+        if review["workspace"] is None:
+            # Without a workspace Cloud vouches for, Switch would be a guess.
+            discard_reviewed(review)
+            message = (
+                "OpenAdapt Cloud didn't say which workspace this link belongs to, "
+                "so Desktop cancelled it and kept its current connection. "
+                "Nothing changed."
+            )
+            self.emit("pairing_state", {"status": "error", "error": message})
+            raise PairingError(message)
+        self._pending_switch = {"request_id": uuid.uuid4().hex, "review": review}
+        prompt = self._switch_prompt(self._pending_switch)
+        self.emit("pairing_state", prompt)
+        return prompt
+
+    def _current_pairing(self) -> dict[str, Any]:
+        """What this computer is connected to now, as far as Desktop knows."""
+        from openadapt_desktop.auth.store import active_credential, canonical_host_origin
+
+        try:
+            current = active_credential()
+            host = canonical_host_origin(str(current.get("host") or "")) if current else None
+            paired = current is not None
+        except Exception:  # noqa: BLE001 - an unreadable keychain must not hide the warning
+            host, paired = None, True
+        workspace = None
+        if paired and self.config.paired_workspace_id and self.config.paired_workspace_name:
+            workspace = {
+                "id": self.config.paired_workspace_id,
+                "name": self.config.paired_workspace_name,
+            }
+        return {
+            "already_paired": paired,
+            "current_host": host or None,
+            "current_workspace": workspace,
+        }
+
+    def _switch_prompt(self, pending: dict[str, Any]) -> dict[str, Any]:
+        """The Switch or Keep question. Never carries the bearer."""
+        review = pending["review"]
+        current = self._current_pairing()
+        same = (
+            current["current_workspace"] is not None
+            and current["current_workspace"]["id"] == review["workspace"]["id"]
+        )
+        return {
+            "status": "pending_switch",
+            "request_id": pending["request_id"],
+            "host": review["host"],
+            "workspace": review["workspace"],
+            "account": review["account"],
+            "same_workspace": same,
+            **current,
+        }
+
+    def _discard_pending_switch(self) -> bool | None:
+        """Revoke a reviewed claim nobody switched to. None if there was none."""
+        from openadapt_desktop.auth.pairing import discard_reviewed
+
+        pending = self._pending_switch
+        self._pending_switch = None
+        if pending is None:
+            return None
+        try:
+            return discard_reviewed(pending["review"])
+        except Exception:  # noqa: BLE001 - Cloud also revokes an unconfirmed claim
+            return False
+
+    def pairing_switch(self, **params: Any) -> dict:
+        """Make the reviewed claim the window showed this computer's connection."""
+        from openadapt_desktop.auth.pairing import PairingError, switch_reviewed
+
+        pending = self._pending_switch
+        if pending is None or time.monotonic() >= float(pending["review"]["deadline"]):
+            self._discard_pending_switch()
+            message = (
+                "That connection isn't waiting any more, so Desktop kept its current "
+                "connection. Nothing changed."
+            )
+            self.emit("pairing_state", {"status": "error", "error": message})
+            raise PairingError(message)
+        if params.get("request_id") != pending["request_id"]:
+            self.emit("pairing_state", self._switch_prompt(pending))
+            raise PairingError(
+                "Review the connection on screen before you switch. Nothing changed."
+            )
+        self._pending_switch = None
+        review = pending["review"]
+        self.emit("pairing_state", {"status": "connecting", "host": review["host"]})
+        try:
+            result = switch_reviewed(review, now=time.monotonic())
+        except PairingError as exc:
+            self.emit("pairing_state", {"status": "error", "error": str(exc)})
+            raise
+        except Exception:
+            self.emit(
+                "pairing_state",
+                {"status": "error", "error": "The secure connection could not be completed."},
+            )
+            raise
         host = _canonical_hosted_origin(result["host"])
-        result = {**result, "host": host}
+        workspace = review["workspace"]
+        result = {**result, "host": host, "workspace": workspace}
         self.config.hosted_host = host
+        self.config.paired_workspace_id = workspace["id"]
+        self.config.paired_workspace_name = workspace["name"]
         self._persist_config_key("hosted_host", host)
-        self.emit("pairing_state", {"status": "connected", "host": host})
+        self._persist_config_key("paired_workspace_id", workspace["id"])
+        self._persist_config_key("paired_workspace_name", workspace["name"])
+        self.emit(
+            "pairing_state",
+            {"status": "connected", "host": host, "workspace": workspace},
+        )
         self._emit_sync(self._sync_state_now())
         return result
+
+    def pairing_keep(self, **params: Any) -> dict:
+        """Keep the current connection and revoke the reviewed claim."""
+        revoked = self._discard_pending_switch()
+        state = {"status": "kept", "revoked": revoked is True}
+        self.emit("pairing_state", state)
+        return state
 
     def pairing_deny(self, **params: Any) -> dict:
         """Drop the staged connect request. Nothing was redeemed."""
