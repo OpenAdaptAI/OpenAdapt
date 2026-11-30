@@ -102,10 +102,15 @@ class CapturedBody:
 
 
 def is_withheld_name(name: str) -> bool:
-    """A session token or password-like field: never kept."""
-    from openadapt_flow.agent_guard.shadow_hold import is_withheld_name as named
+    """A session token or password-like field: never kept.
 
-    return named(name)
+    The same names as ``agent_guard.shadow_hold.is_withheld_name``, read from
+    the capture's own patterns so core readers don't import the agent guard.
+    """
+    from openadapt_flow.network_capture import SECRET_NAME, TOKEN_NAME
+
+    leaf = name.rsplit(".", 1)[-1]
+    return bool(TOKEN_NAME.search(leaf) or SECRET_NAME.search(leaf))
 
 
 def _leaf(path: str) -> str:
