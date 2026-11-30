@@ -34,16 +34,31 @@ changes the run's exit code and calls no model.
 - a disclosure map: salted commitments to the program name, Flow version and
   run id;
 - an evidence scope (`evidence_scope`, `openadapt.evidence-scope/v1`): the
-  check level the weakest save reached, the receipt word (`VERIFIED` only at
-  level 3, a separate session, or level 4, the system of record, and then
-  with its basis; otherwise `SHOWN` or `RECORDED`), the wire the run watched,
-  and what the evidence did not cover. It always lists server-side async and
-  outbound effects, and, because a run report has no per-read time yet,
-  `read_back_time`. `VERIFIED` means the read-back showed the value when it
-  ran, not that it persisted. A run whose saves were checked below level 3
-  gets `UNKNOWN` (`below_verified_level`), never `VERIFIED`. Receipts written
-  before this field, and a `VERIFIED` run whose report has no `readback`
-  block (it made no save), have no evidence scope and still verify.
+  check level the weakest save reached, the receipt word, its basis, the
+  wire the run watched, and what the evidence did not cover. `VERIFIED`
+  always names the basis that earned it. The baseline is the check a careful
+  person does after a save, basis `post_save_screen` (level 1): the form left
+  edit mode, no error is shown, and every intended value was read on the
+  screen, field by field, and matched. A banner or toast alone never earns
+  it. The same check after reopening the record is `reopened_record`
+  (level 2). Stronger evidence is a stronger basis on the same word:
+  `separate_session` or `fresh_reload` (level 3), and `system_api`,
+  `activity_log`, `db_frame` or `owned_connection` (level 4). Anything less,
+  such as a field that was not read, is `RECORDED`. The block always lists
+  server-side async and outbound effects, and, because a run report has no
+  per-read time yet, `read_back_time`. `VERIFIED` means the read-back showed
+  the value when it ran, not that it persisted.
+- The runtime's `report.json` does not yet record, per save, whether the form
+  left edit mode and whether an error was shown. So a run whose saves were
+  checked only on the acting screen earns no basis: its receipt says
+  `RECORDED`, with outcome `UNKNOWN` (`below_verified_level`). A regulated
+  profile (`separate_session` or stronger) also gets `UNKNOWN` for a run
+  checked below its floor.
+- Older receipts may say `SHOWN` for a re-read of the acting screen. They
+  still verify, and `openadapt receipt verify` labels the word as the older
+  format. Receipts written before the evidence scope existed, and a
+  `VERIFIED` run whose report has no `readback` block (it made no save), have
+  no evidence scope and still verify.
 
 **A receipt and its public card never contain screenshots, typed values,
 URLs or page text.** Evidence files, screenshots included, appear only by

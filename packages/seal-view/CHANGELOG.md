@@ -2,6 +2,11 @@
 
 ## v0.1.0 (unreleased)
 
+- The receipt verifier accepts the bases `post_save_screen` (level 1),
+  `reopened_record` (level 2) and `fresh_reload` (level 3), and `VERIFIED` at
+  levels 1 to 4 with a basis, as the Python verifier does. An older `SHOWN`
+  block still verifies; one that names a basis is refused.
+
 - The receipt verifier refuses an `evidence_scope` the Python verifier
   refuses: a `null` block, `basis`, `read_back_at` or `recheck_window_s` set
   to `null`, and a `wire` without `protocols_parsed`. Before, it read those

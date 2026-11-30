@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Receipt bridge: a `post_save_screen` proof channel. Its line is confirmed,
+  and the evidence scope says `VERIFIED` with basis `post_save_screen`
+  (level 1, or `reopened_record` at level 2 after a reopen), only when the
+  proof's `screen_check` says every intended value was read on the screen
+  and matched, the form left edit mode, no error is shown, and the sign of
+  the save is not only a banner. Otherwise the line is not checked and the
+  receipt is not `VERIFIED`. The same rule as
+  `openadapt_types.check_level.post_save_screen_basis`, tested on the shared
+  cases. `ReadBackProof` gains an optional `screen_check`, and `is_valid`
+  refuses a `post_save_screen` proof whose check is incomplete.
+- Receipt bridge: a proof channel the bridge does not know no longer counts
+  as a level 3 `fresh_reload` read. Its line is not checked, so the receipt
+  is not `VERIFIED`.
+
 - `token_boundary_check`, and through it `verify_sqlite_ro`,
   `verify_pdf_readback`, `verify_cross_tab_dom` and the non-DOM adapter, uses
   the shared strict evidence matcher (`openadapt_kernel._evidence`, a copy of
