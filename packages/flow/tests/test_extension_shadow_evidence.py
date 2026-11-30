@@ -52,6 +52,26 @@ def test_extension_files_exist():
     assert data["content_scripts"][0]["all_frames"] is True
 
 
+def test_extension_reaches_web_pages_only():
+    """Host access and the content script cover http and https, nothing else.
+
+    `<all_urls>` also covers file:// pages (once the user allows file access)
+    and other schemes the extension never uses. Every frame stays in scope,
+    because EHRs and portals put their forms in iframes.
+    """
+    data = json.loads((ROOT / "chrome_extension" / "manifest.json").read_text())
+    web = ["http://*/*", "https://*/*"]
+    assert data["host_permissions"] == web
+    (script,) = data["content_scripts"]
+    assert script["matches"] == web
+    assert script["all_frames"] is True
+    assert "<all_urls>" not in json.dumps(data)
+    # Permissions the review found unused stay out.
+    for unused in ("cookies", "downloads", "tabs", "scripting"):
+        assert unused not in data["permissions"]
+    assert "externally_connectable" not in data
+
+
 def test_shadow_piercing_path_crosses_open_shadow_root():
     results = _run(
         "content",
