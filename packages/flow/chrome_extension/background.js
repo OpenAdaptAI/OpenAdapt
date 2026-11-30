@@ -165,6 +165,11 @@ function setActiveRunTab(tabId) {
     lastRunId = copilotRunId;
   }
   if (prevTabId !== nextTabId) pruneOrphanedPopups();
+  // A former run tab outside every remaining scope stops recording in the page
+  // too (it also gets SET_RUN_ACTIVE false below).
+  if (Number.isInteger(prevTabId) && prevTabId !== nextTabId && !isCaptureTab(prevTabId)) {
+    sendRecordingToTab(prevTabId, false);
+  }
   if (Number.isInteger(prevTabId) && prevTabId !== nextTabId) {
     try {
       chrome.tabs.sendMessage(
