@@ -204,10 +204,35 @@ _PREFIX_WORDS: dict[str, frozenset[str]] = {
 }
 
 
+#: Words in front of a free-text label's head noun that point at another
+#: record or at text that isn't the saved value: ``Previous Notes``, ``Draft
+#: Comment``, ``Expected Summary``. A label with one of them never names a
+#: phrase obligation through its head noun.
+_OTHER_RECORD_MODIFIERS = frozenset(
+    {
+        "previous", "prior", "old", "older", "original", "former", "last",
+        "earlier", "draft", "pending", "proposed", "suggested", "expected",
+        "example", "sample", "template", "default", "rejected", "deleted",
+        "archived", "superseded", "merged", "parent", "linked", "related",
+        "other", "unsaved", "new",
+    }
+)  # fmt: skip
+_FREE_TEXT_KINDS = frozenset({"phrase", "narrative_criterion"})
+
+
 def _label_names_obligation(ob: CompiledFieldObligation, label: str) -> bool:
     """Every word of the page label names the obligation: a word of its kind
     (``_KIND_LABEL_WORDS``), of its own label, or, for an ID, its prefix or
-    a listed name for it (``_PREFIX_WORDS``)."""
+    a listed name for it (``_PREFIX_WORDS``).
+
+    A free-text obligation (a quoted phrase) is also named by a compound
+    field label whose head noun, its last word, is a free-text word
+    (``Customer Details``, ``Clinical Notes``, ``Appeal Reason``), as long as
+    no word before the head points at another record or an unsaved state
+    (``Previous Notes``, ``Draft Comment``). Free-text fields are usually
+    named for what they describe, so requiring every word to be a kind word
+    rejected correct saves. Amounts, dates, codes and IDs keep the full rule.
+    """
 
     words = re.findall(r"[a-z]+", _abbreviated_label(label))
     if not words:
@@ -218,7 +243,14 @@ def _label_names_obligation(ob: CompiledFieldObligation, label: str) -> bool:
     prefix = _id_prefix(ob)
     if prefix is not None:
         allowed |= {prefix.lower()} | _PREFIX_WORDS.get(prefix, frozenset())
-    return set(words) <= allowed
+    if set(words) <= allowed:
+        return True
+    return (
+        ob.kind in _FREE_TEXT_KINDS
+        and len(words) <= 4
+        and words[-1] in _KIND_LABEL_WORDS["phrase"]
+        and not set(words[:-1]) & _OTHER_RECORD_MODIFIERS
+    )
 
 
 def _abbreviated_label(label: str) -> str:

@@ -404,3 +404,58 @@ def test_page_labels_must_name_the_obligation_and_carry_no_failure(spec, readbac
     r = diff_readback_against_obligations(obs, readback)
     assert not r.all_verified
     assert all(o.status is not ObligationStatus.VERIFIED for o in obs)
+
+
+_PHRASE = "Ships quarterly to three regional warehouses."
+
+
+@pytest.mark.parametrize(
+    "readback",
+    [
+        f"Customer Name: Acme\nCustomer Details: {_PHRASE}\nTerritory: All",
+        f"Clinical Notes: {_PHRASE}",
+        f"Appeal Reason: {_PHRASE}",
+    ],
+)
+def test_phrase_verifies_as_whole_value_of_compound_free_text_label(readback):
+    obs = compile_obligations_from_spec(f'Set the details field to: "{_PHRASE}" Save.')
+    assert [o.kind for o in obs] == ["phrase"]
+    assert diff_readback_against_obligations(obs, readback).all_verified
+
+
+@pytest.mark.parametrize(
+    "readback",
+    [
+        # A modifier that points at another record or an unsaved state.
+        f"Previous Notes: {_PHRASE}",
+        f"Draft Comment: {_PHRASE}",
+        f"Expected Summary: {_PHRASE}",
+        # A head noun that isn't a free-text word.
+        f"Customer Name: {_PHRASE}",
+        # Extra context inside the bound value, or a failure on the line.
+        f"Customer Details: {_PHRASE} (not saved)",
+        f"Customer Details: {_PHRASE} Error",
+        f"Error: Customer Details: {_PHRASE}",
+        # Only part of the phrase.
+        "Customer Details: Ships quarterly",
+        # One label, two different values.
+        f"Customer Details: {_PHRASE}\nCustomer Details: Something else",
+    ],
+)
+def test_phrase_compound_label_still_rejects_loose_reads(readback):
+    obs = compile_obligations_from_spec(f'Set the details field to: "{_PHRASE}" Save.')
+    assert not diff_readback_against_obligations(obs, readback).all_verified
+
+
+def test_compound_label_rule_never_loosens_numbers():
+    # The adversarial case behind the strict matcher: 5 never matches "50 mg".
+    dose = compile_obligations_from_spec("", {"dose": "5"})
+    assert not diff_readback_against_obligations(dose, "Dose: 50 mg").all_verified
+    phrase = compile_obligations_from_spec('Record "5" in the notes.')
+    assert not diff_readback_against_obligations(
+        phrase, "Clinical Notes: 50 mg"
+    ).all_verified
+    amount = compile_obligations_from_spec("Charge $250.00.")
+    assert not diff_readback_against_obligations(
+        amount, "Charge Details: $1,250.00"
+    ).all_verified
