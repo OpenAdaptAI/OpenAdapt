@@ -25,12 +25,6 @@ on:
         required: true
         type: number
 
-# Runs for one pull request queue behind each other, so the newest run reads
-# the newest comments and publishes last.
-concurrency:
-  group: review-verdict-${{ github.event.pull_request.number || github.event.issue.number || inputs.pull_request || github.event.merge_group.head_sha || github.run_id }}
-  cancel-in-progress: false
-
 permissions:
   contents: read
   pull-requests: read
@@ -40,13 +34,20 @@ jobs:
   evaluate:
     name: Evaluate review verdict
     # Skip, without taking a runner, comments that can't change a verdict:
-    # issue comments and comments without a Reviewed-Head line. Skipping is
-    # safe only here, because the verdict is the status, not this job.
+    # comments on plain issues, and comments without a Reviewed-Head line.
+    # Skipping is safe only here, because the verdict is the status.
     if: >-
       github.event_name != 'issue_comment' ||
       (github.event.issue.pull_request &&
        (contains(github.event.comment.body, 'Reviewed-Head') ||
         contains(github.event.changes.body.from, 'Reviewed-Head')))
+    # Jobs for one pull request queue behind each other, so the newest one
+    # reads the newest comments and publishes last. This sits on the job, not
+    # the workflow: a skipped comment run must not replace a pending
+    # evaluation in the queue.
+    concurrency:
+      group: review-verdict-${{ github.event.pull_request.number || github.event.issue.number || inputs.pull_request || github.event.merge_group.head_sha || github.run_id }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

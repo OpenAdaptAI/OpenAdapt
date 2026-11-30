@@ -13,7 +13,10 @@ settings. A repository admin takes the steps below.
   before then.
 - Run it once on a pull request with a protected path and once on one without,
   and confirm that the `review-verdict` status shows "GitHub Actions" as its
-  source:
+  source. Also confirm that a Dependabot pull request's own run can publish
+  the status. The workflow asks for `statuses: write`, which GitHub grants to
+  Dependabot runs; if it doesn't, every Dependabot pull request waits for a
+  manual run once the check is required:
 
   ```bash
   gh workflow run review-verdict.yml --repo OpenAdaptAI/OpenAdapt -f pull_request=<number>

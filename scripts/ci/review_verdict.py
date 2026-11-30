@@ -27,10 +27,11 @@ lines between the three lines::
     From: Grok
     Reviewed-Head: 009f73ddc4665b2851c534aaa785f9a039c8a891
 
-Text inside fenced code blocks and HTML comments is ignored, so a quoted or
-hidden header neither approves nor blocks. Comments from other reviewers
-(``From: Claude``, ``From: Gemini``) are not recognized and never mask a
-recognized one.
+Text inside fenced code blocks is ignored. A header that is inside an HTML
+comment, quoted with ``>`` or below a line of prose can't approve: the
+comment counts as a malformed review, so it still blocks. Comments from
+other reviewers (``From: Claude``, ``From: Gemini``) are not recognized and
+never mask a recognized one.
 
 A recognized review fails closed when it is malformed. That covers no
 verdict heading, more than one heading, ``From:`` or ``Reviewed-Head:`` line,
@@ -39,10 +40,12 @@ than exactly ``APPROVE``, ``REQUEST CHANGES`` or ``BLOCK``, so a conditional
 "APPROVE if Richard OKs" fails.
 
 "Newest" means the latest creation time; editing an old comment doesn't
-make it newer. One rule goes beyond the newest review: a REQUEST CHANGES or
-BLOCK at the current head stands until the reviewer who posted it approves
-the current head. Another reviewer's later APPROVE doesn't clear it. #2769
-merged over an unresolved REQUEST CHANGES for its exact head.
+make it newer. One rule goes beyond the newest review: a REQUEST CHANGES,
+BLOCK or malformed review at the current head stands until the reviewer who
+posted it approves the current head. Another reviewer's later APPROVE
+doesn't clear it. #2769 merged over an unresolved REQUEST CHANGES for its
+exact head. To drop this rule, delete the loop marked "blocker stands" in
+``evaluate``.
 
 Merges from main
 ----------------
@@ -262,8 +265,13 @@ _FROM = re.compile(r"^ {0,3}From[ \t]*:[ \t]*(.*?)[ \t]*$", re.IGNORECASE)
 _HEAD = re.compile(r"^ {0,3}Reviewed-Head[ \t]*:[ \t]*(.*?)[ \t]*$", re.IGNORECASE)
 
 
-def visible_lines(body: str) -> list[str]:
-    """Lines a reader sees: no HTML comments, no fenced code."""
+def visible_lines(body: str, *, keep_html_comments: bool = False) -> list[str]:
+    """Lines a reader sees: no HTML comments, no fenced code.
+
+    With ``keep_html_comments`` the text inside HTML comments is kept (only
+    the markers go). That view finds reviews that something hides, so hiding
+    a review can withdraw an approval but never a blocker.
+    """
     text = unicodedata.normalize("NFKC", body).translate(_INVISIBLE)
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     kept: list[str] = []
@@ -275,7 +283,14 @@ def visible_lines(body: str) -> list[str]:
             break
         kept.append(text[cursor:start])
         end = text.find("-->", start + 4)
-        if end < 0:
+        if keep_html_comments:
+            kept.append("\n")
+            if end < 0:
+                kept.append(text[start + 4 :])
+                break
+            kept.append(text[start + 4 : end])
+            kept.append("\n")
+        elif end < 0:
             break  # an unterminated comment hides the rest
         cursor = end + 3
     lines: list[str] = []
@@ -350,7 +365,8 @@ class Review:
 
     @property
     def label(self) -> str:
-        return f"{self.reviewer} {self.verdict or 'review'} at {short(self.head)}"
+        kind = self.verdict or ("malformed review" if self.problems else "review")
+        return f"{self.reviewer} {kind} at {short(self.head)}"
 
 
 def _text_review(
@@ -362,7 +378,7 @@ def _text_review(
         allowed[n.casefold()] for n in parsed.from_names if n.casefold() in allowed
     ]
     if not named or not parsed.heads:
-        return None  # not a Grok or Codex review from this author
+        return _misplaced_review(item, author, source, created_at)
     problems: list[str] = []
     if len(parsed.from_names) != 1:
         problems.append("more than one From: line")
@@ -394,6 +410,47 @@ def _text_review(
         created_at=created_at,
         url=str(item.get("html_url") or ""),
         problems=tuple(problems),
+    )
+
+
+_QUOTE = re.compile(r"^[ \t>*_]+")
+
+
+def _misplaced_review(
+    item: dict[str, Any], author: Author, source: str, created_at: str
+) -> Review | None:
+    """A Grok or Codex review whose header is hidden, quoted or not on top.
+
+    It can't approve, but it counts as the newest review and as a possible
+    blocker, so a REQUEST CHANGES with a line of preamble still blocks.
+    """
+    lines = [
+        _QUOTE.sub("", line)
+        for line in visible_lines(
+            item.get("body") if isinstance(item.get("body"), str) else "",
+            keep_html_comments=True,
+        )
+    ]
+    allowed = {name.casefold(): name for name in author.reviewers}
+    named = []
+    for match in map(_FROM.match, lines):
+        words = match.group(1).split() if match else []
+        if words and words[0].strip("*_").casefold() in allowed:
+            named.append(allowed[words[0].strip("*_").casefold()])
+    heads = [m.group(1).strip("`*_") for m in map(_HEAD.match, lines) if m]
+    if not named or not heads:
+        return None  # not a Grok or Codex review from this author
+    head = heads[0] if len(set(heads)) == 1 and FULL_SHA.fullmatch(heads[0]) else None
+    return Review(
+        source=source,
+        id=int(item.get("id") or 0),
+        author=author.login,
+        reviewer=named[0],
+        head=head,
+        verdict=None,
+        created_at=created_at,
+        url=str(item.get("html_url") or ""),
+        problems=("the review header is hidden, quoted or not at the top",),
     )
 
 
@@ -530,11 +587,12 @@ def evaluate(
             reason,
             *seen,
         )
-    for review in found:
-        if review.verdict not in BLOCKING or review.head is None:
+    for review in found:  # blocker stands
+        # A malformed review (conditional approval, hidden header) blocks
+        # like REQUEST CHANGES: its reviewer hasn't approved.
+        if review.verdict not in BLOCKING and not review.problems:
             continue
-        review_state, _ = currency(review.head)
-        if review_state == STALE:
+        if review.head is not None and currency(review.head)[0] == STALE:
             continue
         cleared = any(
             later.reviewer == review.reviewer

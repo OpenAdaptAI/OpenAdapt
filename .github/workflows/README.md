@@ -131,8 +131,10 @@ gh workflow run review-verdict.yml --repo OpenAdaptAI/OpenAdapt -f pull_request=
 
 Until an admin adds `review-verdict` to the required checks, it reports but
 doesn't block. The steps are in `docs/maintainers/review-verdict-rollout.md`.
-protected-safety-review.yml stays manual-only. Once `review-verdict` is
-required it adds nothing that `review-verdict` doesn't already check.
+protected-safety-review.yml stays manual-only. Both read the same manifest.
+The one rule it has that `review-verdict` lacks is the author-vendor rule (the
+reviewer's vendor must differ from the author's), so decide about that rule
+before deleting it.
 
 ## Jobs by tier
 

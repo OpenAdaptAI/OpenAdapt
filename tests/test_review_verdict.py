@@ -272,19 +272,60 @@ def test_blank_lines_and_spacing_in_the_header_are_accepted() -> None:
     assert verdict(OTHER, [comment(body, at="2026-11-30T00:00:00Z")]).passed
 
 
-@pytest.mark.parametrize(
-    "body",
-    [
-        "Notes.\n\n```\n" + header("APPROVE", "Grok", OTHER) + "\n```\n",
-        "<!--\n" + header("APPROVE", "Grok", OTHER) + "\n-->\nNotes.",
-        "> " + header("APPROVE", "Grok", OTHER).replace("\n", "\n> "),
-        "Intro prose first.\n\n" + header("APPROVE", "Grok", OTHER).split("\n", 1)[1],
-    ],
-)
-def test_quoted_hidden_or_late_headers_are_not_reviews(body: str) -> None:
+def test_a_header_in_fenced_code_is_not_a_review() -> None:
+    body = "Notes.\n\n```\n" + header("APPROVE", "Grok", OTHER) + "\n```\n"
     outcome = verdict(OTHER, [comment(body, at="2026-11-30T00:00:00Z")])
     assert not outcome.passed
     assert "no Grok or Codex review" in outcome.description
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "<!--\n" + header("APPROVE", "Grok", OTHER) + "\n-->\nNotes.",
+        "> " + header("APPROVE", "Grok", OTHER).replace("\n", "\n> "),
+        "Intro prose first.\n\n" + header("APPROVE", "Grok", OTHER),
+    ],
+)
+def test_hidden_quoted_or_late_headers_cannot_approve(body: str) -> None:
+    outcome = verdict(OTHER, [comment(body, at="2026-11-30T00:00:00Z")])
+    assert not outcome.passed
+    assert "hidden, quoted or not at the top" in outcome.description
+
+
+def test_a_request_changes_with_preamble_still_blocks() -> None:
+    approve = comment(
+        header("APPROVE", "Grok", OTHER), at="2026-11-29T10:00:00Z", cid=1
+    )
+    blocker = comment(
+        "Re-review below.\n\n" + header("REQUEST CHANGES", "Grok", OTHER),
+        at="2026-11-29T11:00:00Z",
+        cid=2,
+    )
+    assert not verdict(OTHER, [approve, blocker]).passed
+    hidden = comment(
+        "<!-- " + header("REQUEST CHANGES", "Grok", OTHER) + " -->",
+        at="2026-11-29T11:00:00Z",
+        cid=3,
+    )
+    assert not verdict(OTHER, [approve, hidden]).passed
+    # Another reviewer's approval doesn't clear it; the same reviewer's does.
+    codex = comment(header("APPROVE", "Codex", OTHER), at="2026-11-29T12:00:00Z", cid=4)
+    outcome = verdict(OTHER, [approve, blocker, codex])
+    assert not outcome.passed
+    assert "Grok malformed review" in outcome.description
+    grok = comment(header("APPROVE", "Grok", OTHER), at="2026-11-29T13:00:00Z", cid=5)
+    assert verdict(OTHER, [approve, blocker, codex, grok]).passed
+
+
+def test_a_conditional_approve_is_not_cleared_by_another_reviewer() -> None:
+    conditional = comment(
+        header("APPROVE if Richard OKs", "Grok", OTHER),
+        at="2026-11-29T10:00:00Z",
+        cid=1,
+    )
+    codex = comment(header("APPROVE", "Codex", OTHER), at="2026-11-29T11:00:00Z", cid=2)
+    assert not verdict(OTHER, [conditional, codex]).passed
 
 
 @pytest.mark.parametrize(
@@ -819,3 +860,6 @@ def test_workflow_triggers_permissions_and_pins() -> None:
     assert checkout["with"]["persist-credentials"] is False
     # The job may be skipped only for comments that can't change a verdict.
     assert "issue_comment" in job["if"]
+    # Job-level concurrency: a skipped run never replaces a pending one.
+    assert "concurrency" not in data
+    assert job["concurrency"]["cancel-in-progress"] is False
