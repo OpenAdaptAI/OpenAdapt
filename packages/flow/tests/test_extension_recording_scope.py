@@ -472,8 +472,11 @@ def test_highlights_reach_only_the_run_tab_and_its_popups() -> None:
         "outcome": None,
         "halts": [],
         "field_highlights": [
-            {"dom_selector": "#patient-name", "badge_state": "halt",
-             "caption": "Check the patient name"},
+            {
+                "dom_selector": "#patient-name",
+                "badge_state": "halt",
+                "caption": "Check the patient name",
+            },
         ],
     }
     done = {
@@ -481,40 +484,93 @@ def test_highlights_reach_only_the_run_tab_and_its_popups() -> None:
         "outcome": "verified_done",
         "halts": [],
         "field_highlights": [
-            {"dom_selector": "#patient-name", "badge_state": "filled", "caption": "Saved"},
+            {
+                "dom_selector": "#patient-name",
+                "badge_state": "filled",
+                "caption": "Saved",
+            },
         ],
     }
-    sync = {"op": "send", "msg": {"type": "COPILOT_SYNC_STATE", "tabId": 30},
-            "sender": SIDE_PANEL}
+    sync = {
+        "op": "send",
+        "msg": {"type": "COPILOT_SYNC_STATE", "tabId": 30},
+        "sender": SIDE_PANEL,
+    }
     out = _run(
         {
             "lastFocusedWindowId": 1,
             "hostState": running,
             "tabs": [
-                {"id": 30, "windowId": 1, "active": True, "url": "https://emr.example.com/"},
-                {"id": 40, "windowId": 2, "active": True, "url": "https://crm.example.org/"},
+                {
+                    "id": 30,
+                    "windowId": 1,
+                    "active": True,
+                    "url": "https://emr.example.com/",
+                },
+                {
+                    "id": 40,
+                    "windowId": 2,
+                    "active": True,
+                    "url": "https://crm.example.org/",
+                },
             ],
             "steps": [
                 sync,
-                {"op": "open", "tab": {"id": 31, "windowId": 3, "openerTabId": 30,
-                                       "url": "https://sso.example.com/login"}},
-                {"op": "send", "msg": {"type": "CONTENT_READY"},
-                 "sender": {"tab": {"id": 40}, "frameId": 0}},
-                {"op": "send", "msg": {"type": "CONTENT_READY"},
-                 "sender": {"tab": {"id": 31}, "frameId": 0}},
-                {"op": "send", "msg": {"type": "SET_RECORDING", "active": True, "windowId": 2},
-                 "sender": SIDE_PANEL},
-                {"op": "send", "msg": {"type": "COPILOT_SYNC_STATE"}, "sender": SIDE_PANEL},
-                {"op": "send", "msg": {"type": "CONTENT_READY"},
-                 "sender": {"tab": {"id": 40}, "frameId": 0}},
+                {
+                    "op": "open",
+                    "tab": {
+                        "id": 31,
+                        "windowId": 3,
+                        "openerTabId": 30,
+                        "url": "https://sso.example.com/login",
+                    },
+                },
+                {
+                    "op": "send",
+                    "msg": {"type": "CONTENT_READY"},
+                    "sender": {"tab": {"id": 40}, "frameId": 0},
+                },
+                {
+                    "op": "send",
+                    "msg": {"type": "CONTENT_READY"},
+                    "sender": {"tab": {"id": 31}, "frameId": 0},
+                },
+                {
+                    "op": "send",
+                    "msg": {"type": "SET_RECORDING", "active": True, "windowId": 2},
+                    "sender": SIDE_PANEL,
+                },
+                {
+                    "op": "send",
+                    "msg": {"type": "COPILOT_SYNC_STATE"},
+                    "sender": SIDE_PANEL,
+                },
+                {
+                    "op": "send",
+                    "msg": {"type": "CONTENT_READY"},
+                    "sender": {"tab": {"id": 40}, "frameId": 0},
+                },
                 {"op": "host", "state": done},
-                {"op": "send", "msg": {"type": "COPILOT_SYNC_STATE"}, "sender": SIDE_PANEL},
-                {"op": "send", "msg": {"type": "CONTENT_READY"},
-                 "sender": {"tab": {"id": 30}, "frameId": 0}},
-                {"op": "send", "msg": {"type": "CONTENT_READY"},
-                 "sender": {"tab": {"id": 31}, "frameId": 0}},
-                {"op": "send", "msg": {"type": "CONTENT_READY"},
-                 "sender": {"tab": {"id": 40}, "frameId": 0}},
+                {
+                    "op": "send",
+                    "msg": {"type": "COPILOT_SYNC_STATE"},
+                    "sender": SIDE_PANEL,
+                },
+                {
+                    "op": "send",
+                    "msg": {"type": "CONTENT_READY"},
+                    "sender": {"tab": {"id": 30}, "frameId": 0},
+                },
+                {
+                    "op": "send",
+                    "msg": {"type": "CONTENT_READY"},
+                    "sender": {"tab": {"id": 31}, "frameId": 0},
+                },
+                {
+                    "op": "send",
+                    "msg": {"type": "CONTENT_READY"},
+                    "sender": {"tab": {"id": 40}, "frameId": 0},
+                },
             ],
         }
     )
