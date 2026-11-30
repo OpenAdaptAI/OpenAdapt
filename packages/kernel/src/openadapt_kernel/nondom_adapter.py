@@ -346,6 +346,22 @@ def _default_steps_from_pack(
     return steps
 
 
+_STAGE_RANK: Dict[str, int] = {"SHADOW": 0, "DRAFT_TO_COMMIT": 1, "VERIFIED_AUTOPILOT": 2}
+
+
+def _lower_stage(pack_stage: Any, override: Optional[Any]) -> AutonomyStage:
+    """Return the lower of the pack's stage and an optional override.
+
+    Unknown stage strings rank below SHADOW, so they resolve to SHADOW.
+    """
+    candidates = [pack_stage] if override is None else [pack_stage, override]
+    ranks = [_STAGE_RANK.get(str(c), -1) for c in candidates]
+    lowest = min(ranks)
+    if lowest < 0:
+        return "SHADOW"
+    return candidates[ranks.index(lowest)]  # type: ignore[no-any-return]
+
+
 class NonDomKernelExecutor:
     """Drives a PortalPack / PrepareCard plan on a pixel-only backend with OCR read-back.
 
@@ -451,9 +467,8 @@ class NonDomKernelExecutor:
         episode_id: Optional[str] = None,
     ) -> NonDomExecutionResult:
         """Execute a PortalPack or PrepareCard step plan on the configured pixel backend."""
-        effective_stage: AutonomyStage = (
-            autonomy_stage if autonomy_stage is not None else pack.stage
-        )
+        # The override may lower the pack's stage, never raise it.
+        effective_stage: AutonomyStage = _lower_stage(pack.stage, autonomy_stage)
         signing_key = private_key if private_key is not None else self._private_key
         resolved_key_id = key_id if key_id is not None else self._key_id
 

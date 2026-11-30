@@ -447,12 +447,12 @@ def test_launch_agent_tls_false_is_plaintext_dev_escape(monkeypatch):
     assert "--certfile" not in launch and "--keyfile" not in launch
 
 
-def test_launch_agent_omits_token_when_none(monkeypatch):
+def test_launch_agent_omits_token_for_a_loopback_bind(monkeypatch):
     vm = ParallelsVM(UUID)
     exec_calls: list[list] = []
     _stub_agent_deps(monkeypatch, vm, exec_calls)
 
-    vm.launch_agent(port=5000)
+    vm.launch_agent(port=5000, host="127.0.0.1")
     launch = next(
         a for a in exec_calls if any("win_agent_server.py" in str(x) for x in a)
     )
@@ -486,3 +486,20 @@ def test_launch_shim_exposes_on_guest_ip_with_token(monkeypatch):
     assert launch[launch.index("--host") + 1] == "0.0.0.0"
     assert launch[launch.index("--token") + 1] == "tok-shim"
     assert seen_tokens == ["tok-shim"]
+
+
+def test_launch_agent_mints_a_token_for_an_exposed_bind(monkeypatch):
+    # The default bind is 0.0.0.0; with no token passed, the agent would refuse
+    # to start, so launch_agent mints a per-run token and returns it.
+    vm = ParallelsVM(UUID)
+    exec_calls: list[list] = []
+    _stub_agent_deps(monkeypatch, vm, exec_calls)
+
+    ep = vm.launch_agent(port=5000)
+
+    assert ep.token and len(ep.token) >= 32
+    launch = next(
+        a for a in exec_calls if any("win_agent_server.py" in str(x) for x in a)
+    )
+    assert "--token" in launch and ep.token in launch
+    assert vm.launch_agent(port=5000).token != ep.token

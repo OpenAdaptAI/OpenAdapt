@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "openadapt-kernel"
-version = "0.1.0"
+version = "0.2.0"
 description = "Minimal commit-boundary verification, macro-action staging, stepwise live-DOM healing, and shadow-to-autopilot kernel for GUI agents"
 readme = "README.md"
 requires-python = ">=3.11"

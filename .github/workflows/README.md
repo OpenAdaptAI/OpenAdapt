@@ -97,6 +97,45 @@ EOF
 Then remove the `legacy-run-ci` and `legacy-packages-gate` jobs from ci.yml.
 App 15368 is GitHub Actions, the app the current checks are pinned to.
 
+## Review verdict
+
+review-verdict.yml publishes a commit status named `review-verdict`. It
+reads the Grok and Codex review comments, so a pull request can't merge
+over an open REQUEST CHANGES the way #2769 did.
+
+- A pull request that changes no path in `.github/agent-safety-manifest.json`
+  passes with "no protected paths". The manifest is the one list of
+  protected paths. It covers the verifier, receipts and seals, replay and
+  commit confirmation, `wrap_sdk.py`, the transducer, `packages/kernel/**`
+  and `.github/workflows/**`.
+- Otherwise the newest review from an account in `.github/review-verdict.json`,
+  with a `From: Grok` or `From: Codex` line, must name the current head in
+  its `Reviewed-Head:` line and say exactly `APPROVE`. A conditional approval,
+  BLOCK, REQUEST CHANGES, a stale head or no review fails.
+- A REQUEST CHANGES at the current head stands until the same reviewer
+  approves. Another reviewer's APPROVE doesn't clear it.
+- A review stays current across merges from main when each merge is clean
+  and the pull request's own diff is unchanged.
+- In the merge queue the check re-reads the comments for every queued pull
+  request, so a REQUEST CHANGES posted after queueing stops the merge.
+
+The full rule is in the docstring of `scripts/ci/review_verdict.py`, and
+the tests are in `tests/test_review_verdict.py`. The job runs on pull request
+pushes, on comments that contain `Reviewed-Head`, on pull request reviews
+and in the merge queue. It always runs the script from `main`. To re-check a
+pull request by hand, for example a fork's, run the workflow with its number:
+
+```bash
+gh workflow run review-verdict.yml --repo OpenAdaptAI/OpenAdapt -f pull_request=<number>
+```
+
+Until an admin adds `review-verdict` to the required checks, it reports but
+doesn't block. The steps are in `docs/maintainers/review-verdict-rollout.md`.
+protected-safety-review.yml stays manual-only. Both read the same manifest.
+The one rule it has that `review-verdict` lacks is the author-vendor rule (the
+reviewer's vendor must differ from the author's), so decide about that rule
+before deleting it.
+
 ## Jobs by tier
 
 | Workflow | Job | PR tier | Queue tier | Post-merge tier |

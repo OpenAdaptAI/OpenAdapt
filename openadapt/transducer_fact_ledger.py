@@ -586,10 +586,19 @@ _TIER_STRENGTH: dict[int, str] = {
 }
 
 
-def _ok(res: Any) -> bool:
+def verifier_passed(res: Any) -> bool:
+    """True only for ``True`` or a Mapping whose ``verified`` is ``True``.
+
+    A verifier that returns ``(False, "mismatch")``, ``"false"``, ``1`` or
+    ``{"verified": "false"}`` has not confirmed anything, so truthiness is not
+    enough: anything other than the exact boolean ``True`` is a failure.
+    """
     if isinstance(res, Mapping):
-        return bool(res.get("verified", False))
-    return bool(res)
+        return res.get("verified") is True
+    return res is True
+
+
+_ok = verifier_passed
 
 
 class FactLedgerHooks:
@@ -711,7 +720,9 @@ class FactLedgerHooks:
                 ),
                 fast_forward_obs=observation,
             )
-            action = owner._call_inner_act(observation, task, history)
+            action = owner._reprompt_gated(state, observation, task, history)
+            if getattr(action, "is_abstained", False):
+                return action
         return action
 
     # -- DONE path ----------------------------------------------------------
@@ -787,10 +798,12 @@ class FactLedgerHooks:
             delta_note=f"facts_pending={','.join(missing)}",
             fast_forward_obs=observation,
         )
-        nxt = owner._call_inner_act(observation, task, history)
+        nxt = owner._reprompt_gated(state, observation, task, history)
+        if getattr(nxt, "is_abstained", False):
+            return nxt
         if owner._is_terminal_action(nxt):
             return None
-        return nxt
+        return owner._route_action(state, nxt, observation, task, history)
 
     # -- step cap -----------------------------------------------------------
     def _oracle_tampered(self, state: EpisodeState) -> list[str]:

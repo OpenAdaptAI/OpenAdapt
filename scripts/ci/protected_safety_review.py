@@ -90,7 +90,7 @@ def validate_manifest(manifest: Any) -> dict[str, Any]:
             for path in paths
         ):
             raise EvidenceError(f"manifest area {area_id!r} contains an invalid path")
-    if seen != required_areas:
+    if not required_areas <= seen:
         raise EvidenceError("manifest must enumerate all six required safety areas")
     required_sources = {
         "verification-authority": {

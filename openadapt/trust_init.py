@@ -19,7 +19,7 @@ import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Optional, Protocol
+from typing import Any, Callable, Mapping, Optional, Protocol
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
@@ -29,6 +29,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 
 TRUST_METADATA_SCHEMA = "openadapt.trust-key/v1"
 DEFAULT_TRUST_DIR = Path.home() / ".openadapt" / "trust"
+#: Overrides the default key directory (tests, and machines with several users).
+ENV_TRUST_DIR = "OPENADAPT_TRUST_DIR"
 KEYRING_SERVICE = "openadapt.trust.ed25519"
 METADATA_FILENAME = "trust.json"
 PUBLIC_KEY_FILENAME = "ed25519.pub.pem"
@@ -302,6 +304,13 @@ def is_inside_bundle_dir(path: Path) -> bool:
     return False
 
 
+def default_trust_dir(env: Optional[Mapping[str, str]] = None) -> Path:
+    """The key directory used when none is given: ``$OPENADAPT_TRUST_DIR`` or ``~/.openadapt/trust``."""
+    env = os.environ if env is None else env
+    value = env.get(ENV_TRUST_DIR)
+    return Path(value).expanduser() if value else DEFAULT_TRUST_DIR
+
+
 def _enforce_dir_mode(path: Path) -> None:
     if os.name == "posix":
         os.chmod(path, 0o700)
@@ -376,7 +385,7 @@ def init_trust_key(
             f"Unsupported storage mode {storage!r}; expected 'auto', 'keychain', or 'file'."
         )
 
-    target_dir = (key_dir or DEFAULT_TRUST_DIR).expanduser().resolve(strict=False)
+    target_dir = (key_dir or default_trust_dir()).expanduser().resolve(strict=False)
     if is_inside_bundle_dir(target_dir):
         raise TrustInitError(
             f"Refusing to store trust keys inside mutable bundle directory: {target_dir}. "
@@ -474,7 +483,7 @@ def init_trust_key(
 
 def load_trust_metadata(key_dir: Optional[Path] = None) -> dict[str, Any]:
     """Load ``trust.json`` metadata from ``key_dir``."""
-    target_dir = (key_dir or DEFAULT_TRUST_DIR).expanduser().resolve(strict=False)
+    target_dir = (key_dir or default_trust_dir()).expanduser().resolve(strict=False)
     metadata_path = target_dir / METADATA_FILENAME
     if not metadata_path.is_file():
         raise TrustInitError(
@@ -493,7 +502,7 @@ def load_trust_metadata(key_dir: Optional[Path] = None) -> dict[str, Any]:
 
 def load_public_key(key_dir: Optional[Path] = None) -> Ed25519PublicKey:
     """Load the initialized Ed25519 public key from ``key_dir``."""
-    target_dir = (key_dir or DEFAULT_TRUST_DIR).expanduser().resolve(strict=False)
+    target_dir = (key_dir or default_trust_dir()).expanduser().resolve(strict=False)
     pub_path = target_dir / PUBLIC_KEY_FILENAME
     if not pub_path.is_file():
         raise TrustInitError(
@@ -511,7 +520,7 @@ def load_private_key(
     keystore: Optional[KeyStoreBackend] = None,
 ) -> Ed25519PrivateKey:
     """Load the initialized Ed25519 private key from file or OS keystore."""
-    target_dir = (key_dir or DEFAULT_TRUST_DIR).expanduser().resolve(strict=False)
+    target_dir = (key_dir or default_trust_dir()).expanduser().resolve(strict=False)
     meta = load_trust_metadata(target_dir)
     backend_name = meta.get("storage_backend", "file")
     key_id = str(meta.get("key_id") or "")

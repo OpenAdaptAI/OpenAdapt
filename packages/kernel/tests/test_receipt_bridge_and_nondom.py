@@ -831,3 +831,59 @@ def test_dsse_verifier_rejects_non_canonical_json_even_with_valid_signature() ->
     assert ok is False
     assert decoded == {}
     assert reason == "non_canonical_json_payload"
+
+
+def test_nondom_autonomy_stage_override_cannot_raise_the_pack_stage() -> None:
+    """A DRAFT_TO_COMMIT or SHADOW pack stays draft even when the caller asks for autopilot."""
+    for pack_stage in ("DRAFT_TO_COMMIT", "SHADOW", "NOT_A_STAGE"):
+        backend = MockCanvasBrowserBackend(commit_persists=True)
+        grounder = _MockConstellationGrounder(
+            {
+                "account_id": (120, 80, 0.94),
+                "amount": (120, 140, 0.91),
+                "Submit Invoice": (300, 220, 0.96),
+            }
+        )
+        executor = NonDomKernelExecutor(
+            backend=backend,
+            grounder=grounder,
+            ocr_oracle=_mock_ocr_oracle,
+            surface="canvas",
+        )
+        res = executor.execute(
+            _make_pack(stage=pack_stage),
+            {"account_id": "ACC-77201", "amount": "1250.00"},
+            autonomy_stage="VERIFIED_AUTOPILOT",
+            allow_commit=True,
+            commit_intent="Click Submit Invoice",
+            commit_ocr_text="Submit Invoice",
+        )
+        assert res.outcome == "READY_FOR_HUMAN_COMMIT", pack_stage
+        assert res.commit_executed is False
+        assert backend.submit_clicks == 0
+        assert res.autonomy_stage == ("SHADOW" if pack_stage == "NOT_A_STAGE" else pack_stage)
+
+
+def test_nondom_autonomy_stage_override_can_lower_the_pack_stage() -> None:
+    backend = MockCanvasBrowserBackend(commit_persists=True)
+    grounder = _MockConstellationGrounder(
+        {
+            "account_id": (120, 80, 0.94),
+            "amount": (120, 140, 0.91),
+            "Submit Invoice": (300, 220, 0.96),
+        }
+    )
+    executor = NonDomKernelExecutor(
+        backend=backend, grounder=grounder, ocr_oracle=_mock_ocr_oracle, surface="canvas"
+    )
+    res = executor.execute(
+        _make_pack(stage="VERIFIED_AUTOPILOT"),
+        {"account_id": "ACC-77201", "amount": "1250.00"},
+        autonomy_stage="DRAFT_TO_COMMIT",
+        allow_commit=True,
+        commit_intent="Click Submit Invoice",
+        commit_ocr_text="Submit Invoice",
+    )
+    assert res.outcome == "READY_FOR_HUMAN_COMMIT"
+    assert res.autonomy_stage == "DRAFT_TO_COMMIT"
+    assert backend.submit_clicks == 0
