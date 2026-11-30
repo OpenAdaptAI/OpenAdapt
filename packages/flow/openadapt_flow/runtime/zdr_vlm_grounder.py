@@ -9,12 +9,23 @@ ladder halts safely instead of clicking an unverified point.
 When a :class:`HealedAnchorCache` is attached, unverified VLM predictions are
 not cached automatically by default. Callers commit a grounded target via
 :meth:`ZdrVlmGrounder.record_verified_anchor` after post-action verification
-succeeds so subsequent runs reuse the healed anchor with zero HTTP calls.
+succeeds so subsequent runs reuse the healed anchor with zero HTTP calls. Each
+cached anchor carries three grayscale fingerprints of the verification screen:
+a crop around the verified point (the control), the full-width row band
+through it (the record the control belongs to, e.g. the patient's name and ID
+cells in a list row), and a taller full-width card band around it (a record
+laid out over several lines, e.g. a name above its ``Open`` button). A later
+lookup is a hit only when all three still match at the cached point and no
+other row on the current screen shows the same control with the same row
+band, so an anchor is never replayed onto a different screen, onto another
+record's row or card after the rows reorder, or onto a row whose record is
+gone.
 """
 
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import io
 import json
@@ -50,6 +61,28 @@ _REGION_HALF_W = 20
 _REGION_HALF_H = 10
 _DEFAULT_MAX_IMAGE_DIM = 1600
 _ZDR_ACCEPTED_VALUES = frozenset({"true", "1", "enforced", "zero", "none", "yes"})
+# Target fingerprint: grayscale crop of +/- these many pixels around the point.
+_FINGERPRINT_HALF_W = 40
+_FINGERPRINT_HALF_H = 16
+# Gray-level step (0-255) that counts a pixel as ink, or as changed.
+_FINGERPRINT_INK_DELTA = 40
+# Largest share of ink pixels (foreground in either crop) that may differ for
+# the crop to still re-match. Measured over ink, not the whole crop, so a
+# different label inside the same button outline does not average away.
+_FINGERPRINT_MAX_INK_MISMATCH = 0.15
+# Smallest gray-level standard deviation for a crop to identify anything.
+_FINGERPRINT_MIN_STDDEV = 4.0
+# The row band spans the full screen width at the crop's height. Outside the
+# control's own crop it must match exactly (no pixel off by more than
+# ``_FINGERPRINT_INK_DELTA``): it identifies the record, and two records can
+# differ by one glyph (``MRN-1006`` and ``MRN-1008``). A changed band falls
+# through to the VLM.
+# The card band spans the full screen width at +/- this many pixels around the
+# point, so a record drawn over two or three lines (a name ~28 px above its
+# button) is part of the fingerprint. It too must match exactly outside the
+# control's crop.
+_CARD_HALF_H = 48
+_JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL | re.IGNORECASE)
 
 _ZDR_PROMPT = (
     "Locate the UI control described below on the screenshot.\n"
@@ -97,15 +130,205 @@ def _downscale_png(
 
 
 def _extract_json_object(text: str) -> Optional[dict[str, Any]]:
-    """Extract the first JSON object embedded in ``text``, if any."""
-    match = re.search(r"\{.*?\}", text, re.DOTALL)
-    if match is None:
-        return None
+    """Parse the reply's single JSON object, or ``None`` when it is not exactly one.
+
+    The whole reply (optionally inside a code fence) is parsed first. Failing
+    that, every top-level JSON value in the text is decoded, and the reply is
+    accepted only when exactly one of them is present and it is an object. A
+    reply that echoes the prompt's example object before its answer therefore
+    abstains instead of being read as the example.
+    """
+    stripped = text.strip()
+    fenced = _JSON_FENCE_RE.match(stripped)
+    if fenced is not None:
+        stripped = fenced.group(1).strip()
     try:
-        parsed = json.loads(match.group(0))
+        parsed = json.loads(stripped)
     except ValueError:
+        pass
+    else:
+        return parsed if isinstance(parsed, dict) else None
+
+    decoder = json.JSONDecoder()
+    found: list[Any] = []
+    pos = 0
+    while True:
+        starts = [
+            i for i in (stripped.find("{", pos), stripped.find("[", pos)) if i != -1
+        ]
+        if not starts:
+            break
+        start = min(starts)
+        try:
+            value, end = decoder.raw_decode(stripped, start)
+        except ValueError:
+            pos = start + 1
+            continue
+        found.append(value)
+        pos = end
+    if len(found) != 1 or not isinstance(found[0], dict):
         return None
-    return parsed if isinstance(parsed, dict) else None
+    return found[0]
+
+
+def _gray_screen(screen_png: bytes) -> Any:
+    """Decode ``screen_png`` into a grayscale Pillow image."""
+    from PIL import Image
+
+    with Image.open(io.BytesIO(screen_png)) as raw_img:
+        return raw_img.convert("L")
+
+
+def _crop_box(dims: tuple[int, int], point: Point) -> tuple[int, int, int, int]:
+    """The fingerprint crop box around ``point``, clipped to ``dims``."""
+    w, h = dims
+    px, py = int(point[0]), int(point[1])
+    return (
+        max(0, px - _FINGERPRINT_HALF_W),
+        max(0, py - _FINGERPRINT_HALF_H),
+        min(w, px + _FINGERPRINT_HALF_W),
+        min(h, py + _FINGERPRINT_HALF_H),
+    )
+
+
+def _band_box(
+    dims: tuple[int, int], crop: tuple[int, int, int, int]
+) -> tuple[int, int, int, int]:
+    """The full-width row band at the height of ``crop``."""
+    return (0, crop[1], dims[0], crop[3])
+
+
+def _card_box(dims: tuple[int, int], point: Point) -> tuple[int, int, int, int]:
+    """The full-width card band around ``point``, clipped to ``dims``."""
+    w, h = dims
+    py = int(point[1])
+    return (0, max(0, py - _CARD_HALF_H), w, min(h, py + _CARD_HALF_H))
+
+
+def _gray_stddev(gray: bytes) -> float:
+    if not gray:
+        return 0.0
+    mean = sum(gray) / len(gray)
+    return math.sqrt(sum((v - mean) ** 2 for v in gray) / len(gray))
+
+
+def _threshold_lut(predicate: Callable[[int], bool]) -> list[int]:
+    return [255 if predicate(v) else 0 for v in range(256)]
+
+
+# Marks a pixel of a difference image as changed.
+_CHANGED_LUT = _threshold_lut(lambda v: v > _FINGERPRINT_INK_DELTA)
+
+
+def _ink_lut(want: Any) -> list[int]:
+    """Marks a pixel as ink: off ``want``'s most common gray level."""
+    hist = want.histogram()
+    background = max(range(256), key=hist.__getitem__)
+    return _ink_luts()[background]
+
+
+@functools.lru_cache(maxsize=1)
+def _ink_luts() -> tuple[list[int], ...]:
+    return tuple(
+        [255 if abs(v - bg) > _FINGERPRINT_INK_DELTA else 0 for v in range(256)]
+        for bg in range(256)
+    )
+
+
+def _ink_mismatch(want: Any, got: Any) -> float:
+    """Share of ink pixels that differ between two same-size gray images.
+
+    Ink is any pixel more than ``_FINGERPRINT_INK_DELTA`` from ``want``'s most
+    common gray level in either image. Returns ``inf`` when the sizes differ
+    or neither image has ink.
+    """
+    from PIL import ImageChops
+
+    if want.size != got.size or not want.size[0] or not want.size[1]:
+        return math.inf
+    ink_lut = _ink_lut(want)
+    ink = ImageChops.lighter(want.point(ink_lut), got.point(ink_lut))
+    changed = ImageChops.darker(
+        ImageChops.difference(want, got).point(_CHANGED_LUT), ink
+    )
+    ink_count = ink.histogram()[255]
+    return changed.histogram()[255] / ink_count if ink_count else math.inf
+
+
+def _band_matches(want: Any, got: Any, crop_x: tuple[int, int]) -> bool:
+    """Whether a row band matches exactly outside the control's crop columns."""
+    from PIL import ImageChops
+
+    if want.size != got.size:
+        return False
+    w, h = want.size
+    changed = ImageChops.difference(want, got).point(_CHANGED_LUT)
+    for x0, x1 in ((0, crop_x[0]), (crop_x[1], w)):
+        if x1 > x0 and changed.crop((x0, 0, x1, h)).getbbox() is not None:
+            return False
+    return True
+
+
+def _card_matches(
+    want: Any,
+    got: Any,
+    card_box: tuple[int, int, int, int],
+    crop_box: tuple[int, int, int, int],
+) -> bool:
+    """Whether a card band matches exactly everywhere but the control's crop."""
+    from PIL import ImageChops
+
+    if want.size != got.size:
+        return False
+    changed = ImageChops.difference(want, got).point(_CHANGED_LUT)
+    changed.paste(
+        0,
+        (
+            crop_box[0] - card_box[0],
+            crop_box[1] - card_box[1],
+            crop_box[2] - card_box[0],
+            crop_box[3] - card_box[1],
+        ),
+    )
+    return changed.getbbox() is None
+
+
+def _target_matches(
+    screen: Any,
+    crop_box: tuple[int, int, int, int],
+    want_crop: Any,
+    want_band: Any,
+) -> bool:
+    """Whether ``screen`` shows the recorded control and row band at ``crop_box``."""
+    return _ink_mismatch(
+        want_crop, screen.crop(crop_box)
+    ) <= _FINGERPRINT_MAX_INK_MISMATCH and _band_matches(
+        want_band,
+        screen.crop(_band_box(screen.size, crop_box)),
+        (crop_box[0], crop_box[2]),
+    )
+
+
+def _other_row_matches(
+    screen: Any,
+    crop_box: tuple[int, int, int, int],
+    want_crop: Any,
+    want_band: Any,
+) -> bool:
+    """Whether another row of ``screen`` shows the same control and row band.
+
+    Scans every vertical offset of the crop at the cached ``x`` that does not
+    overlap the cached row. Two rows with the same control and identical row
+    content cannot be told apart, so the cached point is ambiguous.
+    """
+    x0, y0, x1, y1 = crop_box
+    height = y1 - y0
+    for top in range(0, screen.size[1] - height + 1):
+        if abs(top - y0) < height:
+            continue
+        if _target_matches(screen, (x0, top, x1, top + height), want_crop, want_band):
+            return True
+    return False
 
 
 def _openai_message_text(data: dict[str, Any]) -> str:
@@ -191,9 +414,19 @@ def _rescale_match(
 class HealedAnchorCache:
     """In-memory and optional JSON-file cache for VLM-grounded local anchors.
 
-    Once a shifted target is grounded by the VLM, subsequent runs with the same
-    ``(intent, ocr_text, width, height)`` reuse the cached :class:`GrounderMatch`
-    locally at zero API cost.
+    Once a shifted target is grounded by the VLM and verified, subsequent runs
+    with the same ``(intent, ocr_text, width, height)`` reuse the cached
+    :class:`GrounderMatch` locally at zero API cost, but only when, on the
+    current screen, the grayscale crop around the cached point, the full-width
+    row band through it and the taller card band around it all still match
+    what was recorded at verification time, and no other row shows the same
+    crop and row band. A reordered list, a changed card, or a missing record
+    therefore misses and falls through to the VLM. Entries without all three
+    fingerprints (older cache files) never hit.
+
+    The cache file stores those grayscale pixels, and a row band usually holds
+    the record's identifying cells, so treat the file as PHI: keep it on the
+    local machine with the same protection as the screenshots themselves.
     """
 
     def __init__(self, cache_path: Optional[Path | str] = None) -> None:
@@ -204,6 +437,7 @@ class HealedAnchorCache:
         self._entries: dict[str, dict[str, Any]] = {}
         self.hits: int = 0
         self.misses: int = 0
+        self.fingerprint_rejects: int = 0
         if self._path is not None and self._path.is_file():
             self._load_file()
 
@@ -228,17 +462,59 @@ class HealedAnchorCache:
         self,
         intent: str,
         ocr_text: Optional[str],
-        dims: tuple[int, int],
+        screen_png: bytes,
     ) -> Optional[GrounderMatch]:
+        """Return the cached match if its target fingerprint re-matches ``screen_png``."""
+        dims = _png_dims(screen_png)
         key = self.make_key(intent, ocr_text, dims)
         with self._lock:
             entry = self._entries.get(key)
-            if entry is None:
+        if entry is None:
+            with self._lock:
                 self.misses += 1
-                return None
-            self.hits += 1
-            return GrounderMatch(
-                point=(int(entry["point"][0]), int(entry["point"][1])),
+            return None
+        try:
+            from PIL import Image
+
+            point = (int(entry["point"][0]), int(entry["point"][1]))
+            fingerprint = entry["fingerprint"]
+            want_box = tuple(int(v) for v in fingerprint["box"])
+            want_band_box = tuple(int(v) for v in fingerprint["band"]["box"])
+            want_card_box = tuple(int(v) for v in fingerprint["card"]["box"])
+            screen = _gray_screen(screen_png)
+            box = _crop_box(screen.size, point)
+            want_crop = Image.frombytes(
+                "L",
+                (want_box[2] - want_box[0], want_box[3] - want_box[1]),
+                base64.standard_b64decode(fingerprint["gray"]),
+            )
+            want_band = Image.frombytes(
+                "L",
+                (
+                    want_band_box[2] - want_band_box[0],
+                    want_band_box[3] - want_band_box[1],
+                ),
+                base64.standard_b64decode(fingerprint["band"]["gray"]),
+            )
+            want_card = Image.frombytes(
+                "L",
+                (
+                    want_card_box[2] - want_card_box[0],
+                    want_card_box[3] - want_card_box[1],
+                ),
+                base64.standard_b64decode(fingerprint["card"]["gray"]),
+            )
+            card_box = _card_box(screen.size, point)
+            matched = (
+                box == want_box
+                and want_band_box == _band_box(screen.size, box)
+                and want_card_box == card_box
+                and _target_matches(screen, box, want_crop, want_band)
+                and _card_matches(want_card, screen.crop(card_box), card_box, box)
+                and not _other_row_matches(screen, box, want_crop, want_band)
+            )
+            match = GrounderMatch(
+                point=point,
                 region=(
                     int(entry["region"][0]),
                     int(entry["region"][1]),
@@ -247,24 +523,62 @@ class HealedAnchorCache:
                 ),
                 confidence=float(entry["confidence"]),
             )
+        except (KeyError, IndexError, TypeError, ValueError):
+            matched = False
+        with self._lock:
+            if not matched:
+                self.misses += 1
+                self.fingerprint_rejects += 1
+                return None
+            self.hits += 1
+        return match
 
     def put(
         self,
         intent: str,
         ocr_text: Optional[str],
-        dims: tuple[int, int],
+        screen_png: bytes,
         match: GrounderMatch,
-    ) -> None:
-        key = self.make_key(intent, ocr_text, dims)
+    ) -> bool:
+        """Store ``match`` with fingerprints of ``screen_png`` at its point.
+
+        The fingerprints are the crop around the point, the full-width row
+        band through it and the full-width card band around it. Returns
+        ``False`` without storing when the crop is featureless (a blank area
+        would re-match any other blank area).
+        """
+        screen = _gray_screen(screen_png)
+        box = _crop_box(screen.size, match.point)
+        gray = screen.crop(box).tobytes()
+        if _gray_stddev(gray) < _FINGERPRINT_MIN_STDDEV:
+            return False
+        band_box = _band_box(screen.size, box)
+        band = screen.crop(band_box).tobytes()
+        card_box = _card_box(screen.size, match.point)
+        card = screen.crop(card_box).tobytes()
+        key = self.make_key(intent, ocr_text, screen.size)
         record = {
             "point": list(match.point),
             "region": list(match.region),
             "confidence": float(match.confidence),
+            "fingerprint": {
+                "box": list(box),
+                "gray": base64.standard_b64encode(gray).decode("ascii"),
+                "band": {
+                    "box": list(band_box),
+                    "gray": base64.standard_b64encode(band).decode("ascii"),
+                },
+                "card": {
+                    "box": list(card_box),
+                    "gray": base64.standard_b64encode(card).decode("ascii"),
+                },
+            },
         }
         with self._lock:
             self._entries[key] = record
             if self._path is not None:
                 self._save_file()
+        return True
 
     def __len__(self) -> int:
         with self._lock:
@@ -408,15 +722,16 @@ class ZdrVlmGrounder:
 
         Never raises on network, encoding, masking, or response errors.
         """
+        self.last_mask_report = None
+        self.last_unmasked_reply = None
         self.last_som_candidates = ()
-        try:
-            orig_dims = _png_dims(screen_png)
-        except (OSError, ValueError, TypeError, ImportError):
-            self.stats.abstentions += 1
-            return None
 
+        # Look up a verified anchor first: a hit skips OCR, masking and egress.
         if self._cache is not None:
-            cached = self._cache.get(intent, ocr_text, orig_dims)
+            try:
+                cached = self._cache.get(intent, ocr_text, screen_png)
+            except (OSError, ValueError, TypeError, KeyError, IndexError, ImportError):
+                cached = None
             if cached is not None:
                 self.stats.cache_hits += 1
                 self.stats.resolved += 1
@@ -444,6 +759,11 @@ class ZdrVlmGrounder:
                 send_intent, _ = self._projector.mask_text(intent)
                 if ocr_text is not None:
                     send_ocr_text, _ = self._projector.mask_text(ocr_text)
+                if self._projector.dossier_hits(
+                    send_intent
+                ) or self._projector.dossier_hits(send_ocr_text or ""):
+                    self.stats.abstentions += 1
+                    return None
                 som_ocr_boxes = [
                     OcrTextBox(
                         text=self._projector.mask_text(box.text)[0],
@@ -570,7 +890,10 @@ class ZdrVlmGrounder:
             return None
 
         if self._cache is not None and self._auto_cache_unverified:
-            self._cache.put(intent, ocr_text, orig_dims, match)
+            try:
+                self._cache.put(intent, ocr_text, screen_png, match)
+            except (OSError, ValueError, TypeError, ImportError):
+                pass
 
         self.stats.resolved += 1
         return match
@@ -586,18 +909,18 @@ class ZdrVlmGrounder:
         """Commit a post-action-verified match to the attached anchor cache.
 
         Call this only after post-action verification confirms that acting on
-        ``match`` produced the expected state change. Returns ``True`` if the
-        anchor was stored, or ``False`` if no cache is attached or ``screen_png``
-        cannot be decoded.
+        ``match`` produced the expected state change. ``screen_png`` is the
+        screen the match was located on; the crop around ``match.point`` becomes
+        the anchor's fingerprint. Returns ``True`` if the anchor was stored, or
+        ``False`` if no cache is attached, ``screen_png`` cannot be decoded, or
+        the crop is too featureless to fingerprint.
         """
         if self._cache is None:
             return False
         try:
-            orig_dims = _png_dims(screen_png)
+            return self._cache.put(intent, ocr_text, screen_png, match)
         except (OSError, ValueError, TypeError, ImportError):
             return False
-        self._cache.put(intent, ocr_text, orig_dims, match)
-        return True
 
     def _post(self, body: dict[str, Any]) -> Optional[dict[str, Any]]:
         headers = self._request_headers()
