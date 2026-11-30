@@ -56,6 +56,20 @@ WRITE_REPORT_RESULTS = [
         "ok": True,
         "effect_verified": True,
         "postconditions_ok": True,
+        # A write is confirmed only with a declared effect contract and its
+        # evidence (as in Flow's tests/test_handoff.py); without them the
+        # receipt says UNKNOWN (effect_not_declared).
+        "effect_contract_hashes": ["sha256:" + "a" * 64],
+        "effect_evidence": [
+            {
+                "effect_contract_hash": "sha256:" + "a" * 64,
+                "substrate": "api",
+                "initial_verdict": "confirmed",
+                "final_verdict": "confirmed",
+                "observed_effect": "present",
+                "verification_tier": 1,
+            }
+        ],
     },
 ]
 
@@ -91,7 +105,13 @@ def signer():
 
 @pytest.fixture()
 def bridge(monkeypatch, bundles_root, runner_config, success_report, signer):
-    report = dict(success_report, results=WRITE_REPORT_RESULTS, started_at="2026-11-21T01:02:03Z")
+    report = dict(
+        success_report,
+        results=WRITE_REPORT_RESULTS,
+        started_at="2026-11-21T01:02:03Z",
+        # No change ledger means unknown write coverage: the receipt says UNKNOWN.
+        change_ledger=[],
+    )
     monkeypatch.setattr(
         runner_mod, "_run_flow_process", ReceiptWritingStub(signer, exit_code=0, report=report)
     )

@@ -53,8 +53,10 @@ Encrypted runs do have one. With `OPENADAPT_FLOW_AT_REST=strict` the run
 folder is encrypted at rest, and the receipt is still written: `receipt.json`
 stays plaintext beside the run, and the public card (`receipt.card.json`) is
 sealed with it ([phi_at_rest.md](phi_at_rest.md), "Receipts"). `get_handoff`
-reads both through the run's sealed set, in memory, and writes nothing. The
-signed statement is the same as for a plaintext run of the same report.
+reads `receipt.json` as it is, so it needs no at-rest key. With `public`, it
+opens the card through the run's sealed set, in memory; without the key that
+refuses. It writes nothing. The signed statement is the same as for a
+plaintext run of the same report.
 
 ## Same rules as MCP
 

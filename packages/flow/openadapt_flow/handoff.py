@@ -296,9 +296,10 @@ def bind_payload(
 def receipt_for_run(run_dir: Path, *, public: bool = False) -> dict[str, Any]:
     """Read a run's ``receipt.json`` (or its public card) for attaching.
 
-    Reads through the run's sealed set, so an encrypted run works: the
-    receipt is plaintext on disk there, the card is sealed with the run and
-    is opened in memory only. Nothing is written.
+    ``receipt.json`` is plaintext on disk even beside an encrypted run, so it
+    is read directly and needs no at-rest key. An encrypted run seals its
+    card with the run, so the card is read through the run's sealed set, in
+    memory only (it needs the key). Nothing is written.
     """
     from openadapt_types import receipt as r
 
@@ -306,9 +307,13 @@ def receipt_for_run(run_dir: Path, *, public: bool = False) -> dict[str, Any]:
 
     path = Path(run_dir) / (r.CARD_FILE if public else r.RECEIPT_FILE)
     try:
-        if not sealed_set.is_file(path):
-            raise FileNotFoundError(path.name)
-        return _check_receipt_document(_loads_strict(sealed_set.read_bytes(path)))
+        if public and sealed_set.is_sealed_path(path):
+            if not sealed_set.is_file(path):
+                raise FileNotFoundError(path.name)
+            raw: str | bytes = sealed_set.read_bytes(path)
+        else:
+            raw = path.read_text("utf-8")
+        return _check_receipt_document(_loads_strict(raw))
     except FileNotFoundError:
         raise HandoffError(f"no {path.name} in that run folder") from None
     except (OSError, UnicodeDecodeError, ValueError) as exc:

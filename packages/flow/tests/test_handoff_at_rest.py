@@ -26,7 +26,7 @@ from openadapt_flow import handoff as h
 from openadapt_flow.agent.bridge import BridgeError  # noqa: E402
 from openadapt_flow.agent.handoff_tools import HandoffTools  # noqa: E402
 from openadapt_flow.offline_seal import signer_for  # noqa: E402
-from openadapt_flow.receipt_record import receipt_after_run  # noqa: E402
+from openadapt_flow.receipt_record import public_reveal, receipt_after_run  # noqa: E402
 from tests.test_handoff import REPORT  # noqa: E402
 
 #: A marker in the report's text that must never reach disk in plaintext.
@@ -168,7 +168,39 @@ def test_a_strict_run_gets_the_same_receipt_and_a_handoff_that_verifies(
     _assert_no_plaintext_leak(sealed)
 
 
-def test_a_strict_run_without_its_key_refuses_instead_of_reading_ciphertext(
+def test_a_strict_run_without_the_at_rest_key_still_hands_off_its_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, env: dict[str, str]
+) -> None:
+    signer = signer_for(Path(env["OPENADAPT_SEAL_HOME"]))
+    monkeypatch.setenv(at_rest.MODE_ENV, "strict")
+    at_rest._reset_for_tests()
+    sealed = _sealed_run(tmp_path / "sealed")
+    assert receipt_after_run(sealed, env={**env, at_rest.MODE_ENV: "strict"})
+
+    # Another computer, or this one after the key moved: no at-rest key.
+    monkeypatch.setenv(at_rest.HOME_ENV, str(tmp_path / "empty-at-rest-home"))
+    at_rest._reset_for_tests()
+
+    def get(public: bool) -> dict[str, Any]:
+        return HandoffTools().get(
+            sealed.name,
+            public=public,
+            result_for=lambda _run_id: {"outcome": "done", "mode": "production"},
+            run_dir_for=lambda _run_id: sealed,
+        )
+
+    # receipt.json is plaintext on disk: it travels without the key.
+    verdict = h.verify_handoff(get(False), _registry(signer))
+    assert verdict.ok and verdict.outcome == "VERIFIED"
+    # The card is sealed with the run: without the key, a clear refusal.
+    with pytest.raises(BridgeError) as caught:
+        get(True)
+    assert str(caught.value) == (
+        "no handoff for this run: receipt.card.json is not a readable receipt"
+    )
+
+
+def test_a_tampered_receipt_in_a_strict_run_is_refused_not_passed_on(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, env: dict[str, str]
 ) -> None:
     monkeypatch.setenv(at_rest.MODE_ENV, "strict")
@@ -185,3 +217,27 @@ def test_a_strict_run_without_its_key_refuses_instead_of_reading_ciphertext(
             result_for=lambda _run_id: {"outcome": "done"},
             run_dir_for=lambda _run_id: sealed,
         )
+
+
+def test_an_encrypted_tutorial_run_s_card_opens_the_same_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, env: dict[str, str]
+) -> None:
+    """The card opens the program name only for the synthetic tutorial, and
+    reads the signed report to decide; an encrypted report must decide the same."""
+    report = json.dumps({"governed_approval_source": "openadapt-flow-tutorial"})
+    summary = json.dumps({"provenance": "synthetic-tutorial"})
+
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    (plain / "report.json").write_text(report)
+    (plain / "run-summary.json").write_text(summary)
+
+    monkeypatch.setenv(at_rest.MODE_ENV, "strict")
+    at_rest._reset_for_tests()
+    sealed = tmp_path / "sealed"
+    with sealed_set.writing(sealed, "run", crypto.resolve_key(None)):
+        sealed_set.write_text(sealed / "report.json", report)
+        sealed_set.write_text(sealed / "run-summary.json", summary)
+
+    assert public_reveal(plain) == ["flow_version", "program_name"]
+    assert public_reveal(sealed) == public_reveal(plain)
