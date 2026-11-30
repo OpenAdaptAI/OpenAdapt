@@ -210,6 +210,78 @@ _DEFAULT_DRAFT_STATE_PHRASES = (
     "awaiting signature",
 )
 
+# The pixel observer reads only the region that changed since the draft frame.
+# A changed region containing any of these is not a completed commit, so the
+# observer keeps waiting:
+# - a question mark ("Are you sure this should be signed?");
+# - modal, future or conditional wording ("Note will be signed by Dr A",
+#   "Note to be signed by attending", "Help: once signed the note is locked");
+# - history wording ("Signed by Dr B on 11/02 (previous visit)");
+# - a control label ("Confirm", "Cancel", "OK", "Sign"), which marks a dialog
+#   that still waits for a click.
+_PENDING_CONTEXT_WORDS = frozenset(
+    {
+        "should",
+        "will",
+        "would",
+        "shall",
+        "could",
+        "can",
+        "may",
+        "might",
+        "must",
+        "once",
+        "if",
+        "when",
+        "until",
+        "unless",
+        "please",
+        "help",
+        "tip",
+        "hint",
+    }
+)
+_PENDING_CONTEXT_PHRASES = (
+    ("to", "be"),
+    ("are", "you", "sure"),
+    ("about", "to"),
+    ("going", "to"),
+    ("ready", "to"),
+    ("ready", "for"),
+)
+_HISTORY_CONTEXT_WORDS = frozenset(
+    {
+        "previous",
+        "previously",
+        "prior",
+        "older",
+        "earlier",
+        "history",
+        "historical",
+        "last",
+        "past",
+    }
+)
+_CONTROL_LABEL_WORDS = frozenset(
+    {
+        "confirm",
+        "cancel",
+        "ok",
+        "okay",
+        "sign",
+        "esign",
+        "submit",
+        "commit",
+        "approve",
+        "attest",
+        "yes",
+        "continue",
+        "proceed",
+    }
+)
+# Slack, in pixels, when deciding that an OCR box lies inside the changed region.
+_REGION_TOLERANCE_PX = 4
+
 
 class CommitActionRefusedError(RuntimeError):
     """Raised when code attempts to execute a commit action in draft-only mode."""
@@ -1023,6 +1095,30 @@ def _contains_affirmed_phrase(tokens: Sequence[str], phrase: Sequence[str]) -> b
     return False
 
 
+def _box_inside(box: Region, region: Region, tolerance: int) -> bool:
+    """True when ``box`` has an area and lies inside ``region`` (with slack)."""
+    x, y, w, h = box
+    rx, ry, rw, rh = region
+    if w <= 0 or h <= 0:
+        return False
+    return (
+        x >= rx - tolerance
+        and y >= ry - tolerance
+        and x + w <= rx + rw + tolerance
+        and y + h <= ry + rh + tolerance
+    )
+
+
+def _region_reads_as_pending(region_text: str, region_tokens: Sequence[str]) -> bool:
+    """True when the changed region reads as a prompt, a hint or history."""
+    if "?" in region_text:
+        return True
+    words = set(region_tokens)
+    if words & (_PENDING_CONTEXT_WORDS | _HISTORY_CONTEXT_WORDS | _CONTROL_LABEL_WORDS):
+        return True
+    return any(_contains_phrase(region_tokens, p) for p in _PENDING_CONTEXT_PHRASES)
+
+
 def make_pixel_commit_observer(
     capture_frame_fn: Callable[[WorklistItem], bytes],
     *,
@@ -1039,28 +1135,80 @@ def make_pixel_commit_observer(
 ) -> Callable[[WorklistItem], CommitObservation]:
     """Build a read-only Canvas/RDP/Citrix pixel+OCR commit observer.
 
-    Reports ``COMMITTED`` only when the current frame differs from
-    ``item.draft_frame_png`` and local OCR shows a confirmation phrase as
-    whole words, with no negation in the two words before it, not followed by
-    "draft", and no draft-state phrase ("Unsigned", "Not submitted", "Unsaved
-    changes", ...) anywhere on the frame. "Assigned" does not match "signed".
+    The observer reads only the region that changed between
+    ``item.draft_frame_png`` and the current frame (``diff_popup_region``).
+    ``ocr_fn`` is called with a whole frame and must return word boxes in that
+    frame's coordinates; only words whose box lies inside the changed region
+    count, and a word with no box never counts. The default local OCR reads
+    the changed region alone.
+
+    It reports ``COMMITTED`` only when all of these hold:
+
+    - the frame changed and the changed region is at least ``min_area_px``;
+    - no draft-state phrase ("Unsigned", "Not submitted", "Unsaved changes",
+      ...) appears anywhere on the current frame;
+    - the changed region has no question mark, no modal, future or
+      conditional wording ("should", "will", "to be", "are you sure", "once",
+      ...), no history wording ("previous", "prior", "last", ...) and no
+      control label ("Confirm", "Cancel", "OK", "Sign", ...);
+    - a confirmation phrase appears in the changed region as whole words, with
+      no negation in the two words before it and not followed by "draft";
+    - that phrase is absent from the draft frame's OCR, so text that was
+      already on screen (a history row, a "Signed in as" banner) never counts.
+
+    ``SKIPPED`` needs the same evidence for a skip phrase. Anything uncertain
+    stays ``WAITING``; the runner turns a wait that outlives its timeout into
+    ``UNKNOWN_TIMEOUT``, never a commit. "Assigned" does not match "signed".
     Raises ``ValueError`` when ``item.draft_frame_png`` is missing, because no
-    frame change can be observed. Emits only a SHA-256 frame digest (never raw
-    OCR text) in the observation.
+    frame change can be observed. Emits only SHA-256 digests (never raw OCR
+    text) in the observation.
+
+    A ``COMMITTED`` observation is not a receipt: the runner still needs the
+    caller's read-back of the system of record to confirm the record identity
+    and the checked fields before it mints ``VERIFIED_COMMITTED``.
     """
     confirm_tokens = _phrase_tokens(confirmation_phrases)
     skip_tokens = _phrase_tokens(skip_phrases)
     draft_tokens = _phrase_tokens(draft_state_phrases)
 
-    def _run_ocr(png_bytes: bytes) -> list[str]:
+    def _run_ocr(
+        png_bytes: bytes, region: Optional[Region] = None
+    ) -> list[tuple[str, Region]]:
+        """Return ``(text, box)`` pairs, limited to ``region`` when given."""
         if ocr_fn is not None:
-            words = ocr_fn(png_bytes)
-            text = " ".join(w.text for w in words)
+            entries = [
+                (w.text, (int(w.x), int(w.y), int(w.width), int(w.height)))
+                for w in ocr_fn(png_bytes)
+            ]
         else:
             from openadapt_flow.vision.ocr import ocr as local_ocr
 
-            text = " ".join(entry.text for entry in local_ocr(png_bytes))
-        return _WORD_RE.findall(text.casefold())
+            entries = []
+            for line in local_ocr(png_bytes, region=region):
+                lx, ly, lw, lh = line.region
+                entries.append((line.text, (int(lx), int(ly), int(lw), int(lh))))
+        if region is None:
+            return entries
+        return [
+            (text, box)
+            for text, box in entries
+            if _box_inside(box, region, _REGION_TOLERANCE_PX)
+        ]
+
+    def _tokens(entries: Sequence[tuple[str, Region]]) -> list[str]:
+        return _WORD_RE.findall(" ".join(text for text, _ in entries).casefold())
+
+    def _new_phrase(
+        phrases: Sequence[Sequence[str]],
+        region_tokens: Sequence[str],
+        draft_frame_tokens: Sequence[str],
+    ) -> bool:
+        # Every phrase the region matches must be new: "Record signed" is not
+        # new when the draft frame already said "Signed in as Dr A".
+        matched = [p for p in phrases if _contains_affirmed_phrase(region_tokens, p)]
+        return bool(matched) and not any(
+            _contains_phrase(draft_frame_tokens, phrase) for phrase in matched
+        )
 
     def _observe(item: WorklistItem) -> CommitObservation:
         if item.draft_frame_png is None:
@@ -1084,11 +1232,18 @@ def make_pixel_commit_observer(
         if popup_box is None:
             return waiting
 
-        tokens = _run_ocr(current_png)
-        if any(_contains_phrase(tokens, phrase) for phrase in draft_tokens):
+        frame_tokens = _tokens(_run_ocr(current_png))
+        if any(_contains_phrase(frame_tokens, phrase) for phrase in draft_tokens):
             return waiting
 
-        if any(_contains_affirmed_phrase(tokens, phrase) for phrase in skip_tokens):
+        region_entries = _run_ocr(current_png, popup_box)
+        region_text = " ".join(text for text, _ in region_entries)
+        region_tokens = _tokens(region_entries)
+        if not region_tokens or _region_reads_as_pending(region_text, region_tokens):
+            return waiting
+        draft_frame_tokens = _tokens(_run_ocr(item.draft_frame_png))
+
+        if _new_phrase(skip_tokens, region_tokens, draft_frame_tokens):
             return CommitObservation(
                 state=CommitObserverState.SKIPPED,
                 surface=SurfaceKind.PIXEL,
@@ -1098,11 +1253,12 @@ def make_pixel_commit_observer(
                 observed_at_utc=_utc_now_iso(),
             )
 
-        if any(_contains_affirmed_phrase(tokens, phrase) for phrase in confirm_tokens):
+        if _new_phrase(confirm_tokens, region_tokens, draft_frame_tokens):
             evidence = {
                 "draft_frame_sha256": _sha256_hex(item.draft_frame_png),
                 "frame_sha256": _sha256_hex(current_png),
                 "changed_region": list(popup_box),
+                "basis": "new_phrase_in_changed_region",
             }
             return CommitObservation(
                 state=CommitObserverState.COMMITTED,
