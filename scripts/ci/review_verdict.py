@@ -89,6 +89,9 @@ workflow can change what runs for itself. ``.github/workflows/**`` is a
 protected path; code-owner review on it closes that gap (see
 ``docs/maintainers/review-verdict-rollout.md``). This check catches accidents
 like #2769. It isn't a defence against a maintainer acting in bad faith.
+Until Grok and Codex post from identities of their own, any session that
+posts as an allowed account can also write an approval it labels
+``From: Grok``. Nothing in a comment proves who wrote it.
 """
 
 from __future__ import annotations
@@ -105,6 +108,18 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
+
+try:
+    from openadapt_flow.verdict import verdict_site
+except ImportError:  # the workflow runs this file with only the standard library
+
+    def verdict_site(site: str, *, classes: str = "") -> Any:
+        def _wrap(fn: Any) -> Any:
+            fn.__verdict_site__ = site
+            return fn
+
+        return _wrap
+
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG_PATH = ROOT / ".github" / "review-verdict.json"
@@ -323,13 +338,15 @@ class ReviewText:
 def parse_review_text(body: Any) -> ReviewText:
     lines = visible_lines(body if isinstance(body, str) else "")
     header: list[str] = []
+    heading_in_header = False
     for line in lines:
         if not line.strip():
             continue
-        if _HEADING.match(line) or _FROM.match(line) or _HEAD.match(line):
-            header.append(line)
-            continue
-        break
+        if _HEADING.match(line):
+            heading_in_header = True
+        elif not (_FROM.match(line) or _HEAD.match(line)):
+            break
+        header.append(line)
     from_names = []
     for line in header:
         match = _FROM.match(line)
@@ -344,7 +361,7 @@ def parse_review_text(body: Any) -> ReviewText:
         tuple(from_names),
         heads,
         headings,
-        any(_HEADING.match(line) for line in header),
+        heading_in_header,
     )
 
 
@@ -523,22 +540,24 @@ def collect_reviews(
 
 @dataclass(frozen=True)
 class Outcome:
-    state: str  # "success" or "failure"
+    passed: bool
     description: str
     details: tuple[str, ...] = ()
 
     @property
-    def passed(self) -> bool:
-        return self.state == "success"
+    def state(self) -> str:
+        """The commit status state GitHub takes."""
+        return "success" if self.passed else "failure"
 
 
 def _fail(description: str, *details: str) -> Outcome:
-    return Outcome("failure", description, details)
+    return Outcome(False, description, details)
 
 
 Currency = Callable[[str], tuple[str, str]]
 
 
+@verdict_site("review_verdict.evaluate", classes="C1 C2 C3")
 def evaluate(
     *,
     head: str,
@@ -557,7 +576,7 @@ def evaluate(
     """
     protected = protected_matches(changed_paths(files), patterns)
     if files_complete and not protected:
-        return Outcome("success", "no protected paths")
+        return Outcome(True, "no protected paths")
     touched = (
         [f"protected: {p}" for p in protected[:20]]
         if files_complete
@@ -611,7 +630,7 @@ def evaluate(
                 *seen,
             )
     if state == SAME:
-        return Outcome("success", f"APPROVE from {newest.reviewer} at {short(head)}")
+        return Outcome(True, f"APPROVE from {newest.reviewer} at {short(head)}")
     return Outcome(
         "success",
         f"APPROVE from {newest.reviewer} at {short(newest.head)}; "
@@ -986,16 +1005,16 @@ def run(
         if failures:
             return group_head, _fail("; ".join(failures)), report
         passed = f"all {len(heads)} queued pull request(s) pass"
-        return group_head, Outcome("success", passed), report
+        return group_head, Outcome(True, passed), report
 
     number = pull_number(event_name, event, dispatch)
     if number is None:
-        return None, Outcome("success", "not a pull request"), ["not a pull request"]
+        return None, Outcome(True, "not a pull request"), ["not a pull request"]
     evidence = fetch_evidence(api, number, config)
     if evidence.pull.get("state") != "open":
         return (
             None,
-            Outcome("success", "pull request is closed"),
+            Outcome(True, "pull request is closed"),
             [f"#{number} is closed"],
         )
     head = evidence.head

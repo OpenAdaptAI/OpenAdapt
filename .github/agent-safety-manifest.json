@@ -100,7 +100,8 @@
         "scripts/ci/review_verdict.py",
         "tests/test_review_verdict.py",
         "tests/fixtures/review_verdict/**",
-        "docs/maintainers/review-verdict-rollout.md"
+        "docs/maintainers/review-verdict-rollout.md",
+        "packages/flow/tests/failopen/sites/review_verdict.py"
       ]
     },
     {

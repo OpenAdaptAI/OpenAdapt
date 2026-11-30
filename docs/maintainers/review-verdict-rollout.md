@@ -58,8 +58,19 @@ After the change:
 
 Today Grok and Codex post from the founder's account, and the check trusts
 that account's comments when they carry `From: Grok` or `From: Codex`.
-Anyone who can post as that account can therefore approve. Separate identities
-fix this:
+
+**Until this step is done, the check can be spoofed.** Every agent session
+that posts as `abrichr` (Claude, Gemini, Grok, Codex, or a script using the
+founder's token) can write a comment that starts
+`## Independent adversarial review: APPROVE` / `From: Grok` /
+`Reviewed-Head: <head>`, and the check will pass it. Nothing in a comment
+proves which model wrote it. The `From:` line only labels it. Until the
+reviewers have identities of their own, `review-verdict` catches the
+accidents it was built for, such as merging over a REQUEST CHANGES, a stale
+approval or no review at all. It doesn't stop a session that writes its own
+approval.
+
+Separate identities fix this:
 
 1. Create one GitHub App per reviewer, for example `openadapt-grok-review`
    and `openadapt-codex-review`, owned by the OpenAdaptAI organization. Give
