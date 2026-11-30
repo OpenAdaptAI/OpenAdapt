@@ -1,35 +1,40 @@
-"""Sign a teach authorization for ``wrap --person``, in the same terminal session.
+"""The one consent ``wrap --person`` asks before the agent's first run.
 
 An agent-taught program is admitted only when a person signed a teach
 authorization for its task before the agent's first run
-(:mod:`openadapt_flow.teach_authorization`). ``wrap --person`` already has that
-person at an interactive terminal, so when no ``--teach-authorization`` is
-given it offers to:
+(:mod:`openadapt_flow.teach_authorization`). ``wrap --person`` has that person
+at a terminal, so instead of a separate signing step it asks one question,
+"may the agent do this, once, within these limits?", and on ``y`` it:
 
-1. open (or, on a fresh key directory, create) the person's encrypted approver
-   key;
-2. start the signed approver roster with that person as its first approver,
-   when the key directory has no roster yet. It never adds anyone to an
-   existing roster: an approver already on it does that
+1. on a fresh key directory, creates the person's approver key and starts the
+   signed approver roster with them as its first approver. It never adds
+   anyone to an existing roster: an approver already on it does that
    (``openadapt-flow jit approver add``);
-3. write the statement for exactly this run (the task, the app's origins, the
-   inputs by digest, the text the task declares and the one record it may
-   write), show what it allows, and sign it once the person types ``yes``.
+2. writes the statement for exactly this run (the task, the app's origins,
+   the inputs by digest, the text the task declares and the one record it may
+   write) and signs it with that key.
+
+The key is encrypted under ``$OPENADAPT_JIT_KEY_PASSPHRASE`` when it is set,
+else under a passphrase derived from this computer's local at-rest key
+(:func:`openadapt_flow.at_rest.local_key`), so a solo user is never asked for
+one. That key is a file only this user can read, the same protection the
+local admission key has: anything running as this user could sign with it.
+Teams keep a shared roster under a pinned root and set the passphrase.
 
 Without a pinned approver root (``--approver-root`` or
 ``OPENADAPT_APPROVER_ROOT``) only a roster rooted in the person's own key is
 trusted, so a roster file another process wrote can't stand in for theirs. A
 retry after a failed or rejected first run reuses the statement already kept
-beside the task's draft while it still verifies.
+beside the task's draft while it still covers the run, and asks nothing.
 
 The result is the same :class:`~openadapt_flow.teach_authorization.TeachAuthority`
-that ``--teach-authorization`` builds, so admission checks it the same way. The
-passphrase comes from ``$OPENADAPT_JIT_KEY_PASSPHRASE`` or is asked for without
-echo; it is never written anywhere.
+that ``--teach-authorization`` builds, so admission checks it the same way.
 """
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import os
 import re
 from datetime import datetime, timezone
@@ -70,32 +75,26 @@ def approver_id_for(person: str) -> str:
     return slug
 
 
-def _passphrase(
-    env: Mapping[str, str],
-    getpass_fn: Callable[[str], str],
-    *,
-    new: bool,
-) -> str:
+def _key_passphrase(env: Mapping[str, str], approver: str) -> str:
+    """The approver key's passphrase: the environment's, else one derived
+    from this computer's local at-rest key (never written anywhere)."""
+
     from openadapt_flow.jit.authority import KEY_PASSPHRASE_ENV
 
-    value = env.get(KEY_PASSPHRASE_ENV)
-    if value:
-        return value
-    first = getpass_fn(
-        "Choose a passphrase for your new approver key: "
-        if new
-        else "Passphrase for your approver key: "
-    )
-    if not first:
-        raise PersonAuthorizationError(
-            "approver_passphrase_missing", "an approver key needs a passphrase"
-        )
-    if new and getpass_fn("Type it again: ") != first:
-        raise PersonAuthorizationError(
-            "approver_passphrase_mismatch",
-            "the two passphrases differ; nothing was created",
-        )
-    return first
+    given = env.get(KEY_PASSPHRASE_ENV)
+    if given:
+        return given
+    from openadapt_flow import at_rest
+
+    try:
+        local = at_rest.local_key()
+    except at_rest.LocalKeyError as exc:
+        raise PersonAuthorizationError("approver_key_unusable", str(exc)) from exc
+    return hmac.new(
+        local.encode("utf-8"),
+        b"openadapt-approver-key/v1:" + approver.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
 
 
 def _spec(setup: Any, values: Mapping[str, str]) -> tuple[str, dict[str, Any]]:
@@ -157,9 +156,27 @@ def _spec(setup: Any, values: Mapping[str, str]) -> tuple[str, dict[str, Any]]:
     return task_id, spec
 
 
-def _decline(reply: str, message: str) -> None:
-    if reply.strip().lower() != "yes":
-        raise PersonAuthorizationError("teach_auth_declined", message)
+def _consent_text(spec: Mapping[str, Any], values: Mapping[str, str]) -> list[str]:
+    """What the person agrees to, in plain words."""
+
+    identity = ", ".join(
+        f"{name} = {bound['value']}"
+        for name, bound in spec["writes"]["identity"].items()
+    )
+    lines = [
+        "",
+        "The agent will do this task once, so OpenAdapt can learn it:",
+        f"  {spec['task']['summary']}",
+        "It may only:",
+        f"  open  {', '.join(spec['origins'])}",
+    ]
+    if values:
+        lines.append(f"  type  the values you passed for {', '.join(values)}")
+    constants = [c["value"] for c in spec["constants"]]
+    if constants:
+        lines.append(f"  type  {', '.join(repr(c) for c in constants)}")
+    lines.append(f"  save  one record where {identity}")
+    return lines
 
 
 def person_teach_authority(
@@ -171,17 +188,17 @@ def person_teach_authority(
     approver_root: Optional[str] = None,
     kept_dir: Optional[Path] = None,
     input_fn: Callable[[str], str] = input,
-    getpass_fn: Optional[Callable[[str], str]] = None,
     out: Callable[[str], None] = print,
     env: Optional[Mapping[str, str]] = None,
 ) -> Any:
-    """Have ``person`` sign a teach authorization for this run; return its authority.
+    """Ask ``person`` once to let the agent do this run; return its signed authority.
 
     ``setup`` is the loaded task (:func:`~openadapt_flow.integrations.agents.recording.load_task`)
     and ``values`` this run's input values, secret ones included. ``kept_dir``
     is where the task's draft keeps its statement; one there that still
-    verifies is reused. Every refusal raises :class:`PersonAuthorizationError`,
-    and checks that can refuse run before a key or roster is created.
+    covers this run is reused without asking. Every refusal raises
+    :class:`PersonAuthorizationError`, and nothing is created before the
+    person says yes.
     """
 
     from pydantic import ValidationError
@@ -194,10 +211,6 @@ def person_teach_authority(
     )
     from openadapt_flow.jit import authority, lifecycle
 
-    if getpass_fn is None:
-        import getpass
-
-        getpass_fn = getpass.getpass
     env = dict(os.environ if env is None else env)
     key_dir = Path(key_dir) if key_dir else lifecycle.default_key_dir()
     approver = approver_id_for(person)
@@ -208,66 +221,28 @@ def person_teach_authority(
         entries = roster.load(key_dir).entries
     except roster.RosterError as exc:
         raise PersonAuthorizationError(exc.code, str(exc)) from exc
+    key_env = {authority.KEY_PASSPHRASE_ENV: _key_passphrase(env, approver)}
 
-    out("")
-    out("An agent-taught program needs a teach authorization: a statement you sign,")
-    out("before the agent's first run, saying what the agent may do. OpenAdapt will")
-    out(f"write it for this run and you sign it with your approver key ({approver}).")
-
-    def own_key(passphrase: str) -> Any:
+    def own_public() -> str:
         try:
-            return authority.load_encrypted_key(
-                key_path, env={authority.KEY_PASSPHRASE_ENV: passphrase}
+            return authority.public_hex(
+                authority.load_encrypted_key(key_path, env=key_env)
             )
         except (authority.AuthorityError, OSError) as exc:
             raise PersonAuthorizationError(
                 getattr(exc, "code", "approver_key_unusable"), str(exc)
             ) from exc
 
-    if not entries:
-        new_key = not key_path.exists()
-        if pin is not None and new_key:
-            raise PersonAuthorizationError(
-                "approver_root_conflict",
-                f"an approver root is pinned but {key_dir} has no approver list and "
-                f"{approver} has no key there yet; unset the pin to start a list "
-                "rooted in a new key, or use the key directory that pin belongs to",
-            )
-        out(f"There is no approver list in {key_dir} yet.")
-        _decline(
-            input_fn(
-                f"Start one with you ({approver}) as its first approver? Type yes: "
-            ),
-            "no approver list was started; nothing was signed",
-        )
-        passphrase = _passphrase(env, getpass_fn, new=new_key)
-        key_env = {authority.KEY_PASSPHRASE_ENV: passphrase}
-        if not new_key:
-            own = authority.public_hex(own_key(passphrase))
-            if pin is not None and pin != own:
-                raise PersonAuthorizationError(
-                    "approver_root_conflict",
-                    f"the pinned approver root isn't {approver}'s key, so a list "
-                    "started here would not be trusted; nothing was created",
-                )
-        try:
-            if new_key:
-                key_path.parent.mkdir(parents=True, exist_ok=True)
-                authority.generate_encrypted_key(key_path, env=key_env)
-            key = own_key(passphrase)
-            entry = roster.init_root(
-                key_dir,
-                principal=approver,
-                public_key=authority.public_hex(key),
-                sign=roster.file_key_signer(key),
-            )
-        except (authority.AuthorityError, roster.RosterError, OSError) as exc:
-            raise PersonAuthorizationError(
-                getattr(exc, "code", "approver_key_unusable"), str(exc)
-            ) from exc
-        root = entry.public_key
-        out(f"Started the approver list with {approver}; its root key is {root}.")
-    else:
+    kept = Path(kept_dir) / ta.STATEMENT_FILE if kept_dir is not None else None
+    stale = (
+        f"{kept_dir} holds a teach authorization from an earlier attempt that "
+        "doesn't cover this run: it expired, or names other input values or "
+        "another approver list. That draft can't be admitted with these values; "
+        f"rerun with the same values, or remove {Path(kept_dir or '.').parent} to "
+        "teach this task again"
+    )
+
+    if entries:
         if not key_path.exists():
             raise PersonAuthorizationError(
                 "teach_auth_unknown_signer",
@@ -278,9 +253,7 @@ def person_teach_authority(
                 "--signer-key THEIR_KEY.pem --approver-root ROOT), or pass "
                 "--teach-authorization with a statement an approver signed",
             )
-        passphrase = _passphrase(env, getpass_fn, new=False)
-        key_env = {authority.KEY_PASSPHRASE_ENV: passphrase}
-        own = authority.public_hex(own_key(passphrase))
+        own = own_public()
         # Unpinned, only a list rooted in this person's own key is trusted: a
         # list another process wrote could otherwise name itself the root.
         root = pin or own
@@ -303,77 +276,83 @@ def person_teach_authority(
                 f"--approver-root {root}), or pass --teach-authorization with a "
                 "statement an approver signed",
             )
-
-    if kept_dir is not None and (Path(kept_dir) / ta.STATEMENT_FILE).exists():
-        kept = ta.TeachAuthority(
-            Path(kept_dir) / ta.STATEMENT_FILE, key_dir=key_dir, approver_root=root
-        )
-        try:
-            check = kept.verify(purpose="teach", task_id=task_id)
-            if check.statement is None:
-                raise ta.TeachAuthorizationError("teach_auth_malformed")
-            # It must also allow this run's input values (bound by digest).
-            ta.resolve_inputs(check.statement, values)
-        except ta.TeachAuthorizationError as exc:
+        if kept is not None and kept.exists():
+            reused = ta.TeachAuthority(kept, key_dir=key_dir, approver_root=root)
+            try:
+                check = reused.verify(purpose="teach", task_id=task_id)
+                if check.statement is None:
+                    raise ta.TeachAuthorizationError("teach_auth_malformed")
+                # It must also allow this run's input values (bound by digest).
+                ta.resolve_inputs(check.statement, values)
+            except ta.TeachAuthorizationError as exc:
+                raise PersonAuthorizationError(
+                    "teach_auth_pending_draft", f"{stale} ({exc.code})"
+                ) from exc
+            out(f"Using the permission you gave for this task earlier ({kept}).")
+            return reused
+    else:
+        if kept is not None and kept.exists():
+            # Signed under an approver list that is gone: it can't verify.
+            raise PersonAuthorizationError("teach_auth_pending_draft", stale)
+        if pin is not None and (not key_path.exists() or own_public() != pin):
             raise PersonAuthorizationError(
-                "teach_auth_pending_draft",
-                f"{kept_dir} holds a teach authorization from an earlier attempt that "
-                f"doesn't cover this run ({exc.code}): it expired or names other input "
-                f"values. That draft can't be admitted with these values; rerun with "
-                f"the same values, or remove {Path(kept_dir).parent} to teach this "
-                "task again",
-            ) from exc
-        out(
-            f"Using the teach authorization already kept for this task ({kept.statement})."
-        )
-        return kept
+                "approver_root_conflict",
+                f"an approver root is pinned, but {key_dir} has no approver list and "
+                f"{approver}'s key there isn't that root; unset the pin to start a "
+                "list rooted in your key, or use the key directory the pin belongs "
+                "to. Nothing was created",
+            )
 
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    folder = key_dir / STATEMENT_DIR / f"{task_id.replace(':', '_')}-{stamp}"
+    for line in _consent_text(spec, values):
+        out(line)
+    reply = input_fn("Allow it? [y/N] ").strip().lower()
+    if reply not in ("y", "yes"):
+        raise PersonAuthorizationError(
+            "teach_auth_declined", "not allowed; the agent did not run"
+        )
+
     try:
+        if not entries:
+            if not key_path.exists():
+                key_path.parent.mkdir(parents=True, exist_ok=True)
+                authority.generate_encrypted_key(key_path, env=key_env)
+            key = authority.load_encrypted_key(key_path, env=key_env)
+            root = roster.init_root(
+                key_dir,
+                principal=approver,
+                public_key=authority.public_hex(key),
+                sign=roster.file_key_signer(key),
+            ).public_key
         signer = load_signer(
             key_path, key_dir, method="person_key", env=key_env, root=root
         )
         if signer.principal_id != approver:
             raise PersonAuthorizationError(
                 "teach_auth_signer_mismatch",
-                f"the key at {key_path} is {signer.principal_id} on the approver list, not {approver}",
+                f"the key at {key_path} is {signer.principal_id} on the approver "
+                f"list, not {approver}",
             )
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        folder = key_dir / STATEMENT_DIR / f"{task_id.replace(':', '_')}-{stamp}"
         folder.mkdir(parents=True, mode=0o700)
         statement = ta.create(
-            folder,
-            spec,
-            authorizer=approver,
-            authorizer_public_key=authority.public_hex(own_key(passphrase)),
+            folder, spec, authorizer=approver, authorizer_public_key=own_public()
         )
-        preview = ta.verify(statement, key_dir=key_dir, root=root)
+        ta.sign(statement, signer)
+        signed = ta.TeachAuthority(statement, key_dir=key_dir, approver_root=root)
+        # The same check admission runs, pins included.
+        signed.verify(purpose="teach", task_id=task_id)
     except ValidationError as exc:
         raise PersonAuthorizationError("teach_auth_malformed", str(exc)) from exc
     except (
         AttestationRefused,
         ta.TeachAuthorizationError,
         authority.AuthorityError,
+        roster.RosterError,
         OSError,
     ) as exc:
         raise PersonAuthorizationError(
             getattr(exc, "code", "teach_auth_unsigned"), str(exc)
         ) from exc
-    if preview.statement is None:
-        raise PersonAuthorizationError(str(preview.reason), preview.detail)
-    out("")
-    out(ta.render(preview))
-    _decline(
-        input_fn("Sign this teach authorization? Type yes to sign: "),
-        "not signed; the agent did not run",
-    )
-    signed = ta.TeachAuthority(statement, key_dir=key_dir, approver_root=root)
-    try:
-        ta.sign(statement, signer)
-        # The same check admission runs, pins included.
-        signed.verify(purpose="teach", task_id=task_id)
-    except (ta.TeachAuthorizationError, AttestationRefused) as exc:
-        raise PersonAuthorizationError(
-            getattr(exc, "code", "teach_auth_unsigned"), str(exc)
-        ) from exc
-    out(f"Signed. The statement is at {statement}.")
+    out(f"Recorded your permission, signed as {approver} ({statement}).")
     return signed

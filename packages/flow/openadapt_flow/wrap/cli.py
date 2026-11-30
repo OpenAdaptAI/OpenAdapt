@@ -376,17 +376,16 @@ def _task(
                 "--person requires an interactive terminal (a person types the "
                 "confirmations); for an unattended run use --admit-key"
             )
-        from openadapt_flow.compile_agent.cli import (
-            _terminal_confirm,
-            _terminal_hold,
-            _terminal_review,
-        )
+        from openadapt_flow.wrap.person_prompts import PersonPrompts
 
+        # One consent before the run (person_authorization) and one admit
+        # question after it.
+        prompts = PersonPrompts(person=args.person, ask=_stderr_input)
         options.update(
             person=args.person,
-            offer=_terminal_confirm(input),
-            review=_terminal_review(input),
-            hold=_terminal_hold(input),
+            offer=prompts.offer,
+            review=prompts.review,
+            hold=prompts.hold,
         )
     setup = load_task(args.task, **options)
     # The cache key depends on parameter names, not their current values.

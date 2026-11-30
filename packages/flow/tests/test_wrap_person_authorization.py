@@ -86,7 +86,7 @@ def test_fresh_key_dir_starts_the_roster_and_signs(tmp_path: Path) -> None:
     setup = _setup(
         allow_origins=["http://127.0.0.1:9090/login"], constants=["testuser"]
     )
-    authority_ = _sign(tmp_path, "yes", "yes", setup=setup)
+    authority_ = _sign(tmp_path, "y", setup=setup)
     key_dir = tmp_path / "keys"
     assert (key_dir / APPROVER_KEY_DIR / "pat.example.pem").is_file()
     result = ta.verify(
@@ -121,8 +121,7 @@ def test_a_secret_value_is_never_written(tmp_path: Path) -> None:
     setup.parameters = ("note", "password")
     authority_ = _sign(
         tmp_path,
-        "yes",
-        "yes",
+        "y",
         setup=setup,
         values={"note": "hello", "password": "hunter2-secret"},
     )
@@ -132,38 +131,72 @@ def test_a_secret_value_is_never_written(tmp_path: Path) -> None:
     assert authority_.verify(purpose="teach", task_id="skill-0123456789abcdef").ok
 
 
-def test_declining_the_roster_signs_nothing(tmp_path: Path) -> None:
+def test_declining_creates_and_signs_nothing(tmp_path: Path) -> None:
     with pytest.raises(PersonAuthorizationError) as exc:
-        _sign(tmp_path, "no")
+        _sign(tmp_path, "n")
     assert exc.value.code == "teach_auth_declined"
-    assert not (tmp_path / "keys" / APPROVER_KEY_DIR).exists()
+    assert not (tmp_path / "keys").exists()
 
 
-def test_declining_the_statement_signs_nothing(tmp_path: Path) -> None:
-    with pytest.raises(PersonAuthorizationError) as exc:
-        _sign(tmp_path, "yes", "no")
-    assert exc.value.code == "teach_auth_declined"
-    assert not list((tmp_path / "keys").rglob(ta.SIGNATURE_FILE))
+def test_one_question_is_asked_and_it_is_plain(tmp_path: Path) -> None:
+    asked: list[str] = []
+    shown: list[str] = []
+
+    def answer(prompt: str) -> str:
+        asked.append(prompt)
+        return "y"
+
+    person_teach_authority(
+        _setup(),
+        {"note": "hello"},
+        person="Pat Example",
+        key_dir=tmp_path / "keys",
+        input_fn=answer,
+        out=shown.append,
+        env=ENV,
+    )
+    assert asked == ["Allow it? [y/N] "]
+    text = "\n".join(shown)
+    assert "save  one record where list = demo" in text
+    assert "type  the values you passed for note" in text
+    assert "hello" not in text
+    assert "sha256" not in text
+
+
+def test_no_passphrase_needed_on_this_computer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENADAPT_FLOW_AT_REST_HOME", str(tmp_path / "home"))
+    first = _sign(tmp_path, "y", env={})
+    assert first.verify(purpose="teach", task_id="skill-0123456789abcdef").ok
+    # The key is encrypted: it doesn't open without the derived passphrase.
+    with pytest.raises(authority.AuthorityError):
+        authority.load_encrypted_key(
+            tmp_path / "keys" / APPROVER_KEY_DIR / "pat.example.pem",
+            env={KEY_PASSPHRASE_ENV: "not-it"},
+        )
+    # A later run on this computer opens it again, still asking only once.
+    second = _sign(tmp_path, "y", env={})
+    assert second.approver_root == first.approver_root
 
 
 def test_a_task_that_cant_be_bound_refuses_before_any_key(tmp_path: Path) -> None:
     with pytest.raises(PersonAuthorizationError) as exc:
-        _sign(tmp_path, "yes", "yes", setup=_setup(expect={"patient id": "7"}))
+        _sign(tmp_path, "y", setup=_setup(expect={"patient id": "7"}))
     assert exc.value.code == "teach_auth_malformed"
     assert not (tmp_path / "keys").exists()
 
 
 def test_a_second_run_reuses_the_persons_key(tmp_path: Path) -> None:
-    first = _sign(tmp_path, "yes", "yes")
-    # The roster exists now, so only the statement prompt is asked.
-    second = _sign(tmp_path, "yes")
+    first = _sign(tmp_path, "y")
+    second = _sign(tmp_path, "y")
     assert second.approver_root == first.approver_root
     assert second.statement != first.statement
     assert second.verify(purpose="teach", task_id="skill-0123456789abcdef").ok
 
 
 def test_a_retry_reuses_the_statement_kept_beside_the_draft(tmp_path: Path) -> None:
-    first = _sign(tmp_path, "yes", "yes")
+    first = _sign(tmp_path, "y")
     kept = tmp_path / "program" / "teach-authorization"
     ta.copy_into(first.statement, kept)
     # Nothing is asked: the kept statement still verifies, so it is reused and
@@ -176,7 +209,7 @@ def test_a_retry_reuses_the_statement_kept_beside_the_draft(tmp_path: Path) -> N
 def test_a_kept_statement_that_no_longer_verifies_says_what_to_remove(
     tmp_path: Path,
 ) -> None:
-    first = _sign(tmp_path, "yes", "yes")
+    first = _sign(tmp_path, "y")
     kept = tmp_path / "program" / "teach-authorization"
     ta.copy_into(first.statement, kept)
     (kept / ta.STATEMENT_FILE).write_text(
@@ -189,9 +222,9 @@ def test_a_kept_statement_that_no_longer_verifies_says_what_to_remove(
 
 
 def test_someone_elses_roster_is_never_joined(tmp_path: Path) -> None:
-    _sign(tmp_path, "yes", "yes", person="Pat Example")
+    _sign(tmp_path, "y", person="Pat Example")
     with pytest.raises(PersonAuthorizationError) as exc:
-        _sign(tmp_path, "yes", person="Sam Other")
+        _sign(tmp_path, person="Sam Other")
     assert exc.value.code == "teach_auth_unknown_signer"
     assert "jit approver add --principal sam.other" in exc.value.message
     assert not (tmp_path / "keys" / APPROVER_KEY_DIR / "sam.other.pem").exists()
@@ -227,11 +260,11 @@ def _planted_roster(key_dir: Path) -> str:
 def test_an_unpinned_roster_must_be_rooted_in_the_persons_key(tmp_path: Path) -> None:
     root = _planted_roster(tmp_path / "keys")
     with pytest.raises(PersonAuthorizationError) as exc:
-        _sign(tmp_path, "yes")
+        _sign(tmp_path)
     assert "--approver-root" in exc.value.message
     assert not list((tmp_path / "keys").rglob(ta.STATEMENT_FILE))
     # Pinning that root is an explicit choice to trust it.
-    pinned = _sign(tmp_path, "yes", approver_root=root)
+    pinned = _sign(tmp_path, "y", approver_root=root)
     assert pinned.approver_root == root
 
 
@@ -340,10 +373,60 @@ def test_wrap_person_with_a_given_authorization_signs_nothing(
 def test_a_retry_with_other_values_is_not_given_the_old_statement(
     tmp_path: Path,
 ) -> None:
-    first = _sign(tmp_path, "yes", "yes")
+    first = _sign(tmp_path, "y")
     kept = tmp_path / "program" / "teach-authorization"
     ta.copy_into(first.statement, kept)
     with pytest.raises(PersonAuthorizationError) as exc:
         _sign(tmp_path, kept_dir=kept, values={"note": "another value"})
     assert exc.value.code == "teach_auth_pending_draft"
     assert "same values" in exc.value.message
+
+
+# -- the admit question after the run -------------------------------------------
+
+
+def _prompts(*replies: str) -> Any:
+    from openadapt_flow.wrap.person_prompts import PersonPrompts
+
+    shown: list[str] = []
+    prompts = PersonPrompts(
+        person="Pat Example", ask=_answers(*replies), out=shown.append
+    )
+    return prompts, shown
+
+
+_PROPOSED = {
+    "effects": [
+        {"kind": "record_written", "match": {"list": "demo", "note": "{param: note}"}}
+    ],
+    "params": ["note"],
+    "file": "verify.proposed.yaml",
+}
+_STEPS = {"steps": [{"id": "step_000", "action": "click", "intent": "click 'Save'"}]}
+_CANARY = {"canaries": [{"status": "VERIFIED", "receipt_outcome": "VERIFIED"}]}
+
+
+def test_one_admit_question_covers_checks_review_and_admission() -> None:
+    prompts, shown = _prompts("y")
+    gate = SimpleNamespace(control="Save", identity=("Notes",))
+    assert prompts.hold(gate) is True
+    assert prompts.offer(_PROPOSED) == "Pat Example"
+    assert prompts.review("review", _STEPS) is True
+    assert prompts.review("admit", _CANARY) is True
+    assert "  list = demo" in shown
+    # A second save is not what the person allowed.
+    assert prompts.hold(gate) is False
+
+
+def test_declining_the_admit_question_admits_nothing() -> None:
+    prompts, _ = _prompts("n")
+    assert prompts.offer(_PROPOSED) is None
+    assert prompts.review("review", _STEPS) is False
+    assert prompts.review("admit", _CANARY) is False
+
+
+def test_checks_confirmed_earlier_still_ask_once_at_the_review() -> None:
+    prompts, _ = _prompts("y")
+    # No offer: the checks were confirmed on an earlier attempt.
+    assert prompts.review("review", _STEPS) is True
+    assert prompts.review("admit", _CANARY) is True

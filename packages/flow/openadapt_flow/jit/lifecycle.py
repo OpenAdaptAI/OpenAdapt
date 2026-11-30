@@ -924,11 +924,13 @@ def _task_params(
 
 
 def _has_terminal() -> bool:
-    """True when stdin and stdout are an interactive terminal."""
+    """True when a person can answer here: stdin is an interactive terminal,
+    and so is stdout or stderr (``wrap`` keeps stdout for its JSON result,
+    which may go to a file, and talks to the person on stderr)."""
 
     import sys
 
-    return sys.stdin.isatty() and sys.stdout.isatty()
+    return sys.stdin.isatty() and (sys.stdout.isatty() or sys.stderr.isatty())
 
 
 def _confirm_ok(confirm: object) -> bool:
