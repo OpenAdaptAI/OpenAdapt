@@ -559,7 +559,8 @@ def test_read_cover_refuses_a_write_it_kept_nothing_of() -> None:
 
     cut = _minimized(_save_line(request_truncated=True), ["patient_id"])
     search = rcs.ReadSearch(write_requests=[cut], read_discovery={})
-    promoted = SimpleNamespace(
+    # Only the promoted read's config is read before the refusal.
+    promoted: Any = SimpleNamespace(
         config={"records_path": "/api/encounter", "base_url": "http://127.0.0.1:1"}
     )
 
@@ -569,4 +570,5 @@ def test_read_cover_refuses_a_write_it_kept_nothing_of() -> None:
     assert (
         cover({"patient_id": "p1"}, search, promoted, captured=[], get=no_probe) is None
     )
+    assert search.read_discovery is not None
     assert "did not keep" in search.read_discovery["covering_read"]["reason"]

@@ -486,9 +486,12 @@ def cover(
         none(f"{urlsplit(base).hostname} is not the local machine")
         return None
     unreadable = [
-        why
-        for line in writes
-        if (why := rcs._write_unreadable(line, raw_capture=search.raw_capture))
+        reason
+        for reason in (
+            rcs._write_unreadable(line, raw_capture=search.raw_capture)
+            for line in writes
+        )
+        if reason
     ]
     if unreadable:
         # The values a write sent are what a covering read must hold; a
