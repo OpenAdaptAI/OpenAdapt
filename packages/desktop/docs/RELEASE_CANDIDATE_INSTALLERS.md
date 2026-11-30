@@ -6,8 +6,9 @@ OpenAdapt Desktop native packages are **unadmitted candidates** for the
 installed authoring, teaching, and local-pairing companion. They bundle and start the
 Python sidecar, connect the Tauri/React cockpit to it over local JSON-lines IPC,
 and register the `openadapt://` operating-system handler. The handler accepts
-only the fixed `openadapt://connect` action and forwards it to the sidecar's
-strict, transactional pairing flow.
+only the fixed `openadapt://connect` action and forwards it to the sidecar,
+which redeems nothing until the person clicks Allow in the window; then the
+strict, transactional pairing flow runs.
 
 The canonical compiler and governed runtime remain in `openadapt-flow`. Each
 native installer freezes the exact `openadapt-flow[browser,console]==2.4.1`

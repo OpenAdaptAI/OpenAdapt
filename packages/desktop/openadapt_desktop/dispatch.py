@@ -44,6 +44,7 @@ from urllib.parse import urlsplit
 
 from loguru import logger
 
+from openadapt_desktop import pairing_confirm
 from openadapt_desktop.chrome_profile import dispatch_handlers as chrome_profile_handlers
 from openadapt_desktop.config import EngineConfig
 from openadapt_desktop.macos_permissions import control_permission_guidance
@@ -375,7 +376,7 @@ class EngineDispatcher:
             # auth (both providers live in engine.auth -- spec 3a)
             "login_browser": self.login_browser,
             "login_paste": self.login_paste,
-            "connect_uri": self.connect_uri,
+            **pairing_confirm.dispatch_handlers(self),  # connect links; Allow is window wire only
             "claim_runner_uri": self.claim_runner_uri,
             "authoring_allow": self.authoring_allow,
             "authoring_deny": self.authoring_deny,
@@ -5918,8 +5919,7 @@ class EngineDispatcher:
                 raise ValueError("Authenticated host did not match the requested host")
         except Exception as exc:
             return {"authenticated": False, "error": str(exc)}
-        self.config.hosted_host = host
-        self._persist_config_key("hosted_host", host)
+        pairing_confirm.record_sign_in(self, host)
         self._emit_sync(self._sync_state_now())
         return self._auth_status(cred)
 
@@ -5935,29 +5935,9 @@ class EngineDispatcher:
                 raise ValueError("Authenticated host did not match the requested host")
         except Exception as exc:
             return {"authenticated": False, "error": str(exc)}
-        self.config.hosted_host = host
-        self._persist_config_key("hosted_host", host)
+        pairing_confirm.record_sign_in(self, host)
         self._emit_sync(self._sync_state_now())
         return self._auth_status(cred)
-
-    def connect_uri(self, **params: Any) -> dict:
-        """Handle only a validated ``openadapt://connect`` pairing URI."""
-        from openadapt_desktop.auth.pairing import connect_uri
-
-        uri = params.get("uri")
-        if not isinstance(uri, str):
-            raise ValueError("uri is required")
-        result = connect_uri(uri)
-        host = _canonical_hosted_origin(result["host"])
-        result = {**result, "host": host}
-        self.config.hosted_host = host
-        self._persist_config_key("hosted_host", host)
-        self.emit(
-            "pairing_state",
-            {"status": "connected", "host": host},
-        )
-        self._emit_sync(self._sync_state_now())
-        return result
 
     def _authoring_service(self) -> Any:
         if self.services.authoring is None:
@@ -6018,6 +5998,7 @@ class EngineDispatcher:
             if not canonical_host_origin(stored_host):
                 return {"authenticated": False, "error": "Hosted origin is invalid"}
             clear_credential(stored_host)
+        pairing_confirm.forget_paired_workspace(self)
         self._emit_sync(self._sync_state_now())
         return {"authenticated": False}
 

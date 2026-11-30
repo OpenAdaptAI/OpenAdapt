@@ -1,6 +1,19 @@
 # CHANGELOG
 
 
+## v0.35.1 (2026-11-29)
+
+### Features
+
+- **flow**: support general on-screen read-back and graded VERIFIED floors
+
+### Bug Fixes
+
+- **desktop**: ask before a connect link pairs this computer
+- **desktop**: show the workspace and switch only on the person's say-so
+
+
+
 ## v0.35.0 (2026-11-24)
 
 ### Features

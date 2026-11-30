@@ -35,7 +35,9 @@ def test_python_pairing_action_has_no_shell_or_navigation_escape_hatch() -> None
     pairing = (ROOT / "openadapt_desktop/auth/pairing.py").read_text()
     store = (ROOT / "openadapt_desktop/auth/store.py").read_text()
     dispatch = (ROOT / "openadapt_desktop/dispatch.py").read_text()
-    assert '"connect_uri": self.connect_uri' in dispatch
+    confirm = (ROOT / "openadapt_desktop/pairing_confirm.py").read_text()
+    assert "**pairing_confirm.dispatch_handlers(self)" in dispatch
+    assert '"connect_uri": confirmation.connect_uri' in confirm
     assert '"claim_runner_uri": self.claim_runner_uri' in dispatch
     assert "subprocess" not in pairing
     assert "shell=" not in pairing
@@ -71,3 +73,53 @@ def test_python_runner_bind_is_parse_only() -> None:
     assert '"allow"' in authoring
     assert "win_agent" in authoring
     assert "from openadapt_flow.backends.win_agent" not in authoring
+
+
+def test_a_connect_link_only_stages_and_allow_is_not_reachable_from_a_link() -> None:
+    pairing = (ROOT / "src-tauri/src/pairing.rs").read_text()
+    confirm = (ROOT / "openadapt_desktop/pairing_confirm.py").read_text()
+    # The deep link reaches only the staging verb; Allow comes from the window.
+    shell = pairing.split("#[cfg(test)]", 1)[0]
+    for verb in ("allow", "switch", "keep"):
+        assert f'"pairing_{verb}"' not in shell
+        assert f'"pairing_{verb}": confirmation.{verb}' in confirm
+    # A link's claim is reviewed before it can become the connection: the
+    # review phase never stages, commits or recovers a keychain credential.
+    python_pairing = (ROOT / "openadapt_desktop/auth/pairing.py").read_text()
+    review = python_pairing.split("def claim_for_review(", 1)[1].split("\ndef ", 1)[0]
+    for write in (
+        "stage_pairing_credential(",
+        "commit_pairing_stage(",
+        "recover_pending_pairing(",
+        "_finish_staged_pairing(",
+    ):
+        assert write not in review
+    allow = confirm.split("    def allow(", 1)[1].split("\n    def ", 1)[0]
+    for write in ("claim_pairing(", "switch_reviewed(", "_persist(", "hosted_host ="):
+        assert write not in allow
+    stage = confirm.split("    def connect_uri(", 1)[1].split("\n    def ", 1)[0]
+    assert "import connect_uri" not in stage
+    for redeem in ("claim_pairing", "httpx", "_persist("):
+        assert redeem not in stage
+    assert "hosted_host =" not in stage
+
+
+def test_the_window_gets_no_shell_permission() -> None:
+    # Rust starts the engine sidecar (sidecar.rs); the webview never runs it.
+    for path in (ROOT / "src-tauri/capabilities").glob("*.json"):
+        permissions = json.loads(path.read_text())["permissions"]
+        identifiers = {
+            item if isinstance(item, str) else item["identifier"] for item in permissions
+        }
+        assert not {i for i in identifiers if i.startswith("shell:")}, path.name
+    package = json.loads((ROOT / "package.json").read_text())
+    assert "@tauri-apps/plugin-shell" not in package.get("dependencies", {})
+    frontend = [
+        path
+        for path in (ROOT / "src").rglob("*")
+        if path.suffix in {".ts", ".tsx"} and path.is_file()
+    ]
+    for path in frontend:
+        text = path.read_text(encoding="utf-8")
+        assert "plugin-shell" not in text, path
+        assert "plugin:shell" not in text, path
