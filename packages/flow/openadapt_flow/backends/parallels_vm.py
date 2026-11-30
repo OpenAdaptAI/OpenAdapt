@@ -31,6 +31,7 @@ import http.server
 import json
 import os
 import re
+import secrets
 import shutil
 import socketserver
 import stat
@@ -705,8 +706,9 @@ class ParallelsVM:
         and runs it in the interactive console session (session 1) via
         ``session1_launch.py``, so ``mss``/``pyautogui`` address the real
         desktop. ``host`` defaults to ``0.0.0.0`` because a host->guest
-        ``WindowsBackend`` must reach it over the shared network; pass a
-        ``token`` (strongly recommended when exposed like this).
+        ``WindowsBackend`` must reach it over the shared network. When no
+        ``token`` is passed for an exposed bind, a per-run token is generated
+        and returned on the :class:`AgentEndpoint`.
 
         **TLS is auto-provisioned by default** (``tls=True``): this control
         plane mints a fresh per-run self-signed cert for the guest IP
@@ -784,6 +786,13 @@ class ParallelsVM:
             "--port",
             str(port),
         ]
+        if not token:
+            from openadapt_flow.backends.win_agent.server import is_loopback_host
+
+            if not is_loopback_host(host):
+                # The agent refuses an exposed bind without a token; mint a
+                # per-run one so the returned endpoint is authenticated.
+                token = secrets.token_urlsafe(32)
         if token:
             launch_args += ["--token", token]
         if tls:

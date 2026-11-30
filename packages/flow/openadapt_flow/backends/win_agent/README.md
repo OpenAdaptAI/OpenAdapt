@@ -59,8 +59,10 @@ sent over the network. So:
   authorizes the caller.
 
 **Whenever you set `--host 0.0.0.0`: serve TLS (`--certfile`/`--keyfile`) AND set
-a token.** The client refuses plaintext to a non-loopback host by default
-(`require_tls`) — no silent downgrade.
+a token.** The server refuses to start on any non-loopback address without a
+token, and the client refuses plaintext to a non-loopback host by default
+(`require_tls`), so there is no silent downgrade. `launch_agent()` mints a
+per-run token when you don't pass one.
 
 ## Launching it in session 1
 
