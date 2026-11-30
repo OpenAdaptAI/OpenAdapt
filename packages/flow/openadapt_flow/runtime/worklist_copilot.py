@@ -62,6 +62,7 @@ import json
 import os
 import re
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -208,6 +209,222 @@ _DEFAULT_DRAFT_STATE_PHRASES = (
     "signature pending",
     "pending signature",
     "awaiting signature",
+)
+
+# The pixel observer reads only the region that changed since the draft frame.
+# A changed region containing any of these is not a completed commit, so the
+# observer keeps waiting:
+# - a question mark ("Are you sure this should be signed?");
+# - modal, future or conditional wording ("Note will be signed by Dr A",
+#   "Note to be signed by attending", "Help: once signed the note is locked");
+# - history wording ("Signed by Dr B on 11/02 (previous visit)");
+# - a control label ("Confirm", "Cancel", "OK", "Sign"), which marks a dialog
+#   that still waits for a click.
+_PENDING_CONTEXT_WORDS = frozenset(
+    {
+        "should",
+        "will",
+        "would",
+        "shall",
+        "could",
+        "can",
+        "may",
+        "might",
+        "must",
+        "once",
+        "if",
+        "when",
+        "until",
+        "unless",
+        "please",
+        "help",
+        "tip",
+        "hint",
+    }
+)
+_PENDING_CONTEXT_PHRASES = (
+    ("to", "be"),
+    ("are", "you", "sure"),
+    ("about", "to"),
+    ("going", "to"),
+    ("ready", "to"),
+    ("ready", "for"),
+)
+_HISTORY_CONTEXT_WORDS = frozenset(
+    {
+        "previous",
+        "previously",
+        "prior",
+        "older",
+        "earlier",
+        "history",
+        "historical",
+        "last",
+        "past",
+    }
+)
+# A person's title next to the phrase names a signer, which is how history
+# rows read ("Dr B signed note", "Signed: Dr B", "Signed (Dr B)").
+_PERSON_TITLE_WORDS = frozenset(
+    {
+        "dr",
+        "doctor",
+        "md",
+        "rn",
+        "np",
+        "pa",
+        "mr",
+        "mrs",
+        "ms",
+        "mx",
+        "prof",
+        "nurse",
+        "attending",
+        "physician",
+        "provider",
+        "resident",
+        "clinician",
+        "user",
+    }
+)
+_CONTROL_LABEL_WORDS = frozenset(
+    {
+        "confirm",
+        "cancel",
+        "ok",
+        "okay",
+        "sign",
+        "esign",
+        "submit",
+        "commit",
+        "approve",
+        "attest",
+        "yes",
+        "continue",
+        "proceed",
+    }
+)
+# Slack, in pixels, when deciding that an OCR box lies inside the changed region.
+_REGION_TOLERANCE_PX = 4
+
+# Structural history checks. A keyword list cannot name every way a list row
+# says "signed earlier", so the observer also waits on shapes that a fresh
+# confirmation banner, toast or dialog does not have:
+#
+# These checks look at everything that changed on the frame, not only the
+# largest changed cluster that ``diff_popup_region`` picks. In a plain list
+# without row stripes, a scroll changes each row separately, so the largest
+# cluster is one row and only the whole-frame view shows a scroll.
+#
+# - More than this fraction of the frame changed (counted in 8x8 blocks), or
+#   the chosen region alone is larger: a scroll, a page redraw or a new view,
+#   not a confirmation appearing. A toast or banner on a desktop frame covers
+#   a few percent of it, a small modal under 15%; 30% leaves room for a banner
+#   on a small 640x400 remote frame (about 20%) and still refuses a scrolled
+#   list or chart panel.
+# - More than this many changed text lines anywhere on the frame, counting
+#   only OCR lines that contain changed pixels: list-shaped (rows that moved).
+#   A confirmation reads as one line, or a title and one detail line. The
+#   chosen region is held to the same limit.
+# - More than one changed cluster of at least ``min_area_px``, or more than
+#   this many changed clusters of any size: the confirmation is not the only
+#   thing that changed, so the observer cannot tell which change answers the
+#   sign. A blinking caret and a ticking clock are two small clusters; a
+#   scrolled list is one cluster per row.
+# - A region that carries a date or time, a month or weekday, a relative-day
+#   word, a person's title or "by <name>" reads like a history row ("Signed by
+#   Dr B on 11/02", "Note signed 11/02", "Dr B signed note"), so it waits too.
+#   A real confirmation that happens to show a signer or a timestamp waits as
+#   well; the runner reports that as UNKNOWN_TIMEOUT, never as a commit.
+_MAX_REGION_FRAME_FRACTION = 0.30
+_MAX_REGION_TEXT_LINES = 2
+_MAX_SIGNIFICANT_CLUSTERS = 1
+_MAX_CHANGED_CLUSTERS = 3
+_CHANGE_BLOCK_PX = 8
+_CHANGE_PIXEL_THRESHOLD = 18
+_DATE_TIME_RE = re.compile(
+    r"\d{1,4}\s*[/.\-]\s*\d{1,2}(?:\s*[/.\-]\s*\d{1,4})?"  # 11/02, 2026-11-02
+    r"|\d{1,2}\s*:\s*\d{2}"  # 14:02
+    r"|\b\d{1,2}\s*(?:am|pm)\b"  # 2pm
+    r"|\b(?:19|20)\d{2}\b"  # 2026
+    r"|\b\d+\s*(?:s|sec|secs|m|min|mins|h|hr|hrs|d|day|days|w|wk|wks|week|weeks"
+    r"|mo|mos|month|months|y|yr|yrs|year|years)\b"  # 3h, 2d, 2 wk
+    r"|\b\d{1,2}\s*(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)"
+    r"|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)\s*\d{1,2}\b"
+    r"|\b\d{1,2}\s+\d{1,2}\b"  # 11 02
+    r"|\bwk\b|\bweek\b"
+)
+_DATE_WORDS = frozenset(
+    {
+        "today",
+        "yesterday",
+        "tomorrow",
+        "tonight",
+        "recently",
+        "recent",
+        "ago",
+        "earlier",
+        "yesterdays",
+        "morning",
+        "afternoon",
+        "evening",
+        "overnight",
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+        "mon",
+        "tue",
+        "tues",
+        "wed",
+        "thu",
+        "thur",
+        "thurs",
+        "fri",
+        "sat",
+        "sun",
+        "january",
+        "february",
+        "march",
+        "april",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+        "jan",
+        "feb",
+        "mar",
+        "apr",
+        "jun",
+        "jul",
+        "aug",
+        "sep",
+        "sept",
+        "oct",
+        "nov",
+        "dec",
+    }
+)
+# OCR splits long words ("Yeste rday's"), so these are also looked for in the
+# region text with the spaces removed. Short words ("mon", "ago", "prior") are
+# left out: inside other words ("common", "Chicago", "priority") they would
+# refuse ordinary confirmations.
+_SPLIT_SAFE_HISTORY_WORDS = tuple(
+    sorted(
+        w for w in _DATE_WORDS | _HISTORY_CONTEXT_WORDS if len(w) >= 6 and w != "recent"
+    )
+)
+# Characters OCR may return for a question mark. Some fold to "?" under NFKC
+# ("？", "﹖"); others do not ("⸮", "¿", the Greek question mark), so map all.
+_QUESTION_MARKS = frozenset(
+    "?\uff1f\ufe56\ufe16\u2e2e\u00bf\u037e\u061f\u055e"
+    "\u1367\u2047\u2048\u2049\u203d\u2753\u2754\u2370"
 )
 
 
@@ -1023,6 +1240,167 @@ def _contains_affirmed_phrase(tokens: Sequence[str], phrase: Sequence[str]) -> b
     return False
 
 
+def _box_inside(box: Region, region: Region, tolerance: int) -> bool:
+    """True when ``box`` has an area and lies inside ``region`` (with slack)."""
+    x, y, w, h = box
+    rx, ry, rw, rh = region
+    if w <= 0 or h <= 0:
+        return False
+    return (
+        x >= rx - tolerance
+        and y >= ry - tolerance
+        and x + w <= rx + rw + tolerance
+        and y + h <= ry + rh + tolerance
+    )
+
+
+def _normalize_ocr_text(text: str) -> str:
+    """Map every question-mark variant to "?", then fold the text to NFKC."""
+    marked = "".join("?" if ch in _QUESTION_MARKS else ch for ch in text)
+    return unicodedata.normalize("NFKC", marked)
+
+
+def _count_text_lines(boxes: Sequence[Region]) -> int:
+    """Count text lines by grouping boxes whose vertical centers line up."""
+    centers: list[tuple[float, float]] = []
+    for _x, y, _w, h in sorted(boxes, key=lambda b: b[1] + b[3] / 2):
+        center = y + h / 2
+        if centers and abs(center - centers[-1][0]) <= max(h, centers[-1][1]) / 2:
+            continue
+        centers.append((center, float(h)))
+    return len(centers)
+
+
+def _region_reads_as_pending(region_text: str, region_tokens: Sequence[str]) -> bool:
+    """True when the changed region reads as a prompt, a hint or history.
+
+    ``region_text`` must already be normalized with :func:`_normalize_ocr_text`.
+    """
+    if "?" in region_text:
+        return True
+    words = set(region_tokens)
+    if words & (
+        _PENDING_CONTEXT_WORDS
+        | _HISTORY_CONTEXT_WORDS
+        | _CONTROL_LABEL_WORDS
+        | _DATE_WORDS
+        | _PERSON_TITLE_WORDS
+    ):
+        return True
+    if any(_contains_phrase(region_tokens, p) for p in _PENDING_CONTEXT_PHRASES):
+        return True
+    if _DATE_TIME_RE.search(region_text.casefold()):
+        return True
+    squashed = "".join(region_tokens)
+    if any(word in squashed for word in _SPLIT_SAFE_HISTORY_WORDS):
+        return True
+    # "by <name>": a signer named next to the phrase is how history rows read.
+    return any(
+        tok == "by" and idx + 1 < len(region_tokens)
+        for idx, tok in enumerate(region_tokens)
+    )
+
+
+@dataclass(frozen=True)
+class _FrameChange:
+    """Where a frame changed: every changed cluster, not only the largest."""
+
+    changed_fraction: float
+    cluster_boxes: tuple[Region, ...]
+    mask: Any  # numpy bool array, True where a pixel changed
+
+    def touches(self, box: Region) -> bool:
+        """True when any pixel inside ``box`` changed."""
+        x, y, w, h = box
+        height, width = self.mask.shape
+        x0, y0 = max(0, x), max(0, y)
+        x1, y1 = min(width, x + w), min(height, y + h)
+        if x1 <= x0 or y1 <= y0:
+            return False
+        return bool(self.mask[y0:y1, x0:x1].any())
+
+
+def _frame_change(before_png: bytes, after_png: bytes) -> Optional[_FrameChange]:
+    """Measure every change between two frames; ``None`` if sizes differ."""
+    import io
+
+    import numpy as np
+    from PIL import Image
+
+    with Image.open(io.BytesIO(before_png)) as before_img:
+        before = np.asarray(before_img.convert("RGB"), dtype=np.int16)
+    with Image.open(io.BytesIO(after_png)) as after_img:
+        after = np.asarray(after_img.convert("RGB"), dtype=np.int16)
+    if before.shape != after.shape or before.size == 0:
+        return None
+    mask = np.abs(after - before).max(axis=2) >= _CHANGE_PIXEL_THRESHOLD
+    img_h, img_w = mask.shape
+    block = _CHANGE_BLOCK_PX
+    grid_h = (img_h + block - 1) // block
+    grid_w = (img_w + block - 1) // block
+    padded = np.pad(mask, ((0, grid_h * block - img_h), (0, grid_w * block - img_w)))
+    active = padded.reshape(grid_h, block, grid_w, block).any(axis=(1, 3))
+    changed_fraction = float(active.sum()) / float(grid_h * grid_w)
+
+    visited = np.zeros_like(active)
+    boxes: list[Region] = []
+    for sy, sx in zip(*np.nonzero(active)):
+        if visited[sy, sx]:
+            continue
+        visited[sy, sx] = True
+        stack = [(int(sy), int(sx))]
+        by0 = by1 = int(sy)
+        bx0 = bx1 = int(sx)
+        while stack:
+            cy, cx = stack.pop()
+            by0, by1 = min(by0, cy), max(by1, cy)
+            bx0, bx1 = min(bx0, cx), max(bx1, cx)
+            for ny in range(max(0, cy - 1), min(grid_h, cy + 2)):
+                for nx in range(max(0, cx - 1), min(grid_w, cx + 2)):
+                    if active[ny, nx] and not visited[ny, nx]:
+                        visited[ny, nx] = True
+                        stack.append((ny, nx))
+        # Refine the cluster's block box to its changed pixels.
+        py0, px0 = by0 * block, bx0 * block
+        sub = mask[
+            py0 : min(img_h, (by1 + 1) * block), px0 : min(img_w, (bx1 + 1) * block)
+        ]
+        rows = np.nonzero(sub.any(axis=1))[0]
+        cols = np.nonzero(sub.any(axis=0))[0]
+        boxes.append(
+            (
+                px0 + int(cols[0]),
+                py0 + int(rows[0]),
+                int(cols[-1] - cols[0]) + 1,
+                int(rows[-1] - rows[0]) + 1,
+            )
+        )
+    return _FrameChange(changed_fraction, tuple(boxes), mask)
+
+
+def _change_reads_as_scroll_or_list(
+    change: _FrameChange,
+    popup_box: Region,
+    frame_entries: Sequence[tuple[str, Region]],
+    min_area_px: int,
+) -> bool:
+    """True when the whole-frame change is a scroll, a redraw or a list."""
+    frame_area = change.mask.shape[0] * change.mask.shape[1]
+    if change.changed_fraction > _MAX_REGION_FRAME_FRACTION:
+        return True
+    if popup_box[2] * popup_box[3] > _MAX_REGION_FRAME_FRACTION * frame_area:
+        return True
+    if len(change.cluster_boxes) > _MAX_CHANGED_CLUSTERS:
+        return True
+    significant = [b for b in change.cluster_boxes if b[2] * b[3] >= min_area_px]
+    if len(significant) > _MAX_SIGNIFICANT_CLUSTERS:
+        return True
+    changed_lines = [
+        box for text, box in frame_entries if text.strip() and change.touches(box)
+    ]
+    return _count_text_lines(changed_lines) > _MAX_REGION_TEXT_LINES
+
+
 def make_pixel_commit_observer(
     capture_frame_fn: Callable[[WorklistItem], bytes],
     *,
@@ -1039,28 +1417,92 @@ def make_pixel_commit_observer(
 ) -> Callable[[WorklistItem], CommitObservation]:
     """Build a read-only Canvas/RDP/Citrix pixel+OCR commit observer.
 
-    Reports ``COMMITTED`` only when the current frame differs from
-    ``item.draft_frame_png`` and local OCR shows a confirmation phrase as
-    whole words, with no negation in the two words before it, not followed by
-    "draft", and no draft-state phrase ("Unsigned", "Not submitted", "Unsaved
-    changes", ...) anywhere on the frame. "Assigned" does not match "signed".
+    The observer reads only the region that changed between
+    ``item.draft_frame_png`` and the current frame (``diff_popup_region``).
+    ``ocr_fn`` is called with a whole frame and must return word boxes in that
+    frame's coordinates; only words whose box lies inside the changed region
+    count, and a word with no box never counts. The default local OCR reads
+    the changed region alone.
+
+    It reports ``COMMITTED`` only when all of these hold:
+
+    - the frame changed, and the changed region is at least ``min_area_px``;
+    - the change as a whole is not a scroll, a redraw or a list. These checks
+      look at every changed pixel, not only the chosen region: at most 30% of
+      the frame changed, at most two OCR lines contain changed pixels, there
+      is one changed cluster of at least ``min_area_px`` and at most three
+      changed clusters in all. So the confirmation must be the only real
+      change on the frame;
+    - no draft-state phrase ("Unsigned", "Not submitted", "Unsaved changes",
+      ...) appears anywhere on the current frame;
+    - the changed region has no question mark, no modal, future or
+      conditional wording ("should", "will", "to be", "are you sure", "once",
+      ...), no history wording ("previous", "prior", "last", ...) and no
+      control label ("Confirm", "Cancel", "OK", "Sign", ...). Question-mark
+      variants such as the fullwidth "？" count as question marks;
+    - the changed region reads like a fresh confirmation, not a history row:
+      at most two text lines, and no date, time, month, weekday,
+      relative-day word ("yesterday", "recently", "ago", ...), person's
+      title ("Dr", "RN", ...) or "by <name>";
+    - a confirmation phrase appears in the changed region as whole words, with
+      no negation in the two words before it and not followed by "draft";
+    - that phrase is absent from the draft frame's OCR, so text that was
+      already on screen (a history row, a "Signed in as" banner) never counts.
+
+    ``SKIPPED`` needs the same evidence for a skip phrase. Anything uncertain
+    stays ``WAITING``; the runner turns a wait that outlives its timeout into
+    ``UNKNOWN_TIMEOUT``, never a commit. "Assigned" does not match "signed".
     Raises ``ValueError`` when ``item.draft_frame_png`` is missing, because no
-    frame change can be observed. Emits only a SHA-256 frame digest (never raw
-    OCR text) in the observation.
+    frame change can be observed. Emits only SHA-256 digests (never raw OCR
+    text) in the observation.
+
+    A ``COMMITTED`` observation is not a receipt: the runner still needs the
+    caller's read-back of the system of record to confirm the record identity
+    and the checked fields before it mints ``VERIFIED_COMMITTED``.
     """
     confirm_tokens = _phrase_tokens(confirmation_phrases)
     skip_tokens = _phrase_tokens(skip_phrases)
     draft_tokens = _phrase_tokens(draft_state_phrases)
 
-    def _run_ocr(png_bytes: bytes) -> list[str]:
+    def _run_ocr(
+        png_bytes: bytes, region: Optional[Region] = None
+    ) -> list[tuple[str, Region]]:
+        """Return ``(text, box)`` pairs, limited to ``region`` when given."""
         if ocr_fn is not None:
-            words = ocr_fn(png_bytes)
-            text = " ".join(w.text for w in words)
+            entries = [
+                (w.text, (int(w.x), int(w.y), int(w.width), int(w.height)))
+                for w in ocr_fn(png_bytes)
+            ]
         else:
             from openadapt_flow.vision.ocr import ocr as local_ocr
 
-            text = " ".join(entry.text for entry in local_ocr(png_bytes))
+            entries = []
+            for line in local_ocr(png_bytes, region=region):
+                lx, ly, lw, lh = line.region
+                entries.append((line.text, (int(lx), int(ly), int(lw), int(lh))))
+        if region is None:
+            return entries
+        return [
+            (text, box)
+            for text, box in entries
+            if _box_inside(box, region, _REGION_TOLERANCE_PX)
+        ]
+
+    def _tokens(entries: Sequence[tuple[str, Region]]) -> list[str]:
+        text = _normalize_ocr_text(" ".join(t for t, _ in entries))
         return _WORD_RE.findall(text.casefold())
+
+    def _new_phrase(
+        phrases: Sequence[Sequence[str]],
+        region_tokens: Sequence[str],
+        draft_frame_tokens: Sequence[str],
+    ) -> bool:
+        # Every phrase the region matches must be new: "Record signed" is not
+        # new when the draft frame already said "Signed in as Dr A".
+        matched = [p for p in phrases if _contains_affirmed_phrase(region_tokens, p)]
+        return bool(matched) and not any(
+            _contains_phrase(draft_frame_tokens, phrase) for phrase in matched
+        )
 
     def _observe(item: WorklistItem) -> CommitObservation:
         if item.draft_frame_png is None:
@@ -1083,12 +1525,30 @@ def make_pixel_commit_observer(
         )
         if popup_box is None:
             return waiting
-
-        tokens = _run_ocr(current_png)
-        if any(_contains_phrase(tokens, phrase) for phrase in draft_tokens):
+        change = _frame_change(item.draft_frame_png, current_png)
+        if change is None:
             return waiting
 
-        if any(_contains_affirmed_phrase(tokens, phrase) for phrase in skip_tokens):
+        frame_entries = _run_ocr(current_png)
+        frame_tokens = _tokens(frame_entries)
+        if any(_contains_phrase(frame_tokens, phrase) for phrase in draft_tokens):
+            return waiting
+        if _change_reads_as_scroll_or_list(
+            change, popup_box, frame_entries, min_area_px
+        ):
+            return waiting
+
+        region_entries = _run_ocr(current_png, popup_box)
+        region_text = _normalize_ocr_text(" ".join(t for t, _ in region_entries))
+        region_tokens = _tokens(region_entries)
+        if not region_tokens or _region_reads_as_pending(region_text, region_tokens):
+            return waiting
+        region_lines = _count_text_lines([box for _, box in region_entries])
+        if region_lines > _MAX_REGION_TEXT_LINES:
+            return waiting
+        draft_frame_tokens = _tokens(_run_ocr(item.draft_frame_png))
+
+        if _new_phrase(skip_tokens, region_tokens, draft_frame_tokens):
             return CommitObservation(
                 state=CommitObserverState.SKIPPED,
                 surface=SurfaceKind.PIXEL,
@@ -1098,11 +1558,12 @@ def make_pixel_commit_observer(
                 observed_at_utc=_utc_now_iso(),
             )
 
-        if any(_contains_affirmed_phrase(tokens, phrase) for phrase in confirm_tokens):
+        if _new_phrase(confirm_tokens, region_tokens, draft_frame_tokens):
             evidence = {
                 "draft_frame_sha256": _sha256_hex(item.draft_frame_png),
                 "frame_sha256": _sha256_hex(current_png),
                 "changed_region": list(popup_box),
+                "basis": "new_phrase_in_changed_region",
             }
             return CommitObservation(
                 state=CommitObserverState.COMMITTED,

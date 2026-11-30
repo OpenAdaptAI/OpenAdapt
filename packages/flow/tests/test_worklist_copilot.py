@@ -8,7 +8,7 @@ import io
 import json
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -831,20 +831,38 @@ def test_surface_detection_covers_canvas_remote_display_and_citrix_backends() ->
 # --- Grok probes: commit observers -------------------------------------------
 
 
-def _pixel_probe(ocr_text: str, *, draft_png: bytes | None) -> CommitObservation:
-    draft = _render_canvas_draft_frame("Citrix EHR - Encounter PX-009")
+# Box of the status banner drawn by ``_render_canvas_draft_frame``; it lies
+# inside the region that changes when the banner appears.
+_BANNER_BOX = (160, 192, 240, 18)
+
+
+def _pixel_probe(
+    ocr_text: str,
+    *,
+    draft_png: bytes | None,
+    draft_ocr: Sequence[OcrWord] = (),
+    word_box: tuple[int, int, int, int] = _BANNER_BOX,
+    extra_words: Sequence[OcrWord] = (),
+) -> CommitObservation:
+    """Observe a frame where a banner showing ``ocr_text`` has appeared.
+
+    The OCR stub returns ``draft_ocr`` for the draft frame and ``ocr_text`` at
+    ``word_box`` (plus ``extra_words``) for the changed frame.
+    """
+    draft = draft_png or _render_canvas_draft_frame("Citrix EHR - Encounter PX-009")
     changed = _render_canvas_draft_frame(
         "Citrix EHR - Encounter PX-009", status_banner=ocr_text
     )
-    observer = make_pixel_commit_observer(
-        lambda _item: changed,
-        ocr_fn=lambda _png: [OcrWord(text=ocr_text, x=0, y=0, width=10, height=10)],
-    )
-    item = WorklistItem(
-        item_id="px-009",
-        draft_frame_png=draft if draft_png is None else draft_png,
-    )
-    return observer(item)
+    x, y, w, h = word_box
+
+    def ocr_fn(png: bytes) -> list[OcrWord]:
+        if png == changed:
+            word = OcrWord(text=ocr_text, x=x, y=y, width=w, height=h)
+            return [word, *extra_words]
+        return list(draft_ocr)
+
+    observer = make_pixel_commit_observer(lambda _item: changed, ocr_fn=ocr_fn)
+    return observer(WorklistItem(item_id="px-009", draft_frame_png=draft))
 
 
 @pytest.mark.parametrize(
@@ -873,6 +891,297 @@ def test_pixel_observer_commits_on_whole_word_confirmation() -> None:
     obs = _pixel_probe("Record Signed - Confirmation #A100", draft_png=None)
     assert obs.state is CommitObserverState.COMMITTED
     assert obs.evidence_digest
+
+
+@pytest.mark.parametrize(
+    "ocr_text",
+    [
+        # Pre-commit prompts: a question, a future or modal form, a control.
+        "Are you sure this should be signed? Confirm",
+        "This note will be signed. Continue?",
+        "Note will be signed by Dr A",
+        "Note to be signed by attending",
+        "Order would be submitted",
+        "Record signed - click OK to finish",
+        "Sign record: Signed Cancel",
+        # Tooltips and hints.
+        "Help: once signed the note is locked",
+        "Tip: signed notes cannot be edited",
+        # History rows that change or scroll into view.
+        "Signed by Dr B on 11/02 (previous visit)",
+        "Older note: signed by Dr C",
+        "Last signed 11/01 by Dr B",
+        "Prior encounter committed",
+    ],
+)
+def test_pixel_observer_refuses_prompts_tooltips_and_history(ocr_text: str) -> None:
+    """A newly changed region that reads as a prompt, hint or history waits."""
+    obs = _pixel_probe(ocr_text, draft_png=None)
+    assert obs.state is CommitObserverState.WAITING
+    assert not obs.evidence_digest
+
+
+def test_pixel_observer_reads_only_the_changed_region() -> None:
+    """A confirmation outside the changed region, or with no box, never counts."""
+    tooltip = OcrWord(text="Record Signed", x=48, y=300, width=120, height=18)
+    # The banner changed (an unrelated "Loading" notice); "Record Signed" is a
+    # tooltip somewhere else on the frame.
+    elsewhere = _pixel_probe("Loading", draft_png=None, extra_words=(tooltip,))
+    assert elsewhere.state is CommitObserverState.WAITING
+    # A toast drawn in the banner but reported with no box cannot be placed.
+    no_box = _pixel_probe("Record Signed", draft_png=None, word_box=(0, 0, 0, 0))
+    assert no_box.state is CommitObserverState.WAITING
+    # A box that spills outside the changed region does not count either.
+    spill = _pixel_probe("Record Signed", draft_png=None, word_box=(160, 192, 480, 18))
+    assert spill.state is CommitObserverState.WAITING
+
+
+def test_pixel_observer_ignores_phrases_already_on_the_draft_frame() -> None:
+    """A phrase the draft frame already showed is not evidence of a new commit."""
+    history = OcrWord(
+        text="Signed by Dr B on 11/02", x=160, y=192, width=200, height=18
+    )
+    rerendered = _pixel_probe("Signed by Dr B", draft_png=None, draft_ocr=(history,))
+    assert rerendered.state is CommitObserverState.WAITING
+
+    # Fail closed: when the draft frame already shows the phrase anywhere, the
+    # observer cannot tell a new commit from old text and keeps waiting. The
+    # runner turns that into UNKNOWN_TIMEOUT, never a commit.
+    signed_in = OcrWord(text="Signed in as Dr A", x=480, y=12, width=120, height=12)
+    banner = _pixel_probe("Record Signed", draft_png=None, draft_ocr=(signed_in,))
+    assert banner.state is CommitObserverState.WAITING
+
+
+def test_pixel_observer_commits_on_new_confirmation_in_changed_region() -> None:
+    """A new, plain confirmation in the changed region still reports COMMITTED."""
+    title = OcrWord(
+        text="Citrix EHR - Encounter PX-009", x=16, y=12, width=180, height=12
+    )
+    for text in (
+        "Record Signed",
+        "Record signed - Confirmation #A100",
+        "Order submitted",
+    ):
+        obs = _pixel_probe(text, draft_png=None, draft_ocr=(title,))
+        assert obs.state is CommitObserverState.COMMITTED, text
+        assert obs.confirmation_signal == "pixel_ocr_confirmation"
+        assert obs.evidence_digest
+
+
+@pytest.mark.parametrize(
+    "ocr_text",
+    [
+        # History rows with no keyword from the history list (Grok, #2778).
+        "Signed by Dr B on 11/02",
+        "Recently signed by Dr B",
+        "Yesterday's note signed",
+        "Note signed 11/02",
+        # The same row as the local OCR engine read it, with "Yesterday" split.
+        "Yeste rday's note signed",
+        # Other history shapes: a time, a weekday, a month, "ago", a year.
+        "Note committed 11/29 14:02",
+        "Signed Mon",
+        "Order submitted Nov 2",
+        "Signed 2 days ago",
+        "Record signed 2025",
+        # A signer named after the phrase, or named without "by".
+        "Record signed by Dr A",
+        "Dr B signed note",
+        "Note signed - Dr B",
+        "Signed: Dr B",
+        "Signed (Dr B)",
+        "Signed by user B",
+        # Parts of the day, compact ages and compact dates.
+        "Note signed this morning",
+        "Note signed this afternoon",
+        "Signed 3h",
+        "Signed 2d",
+        "Note signed 2wk",
+        "Signed 02Nov",
+        "Signed Nov2",
+        "Note signed 11 02",
+        "Signed wk 48",
+    ],
+)
+def test_pixel_observer_refuses_history_shaped_lines(ocr_text: str) -> None:
+    """A dated, relative-day or "by <name>" line in the region waits."""
+    obs = _pixel_probe(ocr_text, draft_png=None)
+    assert obs.state is CommitObserverState.WAITING
+    assert not obs.evidence_digest
+
+
+@pytest.mark.parametrize(
+    "ocr_text",
+    [
+        "Record signed\uff1f",  # fullwidth question mark
+        "Record signed\ufe56",  # small question mark
+        "Record signed\u2e2e",  # reversed question mark
+        "\u00bfRecord signed",  # inverted question mark
+        "Record signed\u037e",  # Greek question mark
+        "Record signed\u2047",  # double question mark
+    ],
+)
+def test_pixel_observer_treats_unicode_question_marks_as_questions(
+    ocr_text: str,
+) -> None:
+    """Question-mark variants OCR may return count as a question."""
+    obs = _pixel_probe(ocr_text, draft_png=None)
+    assert obs.state is CommitObserverState.WAITING
+
+
+def _list_slots(size: tuple[int, int]) -> int:
+    return (size[1] - 56 - 40) // 30
+
+
+def _render_list_frame(
+    rows: Sequence[str],
+    *,
+    first_row: int,
+    striped: bool = True,
+    size: tuple[int, int] = (640, 400),
+) -> bytes:
+    """A chart list scrolled to ``first_row``, with or without row stripes."""
+    width, height = size
+    img = Image.new("RGB", size, color=(240, 244, 248))
+    draw = ImageDraw.Draw(img)
+    font = ImageFont.load_default()
+    draw.rectangle((0, 0, width, 36), fill=(30, 58, 108))
+    draw.text((16, 12), "Encounter history", fill=(255, 255, 255), font=font)
+    for slot in range(_list_slots(size)):
+        idx = first_row + slot
+        top = 56 + slot * 30
+        fill = (226, 232, 240) if striped and idx % 2 else (255, 255, 255)
+        draw.rectangle((32, top, width - 32, top + 29), fill=fill)
+        if idx < len(rows):
+            draw.text((48, top + 10), rows[idx], fill=(15, 23, 42), font=font)
+    return _encode_png(img)
+
+
+def _list_words(
+    rows: Sequence[str], *, first_row: int, size: tuple[int, int]
+) -> list[OcrWord]:
+    """The word boxes a faithful OCR engine returns for ``_render_list_frame``."""
+    font = ImageFont.load_default()
+    words = []
+    for slot in range(_list_slots(size)):
+        idx = first_row + slot
+        if idx < len(rows):
+            left, top, right, bottom = font.getbbox(rows[idx])
+            words.append(
+                OcrWord(
+                    text=rows[idx],
+                    x=48 + int(left),
+                    y=56 + slot * 30 + 10 + int(top),
+                    width=int(right - left),
+                    height=int(bottom - top),
+                )
+            )
+    return words
+
+
+def _scroll_probe(
+    rows: Sequence[str], *, striped: bool, size: tuple[int, int]
+) -> CommitObservation:
+    draft = _render_list_frame(rows, first_row=0, striped=striped, size=size)
+    scrolled = _render_list_frame(rows, first_row=1, striped=striped, size=size)
+    words = {
+        draft: _list_words(rows, first_row=0, size=size),
+        scrolled: _list_words(rows, first_row=1, size=size),
+    }
+    observer = make_pixel_commit_observer(
+        lambda _item: scrolled, ocr_fn=lambda png: words.get(png, [])
+    )
+    return observer(WorklistItem(item_id="px-011", draft_frame_png=draft))
+
+
+@pytest.mark.parametrize("striped", [True, False], ids=["zebra", "white-rows"])
+@pytest.mark.parametrize("size", [(640, 400), (1920, 1080)], ids=["640", "1920"])
+@pytest.mark.parametrize(
+    "new_row", ["Older note signed", "Progress note for encounter signed"]
+)
+def test_pixel_observer_refuses_a_scrolled_list(
+    striped: bool, size: tuple[int, int], new_row: str
+) -> None:
+    """A scroll that brings an older signed row into view is not a commit.
+
+    Without stripes each row changes on its own, so the largest changed
+    cluster is one row; the whole-frame checks still see a scroll.
+    """
+    slots = _list_slots(size)
+    rows = [f"Note {chr(65 + n % 26)}" for n in range(slots)] + [new_row]
+    assert _scroll_probe(rows, striped=striped, size=size).state is (
+        CommitObserverState.WAITING
+    )
+
+
+def test_pixel_observer_refuses_a_scroll_ocr_cannot_read() -> None:
+    """A scroll still waits when OCR reads only the newly visible row."""
+    size = (640, 400)
+    rows = [f"Note {chr(65 + n)}" for n in range(_list_slots(size))]
+    rows.append("Progress note for encounter signed")
+    draft = _render_list_frame(rows, first_row=0, striped=False, size=size)
+    scrolled = _render_list_frame(rows, first_row=1, striped=False, size=size)
+    last = _list_words(rows, first_row=1, size=size)[-1]
+    observer = make_pixel_commit_observer(
+        lambda _item: scrolled,
+        ocr_fn=lambda png: [last] if png == scrolled else [],
+    )
+    obs = observer(WorklistItem(item_id="px-012", draft_frame_png=draft))
+    assert obs.state is CommitObserverState.WAITING
+
+
+def test_pixel_observer_needs_the_confirmation_to_be_the_only_change() -> None:
+    """A second large change elsewhere (a greyed-out button) makes it wait."""
+    draft = _render_canvas_draft_frame("Citrix EHR - Encounter PX-013")
+    signed = _render_canvas_draft_frame(
+        "Citrix EHR - Encounter PX-013", status_banner="Record Signed"
+    )
+    with Image.open(io.BytesIO(signed)) as opened:
+        img = opened.convert("RGB").copy()
+    ImageDraw.Draw(img).rectangle((440, 300, 580, 340), fill=(148, 163, 184))
+    both = _encode_png(img)
+    banner = OcrWord(text="Record Signed", x=160, y=192, width=78, height=11)
+    for frame, expected in (
+        (signed, CommitObserverState.COMMITTED),
+        (both, CommitObserverState.WAITING),
+    ):
+        observer = make_pixel_commit_observer(
+            lambda _item, f=frame: f,
+            ocr_fn=lambda png, f=frame: [banner] if png == f else [],
+        )
+        obs = observer(WorklistItem(item_id="px-013", draft_frame_png=draft))
+        assert obs.state is expected
+
+
+def test_pixel_observer_refuses_list_shaped_regions() -> None:
+    """Three or more text lines in a small changed region read as a list."""
+    rows = (
+        OcrWord(text="Note A", x=160, y=150, width=60, height=12),
+        OcrWord(text="Note B", x=160, y=230, width=60, height=12),
+    )
+    listed = _pixel_probe("Note signed", draft_png=None, extra_words=rows)
+    assert listed.state is CommitObserverState.WAITING
+
+    # A confirmation with one detail line is two lines and still commits.
+    detail = OcrWord(text="Confirmation #A100", x=160, y=214, width=140, height=18)
+    banner = _pixel_probe("Record Signed", draft_png=None, extra_words=(detail,))
+    assert banner.state is CommitObserverState.COMMITTED
+
+
+def test_pixel_observer_skip_needs_the_same_evidence() -> None:
+    """A skip prompt waits; a plain new skip notice reports SKIPPED."""
+    assert (
+        _pixel_probe("Item skipped?", draft_png=None).state
+        is CommitObserverState.WAITING
+    )
+    assert (
+        _pixel_probe("Item will be skipped", draft_png=None).state
+        is CommitObserverState.WAITING
+    )
+    assert (
+        _pixel_probe("Item skipped", draft_png=None).state
+        is CommitObserverState.SKIPPED
+    )
 
 
 def test_pixel_observer_requires_draft_frame_and_a_frame_change() -> None:
