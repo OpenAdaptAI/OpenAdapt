@@ -984,8 +984,23 @@ def test_pixel_observer_commits_on_new_confirmation_in_changed_region() -> None:
         "Order submitted Nov 2",
         "Signed 2 days ago",
         "Record signed 2025",
-        # A signer named after the phrase.
+        # A signer named after the phrase, or named without "by".
         "Record signed by Dr A",
+        "Dr B signed note",
+        "Note signed - Dr B",
+        "Signed: Dr B",
+        "Signed (Dr B)",
+        "Signed by user B",
+        # Parts of the day, compact ages and compact dates.
+        "Note signed this morning",
+        "Note signed this afternoon",
+        "Signed 3h",
+        "Signed 2d",
+        "Note signed 2wk",
+        "Signed 02Nov",
+        "Signed Nov2",
+        "Note signed 11 02",
+        "Signed wk 48",
     ],
 )
 def test_pixel_observer_refuses_history_shaped_lines(ocr_text: str) -> None:
@@ -1014,37 +1029,128 @@ def test_pixel_observer_treats_unicode_question_marks_as_questions(
     assert obs.state is CommitObserverState.WAITING
 
 
-def _render_list_frame(rows: Sequence[str], *, first_row: int) -> bytes:
-    """A chart list with zebra-striped rows, scrolled to ``first_row``."""
-    img = Image.new("RGB", (640, 400), color=(240, 244, 248))
+def _list_slots(size: tuple[int, int]) -> int:
+    return (size[1] - 56 - 40) // 30
+
+
+def _render_list_frame(
+    rows: Sequence[str],
+    *,
+    first_row: int,
+    striped: bool = True,
+    size: tuple[int, int] = (640, 400),
+) -> bytes:
+    """A chart list scrolled to ``first_row``, with or without row stripes."""
+    width, height = size
+    img = Image.new("RGB", size, color=(240, 244, 248))
     draw = ImageDraw.Draw(img)
     font = ImageFont.load_default()
-    draw.rectangle((0, 0, 640, 36), fill=(30, 58, 108))
+    draw.rectangle((0, 0, width, 36), fill=(30, 58, 108))
     draw.text((16, 12), "Encounter history", fill=(255, 255, 255), font=font)
-    for slot, idx in enumerate(range(first_row, first_row + 10)):
+    for slot in range(_list_slots(size)):
+        idx = first_row + slot
         top = 56 + slot * 30
-        fill = (255, 255, 255) if idx % 2 == 0 else (226, 232, 240)
-        draw.rectangle((32, top, 608, top + 29), fill=fill)
+        fill = (226, 232, 240) if striped and idx % 2 else (255, 255, 255)
+        draw.rectangle((32, top, width - 32, top + 29), fill=fill)
         if idx < len(rows):
             draw.text((48, top + 10), rows[idx], fill=(15, 23, 42), font=font)
     return _encode_png(img)
 
 
-def test_pixel_observer_refuses_a_scrolled_list() -> None:
-    """A scroll that brings an older signed row into view is not a commit."""
-    rows = [f"Note {n} draft" for n in range(10)] + ["Older note signed"]
-    draft = _render_list_frame(rows, first_row=0)
-    scrolled = _render_list_frame(rows, first_row=1)
+def _list_words(
+    rows: Sequence[str], *, first_row: int, size: tuple[int, int]
+) -> list[OcrWord]:
+    """The word boxes a faithful OCR engine returns for ``_render_list_frame``."""
+    font = ImageFont.load_default()
+    words = []
+    for slot in range(_list_slots(size)):
+        idx = first_row + slot
+        if idx < len(rows):
+            left, top, right, bottom = font.getbbox(rows[idx])
+            words.append(
+                OcrWord(
+                    text=rows[idx],
+                    x=48 + int(left),
+                    y=56 + slot * 30 + 10 + int(top),
+                    width=int(right - left),
+                    height=int(bottom - top),
+                )
+            )
+    return words
 
-    def ocr_fn(png: bytes) -> list[OcrWord]:
-        if png != scrolled:
-            return []
-        # The newly visible row, in the last slot of the list.
-        return [OcrWord(text="Note signed", x=48, y=336, width=80, height=12)]
 
-    observer = make_pixel_commit_observer(lambda _item: scrolled, ocr_fn=ocr_fn)
-    obs = observer(WorklistItem(item_id="px-011", draft_frame_png=draft))
+def _scroll_probe(
+    rows: Sequence[str], *, striped: bool, size: tuple[int, int]
+) -> CommitObservation:
+    draft = _render_list_frame(rows, first_row=0, striped=striped, size=size)
+    scrolled = _render_list_frame(rows, first_row=1, striped=striped, size=size)
+    words = {
+        draft: _list_words(rows, first_row=0, size=size),
+        scrolled: _list_words(rows, first_row=1, size=size),
+    }
+    observer = make_pixel_commit_observer(
+        lambda _item: scrolled, ocr_fn=lambda png: words.get(png, [])
+    )
+    return observer(WorklistItem(item_id="px-011", draft_frame_png=draft))
+
+
+@pytest.mark.parametrize("striped", [True, False], ids=["zebra", "white-rows"])
+@pytest.mark.parametrize("size", [(640, 400), (1920, 1080)], ids=["640", "1920"])
+@pytest.mark.parametrize(
+    "new_row", ["Older note signed", "Progress note for encounter signed"]
+)
+def test_pixel_observer_refuses_a_scrolled_list(
+    striped: bool, size: tuple[int, int], new_row: str
+) -> None:
+    """A scroll that brings an older signed row into view is not a commit.
+
+    Without stripes each row changes on its own, so the largest changed
+    cluster is one row; the whole-frame checks still see a scroll.
+    """
+    slots = _list_slots(size)
+    rows = [f"Note {chr(65 + n % 26)}" for n in range(slots)] + [new_row]
+    assert _scroll_probe(rows, striped=striped, size=size).state is (
+        CommitObserverState.WAITING
+    )
+
+
+def test_pixel_observer_refuses_a_scroll_ocr_cannot_read() -> None:
+    """A scroll still waits when OCR reads only the newly visible row."""
+    size = (640, 400)
+    rows = [f"Note {chr(65 + n)}" for n in range(_list_slots(size))]
+    rows.append("Progress note for encounter signed")
+    draft = _render_list_frame(rows, first_row=0, striped=False, size=size)
+    scrolled = _render_list_frame(rows, first_row=1, striped=False, size=size)
+    last = _list_words(rows, first_row=1, size=size)[-1]
+    observer = make_pixel_commit_observer(
+        lambda _item: scrolled,
+        ocr_fn=lambda png: [last] if png == scrolled else [],
+    )
+    obs = observer(WorklistItem(item_id="px-012", draft_frame_png=draft))
     assert obs.state is CommitObserverState.WAITING
+
+
+def test_pixel_observer_needs_the_confirmation_to_be_the_only_change() -> None:
+    """A second large change elsewhere (a greyed-out button) makes it wait."""
+    draft = _render_canvas_draft_frame("Citrix EHR - Encounter PX-013")
+    signed = _render_canvas_draft_frame(
+        "Citrix EHR - Encounter PX-013", status_banner="Record Signed"
+    )
+    with Image.open(io.BytesIO(signed)) as opened:
+        img = opened.convert("RGB").copy()
+    ImageDraw.Draw(img).rectangle((440, 300, 580, 340), fill=(148, 163, 184))
+    both = _encode_png(img)
+    banner = OcrWord(text="Record Signed", x=160, y=192, width=78, height=11)
+    for frame, expected in (
+        (signed, CommitObserverState.COMMITTED),
+        (both, CommitObserverState.WAITING),
+    ):
+        observer = make_pixel_commit_observer(
+            lambda _item, f=frame: f,
+            ocr_fn=lambda png, f=frame: [banner] if png == f else [],
+        )
+        obs = observer(WorklistItem(item_id="px-013", draft_frame_png=draft))
+        assert obs.state is expected
 
 
 def test_pixel_observer_refuses_list_shaped_regions() -> None:

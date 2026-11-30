@@ -263,6 +263,30 @@ _HISTORY_CONTEXT_WORDS = frozenset(
         "past",
     }
 )
+# A person's title next to the phrase names a signer, which is how history
+# rows read ("Dr B signed note", "Signed: Dr B", "Signed (Dr B)").
+_PERSON_TITLE_WORDS = frozenset(
+    {
+        "dr",
+        "doctor",
+        "md",
+        "rn",
+        "np",
+        "pa",
+        "mr",
+        "mrs",
+        "ms",
+        "mx",
+        "prof",
+        "nurse",
+        "attending",
+        "physician",
+        "provider",
+        "resident",
+        "clinician",
+        "user",
+    }
+)
 _CONTROL_LABEL_WORDS = frozenset(
     {
         "confirm",
@@ -287,26 +311,48 @@ _REGION_TOLERANCE_PX = 4
 # says "signed earlier", so the observer also waits on shapes that a fresh
 # confirmation banner, toast or dialog does not have:
 #
-# - A changed region larger than this fraction of the frame is a scroll, a
-#   page redraw or a new view, not a confirmation appearing. A toast or banner
-#   on a desktop frame covers a few percent of it, a small modal under 15%;
-#   30% leaves room for a banner on a small 640x400 remote frame (about 20%)
-#   and still refuses a scrolled list or chart panel.
-# - A region with more than this many text lines is list-shaped (rows that
-#   scrolled into view). A confirmation reads as one line, or a title and one
-#   detail line.
+# These checks look at everything that changed on the frame, not only the
+# largest changed cluster that ``diff_popup_region`` picks. In a plain list
+# without row stripes, a scroll changes each row separately, so the largest
+# cluster is one row and only the whole-frame view shows a scroll.
+#
+# - More than this fraction of the frame changed (counted in 8x8 blocks), or
+#   the chosen region alone is larger: a scroll, a page redraw or a new view,
+#   not a confirmation appearing. A toast or banner on a desktop frame covers
+#   a few percent of it, a small modal under 15%; 30% leaves room for a banner
+#   on a small 640x400 remote frame (about 20%) and still refuses a scrolled
+#   list or chart panel.
+# - More than this many changed text lines anywhere on the frame, counting
+#   only OCR lines that contain changed pixels: list-shaped (rows that moved).
+#   A confirmation reads as one line, or a title and one detail line. The
+#   chosen region is held to the same limit.
+# - More than one changed cluster of at least ``min_area_px``, or more than
+#   this many changed clusters of any size: the confirmation is not the only
+#   thing that changed, so the observer cannot tell which change answers the
+#   sign. A blinking caret and a ticking clock are two small clusters; a
+#   scrolled list is one cluster per row.
 # - A region that carries a date or time, a month or weekday, a relative-day
-#   word, or "by <name>" reads like a history row ("Signed by Dr B on 11/02",
-#   "Note signed 11/02", "Yesterday's note signed"), so it waits too. A real
-#   confirmation that happens to show a signer or a timestamp waits as well;
-#   the runner reports that as UNKNOWN_TIMEOUT, never as a commit.
+#   word, a person's title or "by <name>" reads like a history row ("Signed by
+#   Dr B on 11/02", "Note signed 11/02", "Dr B signed note"), so it waits too.
+#   A real confirmation that happens to show a signer or a timestamp waits as
+#   well; the runner reports that as UNKNOWN_TIMEOUT, never as a commit.
 _MAX_REGION_FRAME_FRACTION = 0.30
 _MAX_REGION_TEXT_LINES = 2
+_MAX_SIGNIFICANT_CLUSTERS = 1
+_MAX_CHANGED_CLUSTERS = 3
+_CHANGE_BLOCK_PX = 8
+_CHANGE_PIXEL_THRESHOLD = 18
 _DATE_TIME_RE = re.compile(
     r"\d{1,4}\s*[/.\-]\s*\d{1,2}(?:\s*[/.\-]\s*\d{1,4})?"  # 11/02, 2026-11-02
     r"|\d{1,2}\s*:\s*\d{2}"  # 14:02
     r"|\b\d{1,2}\s*(?:am|pm)\b"  # 2pm
     r"|\b(?:19|20)\d{2}\b"  # 2026
+    r"|\b\d+\s*(?:s|sec|secs|m|min|mins|h|hr|hrs|d|day|days|w|wk|wks|week|weeks"
+    r"|mo|mos|month|months|y|yr|yrs|year|years)\b"  # 3h, 2d, 2 wk
+    r"|\b\d{1,2}\s*(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)"
+    r"|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)\s*\d{1,2}\b"
+    r"|\b\d{1,2}\s+\d{1,2}\b"  # 11 02
+    r"|\bwk\b|\bweek\b"
 )
 _DATE_WORDS = frozenset(
     {
@@ -319,6 +365,10 @@ _DATE_WORDS = frozenset(
         "ago",
         "earlier",
         "yesterdays",
+        "morning",
+        "afternoon",
+        "evening",
+        "overnight",
         "monday",
         "tuesday",
         "wednesday",
@@ -1234,6 +1284,7 @@ def _region_reads_as_pending(region_text: str, region_tokens: Sequence[str]) -> 
         | _HISTORY_CONTEXT_WORDS
         | _CONTROL_LABEL_WORDS
         | _DATE_WORDS
+        | _PERSON_TITLE_WORDS
     ):
         return True
     if any(_contains_phrase(region_tokens, p) for p in _PENDING_CONTEXT_PHRASES):
@@ -1250,18 +1301,104 @@ def _region_reads_as_pending(region_text: str, region_tokens: Sequence[str]) -> 
     )
 
 
-def _region_is_too_large(png_bytes: bytes, region: Region) -> bool:
-    """True when ``region`` covers more of the frame than a confirmation would."""
+@dataclass(frozen=True)
+class _FrameChange:
+    """Where a frame changed: every changed cluster, not only the largest."""
+
+    changed_fraction: float
+    cluster_boxes: tuple[Region, ...]
+    mask: Any  # numpy bool array, True where a pixel changed
+
+    def touches(self, box: Region) -> bool:
+        """True when any pixel inside ``box`` changed."""
+        x, y, w, h = box
+        height, width = self.mask.shape
+        x0, y0 = max(0, x), max(0, y)
+        x1, y1 = min(width, x + w), min(height, y + h)
+        if x1 <= x0 or y1 <= y0:
+            return False
+        return bool(self.mask[y0:y1, x0:x1].any())
+
+
+def _frame_change(before_png: bytes, after_png: bytes) -> Optional[_FrameChange]:
+    """Measure every change between two frames; ``None`` if sizes differ."""
     import io
 
+    import numpy as np
     from PIL import Image
 
-    with Image.open(io.BytesIO(png_bytes)) as img:
-        frame_w, frame_h = img.size
-    frame_area = frame_w * frame_h
-    if frame_area <= 0:
+    with Image.open(io.BytesIO(before_png)) as before_img:
+        before = np.asarray(before_img.convert("RGB"), dtype=np.int16)
+    with Image.open(io.BytesIO(after_png)) as after_img:
+        after = np.asarray(after_img.convert("RGB"), dtype=np.int16)
+    if before.shape != after.shape or before.size == 0:
+        return None
+    mask = np.abs(after - before).max(axis=2) >= _CHANGE_PIXEL_THRESHOLD
+    img_h, img_w = mask.shape
+    block = _CHANGE_BLOCK_PX
+    grid_h = (img_h + block - 1) // block
+    grid_w = (img_w + block - 1) // block
+    padded = np.pad(mask, ((0, grid_h * block - img_h), (0, grid_w * block - img_w)))
+    active = padded.reshape(grid_h, block, grid_w, block).any(axis=(1, 3))
+    changed_fraction = float(active.sum()) / float(grid_h * grid_w)
+
+    visited = np.zeros_like(active)
+    boxes: list[Region] = []
+    for sy, sx in zip(*np.nonzero(active)):
+        if visited[sy, sx]:
+            continue
+        visited[sy, sx] = True
+        stack = [(int(sy), int(sx))]
+        by0 = by1 = int(sy)
+        bx0 = bx1 = int(sx)
+        while stack:
+            cy, cx = stack.pop()
+            by0, by1 = min(by0, cy), max(by1, cy)
+            bx0, bx1 = min(bx0, cx), max(bx1, cx)
+            for ny in range(max(0, cy - 1), min(grid_h, cy + 2)):
+                for nx in range(max(0, cx - 1), min(grid_w, cx + 2)):
+                    if active[ny, nx] and not visited[ny, nx]:
+                        visited[ny, nx] = True
+                        stack.append((ny, nx))
+        # Refine the cluster's block box to its changed pixels.
+        py0, px0 = by0 * block, bx0 * block
+        sub = mask[
+            py0 : min(img_h, (by1 + 1) * block), px0 : min(img_w, (bx1 + 1) * block)
+        ]
+        rows = np.nonzero(sub.any(axis=1))[0]
+        cols = np.nonzero(sub.any(axis=0))[0]
+        boxes.append(
+            (
+                px0 + int(cols[0]),
+                py0 + int(rows[0]),
+                int(cols[-1] - cols[0]) + 1,
+                int(rows[-1] - rows[0]) + 1,
+            )
+        )
+    return _FrameChange(changed_fraction, tuple(boxes), mask)
+
+
+def _change_reads_as_scroll_or_list(
+    change: _FrameChange,
+    popup_box: Region,
+    frame_entries: Sequence[tuple[str, Region]],
+    min_area_px: int,
+) -> bool:
+    """True when the whole-frame change is a scroll, a redraw or a list."""
+    frame_area = change.mask.shape[0] * change.mask.shape[1]
+    if change.changed_fraction > _MAX_REGION_FRAME_FRACTION:
         return True
-    return region[2] * region[3] > _MAX_REGION_FRAME_FRACTION * frame_area
+    if popup_box[2] * popup_box[3] > _MAX_REGION_FRAME_FRACTION * frame_area:
+        return True
+    if len(change.cluster_boxes) > _MAX_CHANGED_CLUSTERS:
+        return True
+    significant = [b for b in change.cluster_boxes if b[2] * b[3] >= min_area_px]
+    if len(significant) > _MAX_SIGNIFICANT_CLUSTERS:
+        return True
+    changed_lines = [
+        box for text, box in frame_entries if text.strip() and change.touches(box)
+    ]
+    return _count_text_lines(changed_lines) > _MAX_REGION_TEXT_LINES
 
 
 def make_pixel_commit_observer(
@@ -1289,9 +1426,13 @@ def make_pixel_commit_observer(
 
     It reports ``COMMITTED`` only when all of these hold:
 
-    - the frame changed, and the changed region is at least ``min_area_px``
-      but no more than 30% of the frame (a larger change is a scroll or a
-      redraw);
+    - the frame changed, and the changed region is at least ``min_area_px``;
+    - the change as a whole is not a scroll, a redraw or a list. These checks
+      look at every changed pixel, not only the chosen region: at most 30% of
+      the frame changed, at most two OCR lines contain changed pixels, there
+      is one changed cluster of at least ``min_area_px`` and at most three
+      changed clusters in all. So the confirmation must be the only real
+      change on the frame;
     - no draft-state phrase ("Unsigned", "Not submitted", "Unsaved changes",
       ...) appears anywhere on the current frame;
     - the changed region has no question mark, no modal, future or
@@ -1301,8 +1442,8 @@ def make_pixel_commit_observer(
       variants such as the fullwidth "？" count as question marks;
     - the changed region reads like a fresh confirmation, not a history row:
       at most two text lines, and no date, time, month, weekday,
-      relative-day word ("yesterday", "recently", "ago", ...) or
-      "by <name>";
+      relative-day word ("yesterday", "recently", "ago", ...), person's
+      title ("Dr", "RN", ...) or "by <name>";
     - a confirmation phrase appears in the changed region as whole words, with
       no negation in the two words before it and not followed by "draft";
     - that phrase is absent from the draft frame's OCR, so text that was
@@ -1382,11 +1523,19 @@ def make_pixel_commit_observer(
             current_png,
             min_area_px=min_area_px,
         )
-        if popup_box is None or _region_is_too_large(current_png, popup_box):
+        if popup_box is None:
+            return waiting
+        change = _frame_change(item.draft_frame_png, current_png)
+        if change is None:
             return waiting
 
-        frame_tokens = _tokens(_run_ocr(current_png))
+        frame_entries = _run_ocr(current_png)
+        frame_tokens = _tokens(frame_entries)
         if any(_contains_phrase(frame_tokens, phrase) for phrase in draft_tokens):
+            return waiting
+        if _change_reads_as_scroll_or_list(
+            change, popup_box, frame_entries, min_area_px
+        ):
             return waiting
 
         region_entries = _run_ocr(current_png, popup_box)
