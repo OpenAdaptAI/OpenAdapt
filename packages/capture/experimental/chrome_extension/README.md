@@ -1,5 +1,11 @@
 # OpenAdapt Capture Chrome extension prototype
 
+> **Warning: unauthenticated prototype.** The extension streams DOM events and
+> visible page HTML, including what you type, to `ws://localhost:8765` with no
+> token or origin check. Any local process that binds that port receives it.
+> It is not in any published package. Load it only in a throwaway browser
+> profile with synthetic data.
+
 This directory is a development prototype. It is not the supported OpenAdapt
 browser recorder or a governed replay path.
 
