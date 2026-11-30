@@ -71,3 +71,37 @@ def test_python_runner_bind_is_parse_only() -> None:
     assert '"allow"' in authoring
     assert "win_agent" in authoring
     assert "from openadapt_flow.backends.win_agent" not in authoring
+
+
+def test_a_connect_link_only_stages_and_allow_is_not_reachable_from_a_link() -> None:
+    pairing = (ROOT / "src-tauri/src/pairing.rs").read_text()
+    dispatch = (ROOT / "openadapt_desktop/dispatch.py").read_text()
+    # The deep link reaches only the staging verb; Allow comes from the window.
+    assert '"pairing_allow"' not in pairing.split("#[cfg(test)]", 1)[0]
+    assert '"pairing_allow": self.pairing_allow' in dispatch
+    stage = dispatch.split("    def connect_uri(", 1)[1].split("\n    def ", 1)[0]
+    assert "import connect_uri" not in stage
+    for redeem in ("claim_pairing", "httpx", "_persist_config_key"):
+        assert redeem not in stage
+    assert "hosted_host =" not in stage
+
+
+def test_the_window_gets_no_shell_permission() -> None:
+    # Rust starts the engine sidecar (sidecar.rs); the webview never runs it.
+    for path in (ROOT / "src-tauri/capabilities").glob("*.json"):
+        permissions = json.loads(path.read_text())["permissions"]
+        identifiers = {
+            item if isinstance(item, str) else item["identifier"] for item in permissions
+        }
+        assert not {i for i in identifiers if i.startswith("shell:")}, path.name
+    package = json.loads((ROOT / "package.json").read_text())
+    assert "@tauri-apps/plugin-shell" not in package.get("dependencies", {})
+    frontend = [
+        path
+        for path in (ROOT / "src").rglob("*")
+        if path.suffix in {".ts", ".tsx"} and path.is_file()
+    ]
+    for path in frontend:
+        text = path.read_text(encoding="utf-8")
+        assert "plugin-shell" not in text, path
+        assert "plugin:shell" not in text, path

@@ -1,0 +1,84 @@
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+
+// A connect link opened at launch is staged before the window listens, so the
+// window asks the engine on mount. Nothing is redeemed until Allow, and Allow
+// carries the request id the dialog showed.
+
+vi.mock("./lib/engine", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./lib/engine")>();
+  return {
+    ...actual,
+    engineTry: vi.fn(),
+    engineInvoke: vi.fn(async () => ({})),
+    onEngineEvent: vi.fn(() => Promise.resolve(() => {})),
+    sidecarRunning: vi.fn(async () => true),
+  };
+});
+
+vi.mock("./screens/Welcome", () => ({
+  Welcome: () => <div>Welcome screen</div>,
+}));
+
+import App from "./App";
+import { CMD, engineInvoke, engineTry } from "./lib/engine";
+
+afterEach(() => {
+  cleanup();
+  vi.clearAllMocks();
+});
+
+function engineWithPendingLink() {
+  vi.mocked(engineTry).mockImplementation(async (command, _params, fallback) => {
+    if (command === CMD.GET_AUTH_STATUS) return { authenticated: true };
+    if (command === CMD.GET_WORKFLOWS) return [];
+    if (command === CMD.GET_FIRST_WORKFLOW_STATE) return { ok: true, state: null };
+    if (command === CMD.GET_NEEDS_ATTENTION) {
+      return { count: 0, open_halts: 0, failed_runs: 0 };
+    }
+    if (command === CMD.GET_SYNC_STATE) return { state: "synced", queued: 0 };
+    if (command === CMD.PAIRING_STATUS) {
+      return {
+        status: "pending_confirm",
+        request_id: "req-42",
+        host: "https://app.openadapt.ai",
+        workspace: null,
+        account: null,
+        already_paired: true,
+        current_host: "https://app.openadapt.ai",
+      };
+    }
+    return fallback ?? null;
+  });
+}
+
+function sent(command: string): boolean {
+  return [
+    ...vi.mocked(engineTry).mock.calls,
+    ...vi.mocked(engineInvoke).mock.calls,
+  ].some(([name]) => name === command);
+}
+
+it("asks before connecting and says it replaces the current pairing", async () => {
+  engineWithPendingLink();
+  render(<App />);
+  const dialog = await screen.findByRole("alertdialog");
+  expect(dialog.textContent).toContain("app.openadapt.ai");
+  expect(dialog.textContent).toContain("Allowing replaces that connection.");
+  expect(sent(CMD.PAIRING_ALLOW)).toBe(false);
+
+  fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+  await waitFor(() =>
+    expect(engineInvoke).toHaveBeenCalledWith(CMD.PAIRING_ALLOW, { request_id: "req-42" }),
+  );
+});
+
+it("Not now redeems nothing", async () => {
+  engineWithPendingLink();
+  render(<App />);
+  await screen.findByRole("alertdialog");
+  fireEvent.click(screen.getByRole("button", { name: "Not now" }));
+  await waitFor(() => expect(sent(CMD.PAIRING_DENY)).toBe(true));
+  expect(sent(CMD.PAIRING_ALLOW)).toBe(false);
+  expect(screen.queryByRole("alertdialog")).toBeNull();
+});

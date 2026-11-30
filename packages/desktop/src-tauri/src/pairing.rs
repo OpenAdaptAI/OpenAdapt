@@ -9,6 +9,13 @@
 //!
 //! Connect is not widened to accept runner fields, and runner is not widened
 //! to accept connect fields.
+//!
+//! `connect_uri` only stages the request in the engine. Anyone can mint a
+//! pairing code and wrap it in a link, so nothing is redeemed, and no
+//! credential or Cloud host changes, until the person clicks Allow in the
+//! window (`pairing_allow`, which the window sends with the request id it
+//! showed). The engine also enforces the host allowlist: production always,
+//! this computer only behind the developer setting.
 
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -88,40 +95,35 @@ fn route_urls(
         }
     };
 
-    // Keep only a non-secret in-memory fingerprint. Initial delivery and the
-    // single-instance event can otherwise race and consume the one-use code
-    // twice.
-    let fingerprint = fingerprint(&action.uri);
-    {
-        let mut handled = state.handled.lock().unwrap();
-        if handled.contains(&fingerprint) {
-            return;
-        }
-        if handled.len() >= MAX_RECENT_LINKS {
-            handled.clear();
-        }
-        handled.insert(fingerprint);
+    // Runner links claim at once, so keep a non-secret in-memory fingerprint:
+    // initial delivery and the single-instance event can otherwise race and
+    // consume the one-use bind token twice. Connect links redeem nothing here
+    // (the engine keeps one staged request and folds a repeat into it), so a
+    // link the person dismissed with "Not now" can be opened again.
+    if action.command == "claim_runner_uri" && !first_delivery(&state, &action.uri) {
+        return;
     }
 
     let event = status_event(action.command);
-    let connecting = if action.command == "claim_runner_uri" {
-        "claiming"
-    } else {
-        "connecting"
-    };
-    emit_state(&app, event, connecting, None);
+    if action.command == "claim_runner_uri" {
+        emit_state(&app, event, "claiming", None);
+    }
     tauri::async_runtime::spawn(async move {
         let result = engine
             .send_command(action.command, json!({ "uri": action.uri }))
             .await;
         match result {
             Ok(data) => {
-                let connected = if action.command == "claim_runner_uri" {
-                    "bound"
+                let payload = if action.command == "claim_runner_uri" {
+                    json!({ "status": "bound", "data": data })
                 } else {
-                    "connected"
+                    // The engine's own answer: a request waiting for Allow.
+                    // Never "connected": nothing has been redeemed yet. Bring
+                    // the window forward so the person sees the question.
+                    crate::window::show_main(&app);
+                    data
                 };
-                let _ = app.emit(event, json!({ "status": connected, "data": data }));
+                let _ = app.emit(event, payload);
             }
             Err(error) => {
                 eprintln!("[pairing] connection failed: {error}");
@@ -129,6 +131,19 @@ fn route_urls(
             }
         }
     });
+}
+
+fn first_delivery(state: &PairingLinkState, uri: &str) -> bool {
+    let fingerprint = fingerprint(uri);
+    let mut handled = state.handled.lock().unwrap();
+    if handled.contains(&fingerprint) {
+        return false;
+    }
+    if handled.len() >= MAX_RECENT_LINKS {
+        handled.clear();
+    }
+    handled.insert(fingerprint);
+    true
 }
 
 fn status_event(command: &str) -> &'static str {
@@ -448,6 +463,26 @@ mod tests {
         assert!(validate_destination("https://app.openadapt.ai.evil.example", None).is_err());
         assert!(validate_destination("https://example.com", Some("local")).is_err());
         assert!(validate_destination("http://app.openadapt.ai", None).is_err());
+    }
+
+    #[test]
+    fn runner_links_are_claimed_once() {
+        let state = PairingLinkState::default();
+        let runner = runner_uri();
+        assert!(first_delivery(&state, &runner));
+        assert!(!first_delivery(&state, &runner));
+    }
+
+    #[test]
+    fn connect_links_go_to_the_staging_action_only() {
+        // `connect_uri` stages; the redeem verb is never reachable from a link.
+        let url = parse(&format!(
+            "openadapt://connect?pairing={SECRET}&host=https%3A%2F%2Fapp.openadapt.ai"
+        ));
+        let action = action_for_url(&url).unwrap();
+        assert_eq!(action.command, "connect_uri");
+        assert_ne!(action.command, "pairing_allow");
+        assert_eq!(status_event(action.command), "engine://pairing_state");
     }
 
     #[test]

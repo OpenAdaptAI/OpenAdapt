@@ -16,6 +16,11 @@ from openadapt_desktop.dispatch import EngineDispatcher, EngineServices
 from openadapt_desktop.flow_bridge import FlowBridge
 from openadapt_desktop.macos_permissions import control_permission_guidance
 
+_PAIRING_SECRET = "oap_" + "A" * 43
+_CONNECT_URI = (
+    "openadapt://connect?pairing=" + _PAIRING_SECRET + "&host=https%3A%2F%2Fapp.openadapt.ai"
+)
+
 
 def _precise_report(
     outcome: str,
@@ -2464,58 +2469,198 @@ class TestAuthCommands:
             "host": "https://customer.example",
         }
 
-    def test_connect_uri_forwards_one_exact_string_and_emits_safe_state(
+    def test_connect_link_without_allow_redeems_nothing(
+        self, deps, fake_keyring, monkeypatch, tmp_path
+    ) -> None:
+        """A link alone never reaches Cloud, the keychain or the config."""
+        import httpx
+
+        disp, _db, events = deps
+        toml_path = tmp_path / "config.toml"
+        monkeypatch.setenv("OPENADAPT_CONFIG_TOML", str(toml_path))
+        disp.config.hosted_host = "https://app.openadapt.ai"
+
+        def _no_network(*_args, **_kwargs):
+            raise AssertionError("a connect link must not reach Cloud before Allow")
+
+        claims: list[tuple] = []
+        monkeypatch.setattr(httpx, "post", _no_network)
+        monkeypatch.setattr(httpx, "get", _no_network)
+        monkeypatch.setattr(
+            "openadapt_desktop.auth.pairing.claim_pairing",
+            lambda *args, **kwargs: claims.append((args, kwargs)),
+        )
+        keychain_before = dict(fake_keyring._store)
+
+        prompt = disp.dispatch("connect_uri", {"uri": _CONNECT_URI})
+
+        assert prompt["status"] == "pending_confirm"
+        assert prompt["host"] == "https://app.openadapt.ai"
+        assert prompt["already_paired"] is False
+        assert claims == []
+        assert fake_keyring._store == keychain_before
+        assert not toml_path.exists()
+        assert disp.config.hosted_host == "https://app.openadapt.ai"
+        assert ("pairing_state", prompt) in events
+        # The one-use code never leaves the engine.
+        assert _PAIRING_SECRET not in json.dumps(prompt)
+        assert all(_PAIRING_SECRET not in json.dumps(data) for _e, data in events)
+
+        assert disp.dispatch("pairing_deny", {}) == {"status": "declined"}
+        assert disp.dispatch("pairing_status", {}) == {"status": "idle"}
+        with pytest.raises(RuntimeError, match="isn't waiting"):
+            disp.dispatch("pairing_allow", {"request_id": prompt["request_id"]})
+        assert claims == []
+        assert fake_keyring._store == keychain_before
+
+    def test_allow_redeems_exactly_the_request_the_window_showed(
         self, deps, monkeypatch, tmp_path
     ) -> None:
         disp, _db, events = deps
-        uri = "openadapt://connect?pairing=oap_" + "A" * 43 + "&host=https%3A%2F%2Fapp.openadapt.ai"
-        received: list[str] = []
         monkeypatch.setenv("OPENADAPT_CONFIG_TOML", str(tmp_path / "config.toml"))
+        claims: list[tuple] = []
 
-        def _connect(exact_uri: str) -> dict:
-            received.append(exact_uri)
-            return {
-                "authenticated": True,
-                "host": "https://app.openadapt.ai",
-                "paired": True,
-            }
+        def _claim(host, secret, code_verifier=None, destination_kind=None):
+            claims.append((host, secret, destination_kind))
+            return {"authenticated": True, "host": host, "paired": True}
 
-        monkeypatch.setattr("openadapt_desktop.auth.pairing.connect_uri", _connect)
-        result = disp.dispatch("connect_uri", {"uri": uri})
+        monkeypatch.setattr("openadapt_desktop.auth.pairing.claim_pairing", _claim)
+        prompt = disp.dispatch("connect_uri", {"uri": _CONNECT_URI})
+        assert disp.dispatch("pairing_status", {}) == prompt
+
+        with pytest.raises(RuntimeError, match="different connect link"):
+            disp.dispatch("pairing_allow", {"request_id": "not-the-shown-one"})
+        with pytest.raises(RuntimeError, match="different connect link"):
+            disp.dispatch("pairing_allow", {})
+        assert claims == []
+
+        result = disp.dispatch("pairing_allow", {"request_id": prompt["request_id"]})
+
         assert result["paired"] is True
-        assert received == [uri]
+        assert claims == [("https://app.openadapt.ai", _PAIRING_SECRET, None)]
+        assert disp.config.hosted_host == "https://app.openadapt.ai"
         assert (
             "pairing_state",
-            {
-                "status": "connected",
-                "host": "https://app.openadapt.ai",
-            },
+            {"status": "connected", "host": "https://app.openadapt.ai"},
         ) in events
+        # One use: a second Allow can't spend the code again.
+        with pytest.raises(RuntimeError, match="isn't waiting"):
+            disp.dispatch("pairing_allow", {"request_id": prompt["request_id"]})
+        assert len(claims) == 1
 
-    def test_connect_uri_returns_the_canonical_authenticated_host(
-        self, deps, monkeypatch, tmp_path
+    def test_a_repeat_delivery_keeps_the_shown_request_and_a_new_link_replaces_it(
+        self, deps
     ) -> None:
         disp, _db, _events = deps
-        monkeypatch.setenv("OPENADAPT_CONFIG_TOML", str(tmp_path / "config.toml"))
+        first = disp.dispatch("connect_uri", {"uri": _CONNECT_URI})
+        again = disp.dispatch("connect_uri", {"uri": _CONNECT_URI})
+        assert again["request_id"] == first["request_id"]
+
+        other = _CONNECT_URI.replace(_PAIRING_SECRET, "oap_" + "B" * 43)
+        replaced = disp.dispatch("connect_uri", {"uri": other})
+        assert replaced["request_id"] != first["request_id"]
+        with pytest.raises(RuntimeError, match="different connect link"):
+            disp.dispatch("pairing_allow", {"request_id": first["request_id"]})
+
+    def test_prompt_warns_when_it_would_replace_the_current_pairing(
+        self, deps, fake_keyring
+    ) -> None:
+        from openadapt_desktop.auth.provider import Credential
+        from openadapt_desktop.auth.store import store_credential
+
+        disp, _db, _events = deps
+        credential: Credential = {
+            "kind": "ingest_token",
+            "token": "oai_ingest_current",
+            "refresh_token": None,
+            "org_id": None,
+            "host": "https://app.openadapt.ai",
+            "expires_at": None,
+        }
+        store_credential(credential)
+
+        prompt = disp.dispatch("connect_uri", {"uri": _CONNECT_URI})
+
+        # Same host can still be a different workspace, so warn every time.
+        assert prompt["already_paired"] is True
+        assert prompt["current_host"] == "https://app.openadapt.ai"
+        assert prompt["workspace"] is None
+        assert prompt["account"] is None
+
+    def test_prompt_warns_when_the_keychain_cannot_be_read(self, deps, monkeypatch) -> None:
+        disp, _db, _events = deps
+
+        def _locked():
+            raise RuntimeError("keychain locked")
+
+        monkeypatch.setattr("openadapt_desktop.auth.store.active_credential", _locked)
+        prompt = disp.dispatch("connect_uri", {"uri": _CONNECT_URI})
+        assert prompt["already_paired"] is True
+
+    def test_expired_request_cannot_be_allowed(self, deps, monkeypatch) -> None:
+        import openadapt_desktop.dispatch as dispatch_module
+
+        disp, _db, _events = deps
+        claims: list[tuple] = []
         monkeypatch.setattr(
-            "openadapt_desktop.auth.pairing.connect_uri",
-            lambda _uri: {
-                "authenticated": True,
-                "host": "HTTPS://Customer.Example:443/pairing",
-                "paired": True,
-            },
+            "openadapt_desktop.auth.pairing.claim_pairing",
+            lambda *args, **kwargs: claims.append(args),
         )
+        prompt = disp.dispatch("connect_uri", {"uri": _CONNECT_URI})
+        now = dispatch_module.time.monotonic()
+        monkeypatch.setattr(
+            dispatch_module.time,
+            "monotonic",
+            lambda: now + dispatch_module.PAIRING_CONFIRM_TTL_S + 1,
+        )
+        assert disp.dispatch("pairing_status", {}) == {"status": "idle"}
+        with pytest.raises(RuntimeError, match="isn't waiting"):
+            disp.dispatch("pairing_allow", {"request_id": prompt["request_id"]})
+        assert claims == []
 
-        result = disp.dispatch("connect_uri", {"uri": "openadapt://connect"})
+    def test_local_cloud_links_need_the_developer_setting(self, deps) -> None:
+        disp, _db, events = deps
+        local = (
+            "openadapt://connect?pairing="
+            + _PAIRING_SECRET
+            + "&host=http%3A%2F%2Flocalhost%3A3000&destination_kind=local"
+        )
+        disp.config.allow_local_pairing = False
+        with pytest.raises(RuntimeError, match="allow_local_pairing"):
+            disp.dispatch("connect_uri", {"uri": local})
+        assert disp.dispatch("pairing_status", {}) == {"status": "idle"}
+        assert events[-1][1]["status"] == "error"
 
-        assert result["host"] == "https://customer.example"
-        assert disp.config.hosted_host == "https://customer.example"
+        disp.config.allow_local_pairing = True
+        prompt = disp.dispatch("connect_uri", {"uri": local})
+        assert prompt["host"] == "http://localhost:3000"
+
+    def test_connect_links_outside_the_allowlist_are_refused(self, deps) -> None:
+        disp, _db, _events = deps
+        disp.config.allow_local_pairing = True
+        for host in (
+            "https%3A%2F%2Fcustomer.example",
+            "https%3A%2F%2Fapp.openadapt.ai.evil.example",
+            "http%3A%2F%2Fapp.openadapt.ai",
+        ):
+            uri = f"openadapt://connect?pairing={_PAIRING_SECRET}&host={host}"
+            with pytest.raises(RuntimeError):
+                disp.dispatch("connect_uri", {"uri": uri})
+        assert disp.dispatch("pairing_status", {}) == {"status": "idle"}
 
     def test_connect_uri_requires_a_single_string_parameter(self, deps) -> None:
         disp, _db, _events = deps
         for params in ({}, {"uri": ["openadapt://connect"]}, {"argv": ["--uri", "x"]}):
             with pytest.raises(ValueError, match="uri is required"):
                 disp.dispatch("connect_uri", params)
+
+    def test_pairing_allow_is_served_on_the_window_wire_only(self) -> None:
+        from openadapt_desktop import socket_server
+
+        for name in ("pairing_allow", "pairing_deny", "connect_uri"):
+            assert name not in socket_server._TRAY_COMMANDS
+            assert name not in socket_server._LOCAL_AGENT_COMMANDS
+            assert name not in socket_server._SETUP_AGENT_COMMANDS
 
 
 class TestConfigCommands:

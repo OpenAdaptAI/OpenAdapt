@@ -34,6 +34,7 @@ _HOSTED_KEY_MAP = {
     "phi_mode": "phi_mode",
     "poll_interval_s": "poll_interval_s",
     "runner_enabled": "runner_enabled",
+    "allow_local_pairing": "allow_local_pairing",
 }
 
 
@@ -198,6 +199,16 @@ class EngineConfig(BaseSettings):
     poll_interval_s: int = Field(
         default=60,
         description="Seconds between needs-attention count polls (never < 30).",
+    )
+    allow_local_pairing: bool = Field(
+        default=False,
+        description=(
+            "Developer setting: accept openadapt://connect links that name a "
+            "Cloud server on this computer (localhost). Off by default, so a "
+            "connect link can only name app.openadapt.ai. Set it with "
+            "OPENADAPT_ALLOW_LOCAL_PAIRING or allow_local_pairing in the "
+            "[hosted] table of config.toml; a link or the window can't turn it on."
+        ),
     )
     runner_enabled: bool = Field(
         default=False,

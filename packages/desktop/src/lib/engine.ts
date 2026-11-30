@@ -102,6 +102,10 @@ export const CMD = {
   LOGOUT: "logout",
   GET_AUTH_STATUS: "get_auth_status",
   CLAIM_RUNNER_URI: "claim_runner_uri",
+  // An openadapt://connect link only stages a request; Allow redeems it.
+  PAIRING_STATUS: "pairing_status",
+  PAIRING_ALLOW: "pairing_allow",
+  PAIRING_DENY: "pairing_deny",
   AUTHORING_ALLOW: "authoring_allow",
   AUTHORING_DENY: "authoring_deny",
   AUTHORING_STATUS: "authoring_status",
