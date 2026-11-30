@@ -41,6 +41,10 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Literal, Mapping, Optional
 
+from openadapt_flow.runtime.effects.readback_values import (
+    compare_value,
+    normalize_value,
+)
 from openadapt_flow.runtime.identity import normalize_structured
 from openadapt_flow.verify_run import (
     VerifyConfig,
@@ -184,6 +188,240 @@ def load_task(path: str | Path) -> GuardTask:
     return task
 
 
+#: Punctuation that joins the characters on its two sides into one token:
+#: ``Smith-Jones``, ``1,250``, ``250.00``, ``a/b``, ``jane@x``, ``O'Neil``.
+#: A colon joins only two digits (``10:30``), so ``MRN:P1`` still reads.
+_JOINERS = frozenset("-‐‑–,./\\'’@&+_")
+#: Minus signs as people type them: hyphen-minus, minus, hyphen, non-breaking
+#: hyphen, figure dash, en dash, em dash, and the small and full-width
+#: hyphen-minus.
+_MINUS = "-\u2212\u2010\u2011\u2012\u2013\u2014\ufe63\uff0d"
+#: The same, escaped for a regex character class.
+_MINUS_CLASS = re.escape(_MINUS)
+#: A currency sign, a sign or a decimal point right before a number is part
+#: of that number: ``250`` is not in ``$250``, ``-250``, ``\u2013250`` or
+#: ``.250``.
+_NUMBER_LEAD = frozenset("$€£¥+±.(" + _MINUS)
+#: One number as written: currency, sign or parentheses, grouping (commas, or
+#: spaces between groups of three: ``250 000``), decimals.
+_NUMBER_TOKEN = re.compile(
+    r"(?:[$€£¥]|usd|cad|eur|gbp)?[^\S\n]?\(?[+" + _MINUS_CLASS + r"]?"
+    r"(?:\d{1,3}(?: \d{3}(?!\d))+(?:,\d+)?|\d(?:[\d,]*\d)?)(?:\.\d+)?\)?"
+    r"(?:[^\S\n]?(?:usd|cad|eur|gbp)(?!\w))?"
+)
+#: A token that is only a number (``250``, ``$1,250.00``, ``-12``).
+_PLAIN_NUMBER = re.compile(r"[$€£¥(+" + _MINUS_CLASS + r"]?\d[\d,.]*")
+#: After a label: an explicit separator on the same line ...
+_LABEL_SEPARATOR = re.compile(r"[^\S\n]*[:=#][^\S\n]*")
+#: ... or only whitespace.
+_LABEL_SPACE = re.compile(r"\s+")
+#: A generational suffix: ``John Smith, Jr.`` is not ``John Smith``.
+_NAME_SUFFIX = r"[^\S\n]*(?:jr|sr|ii|iii|iv|v|vi)\b"
+#: What may follow a labelled text value on its line: the line's end, a
+#: separator, or the next one-word label (``Name: Jane Sample DOB: ...``).
+#: Anything else (``Name: John Smith Jones``, ``Name: John Smith, Jr.``)
+#: means the label shows a longer value.
+_VALUE_END = re.compile(
+    r"[^\S\n]*(?:\n|$|[|;\u2013\u2014]|,(?!" + _NAME_SUFFIX + r")"
+    r"|\((?!" + _NAME_SUFFIX + r")|-(?:\s|$)|[^\s:=#]+[^\S\n]*[:=#])"
+)
+
+
+def _whole_token(text: str, start: int, end: int) -> bool:
+    """Whether ``text[start:end]`` stands alone, not joined to a neighbour."""
+
+    before = text[start - 1] if start > 0 else ""
+    before2 = text[start - 2] if start > 1 else ""
+    after = text[end] if end < len(text) else ""
+    after2 = text[end + 1] if end + 1 < len(text) else ""
+    first, last = text[start], text[end - 1]
+    if before and (before.isalnum() or before == "_"):
+        return False
+    if after and (after.isalnum() or after == "_"):
+        return False
+    if before in _JOINERS and before2.isalnum():
+        return False
+    if after in _JOINERS and after2.isalnum():
+        return False
+    if before == ":" and before2.isdigit() and first.isdigit():
+        return False
+    if after == ":" and after2.isdigit() and last.isdigit():
+        return False
+    if first.isdigit() and before in _NUMBER_LEAD:
+        return False
+    # "250 000" and "1 250,00" are one number: a space between digit groups
+    # of three joins them like a comma does.
+    tokens = text[start:end].split()
+    if (
+        after == " "
+        and _PLAIN_NUMBER.fullmatch(tokens[-1])
+        and re.match(r" \d{3}(?!\d)", text[end:])
+    ):
+        return False
+    if (
+        before == " "
+        and before2.isdigit()
+        and re.match(r"\d{3}(?!\d)", tokens[0])
+        and _PLAIN_NUMBER.fullmatch(tokens[0])
+    ):
+        return False
+    # "250%" is a rate, not 250. "250." ending a sentence is still 250.
+    return not (last.isdigit() and after == "%")
+
+
+def _leading_zero(value: str) -> bool:
+    return re.match(r"^[+-]?0\d", value) is not None
+
+
+def _is_number(value: str) -> bool:
+    return normalize_value(value, "currency") is not None and not _leading_zero(value)
+
+
+def _is_date(value: str) -> bool:
+    return compare_value(value, value, kind="date", source="structure") != "mismatch"
+
+
+def _code_shape(value: str) -> Optional[re.Pattern[str]]:
+    """For a code that mixes letters and digits (``MRN-104``, ``p1``,
+    ``AC1042``, ``MRN 104``), a pattern for other codes of its shape: the
+    same letters and punctuation, any digits. None for anything else,
+    dates included."""
+
+    if _is_date(value):
+        return None
+    if not (any(c.isalpha() for c in value) and any(c.isdigit() for c in value)):
+        return None
+    parts = re.split(r"(\d+|\s+)", value)
+    return re.compile(
+        "".join(
+            r"\d+" if p.isdigit() else r"\s+" if p.isspace() else re.escape(p)
+            for p in parts
+            if p
+        )
+    )
+
+
+def _occurrences(text: str, value: str) -> dict[int, int]:
+    """Where ``value`` starts in ``text`` as whole tokens, and where it ends.
+
+    Both are casefolded. A value that is a number also matches the same
+    number written another way (``1,250.00`` for ``1250``), compared by
+    :func:`compare_value`: sign, currency and grouping count, so ``250`` is
+    not ``-250``, ``(250)`` or ``$1,250.00``. A value with a leading zero
+    (``0012``) is an identifier and only matches as written.
+    """
+
+    pattern = r"\s+".join(re.escape(part) for part in value.split())
+    found = {
+        m.start(): m.start() + len(m.group(1))
+        for m in re.finditer(rf"(?=({pattern}))", text)
+        if _whole_token(text, m.start(), m.start() + len(m.group(1)))
+    }
+    if _is_number(value):
+        for m in _NUMBER_TOKEN.finditer(text):
+            token = m.group().strip()
+            begin = m.start() + (len(m.group()) - len(m.group().lstrip()))
+            if (
+                not _leading_zero(token.lstrip("$€£¥(").lstrip())
+                and _whole_token(text, begin, begin + len(token))
+                and compare_value(token, value, kind="currency", source="structure")
+                == "match"
+            ):
+                found.setdefault(begin, begin + len(token))
+    return found
+
+
+def _label_pattern(field_name: str) -> Optional[re.Pattern[str]]:
+    """The field's name as a screen label: ``patient_id`` reads ``Patient
+    ID``, ``patient-id`` or ``PatientID``; ``dateOfBirth`` reads ``Date of
+    birth``. No synonyms: a field is only bound by its own name."""
+
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", field_name)
+    words = [w.casefold() for w in re.split(r"[\s_\-.]+", spaced) if w]
+    if not words:
+        return None
+    joined = r"[\s_\-]*".join(re.escape(w) for w in words)
+    return re.compile(rf"(?<!\w){joined}(?!\w)")
+
+
+def _same_kind(candidate: str, value: str, shape: Optional[re.Pattern[str]]) -> bool:
+    """Whether ``candidate`` is plainly another value of ``value``'s kind
+    (another date, number or code of the same shape). Text is never judged
+    this way: a label followed by a word may be a column heading."""
+
+    if shape is not None:
+        return shape.fullmatch(candidate) is not None
+    if _is_date(value):
+        return _is_date(candidate)
+    if _is_number(value):
+        return normalize_value(candidate, "currency") is not None
+    return False
+
+
+def _bindings(
+    text: str,
+    label: re.Pattern[str],
+    value: str,
+    occurrences: Mapping[int, int],
+    shape: Optional[re.Pattern[str]],
+) -> set[str]:
+    """What the field's label shows on screen.
+
+    ``bound``: the label, an explicit separator and the expected value on
+    one line (``MRN: MRN-104``). Only this marks the open record's own value.
+    ``other``: the label shows a different value. A label followed only by
+    whitespace, or by its value on the next line, may show ``other`` but
+    never ``bound``: a search echo (``Results for MRN MRN-104``) or a column
+    heading reads the same way. It shows ``other`` only for a value of the
+    same kind (a date, number or code), never a word.
+    """
+
+    found: set[str] = set()
+    width = len(value.split())
+    is_text = shape is None and not _is_date(value) and not _is_number(value)
+    for m in label.finditer(text):
+        sep = _LABEL_SEPARATOR.match(text, m.end())
+        if sep is not None:
+            at = sep.end()
+            if at < len(text) and text[at] not in "\n|":
+                # "MRN: MRN-104": whatever is on the line is the bound value.
+                end = occurrences.get(at)
+                if end is None:
+                    found.add("other")
+                elif is_text and not _VALUE_END.match(text, end):
+                    found.add("other")  # "Name: John Smith Jones"
+                else:
+                    found.add("bound")
+                continue
+            if at >= len(text) or text[at] == "|":
+                continue  # "MRN: |": a blank field
+            # "DOB:" then a line break: the value is on the next line, or the
+            # field is blank (innerText leaves out a form input's value) and
+            # the next line is another label. Judge the next line like a
+            # label followed only by whitespace.
+            at = _LABEL_SPACE.match(text, at).end()  # type: ignore[union-attr]
+        else:
+            space = _LABEL_SPACE.match(text, m.end())
+            if space is None:
+                continue  # "MRN-104": the label is part of a token
+            at = space.end()
+        if at in occurrences:
+            continue
+        candidate = " ".join(text[at:].split()[:width]).strip(".,;:)")
+        if candidate and _same_kind(candidate, value, shape):
+            found.add("other")  # "DOB 1975-05-05" when 1980-01-01 is expected
+    return found
+
+
+def _conflicting_code(text: str, value: str, shape: re.Pattern[str]) -> bool:
+    """Whether another code of the value's shape stands alone on screen."""
+
+    return any(
+        m.group() != value and _whole_token(text, m.start(), m.end())
+        for m in shape.finditer(text)
+    )
+
+
 def check_identity(
     expected_record: Mapping[str, str], screen_text: Optional[str]
 ) -> tuple[Literal["verified", "mismatch", "unreadable"], list[str]]:
@@ -191,20 +429,75 @@ def check_identity(
 
     ``screen_text`` is the structured text of what is open (an accessibility
     tree, the DOM's text, or OCR), read by the agent's harness, not described
-    by the model. Each value must appear as a whole token run after
-    whitespace and case are normalized (:func:`normalize_structured`, no OCR
-    folding), so ``p1`` does not match ``p12`` and ``Jane Sample`` does not
-    match ``Jane Sampleton``. Returns the status and the names of the fields
-    that were not found. Values are never returned.
+    by the model. Case and runs of whitespace are ignored
+    (:func:`normalize_structured`, no OCR folding). Anything unsure is a
+    mismatch, never verified. For each field:
+
+    * The value must appear as whole tokens. A neighbouring letter or digit
+      ends the match, and so does punctuation that joins it to one
+      (``Smith-Jones``, ``1,250``, ``250.00``, ``MRN-104``): ``p1`` does not
+      match ``p12``, ``Jane Sample`` does not match ``Jane Sampleton`` or
+      ``Jane Sample-Jones``, and ``250`` does not match ``$1,250.00``.
+    * A number matches only the same number, sign and currency included
+      (:func:`readback_values.compare_value`): ``1250`` matches
+      ``$1,250.00`` but ``250`` does not match ``-250``, ``\u2013250`` (an en
+      dash as minus) or ``(250)``. A space between digit groups of three
+      joins them, so ``250`` does not match ``250 000`` (a no-break or narrow
+      no-break space counts too), and space-grouped amounts such as
+      ``1 250,00`` never match. A value with a leading zero (``0012``)
+      matches only as written.
+    * The field's name is its label (``patient_id`` reads ``Patient ID:``).
+      A label that shows another value is a mismatch, wherever else the
+      expected value appears. With an explicit separator (``MRN: MRN-104``,
+      ``MRN = ...``, ``MRN # ...``), whatever follows on the line is the
+      shown value; for a name or other text it must end where the expected
+      value ends (the line's end, a separator, or the next ``Label:``), so
+      ``Name: John Smith Jones`` and ``Name: John Smith, Jr.`` refuse ``John
+      Smith``. A label followed only by whitespace, or by its separator and
+      a line break (``DOB:`` above ``1975-05-05``), shows another value only
+      when that value is of the same kind (another date, number or code),
+      never a word, which may be a column heading or the next label.
+    * A code that mixes letters and digits (``MRN-104``, ``p1``, ``MRN 104``)
+      is a mismatch when another code of its shape (``MRN-207``) also stands
+      on screen, as in a worklist row beside the open chart. Only the field's
+      label with an explicit separator and the expected code on the same
+      line (``MRN: MRN-104``) overrides this; a search echo (``Results for
+      MRN MRN-104``) or a column heading does not.
+
+    Limits: text is not bound to fields without a label, so in flattened
+    text ``John Smith`` still matches ``John Smith Jones``, and two plain
+    numbers or two names for one field are told apart only by their labels.
+    An explicit label on something other than the open record still wins:
+    ``Results for MRN: MRN-104`` above an open chart for ``MRN-207``
+    verifies ``MRN-104``. Any word followed by a colon ends a labelled
+    name (``Name: John Smith Jones: ...`` verifies ``John Smith``). A code
+    written with a hyphen and one written with a space (``MRN-207``,
+    ``MRN 104``) are different shapes. A credit or debit marker after a
+    number (``250 CR``) is not read as a sign.
+
+    Returns the status and the names of the fields that were not found.
+    Values are never returned.
     """
 
-    text = normalize_structured(screen_text or "")
-    if not text:
+    if not normalize_structured(screen_text or ""):
         return "unreadable", sorted(expected_record)
+    # Casefold without collapsing line breaks: a line ends a labelled value.
+    text = "\n".join(
+        " ".join(line.split()) for line in (screen_text or "").casefold().splitlines()
+    )
     missing = []
-    for name, value in expected_record.items():
-        needle = re.escape(normalize_structured(value))
-        if not re.search(rf"(?<!\w){needle}(?!\w)", text):
+    for name, raw in expected_record.items():
+        value = normalize_structured(raw)
+        occurrences = _occurrences(text, value)
+        if not occurrences:
+            missing.append(name)
+            continue
+        shape = _code_shape(value)
+        label = _label_pattern(name)
+        bound = _bindings(text, label, value, occurrences, shape) if label else set()
+        if "other" in bound:
+            missing.append(name)
+        elif "bound" not in bound and shape and _conflicting_code(text, value, shape):
             missing.append(name)
     return ("mismatch" if missing else "verified"), sorted(missing)
 
