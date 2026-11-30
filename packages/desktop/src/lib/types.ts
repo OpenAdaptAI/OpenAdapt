@@ -4,7 +4,6 @@ import type { EdgeKind, NodeKind } from "@openadapt/program-graph";
 import type { PlainResultKey } from "./outcomes";
 
 export type DeploymentLane = "cloud" | "byoc";
-export type PhiMode = "off" | "on";
 export type TargetBackend =
   | "web"
   | "windows"

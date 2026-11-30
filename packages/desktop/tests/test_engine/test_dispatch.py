@@ -3050,7 +3050,6 @@ class TestConfigCommands:
             "host",
             "hosted_host",
             "deployment_lane",
-            "phi_mode",
             "poll_interval_s",
         }
         assert cfg["host"] == cfg["hosted_host"]
@@ -3068,6 +3067,15 @@ class TestConfigCommands:
         disp, _db, _e = deps
         r = disp.dispatch("set_config", {"key": "s3_secret_access_key", "value": "x"})
         assert r["ok"] is False
+
+    def test_set_config_rejects_retired_phi_mode(self, deps, monkeypatch, tmp_path) -> None:
+        # The PHI mode switch was saved but never read; it is no longer settable.
+        disp, _db, _e = deps
+        toml_path = tmp_path / "config.toml"
+        monkeypatch.setenv("OPENADAPT_CONFIG_TOML", str(toml_path))
+        r = disp.dispatch("set_config", {"key": "phi_mode", "value": "on"})
+        assert r["ok"] is False
+        assert not toml_path.exists()
 
     def test_set_config_canonicalizes_host_alias(self, deps, monkeypatch, tmp_path) -> None:
         disp, _db, _e = deps
