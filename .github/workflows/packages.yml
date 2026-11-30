@@ -359,8 +359,9 @@ jobs:
           cache-suffix: agent-py${{ matrix.python-version }}
       - name: Install the shim against the in-tree core
         # Agent's lock for its own tools, then Flow's for the core it tests.
+        # The a2a extra lets the A2A server and signed-card tests run.
         run: >-
-          python ../../scripts/ci/locked_install.py --lock 'packages/agent[dev]' --lock 'packages/flow[agent]'
+          python ../../scripts/ci/locked_install.py --lock 'packages/agent[dev]' --lock 'packages/flow[agent,a2a]'
           --editable packages/types --editable packages/flow --editable packages/agent
       - name: Confirm the in-tree Flow is the one installed
         run: |

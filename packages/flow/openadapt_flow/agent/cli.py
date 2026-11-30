@@ -661,6 +661,14 @@ def build_parser() -> argparse.ArgumentParser:
             "must carry. Required off loopback."
         ),
     )
+    p.add_argument(
+        "--a2a-tck-scenarios",
+        action="store_true",
+        help=(
+            "For running the official A2A TCK: answer its scripted tck-* "
+            "messages. Needs --mode sandbox and loopback."
+        ),
+    )
     p.set_defaults(func=_cmd_serve)
 
     repair = sub.add_parser(
@@ -863,11 +871,12 @@ def _cmd_serve(args: argparse.Namespace) -> int:
                 port=args.a2a_port,
                 public_url=args.a2a_public_url,
                 token=a2a_server.read_token(args.a2a_token_file),
+                tck_scenarios=args.a2a_tck_scenarios,
             )
         except (OSError, ValueError) as exc:
             print(f"serve: {exc}", file=sys.stderr)
             return 2
-    elif args.a2a_token_file or args.a2a_public_url:
+    elif args.a2a_token_file or args.a2a_public_url or args.a2a_tck_scenarios:
         print("serve: the --a2a-* flags need --a2a", file=sys.stderr)
         return 2
 
