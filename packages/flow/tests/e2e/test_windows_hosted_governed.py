@@ -557,9 +557,35 @@ def _windowless_checks(hwnd: int, limit: int = 8) -> list[Any]:
                 }
             except Exception as exc:  # noqa: BLE001
                 runtime_shape = {"error": type(exc).__name__}
+            value_read: dict[str, Any] = {}
+            try:
+                stage = "GetValuePattern"
+                pattern = control.GetValuePattern()
+                value_read["pattern"] = type(pattern).__name__
+                stage = "IsReadOnly"
+                read_only = pattern.IsReadOnly
+                value_read["read_only"] = (
+                    read_only
+                    if isinstance(read_only, bool)
+                    else type(read_only).__name__
+                )
+                stage = "Value"
+                value = pattern.Value
+                value_read["value"] = (
+                    {"length": len(value)}
+                    if isinstance(value, str)
+                    else type(value).__name__
+                )
+            except Exception as exc:  # noqa: BLE001
+                value_read["error"] = [stage, type(exc).__name__]
             rows.append(
                 {
                     "type": control.ControlTypeName,
+                    "value_read": value_read,
+                    "structural_identity": agent._form_windowless_path(
+                        control, window, hwnd, lambda: True, auto
+                    )
+                    is not None,
                     "runtime_shape": runtime_shape,
                     "pid_matches": control.ProcessId == pid,
                     "runtime_id": bool(agent._runtime_id(control)),
