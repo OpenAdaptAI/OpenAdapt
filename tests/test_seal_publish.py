@@ -1118,21 +1118,15 @@ def test_anything_but_yes_uploads_nothing(make_run, answer):
     assert transport.requests == [] and said[-1] == "Not published."
 
 
-def test_the_finale_offers_the_stopped_run_with_the_checked_one(tmp_path):
+def test_the_finale_offers_the_checked_runs_seal(tmp_path):
     from openadapt.quickstart.engine import SealFacts, SealPages
     from openadapt.quickstart.story import Outcome
     from openadapt.quickstart.view import publish_runs
 
     root = tmp_path / "openadapt-quickstart"
-    for name in ("run-1", "run-broken"):
-        (root / name).mkdir(parents=True)
-        (root / name / "seal.html").write_text("")
-    pages = SealPages(
-        verified=root / "run-1" / "seal.html", broken=root / "run-broken" / "seal.html"
-    )
+    (root / "run-1").mkdir(parents=True)
+    (root / "run-1" / "seal.html").write_text("")
+    pages = SealPages(verified=root / "run-1" / "seal.html")
     outcome = Outcome(root=root, seal=SealFacts("", 1), seal_pages=pages)
-    # The stopped run is offered only once it has its own Seal.
     assert publish_runs(outcome) == [root / "run-1"]
-    (root / "run-broken" / "seal.json").write_text("{}")
-    assert publish_runs(outcome) == [root / "run-1", root / "run-broken"]
     assert publish_runs(Outcome(root=root, seal=None, seal_pages=pages)) == []
