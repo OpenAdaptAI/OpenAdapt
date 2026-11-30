@@ -369,3 +369,134 @@ def test_cli_publish_pack_signs_a_pack_the_runner_trusts(tmp_path: Path, capsys:
     out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     pulled = pull_verified_pack(Path(out["out"]), pub_path.read_bytes())
     assert pulled.stage == "VERIFIED_AUTOPILOT"
+
+
+# ---- A heal never repairs and commits within the same autopilot run ----
+
+_OVERLAY = (
+    '<div id="glass" style="position:fixed;left:0;top:0;width:100vw;height:100vh;'
+    'z-index:9999;background:rgba(0,0,0,0.01);"></div>'
+)
+
+
+def _start_heal_portal(*, blocked: bool, drop_writes: bool) -> Tuple[ThreadingHTTPServer, str, List[str]]:
+    """A form whose Save posts to /submit. ``posts`` counts every POST."""
+    posts: List[str] = []
+    saved: List[str] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            html = f"""<!doctype html><html><body>
+              <label for="member_id">Member ID</label>
+              <input id="member_id" name="member_id" type="text" />
+              <button id="save_btn" type="button"
+                style="position:fixed;left:40px;top:80px;width:140px;height:40px;">Save</button>
+              {_OVERLAY if blocked else ""}
+              <div id="saved">{" ".join(saved)}</div>
+              <script>
+                document.getElementById('save_btn').addEventListener('click', async () => {{
+                  const val = document.getElementById('member_id').value;
+                  await fetch('/submit', {{method: 'POST', headers: {{'Content-Type': 'application/json'}},
+                    body: JSON.stringify({{member_id: val}})}});
+                }});
+              </script></body></html>"""
+            body = html.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            data = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+            posts.append(str(data.get("member_id", "")))
+            if not drop_writes:
+                saved.append(f"member_id:{data.get('member_id', '')}")
+            body = b'{"status":"ok"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"http://127.0.0.1:{int(server.server_address[1])}", posts
+
+
+def _resubmitting_coder(calls: List[str]) -> Any:
+    def _coder(twin_html: str, var_keys: List[str], safe_err: str) -> str:
+        calls.append(safe_err)
+        return (
+            "def repair(ui, vars):\n"
+            '    ui.fill(0, vars["$member_id"])\n'
+            "    ui.click(1)\n"
+        )
+
+    return _coder
+
+
+def test_autopilot_heal_on_blocked_commit_control_never_clicks_commit(tmp_path: Path) -> None:
+    priv_pem, pub_pem = generate_ephemeral_ed25519_keypair()
+    server, base_url, posts = _start_heal_portal(blocked=True, drop_writes=False)
+    try:
+        signed = publish_signed_pack(
+            _pack(base_url, "VERIFIED_AUTOPILOT"), priv_pem, tmp_path / "registry"
+        )
+        calls: List[str] = []
+        res = run_portal_pack(
+            pack_path=signed,
+            dossier={"member_id": "MEM-2001"},
+            mode="autopilot",
+            url=base_url,
+            commit_selector="#save_btn",
+            trusted_pack_public_key=pub_pem,
+            coding_agent_fn=_resubmitting_coder(calls),
+            egress_ledger_path=tmp_path / "egress.jsonl",
+        )
+        assert res.outcome in ("ESCALATED", "READY_FOR_HUMAN_COMMIT")
+        assert res.reason.startswith("commit_control_blocked")
+        assert res.commit_detected is False
+        assert res.healed is False
+        assert posts == []
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_autopilot_refuted_readback_after_commit_never_resubmits(tmp_path: Path) -> None:
+    priv_pem, pub_pem = generate_ephemeral_ed25519_keypair()
+    receipt_priv, receipt_pub = generate_ephemeral_ed25519_keypair()
+    server, base_url, posts = _start_heal_portal(blocked=False, drop_writes=True)
+    try:
+        signed = publish_signed_pack(
+            _pack(base_url, "VERIFIED_AUTOPILOT"), priv_pem, tmp_path / "registry"
+        )
+        calls: List[str] = []
+        receipt_out = tmp_path / "receipt.json"
+        res = run_portal_pack(
+            pack_path=signed,
+            dossier={"member_id": "MEM-2002"},
+            mode="autopilot",
+            url=base_url,
+            commit_selector="#save_btn",
+            trusted_pack_public_key=pub_pem,
+            coding_agent_fn=_resubmitting_coder(calls),
+            egress_ledger_path=tmp_path / "egress.jsonl",
+            signing_key=receipt_priv,
+            receipt_out=receipt_out,
+        )
+        assert res.outcome == "ESCALATED"
+        assert res.reason == "readback_refuted_after_commit"
+        assert res.healed is False
+        assert posts == ["MEM-2002"]  # the one commit click; no second write
+        assert calls == []  # the heal agent is not even asked
+        receipt = json.loads(receipt_out.read_text(encoding="utf-8"))
+        assert "uncertain_write_reconcile" in receipt["payload"]["obligations"]
+    finally:
+        server.shutdown()
+        server.server_close()

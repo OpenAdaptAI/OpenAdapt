@@ -179,11 +179,11 @@ def test_run_portal_pack_step0_prepare_resume_closure_and_ed25519_receipt(tmp_pa
         server.server_close()
 
 
-def test_run_portal_pack_self_heal_fallback_egress_audit_and_no_self_promotion(tmp_path: Path) -> None:
-    """Warm staging failure -> Zero-PHI digital-twin self-heal -> LocalEgressGuard.
+def test_run_portal_pack_self_heal_is_proposed_in_twin_not_applied(tmp_path: Path) -> None:
+    """Warm staging failure -> Zero-PHI digital-twin repair proposal -> LocalEgressGuard.
 
-    The healed run must not publish or promote its own pack: its only read-back
-    is the values it wrote, so ``auto_publish_on_heal`` publishes nothing.
+    The run must not apply the unqualified repair on the live page, commit, or
+    publish or promote its own pack. It escalates with the proposal recorded.
     """
     drifted_html = """<!doctype html><html><body>
       <div role="dialog" style="display:block;width:520px;height:360px;">
@@ -255,9 +255,12 @@ def test_run_portal_pack_self_heal_fallback_egress_audit_and_no_self_promotion(t
             auto_publish_on_heal=True,
         )
 
-        assert res.outcome == "VERIFIED"
-        assert res.healed is True
-        assert res.readback_verified is True
+        assert res.outcome == "ESCALATED"
+        assert res.reason.endswith(";self_heal_proposed_not_applied")
+        assert res.heal_proposed is True
+        assert res.healed is False
+        assert res.commit_detected is False
+        assert res.readback_verified is False
         assert len(res.egress_ledger_entry_sha256) == 64
         assert res.published_pack_path is None
         assert not registry_dir.exists() or not any(registry_dir.iterdir())

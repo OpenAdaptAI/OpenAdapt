@@ -297,8 +297,11 @@ def test_runner_bijective_symbols_ood_halt_and_canvas_servo(tmp_path: Path) -> N
             egress_ledger_path=tmp_path / "intl_egress.jsonl",
             use_bijective_twin_symbols=True,
         )
-        assert heal_res.healed is True
-        assert heal_res.outcome == "VERIFIED"
+        # The repair is proposed in the twin only; autopilot never applies it live.
+        assert heal_res.healed is False
+        assert heal_res.heal_proposed is True
+        assert heal_res.outcome == "ESCALATED"
+        assert heal_res.commit_detected is False
         assert heal_res.egress_ledger_entry_sha256
         assert len(seen_html) == 1
 

@@ -35,8 +35,14 @@ before the commit control.
 
 Signing with `publish-pack` is the promotion step, so whoever holds the pack
 key approves autopilot. Keep that key apart from the receipt key (`--priv`),
-which the runner holds. A self-healed run never publishes or promotes its own
-pack.
+which the runner holds. A run never publishes or promotes its own pack.
+
+Autopilot never repairs and commits in the same run. If staging fails or the
+commit control is blocked, a coding agent may propose a repair inside the
+zero-PHI twin; the run escalates with the proposal recorded and clicks nothing.
+If read-back refutes persistence after the commit click, the run escalates with
+`readback_refuted_after_commit` and records an uncertain write for
+reconciliation. It never clicks or submits again.
 
 `NonDomKernelExecutor.execute(autonomy_stage=...)` can only lower a pack's
 stage, never raise it.
