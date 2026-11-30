@@ -30,7 +30,11 @@ the pause halts the item before the save").
   and equal, enters the digest as ``uia_only_unverified``; its pixels are
   never painted out, so OCR still reads them, and the read is never a
   complete value. Limit: a provider that truncates the value could hide a
-  suffix that changes while OCR sees nothing change either.
+  suffix that changes while OCR sees nothing change either. A control whose
+  provider gives no RuntimeId (WinForms grid cells and headers) is bound by
+  its structural path up to an ancestor that has one, and reads as
+  ``uia_only_structural``; a provider that swaps in another element with
+  the same type, bounds and index reads as the same control.
 
 Only a digest leaves this module. The digest stays in the run directory; it
 never enters the report or anything sent to Cloud.
@@ -45,6 +49,7 @@ import re
 from typing import Any, Optional, Sequence
 
 from openadapt_flow.approval_mode.window_fields import (
+    UIA_ONLY_STRUCTURAL,
     UIA_ONLY_UNVERIFIED,
     UNMASKED_KINDS,
     valid_form_field,
@@ -240,9 +245,14 @@ def window_fields_state(
         return None
     # A read that includes an unverified (windowless) value is its own kind,
     # so its digest never equals one from a read that proved every value.
+    # The weakest binding in the read names it: a structural-path value,
+    # then a RuntimeId-bound one, then a read that proved every value.
+    kinds = {row[0] for row in rows}
     kind = (
-        "window_fields_uia_only_unverified"
-        if any(row[0] == UIA_ONLY_UNVERIFIED for row in rows)
+        "window_fields_uia_only_structural"
+        if UIA_ONLY_STRUCTURAL in kinds
+        else "window_fields_uia_only_unverified"
+        if UIA_ONLY_UNVERIFIED in kinds
         else "window_fields"
     )
     return _digest(kind, {"window": list(window), "fields": rows, "words": words})

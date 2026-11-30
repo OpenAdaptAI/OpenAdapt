@@ -623,6 +623,7 @@ def _agent(monkeypatch, window, desktop=None):
     monkeypatch.setattr(native, "Win32TextReader", Reader)
     auto = types.SimpleNamespace(
         ControlFromHandle=lambda hwnd: controls.get(hwnd),
+        ControlsAreSame=lambda first, second: first is second,
         UIAutomationInitializerInThread=_Init,
     )
     monkeypatch.setitem(sys.modules, "uiautomation", auto)
@@ -1282,3 +1283,204 @@ def test_a_failed_handle_read_never_makes_a_control_windowless(monkeypatch):
         "bound_identity_unavailable",
         "native_identity_unavailable",
     }
+
+
+def _no_runtime(*controls):
+    """WinForms gives DataGridView rows, cells and headers no RuntimeId."""
+    for control in controls:
+        control.GetRuntimeId = lambda: ()
+
+
+def _structural_grid(cell):
+    row = _Control(
+        "CustomControl", bounds=(20, 140, 620, 180), selected=True, children=[cell]
+    )
+    row.NativeWindowHandle = 0
+    grid = _Control("TableControl", bounds=(20, 60, 630, 280), children=[row])
+    _no_runtime(row, cell)
+    return grid, row
+
+
+def test_a_grid_cell_without_a_runtime_id_binds_by_its_path_under_the_grid(
+    monkeypatch,
+):
+    window, headers, cells, title = _census_window()
+    grid = window._children[2]
+    _no_runtime(*headers, *cells, *grid._children)
+    perform = _agent(monkeypatch, window)
+    answer = perform("window-form-fields", {"hwnd": 7, "pid": 10})
+    assert answer["refusal"] is None
+    kinds = [(f["kind"], f["text"]) for f in answer["fields"]]
+    assert [text for kind, text in kinds if kind == "uia_only_structural"] == [
+        "first",
+        "last",
+        "dob",
+        "Neil",
+        "Sorenson",
+        "1984-03-12",
+    ]
+    # The title bar has a RuntimeId and keeps the RuntimeId binding.
+    assert ("uia_only_unverified", "Patient Notes - Benchmark Harness") in kinds
+    frame = io.BytesIO()
+    Image.new("RGB", SIZE, "white").save(frame, format="PNG")
+    state = window_fields_state(
+        SimpleNamespace(ocr=lambda _png: []),
+        frame.getvalue(),
+        {"bounds": (0, 0, 1024, 720), "fields": answer["fields"]},
+    )
+    assert state is not None and state[0] == "window_fields_uia_only_structural"
+
+
+def test_a_path_with_no_runtime_id_up_to_the_window_refuses(monkeypatch):
+    cell = _windowless("DataItemControl", "Neil", bounds=(20, 140, 220, 180))
+    grid, row = _structural_grid(cell)
+    _no_runtime(grid)
+    assert _refusal(monkeypatch, grid) == "bound_identity_unavailable"
+
+
+def test_bounds_that_change_between_the_two_reads_refuse(monkeypatch):
+    class Scrolls(_Control):
+        reads = 0
+
+        def GetValuePattern(self):
+            self.reads += 1
+            if self.reads == 2:
+                # The grid scrolled: the row moved between the two reads.
+                row.BoundingRectangle = _Rect(20, 180, 620, 220)
+            return SimpleNamespace(Value="Neil", IsReadOnly=True)
+
+    cell = Scrolls("DataItemControl", bounds=(20, 140, 220, 180), value="Neil")
+    cell.NativeWindowHandle = 0
+    grid, row = _structural_grid(cell)
+    assert _refusal(monkeypatch, grid) == "value_identity_changed"
+
+
+def test_two_structural_reads_that_disagree_refuse(monkeypatch):
+    class Flicker(_Control):
+        reads = 0
+
+        def GetValuePattern(self):
+            self.reads += 1
+            value = "Neil" if self.reads == 1 else "Neil Sorenson"
+            return SimpleNamespace(Value=value, IsReadOnly=True)
+
+    cell = Flicker("DataItemControl", bounds=(20, 140, 220, 180), value="Neil")
+    cell.NativeWindowHandle = 0
+    grid, _row = _structural_grid(cell)
+    assert _refusal(monkeypatch, grid) == "value_observation_changed"
+
+
+@pytest.mark.parametrize(
+    "password",
+    [True, _UNSUPPORTED_PROPERTY, None],
+    ids=["password", "status-unsupported", "status-missing"],
+)
+def test_a_structural_password_or_unknown_status_cell_refuses(monkeypatch, password):
+    class Unread(_Control):
+        def GetValuePattern(self):
+            raise AssertionError("no value read on a sensitive control")
+
+    cell = Unread(
+        "DataItemControl", bounds=(20, 140, 220, 180), value="x", password=password
+    )
+    cell.NativeWindowHandle = 0
+    cell.read_only = True
+    grid, _row = _structural_grid(cell)
+    assert _refusal(monkeypatch, grid) in {
+        "visibility_unknown",
+        "password_or_password_status_unavailable",
+    }
+
+
+def test_an_unreadable_runtime_id_never_falls_back_to_the_path(monkeypatch):
+    cell = _windowless("DataItemControl", "Neil", bounds=(20, 140, 220, 180))
+    grid, _row = _structural_grid(cell)
+
+    def unreadable():
+        raise OSError("provider failed")
+
+    cell.GetRuntimeId = unreadable
+    assert _refusal(monkeypatch, grid) == "value_identity_unavailable"
+
+
+def test_a_runtime_id_that_disappears_mid_read_refuses(monkeypatch):
+    # A control read with its RuntimeId keeps needing it: if the provider
+    # stops giving one between the reads, the read refuses.
+    class Loses(_Control):
+        reads = 0
+
+        def GetValuePattern(self):
+            self.reads += 1
+            if self.reads == 2:
+                self.GetRuntimeId = lambda: ()
+            return SimpleNamespace(Value="Neil", IsReadOnly=True)
+
+    cell = Loses("DataItemControl", bounds=(20, 140, 220, 180), value="Neil")
+    cell.NativeWindowHandle = 0
+    assert _refusal(monkeypatch, cell) in {
+        "value_identity_changed",
+        "windowless_identity_unavailable",
+    }
+
+
+def test_a_structural_value_is_never_a_proof_or_read_back(monkeypatch):
+    import openadapt_flow.backends.win_agent.native_value as native
+    from openadapt_flow.approval_mode.window_fields import (
+        valid_form_field,
+        valid_value_observation,
+    )
+
+    cell = _windowless("DataItemControl", "Neil", bounds=(20, 140, 220, 180))
+    cell.AutomationId = "cell"
+    grid, _row = _structural_grid(cell)
+    window = _window(grid)
+    perform = _agent(monkeypatch, window)
+    answer = perform("window-form-fields", {"hwnd": 7, "pid": 10})
+    field = next(f for f in answer["fields"] if f["kind"] == "uia_only_structural")
+    assert field["value_proof"] is None and field["value_identity"] is None
+    assert not valid_value_proof(field["text"], field["value_proof"])
+    assert not valid_value_observation(field["text"], field["value_proof"], None)
+    assert not valid_form_field({**field, "value_proof": _proof("Neil")})
+    observed = native.observe_uia_only_value(
+        cell, identity=lambda: "scope", structural=True
+    )
+    assert observed.value == "Neil" and not observed.complete and observed.proof is None
+    assert not native.observe_complete_value(cell, identity=lambda: "scope").complete
+    sys.modules["uiautomation"].GetRootControl = lambda: window
+    assert not perform("read", {"locator": {"automation_id": "cell"}}).get("complete")
+
+
+def test_the_three_window_read_kinds_never_compare_equal():
+    frame = io.BytesIO()
+    Image.new("RGB", SIZE, "white").save(frame, format="PNG")
+    no_words = SimpleNamespace(ocr=lambda _png: [])
+    base = {
+        "rect": [20, 140, 200, 40],
+        "text": "Neil",
+        "state": None,
+        "value_proof": None,
+        "value_identity": None,
+    }
+    states = [
+        window_fields_state(
+            no_words,
+            frame.getvalue(),
+            {"bounds": (0, 0, 1024, 720), "fields": [field]},
+        )
+        for field in (
+            {**base, "kind": "uia_only_structural"},
+            {**base, "kind": "uia_only_unverified"},
+            {
+                **base,
+                "kind": "edit",
+                "value_proof": _proof("Neil"),
+                "value_identity": "a" * 64,
+            },
+        )
+    ]
+    assert [state[0] for state in states] == [
+        "window_fields_uia_only_structural",
+        "window_fields_uia_only_unverified",
+        "window_fields",
+    ]
+    assert len({state[1] for state in states}) == 3

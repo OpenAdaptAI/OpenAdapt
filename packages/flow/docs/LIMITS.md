@@ -35,8 +35,15 @@ by its parent, such as a grid cell, a grid column header or the title bar,
 has no second source. Its UI Automation value is read twice and must match,
 and the screen text over it is still read. If the provider cuts that value
 short, a change in the hidden part that also leaves the visible text the same
-is not detected. This value is used only for that check: it is never a
-complete value, read-back evidence or the basis of a VERIFIED result. An
+is not detected. Some providers give such a control no RuntimeId at all
+(WinForms grid cells and column headers). That control is then bound by its
+path: each element up to an ancestor that has a RuntimeId, by type, position
+and index among its siblings, read again before and after each of the two
+reads. If a provider swaps in another element with the same type, position
+and index, the check reads it as the same control; a changed value still
+shows in the two reads or in the screen text. A scroll or resize between the
+reads stops the item. These values are used only for that check: they are
+never complete values, read-back evidence or the basis of a VERIFIED result. An
 editable control, a password field, a control whose password status is
 unknown, or one whose two reads differ still stops the item.
 

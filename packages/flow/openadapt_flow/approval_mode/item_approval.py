@@ -247,7 +247,8 @@ class ItemApprovalRequest(BaseModel):
     #: the platform's accessibility API with the rest of it read by OCR.
     #: ``window_fields_uia_only_unverified`` is that read when it includes a
     #: windowless control's unverified UIA value (never equal to a fully
-    #: proved read).
+    #: proved read); ``window_fields_uia_only_structural`` when one of those
+    #: values is bound by its structural path (no RuntimeId).
     #: ``api_request`` when the save is an API step: the digest is then the
     #: exact request, the record and the record check (``api_request``).
     form_state_kind: Literal[
@@ -255,6 +256,7 @@ class ItemApprovalRequest(BaseModel):
         "screen_text",
         "window_fields",
         "window_fields_uia_only_unverified",
+        "window_fields_uia_only_structural",
         "api_request",
     ]
     form_state_sha256: str = Field(pattern=PREFIXED_SHA256_PATTERN)

@@ -3013,6 +3013,116 @@ def _form_value_identity(
         return None
 
 
+def _raw_runtime(control: object) -> Optional[tuple[int, ...]]:
+    """The provider's RuntimeId exactly: a tuple (possibly empty), or None.
+
+    Unlike :func:`_runtime_id`, an unreadable or malformed answer is None,
+    never an empty RuntimeId, so a read failure cannot select the structural
+    path.
+    """
+    try:
+        method = getattr(control, "GetRuntimeId")
+        value = method()
+    except Exception:  # noqa: BLE001 - unreadable is not empty
+        return None
+    if not isinstance(value, (tuple, list)) or len(value) > 64:
+        return None
+    if any(type(item) is not int for item in value):
+        return None
+    return tuple(value)
+
+
+def _child_index(parent: object, node: object, auto: Any) -> Optional[int]:
+    """The one position of ``node`` among ``parent``'s children, or None."""
+    try:
+        same = auto.ControlsAreSame
+        children = list(parent.GetChildren())  # type: ignore[attr-defined]
+        matches = [i for i, child in enumerate(children) if same(child, node)]
+    except Exception:  # noqa: BLE001 - an unknown position is no path
+        return None
+    return matches[0] if len(matches) == 1 else None
+
+
+def _form_windowless_path(
+    control: object, window: object, hwnd: int, scope: Callable[[], bool], auto: Any
+) -> Optional[str]:
+    """Fresh structural path of a windowless control with no RuntimeId.
+
+    WinForms gives DataGridView cells and column headers an empty RuntimeId,
+    so they cannot be bound the way :func:`_form_windowless_identity` binds
+    a control. Each node from the control up to the bound window contributes
+    its RuntimeId when it has one, else its control type, bounds and its one
+    index among its parent's children. The path must reach an ancestor with
+    a real RuntimeId and end at the bound window (hwnd and process). The
+    caller re-reads it before and after each value read; any difference
+    (a scroll, a resize, a new row) refuses.
+
+    Limit: a provider that swaps in another element with the same type,
+    bounds and index reads as the same path. This binding serves only the
+    approval digest's change detection (``uia_only_structural``); it is
+    never used for actions, focus, read-back, edit baselines or VERIFIED.
+    """
+    try:
+        if not scope() or _control_value(window, "NativeWindowHandle", None) != hwnd:
+            return None
+        if not _native_value_api().has_no_native_window(control):
+            return None
+        pid = _control_value(window, "ProcessId", None)
+        root_id = _raw_runtime(window)
+        if not root_id or not isinstance(pid, int) or isinstance(pid, bool):
+            return None
+        if _raw_runtime(control) != ():
+            return None
+        path: list[Any] = []
+        anchored = False
+        node: Any = control
+        for _ in range(_MAX_UIA_DEPTH):
+            if _control_value(node, "ProcessId", None) != pid:
+                return None
+            runtime = _raw_runtime(node)
+            if runtime is None:
+                return None
+            if runtime == root_id:
+                path.append(["window", list(runtime)])
+                break
+            parent = node.GetParentControl()
+            if parent is None:
+                return None
+            if runtime:
+                anchored = anchored or node is not control
+                path.append(["runtime", list(runtime)])
+            else:
+                index = _child_index(parent, node, auto)
+                node_bounds = _bounds(node)
+                node_type = _control_value(node, "ControlTypeName", None)
+                if index is None or node_bounds is None or not node_type:
+                    return None
+                path.append(["path", node_type, node_bounds, index])
+            node = parent
+        else:
+            return None
+        if not anchored:
+            return None
+        bounds = _bounds(control)
+        if bounds is None or _control_value(control, "IsOffscreen", None) is not False:
+            return None
+        return hashlib.sha256(
+            json.dumps(
+                [
+                    "windowless-structural",
+                    hwnd,
+                    pid,
+                    path,
+                    bounds,
+                    _control_value(control, "ControlTypeName", None),
+                ],
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+    except Exception:  # noqa: BLE001 - a missing scope is never complete
+        return None
+
+
 def _form_windowless_identity(
     control: object, window: object, hwnd: int, scope: Callable[[], bool]
 ) -> Optional[str]:
@@ -3493,12 +3603,28 @@ def _window_form_fields(
             # pixels, and never counts as complete (UnverifiedValue).
             # Limit: a provider that truncates could hide a suffix that
             # changes while OCR also sees nothing change.
+            # A RuntimeId binds the read to the element. A provider that
+            # gives none (WinForms grid cells and headers) is bound by its
+            # structural path instead; an unreadable RuntimeId refuses, and a
+            # control with one never falls back to the path.
+            own_runtime = _raw_runtime(control)
+            if own_runtime is None:
+                return _form_refused(
+                    "observation",
+                    "value_identity",
+                    "value_identity_unavailable",
+                    visited,
+                )
+            structural = len(own_runtime) == 0
+
             def windowless(c: object = control) -> Optional[str]:
+                if structural:
+                    return _form_windowless_path(c, window, hwnd, scope, auto)
                 return _form_windowless_identity(c, window, hwnd, scope)
 
             bound_scope = windowless()
             unverified = _native_value_api().observe_uia_only_value(
-                control, identity=windowless
+                control, identity=windowless, structural=structural
             )
             if unverified.value is None:
                 reason = (
@@ -3522,7 +3648,9 @@ def _window_form_fields(
             assert bounds is not None
             fields.append(
                 {
-                    "kind": "uia_only_unverified",
+                    "kind": (
+                        "uia_only_structural" if structural else "uia_only_unverified"
+                    ),
                     "rect": _rect(bounds),
                     "text": unverified.value,
                     "state": state,

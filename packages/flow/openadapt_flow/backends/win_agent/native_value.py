@@ -629,15 +629,24 @@ def has_no_native_window(control: Any) -> bool:
     return raw is None or (type(raw) is int and raw == 0)
 
 
-def _windowless_identity(control: Any) -> tuple[int, tuple[int, ...]]:
+def _windowless_identity(
+    control: Any, *, structural: bool
+) -> tuple[int, tuple[int, ...]]:
+    """The control's process and RuntimeId, re-read for every guard.
+
+    A RuntimeId-bound read needs a real RuntimeId (1..64 integers). A
+    structural read is for a control whose provider gives an empty RuntimeId
+    (WinForms DataGridView cells and headers); it must stay exactly empty, so
+    a control that has a RuntimeId never falls back to the structural path.
+    """
     pid = control.ProcessId
     runtime = control.GetRuntimeId()
     if (
         not has_no_native_window(control)
         or not _positive_int(pid)
         or not isinstance(runtime, (tuple, list))
-        or not 1 <= len(runtime) <= 64
         or any(type(item) is not int for item in runtime)
+        or (len(runtime) != 0 if structural else not 1 <= len(runtime) <= 64)
     ):
         raise ValueUnavailable("windowless_identity_unavailable")
     return pid, tuple(runtime)
@@ -647,6 +656,7 @@ def observe_uia_only_value(
     control: Any,
     *,
     identity: Callable[[], str | None],
+    structural: bool = False,
     clock: Callable[[], float] = time.monotonic,
 ) -> UnverifiedValue:
     """Read a windowless, read-only, non-password control's UIA value twice.
@@ -657,9 +667,11 @@ def observe_uia_only_value(
     first and is the last check before every provider access, exactly as for
     a complete read, so a password or unknown status refuses. The
     ValuePattern must say read-only before and after each read. Both reads
-    are bracketed by the caller's bound scope (``identity``) and must agree.
-    Anything else returns ``value=None`` with a fixed reason; no provider
-    text or exception crosses this boundary.
+    are bracketed by the caller's bound scope (``identity``), re-read before
+    and after each read, and must agree. ``structural`` is for a control with
+    an empty RuntimeId: the caller's scope is then its structural path, and
+    the RuntimeId must stay empty. Anything else returns ``value=None`` with a
+    fixed reason; no provider text or exception crosses this boundary.
     """
     try:
         require_non_sensitive_value(control)
@@ -667,20 +679,21 @@ def observe_uia_only_value(
         binding = identity()
         if not isinstance(binding, str) or not 1 <= len(binding) <= 256:
             raise ValueUnavailable("bound_identity_unavailable")
-        bound = _windowless_identity(control)
+        bound = _windowless_identity(control, structural=structural)
 
         def guard(*, scope: bool = False) -> None:
             if clock() >= deadline:
                 raise ValueUnavailable("value_observation_deadline")
             if (scope and identity() != binding) or _windowless_identity(
-                control
+                control, structural=structural
             ) != bound:
                 raise ValueUnavailable("value_identity_changed")
             # This MUST be last, as in observe_complete_value.
             require_non_sensitive_value(control)
 
         def uia() -> str:
-            guard()
+            # The bound scope is re-read before and after each value read.
+            guard(scope=True)
             method = control.GetValuePattern
             guard()
             pattern = method()
