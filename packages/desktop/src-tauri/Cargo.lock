@@ -2513,7 +2513,7 @@ dependencies = [
 
 [[package]]
 name = "openadapt-desktop"
-version = "0.35.3"
+version = "0.35.4"
 dependencies = [
  "hex",
  "reqwest",
