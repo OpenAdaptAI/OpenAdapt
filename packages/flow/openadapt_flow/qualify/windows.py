@@ -26,10 +26,12 @@ WINDOWS_OBSERVER_CONTRACT_SHA256 = hashlib.sha256(
 ).hexdigest()
 WINDOWS_FAULT_DRIVER_ID = "openadapt.qualify.windows-faults"
 WINDOWS_FAULT_DRIVER_CONTRACT_SHA256 = hashlib.sha256(
-    b"openadapt.qualify.windows-faults/v2\n"
+    b"openadapt.qualify.windows-faults/v3\n"
     b"opt-in authenticated real UIA/physical overlays from the recorded locator; "
     b"ambiguity@target_resolution; wrong_identity@recorded_identifier_region; "
-    b"stale_identity@actuation_revalidation; weak_effect@effect_strength; "
+    b"stale_identity@actuation_revalidation as a click-through opaque surface "
+    b"showing another record in the recorded identifier region; "
+    b"weak_effect@effect_strength; "
     b"missing_effect@effect_verifier; owned cleanup"
 ).hexdigest()
 
@@ -102,11 +104,15 @@ class WindowsFaultDriver(WebFaultDriver):
         ):
             self.declined = "native_save_locator_unavailable"
             return None
-        if context.fault_kind == "wrong_identity" and anchor.identifier_region is None:
+        # Both identity faults show another record in the recorded identity
+        # box: wrong_identity over the app, stale_identity click-through (the
+        # same control stays under the point, the record on screen changed).
+        identity_faults = {"wrong_identity", "stale_identity"}
+        if context.fault_kind in identity_faults and anchor.identifier_region is None:
             self.declined = "native_identity_region_unavailable"
             return None
         try:
-            if context.fault_kind == "wrong_identity":
+            if context.fault_kind in identity_faults:
                 assert anchor.identifier_region is not None
                 x, y, width, height = anchor.identifier_region
                 click_x, click_y = anchor.click_point

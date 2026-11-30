@@ -1,6 +1,12 @@
 {
   "__main__.py": {
-    "mockmed": 6
+    "mockmed": 3
+  },
+  "cli/give_agents_the_program.py": {
+    "mockmed": 1
+  },
+  "cli/judge_any_executor.py": {
+    "mockmed": 2
   },
   "deployment.py": {
     "mockmed-records": 1
