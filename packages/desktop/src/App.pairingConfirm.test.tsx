@@ -118,6 +118,46 @@ it("shows a link that arrives while the app is open, and clears on declined", as
   await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
 });
 
+it("a second, different link replaces the question with an error, not a new Allow", async () => {
+  vi.mocked(engineTry).mockImplementation(async (command, _params, fallback) => {
+    if (command === CMD.GET_AUTH_STATUS) return { authenticated: true };
+    if (command === CMD.GET_WORKFLOWS) return [];
+    if (command === CMD.GET_FIRST_WORKFLOW_STATE) return { ok: true, state: null };
+    if (command === CMD.PAIRING_STATUS) return { status: "idle" };
+    return fallback ?? null;
+  });
+  const handlers = new Map<string, (payload: unknown) => void>();
+  vi.mocked(onEngineEvent).mockImplementation(((event: string, handler: (p: unknown) => void) => {
+    handlers.set(event, handler);
+    return Promise.resolve(() => {});
+  }) as typeof onEngineEvent);
+
+  render(<App />);
+  await waitFor(() => expect(handlers.has(EVT.PAIRING_STATE)).toBe(true));
+  act(() =>
+    handlers.get(EVT.PAIRING_STATE)?.({
+      status: "pending_confirm",
+      request_id: "req-7",
+      host: "https://app.openadapt.ai",
+      already_paired: true,
+    }),
+  );
+  await screen.findByRole("alertdialog");
+
+  // The engine drops both requests and reports it on pairing_state.
+  act(() =>
+    handlers.get(EVT.PAIRING_STATE)?.({
+      status: "error",
+      error:
+        "Two different connect links arrived. Nothing changed. Open the link you created again.",
+    }),
+  );
+  await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+  expect(screen.getByRole("alert").textContent).toContain("Two different connect links arrived.");
+  expect(screen.queryByRole("button", { name: "Allow" })).toBeNull();
+  expect(sent(CMD.PAIRING_ALLOW)).toBe(false);
+});
+
 it("after Allow, only Switch makes the new workspace active; Keep discards it", async () => {
   vi.mocked(engineTry).mockImplementation(async (command, _params, fallback) => {
     if (command === CMD.GET_AUTH_STATUS) return { authenticated: true };

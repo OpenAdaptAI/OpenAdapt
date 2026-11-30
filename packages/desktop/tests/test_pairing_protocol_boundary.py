@@ -36,7 +36,7 @@ def test_python_pairing_action_has_no_shell_or_navigation_escape_hatch() -> None
     store = (ROOT / "openadapt_desktop/auth/store.py").read_text()
     dispatch = (ROOT / "openadapt_desktop/dispatch.py").read_text()
     confirm = (ROOT / "openadapt_desktop/pairing_confirm.py").read_text()
-    assert "**pairing_confirm_handlers(self)" in dispatch
+    assert "**pairing_confirm.dispatch_handlers(self)" in dispatch
     assert '"connect_uri": confirmation.connect_uri' in confirm
     assert '"claim_runner_uri": self.claim_runner_uri' in dispatch
     assert "subprocess" not in pairing

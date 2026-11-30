@@ -2609,9 +2609,9 @@ class TestAuthCommands:
         prompt = disp.dispatch("connect_uri", {"uri": _CONNECT_URI})
         assert disp.dispatch("pairing_status", {}) == prompt
 
-        with pytest.raises(RuntimeError, match="different connect link"):
+        with pytest.raises(RuntimeError, match="Review the connect request"):
             disp.dispatch("pairing_allow", {"request_id": "not-the-shown-one"})
-        with pytest.raises(RuntimeError, match="different connect link"):
+        with pytest.raises(RuntimeError, match="Review the connect request"):
             disp.dispatch("pairing_allow", {})
         assert cloud.calls == []
 
@@ -2753,41 +2753,155 @@ class TestAuthCommands:
         assert cloud.calls[-1] == "abort"
         assert fake_keyring._store == keychain_before
 
-    def test_a_new_link_during_review_revokes_the_reviewed_claim(self, deps, monkeypatch) -> None:
-        disp, _db, _events = deps
+    def test_a_new_link_during_review_revokes_the_claim_and_stages_nothing(
+        self, deps, fake_keyring, monkeypatch
+    ) -> None:
+        from openadapt_desktop.auth.store import load_credential
+
+        disp, _db, events = deps
+        _store_current_credential()
         cloud = _FakeCloud(identity=_IDENTITY)
         cloud.install(monkeypatch)
         prompt = disp.dispatch("connect_uri", {"uri": _CONNECT_URI})
-        disp.dispatch("pairing_allow", {"request_id": prompt["request_id"]})
+        question = disp.dispatch("pairing_allow", {"request_id": prompt["request_id"]})
+
+        # The same link delivered again keeps the Switch question as it is.
+        assert disp.dispatch("connect_uri", {"uri": _CONNECT_URI}) == question
+        assert "abort" not in cloud.calls
 
         other = _CONNECT_URI.replace(_PAIRING_SECRET, "oap_" + "B" * 43)
-        assert disp.dispatch("connect_uri", {"uri": other})["status"] == "pending_confirm"
+        with pytest.raises(RuntimeError, match="Two different connect links arrived"):
+            disp.dispatch("connect_uri", {"uri": other})
+
         assert cloud.calls[-1] == "abort"
+        assert events[-1][1]["status"] == "error"
+        assert "Nothing changed" in events[-1][1]["error"]
+        assert disp.dispatch("pairing_status", {}) == {"status": "idle"}
+        assert load_credential("https://app.openadapt.ai")["token"] == _CURRENT_TOKEN
+        with pytest.raises(RuntimeError, match="isn't waiting"):
+            disp.dispatch("pairing_switch", {"request_id": question["request_id"]})
 
     def test_same_workspace_is_matched_by_id_not_name(self, deps, monkeypatch) -> None:
         disp, _db, _events = deps
         _store_current_credential()
         disp.config.paired_workspace_id = _CURRENT_WORKSPACE_ID
-        disp.config.paired_workspace_name = "Northside Clinic"  # same name as the link's
+        # The link's workspace is "Northside Clinic" too, folded differently.
+        disp.config.paired_workspace_name = "  northside   CLINIC "
         cloud = _FakeCloud(identity=_IDENTITY)
         cloud.install(monkeypatch)
         prompt = disp.dispatch("connect_uri", {"uri": _CONNECT_URI})
         question = disp.dispatch("pairing_allow", {"request_id": prompt["request_id"]})
         assert question["same_workspace"] is False
+        # A different workspace wearing the current one's name is flagged.
+        assert question["same_name"] is True
 
-    def test_a_repeat_delivery_keeps_the_shown_request_and_a_new_link_replaces_it(
-        self, deps
+    def test_same_name_is_not_flagged_for_the_same_or_an_unrelated_workspace(
+        self, deps, monkeypatch
     ) -> None:
         disp, _db, _events = deps
+        _store_current_credential()
+        cloud = _FakeCloud(identity=_IDENTITY)
+        cloud.install(monkeypatch)
+
+        disp.config.paired_workspace_id = _IDENTITY["workspace"]["id"]
+        disp.config.paired_workspace_name = "Northside Clinic"
+        prompt = disp.dispatch("connect_uri", {"uri": _CONNECT_URI})
+        same = disp.dispatch("pairing_allow", {"request_id": prompt["request_id"]})
+        assert (same["same_workspace"], same["same_name"]) == (True, False)
+        disp.dispatch("pairing_keep", {})
+
+        disp.config.paired_workspace_id = _CURRENT_WORKSPACE_ID
+        disp.config.paired_workspace_name = "Current Clinic"
+        other = _CONNECT_URI.replace(_PAIRING_SECRET, "oap_" + "B" * 43)
+        prompt = disp.dispatch("connect_uri", {"uri": other})
+        unrelated = disp.dispatch("pairing_allow", {"request_id": prompt["request_id"]})
+        assert (unrelated["same_workspace"], unrelated["same_name"]) == (False, False)
+
+    def test_a_repeat_delivery_keeps_the_shown_request_and_a_new_link_drops_both(
+        self, deps
+    ) -> None:
+        disp, _db, events = deps
         first = disp.dispatch("connect_uri", {"uri": _CONNECT_URI})
         again = disp.dispatch("connect_uri", {"uri": _CONNECT_URI})
         assert again["request_id"] == first["request_id"]
 
+        # A different link never takes the place of the question on screen.
         other = _CONNECT_URI.replace(_PAIRING_SECRET, "oap_" + "B" * 43)
-        replaced = disp.dispatch("connect_uri", {"uri": other})
-        assert replaced["request_id"] != first["request_id"]
-        with pytest.raises(RuntimeError, match="different connect link"):
+        with pytest.raises(RuntimeError, match="Two different connect links arrived"):
+            disp.dispatch("connect_uri", {"uri": other})
+        assert events[-1][1] == {
+            "status": "error",
+            "error": "Two different connect links arrived. Nothing changed. "
+            "Open the link you created again.",
+        }
+        assert disp.dispatch("pairing_status", {}) == {"status": "idle"}
+        with pytest.raises(RuntimeError, match="isn't waiting"):
             disp.dispatch("pairing_allow", {"request_id": first["request_id"]})
+
+        # Opening the person's own link again starts a fresh question.
+        fresh = disp.dispatch("connect_uri", {"uri": _CONNECT_URI})
+        assert fresh["status"] == "pending_confirm"
+        assert fresh["request_id"] != first["request_id"]
+
+    def test_an_expired_request_does_not_block_a_new_link(self, deps, monkeypatch) -> None:
+        import openadapt_desktop.pairing_confirm as confirm_module
+
+        disp, _db, _events = deps
+        disp.dispatch("connect_uri", {"uri": _CONNECT_URI})
+        now = confirm_module.time.monotonic()
+        monkeypatch.setattr(
+            confirm_module.time,
+            "monotonic",
+            lambda: now + confirm_module.PAIRING_CONFIRM_TTL_S + 1,
+        )
+        other = _CONNECT_URI.replace(_PAIRING_SECRET, "oap_" + "B" * 43)
+        assert disp.dispatch("connect_uri", {"uri": other})["status"] == "pending_confirm"
+
+    def test_sign_in_and_sign_out_forget_the_recorded_workspace(
+        self, deps, fake_keyring, monkeypatch, tmp_path
+    ) -> None:
+        """A later Switch question can't offer to keep a workspace that's gone."""
+        import tomllib
+
+        disp, _db, _events = deps
+        toml_path = tmp_path / "config.toml"
+        monkeypatch.setenv("OPENADAPT_CONFIG_TOML", str(toml_path))
+        disp.config.hosted_host = "https://app.openadapt.ai"
+        cred = {
+            "kind": "ingest_token",
+            "token": "oai_ingest_signed_in",
+            "refresh_token": None,
+            "org_id": "org_other",
+            "host": "https://app.openadapt.ai",
+            "expires_at": None,
+        }
+        monkeypatch.setattr("openadapt_desktop.auth.login", lambda host, prefer: cred)
+        monkeypatch.setattr(
+            "openadapt_desktop.auth.paste.PasteTokenProvider.login", lambda self, token=None: cred
+        )
+
+        def _recorded() -> None:
+            disp.config.paired_workspace_id = _CURRENT_WORKSPACE_ID
+            disp.config.paired_workspace_name = "Current Clinic"
+
+        def _forgotten() -> bool:
+            hosted = tomllib.loads(toml_path.read_text())["hosted"]
+            return (
+                disp.config.paired_workspace_id == ""
+                and disp.config.paired_workspace_name == ""
+                and hosted["paired_workspace_id"] == ""
+                and hosted["paired_workspace_name"] == ""
+            )
+
+        for command, params in (
+            ("login_browser", {}),
+            ("login_paste", {"token": "t"}),
+            ("logout", {}),
+        ):
+            _recorded()
+            result = disp.dispatch(command, params)
+            assert toml_path.exists(), (command, result)
+            assert _forgotten(), command
 
     def test_prompt_warns_when_it_would_replace_the_current_pairing(
         self, deps, fake_keyring

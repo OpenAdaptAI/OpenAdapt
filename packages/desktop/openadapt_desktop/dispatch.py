@@ -44,10 +44,10 @@ from urllib.parse import urlsplit
 
 from loguru import logger
 
+from openadapt_desktop import pairing_confirm
 from openadapt_desktop.chrome_profile import dispatch_handlers as chrome_profile_handlers
 from openadapt_desktop.config import EngineConfig
 from openadapt_desktop.macos_permissions import control_permission_guidance
-from openadapt_desktop.pairing_confirm import dispatch_handlers as pairing_confirm_handlers
 from openadapt_desktop.private_fs import ensure_private_dir
 
 EmitFn = Callable[[str, dict], None]
@@ -376,7 +376,7 @@ class EngineDispatcher:
             # auth (both providers live in engine.auth -- spec 3a)
             "login_browser": self.login_browser,
             "login_paste": self.login_paste,
-            **pairing_confirm_handlers(self),  # connect links; Allow is window wire only
+            **pairing_confirm.dispatch_handlers(self),  # connect links; Allow is window wire only
             "claim_runner_uri": self.claim_runner_uri,
             "authoring_allow": self.authoring_allow,
             "authoring_deny": self.authoring_deny,
@@ -5919,8 +5919,7 @@ class EngineDispatcher:
                 raise ValueError("Authenticated host did not match the requested host")
         except Exception as exc:
             return {"authenticated": False, "error": str(exc)}
-        self.config.hosted_host = host
-        self._persist_config_key("hosted_host", host)
+        pairing_confirm.record_sign_in(self, host)
         self._emit_sync(self._sync_state_now())
         return self._auth_status(cred)
 
@@ -5936,8 +5935,7 @@ class EngineDispatcher:
                 raise ValueError("Authenticated host did not match the requested host")
         except Exception as exc:
             return {"authenticated": False, "error": str(exc)}
-        self.config.hosted_host = host
-        self._persist_config_key("hosted_host", host)
+        pairing_confirm.record_sign_in(self, host)
         self._emit_sync(self._sync_state_now())
         return self._auth_status(cred)
 
@@ -6000,6 +5998,7 @@ class EngineDispatcher:
             if not canonical_host_origin(stored_host):
                 return {"authenticated": False, "error": "Hosted origin is invalid"}
             clear_credential(stored_host)
+        pairing_confirm.forget_paired_workspace(self)
         self._emit_sync(self._sync_state_now())
         return {"authenticated": False}
 

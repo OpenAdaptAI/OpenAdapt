@@ -12,13 +12,16 @@ on its own:
 3. Only :meth:`PairingConfirmation.switch` makes it this computer's
    connection. Keep, a timeout, a new link or a restart discards it.
 
-Every answer carries the request id the window showed. These commands are
-served on the window wire only: the loopback socket refuses them.
+Every answer carries the request id the window showed. If a second, different
+link arrives while one is waiting, Desktop drops both rather than swap the
+question the person is reading. These commands are served on the window wire
+only: the loopback socket refuses them.
 """
 
 from __future__ import annotations
 
 import time
+import unicodedata
 import uuid
 from typing import Any, Callable
 from urllib.parse import urlsplit
@@ -29,11 +32,44 @@ from openadapt_desktop.config import EngineConfig
 #: pairing codes last five minutes.
 PAIRING_CONFIRM_TTL_S = 300.0
 
+#: What the window says when two different links arrive while one waits.
+TWO_LINKS_MESSAGE = (
+    "Two different connect links arrived. Nothing changed. Open the link you created again."
+)
+#: The same, once the first link's code was already spent by Allow.
+TWO_LINKS_AFTER_ALLOW_MESSAGE = (
+    "Two different connect links arrived. Nothing changed. Create a new connection "
+    "in Cloud settings and open that link."
+)
+
 
 def _canonical_hosted_origin(value: Any) -> str:
     from openadapt_desktop.dispatch import _canonical_hosted_origin as canonical
 
     return canonical(value)
+
+
+def _comparable_name(name: str) -> str:
+    """Fold a workspace name the way a person would read it."""
+    return " ".join(unicodedata.normalize("NFKC", name).casefold().split())
+
+
+def forget_paired_workspace(dispatcher: Any) -> None:
+    """Forget the workspace a connect link recorded.
+
+    Called on sign-in and sign-out, which can change the workspace without a
+    connect link, so a later Switch question can't name a stale workspace.
+    """
+    for key in ("paired_workspace_id", "paired_workspace_name"):
+        setattr(dispatcher.config, key, "")
+        dispatcher._persist_config_key(key, "")
+
+
+def record_sign_in(dispatcher: Any, host: str) -> None:
+    """Record the Cloud host a sign-in chose, and forget the old workspace."""
+    dispatcher.config.hosted_host = host
+    dispatcher._persist_config_key("hosted_host", host)
+    forget_paired_workspace(dispatcher)
 
 
 class PairingConfirmation:
@@ -85,18 +121,29 @@ class PairingConfirmation:
             self._emit("pairing_state", {"status": "error", "error": str(exc)})
             raise
         pending = self._pending_connect
-        if (
-            pending is not None
-            and not self._pending_connect_expired(pending)
-            and pending["pairing"] == request["pairing"]
-            and pending["host"] == host
-        ):
+        if pending is not None and self._pending_connect_expired(pending):
+            pending = self._pending_connect = None
+        switch = self._pending_switch
+        if switch is not None and time.monotonic() >= float(switch["review"]["deadline"]):
+            self._discard_pending_switch()
+            switch = None
+        same_link = {"pairing": request["pairing"], "host": host}
+        if pending is not None and same_link == {k: pending[k] for k in same_link}:
             # The same link delivered twice (launch and single-instance can
             # both deliver it): keep the request the window is showing.
             prompt = self._pairing_prompt(pending)
-        else:
-            # A new link replaces any connection still waiting for Switch.
+        elif switch is not None and same_link == {k: switch[k] for k in same_link}:
+            prompt = self._switch_prompt(switch)
+        elif pending is not None or switch is not None:
+            # A different link while one waits: swapping the question in
+            # place would let a second link ride on the person's click, so
+            # drop both and ask them to start again.
+            self._pending_connect = None
             self._discard_pending_switch()
+            message = TWO_LINKS_MESSAGE if switch is None else TWO_LINKS_AFTER_ALLOW_MESSAGE
+            self._emit("pairing_state", {"status": "error", "error": message})
+            raise PairingError(message)
+        else:
             self._pending_connect = {
                 "request_id": uuid.uuid4().hex,
                 "pairing": request["pairing"],
@@ -154,8 +201,8 @@ class PairingConfirmation:
     def allow(self, **params: Any) -> dict:
         """Claim the connect request the person allowed, for review only.
 
-        ``request_id`` must name the request the window showed, so a second
-        link that arrives before the click can't be allowed by it. The claim
+        ``request_id`` must name the request the window showed, so a click
+        on an earlier question can't allow a later one. The claim
         is checked but not made active: the window then shows the workspace
         Cloud named, and only :meth:`switch` changes the connection.
         """
@@ -175,9 +222,7 @@ class PairingConfirmation:
             self._emit("pairing_state", {"status": "error", "error": message})
             raise PairingError(message)
         if params.get("request_id") != pending["request_id"]:
-            message = (
-                "A different connect link arrived. Review it before you allow it. Nothing changed."
-            )
+            message = "Review the connect request on screen before you allow it. Nothing changed."
             self._emit("pairing_state", self._pairing_prompt(pending))
             raise PairingError(message)
         # One use: the code is spent or refused below, never offered again.
@@ -210,7 +255,13 @@ class PairingConfirmation:
             )
             self._emit("pairing_state", {"status": "error", "error": message})
             raise PairingError(message)
-        self._pending_switch = {"request_id": uuid.uuid4().hex, "review": review}
+        self._pending_switch = {
+            "request_id": uuid.uuid4().hex,
+            "review": review,
+            # Kept to recognize a repeat delivery of this link, never shown.
+            "pairing": pending["pairing"],
+            "host": pending["host"],
+        }
         prompt = self._switch_prompt(self._pending_switch)
         self._emit("pairing_state", prompt)
         return prompt
@@ -241,9 +292,14 @@ class PairingConfirmation:
         """The Switch or Keep question. Never carries the bearer."""
         review = pending["review"]
         current = self._current_pairing()
-        same = (
-            current["current_workspace"] is not None
-            and current["current_workspace"]["id"] == review["workspace"]["id"]
+        known = current["current_workspace"]
+        same = known is not None and known["id"] == review["workspace"]["id"]
+        # Whoever creates a code picks its workspace name, so a different
+        # workspace can carry the current one's name. Say so outright.
+        same_name = (
+            known is not None
+            and not same
+            and _comparable_name(known["name"]) == _comparable_name(review["workspace"]["name"])
         )
         return {
             "status": "pending_switch",
@@ -252,6 +308,7 @@ class PairingConfirmation:
             "workspace": review["workspace"],
             "account": review["account"],
             "same_workspace": same,
+            "same_name": same_name,
             **current,
         }
 

@@ -3,14 +3,18 @@
 // Anyone can create a pairing code and put it in a link, so a link never
 // connects this computer by itself: the engine only stages it, and nothing is
 // redeemed, and no credential or Cloud address changes, until the person
-// clicks Allow here. Allow sends back the request id this dialog showed, so a
-// second link that arrives before the click can't be allowed by it.
+// clicks Allow here. If a second, different link arrives while this question
+// is waiting, the engine drops both and the window shows an error instead of
+// swapping the question in place.
 //
 // Cloud can't look up a pairing code without redeeming it, so the first
 // question names only the host. After Allow, the engine claims and checks the
 // code without making it active, and the second question (PairingSwitch)
 // names the workspace and account Cloud reported. Only Switch changes this
 // computer's connection; Keep, a timeout or a restart discards the new one.
+// Whoever creates a code picks its workspace name, so the buttons also carry
+// a short workspace ID, and a different workspace with the current one's
+// name is called out.
 
 export type PairingPrompt = {
   status: "pending_confirm";
@@ -89,29 +93,50 @@ export type PairingSwitchPrompt = {
   workspace: Workspace;
   account?: { email: string } | null;
   same_workspace?: boolean;
+  same_name?: boolean;
   already_paired?: boolean;
   current_host?: string | null;
   current_workspace?: Workspace | null;
 };
 
+/** The first 8 characters of a workspace ID, enough to tell two apart. */
+export function shortId(id: string): string {
+  return id.replace(/-/g, "").slice(0, 8);
+}
+
+function named(workspace: Workspace): string {
+  return `${workspace.name} (ID ${shortId(workspace.id)})`;
+}
+
 export function switchQuestion(prompt: PairingSwitchPrompt): string {
   const account = prompt.account?.email ? ` as ${prompt.account.email}` : "";
-  const target = `This link connects this computer to the workspace ${prompt.workspace.name}${account} on ${hostLabel(prompt.host)}.`;
+  const target = `This link connects this computer to the workspace ${named(prompt.workspace)}${account} on ${hostLabel(prompt.host)}.`;
   if (!prompt.already_paired) {
     return `${target} Switch only if this is the workspace you meant.`;
   }
-  const current = prompt.current_workspace
-    ? prompt.same_workspace
-      ? ` This computer already uses ${prompt.current_workspace.name}; switching replaces its connection.`
-      : ` This computer is connected to ${prompt.current_workspace.name}. Switching replaces that connection.`
-    : " This computer is already connected to a workspace OpenAdapt didn't record. Switching replaces that connection.";
+  const known = prompt.current_workspace;
+  const current = !known
+    ? " This computer is already connected to a workspace OpenAdapt didn't record. Switching replaces that connection."
+    : prompt.same_workspace
+      ? ` This computer already uses ${named(known)}; switching replaces its connection.`
+      : prompt.same_name
+        ? ` This is a different workspace that is also named ${prompt.workspace.name}. This computer is connected to ${named(known)}. Switching replaces that connection.`
+        : ` This computer is connected to ${named(known)}. Switching replaces that connection.`;
   return `${target}${current} Switch only if this is the workspace you meant.`;
+}
+
+export function switchLabel(prompt: PairingSwitchPrompt): string {
+  const details = [
+    prompt.account?.email || null,
+    `ID ${shortId(prompt.workspace.id)}`,
+  ].filter(Boolean);
+  return `Switch to ${prompt.workspace.name} (${details.join(", ")})`;
 }
 
 export function keepLabel(prompt: PairingSwitchPrompt): string {
   if (!prompt.already_paired) return "Don't connect";
   return prompt.current_workspace
-    ? `Keep ${prompt.current_workspace.name}`
+    ? `Keep ${named(prompt.current_workspace)}`
     : "Keep current connection";
 }
 
@@ -133,7 +158,7 @@ export function PairingSwitch({
       <span>{switchQuestion(prompt)}</span>
       <span className="allow-actions">
         <button type="button" onClick={() => onSwitch(prompt.request_id)}>
-          {`Switch to ${prompt.workspace.name}`}
+          {switchLabel(prompt)}
         </button>
         <button type="button" onClick={onKeep}>
           {keepLabel(prompt)}
