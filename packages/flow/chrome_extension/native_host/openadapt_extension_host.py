@@ -52,6 +52,9 @@ from openadapt_flow.extension_evidence import (  # noqa: E402
     validate_native_message,
 )
 
+# Owner-only: files and folders this host creates are 0600 and 0700.
+PRIVATE_UMASK = 0o077
+
 
 def read_message() -> Any:
     raw_len = sys.stdin.buffer.read(4)
@@ -329,6 +332,15 @@ def main(argv: list[str] | None = None) -> int:
         # Fail closed: without a recording dir we acknowledge nothing useful.
         write_message({"ok": False, "error": "no_recording_dir"})
         return 2
+
+    # Evidence and co-pilot state can hold page values from a signed-in
+    # session. Keep every file and folder this process creates owner-only,
+    # as the Desktop engine does (openadapt_desktop.private_fs). Set here,
+    # after argument parsing, so tests that build the parser in-process do
+    # not change the test runner's umask. Files that already exist keep
+    # their mode.
+    if os.name != "nt":
+        os.umask(PRIVATE_UMASK)
 
     recording = Path(args.recording)
     bridge = CopilotSessionBridge(recording)
