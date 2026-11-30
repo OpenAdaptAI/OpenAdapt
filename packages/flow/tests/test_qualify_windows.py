@@ -243,3 +243,133 @@ def test_native_environment_refuses_agent_without_real_keyboard_receipts():
     }
     with pytest.raises(ValueError, match="native keyboard lease"):
         surfaces.environment_payload(native, native_config())
+
+
+class _FaultHost:
+    """The replayer's screen-fault path, with the run's binding stubbed."""
+
+    def __init__(self, driver, backend):
+        from openadapt_flow.runtime.replay.qualification_faults import (
+            QualificationFaultInjection,
+        )
+
+        self._mixin = QualificationFaultInjection
+        self.backend = backend
+        self.qualification_fault_driver = driver
+        self.governed_authorization = SimpleNamespace(
+            qualification_fault_driver_id=driver.driver_id,
+            qualification_fault_driver_contract_sha256=driver.contract_sha256,
+            qualification_fault_driver_key_id=driver.attestation_key_id,
+        )
+        self._qualification_fault_public_key = driver.public_key_base64
+        self._qualification_fault_mutations = []
+
+    def _qualification_fault_context(self, **_kwargs):
+        return _ambiguity(self.backend)
+
+    def __getattr__(self, name):
+        return getattr(self._mixin, name).__get__(self)
+
+    def apply(self, before):
+        return self._mixin._apply_screen_fault_mutation(
+            self,
+            gate="target_resolution",
+            step=SimpleNamespace(id="s3"),
+            before_png=before,
+            effect_verifier=None,
+        )
+
+
+def _ambiguity(backend=None):
+    context = _context("ambiguity", backend=backend)
+    context.gate = "target_resolution"
+    return context
+
+
+def _native_save_workflow():
+    workflow = _workflow()
+    workflow.steps[-1].anchor.structural = StructuralLocator(
+        automation_id="commit", role="button"
+    )
+    return workflow
+
+
+def _screens(frames, then):
+    shots = list(frames)
+    return lambda: shots.pop(0) if shots else then
+
+
+def test_a_caret_blink_after_staging_still_binds_the_signed_frame(monkeypatch):
+    # Hosted Windows, fault-ambiguity trial 3: the driver signed a settled
+    # frame, then the caret in the note box toggled before the engine's own
+    # capture, and identical staging read as a receipt for another frame.
+    # The engine now captures until its frame is the one signed.
+    from openadapt_flow.runtime.replay import qualification_faults as faults
+
+    monkeypatch.setattr(faults, "SIGNED_FRAME_INTERVAL_S", 0.0)
+    caret_on, caret_off = b"overlay, caret on", b"overlay, caret off"
+    backend = SimpleNamespace(
+        stage_qualification_fault=lambda kind, locator, **kw: "owned-id",
+        clear_qualification_fault=lambda _id: None,
+        # Driver settles on caret_on (three equal frames), the engine's
+        # first two captures see caret_off, its third caret_on again.
+        screenshot=_screens([caret_on] * 3 + [caret_off] * 2, caret_on),
+    )
+    host = _FaultHost(WindowsFaultDriver(_native_save_workflow()), backend)
+    assert host.apply(b"before") == caret_on
+    assert len(host._qualification_fault_mutations) == 1
+
+
+def test_a_frame_the_driver_did_not_sign_is_never_staged(monkeypatch):
+    from openadapt_flow.runtime.replay import qualification_faults as faults
+
+    monkeypatch.setattr(faults, "SIGNED_FRAME_INTERVAL_S", 0.0)
+    signed, other = b"overlay as signed", b"something else on screen"
+    backend = SimpleNamespace(
+        stage_qualification_fault=lambda kind, locator, **kw: "owned-id",
+        clear_qualification_fault=lambda _id: None,
+        screenshot=_screens([signed] * 3, other),
+    )
+    host = _FaultHost(WindowsFaultDriver(_native_save_workflow()), backend)
+    with pytest.raises(RuntimeError) as raised:
+        host.apply(b"before")
+    # The refusal names the differing key, never a bound value.
+    assert str(raised.value) == (
+        "qualification_fault_receipt_binding_invalid: after_input_sha256"
+    )
+    assert hashlib.sha256(signed).hexdigest() not in str(raised.value)
+    assert host._qualification_fault_mutations == []
+
+
+def test_a_receipt_bound_to_another_run_names_only_the_differing_keys():
+    from openadapt_flow.runtime.replay.qualification_faults import (
+        QualificationFaultInjection,
+    )
+
+    driver = WindowsFaultDriver(_native_save_workflow())
+    frame = b"overlay"
+    backend = SimpleNamespace(
+        stage_qualification_fault=lambda kind, locator, **kw: "owned-id",
+        clear_qualification_fault=lambda _id: None,
+        screenshot=lambda: frame,
+    )
+    receipt = driver.mutate(_ambiguity(backend)).receipt
+    host = _FaultHost(driver, backend)
+    context = SimpleNamespace(
+        **{
+            **vars(_ambiguity()),
+            "run_id_sha256": "b" * 64,
+            "gate": "identity_verification",
+        }
+    )
+    with pytest.raises(RuntimeError) as raised:
+        QualificationFaultInjection._validate_fault_mutation(
+            host,
+            context,
+            receipt,
+            after_input_sha256=hashlib.sha256(frame).hexdigest(),
+        )
+    assert str(raised.value) == (
+        "qualification_fault_receipt_binding_invalid: gate,run_id_sha256"
+    )
+    assert host._qualification_fault_mutations == []
