@@ -2734,7 +2734,7 @@ class TestAuthCommands:
     def test_switch_after_the_review_deadline_keeps_the_current_connection(
         self, deps, fake_keyring, monkeypatch
     ) -> None:
-        import openadapt_desktop.dispatch as dispatch_module
+        import openadapt_desktop.pairing_confirm as dispatch_module
         from openadapt_desktop.auth.pairing import REVIEW_TTL_S
 
         disp, _db, _events = deps
@@ -2825,7 +2825,7 @@ class TestAuthCommands:
         assert prompt["already_paired"] is True
 
     def test_expired_request_cannot_be_allowed(self, deps, monkeypatch) -> None:
-        import openadapt_desktop.dispatch as dispatch_module
+        import openadapt_desktop.pairing_confirm as dispatch_module
 
         disp, _db, _events = deps
         claims: list[tuple] = []

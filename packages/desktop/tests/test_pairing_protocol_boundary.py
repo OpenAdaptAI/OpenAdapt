@@ -35,7 +35,9 @@ def test_python_pairing_action_has_no_shell_or_navigation_escape_hatch() -> None
     pairing = (ROOT / "openadapt_desktop/auth/pairing.py").read_text()
     store = (ROOT / "openadapt_desktop/auth/store.py").read_text()
     dispatch = (ROOT / "openadapt_desktop/dispatch.py").read_text()
-    assert '"connect_uri": self.connect_uri' in dispatch
+    confirm = (ROOT / "openadapt_desktop/pairing_confirm.py").read_text()
+    assert "**pairing_confirm_handlers(self)" in dispatch
+    assert '"connect_uri": confirmation.connect_uri' in confirm
     assert '"claim_runner_uri": self.claim_runner_uri' in dispatch
     assert "subprocess" not in pairing
     assert "shell=" not in pairing
@@ -75,12 +77,12 @@ def test_python_runner_bind_is_parse_only() -> None:
 
 def test_a_connect_link_only_stages_and_allow_is_not_reachable_from_a_link() -> None:
     pairing = (ROOT / "src-tauri/src/pairing.rs").read_text()
-    dispatch = (ROOT / "openadapt_desktop/dispatch.py").read_text()
+    confirm = (ROOT / "openadapt_desktop/pairing_confirm.py").read_text()
     # The deep link reaches only the staging verb; Allow comes from the window.
     shell = pairing.split("#[cfg(test)]", 1)[0]
-    for verb in ("pairing_allow", "pairing_switch", "pairing_keep"):
-        assert f'"{verb}"' not in shell
-        assert f'"{verb}": self.{verb}' in dispatch
+    for verb in ("allow", "switch", "keep"):
+        assert f'"pairing_{verb}"' not in shell
+        assert f'"pairing_{verb}": confirmation.{verb}' in confirm
     # A link's claim is reviewed before it can become the connection: the
     # review phase never stages, commits or recovers a keychain credential.
     python_pairing = (ROOT / "openadapt_desktop/auth/pairing.py").read_text()
@@ -92,12 +94,12 @@ def test_a_connect_link_only_stages_and_allow_is_not_reachable_from_a_link() -> 
         "_finish_staged_pairing(",
     ):
         assert write not in review
-    allow = dispatch.split("    def pairing_allow(", 1)[1].split("\n    def ", 1)[0]
-    for write in ("claim_pairing(", "switch_reviewed(", "_persist_config_key", "hosted_host ="):
+    allow = confirm.split("    def allow(", 1)[1].split("\n    def ", 1)[0]
+    for write in ("claim_pairing(", "switch_reviewed(", "_persist(", "hosted_host ="):
         assert write not in allow
-    stage = dispatch.split("    def connect_uri(", 1)[1].split("\n    def ", 1)[0]
+    stage = confirm.split("    def connect_uri(", 1)[1].split("\n    def ", 1)[0]
     assert "import connect_uri" not in stage
-    for redeem in ("claim_pairing", "httpx", "_persist_config_key"):
+    for redeem in ("claim_pairing", "httpx", "_persist("):
         assert redeem not in stage
     assert "hosted_host =" not in stage
 
