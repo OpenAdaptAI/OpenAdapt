@@ -887,6 +887,13 @@ class FactLedgerHooks:
         v3 = owner._v3
         if v3 is not None:
             ep = v3.ep(state)
+            if not ep.started:
+                # Resumed from the WAL: this process never compiled the task,
+                # and any obligation progress from before the restart was lost
+                # with that process. Recompile from the spec; every obligation
+                # starts PENDING, so a resumed run with a compiled task can't
+                # reach VERIFIED here without fresh evidence.
+                ep.obligations = v3.task_obligations(state, task)
             if getattr(ep, "obligations", None):
                 from openadapt.transducer_obligations import ObligationStatus
 

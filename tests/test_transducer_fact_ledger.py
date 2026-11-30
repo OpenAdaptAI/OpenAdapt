@@ -618,3 +618,35 @@ def test_step_cap_with_every_obligation_met_can_still_verify() -> None:
     ]
     receipt = wrapped.finalize_on_step_cap({"url": "https://a/form"}, task)
     assert receipt.outcome == "VERIFIED"
+
+
+def test_resumed_step_cap_with_a_compiled_task_is_not_verified(tmp_path: Any) -> None:
+    """After a restart, obligations compiled through the normal ``act`` path in
+    the first process are gone from memory; the step cap must not read that as
+    "nothing outstanding" and stamp the resumed commit VERIFIED."""
+    wal_path = tmp_path / "session.wal"
+    task = {
+        "run_id": "r",
+        "task_id": "cap-resume-compiled",
+        "max_steps": 1,
+        "raw_config": {
+            "task_prompt": "Record the authorization number.",
+            "structured_fields": {"auth_number": "A-12345"},
+        },
+    }
+    first = SimplexTransducer(
+        _Agent([_Action(type="click", is_commit=True, target_name="Submit")]),
+        wal=WriteAheadSagaLog(wal_path),
+    )
+    first.act({"url": "https://a/form"}, task)
+    assert first._v3.ep(first.get_state("r", "cap-resume-compiled")).obligations
+
+    resumed = SimplexTransducer(
+        _Agent([_Action(type="scroll")]),
+        wal=WriteAheadSagaLog(wal_path),
+        rung2_verifier=lambda o, t, s: True,
+    )
+    receipt = resumed.finalize_on_step_cap({"url": "https://a/form"}, task)
+    assert receipt.outcome == "COMPLETED_UNVERIFIED"
+    assert receipt.delivery_uncertain is True
+    assert not resumed.wal.is_commit_verified("r", "cap-resume-compiled", 1)

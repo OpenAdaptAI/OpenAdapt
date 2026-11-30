@@ -314,6 +314,26 @@ class TransducerV3Hooks:
             fast_forward_obs=observation,
         )
 
+    def task_obligations(
+        self, state: EpisodeState, task: Any
+    ) -> list[CompiledFieldObligation]:
+        """The task's compiled obligations, all PENDING, from its spec alone.
+
+        Used when this process never started the episode (a run resumed from
+        the WAL): any progress recorded before the restart lived in memory and
+        is gone, so nothing here may count as already verified.
+        """
+        raw_cfg = _get(task, "raw_config")
+        fields = (
+            raw_cfg.get("structured_fields") if isinstance(raw_cfg, Mapping) else None
+        )
+        if not (fields or self.owner.config.enable_obligation_compiler):
+            return []
+        return compile_obligations_from_spec(
+            self._instruction(state, task),
+            fields if isinstance(fields, Mapping) else None,
+        )
+
     def _start(self, state: EpisodeState, task: Any, ep: V3EpisodeState) -> None:
         ep.started = True
         if self.workspace_root:
