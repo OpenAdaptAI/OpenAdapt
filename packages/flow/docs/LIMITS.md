@@ -42,8 +42,12 @@ and index among its siblings, read again before and after each of the two
 reads. If a provider swaps in another element with the same type, position
 and index, the check reads it as the same control; a changed value still
 shows in the two reads or in the screen text. A scroll or resize between the
-reads stops the item. These values are used only for that check: they are
-never complete values, read-back evidence or the basis of a VERIFIED result. An
+reads stops the item. A grid or list cell, a header or the title bar is
+included even when its provider reports it as editable (WinForms does so
+for a read-only grid); a text box never is. These values are used only for
+that check: they are never complete values, read-back evidence or the basis
+of a VERIFIED result. Read-back, not the approval check, verifies what a
+save wrote. An
 editable control, a password field, a control whose password status is
 unknown, or one whose two reads differ still stops the item.
 

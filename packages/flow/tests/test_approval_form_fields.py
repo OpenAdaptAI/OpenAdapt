@@ -1508,3 +1508,62 @@ def test_a_control_class_without_get_value_pattern_reads_through_get_pattern(
     assert [(f["kind"], f["text"]) for f in answer["fields"]] == [
         ("uia_only_unverified", "first")
     ]
+
+
+def test_an_editable_grid_cell_binds_as_digest_only_evidence(monkeypatch):
+    # WinForms reports a read-only DataGridView's cells as editable
+    # (ValuePattern.IsReadOnly False). A windowless grid cell under a grid
+    # with a RuntimeId still enters the digest, unmasked and never complete.
+    cell = _windowless(
+        "DataItemControl", "Neil", read_only=False, bounds=(20, 140, 220, 180)
+    )
+    grid, _row = _structural_grid(cell)
+    perform = _agent(monkeypatch, _window(grid))
+    answer = perform("window-form-fields", {"hwnd": 7, "pid": 10})
+    assert [(f["kind"], f["text"]) for f in answer["fields"]] == [
+        ("state", ""),
+        ("uia_only_structural", "Neil"),
+    ]
+
+
+@pytest.mark.parametrize("control_type", ["EditControl", "DocumentControl"])
+def test_an_editable_windowless_text_box_in_a_grid_still_needs_a_complete_read(
+    monkeypatch, control_type
+):
+    box = _windowless(control_type, "Neil", read_only=False, bounds=(20, 140, 220, 180))
+    grid, _row = _structural_grid(box)
+    assert _refusal(monkeypatch, grid) == "value_not_read_only"
+
+
+def test_an_editable_cell_outside_a_grid_list_or_table_refuses(monkeypatch):
+    cell = _windowless(
+        "DataItemControl", "Neil", read_only=False, bounds=(20, 140, 220, 180)
+    )
+    _row_grid, row = _structural_grid(cell)
+    pane = _Control("PaneControl", bounds=(20, 60, 630, 280), children=[row])
+    assert _refusal(monkeypatch, pane) == "value_not_read_only"
+
+
+def test_a_cell_whose_read_only_flag_flips_between_reads_refuses(monkeypatch):
+    class Flips(_Control):
+        reads = 0
+
+        def GetValuePattern(self):
+            self.reads += 1
+            return SimpleNamespace(Value="Neil", IsReadOnly=self.reads == 1)
+
+    cell = Flips("DataItemControl", bounds=(20, 140, 220, 180), value="Neil")
+    cell.NativeWindowHandle = 0
+    grid, _row = _structural_grid(cell)
+    assert _refusal(monkeypatch, grid) == "value_readability_changed"
+
+
+def test_an_editable_title_bar_of_the_window_binds(monkeypatch):
+    title = _windowless(
+        "TitleBarControl", "Patient Notes", read_only=False, bounds=(0, 0, 1024, 30)
+    )
+    perform = _agent(monkeypatch, _window(title))
+    answer = perform("window-form-fields", {"hwnd": 7, "pid": 10})
+    assert [(f["kind"], f["text"]) for f in answer["fields"]] == [
+        ("uia_only_unverified", "Patient Notes")
+    ]

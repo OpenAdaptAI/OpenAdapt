@@ -3013,6 +3013,52 @@ def _form_value_identity(
         return None
 
 
+#: Windowless elements whose ValuePattern may say editable and still enter
+#: the approval digest (WinForms reports a read-only DataGridView's cells as
+#: editable). Never an Edit, Document or ComboBox, nor anything with a window.
+_WINDOWLESS_CELL_TYPES = frozenset(
+    {"DataItemControl", "ListItemControl", "HeaderControl", "HeaderItemControl"}
+)
+_CELL_CONTAINER_TYPES = frozenset({"DataGridControl", "ListControl", "TableControl"})
+
+
+def _windowless_cell_in_scope(
+    control: object, window: object, structural: bool
+) -> bool:
+    """Whether an editable-flagged windowless value may be digest evidence.
+
+    A grid or list cell or header, read by its structural path, whose first
+    ancestor with a RuntimeId is a grid, list or table; or the window's own
+    title bar. Anything else must say read-only. The value only adds change
+    detection to the approval digest: it is never complete, never read-back
+    evidence, and read-back, not the digest, verifies what a save wrote.
+    """
+    try:
+        control_type = _control_value(control, "ControlTypeName", None)
+        if control_type == "TitleBarControl":
+            parent = control.GetParentControl()  # type: ignore[attr-defined]
+            root = _raw_runtime(window)
+            return not structural and bool(root) and _raw_runtime(parent) == root
+        if not structural or control_type not in _WINDOWLESS_CELL_TYPES:
+            return False
+        node: Any = control
+        for _ in range(_MAX_UIA_DEPTH):
+            node = node.GetParentControl()
+            if node is None:
+                return False
+            runtime = _raw_runtime(node)
+            if runtime is None:
+                return False
+            if runtime:
+                return (
+                    _control_value(node, "ControlTypeName", None)
+                    in _CELL_CONTAINER_TYPES
+                )
+        return False
+    except Exception:  # noqa: BLE001 - unknown scope keeps read-only required
+        return False
+
+
 def _raw_runtime(control: object) -> Optional[tuple[int, ...]]:
     """The provider's RuntimeId exactly: a tuple (possibly empty), or None.
 
@@ -3624,7 +3670,10 @@ def _window_form_fields(
 
             bound_scope = windowless()
             unverified = _native_value_api().observe_uia_only_value(
-                control, identity=windowless, structural=structural
+                control,
+                identity=windowless,
+                structural=structural,
+                allow_editable=_windowless_cell_in_scope(control, window, structural),
             )
             if unverified.value is None:
                 reason = (

@@ -658,6 +658,7 @@ def observe_uia_only_value(
     *,
     identity: Callable[[], str | None],
     structural: bool = False,
+    allow_editable: bool = False,
     clock: Callable[[], float] = time.monotonic,
 ) -> UnverifiedValue:
     """Read a windowless, read-only, non-password control's UIA value twice.
@@ -671,8 +672,12 @@ def observe_uia_only_value(
     are bracketed by the caller's bound scope (``identity``), re-read before
     and after each read, and must agree. ``structural`` is for a control with
     an empty RuntimeId: the caller's scope is then its structural path, and
-    the RuntimeId must stay empty. Anything else returns ``value=None`` with a
-    fixed reason; no provider text or exception crosses this boundary.
+    the RuntimeId must stay empty. ``allow_editable`` (only for a grid or
+    list cell, a header or a title bar; the caller decides that scope) also
+    accepts a ValuePattern that says editable, as long as the flag is the
+    same at every check; it adds a value to the digest and never makes one
+    complete. Anything else returns ``value=None`` with a fixed reason; no
+    provider text or exception crosses this boundary.
     """
     try:
         require_non_sensitive_value(control)
@@ -709,19 +714,26 @@ def observe_uia_only_value(
                 raise ValueUnavailable("value_pattern_unavailable")
             read_only = getattr(pattern, "IsReadOnly", None)
             guard()
-            if read_only is not True:
+            if type(read_only) is not bool:
+                raise ValueUnavailable("read_only_or_read_only_status_unavailable")
+            if not read_only and not allow_editable:
                 raise ValueUnavailable("value_not_read_only")
+            if readability and readability[0] is not read_only:
+                # The flag flipped between the two reads.
+                raise ValueUnavailable("value_readability_changed")
+            readability.append(read_only)
             value = getattr(pattern, "Value", None)
             guard()
             if not isinstance(value, str):
                 raise ValueUnavailable("value_pattern_unavailable")
             if len(utf16_bytes(value)) // 2 > MAX_UTF16_UNITS:
                 raise ValueUnavailable("value_exceeds_limit")
-            if getattr(pattern, "IsReadOnly", None) is not True:
+            if getattr(pattern, "IsReadOnly", None) is not read_only:
                 raise ValueUnavailable("value_readability_changed")
             guard(scope=True)
             return value
 
+        readability: list[bool] = []
         first = uia()
         second = uia()
         guard(scope=True)
