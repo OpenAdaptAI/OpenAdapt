@@ -6039,7 +6039,6 @@ class EngineDispatcher:
             "account": None,
             "already_paired": already_paired,
             "current_host": current_host or None,
-            "expires_in_s": max(0, int(float(pending["expires_at"]) - time.monotonic())),
         }
 
     def pairing_status(self, **params: Any) -> dict:

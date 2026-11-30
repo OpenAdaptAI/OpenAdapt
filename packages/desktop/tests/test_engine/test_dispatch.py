@@ -2655,12 +2655,19 @@ class TestAuthCommands:
                 disp.dispatch("connect_uri", params)
 
     def test_pairing_allow_is_served_on_the_window_wire_only(self) -> None:
+        # The loopback socket (tray and local agents) refuses any command
+        # outside _SOCKET_COMMANDS, so only the window can say Allow.
         from openadapt_desktop import socket_server
 
-        for name in ("pairing_allow", "pairing_deny", "connect_uri"):
-            assert name not in socket_server._TRAY_COMMANDS
-            assert name not in socket_server._LOCAL_AGENT_COMMANDS
-            assert name not in socket_server._SETUP_AGENT_COMMANDS
+        for name in ("pairing_allow", "pairing_deny", "pairing_status", "connect_uri"):
+            assert name not in socket_server._SOCKET_COMMANDS
+
+    def test_the_local_pairing_setting_cannot_be_set_from_the_window(self, deps) -> None:
+        disp, _db, _e = deps
+        disp.config.allow_local_pairing = False
+        result = disp.dispatch("set_config", {"key": "allow_local_pairing", "value": True})
+        assert result["ok"] is False
+        assert disp.config.allow_local_pairing is False
 
 
 class TestConfigCommands:

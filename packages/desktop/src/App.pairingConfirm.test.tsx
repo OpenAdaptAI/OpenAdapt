@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 
 // A connect link opened at launch is staged before the window listens, so the
@@ -21,7 +21,7 @@ vi.mock("./screens/Welcome", () => ({
 }));
 
 import App from "./App";
-import { CMD, engineInvoke, engineTry } from "./lib/engine";
+import { CMD, EVT, engineInvoke, engineTry, onEngineEvent } from "./lib/engine";
 
 afterEach(() => {
   cleanup();
@@ -81,4 +81,39 @@ it("Not now redeems nothing", async () => {
   await waitFor(() => expect(sent(CMD.PAIRING_DENY)).toBe(true));
   expect(sent(CMD.PAIRING_ALLOW)).toBe(false);
   expect(screen.queryByRole("alertdialog")).toBeNull();
+});
+
+it("shows a link that arrives while the app is open, and clears on declined", async () => {
+  vi.mocked(engineTry).mockImplementation(async (command, _params, fallback) => {
+    if (command === CMD.GET_AUTH_STATUS) return { authenticated: true };
+    if (command === CMD.GET_WORKFLOWS) return [];
+    if (command === CMD.GET_FIRST_WORKFLOW_STATE) return { ok: true, state: null };
+    if (command === CMD.PAIRING_STATUS) return { status: "idle" };
+    return fallback ?? null;
+  });
+  const handlers = new Map<string, (payload: unknown) => void>();
+  vi.mocked(onEngineEvent).mockImplementation(((event: string, handler: (p: unknown) => void) => {
+    handlers.set(event, handler);
+    return Promise.resolve(() => {});
+  }) as typeof onEngineEvent);
+
+  render(<App />);
+  await waitFor(() => expect(handlers.has(EVT.PAIRING_STATE)).toBe(true));
+  expect(screen.queryByRole("alertdialog")).toBeNull();
+
+  act(() =>
+    handlers.get(EVT.PAIRING_STATE)?.({
+      status: "pending_confirm",
+      request_id: "req-7",
+      host: "https://app.openadapt.ai",
+      already_paired: false,
+    }),
+  );
+  const dialog = await screen.findByRole("alertdialog");
+  expect(dialog.textContent).toContain("app.openadapt.ai");
+  expect(dialog.textContent).not.toContain("replaces");
+  expect(sent(CMD.PAIRING_ALLOW)).toBe(false);
+
+  act(() => handlers.get(EVT.PAIRING_STATE)?.({ status: "declined" }));
+  await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
 });
