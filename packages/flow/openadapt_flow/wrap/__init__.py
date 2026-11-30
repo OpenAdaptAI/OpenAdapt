@@ -268,12 +268,17 @@ class WrappedTask:
             # find the cause.
             import sys
 
-            print(
-                f"openadapt wrap: request {request_id} stopped with "
-                f"{type(exc).__module__}.{type(exc).__name__} before it had a "
-                "result; it may have written, so it is RECONCILIATION_REQUIRED",
-                file=sys.stderr,
-            )
+            try:
+                # The run id carries no caller text; the request id may.
+                print(
+                    f"openadapt wrap: run {begin.run_id} stopped with "
+                    f"{type(exc).__module__}.{type(exc).__name__} before it had "
+                    "a result; it may have written, so it is "
+                    "RECONCILIATION_REQUIRED",
+                    file=sys.stderr,
+                )
+            except Exception:  # noqa: BLE001 - a closed stderr must not lose the result
+                pass
             result = dict(envelope, status="RECONCILIATION_REQUIRED", verified=False)
         if "receipt_binding" not in result:
             result["receipt_binding"] = unbound("NO_RECEIPT")

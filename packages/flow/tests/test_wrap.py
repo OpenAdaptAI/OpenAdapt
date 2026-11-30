@@ -154,7 +154,7 @@ def test_late_failure_retains_request_without_exception_text(
     # stderr names the error's type, so the person can find the cause, and
     # never its message.
     err = capsys.readouterr().err
-    assert "builtins.RuntimeError" in err and "request-1" in err
+    assert "builtins.RuntimeError" in err and result["run_id"] in err
     assert "private exception" not in err
 
 
