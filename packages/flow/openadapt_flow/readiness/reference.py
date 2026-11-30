@@ -270,17 +270,32 @@ def _from_network(
     rows = network_capture.load(recording)
     line = _save_line(rows, raw, app_origin)
     body = line.get("body")
-    minimized = line.get("body_minimized")
+    form_pairs = line.get("form")
     secrets_withheld = 0
-    if body is None and isinstance(minimized, Mapping):
-        body, secrets_withheld = _kept_body(minimized, raw)
+    body_minimized = line.get("body_minimized")
+    form_minimized = line.get("form_minimized")
+    if body is None and form_pairs is None:
+        # A minimized capture (the default since captures keep only declared
+        # fields): rebuild the save from what it kept, or refuse.
+        from openadapt_flow.capture_privacy import restore_kept_json
+
+        if isinstance(form_minimized, Mapping):
+            form_pairs, secrets_withheld = _kept_fields(form_minimized, raw)
+        elif isinstance(body_minimized, Mapping):
+            _kept, secrets_withheld = _kept_fields(body_minimized, raw)
+            restored = restore_kept_json(body_minimized)
+            if not restored:
+                raise ReferenceRefused(
+                    "save_unreadable", "the capture did not keep the save's body"
+                )
+            body = restored.decode("utf-8")
     fields, withheld = parse_body_fields(
         method=str(line.get("method")),
         url=str(line.get("url")),
         content_type=str(line.get("request_type") or ""),
         body=body,
         lens=lens,
-        form_pairs=line.get("form"),
+        form_pairs=form_pairs,
         body_omitted=bool(line.get("body_omitted") or line.get("request_truncated")),
     )
     withheld += secrets_withheld
@@ -290,6 +305,15 @@ def _from_network(
         )
     wanted = raw.get("fields")
     if isinstance(wanted, list) and wanted:
+        present = {f.name.lower() for f in fields}
+        absent = sorted(str(n) for n in wanted if str(n).lower() not in present)
+        if absent:
+            # A compared field the save doesn't carry can't be compared.
+            raise ReferenceRefused(
+                "save_fields_withheld",
+                f"the save carries no {', '.join(absent)}; the comparison "
+                "needs every field the task names",
+            )
         keep = set(map(str, wanted)) | set(raw["expected_record"])
         fields = [f for f in fields if f.name in keep]
     started = _events_start(recording)
@@ -330,27 +354,37 @@ def _from_network(
     }
 
 
-def _kept_body(minimized: Mapping[str, Any], raw: Mapping[str, Any]) -> tuple[str, int]:
-    """The save's body rebuilt from a minimized capture's kept fields.
+def _kept_fields(
+    minimized: Mapping[str, Any], raw: Mapping[str, Any]
+) -> tuple[list[list[Any]], int]:
+    """The kept ``[path, value]`` pairs of a minimized save, checked for use.
 
     Since captures keep only declared fields by default, a save recorded
     without declaring its fields has every value withheld (hashed). The
-    comparison needs the person's values, so a field it compares must have
-    been kept: the task's ``fields`` when it names them, else every field of
-    the save. A withheld one refuses the task, naming the field and the
-    recording flag that keeps it, instead of comparing part of the save.
-    Session tokens and secrets are never compared, so their being withheld
-    is expected; they are counted, as for a raw body. Returns the rebuilt
-    body and that count.
+    comparison needs the person's values, so every field it compares must
+    have been kept: the task's ``fields`` when it names them, else every
+    field of the save. Paths are compared in full (``meta.note`` is not
+    ``note``), the same names :func:`parse_body_fields` gives the fields. A
+    withheld one refuses the task, naming the field and the recording flag
+    that keeps it, instead of comparing part of the save. Session tokens and
+    secrets are never compared, so their being withheld is expected; they are
+    counted, as for a raw body. An opaque or truncated body kept nothing to
+    read and refuses as unreadable.
     """
     from openadapt_flow.agent_guard.shadow_hold import is_withheld_name
-    from openadapt_flow.capture_privacy import restore_kept_json
 
-    kept = {
-        str(item[0]).rsplit(".", 1)[-1].lower()
+    if minimized.get("format") == "opaque" or (
+        "kept" not in minimized and "withheld" not in minimized
+    ):
+        raise ReferenceRefused(
+            "save_unreadable", "the capture did not keep the save's body"
+        )
+    kept = [
+        [str(item[0]), item[1]]
         for item in minimized.get("kept") or []
         if isinstance(item, list) and len(item) == 2
-    }
+    ]
+    kept_paths = {path.lower() for path, _ in kept}
     withheld_paths = [
         str(item[0])
         for item in minimized.get("withheld") or []
@@ -360,10 +394,11 @@ def _kept_body(minimized: Mapping[str, Any], raw: Mapping[str, Any]) -> tuple[st
     withheld = [w for w in withheld_paths if not is_withheld_name(w)]
     wanted = raw.get("fields")
     if isinstance(wanted, list) and wanted:
-        needed = {str(name).lower() for name in wanted}
-        missing = sorted(n for n in needed if n not in kept)
+        missing = sorted(
+            str(name) for name in wanted if str(name).lower() not in kept_paths
+        )
     else:
-        missing = sorted({w.rsplit(".", 1)[-1] for w in withheld})
+        missing = sorted(set(withheld))
     if missing or not kept:
         names = ", ".join(missing) or "every field"
         raise ReferenceRefused(
@@ -372,12 +407,7 @@ def _kept_body(minimized: Mapping[str, Any], raw: Mapping[str, Any]) -> tuple[st
             "declared (--param or --identifier), or with "
             "--capture-network-bodies raw on a sealed recording",
         )
-    restored = restore_kept_json(minimized)
-    if not restored:
-        raise ReferenceRefused(
-            "save_unreadable", "the capture did not keep the save's body"
-        )
-    return restored.decode("utf-8"), len(secrets)
+    return kept, len(secrets)
 
 
 def network_capture_path(url: str) -> str:

@@ -325,3 +325,68 @@ def test_import_of_a_minimized_capture_needs_only_the_named_fields(
     result = import_episodes(tmp_path / "src", tmp_path / "eps", app_url=APP + "/")
     # The task names the fields it compares; only those must have been kept.
     assert result.refused == [] and result.imported == ["ref-task-0001"]
+
+
+def _real_minimized(line: dict[str, Any], keep: list[str]) -> dict[str, Any]:
+    """A save line as the default capture writes it, via the real minimizer."""
+    from openadapt_flow.capture_privacy import BodyMinimizer, minimize_line
+
+    return minimize_line(line, BodyMinimizer(keep_fields=keep))
+
+
+def test_a_withheld_field_is_not_satisfied_by_a_kept_field_of_the_same_leaf(
+    tmp_path: Path,
+) -> None:
+    # meta.note is kept and the top-level note is withheld: "note" must refuse.
+    line = _save()
+    line["body"] = json.dumps(
+        {"patient_id": "p1", "type": "Triage", "note": "Cough", "meta": {"note": "x"}}
+    )
+    folder = _task(tmp_path / "src" / "a", fields=["type", "note"])
+    _capture(folder, [_real_minimized(line, ["patient_id", "type", "meta.note"])])
+    result = import_episodes(tmp_path / "src", tmp_path / "eps", app_url=APP + "/")
+    assert result.imported == []
+    [refusal] = result.refused
+    assert refusal["code"] == "save_fields_withheld" and "note" in refusal["why"]
+
+
+def test_a_minimized_form_save_with_declared_fields_imports(tmp_path: Path) -> None:
+    line = {k: v for k, v in _save().items() if k != "body"}
+    line["request_type"] = "application/x-www-form-urlencoded"
+    line["form"] = [["patient_id", "p1"], ["type", "Triage"], ["note", "Cough, 3 days"]]
+    folder = _task(tmp_path / "src" / "a")
+    _capture(folder, [_real_minimized(line, ["patient_id", "type", "note"])])
+    result = import_episodes(tmp_path / "src", tmp_path / "eps", app_url=APP + "/")
+    assert result.refused == [] and result.imported == ["ref-task-0001"]
+    ep = json.loads(
+        (tmp_path / "eps" / "ref-task-0001" / "reference_episode.json").read_text()
+    )
+    assert {f["name"]: f["value"] for f in ep["human_fields"]} == {
+        "patient_id": "p1",
+        "type": "Triage",
+        "note": "Cough, 3 days",
+    }
+
+
+def test_a_minimized_form_save_with_undeclared_fields_refuses(tmp_path: Path) -> None:
+    line = {k: v for k, v in _save().items() if k != "body"}
+    line["request_type"] = "application/x-www-form-urlencoded"
+    line["form"] = [["patient_id", "p1"], ["type", "Triage"], ["note", "Cough"]]
+    folder = _task(tmp_path / "src" / "a")
+    _capture(folder, [_real_minimized(line, ["patient_id"])])
+    result = import_episodes(tmp_path / "src", tmp_path / "eps", app_url=APP + "/")
+    [refusal] = result.refused
+    assert refusal["code"] == "save_fields_withheld"
+
+
+def test_a_truncated_minimized_body_is_unreadable_not_undeclared(
+    tmp_path: Path,
+) -> None:
+    line = _save()
+    line["request_truncated"] = True
+    folder = _task(tmp_path / "src" / "a")
+    minimized = _real_minimized(line, ["patient_id", "type", "note"])
+    _capture(folder, [minimized])
+    result = import_episodes(tmp_path / "src", tmp_path / "eps", app_url=APP + "/")
+    [refusal] = result.refused
+    assert refusal["code"] == "save_unreadable", minimized.get("body_minimized")
