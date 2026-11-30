@@ -817,13 +817,16 @@ class FactLedgerHooks:
         return [] if intact else bad
 
     def finalize_on_step_cap(self, observation: Any, task: Any) -> TransducerReceipt:
-        """At ``max_steps``, run one read-only check before settling the receipt.
+        """At ``max_steps``, run one read-only end-state check before settling.
 
-        Never calls the wrapped agent or a reopen path. Tries, in order: a
-        commit already verified with no change since, the attached Rung 3 and
-        Rung 2 verifiers, a ``verification_frame`` on the final observation,
-        and the required facts. When none holds, the receipt is
-        COMPLETED_UNVERIFIED with ``delivery_uncertain`` set.
+        Never calls the wrapped agent or a reopen path, and never promotes an
+        episode solely from an earlier intermediate ``COMMIT_VERIFIED`` hold
+        when the agent never declared ``DONE`` (hitting ``max_steps`` mid-task
+        means remaining steps may be unfinished). Promotes to ``VERIFIED`` only
+        when an explicit end-state verifier (Rung 3, Rung 2, a fresh
+        ``verification_frame``, or all ``required_fact_ids``) holds and no
+        compiled task obligations remain unverified. Otherwise returns
+        ``COMPLETED_UNVERIFIED`` with ``delivery_uncertain=True``.
         """
         owner = self.owner
         run_id, task_id = owner._resolve_ids(observation, task)
@@ -845,9 +848,35 @@ class FactLedgerHooks:
                 commit_index=commit_idx,
                 reason=f"Step cap reached; evaluator files changed: {tampered}",
             )
-        held = self.verified_commit_hold(state, commit_idx)
-        if held is not None:
-            return held
+        # Never promote to VERIFIED at step cap if compiled obligations are still open.
+        v3 = getattr(owner, "_v3_runtime", None)
+        if v3 is not None:
+            ep = v3._episodes.get((run_id, task_id))
+            if ep is not None and getattr(ep, "obligations", None):
+                from openadapt.transducer_obligations import ObligationStatus
+
+                unmet = [
+                    o
+                    for o in ep.obligations
+                    if getattr(o, "status", None) is not ObligationStatus.VERIFIED
+                ]
+                if unmet:
+                    return owner._emit_receipt(
+                        state=state,
+                        outcome="COMPLETED_UNVERIFIED",
+                        oracle_tier=0,
+                        observed_effect_strength=None,
+                        authorization_passed=True,
+                        identity_passed=True,
+                        postcondition_passed=False,
+                        effect_passed=False,
+                        delivery_uncertain=True,
+                        commit_index=commit_idx,
+                        reason=(
+                            f"Step cap reached with {len(unmet)} unverified "
+                            "obligation(s) remaining."
+                        ),
+                    )
         oracles = (
             (owner.rung3_verifier, 2, "Rung 3 system-of-record"),
             (owner.rung2_verifier, 1, "Rung 2 independent-session"),
