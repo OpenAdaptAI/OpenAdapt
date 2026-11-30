@@ -470,3 +470,26 @@ def test_frame_digest_hashes_desktop_trees_and_changes_with_content() -> None:
     assert a and b and a != b and "#" in a
     assert frame_digest({"url": "https://x/y?z=1"}) == "/y"
     assert frame_digest({}) == ""
+
+
+def test_finalize_on_step_cap_does_not_promote_intermediate_commit_without_end_verifier():
+    """Hitting max_steps after an intermediate verified commit must not stamp VERIFIED."""
+    from openadapt.simplex_transducer import SimplexTransducer
+
+    class _StubAgent:
+        def act(self, obs, task, history=None):
+            return {"type": "click", "target": "save", "is_commit": True}
+
+    def _rung2(obs, task, state):
+        # End-state check returns False when task is still unfinished.
+        return "finished" in str(obs.get("dom", ""))
+
+    tr = SimplexTransducer(_StubAgent(), rung2_verifier=_rung2)
+    task = {"task_id": "stepcap-intermediate-1"}
+    tr.act({"dom": "<div>step 1</div>", "run_id": "r1"}, task)
+    state = tr.get_state("r1", "stepcap-intermediate-1")
+    tr._mark_verified(state, 1, tier=1)
+    # Now agent hits max_steps without calling done; end-state rung2 returns False.
+    receipt = tr.finalize_on_step_cap({"dom": "<div>still working</div>", "run_id": "r1"}, task)
+    assert receipt.outcome == "COMPLETED_UNVERIFIED"
+    assert receipt.delivery_uncertain is True
