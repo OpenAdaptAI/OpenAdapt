@@ -33,7 +33,7 @@ def test_lazy_export_and_stdlib_only_import() -> None:
         "fn = openadapt.wrap(lambda x: {'x': x}, check=lambda r: r['x'] == 7)\n"
         "assert fn(7) == {'x': 7}\n"
         "assert fn.last_receipt.outcome == 'confirmed'\n"
-        "assert fn.last_receipt.checked_how == 'same_screen'\n"
+        "assert fn.last_receipt.checked_how == 'caller_check'\n"
     )
     proc = subprocess.run(
         [sys.executable, "-c", code],
@@ -93,7 +93,7 @@ def test_signature_and_metadata_preserved_for_sync_and_async() -> None:
     assert out == {"saved": True, "patient_id": "PT-104", "urgent": True}
     assert isinstance(wrapped.last_receipt, WrapReceipt)
     assert wrapped.last_receipt.outcome == "confirmed"
-    assert wrapped.last_receipt["checked_how"] == "same_screen"
+    assert wrapped.last_receipt["checked_how"] == "caller_check"
     assert wrapped.last_receipt.verified is True
 
     assert bare_decorated(3) == "3:x"
@@ -105,7 +105,7 @@ def test_signature_and_metadata_preserved_for_sync_and_async() -> None:
     async_out = asyncio.run(async_save_chart("PT-104", "Vitals stable"))
     assert async_out["saved"] is True
     assert async_save_chart.last_receipt.outcome == "confirmed"
-    assert async_save_chart.last_receipt.checked_how == "same_screen"
+    assert async_save_chart.last_receipt.checked_how == "caller_check"
 
 
 def test_pinned_identity_mismatch_blocks_before_side_effect() -> None:
@@ -268,7 +268,8 @@ def test_uncertain_check_and_observation_error_latch_until_release() -> None:
     assert wrapped("REC-1") == {"record_id": "REC-1"}
     assert calls == 3
     assert wrapped.last_receipt.outcome == "confirmed"
-    assert wrapped.last_receipt.checked_how == "reopened"
+    # The check's own "reopened" is ignored: a check can't vouch for itself.
+    assert wrapped.last_receipt.checked_how == "caller_check"
 
 
 def test_idempotent_request_id_replays_without_double_execution(
@@ -367,13 +368,18 @@ def test_receipt_sha256_and_ed25519_signature() -> None:
     assert len(receipt.sha256) == 64
     assert receipt.signature is not None
     assert receipt.public_key is not None
-    assert receipt.verify() is True
+    assert receipt.signed is True
+    assert receipt.integrity == "ed25519"
+    # The key the receipt carries is not trusted: verifying needs your key.
+    with pytest.warns(DeprecationWarning):
+        assert receipt.verify() is False
+    assert receipt.verify(signing_key.public_key()) is True
     assert verify_wrap_receipt(receipt, public_key=signing_key.public_key()) is True
     assert verify_wrap_receipt(receipt, public_key=wrong_key) is False
 
     tampered = receipt.to_dict()
     tampered["checked_how"] = "system_of_record"
-    assert verify_wrap_receipt(tampered) is False
+    assert verify_wrap_receipt(tampered, public_key=signing_key.public_key()) is False
 
 
 def test_wrap_agent_runner_proxy_without_mutating_target() -> None:
@@ -536,7 +542,7 @@ def test_callable_agent_instance_and_expect_predicate() -> None:
     out = asyncio.run(wrapped_agent("summarize visit", patient_id="PT-104"))
     assert out == "ran:PT-104:summarize visit"
     assert wrapped_agent.last_receipt.outcome == "confirmed"
-    assert wrapped_agent.last_receipt.checked_how == "same_screen"
+    assert wrapped_agent.last_receipt.checked_how == "caller_check"
 
 
 def test_async_check_on_sync_target_and_dynamic_awaitable_handling() -> None:

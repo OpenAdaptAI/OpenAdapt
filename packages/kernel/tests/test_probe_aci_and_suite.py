@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Dict
 
+from _signed_packs import sign_pack_file
 from playwright.sync_api import sync_playwright
 
 from openadapt_kernel import (
@@ -144,14 +145,17 @@ def test_probe_detects_transparent_overlay_and_runner_refuses_click(tmp_path: Pa
                     "static_defaults": {},
                     "provenance_map": {"policy_id": "policy_id"},
                     "readback_url_pattern": f"{base_url}/occluded",
+                    "stage": "VERIFIED_AUTOPILOT",
                 }
             ),
             encoding="utf-8",
         )
+        pack_pub = sign_pack_file(pack_path)
         res = run_portal_pack(
             pack_path=pack_path,
             dossier={"policy_id": "POL-889"},
             mode="autopilot",
+            trusted_pack_public_key=pack_pub,
             url=f"{base_url}/occluded",
             commit_selector="#save-btn",
             headless=True,

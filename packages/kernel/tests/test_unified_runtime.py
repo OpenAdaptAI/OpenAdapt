@@ -14,12 +14,12 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 import pytest
+from _signed_packs import sign_pack_file
 
 from openadapt_kernel.cli import main as cli_main
 from openadapt_kernel.copilot import generate_ephemeral_ed25519_keypair, verify_receipt
 from openadapt_kernel.egress_guard import LocalEgressGuard
 from openadapt_kernel.prepare import PrepareCard, PrepareResumeResponse
-from openadapt_kernel.registry import pull_verified_pack
 from openadapt_kernel.runner import run_portal_pack
 
 
@@ -117,6 +117,7 @@ def test_run_portal_pack_step0_prepare_resume_closure_and_ed25519_receipt(tmp_pa
             ),
             encoding="utf-8",
         )
+        pack_pub = sign_pack_file(pack_path)
         priv_pem, pub_pem = generate_ephemeral_ed25519_keypair()
         priv_path = tmp_path / "priv.pem"
         priv_path.write_bytes(priv_pem)
@@ -127,6 +128,7 @@ def test_run_portal_pack_step0_prepare_resume_closure_and_ed25519_receipt(tmp_pa
             pack_path=pack_path,
             dossier={"member_id": "MEM-7741"},
             mode="autopilot",
+            trusted_pack_public_key=pack_pub,
             url=base_url,
             commit_selector="#save_btn",
             policy_specs=[
@@ -156,6 +158,7 @@ def test_run_portal_pack_step0_prepare_resume_closure_and_ed25519_receipt(tmp_pa
             pack_path=pack_path,
             dossier={},
             mode="autopilot",
+            trusted_pack_public_key=pack_pub,
             url=base_url,
             commit_selector="#save_btn",
             private_key_path=priv_path,
@@ -176,8 +179,12 @@ def test_run_portal_pack_step0_prepare_resume_closure_and_ed25519_receipt(tmp_pa
         server.server_close()
 
 
-def test_run_portal_pack_self_heal_fallback_egress_audit_and_auto_publish(tmp_path: Path) -> None:
-    """Warm staging failure -> Zero-PHI digital-twin self-heal -> LocalEgressGuard -> qualify & auto-publish."""
+def test_run_portal_pack_self_heal_is_proposed_in_twin_not_applied(tmp_path: Path) -> None:
+    """Warm staging failure -> Zero-PHI digital-twin repair proposal -> LocalEgressGuard.
+
+    The run must not apply the unqualified repair on the live page, commit, or
+    publish or promote its own pack. It escalates with the proposal recorded.
+    """
     drifted_html = """<!doctype html><html><body>
       <div role="dialog" style="display:block;width:520px;height:360px;">
         <p>Patient: Maria Gonzalez SSN 123-45-6789</p>
@@ -213,11 +220,12 @@ def test_run_portal_pack_self_heal_fallback_egress_audit_and_auto_publish(tmp_pa
                     "variable_fields": ["claim_code", "member_code"],
                     "static_defaults": {},
                     "provenance_map": {"claim_code": "claim_code", "member_code": "member_code"},
-                    "stage": "SHADOW",
+                    "stage": "VERIFIED_AUTOPILOT",
                 }
             ),
             encoding="utf-8",
         )
+        pack_pub = sign_pack_file(pack_path)
         priv_pem, pub_pem = generate_ephemeral_ed25519_keypair()
         egress_ledger = tmp_path / "heal_egress_ledger.jsonl"
         registry_dir = tmp_path / "registry"
@@ -237,6 +245,7 @@ def test_run_portal_pack_self_heal_fallback_egress_audit_and_auto_publish(tmp_pa
             pack_path=pack_path,
             dossier={"claim_code": "CLM-8821", "member_code": "MBR-4402"},
             mode="autopilot",
+            trusted_pack_public_key=pack_pub,
             url=base_url,
             commit_selector="#save_btn",
             coding_agent_fn=heal_coder,
@@ -246,16 +255,15 @@ def test_run_portal_pack_self_heal_fallback_egress_audit_and_auto_publish(tmp_pa
             auto_publish_on_heal=True,
         )
 
-        assert res.outcome == "VERIFIED"
-        assert res.healed is True
-        assert res.readback_verified is True
+        assert res.outcome == "ESCALATED"
+        assert res.reason.endswith(";self_heal_proposed_not_applied")
+        assert res.heal_proposed is True
+        assert res.healed is False
+        assert res.commit_detected is False
+        assert res.readback_verified is False
         assert len(res.egress_ledger_entry_sha256) == 64
-        assert res.published_pack_path is not None
-        assert Path(res.published_pack_path).exists()
-
-        pulled = pull_verified_pack(Path(res.published_pack_path), pub_pem)
-        assert pulled.pack_id == "drifted-claim-pack"
-        assert pulled.stage == "VERIFIED_AUTOPILOT"
+        assert res.published_pack_path is None
+        assert not registry_dir.exists() or not any(registry_dir.iterdir())
 
         guard = LocalEgressGuard(egress_ledger)
         assert guard.verify_ledger_integrity() is True

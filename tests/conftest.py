@@ -79,3 +79,15 @@ def _isolated_flow_at_rest(tmp_path_factory, monkeypatch):
     monkeypatch.delenv("OPENADAPT_ENCRYPT_AT_REST", raising=False)
     monkeypatch.delenv("OPENADAPT_POLICY", raising=False)
     monkeypatch.delenv("OPENADAPT_RECOVERY_CODE", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _isolated_trust_key(tmp_path_factory, monkeypatch):
+    """Keep ``openadapt.wrap`` from signing with (or reading) the real trust key.
+
+    ``wrap()`` signs with this computer's ``openadapt trust init`` key by
+    default; an empty key directory means no key, so no Keychain read.
+    """
+    monkeypatch.setenv(
+        "OPENADAPT_TRUST_DIR", str(tmp_path_factory.mktemp("trust-home"))
+    )
