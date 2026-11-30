@@ -38,6 +38,7 @@ python run_interop.py --out 2026-11-30
 |---|---|---|
 | Card signed by the pinned key | yes | (same card) |
 | Changed card refused, unpinned key refused | yes | (same card) |
+| Section 8.4.1 worked example canonicalized as the spec gives it | yes | (no server) |
 | Run completed with outcome `done` | yes | yes |
 | Party A's handoff: integrity | `intact`, signer role `customer_key` | `intact`, signer role `customer_key` |
 | Handoff with a changed signature | refused, `bad_signature` | refused, `bad_signature` |

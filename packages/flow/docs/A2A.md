@@ -37,7 +37,18 @@ a write; the server answers `TaskNotCancelableError`.
 
 Both cards carry a signature as A2A 1.0 section 8.4 describes: a JWS
 (RFC 7515) over the card's RFC 8785 canonical form, with `signatures` left
-out and empty values removed.
+out.
+
+- **Which fields are signed.** Section 8.4.1's presence rules decide. A
+  REQUIRED field is always signed, even when empty (`"description": ""`,
+  `"skills": []`). An optional field that was set is signed even at its
+  default. Any other field at its default, and any empty list that isn't
+  REQUIRED, is left out. The REQUIRED markers come from the A2A proto. A card
+  field the schema doesn't define is refused, never left unsigned.
+- **The header is checked whole.** A signature is accepted only when its
+  protected header holds `alg` (EdDSA), `kid` and optionally `typ` (`JOSE`),
+  and its unprotected header holds at most `jwk`. A `crit`, a `jku`, or a name
+  in both headers fails the signature.
 
 - **The key.** The card is signed with this computer's Seal key, the same
   Ed25519 key that signs its run receipts. The protected header is

@@ -98,6 +98,15 @@ class A2AConfig:
             )
         if self.tck_scenarios and not is_loopback(self.host):
             raise ValueError("--a2a-tck-scenarios is for loopback test runs only")
+        if self.tck_scenarios and self.public_url:
+            from urllib.parse import urlparse
+
+            advertised = urlparse(self.public_url).hostname or ""
+            if advertised != "localhost" and not is_loopback(advertised):
+                raise ValueError(
+                    "--a2a-tck-scenarios is for loopback test runs only: "
+                    "the advertised URL is not loopback"
+                )
 
     @property
     def base_url(self) -> str:
@@ -291,33 +300,103 @@ def _b64url_decode(text: str) -> bytes:
     return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
 
 
-def _clean_empty(value: Any) -> Any:
-    if isinstance(value, dict):
-        cleaned = {k: c for k, v in value.items() if (c := _clean_empty(v)) is not None}
-        return cleaned or None
-    if isinstance(value, list):
-        items = [c for v in value if (c := _clean_empty(v)) is not None]
-        return items or None
-    if isinstance(value, str) and not value:
-        return None
+def _required(fd: Any) -> bool:
+    from google.api import field_behavior_pb2
+
+    return (
+        field_behavior_pb2.REQUIRED
+        in fd.GetOptions().Extensions[field_behavior_pb2.field_behavior]
+    )
+
+
+def _present_value(fd: Any, value: Any) -> Any:
+    """One fd value in proto JSON form, with presence rules applied inside."""
+    import base64
+
+    from google.protobuf.descriptor import FieldDescriptor
+
+    if fd.message_type is not None:
+        if fd.message_type.full_name.startswith("google.protobuf."):
+            from google.protobuf.json_format import MessageToDict
+
+            return MessageToDict(value)
+        return _present_fields(value)
+    if fd.type == FieldDescriptor.TYPE_ENUM:
+        return fd.enum_type.values_by_number[value].name
+    if fd.type == FieldDescriptor.TYPE_BYTES:
+        return base64.b64encode(value).decode("ascii")
+    if fd.type in (
+        FieldDescriptor.TYPE_INT64,
+        FieldDescriptor.TYPE_UINT64,
+        FieldDescriptor.TYPE_SINT64,
+        FieldDescriptor.TYPE_FIXED64,
+        FieldDescriptor.TYPE_SFIXED64,
+    ):
+        return str(value)
     return value
+
+
+def _present_fields(message: Any) -> dict[str, Any]:
+    """A2A 1.0 section 8.4.1 rule 1 over a protobuf message.
+
+    A REQUIRED fd is always present, even at its default. An optional
+    fd with explicit presence is present when it was set, even to its
+    default. Any other fd is present only when it differs from its default,
+    and an empty repeated or map fd is omitted unless REQUIRED.
+    """
+    out: dict[str, Any] = {}
+    for fd in message.DESCRIPTOR.fields:
+        required = _required(fd)
+        value = getattr(message, fd.name)
+        if fd.message_type is not None and fd.message_type.GetOptions().map_entry:
+            if not value and not required:
+                continue
+            inner = fd.message_type.fields_by_name["value"]
+            out[fd.json_name] = {
+                str(k): _present_value(inner, v) for k, v in value.items()
+            }
+        elif fd.is_repeated:
+            if not value and not required:
+                continue
+            out[fd.json_name] = [_present_value(fd, v) for v in value]
+        elif fd.has_presence:
+            if not message.HasField(fd.name) and not required:
+                continue
+            out[fd.json_name] = _present_value(fd, value)
+        else:
+            if value == fd.default_value and not required:
+                continue
+            out[fd.json_name] = _present_value(fd, value)
+    return out
 
 
 def canonical_card_bytes(card: Any) -> bytes:
     """The bytes an Agent Card signature covers (A2A 1.0 section 8.4.1).
 
-    ``card`` is an ``AgentCard`` message or its JSON object.
+    ``card`` is an ``AgentCard`` message or its served JSON object. A JSON
+    object is parsed into an ``AgentCard`` first, so a field the schema doesn't
+    define raises ``ValueError`` instead of going unsigned. Field presence
+    follows the proto's REQUIRED markers and explicit presence, then RFC 8785.
+    The ``signatures`` field is excluded.
     """
+    from a2a.types import AgentCard
     from openadapt_types.receipt import jcs
 
     if isinstance(card, dict):
-        data = dict(card)
-    else:
-        from google.protobuf.json_format import MessageToDict
+        from google.protobuf.json_format import ParseDict, ParseError
 
-        data = MessageToDict(card)
-    data.pop("signatures", None)
-    return jcs(_clean_empty(data) or {}).encode("utf-8")
+        data = {k: v for k, v in card.items() if k != "signatures"}
+        try:
+            message = ParseDict(data, AgentCard())
+        except ParseError as exc:
+            raise ValueError(
+                f"the Agent Card does not match the schema: {exc}"
+            ) from None
+    else:
+        message = AgentCard()
+        message.CopyFrom(card)
+        message.ClearField("signatures")
+    return jcs(_present_fields(message)).encode("utf-8")
 
 
 def sign_agent_card(card: Any, signer: Any) -> Any:
@@ -350,6 +429,43 @@ class CardSignatureError(ValueError):
     """An Agent Card has no signature by a key the receiver trusts."""
 
 
+#: The only JOSE header parameters a card signature may carry. ``crit`` and
+#: ``jku`` are refused: this verifier understands no extensions and trusts only
+#: pinned keys. The unprotected header may carry the signer's ``jwk`` as a
+#: convenience; it is never used to choose the key.
+_PROTECTED_HEADER = frozenset({"alg", "kid", "typ"})
+_UNPROTECTED_HEADER = frozenset({"jwk"})
+
+
+def _card_header(item: Any) -> tuple[str, dict[str, Any]]:
+    """Validate one signature's whole JOSE header (RFC 7515 section 5.2).
+
+    Returns the protected header's encoded form and parsed object. Raises
+    ``ValueError`` for an unknown or critical parameter, a name in both the
+    protected and unprotected headers, or a wrong ``alg``, ``kid`` or ``typ``.
+    """
+    if not isinstance(item, dict) or set(item) - {"protected", "signature", "header"}:
+        raise ValueError("signature entry has unknown fields")
+    protected = item["protected"]
+    if not isinstance(protected, str):
+        raise ValueError("protected header is not a string")
+    header = json.loads(_b64url_decode(protected))
+    if not isinstance(header, dict) or set(header) - _PROTECTED_HEADER:
+        raise ValueError("protected header has an unsupported parameter")
+    if header.get("alg") != CARD_SIGNATURE_ALG:
+        raise ValueError("unsupported alg")
+    if not isinstance(header.get("kid"), str) or not header["kid"]:
+        raise ValueError("kid is missing")
+    if "typ" in header and header["typ"] != "JOSE":
+        raise ValueError("unsupported typ")
+    unprotected = item.get("header") or {}
+    if not isinstance(unprotected, dict) or set(unprotected) - _UNPROTECTED_HEADER:
+        raise ValueError("unprotected header has an unsupported parameter")
+    if set(unprotected) & set(header):
+        raise ValueError("a header parameter appears twice")
+    return protected, header
+
+
 def verify_agent_card(card: dict[str, Any], trusted: dict[str, bytes]) -> str:
     """Check ``card`` (the served JSON) against pinned Ed25519 public keys.
 
@@ -357,22 +473,23 @@ def verify_agent_card(card: dict[str, Any], trusted: dict[str, bytes]) -> str:
     the receiver's handoff key registry. Returns the key id of the first valid
     signature. Raises :class:`CardSignatureError` when none is valid. Only
     ``EdDSA`` is accepted, and the key comes from ``trusted`` by ``kid``,
-    never from the card's own ``jwk`` header.
+    never from the card's own ``jwk`` header. A signature whose JOSE header
+    carries anything else (``crit``, ``jku``, a duplicated name) is skipped.
     """
     from cryptography.exceptions import InvalidSignature
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
     signatures = card.get("signatures") or []
-    if not signatures:
+    if not isinstance(signatures, list) or not signatures:
         raise CardSignatureError("the Agent Card is not signed")
-    payload = _b64url(canonical_card_bytes(card))
+    try:
+        payload = _b64url(canonical_card_bytes(card))
+    except ValueError as exc:
+        raise CardSignatureError(str(exc)) from None
     for item in signatures:
         try:
-            protected = str(item["protected"])
-            header = json.loads(_b64url_decode(protected))
-            if not isinstance(header, dict) or header.get("alg") != CARD_SIGNATURE_ALG:
-                continue
-            raw = trusted.get(str(header.get("kid")))
+            protected, header = _card_header(item)
+            raw = trusted.get(header["kid"])
             if raw is None:
                 continue
             Ed25519PublicKey.from_public_bytes(raw).verify(
@@ -705,6 +822,7 @@ class GuardMiddleware:
             expected = f"Bearer {self.config.token}"
             if not hmac.compare_digest(supplied.encode(), expected.encode()):
                 problem = (401, "a bearer token is required")
+        rest = scope["path"].startswith(REST_PATH)
         if problem is not None:
             body = json.dumps({"error": problem[1]}).encode()
             await send(
@@ -712,7 +830,10 @@ class GuardMiddleware:
                     "type": "http.response.start",
                     "status": problem[0],
                     "headers": [
-                        (b"content-type", b"application/json"),
+                        (
+                            b"content-type",
+                            A2A_JSON_MEDIA_TYPE if rest else b"application/json",
+                        ),
                         (b"content-length", str(len(body)).encode()),
                     ]
                     + ([(b"www-authenticate", b"Bearer")] if problem[0] == 401 else []),
@@ -725,8 +846,6 @@ class GuardMiddleware:
             for item in headers.get("a2a-extensions", "").split(",")
             if item.strip()
         }
-
-        rest = scope["path"].startswith(REST_PATH)
 
         async def send_with_extensions(message: Any) -> None:
             if message["type"] == "http.response.start":
@@ -756,7 +875,14 @@ def build_app(bridge: AgentBridge, config: A2AConfig) -> Any:
     from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
     from starlette.applications import Starlette
 
-    if config.tck_scenarios and getattr(bridge, "mode", None) != "sandbox":
+    if config.tck_scenarios and not (
+        getattr(bridge, "mode", None) == "sandbox"
+        and getattr(bridge, "sandbox", None) is not None
+        and getattr(bridge, "bundles_dir", None) is None
+        and not getattr(bridge, "workflows", None)
+    ):
+        # The mode label alone is not enough: the bridge must be backed by
+        # the sandbox and hold no operator workflows.
         raise ValueError(
             "--a2a-tck-scenarios needs --mode sandbox: scripted TCK answers are "
             "never served beside real workflows"

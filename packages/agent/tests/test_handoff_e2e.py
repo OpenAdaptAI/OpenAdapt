@@ -45,6 +45,7 @@ from openadapt_flow.agent import a2a_server  # noqa: E402
 from openadapt_flow.agent.bridge import AgentBridge  # noqa: E402
 from openadapt_flow.agent.handoff_tools import HandoffTools  # noqa: E402
 from openadapt_flow.agent.mcp import build_server  # noqa: E402
+from openadapt_flow.agent.runner import RunnerConfig  # noqa: E402
 from openadapt_flow.receipt_record import write_receipt_record  # noqa: E402
 from openadapt_flow.seal_keys import SoftwareSigner  # noqa: E402
 
@@ -180,9 +181,7 @@ async def _send(url, data, **ids):
     client = await create_client(url, client_config=ClientConfig(streaming=False))
     try:
         task = None
-        async for event in client.send_message(
-            SendMessageRequest(message=_message(data, **ids))
-        ):
+        async for event in client.send_message(SendMessageRequest(message=_message(data, **ids))):
             if event.HasField("task"):
                 task = event.task
         assert task is not None
@@ -261,9 +260,7 @@ def test_a2a_run_carries_its_receipt_and_verifies_good_tampered_unknown_and_swap
         assert "openings" not in json.dumps(handoff["receipt"])
 
         good = await _send(a2a_url, {"skill": "verify_handoff", "handoff": handoff})
-        tampered = await _send(
-            a2a_url, {"skill": "verify_handoff", "handoff": _tampered(handoff)}
-        )
+        tampered = await _send(a2a_url, {"skill": "verify_handoff", "handoff": _tampered(handoff)})
         # The receipt is bound to the run result; stapled to other bytes it fails.
         restapled = h.make_handoff({"outcome": "done", "amount": 10**6}, handoff["receipt"])
         swapped = await _send(a2a_url, {"skill": "verify_handoff", "handoff": restapled})
@@ -350,7 +347,9 @@ def test_a2a_off_loopback_needs_a_token_and_hides_workflows(bridge, signer, tmp_
 
     from starlette.testclient import TestClient
 
-    client = TestClient(a2a_server.build_app(bridge, config), base_url=f"http://0.0.0.0:{config.port}")
+    client = TestClient(
+        a2a_server.build_app(bridge, config), base_url=f"http://0.0.0.0:{config.port}"
+    )
     body = {"jsonrpc": "2.0", "id": 1, "method": "GetExtendedAgentCard", "params": {}}
     assert client.post("/a2a/jsonrpc", json=body).status_code == 401
     wrong = client.post("/a2a/jsonrpc", json=body, headers={"Authorization": "Bearer nope"})
@@ -380,7 +379,11 @@ def test_a2a_follow_up_cannot_approve_a_run_waiting_for_a_person(
     result = a2a_server.call_remote_tool(
         bridge,
         "run_workflow",
-        {"workflow": next(iter(bridge.catalog)), "inputs": {"note": "x"}, "request_id": "ref-hold-1"},
+        {
+            "workflow": next(iter(bridge.catalog)),
+            "inputs": {"note": "x"},
+            "request_id": "ref-hold-1",
+        },
     )
     assert result["outcome"] == "needs_review"
     assert a2a_server.task_state_for(result["outcome"]) == "TASK_STATE_INPUT_REQUIRED"
@@ -498,7 +501,9 @@ def test_two_party_twenty_handoffs_receiver_reads_its_own_record(a2a_url, bridge
         }
     )
     signer_lines: set[tuple[str, ...]] = set()
-    reasons: dict[str, set] = {kind: set() for kind in ("true", "fabricated", "differing", "swapped", "unbound")}
+    reasons: dict[str, set] = {
+        kind: set() for kind in ("true", "fabricated", "differing", "swapped", "unbound")
+    }
     decisions: list[tuple[str, str, float]] = []
 
     class Inbox(BaseHTTPRequestHandler):
@@ -675,9 +680,7 @@ def test_a2a_will_not_serve_an_unsigned_card_when_the_key_is_unavailable(bridge)
 
 def test_a2a_rest_errors_use_the_a2a_media_type(a2a_url):
     """TCK HTTP_JSON-SVC-001: HTTP+JSON errors are application/a2a+json (1.0.1)."""
-    missing = httpx.get(
-        a2a_url + "/a2a/rest/tasks/no-such-task", headers={"A2A-Version": "1.0"}
-    )
+    missing = httpx.get(a2a_url + "/a2a/rest/tasks/no-such-task", headers={"A2A-Version": "1.0"})
     assert missing.status_code >= 400
     assert missing.headers["content-type"].split(";")[0] == "application/a2a+json"
     assert "error" in missing.json()
@@ -689,12 +692,36 @@ def test_a2a_rest_errors_use_the_a2a_media_type(a2a_url):
 # -- the A2A TCK's scripted scenarios ---------------------------------------------
 
 
-def test_tck_scenarios_need_sandbox_and_loopback(bridge):
+def test_tck_scenarios_need_sandbox_and_loopback(bridge, monkeypatch):
     with pytest.raises(ValueError, match="loopback"):
         a2a_server.A2AConfig(host="0.0.0.0", token="t" * 40, tck_scenarios=True)
+    # Loopback listener, but the card would advertise a public URL: refused.
+    with pytest.raises(ValueError, match="advertised URL is not loopback"):
+        a2a_server.A2AConfig(tck_scenarios=True, public_url="https://agent.example.com")
+    a2a_server.A2AConfig(tck_scenarios=True, public_url="http://localhost:9999")
     # The fixture's bridge runs real workflows (production): refused.
     with pytest.raises(ValueError, match="--mode sandbox"):
         a2a_server.build_app(bridge, a2a_server.A2AConfig(port=_free_port(), tck_scenarios=True))
+    # Relabelling that bridge as sandbox is not enough: it is not sandbox-backed.
+    monkeypatch.setattr(bridge, "mode", "sandbox")
+    with pytest.raises(ValueError, match="--mode sandbox"):
+        a2a_server.build_app(bridge, a2a_server.A2AConfig(port=_free_port(), tck_scenarios=True))
+
+
+@pytest.fixture()
+def sandbox_bridge(tmp_path, signer):
+    from openadapt_flow.agent.sandbox import SandboxEngine
+
+    runs = tmp_path / "sandbox-runs"
+    runs.mkdir()
+    bridge = AgentBridge(
+        None,
+        RunnerConfig(runs_dir=runs),
+        sandbox=SandboxEngine(runs, engine="simulated"),
+        mode="sandbox",
+    )
+    bridge.handoffs = HandoffTools(registry=_registry(signer), signer=signer)
+    return bridge
 
 
 def _jsonrpc_send(client, message_id):
@@ -711,10 +738,10 @@ def _jsonrpc_send(client, message_id):
     return response.json()["result"]
 
 
-def test_tck_scenarios_answer_only_when_turned_on(bridge, monkeypatch):
+def test_tck_scenarios_answer_only_when_turned_on(sandbox_bridge):
     from starlette.testclient import TestClient
 
-    monkeypatch.setattr(bridge, "mode", "sandbox")
+    bridge = sandbox_bridge
     config = a2a_server.A2AConfig(port=_free_port(), tck_scenarios=True)
     client = TestClient(a2a_server.build_app(bridge, config), base_url=config.base_url)
     task = _jsonrpc_send(client, "tck-artifact-text-001")["task"]
@@ -733,3 +760,103 @@ def test_tck_scenarios_answer_only_when_turned_on(bridge, monkeypatch):
     plain = TestClient(a2a_server.build_app(bridge, off), base_url=off.base_url)
     task = _jsonrpc_send(plain, "tck-artifact-text-001")["task"]
     assert "Generated text content" not in json.dumps(task)
+
+
+# -- canonical card bytes (A2A 1.0 section 8.4.1) ---------------------------------
+
+
+def test_canonical_card_follows_the_spec_presence_rules():
+    """The spec's worked example: REQUIRED fields stay even when empty, an
+    explicitly set optional field stays at its default, and an empty repeated
+    field that isn't REQUIRED goes. The expected bytes are written out by hand;
+    the other REQUIRED fields the example leaves out appear at their defaults."""
+    example = {
+        "name": "Example Agent",
+        "description": "",
+        "capabilities": {"streaming": False, "pushNotifications": False, "extensions": []},
+        "skills": [],
+    }
+    assert a2a_server.canonical_card_bytes(example) == (
+        b'{"capabilities":{"pushNotifications":false,"streaming":false},'
+        b'"defaultInputModes":[],"defaultOutputModes":[],"description":"",'
+        b'"name":"Example Agent","skills":[],"supportedInterfaces":[],"version":""}'
+    )
+    with pytest.raises(ValueError, match="schema"):
+        a2a_server.canonical_card_bytes(dict(example, notAField=1))
+
+
+def test_a_token_cards_bearer_requirement_is_signed(bridge, signer):
+    config = a2a_server.A2AConfig(host="0.0.0.0", port=_free_port(), token="t" * 40)
+    card = a2a_server.sign_agent_card(a2a_server.build_agent_card(bridge, config), signer)
+    from google.protobuf.json_format import MessageToDict
+
+    served = MessageToDict(card)
+    assert served["securityRequirements"]
+    assert b'"securityRequirements":[{"schemes":{"bearer":{}}}]' in a2a_server.canonical_card_bytes(
+        served
+    )
+    keys = {signer.key_id: signer.public_raw()}
+    assert a2a_server.verify_agent_card(served, keys) == signer.key_id
+    # Dropping the bearer requirement changes the signed bytes.
+    stripped = {k: v for k, v in served.items() if k != "securityRequirements"}
+    with pytest.raises(a2a_server.CardSignatureError):
+        a2a_server.verify_agent_card(stripped, keys)
+
+
+def _signed_with_header(card: dict, signer, header: dict, unprotected=None) -> dict:
+    protected = base64.urlsafe_b64encode(json.dumps(header).encode()).rstrip(b"=").decode()
+    payload = base64.urlsafe_b64encode(a2a_server.canonical_card_bytes(card)).rstrip(b"=").decode()
+    signature = (
+        base64.urlsafe_b64encode(signer.sign(f"{protected}.{payload}".encode("ascii")))
+        .rstrip(b"=")
+        .decode()
+    )
+    item = {"protected": protected, "signature": signature}
+    if unprotected is not None:
+        item["header"] = unprotected
+    return dict(card, signatures=[item])
+
+
+def test_card_verifier_checks_the_whole_jose_header(a2a_url, signer):
+    """RFC 7515 section 5.2: a genuine signature by a pinned key is still
+    refused when its header carries a parameter this verifier doesn't support."""
+    card = {
+        k: v
+        for k, v in httpx.get(a2a_url + "/.well-known/agent-card.json").json().items()
+        if k != "signatures"
+    }
+    keys = {signer.key_id: signer.public_raw()}
+    base = {"alg": "EdDSA", "kid": signer.key_id, "typ": "JOSE"}
+    assert (
+        a2a_server.verify_agent_card(_signed_with_header(card, signer, base), keys) == signer.key_id
+    )
+    assert (
+        a2a_server.verify_agent_card(
+            _signed_with_header(card, signer, {"alg": "EdDSA", "kid": signer.key_id}), keys
+        )
+        == signer.key_id
+    )
+    for header, unprotected in (
+        (dict(base, crit=["exp"], exp=1), None),
+        (dict(base, crit=["b64"], b64=False), None),
+        (dict(base, jku="https://evil.example/jwks.json"), None),
+        (dict(base, typ="JWT"), None),
+        (base, {"kid": "someone-else"}),
+        (base, {"crit": ["exp"]}),
+        (base, {"alg": "none"}),
+    ):
+        with pytest.raises(a2a_server.CardSignatureError):
+            a2a_server.verify_agent_card(
+                _signed_with_header(card, signer, header, unprotected), keys
+            )
+
+
+def test_guard_errors_use_the_a2a_media_type_on_rest(a2a_url):
+    rest = httpx.get(a2a_url + "/a2a/rest/tasks/x", headers={"Origin": "https://evil.example"})
+    assert rest.status_code == 403
+    assert rest.headers["content-type"].split(";")[0] == "application/a2a+json"
+    foreign = httpx.get(a2a_url + "/a2a/rest/tasks/x", headers={"Host": "evil.example"})
+    assert foreign.status_code == 421
+    assert foreign.headers["content-type"].split(";")[0] == "application/a2a+json"
+    rpc = httpx.post(a2a_url + "/a2a/jsonrpc", json={}, headers={"Origin": "https://evil.example"})
+    assert rpc.headers["content-type"].split(";")[0] == "application/json"

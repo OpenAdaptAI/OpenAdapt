@@ -16,7 +16,8 @@
     "card": {
       "signed_by_pinned_key": true,
       "tampered_refused": true,
-      "other_key_refused": true
+      "other_key_refused": true,
+      "spec_example_canonical": true
     },
     "JSONRPC": {
       "run_completed": true,

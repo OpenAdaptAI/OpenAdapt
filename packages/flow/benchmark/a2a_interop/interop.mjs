@@ -24,26 +24,92 @@ const results = {};
 
 // -- the card signature (A2A 1.0 section 8.4) ---------------------------------------
 
-function cleanEmpty(value) {
-  if (Array.isArray(value)) {
-    const items = value.map(cleanEmpty).filter((v) => v !== undefined);
-    return items.length ? items : undefined;
+// Field presence for canonicalization (section 8.4.1, rule 1), written from the
+// spec and the lf.a2a.v1 proto, not from OpenAdapt's code. For each message type:
+// `req` lists REQUIRED fields and the default each takes when absent (kept even
+// when empty), `msg` names the type of each message-valued field (`[T]` for a
+// repeated field, `{T}` for a map), `rep` lists repeated scalar fields, and
+// `implicit` lists scalar fields without explicit presence (dropped at their
+// default). Everything else present in the served JSON was set, so it stays.
+const SCHEMA = {
+  AgentCard: {
+    req: { name: "", description: "", supportedInterfaces: [], version: "", capabilities: {},
+           defaultInputModes: [], defaultOutputModes: [], skills: [] },
+    msg: { supportedInterfaces: "[AgentInterface]", provider: "AgentProvider",
+           capabilities: "AgentCapabilities", securitySchemes: "{SecurityScheme}",
+           securityRequirements: "[SecurityRequirement]", skills: "[AgentSkill]" },
+    rep: [],
+  },
+  AgentInterface: { req: { url: "", protocolBinding: "", protocolVersion: "" }, implicit: ["tenant"] },
+  AgentProvider: { req: { url: "", organization: "" } },
+  AgentCapabilities: { msg: { extensions: "[AgentExtension]" } },
+  AgentExtension: { implicit: ["uri", "description", "required"] },
+  AgentSkill: {
+    req: { id: "", name: "", description: "", tags: [] },
+    rep: ["examples", "inputModes", "outputModes"],
+    msg: { securityRequirements: "[SecurityRequirement]" },
+  },
+  SecurityRequirement: { msg: { schemes: "{StringList}" } },
+  StringList: { rep: ["list"] },
+  SecurityScheme: {
+    msg: { apiKeySecurityScheme: "APIKeySecurityScheme", httpAuthSecurityScheme: "HTTPAuthSecurityScheme",
+           oauth2SecurityScheme: "OAuth2SecurityScheme",
+           openIdConnectSecurityScheme: "OpenIdConnectSecurityScheme", mtlsSecurityScheme: "MutualTls" },
+  },
+  APIKeySecurityScheme: { req: { location: "", name: "" }, implicit: ["description"] },
+  HTTPAuthSecurityScheme: { req: { scheme: "" }, implicit: ["description", "bearerFormat"] },
+  OAuth2SecurityScheme: { req: { flows: {} }, implicit: ["description", "oauth2MetadataUrl"] },
+  OpenIdConnectSecurityScheme: { req: { openIdConnectUrl: "" }, implicit: ["description"] },
+  MutualTls: { implicit: ["description"] },
+};
+
+const isDefault = (v) => v === "" || v === false || v === 0 || v === null;
+
+function present(value, type) {
+  const spec = SCHEMA[type];
+  if (!spec) return value; // a type with no rules here (e.g. OAuthFlows) is kept as served
+  const out = {};
+  for (const [k, v] of Object.entries(value ?? {})) {
+    const kind = spec.msg?.[k];
+    if (kind?.startsWith("[")) {
+      const items = v.map((item) => present(item, kind.slice(1, -1)));
+      if (items.length || k in (spec.req ?? {})) out[k] = items;
+    } else if (kind?.startsWith("{")) {
+      const entries = Object.entries(v).map(([mk, mv]) => [mk, present(mv, kind.slice(1, -1))]);
+      if (entries.length || k in (spec.req ?? {})) out[k] = Object.fromEntries(entries);
+    } else if (kind) {
+      out[k] = present(v, kind);
+    } else if (spec.rep?.includes(k)) {
+      if (v.length || k in (spec.req ?? {})) out[k] = v;
+    } else if (spec.implicit?.includes(k)) {
+      if (!isDefault(v)) out[k] = v;
+    } else {
+      out[k] = v;
+    }
   }
-  if (value && typeof value === "object") {
-    const entries = Object.entries(value)
-      .map(([k, v]) => [k, cleanEmpty(v)])
-      .filter(([, v]) => v !== undefined);
-    return entries.length ? Object.fromEntries(entries) : undefined;
+  for (const [k, d] of Object.entries(spec.req ?? {})) {
+    if (!(k in out)) out[k] = typeof d === "object" && !Array.isArray(d) && spec.msg?.[k] ? present({}, spec.msg[k]) : d;
   }
-  return value === "" || value === null ? undefined : value;
+  return out;
+}
+
+// The only JOSE header parameters accepted (RFC 7515 section 5.2): no crit,
+// no jku, and no name in both the protected and unprotected headers.
+function headerOk(header, unprotected) {
+  const prot = Object.keys(header);
+  const unprot = Object.keys(unprotected ?? {});
+  return prot.every((k) => ["alg", "kid", "typ"].includes(k))
+    && unprot.every((k) => k === "jwk")
+    && !unprot.some((k) => prot.includes(k))
+    && (header.typ === undefined || header.typ === "JOSE");
 }
 
 async function verifyCard(card, key) {
   const { signatures, ...rest } = card;
-  const payload = base64url.encode(canonicalize(cleanEmpty(rest)));
+  const payload = base64url.encode(canonicalize(present(rest, "AgentCard")));
   for (const s of signatures ?? []) {
     const header = JSON.parse(new TextDecoder().decode(base64url.decode(s.protected)));
-    if (header.alg !== "EdDSA" || header.kid !== pinned.kid) continue;
+    if (!headerOk(header, s.header) || header.alg !== "EdDSA" || header.kid !== pinned.kid) continue;
     try {
       await flattenedVerify({ protected: s.protected, payload, signature: s.signature }, key, {
         algorithms: ["EdDSA"],
@@ -68,7 +134,15 @@ results.card = {
   signed_by_pinned_key: (await verifyCard(card, key)) === pinned.kid,
   tampered_refused: (await verifyCard(tampered, key)) === null,
   other_key_refused: (await verifyCard(card, other)) === null,
+  // The spec's worked example (section 8.4.1), plus the REQUIRED fields it leaves out.
+  spec_example_canonical:
+    canonicalize(present({ name: "Example Agent", description: "",
+      capabilities: { streaming: false, pushNotifications: false, extensions: [] }, skills: [] }, "AgentCard"))
+    === '{"capabilities":{"pushNotifications":false,"streaming":false},"defaultInputModes":[],'
+      + '"defaultOutputModes":[],"description":"","name":"Example Agent","skills":[],'
+      + '"supportedInterfaces":[],"version":""}',
 };
+
 
 // -- runs and handoffs over both bindings -------------------------------------------
 
