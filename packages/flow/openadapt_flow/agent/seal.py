@@ -170,6 +170,13 @@ def explain_receipt_seal(
         )
     except (ImportError, InvalidSignature, ValueError):
         return None, "bad_signature"
+    # The marker is inside the signed bytes, so a value Cloud doesn't issue is
+    # a malformed receipt for every caller, not only the CLI.
+    if (
+        "synthetic_target" in receipt
+        and receipt["synthetic_target"] != SYNTHETIC_TARGET_MARKER
+    ):
+        return None, "malformed_marker"
     return str(key["key_id"]), "verified"
 
 
@@ -203,13 +210,6 @@ def verify_document(document: Any, registry: Sequence[Mapping[str, Any]]) -> dic
         return {"verified": False, "reason": "no_receipt"}
     key_id, reason = explain_receipt_seal(receipt, registry)
     synthetic = "synthetic_target" in receipt
-    if (
-        key_id is not None
-        and synthetic
-        and receipt["synthetic_target"] != SYNTHETIC_TARGET_MARKER
-    ):
-        # The marker is signed, so an unknown value is a malformed receipt.
-        key_id, reason = None, "malformed_marker"
     verdict: dict = {
         "verified": key_id is not None,
         "reason": reason,
@@ -253,6 +253,9 @@ def run_is_sealed(
     if (
         receipt.get("execution_id") not in bound_ids
         or receipt.get("outcome") not in _SEALABLE
+        # A receipt from Cloud's synthetic acceptance target proves nothing
+        # about the system this run wrote to, so it never makes a run sealed.
+        or "synthetic_target" in receipt
     ):
         return False
     registry = load_pinned_registry() if registry is None else registry
