@@ -90,12 +90,18 @@ CHANGES_UIA = {
 }
 
 
+def _offset(kind):
+    """A stale surface always carries the recorded identity box (wrong
+    identity's own region checks have their own tests below)."""
+    return {"identity_offset": (-40, -20, 120, 20)} if kind == "stale_identity" else {}
+
+
 @pytest.mark.parametrize("kind", sorted(CHANGES_UIA))
 def test_staging_requires_changed_surface_and_uia_then_cleans_only_its_process(kind):
     surface = Surface()
     surface.change_uia = CHANGES_UIA[kind]
     controller = surface.controller()
-    receipt = controller.stage(kind, LOCATOR)
+    receipt = controller.stage(kind, LOCATOR, **_offset(kind))
     assert receipt["kind"] == kind
     assert len(receipt["mutation_id"]) == 32
     with pytest.raises(FaultStagingError, match="not_owned"):
@@ -117,8 +123,13 @@ def test_unobserved_mutation_declines_and_removes_overlay(kind, missing):
         # stale surface that covers the control, or a fault that left it.
         surface.change_uia = not CHANGES_UIA[kind]
     with pytest.raises(FaultStagingError, match="not_observed"):
-        surface.controller().stage(kind, LOCATOR)
+        surface.controller().stage(kind, LOCATOR, **_offset(kind))
     assert surface.process.stopped
+
+
+def test_a_stale_surface_needs_the_recorded_identity_box():
+    with pytest.raises(FaultStagingError, match="invalid_identity_offset"):
+        Surface().controller().stage("stale_identity", LOCATOR)
 
 
 def test_incomplete_census_never_launches_a_fault():
@@ -330,7 +341,7 @@ def test_changed_save_label_cannot_attest_unchanged_record_identity():
         ("wrong_identity", [32769, 0, 1, 1]),
         ("wrong_identity", [0, 0, 1, 1, 1]),
         ("ambiguity", [0, 0, 120, 20]),
-        ("stale_identity", [0, 0, 120, 20]),
+        ("occlusion", [0, 0, 120, 20]),
     ],
 )
 def test_identity_rectangle_schema_refuses_unbounded_and_unrelated_mutations(

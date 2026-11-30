@@ -304,6 +304,7 @@ def _native_save_workflow():
     workflow.steps[-1].anchor.structural = StructuralLocator(
         automation_id="commit", role="button"
     )
+    workflow.steps[-1].anchor.identifier_region = (10, 10, 100, 30)
     return workflow
 
 

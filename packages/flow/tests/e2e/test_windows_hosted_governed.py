@@ -548,9 +548,19 @@ def _windowless_checks(hwnd: int, limit: int = 8) -> list[Any]:
                     break
                 node = node.GetParentControl()
             offscreen = getattr(control, "IsOffscreen", None)
+            try:
+                raw = control.GetRuntimeId()
+                runtime_shape: Any = {
+                    "type": type(raw).__name__,
+                    "length": len(raw) if raw is not None else None,
+                    "item_types": sorted({type(item).__name__ for item in raw or ()}),
+                }
+            except Exception as exc:  # noqa: BLE001
+                runtime_shape = {"error": type(exc).__name__}
             rows.append(
                 {
                     "type": control.ControlTypeName,
+                    "runtime_shape": runtime_shape,
                     "pid_matches": control.ProcessId == pid,
                     "runtime_id": bool(agent._runtime_id(control)),
                     "chain_reaches_window": chain_ok,
