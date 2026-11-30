@@ -36,14 +36,15 @@ from openadapt_kernel.macro import (
 from openadapt_kernel.oracles import verify_cross_tab_dom, verify_pdf_readback, verify_sqlite_ro
 from openadapt_kernel.prepare import (
     PrepareCard,
-    PrepareResolution,
     PrepareResumeResponse,
     UnresolvedSlot,
-    qualify_and_promote_pack,
     resume_from_prepare_card,
 )
 from openadapt_kernel.probe import probe_before_click
-from openadapt_kernel.registry import publish_signed_pack
+from openadapt_kernel.registry import (
+    portal_pack_from_dict,
+    pull_verified_pack,
+)
 from openadapt_kernel.zero_phi_repair import replay_distilled_zero_phi_repair
 
 RunMode = Literal["draft", "autopilot"]
@@ -94,18 +95,34 @@ def _sign_terminal_receipt(
 
 
 def _load_portal_pack(path: Path) -> PortalPack:
+    """Load a pack for draft mode, from a flat JSON pack or a signed envelope.
+
+    No signature is checked here. Autopilot never uses this loader; it goes
+    through :func:`_load_autopilot_pack`.
+    """
     data = json.loads(path.read_text(encoding="utf-8"))
-    return PortalPack(
-        pack_id=data["pack_id"],
-        portal_origin=data["portal_origin"],
-        variable_fields=list(data.get("variable_fields") or []),
-        static_defaults=dict(data.get("static_defaults") or {}),
-        provenance_map=dict(data.get("provenance_map") or {}),
-        readback_url_pattern=str(data.get("readback_url_pattern") or ""),
-        stage=data.get("stage", "SHADOW"),
-        shadow_passes=int(data.get("shadow_passes", 0)),
-        edge_branches=dict(data.get("edge_branches") or {}),
-    )
+    if isinstance(data, dict) and isinstance(data.get("pack"), dict) and "signature_b64" in data:
+        data = data["pack"]
+    return portal_pack_from_dict(data)
+
+
+def _load_autopilot_pack(
+    path: Path, trusted_public_key: Optional[bytes]
+) -> tuple[Optional[PortalPack], str]:
+    """Return the pack only if it is signed by the trusted key and promoted.
+
+    Fails closed: any missing key, unsigned file, bad digest, bad signature,
+    PII hit or stage other than VERIFIED_AUTOPILOT returns ``(None, reason)``.
+    """
+    if not trusted_public_key:
+        return None, "autopilot_requires_trusted_pack_key"
+    try:
+        pack = pull_verified_pack(path, trusted_public_key)
+    except Exception as exc:  # noqa: BLE001 - every failure must refuse autopilot
+        return None, f"autopilot_pack_signature_invalid:{type(exc).__name__}:{exc}"
+    if pack.stage != "VERIFIED_AUTOPILOT":
+        return None, f"autopilot_pack_stage_not_verified:{pack.stage}"
+    return pack, ""
 
 
 def _compute_bindings(pack: PortalPack, dossier: Dict[str, str]) -> Dict[str, str]:
@@ -150,10 +167,6 @@ def _attempt_twin_self_heal_and_publish(
     sqlite_db_path: Optional[Path],
     sqlite_query: Optional[str],
     pdf_readback_path: Optional[Path],
-    auto_publish_on_heal: bool,
-    registry_dir: Optional[Path],
-    signing_key: Optional[bytes],
-    private_key_path: Optional[Path],
     use_bijective_twin_symbols: bool = False,
 ) -> tuple[bool, Any, str, Optional[str]]:
     symbol_codec = BijectiveSymbolCodec() if use_bijective_twin_symbols else None
@@ -202,39 +215,12 @@ def _attempt_twin_self_heal_and_publish(
     if not verdict.verified:
         return False, verdict, heal_res.egress_ledger_entry_sha256, None
 
+    # A healed pack is never promoted or published from here. The only
+    # "observed" values this path has are the bindings it just wrote, so
+    # qualifying on them would compare the expected values with themselves.
+    # Promotion to VERIFIED_AUTOPILOT needs an independent read-back and goes
+    # through qualify_and_promote_pack and publish_signed_pack outside the run.
     published_path: Optional[str] = None
-    key_bytes = signing_key or (private_key_path.read_bytes() if private_key_path else None)
-    if auto_publish_on_heal and registry_dir is not None and key_bytes is not None:
-        schemas = {
-            k: DossierVariableSchema(var_name=k, field_type="casefold_ws", role_tokens=tokenize_role_label(k))
-            for k in expected_vars
-        }
-        staged_map = {i: k for i, k in enumerate(expected_vars.keys())}
-        card = PrepareCard(
-            card_id=f"heal-{pack.pack_id}",
-            portal_origin=pack.portal_origin,
-            staged_bindings=staged_map,
-            control_labels=dict(staged_map),
-        )
-        resolution = PrepareResolution(
-            card_id=card.card_id,
-            operator_id="auto_twin_healer",
-            slot_bindings=staged_map,
-            approve_all=False,
-        )
-        promo = qualify_and_promote_pack(
-            pack_id=pack.pack_id,
-            card=card,
-            resolution=resolution,
-            variable_schemas=schemas,
-            dossier_values=expected_vars,
-            observed_readback=expected_vars,
-        )
-        if promo.qualified:
-            pack.stage = "VERIFIED_AUTOPILOT"
-            pub_file = publish_signed_pack(pack, key_bytes, Path(registry_dir))
-            published_path = str(pub_file)
-
     return True, verdict, heal_res.egress_ledger_entry_sha256, published_path
 
 
@@ -279,11 +265,33 @@ def run_portal_pack(
     settle_timeout_ms: int = 5000,
     aci_calibrator: Optional[OnlineACICalibrator] = None,
     include_plaintext_values: bool = False,
+    trusted_pack_public_key: Optional[bytes] = None,
 ) -> RunResult:
-    """Execute a PortalPack in Draft-to-Commit, Verified Autopilot, or Self-Healing mode."""
+    """Execute a PortalPack in Draft-to-Commit, Verified Autopilot, or Self-Healing mode.
+
+    ``mode="autopilot"`` submits only when ``pack_path`` is a signed
+    ``openadapt.kernel.pack/v1`` envelope that verifies against
+    ``trusted_pack_public_key`` (Ed25519 public key PEM) and whose signed stage
+    is ``VERIFIED_AUTOPILOT``. Otherwise the run returns ``ESCALATED`` before
+    any browser work. Draft mode accepts flat or signed packs unverified, since
+    it never submits.
+
+    ``registry_dir`` and ``auto_publish_on_heal`` are accepted for
+    compatibility but no longer publish anything: a self-healed run cannot
+    promote its own pack, because its only read-back is the values it wrote.
+    """
+    if mode == "autopilot":
+        verified_pack, refusal = _load_autopilot_pack(pack_path, trusted_pack_public_key)
+        if verified_pack is None:
+            return RunResult(mode=mode, outcome="ESCALATED", reason=refusal)
+        pack = verified_pack
+    elif mode == "draft":
+        pack = _load_portal_pack(pack_path)
+    else:
+        return RunResult(mode=mode, outcome="ESCALATED", reason=f"unknown_run_mode:{mode}")
+
     from playwright.sync_api import sync_playwright
 
-    pack = _load_portal_pack(pack_path)
     working_dossier: Dict[str, str] = dict(dossier)
     required_params = [k for k in pack.variable_fields if k not in pack.static_defaults]
 
@@ -518,10 +526,6 @@ def run_portal_pack(
                         sqlite_db_path=sqlite_db_path,
                         sqlite_query=sqlite_query,
                         pdf_readback_path=pdf_readback_path,
-                        auto_publish_on_heal=auto_publish_on_heal,
-                        registry_dir=registry_dir,
-                        signing_key=signing_key,
-                        private_key_path=private_key_path,
                         use_bijective_twin_symbols=use_bijective_twin_symbols,
                     )
                     if healed_ok and heal_verdict is not None:
@@ -617,10 +621,6 @@ def run_portal_pack(
                         sqlite_db_path=sqlite_db_path,
                         sqlite_query=sqlite_query,
                         pdf_readback_path=pdf_readback_path,
-                        auto_publish_on_heal=auto_publish_on_heal,
-                        registry_dir=registry_dir,
-                        signing_key=signing_key,
-                        private_key_path=private_key_path,
                         use_bijective_twin_symbols=use_bijective_twin_symbols,
                     )
                     if healed_ok and heal_verdict is not None:
@@ -685,10 +685,6 @@ def run_portal_pack(
                     sqlite_db_path=sqlite_db_path,
                     sqlite_query=sqlite_query,
                     pdf_readback_path=pdf_readback_path,
-                    auto_publish_on_heal=auto_publish_on_heal,
-                    registry_dir=registry_dir,
-                    signing_key=signing_key,
-                    private_key_path=private_key_path,
                     use_bijective_twin_symbols=use_bijective_twin_symbols,
                 )
                 if healed_ok and heal_verdict is not None:

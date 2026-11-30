@@ -11,6 +11,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from _signed_packs import sign_pack_file
+
 from openadapt_kernel import (
     extract_pdf_visible_text,
     handle_jsonrpc_message,
@@ -156,14 +158,17 @@ def test_runner_multi_window_child_popup_and_sqlite_cross_rail(tmp_path: Path) -
                     "static_defaults": {},
                     "provenance_map": {"policy_number": "src_policy"},
                     "readback_url_pattern": f"http://127.0.0.1:{port}/",
+                    "stage": "VERIFIED_AUTOPILOT",
                 }
             ),
             encoding="utf-8",
         )
+        pack_pub = sign_pack_file(pack_path)
         res = run_portal_pack(
             pack_path=pack_path,
             dossier={"src_policy": "POL-555"},
             mode="autopilot",
+            trusted_pack_public_key=pack_pub,
             url=f"http://127.0.0.1:{port}/",
             commit_selector="#submit-all",
             popup_trigger_selector="#open-est",

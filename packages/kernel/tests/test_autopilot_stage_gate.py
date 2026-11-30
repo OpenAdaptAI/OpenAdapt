@@ -1,0 +1,371 @@
+"""Autopilot submits only for packs whose signed stage is VERIFIED_AUTOPILOT.
+
+Each test here reproduces a path that, before the stage gate, let an
+unpromoted or unsigned pack submit a form in autopilot mode.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from dataclasses import asdict
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, List, Tuple
+
+from openadapt_kernel.cli import main as cli_main
+from openadapt_kernel.copilot import PortalPack, generate_ephemeral_ed25519_keypair
+from openadapt_kernel.mcp_server import McpServerConfig, dispatch_tool_call, handle_jsonrpc_message
+from openadapt_kernel.registry import publish_signed_pack, pull_verified_pack
+from openadapt_kernel.runner import run_portal_pack
+
+_FORM_HTML = """<!doctype html><html><body>
+  <form id="f" onsubmit="event.preventDefault();">
+    <label for="member_id">Member ID</label>
+    <input id="member_id" name="member_id" type="text" />
+    <button id="save_btn" type="button">Save</button>
+  </form>
+  <div id="saved"><!--SAVED--></div>
+  <script>
+    document.getElementById('save_btn').addEventListener('click', async () => {
+      const val = document.getElementById('member_id').value;
+      await fetch('/submit', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({member_id: val})
+      });
+      document.getElementById('saved').innerText = 'member_id:' + val;
+    });
+  </script>
+</body></html>"""
+
+
+def _start_portal() -> Tuple[ThreadingHTTPServer, str, List[Dict[str, str]]]:
+    saved: List[Dict[str, str]] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            body = _FORM_HTML.replace(
+                "<!--SAVED-->", " ".join(f"{k}:{v}" for rec in saved for k, v in rec.items())
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            raw = self.rfile.read(length).decode("utf-8") if length else "{}"
+            data = json.loads(raw)
+            saved.append({str(k): str(v) for k, v in data.items()})
+            body = b'{"status":"ok"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"http://127.0.0.1:{int(server.server_address[1])}", saved
+
+
+def _pack(origin: str, stage: str) -> PortalPack:
+    return PortalPack(
+        pack_id="member-pack",
+        portal_origin=origin,
+        variable_fields=["member_id"],
+        static_defaults={},
+        provenance_map={"member_id": "member_id"},
+        readback_url_pattern="",
+        stage=stage,  # type: ignore[arg-type]
+    )
+
+
+def _write_unsigned(tmp_path: Path, origin: str, stage: str) -> Path:
+    path = tmp_path / f"unsigned-{stage}.json"
+    path.write_text(json.dumps(asdict(_pack(origin, stage))), encoding="utf-8")
+    return path
+
+
+def test_unsigned_verified_pack_in_autopilot_is_refused(tmp_path: Path) -> None:
+    """A plain JSON file that claims VERIFIED_AUTOPILOT must not submit."""
+    server, base_url, saved = _start_portal()
+    try:
+        res = run_portal_pack(
+            pack_path=_write_unsigned(tmp_path, base_url, "VERIFIED_AUTOPILOT"),
+            dossier={"member_id": "MEM-1001"},
+            mode="autopilot",
+            url=base_url,
+            commit_selector="#save_btn",
+        )
+        assert res.outcome == "ESCALATED"
+        assert "trusted" in res.reason or "signature" in res.reason
+        assert saved == []
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_cli_autopilot_on_unsigned_shadow_pack_is_refused(tmp_path: Path) -> None:
+    """`openadapt-kernel run --mode autopilot` on a SHADOW JSON pack submits nothing."""
+    server, base_url, saved = _start_portal()
+    try:
+        dossier = tmp_path / "dossier.json"
+        dossier.write_text(json.dumps({"member_id": "MEM-1002"}), encoding="utf-8")
+        rc = cli_main(
+            [
+                "run",
+                "--pack",
+                str(_write_unsigned(tmp_path, base_url, "SHADOW")),
+                "--dossier",
+                str(dossier),
+                "--mode",
+                "autopilot",
+                "--url",
+                base_url,
+                "--commit-selector",
+                "#save_btn",
+            ]
+        )
+        assert rc == 1
+        assert saved == []
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_signed_shadow_pack_in_autopilot_is_refused(tmp_path: Path) -> None:
+    """A correctly signed pack that is still SHADOW must not submit."""
+    priv_pem, pub_pem = generate_ephemeral_ed25519_keypair()
+    server, base_url, saved = _start_portal()
+    try:
+        signed = publish_signed_pack(_pack(base_url, "SHADOW"), priv_pem, tmp_path / "registry")
+        res = run_portal_pack(
+            pack_path=signed,
+            dossier={"member_id": "MEM-1003"},
+            mode="autopilot",
+            url=base_url,
+            commit_selector="#save_btn",
+            trusted_pack_public_key=pub_pem,
+        )
+        assert res.outcome == "ESCALATED"
+        assert res.reason == "autopilot_pack_stage_not_verified:SHADOW"
+        assert saved == []
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_signed_pack_with_untrusted_key_or_edited_stage_is_refused(tmp_path: Path) -> None:
+    priv_pem, _ = generate_ephemeral_ed25519_keypair()
+    _, other_pub = generate_ephemeral_ed25519_keypair()
+    trusted_priv, trusted_pub = generate_ephemeral_ed25519_keypair()
+    server, base_url, saved = _start_portal()
+    try:
+        # Signed VERIFIED_AUTOPILOT, but by a key the runner does not trust.
+        foreign = publish_signed_pack(
+            _pack(base_url, "VERIFIED_AUTOPILOT"), priv_pem, tmp_path / "foreign"
+        )
+        res = run_portal_pack(
+            pack_path=foreign,
+            dossier={"member_id": "MEM-1004"},
+            mode="autopilot",
+            url=base_url,
+            commit_selector="#save_btn",
+            trusted_pack_public_key=other_pub,
+        )
+        assert res.outcome == "ESCALATED"
+        assert res.reason.startswith("autopilot_pack_signature_invalid")
+
+        # Trusted SHADOW envelope whose stage was edited in place after signing.
+        shadow = publish_signed_pack(_pack(base_url, "SHADOW"), trusted_priv, tmp_path / "edited")
+        env = json.loads(shadow.read_text(encoding="utf-8"))
+        env["pack"]["stage"] = "VERIFIED_AUTOPILOT"
+        shadow.write_text(json.dumps(env), encoding="utf-8")
+        res = run_portal_pack(
+            pack_path=shadow,
+            dossier={"member_id": "MEM-1004"},
+            mode="autopilot",
+            url=base_url,
+            commit_selector="#save_btn",
+            trusted_pack_public_key=trusted_pub,
+        )
+        assert res.outcome == "ESCALATED"
+        assert res.reason.startswith("autopilot_pack_signature_invalid")
+        assert saved == []
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_signed_verified_pack_runs_autopilot_and_signed_pack_runs_draft(tmp_path: Path) -> None:
+    """Positive control: the gate lets a trusted VERIFIED_AUTOPILOT pack submit."""
+    priv_pem, pub_pem = generate_ephemeral_ed25519_keypair()
+    server, base_url, saved = _start_portal()
+    try:
+        signed = publish_signed_pack(
+            _pack(base_url, "VERIFIED_AUTOPILOT"), priv_pem, tmp_path / "registry"
+        )
+        draft = run_portal_pack(
+            pack_path=signed,
+            dossier={"member_id": "MEM-1005"},
+            mode="draft",
+            url=base_url,
+        )
+        assert draft.outcome == "READY_FOR_HUMAN_COMMIT"
+        assert saved == []
+
+        res = run_portal_pack(
+            pack_path=signed,
+            dossier={"member_id": "MEM-1005"},
+            mode="autopilot",
+            url=base_url,
+            commit_selector="#save_btn",
+            trusted_pack_public_key=pub_pem,
+        )
+        assert res.outcome == "VERIFIED"
+        assert saved == [{"member_id": "MEM-1005"}]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def _mcp_call(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    resp = handle_jsonrpc_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        }
+    )
+    assert resp is not None
+    return resp["result"]
+
+
+def test_mcp_tool_cannot_choose_autopilot_or_signing_key(tmp_path: Path) -> None:
+    """The model calling the MCP tool cannot raise the mode or pick the key."""
+    priv_pem, _ = generate_ephemeral_ed25519_keypair()
+    key_path = tmp_path / "priv.pem"
+    key_path.write_bytes(priv_pem)
+    server, base_url, saved = _start_portal()
+    try:
+        pack_path = _write_unsigned(tmp_path, base_url, "VERIFIED_AUTOPILOT")
+        base_args = {
+            "pack_path": str(pack_path),
+            "dossier": {"member_id": "MEM-1006"},
+            "url": base_url,
+            "commit_selector": "#save_btn",
+        }
+        asked_autopilot = _mcp_call("kernel_run_pack", {**base_args, "mode": "autopilot"})
+        assert asked_autopilot["isError"] is True
+        assert "autopilot" in asked_autopilot["content"][0]["text"]
+
+        asked_key = _mcp_call(
+            "kernel_run_pack",
+            {
+                **base_args,
+                "mode": "draft",
+                "private_key_path": str(key_path),
+                "receipt_out": str(tmp_path / "r.json"),
+            },
+        )
+        assert asked_key["isError"] is True
+        assert "private_key_path" in asked_key["content"][0]["text"]
+        assert not (tmp_path / "r.json").exists()
+        assert saved == []
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_mcp_tool_writes_only_under_the_server_output_root(tmp_path: Path) -> None:
+    evidence = tmp_path / "extension_evidence.jsonl"
+    evidence.write_text(
+        "\n".join(
+            json.dumps(e)
+            for e in (
+                {"kind": "input", "frame_origin": "https://p.example", "field": "policy", "value": "POL-1"},
+                {"kind": "readback", "url": "https://p.example/ok", "text": "Saved POL-1"},
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    outside = tmp_path / "outside" / "pack.json"
+    res = _mcp_call(
+        "kernel_induce_pack",
+        {
+            "pack_id": "p",
+            "sessions": [{"evidence_path": str(evidence), "dossier": {"src_pol": "POL-1"}}],
+            "out_path": str(outside),
+        },
+    )
+    assert res["isError"] is True
+    assert not outside.exists()
+
+
+def test_mcp_server_config_enables_autopilot_for_trusted_signed_packs(tmp_path: Path) -> None:
+    """Autopilot through MCP works only when the operator configured it."""
+    pack_priv, pack_pub = generate_ephemeral_ed25519_keypair()
+    receipt_priv, _ = generate_ephemeral_ed25519_keypair()
+    (tmp_path / "pack_pub.pem").write_bytes(pack_pub)
+    (tmp_path / "receipt_priv.pem").write_bytes(receipt_priv)
+    out_root = tmp_path / "out"
+    config = McpServerConfig(
+        allow_autopilot=True,
+        trusted_pack_public_key_path=tmp_path / "pack_pub.pem",
+        private_key_path=tmp_path / "receipt_priv.pem",
+        output_root=out_root,
+    )
+    server, base_url, saved = _start_portal()
+    try:
+        signed = publish_signed_pack(
+            _pack(base_url, "VERIFIED_AUTOPILOT"), pack_priv, tmp_path / "registry"
+        )
+        unsigned = _write_unsigned(tmp_path, base_url, "VERIFIED_AUTOPILOT")
+        args = {
+            "dossier": {"member_id": "MEM-1007"},
+            "mode": "autopilot",
+            "url": base_url,
+            "commit_selector": "#save_btn",
+        }
+        refused = dispatch_tool_call("kernel_run_pack", {**args, "pack_path": str(unsigned)}, config)
+        assert refused["ok"] is False
+        assert refused["result"]["outcome"] == "ESCALATED"
+        assert saved == []
+
+        ok = dispatch_tool_call(
+            "kernel_run_pack",
+            {**args, "pack_path": str(signed), "receipt_out": "receipts/r.json"},
+            config,
+        )
+        assert ok["ok"] is True
+        assert ok["result"]["outcome"] == "VERIFIED"
+        assert (out_root / "receipts" / "r.json").exists()
+        assert saved == [{"member_id": "MEM-1007"}]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_cli_publish_pack_signs_a_pack_the_runner_trusts(tmp_path: Path, capsys: Any) -> None:
+    priv_path, pub_path = tmp_path / "pack_priv.pem", tmp_path / "pack_pub.pem"
+    assert cli_main(["keygen", "--priv", str(priv_path), "--pub", str(pub_path)]) == 0
+    flat = _write_unsigned(tmp_path, "https://portal.example.test", "VERIFIED_AUTOPILOT")
+    capsys.readouterr()
+    assert (
+        cli_main(
+            ["publish-pack", "--pack", str(flat), "--priv", str(priv_path),
+             "--registry-dir", str(tmp_path / "registry")]
+        )
+        == 0
+    )
+    out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    pulled = pull_verified_pack(Path(out["out"]), pub_path.read_bytes())
+    assert pulled.stage == "VERIFIED_AUTOPILOT"

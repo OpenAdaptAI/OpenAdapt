@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
+from _signed_packs import sign_pack_file
 from playwright.sync_api import sync_playwright
 
 from openadapt_kernel import (
@@ -225,6 +226,7 @@ def test_runner_bijective_symbols_ood_halt_and_canvas_servo(tmp_path: Path) -> N
     )
     pack_path = tmp_path / "intl_pack.json"
     pack_path.write_text(json.dumps(asdict(pack)), encoding="utf-8")
+    pack_pub = sign_pack_file(pack_path)
 
     # 1. Cartridge OOD halt before staging/committing
     raw_cart = induce_cartridge_from_raw_demos(
@@ -245,6 +247,7 @@ def test_runner_bijective_symbols_ood_halt_and_canvas_servo(tmp_path: Path) -> N
         pack_path=pack_path,
         dossier={"antrag_code": "DE-42", "tier": "platinum_unseen"},
         mode="autopilot",
+        trusted_pack_public_key=pack_pub,
         cartridge=raw_cart,
     )
     assert ood_res.outcome == "PREPARE_REQUIRED"
@@ -287,6 +290,7 @@ def test_runner_bijective_symbols_ood_halt_and_canvas_servo(tmp_path: Path) -> N
             pack_path=pack_path,
             dossier={"antrag_code": "DE-2026-88"},
             mode="autopilot",
+            trusted_pack_public_key=pack_pub,
             url=f"{base_url}/intl",
             commit_selector="#go",
             coding_agent_fn=_intl_coding_agent,
@@ -303,6 +307,7 @@ def test_runner_bijective_symbols_ood_halt_and_canvas_servo(tmp_path: Path) -> N
             pack_path=pack_path,
             dossier={"antrag_code": "DE-1"},
             mode="autopilot",
+            trusted_pack_public_key=pack_pub,
             url=f"{base_url}/canvas",
         )
         assert esc_res.outcome == "ESCALATED"
@@ -318,6 +323,7 @@ def test_runner_bijective_symbols_ood_halt_and_canvas_servo(tmp_path: Path) -> N
             pack_path=pack_path,
             dossier={"antrag_code": "DE-1"},
             mode="autopilot",
+            trusted_pack_public_key=pack_pub,
             url=f"{base_url}/canvas",
             visual_servo_click_fn=_servo_cb,
         )

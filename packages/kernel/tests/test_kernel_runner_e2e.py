@@ -8,6 +8,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List
 
+from _signed_packs import sign_pack_file
+
 from openadapt_kernel.cli import main
 
 
@@ -104,6 +106,8 @@ def test_cli_run_draft_autopilot_and_dropped_write_refusal(tmp_path: Path) -> No
     priv_path = tmp_path / "priv.pem"
     pub_path = tmp_path / "pub.pem"
     assert main(["keygen", "--priv", str(priv_path), "--pub", str(pub_path)]) == 0
+    pack_pub_path = tmp_path / "pack_pub.pem"
+    pack_pub_path.write_bytes(sign_pack_file(pack_path))
 
     # 1. Healthy server: Draft-to-Commit stages form without POST, Autopilot commits + verifies + signs
     srv_ok, url_ok, records_ok = _start_portal_server(drop_writes=False)
@@ -122,6 +126,8 @@ def test_cli_run_draft_autopilot_and_dropped_write_refusal(tmp_path: Path) -> No
                 str(dossier_path),
                 "--mode",
                 "autopilot",
+                "--trusted-pack-pub",
+                str(pack_pub_path),
                 "--url",
                 url_ok,
                 "--commit-selector",
@@ -155,6 +161,8 @@ def test_cli_run_draft_autopilot_and_dropped_write_refusal(tmp_path: Path) -> No
                 str(dossier_path),
                 "--mode",
                 "autopilot",
+                "--trusted-pack-pub",
+                str(pack_pub_path),
                 "--url",
                 url_bad,
                 "--commit-selector",

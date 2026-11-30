@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 import pytest
+from _signed_packs import sign_pack_file
 from playwright.sync_api import sync_playwright
 
 from openadapt_kernel import (
@@ -157,14 +158,17 @@ def test_defect2_noop_click_never_returns_verified(tmp_path: Path) -> None:
                     "static_defaults": {},
                     "provenance_map": {"policy_number": "policy_number"},
                     "readback_url_pattern": f"{base_url}/",
+                    "stage": "VERIFIED_AUTOPILOT",
                 }
             ),
             encoding="utf-8",
         )
+        pack_pub = sign_pack_file(pack_path)
         res = run_portal_pack(
             pack_path=pack_path,
             dossier={"policy_number": "POL-STALE-1"},
             mode="autopilot",
+            trusted_pack_public_key=pack_pub,
             url=f"{base_url}/",
             commit_selector="#noop-btn",
             headless=True,
@@ -222,14 +226,17 @@ def test_defect3_event_driven_settle_waits_for_slow_post(tmp_path: Path) -> None
                     "static_defaults": {},
                     "provenance_map": {"policy_number": "policy_number"},
                     "readback_url_pattern": f"{base_url}/",
+                    "stage": "VERIFIED_AUTOPILOT",
                 }
             ),
             encoding="utf-8",
         )
+        pack_pub = sign_pack_file(pack_path)
         res = run_portal_pack(
             pack_path=pack_path,
             dossier={"policy_number": "POL-SLOW-550"},
             mode="autopilot",
+            trusted_pack_public_key=pack_pub,
             url=f"{base_url}/",
             commit_selector="#slow-submit",
             settle_timeout_ms=5000,
@@ -331,10 +338,12 @@ def test_defect5_hover_focus_probe_and_aci_wired_into_run(tmp_path: Path) -> Non
                     "static_defaults": {},
                     "provenance_map": {"policy_number": "policy_number"},
                     "readback_url_pattern": f"{base_url}/",
+                    "stage": "VERIFIED_AUTOPILOT",
                 }
             ),
             encoding="utf-8",
         )
+        pack_pub = sign_pack_file(pack_path)
         aci = OnlineACICalibrator(target_alpha=0.05, gamma=0.1, alpha_t=0.05)
         assert len(aci.history_scores) == 0
 
@@ -342,6 +351,7 @@ def test_defect5_hover_focus_probe_and_aci_wired_into_run(tmp_path: Path) -> Non
             pack_path=pack_path,
             dossier={"policy_number": "POL-ACI-1"},
             mode="autopilot",
+            trusted_pack_public_key=pack_pub,
             url=f"{base_url}/",
             commit_selector="#submit-btn",
             aci_calibrator=aci,
@@ -357,6 +367,7 @@ def test_defect5_hover_focus_probe_and_aci_wired_into_run(tmp_path: Path) -> Non
             pack_path=pack_path,
             dossier={"policy_number": "POL-ACI-2"},
             mode="autopilot",
+            trusted_pack_public_key=pack_pub,
             url=f"{base_url}/",
             commit_selector="#nonfocus-div",
             aci_calibrator=aci,
