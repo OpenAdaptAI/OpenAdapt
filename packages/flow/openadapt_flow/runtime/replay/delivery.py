@@ -31,6 +31,7 @@ from openadapt_flow.ir import ActionKind, Point, Region, SafetyRefusalEvidence, 
 from openadapt_flow.privacy import scrub_text as _scrub_phi
 from openadapt_flow.qualification_faults import sha256_bytes
 from openadapt_flow.run_gate import is_consequential
+from openadapt_flow.runtime import clinic_hooks as _clinic_hooks
 from openadapt_flow.runtime.authorization import runtime_inputs_digest
 from openadapt_flow.runtime.replay._shared import (
     _NotActionableError,
@@ -179,6 +180,16 @@ class ConsequentialDelivery(_Base):
 
         if step.action is not ActionKind.SELECT_OPTION:
             return None
+        error = self._exact_selection_contract_error(step, workflow)
+        if error is None and _clinic_hooks.typeahead_owns_step(self, step, workflow):
+            error = _clinic_hooks.typeahead_contract_error(self, step, workflow)
+        return error
+
+    def _exact_selection_contract_error(
+        self, step: Step, workflow: Workflow
+    ) -> Optional[str]:
+        """The step's own choice, native or remote selection contract."""
+
         if step.choice is not None:
             if (
                 self._typed_remote_receipt_required()
