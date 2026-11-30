@@ -121,17 +121,21 @@ of is a mismatch:
   `p1` doesn't match `p12`, `Jane Sample` doesn't match `Jane Sampleton` or
   `Jane Sample-Jones`, and `250` doesn't match `$1,250.00`.
 - A number matches only the same number, with its sign and currency: `1250`
-  matches `$1,250.00`, but `250` doesn't match `-250`. `0012` matches only
-  `0012`.
+  matches `$1,250.00`, but `250` doesn't match `-250`, `–250` (an en dash as
+  minus) or `250 000`. `0012` matches only `0012`.
 - The field's name is its label: `patient_id` reads `Patient ID:`. If that
   label shows another value, the check fails, wherever else the expected value
-  appears.
-- If a code that mixes letters and digits (`MRN-104`) shows beside another
-  code of the same shape (`MRN-207`), the check fails, unless the field's
-  label marks the expected one.
+  appears. After `Name:`, the name must end where the expected one does, so
+  `Name: John Smith Jones` refuses `John Smith`.
+- If a code that mixes letters and digits (`MRN-104`, `MRN 104`) shows beside
+  another code of the same shape (`MRN-207`), the check fails. The only
+  exception is the field's label with a separator on the same line
+  (`MRN: MRN-104`). A search echo or a column heading isn't enough.
 
 Pass the open record's text, not a whole screen that lists several patients.
-The check tells two names or two plain numbers apart only by their labels.
+The check tells two names or two plain numbers apart only by their labels, and
+an explicit label anywhere on screen wins: `Results for MRN: MRN-104` above an
+open chart for `MRN-207` still verifies `MRN-104`.
 
 ## MCP tools
 

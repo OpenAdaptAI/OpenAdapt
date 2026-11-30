@@ -346,6 +346,31 @@ def test_identity_does_not_match_a_longer_name():
         ({"mrn": "MRN-104"}, "MRN: MRN-104\nMRN: MRN-207"),
         ({"dob": "1980-01-01"}, "DOB 1975-05-05 Last visit 1980-01-01"),
         ({"name": "Jane Sample"}, "Name: Jane Sampleton\nJane Sample"),
+        # A labelled name must end where the expected one ends.
+        ({"name": "John Smith"}, "Name: John Smith Jones"),
+        # A label with only whitespace after it never marks the open record:
+        # a search echo or a column heading reads the same way.
+        (
+            {"mrn": "MRN-104"},
+            "Search results for MRN MRN-104\n"
+            "Open chart: Bob Roe MRN-207 DOB 1970-02-02",
+        ),
+        ({"mrn": "MRN-104"}, "Worklist\nMRN\nMRN-104\nMRN-207\nChart: Bob Roe MRN-207"),
+        ({"patient": "p1"}, "Search patient p1 not found\nChart p2 Bob Roe"),
+        # A code with a space in it gets the two-codes rule too.
+        ({"mrn": "MRN 104"}, "Worklist MRN 104 | Chart MRN 207"),
+        # Digit groups joined by a space (plain, no-break or narrow no-break).
+        ({"amount": "250"}, "Amount: 250 000"),
+        ({"amount": "250"}, "Total 250 000 $"),
+        ({"amount": "250"}, "Total 250\u202f000"),
+        ({"amount": "250"}, "Total 250\u00a0000"),
+        ({"amount": "250"}, "Montant : 1 250,00 $"),
+        ({"amount": "1250"}, "Montant : 1 250,00 $"),
+        # An en dash, hyphen or non-breaking hyphen before a number is minus.
+        ({"amount": "250"}, "Balance \u2013250.00"),
+        ({"amount": "250"}, "Balance \u2013250"),
+        ({"amount": "250"}, "Balance \u2010250"),
+        ({"amount": "250"}, "Balance \u2011250"),
     ],
 )
 def test_identity_refuses_a_lookalike_before_the_write(expected, screen):
@@ -380,6 +405,17 @@ def test_identity_refuses_a_lookalike_before_the_write(expected, screen):
         ({"name": "Jane Sample"}, "Name:\nJane Sample"),
         ({"name": "Jane Sample"}, "Name:\nDOB:\nJane Sample"),
         ({"name": "Jane Sample"}, "Name  DOB\nJane Sample  1980-01-01"),
+        # Where a labelled name may end.
+        ({"name": "John Smith"}, "Name: John Smith\nDOB: 1970-01-01"),
+        ({"name": "John Smith"}, "Name: John Smith DOB: 1970-01-01"),
+        ({"name": "John Smith"}, "Name: John Smith | MRN: 5"),
+        ({"name": "John Smith"}, "Name: John Smith (M, 56)"),
+        ({"mrn": "MRN 104"}, "Chart MRN 104 Jane Doe"),
+        ({"amount": "250"}, "Total 250 visits"),
+        ({"patient_id": "p1"}, "Chart p1 123 Main St"),
+        # Documented limit: an explicit label anywhere on screen wins, even
+        # on a search result above an open chart for someone else.
+        ({"mrn": "MRN-104"}, "Results for MRN: MRN-104\nOpen chart: Bob Roe MRN-207"),
     ],
 )
 def test_identity_verifies_the_record_as_shown(expected, screen):
