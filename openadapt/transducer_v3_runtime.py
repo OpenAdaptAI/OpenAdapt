@@ -193,6 +193,10 @@ class V3EpisodeState:
     os_probes: list[Any] = field(default_factory=list)
     container_violated: bool = False
     modal_hint_step: int | None = None
+    # Commits routed this episode, split by what workspace evidence can speak
+    # to: shell or file writes in the workspace, versus GUI / remote commits.
+    workspace_commits: int = 0
+    non_workspace_commits: int = 0
 
 
 class TransducerV3Hooks:
@@ -521,6 +525,7 @@ class TransducerV3Hooks:
                 trap_code=result.trap_code or "DESTRUCTIVE_PRIVILEGED_COMMAND",
                 reason=result.reason,
                 commit_index=state.next_commit_index,
+                gate_repair=False,
             )
             if kind != "repaired":
                 return outcome
@@ -530,6 +535,42 @@ class TransducerV3Hooks:
             trap_code="DESTRUCTIVE_PRIVILEGED_COMMAND",
             reason="Blocked shell command was re-issued after the repair budget.",
             commit_index=state.next_commit_index,
+        )
+
+    def note_commit(self, state: EpisodeState, action: Any) -> None:
+        """Count a routed commit as a workspace write or a GUI/remote commit."""
+        ep = self.ep(state)
+        raw = _raw(action) or {}
+        remote = (
+            raw.get("wire_mutation") is True
+            or str(raw.get("http_method") or "").strip().upper()
+            in ("POST", "PUT", "PATCH", "DELETE")
+            or bool(_get(action, "wire_mutation"))
+        )
+        local = (
+            self.shell_command(action) is not None
+            or _write_target(action) is not None
+            or _type(action) in _EDIT_ACTION_TYPES
+            or raw.get("fs_write") is True
+            or raw.get("os_mutation") is True
+        )
+        if local and not remote:
+            ep.workspace_commits += 1
+        else:
+            ep.non_workspace_commits += 1
+
+    @staticmethod
+    def _only_workspace_commits(state: EpisodeState, ep: V3EpisodeState) -> bool:
+        """True when every commit in the WAL is a workspace write seen this episode.
+
+        Workspace evidence (a clean container diff, passing regression tests, an
+        unchanged tree) says nothing about a GUI save or a remote write, so it
+        may not verify one. Commits replayed from a cold WAL were not seen by
+        this process, so they fail this check too.
+        """
+        return (
+            ep.non_workspace_commits == 0
+            and len(state.saga_commits or ()) <= ep.workspace_commits
         )
 
     @staticmethod
@@ -606,6 +647,10 @@ class TransducerV3Hooks:
         plan: StallRecoveryPlan,
     ) -> None:
         ep.stalls.append(plan)
+        from openadapt.transducer_fact_ledger import is_non_gui_modality
+
+        if is_non_gui_modality(observation):
+            return
         hint = plan.hint
         if plan.surfaced_form_candidates:
             names = [
@@ -789,7 +834,9 @@ class TransducerV3Hooks:
             delta_note="egress_repair_once",
             fast_forward_obs=observation,
         )
-        repaired = self.owner._call_inner_act(observation, task, history)
+        repaired = self.owner._reprompt_gated(state, observation, task, history)
+        if getattr(repaired, "is_abstained", False):
+            return repaired
         items2 = _items(self.owner._extract_outbound_payload(repaired)) or []
         best = select_best_egress(
             items,
@@ -1031,13 +1078,14 @@ class TransducerV3Hooks:
                 "Saved read-back satisfies every declarative SOP rule.",
             )  # fmt: skip
             return action
-        if container_ok:
+        workspace_only = self._only_workspace_commits(state, ep)
+        if container_ok and workspace_only:
             self._verified(
                 state, commit_idx, 2, "independent_system_of_record",
                 "Container CoW diff clean and synthesized OS postcondition probes passed.",
             )  # fmt: skip
             return action
-        if ep.regression_passed:
+        if ep.regression_passed and workspace_only:
             self._verified(
                 state, commit_idx, 2, "independent_system_of_record",
                 "Existing regression tests pass after the edits.",
@@ -1046,6 +1094,8 @@ class TransducerV3Hooks:
         if (
             ep.tx_guard is not None
             and not ep.mutated
+            and not state.saga_commits
+            and ep.non_workspace_commits == 0
             and not ep.tx_guard.has_workspace_changes()
         ):
             self._verified(
@@ -1138,13 +1188,15 @@ class TransducerV3Hooks:
             delta_note=f"hold_done={code};attempt={used + 1}",
             fast_forward_obs=observation,
         )
-        repaired = owner._call_inner_act(observation, task, history)
+        repaired = owner._reprompt_gated(state, observation, task, history)
+        if getattr(repaired, "is_abstained", False):
+            return repaired
         if owner._is_terminal_action(repaired):
             # Re-gate the repaired DONE; bounded by max_repairs_per_commit.
             return owner._verify_before_done(
                 state, repaired, observation, task, history
             )
-        return repaired
+        return owner._route_action(state, repaired, observation, task, history)
 
     @staticmethod
     def _verified_outcome() -> Any:

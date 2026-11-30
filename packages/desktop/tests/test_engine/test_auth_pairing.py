@@ -547,3 +547,165 @@ def test_validation_requires_matching_14_day_headers_and_rolls_back(monkeypatch)
         pairing.claim_pairing(HOST, SECRET)
     assert endpoints == ["claim", "abort"]
     assert store.load_credential(HOST) is None
+
+
+# ---------------------------------------------------------------- two-phase
+WORKSPACE_ID = "6f9d2c1e-0b7a-4c3e-9a51-2d8f4b6e7a10"
+
+
+class _FakeCloud:
+    """Claim, validate and abort endpoints, recording every call."""
+
+    def __init__(self, *, identity: dict | None = None, abort_ok: bool = True) -> None:
+        self.pairing_id = str(uuid4())
+        self.identity = identity or {}
+        self.abort_ok = abort_ok
+        self.calls: list[str] = []
+        self.claim_body: dict | None = None
+
+    def post(self, url, *, json, headers=None, **kwargs):
+        if url.endswith("/claim"):
+            self.calls.append("claim")
+            self.claim_body = json
+            response = _claim_response(self.pairing_id)
+            response._body.update(self.identity)
+            return response
+        if url.endswith("/abort"):
+            self.calls.append("abort")
+            assert json == {"pairing_id": self.pairing_id}
+            assert headers == {"Authorization": f"Bearer {TOKEN}"}
+            return _Response(200 if self.abort_ok else 409, {"revoked": self.abort_ok})
+        assert url.endswith("/confirm")
+        self.calls.append("confirm")
+        return _Response(200, {"connected": True})
+
+    def get(self, url, *, headers, **kwargs):
+        self.calls.append("validate")
+        assert headers == {"Authorization": f"Bearer {TOKEN}"}
+        return _validation_response()
+
+
+def _install(monkeypatch, cloud: _FakeCloud) -> None:
+    monkeypatch.setattr(pairing, "secure_store_available", lambda: True)
+    monkeypatch.setattr(pairing, "_safe_device_name", lambda: "test-device")
+    monkeypatch.setattr(pairing.httpx, "post", cloud.post)
+    monkeypatch.setattr(pairing.httpx, "get", cloud.get)
+
+
+def _identity() -> dict:
+    return {
+        "workspace": {"id": WORKSPACE_ID, "name": "Northside Clinic"},
+        "account": {"email": "pat@example.com"},
+    }
+
+
+def test_review_claim_checks_the_code_and_writes_nothing(monkeypatch, fake_keyring) -> None:
+    store.store_credential(_credential(HOST, OLD_TOKEN))
+    before = dict(fake_keyring._store)
+    cloud = _FakeCloud(identity=_identity())
+    _install(monkeypatch, cloud)
+
+    review = pairing.claim_for_review(HOST, SECRET, now=100.0)
+
+    assert cloud.calls == ["claim", "validate"]
+    assert cloud.claim_body == {
+        "pairing_secret": SECRET,
+        "device_name": "test-device",
+        "include_identity": True,
+    }
+    assert review["workspace"] == {"id": WORKSPACE_ID, "name": "Northside Clinic"}
+    assert review["account"] == {"email": "pat@example.com"}
+    assert review["deadline"] == 100.0 + pairing.REVIEW_TTL_S
+    assert fake_keyring._store == before
+    assert store.load_pairing_stage() is None
+    assert store.load_credential(HOST)["token"] == OLD_TOKEN
+
+
+def test_review_claim_without_identity_names_no_workspace(monkeypatch) -> None:
+    cloud = _FakeCloud()
+    _install(monkeypatch, cloud)
+    review = pairing.claim_for_review(HOST, SECRET, now=0.0)
+    assert review["workspace"] is None
+    assert review["account"] is None
+
+
+def test_review_identity_needs_an_id_and_strips_control_characters() -> None:
+    workspace, account = pairing.claim_identity(
+        {
+            "workspace": {"id": WORKSPACE_ID, "name": "Acme‮\x00 Clinic\n"},
+            "account": {"email": "no-at-sign"},
+        }
+    )
+    assert workspace == {"id": WORKSPACE_ID, "name": "Acme Clinic"}
+    assert account is None
+    assert pairing.claim_identity({"workspace": {"name": "Acme"}}) == (None, None)
+    assert pairing.claim_identity({"workspace": {"id": "x", "name": "Acme"}}) == (None, None)
+
+
+def test_review_claim_refuses_extra_keys_beyond_identity(monkeypatch) -> None:
+    cloud = _FakeCloud(identity={"admin": True})
+    _install(monkeypatch, cloud)
+    with pytest.raises(pairing.PairingError, match="credential contract"):
+        pairing.claim_for_review(HOST, SECRET, now=0.0)
+    assert cloud.calls == ["claim", "abort"]
+
+
+def test_review_claim_never_runs_recovery_of_an_unfinished_stage(monkeypatch, fake_keyring) -> None:
+    store.store_credential(_credential(HOST, OLD_TOKEN))
+    previous = store.snapshot_pairing_canonical(HOST)
+    assert store.stage_pairing_credential(
+        str(uuid4()), _credential(HOST, OTHER_TOKEN), previous, "test-device"
+    )
+    before = dict(fake_keyring._store)
+    cloud = _FakeCloud(identity=_identity())
+    _install(monkeypatch, cloud)
+
+    with pytest.raises(pairing.PairingError, match="unfinished earlier connection"):
+        pairing.claim_for_review(HOST, SECRET, now=0.0)
+
+    assert cloud.calls == []
+    assert fake_keyring._store == before
+
+
+def test_switch_makes_the_reviewed_claim_active(monkeypatch) -> None:
+    store.store_credential(_credential(HOST, OLD_TOKEN))
+    cloud = _FakeCloud(identity=_identity())
+    _install(monkeypatch, cloud)
+    review = pairing.claim_for_review(HOST, SECRET, now=0.0)
+
+    result = pairing.switch_reviewed(review, now=1.0)
+
+    assert result["authenticated"] is True
+    assert store.load_credential(HOST) == _credential(HOST, TOKEN, EXPIRES_TS)
+    assert store.load_pairing_stage() is None
+    assert cloud.calls == ["claim", "validate", "validate", "confirm"]
+
+
+def test_switch_after_the_deadline_revokes_and_changes_nothing(monkeypatch, fake_keyring) -> None:
+    store.store_credential(_credential(HOST, OLD_TOKEN))
+    cloud = _FakeCloud(identity=_identity())
+    _install(monkeypatch, cloud)
+    review = pairing.claim_for_review(HOST, SECRET, now=0.0)
+    before = dict(fake_keyring._store)
+
+    with pytest.raises(pairing.PairingError, match="waited too long"):
+        pairing.switch_reviewed(review, now=pairing.REVIEW_TTL_S)
+
+    assert cloud.calls[-1] == "abort"
+    assert fake_keyring._store == before
+    assert store.load_pairing_stage() is None
+
+
+def test_discard_revokes_the_reviewed_claim(monkeypatch, fake_keyring) -> None:
+    cloud = _FakeCloud(identity=_identity())
+    _install(monkeypatch, cloud)
+    review = pairing.claim_for_review(HOST, SECRET, now=0.0)
+    before = dict(fake_keyring._store)
+    assert pairing.discard_reviewed(review) is True
+    assert cloud.calls[-1] == "abort"
+    assert fake_keyring._store == before
+
+
+def test_review_deadline_is_well_inside_clouds_claim_grace() -> None:
+    # Cloud revokes a claim that isn't confirmed within two minutes.
+    assert pairing.REVIEW_TTL_S <= 90.0

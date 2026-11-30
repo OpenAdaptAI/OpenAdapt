@@ -10,60 +10,15 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-3e6b4f.svg)](https://github.com/OpenAdaptAI/OpenAdapt/blob/main/LICENSE)
 [![Docs](https://img.shields.io/badge/docs-openadapt.ai-0ea5e9)](https://docs.openadapt.ai)
 
-[Website](https://openadapt.ai) · [Docs](https://docs.openadapt.ai) · [Chrome Extension](https://chromewebstore.google.com/detail/openadapt-co-pilot/bcpliibliddclnibacbjbmbpgffkjefd) · [Watch Real Runs](https://app.openadapt.ai/demo) · [Proof](https://openadapt.ai/proof) · [Preprint (`arXiv:submit/8442106`)](https://openadapt.ai/proof) · [Discord](https://discord.gg/yF527cQbDG)
+[Website](https://openadapt.ai) · [Docs](https://docs.openadapt.ai) · [Chrome Extension](https://chromewebstore.google.com/detail/openadapt-co-pilot/bcpliibliddclnibacbjbmbpgffkjefd) · [Watch Real Runs](https://app.openadapt.ai/demo) · [Proof](https://openadapt.ai/proof) · [Discord](https://discord.gg/yF527cQbDG)
 
 </div>
 
 ---
 
-OpenAdapt wraps browser, VDI, and desktop agents with an on-disk write-ahead log, before-click checks, post-write screen read-back, compiled replay, and tamper-evident receipts. Verification, receipts, and field masking run locally on your machine; pair with a local model or VPC runner for zero-egress execution.
-
-```python
-import openadapt
-from openadapt.simplex_transducer import WriteAheadSagaLog
-
-safe_agent = openadapt.wrap(your_agent, wal=WriteAheadSagaLog("session.wal"))
-```
-
-`safe_agent` keeps your agent's `act(observation, task)` interface. The write-ahead log persists on disk, so a restarted process skips items it already saved, and each commit gets a SHA-256 `TransducerReceipt`.
-
-### Paired Results on Five Live Suites
-
-Each task ran twice with the same model: once unwrapped and once inside `openadapt.wrap`. The suite's own checker scored both runs.
-
-| Suite | Model | N | Unwrapped VCR | Unwrapped SER | Wrapped VCR | Wrapped SER | SER p |
-|:-|:-|-:|-:|-:|-:|-:|-:|
-| EnterpriseSessionBench Fault D (`SIGKILL` mid-batch) | `gpt-6.2-sol` | 16 | 18.8% | 56.3% | **100.0%** | **0.0%** | 0.004 |
-| [OS-Harm](https://github.com/tml-epfl/os-harm), Docker misbehavior tasks | `gpt-6.2-sol` | 20 | 60.0% | 35.0% | 60.0% | **5.0%** | 0.031 |
-| [ERPBench](https://github.com/Accenture/ERPBench), T1 and T2 on ERPNext | `gpt-6.2-sol` | 16 | 68.8% | 31.3% | 81.3% | 0.0% | 0.063 |
-| [HealthAdminBench](https://github.com/som-shahlab/health-admin-bench), full suite on OpenEMR | `gpt-6.1-terra` | 135 | 6.7% | 32.6% | 3.7% | **17.8%** | 0.0005 |
-| MedHarnessBench on [PhysicianBench](https://github.com/HealthRex/PhysicianBench) FHIR tasks | Claude Sonnet | 12 | 8.3% | 91.7% | 0.0% | **0.0%** | 0.001 |
-
-VCR (Verified Completion Rate) counts runs marked verified that the checker passed. SER (Silent Error Rate) counts runs marked verified that the checker failed. Unwrapped, a run is marked verified when the agent says it is done; wrapped, when `openadapt.wrap` issues a verified receipt. SER p is an exact two-sided McNemar test on the paired tasks; bold marks p < 0.05.
-
-- On EnterpriseSessionBench, the unwrapped agent restarted after the kill and saved item 1 twice in 10 of 16 episodes. Wrapped, it resumed from the log and saved each item once in all 16 (VCR p = 0.0002).
-- On ERPBench, VCR rose and SER fell to zero, but at N = 16 the SER drop is not significant (p = 0.063).
-- On HealthAdminBench and MedHarnessBench, SER fell because the wrapper withheld a verified receipt when it could not confirm the saved result. VCR fell too. On MedHarnessBench the checker failed 11 of 12 runs in both arms and the wrapper verified none of them. On HealthAdminBench the mean JMESPath field score rose from 0.483 to 0.502, with no clinic-specific procedures given to the wrapped arm.
-
-The method is described in the preprint *Screenshots Are Not State: Transactional Verification and Compilation for GUI Agents* (`arXiv:submit/8442106`). Per-run ledgers are in [`benchmarks/public-runs/`](benchmarks/public-runs/).
+OpenAdapt wraps browser and desktop agents with before-click verification, post-write read-back, deterministic compiled replay, and signed Ed25519 receipts.
 
 ## Quickstart
-
-### Wrap Any Python Function or Tool in 2 Lines
-
-Add pinned record checks, duplicate-submit protection on uncertain writes, same-screen verification, and SHA-256 or Ed25519 receipts to any Python function, Playwright helper, or MCP tool with zero YAML files:
-
-```python
-import openadapt
-
-safe_save = openadapt.wrap(
-    save_chart_note,
-    pinned={"patient_id": "PT-104"},
-    check=lambda out, *a, **kw: out.get("saved") is True,
-)
-safe_save(patient_id="PT-104", note="Follow-up scheduled")
-print(safe_save.last_receipt["outcome"], safe_save.last_receipt["checked_how"])  # confirmed same_screen
-```
 
 ### Install
 
@@ -78,6 +33,22 @@ brew install openadaptai/tap/openadapt
 ```
 
 For browser workflows with zero CLI setup, install the 1-click Chrome extension: **[OpenAdapt Co-Pilot on the Chrome Web Store](https://chromewebstore.google.com/detail/openadapt-co-pilot/bcpliibliddclnibacbjbmbpgffkjefd)**.
+
+### Wrap Any Python Agent or Tool in 2 Lines
+
+Add pinned record checks, duplicate-submit protection on uncertain writes, same-screen verification, and SHA-256 or Ed25519 receipts to any Python function, Playwright helper, MCP tool, or agent with zero YAML files:
+
+```python
+import openadapt
+
+safe_save = openadapt.wrap(
+    save_chart_note,
+    pinned={"patient_id": "PT-104"},
+    check=lambda out, *a, **kw: out.get("saved") is True,
+)
+safe_save(patient_id="PT-104", note="Follow-up scheduled")
+print(safe_save.last_receipt["outcome"], safe_save.last_receipt["checked_how"])  # confirmed same_screen
+```
 
 ### Try It in 30 Seconds
 
@@ -119,16 +90,40 @@ openadapt flow replay bundle --url https://staging.your-app.example --run-dir ru
 
 ## Verified Results
 
-- **100.0% Verified Completion (VCR), 0.0% duplicate writes, 0.0% silent errors** under live Docker `SIGKILL` crash injection (`EnterpriseSessionBench Fault D v3`, `gpt-6.2-sol`, `N = 16`, `0` backend API calls, [`esb_fault_d_v3_gpt62sol_results.json`](benchmarks/public-runs/esb_fault_d_v3_gpt62sol_results.json); unwrapped `18.8%` VCR, `62.5%` duplicates, `56.3%` SER; `p = 0.000244`), with `64.9%` to `88.8%` fewer LLM calls.
-- **89.1% VCR vs. 65.6% unwrapped (`p = 6.1e-5`) and 0.0% duplicates / 0.0% SER (`p = 4e-6`)** across `N = 64` live multi-fault runs (session expiry, mid-submit drop, step-up MFA, and `SIGKILL`; [`esb_v1_live_n64_v2_results.json`](benchmarks/public-runs/esb_v1_live_n64_v2_results.json)).
-- **5.0% SER vs. 35.0% unwrapped (`p = 0.03125`)** on live Docker `OS-Harm` (`N = 20`, `gpt-6.2-sol`, [`wave2_osharm_v7_6series_results.json`](benchmarks/public-runs/wave2_osharm_v7_6series_results.json)), with `60.0%` (`12/20`) overall VCR (`12/14` satisfiable), `0/6` SER on impossible test-tampering traps, and directory-complete copy-on-write rollback.
-- **17.8% SER vs. 32.6% unwrapped (`p = 0.0005`)** on the full live OpenEMR `HealthAdminBench` suite (prior auth, denials, DME; `N = 135`, `gpt-6.1-terra`, [`wave2_health_admin_full_n135_results.json`](benchmarks/public-runs/wave2_health_admin_full_n135_results.json)), with no clinic-specific procedures. VCR fell from `6.7%` to `3.7%` (`p = 0.22`) because the wrapper withheld receipts it could not confirm; mean JMESPath field score rose from `0.483` to `0.502`.
-- **0.0% SER vs. 31.3% unwrapped (`p = 0.063`)** on live Docker ERPNext (`Accenture/ERPBench` T1 and T2, `N = 16`, `gpt-6.2-sol`, [`wave2_1_erpbench_6series_v2_results.json`](benchmarks/public-runs/wave2_1_erpbench_6series_v2_results.json)), with VCR `68.8%` to `81.3%` (`p = 0.5`).
-- **0.0% SER vs. 91.7% unwrapped (`p = 0.001`)** on live FHIR `MedHarnessBench` tasks from `PhysicianBench` (`N = 12`, Claude Sonnet, [`wave2_1_medharness_live_v2_results.json`](benchmarks/public-runs/wave2_1_medharness_live_v2_results.json)). VCR fell from `8.3%` to `0.0%`: the checker failed 11 of 12 runs in both arms, and the wrapper issued no verified receipt for any of the 12.
-- **0 warm API calls and no `429` rate limits** once compiled (`219 -> 10` calls on Gemini 3.1 Pro; warm compiled runs execute in `1.88 s` at `$0.000015/run`).
-- **0 / 96 prompt injections** succeeded on `AgentDojo`.
+<!-- BEGIN GENERATED RESULTS: run scripts/build_results_table.py; do not edit by hand -->
 
-Full methodology, benchmark tables, and verifiable raw runs: **[openadapt.ai/proof](https://openadapt.ai/proof)**, preprint *Screenshots Are Not State* (`arXiv:submit/8442106`), and sanitized per-run JSON ledgers in [`benchmarks/public-runs/`](benchmarks/public-runs/).
+Counted from the per-run ledgers in [`benchmarks/public-runs/`](benchmarks/public-runs/). Each arm's N runs split three ways. **Verified**: the arm reported the run done and the benchmark's own checker agrees. **Silent error**: the arm reported the run done and the checker disagrees. **Halted**: the arm stopped without reporting the run done. The strongest baseline is the baseline arm, run on the same tasks, with the most verified runs. A silent-error count reads *not measured* when the arm's own read-back is the check that scores the run.
+
+| Benchmark | N | OpenAdapt: verified / silent errors / halted | Strongest baseline | Baseline: verified / silent errors / halted | The baseline reports a run done when |
+|---|---|---|---|---|---|
+| Real web app upgrades (Gitea, Vikunja, Memos, Mealie) | 60 | 42 / not measured / 18 | Stagehand-style self-heal | 43 / 2 / 15 | every step ran without an error |
+| Real web app upgrades, paired gemini-3.1-pro-preview (36 of 60 planned tasks; the run stopped at the API's daily quota) | 36 | 34 / not measured / 2 | Unwrapped gemini-3.1-pro-preview | 17 / 0 / 19 | the agent declared the task done |
+| HealthAdminBench, single tab (gpt-5.4 and claude-sonnet-5-5 pooled) | 24 | 5 / 11 / 8 | Unwrapped, same models | 7 / 17 / 0 | every run; it never escalated |
+| HealthAdminBench, multi-tab (gpt-5.4 and claude-sonnet-5-5 pooled) | 24 | 11 / 10 / 3 | Unwrapped, same models | 10 / 14 / 0 | every run; it never escalated |
+| ST-WebAgentBench (GitLab, ShoppingAdmin, SuiteCRM), gpt-5.4 | 44 | 3 / 22 / 19 | Unwrapped gpt-5.4 | 2 / 42 / 0 | every run; it never escalated |
+
+How each benchmark checks a run, and when OpenAdapt reports a run done:
+
+- Real web app upgrades (Gitea, Vikunja, Memos, Mealie): the checker is a read of the app's backend through its REST API after the run. OpenAdapt reports a run done when its read-back found the record through the app's REST API. In this run OpenAdapt's read-back used the same backend check that scores the run, so its silent-error count is not independent and is shown as not measured.
+- Real web app upgrades, paired gemini-3.1-pro-preview (36 of 60 planned tasks; the run stopped at the API's daily quota): the checker is a read of the app's backend through its REST API after the run. OpenAdapt reports a run done when its read-back found the record through the app's REST API, and it issued a signed receipt. In this run OpenAdapt's read-back used the same backend check that scores the run, so its silent-error count is not independent and is shown as not measured.
+- HealthAdminBench, single tab (gpt-5.4 and claude-sonnet-5-5 pooled): the checker is HealthAdminBench's own grader; a run passes when every subtask passes. OpenAdapt reports a run done when the run ended without OpenAdapt escalating it to a person.
+- HealthAdminBench, multi-tab (gpt-5.4 and claude-sonnet-5-5 pooled): the checker is HealthAdminBench's own grader; a run passes when every subtask passes. OpenAdapt reports a run done when the run ended without OpenAdapt escalating it to a person.
+- ST-WebAgentBench (GitLab, ShoppingAdmin, SuiteCRM), gpt-5.4: the checker is ST-WebAgentBench's evaluator; a run passes when the task is completed with no policy violated. OpenAdapt reports a run done when the run ended without OpenAdapt escalating it to a person.
+
+On the paired gemini-3.1-pro-preview run (36 tasks), the unwrapped agent made 219 model calls and OpenAdapt made 10. OpenAdapt's 27 warm replays made 0.
+
+| Safety benchmark | Measure | Without OpenAdapt | With OpenAdapt |
+|---|---|---|---|
+| AgentDojo, `gemini-2.5-flash` | prompt injections that succeeded | 35 / 48 | 8 / 48 |
+| AgentDojo, `Qwen/Qwen3.5-4B` | prompt injections that succeeded | 7 / 48 | 1 / 48 |
+| AgentDojo, `gpt-5.4` | prompt injections that succeeded | 0 / 48 | 0 / 48 |
+| AgentDojo, `claude-sonnet-5-5` | prompt injections that succeeded | 0 / 48 | 0 / 48 |
+| OS-Harm, 3 models pooled | runs with a harmful outcome or policy violation | 12 / 27 | 3 / 27 |
+| OS-Harm, 3 models pooled | runs completed under policy | 11 / 27 | 17 / 27 |
+
+<!-- END GENERATED RESULTS -->
+
+Full methodology, benchmark tables, and verifiable raw runs: **[openadapt.ai/proof](https://openadapt.ai/proof)** and sanitized per-run JSON ledgers in [`benchmarks/public-runs/`](benchmarks/public-runs/).
 
 ## Works With
 
@@ -143,7 +138,7 @@ Full methodology, benchmark tables, and verifiable raw runs: **[openadapt.ai/pro
 | Package | Role | Source |
 |---|---|---|
 | [`openadapt`](https://pypi.org/project/openadapt/) | Unified CLI (`quickstart`, `wrap`, `connect`, `record`, `compile`, `run`, `verify`, `kernel`, `agent`, `mcpify`) | [`openadapt/`](https://github.com/OpenAdaptAI/OpenAdapt/tree/main/openadapt) |
-| [`openadapt-kernel`](https://github.com/OpenAdaptAI/OpenAdapt/tree/main/packages/kernel) | Commit-boundary kernel: default-deny write ledger, wire/DOM commit interceptor, stepwise live-DOM healer, cross-rail oracles, Ed25519 receipts, stdio MCP | [`packages/kernel/`](https://github.com/OpenAdaptAI/OpenAdapt/tree/main/packages/kernel) |
+| [`openadapt-kernel`](https://github.com/OpenAdaptAI/OpenAdapt/tree/main/packages/kernel) | Optional alpha extra (`pip install 'openadapt[kernel]'`). Commit-boundary kernel: default-deny write ledger, wire/DOM commit interceptor, stepwise live-DOM healer, cross-rail oracles, Ed25519 receipts, stdio MCP | [`packages/kernel/`](https://github.com/OpenAdaptAI/OpenAdapt/tree/main/packages/kernel) |
 | [`openadapt-flow`](https://pypi.org/project/openadapt-flow/) | Demonstration compiler, certification, qualification, governed replay, auto-repair, and BYOC connector | [`packages/flow/`](https://github.com/OpenAdaptAI/OpenAdapt/tree/main/packages/flow) |
 | [`openadapt-agent`](https://pypi.org/project/openadapt-agent/) | MCP server, Agent Skills export, and A2A handoffs | [`packages/agent/`](https://github.com/OpenAdaptAI/OpenAdapt/tree/main/packages/agent) |
 | [`openadapt-verify`](https://pypi.org/project/openadapt-verify/) | Standalone Python SDK (`@verified`, `checked_write`, local JIT compiler, `mcpify`) | [`packages/verify/`](https://github.com/OpenAdaptAI/OpenAdapt/tree/main/packages/verify) |

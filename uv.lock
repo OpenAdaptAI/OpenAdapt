@@ -2896,13 +2896,12 @@ wheels = [
 
 [[package]]
 name = "openadapt"
-version = "1.24.1"
+version = "1.25.0"
 source = { editable = "." }
 dependencies = [
     { name = "click" },
     { name = "openadapt-agent", marker = "python_full_version < '3.13'" },
     { name = "openadapt-flow", extra = ["browser", "hosted"], marker = "python_full_version < '3.13'" },
-    { name = "openadapt-kernel", marker = "python_full_version < '3.13'" },
     { name = "openadapt-types", marker = "python_full_version < '3.13'" },
     { name = "rich", marker = "python_full_version < '3.13'" },
 ]
@@ -3014,8 +3013,7 @@ requires-dist = [
     { name = "openadapt-flow", extras = ["vision"], marker = "python_full_version < '3.13' and extra == 'flow'", specifier = ">=4.0.1,<5.0.0" },
     { name = "openadapt-flow", extras = ["windows"], marker = "python_full_version < '3.13' and extra == 'windows'", specifier = ">=4.0.1,<5.0.0" },
     { name = "openadapt-grounding", marker = "extra == 'grounding'", specifier = ">=0.1.0" },
-    { name = "openadapt-kernel", marker = "python_full_version < '3.13'", specifier = ">=0.1.0" },
-    { name = "openadapt-kernel", marker = "extra == 'kernel'", specifier = ">=0.1.0" },
+    { name = "openadapt-kernel", marker = "extra == 'kernel'", specifier = ">=0.1.0,<0.2" },
     { name = "openadapt-ml", marker = "extra == 'ml'", specifier = ">=0.2.0" },
     { name = "openadapt-retrieval", marker = "extra == 'retrieval'", specifier = ">=0.1.0" },
     { name = "openadapt-types", marker = "python_full_version < '3.13'", specifier = ">=0.24.2,<0.25.0" },

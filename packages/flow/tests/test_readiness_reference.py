@@ -261,3 +261,149 @@ def test_readback_through_the_verify_config(tmp_path: Path) -> None:
         ]
     finally:
         app.stop()
+
+
+def _minimized_save(kept: list[list[Any]], withheld: list[str]) -> dict[str, Any]:
+    """A save as the default (minimized) network capture writes it."""
+    line = {k: v for k, v in _save().items() if k != "body"}
+    line["body_minimized"] = {
+        "schema": "openadapt.capture-minimized/1",
+        "format": "json",
+        "bytes": 90,
+        "hmac": "hmac-sha256:" + "0" * 64,
+        "kept": kept,
+        "withheld": [[name, "hmac-sha256:" + "1" * 64] for name in withheld],
+    }
+    return line
+
+
+def test_import_reads_declared_fields_of_a_minimized_capture(tmp_path: Path) -> None:
+    folder = _task(tmp_path / "src" / "a")
+    _capture(
+        folder,
+        [
+            _minimized_save(
+                [["patient_id", "p1"], ["type", "Triage"], ["note", "Cough, 3 days"]],
+                ["csrf_token"],
+            )
+        ],
+    )
+    result = import_episodes(tmp_path / "src", tmp_path / "eps", app_url=APP + "/")
+    assert result.imported == ["ref-task-0001"] and result.refused == []
+    ep = json.loads(
+        (tmp_path / "eps" / "ref-task-0001" / "reference_episode.json").read_text()
+    )
+    assert {f["name"]: f["value"] for f in ep["human_fields"]} == {
+        "patient_id": "p1",
+        "type": "Triage",
+        "note": "Cough, 3 days",
+    }
+    assert ep["withheld_fields"] == 1  # the session token, as with a raw body
+
+
+def test_import_refuses_a_save_whose_fields_were_not_declared(tmp_path: Path) -> None:
+    folder = _task(tmp_path / "src" / "a")
+    _capture(
+        folder,
+        [_minimized_save([["patient_id", "p1"]], ["type", "note", "csrf_token"])],
+    )
+    result = import_episodes(tmp_path / "src", tmp_path / "eps", app_url=APP + "/")
+    assert result.imported == []
+    [refusal] = result.refused
+    assert refusal["code"] == "save_fields_withheld"
+    assert "note, type" in refusal["why"] and "--param" in refusal["why"]
+
+
+def test_import_of_a_minimized_capture_needs_only_the_named_fields(
+    tmp_path: Path,
+) -> None:
+    folder = _task(tmp_path / "src" / "a", fields=["note"])
+    _capture(
+        folder,
+        [_minimized_save([["note", "Cough, 3 days"]], ["type", "csrf_token"])],
+    )
+    result = import_episodes(tmp_path / "src", tmp_path / "eps", app_url=APP + "/")
+    # The task names the fields it compares; only those must have been kept.
+    assert result.refused == [] and result.imported == ["ref-task-0001"]
+
+
+def _real_minimized(line: dict[str, Any], keep: list[str]) -> dict[str, Any]:
+    """A save line as the default capture writes it, via the real minimizer."""
+    from openadapt_flow.capture_privacy import BodyMinimizer, minimize_line
+
+    return minimize_line(line, BodyMinimizer(keep_fields=keep))
+
+
+def test_a_withheld_field_is_not_satisfied_by_a_kept_field_of_the_same_leaf(
+    tmp_path: Path,
+) -> None:
+    # meta.note is kept and the top-level note is withheld: "note" must refuse.
+    line = _save()
+    line["body"] = json.dumps(
+        {"patient_id": "p1", "type": "Triage", "note": "Cough", "meta": {"note": "x"}}
+    )
+    folder = _task(tmp_path / "src" / "a", fields=["type", "note"])
+    _capture(folder, [_real_minimized(line, ["patient_id", "type", "meta.note"])])
+    result = import_episodes(tmp_path / "src", tmp_path / "eps", app_url=APP + "/")
+    assert result.imported == []
+    [refusal] = result.refused
+    assert refusal["code"] == "save_fields_withheld" and "note" in refusal["why"]
+
+
+def test_a_minimized_form_save_with_declared_fields_imports(tmp_path: Path) -> None:
+    line = {k: v for k, v in _save().items() if k != "body"}
+    line["request_type"] = "application/x-www-form-urlencoded"
+    line["form"] = [["patient_id", "p1"], ["type", "Triage"], ["note", "Cough, 3 days"]]
+    folder = _task(tmp_path / "src" / "a")
+    _capture(folder, [_real_minimized(line, ["patient_id", "type", "note"])])
+    result = import_episodes(tmp_path / "src", tmp_path / "eps", app_url=APP + "/")
+    assert result.refused == [] and result.imported == ["ref-task-0001"]
+    ep = json.loads(
+        (tmp_path / "eps" / "ref-task-0001" / "reference_episode.json").read_text()
+    )
+    assert {f["name"]: f["value"] for f in ep["human_fields"]} == {
+        "patient_id": "p1",
+        "type": "Triage",
+        "note": "Cough, 3 days",
+    }
+
+
+def test_a_minimized_form_save_with_undeclared_fields_refuses(tmp_path: Path) -> None:
+    line = {k: v for k, v in _save().items() if k != "body"}
+    line["request_type"] = "application/x-www-form-urlencoded"
+    line["form"] = [["patient_id", "p1"], ["type", "Triage"], ["note", "Cough"]]
+    folder = _task(tmp_path / "src" / "a")
+    _capture(folder, [_real_minimized(line, ["patient_id"])])
+    result = import_episodes(tmp_path / "src", tmp_path / "eps", app_url=APP + "/")
+    [refusal] = result.refused
+    assert refusal["code"] == "save_fields_withheld"
+
+
+def test_a_truncated_minimized_body_is_unreadable_not_undeclared(
+    tmp_path: Path,
+) -> None:
+    line = _save()
+    line["request_truncated"] = True
+    folder = _task(tmp_path / "src" / "a")
+    minimized = _real_minimized(line, ["patient_id", "type", "note"])
+    _capture(folder, [minimized])
+    result = import_episodes(tmp_path / "src", tmp_path / "eps", app_url=APP + "/")
+    [refusal] = result.refused
+    assert refusal["code"] == "save_unreadable", minimized.get("body_minimized")
+
+
+@pytest.mark.parametrize("minimized", [False, True])
+def test_a_task_field_named_in_another_case_refuses_instead_of_dropping(
+    tmp_path: Path, minimized: bool
+) -> None:
+    # The save carries "note"; the task names "Note". Field names are
+    # case-sensitive, so "Note" is absent: refuse, never compare without it.
+    folder = _task(tmp_path / "src" / "a", fields=["type", "Note"])
+    line = _save()
+    if minimized:
+        line = _real_minimized(line, ["patient_id", "type", "note"])
+    _capture(folder, [line])
+    result = import_episodes(tmp_path / "src", tmp_path / "eps", app_url=APP + "/")
+    assert result.imported == []
+    [refusal] = result.refused
+    assert refusal["code"] == "save_fields_withheld" and "Note" in refusal["why"]

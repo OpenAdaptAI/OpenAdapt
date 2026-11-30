@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Optional  # noqa: F401
 
 from openadapt_flow.backend import NativeSelectBackend, StructuralBackend
 from openadapt_flow.ir import ActionDeliveryUncertainty, ActionKind, Region
+from openadapt_flow.runtime import clinic_hooks as _clinic_hooks
 from openadapt_flow.runtime import identity as identity_mod
 from openadapt_flow.runtime.authorization import runtime_params_for_gui
 from openadapt_flow.runtime.program_predicates import evaluate_program_predicate
@@ -55,6 +56,61 @@ if TYPE_CHECKING:
         RuntimeParamScalar,
     )
     from openadapt_flow.runtime.replay._shared import _DeliveryResultT
+
+#: Words that, directly before a recorded ``region_stable`` text run, flip
+#: its meaning ("Not saved", "Un-approved", "No errors"). A live run preceded
+#: by one the recording lacked does not hold.
+_REGION_NEGATIONS = frozenset(
+    {
+        "not",
+        "no",
+        "non",
+        "un",
+        "in",
+        "im",
+        "ir",
+        "il",
+        "dis",
+        "never",
+        "cannot",
+        "cant",
+        "isnt",
+        "wasnt",
+        "arent",
+        "dont",
+        "didnt",
+        "without",
+    }
+)
+#: Word prefixes OCR may split off a negated word ("Un-approved", "in complete");
+#: they negate only when they directly precede the matched run.
+_REGION_NEG_PREFIXES = frozenset({"non", "un", "in", "im", "ir", "il", "dis"})
+#: Outcome words that flip a status within a few tokens on either side
+#: ("Saved failed", "Approved: No", "Not yet complete").
+_REGION_FAILURES = frozenset(
+    {
+        "fail",
+        "failed",
+        "failure",
+        "error",
+        "errors",
+        "unsuccessful",
+        "rejected",
+        "denied",
+        "declined",
+        "invalid",
+        "cancelled",
+        "canceled",
+        "pending",
+        "yet",
+    }
+)
+#: Tokens a matched run may not sit next to: a number with its sign, currency,
+#: decimal or thousands separators kept whole ("-10", "10.5", ",000") or a word.
+_REGION_TOKEN_RE = (
+    r"[-+\u2212]?[$\u20ac\u00a3\u00a5]?[.,]?\d+(?:[.,]\d+)*|[^\W\d_]+|\d+"
+)
+_REGION_WINDOW = 3
 
 
 class _ConfirmingHost:
@@ -141,6 +197,9 @@ class _ConfirmingHost:
 
     _settle_seeded: Any
 
+    def _save_step_png(
+        self, run_dir: Path, step_id: str, suffix: str, png: bytes
+    ) -> str: ...
     def _stamp_duplicate_check(self, result: Any, failed_pcs: Any) -> None: ...
     def _step_needs_consequential_revalidation(
         self, step: Step, workflow: Workflow
@@ -240,6 +299,13 @@ class Confirming(_Base):
             # successful outcome after an uncertain/blocked pre-action state.
             result.safety_halt = True
             return False, interstitial_error, before_png
+
+        before_png, modal_error = _clinic_hooks.run_clinical_modal_guard(
+            self, step, before_png, result
+        )
+        if modal_error is not None:
+            result.safety_halt = True
+            return False, modal_error, before_png
 
         # Guard (precondition) on the entry frame.
         guard_holds = step.guard is None or self._predicate_holds(
@@ -499,11 +565,12 @@ class Confirming(_Base):
         def exact_ocr_value(
             before: bytes, after: bytes, crop: Optional[Region]
         ) -> bool:
-            observed = [
-                identity_mod.comparison_squash(line.text)
+            after_lines = [
+                (line, identity_mod.comparison_squash(line.text))
                 for line in self.vision.ocr(after, region=crop)
                 if identity_mod.comparison_squash(line.text)
             ]
+            observed = [value for _line, value in after_lines]
             if needle and "".join(observed) == needle:
                 return True
             if allow_masked or not needle:
@@ -515,13 +582,32 @@ class Confirming(_Base):
                 identity_mod.comparison_squash(line.text)
                 for line in self.vision.ocr(before, region=crop)
             )
-            added = []
-            for value in observed:
+            added: list[tuple[Any, str]] = []
+            for line, value in after_lines:
                 if previous[value]:
                     previous[value] -= 1
                 else:
-                    added.append(value)
-            return "".join(added) == needle
+                    added.append((line, value))
+            if "".join(value for _line, value in added) == needle:
+                return True
+            # On full-width readback bands, an unrelated label far from the
+            # field can fluctuate by one OCR glyph between frames even though
+            # its pixels never changed. Keep only lines whose own bounding box
+            # actually changed pixels between ``before`` and ``after``; any
+            # real overlay, dialog, or record switch changes pixels and stays
+            # in ``changed_added`` so it still halts.
+            changed_added: list[str] = []
+            for line, value in added:
+                lreg = getattr(line, "region", None)
+                if lreg is None or len(lreg) != 4:
+                    changed_added.append(value)
+                    continue
+                try:
+                    if self.vision.pixels_changed(before, after, region=tuple(lreg)):
+                        changed_added.append(value)
+                except (OSError, ValueError, RuntimeError, TypeError):
+                    changed_added.append(value)
+            return "".join(changed_added) == needle
 
         if exact_ocr_value(baseline_png, after_png, region):
             return True, changed
@@ -839,6 +925,12 @@ class Confirming(_Base):
         caller passes the one final frame used by all post-action checks.
         """
 
+        if _clinic_hooks.typeahead_owns_step(self, step, workflow):
+            return (
+                None
+                if result.input_verified is True
+                else f"Step '{step.id}' typeahead selection read-back did not match"
+            )
         if step.choice is not None:
             confirm = getattr(self.backend, "confirm_choice", None)
             cause_type = "choice_unverified"
@@ -1184,23 +1276,60 @@ class Confirming(_Base):
         factor, so the recorded region falls outside the search window and
         its content outside the matcher's scale band. When this step's own
         click landed at the recorded point times one uniform factor
-        (:func:`_uniform_page_scale`), look for the same template at that
-        factor (within one percent), at the recorded region times that
-        factor. Thresholds are the unscaled check's: a modal, a missing panel or another layout still
-        fails.
+        (:func:`_uniform_page_scale`), or the step's live affine screen
+        transform established a uniform scale, look for the same template at
+        that factor (within one percent), at the recorded region times that
+        factor. If the zoomed region overhangs the right/bottom viewport edge
+        by less than half its area, match the visible in-viewport crop.
+        Thresholds are the unscaled check's: a modal, a missing panel or
+        another layout still fails.
         """
 
         scale = getattr(self, "_pc_page_scale", None)
         if scale is None:
+            live_affine = self.__dict__.get("_step_live_affine")
+            if live_affine is not None and abs(float(live_affine.scale) - 1.0) > 0.03:
+                scale = float(live_affine.scale)
+        if scale is None:
             return False
         x, y, w, h = region
-        scaled = (
-            int(round(x * scale)),
-            int(round(y * scale)),
-            int(round(w * scale)),
-            int(round(h * scale)),
-        )
-        search = pad_region(scaled, PC_TEMPLATE_SEARCH_PAD, _frame_viewport(frame_png))
+        viewport = _frame_viewport(frame_png)
+        vw, vh = viewport
+        sx0 = int(round(x * scale))
+        sy0 = int(round(y * scale))
+        sw = max(1, int(round(w * scale)))
+        sh = max(1, int(round(h * scale)))
+        eff_template = template_png
+        eff_scaled = (sx0, sy0, sw, sh)
+        if sx0 + sw > vw or sy0 + sh > vh:
+            vis_x0 = max(0, sx0)
+            vis_y0 = max(0, sy0)
+            vis_x1 = min(vw, sx0 + sw)
+            vis_y1 = min(vh, sy0 + sh)
+            vis_w = vis_x1 - vis_x0
+            vis_h = vis_y1 - vis_y0
+            if vis_w < 16 or vis_h < 16 or (vis_w * vis_h) < 0.5 * (sw * sh):
+                return False
+            try:
+                import io
+
+                from PIL import Image
+
+                with Image.open(io.BytesIO(template_png)) as timg:
+                    tw0, th0 = timg.size
+                    cx0 = max(0, int(round((vis_x0 - sx0) / scale)))
+                    cy0 = max(0, int(round((vis_y0 - sy0) / scale)))
+                    cx1 = min(tw0, int(round((vis_x1 - sx0) / scale)))
+                    cy1 = min(th0, int(round((vis_y1 - sy0) / scale)))
+                    if cx1 - cx0 < 12 or cy1 - cy0 < 12:
+                        return False
+                    buf = io.BytesIO()
+                    timg.crop((cx0, cy0, cx1, cy1)).save(buf, format="PNG")
+                    eff_template = buf.getvalue()
+                eff_scaled = (vis_x0, vis_y0, vis_w, vis_h)
+            except (OSError, ValueError):
+                return False
+        search = pad_region(eff_scaled, PC_TEMPLATE_SEARCH_PAD, viewport)
         matchers = [
             (self.vision.find_template, PC_TEMPLATE_THRESHOLD),
             (
@@ -1214,7 +1343,7 @@ class Confirming(_Base):
             try:
                 match = matcher(
                     frame_png,
-                    template_png,
+                    eff_template,
                     search_region=search,
                     scales=tuple(round(scale * f, 4) for f in _PAGE_SCALE_BAND),
                     threshold=threshold,
@@ -1225,6 +1354,101 @@ class Confirming(_Base):
                 self._pc_scaled_match = True
                 return True
         return False
+
+    def _semantic_region_match(
+        self, frame_png: bytes, template_png: bytes, region: tuple[int, ...]
+    ) -> bool:
+        """Verify a ``region_stable`` box semantically via OCR under theme/font drift.
+
+        When dark theme or font-size reflow prevents pixel/edge templates from
+        matching, compare the text inside the recorded postcondition crop
+        against the live text inside the affine-mapped region. Each recorded
+        line's tokens must appear as a contiguous run of whole, exactly equal
+        live tokens (never substring containment, so ``Approved`` does not
+        hold for ``Unapproved`` nor ``Qty 10`` for ``Qty 100``) on one live
+        line. Numbers keep their sign, currency and separators, and a number
+        continuing either side of the run refuses (``Qty 10.5``, ``Qty -10``,
+        ``Total ,000``). A negation or failure word the recording lacked within
+        a few tokens on either side refuses (``Not yet complete``, ``Saved
+        failed``, ``Approved: No``). Purely graphical crops (no readable
+        recorded text) return False so synthetic or non-text stability checks
+        remain strictly pixel-verified.
+        """
+        import re
+
+        def _tokens(text: str) -> list[str]:
+            return re.findall(_REGION_TOKEN_RE, text.casefold())
+
+        def _numeric(tok: str) -> bool:
+            return any(c.isdigit() for c in tok)
+
+        ocr = getattr(self.vision, "ocr", None)
+        if not callable(ocr):
+            return False
+        try:
+            rec_lines = ocr(template_png, region=None)
+        except (OSError, ValueError, RuntimeError):
+            return False
+        rec_items: list[list[str]] = []
+        for line in rec_lines or ():
+            toks = _tokens(str(getattr(line, "text", "") or ""))
+            if sum(len(t) for t in toks) < 3:
+                continue
+            rec_items.append(toks)
+        if not rec_items:
+            return False
+
+        live_affine = self.__dict__.get("_step_live_affine")
+        if live_affine is not None and hasattr(live_affine, "map_region"):
+            mapped = live_affine.map_region(region)
+        else:
+            mapped = (int(region[0]), int(region[1]), int(region[2]), int(region[3]))
+        viewport = _frame_viewport(frame_png)
+        pad_x = max(48, int(round(mapped[2] * 0.25)))
+        pad_y = max(24, int(round(mapped[3] * 0.30)))
+        vw, vh = viewport
+        sx0 = max(0, mapped[0] - pad_x)
+        sy0 = max(0, mapped[1] - pad_y)
+        sx1 = min(vw, mapped[0] + mapped[2] + pad_x)
+        sy1 = min(vh, mapped[1] + mapped[3] + pad_y)
+        search = (sx0, sy0, max(0, sx1 - sx0), max(0, sy1 - sy0))
+        if search[2] < 4 or search[3] < 4:
+            return False
+        try:
+            live_lines = ocr(frame_png, region=search)
+        except (OSError, ValueError, RuntimeError):
+            return False
+        live_rows = [
+            _tokens(str(getattr(ln, "text", "") or "")) for ln in live_lines or ()
+        ]
+        if not any(live_rows):
+            return False
+
+        def _holds(rec: list[str], row: list[str], k: int) -> bool:
+            n = len(rec)
+            if row[k : k + n] != rec:
+                return False
+            before, after = row[max(0, k - _REGION_WINDOW) : k], row[k + n :]
+            after = after[:_REGION_WINDOW]
+            # A number continuing on either side is a changed value.
+            if before and _numeric(rec[0]) and _numeric(before[-1]):
+                return False
+            if after and _numeric(after[0]):
+                if _numeric(rec[-1]) or after[0][0] in "-+\u2212$\u20ac\u00a3\u00a5.,":
+                    return False
+            if before and before[-1] in _REGION_NEG_PREFIXES - set(rec):
+                return False
+            flips = (_REGION_NEGATIONS - _REGION_NEG_PREFIXES) | _REGION_FAILURES
+            return not (set(before) | set(after)) & (flips - set(rec))
+
+        for rec in rec_items:
+            if not any(
+                _holds(rec, row, k)
+                for row in live_rows
+                for k in range(len(row) - len(rec) + 1)
+            ):
+                return False
+        return True
 
     def _dom_text_visible(self, text: str) -> bool:
         """True only when the backend proves ``text`` is visibly rendered.
@@ -1246,4 +1470,53 @@ class Confirming(_Base):
         rel = getattr(pc, "template", None)
         if not rel:
             return None
-        return self._asset_bytes(bundle_dir, rel)
+        workflow = self.__dict__.get("_execution_workflow_snapshot")
+        return self._asset_bytes(bundle_dir, rel, workflow=workflow)
+
+    @staticmethod
+    def _prev_was_click(
+        workflow: Workflow,
+        step_index: int,
+        graph_ctx: Optional[Any],
+    ) -> bool:
+        """Whether the step executed just before this TYPE step was a click."""
+        if graph_ctx is not None:
+            return graph_ctx.prev_action in (
+                ActionKind.CLICK,
+                ActionKind.DOUBLE_CLICK,
+            )
+        return step_index > 0 and workflow.steps[step_index - 1].action in (
+            ActionKind.CLICK,
+            ActionKind.DOUBLE_CLICK,
+        )
+
+    def _paginate_target(
+        self,
+        step: Step,
+        before_png: bytes,
+        bundle_dir: Path,
+        workflow: Workflow,
+        params: Mapping[str, RuntimeParamScalar],
+        target_missed: Optional[str],
+        result: StepResult,
+        prior_error: Optional[str],
+        run_dir: Path,
+        evidence_step_id: str,
+    ) -> tuple[Optional[Resolution], Optional[Region], bytes, Optional[str]]:
+        """Delegate off-page target resolution to clinic_hooks pagination."""
+        resolution, region, fresh_png, err = _clinic_hooks.try_paginated_resolve(
+            self,
+            step,
+            before_png,
+            bundle_dir,
+            workflow,
+            params,
+            target_missed,
+            result,
+            prior_error,
+        )
+        if fresh_png is not before_png:
+            result.before_png = self._save_step_png(
+                run_dir, evidence_step_id, "before", fresh_png
+            )
+        return resolution, region, fresh_png, err

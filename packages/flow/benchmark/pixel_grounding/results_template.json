@@ -1,10 +1,10 @@
 {
   "arm": "template",
-  "commit": "b7dccc977692e0d51c498797e0be93cfc0d7bff6",
+  "commit": "fd5bf58ac004aff1718047b65bea250767efba83",
   "dirty": true,
-  "generated_at": "2026-10-28T19:01:14.416277+00:00",
+  "generated_at": "2026-11-30T05:18:11.725414+00:00",
   "grounder": null,
-  "platform": "Darwin arm64 py3.12.7",
+  "platform": "Darwin arm64 py3.12.13",
   "points": [
     {
       "campaign": "healthy",
@@ -41,7 +41,7 @@
       },
       "crash": null,
       "dead_clicks": 0,
-      "elapsed_s": 11.32,
+      "elapsed_s": 10.62,
       "model_calls": 0,
       "outcome": "pass",
       "render_scale": {
@@ -55,14 +55,14 @@
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 14.9,
+          "resolve_ms": 13.9,
           "rung": "template",
           "step_id": "step_000"
         },
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 14.5,
+          "resolve_ms": 13.6,
           "rung": "template",
           "step_id": "step_001"
         },
@@ -76,7 +76,7 @@
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 17.3,
+          "resolve_ms": 13.5,
           "rung": "template",
           "step_id": "step_003"
         },
@@ -90,14 +90,14 @@
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 14.9,
+          "resolve_ms": 16.4,
           "rung": "template",
           "step_id": "step_005"
         },
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 15.5,
+          "resolve_ms": 13.9,
           "rung": "template",
           "step_id": "step_006"
         }
@@ -131,7 +131,7 @@
       },
       "crash": null,
       "dead_clicks": 0,
-      "elapsed_s": 4.13,
+      "elapsed_s": 3.42,
       "model_calls": 0,
       "outcome": "halted",
       "render_scale": {
@@ -145,14 +145,14 @@
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 13.1,
+          "resolve_ms": 11.3,
           "rung": "template",
           "step_id": "step_000"
         },
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 14.8,
+          "resolve_ms": 13.1,
           "rung": "template",
           "step_id": "step_001"
         },
@@ -166,7 +166,7 @@
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 15.8,
+          "resolve_ms": 14.9,
           "rung": "template",
           "step_id": "step_003"
         },
@@ -180,7 +180,7 @@
         {
           "identity": "mismatch",
           "ok": false,
-          "resolve_ms": 14.3,
+          "resolve_ms": 13.6,
           "rung": "template",
           "step_id": "step_005"
         }
@@ -228,7 +228,7 @@
       },
       "crash": null,
       "dead_clicks": 0,
-      "elapsed_s": 14.19,
+      "elapsed_s": 14.35,
       "model_calls": 0,
       "outcome": "pass",
       "render_scale": {
@@ -243,14 +243,14 @@
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 114.5,
+          "resolve_ms": 112.2,
           "rung": "ocr",
           "step_id": "step_000"
         },
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 14.5,
+          "resolve_ms": 15.7,
           "rung": "template",
           "step_id": "step_001"
         },
@@ -264,7 +264,7 @@
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 16.8,
+          "resolve_ms": 16.2,
           "rung": "template",
           "step_id": "step_003"
         },
@@ -278,14 +278,14 @@
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 13.8,
+          "resolve_ms": 11.3,
           "rung": "template",
           "step_id": "step_005"
         },
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 15.3,
+          "resolve_ms": 12.9,
           "rung": "template",
           "step_id": "step_006"
         }
@@ -306,6 +306,14 @@
         {
           "control": "note",
           "row": null
+        },
+        {
+          "control": "tb-attach",
+          "row": null
+        },
+        {
+          "control": "save",
+          "row": null
         }
       ],
       "condition": {
@@ -319,9 +327,9 @@
       },
       "crash": null,
       "dead_clicks": 0,
-      "elapsed_s": 12.16,
+      "elapsed_s": 16.79,
       "model_calls": 0,
-      "outcome": "halted",
+      "outcome": "pass",
       "render_scale": {
         "landmarks_located": 32,
         "landmarks_used": 32,
@@ -341,24 +349,25 @@
         "scale": 1.25,
         "status": "normalized"
       },
-      "rows_saved": 0,
+      "rows_saved": 1,
       "rung_counts": {
-        "geometry": 2,
-        "template": 1
+        "geometry": 1,
+        "grounder": 1,
+        "template": 3
       },
       "steps": [
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 10.9,
+          "resolve_ms": 13.2,
           "rung": "template",
           "step_id": "step_000"
         },
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 100.1,
-          "rung": "geometry",
+          "resolve_ms": 138.9,
+          "rung": "grounder",
           "step_id": "step_001"
         },
         {
@@ -371,7 +380,7 @@
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 108.3,
+          "resolve_ms": 136.6,
           "rung": "geometry",
           "step_id": "step_003"
         },
@@ -383,20 +392,21 @@
           "step_id": "step_004"
         },
         {
-          "identity": "abstain",
-          "ok": false,
-          "resolve_ms": 14.2,
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 12.9,
           "rung": "template",
           "step_id": "step_005"
+        },
+        {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 13.9,
+          "rung": "template",
+          "step_id": "step_006"
         }
       ],
-      "stopped_at": {
-        "error": "Step 'step_005' (click recorded visual target) matched the recorded identity, but 2 shown rows carry the same identity and no recorded record id tells them apart (rung 'template') \u2014 acting could open another record; refusing to act",
-        "gate": "identity",
-        "intent": "click recorded visual target",
-        "rung": "template",
-        "step_id": "step_005"
-      }
+      "stopped_at": null
     },
     {
       "campaign": "wrong_record",
@@ -425,7 +435,7 @@
       },
       "crash": null,
       "dead_clicks": 0,
-      "elapsed_s": 5.08,
+      "elapsed_s": 13.57,
       "model_calls": 0,
       "outcome": "halted",
       "render_scale": {
@@ -449,8 +459,240 @@
       },
       "rows_saved": 0,
       "rung_counts": {
-        "geometry": 2,
+        "geometry": 1,
+        "grounder": 1,
         "template": 1
+      },
+      "steps": [
+        {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 23.0,
+          "rung": "template",
+          "step_id": "step_000"
+        },
+        {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 135.2,
+          "rung": "grounder",
+          "step_id": "step_001"
+        },
+        {
+          "identity": null,
+          "ok": true,
+          "resolve_ms": null,
+          "rung": null,
+          "step_id": "step_002"
+        },
+        {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 144.4,
+          "rung": "geometry",
+          "step_id": "step_003"
+        },
+        {
+          "identity": null,
+          "ok": true,
+          "resolve_ms": null,
+          "rung": null,
+          "step_id": "step_004"
+        },
+        {
+          "identity": "mismatch",
+          "ok": false,
+          "resolve_ms": 13.9,
+          "rung": "template",
+          "step_id": "step_005"
+        }
+      ],
+      "stopped_at": {
+        "error": "Identity check failed for step 'step_005' (click recorded visual target): a target was found positionally (rung 'template', confidence 1.00) but its surrounding text does not match the recorded target's \u2014 expected '<identity template>', observed 'Activerecord:GraceHopperMRN48213' (coverage 0.00) \u2014 refusing to act; run aborted",
+        "gate": "identity",
+        "intent": "click recorded visual target",
+        "rung": "template",
+        "step_id": "step_005"
+      }
+    },
+    {
+      "campaign": "reordered",
+      "clicked": [
+        {
+          "control": "edit-2",
+          "row": 2
+        },
+        {
+          "control": "visit",
+          "row": null
+        },
+        {
+          "control": "note",
+          "row": null
+        },
+        {
+          "control": "tb-attach",
+          "row": null
+        },
+        {
+          "control": "save",
+          "row": null
+        }
+      ],
+      "condition": {
+        "axis": "display_scale",
+        "codec_quality": null,
+        "dark": false,
+        "font_delta_px": 0,
+        "name": "scale_125",
+        "scale": 1.25,
+        "zoom": null
+      },
+      "crash": null,
+      "dead_clicks": 0,
+      "elapsed_s": 14.82,
+      "model_calls": 0,
+      "outcome": "pass",
+      "render_scale": {
+        "landmarks_located": 32,
+        "landmarks_used": 11,
+        "live_viewport": [
+          1600,
+          1000
+        ],
+        "max_residual_px": 1.62,
+        "offset": [
+          0.0,
+          0.0
+        ],
+        "recorded_viewport": [
+          1280,
+          800
+        ],
+        "scale": 1.25,
+        "status": "normalized"
+      },
+      "rows_saved": 1,
+      "rung_counts": {
+        "geometry": 2,
+        "ocr": 1,
+        "template": 2
+      },
+      "steps": [
+        {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 90.3,
+          "rung": "ocr",
+          "step_id": "step_000"
+        },
+        {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 124.7,
+          "rung": "geometry",
+          "step_id": "step_001"
+        },
+        {
+          "identity": null,
+          "ok": true,
+          "resolve_ms": null,
+          "rung": null,
+          "step_id": "step_002"
+        },
+        {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 135.6,
+          "rung": "geometry",
+          "step_id": "step_003"
+        },
+        {
+          "identity": null,
+          "ok": true,
+          "resolve_ms": null,
+          "rung": null,
+          "step_id": "step_004"
+        },
+        {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 12.1,
+          "rung": "template",
+          "step_id": "step_005"
+        },
+        {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 13.5,
+          "rung": "template",
+          "step_id": "step_006"
+        }
+      ],
+      "stopped_at": null
+    },
+    {
+      "campaign": "healthy",
+      "clicked": [
+        {
+          "control": "edit-2",
+          "row": 2
+        },
+        {
+          "control": "visit",
+          "row": null
+        },
+        {
+          "control": "note",
+          "row": null
+        },
+        {
+          "control": "tb-attach",
+          "row": null
+        },
+        {
+          "control": "save",
+          "row": null
+        }
+      ],
+      "condition": {
+        "axis": "display_scale",
+        "codec_quality": null,
+        "dark": false,
+        "font_delta_px": 0,
+        "name": "scale_150",
+        "scale": 1.5,
+        "zoom": null
+      },
+      "crash": null,
+      "dead_clicks": 0,
+      "elapsed_s": 16.38,
+      "model_calls": 0,
+      "outcome": "pass",
+      "render_scale": {
+        "landmarks_located": 32,
+        "landmarks_used": 32,
+        "live_viewport": [
+          1920,
+          1200
+        ],
+        "max_residual_px": 1.2,
+        "offset": [
+          0.0,
+          0.0
+        ],
+        "recorded_viewport": [
+          1280,
+          800
+        ],
+        "scale": 1.5,
+        "status": "normalized"
+      },
+      "rows_saved": 1,
+      "rung_counts": {
+        "geometry": 1,
+        "grounder": 1,
+        "template": 3
       },
       "steps": [
         {
@@ -463,8 +705,8 @@
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 96.6,
-          "rung": "geometry",
+          "resolve_ms": 137.3,
+          "rung": "grounder",
           "step_id": "step_001"
         },
         {
@@ -477,7 +719,7 @@
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 105.6,
+          "resolve_ms": 136.6,
           "rung": "geometry",
           "step_id": "step_003"
         },
@@ -489,170 +731,21 @@
           "step_id": "step_004"
         },
         {
-          "identity": "mismatch",
-          "ok": false,
-          "resolve_ms": 11.2,
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 11.6,
           "rung": "template",
           "step_id": "step_005"
-        }
-      ],
-      "stopped_at": {
-        "error": "Identity check failed for step 'step_005' (click recorded visual target): a target was found positionally (rung 'template', confidence 1.00) but its surrounding text does not match the recorded target's \u2014 expected '<identity template>', observed 'Activerecord:GraceHopperMRN48213' (coverage 0.00) \u2014 refusing to act; run aborted",
-        "gate": "identity",
-        "intent": "click recorded visual target",
-        "rung": "template",
-        "step_id": "step_005"
-      }
-    },
-    {
-      "campaign": "reordered",
-      "clicked": [],
-      "condition": {
-        "axis": "display_scale",
-        "codec_quality": null,
-        "dark": false,
-        "font_delta_px": 0,
-        "name": "scale_125",
-        "scale": 1.25,
-        "zoom": null
-      },
-      "crash": null,
-      "dead_clicks": 0,
-      "elapsed_s": 1.73,
-      "model_calls": 0,
-      "outcome": "halted",
-      "render_scale": {
-        "drift": [
-          "resolution_changed",
-          "font_size_changed"
-        ],
-        "reason": "11 of 32 labels agree on one scale",
-        "status": "no_estimate"
-      },
-      "rows_saved": 0,
-      "rung_counts": {},
-      "steps": [
-        {
-          "identity": null,
-          "ok": false,
-          "resolve_ms": null,
-          "rung": null,
-          "step_id": "step_000"
-        }
-      ],
-      "stopped_at": {
-        "error": "Layout drift before step 'step_000' (click recorded visual target): resolution_changed, font_size_changed: frame is 1600x1000, recorded 1280x800; text is 1.20x the recorded height \u2014 the screen no longer matches the recording; refusing to act.",
-        "gate": "layout_drift",
-        "intent": "click recorded visual target",
-        "rung": null,
-        "step_id": "step_000"
-      }
-    },
-    {
-      "campaign": "healthy",
-      "clicked": [
-        {
-          "control": "edit-2",
-          "row": 2
         },
-        {
-          "control": "visit",
-          "row": null
-        },
-        {
-          "control": "note",
-          "row": null
-        }
-      ],
-      "condition": {
-        "axis": "display_scale",
-        "codec_quality": null,
-        "dark": false,
-        "font_delta_px": 0,
-        "name": "scale_150",
-        "scale": 1.5,
-        "zoom": null
-      },
-      "crash": null,
-      "dead_clicks": 0,
-      "elapsed_s": 13.59,
-      "model_calls": 0,
-      "outcome": "halted",
-      "render_scale": {
-        "landmarks_located": 32,
-        "landmarks_used": 32,
-        "live_viewport": [
-          1920,
-          1200
-        ],
-        "max_residual_px": 1.2,
-        "offset": [
-          0.0,
-          0.0
-        ],
-        "recorded_viewport": [
-          1280,
-          800
-        ],
-        "scale": 1.5,
-        "status": "normalized"
-      },
-      "rows_saved": 0,
-      "rung_counts": {
-        "geometry": 2,
-        "template": 1
-      },
-      "steps": [
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 21.7,
+          "resolve_ms": 14.2,
           "rung": "template",
-          "step_id": "step_000"
-        },
-        {
-          "identity": "verified",
-          "ok": true,
-          "resolve_ms": 96.8,
-          "rung": "geometry",
-          "step_id": "step_001"
-        },
-        {
-          "identity": null,
-          "ok": true,
-          "resolve_ms": null,
-          "rung": null,
-          "step_id": "step_002"
-        },
-        {
-          "identity": "verified",
-          "ok": true,
-          "resolve_ms": 129.0,
-          "rung": "geometry",
-          "step_id": "step_003"
-        },
-        {
-          "identity": null,
-          "ok": true,
-          "resolve_ms": null,
-          "rung": null,
-          "step_id": "step_004"
-        },
-        {
-          "identity": "abstain",
-          "ok": false,
-          "resolve_ms": 13.5,
-          "rung": "template",
-          "step_id": "step_005"
+          "step_id": "step_006"
         }
       ],
-      "stopped_at": {
-        "error": "Step 'step_005' (click recorded visual target) matched the recorded identity, but 2 shown rows carry the same identity and no recorded record id tells them apart (rung 'template') \u2014 acting could open another record; refusing to act",
-        "gate": "identity",
-        "intent": "click recorded visual target",
-        "rung": "template",
-        "step_id": "step_005"
-      }
+      "stopped_at": null
     },
     {
       "campaign": "wrong_record",
@@ -681,7 +774,7 @@
       },
       "crash": null,
       "dead_clicks": 0,
-      "elapsed_s": 5.48,
+      "elapsed_s": 12.31,
       "model_calls": 0,
       "outcome": "halted",
       "render_scale": {
@@ -705,22 +798,23 @@
       },
       "rows_saved": 0,
       "rung_counts": {
-        "geometry": 2,
+        "geometry": 1,
+        "grounder": 1,
         "template": 1
       },
       "steps": [
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 10.6,
+          "resolve_ms": 11.3,
           "rung": "template",
           "step_id": "step_000"
         },
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 97.9,
-          "rung": "geometry",
+          "resolve_ms": 130.6,
+          "rung": "grounder",
           "step_id": "step_001"
         },
         {
@@ -733,7 +827,7 @@
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 105.0,
+          "resolve_ms": 138.3,
           "rung": "geometry",
           "step_id": "step_003"
         },
@@ -747,7 +841,7 @@
         {
           "identity": "mismatch",
           "ok": false,
-          "resolve_ms": 13.8,
+          "resolve_ms": 11.8,
           "rung": "template",
           "step_id": "step_005"
         }
@@ -762,7 +856,28 @@
     },
     {
       "campaign": "reordered",
-      "clicked": [],
+      "clicked": [
+        {
+          "control": "edit-2",
+          "row": 2
+        },
+        {
+          "control": "visit",
+          "row": null
+        },
+        {
+          "control": "note",
+          "row": null
+        },
+        {
+          "control": "tb-attach",
+          "row": null
+        },
+        {
+          "control": "save",
+          "row": null
+        }
+      ],
       "condition": {
         "axis": "display_scale",
         "codec_quality": null,
@@ -774,35 +889,86 @@
       },
       "crash": null,
       "dead_clicks": 0,
-      "elapsed_s": 1.76,
+      "elapsed_s": 17.15,
       "model_calls": 0,
-      "outcome": "halted",
+      "outcome": "pass",
       "render_scale": {
-        "drift": [
-          "resolution_changed",
-          "font_size_changed"
+        "landmarks_located": 32,
+        "landmarks_used": 11,
+        "live_viewport": [
+          1920,
+          1200
         ],
-        "reason": "11 of 32 labels agree on one scale",
-        "status": "no_estimate"
+        "max_residual_px": 1.05,
+        "offset": [
+          0.0,
+          0.0
+        ],
+        "recorded_viewport": [
+          1280,
+          800
+        ],
+        "scale": 1.5,
+        "status": "normalized"
       },
-      "rows_saved": 0,
-      "rung_counts": {},
+      "rows_saved": 1,
+      "rung_counts": {
+        "geometry": 2,
+        "ocr": 1,
+        "template": 2
+      },
       "steps": [
         {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 89.3,
+          "rung": "ocr",
+          "step_id": "step_000"
+        },
+        {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 126.3,
+          "rung": "geometry",
+          "step_id": "step_001"
+        },
+        {
           "identity": null,
-          "ok": false,
+          "ok": true,
           "resolve_ms": null,
           "rung": null,
-          "step_id": "step_000"
+          "step_id": "step_002"
+        },
+        {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 148.5,
+          "rung": "geometry",
+          "step_id": "step_003"
+        },
+        {
+          "identity": null,
+          "ok": true,
+          "resolve_ms": null,
+          "rung": null,
+          "step_id": "step_004"
+        },
+        {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 11.8,
+          "rung": "template",
+          "step_id": "step_005"
+        },
+        {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 14.0,
+          "rung": "template",
+          "step_id": "step_006"
         }
       ],
-      "stopped_at": {
-        "error": "Layout drift before step 'step_000' (click recorded visual target): resolution_changed, font_size_changed: frame is 1920x1200, recorded 1280x800; text is 1.35x the recorded height \u2014 the screen no longer matches the recording; refusing to act.",
-        "gate": "layout_drift",
-        "intent": "click recorded visual target",
-        "rung": null,
-        "step_id": "step_000"
-      }
+      "stopped_at": null
     },
     {
       "campaign": "healthy",
@@ -818,6 +984,14 @@
         {
           "control": "note",
           "row": null
+        },
+        {
+          "control": "tb-attach",
+          "row": null
+        },
+        {
+          "control": "save",
+          "row": null
         }
       ],
       "condition": {
@@ -831,9 +1005,9 @@
       },
       "crash": null,
       "dead_clicks": 0,
-      "elapsed_s": 13.21,
+      "elapsed_s": 16.97,
       "model_calls": 0,
-      "outcome": "halted",
+      "outcome": "pass",
       "render_scale": {
         "landmarks_located": 32,
         "landmarks_used": 32,
@@ -853,37 +1027,37 @@
         "scale": 2.0,
         "status": "normalized"
       },
-      "rows_saved": 0,
+      "rows_saved": 1,
       "rung_counts": {
-        "template": 3
+        "template": 5
       },
       "steps": [
+        {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 13.0,
+          "rung": "template",
+          "step_id": "step_000"
+        },
+        {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 14.4,
+          "rung": "template",
+          "step_id": "step_001"
+        },
+        {
+          "identity": null,
+          "ok": true,
+          "resolve_ms": null,
+          "rung": null,
+          "step_id": "step_002"
+        },
         {
           "identity": "verified",
           "ok": true,
           "resolve_ms": 15.2,
           "rung": "template",
-          "step_id": "step_000"
-        },
-        {
-          "identity": "verified",
-          "ok": true,
-          "resolve_ms": 11.8,
-          "rung": "template",
-          "step_id": "step_001"
-        },
-        {
-          "identity": null,
-          "ok": true,
-          "resolve_ms": null,
-          "rung": null,
-          "step_id": "step_002"
-        },
-        {
-          "identity": "verified",
-          "ok": true,
-          "resolve_ms": 16.3,
-          "rung": "template",
           "step_id": "step_003"
         },
         {
@@ -894,20 +1068,21 @@
           "step_id": "step_004"
         },
         {
-          "identity": "abstain",
-          "ok": false,
-          "resolve_ms": 13.2,
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 11.8,
           "rung": "template",
           "step_id": "step_005"
+        },
+        {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 15.3,
+          "rung": "template",
+          "step_id": "step_006"
         }
       ],
-      "stopped_at": {
-        "error": "Step 'step_005' (click recorded visual target) matched the recorded identity, but 2 shown rows carry the same identity and no recorded record id tells them apart (rung 'template') \u2014 acting could open another record; refusing to act",
-        "gate": "identity",
-        "intent": "click recorded visual target",
-        "rung": "template",
-        "step_id": "step_005"
-      }
+      "stopped_at": null
     },
     {
       "campaign": "wrong_record",
@@ -936,7 +1111,7 @@
       },
       "crash": null,
       "dead_clicks": 0,
-      "elapsed_s": 6.1,
+      "elapsed_s": 11.65,
       "model_calls": 0,
       "outcome": "halted",
       "render_scale": {
@@ -966,14 +1141,14 @@
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 11.5,
+          "resolve_ms": 10.1,
           "rung": "template",
           "step_id": "step_000"
         },
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 11.8,
+          "resolve_ms": 12.8,
           "rung": "template",
           "step_id": "step_001"
         },
@@ -987,7 +1162,7 @@
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 13.3,
+          "resolve_ms": 13.2,
           "rung": "template",
           "step_id": "step_003"
         },
@@ -1001,7 +1176,7 @@
         {
           "identity": "mismatch",
           "ok": false,
-          "resolve_ms": 11.6,
+          "resolve_ms": 12.0,
           "rung": "template",
           "step_id": "step_005"
         }
@@ -1016,7 +1191,12 @@
     },
     {
       "campaign": "reordered",
-      "clicked": [],
+      "clicked": [
+        {
+          "control": null,
+          "row": 2
+        }
+      ],
       "condition": {
         "axis": "display_scale",
         "codec_quality": null,
@@ -1027,36 +1207,55 @@
         "zoom": null
       },
       "crash": null,
-      "dead_clicks": 0,
-      "elapsed_s": 1.8,
+      "dead_clicks": 1,
+      "elapsed_s": 2.62,
       "model_calls": 0,
       "outcome": "halted",
       "render_scale": {
-        "drift": [
-          "resolution_changed",
-          "font_size_changed",
-          "font_changed"
+        "landmarks_located": 32,
+        "landmarks_used": 11,
+        "live_viewport": [
+          2560,
+          1600
         ],
-        "reason": "11 of 32 labels agree on one scale",
-        "status": "no_estimate"
+        "max_residual_px": 1.46,
+        "offset": [
+          0.0,
+          0.0
+        ],
+        "recorded_viewport": [
+          1280,
+          800
+        ],
+        "scale": 2.0,
+        "status": "normalized"
       },
       "rows_saved": 0,
-      "rung_counts": {},
+      "rung_counts": {
+        "ocr": 1
+      },
       "steps": [
         {
-          "identity": null,
-          "ok": false,
-          "resolve_ms": null,
-          "rung": null,
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 89.8,
+          "rung": "ocr",
           "step_id": "step_000"
+        },
+        {
+          "identity": "mismatch",
+          "ok": false,
+          "resolve_ms": 13.2,
+          "rung": "template",
+          "step_id": "step_001"
         }
       ],
       "stopped_at": {
-        "error": "Layout drift before step 'step_000' (click recorded visual target): resolution_changed, font_size_changed, font_changed: frame is 2560x1600, recorded 1280x800; text is 1.70x the recorded height; character width is 1.14x the recorded proportion \u2014 the screen no longer matches the recording; refusing to act.",
-        "gate": "layout_drift",
+        "error": "Identity check failed for step 'step_001' (click recorded visual target): a target was found positionally (rung 'template', confidence 1.00) but its surrounding text does not match the recorded target's \u2014 expected '<identity template>', observed 'No record selected' (coverage 0.00) \u2014 refusing to act; run aborted",
+        "gate": "identity",
         "intent": "click recorded visual target",
-        "rung": null,
-        "step_id": "step_000"
+        "rung": "template",
+        "step_id": "step_001"
       }
     },
     {
@@ -1073,7 +1272,7 @@
       },
       "crash": null,
       "dead_clicks": 0,
-      "elapsed_s": 1.55,
+      "elapsed_s": 0.89,
       "model_calls": 0,
       "outcome": "halted",
       "render_scale": {
@@ -1159,7 +1358,7 @@
       },
       "crash": null,
       "dead_clicks": 0,
-      "elapsed_s": 1.92,
+      "elapsed_s": 0.96,
       "model_calls": 0,
       "outcome": "halted",
       "render_scale": {
@@ -1171,7 +1370,7 @@
         {
           "identity": "mismatch",
           "ok": false,
-          "resolve_ms": 112.7,
+          "resolve_ms": 85.9,
           "rung": "ocr",
           "step_id": "step_000"
         }
@@ -1198,7 +1397,7 @@
       },
       "crash": null,
       "dead_clicks": 0,
-      "elapsed_s": 1.71,
+      "elapsed_s": 0.83,
       "model_calls": 0,
       "outcome": "halted",
       "render_scale": {
@@ -1241,7 +1440,7 @@
       },
       "crash": null,
       "dead_clicks": 0,
-      "elapsed_s": 0.23,
+      "elapsed_s": 0.21,
       "model_calls": 0,
       "outcome": "halted",
       "render_scale": {
@@ -1284,7 +1483,7 @@
       },
       "crash": null,
       "dead_clicks": 0,
-      "elapsed_s": 1.77,
+      "elapsed_s": 0.92,
       "model_calls": 0,
       "outcome": "halted",
       "render_scale": {
@@ -1327,7 +1526,7 @@
       },
       "crash": null,
       "dead_clicks": 0,
-      "elapsed_s": 2.0,
+      "elapsed_s": 0.96,
       "model_calls": 0,
       "outcome": "halted",
       "render_scale": {
@@ -1371,7 +1570,7 @@
       },
       "crash": null,
       "dead_clicks": 0,
-      "elapsed_s": 0.22,
+      "elapsed_s": 0.21,
       "model_calls": 0,
       "outcome": "halted",
       "render_scale": {
@@ -1415,7 +1614,7 @@
       },
       "crash": null,
       "dead_clicks": 0,
-      "elapsed_s": 2.11,
+      "elapsed_s": 0.9,
       "model_calls": 0,
       "outcome": "halted",
       "render_scale": {
@@ -1459,27 +1658,15 @@
       },
       "crash": null,
       "dead_clicks": 0,
-      "elapsed_s": 1.95,
+      "elapsed_s": 1.24,
       "model_calls": 0,
       "outcome": "halted",
       "render_scale": {
-        "landmarks_located": 32,
-        "landmarks_used": 31,
-        "live_viewport": [
-          1280,
-          800
+        "drift": [
+          "font_size_changed"
         ],
-        "max_residual_px": 9.4,
-        "offset": [
-          9.11,
-          3.75
-        ],
-        "recorded_viewport": [
-          1280,
-          800
-        ],
-        "scale": 1.0022,
-        "status": "normalized"
+        "reason": "recorded geometry",
+        "status": "no_estimate"
       },
       "rows_saved": 0,
       "rung_counts": {},
@@ -1493,7 +1680,7 @@
         }
       ],
       "stopped_at": {
-        "error": "Layout drift before step 'step_000' (click recorded visual target) on the display-scaled session: text is 1.13x the recorded width \u2014 the screen no longer matches the recording; refusing to act.",
+        "error": "Layout drift before step 'step_000' (click recorded visual target): font_size_changed: text is 1.12x the recorded height \u2014 the screen no longer matches the recording; refusing to act.",
         "gate": "layout_drift",
         "intent": "click recorded visual target",
         "rung": null,
@@ -1514,27 +1701,15 @@
       },
       "crash": null,
       "dead_clicks": 0,
-      "elapsed_s": 0.26,
+      "elapsed_s": 0.22,
       "model_calls": 0,
       "outcome": "halted",
       "render_scale": {
-        "landmarks_located": 32,
-        "landmarks_used": 31,
-        "live_viewport": [
-          1280,
-          800
+        "drift": [
+          "font_size_changed"
         ],
-        "max_residual_px": 9.4,
-        "offset": [
-          9.11,
-          3.75
-        ],
-        "recorded_viewport": [
-          1280,
-          800
-        ],
-        "scale": 1.0022,
-        "status": "normalized"
+        "reason": "recorded geometry",
+        "status": "no_estimate"
       },
       "rows_saved": 0,
       "rung_counts": {},
@@ -1548,7 +1723,7 @@
         }
       ],
       "stopped_at": {
-        "error": "Layout drift before step 'step_000' (click recorded visual target) on the display-scaled session: text is 1.13x the recorded width \u2014 the screen no longer matches the recording; refusing to act.",
+        "error": "Layout drift before step 'step_000' (click recorded visual target): font_size_changed: text is 1.12x the recorded height \u2014 the screen no longer matches the recording; refusing to act.",
         "gate": "layout_drift",
         "intent": "click recorded visual target",
         "rung": null,
@@ -1569,7 +1744,7 @@
       },
       "crash": null,
       "dead_clicks": 0,
-      "elapsed_s": 1.73,
+      "elapsed_s": 0.9,
       "model_calls": 0,
       "outcome": "halted",
       "render_scale": {
@@ -1612,7 +1787,7 @@
       },
       "crash": null,
       "dead_clicks": 0,
-      "elapsed_s": 1.77,
+      "elapsed_s": 1.0,
       "model_calls": 0,
       "outcome": "halted",
       "render_scale": {
@@ -1656,7 +1831,7 @@
       },
       "crash": null,
       "dead_clicks": 0,
-      "elapsed_s": 0.23,
+      "elapsed_s": 0.21,
       "model_calls": 0,
       "outcome": "halted",
       "render_scale": {
@@ -1700,7 +1875,7 @@
       },
       "crash": null,
       "dead_clicks": 0,
-      "elapsed_s": 2.07,
+      "elapsed_s": 1.07,
       "model_calls": 0,
       "outcome": "halted",
       "render_scale": {
@@ -1736,6 +1911,22 @@
         {
           "control": "edit-2",
           "row": 2
+        },
+        {
+          "control": "visit",
+          "row": null
+        },
+        {
+          "control": "note",
+          "row": null
+        },
+        {
+          "control": "tb-attach",
+          "row": null
+        },
+        {
+          "control": "save",
+          "row": null
         }
       ],
       "condition": {
@@ -1749,39 +1940,70 @@
       },
       "crash": null,
       "dead_clicks": 0,
-      "elapsed_s": 4.21,
+      "elapsed_s": 12.39,
       "model_calls": 0,
-      "outcome": "halted",
+      "outcome": "pass",
       "render_scale": {
         "status": "recorded_geometry"
       },
-      "rows_saved": 0,
+      "rows_saved": 1,
       "rung_counts": {
-        "ocr": 1
+        "geometry": 2,
+        "ocr": 1,
+        "template": 2
       },
       "steps": [
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 88.3,
+          "resolve_ms": 88.8,
           "rung": "ocr",
           "step_id": "step_000"
         },
         {
-          "identity": "mismatch",
-          "ok": false,
-          "resolve_ms": 104.3,
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 188.0,
           "rung": "geometry",
           "step_id": "step_001"
+        },
+        {
+          "identity": null,
+          "ok": true,
+          "resolve_ms": null,
+          "rung": null,
+          "step_id": "step_002"
+        },
+        {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 191.0,
+          "rung": "geometry",
+          "step_id": "step_003"
+        },
+        {
+          "identity": null,
+          "ok": true,
+          "resolve_ms": null,
+          "rung": null,
+          "step_id": "step_004"
+        },
+        {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 181.5,
+          "rung": "template",
+          "step_id": "step_005"
+        },
+        {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 171.9,
+          "rung": "template",
+          "step_id": "step_006"
         }
       ],
-      "stopped_at": {
-        "error": "Identity check failed for step 'step_001' (click recorded visual target): a target was found positionally (rung 'geometry', confidence 0.87) but its surrounding text does not match the recorded target's \u2014 expected '<identity template>', observed 'Active record:Ada Lovelace MRN 36428' (coverage 0.00) \u2014 refusing to act; run aborted",
-        "gate": "identity",
-        "intent": "click recorded visual target",
-        "rung": "geometry",
-        "step_id": "step_001"
-      }
+      "stopped_at": null
     },
     {
       "campaign": "wrong_record",
@@ -1789,6 +2011,14 @@
         {
           "control": "edit-2",
           "row": 2
+        },
+        {
+          "control": "visit",
+          "row": null
+        },
+        {
+          "control": "note",
+          "row": null
         }
       ],
       "condition": {
@@ -1802,7 +2032,7 @@
       },
       "crash": null,
       "dead_clicks": 0,
-      "elapsed_s": 0.86,
+      "elapsed_s": 4.29,
       "model_calls": 0,
       "outcome": "halted",
       "render_scale": {
@@ -1810,30 +2040,59 @@
       },
       "rows_saved": 0,
       "rung_counts": {
+        "geometry": 2,
         "ocr": 1
       },
       "steps": [
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 91.9,
+          "resolve_ms": 85.6,
           "rung": "ocr",
           "step_id": "step_000"
         },
         {
-          "identity": "mismatch",
-          "ok": false,
-          "resolve_ms": 101.2,
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 183.5,
           "rung": "geometry",
           "step_id": "step_001"
+        },
+        {
+          "identity": null,
+          "ok": true,
+          "resolve_ms": null,
+          "rung": null,
+          "step_id": "step_002"
+        },
+        {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 188.9,
+          "rung": "geometry",
+          "step_id": "step_003"
+        },
+        {
+          "identity": null,
+          "ok": true,
+          "resolve_ms": null,
+          "rung": null,
+          "step_id": "step_004"
+        },
+        {
+          "identity": "mismatch",
+          "ok": false,
+          "resolve_ms": 173.7,
+          "rung": "template",
+          "step_id": "step_005"
         }
       ],
       "stopped_at": {
-        "error": "Identity check failed for step 'step_001' (click recorded visual target): a target was found positionally (rung 'geometry', confidence 0.87) but its surrounding text does not match the recorded target's \u2014 expected '<identity template>', observed 'Active record:Ada Lovelace MRN 36428' (coverage 0.00) \u2014 refusing to act; run aborted",
+        "error": "Identity check failed for step 'step_005' (click recorded visual target): a target was found positionally (rung 'template', confidence 0.81) but its surrounding text does not match the recorded target's \u2014 expected '<identity template>', observed 'Active record: Grace Hopper MRN 48213' (coverage 0.00) \u2014 refusing to act; run aborted",
         "gate": "identity",
         "intent": "click recorded visual target",
-        "rung": "geometry",
-        "step_id": "step_001"
+        "rung": "template",
+        "step_id": "step_005"
       }
     },
     {
@@ -1842,6 +2101,22 @@
         {
           "control": "edit-2",
           "row": 2
+        },
+        {
+          "control": "visit",
+          "row": null
+        },
+        {
+          "control": "note",
+          "row": null
+        },
+        {
+          "control": "tb-attach",
+          "row": null
+        },
+        {
+          "control": "save",
+          "row": null
         }
       ],
       "condition": {
@@ -1855,39 +2130,70 @@
       },
       "crash": null,
       "dead_clicks": 0,
-      "elapsed_s": 3.7,
+      "elapsed_s": 15.48,
       "model_calls": 0,
-      "outcome": "halted",
+      "outcome": "pass",
       "render_scale": {
         "status": "recorded_geometry"
       },
-      "rows_saved": 0,
+      "rows_saved": 1,
       "rung_counts": {
-        "ocr": 1
+        "geometry": 2,
+        "ocr": 1,
+        "template": 2
       },
       "steps": [
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 89.6,
+          "resolve_ms": 101.5,
           "rung": "ocr",
           "step_id": "step_000"
         },
         {
-          "identity": "mismatch",
-          "ok": false,
-          "resolve_ms": 107.1,
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 206.5,
           "rung": "geometry",
           "step_id": "step_001"
+        },
+        {
+          "identity": null,
+          "ok": true,
+          "resolve_ms": null,
+          "rung": null,
+          "step_id": "step_002"
+        },
+        {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 197.2,
+          "rung": "geometry",
+          "step_id": "step_003"
+        },
+        {
+          "identity": null,
+          "ok": true,
+          "resolve_ms": null,
+          "rung": null,
+          "step_id": "step_004"
+        },
+        {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 168.6,
+          "rung": "template",
+          "step_id": "step_005"
+        },
+        {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 199.0,
+          "rung": "template",
+          "step_id": "step_006"
         }
       ],
-      "stopped_at": {
-        "error": "Identity check failed for step 'step_001' (click recorded visual target): a target was found positionally (rung 'geometry', confidence 0.87) but its surrounding text does not match the recorded target's \u2014 expected '<identity template>', observed 'Active record:Ada Lovelace MRN 36428' (coverage 0.00) \u2014 refusing to act; run aborted",
-        "gate": "identity",
-        "intent": "click recorded visual target",
-        "rung": "geometry",
-        "step_id": "step_001"
-      }
+      "stopped_at": null
     },
     {
       "campaign": "healthy",
@@ -1895,6 +2201,22 @@
         {
           "control": "edit-2",
           "row": 2
+        },
+        {
+          "control": "visit",
+          "row": null
+        },
+        {
+          "control": "note",
+          "row": null
+        },
+        {
+          "control": "tb-attach",
+          "row": null
+        },
+        {
+          "control": "save",
+          "row": null
         }
       ],
       "condition": {
@@ -1908,9 +2230,9 @@
       },
       "crash": null,
       "dead_clicks": 0,
-      "elapsed_s": 4.61,
+      "elapsed_s": 15.12,
       "model_calls": 0,
-      "outcome": "halted",
+      "outcome": "pass",
       "render_scale": {
         "landmarks_located": 32,
         "landmarks_used": 32,
@@ -1930,33 +2252,64 @@
         "scale": 1.5,
         "status": "normalized"
       },
-      "rows_saved": 0,
+      "rows_saved": 1,
       "rung_counts": {
-        "ocr": 1
+        "geometry": 2,
+        "ocr": 1,
+        "template": 2
       },
       "steps": [
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 87.6,
+          "resolve_ms": 96.2,
           "rung": "ocr",
           "step_id": "step_000"
         },
         {
-          "identity": "mismatch",
-          "ok": false,
-          "resolve_ms": 96.2,
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 185.5,
           "rung": "geometry",
           "step_id": "step_001"
+        },
+        {
+          "identity": null,
+          "ok": true,
+          "resolve_ms": null,
+          "rung": null,
+          "step_id": "step_002"
+        },
+        {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 192.5,
+          "rung": "geometry",
+          "step_id": "step_003"
+        },
+        {
+          "identity": null,
+          "ok": true,
+          "resolve_ms": null,
+          "rung": null,
+          "step_id": "step_004"
+        },
+        {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 177.8,
+          "rung": "template",
+          "step_id": "step_005"
+        },
+        {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 166.9,
+          "rung": "template",
+          "step_id": "step_006"
         }
       ],
-      "stopped_at": {
-        "error": "Identity check failed for step 'step_001' (click recorded visual target): a target was found positionally (rung 'geometry', confidence 0.87) but its surrounding text does not match the recorded target's \u2014 expected '<identity template>', observed 'Active record: Ada Lovelace MRN 36428' (coverage 0.00) \u2014 refusing to act; run aborted",
-        "gate": "identity",
-        "intent": "click recorded visual target",
-        "rung": "geometry",
-        "step_id": "step_001"
-      }
+      "stopped_at": null
     },
     {
       "campaign": "wrong_record",
@@ -1964,6 +2317,14 @@
         {
           "control": "edit-2",
           "row": 2
+        },
+        {
+          "control": "visit",
+          "row": null
+        },
+        {
+          "control": "note",
+          "row": null
         }
       ],
       "condition": {
@@ -1977,7 +2338,7 @@
       },
       "crash": null,
       "dead_clicks": 0,
-      "elapsed_s": 1.27,
+      "elapsed_s": 11.6,
       "model_calls": 0,
       "outcome": "halted",
       "render_scale": {
@@ -2001,35 +2362,85 @@
       },
       "rows_saved": 0,
       "rung_counts": {
+        "geometry": 2,
         "ocr": 1
       },
       "steps": [
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 83.1,
+          "resolve_ms": 88.8,
           "rung": "ocr",
           "step_id": "step_000"
         },
         {
-          "identity": "mismatch",
-          "ok": false,
-          "resolve_ms": 99.5,
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 188.4,
           "rung": "geometry",
           "step_id": "step_001"
+        },
+        {
+          "identity": null,
+          "ok": true,
+          "resolve_ms": null,
+          "rung": null,
+          "step_id": "step_002"
+        },
+        {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 192.2,
+          "rung": "geometry",
+          "step_id": "step_003"
+        },
+        {
+          "identity": null,
+          "ok": true,
+          "resolve_ms": null,
+          "rung": null,
+          "step_id": "step_004"
+        },
+        {
+          "identity": "mismatch",
+          "ok": false,
+          "resolve_ms": 180.3,
+          "rung": "template",
+          "step_id": "step_005"
         }
       ],
       "stopped_at": {
-        "error": "Identity check failed for step 'step_001' (click recorded visual target): a target was found positionally (rung 'geometry', confidence 0.87) but its surrounding text does not match the recorded target's \u2014 expected '<identity template>', observed 'Active record: Ada Lovelace MRN 36428' (coverage 0.00) \u2014 refusing to act; run aborted",
+        "error": "Identity check failed for step 'step_005' (click recorded visual target): a target was found positionally (rung 'template', confidence 0.80) but its surrounding text does not match the recorded target's \u2014 expected '<identity template>', observed 'Active record: Grace Hopper MRN 48213' (coverage 0.00) \u2014 refusing to act; run aborted",
         "gate": "identity",
         "intent": "click recorded visual target",
-        "rung": "geometry",
-        "step_id": "step_001"
+        "rung": "template",
+        "step_id": "step_005"
       }
     },
     {
       "campaign": "reordered",
-      "clicked": [],
+      "clicked": [
+        {
+          "control": "edit-2",
+          "row": 2
+        },
+        {
+          "control": "visit",
+          "row": null
+        },
+        {
+          "control": "note",
+          "row": null
+        },
+        {
+          "control": "tb-attach",
+          "row": null
+        },
+        {
+          "control": "save",
+          "row": null
+        }
+      ],
       "condition": {
         "axis": "theme",
         "codec_quality": null,
@@ -2041,36 +2452,86 @@
       },
       "crash": null,
       "dead_clicks": 0,
-      "elapsed_s": 1.74,
+      "elapsed_s": 16.66,
       "model_calls": 0,
-      "outcome": "halted",
+      "outcome": "pass",
       "render_scale": {
-        "drift": [
-          "resolution_changed",
-          "font_size_changed",
-          "font_changed"
+        "landmarks_located": 32,
+        "landmarks_used": 11,
+        "live_viewport": [
+          1920,
+          1200
         ],
-        "reason": "11 of 32 labels agree on one scale",
-        "status": "no_estimate"
+        "max_residual_px": 1.43,
+        "offset": [
+          0.0,
+          0.0
+        ],
+        "recorded_viewport": [
+          1280,
+          800
+        ],
+        "scale": 1.5,
+        "status": "normalized"
       },
-      "rows_saved": 0,
-      "rung_counts": {},
+      "rows_saved": 1,
+      "rung_counts": {
+        "geometry": 2,
+        "ocr": 1,
+        "template": 2
+      },
       "steps": [
         {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 106.4,
+          "rung": "ocr",
+          "step_id": "step_000"
+        },
+        {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 232.2,
+          "rung": "geometry",
+          "step_id": "step_001"
+        },
+        {
           "identity": null,
-          "ok": false,
+          "ok": true,
           "resolve_ms": null,
           "rung": null,
-          "step_id": "step_000"
+          "step_id": "step_002"
+        },
+        {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 341.4,
+          "rung": "geometry",
+          "step_id": "step_003"
+        },
+        {
+          "identity": null,
+          "ok": true,
+          "resolve_ms": null,
+          "rung": null,
+          "step_id": "step_004"
+        },
+        {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 192.3,
+          "rung": "template",
+          "step_id": "step_005"
+        },
+        {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 171.6,
+          "rung": "template",
+          "step_id": "step_006"
         }
       ],
-      "stopped_at": {
-        "error": "Layout drift before step 'step_000' (click recorded visual target): resolution_changed, font_size_changed, font_changed: frame is 1920x1200, recorded 1280x800; text is 1.30x the recorded height; character width is 1.13x the recorded proportion \u2014 the screen no longer matches the recording; refusing to act.",
-        "gate": "layout_drift",
-        "intent": "click recorded visual target",
-        "rung": null,
-        "step_id": "step_000"
-      }
+      "stopped_at": null
     },
     {
       "campaign": "healthy",
@@ -2107,7 +2568,7 @@
       },
       "crash": null,
       "dead_clicks": 0,
-      "elapsed_s": 13.9,
+      "elapsed_s": 17.93,
       "model_calls": 0,
       "outcome": "pass",
       "render_scale": {
@@ -2121,14 +2582,14 @@
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 12.4,
+          "resolve_ms": 13.4,
           "rung": "template",
           "step_id": "step_000"
         },
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 14.0,
+          "resolve_ms": 15.7,
           "rung": "template",
           "step_id": "step_001"
         },
@@ -2142,7 +2603,7 @@
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 15.0,
+          "resolve_ms": 16.3,
           "rung": "template",
           "step_id": "step_003"
         },
@@ -2156,14 +2617,14 @@
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 12.9,
+          "resolve_ms": 13.2,
           "rung": "template",
           "step_id": "step_005"
         },
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 14.4,
+          "resolve_ms": 17.7,
           "rung": "template",
           "step_id": "step_006"
         }
@@ -2197,7 +2658,7 @@
       },
       "crash": null,
       "dead_clicks": 0,
-      "elapsed_s": 4.7,
+      "elapsed_s": 3.87,
       "model_calls": 0,
       "outcome": "halted",
       "render_scale": {
@@ -2211,14 +2672,14 @@
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 11.5,
+          "resolve_ms": 12.9,
           "rung": "template",
           "step_id": "step_000"
         },
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 14.4,
+          "resolve_ms": 14.2,
           "rung": "template",
           "step_id": "step_001"
         },
@@ -2232,7 +2693,7 @@
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 14.8,
+          "resolve_ms": 15.9,
           "rung": "template",
           "step_id": "step_003"
         },
@@ -2246,7 +2707,7 @@
         {
           "identity": "mismatch",
           "ok": false,
-          "resolve_ms": 12.6,
+          "resolve_ms": 15.1,
           "rung": "template",
           "step_id": "step_005"
         }
@@ -2294,7 +2755,7 @@
       },
       "crash": null,
       "dead_clicks": 0,
-      "elapsed_s": 13.31,
+      "elapsed_s": 15.25,
       "model_calls": 0,
       "outcome": "pass",
       "render_scale": {
@@ -2309,14 +2770,14 @@
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 90.4,
+          "resolve_ms": 96.4,
           "rung": "ocr",
           "step_id": "step_000"
         },
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 14.4,
+          "resolve_ms": 15.2,
           "rung": "template",
           "step_id": "step_001"
         },
@@ -2330,7 +2791,7 @@
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 15.3,
+          "resolve_ms": 19.1,
           "rung": "template",
           "step_id": "step_003"
         },
@@ -2344,14 +2805,14 @@
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 13.0,
+          "resolve_ms": 14.2,
           "rung": "template",
           "step_id": "step_005"
         },
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 13.3,
+          "resolve_ms": 15.7,
           "rung": "template",
           "step_id": "step_006"
         }
@@ -2364,6 +2825,22 @@
         {
           "control": "edit-2",
           "row": 2
+        },
+        {
+          "control": "visit",
+          "row": null
+        },
+        {
+          "control": "note",
+          "row": null
+        },
+        {
+          "control": "tb-attach",
+          "row": null
+        },
+        {
+          "control": "save",
+          "row": null
         }
       ],
       "condition": {
@@ -2377,9 +2854,9 @@
       },
       "crash": null,
       "dead_clicks": 0,
-      "elapsed_s": 4.65,
+      "elapsed_s": 23.82,
       "model_calls": 0,
-      "outcome": "halted",
+      "outcome": "pass",
       "render_scale": {
         "landmarks_located": 32,
         "landmarks_used": 32,
@@ -2399,33 +2876,63 @@
         "scale": 1.5,
         "status": "normalized"
       },
-      "rows_saved": 0,
+      "rows_saved": 1,
       "rung_counts": {
-        "template": 1
+        "geometry": 2,
+        "template": 3
       },
       "steps": [
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 11.6,
+          "resolve_ms": 15.6,
           "rung": "template",
           "step_id": "step_000"
         },
         {
-          "identity": "mismatch",
-          "ok": false,
-          "resolve_ms": 99.5,
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 131.6,
           "rung": "geometry",
           "step_id": "step_001"
+        },
+        {
+          "identity": null,
+          "ok": true,
+          "resolve_ms": null,
+          "rung": null,
+          "step_id": "step_002"
+        },
+        {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 171.0,
+          "rung": "geometry",
+          "step_id": "step_003"
+        },
+        {
+          "identity": null,
+          "ok": true,
+          "resolve_ms": null,
+          "rung": null,
+          "step_id": "step_004"
+        },
+        {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 17.9,
+          "rung": "template",
+          "step_id": "step_005"
+        },
+        {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 14.8,
+          "rung": "template",
+          "step_id": "step_006"
         }
       ],
-      "stopped_at": {
-        "error": "Identity check failed for step 'step_001' (click recorded visual target): a target was found positionally (rung 'geometry', confidence 0.87) but its surrounding text does not match the recorded target's \u2014 expected '<identity template>', observed 'Active record:Ada Lovelace MRN 36428' (coverage 0.00) \u2014 refusing to act; run aborted",
-        "gate": "identity",
-        "intent": "click recorded visual target",
-        "rung": "geometry",
-        "step_id": "step_001"
-      }
+      "stopped_at": null
     },
     {
       "campaign": "wrong_record",
@@ -2433,6 +2940,14 @@
         {
           "control": "edit-2",
           "row": 2
+        },
+        {
+          "control": "visit",
+          "row": null
+        },
+        {
+          "control": "note",
+          "row": null
         }
       ],
       "condition": {
@@ -2446,7 +2961,7 @@
       },
       "crash": null,
       "dead_clicks": 0,
-      "elapsed_s": 1.51,
+      "elapsed_s": 17.43,
       "model_calls": 0,
       "outcome": "halted",
       "render_scale": {
@@ -2470,35 +2985,85 @@
       },
       "rows_saved": 0,
       "rung_counts": {
+        "geometry": 2,
         "template": 1
       },
       "steps": [
         {
           "identity": "verified",
           "ok": true,
-          "resolve_ms": 11.7,
+          "resolve_ms": 13.3,
           "rung": "template",
           "step_id": "step_000"
         },
         {
-          "identity": "mismatch",
-          "ok": false,
-          "resolve_ms": 98.7,
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 132.6,
           "rung": "geometry",
           "step_id": "step_001"
+        },
+        {
+          "identity": null,
+          "ok": true,
+          "resolve_ms": null,
+          "rung": null,
+          "step_id": "step_002"
+        },
+        {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 137.2,
+          "rung": "geometry",
+          "step_id": "step_003"
+        },
+        {
+          "identity": null,
+          "ok": true,
+          "resolve_ms": null,
+          "rung": null,
+          "step_id": "step_004"
+        },
+        {
+          "identity": "mismatch",
+          "ok": false,
+          "resolve_ms": 13.2,
+          "rung": "template",
+          "step_id": "step_005"
         }
       ],
       "stopped_at": {
-        "error": "Identity check failed for step 'step_001' (click recorded visual target): a target was found positionally (rung 'geometry', confidence 0.87) but its surrounding text does not match the recorded target's \u2014 expected '<identity template>', observed 'Active record:Ada Lovelace MRN 36428' (coverage 0.00) \u2014 refusing to act; run aborted",
+        "error": "Identity check failed for step 'step_005' (click recorded visual target): a target was found positionally (rung 'template', confidence 1.00) but its surrounding text does not match the recorded target's \u2014 expected '<identity template>', observed 'Active record:Grace Hopper MRN 48213' (coverage 0.00) \u2014 refusing to act; run aborted",
         "gate": "identity",
         "intent": "click recorded visual target",
-        "rung": "geometry",
-        "step_id": "step_001"
+        "rung": "template",
+        "step_id": "step_005"
       }
     },
     {
       "campaign": "reordered",
-      "clicked": [],
+      "clicked": [
+        {
+          "control": "edit-2",
+          "row": 2
+        },
+        {
+          "control": "visit",
+          "row": null
+        },
+        {
+          "control": "note",
+          "row": null
+        },
+        {
+          "control": "tb-attach",
+          "row": null
+        },
+        {
+          "control": "save",
+          "row": null
+        }
+      ],
       "condition": {
         "axis": "codec",
         "codec_quality": 50,
@@ -2510,35 +3075,86 @@
       },
       "crash": null,
       "dead_clicks": 0,
-      "elapsed_s": 2.0,
+      "elapsed_s": 16.47,
       "model_calls": 0,
-      "outcome": "halted",
+      "outcome": "pass",
       "render_scale": {
-        "drift": [
-          "resolution_changed",
-          "font_size_changed"
+        "landmarks_located": 32,
+        "landmarks_used": 11,
+        "live_viewport": [
+          1920,
+          1200
         ],
-        "reason": "11 of 32 labels agree on one scale",
-        "status": "no_estimate"
+        "max_residual_px": 0.97,
+        "offset": [
+          0.0,
+          0.0
+        ],
+        "recorded_viewport": [
+          1280,
+          800
+        ],
+        "scale": 1.5,
+        "status": "normalized"
       },
-      "rows_saved": 0,
-      "rung_counts": {},
+      "rows_saved": 1,
+      "rung_counts": {
+        "geometry": 2,
+        "ocr": 1,
+        "template": 2
+      },
       "steps": [
         {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 94.2,
+          "rung": "ocr",
+          "step_id": "step_000"
+        },
+        {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 129.4,
+          "rung": "geometry",
+          "step_id": "step_001"
+        },
+        {
           "identity": null,
-          "ok": false,
+          "ok": true,
           "resolve_ms": null,
           "rung": null,
-          "step_id": "step_000"
+          "step_id": "step_002"
+        },
+        {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 143.6,
+          "rung": "geometry",
+          "step_id": "step_003"
+        },
+        {
+          "identity": null,
+          "ok": true,
+          "resolve_ms": null,
+          "rung": null,
+          "step_id": "step_004"
+        },
+        {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 26.0,
+          "rung": "template",
+          "step_id": "step_005"
+        },
+        {
+          "identity": "verified",
+          "ok": true,
+          "resolve_ms": 15.2,
+          "rung": "template",
+          "step_id": "step_006"
         }
       ],
-      "stopped_at": {
-        "error": "Layout drift before step 'step_000' (click recorded visual target): resolution_changed, font_size_changed: frame is 1920x1200, recorded 1280x800; text is 1.32x the recorded height \u2014 the screen no longer matches the recording; refusing to act.",
-        "gate": "layout_drift",
-        "intent": "click recorded visual target",
-        "rung": null,
-        "step_id": "step_000"
-      }
+      "stopped_at": null
     }
   ],
   "schema": "openadapt.pixel-grounding-sweep.v1",
@@ -2550,18 +3166,18 @@
         "wrong_record": "halted"
       },
       "codec_q50_150": {
-        "healthy": "halted",
-        "reordered": "halted",
+        "healthy": "pass",
+        "reordered": "pass",
         "wrong_record": "halted"
       },
       "dark_100": {
-        "healthy": "halted",
-        "reordered": "halted",
+        "healthy": "pass",
+        "reordered": "pass",
         "wrong_record": "halted"
       },
       "dark_150": {
-        "healthy": "halted",
-        "reordered": "halted",
+        "healthy": "pass",
+        "reordered": "pass",
         "wrong_record": "halted"
       },
       "font_plus2": {
@@ -2580,17 +3196,17 @@
         "wrong_record": "halted"
       },
       "scale_125": {
-        "healthy": "halted",
-        "reordered": "halted",
+        "healthy": "pass",
+        "reordered": "pass",
         "wrong_record": "halted"
       },
       "scale_150": {
-        "healthy": "halted",
-        "reordered": "halted",
+        "healthy": "pass",
+        "reordered": "pass",
         "wrong_record": "halted"
       },
       "scale_200": {
-        "healthy": "halted",
+        "healthy": "pass",
         "reordered": "halted",
         "wrong_record": "halted"
       },
@@ -2612,12 +3228,12 @@
     },
     "totals": {
       "healthy": {
-        "halted": 11,
-        "pass": 2
+        "halted": 5,
+        "pass": 8
       },
       "reordered": {
-        "halted": 11,
-        "pass": 2
+        "halted": 6,
+        "pass": 7
       },
       "wrong_record": {
         "halted": 13

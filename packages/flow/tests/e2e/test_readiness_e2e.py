@@ -62,6 +62,10 @@ def write_sample(runs: Path, task_id: str, card_dir: Path, name: str) -> None:
     )
 
 
+# The fields the MockMed save carries (``POST /api/encounter``).
+SAVE_FIELDS = ("patient_id", "type", "note")
+
+
 def _episode(i: int) -> dict[str, Any]:
     pid = list(PATIENTS)[i % 3]
     return {
@@ -189,7 +193,9 @@ def _record_people(app_url: str, src: Path, n: int) -> None:
             rec = folder / "recording"
             rec.mkdir(parents=True)
             context = browser.new_context(viewport={"width": 1280, "height": 800})
-            capture = NetworkCapture(context).start()
+            # Declare the save's fields, as `record --param` does: captures
+            # keep only declared values, and the comparison needs them.
+            capture = NetworkCapture(context, keep_fields=SAVE_FIELDS).start()
             t0 = time.monotonic()
             events: list[dict[str, Any]] = []
             page = context.new_page()

@@ -15,7 +15,10 @@ This module enforces a non-destructive focus check before typing any text:
    is not an unexpected popup overlay, and sits immediately next to (left of
    or directly above) an OCR label matching ``expected_label``.
 4. Only when focus verifies, type the value and verify it with tight-crop OCR
-   read-back (retrying once if characters were dropped in transit).
+   read-back. Read-back is exact up to case, whitespace, a trailing caret and
+   same-position OCR confusables, so one dropped character fails. A retry
+   clears the field first and only retypes once the field reads back empty;
+   with no ``clear_fn`` the write halts on the first mismatch.
 5. If focus lands on a different field, no focus change occurs, or a popup
    swallows the click, type zero characters into the wrong field, retry or
    try the next candidate (up to ``max_attempts``), and halt cleanly if none
@@ -43,7 +46,6 @@ from openadapt_flow.pixel_prepare_card import OcrWord
 _BLOCK_SIZE = 8
 _DEFAULT_MIN_LABEL_SIMILARITY = 0.80
 _DEFAULT_MIN_WORD_SIMILARITY = 0.75
-_DEFAULT_MIN_READBACK_SIMILARITY = 0.92
 _MAX_FOCUS_VIEWPORT_FRACTION = 0.20
 _MAX_FOCUS_HEIGHT_FACTOR = 5.5
 _MAX_FOCUS_HEIGHT_FLOOR_PX = 120.0
@@ -864,36 +866,59 @@ def _crop_focus_for_readback(
         return buf.getvalue()
 
 
-def _readback_matches(expected_value: str, observed_text: str) -> bool:
-    exp_clean = " ".join(expected_value.strip().split())
-    obs_clean = " ".join(observed_text.strip().split())
-    if not exp_clean:
+# OCR glyph confusions tolerated in read-back. Only same-position
+# substitutions inside one class are accepted, never insertions or deletions,
+# so a dropped or extra character always fails. Digits never appear here
+# because the typed digit must read back exactly.
+_READBACK_CONFUSABLE_CLASSES: tuple[frozenset[str], ...] = (
+    frozenset("Il|"),
+    frozenset("Oo"),
+)
+# A caret OCR picks up as its own token after the typed text.
+_READBACK_CARET_TOKENS = frozenset({"|", "I", "l"})
+
+
+def _readback_chars_match(expected_char: str, observed_char: str) -> bool:
+    if expected_char.isdigit() or observed_char.isdigit():
+        return expected_char == observed_char
+    if expected_char.lower() == observed_char.lower():
         return True
+    return any(
+        expected_char in cls and observed_char in cls
+        for cls in _READBACK_CONFUSABLE_CLASSES
+    )
+
+
+def _readback_equal(expected: str, observed: str) -> bool:
+    return len(expected) == len(observed) and all(
+        _readback_chars_match(e, o) for e, o in zip(expected, observed)
+    )
+
+
+def _readback_matches(expected_value: str, observed_text: str) -> bool:
+    """Return True only when ``observed_text`` reads back ``expected_value``.
+
+    Compares exactly after normalizing case and whitespace runs, allowing a
+    trailing caret and same-position OCR confusables (``I``/``l``/``|``,
+    ``O``/``o``). Any dropped, inserted or changed character fails, so a
+    Citrix-dropped letter in a long name is never certified.
+    """
+    exp_clean = " ".join(expected_value.split())
+    obs_clean = " ".join(observed_text.split())
+    if not exp_clean:
+        return not obs_clean or obs_clean in _READBACK_CARET_TOKENS
     if not obs_clean:
         return False
-    # Strip a single trailing cursor bar character if OCR picks up the caret.
-    obs_stripped = (
-        obs_clean.rstrip("|Il").strip() if obs_clean.endswith("|") else obs_clean
-    )
-    if (
-        exp_clean.lower() == obs_clean.lower()
-        or exp_clean.lower() == obs_stripped.lower()
-    ):
-        return True
 
-    # Digits must match exactly so dropped or transposed digits always trigger retry.
-    exp_digits = _digits_only(exp_clean)
-    if exp_digits:
-        obs_digits = _digits_only(obs_stripped)
-        if exp_digits != obs_digits:
-            return False
-
-    exp_squash = _alnum_squash(exp_clean)
-    obs_squash = _alnum_squash(obs_stripped)
-    if exp_squash == obs_squash:
-        return True
-    ratio = difflib.SequenceMatcher(None, exp_squash, obs_squash).ratio()
-    return ratio >= _DEFAULT_MIN_READBACK_SIMILARITY
+    variants = [obs_clean]
+    # A caret glued to the last glyph reads as a single trailing "|".
+    if obs_clean.endswith("|"):
+        variants.append(obs_clean[:-1].rstrip())
+    # A caret spaced from the text reads as its own final token.
+    head, _, last = obs_clean.rpartition(" ")
+    if head and last in _READBACK_CARET_TOKENS:
+        variants.append(head)
+    return any(_readback_equal(exp_clean, v) for v in variants if v)
 
 
 def _verify_typed_readback(
@@ -923,12 +948,15 @@ class ClosedLoopFieldWriter:
         click_fn: Callable ``(x, y) -> None`` performing a single non-destructive click.
         type_fn: Callable ``(text) -> None`` typing into the currently focused field.
         clear_fn: Optional zero-argument callable clearing the focused field before
-            retrying dropped characters.
+            retrying dropped characters. Without it a read-back mismatch halts
+            after the first typing attempt, and a retry only happens once the
+            cleared field reads back empty.
         ocr_fn: Optional OCR callable ``(png_bytes) -> Sequence[OcrWord]``. Defaults
             to OpenAdapt's local OCR backend.
         max_attempts: Maximum number of focus-probe clicks before halting (default 3).
         max_type_retries: Maximum number of typing retries when tight-crop OCR
-            read-back detects dropped characters (default 1).
+            read-back detects dropped characters (default 1). Ignored when
+            ``clear_fn`` is ``None``.
         min_area_px: Minimum focus diff bounding-box area in pixels.
         max_dx_factor: Maximum horizontal label distance in median token heights.
         max_dy_factor: Maximum vertical label offset in median token heights.
@@ -1076,11 +1104,24 @@ class ClosedLoopFieldWriter:
         readback_ok = False
         readback_text = ""
         typing_attempts = 0
-        total_type_tries = 1 + self._max_type_retries
+        # Retyping without clearing appends a second copy to the field, so
+        # retries need a clear_fn whose effect reads back as an empty field.
+        total_type_tries = 1 + (self._max_type_retries if self._clear_fn else 0)
+        failure_reason = "readback_mismatch"
 
         for try_idx in range(total_type_tries):
             if try_idx > 0 and self._clear_fn is not None:
                 self._clear_fn()
+                cleared_ok, cleared_text = _verify_typed_readback(
+                    self._screenshot_fn(),
+                    focus_box,
+                    "",
+                    ocr_fn=self._ocr_fn,
+                )
+                if not cleared_ok:
+                    failure_reason = "readback_mismatch:clear_unverified"
+                    readback_text = cleared_text
+                    break
             typing_attempts += 1
             self._type_fn(value)
             after_type_png = self._screenshot_fn()
@@ -1096,7 +1137,7 @@ class ClosedLoopFieldWriter:
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return WriteResult(
             succeeded=readback_ok,
-            reason="verified_write" if readback_ok else "readback_mismatch",
+            reason="verified_write" if readback_ok else failure_reason,
             expected_label=clean_expected,
             value=value,
             selected_point=selected_point,

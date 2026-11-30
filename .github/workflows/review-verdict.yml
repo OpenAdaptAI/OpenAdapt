@@ -1,0 +1,65 @@
+name: Review verdict
+
+# Publishes the `review-verdict` commit status. A pull request that changes
+# a protected path (.github/agent-safety-manifest.json) needs the newest Grok
+# or Codex review to approve its current head. The rule is in the docstring
+# of scripts/ci/review_verdict.py; the rollout steps are in
+# docs/maintainers/review-verdict-rollout.md.
+#
+# The script and its config always come from a checkout of main. Pull
+# request commits are fetched as git objects for the merge-from-main check
+# and are never checked out or run. There is no pull_request_target trigger.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  issue_comment:
+    types: [created, edited, deleted]
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+  merge_group:
+    types: [checks_requested]
+  workflow_dispatch:
+    inputs:
+      pull_request:
+        description: Pull request number to re-evaluate
+        required: true
+        type: number
+
+permissions:
+  contents: read
+  pull-requests: read
+  statuses: write
+
+jobs:
+  evaluate:
+    name: Evaluate review verdict
+    # Skip, without taking a runner, comments that can't change a verdict:
+    # comments on plain issues, and comments without a Reviewed-Head line.
+    # Skipping is safe only here, because the verdict is the status.
+    if: >-
+      github.event_name != 'issue_comment' ||
+      (github.event.issue.pull_request &&
+       (contains(github.event.comment.body, 'Reviewed-Head') ||
+        contains(github.event.changes.body.from, 'Reviewed-Head')))
+    # Jobs for one pull request queue behind each other, so the newest one
+    # reads the newest comments and publishes last. This sits on the job, not
+    # the workflow: a skipped comment run must not replace a pending
+    # evaluation in the queue.
+    concurrency:
+      group: review-verdict-${{ github.event.pull_request.number || github.event.issue.number || inputs.pull_request || github.event.merge_group.head_sha || github.run_id }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out main (trusted code only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - name: Evaluate and publish the review-verdict status
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          DISPATCH_PULL_REQUEST: ${{ inputs.pull_request }}
+        run: python3 scripts/ci/review_verdict.py

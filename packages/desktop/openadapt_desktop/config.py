@@ -27,13 +27,17 @@ from pydantic_settings import BaseSettings, PydanticBaseSettingsSource
 # via ``openadapt_desktop.auth.store``. Overridable for tests via OPENADAPT_CONFIG_TOML.
 DEFAULT_CONFIG_TOML = Path.home() / ".openadapt" / "config.toml"
 
-# Maps ``[hosted]`` TOML keys onto EngineConfig field names.
+# Maps ``[hosted]`` TOML keys onto EngineConfig field names. Keys not listed
+# here are ignored, so a file that still carries the retired ``phi_mode`` key
+# (a Settings switch nothing ever read, removed in 0.35.3) keeps loading.
 _HOSTED_KEY_MAP = {
     "host": "hosted_host",
     "deployment_lane": "deployment_lane",
-    "phi_mode": "phi_mode",
     "poll_interval_s": "poll_interval_s",
     "runner_enabled": "runner_enabled",
+    "allow_local_pairing": "allow_local_pairing",
+    "paired_workspace_id": "paired_workspace_id",
+    "paired_workspace_name": "paired_workspace_name",
 }
 
 
@@ -191,20 +195,34 @@ class EngineConfig(BaseSettings):
             "stay local; only PHI-free descriptors sync up)."
         ),
     )
-    phi_mode: str = Field(
-        default="off",
-        description="PHI mode: 'off' or 'on'. When 'on', outbound egress is PHI-fenced.",
-    )
     poll_interval_s: int = Field(
         default=60,
         description="Seconds between needs-attention count polls (never < 30).",
     )
-    runner_enabled: bool = Field(
+    allow_local_pairing: bool = Field(
         default=False,
         description=(
-            "Enable the outbound hosted runner for admitted dispatches. "
-            "Off by default."
+            "Developer setting: accept openadapt://connect links that name a "
+            "Cloud server on this computer (localhost). Off by default, so a "
+            "connect link can only name app.openadapt.ai. Set it with "
+            "OPENADAPT_ALLOW_LOCAL_PAIRING or allow_local_pairing in the "
+            "[hosted] table of config.toml; a link or the window can't turn it on."
         ),
+    )
+    paired_workspace_id: str = Field(
+        default="",
+        description=(
+            "Cloud workspace id this computer switched to from a connect link. "
+            "Display only; Cloud decides what the credential can reach."
+        ),
+    )
+    paired_workspace_name: str = Field(
+        default="",
+        description="Cloud workspace name shown with paired_workspace_id.",
+    )
+    runner_enabled: bool = Field(
+        default=False,
+        description=("Enable the outbound hosted runner for admitted dispatches. Off by default."),
     )
 
     # --- Mobile attended-decision portal (openadapt_desktop/portal) ---

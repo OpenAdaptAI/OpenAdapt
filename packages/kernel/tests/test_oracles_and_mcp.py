@@ -11,6 +11,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from _signed_packs import sign_pack_file
+
 from openadapt_kernel import (
     extract_pdf_visible_text,
     handle_jsonrpc_message,
@@ -54,8 +56,8 @@ def test_sqlite_ro_oracle_verifies_and_refutes(tmp_path: Path) -> None:
 def test_pdf_stream_oracle_reads_flate_and_blocks_invisible_3tr_spoof(tmp_path: Path) -> None:
     # Real FlateDecode PDF stream containing visible text AND invisible 3 Tr spoofed text
     content_stream = (
-        b"BT /F1 12 Tf 0 Tr (Confirmation REF=PA-7741 Member MEM-442 Code D2740) Tj "
-        b"3 Tr (SPOOFED_CODE D9999) Tj 0 Tr (Approved) Tj ET"
+        b"BT /F1 12 Tf 0 Tr (Approved) Tj 3 Tr (SPOOFED_CODE D9999) Tj "
+        b"0 Tr (Confirmation REF=PA-7741 | Member: MEM-442 | Code: D2740) Tj ET"
     )
     compressed = zlib.compress(content_stream)
     pdf_bytes = b"%PDF-1.4\n1 0 obj\n<< /Filter /FlateDecode >>\nstream\n" + compressed + b"\nendstream\nendobj\n%%EOF"
@@ -73,6 +75,16 @@ def test_pdf_stream_oracle_reads_flate_and_blocks_invisible_3tr_spoof(tmp_path: 
 
     v_spoof = verify_pdf_readback(pdf_path, {"code": "D9999"})
     assert v_spoof.verified is False
+
+    # A value merely present in the text, not bound to its label, is no proof.
+    unbound = zlib.compress(b"BT /F1 12 Tf 0 Tr (Confirmation Member MEM-442 Code D2740) Tj ET")
+    unbound_path = tmp_path / "unbound.pdf"
+    unbound_path.write_bytes(
+        b"%PDF-1.4\n1 0 obj\n<< /Filter /FlateDecode >>\nstream\n" + unbound + b"\nendstream\nendobj\n%%EOF"
+    )
+    v_unbound = verify_pdf_readback(unbound_path, {"member": "MEM-442", "code": "D2740"})
+    assert v_unbound.verified is False
+    assert v_unbound.missing_fields == ["member", "code"]
 
 
 def test_runner_multi_window_child_popup_and_sqlite_cross_rail(tmp_path: Path) -> None:
@@ -156,14 +168,17 @@ def test_runner_multi_window_child_popup_and_sqlite_cross_rail(tmp_path: Path) -
                     "static_defaults": {},
                     "provenance_map": {"policy_number": "src_policy"},
                     "readback_url_pattern": f"http://127.0.0.1:{port}/",
+                    "stage": "VERIFIED_AUTOPILOT",
                 }
             ),
             encoding="utf-8",
         )
+        pack_pub = sign_pack_file(pack_path)
         res = run_portal_pack(
             pack_path=pack_path,
             dossier={"src_policy": "POL-555"},
             mode="autopilot",
+            trusted_pack_public_key=pack_pub,
             url=f"http://127.0.0.1:{port}/",
             commit_selector="#submit-all",
             popup_trigger_selector="#open-est",
@@ -235,3 +250,24 @@ def test_shadow_sync_and_stdio_mcp_server_roundtrip(tmp_path: Path) -> None:
     qual_payload = json.loads(lines[1]["result"]["content"][0]["text"])
     assert qual_payload["ok"] is True
     assert qual_payload["report"]["qualified"] is True
+
+
+def test_field_verdict_refuses_a_modifier_or_a_status_in_the_field() -> None:
+    from openadapt_kernel._evidence import Verdict
+    from openadapt_kernel.oracles import field_verdict
+
+    previous = [{"key": "Previous Member ID", "val": "MEM-442"}]
+    assert field_verdict("member_id", "MEM-442", "", field_bindings=previous) is not Verdict.MATCH
+    assert field_verdict("member_id", "MEM-442", "Previous Member ID: MEM-442") is not Verdict.MATCH
+    assert field_verdict("code", "D2740", "Code: D2740 Approved") is not Verdict.MATCH
+    split = [{"key": "prev_member_id Previous Member ID", "keys": ["prev_member_id", "Previous Member ID"], "val": "MEM-442"}]
+    assert field_verdict("member_id", "MEM-442", "", field_bindings=split) is not Verdict.MATCH
+    for after in ("member_id_old", "Member ID (previous)", "Member Previous ID"):
+        binding = [{"key": after, "val": "MEM-442"}]
+        assert field_verdict("member_id", "MEM-442", "", field_bindings=binding) is not Verdict.MATCH, after
+    assert field_verdict("member_id", "MEM-442", "Name: Jane Doe Previous Member ID: MEM-442") is not Verdict.MATCH
+    state = [{"key": "State", "val": "CA"}]
+    assert field_verdict("state_code", "CA", "", field_bindings=state) is Verdict.MATCH
+    own = [{"key": "member_id Member ID", "keys": ["member_id", "Member ID"], "val": "MEM-442"}]
+    assert field_verdict("member_id", "MEM-442", "", field_bindings=own) is Verdict.MATCH
+    assert field_verdict("member_id", "MEM-442", "Member ID: MEM-442") is Verdict.MATCH

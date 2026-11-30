@@ -8,6 +8,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   CMD,
   EVT,
+  engineInvoke,
   engineTry,
   onEngineEvent,
   onShadowPauseToggleRequested,
@@ -48,6 +49,12 @@ import { deliverAttentionNotification } from "./lib/attentionNotification";
 import { Qualification } from "./screens/Qualification";
 import { clearLocalSession, rememberLocalSession } from "./localSession";
 import { ItemApprovalDialog } from "./ui/ItemApproval";
+import {
+  PairingConfirm,
+  PairingSwitch,
+  type PairingPrompt,
+  type PairingSwitchPrompt,
+} from "./ui/PairingConfirm";
 import {
   ShadowModeIndicator,
   ShadowPromptBanner,
@@ -91,10 +98,13 @@ type Route =
   | { name: "portal" }
   | { name: "settings" };
 
-type PairingState = {
-  status: "connecting" | "connected" | "error";
-  error?: string;
-};
+type PairingState =
+  | PairingPrompt
+  | PairingSwitchPrompt
+  | {
+      status: "connecting" | "connected" | "declined" | "kept" | "error" | "idle";
+      error?: string;
+    };
 
 const NAV: {
   route: "tasks" | "needs" | "results";
@@ -501,6 +511,18 @@ export default function App() {
         if (authoringStatus?.status && authoringStatus.status !== "idle") {
           setAuthoring(authoringStatus);
         }
+        // A link opened at launch can be staged before this window listens.
+        const pairingStatus = await engineTry<PairingState | null>(
+          CMD.PAIRING_STATUS,
+          {},
+          { status: "idle" },
+        );
+        if (
+          pairingStatus?.status === "pending_confirm" ||
+          pairingStatus?.status === "pending_switch"
+        ) {
+          setPairing(pairingStatus);
+        }
         setAtRest(
           await engineTry<AtRestStatus | null>(CMD.AT_REST_STATUS, {}, null),
         );
@@ -555,9 +577,16 @@ export default function App() {
       onEngineEvent(EVT.ATTENTION_NOTIFICATION, (payload: unknown) => {
         void deliverAttentionNotification(payload);
       }),
-      onEngineEvent(EVT.PAIRING_STATE, (state: PairingState) => {
-        setPairing(state);
-        if (state.status === "connected") {
+      onEngineEvent(EVT.PAIRING_STATE, (state: PairingState | null) => {
+        setPairing(
+          !state?.status ||
+            state.status === "declined" ||
+            state.status === "kept" ||
+            state.status === "idle"
+            ? null
+            : state,
+        );
+        if (state?.status === "connected") {
           void engineTry<AuthStatus>(
             CMD.GET_AUTH_STATUS,
             {},
@@ -586,7 +615,50 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const pairingNotice = pairing ? (
+  const pairingNotice = pairing?.status === "pending_confirm" ? (
+    <PairingConfirm
+      prompt={pairing}
+      onAllow={(requestId) => {
+        setPairing({ status: "connecting" });
+        // The engine reports connected or the error on pairing_state. This
+        // only covers an engine that never answered.
+        engineInvoke(CMD.PAIRING_ALLOW, { request_id: requestId }).catch(
+          (error: unknown) =>
+            setPairing((current) =>
+              current?.status === "connecting"
+                ? { status: "error", error: String(error) }
+                : current,
+            ),
+        );
+      }}
+      onDeny={() => {
+        setPairing(null);
+        void engineTry(CMD.PAIRING_DENY, {}, null);
+      }}
+    />
+  ) : pairing?.status === "pending_switch" ? (
+    <PairingSwitch
+      prompt={pairing}
+      onSwitch={(requestId) => {
+        setPairing({ status: "connecting" });
+        engineInvoke(CMD.PAIRING_SWITCH, { request_id: requestId }).catch(
+          (error: unknown) =>
+            setPairing((current) =>
+              current?.status === "connecting"
+                ? { status: "error", error: String(error) }
+                : current,
+            ),
+        );
+      }}
+      onKeep={() => {
+        setPairing(null);
+        void engineTry(CMD.PAIRING_KEEP, {}, null);
+      }}
+    />
+  ) : pairing &&
+    (pairing.status === "connecting" ||
+      pairing.status === "connected" ||
+      pairing.status === "error") ? (
     <div
       className={`pairing-notice ${pairing.status}`}
       role={pairing.status === "error" ? "alert" : "status"}

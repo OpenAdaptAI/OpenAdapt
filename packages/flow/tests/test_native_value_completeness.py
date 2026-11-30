@@ -622,3 +622,38 @@ def test_exact_helper_bytes_need_no_global_import_cache_registration() -> None:
     assert result.complete and module.valid_value_proof(
         result.value, result.proof.payload()
     )
+
+
+def test_bound_scope_is_rechecked_around_each_source_read_not_each_getter():
+    # The caller's scope check (for editable input: a strict census and a hit
+    # test) brackets every whole source read, plus the binding read and the
+    # final check: six calls for the four reads, not one per property getter.
+    target, _pattern = control("note")
+    calls = []
+
+    def identity():
+        calls.append(1)
+        return "bound"
+
+    result = observe_complete_value(
+        target, identity=identity, native_reader=Reader("note")
+    )
+    assert result.complete and result.value == "note"
+    assert len(calls) == 6
+
+
+@pytest.mark.parametrize("flip_at", [2, 3, 4, 5, 6])
+def test_a_scope_change_between_any_two_source_reads_is_refused(flip_at):
+    # Whichever bracketing check sees the scope change, nothing is complete.
+    target, _pattern = control("note")
+    calls = []
+
+    def identity():
+        calls.append(1)
+        return "bound" if len(calls) < flip_at else "other"
+
+    result = observe_complete_value(
+        target, identity=identity, native_reader=Reader("note")
+    )
+    assert not result.complete and result.value is None and result.proof is None
+    assert result.reason == "value_identity_changed"

@@ -465,6 +465,35 @@ class FallbackGrounder:
                 return list(locate_anchor(screen_png, template_png))
         return []
 
+    def locate_constellation(
+        self,
+        screen_png: bytes,
+        intent: str,
+        ocr_text: Optional[str] = None,
+    ) -> Optional[GrounderMatch]:
+        """Locate using the first chained constellation grounder, or abstain."""
+        for g in self._grounders:
+            if callable(getattr(g, "has_constellation", None)):
+                if g.has_constellation(intent, ocr_text):
+                    match = g.locate(screen_png, intent, ocr_text)
+                    if match is not None:
+                        return match
+            else:
+                nested = getattr(g, "locate_constellation", None)
+                if callable(nested):
+                    match = nested(screen_png, intent, ocr_text)
+                    if match is not None:
+                        return match
+        return None
+
+    def is_blank_target(self, intent: str, ocr_text: Optional[str] = None) -> bool:
+        """Whether any chained constellation grounder marked this target blank."""
+        for g in self._grounders:
+            checker = getattr(g, "is_blank_target", None)
+            if callable(checker) and checker(intent, ocr_text):
+                return True
+        return False
+
 
 def build_grounder(
     fallback: Optional[Any] = None,

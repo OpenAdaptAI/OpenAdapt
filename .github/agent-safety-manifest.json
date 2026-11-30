@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "description": "Paths whose changes require one current-head cross-vendor independent review.",
+  "description": "Paths whose changes require a current-head independent review. The review-verdict check and the manual protected-safety-review workflow both read this list.",
   "areas": [
     {
       "id": "verification-authority",
@@ -18,7 +18,11 @@
         "packages/flow/openadapt_flow/runtime/effects/**",
         "packages/flow/openadapt_flow/local_state_sources.py",
         "packages/flow/tests/test_verify_run.py",
-        "packages/flow/tests/test_verify_tools.py"
+        "packages/flow/tests/test_verify_tools.py",
+        "packages/flow/openadapt_flow/verifier_audit/**",
+        "packages/flow/openadapt_flow/verification.py",
+        "packages/flow/openadapt_flow/terminal_verification_v2.py",
+        "packages/flow/openadapt_flow/scaffold_verifier.py"
       ]
     },
     {
@@ -50,7 +54,14 @@
         "packages/flow/tests/test_write_receipt.py",
         "packages/flow/tests/test_offline_seal.py",
         "packages/flow/tests/test_cloud_seal.py",
-        "packages/types/tests/test_seal.py"
+        "packages/types/tests/test_seal.py",
+        "packages/flow/openadapt_flow/receipt_*.py",
+        "packages/flow/openadapt_flow/cli_receipt.py",
+        "packages/flow/openadapt_flow/seal_*.py",
+        "packages/flow/openadapt_flow/public_seal.py",
+        "packages/flow/openadapt_flow/cli_local_seal.py",
+        "packages/flow/openadapt_flow/bundle_sealing.py",
+        "packages/flow/openadapt_flow/sealed_*.py"
       ]
     },
     {
@@ -84,7 +95,46 @@
         "scripts/ci/__init__.py",
         "docs/agent-safety-evidence-v1.md",
         "tests/test_attestation.py",
-        "tests/test_protected_safety_review.py"
+        "tests/test_protected_safety_review.py",
+        ".github/review-verdict.json",
+        "scripts/ci/review_verdict.py",
+        "tests/test_review_verdict.py",
+        "tests/fixtures/review_verdict/**",
+        "docs/maintainers/review-verdict-rollout.md",
+        "packages/flow/tests/failopen/sites/review_verdict.py"
+      ]
+    },
+    {
+      "id": "wrap-and-transducer",
+      "rationale": "The wrap SDK and the simplex transducer decide what an agent's write is allowed to commit and what it reports back.",
+      "paths": [
+        "openadapt/wrap_sdk.py",
+        "openadapt/simplex_transducer.py",
+        "openadapt/transducer_*.py"
+      ]
+    },
+    {
+      "id": "governed-kernel",
+      "rationale": "The kernel enforces signed policy and produces the receipts the rest of the product trusts.",
+      "paths": [
+        "packages/kernel/**"
+      ]
+    },
+    {
+      "id": "runtime-replay-and-confirmation",
+      "rationale": "Replay, target resolution and commit confirmation decide which on-screen element is acted on and whether a write is reported as committed.",
+      "paths": [
+        "packages/flow/openadapt_flow/runtime/replay/**",
+        "packages/flow/openadapt_flow/runtime/resolver.py",
+        "packages/flow/openadapt_flow/runtime/worklist_copilot.py"
+      ]
+    },
+    {
+      "id": "ci-workflows",
+      "rationale": "Workflows and composite actions run with repository tokens and decide which checks a pull request must pass.",
+      "paths": [
+        ".github/workflows/**",
+        ".github/actions/**"
       ]
     }
   ]

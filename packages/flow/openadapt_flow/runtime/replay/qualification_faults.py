@@ -21,6 +21,7 @@ from openadapt_flow.qualification_faults import (
     sha256_bytes,
     verify_fault_mutation_receipt,
 )
+from openadapt_flow.verdict import observe
 
 if TYPE_CHECKING:
     from typing import Callable, Literal, Optional
@@ -204,8 +205,15 @@ class QualificationFaultInjection(_Base):
             "after_input_sha256": after_input_sha256,
         }
         actual = receipt.model_dump(mode="python")
-        if any(actual.get(key) != value for key, value in expected.items()):
-            raise RuntimeError("qualification_fault_receipt_binding_invalid")
+        differing = sorted(
+            key for key, value in expected.items() if actual.get(key) != value
+        )
+        if differing:
+            # Key names only: the bound values are digests and identifiers
+            # this message must not carry into a report.
+            raise RuntimeError(
+                "qualification_fault_receipt_binding_invalid: " + ",".join(differing)
+            )
         if context.before_input_sha256 == after_input_sha256:
             raise RuntimeError("qualification_fault_input_unchanged")
         trusted_key = self._qualification_fault_public_key
@@ -249,13 +257,51 @@ class QualificationFaultInjection(_Base):
             return before_png
         if mutation.replace_effect_verifier:
             raise RuntimeError("qualification_screen_fault_replaced_verifier")
-        after_png = capture_frame()
+        signed = mutation.receipt.after_input_sha256
+        try:
+            after_png = _observe_signed_frame(capture_frame, signed)
+        except StructuralResolutionRefused:
+            # The detector's own capture refused (a native keyboard lease
+            # whose target the staged fault covers): that refusal is the halt.
+            # The driver then signed the engine's plain screenshot instead.
+            # Record the receipt only if the engine's own plain capture has
+            # exactly that digest; either way the refusal stands unchanged.
+            # (A bound method is a new object per lookup: compare the
+            # argument, not ``capture_frame``, to tell the paths apart.)
+            if capture is not None:
+                self._record_fault_on_plain_frame(context, mutation.receipt)
+            raise
         self._validate_fault_mutation(
             context,
             mutation.receipt,
             after_input_sha256=sha256_bytes(after_png),
         )
         return after_png
+
+    def _record_fault_on_plain_frame(
+        self, context: QualificationFaultContext, receipt: FaultMutationReceipt
+    ) -> None:
+        """Bind ``receipt`` to the engine's own plain screenshot, or nothing.
+
+        Only an exact SHA-256 match with the signed frame records it, through
+        the same receipt checks as any staged fault. A mismatch, an
+        unavailable capture or a failed check records nothing. Never raises:
+        the caller re-raises the detector's refusal, which this must not
+        replace.
+        """
+
+        def record() -> None:
+            frame = _observe_signed_frame(
+                self.backend.screenshot, receipt.after_input_sha256
+            )
+            if sha256_bytes(frame) != receipt.after_input_sha256:
+                return
+            self._validate_fault_mutation(
+                context, receipt, after_input_sha256=sha256_bytes(frame)
+            )
+
+        # An Errored observation records nothing; the halt stands either way.
+        observe(record)
 
     def _bind_surface_qualification_environment(
         self, workflow: Workflow, surface_id: str
@@ -403,3 +449,33 @@ class QualificationFaultInjection(_Base):
             raise StructuralResolutionRefused(
                 "qualification environment changed before input"
             )
+
+
+#: How long the engine looks for the frame a screen-fault receipt signed.
+SIGNED_FRAME_ATTEMPTS = 30
+SIGNED_FRAME_INTERVAL_S = 0.1
+
+
+def _observe_signed_frame(capture: Callable[[], bytes], signed_sha256: str) -> bytes:
+    """The engine's own capture of the frame the fault receipt signed.
+
+    The driver signs a settled frame; the engine then captures the screen
+    itself and binds the detector's input to that capture. One capture is
+    not enough on a native desktop: a text caret that blinks every ~0.5 s
+    can toggle between the driver's frame and the engine's, so identical
+    staging reads as a different frame. The engine captures again, a bounded
+    number of times, until its own frame's bytes equal the signed digest.
+    Only exact equality ends the wait early; otherwise the last capture is
+    returned and the receipt check refuses it, so a frame the driver did not
+    sign is never treated as staged.
+    """
+
+    import time
+
+    frame = capture()
+    for _ in range(SIGNED_FRAME_ATTEMPTS - 1):
+        if sha256_bytes(frame) == signed_sha256:
+            break
+        time.sleep(SIGNED_FRAME_INTERVAL_S)
+        frame = capture()
+    return frame

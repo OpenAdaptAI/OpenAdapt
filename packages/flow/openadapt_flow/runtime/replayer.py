@@ -183,6 +183,7 @@ from openadapt_flow.run_invocation import (
     initial_run_report,
     invocation_kwargs,
 )
+from openadapt_flow.runtime import clinic_hooks as _clinic_hooks
 from openadapt_flow.runtime import clock_checks as _clock_checks
 from openadapt_flow.runtime import heal as heal_mod
 from openadapt_flow.runtime import healing as healing_mod  # noqa: F401
@@ -191,6 +192,7 @@ from openadapt_flow.runtime import identity_census as census_mod
 from openadapt_flow.runtime import identity_looks as looks_mod
 from openadapt_flow.runtime import keyboard_delivery as keyboard_delivery_mod
 from openadapt_flow.runtime import second_factor_step
+from openadapt_flow.runtime import semantic_gates as _semantic_gates
 from openadapt_flow.runtime.authorization import (  # noqa: F401
     GovernedRunAuthorization,
     RuntimeParamScalar,
@@ -558,7 +560,9 @@ class Replayer(
         secret_env_overrides: Optional[Mapping[str, str]] = None,
         readback_pipeline: Optional["ReadbackPipeline"] = None,
         render_scale: Optional[bool] = None,
+        clinic_hooks: Optional[Any] = None,
     ) -> None:
+        self.clinic_hooks = clinic_hooks
         # Per-run secret sources (worklist workers): secret param name -> the
         # NAME of the env var holding its value, so each worker signs in with
         # its own account. Values are never stored here.
@@ -626,6 +630,9 @@ class Replayer(
         self.layout_drift_advisor = layout_drift_advisor
         self._layout_fingerprints: Optional[dict[str, Any]] = None
         self._layout_target_kind: Optional[str] = None
+        self._bundle_constellations: Optional[dict[str, Any]] = None
+        self._cached_effective_grounder: Optional[tuple[Path, Any, Any]] = None
+        self._step_live_affine: Optional[Any] = None
         # Display-scale normalization (runtime.render_scale). At the first
         # step with a recorded fingerprint, a frame that drifted from it gets
         # one scale estimate from the recorded labels; when the estimate
@@ -1410,6 +1417,9 @@ class Replayer(
         # fingerprints for this run.
         self._layout_target_kind = execution_target_kind
         self._layout_fingerprints = None
+        self._bundle_constellations = None
+        self._cached_effective_grounder = None
+        self._step_live_affine = None
         self._reset_render_scale()
         from openadapt_flow.jit.dispatch_authority import claim_program_execution
 
@@ -6987,6 +6997,23 @@ class Replayer(
                 resolution, matched_region, error = self._resolve_step_target(
                     step, before_png, bundle_dir, workflow, target_missed
                 )
+            if self.clinic_hooks and error is not None and resolution is None:
+                if not isinstance(error, _NotActionableError):  # off-page only
+                    resolution, matched_region, before_png, error = (
+                        self._paginate_target(
+                            step,
+                            before_png,
+                            bundle_dir,
+                            workflow,
+                            params,
+                            target_missed,
+                            result,
+                            error,
+                            run_dir,
+                            evidence_step_id,
+                        )
+                    )
+                    last_frame = before_png
             if (
                 error is not None
                 and resolution is None
@@ -9137,19 +9164,27 @@ class Replayer(
             and hasattr(self.backend, "locate_structural")
             else None
         )
+        effective_grounder = (
+            _semantic_gates.resolve_effective_grounder(self, bundle_dir, workflow)
+            if allow_grounder and step.native_selection is None
+            else None
+        )
+        layout_scale = _semantic_gates.affine_scale(
+            self.__dict__.get("_step_live_affine")
+        )
         try:
             resolved = resolve(
                 step.anchor,
                 screen_png,
                 self.vision,
-                self.grounder
-                if allow_grounder and step.native_selection is None
-                else None,
+                effective_grounder,
                 step.intent,
                 template_png=template_png,
                 viewport=_frame_viewport(screen_png),
                 structural=structural,
                 allow_target_ocr=allow_target_ocr,
+                step_id=step.id,
+                layout_scale=layout_scale,
             )
         except StructuralElementNotActionable as exc:
             return (
@@ -10318,6 +10353,10 @@ class Replayer(
             )
         if step.action is ActionKind.SECOND_FACTOR:  # bind, ask, type once
             return second_factor_step.act(self, step, workflow, params, result)
+        if _clinic_hooks.handles_step_action(self, step, workflow):
+            return _clinic_hooks.act_clinic_step(
+                self, step, resolution, params, result, workflow
+            )
         if step.action in (ActionKind.CLICK, ActionKind.DOUBLE_CLICK):
             assert resolution is not None  # guaranteed by _resolve_step
             x, y = resolution.point
@@ -11208,7 +11247,9 @@ class Replayer(
                 resolution=resolution,
                 field_region=field_region,
                 baseline_field_value=baseline_field_value,
-                allow_masked=step.secret,
+                allow_masked=_semantic_gates.is_masked_type_step(
+                    step, workflow, step_index
+                ),
                 allow_retry=not guarded_type,
             )
 
@@ -11293,30 +11334,6 @@ class Replayer(
             )
 
         return f"Step '{step.id}' has unsupported action {step.action!r}"
-
-    @staticmethod
-    def _prev_was_click(
-        workflow: Workflow,
-        step_index: int,
-        graph_ctx: Optional["_GraphStepContext"],
-    ) -> bool:
-        """Whether the step executed just before this TYPE step was a click.
-
-        Linear mode reads ``workflow.steps[step_index - 1]`` exactly as before;
-        program mode reads the interpreter-supplied ``graph_ctx.prev_action``
-        (the previously EXECUTED action state -- the graph has no positional
-        predecessor). The click-to-focus-then-type heuristic is thereby
-        identical on both paths.
-        """
-        if graph_ctx is not None:
-            return graph_ctx.prev_action in (
-                ActionKind.CLICK,
-                ActionKind.DOUBLE_CLICK,
-            )
-        return step_index > 0 and workflow.steps[step_index - 1].action in (
-            ActionKind.CLICK,
-            ActionKind.DOUBLE_CLICK,
-        )
 
     # -- state-dependency robustness: readiness + interstitials -----------------
 
@@ -12387,6 +12404,8 @@ class Replayer(
                 # scale. The tier's thresholds hold only between matching
                 # renders, so it abstains; the OCR tier decides or halts.
                 return None
+            if _semantic_gates.is_zoomed_affine(self.__dict__.get("_step_live_affine")):
+                return None
             recorded_png, live_png = identifier_crops()
             return identity_mod.verify_pixel_identity(
                 recorded_png,
@@ -12492,59 +12511,17 @@ class Replayer(
             ]
         except Exception:
             return census_mod.CensusDecision("cannot_count")
-        viewport = self.backend.viewport
-        px, py = int(resolution.point[0]), int(resolution.point[1])
-        ex, ey = (
-            anchor.region[0] - anchor.click_point[0],
-            anchor.region[1] - (anchor.click_point[1]),
+        return _semantic_gates.ocr_census_decision(
+            anchor=anchor,
+            resolution=resolution,
+            lines=lines,
+            viewport=self.backend.viewport,
+            live_affine=self.__dict__.get("_step_live_affine"),
+            tmpl=tmpl,
+            run_params=runtime_params_for_gui(params),
+            param_examples=workflow.params,
+            today=today,
         )
-        run_params = runtime_params_for_gui(params)
-
-        def row_text(y: int) -> str:
-            band = identity_mod.band_region((px, y), anchor.region[3], viewport)
-            exclude = (px + ex, y + ey, anchor.region[2], anchor.region[3])
-            kept = [
-                line
-                for line in lines
-                if identity_mod.regions_intersect(line.region, band)
-                and not identity_mod.regions_intersect(line.region, exclude)
-            ]
-            return " ".join(
-                line.text.strip() for line in identity_mod.lines_near_point(kept, y)
-            )
-
-        def verifies(text: str) -> bool:
-            if tmpl is not None and tmpl.tokens:
-                from openadapt_flow.runtime import identity_template as itmpl
-
-                verdict = itmpl.verify_template_identity(
-                    tmpl, text, params=run_params, param_examples=workflow.params
-                )
-            else:
-                assert anchor.context_text is not None
-                verdict = identity_mod.verify_target_identity(
-                    anchor.context_text,
-                    text,
-                    params=run_params,
-                    param_examples=workflow.params,
-                )
-            return verdict.status == "verified"
-
-        target_lines = identity_mod.lines_near_point(lines, py)
-        heights = sorted(line.region[3] for line in target_lines) or [16]
-        same_row_px = max(4, heights[len(heights) // 2])
-        centers: list[int] = []
-        for line in sorted(lines, key=lambda item: item.region[1]):
-            center = line.region[1] + line.region[3] // 2
-            if not centers or center - centers[-1] > 3:
-                centers.append(center)
-        rows = [(y, row_text(y)) for y in centers]
-        count = census_mod.count_matching_rows(
-            rows, target_y=py, verifies=verifies, same_row_px=same_row_px
-        )
-        if count > 1:
-            return census_mod.CensusDecision("ambiguous", count)
-        return census_mod.CensusDecision("unique", count)
 
     def _apply_candidate_census(
         self,
@@ -12992,15 +12969,9 @@ class Replayer(
             )
         )
         anchor = step.anchor
-        identifier_region: Optional[Region] = None
-        if anchor.identifier_region is not None:
-            rx, ry, rw, rh = anchor.identifier_region
-            identifier_region = (
-                resolution.point[0] + (rx - anchor.click_point[0]),
-                resolution.point[1] + (ry - anchor.click_point[1]),
-                rw,
-                rh,
-            )
+        identifier_region = _semantic_gates.project_live_identifier_region(
+            anchor, resolution, self.__dict__.get("_step_live_affine")
+        )
         if identifier_region is not None and not self._identity_input_looks:
             # The check just before the click takes no input. When the step-entry
             # check settled the record with a copy and the identifier shows the
@@ -14798,7 +14769,15 @@ class Replayer(
                     return True
             live = self.vision.phash_png(frame_png, region=region)
             distance = self.vision.phash_distance(live, pc.phash)
-            return distance <= pc.phash_tolerance
+            if distance <= pc.phash_tolerance:
+                return True
+            return (
+                template_png is not None
+                and _semantic_gates.has_semantic_grounder(
+                    _semantic_gates.effective_grounder_for_replayer(self, bundle_dir)
+                )
+                and self._semantic_region_match(frame_png, template_png, region)
+            )
         return False
 
     def _exact_text_holds(self, text: str, frame_png: bytes) -> bool:
@@ -14947,20 +14926,20 @@ class Replayer(
             recorded_viewport=recorded.viewport,
             live_viewport=viewport,
         )
-        if transform is None:
-            self._render_scale_evidence = {
-                "status": "no_estimate",
-                "reason": reason,
-                "drift": list(verdict.reasons),
-            }
-            return frame_png
-        scaled = scale_mod.render_scaled_backend(self.backend, transform)
-        self._render_scale_inner = self.backend
-        self.backend = cast(Backend, scaled)
-        self._render_scale_evidence = {"status": "normalized", **transform.evidence()}
-        # The layout-drift check below now judges the normalized frame, so a
-        # font or layout change that is not a pure rescale still stops here.
-        return scaled.normalize(frame_png)
+        return _semantic_gates.apply_or_decline_render_scale(
+            self,
+            frame_png=frame_png,
+            bundle_dir=Path(bundle_dir),
+            workflow=workflow,
+            recorded=recorded,
+            live_viewport=viewport,
+            transform=transform,
+            reason=reason,
+            drift_reasons=verdict.reasons,
+            salt=salt,
+            hashed_step_landmarks=hashed.get(step.id, []),
+            tolerances=self.layout_drift_tolerances or drift_mod.Tolerances(),
+        )
 
     def _layout_drift_error(
         self,
@@ -14975,6 +14954,7 @@ class Replayer(
         are not checked. Model-free: the advisor, when configured, is called
         only after drift is found and never changes the verdict.
         """
+        self._step_live_affine = None
         if bundle_dir is None or not self._layout_drift_on(workflow):
             return None
         from openadapt_flow.runtime import layout_drift as drift_mod
@@ -14996,6 +14976,26 @@ class Replayer(
             viewport = (0, 0)
         lines = self.vision.ocr(frame_png)
         tolerances = self.layout_drift_tolerances or drift_mod.Tolerances()
+        if _semantic_gates.should_use_semantic_layout_drift(
+            self,
+            Path(bundle_dir),
+            workflow,
+            recorded_viewport=recorded.viewport,
+            live_viewport=viewport,
+        ):
+            handled, err, affine = _semantic_gates.check_semantic_layout_drift(
+                step=step,
+                recorded=recorded,
+                lines=lines,
+                tolerances=tolerances,
+                session_profile_changed=self._session_profile_changed(recorded),
+                load_fingerprint_bytes=lambda: self._asset_bytes(
+                    Path(bundle_dir), drift_mod.FINGERPRINT_ASSET, workflow=workflow
+                ),
+            )
+            if handled:
+                self._step_live_affine = affine
+                return err
         if self._render_scale_inner is not None and not self._session_profile_changed(
             recorded
         ):

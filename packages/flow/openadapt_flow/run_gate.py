@@ -55,8 +55,9 @@ is refused, not repaired.
 
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Literal, Optional
+from typing import Any, Callable, Literal, Mapping, Optional
 
 from pydantic import BaseModel, Field
 
@@ -72,6 +73,13 @@ from openadapt_flow.ir import (
     QualifiedEffectRequirement,
     Step,
     Workflow,
+)
+from openadapt_flow.local_trust import (
+    DEFAULT_LOCAL_QUALIFICATION_FILENAME,
+    LOCAL_QUALIFICATION_SCHEMA,  # noqa: F401
+    configured_trust_dir,
+    sign_local_qualification_certificate,  # noqa: F401
+    verify_local_qualification_certificate,
 )
 from openadapt_flow.policy import (
     Policy,
@@ -118,6 +126,7 @@ GATE_INTERSTITIALS = "interstitial_admission"
 GATE_ENCRYPTION = "encryption"
 GATE_MANIFEST = "manifest_integrity"
 GATE_SUBROUTINES = "subroutine_admission"
+GATE_LOCAL_QUALIFICATION = "local_qualification"
 
 #: The gates, in the order the report renders them.
 GATE_ORDER = (
@@ -130,6 +139,7 @@ GATE_ORDER = (
     GATE_ENCRYPTION,
     GATE_MANIFEST,
     GATE_SUBROUTINES,
+    GATE_LOCAL_QUALIFICATION,
 )
 
 _GATE_TITLES = {
@@ -142,6 +152,7 @@ _GATE_TITLES = {
     GATE_ENCRYPTION: "Encrypted bundle",
     GATE_MANIFEST: "Sealed manifest + version pin",
     GATE_SUBROUTINES: "Subroutine admission",
+    GATE_LOCAL_QUALIFICATION: "Local trust + qualification certificate",
 }
 
 
@@ -340,6 +351,10 @@ def evaluate_run_gate(
     qualification_evidence_only: bool = False,
     subroutine_library: Optional[SubroutineLibrary] = None,
     subroutine_workflow_id: Optional[str] = None,
+    trust_dir: Optional[Path | str] = None,
+    local_qualification_cert: Optional[Path | str | Mapping[str, Any]] = None,
+    require_local_qualification: bool = False,
+    now: Optional[datetime] = None,
 ) -> RunGateReport:
     """Admit or refuse ``workflow`` for a regulated run in this deployment.
 
@@ -528,6 +543,15 @@ def evaluate_run_gate(
                 subroutine_library,
                 workflow_id=subroutine_workflow_id,
                 qualification_evidence=qualification_evidence_only,
+            ),
+            _gate_local_qualification(
+                workflow,
+                bundle,
+                trust_dir=trust_dir,
+                local_qualification_cert=local_qualification_cert,
+                require_local_qualification=require_local_qualification,
+                profile_contract=profile_contract,
+                now=now,
             ),
         ]
     )
@@ -1527,3 +1551,63 @@ def _gate_manifest(
         f"(digest {manifest.content_digest[:16]}..., compiler "
         f"{version or 'unstamped'}){pin_note}{lineage_note}",
     )
+
+
+def _gate_local_qualification(
+    workflow: Workflow,
+    bundle: Path,
+    *,
+    trust_dir: Optional[Path | str],
+    local_qualification_cert: Optional[Path | str | Mapping[str, Any]],
+    require_local_qualification: bool,
+    profile_contract: Optional[ExecutionProfileContract],
+    now: Optional[datetime],
+) -> GateResult:
+    """Gate 9: validate customer trust root and local qualification certificate.
+
+    Enforcement is decided by configuration, never by files inside the
+    mutable bundle: a trust root (``trust_dir`` or ``$OPENADAPT_TRUST_DIR``)
+    or ``require_local_qualification`` makes a signed
+    ``openadapt.local-qualification/v1`` certificate bound to this sealed
+    bundle mandatory, so deleting ``local_qualification.json`` refuses the
+    run. A certificate found without that configuration is still verified
+    (and so refused without a trust root); its presence can only refuse.
+    """
+    effective_trust = configured_trust_dir(trust_dir)
+    enforced = require_local_qualification or effective_trust is not None
+    cert_source: Optional[Path | str | Mapping[str, Any]] = local_qualification_cert
+    if cert_source is None:
+        default_cert_path = bundle / DEFAULT_LOCAL_QUALIFICATION_FILENAME
+        if default_cert_path.is_file():
+            cert_source = default_cert_path
+
+    if cert_source is None and not enforced:
+        reason = (
+            "not required by the Demo profile"
+            if profile_contract is not None and not profile_contract.production
+            else "no local trust root or local qualification requirement configured"
+        )
+        return _not_required(GATE_LOCAL_QUALIFICATION, reason)
+
+    if cert_source is None:
+        source = "trust root configured" if effective_trust else "required"
+        return _result(
+            GATE_LOCAL_QUALIFICATION,
+            False,
+            f"local qualification certificate missing ({source}); a signed "
+            f"{DEFAULT_LOCAL_QUALIFICATION_FILENAME} bound to this sealed "
+            "bundle is mandatory",
+        )
+
+    bundle_digest = (
+        workflow.manifest.content_digest if workflow.manifest is not None else None
+    )
+    status = verify_local_qualification_certificate(
+        cert_source,
+        trust_dir=effective_trust,
+        workflow_name=workflow.name,
+        bundle_dir=bundle,
+        bundle_content_digest=bundle_digest,
+        now=now,
+    )
+    return _result(GATE_LOCAL_QUALIFICATION, status.admitted, status.detail)

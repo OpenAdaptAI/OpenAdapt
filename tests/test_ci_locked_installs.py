@@ -178,7 +178,7 @@ def test_every_lock_the_helper_names_exists() -> None:
 def test_editable_root_installs_include_root_lock() -> None:
     # Installing `--editable .` registers the root `openadapt` metadata; its
     # own lockfile must be included so `uv pip check` sees root-only deps
-    # (such as `openadapt-kernel`) instead of failing with a missing package.
+    # instead of failing with a missing package.
     missing = []
     for workflow, line in COMMANDS:
         if "locked_install.py" not in line:

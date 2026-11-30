@@ -1,7 +1,8 @@
 """OpenAdapt launcher and compatibility meta-package.
 
-``openadapt-kernel`` (``openadapt kernel ...``) is the canonical minimal
-commit-boundary and shadow-to-autopilot runtime. ``openadapt-flow`` ships in
+``openadapt-kernel`` (``openadapt kernel ...``) is the minimal commit-boundary
+and shadow-to-autopilot runtime, an optional alpha extra
+(``pip install 'openadapt[kernel]'``). ``openadapt-flow`` ships in
 the base install for backward-compatible workflow compilation, replay, and
 receipt verification (``openadapt flow ...``). The lazy exports below preserve
 compatibility with optional supporting and research packages:
@@ -9,6 +10,7 @@ compatibility with optional supporting and research packages:
     pip install openadapt              # launcher + openadapt-flow
     pip install openadapt[capture]     # native capture
     pip install openadapt[privacy]     # privacy scrubbing
+    pip install openadapt[kernel]      # commit-boundary runtime (alpha)
     pip install openadapt[ml,evals]    # research toolkits
 """
 
@@ -116,8 +118,8 @@ def __getattr__(name: str):
             return locals()[name]
         except ImportError:
             raise ImportError(
-                f"{name} requires openadapt-kernel. "
-                "Install with: pip install openadapt-kernel"
+                f"{name} requires openadapt-kernel, an optional alpha extra. "
+                "Install with: pip install 'openadapt[kernel]'"
             )
 
     # Lightweight 2-line Python SDK wrapper (stdlib-only at import time)
@@ -130,6 +132,8 @@ def __getattr__(name: str):
         "WrapVerificationError",
         "WrapLedger",
         "WrapOutcome",
+        "WrapReceiptCheck",
+        "check_wrap_receipt",
         "verify_wrap_receipt",
     ):
         from openadapt.wrap_sdk import (  # noqa: F401
@@ -138,8 +142,10 @@ def __getattr__(name: str):
             WrapLedger,
             WrapOutcome,
             WrapReceipt,
+            WrapReceiptCheck,
             WrapResult,
             WrapVerificationError,
+            check_wrap_receipt,
             verify_wrap_receipt,
             wrap,
         )
@@ -212,6 +218,8 @@ __all__ = [
     "WrapVerificationError",
     "WrapLedger",
     "WrapOutcome",
+    "WrapReceiptCheck",
+    "check_wrap_receipt",
     "verify_wrap_receipt",
     # Unified SimplexTransducer runtime
     "AppCartridge",

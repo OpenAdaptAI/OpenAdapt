@@ -16,6 +16,107 @@ from openadapt_desktop.dispatch import EngineDispatcher, EngineServices
 from openadapt_desktop.flow_bridge import FlowBridge
 from openadapt_desktop.macos_permissions import control_permission_guidance
 
+_PAIRING_SECRET = "oap_" + "A" * 43
+_CONNECT_URI = (
+    "openadapt://connect?pairing=" + _PAIRING_SECRET + "&host=https%3A%2F%2Fapp.openadapt.ai"
+)
+_NEW_TOKEN = "oai_ingest_" + "N" * 43
+_CURRENT_TOKEN = "oai_ingest_" + "C" * 43
+_CURRENT_WORKSPACE_ID = "11111111-2222-4333-8444-555555555555"
+_IDENTITY = {
+    "workspace": {"id": "6f9d2c1e-0b7a-4c3e-9a51-2d8f4b6e7a10", "name": "Northside Clinic"},
+    "account": {"email": "pat@example.com"},
+}
+
+
+def _credential_lifetime() -> dict:
+    return {
+        "expires_at": "2026-10-26T12:00:00+00:00",
+        "expires_in_days": 90,
+        "expiring_soon": False,
+        "legacy_non_expiring": False,
+        "warning_days": 14,
+    }
+
+
+class _CloudResponse:
+    def __init__(self, status_code: int, body: dict, headers: dict | None = None) -> None:
+        self.status_code = status_code
+        self._body = body
+        self.headers = headers or {}
+
+    def json(self) -> dict:
+        return self._body
+
+
+class _FakeCloud:
+    """Cloud's claim, validate, abort and confirm routes for the real pairing code."""
+
+    def __init__(self, *, identity: dict | None = None) -> None:
+        import uuid
+
+        self.pairing_id = str(uuid.uuid4())
+        self.identity = identity or {}
+        self.calls: list[str] = []
+
+    def install(self, monkeypatch) -> None:
+        from openadapt_desktop.auth import pairing
+
+        monkeypatch.setattr(pairing, "secure_store_available", lambda: True)
+        monkeypatch.setattr(pairing, "_safe_device_name", lambda: "test-device")
+        monkeypatch.setattr(pairing.httpx, "post", self.post)
+        monkeypatch.setattr(pairing.httpx, "get", self.get)
+
+    def post(self, url, *, json, headers=None, **kwargs):
+        import uuid
+
+        if url.endswith("/claim"):
+            self.calls.append("claim")
+            return _CloudResponse(
+                201,
+                {
+                    "paired": True,
+                    "pairing_id": self.pairing_id,
+                    "ingest_token_id": str(uuid.uuid4()),
+                    "ingest_token": _NEW_TOKEN,
+                    "credential": _credential_lifetime(),
+                    **self.identity,
+                },
+                {"cache-control": "no-store", "referrer-policy": "no-referrer"},
+            )
+        if url.endswith("/abort"):
+            self.calls.append("abort")
+            return _CloudResponse(200, {"revoked": True})
+        self.calls.append("confirm")
+        return _CloudResponse(200, {"connected": True})
+
+    def get(self, url, *, headers, **kwargs):
+        self.calls.append("validate")
+        return _CloudResponse(
+            200,
+            {"count": 0, "credential": _credential_lifetime()},
+            {
+                "cache-control": "no-store",
+                "x-openadapt-credential-warning-days": "14",
+                "x-openadapt-credential-expires-in-days": "90",
+            },
+        )
+
+
+def _store_current_credential() -> None:
+    from openadapt_desktop.auth.store import store_credential
+
+    store_credential(
+        {
+            "kind": "ingest_token",
+            "token": _CURRENT_TOKEN,
+            "refresh_token": None,
+            "org_id": None,
+            "host": "https://app.openadapt.ai",
+            "expires_at": None,
+        }
+    )
+
 
 def _precise_report(
     outcome: str,
@@ -2464,58 +2565,479 @@ class TestAuthCommands:
             "host": "https://customer.example",
         }
 
-    def test_connect_uri_forwards_one_exact_string_and_emits_safe_state(
-        self, deps, monkeypatch, tmp_path
+    def test_connect_link_without_allow_redeems_nothing(
+        self, deps, fake_keyring, monkeypatch, tmp_path
     ) -> None:
+        """A link alone never reaches Cloud, the keychain or the config."""
+        import httpx
+
         disp, _db, events = deps
-        uri = "openadapt://connect?pairing=oap_" + "A" * 43 + "&host=https%3A%2F%2Fapp.openadapt.ai"
-        received: list[str] = []
+        toml_path = tmp_path / "config.toml"
+        monkeypatch.setenv("OPENADAPT_CONFIG_TOML", str(toml_path))
+        disp.config.hosted_host = "https://app.openadapt.ai"
+
+        def _no_network(*_args, **_kwargs):
+            raise AssertionError("a connect link must not reach Cloud before Allow")
+
+        monkeypatch.setattr(httpx, "post", _no_network)
+        monkeypatch.setattr(httpx, "get", _no_network)
+        keychain_before = dict(fake_keyring._store)
+
+        prompt = disp.dispatch("connect_uri", {"uri": _CONNECT_URI})
+
+        assert prompt["status"] == "pending_confirm"
+        assert prompt["host"] == "https://app.openadapt.ai"
+        assert prompt["already_paired"] is False
+        assert fake_keyring._store == keychain_before
+        assert not toml_path.exists()
+        assert disp.config.hosted_host == "https://app.openadapt.ai"
+        assert ("pairing_state", prompt) in events
+        # The one-use code never leaves the engine.
+        assert _PAIRING_SECRET not in json.dumps(prompt)
+        assert all(_PAIRING_SECRET not in json.dumps(data) for _e, data in events)
+
+        assert disp.dispatch("pairing_deny", {}) == {"status": "declined"}
+        assert disp.dispatch("pairing_status", {}) == {"status": "idle"}
+        with pytest.raises(RuntimeError, match="isn't waiting"):
+            disp.dispatch("pairing_allow", {"request_id": prompt["request_id"]})
+        assert fake_keyring._store == keychain_before
+
+    def test_allow_needs_the_request_the_window_showed(self, deps, monkeypatch) -> None:
+        disp, _db, _events = deps
+        cloud = _FakeCloud(identity=_IDENTITY)
+        cloud.install(monkeypatch)
+        prompt = disp.dispatch("connect_uri", {"uri": _CONNECT_URI})
+        assert disp.dispatch("pairing_status", {}) == prompt
+
+        with pytest.raises(RuntimeError, match="Review the connect request"):
+            disp.dispatch("pairing_allow", {"request_id": "not-the-shown-one"})
+        with pytest.raises(RuntimeError, match="Review the connect request"):
+            disp.dispatch("pairing_allow", {})
+        assert cloud.calls == []
+
+        disp.dispatch("pairing_allow", {"request_id": prompt["request_id"]})
+        assert cloud.calls == ["claim", "validate"]
+        # One use: a second Allow can't spend the code again.
+        with pytest.raises(RuntimeError, match="isn't waiting"):
+            disp.dispatch("pairing_allow", {"request_id": prompt["request_id"]})
+        assert cloud.calls.count("claim") == 1
+
+    def test_already_paired_desktop_keeps_its_credential_until_switch(
+        self, deps, fake_keyring, monkeypatch, tmp_path
+    ) -> None:
+        from openadapt_desktop.auth.store import load_credential, load_pairing_stage
+
+        disp, _db, events = deps
         monkeypatch.setenv("OPENADAPT_CONFIG_TOML", str(tmp_path / "config.toml"))
+        _store_current_credential()
+        disp.config.paired_workspace_id = _CURRENT_WORKSPACE_ID
+        disp.config.paired_workspace_name = "Current Clinic"
+        cloud = _FakeCloud(identity=_IDENTITY)
+        cloud.install(monkeypatch)
+        prompt = disp.dispatch("connect_uri", {"uri": _CONNECT_URI})
+        keychain_before = dict(fake_keyring._store)
 
-        def _connect(exact_uri: str) -> dict:
-            received.append(exact_uri)
-            return {
-                "authenticated": True,
-                "host": "https://app.openadapt.ai",
-                "paired": True,
-            }
+        question = disp.dispatch("pairing_allow", {"request_id": prompt["request_id"]})
 
-        monkeypatch.setattr("openadapt_desktop.auth.pairing.connect_uri", _connect)
-        result = disp.dispatch("connect_uri", {"uri": uri})
+        assert question["status"] == "pending_switch"
+        assert question["workspace"] == _IDENTITY["workspace"]
+        assert question["account"] == _IDENTITY["account"]
+        assert question["already_paired"] is True
+        assert question["current_workspace"] == {
+            "id": _CURRENT_WORKSPACE_ID,
+            "name": "Current Clinic",
+        }
+        assert question["same_workspace"] is False
+        assert _NEW_TOKEN not in json.dumps(question)
+        assert all(_NEW_TOKEN not in json.dumps(data) for _e, data in events)
+        # Claimed and checked, but nothing on this computer changed.
+        assert fake_keyring._store == keychain_before
+        assert load_credential("https://app.openadapt.ai")["token"] == _CURRENT_TOKEN
+        assert load_pairing_stage() is None
+        assert disp.dispatch("pairing_status", {}) == question
+
+        with pytest.raises(RuntimeError, match="Review the connection"):
+            disp.dispatch("pairing_switch", {"request_id": "other"})
+        assert load_credential("https://app.openadapt.ai")["token"] == _CURRENT_TOKEN
+
+        result = disp.dispatch("pairing_switch", {"request_id": question["request_id"]})
+
         assert result["paired"] is True
-        assert received == [uri]
-        assert (
-            "pairing_state",
-            {
-                "status": "connected",
-                "host": "https://app.openadapt.ai",
-            },
-        ) in events
+        assert load_credential("https://app.openadapt.ai")["token"] == _NEW_TOKEN
+        assert disp.config.paired_workspace_id == _IDENTITY["workspace"]["id"]
+        assert disp.config.paired_workspace_name == "Northside Clinic"
+        assert cloud.calls == ["claim", "validate", "validate", "confirm"]
+        assert events[-2][1]["status"] == "connected"
 
-    def test_connect_uri_returns_the_canonical_authenticated_host(
-        self, deps, monkeypatch, tmp_path
+    def test_keep_discards_the_new_credential(self, deps, fake_keyring, monkeypatch) -> None:
+        from openadapt_desktop.auth.store import load_credential, load_pairing_stage
+
+        disp, _db, _events = deps
+        _store_current_credential()
+        cloud = _FakeCloud(identity=_IDENTITY)
+        cloud.install(monkeypatch)
+        prompt = disp.dispatch("connect_uri", {"uri": _CONNECT_URI})
+        question = disp.dispatch("pairing_allow", {"request_id": prompt["request_id"]})
+        keychain_before = dict(fake_keyring._store)
+
+        assert disp.dispatch("pairing_keep", {}) == {"status": "kept", "revoked": True}
+
+        assert cloud.calls[-1] == "abort"
+        assert fake_keyring._store == keychain_before
+        assert load_credential("https://app.openadapt.ai")["token"] == _CURRENT_TOKEN
+        assert load_pairing_stage() is None
+        assert disp.dispatch("pairing_status", {}) == {"status": "idle"}
+        with pytest.raises(RuntimeError, match="isn't waiting"):
+            disp.dispatch("pairing_switch", {"request_id": question["request_id"]})
+
+    def test_a_claim_that_names_no_workspace_does_not_switch(
+        self, deps, fake_keyring, monkeypatch
+    ) -> None:
+        from openadapt_desktop.auth.store import load_credential, load_pairing_stage
+
+        disp, _db, events = deps
+        _store_current_credential()
+        cloud = _FakeCloud()  # today's Cloud: no workspace or account
+        cloud.install(monkeypatch)
+        prompt = disp.dispatch("connect_uri", {"uri": _CONNECT_URI})
+        keychain_before = dict(fake_keyring._store)
+
+        with pytest.raises(RuntimeError, match="didn't say which workspace"):
+            disp.dispatch("pairing_allow", {"request_id": prompt["request_id"]})
+
+        assert cloud.calls == ["claim", "validate", "abort"]
+        assert fake_keyring._store == keychain_before
+        assert load_credential("https://app.openadapt.ai")["token"] == _CURRENT_TOKEN
+        assert load_pairing_stage() is None
+        assert events[-1][1]["status"] == "error"
+        assert disp.dispatch("pairing_status", {}) == {"status": "idle"}
+
+    def test_a_restart_during_review_leaves_the_current_connection(
+        self, deps, fake_keyring, monkeypatch
+    ) -> None:
+        from openadapt_desktop.auth.store import load_pairing_stage
+
+        disp, _db, _events = deps
+        _store_current_credential()
+        cloud = _FakeCloud(identity=_IDENTITY)
+        cloud.install(monkeypatch)
+        prompt = disp.dispatch("connect_uri", {"uri": _CONNECT_URI})
+        disp.dispatch("pairing_allow", {"request_id": prompt["request_id"]})
+        keychain_before = dict(fake_keyring._store)
+
+        restarted = EngineDispatcher(disp.config, services=disp.services, emit=lambda e, d: None)
+
+        assert restarted.dispatch("pairing_status", {}) == {"status": "idle"}
+        assert fake_keyring._store == keychain_before
+        assert load_pairing_stage() is None
+
+    def test_switch_after_the_review_deadline_keeps_the_current_connection(
+        self, deps, fake_keyring, monkeypatch
+    ) -> None:
+        import openadapt_desktop.pairing_confirm as dispatch_module
+        from openadapt_desktop.auth.pairing import REVIEW_TTL_S
+
+        disp, _db, _events = deps
+        _store_current_credential()
+        cloud = _FakeCloud(identity=_IDENTITY)
+        cloud.install(monkeypatch)
+        prompt = disp.dispatch("connect_uri", {"uri": _CONNECT_URI})
+        question = disp.dispatch("pairing_allow", {"request_id": prompt["request_id"]})
+        keychain_before = dict(fake_keyring._store)
+        now = dispatch_module.time.monotonic()
+        monkeypatch.setattr(dispatch_module.time, "monotonic", lambda: now + REVIEW_TTL_S + 1)
+
+        with pytest.raises(RuntimeError, match="isn't waiting"):
+            disp.dispatch("pairing_switch", {"request_id": question["request_id"]})
+
+        assert cloud.calls[-1] == "abort"
+        assert fake_keyring._store == keychain_before
+
+    def test_a_new_link_during_review_revokes_the_claim_and_stages_nothing(
+        self, deps, fake_keyring, monkeypatch
+    ) -> None:
+        from openadapt_desktop.auth.store import load_credential
+
+        disp, _db, events = deps
+        _store_current_credential()
+        cloud = _FakeCloud(identity=_IDENTITY)
+        cloud.install(monkeypatch)
+        prompt = disp.dispatch("connect_uri", {"uri": _CONNECT_URI})
+        question = disp.dispatch("pairing_allow", {"request_id": prompt["request_id"]})
+
+        # The same link delivered again keeps the Switch question as it is.
+        assert disp.dispatch("connect_uri", {"uri": _CONNECT_URI}) == question
+        assert "abort" not in cloud.calls
+
+        other = _CONNECT_URI.replace(_PAIRING_SECRET, "oap_" + "B" * 43)
+        with pytest.raises(RuntimeError, match="Two different connect links arrived"):
+            disp.dispatch("connect_uri", {"uri": other})
+
+        assert cloud.calls[-1] == "abort"
+        assert events[-1][1]["status"] == "error"
+        assert "Nothing changed" in events[-1][1]["error"]
+        assert disp.dispatch("pairing_status", {}) == {"status": "idle"}
+        assert load_credential("https://app.openadapt.ai")["token"] == _CURRENT_TOKEN
+        with pytest.raises(RuntimeError, match="isn't waiting"):
+            disp.dispatch("pairing_switch", {"request_id": question["request_id"]})
+
+    def test_same_workspace_is_matched_by_id_not_name(self, deps, monkeypatch) -> None:
+        disp, _db, _events = deps
+        _store_current_credential()
+        disp.config.paired_workspace_id = _CURRENT_WORKSPACE_ID
+        # The link's workspace is "Northside Clinic" too, folded differently.
+        disp.config.paired_workspace_name = "  northside   CLINIC "
+        cloud = _FakeCloud(identity=_IDENTITY)
+        cloud.install(monkeypatch)
+        prompt = disp.dispatch("connect_uri", {"uri": _CONNECT_URI})
+        question = disp.dispatch("pairing_allow", {"request_id": prompt["request_id"]})
+        assert question["same_workspace"] is False
+        # A different workspace wearing the current one's name is flagged.
+        assert question["same_name"] is True
+
+    def test_same_name_is_not_flagged_for_the_same_or_an_unrelated_workspace(
+        self, deps, monkeypatch
     ) -> None:
         disp, _db, _events = deps
-        monkeypatch.setenv("OPENADAPT_CONFIG_TOML", str(tmp_path / "config.toml"))
+        _store_current_credential()
+        cloud = _FakeCloud(identity=_IDENTITY)
+        cloud.install(monkeypatch)
+
+        disp.config.paired_workspace_id = _IDENTITY["workspace"]["id"]
+        disp.config.paired_workspace_name = "Northside Clinic"
+        prompt = disp.dispatch("connect_uri", {"uri": _CONNECT_URI})
+        same = disp.dispatch("pairing_allow", {"request_id": prompt["request_id"]})
+        assert (same["same_workspace"], same["same_name"]) == (True, False)
+        disp.dispatch("pairing_keep", {})
+
+        disp.config.paired_workspace_id = _CURRENT_WORKSPACE_ID
+        disp.config.paired_workspace_name = "Current Clinic"
+        other = _CONNECT_URI.replace(_PAIRING_SECRET, "oap_" + "B" * 43)
+        prompt = disp.dispatch("connect_uri", {"uri": other})
+        unrelated = disp.dispatch("pairing_allow", {"request_id": prompt["request_id"]})
+        assert (unrelated["same_workspace"], unrelated["same_name"]) == (False, False)
+
+    def test_a_repeat_delivery_keeps_the_shown_request_and_a_new_link_drops_both(
+        self, deps
+    ) -> None:
+        disp, _db, events = deps
+        first = disp.dispatch("connect_uri", {"uri": _CONNECT_URI})
+        again = disp.dispatch("connect_uri", {"uri": _CONNECT_URI})
+        assert again["request_id"] == first["request_id"]
+
+        # A different link never takes the place of the question on screen.
+        other = _CONNECT_URI.replace(_PAIRING_SECRET, "oap_" + "B" * 43)
+        with pytest.raises(RuntimeError, match="Two different connect links arrived"):
+            disp.dispatch("connect_uri", {"uri": other})
+        assert events[-1][1] == {
+            "status": "error",
+            "error": "Two different connect links arrived. Nothing changed. "
+            "Open the link you created again.",
+        }
+        assert disp.dispatch("pairing_status", {}) == {"status": "idle"}
+        with pytest.raises(RuntimeError, match="isn't waiting"):
+            disp.dispatch("pairing_allow", {"request_id": first["request_id"]})
+
+        # Opening the person's own link again starts a fresh question,
+        # marked as following two links.
+        fresh = disp.dispatch("connect_uri", {"uri": _CONNECT_URI})
+        assert fresh["status"] == "pending_confirm"
+        assert fresh["request_id"] != first["request_id"]
+        assert fresh["after_conflict"] is True
+        assert first["after_conflict"] is False
+
+    def test_a_link_fired_twice_after_a_conflict_is_marked_through_switch(
+        self, deps, monkeypatch
+    ) -> None:
+        """A, then B (both dropped), then B again: a new question, never a quiet one."""
+        disp, _db, _events = deps
+        cloud = _FakeCloud(identity=_IDENTITY)
+        cloud.install(monkeypatch)
+        disp.dispatch("connect_uri", {"uri": _CONNECT_URI})
+        other = _CONNECT_URI.replace(_PAIRING_SECRET, "oap_" + "B" * 43)
+        with pytest.raises(RuntimeError, match="Two different connect links arrived"):
+            disp.dispatch("connect_uri", {"uri": other})
+
+        again = disp.dispatch("connect_uri", {"uri": other})
+
+        assert disp.dispatch("pairing_status", {}) == again
+        assert again["after_conflict"] is True
+        question = disp.dispatch("pairing_allow", {"request_id": again["request_id"]})
+        assert question["after_conflict"] is True
+
+    def test_an_expired_request_does_not_block_a_new_link(self, deps, monkeypatch) -> None:
+        import openadapt_desktop.pairing_confirm as confirm_module
+
+        disp, _db, _events = deps
+        disp.dispatch("connect_uri", {"uri": _CONNECT_URI})
+        now = confirm_module.time.monotonic()
         monkeypatch.setattr(
-            "openadapt_desktop.auth.pairing.connect_uri",
-            lambda _uri: {
-                "authenticated": True,
-                "host": "HTTPS://Customer.Example:443/pairing",
-                "paired": True,
-            },
+            confirm_module.time,
+            "monotonic",
+            lambda: now + confirm_module.PAIRING_CONFIRM_TTL_S + 1,
+        )
+        other = _CONNECT_URI.replace(_PAIRING_SECRET, "oap_" + "B" * 43)
+        assert disp.dispatch("connect_uri", {"uri": other})["status"] == "pending_confirm"
+
+    def test_sign_in_and_sign_out_forget_the_recorded_workspace(
+        self, deps, fake_keyring, monkeypatch, tmp_path
+    ) -> None:
+        """A later Switch question can't offer to keep a workspace that's gone."""
+        import tomllib
+
+        disp, _db, _events = deps
+        toml_path = tmp_path / "config.toml"
+        monkeypatch.setenv("OPENADAPT_CONFIG_TOML", str(toml_path))
+        disp.config.hosted_host = "https://app.openadapt.ai"
+        cred = {
+            "kind": "ingest_token",
+            "token": "oai_ingest_signed_in",
+            "refresh_token": None,
+            "org_id": "org_other",
+            "host": "https://app.openadapt.ai",
+            "expires_at": None,
+        }
+        monkeypatch.setattr("openadapt_desktop.auth.login", lambda host, prefer: cred)
+        monkeypatch.setattr(
+            "openadapt_desktop.auth.paste.PasteTokenProvider.login", lambda self, token=None: cred
         )
 
-        result = disp.dispatch("connect_uri", {"uri": "openadapt://connect"})
+        def _recorded() -> None:
+            disp.config.paired_workspace_id = _CURRENT_WORKSPACE_ID
+            disp.config.paired_workspace_name = "Current Clinic"
 
-        assert result["host"] == "https://customer.example"
-        assert disp.config.hosted_host == "https://customer.example"
+        def _forgotten() -> bool:
+            hosted = tomllib.loads(toml_path.read_text())["hosted"]
+            return (
+                disp.config.paired_workspace_id == ""
+                and disp.config.paired_workspace_name == ""
+                and hosted["paired_workspace_id"] == ""
+                and hosted["paired_workspace_name"] == ""
+            )
+
+        for command, params in (
+            ("login_browser", {}),
+            ("login_paste", {"token": "t"}),
+            ("logout", {}),
+        ):
+            _recorded()
+            result = disp.dispatch(command, params)
+            assert toml_path.exists(), (command, result)
+            assert _forgotten(), command
+
+    def test_prompt_warns_when_it_would_replace_the_current_pairing(
+        self, deps, fake_keyring
+    ) -> None:
+        from openadapt_desktop.auth.provider import Credential
+        from openadapt_desktop.auth.store import store_credential
+
+        disp, _db, _events = deps
+        credential: Credential = {
+            "kind": "ingest_token",
+            "token": "oai_ingest_current",
+            "refresh_token": None,
+            "org_id": None,
+            "host": "https://app.openadapt.ai",
+            "expires_at": None,
+        }
+        store_credential(credential)
+
+        prompt = disp.dispatch("connect_uri", {"uri": _CONNECT_URI})
+
+        # Same host can still be a different workspace, so warn every time.
+        assert prompt["already_paired"] is True
+        assert prompt["current_host"] == "https://app.openadapt.ai"
+        assert prompt["workspace"] is None
+        assert prompt["account"] is None
+
+    def test_prompt_warns_when_the_keychain_cannot_be_read(self, deps, monkeypatch) -> None:
+        disp, _db, _events = deps
+
+        def _locked():
+            raise RuntimeError("keychain locked")
+
+        monkeypatch.setattr("openadapt_desktop.auth.store.active_credential", _locked)
+        prompt = disp.dispatch("connect_uri", {"uri": _CONNECT_URI})
+        assert prompt["already_paired"] is True
+
+    def test_expired_request_cannot_be_allowed(self, deps, monkeypatch) -> None:
+        import openadapt_desktop.pairing_confirm as dispatch_module
+
+        disp, _db, _events = deps
+        claims: list[tuple] = []
+        monkeypatch.setattr(
+            "openadapt_desktop.auth.pairing.claim_for_review",
+            lambda *args, **kwargs: claims.append(args),
+        )
+        prompt = disp.dispatch("connect_uri", {"uri": _CONNECT_URI})
+        now = dispatch_module.time.monotonic()
+        monkeypatch.setattr(
+            dispatch_module.time,
+            "monotonic",
+            lambda: now + dispatch_module.PAIRING_CONFIRM_TTL_S + 1,
+        )
+        assert disp.dispatch("pairing_status", {}) == {"status": "idle"}
+        with pytest.raises(RuntimeError, match="isn't waiting"):
+            disp.dispatch("pairing_allow", {"request_id": prompt["request_id"]})
+        assert claims == []
+
+    def test_local_cloud_links_need_the_developer_setting(self, deps) -> None:
+        disp, _db, events = deps
+        local = (
+            "openadapt://connect?pairing="
+            + _PAIRING_SECRET
+            + "&host=http%3A%2F%2Flocalhost%3A3000&destination_kind=local"
+        )
+        disp.config.allow_local_pairing = False
+        with pytest.raises(RuntimeError, match="allow_local_pairing"):
+            disp.dispatch("connect_uri", {"uri": local})
+        assert disp.dispatch("pairing_status", {}) == {"status": "idle"}
+        assert events[-1][1]["status"] == "error"
+
+        disp.config.allow_local_pairing = True
+        prompt = disp.dispatch("connect_uri", {"uri": local})
+        assert prompt["host"] == "http://localhost:3000"
+
+    def test_connect_links_outside_the_allowlist_are_refused(self, deps) -> None:
+        disp, _db, _events = deps
+        disp.config.allow_local_pairing = True
+        for host in (
+            "https%3A%2F%2Fcustomer.example",
+            "https%3A%2F%2Fapp.openadapt.ai.evil.example",
+            "http%3A%2F%2Fapp.openadapt.ai",
+        ):
+            uri = f"openadapt://connect?pairing={_PAIRING_SECRET}&host={host}"
+            with pytest.raises(RuntimeError):
+                disp.dispatch("connect_uri", {"uri": uri})
+        assert disp.dispatch("pairing_status", {}) == {"status": "idle"}
 
     def test_connect_uri_requires_a_single_string_parameter(self, deps) -> None:
         disp, _db, _events = deps
         for params in ({}, {"uri": ["openadapt://connect"]}, {"argv": ["--uri", "x"]}):
             with pytest.raises(ValueError, match="uri is required"):
                 disp.dispatch("connect_uri", params)
+
+    def test_pairing_allow_is_served_on_the_window_wire_only(self) -> None:
+        # The loopback socket (tray and local agents) refuses any command
+        # outside _SOCKET_COMMANDS, so only the window can say Allow.
+        from openadapt_desktop import socket_server
+
+        for name in (
+            "pairing_allow",
+            "pairing_switch",
+            "pairing_keep",
+            "pairing_deny",
+            "pairing_status",
+            "connect_uri",
+        ):
+            assert name not in socket_server._SOCKET_COMMANDS
+
+    def test_the_local_pairing_setting_cannot_be_set_from_the_window(self, deps) -> None:
+        disp, _db, _e = deps
+        disp.config.allow_local_pairing = False
+        result = disp.dispatch("set_config", {"key": "allow_local_pairing", "value": True})
+        assert result["ok"] is False
+        assert disp.config.allow_local_pairing is False
 
 
 class TestConfigCommands:
@@ -2528,7 +3050,6 @@ class TestConfigCommands:
             "host",
             "hosted_host",
             "deployment_lane",
-            "phi_mode",
             "poll_interval_s",
         }
         assert cfg["host"] == cfg["hosted_host"]
@@ -2546,6 +3067,15 @@ class TestConfigCommands:
         disp, _db, _e = deps
         r = disp.dispatch("set_config", {"key": "s3_secret_access_key", "value": "x"})
         assert r["ok"] is False
+
+    def test_set_config_rejects_retired_phi_mode(self, deps, monkeypatch, tmp_path) -> None:
+        # The PHI mode switch was saved but never read; it is no longer settable.
+        disp, _db, _e = deps
+        toml_path = tmp_path / "config.toml"
+        monkeypatch.setenv("OPENADAPT_CONFIG_TOML", str(toml_path))
+        r = disp.dispatch("set_config", {"key": "phi_mode", "value": "on"})
+        assert r["ok"] is False
+        assert not toml_path.exists()
 
     def test_set_config_canonicalizes_host_alias(self, deps, monkeypatch, tmp_path) -> None:
         disp, _db, _e = deps

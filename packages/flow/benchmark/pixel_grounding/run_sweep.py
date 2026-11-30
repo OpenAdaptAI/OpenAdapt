@@ -105,6 +105,7 @@ def record(browser: Any, work: Path) -> tuple[Any, Path]:
         settle_interval_s=0.05,
         settle_stable_frames=2,
         settle_timeout_s=3.0,
+        encryption_key=None,
     )
     row = _row_box(session, ADA)
     banner = session.element_box("banner")

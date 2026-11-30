@@ -109,7 +109,9 @@ def _command(root: Path, command: str) -> dict:
     temporary = root / "approval-command.tmp"
     temporary.write_text(command)
     temporary.replace(root / "approval-command")
-    deadline = time.monotonic() + 15
+    # A cold Windows PowerShell WinForms start on a hosted runner can take
+    # longer than 15 s before its timer answers the first command.
+    deadline = time.monotonic() + 60
     while not ack.is_file():
         assert time.monotonic() < deadline, "synthetic approval fixture timed out"
         time.sleep(0.05)
@@ -297,15 +299,25 @@ def test_native_approval_completeness_refuses_a_provider_prefix(tmp_path, monkey
                     int((rect.left + rect.right) / 2),
                     int((rect.top + rect.bottom) / 2),
                 )
+            # Each phase is its own run with exactly one verified window: the
+            # "long" phase relaunches the app in a new window, and captures
+            # from an earlier window would make the approval window ambiguous,
+            # so the approval read would refuse before reaching the agent.
+            backend.clear_verified_windows()
             assert backend.record_verified_window("probe", *point)
+            projections_before = sum(
+                1 for e in evidence["transport"] if e["path"] == "/window/form-fields"
+            )
             fields = backend.approval_form_fields("save")
+            # This phase must have sent its own form-fields request, so the
+            # refusal or projection below is this phase's, never a stale one.
+            phase_projections = [
+                e for e in evidence["transport"] if e["path"] == "/window/form-fields"
+            ]
+            assert len(phase_projections) == projections_before + 1
             # Already retained response only: never run another source getter
             # to identify a refused control/channel after this request.
-            projection_response = next(
-                entry["response"]
-                for entry in reversed(evidence["transport"])
-                if entry["path"] == "/window/form-fields"
-            )
+            projection_response = phase_projections[-1]["response"]
             phase = {
                 "name": name,
                 "managed_before": managed,
@@ -330,6 +342,8 @@ def test_native_approval_completeness_refuses_a_provider_prefix(tmp_path, monkey
                     and observed.reason == "provider_native_value_disagreement"
                 )
                 assert phase["uia_utf16_units"] == 4096 and fields is None
+                # The agent itself refused the 4096-unit provider prefix.
+                assert projection_response.get("refusal")
             else:
                 assert observed.complete and observed.value == expected
                 assert observed.proof is not None and valid_value_proof(

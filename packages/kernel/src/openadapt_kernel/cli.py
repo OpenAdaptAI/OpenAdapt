@@ -28,7 +28,7 @@ from openadapt_kernel.extension_bridge import (
     induce_pack_from_extension_recordings,
     parse_extension_evidence_jsonl,
 )
-from openadapt_kernel.mcp_server import serve_stdio
+from openadapt_kernel.mcp_server import DEFAULT_OUTPUT_ROOT, McpServerConfig, serve_stdio
 from openadapt_kernel.prepare import (
     PrepareCard,
     PrepareResumeResponse,
@@ -36,6 +36,7 @@ from openadapt_kernel.prepare import (
     UnresolvedSlot,
     resume_from_prepare_card,
 )
+from openadapt_kernel.registry import portal_pack_from_dict, publish_signed_pack
 from openadapt_kernel.runner import format_run_result_json, run_portal_pack
 from openadapt_kernel.stateful_twin import synthesize_twin_with_coding_agent
 
@@ -129,6 +130,14 @@ def _cmd_verify_receipt(args: argparse.Namespace) -> int:
     return 0 if valid else 1
 
 
+def _cmd_publish_pack(args: argparse.Namespace) -> int:
+    """Sign a flat pack JSON into the registry. Holding the key is the approval."""
+    pack = portal_pack_from_dict(json.loads(Path(args.pack).read_text(encoding="utf-8")))
+    out = publish_signed_pack(pack, Path(args.priv).read_bytes(), Path(args.registry_dir))
+    print(json.dumps({"pack_id": pack.pack_id, "stage": pack.stage, "out": str(out)}))
+    return 0
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     dossier = json.loads(Path(args.dossier).read_text(encoding="utf-8"))
     result = run_portal_pack(
@@ -142,6 +151,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
         receipt_out=Path(args.receipt_out) if args.receipt_out else None,
         episode_id=args.episode_id,
         headless=not args.headed,
+        trusted_pack_public_key=(
+            Path(args.trusted_pack_pub).read_bytes() if args.trusted_pack_pub else None
+        ),
     )
     print(format_run_result_json(result))
     return 0 if result.outcome in ("READY_FOR_HUMAN_COMMIT", "VERIFIED") else 1
@@ -166,8 +178,19 @@ def _cmd_shadow_sync(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_serve_mcp(_args: argparse.Namespace) -> int:
-    serve_stdio()
+def _cmd_serve_mcp(args: argparse.Namespace) -> int:
+    if args.allow_autopilot and not args.trusted_pack_pub:
+        raise ValueError("serve-mcp --allow-autopilot requires --trusted-pack-pub")
+    serve_stdio(
+        config=McpServerConfig(
+            allow_autopilot=bool(args.allow_autopilot),
+            trusted_pack_public_key_path=(
+                Path(args.trusted_pack_pub) if args.trusted_pack_pub else None
+            ),
+            private_key_path=Path(args.priv) if args.priv else None,
+            output_root=Path(args.output_root),
+        )
+    )
     return 0
 
 
@@ -402,6 +425,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--pub", required=True)
     p_ver.set_defaults(func=_cmd_verify_receipt)
 
+    p_pub = sub.add_parser(
+        "publish-pack",
+        help="Sign a PortalPack with the pack-approval key and write it to a registry directory",
+    )
+    p_pub.add_argument("--pack", required=True)
+    p_pub.add_argument("--priv", required=True, help="Ed25519 pack-approval private key PEM")
+    p_pub.add_argument("--registry-dir", required=True)
+    p_pub.set_defaults(func=_cmd_publish_pack)
+
     p_run = sub.add_parser("run", help="Run a PortalPack in draft or verified autopilot mode")
     p_run.add_argument("--pack", required=True)
     p_run.add_argument("--dossier", required=True)
@@ -413,6 +445,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--receipt-out")
     p_run.add_argument("--episode-id", default=None)
     p_run.add_argument("--headed", action="store_true")
+    p_run.add_argument(
+        "--trusted-pack-pub",
+        help=(
+            "Ed25519 public key PEM that must have signed the pack. Required for "
+            "--mode autopilot; the signed stage must be VERIFIED_AUTOPILOT."
+        ),
+    )
     p_run.set_defaults(func=_cmd_run)
 
     p_sync = sub.add_parser("shadow-sync", help="Scan a directory of Chrome Co-Pilot recordings and induce a PortalPack")
@@ -422,6 +461,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.set_defaults(func=_cmd_shadow_sync)
 
     p_mcp = sub.add_parser("serve-mcp", help="Run the zero-dependency stdio JSON-RPC 2.0 MCP server")
+    p_mcp.add_argument(
+        "--allow-autopilot",
+        action="store_true",
+        help="Let tool calls request autopilot (still needs a pack signed by --trusted-pack-pub)",
+    )
+    p_mcp.add_argument("--trusted-pack-pub", help="Ed25519 public key PEM that signs autopilot packs")
+    p_mcp.add_argument("--priv", help="Ed25519 private key PEM used to sign run receipts")
+    p_mcp.add_argument(
+        "--output-root",
+        default=str(DEFAULT_OUTPUT_ROOT),
+        help="Directory every tool-written file must resolve under",
+    )
     p_mcp.set_defaults(func=_cmd_serve_mcp)
 
     p_twin = sub.add_parser("twin-synthesize", help="Synthesize a Zero-PHI StatefulTwinApp via a coding agent CLI")

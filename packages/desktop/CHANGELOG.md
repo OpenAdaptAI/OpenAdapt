@@ -1,6 +1,35 @@
 # CHANGELOG
 
 
+## v0.35.4 (2026-11-30)
+
+### Bug Fixes
+
+- **desktop**: send engine events only to clients that sent the session token
+
+
+
+## v0.35.3 (2026-11-30)
+
+### Bug Fixes
+
+- **desktop**: remove the PHI mode switch from Settings; it was saved but never read, so it changed nothing
+
+
+
+## v0.35.1 (2026-11-29)
+
+### Features
+
+- **flow**: support general on-screen read-back and graded VERIFIED floors
+
+### Bug Fixes
+
+- **desktop**: ask before a connect link pairs this computer
+- **desktop**: show the workspace and switch only on the person's say-so
+
+
+
 ## v0.35.0 (2026-11-24)
 
 ### Features

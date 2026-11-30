@@ -2,7 +2,8 @@
 
 Public API (see DESIGN.md "Vision API"):
 
-- :class:`Match`, :func:`find_template`, :func:`find_structural_template`
+- :class:`Match`, :func:`find_template`, :func:`find_structural_template`,
+  :func:`find_template_across_theme`
 - :class:`OcrLine`, :func:`ocr`, :func:`find_text`,
   :func:`find_text_candidates`, :func:`normalize_text`,
   :func:`text_present`, :func:`exact_text_count`, :func:`upscale_png`
@@ -36,6 +37,7 @@ from openadapt_flow.vision.ocr import (
     text_present,
     upscale_png,
 )
+from openadapt_flow.vision.polarity_match import find_template_across_theme
 from openadapt_flow.vision.settle import (
     SettleResult,
     SettleSeed,
@@ -180,6 +182,7 @@ __all__ = [
     "SettleResult",
     "find_structural_template",
     "find_template",
+    "find_template_across_theme",
     "find_text",
     "find_text_candidates",
     "normalize_text",

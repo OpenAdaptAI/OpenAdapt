@@ -11,11 +11,12 @@ import hashlib
 import time
 from dataclasses import asdict, dataclass
 from enum import Enum
-from typing import Any, Callable, Protocol
+from typing import Any, Callable, Protocol, TypeVar
 
 MAX_UTF16_UNITS = 65536
 PROOF_SCHEMA = "openadapt.native-value-completeness/v3"
 IS_PASSWORD_PROPERTY = 30019
+VALUE_PATTERN_ID = 10002
 # Win32 EDIT password evidence: the ES_PASSWORD style and EM_GETPASSWORDCHAR.
 ES_PASSWORD = 0x0020
 EM_GETPASSWORDCHAR = 0x00D2
@@ -477,11 +478,23 @@ def observe_complete_value(
         ):
             raise ValueUnavailable("native_owner_disagreement")
 
-        def guard() -> None:
+        def guard(*, scope: bool = False) -> None:
+            """Recheck the bound control before the next provider access.
+
+            Every call rechecks the deadline, the UIA HWND/PID/RuntimeId, the
+            native owner and (last) the sensitive status. ``scope=True`` also
+            re-reads the caller's bound target scope (``identity``), which for
+            editable input means a strict census and a hit test: that runs
+            before and after each whole source read and at the end, not
+            between the property getters of one read. Running it around every
+            getter made one value read cost dozens of ElementFromPoint calls,
+            slow enough to time out and, on hosted Windows, enough to hit an
+            access violation inside UI Automation.
+            """
             if clock() >= deadline:
                 raise ValueUnavailable("value_observation_deadline")
             if (
-                identity() != binding
+                (scope and identity() != binding)
                 or _identity(control) != bound
                 or reader.owner(bound[0]) != owner
             ):
@@ -496,6 +509,7 @@ def observe_complete_value(
             require_non_sensitive_value(control)
 
         def uia() -> str:
+            # The previous source read ended with a scope check.
             guard()
             method = control.GetValuePattern
             guard()
@@ -513,13 +527,15 @@ def observe_complete_value(
                 raise ValueUnavailable("value_exceeds_limit")
             if getattr(pattern, "IsReadOnly", None) is not read_only:
                 raise ValueUnavailable("value_readability_changed")
-            guard()
+            guard(scope=True)
             return value
 
         def native() -> NativeRead:
+            # The binding read above, or the previous source read, ended with
+            # a scope check: each source read is bracketed by two.
             guard()
             result = reader.read(owner, guard=guard)
-            guard()
+            guard(scope=True)
             units = len(utf16_bytes(result.value)) // 2
             if not 0 <= result.extent <= MAX_UTF16_UNITS:
                 raise ValueUnavailable("value_exceeds_limit")
@@ -537,7 +553,7 @@ def observe_complete_value(
         first = uia()
         after = native()
         second = uia()
-        guard()
+        guard(scope=True)
         if before != after or first != second:
             raise ValueUnavailable("value_observation_changed")
         if utf16_bytes(first) != utf16_bytes(before.value):
@@ -557,6 +573,230 @@ def observe_complete_value(
     except Exception:
         # COM/ctypes/provider errors never expose a partial value or a Name.
         return CompleteValue(False, None, "value_observation_unavailable", None)
+
+
+@dataclass(frozen=True)
+class UnverifiedValue:
+    """A windowless, read-only control's UIA value, read twice. Never complete.
+
+    A control drawn by its parent (a DataGridView cell or column header, a
+    title bar) has no window of its own, so there is no second source to
+    read it from: no ``WM_GETTEXT`` and no :class:`ValueProof`. This class
+    carries what UI Automation says, read twice under the same identity
+    guard and equal byte for byte. It is evidence that the provider's value
+    did not change, never that the value is complete: a provider that
+    truncates could hide a suffix that changes while both reads still agree.
+    Only the approval form-state digest may use it, never masked, so OCR
+    still reads the control's pixels. It is not read-back evidence, an edit
+    baseline, or anything that yields VERIFIED, and it has no proof to pass
+    :func:`valid_value_proof`.
+    """
+
+    value: str | None
+    reason: str | None
+
+    @property
+    def complete(self) -> bool:
+        """Always False: there is no independent second source."""
+        return False
+
+    @property
+    def proof(self) -> None:
+        """Always None: no :class:`ValueProof` exists for this read."""
+        return None
+
+
+_NO_ELEMENT = object()
+
+
+_T = TypeVar("_T")
+
+
+class _NotChecked:
+    """What a provider read that raised hands back: nothing was read."""
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "NOT_CHECKED"
+
+
+#: A probe that raised. It is never a value; every caller maps it to its own
+#: refusal (None, not windowless, a fixed reason).
+NOT_CHECKED = _NotChecked()
+
+
+def probe(read: Callable[[], _T]) -> _T | _NotChecked:
+    """Run one accessibility-provider read; any ``Exception`` is NOT_CHECKED.
+
+    The agent runs from copied stdlib files, so it cannot import
+    ``openadapt_flow.verdict.observe``; this is the same rule. A failure
+    never becomes a default value here, and no exception text crosses it.
+    """
+    try:
+        return read()
+    except Exception:  # noqa: BLE001 - every provider failure is NOT_CHECKED
+        return NOT_CHECKED
+
+
+def has_no_native_window(control: Any) -> bool:
+    """True only when UI Automation answers that the control has no window.
+
+    Read from the raw element: uiautomation's ``NativeWindowHandle``
+    property also answers 0 when the read itself fails, and a failed read
+    must never make a windowed control look windowless. A COM null (None)
+    or 0 is no window; an error or any other answer is not.
+    """
+
+    def read() -> bool:
+        element: Any = getattr(control, "Element", _NO_ELEMENT)
+        if element is _NO_ELEMENT:
+            # Not a uiautomation Control (an in-process provider or a test
+            # double): only an exact integer 0 counts.
+            raw = control.NativeWindowHandle
+            return type(raw) is int and raw == 0
+        raw = element.CurrentNativeWindowHandle
+        return raw is None or (type(raw) is int and raw == 0)
+
+    return probe(read) is True
+
+
+def _windowless_identity(
+    control: Any, *, structural: bool
+) -> tuple[int, tuple[int, ...]]:
+    """The control's process and RuntimeId, re-read for every guard.
+
+    A RuntimeId-bound read needs a real RuntimeId (1..64 integers). A
+    structural read is for a control whose provider gives an empty RuntimeId
+    (WinForms DataGridView cells and headers); it must stay exactly empty, so
+    a control that has a RuntimeId never falls back to the structural path.
+    """
+    pid = control.ProcessId
+    runtime = control.GetRuntimeId()
+    if (
+        not has_no_native_window(control)
+        or not _positive_int(pid)
+        or not isinstance(runtime, (tuple, list))
+        or any(type(item) is not int for item in runtime)
+        or (len(runtime) != 0 if structural else not 1 <= len(runtime) <= 64)
+    ):
+        raise ValueUnavailable("windowless_identity_unavailable")
+    return pid, tuple(runtime)
+
+
+def observe_uia_only_value(
+    control: Any,
+    *,
+    identity: Callable[[], str | None],
+    structural: bool = False,
+    allow_editable: bool = False,
+    clock: Callable[[], float] = time.monotonic,
+) -> UnverifiedValue:
+    """Read a windowless, read-only, non-password control's UIA value twice.
+
+    The control must have no native window of its own (``NativeWindowHandle``
+    exactly 0); a control with a window must prove its value through
+    :func:`observe_complete_value` instead. The sensitivity guard runs
+    first and is the last check before every provider access, exactly as for
+    a complete read, so a password or unknown status refuses. The
+    ValuePattern must say read-only before and after each read. Both reads
+    are bracketed by the caller's bound scope (``identity``), re-read before
+    and after each read, and must agree. ``structural`` is for a control with
+    an empty RuntimeId: the caller's scope is then its structural path, and
+    the RuntimeId must stay empty. ``allow_editable`` (only for a grid or
+    list cell, a header or a title bar; the caller decides that scope) also
+    accepts a ValuePattern that says editable, as long as the flag is the
+    same at every check; it adds a value to the digest and never makes one
+    complete. Anything else returns ``value=None`` with a fixed reason; no
+    provider text or exception crosses this boundary.
+    """
+    result = probe(
+        lambda: _read_uia_only_value(
+            control,
+            identity=identity,
+            structural=structural,
+            allow_editable=allow_editable,
+            clock=clock,
+        )
+    )
+    if isinstance(result, UnverifiedValue):
+        return result
+    # COM/ctypes/provider errors never expose a partial value or a Name.
+    return UnverifiedValue(None, "value_observation_unavailable")
+
+
+def _read_uia_only_value(
+    control: Any,
+    *,
+    identity: Callable[[], str | None],
+    structural: bool,
+    allow_editable: bool,
+    clock: Callable[[], float],
+) -> UnverifiedValue:
+    """:func:`observe_uia_only_value` without its provider-error boundary."""
+    try:
+        require_non_sensitive_value(control)
+        deadline = clock() + 5.0
+        binding = identity()
+        if not isinstance(binding, str) or not 1 <= len(binding) <= 256:
+            raise ValueUnavailable("bound_identity_unavailable")
+        bound = _windowless_identity(control, structural=structural)
+
+        def guard(*, scope: bool = False) -> None:
+            if clock() >= deadline:
+                raise ValueUnavailable("value_observation_deadline")
+            if (scope and identity() != binding) or _windowless_identity(
+                control, structural=structural
+            ) != bound:
+                raise ValueUnavailable("value_identity_changed")
+            # This MUST be last, as in observe_complete_value.
+            require_non_sensitive_value(control)
+
+        def uia() -> str:
+            # The bound scope is re-read before and after each value read.
+            guard(scope=True)
+            # uiautomation gives only some control classes GetValuePattern
+            # (not HeaderControl or TitleBarControl); every control has the
+            # generic GetPattern, which answers None when unsupported.
+            method = getattr(control, "GetValuePattern", None)
+            guard()
+            if callable(method):
+                pattern = method()
+            else:
+                pattern = control.GetPattern(VALUE_PATTERN_ID)
+            guard()
+            if pattern is None:
+                raise ValueUnavailable("value_pattern_unavailable")
+            read_only = getattr(pattern, "IsReadOnly", None)
+            guard()
+            if type(read_only) is not bool:
+                raise ValueUnavailable("read_only_or_read_only_status_unavailable")
+            if not read_only and not allow_editable:
+                raise ValueUnavailable("value_not_read_only")
+            if readability and readability[0] is not read_only:
+                # The flag flipped between the two reads.
+                raise ValueUnavailable("value_readability_changed")
+            readability.append(read_only)
+            value = getattr(pattern, "Value", None)
+            guard()
+            if not isinstance(value, str):
+                raise ValueUnavailable("value_pattern_unavailable")
+            if len(utf16_bytes(value)) // 2 > MAX_UTF16_UNITS:
+                raise ValueUnavailable("value_exceeds_limit")
+            if getattr(pattern, "IsReadOnly", None) is not read_only:
+                raise ValueUnavailable("value_readability_changed")
+            guard(scope=True)
+            return value
+
+        readability: list[bool] = []
+        first = uia()
+        second = uia()
+        guard(scope=True)
+        if utf16_bytes(first) != utf16_bytes(second):
+            raise ValueUnavailable("value_observation_changed")
+        return UnverifiedValue(first, None)
+    except ValueUnavailable as exc:
+        return UnverifiedValue(None, str(exc))
 
 
 def valid_value_proof(value: str, proof: object) -> bool:

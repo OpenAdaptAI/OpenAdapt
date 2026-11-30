@@ -8,6 +8,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List
 
+from _signed_packs import sign_pack_file
+
 from openadapt_kernel.cli import main
 
 
@@ -20,7 +22,7 @@ def _start_portal_server(drop_writes: bool = False) -> tuple[ThreadingHTTPServer
 
         def do_GET(self) -> None:
             rows = "".join(
-                f"<li>REF={r['ref']} POLICY={r['policy_number']} ZIP={r['postal_code']}</li>"
+                f"<li>REF={r['ref']}; POLICY={r['policy_number']}; POSTAL_CODE={r['postal_code']}</li>"
                 for r in saved_records
             )
             html = f"""<!doctype html>
@@ -80,17 +82,17 @@ def _start_portal_server(drop_writes: bool = False) -> tuple[ThreadingHTTPServer
     return server, f"http://127.0.0.1:{port}/", saved_records
 
 
-def test_cli_run_draft_autopilot_and_dropped_write_refusal(tmp_path: Path) -> None:
-    pack_path = tmp_path / "pack.json"
+def _write_signed_pack(pack_path: Path, origin: str) -> bytes:
+    """Write a VERIFIED_AUTOPILOT pack signed for ``origin``; return its public key."""
     pack_path.write_text(
         json.dumps(
             {
                 "pack_id": "carrier-quote-v1",
-                "portal_origin": "http://127.0.0.1",
+                "portal_origin": origin,
                 "variable_fields": ["policy_number", "postal_code"],
                 "static_defaults": {"state_code": "OK"},
                 "provenance_map": {"policy_number": "src_policy", "postal_code": "src_zip"},
-                "readback_url_pattern": "http://127.0.0.1/",
+                "readback_url_pattern": origin,
                 "stage": "VERIFIED_AUTOPILOT",
                 "shadow_passes": 10,
                 "edge_branches": {},
@@ -98,15 +100,23 @@ def test_cli_run_draft_autopilot_and_dropped_write_refusal(tmp_path: Path) -> No
         ),
         encoding="utf-8",
     )
+    return sign_pack_file(pack_path)
+
+
+def test_cli_run_draft_autopilot_and_dropped_write_refusal(tmp_path: Path) -> None:
     dossier_path = tmp_path / "dossier.json"
     dossier_path.write_text(json.dumps({"src_policy": "POL-777", "src_zip": "74103"}), encoding="utf-8")
 
     priv_path = tmp_path / "priv.pem"
     pub_path = tmp_path / "pub.pem"
     assert main(["keygen", "--priv", str(priv_path), "--pub", str(pub_path)]) == 0
+    pack_pub_path = tmp_path / "pack_pub.pem"
 
     # 1. Healthy server: Draft-to-Commit stages form without POST, Autopilot commits + verifies + signs
     srv_ok, url_ok, records_ok = _start_portal_server(drop_writes=False)
+    # The signature binds autopilot to one origin, so each server gets its own pack.
+    pack_path = tmp_path / "pack.json"
+    pack_pub_path.write_bytes(_write_signed_pack(pack_path, url_ok))
     try:
         rc_draft = main(["run", "--pack", str(pack_path), "--dossier", str(dossier_path), "--mode", "draft", "--url", url_ok])
         assert rc_draft == 0
@@ -122,6 +132,8 @@ def test_cli_run_draft_autopilot_and_dropped_write_refusal(tmp_path: Path) -> No
                 str(dossier_path),
                 "--mode",
                 "autopilot",
+                "--trusted-pack-pub",
+                str(pack_pub_path),
                 "--url",
                 url_ok,
                 "--commit-selector",
@@ -144,6 +156,7 @@ def test_cli_run_draft_autopilot_and_dropped_write_refusal(tmp_path: Path) -> No
     # 2. Dropped-write server (shows 'Saved successfully!' banner while dropping DB write):
     # Fresh reload refutes persistence -> MUST return exit 1 (ESCALATED) and sign non-VERIFIED receipt.
     srv_bad, url_bad, records_bad = _start_portal_server(drop_writes=True)
+    pack_pub_path.write_bytes(_write_signed_pack(pack_path, url_bad))
     try:
         bad_receipt = tmp_path / "bad_receipt.json"
         rc_bad = main(
@@ -155,6 +168,8 @@ def test_cli_run_draft_autopilot_and_dropped_write_refusal(tmp_path: Path) -> No
                 str(dossier_path),
                 "--mode",
                 "autopilot",
+                "--trusted-pack-pub",
+                str(pack_pub_path),
                 "--url",
                 url_bad,
                 "--commit-selector",

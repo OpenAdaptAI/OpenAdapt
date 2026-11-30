@@ -102,6 +102,12 @@ export const CMD = {
   LOGOUT: "logout",
   GET_AUTH_STATUS: "get_auth_status",
   CLAIM_RUNNER_URI: "claim_runner_uri",
+  // An openadapt://connect link only stages a request; Allow redeems it.
+  PAIRING_STATUS: "pairing_status",
+  PAIRING_ALLOW: "pairing_allow",
+  PAIRING_SWITCH: "pairing_switch",
+  PAIRING_KEEP: "pairing_keep",
+  PAIRING_DENY: "pairing_deny",
   AUTHORING_ALLOW: "authoring_allow",
   AUTHORING_DENY: "authoring_deny",
   AUTHORING_STATUS: "authoring_status",
@@ -115,7 +121,7 @@ export const CMD = {
   CHROME_PROFILE_CLOSE: "chrome_profile_close",
   CHROME_PROFILE_REVOKE: "chrome_profile_revoke",
   AUTHORING_PIN_TARGET: "authoring_pin_target",
-  // config / settings (lane, phi_mode, hosted host)
+  // config / settings (lane, hosted host)
   GET_CONFIG: "get_config",
   SET_CONFIG: "set_config",
   // Usage-stats consent and the update check (openadapt_desktop/privacy_settings.py).
