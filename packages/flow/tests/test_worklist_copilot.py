@@ -961,12 +961,105 @@ def test_pixel_observer_commits_on_new_confirmation_in_changed_region() -> None:
         "Record Signed",
         "Record signed - Confirmation #A100",
         "Order submitted",
-        "Note committed 11/29 14:02",
     ):
         obs = _pixel_probe(text, draft_png=None, draft_ocr=(title,))
         assert obs.state is CommitObserverState.COMMITTED, text
         assert obs.confirmation_signal == "pixel_ocr_confirmation"
         assert obs.evidence_digest
+
+
+@pytest.mark.parametrize(
+    "ocr_text",
+    [
+        # History rows with no keyword from the history list (Grok, #2778).
+        "Signed by Dr B on 11/02",
+        "Recently signed by Dr B",
+        "Yesterday's note signed",
+        "Note signed 11/02",
+        # The same row as the local OCR engine read it, with "Yesterday" split.
+        "Yeste rday's note signed",
+        # Other history shapes: a time, a weekday, a month, "ago", a year.
+        "Note committed 11/29 14:02",
+        "Signed Mon",
+        "Order submitted Nov 2",
+        "Signed 2 days ago",
+        "Record signed 2025",
+        # A signer named after the phrase.
+        "Record signed by Dr A",
+    ],
+)
+def test_pixel_observer_refuses_history_shaped_lines(ocr_text: str) -> None:
+    """A dated, relative-day or "by <name>" line in the region waits."""
+    obs = _pixel_probe(ocr_text, draft_png=None)
+    assert obs.state is CommitObserverState.WAITING
+    assert not obs.evidence_digest
+
+
+@pytest.mark.parametrize(
+    "ocr_text",
+    [
+        "Record signed\uff1f",  # fullwidth question mark
+        "Record signed\ufe56",  # small question mark
+        "Record signed\u2e2e",  # reversed question mark
+        "\u00bfRecord signed",  # inverted question mark
+        "Record signed\u037e",  # Greek question mark
+        "Record signed\u2047",  # double question mark
+    ],
+)
+def test_pixel_observer_treats_unicode_question_marks_as_questions(
+    ocr_text: str,
+) -> None:
+    """Question-mark variants OCR may return count as a question."""
+    obs = _pixel_probe(ocr_text, draft_png=None)
+    assert obs.state is CommitObserverState.WAITING
+
+
+def _render_list_frame(rows: Sequence[str], *, first_row: int) -> bytes:
+    """A chart list with zebra-striped rows, scrolled to ``first_row``."""
+    img = Image.new("RGB", (640, 400), color=(240, 244, 248))
+    draw = ImageDraw.Draw(img)
+    font = ImageFont.load_default()
+    draw.rectangle((0, 0, 640, 36), fill=(30, 58, 108))
+    draw.text((16, 12), "Encounter history", fill=(255, 255, 255), font=font)
+    for slot, idx in enumerate(range(first_row, first_row + 10)):
+        top = 56 + slot * 30
+        fill = (255, 255, 255) if idx % 2 == 0 else (226, 232, 240)
+        draw.rectangle((32, top, 608, top + 29), fill=fill)
+        if idx < len(rows):
+            draw.text((48, top + 10), rows[idx], fill=(15, 23, 42), font=font)
+    return _encode_png(img)
+
+
+def test_pixel_observer_refuses_a_scrolled_list() -> None:
+    """A scroll that brings an older signed row into view is not a commit."""
+    rows = [f"Note {n} draft" for n in range(10)] + ["Older note signed"]
+    draft = _render_list_frame(rows, first_row=0)
+    scrolled = _render_list_frame(rows, first_row=1)
+
+    def ocr_fn(png: bytes) -> list[OcrWord]:
+        if png != scrolled:
+            return []
+        # The newly visible row, in the last slot of the list.
+        return [OcrWord(text="Note signed", x=48, y=336, width=80, height=12)]
+
+    observer = make_pixel_commit_observer(lambda _item: scrolled, ocr_fn=ocr_fn)
+    obs = observer(WorklistItem(item_id="px-011", draft_frame_png=draft))
+    assert obs.state is CommitObserverState.WAITING
+
+
+def test_pixel_observer_refuses_list_shaped_regions() -> None:
+    """Three or more text lines in a small changed region read as a list."""
+    rows = (
+        OcrWord(text="Note A", x=160, y=150, width=60, height=12),
+        OcrWord(text="Note B", x=160, y=230, width=60, height=12),
+    )
+    listed = _pixel_probe("Note signed", draft_png=None, extra_words=rows)
+    assert listed.state is CommitObserverState.WAITING
+
+    # A confirmation with one detail line is two lines and still commits.
+    detail = OcrWord(text="Confirmation #A100", x=160, y=214, width=140, height=18)
+    banner = _pixel_probe("Record Signed", draft_png=None, extra_words=(detail,))
+    assert banner.state is CommitObserverState.COMMITTED
 
 
 def test_pixel_observer_skip_needs_the_same_evidence() -> None:

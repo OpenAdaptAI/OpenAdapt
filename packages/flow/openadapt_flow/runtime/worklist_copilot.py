@@ -62,6 +62,7 @@ import json
 import os
 import re
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -281,6 +282,100 @@ _CONTROL_LABEL_WORDS = frozenset(
 )
 # Slack, in pixels, when deciding that an OCR box lies inside the changed region.
 _REGION_TOLERANCE_PX = 4
+
+# Structural history checks. A keyword list cannot name every way a list row
+# says "signed earlier", so the observer also waits on shapes that a fresh
+# confirmation banner, toast or dialog does not have:
+#
+# - A changed region larger than this fraction of the frame is a scroll, a
+#   page redraw or a new view, not a confirmation appearing. A toast or banner
+#   on a desktop frame covers a few percent of it, a small modal under 15%;
+#   30% leaves room for a banner on a small 640x400 remote frame (about 20%)
+#   and still refuses a scrolled list or chart panel.
+# - A region with more than this many text lines is list-shaped (rows that
+#   scrolled into view). A confirmation reads as one line, or a title and one
+#   detail line.
+# - A region that carries a date or time, a month or weekday, a relative-day
+#   word, or "by <name>" reads like a history row ("Signed by Dr B on 11/02",
+#   "Note signed 11/02", "Yesterday's note signed"), so it waits too. A real
+#   confirmation that happens to show a signer or a timestamp waits as well;
+#   the runner reports that as UNKNOWN_TIMEOUT, never as a commit.
+_MAX_REGION_FRAME_FRACTION = 0.30
+_MAX_REGION_TEXT_LINES = 2
+_DATE_TIME_RE = re.compile(
+    r"\d{1,4}\s*[/.\-]\s*\d{1,2}(?:\s*[/.\-]\s*\d{1,4})?"  # 11/02, 2026-11-02
+    r"|\d{1,2}\s*:\s*\d{2}"  # 14:02
+    r"|\b\d{1,2}\s*(?:am|pm)\b"  # 2pm
+    r"|\b(?:19|20)\d{2}\b"  # 2026
+)
+_DATE_WORDS = frozenset(
+    {
+        "today",
+        "yesterday",
+        "tomorrow",
+        "tonight",
+        "recently",
+        "recent",
+        "ago",
+        "earlier",
+        "yesterdays",
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+        "mon",
+        "tue",
+        "tues",
+        "wed",
+        "thu",
+        "thur",
+        "thurs",
+        "fri",
+        "sat",
+        "sun",
+        "january",
+        "february",
+        "march",
+        "april",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+        "jan",
+        "feb",
+        "mar",
+        "apr",
+        "jun",
+        "jul",
+        "aug",
+        "sep",
+        "sept",
+        "oct",
+        "nov",
+        "dec",
+    }
+)
+# OCR splits long words ("Yeste rday's"), so these are also looked for in the
+# region text with the spaces removed. Short words ("mon", "ago", "prior") are
+# left out: inside other words ("common", "Chicago", "priority") they would
+# refuse ordinary confirmations.
+_SPLIT_SAFE_HISTORY_WORDS = tuple(
+    sorted(
+        w for w in _DATE_WORDS | _HISTORY_CONTEXT_WORDS if len(w) >= 6 and w != "recent"
+    )
+)
+# Characters OCR may return for a question mark. Some fold to "?" under NFKC
+# ("？", "﹖"); others do not ("⸮", "¿", the Greek question mark), so map all.
+_QUESTION_MARKS = frozenset(
+    "?\uff1f\ufe56\ufe16\u2e2e\u00bf\u037e\u061f\u055e"
+    "\u1367\u2047\u2048\u2049\u203d\u2753\u2754\u2370"
+)
 
 
 class CommitActionRefusedError(RuntimeError):
@@ -1109,14 +1204,64 @@ def _box_inside(box: Region, region: Region, tolerance: int) -> bool:
     )
 
 
+def _normalize_ocr_text(text: str) -> str:
+    """Map every question-mark variant to "?", then fold the text to NFKC."""
+    marked = "".join("?" if ch in _QUESTION_MARKS else ch for ch in text)
+    return unicodedata.normalize("NFKC", marked)
+
+
+def _count_text_lines(boxes: Sequence[Region]) -> int:
+    """Count text lines by grouping boxes whose vertical centers line up."""
+    centers: list[tuple[float, float]] = []
+    for _x, y, _w, h in sorted(boxes, key=lambda b: b[1] + b[3] / 2):
+        center = y + h / 2
+        if centers and abs(center - centers[-1][0]) <= max(h, centers[-1][1]) / 2:
+            continue
+        centers.append((center, float(h)))
+    return len(centers)
+
+
 def _region_reads_as_pending(region_text: str, region_tokens: Sequence[str]) -> bool:
-    """True when the changed region reads as a prompt, a hint or history."""
+    """True when the changed region reads as a prompt, a hint or history.
+
+    ``region_text`` must already be normalized with :func:`_normalize_ocr_text`.
+    """
     if "?" in region_text:
         return True
     words = set(region_tokens)
-    if words & (_PENDING_CONTEXT_WORDS | _HISTORY_CONTEXT_WORDS | _CONTROL_LABEL_WORDS):
+    if words & (
+        _PENDING_CONTEXT_WORDS
+        | _HISTORY_CONTEXT_WORDS
+        | _CONTROL_LABEL_WORDS
+        | _DATE_WORDS
+    ):
         return True
-    return any(_contains_phrase(region_tokens, p) for p in _PENDING_CONTEXT_PHRASES)
+    if any(_contains_phrase(region_tokens, p) for p in _PENDING_CONTEXT_PHRASES):
+        return True
+    if _DATE_TIME_RE.search(region_text.casefold()):
+        return True
+    squashed = "".join(region_tokens)
+    if any(word in squashed for word in _SPLIT_SAFE_HISTORY_WORDS):
+        return True
+    # "by <name>": a signer named next to the phrase is how history rows read.
+    return any(
+        tok == "by" and idx + 1 < len(region_tokens)
+        for idx, tok in enumerate(region_tokens)
+    )
+
+
+def _region_is_too_large(png_bytes: bytes, region: Region) -> bool:
+    """True when ``region`` covers more of the frame than a confirmation would."""
+    import io
+
+    from PIL import Image
+
+    with Image.open(io.BytesIO(png_bytes)) as img:
+        frame_w, frame_h = img.size
+    frame_area = frame_w * frame_h
+    if frame_area <= 0:
+        return True
+    return region[2] * region[3] > _MAX_REGION_FRAME_FRACTION * frame_area
 
 
 def make_pixel_commit_observer(
@@ -1144,13 +1289,20 @@ def make_pixel_commit_observer(
 
     It reports ``COMMITTED`` only when all of these hold:
 
-    - the frame changed and the changed region is at least ``min_area_px``;
+    - the frame changed, and the changed region is at least ``min_area_px``
+      but no more than 30% of the frame (a larger change is a scroll or a
+      redraw);
     - no draft-state phrase ("Unsigned", "Not submitted", "Unsaved changes",
       ...) appears anywhere on the current frame;
     - the changed region has no question mark, no modal, future or
       conditional wording ("should", "will", "to be", "are you sure", "once",
       ...), no history wording ("previous", "prior", "last", ...) and no
-      control label ("Confirm", "Cancel", "OK", "Sign", ...);
+      control label ("Confirm", "Cancel", "OK", "Sign", ...). Question-mark
+      variants such as the fullwidth "？" count as question marks;
+    - the changed region reads like a fresh confirmation, not a history row:
+      at most two text lines, and no date, time, month, weekday,
+      relative-day word ("yesterday", "recently", "ago", ...) or
+      "by <name>";
     - a confirmation phrase appears in the changed region as whole words, with
       no negation in the two words before it and not followed by "draft";
     - that phrase is absent from the draft frame's OCR, so text that was
@@ -1196,7 +1348,8 @@ def make_pixel_commit_observer(
         ]
 
     def _tokens(entries: Sequence[tuple[str, Region]]) -> list[str]:
-        return _WORD_RE.findall(" ".join(text for text, _ in entries).casefold())
+        text = _normalize_ocr_text(" ".join(t for t, _ in entries))
+        return _WORD_RE.findall(text.casefold())
 
     def _new_phrase(
         phrases: Sequence[Sequence[str]],
@@ -1229,7 +1382,7 @@ def make_pixel_commit_observer(
             current_png,
             min_area_px=min_area_px,
         )
-        if popup_box is None:
+        if popup_box is None or _region_is_too_large(current_png, popup_box):
             return waiting
 
         frame_tokens = _tokens(_run_ocr(current_png))
@@ -1237,9 +1390,12 @@ def make_pixel_commit_observer(
             return waiting
 
         region_entries = _run_ocr(current_png, popup_box)
-        region_text = " ".join(text for text, _ in region_entries)
+        region_text = _normalize_ocr_text(" ".join(t for t, _ in region_entries))
         region_tokens = _tokens(region_entries)
         if not region_tokens or _region_reads_as_pending(region_text, region_tokens):
+            return waiting
+        region_lines = _count_text_lines([box for _, box in region_entries])
+        if region_lines > _MAX_REGION_TEXT_LINES:
             return waiting
         draft_frame_tokens = _tokens(_run_ocr(item.draft_frame_png))
 
