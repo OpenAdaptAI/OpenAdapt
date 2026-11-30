@@ -115,9 +115,14 @@ access covers web pages only (`http` and `https`), not local files or other
 schemes. Outside an active user-initiated recording or co-pilot run, the
 extension performs no background page scanning, popup tracking, or network
 capture. During a run or recording, host access is used only on the run's or
-recording's tab and the sign-in popups it opens: to render field highlights,
-detect sign-in/MFA walls, and relay locally redacted workflow evidence to the
-local desktop runtime. Other tabs are never captured. The content script runs
+recording's tab and the tabs and popups opened from it, such as a sign-in
+window: to detect sign-in/MFA walls and relay locally redacted workflow
+evidence to the local desktop runtime. Capture stops on these tabs when the
+run or recording ends or its tab closes. Field highlights appear only on the
+run's tab and the tabs and popups opened from it; when a run ends, its final
+highlights stay on the tab it ran on until that tab closes or another run
+starts. Other tabs are never captured and never receive highlights. The
+content script runs
 in every frame of a page because many EHRs and portals put their forms inside
 iframes.
 

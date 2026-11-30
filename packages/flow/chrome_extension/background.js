@@ -25,6 +25,10 @@ let copilotHaltCount = 0;
 let lastCopilotHighlights = [];
 let copilotRunActive = false;
 let activeRunTabId = null;
+// The tab the latest run used. After the run ends, its final highlights (for
+// example the green "filled" badges) stay on this tab until another run starts
+// or the tab closes; no other tab receives them.
+let lastRunTabId = null;
 // The tab a side-panel recording started on. A recording captures only this
 // tab, the active run tab and the popups they open: webmail or banking opened
 // in another tab mid-recording must never reach extension_evidence.jsonl.
@@ -71,15 +75,30 @@ function isCaptureRoot(tabId) {
 // live capture root. When the recording stops, its tab closes, or the run
 // ends, the popups it opened lose capture at once, even if they stay open.
 function isLivePopup(tabId) {
+  return popupOpenedBy(tabId, isCaptureRoot);
+}
+
+// Whether a tracked popup's chain of openers reaches a tab that `isOwner`
+// accepts. The walk stops at the first opener that is not a tracked popup.
+function popupOpenedBy(tabId, isOwner) {
   let current = tabId;
   for (let depth = 0; depth < 16; depth += 1) {
     const entry = trackedPopups.get(current);
     if (!entry) return false;
     const parent = entry.parentTabId;
-    if (isCaptureRoot(parent)) return true;
+    if (isOwner(parent)) return true;
     current = parent;
   }
   return false;
+}
+
+// Co-Pilot highlights belong to the run: they go only to the run tab and the
+// popups it opened, never to the recording's tab or any other page. Once the
+// run ends, only the tab it ran on keeps receiving its final highlights.
+function isRunTab(tabId) {
+  if (!Number.isInteger(tabId)) return false;
+  if (!Number.isInteger(activeRunTabId)) return tabId === lastRunTabId;
+  return tabId === activeRunTabId || popupOpenedBy(tabId, (t) => t === activeRunTabId);
 }
 
 // Forget popups whose owner has ended, so they are neither captured nor
@@ -117,6 +136,7 @@ function setActiveRunTab(tabId) {
   const prevTabId = activeRunTabId;
   const nextTabId = Number.isInteger(tabId) ? tabId : null;
   activeRunTabId = nextTabId;
+  if (Number.isInteger(nextTabId)) lastRunTabId = nextTabId;
   if (prevTabId !== nextTabId) pruneOrphanedPopups();
   if (Number.isInteger(prevTabId) && prevTabId !== nextTabId) {
     try {
@@ -336,6 +356,7 @@ function clearAuthStateForTab(tabId) {
 async function handleClosedChildTab(tabId) {
   clearAuthStateForTab(tabId);
   if (activeRunTabId === tabId) activeRunTabId = null;
+  if (lastRunTabId === tabId) lastRunTabId = null;
   if (recordingTabId === tabId) recordingTabId = null;
   const entry = trackedPopups.get(tabId);
   trackedPopups.delete(tabId);
@@ -871,6 +892,9 @@ function broadcastCopilotHighlights(highlights, forceScroll) {
   return new Promise((resolve) => {
     try {
       chrome.tabs.query({}, (tabs) => {
+        // Run tabs get the highlights. Every other tab gets an empty list,
+        // which only clears captions left from an earlier run or a tab that
+        // has left the run; it carries no workflow details.
         const targets = (tabs || []).filter(isHighlightableTab);
         if (!targets.length) {
           resolve();
@@ -898,7 +922,7 @@ function broadcastCopilotHighlights(highlights, forceScroll) {
               tab.id,
               {
                 type: 'COPILOT_APPLY_HIGHLIGHTS',
-                highlights: lastCopilotHighlights,
+                highlights: isRunTab(tab.id) ? lastCopilotHighlights : [],
                 forceScroll: Boolean(forceScroll),
               },
               onOneDone
@@ -1093,7 +1117,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       lastCopilotHighlights.length > 0 &&
       sender &&
       sender.tab &&
-      Number.isInteger(sender.tab.id)
+      Number.isInteger(sender.tab.id) &&
+      isRunTab(sender.tab.id)
     ) {
       try {
         chrome.tabs.sendMessage(
@@ -1410,6 +1435,7 @@ if (typeof globalThis !== 'undefined') {
       recording = false;
       copilotRunActive = false;
       activeRunTabId = null;
+      lastRunTabId = null;
       recordingTabId = null;
       queued = [];
       pendingSaves.clear();

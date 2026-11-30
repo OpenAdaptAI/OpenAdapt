@@ -80,7 +80,13 @@ const chromeMock = {
     },
     get: (id) => Promise.resolve(tabs.find((t) => t.id === id) || null),
     update: () => Promise.resolve(),
-    sendMessage: (tabId, msg, cb) => { tabMessages.push({ tabId, type: msg.type, active: msg.active }); if (cb) cb(); },
+    sendMessage: (tabId, msg, cb) => {
+      tabMessages.push({
+        tabId, type: msg.type, active: msg.active,
+        highlights: Array.isArray(msg.highlights) ? msg.highlights.length : null,
+      });
+      if (cb) cb();
+    },
   },
   windows: {
     onRemoved: { addListener: () => {} },
@@ -120,6 +126,7 @@ async function evidence(tabId, frameId) {
   const results = [];
   for (const step of scenario.steps) {
     const r = { op: step.op };
+    const messagesBefore = tabMessages.length;
     if (step.op === 'send') r.reply = await send(step.msg, step.sender);
     else if (step.op === 'evidence') Object.assign(r, await evidence(step.tabId, step.frameId));
     else if (step.op === 'open') {
@@ -137,6 +144,11 @@ async function evidence(tabId, frameId) {
     r.recordingTabId = api.recordingTabId;
     r.activeRunTabId = api.activeRunTabId;
     r.popups = api.trackedPopups.map((p) => p.childTabId);
+    const highlightMessages = tabMessages
+      .slice(messagesBefore)
+      .filter((m) => m.type === 'COPILOT_APPLY_HIGHLIGHTS');
+    r.highlightedTabs = highlightMessages.filter((m) => m.highlights > 0).map((m) => m.tabId);
+    r.clearedTabs = highlightMessages.filter((m) => m.highlights === 0).map((m) => m.tabId);
     results.push(r);
   }
   console.log(JSON.stringify({ results, queries, tabMessages }));
@@ -449,3 +461,80 @@ def test_stopping_the_recording_revokes_its_popups() -> None:
     assert stopped["popups"] == []
     assert restarted["recordingTabId"] == 10
     assert probe["captured"] is False
+
+
+def test_highlights_reach_only_the_run_tab_and_its_popups() -> None:
+    # Both pages have the field the run highlights. The caption must appear
+    # only on the run's own tab and the popup it opened, including after the
+    # other tab reloads (CONTENT_READY replays the last highlights).
+    running = {
+        "run_id": "run-1",
+        "outcome": None,
+        "halts": [],
+        "field_highlights": [
+            {"dom_selector": "#patient-name", "badge_state": "halt",
+             "caption": "Check the patient name"},
+        ],
+    }
+    done = {
+        "run_id": "run-1",
+        "outcome": "verified_done",
+        "halts": [],
+        "field_highlights": [
+            {"dom_selector": "#patient-name", "badge_state": "filled", "caption": "Saved"},
+        ],
+    }
+    sync = {"op": "send", "msg": {"type": "COPILOT_SYNC_STATE", "tabId": 30},
+            "sender": SIDE_PANEL}
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": running,
+            "tabs": [
+                {"id": 30, "windowId": 1, "active": True, "url": "https://emr.example.com/"},
+                {"id": 40, "windowId": 2, "active": True, "url": "https://crm.example.org/"},
+            ],
+            "steps": [
+                sync,
+                {"op": "open", "tab": {"id": 31, "windowId": 3, "openerTabId": 30,
+                                       "url": "https://sso.example.com/login"}},
+                {"op": "send", "msg": {"type": "CONTENT_READY"},
+                 "sender": {"tab": {"id": 40}, "frameId": 0}},
+                {"op": "send", "msg": {"type": "CONTENT_READY"},
+                 "sender": {"tab": {"id": 31}, "frameId": 0}},
+                {"op": "send", "msg": {"type": "SET_RECORDING", "active": True, "windowId": 2},
+                 "sender": SIDE_PANEL},
+                {"op": "send", "msg": {"type": "COPILOT_SYNC_STATE"}, "sender": SIDE_PANEL},
+                {"op": "send", "msg": {"type": "CONTENT_READY"},
+                 "sender": {"tab": {"id": 40}, "frameId": 0}},
+                {"op": "host", "state": done},
+                {"op": "send", "msg": {"type": "COPILOT_SYNC_STATE"}, "sender": SIDE_PANEL},
+                {"op": "send", "msg": {"type": "CONTENT_READY"},
+                 "sender": {"tab": {"id": 30}, "frameId": 0}},
+                {"op": "send", "msg": {"type": "CONTENT_READY"},
+                 "sender": {"tab": {"id": 31}, "frameId": 0}},
+                {"op": "send", "msg": {"type": "CONTENT_READY"},
+                 "sender": {"tab": {"id": 40}, "frameId": 0}},
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[0]["activeRunTabId"] == 30
+    assert r[0]["highlightedTabs"] == [30]
+    assert r[0]["clearedTabs"] == [40]  # the other tab gets an empty list only
+    assert r[1]["popups"] == [31]
+    assert r[2]["highlightedTabs"] == []  # the other tab reloads
+    assert r[3]["highlightedTabs"] == [31]  # the run's popup loads
+    # A recording on the other tab captures it, but highlights stay with the run.
+    assert r[4]["recordingTabId"] == 40
+    assert r[5]["highlightedTabs"] == [30, 31]
+    assert r[5]["clearedTabs"] == [40]
+    assert r[6]["highlightedTabs"] == []
+    # After the run ends, its final highlights stay on the tab it ran on only.
+    # Its popup and the other tab are cleared, and only the run's tab gets
+    # them again when it reloads.
+    assert r[8]["activeRunTabId"] is None and r[8]["popups"] == []
+    assert r[8]["highlightedTabs"] == [30]
+    assert sorted(r[8]["clearedTabs"]) == [31, 40]
+    assert r[9]["highlightedTabs"] == [30]
+    assert r[10]["highlightedTabs"] == [] and r[11]["highlightedTabs"] == []
