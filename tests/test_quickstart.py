@@ -556,8 +556,8 @@ def test_act_three_shows_the_stop_the_skip_and_one_save_per_note(root):
     assert lines[at + 1] == "After restart:"
     assert "· SKIPPED: already saved, not sent again  0.4s" in lines[at + 2]
     assert lines[at + 3].startswith("2/2  Repeat labs before next visit")
-    assert lines[at + 4] == ("Reopened the charts: each note saved once")
-    assert "Reopened the charts: each note saved once" in output
+    assert lines[at + 4] == ("Reopened the charts: each note appears once")
+    assert "Reopened the charts: each note appears once" in output
     assert outcome.restart is not None and outcome.restart.held
     assert "Next: Give your agent this task as a tool" in output
 
@@ -923,17 +923,18 @@ def test_terminal_view_tells_the_story_with_boxes_and_one_next_step(root):
     assert "\x1b[" in output
     assert "✓  Clinic app ready" in text
     assert "Open › New Encounter › Triage › Note" in text
-    assert "─  VERIFIED  ─" in text
+    assert "─  VERIFIED  ─" not in text  # rows, not a card
+    assert "✓ VERIFIED" in text
     assert "✓ form closed" in text and "✓ no error shown" in text
     assert "Reopened the record" in text
-    assert '✓ Note  "Follow-up in two weeks"' in text
+    assert '✓ Note "Follow-up in two weeks"' in text
     assert "Run it against a faulty server" in text
-    assert "✗ typed value not found" in text
+    assert "✗ Note: typed value not found" in text
     assert "■ STOPPED and flagged for review" in text
     assert "Kill the runner mid-batch, then restart it" in text
     assert "■ Runner killed with SIGKILL after note 1, before note 2" in text
     assert "SKIPPED: already saved, not sent again" in text
-    assert "Reopened the charts: each note saved once" in text
+    assert "Reopened the charts: each note appears once" in text
     assert "database" not in text
     assert "─ The screen" not in text
     assert "◆ Your receipt" in text and "●─●─●─●─●─◆" in text
@@ -1661,12 +1662,12 @@ def test_the_save_that_only_looks_fine_is_stopped_at_the_reopened_record(root):
     assert "drops the note but still reports success" in act
     assert '"Recheck blood pressure next month"' in act
     assert '✓ form closed  ✓ no error shown  ✓ "saved" message  ✓ note shown' in act
-    assert "✗ typed value not found" in act
+    assert "✗ Note: typed value not found" in act
     assert "■ STOPPED and flagged for review" in act
     assert "A person checks the record before anything is retried." not in act
     assert "Only the reopened record" not in act
     assert outcome.catch is not None and outcome.catch.caught
-    assert "Total: 8 saves checked · ✓ 7 VERIFIED · ■ 1 STOPPED" in output
+    assert "Total: 8 saves · ✓ 7 VERIFIED · ■ 1 STOPPED" in output
 
 
 def test_a_screen_flag_the_run_did_not_observe_is_not_claimed(root):
@@ -1713,3 +1714,30 @@ def test_openemr_has_no_looks_fine_act(root):
     assert "looks fine" not in engine.calls
     assert outcome.catch is None
     assert "[5/5] " in output
+
+
+def test_flagged_for_review_only_when_the_run_left_it_to_a_person(root):
+    from openadapt.quickstart.view import catch_verdict
+
+    assert catch_verdict(_catch(root)) == "STOPPED and flagged for review"
+    unflagged = _catch(root, transaction_outcome="HALTED", escalated=False)
+    assert unflagged.caught
+    assert catch_verdict(unflagged) == "STOPPED, not marked done"
+
+
+def test_the_total_counts_only_saves_and_names_every_verdict(root):
+    from openadapt.quickstart.view import tally_line
+
+    marks = Marks("utf-8")
+    outcome = Outcome(root=root)
+    outcome.runs = [
+        _run(root, 1),
+        _run(root, 2, checked=False, execution_outcome="HALTED"),
+        _run(root, 3, checked=False, execution_outcome="FAILED"),
+        # Stopped before its first click: it never reached a save.
+        _run(root, 4, checked=False, execution_outcome="HALTED", not_ready=True),
+    ]
+    outcome.catch = _catch(root)
+    line = tally_line(outcome, marks)
+    assert line is not None
+    assert line.startswith("4 saves · ✓ 1 VERIFIED · ■ 2 STOPPED · ✗ 1 not VERIFIED")

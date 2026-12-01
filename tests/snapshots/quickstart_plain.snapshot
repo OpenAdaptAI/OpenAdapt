@@ -18,19 +18,16 @@ Synthetic data only. Files go to openadapt-quickstart
       5/5  No change to the care plan         ✓ VERIFIED  3.0s
       5 of 5 VERIFIED · 0 model calls · $0.00 · 0.5s
 
-✓ VERIFIED
-  After the save:
-    ✓ form closed
-    ✓ no error shown
-  Reopened the record:
-    ✓ Note  "Follow-up in two weeks"
-  5 of 5 runs · 0 model calls · $0.00 · 0.5s
+      Typed:                "Follow-up in two weeks"
+      After the save:       ✓ form closed  ✓ no error shown
+      Reopened the record:  ✓ Note "Follow-up in two weeks"
+      Verdict:              ✓ VERIFIED  2.6s
 
 [5/6] Run it against a faulty server
       The demo server drops the note but still reports success.
       Typed:                "Recheck blood pressure next month"
       After the save:       ✓ form closed  ✓ no error shown  ✓ "saved" message  ✓ note shown
-      Reopened the record:  ✗ typed value not found
+      Reopened the record:  ✗ Note: typed value not found
       Verdict:              ■ STOPPED and flagged for review  2.9s
 
 [6/6] Kill the runner mid-batch, then restart it
@@ -40,10 +37,10 @@ Synthetic data only. Files go to openadapt-quickstart
       After restart:
       1/2  Refer to physical therapy          · SKIPPED: already saved, not sent again  0.4s
       2/2  Repeat labs before next visit      ✓ VERIFIED  3.2s
-      Reopened the charts: each note saved once
+      Reopened the charts: each note appears once
       Why: OpenAdapt logs each note on disk before saving it and marks it done after checking it. After the restart, the log showed note 1 as done, so it was skipped.
 
-Total: 8 saves checked · ✓ 7 VERIFIED · ■ 1 STOPPED · 0 model calls
+Total: 8 saves · ✓ 7 VERIFIED · ■ 1 STOPPED · 0 model calls
 
 Your receipt: Signed
   Signed on this computer

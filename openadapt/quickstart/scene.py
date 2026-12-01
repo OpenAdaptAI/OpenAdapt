@@ -60,6 +60,9 @@ class Scene:
     ready_detail: str = "synthetic data, on this computer"
     #: The record's name in the read-back card ("The reopened record").
     record_title: str = "The reopened record"
+    #: True to show a checked run as rows (Typed, After the save, Reopened
+    #: the record, Verdict), the same rows as the run against a faulty server.
+    verdict_rows: bool = False
     #: How Act 2's total names checked runs ("4 of 5 saved and checked").
     checked_total: str = "saved and checked"
     #: The Act 2 card's title when every run checked out.
@@ -206,6 +209,7 @@ MOCKMED = Scene(
     checked_total="VERIFIED",
     clean_title="VERIFIED",
     readback_title="Reopened the record",
+    verdict_rows=True,
     looks_fine_title="Run it against a faulty server",
     looks_fine_setup=("The demo server drops the note but still reports success."),
     looks_fine_running="Saving, then reopening the record",

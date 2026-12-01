@@ -219,6 +219,49 @@ def checked_on_screen(run: RunFacts) -> bool:
     return run.check.reopened or run.check.left_edit_mode is not None
 
 
+ROW_LABELS = ("Typed", "After the save", "Reopened the record", "Verdict")
+
+
+def after_save_line(check: ScreenCheck, marks: Marks) -> str:
+    return "  ".join(
+        f"{_mark(ok, marks)} {words}" for ok, words in after_save_rows(check)
+    )
+
+
+def checked_rows(outcome: Outcome, marks: Marks) -> Optional[list[tuple[str, str]]]:
+    """A checked run as the same four rows as the faulty-server run.
+
+    None when no run checked out, or the run wasn't checked on screen.
+    """
+
+    run = readback_run(outcome)
+    if run is None or not checked_on_screen(run):
+        return None
+    fields = readback_rows(outcome)
+    if fields:
+        reopened = "  ".join(f"{marks.ok} {name} {value}" for name, value in fields)
+    else:
+        reopened = f"{marks.ok} {reopened_words(run.check)}"
+    return list(
+        zip(
+            ROW_LABELS,
+            (
+                f'"{run.note}"',
+                after_save_line(run.check, marks),
+                reopened,
+                f"{marks.ok} VERIFIED  {seconds(run.seconds)}",
+            ),
+        )
+    )
+
+
+def field_name(outcome: Outcome) -> Optional[str]:
+    """The one field each save checks ("Note"), when there is exactly one."""
+
+    names = [name for name, _literal, _param in outcome.readback]
+    return names[0] if len(names) == 1 else None
+
+
 def catch_screen_line(facts: CatchFacts, marks: Marks) -> str:
     """The screen right after the bad save: what a glance would have seen."""
 
@@ -232,16 +275,28 @@ def catch_screen_line(facts: CatchFacts, marks: Marks) -> str:
     return "  ".join(parts)
 
 
-def catch_reopened_line(facts: CatchFacts, marks: Marks) -> str:
+def catch_reopened_line(
+    facts: CatchFacts, marks: Marks, name: Optional[str] = None
+) -> str:
     mark = marks.ok if facts.check.reopened_ok else marks.no
-    return f"{mark} {reopened_words(facts.check)}"
+    check = facts.check
+    if name and check.reopened and check.fields_intended == 1:
+        if check.fields_matched:
+            return f'{mark} {name} "{facts.note}"'
+        return f"{mark} {name}: typed value not found"
+    return f"{mark} {reopened_words(check)}"
 
 
 def catch_verdict(facts: CatchFacts) -> str:
     """OpenAdapt's verdict on the bad save, in one word and a reason."""
 
     if facts.caught:
-        return "STOPPED and flagged for review"
+        flagged = (
+            facts.transaction_outcome == "RECONCILIATION_REQUIRED" or facts.escalated
+        )
+        return (
+            "STOPPED and flagged for review" if flagged else "STOPPED, not marked done"
+        )
     if facts.stopped:
         return "STOPPED, for another reason (see the report)"
     if facts.verified:
@@ -268,36 +323,47 @@ def catch_aha(facts: CatchFacts) -> Optional[str]:
 
 
 def tally_line(outcome: Outcome, marks: Marks) -> Optional[str]:
-    """Every save this quickstart checked, by verdict, from the run facts."""
+    """Every save this quickstart made, by verdict, from the run facts.
 
-    verified = outcome.checked
-    stopped = 0
-    skipped = 0
+    A note the restart skipped sent no save, and a run that stopped before
+    its first click never reached one; neither is counted.
+    """
+
+    if outcome.catch is None and outcome.restart is None:
+        return None
+    verdicts: list[str] = []
+    for run in outcome.runs:
+        if run.not_ready:
+            continue
+        verdicts.append(
+            "VERIFIED" if run.checked else _stop_word(run.execution_outcome)
+        )
     if outcome.catch is not None:
-        if outcome.catch.verified:
-            verified += 1
-        elif outcome.catch.stopped:
-            stopped += 1
+        catch = outcome.catch
+        verdicts.append(
+            "VERIFIED" if catch.verified else _stop_word(catch.execution_outcome)
+        )
     restart = outcome.restart
     if restart is not None and not restart.error:
-        for run in restart.before + restart.after:
-            if run.skipped:
-                skipped += 1
-            elif run.checked:
-                verified += 1
-            else:
-                stopped += 1
-    if outcome.catch is None and restart is None:
-        return None
+        for note in restart.before + restart.after:
+            if note.skipped:
+                continue
+            verdicts.append(
+                "VERIFIED" if note.checked else _stop_word(note.execution_outcome)
+            )
     dot = f" {marks.dot} "
-    # A skipped note is not a save; the restart rows already show it.
-    saves = verified + stopped
-    parts = [f"{marks.ok} {verified} VERIFIED"]
-    if stopped:
-        parts.append(f"{marks.stop} {stopped} STOPPED")
+    parts = [f"{marks.ok} {verdicts.count('VERIFIED')} VERIFIED"]
+    if verdicts.count("STOPPED"):
+        parts.append(f"{marks.stop} {verdicts.count('STOPPED')} STOPPED")
+    if verdicts.count("other"):
+        parts.append(f"{marks.no} {verdicts.count('other')} not VERIFIED")
     parts.append(f"{outcome.model_calls} model calls")
-    noun = "save" if saves == 1 else "saves"
-    return f"{saves} {noun} checked{dot}" + dot.join(parts)
+    noun = "save" if len(verdicts) == 1 else "saves"
+    return f"{len(verdicts)} {noun}{dot}" + dot.join(parts)
+
+
+def _stop_word(execution_outcome: str) -> str:
+    return "STOPPED" if execution_outcome == "HALTED" else "other"
 
 
 def ready_detail(scene: Scene, summary: Optional[str]) -> str:
@@ -603,6 +669,8 @@ class _Base:
         self._demo: list[DemoStep] = []
         self._show_subtitle = ""
         self._expected: list[str] = []
+        #: The one field each save checks, once Act 2 knows it.
+        self._field: Optional[str] = None
 
     @contextlib.contextmanager
     def collect_notices(self) -> Iterator[None]:
@@ -749,8 +817,15 @@ class PlainView(_Base):
         )
 
     def runs_total(self, outcome: Outcome) -> None:
+        self._field = field_name(outcome)
         self._say(f"      {runs_total_line(outcome, self.marks, self.scene)}")
         self._say()
+        rows = checked_rows(outcome, self.marks) if self.scene.verdict_rows else None
+        if rows and all_clear_runs(outcome):
+            width = max(len(label) for label in ROW_LABELS) + 3
+            for label, text in rows:
+                self._say(f"      {label + ':':<{width}}{text}")
+            return
         mark = self.marks.ok if all_clear_runs(outcome) else self.marks.stop
         self._say(f"{mark} {clean_title(outcome, self.scene)}")
         rows = readback_rows(outcome)
@@ -804,7 +879,9 @@ class PlainView(_Base):
         typed, after, reopened, verdict = (f"{label:<{width}}" for label in labels)
         self._say(f'      {typed}"{facts.note}"')
         self._say(f"      {after}{catch_screen_line(facts, self.marks)}")
-        self._say(f"      {reopened}{catch_reopened_line(facts, self.marks)}")
+        self._say(
+            f"      {reopened}{catch_reopened_line(facts, self.marks, self._field)}"
+        )
         mark = self.marks.stop if facts.stopped else self.marks.no
         self._say(
             f"      {verdict}{mark} {catch_verdict(facts)}  {seconds(facts.seconds)}"
@@ -1109,7 +1186,8 @@ class RichView(_Base):
             self._run_title, self._run_detail = run_heading(subtitle)
         elif title == self.scene.looks_fine_title:
             self.console.print()
-            self._step_line(self.marks.arrow, "bold yellow", title, subtitle)
+            self._step_line(self.marks.arrow, "bold yellow", title)
+            self.console.print(f"   [dim]{_escape(subtitle)}[/]")
         else:
             self.console.print()
 
@@ -1242,9 +1320,33 @@ class RichView(_Base):
             detail,
             outcome.act2_seconds,
         )
+        self._field = field_name(outcome)
+        rows = checked_rows(outcome, self.marks) if self.scene.verdict_rows else None
+        if rows and clean:
+            # One run: its step line already says VERIFIED; the rows say how.
+            if len(outcome.runs) > 1:
+                for run in sorted(outcome.runs, key=lambda r: r.index):
+                    self.console.print(self._run_text(run))
+            self._rows(rows, verdict_style="bold green")
+            return
         for run in sorted(outcome.runs, key=lambda r: r.index):
             self.console.print(self._run_text(run))
         self._clean_card(outcome)
+
+    def _rows(self, rows: list[tuple[str, str]], verdict_style: str) -> None:
+        """Typed / After the save / Reopened the record / Verdict, indented."""
+
+        from rich.padding import Padding
+        from rich.table import Table
+
+        grid = Table.grid(padding=(0, 2))
+        grid.add_column(no_wrap=True, width=len("Reopened the record"))
+        grid.add_column(overflow="fold")
+        styles = ("bold", "green", "green", verdict_style)
+        for (label, text), style in zip(rows, styles):
+            head = "[bold]Verdict[/]" if label == "Verdict" else f"[dim]{label}[/]"
+            grid.add_row(head, f"[{style}]{_escape(text)}[/]")
+        self.console.print(Padding(grid, (0, 0, 0, 3)))
 
     def _clean_card(self, outcome: Outcome) -> None:
         from rich.panel import Panel
@@ -1329,12 +1431,8 @@ class RichView(_Base):
             self.console.print(f"[dim]{_escape(skipped_break_line(self.scene))}[/]")
 
     def act3_setup(self) -> None:
-        self._step_line(
-            self.marks.arrow,
-            "bold yellow",
-            self.scene.act3_title,
-            self.scene.act3_setup,
-        )
+        self._step_line(self.marks.arrow, "bold yellow", self.scene.act3_title)
+        self.console.print(f"   [dim]{_escape(self.scene.act3_setup)}[/]")
 
     def _ask(self, prompt: str) -> str:
         return self.console.input(f"[bold]{_escape(prompt)}[/]")
@@ -1366,7 +1464,7 @@ class RichView(_Base):
         grid.add_row("[dim]After the save[/]", f"[green]{_escape(screen)}[/]")
         self.console.print(Padding(grid, (0, 0, 0, 3)))
         self._pause(0.4)
-        reopened = catch_reopened_line(facts, self.marks)
+        reopened = catch_reopened_line(facts, self.marks, self._field)
         tone = "green" if facts.check.reopened_ok else "bold red"
         last = Table.grid(padding=(0, 2))
         last.add_column(no_wrap=True, width=label)

@@ -65,7 +65,7 @@ def copies_line(facts: RestartFacts) -> str:
     # alone can't rule out a resend. Say "once" only when the restart report
     # shows note 1 skipped with no actions (``held``).
     if facts.held and all(count == 1 for count in facts.copies):
-        return "each note saved once"
+        return "each note appears once"
     return ", ".join(parts)
 
 
