@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -57,7 +58,19 @@ WHAT_A_SIGNATURE_PROVES = (
 
 
 class HandoffError(ValueError):
-    """A handoff that can't be built (never a verification result)."""
+    """A handoff that can't be built (never a verification result).
+
+    ``code`` is a closed reason when the refusal has one (``RUN_BINDING_CODES``).
+    """
+
+    def __init__(self, message: str = "", *, code: Optional[str] = None) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+#: Why a run's receipt was not attached: it names another run's report, or
+#: this run's report could not be read to check that it doesn't.
+RUN_BINDING_CODES = ("receipt_run_mismatch", "run_report_unreadable")
 
 
 def _sha256(data: bytes) -> str:
@@ -293,19 +306,89 @@ def bind_payload(
     return bound
 
 
-def receipt_for_run(run_dir: Path, *, public: bool = False) -> dict[str, Any]:
-    """Read a run's ``receipt.json`` (or its public card) for attaching."""
+def _report_subject(receipt: Mapping[str, Any]) -> Optional[str]:
+    """The SHA-256 the receipt's signed statement names for ``report.json``."""
     from openadapt_types import receipt as r
+
+    envelope = receipt["envelope"] if r.is_receipt_card(receipt) else receipt
+    try:
+        statement = r.loads_strict(
+            base64.b64decode(str(envelope["payload"]), validate=True)
+        )
+        subjects = [
+            s
+            for s in statement.get("subject") or []
+            if isinstance(s, Mapping) and s.get("name") == "report.json"
+        ]
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+    if len(subjects) != 1 or not isinstance(subjects[0].get("digest"), Mapping):
+        return None
+    digest = subjects[0]["digest"].get("sha256")
+    return digest if isinstance(digest, str) else None
+
+
+def _check_run_binding(run_dir: Path, receipt: Mapping[str, Any]) -> None:
+    """Refuse a receipt that is not over this run's own ``report.json``.
+
+    A receipt in the folder can be genuine, signed by this computer's key,
+    and still belong to another run. Its signed ``report.json`` subject must
+    equal the SHA-256 of this run's report. An encrypted run's report is read
+    through its sealed set, whose authenticated index checks the bytes; with
+    no at-rest key nothing authenticates the report, so the receipt is
+    refused rather than attached unbound. Fails closed.
+    """
+    from openadapt_flow import sealed_set
+
+    signed = _report_subject(receipt)
+    path = Path(run_dir) / "report.json"
+    try:
+        if path.is_symlink():
+            raise OSError("report.json is a symlink")
+        raw = sealed_set.read_bytes(path)
+    except Exception:  # noqa: BLE001 - no readable report, no binding
+        raise HandoffError(
+            "this run's report can't be read (an encrypted run needs its "
+            "at-rest key), so its receipt can't be matched to the run",
+            code="run_report_unreadable",
+        ) from None
+    if signed is None or not hmac.compare_digest(signed, _sha256(raw)):
+        raise HandoffError(
+            "the receipt in that run folder is for a different run's report",
+            code="receipt_run_mismatch",
+        )
+
+
+def receipt_for_run(run_dir: Path, *, public: bool = False) -> dict[str, Any]:
+    """Read a run's ``receipt.json`` (or its public card) for attaching.
+
+    ``receipt.json`` is plaintext on disk even beside an encrypted run. An
+    encrypted run seals its card with the run, so the card is read through
+    the run's sealed set, in memory only. Either way the receipt must be over
+    this run's own report (:func:`_check_run_binding`), which for an
+    encrypted run needs the at-rest key. Nothing is written.
+    """
+    from openadapt_types import receipt as r
+
+    from openadapt_flow import sealed_set
 
     path = Path(run_dir) / (r.CARD_FILE if public else r.RECEIPT_FILE)
     try:
-        return _check_receipt_document(_loads_strict(path.read_text("utf-8")))
+        if public and sealed_set.is_sealed_path(path):
+            if not sealed_set.is_file(path):
+                raise FileNotFoundError(path.name)
+            raw: str | bytes = sealed_set.read_bytes(path)
+        else:
+            raw = path.read_text("utf-8")
+        receipt = _check_receipt_document(_loads_strict(raw))
     except FileNotFoundError:
         raise HandoffError(f"no {path.name} in that run folder") from None
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         if isinstance(exc, HandoffError):
             raise
         raise HandoffError(f"{path.name} is not a readable receipt") from None
+    _check_run_binding(Path(run_dir), receipt)
+    return receipt
 
 
 # -- verification ----------------------------------------------------------------
@@ -708,6 +791,7 @@ __all__ = [
     "SCHEMA",
     "VERDICT_SCHEMA",
     "RECEIVER_STATES",
+    "RUN_BINDING_CODES",
     "ReceiverRecord",
     "Verdict",
     "bind_payload",

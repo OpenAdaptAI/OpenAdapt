@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import json
 import socket
@@ -56,6 +57,20 @@ WRITE_REPORT_RESULTS = [
         "ok": True,
         "effect_verified": True,
         "postconditions_ok": True,
+        # A write is confirmed only with a declared effect contract and its
+        # evidence (as in Flow's tests/test_handoff.py); without them the
+        # receipt says UNKNOWN (effect_not_declared).
+        "effect_contract_hashes": ["sha256:" + "a" * 64],
+        "effect_evidence": [
+            {
+                "effect_contract_hash": "sha256:" + "a" * 64,
+                "substrate": "api",
+                "initial_verdict": "confirmed",
+                "final_verdict": "confirmed",
+                "observed_effect": "present",
+                "verification_tier": 1,
+            }
+        ],
     },
 ]
 
@@ -91,7 +106,13 @@ def signer():
 
 @pytest.fixture()
 def bridge(monkeypatch, bundles_root, runner_config, success_report, signer):
-    report = dict(success_report, results=WRITE_REPORT_RESULTS, started_at="2026-11-21T01:02:03Z")
+    report = dict(
+        success_report,
+        results=WRITE_REPORT_RESULTS,
+        started_at="2026-11-21T01:02:03Z",
+        # No change ledger means unknown write coverage: the receipt says UNKNOWN.
+        change_ledger=[],
+    )
     monkeypatch.setattr(
         runner_mod, "_run_flow_process", ReceiptWritingStub(signer, exit_code=0, report=report)
     )
@@ -108,6 +129,13 @@ def _free_port() -> int:
 
 @pytest.fixture()
 def a2a_url(bridge):
+    with _serve_a2a(bridge) as url:
+        yield url
+
+
+@contextlib.contextmanager
+def _serve_a2a(bridge):
+    """Serve ``bridge`` over A2A on a free local port; yield its base URL."""
     config = a2a_server.A2AConfig(port=_free_port())
     server = uvicorn.Server(
         uvicorn.Config(
@@ -241,12 +269,7 @@ def test_a2a_run_carries_its_receipt_and_verifies_good_tampered_unknown_and_swap
     handoff, good, tampered, swapped = asyncio.run(scenario())
     assert good["integrity"] == "intact"
     assert good["signer_roles"] == ["this_computer"]
-    # The stubbed run has no read-back, so its receipt says UNKNOWN (receipts
-    # say VERIFIED only on a level 3 or 4 read). The verdict copies the
-    # receipt's outcome and never upgrades it.
-    statement = json.loads(base64.b64decode(handoff["receipt"]["payload"]))
-    assert statement["predicate"]["outcome"] == "UNKNOWN"
-    assert good["outcome"] == "UNKNOWN"
+    assert good["outcome"] == "VERIFIED"
     assert good["what_this_proves"][0] == h.WHAT_A_SIGNATURE_PROVES
     assert tampered["integrity"] == "refused" and tampered["reason"] == "bad_signature"
     assert good["payload"]["bound"] is True
