@@ -245,11 +245,11 @@ def _label_names_obligation(ob: CompiledFieldObligation, label: str) -> bool:
         allowed |= {prefix.lower()} | _PREFIX_WORDS.get(prefix, frozenset())
     if set(words) <= allowed:
         return True
+    if ob.kind not in _FREE_TEXT_KINDS or len(words) > 4:
+        return False
+    head, modifiers = words[-1], set(words[:-1])
     return (
-        ob.kind in _FREE_TEXT_KINDS
-        and len(words) <= 4
-        and words[-1] in _KIND_LABEL_WORDS["phrase"]
-        and not set(words[:-1]) & _OTHER_RECORD_MODIFIERS
+        head in _KIND_LABEL_WORDS["phrase"] and not modifiers & _OTHER_RECORD_MODIFIERS
     )
 
 
