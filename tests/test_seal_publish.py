@@ -801,7 +801,8 @@ def test_the_quickstart_offer_shows_each_card_then_asks_once(
         lambda q: events.append(("ask", q)) or "",
     )
     asks = [i for i, (kind, _) in enumerate(events) if kind == "ask"]
-    assert len(asks) == 1 and events[asks[0]][1].endswith("Publish? [y/N] ")
+    assert len(asks) == 1 and events[asks[0]][1].endswith("Publish? [y/p/N] ")
+    assert "public receipt gallery" in events[asks[0]][1]
     assert "2 signed Seals" in events[asks[0]][1] and "synthetic" in events[asks[0]][1]
     before = [line for kind, line in events[: asks[0]] if kind == "say"]
     previews = [line for line in before if line.startswith("Card\n")]
@@ -1118,21 +1119,125 @@ def test_anything_but_yes_uploads_nothing(make_run, answer):
     assert transport.requests == [] and said[-1] == "Not published."
 
 
-def test_the_finale_offers_the_stopped_run_with_the_checked_one(tmp_path):
+def test_the_finale_offers_the_checked_runs_seal(tmp_path):
     from openadapt.quickstart.engine import SealFacts, SealPages
     from openadapt.quickstart.story import Outcome
     from openadapt.quickstart.view import publish_runs
 
     root = tmp_path / "openadapt-quickstart"
-    for name in ("run-1", "run-broken"):
-        (root / name).mkdir(parents=True)
-        (root / name / "seal.html").write_text("")
-    pages = SealPages(
-        verified=root / "run-1" / "seal.html", broken=root / "run-broken" / "seal.html"
-    )
+    (root / "run-1").mkdir(parents=True)
+    (root / "run-1" / "seal.html").write_text("")
+    pages = SealPages(verified=root / "run-1" / "seal.html")
     outcome = Outcome(root=root, seal=SealFacts("", 1), seal_pages=pages)
-    # The stopped run is offered only once it has its own Seal.
     assert publish_runs(outcome) == [root / "run-1"]
-    (root / "run-broken" / "seal.json").write_text("{}")
-    assert publish_runs(outcome) == [root / "run-1", root / "run-broken"]
     assert publish_runs(Outcome(root=root, seal=None, seal_pages=pages)) == []
+
+
+# -- the public receipt gallery --------------------------------------------------
+
+
+def _sample_run(make_run):
+    run = make_run()
+    (run / "receipt.json").write_text(json.dumps({"provenance": "synthetic-tutorial"}))
+    return run
+
+
+def _post_targets(transport):
+    return [r[1] for r in transport.requests if r[0] == "POST"]
+
+
+@pytest.mark.skipif(not ENGINE, reason="needs openadapt-flow's public Seal builder")
+def test_a_sample_run_question_names_the_gallery_and_p_keeps_it_out(make_run):
+    run = _sample_run(make_run)
+    transport = Recorder(created())
+    asked: list[str] = []
+    url, said = _publish(
+        run, transport, interactive=True, ask=lambda q: asked.append(q) or "p"
+    )
+    assert asked == [seal_publish.SAMPLE_PROMPT.format(host="seal-endpoint.test")]
+    assert "public receipt gallery" in asked[0] and asked[0].endswith("[y/p/N] ")
+    assert url and _post_targets(transport) == [
+        f"{ORIGIN}/api/public/local-seals?gallery=off"
+    ]
+    assert "Not listed in the public gallery." in said
+
+
+@pytest.mark.skipif(not ENGINE, reason="needs openadapt-flow's public Seal builder")
+def test_yes_on_a_sample_run_may_list_it_and_says_so(make_run):
+    run = _sample_run(make_run)
+    transport = Recorder(created())
+    url, said = _publish(run, transport, interactive=True, ask=lambda _q: "y")
+    assert url and _post_targets(transport) == [f"{ORIGIN}/api/public/local-seals"]
+    assert any(
+        "may also be listed in the public receipt gallery" in line for line in said
+    )
+
+
+@pytest.mark.skipif(not ENGINE, reason="needs openadapt-flow's public Seal builder")
+@pytest.mark.parametrize("interactive", [False, True])
+def test_no_gallery_keeps_a_sample_run_out_without_a_prompt_or_with_yes(
+    make_run, interactive
+):
+    run = _sample_run(make_run)
+    transport = Recorder(created())
+    url, said = _publish(
+        run,
+        transport,
+        yes=not interactive,
+        interactive=interactive,
+        ask=lambda _q: "y",
+        gallery=False,
+    )
+    assert url and _post_targets(transport) == [
+        f"{ORIGIN}/api/public/local-seals?gallery=off"
+    ]
+    assert "Not listed in the public gallery." in said
+
+
+def test_a_run_that_is_not_a_sample_keeps_the_old_question(make_run):
+    run = make_run()
+    transport = Recorder(created())
+    asked: list[str] = []
+    url, said = _publish(
+        run, transport, interactive=True, ask=lambda q: asked.append(q) or "p"
+    )
+    # p is not yes for an ordinary run: nothing is sent.
+    assert asked == [PROMPT.format(host="seal-endpoint.test")] and url is None
+    assert transport.requests == []
+    assert not any("gallery" in line for line in said)
+
+
+@pytest.mark.parametrize("answer, gallery", [("y", True), ("p", False)])
+def test_the_quickstart_question_offers_p_for_both_seals(make_run, answer, gallery):
+    runs = _quickstart_pair(make_run)
+    transport = Recorder(_created(SEAL_ID), _created(OTHER_ID), _status(True))
+    said: list[str] = []
+    seal_publish.publish_quickstart(
+        runs,
+        ask=lambda _q: answer,
+        say=said.append,
+        endpoint_value=ORIGIN,
+        transport=transport,
+    )
+    suffix = "" if gallery else "?gallery=off"
+    assert _post_targets(transport) == [f"{ORIGIN}/api/public/local-seals{suffix}"] * 2
+    assert ("Not listed in the public gallery." in said) is not gallery
+
+
+def test_the_cli_passes_no_gallery_through(make_run, monkeypatch):
+    run = make_run()
+    (run / "seal.json").write_text("{}") if not (run / "seal.json").exists() else None
+    seen = {}
+
+    def fake_publish(run_dir, **kwargs):
+        seen.update(kwargs)
+        return None
+
+    monkeypatch.setattr(seal_publish, "publish", fake_publish)
+    import openadapt.seal_publish as module
+
+    monkeypatch.setattr(module, "publish", fake_publish)
+    for argv, expected in ((["--yes"], True), (["--yes", "--no-gallery"], False)):
+        result = CliRunner().invoke(cli.main, ["seal", "publish", str(run), *argv])
+        assert result.exit_code == 0, result.output
+        assert seen["gallery"] is expected

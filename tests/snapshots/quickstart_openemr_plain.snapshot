@@ -22,9 +22,9 @@ Synthetic data only. Files go to openadapt-quickstart
 
 [5/5] Try a referral that matches a chart
       OpenEMR already has a chart for Rosa Delgado. The next referral is a Rosa Delgado with another birth date.
-      The screen:             "a matching chart: Delgado, Rosa, born 1958-03-27"
-      OpenEMR's record:       0 new charts
-      OpenAdapt:              ■ Stopped before saving: possible duplicate  24.5s
+      The screen:        "a matching chart: Delgado, Rosa, born 1958-03-27"
+      OpenEMR's record:  0 new charts
+      OpenAdapt:         ■ Stopped before saving: possible duplicate  24.5s
       Why: OpenEMR's duplicate check found an existing chart. The program saves only when it finds none, so it stopped before saving.
 
 The demonstration clicked Confirm Create New Patient here. Replaying those clicks would have saved a possible duplicate. OpenAdapt stopped.

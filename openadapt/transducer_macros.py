@@ -492,14 +492,19 @@ class NoProgressDetector:
                 self._blacklist.append(selector)
         else:
             self._stall_count = 0
+            # This click changed the screen, so it is not a dead control: never
+            # tell the agent not to retry it (it may be the next correct step).
+            if selector in self._blacklist:
+                self._blacklist.remove(selector)
 
         cycle = self._is_cycle()
         if self._stall_count < self.stall_threshold and not cycle:
             return None
 
+        # A cycle of clicks that each change the screen is reported as a cycle,
+        # but its controls are not blacklisted: only a click after which the
+        # screen stayed the same is.
         count = max(self._stall_count, self.stall_threshold if cycle else 0)
-        if cycle and selector and selector not in self._blacklist:
-            self._blacklist.append(selector)
         candidates = self._candidates(dom_elements)
         escalate = self._escalations < self.max_escalations
         if escalate:
@@ -511,6 +516,11 @@ class NoProgressDetector:
             else (f"{count} steps changed nothing")
         )
         hint = f"No progress: {reason}."
+        if cycle and not unchanged:
+            hint += (
+                " Each click changed the screen; pick the step on the current "
+                "screen that moves the task forward."
+            )
         if self._blacklist:
             hint += f" Do not retry: {', '.join(self._blacklist)}."
         if candidates:

@@ -1,6 +1,6 @@
 [project]
 name = "openadapt"
-version = "1.25.0"
+version = "1.26.0"
 description = "Give your agent a program, not a mouse: the open-source, verified execution layer for computer-use agents. Compile one run into a program that makes no model calls, reads each save back from the system of record, and stops instead of guessing."
 # The package description is README.md with its lifecycle block swapped for a
 # link to the live record; see hatch_build.py.

@@ -43,6 +43,7 @@ Stdlib only (``keyring`` and ``cryptography`` are imported lazily), so
 from __future__ import annotations
 
 import base64
+import contextvars
 import json
 import os
 import secrets
@@ -763,14 +764,42 @@ def key_location() -> Optional[str]:
 DEFAULT_SEALS_ARTIFACTS: Final[bool] = True
 
 
+#: Set by :func:`plaintext_draft` for one block on one thread (or task).
+_PLAINTEXT_DRAFT: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "openadapt_plaintext_draft", default=None
+)
+
+
+@contextmanager
+def plaintext_draft(source: str) -> Iterator[None]:
+    """Write new bundles in plaintext inside this block, on this thread only.
+
+    For an artifact that is plaintext by design, such as a JIT draft
+    recompiled in place. Unlike :func:`opted_out`, it changes no environment
+    variable, so another thread, a child process and everything after the
+    block keep the default. Strict mode still seals (and the caller refuses
+    first, through :func:`unsealed_write`).
+    """
+    token = _PLAINTEXT_DRAFT.set(source)
+    try:
+        yield
+    finally:
+        _PLAINTEXT_DRAFT.reset(token)
+
+
 def seal_new(artifact: str, path: Path | str) -> bool:
     """Whether a new bundle or recording at ``path`` is written sealed.
 
-    True in strict mode, and by default. Otherwise (the opt-out, or a default
-    mode that doesn't seal it) the plaintext write is named and recorded.
+    True in strict mode, and by default. Otherwise (the opt-out, a
+    :func:`plaintext_draft` block, or a default mode that doesn't seal it) the
+    plaintext write is named and recorded.
     """
     if strict():
         return True
+    draft = _PLAINTEXT_DRAFT.get()
+    if draft is not None:
+        record_plaintext(artifact, draft)
+        return False
     if opt_out_reason() is not None:
         plaintext_allowed(artifact)
         return False

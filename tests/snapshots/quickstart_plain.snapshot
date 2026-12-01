@@ -1,4 +1,4 @@
-OpenAdapt quickstart: show a task once, run it, then watch it catch a save that didn't happen.
+OpenAdapt quickstart: show a task once, run it, then stop it mid-batch and watch the restart skip what was already saved.
 Synthetic data only. Files go to openadapt-quickstart
 
 [1/5] ✓ Clinic app ready · synthetic data, on this computer
@@ -25,20 +25,21 @@ Synthetic data only. Files go to openadapt-quickstart
     ✓ note        "Follow-up in two weeks"
   5 of 5 runs · 0 model calls · $0.00 · 0.5s
 
-[5/5] Break the next save
-      The app will show its saved message. The database will reject the save.
-      The screen:             "Encounter saved — Synthetic follow-up in two weeks"
-      The database:           0 new records
-      A screen-trusting bot:  ✓ Done
-      OpenAdapt:              ■ Stopped. Not marked done.  7.7s
-      Why: OpenAdapt reads the record back from the database after each save. It found nothing, so it stopped.
-      A save may still have gone through, so a person checks the record before anything is retried.
+[5/5] Stop it mid-batch, then restart
+      A batch of 2 new notes, each in its own copy of the clinic's database. The runner process is stopped hard after note 1 saves, then started again.
+      1/2  Refer to physical therapy          ✓ checked in the database  3.1s
+      ■ Runner process stopped with SIGKILL after note 1, before note 2
+      Restarted with the same ledger:
+      1/2  Refer to physical therapy          · Skipped: the ledger has it as done, no save sent  0.4s
+      2/2  Repeat labs before next visit      ✓ checked in the database  3.2s
+      The database: each note saved once (note 1: 1 record, note 2: 1 record)
+      Why: OpenAdapt records each note in a ledger on disk before it saves it, and records the outcome after the record check. On restart it found note 1 marked done, so it sent no save for note 1 and saved only note 2.
 
-The screen said "Encounter saved". The database had nothing. A bot that trusts the screen reports Done. OpenAdapt stopped.
+The runner was killed partway through the batch. On restart, OpenAdapt sent no save for note 1 and saved note 2.
 
 Your receipt: Signed
   Signed by this computer
-  key seal-ed25519-0123456789abcdef · 6 reports signed
+  key seal-ed25519-0123456789abcdef · 5 reports signed
   Open it: openadapt-quickstart/run-1/seal.html
     checks the signature in your browser, offline; nothing is uploaded
   Real receipts from OpenEMR runs: https://openadapt.ai/seals
@@ -49,4 +50,4 @@ Next: Give your agent this task as a tool
   Your own app: openadapt record --backend web --url https://your-app.example --out my-task
   Playwright/CUA drop-in: with checked_write("verify.yaml", values): ...  # from openadapt_verify
 More next steps: openadapt quickstart --more
-Done in 2.5s. Reports: openadapt-quickstart, one REPORT.md per run; side by side: openadapt-quickstart/index.html
+Done in 2.5s. Reports: openadapt-quickstart, one REPORT.md per run
