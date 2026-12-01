@@ -869,16 +869,26 @@ class TeachGuard:
                     "forbidden_action", "the page opened a new window or tab"
                 ),
             )
-        if "download" in forbidden:
-            page.on(
-                "download",
-                lambda _d: self._violate("forbidden_action", "a download started"),
-            )
-        if "file_upload" in forbidden:
-            page.on(
-                "filechooser",
-                lambda _f: self._violate("forbidden_action", "a file chooser opened"),
-            )
+
+        def watch(target: Any) -> None:
+            if "download" in forbidden:
+                target.on(
+                    "download",
+                    lambda _d: self._violate("forbidden_action", "a download started"),
+                )
+            if "file_upload" in forbidden:
+                target.on(
+                    "filechooser",
+                    lambda _f: self._violate(
+                        "forbidden_action", "a file chooser opened"
+                    ),
+                )
+
+        watch(page)
+        if "download" in forbidden or "file_upload" in forbidden:
+            # A window the page opens (allowed unless new_window is forbidden)
+            # is held to the same limits.
+            page.context.on("page", watch)
 
     def _route(self, route: Any) -> None:
         request = route.request

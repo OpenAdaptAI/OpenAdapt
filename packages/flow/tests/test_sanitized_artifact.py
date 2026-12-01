@@ -2537,6 +2537,9 @@ def test_a_string_in_a_number_field_is_replaced_even_if_unrecognized(tmp_path):
     step = constellations["steps"]["step_002"]
     step["tokens"][0]["dx_norm"] = "Alvarez"
     step["target_is_blank"] = "MRN 4471"
+    # Nothing under a list or object has a shape of its own.
+    step["tokens"][0]["weight"] = ["Alvarez"]
+    step["target_w_norm"] = {"Alvarez": "MRN 4471"}
     path.write_text(json.dumps(constellations), encoding="utf-8")
     layout_path = bundle / "templates" / "layout_fingerprint.json"
     layout = json.loads(layout_path.read_text())
@@ -2554,6 +2557,8 @@ def test_a_string_in_a_number_field_is_replaced_even_if_unrecognized(tmp_path):
     step = out["steps"]["step_002"]
     assert step["tokens"][0]["dx_norm"] == REDACTED
     assert step["target_is_blank"] == REDACTED
+    assert step["tokens"][0]["weight"] == REDACTED
+    assert step["target_w_norm"] == REDACTED
     # Numbers and booleans beside them are kept as they were.
     assert step["tokens"][0]["dy_norm"] == 0.0
     assert step["row_band_mode"] is False

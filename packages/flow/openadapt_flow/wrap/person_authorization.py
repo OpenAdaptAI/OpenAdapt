@@ -48,12 +48,14 @@ APPROVER_KEY_DIR = "approver-keys"
 #: Where ``wrap`` writes the statements it signs inside the key directory.
 STATEMENT_DIR = "teach-authorizations"
 
-#: Actions the statement forbids: none of them is part of typing values and
-#: saving one record. ``delete_request`` refuses an HTTP DELETE before it is
-#: sent, so the first save is not a delete on the consented record (a delete
-#: sent another way is still caught by the read-back). Drag and new windows
-#: stay allowed: an app may open its editor in a window, or need a drag to
-#: reach a field.
+#: Actions the statement forbids, none of which typing values and saving one
+#: record should need. ``delete_request`` refuses every HTTP DELETE to the
+#: app before it is sent, so the first save the gate allows is not a delete
+#: on the consented record. A delete sent another way (a POST, a method
+#: override header) is left to the read-back, and an app whose save also
+#: sends a DELETE of its own (releasing an edit lock) is refused, failing
+#: closed. Drag and new windows stay allowed: an app may open its editor in a
+#: window, or need a drag to reach a field.
 FORBIDDEN_ACTIONS = (
     "paste",
     "right_click",
@@ -202,7 +204,10 @@ def _consent_text(spec: Mapping[str, Any], values: Mapping[str, str]) -> list[st
         lines.append(f"  type  {', '.join(repr(c) for c in constants)}")
     lines.append(f"  save  one record where {identity}")
     forbidden = [_FORBIDDEN_WORDS[a] for a in spec["forbidden"]["actions"]]
-    lines.append(f"It may never {', '.join(forbidden[:-1])} or {forbidden[-1]}.")
+    if forbidden:
+        listed = ", ".join(forbidden[:-1])
+        listed = f"{listed} or {forbidden[-1]}" if listed else forbidden[0]
+        lines.append(f"It may never {listed}.")
     return lines
 
 

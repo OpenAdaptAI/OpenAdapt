@@ -1305,9 +1305,9 @@ def admit(
 ) -> dict[str, Any]:
     """A person admits a DRAFT and the signed admission manifest is written.
 
-    Needs an interactive terminal (stdin, and stdout or stderr), the same as
-    ``jit admit --principal``: a name with no terminal behind it could come
-    from any script or agent. Headless callers use :func:`admit_with_key`.
+    Needs an interactive terminal: stdin, and stdout or stderr (``wrap``
+    keeps stdout for its JSON result). A name with no terminal behind it
+    could come from any script or agent. Headless callers use :func:`admit_with_key`.
 
     Refuses unless the review, the read-back coverage and a passing canary
     are all for the bundle's current digest, there are no placeholder

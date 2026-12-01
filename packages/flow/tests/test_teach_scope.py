@@ -384,3 +384,50 @@ def test_write_adapters_load_by_name() -> None:
         load_write_adapter("tests._teach_scope")
     with pytest.raises(ValueError, match="not a write adapter"):
         load_write_adapter("tests._teach_scope:encounter_scope")
+
+
+class _PopupEmitter:
+    def __init__(self) -> None:
+        self.handlers: dict[str, list[Any]] = {}
+
+    def on(self, event: str, handler: Any) -> None:
+        self.handlers.setdefault(event, []).append(handler)
+
+    def emit(self, event: str, arg: Any = None) -> None:
+        for handler in self.handlers.get(event, []):
+            handler(arg)
+
+
+class _PopupContext(_PopupEmitter):
+    def route(self, pattern: str, handler: Any) -> None:
+        pass
+
+
+class _PopupPage(_PopupEmitter):
+    def __init__(self, context: _PopupContext) -> None:
+        super().__init__()
+        self.context = context
+
+
+def test_a_window_the_page_opens_is_held_to_the_download_and_upload_limits() -> None:
+    scope = TeachScope(
+        "t",
+        origins=(BASE,),
+        record={"id": "1"},
+        fields={},
+        forbidden_actions={"download", "file_upload"},
+    )
+    guard = TeachGuard(scope)
+    context = _PopupContext()
+    page = _PopupPage(context)
+    guard.install(page)
+    popup = _PopupPage(context)
+    # Opening a window is allowed here; what happens in it is not.
+    context.emit("page", popup)
+    assert guard.violations == []
+    popup.emit("download")
+    popup.emit("filechooser")
+    assert [v["detail"] for v in guard.violations] == [
+        "a download started",
+        "a file chooser opened",
+    ]

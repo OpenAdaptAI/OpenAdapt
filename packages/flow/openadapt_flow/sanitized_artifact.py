@@ -1156,6 +1156,16 @@ def _scrub_json_value(
         from openadapt_flow.report_redaction import REDACTED
 
         return REDACTED, []
+    if (
+        fields is not None
+        and isinstance(value, (dict, list))
+        and fields.shape_at(path) == "number"
+    ):
+        # A number field never holds a list or an object: nothing under it
+        # has a shape, so it would be left to the scrubber.
+        from openadapt_flow.report_redaction import REDACTED
+
+        return REDACTED, []
 
     aggregate: dict[tuple[str, str, str], dict[str, Any]] = {}
     if isinstance(value, dict):
