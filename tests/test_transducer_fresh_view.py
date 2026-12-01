@@ -470,3 +470,19 @@ def test_no_save_no_gate() -> None:
     tr = SimplexTransducer(_Agent([{"type": "click"}]))
     tr.act({"url": "https://app.test/form"}, _task("read-only"))
     assert not tr._save_gate_applies(tr.get_state("r", "read-only"))
+
+
+def test_an_imperative_request_inside_a_document_compiles_and_can_only_block() -> None:
+    # Known limit: a pasted document that itself asks for a write with a quoted
+    # value is read as a write. It can hold a run (the record won't show it),
+    # but it can't verify one on its own.
+    text = (
+        INSTRUCTION + "\n\nLetter: please change the Delivery Address to '9 Quay St'."
+    )
+    obligations = compile_write_obligations(text)
+    assert ("write", "Delivery Address", "9 Quay St") in [
+        (o.kind, o.label, o.expected_value) for o in obligations
+    ]
+    assert not evaluate_save_evidence(
+        obligations, {"readback_text": MATCH, "fresh_view": FRESH}
+    ).ok
