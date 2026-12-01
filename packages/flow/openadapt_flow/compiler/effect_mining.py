@@ -575,14 +575,22 @@ def mark_labelled_field(
         if not value:
             continue
         label = labels_by_value.get(_norm_text(value))
-        if not label:
+        if not label or len(label) > 120:
             continue
+        # The label starts the line or follows a field separator, and the
+        # value runs to the end of the line or the next separator: a label
+        # inside another one ("Previous Note:") or a longer value doesn't count.
+        sep = r"(?:\||;|\t|\s{2,}|\bi\s)"  # OCR reads | as I
         bound = re.compile(
-            r"(?<![a-z0-9])"
+            r"(?:^|"
+            + sep
+            + r")\s*"
             + re.escape(_norm_text(label))
             + r"\s*[:\uff1a]\s*"
             + re.escape(_norm_text(value))
-            + r"(?![a-z0-9])"
+            + r"\s*(?:$|"
+            + sep
+            + r")"
         )
         hits = [
             line
@@ -593,6 +601,10 @@ def mark_labelled_field(
             continue
         x, y, w, h = hits[0].region
         param = (param_bindings or {}).get(value)
+        if param:
+            # The effect and its field read the same run input, so the
+            # effect's contract (and its hash) differs per run value.
+            effect.value = ValueExpr(param=param)
         spec.fields = [
             ReadbackField(
                 name=param or label,

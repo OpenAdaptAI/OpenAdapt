@@ -1124,74 +1124,131 @@ _FIELD_GROUP_IDENTITY_JS = r"""(hit) => {
 #: The post-save view of one frame (see :meth:`PlaywrightBackend.post_save_view`).
 _POST_SAVE_VIEW_JS = r"""
 () => {
+  const body = document.body;
+  if (!body) return null;
   const STATUS = /banner|toast|snack|alert|notice|notif|flash/i;
   const ERROR = /error|invalid/i;
   const cls = (e) => (typeof e.className === 'string' ? e.className : '');
-  const visible = (e) => {
-    const s = getComputedStyle(e);
-    if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity) === 0) return false;
-    const r = e.getBoundingClientRect();
-    return r.width > 0 && r.height > 0;
+  const vw = window.innerWidth, vh = window.innerHeight;
+  const onScreen = (r) => r.width > 0 && r.height > 0 && r.bottom > 0 && r.right > 0 && r.top < vh && r.left < vw;
+  const shown = (e) => {
+    if (!e || !e.isConnected) return false;
+    if (typeof e.checkVisibility === 'function'
+        && !e.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
+    return onScreen(e.getBoundingClientRect());
   };
   const isStatus = (e) => {
     const role = (e.getAttribute('role') || '').toLowerCase();
     return ['alert', 'status', 'log', 'alertdialog'].includes(role)
       || e.hasAttribute('aria-live') || STATUS.test(e.id || '') || STATUS.test(cls(e));
   };
-  const split = (t) => (t || '').split('\n').map((x) => x.trim()).filter(Boolean);
-  const body = document.body;
-  if (!body) return null;
-  const insideStatus = (e) => {
-    for (let p = e.parentElement; p && p !== body; p = p.parentElement) if (isStatus(p)) return true;
+  const inside = (e, test) => {
+    for (let p = e; p && p !== body; p = p.parentElement) if (test(p)) return true;
     return false;
   };
-  const statusEls = [...body.querySelectorAll('*')]
-    .filter((e) => isStatus(e) && visible(e) && !insideStatus(e));
-  const statusLines = statusEls.flatMap((e) => split(e.innerText));
-  const statusSet = new Set(statusLines);
-  const lines = split(body.innerText).filter((l) => !statusSet.has(l));
-  const errorEls = [...body.querySelectorAll('*')].filter((e) => visible(e) && (
-    (e.getAttribute('role') || '').toLowerCase() === 'alert' || ERROR.test(e.id || '') || ERROR.test(cls(e))));
-  const errorTexts = errorEls.map((e) => (e.innerText || '').trim()).filter(Boolean);
-  const invalid = [...body.querySelectorAll('[aria-invalid="true"]')].filter(visible).length;
-  const editable = [];
-  for (const e of body.querySelectorAll('input, textarea, select, [contenteditable="true"], [contenteditable=""]')) {
-    if (!visible(e)) continue;
+  const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'OPTION', 'SELECT', 'TEXTAREA', 'INPUT']);
+  const norm = (t) => (t || '').replace(/\s+/g, ' ').trim();
+  const blockOf = (e) => {
+    for (let p = e; p && p !== body; p = p.parentElement) {
+      const d = getComputedStyle(p).display;
+      if (d !== 'inline' && d !== 'contents') return p;
+    }
+    return body;
+  };
+  // Lines: visible text grouped by its block, outside status regions, tables
+  // and definition lists (those become their own records below).
+  const groups = new Map();
+  const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    const el = n.parentElement;
+    if (!el || !norm(n.textContent)) continue;
+    if (inside(el, (p) => SKIP.has(p.tagName) || p.isContentEditable)) continue;
+    if (inside(el, (p) => p.tagName === 'TABLE' || p.tagName === 'DL')) continue;
+    if (inside(el, isStatus) || !shown(el)) continue;
+    const range = document.createRange();
+    range.selectNodeContents(n);
+    if (!onScreen(range.getBoundingClientRect())) continue;
+    const block = blockOf(el);
+    if (!groups.has(block)) groups.set(block, []);
+    groups.get(block).push(n.textContent);
+  }
+  const records = [];
+  for (const parts of groups.values()) {
+    for (const line of parts.join('').split('\n')) {
+      const text = norm(line);
+      if (text) records.push({ kind: 'line', text });
+    }
+  }
+  for (const table of body.querySelectorAll('table')) {
+    if (!shown(table) || inside(table, isStatus)) continue;
+    const rows = [...table.rows];
+    const head = table.tHead && table.tHead.rows[0] ? table.tHead.rows[0] : rows[0];
+    if (!head) continue;
+    const heads = [];
+    for (const c of head.cells) {
+      for (let k = 0; k < (c.colSpan || 1); k++) heads.push(norm(c.innerText));
+    }
+    for (const row of rows) {
+      if (row === head || !shown(row)) continue;
+      const pairs = [];
+      let col = 0;
+      for (const c of row.cells) {
+        const span = c.colSpan || 1;
+        if (span === 1 && heads[col] && shown(c) && !inside(c, isStatus)) pairs.push([heads[col], norm(c.innerText)]);
+        col += span;
+      }
+      if (pairs.length) records.push({ kind: 'row', pairs });
+    }
+  }
+  for (const dl of body.querySelectorAll('dl')) {
+    if (!shown(dl) || inside(dl, isStatus)) continue;
+    const pairs = [];
+    for (const dt of dl.querySelectorAll('dt')) {
+      const dd = dt.nextElementSibling;
+      if (dd && dd.tagName === 'DD' && shown(dd)) pairs.push([norm(dt.innerText), norm(dd.innerText)]);
+    }
+    if (pairs.length) records.push({ kind: 'dl', pairs });
+  }
+  const statusTexts = [...body.querySelectorAll('*')]
+    .filter((e) => isStatus(e) && shown(e) && !inside(e.parentElement || body, isStatus))
+    .map((e) => norm(e.innerText)).filter(Boolean);
+  const errorTexts = [...body.querySelectorAll('*')].filter((e) => shown(e) && (
+    (e.getAttribute('role') || '').toLowerCase() === 'alert' || ERROR.test(e.id || '') || ERROR.test(cls(e))))
+    .map((e) => norm(e.innerText)).filter(Boolean);
+  const invalid = [...body.querySelectorAll('[aria-invalid="true"]')].filter(shown).length;
+  const keyOf = (e) => {
+    const parts = [];
+    for (let p = e; p && p !== body; p = p.parentElement) {
+      const sib = p.parentElement ? [...p.parentElement.children].filter((c) => c.tagName === p.tagName) : [p];
+      parts.unshift(p.tagName + (p.id ? '#' + p.id : '') + ':' + sib.indexOf(p));
+    }
+    return parts.join('/');
+  };
+  const editables = [];
+  for (const e of body.querySelectorAll('input, textarea, select, [contenteditable]')) {
+    if (!shown(e)) continue;
+    let value = null;
     if (e.tagName === 'INPUT') {
       const t = (e.getAttribute('type') || 'text').toLowerCase();
       if (['hidden', 'password', 'checkbox', 'radio', 'submit', 'button', 'reset', 'image', 'file'].includes(t)) continue;
       if (e.readOnly || e.disabled) continue;
-      editable.push(e.value || '');
+      value = e.value || '';
     } else if (e.tagName === 'TEXTAREA') {
       if (e.readOnly || e.disabled) continue;
-      editable.push(e.value || '');
+      value = e.value || '';
     } else if (e.tagName === 'SELECT') {
       if (e.disabled) continue;
       const o = e.selectedOptions && e.selectedOptions[0];
-      editable.push(o ? (o.text || o.value || '') : '');
+      value = o ? (o.text || o.value || '') : '';
+    } else if (e.isContentEditable) {
+      value = e.innerText || '';
     } else {
-      editable.push(e.innerText || '');
+      continue;
     }
+    editables.push({ key: keyOf(e), value: norm(value), rich: e.isContentEditable === true });
   }
-  const pairs = [];
-  for (const table of body.querySelectorAll('table')) {
-    if (!visible(table)) continue;
-    const headRow = table.querySelector('thead tr') || table.querySelector('tr');
-    if (!headRow) continue;
-    const heads = [...headRow.children].map((c) => (c.innerText || '').trim());
-    for (const row of table.querySelectorAll('tr')) {
-      if (row === headRow) continue;
-      [...row.children].forEach((cell, i) => {
-        if (heads[i] && visible(cell)) pairs.push([heads[i], (cell.innerText || '').trim()]);
-      });
-    }
-  }
-  for (const dt of body.querySelectorAll('dt')) {
-    const dd = dt.nextElementSibling;
-    if (dd && dd.tagName === 'DD' && visible(dd)) pairs.push([(dt.innerText || '').trim(), (dd.innerText || '').trim()]);
-  }
-  return { lines, status_lines: statusLines, error_texts: errorTexts,
-           invalid_controls: invalid, editable_values: editable, pairs };
+  return { records, status_texts: statusTexts, error_texts: errorTexts,
+           invalid_controls: invalid, editables };
 }
 """
 
@@ -5763,51 +5820,69 @@ class PlaywrightBackend:
     def post_save_view(self) -> Optional[dict[str, Any]]:
         """What a person sees on the page, for the post-save screen check.
 
-        In memory only (the caller keeps counts, never this text). Frames are
-        read in order; a frame that can't be read is skipped. Returns None
-        when no frame could be read. Keys:
+        In memory only (the caller keeps counts, never this text). Only text
+        that is rendered, opaque and inside the viewport counts. Keys:
 
-        - ``lines``: visible text lines outside banners, toasts and status
+        - ``records``: field observations outside banners, toasts and status
           messages (``role`` alert/status/log, ``aria-live``, or an id or class
-          naming a banner, toast, alert, notice, flash or snackbar);
-        - ``status_lines``: visible text lines inside those regions;
-        - ``error_texts``: text of visible error regions (``role=alert``, an
-          id or class naming an error, or a control with ``aria-invalid``);
+          naming a banner, toast, alert, notice, flash or snackbar): one
+          ``line`` per line of a block's text, one ``row`` per table row
+          (``[header, cell]`` pairs, column spans respected) and one ``dl``
+          per definition list;
+        - ``status_texts``: text of those status regions;
+        - ``error_texts``: text of visible error regions (``role=alert``, or an
+          id or class naming an error);
         - ``invalid_controls``: how many visible controls are ``aria-invalid``;
-        - ``editable_values``: current values of visible editable controls
-          (text inputs, text areas, selects, editable content);
-        - ``pairs``: ``[label, value]`` from table headers and their cells and
-          from ``dt``/``dd`` pairs.
+        - ``editables``: visible editable controls, each with a stable
+          ``key`` (its element path), its current ``value`` and ``rich`` for
+          editable content.
+
+        None when a frame that is shown can't be read: a frame the check
+        can't see might hold the error or the still-open form.
         """
         try:
             frames = [f for f in self.page.frames if not f.is_detached()]
         except Exception:
             return None
+        main = self.page.main_frame
         merged: dict[str, Any] = {
-            "lines": [],
-            "status_lines": [],
+            "records": [],
+            "status_texts": [],
             "error_texts": [],
             "invalid_controls": 0,
-            "editable_values": [],
-            "pairs": [],
+            "editables": [],
         }
-        read_any = False
         for frame in frames:
+            if frame is not main:
+                try:
+                    shown = frame.frame_element().evaluate(
+                        "e => e.checkVisibility({checkOpacity: true,"
+                        " checkVisibilityCSS: true})"
+                    )
+                except Exception:
+                    return None
+                if not shown:
+                    continue  # a hidden frame shows a person nothing
             try:
                 view = frame.evaluate(_POST_SAVE_VIEW_JS)
             except Exception:
-                continue
+                return None
             if not isinstance(view, dict):
-                continue
-            read_any = True
-            for key in ("lines", "status_lines", "error_texts", "editable_values", "pairs"):
+                return None
+            for key in ("records", "status_texts", "error_texts"):
                 value = view.get(key)
                 if isinstance(value, list):
                     merged[key].extend(value)
+            for item in view.get("editables") or ():
+                if isinstance(item, dict):
+                    where = "main" if frame is main else f"{frame.name}|{frame.url}"
+                    merged["editables"].append(
+                        {**item, "key": f"{where}:{item.get('key')}"}
+                    )
             count = view.get("invalid_controls")
             if isinstance(count, int) and not isinstance(count, bool):
                 merged["invalid_controls"] += count
-        return merged if read_any else None
+        return merged
 
     def visible_text_present(self, text: str) -> Optional[bool]:
         """Is ``text`` rendered visibly in the viewport, per the DOM?

@@ -1410,6 +1410,9 @@ class Replayer(
             state (or an unhandled failure). ``success`` reflects that outcome.
         """
         require_secret_sources(params or {}, workflow.secret_params)
+        # The edits delivered since the last executed save, for the post-save
+        # screen check (runtime/post_save_screen.py).
+        self._post_save_edits: list[tuple[Optional[str], str]] = []
         managed_refusal = self._managed_dispatch_refusal()
         if managed_refusal is not None:
             raise ValueError(managed_refusal)
@@ -6396,6 +6399,45 @@ class Replayer(
             self._egress.drain(result)
             if result is not None:
                 result.timings = timer.result_ms(result.elapsed_ms or None)
+                self._track_post_save_edit(step, result, kwargs.get("params") or {})
+
+    def _track_post_save_edit(
+        self,
+        step: Step,
+        result: StepResult,
+        params: Mapping[str, RuntimeParamScalar],
+    ) -> None:
+        """Keep the edits this run delivered since its last executed save.
+
+        A type or select step that ran adds its value and its field's label
+        (secret inputs never: a screen doesn't show them). A save that ran
+        (a step with effects, not skipped by its guard) starts a new list.
+        """
+
+        edits = getattr(self, "_post_save_edits", None)
+        if edits is None:
+            edits = self._post_save_edits = []
+        if result.skipped:
+            return
+        if step.effects:
+            edits.clear()
+            return
+        if not result.ok or step.action not in (
+            ActionKind.TYPE,
+            ActionKind.SELECT_OPTION,
+        ):
+            return
+        if getattr(step, "secret", False):
+            return
+        if step.param is not None:
+            if step.param not in params:
+                return
+            value = runtime_param_text(params[step.param])
+        else:
+            value = step.text or ""
+        if value.strip():
+            label = step.field_label if (step.field_label or "").strip() else None
+            edits.append((label, value))
 
     def _run_step_timed(
         self,
@@ -7815,21 +7857,20 @@ class Replayer(
                 error is None
                 and effect_pre_state is not None
                 and screen_before is not None
-                and 0 <= step_index < len(workflow.steps)
-                and workflow.steps[step_index].id == step.id
             ):
                 # The post-save screen check: the settled page after the save,
-                # before any read-back re-navigates. Counts and flags only.
-                from openadapt_flow.runtime.post_save_screen import (
-                    intended_values,
-                    observe,
-                )
+                # before any read-back re-navigates. Counts and flags only;
+                # evidence, never a failure.
+                from openadapt_flow.runtime.post_save_screen import observe
 
-                result.post_save_screen = observe(
-                    screen_before,
-                    self._post_save_view(),
-                    intended_values(workflow.steps, step_index, params),
-                )
+                try:
+                    result.post_save_screen = observe(
+                        screen_before,
+                        self._post_save_view(),
+                        list(getattr(self, "_post_save_edits", None) or ()),
+                    )
+                except Exception:  # noqa: BLE001 - evidence only
+                    result.post_save_screen = None
             if server_mark is not None:
                 # The server's own answer to the save: kept as evidence at a
                 # lower check level. It comes from the same transaction, so it

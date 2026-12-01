@@ -1,7 +1,8 @@
 """The runtime's post-save screen check (runtime/post_save_screen.py).
 
 Views are the shape :meth:`PlaywrightBackend.post_save_view` returns. The
-check records counts and flags only, and fails closed on every gap.
+check records counts and flags only, and fails closed on every gap. Several
+cases are reproductions from the independent review.
 """
 
 from __future__ import annotations
@@ -12,36 +13,41 @@ from types import SimpleNamespace
 from openadapt_flow.evidence_basis import evidence_scope_for_run
 from openadapt_flow.ir import ActionKind, PostSaveScreenEvidence
 from openadapt_flow.readback_ladder import summarize_report
-from openadapt_flow.runtime.post_save_screen import intended_values, observe
+from openadapt_flow.runtime.post_save_screen import observe
+from openadapt_flow.runtime.replayer import Replayer
 from openadapt_flow.verification import VerificationTier
 
 NOTE = "Follow-up in two weeks"
-FORM = {
-    "lines": ["New Encounter", "Note", "Save Encounter"],
-    "status_lines": [],
-    "error_texts": [],
-    "invalid_controls": 0,
-    "editable_values": [NOTE],
-    "pairs": [],
-}
+INTENDED = [("Note", NOTE)]
 
 
-def _after(**changes):
-    view = {
-        "lines": ["Encounters", f"Note: {NOTE}"],
-        "status_lines": [],
-        "error_texts": [],
-        "invalid_controls": 0,
-        "editable_values": [],
-        "pairs": [],
+def _line(text):
+    return {"kind": "line", "text": text}
+
+
+def _view(records=(), status=(), errors=(), invalid=0, editables=()):
+    return {
+        "records": list(records),
+        "status_texts": list(status),
+        "error_texts": list(errors),
+        "invalid_controls": invalid,
+        "editables": list(editables),
     }
-    view.update(changes)
-    return view
+
+
+FORM = _view(
+    records=[_line("New Encounter"), _line("Note"), _line("Save Encounter")],
+    editables=[{"key": "main:FORM:0/TEXTAREA#note:0", "value": NOTE, "rich": False}],
+)
+SAVED = _view(records=[_line("Encounters"), _line(f"Type: Triage | Note: {NOTE}")])
+
+
+def _check(after, before=FORM, intended=INTENDED):
+    return observe(before, after, intended)
 
 
 def test_a_careful_check_is_complete() -> None:
-    check = observe(FORM, _after(), [("Note", NOTE)])
-    assert check == PostSaveScreenEvidence(
+    assert _check(SAVED) == PostSaveScreenEvidence(
         fields_intended=1,
         fields_read=1,
         fields_matched=1,
@@ -50,66 +56,89 @@ def test_a_careful_check_is_complete() -> None:
     )
 
 
-def test_a_labelled_table_cell_is_a_field_read() -> None:
-    after = _after(lines=["Encounters"], pairs=[["Type", "Triage"], ["Note", NOTE]])
-    check = observe(FORM, after, [("Note", NOTE)])
+def test_a_labelled_table_row_is_a_field_read() -> None:
+    row = {"kind": "row", "pairs": [["Type", "Triage"], ["Note", NOTE]]}
+    check = _check(_view(records=[row]))
     assert (check.fields_read, check.fields_matched) == (1, 1)
 
 
+def test_every_field_must_come_from_one_record() -> None:
+    intended = [("Type", "Triage"), ("Note", NOTE)]
+    split = _view(records=[_line("Type: Triage"), _line(f"Note: {NOTE}")])
+    check = _check(split, intended=intended)
+    assert (check.fields_read, check.fields_matched) == (1, 1)
+    together = _check(SAVED, intended=intended)
+    assert (together.fields_read, together.fields_matched) == (2, 2)
+
+
 def test_a_banner_alone_is_not_a_field_read() -> None:
-    after = _after(lines=["Encounters"], status_lines=[f"Encounter saved — {NOTE}"])
-    check = observe(FORM, after, [("Note", NOTE)])
-    assert (check.fields_read, check.fields_matched, check.banner_only) == (0, 0, True)
+    check = _check(
+        _view(records=[_line("Encounters")], status=[f"Encounter saved — {NOTE}"])
+    )
+    assert (check.fields_read, check.banner_only) == (0, True)
 
 
-def test_a_value_inside_longer_text_is_not_a_field_read() -> None:
-    after = _after(lines=["Encounters", f"Triage — {NOTE}"])
-    check = observe(FORM, after, [("Note", NOTE)])
-    assert (check.fields_read, check.fields_matched) == (0, 0)
+def test_a_value_without_its_label_is_not_a_field_read() -> None:
+    # A whole line "green" or a value inside longer text is not the field.
+    for text in (NOTE, f"Triage — {NOTE}", f"Encounter saved — {NOTE}"):
+        check = _check(_view(records=[_line(text)]))
+        assert check.fields_read == 0, text
+    # An intended value typed into a field with no label can't be read.
+    check = _check(_view(records=[_line(NOTE)]), intended=[(None, NOTE)])
+    assert check.fields_read == 0
 
 
 def test_another_value_under_the_label_is_read_not_matched() -> None:
-    after = _after(lines=["Encounters", "Note: Something else"])
-    check = observe(FORM, after, [("Note", NOTE)])
+    check = _check(_view(records=[_line("Note: Something else")]))
     assert (check.fields_read, check.fields_matched) == (1, 0)
+    # ...and an unrelated line with the value doesn't rescue it.
+    check = _check(_view(records=[_line("Note: Something else"), _line(NOTE)]))
+    assert check.fields_matched == 0
 
 
-def test_unrelated_lines_are_not_reads() -> None:
-    after = _after(lines=["Encounters", "New Encounter"])
-    check = observe(FORM, after, [("Note", NOTE)])
-    assert (check.fields_read, check.fields_matched) == (0, 0)
-
-
-def test_a_value_already_on_screen_before_the_save_is_not_new() -> None:
-    before = dict(FORM, lines=[*FORM["lines"], f"Note: {NOTE}"])
-    check = observe(before, _after(), [("Note", NOTE)])
-    assert (check.fields_read, check.fields_matched) == (1, 0)
-
-
-def test_a_form_still_holding_the_value_has_not_left_edit_mode() -> None:
-    check = observe(FORM, _after(editable_values=[NOTE]), [("Note", NOTE)])
-    assert check.left_edit_mode is False
-
-
-def test_errors_are_seen_by_region_by_aria_invalid_and_by_words() -> None:
-    assert observe(FORM, _after(error_texts=["Fehler"]), [("Note", NOTE)]).error_shown
-    assert observe(FORM, _after(invalid_controls=1), [("Note", NOTE)]).error_shown
-    timed_out = _after(lines=["Save timed out — the encounter may not be saved"])
-    assert observe(FORM, timed_out, [("Note", NOTE)]).error_shown
-    # An error already on screen before the save is not a new error.
-    before = dict(FORM, error_texts=["Old warning"])
-    assert (
-        observe(
-            before, _after(error_texts=["Old warning"]), [("Note", NOTE)]
-        ).error_shown
-        is False
+def test_a_record_already_on_screen_before_the_save_is_not_new() -> None:
+    before = _view(
+        records=[*FORM["records"], _line(f"Type: Triage | Note: {NOTE}")],
+        editables=FORM["editables"],
     )
+    check = _check(SAVED, before=before)
+    assert check.fields_matched == 0
+
+
+def test_a_form_that_is_still_showing_has_not_left_edit_mode() -> None:
+    # The same control is still there, even cleared.
+    cleared = dict(
+        SAVED,
+        editables=[{"key": "main:FORM:0/TEXTAREA#note:0", "value": "", "rich": False}],
+    )
+    assert _check(cleared).left_edit_mode is False
+    # Any control still holding the value.
+    other = dict(SAVED, editables=[{"key": "main:X", "value": NOTE, "rich": False}])
+    assert _check(other).left_edit_mode is False
+    # Editable content that contains the value.
+    rich = dict(
+        SAVED, editables=[{"key": "main:Y", "value": f"Note: {NOTE}", "rich": True}]
+    )
+    assert _check(rich).left_edit_mode is False
+
+
+def test_errors_are_seen_by_region_aria_invalid_status_and_words() -> None:
+    assert _check(dict(SAVED, error_texts=["Fehler"])).error_shown
+    assert _check(dict(SAVED, invalid_controls=1)).error_shown
+    assert _check(dict(SAVED, status_texts=["Save unsuccessful"])).error_shown
+    timed_out = _view(
+        records=[*SAVED["records"], _line("Save timed out — may not be saved")]
+    )
+    assert _check(timed_out).error_shown
+    # An error region that was already showing still counts after the save.
+    before = dict(FORM, error_texts=["Save failed"])
+    assert _check(dict(SAVED, error_texts=["Save failed"]), before=before).error_shown
 
 
 def test_no_view_or_no_intended_value_means_no_check() -> None:
-    assert observe(None, _after(), [("Note", NOTE)]) is None
-    assert observe(FORM, None, [("Note", NOTE)]) is None
-    assert observe(FORM, _after(), []) is None
+    assert observe(None, SAVED, INTENDED) is None
+    assert observe(FORM, None, INTENDED) is None
+    assert observe(FORM, SAVED, []) is None
 
 
 def _step(id_, action, *, param=None, text=None, label=None, secret=False, effects=()):
@@ -124,22 +153,54 @@ def _step(id_, action, *, param=None, text=None, label=None, secret=False, effec
     )
 
 
-def test_intended_values_are_what_the_run_typed_since_the_last_save() -> None:
-    steps = [
-        _step("a", ActionKind.TYPE, text="old", label="Old"),
-        _step("save1", ActionKind.CLICK, effects=["e"]),
-        _step("b", ActionKind.TYPE, param="note", label="Note"),
+def _result(ok=True, skipped=False):
+    return SimpleNamespace(ok=ok, skipped=skipped)
+
+
+def test_intended_values_are_the_edits_delivered_since_the_last_executed_save() -> None:
+    rep = Replayer.__new__(Replayer)
+    track = Replayer._track_post_save_edit
+    params = {"note": NOTE, "pw": "secret"}
+    track(rep, _step("a", ActionKind.TYPE, text="old", label="Old"), _result(), params)
+    track(rep, _step("save1", ActionKind.CLICK, effects=["e"]), _result(), params)
+    track(
+        rep, _step("b", ActionKind.TYPE, param="note", label="Note"), _result(), params
+    )
+    track(
+        rep,
         _step("pw", ActionKind.TYPE, param="pw", label="Password", secret=True),
+        _result(),
+        params,
+    )
+    track(
+        rep,
+        _step("x", ActionKind.TYPE, text="nope", label="X"),
+        _result(ok=False),
+        params,
+    )
+    track(
+        rep,
+        _step("g", ActionKind.TYPE, text="skipped", label="G"),
+        _result(skipped=True),
+        params,
+    )
+    # A save skipped by its guard doesn't cut the edits.
+    track(
+        rep,
+        _step("save-skipped", ActionKind.CLICK, effects=["e"]),
+        _result(skipped=True),
+        params,
+    )
+    track(
+        rep,
         _step("c", ActionKind.SELECT_OPTION, text="Triage", label="Type"),
-        _step("d", ActionKind.CLICK),
-        _step("save2", ActionKind.CLICK, effects=["e"]),
-    ]
-    got = intended_values(steps, 6, {"note": NOTE, "pw": "secret"})
-    assert got == [("Note", NOTE), ("Type", "Triage")]
-    assert intended_values(steps, 1, {}) == [("Old", "old")]
+        _result(),
+        params,
+    )
+    assert rep._post_save_edits == [("Note", NOTE), ("Type", "Triage")]
 
 
-def _report(screen: PostSaveScreenEvidence | None, tier: int = 4):
+def _report(screen, tier=4):
     evidence = SimpleNamespace(
         verification_tier=tier, final_verdict="confirmed", observed_effect="present"
     )
@@ -153,14 +214,15 @@ def _report(screen: PostSaveScreenEvidence | None, tier: int = 4):
 
 
 def test_the_report_carries_the_check_and_the_receipt_earns_its_basis() -> None:
-    complete = observe(FORM, _after(), [("Note", NOTE)])
+    complete = _check(SAVED)
     readback = summarize_report(_report(complete), VerificationTier.IMMEDIATE_SCREEN)
     assert readback["saves"][0]["screen_check"]["left_edit_mode"] is True
     checks = {s["step_id"]: s["screen_check"] for s in readback["saves"]}
     scope = evidence_scope_for_run(readback, "VERIFIED", screen_checks=checks)
     assert (scope["word"], scope["basis"]) == ("VERIFIED", "post_save_screen")
-    # A form that stayed open earns nothing.
-    open_form = observe(FORM, _after(editable_values=[NOTE]), [("Note", NOTE)])
+    open_form = _check(
+        dict(SAVED, editables=[{"key": "k", "value": NOTE, "rich": False}])
+    )
     readback = summarize_report(_report(open_form), VerificationTier.IMMEDIATE_SCREEN)
     checks = {s["step_id"]: s["screen_check"] for s in readback["saves"]}
     assert (
@@ -170,9 +232,8 @@ def test_the_report_carries_the_check_and_the_receipt_earns_its_basis() -> None:
 
 
 def test_a_stronger_check_keeps_its_basis() -> None:
-    complete = observe(FORM, _after(), [("Note", NOTE)])
     readback = summarize_report(
-        _report(complete, tier=1), VerificationTier.IMMEDIATE_SCREEN
+        _report(_check(SAVED), tier=1), VerificationTier.IMMEDIATE_SCREEN
     )
     checks = {s["step_id"]: s["screen_check"] for s in readback["saves"]}
     scope = evidence_scope_for_run(readback, "VERIFIED", screen_checks=checks)
@@ -182,3 +243,60 @@ def test_a_stronger_check_keeps_its_basis() -> None:
 def test_no_check_leaves_the_report_unchanged() -> None:
     readback = summarize_report(_report(None), VerificationTier.IMMEDIATE_SCREEN)
     assert "screen_check" not in json.dumps(readback)
+
+
+def _write(step_id, screen=None, field_checks=True):
+    result = {
+        "step_id": step_id,
+        "ok": True,
+        "effect_contract_hashes": ["sha256:" + "0" * 64],
+        "effect_verified": True,
+        "effect_evidence": [
+            {
+                "verification_tier": 4,
+                "final_verdict": "confirmed",
+                "observed_effect": "present",
+            }
+        ],
+    }
+    if screen is not None:
+        result["post_save_screen"] = screen.model_dump(mode="json")
+    if field_checks:
+        result["effect_field_checks"] = [{"field": "note"}]
+    return result
+
+
+def test_the_receipt_takes_each_check_from_its_own_write() -> None:
+    from openadapt_flow.receipt_record import _evidence_scope
+
+    complete = _check(SAVED)
+    saves = [
+        {"step_id": s, "checked_how": "same_screen", "flow_tier": 4} for s in ("a", "b")
+    ]
+    readback = {
+        "minimum": "same_screen",
+        "checked_how": "same_screen",
+        "label": "x",
+        "below_minimum": False,
+        "saves": saves,
+    }
+    lines = [{"check": "confirmed", "not_checked": []}] * 2
+    # A summary that claims a check proves nothing: the writes carry none.
+    summary_only = dict(
+        readback, saves=[dict(saves[0], screen_check=complete.model_dump()), saves[1]]
+    )
+    report = {"readback": summary_only, "results": [_write("a"), _write("b")]}
+    assert _evidence_scope(report, "VERIFIED", lines) is None
+    # Each write carries its own complete check.
+    report = {
+        "readback": readback,
+        "results": [_write("a", complete), _write("b", complete)],
+    }
+    scope = _evidence_scope(report, "VERIFIED", lines)
+    assert (scope["word"], scope["basis"]) == ("VERIFIED", "post_save_screen")
+    # A step that saved twice (a loop) earns nothing.
+    looped = {
+        "readback": dict(readback, saves=[saves[0]]),
+        "results": [_write("a", complete), _write("a", complete)],
+    }
+    assert _evidence_scope(looped, "VERIFIED", lines[:1]) is None

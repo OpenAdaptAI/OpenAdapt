@@ -4517,11 +4517,20 @@ def _compile_recording(
             if mined.disposition == "readback" and _sa is not None:
                 # Read the saved value where the record shows it under its
                 # label, not in a banner (effect_mining.mark_labelled_field).
-                labels_by_value = {
-                    " ".join(s.text.lower().split()): s.field_label
-                    for s in steps
-                    if s.action is ActionKind.TYPE and s.text and s.field_label
-                }
+                # Labels of the fields typed for this save only: steps after
+                # the previous save, up to this one.
+                labels_by_value: dict[str, str] = {}
+                for earlier in steps[: steps.index(step)]:
+                    if earlier.effects:
+                        labels_by_value.clear()
+                    elif (
+                        earlier.action is ActionKind.TYPE
+                        and earlier.text
+                        and earlier.field_label
+                    ):
+                        labels_by_value[" ".join(earlier.text.lower().split())] = (
+                            earlier.field_label
+                        )
                 if mark_labelled_field(
                     step,
                     view_lines[step.id],

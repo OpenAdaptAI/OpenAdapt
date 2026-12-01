@@ -539,12 +539,21 @@ def _evidence_scope(
     readback = readback if isinstance(readback, Mapping) else None
     if readback is None and outcome == VERIFIED_WORD:
         return None
-    # Each save's post-save screen check, keyed by its step (repeated steps,
-    # as in a loop, earn nothing: the key must be unique).
+    # Each save's post-save screen check, from the write's own result (never
+    # the summary), keyed by its step. A step that ran more than once (a
+    # loop) earns nothing: its key is left out, so its save has no check.
     screen_checks: dict[str, Any] = {}
-    for save in (readback or {}).get("saves") or ():
-        if isinstance(save, Mapping) and isinstance(save.get("screen_check"), Mapping):
-            screen_checks[str(save.get("step_id"))] = save["screen_check"]
+    repeated: set[str] = set()
+    for result in report.get("results") or ():
+        if not isinstance(result, Mapping) or not result.get("effect_contract_hashes"):
+            continue
+        step = str(result.get("step_id"))
+        if step in screen_checks or step in repeated:
+            repeated.add(step)
+            screen_checks.pop(step, None)
+            continue
+        if isinstance(result.get("post_save_screen"), Mapping):
+            screen_checks[step] = result["post_save_screen"]
     try:
         scope = evidence_scope_for_run(readback, outcome, screen_checks=screen_checks)
     except ValueError:

@@ -48,6 +48,8 @@ def test_the_labelled_line_is_marked_not_the_banner() -> None:
     assert field.label == "Note"
     assert field.source == "structure"
     assert field.value == ValueExpr(param="note")
+    # The effect reads the same run input, so its contract differs per value.
+    assert step.effects[0].value == ValueExpr(param="note")
 
 
 def test_nothing_is_marked_without_one_labelled_line() -> None:
@@ -55,8 +57,16 @@ def test_nothing_is_marked_without_one_labelled_line() -> None:
     assert not mark_labelled_field(_step(), [BANNER], labels)  # banner only
     assert not mark_labelled_field(_step(), [BANNER, ROW, ROW], labels)  # twice
     assert not mark_labelled_field(_step(), [BANNER, ROW], {})  # no label
-    near = SimpleNamespace(text=f"Notes: {NOTE}", region=(0, 0, 1, 1))
-    assert not mark_labelled_field(_step(), [near], labels)
+    for text in (
+        f"Notes: {NOTE}",
+        f"Previous Note: {NOTE}",
+        f"Note: {NOTE} and more",
+    ):
+        line = SimpleNamespace(text=text, region=(0, 0, 1, 1))
+        assert not mark_labelled_field(_step(), [line], labels), text
+    long_label = "L" * 121
+    line = SimpleNamespace(text=f"{long_label}: {NOTE}", region=(0, 0, 1, 1))
+    assert not mark_labelled_field(_step(), [line], {NOTE.lower(): long_label})
 
 
 class _Page:
@@ -67,12 +77,12 @@ class _Page:
         return self.text
 
 
-def _read(text: str, label: str | None) -> Verdict:
+def _read(text: str, label: str | None, expected: str = NOTE) -> Verdict:
     verifier = OnScreenReadbackVerifier(backend=_Page(text))
     field = ReadbackField(
         name="note",
         region=(0, 0, 10, 10),
-        value=ValueExpr(literal=NOTE),
+        value=ValueExpr(literal=expected),
         source="structure",
         label=label,
     )
@@ -83,9 +93,13 @@ def test_a_labelled_field_compares_only_its_bound_value() -> None:
     row = f"Type: Triage | Note: {NOTE}"
     assert _read(row, "Note") is Verdict.CONFIRMED
     assert _read("Type: Triage | Note: Something else", "Note") is Verdict.REFUTED
-    assert _read(f"Encounter saved — {NOTE}", "Note") is Verdict.REFUTED
+    assert _read(f"Encounter saved — {NOTE}", "Note") is Verdict.INDETERMINATE
     # Without a label the row is more than the field: not proof either way.
     assert _read(row, None) is Verdict.INDETERMINATE
+    # A labelled field needs the label: a bare value (an input's text) or a
+    # value inside a longer one is not proof.
+    assert _read(NOTE, "Note") is Verdict.INDETERMINATE
+    assert _read("Dose: 5 to 10 mg", "Dose", expected="5") is not Verdict.CONFIRMED
 
 
 def test_an_unlabelled_field_keeps_its_old_bytes() -> None:

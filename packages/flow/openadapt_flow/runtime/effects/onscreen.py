@@ -821,13 +821,8 @@ class OnScreenReadbackVerifier(VerifierAdapterBase):
         *,
         value_kind: str = "text",
         date_order: Optional[str] = None,
-        label: Optional[str] = None,
     ) -> EffectVerdict:
         """Read the element at ``region``'s center from the page structure.
-
-        With ``label``, only the value bound to that label in the element's
-        text is compared (``Note: <value>``); without it, the whole text must
-        equal the value.
 
         ``displayed_text_at`` reads the DOM in the browser and the
         accessibility tree on macOS (AX) and Linux (AT-SPI). A pixel-only
@@ -859,8 +854,7 @@ class OnScreenReadbackVerifier(VerifierAdapterBase):
             )
         observed = _normalize(text)
         # Equality, not containment: a container element would contain the
-        # value next to other fields and confirm by accident. A labelled field
-        # compares only the value bound to its label.
+        # value next to other fields and confirm by accident.
         comparison = compare_value(
             observed,
             expected,
@@ -868,12 +862,10 @@ class OnScreenReadbackVerifier(VerifierAdapterBase):
             source="structure",
             date_order=date_order,
             exact=True,
-            label=label,
         )
         matched = comparison == "match"
         contained = (
-            label is None
-            and not matched
+            not matched
             and compare_value(
                 observed,
                 expected,
@@ -911,6 +903,71 @@ class OnScreenReadbackVerifier(VerifierAdapterBase):
             expected_value=expected,
         )
 
+    def _read_labelled(self, field: Any, expected: str, label: str) -> EffectVerdict:
+        """Read a labelled field: only the value bound to ``label`` counts.
+
+        The marked element (page structure) or region (OCR) is read whole,
+        and the shared strict matcher
+        (:func:`openadapt_types.evidence.evaluate_field`) must find the value
+        bound to the label. The label missing, a value inside longer text, or
+        two values under the label is INDETERMINATE; another value under the
+        label is REFUTED.
+        """
+
+        try:
+            from openadapt_types.evidence import Verdict as Seen
+            from openadapt_types.evidence import evaluate_field
+        except ImportError:  # pragma: no cover - openadapt-types before 0.25
+            return EffectVerdict(
+                verdict=Verdict.INDETERMINATE,
+                kind=EffectKind.FIELD_EQUALS,
+                substrate=self.substrate,
+                reason="the strict field matcher is not installed",
+                expected_value=expected,
+            )
+        x, y, w, h = tuple(field.region)
+        text: Optional[str] = None
+        if getattr(field, "source", "ocr") == "structure":
+            reader = getattr(self._backend, "displayed_text_at", None)
+            if callable(reader):
+                try:
+                    text = reader(x + w // 2, y + h // 2)
+                except Exception:  # noqa: BLE001 - an unreadable field is uncertain
+                    text = None
+        else:
+            try:
+                text, conf = self._read_region((x, y, w, h))
+            except Exception:  # noqa: BLE001 - an unreadable field is uncertain
+                text, conf = None, 0.0
+            if conf < READABLE_CONF:
+                text = None
+        if not text or not text.strip():
+            return EffectVerdict(
+                verdict=Verdict.INDETERMINATE,
+                kind=EffectKind.FIELD_EQUALS,
+                substrate=self.substrate,
+                reason="no readable text at the marked field",
+                expected_value=expected,
+            )
+        seen = evaluate_field(expected, text, label=label)
+        if seen.basis == "label" and seen.verdict is Seen.MATCH:
+            verdict, reason = Verdict.CONFIRMED, "the value is shown under its label"
+        elif seen.basis == "label" and seen.verdict is Seen.MISMATCH:
+            verdict, reason = Verdict.REFUTED, "another value is shown under the label"
+        else:
+            verdict, reason = (
+                Verdict.INDETERMINATE,
+                "the value is not shown bound to its label",
+            )
+        return EffectVerdict(
+            verdict=verdict,
+            kind=EffectKind.FIELD_EQUALS,
+            substrate=self.substrate,
+            reason=reason,
+            observed_value=_normalize(text),
+            expected_value=expected,
+        )
+
     def _read_fields(self, fields: list, params: dict) -> EffectVerdict:
         """Read every marked field; all must read back.
 
@@ -933,21 +990,15 @@ class OnScreenReadbackVerifier(VerifierAdapterBase):
             kind = getattr(field, "value_kind", "text")
             order = getattr(field, "date_order", None)
             label = getattr(field, "label", None)
-            if getattr(field, "source", "ocr") == "structure":
+            if label:
+                one = self._read_labelled(field, want, label)
+            elif getattr(field, "source", "ocr") == "structure":
                 one = self._read_structure(
-                    want,
-                    tuple(field.region),
-                    value_kind=kind,
-                    date_order=order,
-                    label=label,
+                    want, tuple(field.region), value_kind=kind, date_order=order
                 )
             else:
                 one = self.read_back(
-                    want,
-                    region=tuple(field.region),
-                    value_kind=kind,
-                    date_order=order,
-                    label=label,
+                    want, region=tuple(field.region), value_kind=kind, date_order=order
                 )
             expected_all.append(f"{field.name}={want}")
             observed.append(f"{field.name}={one.observed_value or ''}")

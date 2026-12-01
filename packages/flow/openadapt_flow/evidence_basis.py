@@ -93,8 +93,8 @@ def screen_basis(
     ``saves`` is the report's ``readback["saves"]``. Every save checked at
     level 1 or 2 needs its own check, keyed by its ``step_id``, that is
     complete and reaches that save's level; a save checked at level 3 or 4
-    needs none. A check for a step that is not such a save, a repeated
-    ``step_id``, or a save below level 1 earns nothing. The rule for each
+    needs none, and a check given for it is ignored. A repeated ``step_id``
+    or a save below level 1 earns nothing. The rule for each
     check is ``openadapt_types.check_level.screen_basis_for``. None when the
     installed ``openadapt-types`` predates the screen bases.
     """
@@ -128,8 +128,7 @@ def screen_basis(
         screen_steps.add(step)
         if step not in checks or screen_basis_for(save_level, [checks[step]]) is None:
             return None
-    if set(checks) != screen_steps:
-        return None
+    # Checks on saves read at level 3 or 4 are not needed and are ignored.
     return screen_basis_for(level, [checks[step] for step in screen_steps])  # type: ignore[no-any-return]
 
 

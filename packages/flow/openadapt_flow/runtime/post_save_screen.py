@@ -13,23 +13,26 @@ earns the ``post_save_screen`` basis.
 
 The rules, each failing closed:
 
-- **Intended values** are what the run typed or chose for this save: every
-  type or select step since the previous save, with its run input (secret
-  inputs are left out, since a screen never shows them). No intended value
-  means no check.
-- **A field read** is a value bound to its label, alone on a line, or in a
-  table cell or ``dd`` under its label, judged by the shared strict matcher
-  (:func:`openadapt_types.evidence.match_field`). Text inside a banner, toast
-  or status message is not a field read. A value read under its label with a
-  different value counts as read but not matched.
-- **A match must be new**: the value shows in more places after the save than
-  before it, so a record that was already on screen proves nothing.
-- **Left edit mode**: no visible editable control still holds an intended
-  value.
-- **Error shown**: an error region appeared or changed, a control became
-  ``aria-invalid``, or a new line carries a failure word. A missing failure
-  word is not proof: the region and ``aria-invalid`` signals carry the check
-  in any language.
+- **Intended values** are the edits the run delivered since the previous save
+  it executed (type and select steps, secret inputs left out), with the label
+  of the field each went into. A value with no label can't be read field by
+  field, so it counts as not read.
+- **One record.** Every intended value must be read in the same record
+  observation: one line (``Type: Triage | Note: <note>``), one table row
+  (cells under their column headers) or one definition list. A line read is
+  the value bound to its label by the shared strict matcher
+  (:func:`openadapt_types.evidence.evaluate_field`); a value merely found in
+  longer text, or a line without the label, is not a read. The backend leaves
+  out banners, toasts and status messages, and text that isn't on screen.
+- **New since the save.** The record must not have been on screen before the
+  save, so a record that was already showing proves nothing.
+- **Left edit mode.** No editable control that held an intended value before
+  the save is still showing (even if it was cleared), and no editable control
+  holds one after it.
+- **Error shown.** Any visible error region (``role=alert``, an id or class
+  naming an error), any ``aria-invalid`` control, or a new line or status
+  message with a failure word. A missing failure word is not proof: the
+  region and ``aria-invalid`` signals carry the check in any language.
 """
 
 from __future__ import annotations
@@ -38,19 +41,16 @@ import re
 import unicodedata
 from typing import Any, Mapping, Optional, Sequence
 
-from openadapt_flow.ir import ActionKind, PostSaveScreenEvidence
+from openadapt_flow.ir import PostSaveScreenEvidence
 
-__all__ = [
-    "intended_values",
-    "observe",
-]
+__all__ = ["observe"]
 
-#: Failure words on a line that appeared after the save. Only ever used to
-#: say an error is shown (never to say none is).
+#: Failure words on a line or status message that appeared after the save.
+#: Only ever used to say an error is shown (never to say none is).
 _FAILURE = re.compile(
-    r"\b(?:error|errors|failed|failure|invalid|rejected|denied|declined|unable|"
-    r"cannot|could not|couldn't|timed out|time out|try again|required|not saved|"
-    r"was not|were not)\b",
+    r"\b(?:error|errors|failed|failure|fail|invalid|rejected|denied|declined|"
+    r"unable|cannot|could not|couldn't|timed out|time out|try again|required|"
+    r"unsuccessful|not successful|not saved|was not|were not|problem)\b",
     re.IGNORECASE,
 )
 
@@ -59,91 +59,97 @@ def _norm(text: object) -> str:
     return " ".join(unicodedata.normalize("NFKC", str(text or "")).split()).casefold()
 
 
-def intended_values(
-    steps: Sequence[Any], save_index: int, params: Mapping[str, Any]
-) -> list[tuple[Optional[str], str]]:
-    """``(label, value)`` for each value typed or chosen for the save at
-    ``save_index``: type and select steps after the previous save.
-
-    A step counts as a save when it declares effects. Secret steps and empty
-    values are left out.
-    """
-
-    from openadapt_flow.runtime.authorization import runtime_param_text
-
-    start = 0
-    for i in range(save_index - 1, -1, -1):
-        if getattr(steps[i], "effects", None):
-            start = i + 1
-            break
-    out: list[tuple[Optional[str], str]] = []
-    for step in steps[start:save_index]:
-        if step.action not in (ActionKind.TYPE, ActionKind.SELECT_OPTION):
-            continue
-        if getattr(step, "secret", False):
-            continue
-        if step.param is not None:
-            if step.param not in params:
-                continue
-            value = runtime_param_text(params[step.param])
-        else:
-            value = step.text or ""
-        if value.strip():
-            label = getattr(step, "field_label", None)
-            out.append(
-                (label if isinstance(label, str) and label.strip() else None, value)
-            )
+def _pairs(record: Mapping[str, Any]) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    for pair in record.get("pairs") or ():
+        if isinstance(pair, (list, tuple)) and len(pair) == 2:
+            out.append((str(pair[0]), str(pair[1])))
     return out
 
 
-def _count(
-    view: Mapping[str, Any], label: Optional[str], value: str
-) -> tuple[int, int]:
-    """``(matches, mismatches)`` of one value in a view's field reads."""
-
-    from openadapt_types.evidence import Verdict, evaluate_field, match_field
-
-    matches = mismatches = 0
-    for head, cell in view.get("pairs") or ():
-        if label is not None and _norm(head) == _norm(label):
-            verdict = match_field(value, str(cell))
-            if verdict is Verdict.MATCH:
-                matches += 1
-            elif verdict is Verdict.MISMATCH:
-                mismatches += 1
-    for line in view.get("lines") or ():
-        evidence = evaluate_field(value, str(line), label=label)
-        if evidence.verdict is Verdict.MATCH:
-            matches += 1
-        elif evidence.verdict is Verdict.MISMATCH and evidence.basis == "label":
-            # The line shows this field's label with another value.
-            mismatches += 1
-    return matches, mismatches
-
-
-def _in_status(view: Mapping[str, Any], value: str) -> bool:
-    wanted = _norm(value)
-    return any(
-        wanted and wanted in _norm(line) for line in view.get("status_lines") or ()
+def _signature(record: Mapping[str, Any]) -> str:
+    if record.get("kind") == "line":
+        return "line|" + _norm(record.get("text"))
+    return f"{record.get('kind')}|" + "|".join(
+        f"{_norm(h)}={_norm(v)}" for h, v in _pairs(record)
     )
 
 
+def _read(
+    record: Mapping[str, Any], label: Optional[str], value: str
+) -> Optional[bool]:
+    """True: the record shows ``value`` under ``label``. False: it shows that
+    label with another value. None: the record doesn't show the field."""
+
+    from openadapt_types.evidence import Verdict, evaluate_field, match_field
+
+    if label is None:
+        return None
+    if record.get("kind") == "line":
+        evidence = evaluate_field(value, str(record.get("text") or ""), label=label)
+        if evidence.basis != "label":
+            return None
+        if evidence.verdict is Verdict.MATCH:
+            return True
+        if evidence.verdict is Verdict.MISMATCH:
+            return False
+        return None
+    found: Optional[bool] = None
+    for head, cell in _pairs(record):
+        if _norm(head) != _norm(label):
+            continue
+        verdict = match_field(value, cell)
+        if verdict is Verdict.MATCH:
+            return True
+        if verdict is Verdict.MISMATCH:
+            found = False
+    return found
+
+
 def _error_shown(before: Mapping[str, Any], after: Mapping[str, Any]) -> bool:
-    old_errors = {_norm(t) for t in before.get("error_texts") or ()}
-    if any(
-        _norm(t) not in old_errors for t in after.get("error_texts") or () if _norm(t)
-    ):
+    if any(_norm(t) for t in after.get("error_texts") or ()):
         return True
-    if int(after.get("invalid_controls") or 0) > int(
-        before.get("invalid_controls") or 0
-    ):
+    if int(after.get("invalid_controls") or 0) > 0:
         return True
-    old_lines = {
-        _norm(t)
-        for t in (*(before.get("lines") or ()), *(before.get("status_lines") or ()))
+    old = {_signature(r) for r in before.get("records") or () if isinstance(r, Mapping)}
+    old_status = {_norm(t) for t in before.get("status_texts") or ()}
+    for record in after.get("records") or ():
+        if not isinstance(record, Mapping) or record.get("kind") != "line":
+            continue
+        if _signature(record) not in old and _FAILURE.search(
+            str(record.get("text") or "")
+        ):
+            return True
+    for text in after.get("status_texts") or ():
+        if _norm(text) not in old_status and _FAILURE.search(str(text)):
+            return True
+    return False
+
+
+def _still_editing(
+    before: Mapping[str, Any],
+    after: Mapping[str, Any],
+    intended: Sequence[tuple[Optional[str], str]],
+) -> bool:
+    values = [_norm(v) for _, v in intended if _norm(v)]
+
+    def holds(item: Mapping[str, Any]) -> bool:
+        current = _norm(item.get("value"))
+        if not current:
+            return False
+        if item.get("rich"):
+            return any(v in current for v in values)
+        return current in values
+
+    editing = {
+        str(item.get("key"))
+        for item in before.get("editables") or ()
+        if isinstance(item, Mapping) and holds(item)
     }
-    for line in (*(after.get("lines") or ()), *(after.get("status_lines") or ())):
-        if _norm(line) not in old_lines and _FAILURE.search(str(line)):
+    for item in after.get("editables") or ():
+        if not isinstance(item, Mapping):
+            continue
+        if str(item.get("key")) in editing or holds(item):
             return True
     return False
 
@@ -155,8 +161,9 @@ def observe(
 ) -> Optional[PostSaveScreenEvidence]:
     """The post-save screen check from the page before and after the save.
 
-    None when there is nothing to check (no intended value) or either view is
-    missing: the backend could not read the page, so no check ran.
+    None when there is nothing to check (no intended value), either view is
+    missing (the backend could not read the page), or the shared matcher is
+    not installed (an ``openadapt-types`` older than 0.25).
     """
 
     if (
@@ -165,26 +172,30 @@ def observe(
         or not isinstance(after, Mapping)
     ):
         return None
-    read = matched = banner = 0
-    for label, value in intended:
-        after_matches, after_mismatches = _count(after, label, value)
-        before_matches, _ = _count(before, label, value)
-        if after_matches > before_matches:
-            read += 1
-            matched += 1
-        elif after_mismatches or after_matches:
-            # Shown under its label with another value, or only where it
-            # already was before the save: read, not matched.
-            read += 1
-        elif _in_status(after, value):
-            banner += 1
-    editable = {_norm(v) for v in after.get("editable_values") or () if _norm(v)}
-    still_editing = any(_norm(value) in editable for _, value in intended)
+    try:
+        import openadapt_types.evidence  # noqa: F401
+    except ImportError:  # pragma: no cover - openadapt-types before 0.25
+        return None
+    old = {_signature(r) for r in before.get("records") or () if isinstance(r, Mapping)}
+    best_read = best_matched = 0
+    for record in after.get("records") or ():
+        if not isinstance(record, Mapping) or _signature(record) in old:
+            continue
+        reads = [_read(record, label, value) for label, value in intended]
+        read = sum(r is not None for r in reads)
+        matched = sum(r is True for r in reads)
+        if (matched, read) > (best_matched, best_read):
+            best_read, best_matched = read, matched
+    banner = best_read == 0 and any(
+        _norm(value) and _norm(value) in _norm(text)
+        for _, value in intended
+        for text in after.get("status_texts") or ()
+    )
     return PostSaveScreenEvidence(
         fields_intended=len(intended),
-        fields_read=read,
-        fields_matched=matched,
-        left_edit_mode=not still_editing,
+        fields_read=best_read,
+        fields_matched=best_matched,
+        left_edit_mode=not _still_editing(before, after, intended),
         error_shown=_error_shown(before, after),
-        banner_only=read == 0 and banner > 0,
+        banner_only=banner,
     )
