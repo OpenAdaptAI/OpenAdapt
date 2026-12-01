@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -954,3 +955,95 @@ def test_cli_review_names_the_idempotency_key(tmp_path: Path, capsys) -> None:
         == 0
     )
     assert jit.status()["idempotency_keys"][0]["param"] == "claim_no"
+
+
+def test_confirming_parameters_recompiles_the_draft_in_plaintext(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under the default at-rest mode (no opt-out), confirming a parameter
+    recompiles the plaintext draft in plaintext, as the capture compiled it.
+    Sealing into the plaintext bundle refused, so every wrap with an input
+    ended RECONCILIATION_REQUIRED at the person's "ok"."""
+
+    from openadapt_flow import at_rest
+    from openadapt_flow.compiler import param_confirm
+
+    jit = _jit(tmp_path, task=TaskSignature("t.p", "Add {note}", {"note": str}))
+    monkeypatch.delenv(at_rest.OPT_OUT_ENV, raising=False)
+    monkeypatch.delenv(at_rest.ENCRYPT_ENV, raising=False)
+    monkeypatch.delenv(at_rest.MODE_ENV, raising=False)
+    assert at_rest.seal_new("a compiled bundle", jit.program_dir / "bundle")
+    sealed: list[bool] = []
+    monkeypatch.setattr(
+        param_confirm,
+        "decisions_from_accept_list",
+        lambda proposals, accept: [SimpleNamespace(step_id="step_000", name="note")],
+    )
+
+    def recompile(recording: Any, bundle: Path, **_kw: Any) -> None:
+        sealed.append(at_rest.seal_new("a compiled bundle", bundle))
+
+    monkeypatch.setattr(param_confirm, "apply_decisions", recompile)
+    # The stub doesn't add the parameter, so the step after it refuses; what
+    # matters is how the recompile was asked to write.
+    with pytest.raises(AdmissionError, match="parameters"):
+        jit.confirm_params(principal_id=REVIEWER, accept_params=["note"], confirm="ok")
+    assert sealed == [False]
+    # The plaintext choice lasted for the recompile only and changed no
+    # environment variable.
+    assert at_rest.seal_new("a compiled bundle", jit.program_dir / "bundle")
+    assert at_rest.OPT_OUT_ENV not in os.environ
+    assert at_rest.ENCRYPT_ENV not in os.environ
+
+
+def test_a_plaintext_draft_block_stays_on_its_own_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another thread (a concurrent tool call in a long-lived server) keeps
+    sealing while one thread recompiles a draft in plaintext."""
+
+    import threading
+
+    from openadapt_flow import at_rest
+
+    for name in (at_rest.OPT_OUT_ENV, at_rest.ENCRYPT_ENV, at_rest.MODE_ENV):
+        monkeypatch.delenv(name, raising=False)
+    inside = threading.Event()
+    done = threading.Event()
+    seen: list[bool] = []
+
+    def other() -> None:
+        inside.wait(5)
+        seen.append(at_rest.seal_new("a compiled bundle", tmp_path / "other"))
+        done.set()
+
+    worker = threading.Thread(target=other)
+    worker.start()
+    with at_rest.plaintext_draft("a JIT draft"):
+        assert not at_rest.seal_new("a compiled bundle", tmp_path / "draft")
+        inside.set()
+        done.wait(5)
+    worker.join(5)
+    assert seen == [True]
+
+
+def test_strict_mode_refuses_the_draft_recompile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openadapt_flow import at_rest
+    from openadapt_flow.compiler import param_confirm
+
+    jit = _jit(tmp_path, task=TaskSignature("t.p", "Add {note}", {"note": str}))
+    monkeypatch.setenv(at_rest.MODE_ENV, "strict")
+    monkeypatch.setattr(
+        param_confirm,
+        "decisions_from_accept_list",
+        lambda proposals, accept: [SimpleNamespace(step_id="step_000", name="note")],
+    )
+    called: list[bool] = []
+    monkeypatch.setattr(
+        param_confirm, "apply_decisions", lambda *a, **k: called.append(True)
+    )
+    with pytest.raises(at_rest.AtRestRefused):
+        jit.confirm_params(principal_id=REVIEWER, accept_params=["note"], confirm="ok")
+    assert called == []
