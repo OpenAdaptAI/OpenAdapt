@@ -208,7 +208,9 @@ def reopened_words(check: ScreenCheck) -> str:
 
     if not check.reopened:
         return "not reopened"
-    return f"{check.fields_matched} of {check.fields_intended} typed values shown"
+    if check.fields_intended == 1:
+        return "typed value found" if check.fields_matched else "typed value not found"
+    return f"{check.fields_matched} of {check.fields_intended} typed values found"
 
 
 def checked_on_screen(run: RunFacts) -> bool:
@@ -224,9 +226,9 @@ def catch_screen_line(facts: CatchFacts, marks: Marks) -> str:
         f"{_mark(ok, marks)} {words}" for ok, words in after_save_rows(facts.check)
     ]
     if facts.screen_said_saved:
-        parts.append(f'{marks.ok} said "saved"')
+        parts.append(f'{marks.ok} "saved" message')
     if facts.screen_showed_note:
-        parts.append(f"{marks.ok} showed the note")
+        parts.append(f"{marks.ok} note shown")
     return "  ".join(parts)
 
 
@@ -239,7 +241,7 @@ def catch_verdict(facts: CatchFacts) -> str:
     """OpenAdapt's verdict on the bad save, in one word and a reason."""
 
     if facts.caught:
-        return "STOPPED, left for a person to check"
+        return "STOPPED and flagged for review"
     if facts.stopped:
         return "STOPPED, for another reason (see the report)"
     if facts.verified:
@@ -288,13 +290,14 @@ def tally_line(outcome: Outcome, marks: Marks) -> Optional[str]:
     if outcome.catch is None and restart is None:
         return None
     dot = f" {marks.dot} "
+    # A skipped note is not a save; the restart rows already show it.
+    saves = verified + stopped
     parts = [f"{marks.ok} {verified} VERIFIED"]
     if stopped:
         parts.append(f"{marks.stop} {stopped} STOPPED")
-    if skipped:
-        parts.append(f"{skipped} SKIPPED (already saved)")
     parts.append(f"{outcome.model_calls} model calls")
-    return dot.join(parts)
+    noun = "save" if saves == 1 else "saves"
+    return f"{saves} {noun} checked{dot}" + dot.join(parts)
 
 
 def ready_detail(scene: Scene, summary: Optional[str]) -> str:
@@ -707,7 +710,7 @@ class PlainView(_Base):
         self._flush_ready()
         dot = self.marks.dot
         if number == 1:
-            self._step(2, f"Show it once {dot} {subtitle}")
+            self._step(2, f"Record the task {dot} {subtitle}")
         elif number == 2:
             heading, how = run_heading(subtitle)
             self._step(4, f"{heading} {dot} {how}" if how else heading)
@@ -729,7 +732,7 @@ class PlainView(_Base):
     def compiled(self, outcome: Outcome) -> None:
         self._step(
             3,
-            f"{self.marks.ok} Turn it into a program {self.marks.dot} "
+            f"{self.marks.ok} Compile it into a program {self.marks.dot} "
             f"{program_detail(outcome, self.scene)}  {seconds(compile_seconds(outcome, self.scene))}",
         )
 
@@ -846,7 +849,7 @@ class PlainView(_Base):
         self._say()
         tally = tally_line(outcome, self.marks)
         if tally:
-            self._say(f"All runs: {tally}")
+            self._say(f"Total: {tally}")
             self._say()
         card = seal_card(outcome)
         if outcome.seal is not None:
@@ -857,7 +860,7 @@ class PlainView(_Base):
             if page is not None:
                 self._say(f"  Open it: {display_path(page)}")
                 self._say(f"    {seal_page_note(outcome)}")
-            self._say(f"  Receipts from OpenEMR runs: {REAL_SEALS_URL}")
+            self._say(f"  Example receipts from OpenEMR runs: {REAL_SEALS_URL}")
             self._publish(outcome, steps)
             self._say()
         if all_clear(outcome):
@@ -1101,7 +1104,7 @@ class RichView(_Base):
                 self._ready = ready_detail(self.scene, None)
             self._flush_ready()
             self._show_subtitle = subtitle
-            self._spin("Show it once", subtitle)
+            self._spin("Record the task", subtitle)
         elif number == 2:
             self._run_title, self._run_detail = run_heading(subtitle)
         elif title == self.scene.looks_fine_title:
@@ -1121,7 +1124,7 @@ class RichView(_Base):
         self._step_line(
             self.marks.ok,
             "green",
-            "Show it once",
+            "Record the task",
             show_detail(self._demo, self._show_subtitle),
             show_seconds(self._demo),
         )
@@ -1134,14 +1137,14 @@ class RichView(_Base):
                     (0, 0, 0, 3),
                 )
             )
-        with self._spinning("Turn it into a program", "compiling the demonstration"):
+        with self._spinning("Compile it into a program", "from the recording"):
             yield
 
     def compiled(self, outcome: Outcome) -> None:
         self._step_line(
             self.marks.ok,
             "green",
-            "Turn it into a program",
+            "Compile it into a program",
             program_detail(outcome, self.scene),
             compile_seconds(outcome, self.scene),
         )
@@ -1407,7 +1410,7 @@ class RichView(_Base):
         tone = "bold yellow" if facts.killed else "bold red"
         stop = restart_view.stop_line(facts, self.marks)
         self.console.print(f"   [{tone}]{_escape(stop)}[/]")
-        self.console.print("   [bold]Restarted:[/]")
+        self.console.print("   [bold]After restart:[/]")
         for run in facts.after:
             row(run)
         tone = "green" if facts.held else "red"
@@ -1574,7 +1577,7 @@ class RichView(_Base):
             if self.hyperlinks
             else REAL_SEALS_URL
         )
-        links.add_row("[dim]OpenEMR receipts[/]", f"[cyan]{real}[/]")
+        links.add_row("[dim]Examples (OpenEMR)[/]", f"[cyan]{real}[/]")
         self.console.print(links)
 
     def finale(self, outcome: Outcome, steps: NextSteps) -> None:
@@ -1585,7 +1588,7 @@ class RichView(_Base):
         self.console.print()
         tally = tally_line(outcome, self.marks)
         if tally:
-            self.console.print(f"[bold]All runs[/]  {_escape(tally)}")
+            self.console.print(f"[bold]Total[/]  {_escape(tally)}")
             self.console.print()
         if outcome.seal is not None:
             self._seal(outcome, seal_card(outcome))

@@ -193,4 +193,4 @@ def test_saved_once_needs_the_skip_not_just_one_record_each():
         ],
     )
     assert held.held
-    assert copies_line(held) == "each note appears once"
+    assert copies_line(held) == "each note saved once"

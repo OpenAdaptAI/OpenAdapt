@@ -256,7 +256,7 @@ def run_story(
         prepare_restart = getattr(engine, "prepare_restart", None)
         if last_act and prepare_restart is not None:
             prepare_restart()
-        view.act(1, "Show it once", _act1_subtitle(engine.visible, scene))
+        view.act(1, "Record the task", _act1_subtitle(engine.visible, scene))
         act_start = clock()
         outcome.demo_steps = engine.record(view.demo_step)
         with view.compiling():

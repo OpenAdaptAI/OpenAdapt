@@ -521,7 +521,7 @@ def test_numbers_follow_the_runs(root):
     )
     output, outcome = _plain(engine)
 
-    assert "Turn it into a program · 9 steps, local-quickstart" in output
+    assert "Compile it into a program · 9 steps, local-quickstart" in output
     assert "Click Go" in output and "3.8s" in output
     assert "11.2s" in output  # run 2's own time
     assert "■ Stopped before saving" in output
@@ -548,16 +548,16 @@ def test_a_repeated_run_says_so(root):
 def test_act_three_shows_the_stop_the_skip_and_one_save_per_note(root):
     output, outcome = _plain(FakeEngine(root))
     act = output[output.index("[6/6] ") :]
-    assert act.startswith("[6/6] Stop it mid-batch, then restart\n")
+    assert act.startswith("[6/6] Kill the runner mid-batch, then restart it\n")
     lines = [line.strip() for line in act.splitlines()]
     at = lines.index("■ Runner killed with SIGKILL after note 1, before note 2")
     assert lines[at - 1].startswith("1/2  Refer to physical therapy")
     assert lines[at - 1].endswith("✓ VERIFIED  3.1s")
-    assert lines[at + 1] == "Restarted:"
-    assert "· SKIPPED: already done, no save sent  0.4s" in lines[at + 2]
+    assert lines[at + 1] == "After restart:"
+    assert "· SKIPPED: already saved, not sent again  0.4s" in lines[at + 2]
     assert lines[at + 3].startswith("2/2  Repeat labs before next visit")
-    assert lines[at + 4] == ("Reopened the charts: each note appears once")
-    assert "Reopened the charts: each note appears once" in output
+    assert lines[at + 4] == ("Reopened the charts: each note saved once")
+    assert "Reopened the charts: each note saved once" in output
     assert outcome.restart is not None and outcome.restart.held
     assert "Next: Give your agent this task as a tool" in output
 
@@ -698,7 +698,10 @@ def test_the_finale_names_the_persons_own_seal_then_the_real_ones(root):
         "    opened in your browser; it checks the signature in your browser, "
         "offline; nothing is uploaded"
     )
-    assert finale[at + 2] == "  Receipts from OpenEMR runs: https://openadapt.ai/seals"
+    assert (
+        finale[at + 2]
+        == "  Example receipts from OpenEMR runs: https://openadapt.ai/seals"
+    )
     # The person's own Seal opens; the side-by-side page does not.
     assert opened == [root / "run-1" / "seal.html"]
     assert outcome.seal_page_opened
@@ -748,7 +751,7 @@ def test_no_prompt_without_a_terminal(root, monkeypatch):
         root, visible=False, last_act=True, verbose=False, steps=_steps, stream=stream
     )
     assert "Press Enter" not in stream.getvalue()
-    assert "[6/6] Stop it mid-batch, then restart" in stream.getvalue()
+    assert "[6/6] Kill the runner mid-batch, then restart it" in stream.getvalue()
 
 
 def test_a_terminal_gets_the_prompt_and_waiting_is_not_counted(root, monkeypatch):
@@ -924,13 +927,13 @@ def test_terminal_view_tells_the_story_with_boxes_and_one_next_step(root):
     assert "✓ form closed" in text and "✓ no error shown" in text
     assert "Reopened the record" in text
     assert '✓ Note  "Follow-up in two weeks"' in text
-    assert "A save that only looks fine" in text
-    assert "✗ 0 of 1 typed values shown" in text
-    assert "■ STOPPED, left for a person to check" in text
-    assert "Stop it mid-batch, then restart" in text
+    assert "Run it against a faulty server" in text
+    assert "✗ typed value not found" in text
+    assert "■ STOPPED and flagged for review" in text
+    assert "Kill the runner mid-batch, then restart it" in text
     assert "■ Runner killed with SIGKILL after note 1, before note 2" in text
-    assert "SKIPPED: already done, no save sent" in text
-    assert "Reopened the charts: each note appears once" in text
+    assert "SKIPPED: already saved, not sent again" in text
+    assert "Reopened the charts: each note saved once" in text
     assert "database" not in text
     assert "─ The screen" not in text
     assert "◆ Your receipt" in text and "●─●─●─●─●─◆" in text
@@ -1654,16 +1657,16 @@ def test_quickstart_defaults_non_interactive_under_ci_even_with_tty(
 def test_the_save_that_only_looks_fine_is_stopped_at_the_reopened_record(root):
     output, outcome = _plain(FakeEngine(root))
     act = output[output.index("[5/6] ") : output.index("[6/6] ")]
-    assert act.startswith("[5/6] A save that only looks fine\n")
-    assert "drops the note but still says it saved" in act
+    assert act.startswith("[5/6] Run it against a faulty server\n")
+    assert "drops the note but still reports success" in act
     assert '"Recheck blood pressure next month"' in act
-    assert '✓ form closed  ✓ no error shown  ✓ said "saved"  ✓ showed the note' in act
-    assert "✗ 0 of 1 typed values shown" in act
-    assert "■ STOPPED, left for a person to check" in act
+    assert '✓ form closed  ✓ no error shown  ✓ "saved" message  ✓ note shown' in act
+    assert "✗ typed value not found" in act
+    assert "■ STOPPED and flagged for review" in act
     assert "A person checks the record before anything is retried." not in act
     assert "Only the reopened record" not in act
     assert outcome.catch is not None and outcome.catch.caught
-    assert "All runs: ✓ 7 VERIFIED · ■ 1 STOPPED · 1 SKIPPED" in output
+    assert "Total: 8 saves checked · ✓ 7 VERIFIED · ■ 1 STOPPED" in output
 
 
 def test_a_screen_flag_the_run_did_not_observe_is_not_claimed(root):
@@ -1679,7 +1682,7 @@ def test_a_screen_flag_the_run_did_not_observe_is_not_claimed(root):
     act = output[output.index("[5/6] ") : output.index("[6/6] ")]
     assert "· errors not observed" in act
     assert "no error shown" not in act
-    assert "showed the note" not in act
+    assert "note shown" not in act
     # Without the error flag the save's screen wasn't seen to look right, so
     # the stop isn't attributed to the reopened record.
     assert outcome.catch is not None and not outcome.catch.caught

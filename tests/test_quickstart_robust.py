@@ -202,7 +202,7 @@ def test_a_wide_terminal_draws_at_most_max_width(root, monkeypatch, columns):
     # Only an unbroken file:// address may run past the cap.
     assert all("file://" in line for line in long), long
     # Each step's timing sits right after its text, not at the right edge.
-    for title in ("Show it once", "Turn it into a program"):
+    for title in ("Record the task", "Compile it into a program"):
         line = next(line for line in lines if title in line)
         assert line.rstrip().endswith("s") and len(line.rstrip()) < 80, line
 

@@ -3,12 +3,12 @@ Synthetic data only. Files go to openadapt-quickstart
 
       restoring the synthetic baseline
 [1/5] ✓ OpenEMR ready · OpenEMR 8.0.0.3 at http://127.0.0.1:9741: reused the running copy 5.7s
-[2/5] Show it once · a referral as it was demonstrated once in OpenEMR 8.0.0.3
+[2/5] Record the task · a referral as it was demonstrated once in OpenEMR 8.0.0.3
       ✓ Title: "Ms."                             2.1s
       ✓ First name: "OpenAdapt"                  5.2s
       ✓ Click Create New Patient                 34.5s
       ✓ Click Confirm Create New Patient         36.8s
-[3/5] ✓ Turn it into a program · 29 steps, openemr-create-synthetic-patient, certified under clinical-write  0.5s
+[3/5] ✓ Compile it into a program · 29 steps, openemr-create-synthetic-patient, certified under clinical-write  0.5s
 [4/5] Run it on 5 new referrals · all at once
       1/5  Ines Carvalho                      ✓ checked in OpenEMR's record  30.1s
       2/5  Theo Lindqvist                     ✓ checked in OpenEMR's record  30.2s
@@ -32,7 +32,7 @@ The demonstration clicked Confirm Create New Patient here. Replaying those click
 Your receipt: Signed
   Signed on this computer
   key seal-ed25519-0123456789abcdef · 5 reports signed
-  Receipts from OpenEMR runs: https://openadapt.ai/seals
+  Example receipts from OpenEMR runs: https://openadapt.ai/seals
 
 Next: Give your agent this task as a tool
   claude mcp add openadapt -- openadapt agent serve --bundles openadapt-quickstart/bundle

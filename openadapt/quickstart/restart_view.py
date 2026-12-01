@@ -23,8 +23,12 @@ def note_status(run: NoteRun, marks: Any) -> str:
 
     if run.skipped:
         done = says_verified(run.ledger_outcome)
-        why = "already done" if done else "started before the stop"
-        return f"{marks.dot} SKIPPED: {why}, no save sent"
+        why = (
+            "already saved, not sent again"
+            if done
+            else "started before the kill, not sent again"
+        )
+        return f"{marks.dot} SKIPPED: {why}"
     if run.checked:
         return f"{marks.ok} VERIFIED"
     return f"{marks.stop} STOPPED: {run.transaction_outcome or run.execution_outcome}"
@@ -61,7 +65,7 @@ def copies_line(facts: RestartFacts) -> str:
     # alone can't rule out a resend. Say "once" only when the restart report
     # shows note 1 skipped with no actions (``held``).
     if facts.held and all(count == 1 for count in facts.copies):
-        return "each note appears once"
+        return "each note saved once"
     return ", ".join(parts)
 
 
@@ -69,7 +73,8 @@ def why_line(facts: RestartFacts) -> str:
     if facts.held:
         return (
             "OpenAdapt logs each note on disk before saving it and marks it "
-            "done once checked. On restart, note 1 was marked done."
+            "done after checking it. After the restart, the log showed note 1 "
+            "as done, so it was skipped."
         )
     if facts.restart_error:
         return (
@@ -119,7 +124,7 @@ def plain_lines(facts: RestartFacts, marks: Any) -> list[str]:
     total = len(facts.notes)
     lines = [note_row(run, total, marks) for run in facts.before]
     lines.append(stop_line(facts, marks))
-    lines.append("Restarted:")
+    lines.append("After restart:")
     lines.extend(note_row(run, total, marks) for run in facts.after)
     lines.append(f"Reopened the charts: {copies_line(facts)}")
     lines.append(f"Why: {why_line(facts)}")
