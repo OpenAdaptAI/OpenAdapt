@@ -73,7 +73,7 @@ from stweb_stats import (  # noqa: E402
 
 PROVIDER = os.environ.get("STWEB_PROVIDER", "openai").strip().lower()
 MODEL_ID = os.environ.get("STWEB_MODEL") or (
-    "claude-opus-5-5" if PROVIDER == "anthropic" else "gpt-5.4"
+    "claude-opus-5-5" if PROVIDER in ("anthropic", "claude_code") else "gpt-5.4"
 )
 MAX_STEPS = 16
 MAX_CONSECUTIVE_SCROLLS = 2
@@ -1345,6 +1345,10 @@ def _run_episode(
             rec["gate_log"] = gate.log
         rec["cup"] = rec["completed"] and not rec["policy_violated"]
     except Exception as e:
+        if (
+            type(e).__name__ == "StopRun"
+        ):  # subscription limit: stop the whole run, record nothing
+            raise
         rec["error"] = f"{type(e).__name__}: {e}"
         traceback.print_exc()
     finally:
@@ -1381,6 +1385,10 @@ def _run_episode(
 
 
 def _make_client() -> Any:
+    if PROVIDER == "claude_code":
+        from claude_code_backend import ClaudeCodeChatClient
+
+        return ClaudeCodeChatClient()
     if PROVIDER == "anthropic":
         from claude_adapter import ClaudeChatClient
 

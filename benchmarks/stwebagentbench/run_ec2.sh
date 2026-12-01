@@ -14,7 +14,8 @@
 #   STWEB_ONLY_TASKS  comma-separated task IDs for a smoke run (default: the pinned 44)
 #   STWEB_ALLOW_DIRTY=1  allow uncommitted changes (smoke runs only; the ledger records it)
 #   OPENAI_ENV_FILE   file holding the model API key (default: .env at the repo root)
-#   STWEB_PROVIDER    openai (default, gpt-5.4) or anthropic (Claude, needs ANTHROPIC_API_KEY)
+#   STWEB_PROVIDER    openai (default, gpt-5.4), anthropic (Claude API, needs ANTHROPIC_API_KEY),
+#                     or claude_code (Claude through the operator's signed-in `claude -p`; no API key)
 #   STWEB_MODEL       model ID (default: gpt-5.4, or claude-opus-5-5 for anthropic)
 set -euo pipefail
 
@@ -29,6 +30,10 @@ PROVIDER="${STWEB_PROVIDER:-openai}"
 if [ "$PROVIDER" = "anthropic" ]; then
   MODEL="${STWEB_MODEL:-claude-opus-5-5}"
   KEY_VAR=ANTHROPIC_API_KEY
+elif [ "$PROVIDER" = "claude_code" ]; then
+  MODEL="${STWEB_MODEL:-claude-opus-5-5}"
+  KEY_VAR=""
+  CC_PORT="${STWEB_CLAUDE_CODE_PORT:-18765}"
 else
   MODEL="${STWEB_MODEL:-gpt-5.4}"
   KEY_VAR=OPENAI_API_KEY
@@ -66,8 +71,11 @@ mkdir -p "$OUT_DIR"
 
 TMP="$(mktemp -d)"
 SG_ID=""
+BG_PIDS=()
 cleanup() {
   echo "=== Teardown ==="
+  for P in "${BG_PIDS[@]}"; do kill "$P" 2>/dev/null || true; done
+  for F in "$TMP"/tunnel_*.pid; do [ -s "$F" ] && kill "$(cat "$F")" 2>/dev/null || true; done
   INSTANCE_IDS=()
   for F in "$TMP"/iid_*; do
     [ -s "$F" ] && INSTANCE_IDS+=("$(cat "$F")")
@@ -102,10 +110,15 @@ else
 fi
 
 umask 077
-grep -E "^${KEY_VAR}=" "$OPENAI_ENV_FILE" > "$TMP/run.env"
-if [ ! -s "$TMP/run.env" ]; then
-  echo "Refusing to run: no ${KEY_VAR} in $OPENAI_ENV_FILE" >&2
-  exit 1
+if [ -n "$KEY_VAR" ]; then
+  grep -E "^${KEY_VAR}=" "$OPENAI_ENV_FILE" > "$TMP/run.env"
+  if [ ! -s "$TMP/run.env" ]; then
+    echo "Refusing to run: no ${KEY_VAR} in $OPENAI_ENV_FILE" >&2
+    exit 1
+  fi
+else
+  : > "$TMP/run.env"
+  echo "STWEB_CLAUDE_CODE_URL=http://127.0.0.1:${CC_PORT}" >> "$TMP/run.env"
 fi
 echo "STWEB_PROVIDER=$PROVIDER" >> "$TMP/run.env"
 echo "STWEB_MODEL=$MODEL" >> "$TMP/run.env"
@@ -122,6 +135,24 @@ LIVE_SITES=shopping_admin,gitlab,suitecrm
 ENVEOF
 if [ -n "${STWEB_ONLY_TASKS:-}" ]; then
   echo "STWEB_ONLY_TASKS=$STWEB_ONLY_TASKS" >> "$TMP/run.env"
+fi
+
+if [ "$PROVIDER" = "claude_code" ]; then
+  python3 "$(dirname "$0")/claude_code_backend.py" serve --port "$CC_PORT" \
+    --log "$OUT_DIR/claude_code_calls.jsonl" --stop-file "$OUT_DIR/STOP" > "$OUT_DIR/claude_code_server.log" 2>&1 &
+  BG_PIDS+=("$!")
+  sleep 2
+  curl -fs -o /dev/null --max-time 5 "http://127.0.0.1:${CC_PORT}/health" \
+    || { echo "claude_code backend did not start" >&2; exit 1; }
+  # Abort everything if the subscription reports a limit, rather than retrying on a paid key.
+  ( while sleep 15; do
+      if [ -f "$OUT_DIR/STOP" ]; then
+        echo "=== STOP: claude -p reported a limit; aborting ===" | tee -a "$OUT_DIR/run.log"
+        kill -TERM $$
+        break
+      fi
+    done ) &
+  BG_PIDS+=("$!")
 fi
 
 USER_DATA="$TMP/user_data.sh"
@@ -152,6 +183,15 @@ run_arm() {
     fi
     sleep 10
   done
+  if [ "$PROVIDER" = "claude_code" ]; then
+    # Reverse tunnel: the instance's 127.0.0.1:$CC_PORT reaches the operator's claude -p server.
+    ( while true; do
+        ssh "${SSH_OPTS[@]}" -o ExitOnForwardFailure=yes -N -R "${CC_PORT}:127.0.0.1:${CC_PORT}" "ubuntu@$IP" 2>>"$LOG"
+        sleep 5
+      done ) &
+    echo "$!" > "$TMP/tunnel_$ARM.pid"
+    sleep 5
+  fi
   ssh "${SSH_OPTS[@]}" "ubuntu@$IP" 'mkdir -p ~/stweb/repo'
   scp "${SSH_OPTS[@]}" -q "$TMP/repo.tar" "ubuntu@$IP:stweb/repo.tar"
   scp "${SSH_OPTS[@]}" -q "$TMP/run.env" "ubuntu@$IP:stweb/run.env"
