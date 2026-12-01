@@ -113,6 +113,8 @@ def test_synthetic_target_marker_through_both_entry_points() -> None:
     assert verify_document(unknown, registry)["reason"] == "malformed_marker"
     assert verify_document(altered, registry)["verified"] is False
 
-    sealed = lambda r: run_is_sealed({"execute_receipt": r}, run_id=RUN, execution_outcome="VERIFIED", registry=registry)
+    def sealed(receipt):
+        return run_is_sealed({"execute_receipt": receipt}, run_id=RUN, execution_outcome="VERIFIED", registry=registry)
+
     assert sealed(absent)
     assert not sealed(recognized) and not sealed(unknown) and not sealed(altered)
