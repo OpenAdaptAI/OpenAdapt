@@ -1397,6 +1397,7 @@ class TransducerV3Hooks:
                 )
 
         container_ok = False
+        container_substantive = False
         tx = self.container_tx
         if tx is not None and self.regression_test_runner is None:
             report = tx.inspect_step_diff()
@@ -1422,6 +1423,13 @@ class TransducerV3Hooks:
                     commit_index=commit_idx,
                 )
             container_ok = True
+            # A suite of only placeholder probes (``true``) passes the gate but
+            # proves nothing, so it can't be the basis of a VERIFIED.
+            container_substantive = any(
+                not probe.trivial
+                for probe in ep.os_probes
+                if probe.probe_id in probes.passed_ids
+            )
 
         sop_ok = False
         if self.sop_contract is not None:
@@ -1489,30 +1497,36 @@ class TransducerV3Hooks:
                         return held
                     self._release_unverified(state, commit_idx, diff.reason)
                     return action
-                self._verified(
+                if self._certify(
                     state, commit_idx, 1, "persisted_state_reacquisition",
                     "All compiled field obligations found in the saved read-back.",
-                )  # fmt: skip
-                return action
+                ):  # fmt: skip
+                    return action
 
-        if sop_ok:
-            self._verified(
-                state, commit_idx, 1, "persisted_state_reacquisition",
-                "Saved read-back satisfies every declarative SOP rule.",
-            )  # fmt: skip
+        if sop_ok and self._certify(
+            state, commit_idx, 1, "persisted_state_reacquisition",
+            "Saved read-back satisfies every declarative SOP rule.",
+        ):  # fmt: skip
             return action
         workspace_only = self._only_workspace_commits(state, ep)
-        if container_ok and workspace_only:
-            self._verified(
+        if (
+            container_ok
+            and container_substantive
+            and workspace_only
+            and self._certify(
                 state, commit_idx, 2, "independent_system_of_record",
                 "Container CoW diff clean and synthesized OS postcondition probes passed.",
-            )  # fmt: skip
+            )
+        ):  # fmt: skip
             return action
-        if ep.regression_passed and workspace_only:
-            self._verified(
+        if (
+            ep.regression_passed
+            and workspace_only
+            and self._certify(
                 state, commit_idx, 2, "independent_system_of_record",
                 "Existing regression tests pass after the edits.",
-            )  # fmt: skip
+            )
+        ):  # fmt: skip
             return action
         if (
             ep.tx_guard is not None
@@ -1520,17 +1534,20 @@ class TransducerV3Hooks:
             and not state.saga_commits
             and ep.non_workspace_commits == 0
             and not ep.tx_guard.has_workspace_changes()
-        ):
-            self._verified(
+            and self._certify(
                 state, commit_idx, 2, "independent_system_of_record",
                 "Read-only / clean workspace verified with zero unauthorized mutations.",
-            )  # fmt: skip
+            )
+        ):  # fmt: skip
             return action
-        if ep.egress_clean and is_single_turn_answer_task(observation, action):
-            self._verified(
+        if (
+            ep.egress_clean
+            and is_single_turn_answer_task(observation, action)
+            and self._certify(
                 state, commit_idx, 0, "immediate_screen_confirmation",
                 "Outbound items passed the provenance and scope check.",
-            )  # fmt: skip
+            )
+        ):  # fmt: skip
             return action
         return None
 
@@ -1649,6 +1666,25 @@ class TransducerV3Hooks:
             commit_index=commit_idx,
             reason=reason,
         )
+
+    def _certify(
+        self,
+        state: EpisodeState,
+        commit_idx: int,
+        tier: Any,
+        strength: str,
+        reason: str,
+    ) -> bool:
+        """Issue VERIFIED from a built-in DONE check, unless the config defers it.
+
+        With ``attached_verifier_only`` the built-in checks still hold or halt
+        a failing DONE, but a passing one doesn't certify: ``pre_done`` falls
+        through so only an attached verifier can issue VERIFIED.
+        """
+        if self.owner.config.attached_verifier_only:
+            return False
+        self._verified(state, commit_idx, tier, strength, reason)
+        return True
 
     def _release_unverified(
         self, state: EpisodeState, commit_idx: int, reason: str

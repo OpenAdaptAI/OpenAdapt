@@ -888,6 +888,12 @@ class SupervisorConfig:
     qualification_id: str = "qual-default-01"
     minimum_effect_strength: str = "independent_session"
     enable_obligation_compiler: bool = False
+    # When True, built-in DONE checks (container probes, regression tests, a
+    # clean workspace, read-back obligations, SOP rules, egress) can still hold
+    # or halt DONE, but only an attached verifier (rung3_verifier,
+    # rung2_verifier, reopen_executor) or a verification frame from the
+    # environment can issue VERIFIED.
+    attached_verifier_only: bool = False
 
     def __post_init__(self) -> None:
         if self.isolation_mode not in ("iid_ephemeral", "continual_persistent"):
@@ -919,6 +925,9 @@ class SupervisorConfig:
             "qualification_id": self.qualification_id,
             "minimum_effect_strength": self.minimum_effect_strength,
         }
+        if self.attached_verifier_only:
+            # Only when set, so existing configuration digests stay the same.
+            payload["attached_verifier_only"] = True
         return _sha256_hex(payload)
 
 
