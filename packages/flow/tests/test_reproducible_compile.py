@@ -70,10 +70,14 @@ def _salts(workflow, bundle: Path) -> tuple[set[str], str]:
         for step in workflow.steps
         if step.anchor is not None and step.anchor.identity_template is not None
     }
+    # Read the asset the way the compiler wrote it: sealed under the default
+    # at-rest policy, plain only when the suite opts out.
+    from openadapt_flow import sealed_set
+
     fingerprint = bundle / FINGERPRINT_ASSET
     scale = ""
-    if fingerprint.is_file():
-        scale = json.loads(fingerprint.read_text()).get("scale_landmarks", {})
+    if sealed_set.is_file(fingerprint):
+        scale = json.loads(sealed_set.read_text(fingerprint)).get("scale_landmarks", {})
         scale = scale.get("salt", "") if isinstance(scale, dict) else ""
     return identity, scale
 
