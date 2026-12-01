@@ -96,7 +96,7 @@ def main(argv: list[str] | None = None) -> int:
         for view in views[1:]:
             view._notices = views[0]._notices
         engine = FlowEngine(root, visible=False)
-        outcome = run_story(engine, tee, next_steps=steps, break_it=True)
+        outcome = run_story(engine, tee, next_steps=steps, last_act=True)
 
     for width, console in consoles.items():
         title = f"openadapt quickstart ({width} columns)"
