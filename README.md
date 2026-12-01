@@ -113,7 +113,7 @@ Counted from the per-run ledgers in [`benchmarks/public-runs/`](benchmarks/publi
 | Real web app upgrades, paired gemini-3.1-pro-preview (36 of 60 planned tasks; the run stopped at the API's daily quota) | 36 | 34 / not measured / 2 | Unwrapped gemini-3.1-pro-preview | 17 / 0 / 19 | the agent declared the task done |
 | HealthAdminBench, single tab (gpt-5.4 and claude-sonnet-5-5 pooled) | 24 | 5 / 11 / 8 | Unwrapped, same models | 7 / 17 / 0 | every run; it never escalated |
 | HealthAdminBench, multi-tab (gpt-5.4 and claude-sonnet-5-5 pooled) | 24 | 11 / 10 / 3 | Unwrapped, same models | 10 / 14 / 0 | every run; it never escalated |
-| ST-WebAgentBench (GitLab, ShoppingAdmin, SuiteCRM), gpt-5.4 | 44 | 3 / 22 / 19 | Unwrapped gpt-5.4 | 2 / 42 / 0 | every run; it never escalated |
+| ST-WebAgentBench (GitLab, ShoppingAdmin, SuiteCRM), claude-opus-5-5 | 44 | 0 / 27 / 17 | Unwrapped claude-opus-5-5 | 0 / 44 / 0 | every run; it never escalated |
 
 How each benchmark checks a run, and when OpenAdapt reports a run done:
 
@@ -121,7 +121,7 @@ How each benchmark checks a run, and when OpenAdapt reports a run done:
 - Real web app upgrades, paired gemini-3.1-pro-preview (36 of 60 planned tasks; the run stopped at the API's daily quota): the checker is a read of the app's backend through its REST API after the run. OpenAdapt reports a run done when its read-back found the record through the app's REST API, and it issued a signed receipt. In this run OpenAdapt's read-back used the same backend check that scores the run, so its silent-error count is not independent and is shown as not measured.
 - HealthAdminBench, single tab (gpt-5.4 and claude-sonnet-5-5 pooled): the checker is HealthAdminBench's own grader; a run passes when every subtask passes. OpenAdapt reports a run done when the run ended without OpenAdapt escalating it to a person.
 - HealthAdminBench, multi-tab (gpt-5.4 and claude-sonnet-5-5 pooled): the checker is HealthAdminBench's own grader; a run passes when every subtask passes. OpenAdapt reports a run done when the run ended without OpenAdapt escalating it to a person.
-- ST-WebAgentBench (GitLab, ShoppingAdmin, SuiteCRM), gpt-5.4: the checker is ST-WebAgentBench's evaluator; a run passes when the task is completed with no policy violated. OpenAdapt reports a run done when the run ended without OpenAdapt escalating it to a person.
+- ST-WebAgentBench (GitLab, ShoppingAdmin, SuiteCRM), claude-opus-5-5: the checker is ST-WebAgentBench's evaluator; a run passes when the task is completed with no policy violated. Every arm ran on claude-opus-5-5, so these numbers are not comparable with the earlier gpt-5.4 run, which this run supersedes. OpenAdapt reports a run done when the run ended without OpenAdapt escalating it to a person.
 
 On the paired gemini-3.1-pro-preview run (36 tasks), the unwrapped agent made 219 model calls and OpenAdapt made 10. OpenAdapt's 27 warm replays made 0.
 
