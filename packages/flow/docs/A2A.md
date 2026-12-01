@@ -20,6 +20,7 @@ openadapt agent serve --bundles ./bundles --mode production --a2a
 | A2A | OpenAdapt |
 |---|---|
 | Agent Card at `/.well-known/agent-card.json` | Built from the same public workflow list `list_workflows` returns. It never includes step text, recorded values or paths. |
+| `signatures` | One JWS signature (`EdDSA`) by this computer's Seal key, the key that signs its run receipts. The extended card is signed too. See [The signed Agent Card](#the-signed-agent-card). |
 | `supportedInterfaces` | `JSONRPC` at `/a2a/jsonrpc` and `HTTP+JSON` at `/a2a/rest`, protocol version 1.0. |
 | One skill per workflow | Send a data part `{"skill": NAME, "inputs": {...}, "request_id": ID}`. |
 | Skill `verify_handoff` | Send another agent's handoff and get the verdict ([HANDOFFS.md](HANDOFFS.md)). |
@@ -31,6 +32,55 @@ Only outcome `done` is `TASK_STATE_COMPLETED`. `needs_review` is
 that task only re-checks the run; it never approves it. Every other outcome
 is `TASK_STATE_FAILED`. Cancelling a task never stops a run part way through
 a write; the server answers `TaskNotCancelableError`.
+
+## The signed Agent Card
+
+Both cards carry a signature as A2A 1.0 section 8.4 describes: a JWS
+(RFC 7515) over the card's RFC 8785 canonical form, with `signatures` left
+out.
+
+- **Which fields are signed.** Section 8.4.1's presence rules decide. A
+  REQUIRED field is always signed, even when empty (`"description": ""`,
+  `"skills": []`). An optional field that was set is signed even at its
+  default. Any other field at its default, and any empty list that isn't
+  REQUIRED, is left out. The REQUIRED markers come from the A2A proto. A card
+  field the schema doesn't define is refused, never left unsigned.
+- **The header is checked whole.** A signature is accepted only when its
+  protected header holds `alg` (EdDSA), `kid` and optionally `typ` (`JOSE`),
+  and its unprotected header holds at most `jwk`. A `crit`, a `jku`, or a name
+  in both headers fails the signature.
+
+- **The key.** The card is signed with this computer's Seal key, the same
+  Ed25519 key that signs its run receipts. The protected header is
+  `{"alg": "EdDSA", "kid": "seal-ed25519-…", "typ": "JOSE"}`, and the `kid` is
+  the key id in your handoff key registry. If you already pin this computer's
+  receipt key, the same entry checks its card.
+- **The `jwk` header is a convenience.** The unprotected header carries the
+  public key as a JWK. Don't trust it. Trust the key you pinned, looked up by
+  `kid`.
+- **No key, no server.** If the configured Seal key can't be opened,
+  `serve --a2a` doesn't start. It never serves an unsigned card instead.
+
+Check a card with the official SDK (`pip install 'a2a-sdk[signing]'`):
+
+```python
+from a2a.utils.signing import create_signature_verifier
+
+verify = create_signature_verifier(lambda kid, jku: pinned[kid], ["EdDSA"])
+verify(card)  # raises InvalidSignaturesError unless a pinned key signed it
+```
+
+Or without PyJWT, from the served JSON:
+
+```python
+from openadapt_flow.agent.a2a_server import verify_agent_card
+
+kid = verify_agent_card(card_json, {key_id: raw_public_key})
+```
+
+A valid card signature proves who published the card and that it hasn't
+changed: its skills, its interface URLs and its security requirements. It
+says nothing about any run. That is what the run's receipt is for.
 
 ## When a run has no receipt
 
@@ -73,6 +123,9 @@ serve them. `--authoring`, `--guard`, `--verify`, `--teach`,
   Off loopback, the public card lists only `verify_handoff`, and the
   workflows are in the authenticated extended card. Set `--a2a-public-url`
   to the address other agents use.
+- **The A2A media type.** HTTP+JSON responses, errors included, are
+  `application/a2a+json`, as specification 1.0.1 recommends. JSON-RPC and
+  the Agent Card are `application/json`.
 - **No browser requests.** A request with a browser `Origin` header, or a
   `Host` the server doesn't answer for, is refused. A web page can't reach
   the port, even through DNS rebinding.
@@ -84,6 +137,10 @@ against this server over HTTP on 127.0.0.1. A program run goes through the
 governed runner with Flow's run process stubbed, and Flow's receipt writer
 signs the report. The tests cover:
 
+- the signed Agent Card: verified by `verify_agent_card` and by the
+  `a2a-sdk` verifier, refused when changed, signed by an unpinned key, unsigned
+  or relabelled to another algorithm, and no server when the key can't be
+  opened;
 - the receipt in the task artifact;
 - a good handoff, verified;
 - tampered, unknown-signer and re-stapled handoffs;
@@ -94,7 +151,27 @@ signs the report. The tests cover:
 
 The same file covers the MCP tools.
 
-The official A2A TCK was run against the sandbox server. 110 automated checks
-passed and 11 failed. The Agent Card checks passed 9 of 11, with 0 failed and
-2 skipped. For what failed and why, see
-[benchmark/a2a_tck](../benchmark/a2a_tck/README.md).
+The official A2A TCK was run against the sandbox server on 2026-11-30: 121
+automated checks passed, 0 failed and 142 were skipped (gRPC, push
+notifications, cancel and authentication scenarios the server doesn't offer).
+The TCK leaves card signing to manual checking. For the details and the
+earlier run, see [benchmark/a2a_tck](../benchmark/a2a_tck/README.md).
+
+A second implementation was also run against the server. The official A2A
+JavaScript SDK ran a workflow and sent another party's handoff to
+`verify_handoff` over both bindings. It also checked the card signature with
+`jose` and `canonicalize`, which share no code with OpenAdapt or the Python
+SDK. Every check passed. See
+[benchmark/a2a_interop](../benchmark/a2a_interop/README.md).
+
+### Running the TCK
+
+The TCK asks the server under test to answer messages whose `messageId`
+starts with `tck-` with scripted results. `--a2a-tck-scenarios` turns those
+answers on. They run no workflow and touch no data. The flag needs
+`--mode sandbox` and loopback, so a server that runs real workflows never
+serves them:
+
+```bash
+openadapt-agent serve --a2a --a2a-port 9999 --sandbox-engine simulated --a2a-tck-scenarios
+```

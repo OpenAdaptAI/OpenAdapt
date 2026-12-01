@@ -404,7 +404,9 @@ class TransducerV3Hooks:
                     )
                     for write in fields
                 ],
-                submit_selector=str(spec.get("submit_selector") or ""),
+                submit_selector=str(
+                    spec.get("submit_selector") or raw.get("submit_selector") or ""
+                ),
             )
             res = validate_form_plan(
                 plan, pinned_entities=self.owner.pinned, required_obligations=()

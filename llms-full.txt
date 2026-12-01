@@ -1,4 +1,4 @@
-# OpenAdapt: review brief for openadapt-flow 4.0.1
+# OpenAdapt: review brief for openadapt-flow 4.1.0
 
 This file describes the current OpenAdapt release. It is generated from the repository (scripts/build_llms_full.py) and refreshed with every release. Pages, posts and repositories that describe earlier versions are outdated; where they disagree with this file, this file is current.
 
@@ -2376,94 +2376,57 @@ automation into an independently certified transaction system.
 
 ---
 
-<!-- Changelog: openadapt-flow 4.0.1 -->
+<!-- Changelog: openadapt-flow 4.1.0 -->
 
-## What changed in openadapt-flow 4.0.1
+## What changed in openadapt-flow 4.1.0
 
-### Native Windows qualification
+### Self-serve wrap
 
-- Native Windows qualification campaigns use the observed Windows environment
-  and opt-in, authenticated UIA/physical fault staging. Fault overlays are
-  bounded, have no application write handlers and are cleaned up after trials.
-  This keeps the existing machine/OS qualification binding; it does not make
-  admissions portable across fresh workers.
-- Qualification read-back checks complete before/after row multisets for
-  inserts and declared field updates. A changed sibling, extra or missing
-  row, duplicate row, undeclared field change or unavailable read refuses.
+- `openadapt wrap --person` admits a program in two questions. Before the
+  agent's first run it shows what the agent may do (the app's origins, the
+  values passed, the declared text and the one record it may save) and asks
+  `Allow it? [y/N]`. The answer is recorded as the signed teach
+  authorization that admission requires, and the person's approver key and
+  roster are created on first use without a passphrase prompt. After the run
+  it asks `Admit this program if its test save verifies? [y/N]` once, for
+  the record checks, the step review and the admission, which happens only
+  after the canary is VERIFIED. Inputs are bound by digest. Before, the run
+  ended in `RECONCILIATION_REQUIRED` (`teach_auth_not_recorded`) (#2837).
+- Confirming a draft's parameters recompiles the plaintext draft in
+  plaintext, scoped to that thread. Under the default at-rest mode every
+  wrap with an input ended in `RECONCILIATION_REQUIRED` at the person's
+  confirmation (#2842).
+- `wrap publish` keeps `templates/constellations.json` intact. The outbound
+  scrubber treated it as free text, so every publish of a program with a
+  constellation was refused with `SANITIZATION_CHANGED_PROGRAM` (#2848).
+- A person at a terminal is stdin plus stdout or stderr, so the JSON result
+  of `wrap` can go to a file. An exception that `WrappedTask.call` turns into
+  `RECONCILIATION_REQUIRED` is now named, by type, on stderr.
 
-### Fixes
+### Grounding and verification
 
-- `openadapt quickstart` no longer exits 1 on a fresh machine with encryption
-  at rest on, the default since 4.0.0 (#2682). The tutorial wrote its run
-  summary (`run-summary.json`, `.md`, `.png`) in plaintext into the encrypted
-  run folder, outside the folder's sealed index, so sealing the run failed
-  with `report_unreadable` ("holds run-summary.json in plaintext, outside its
-  sealed index"). `write_receipt` now writes the summary through the run's
-  sealed set, and the run inventory names the three summary files as
-  allow-listed plaintext, as it already did for their pre-3.5 names
-  (`receipt.md`, `receipt.png`). Any other plaintext file in a sealed run
-  still makes it refuse. The OpenEMR quickstart driver's halted-run screenshot
-  is also written through the set.
-- Native approval and structural field reads require exact UIA values to agree
-  with independent native extent/full reads under the same control identity.
-  Missing, sensitive, incomplete or disagreeing values refuse the observation;
-  an advertised native approval channel does not fall back to OCR. Empty
-  complete values remain values. A container cannot hide unread descendants
-  ([#2291](https://github.com/OpenAdaptAI/OpenAdapt/pull/2291)).
-- Value reads negotiate independent client/server read-v3 declarations and
-  require the separate helper proof-v3 contract before any preview or value
-  getter. Incompatible consumers refuse before provider access; versioned
-  refusal-parser imports reject mixed local modules. One
-  current sensitivity guard protects values, previews and capability probes.
-  Failed/unknown capability probes cannot become caption masks. Structural
-  previews and unqualified row inventories do not authorize effect checks.
-- Unavailable native form projections return a closed request-local refusal
-  receipt with stage/channel/reason and already-known numeric metadata. A
-  closed property/guard-phase/result category locates raw-boolean failures;
-  the first unknown stops later probes. Partial fields, names, values, raw COM
-  objects and provider exceptions are excluded. No
-  additional source read, global last-error state, fallback or retry is added.
-- Approval form state reads proven values separately from the remaining OCR
-  pixels, so caret/title-bar display noise need not alter an unchanged field's
-  value digest ([#2189](https://github.com/OpenAdaptAI/OpenAdapt/issues/2189)).
-  Current complete-value approval/structural qualification is pending. The
-  native observation fixture excludes a full Flow save; earlier short-note
-  governed evidence does not qualify this new source or unbounded values.
-- `openadapt verify draft` fix-forward for #2438. A clean admission case whose
-  recheck crashed (for example `database is locked`) now records the recheck
-  as `ERROR` and fails, instead of passing with no recheck. Trace and column
-  masking uses the shared token matcher in `openadapt_flow.secret_field_names`,
-  so `totp`, `otpCode`, `userPin`, `mfa_code`, a `cookie` key and the `code`,
-  `sig` and `X-Amz-Signature` query parameters are masked, and `author`,
-  `author_id` and `session_count` are not. The shared vocabulary gains
-  `token`, `jwt`, `bearer`, `credential(s)`, `cred`, `csrf`, `xsrf`,
-  `cookie`, `signature`, `session id`, `sessionid`, `private key`,
-  `access key`, `apikey`, `salt`, `hash`, `tfa`, `session key`,
-  `jsessionid`, `sessid`, `phpsessid`, `oauth verifier` and `authn`, plus
-  exact names (`code`, `sig`, `sid`, `refresh`, `session`, `authorization`)
-  and suffix names (`session`, `authorization`), so `JSESSIONID`,
-  `sso_session` and `proxy-authorization` stay masked as they were; the
-  Chrome extension copies follow. The earlier substring pattern stays as a
-  floor (so `sessionkey`, `pwdhash` and `authz` stay masked), with an
-  explicit list of false positives (`author`, `session_count`,
-  `authorization_id` ...) sent in clear. The admission
-  record is now signed with this computer's key, and `--check` refuses an
-  unsigned record, an edited record, or one no pinned key signed (`--keys`
-  pins another machine's key). `--check` no longer requires `--trace`,
-  `--task`, `--sandbox` and `--out`.
+- An OCR constellation grounder resolves targets by the words around them,
+  scale-normalized, ahead of the image matcher. It handles icon-only targets
+  across a light/dark theme change, row actions and blank inputs.
+- Relative postconditions, semantic whole-run pixel gates, graded VERIFIED
+  floors and general on-screen read-back.
+- Closed-loop focus-before-write verification.
+- Exact read-back, and no retype without a verified clear (#2754).
+- Stricter evidence matching: labels bind only at a field's start or a hard
+  separator, lookalike values are refused before a guarded write, pagination
+  clicks bind to the found row, and dates and names match in one matcher.
 
-- Checkbox attestations (`openadapt_flow.gui.attestations`) are declared in
-  pack data with the digest of their statement and ticked only on an
-  `AttestationGrant` from the person who attests. A grant is its own type, so
-  no intake value or derived fact can tick one. An undeclared box, changed
-  wording, a missing grant or an attestation bound to a field stops the run
-  before any box is ticked.
-- Hub pages of section dialogs (`openadapt_flow.gui.hub`). A dialog holding
-  an editable control is a form, never a confirmation. Each section is opened,
-  filled and saved, and its completion is read from its card on the hub after
-  the save, with the demonstrated number of writes.
-- Repeating structures (`openadapt_flow.gui.repeating`). An "add another"
-  group is learned from a demonstration. A run adds instances until the count
-  matches the intake, fills them in order and reads each one back by the
-  container it was written into. It never deletes an instance and stops on a
-  prefilled one.
+### Regulated desktops
+
+- A canvas backend and synthetic VDI pre-flight harnesses, a worklist
+  draft-to-commit co-pilot runner and clinic hooks wired into the replayer.
+- Opt-in zero-PHI paths: a Cloud Prepare bridge, a zero-data-retention VLM
+  grounder with Set-of-Mark tagging, and synthetic-twin masking.
+- MCP `continue_halted_run`, with a strict human sign-off boundary.
+
+### Native Windows
+
+- Windowless UIA controls (grid cells, headers, title bars, read-only
+  values) are read into approval evidence as digest-only or unverified, never
+  masked or complete.
+- The Windows agent refuses an exposed bind without a token.
