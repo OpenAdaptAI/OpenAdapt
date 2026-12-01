@@ -23,21 +23,20 @@
 uvx --python 3.12 openadapt@latest quickstart
 ```
 
-- **Act 1, show it once.** A demonstration in MockMed, a synthetic clinic
-  app, compiled into a program.
-- **Act 2, run it.** The program on a new note. The save is checked the way a
-  careful person checks it: the screen after the save (the form closed, no
+- **Record the task, then compile a program.** A script records the task in
+  MockMed, a synthetic clinic app, and OpenAdapt compiles the recording.
+- **Run it on a new note.** The save is checked twice: the screen after the save (the form closed, no
   error shown), then the record reopened with the typed note read back under
   its label. The program is compiled from a copy of the demonstration with no
   database snapshots, certified under the `screen-write` policy, and run with
   the on-screen read-back as its only verifier; nothing reads the app's
   database.
-- **A save that only looks fine.** The same program on an app that keeps the
-  encounter but drops its note, and still says it saved. The screen after
-  the save looks right and even shows the note; the reopened record shows 0
-  of 1 typed values. OpenAdapt stops, does not mark the save done, and leaves
-  the record for a person to check.
-- **Act 3, stop it mid-batch, then restart.** A batch of two new notes runs
+- **Run it against a faulty server.** The demo server keeps the encounter
+  but drops its note and still reports success. The screen after the save
+  looks right and shows the note; the reopened record doesn't have it.
+  OpenAdapt stops, doesn't mark the save done, and leaves the record for a
+  person to check.
+- **Kill the runner mid-batch, then restart it.** A batch of two new notes runs
   in a separate worker process. Each note's run reserves its key in the
   engine's write ledger (`IdempotencyLedger`, in `restart/ledger/` under the
   output folder) before its first action and records the outcome after the
