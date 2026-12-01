@@ -3826,6 +3826,19 @@ class SimplexTransducer:
             action = self._v3.egress_gate(state, action, observation, task, history)
 
             if self._is_commit_boundary(action):
+                unscoped = self._v3.unscoped_resume_duplicate(state, task, action)
+                if unscoped is not None:
+                    return self._abstain_action(
+                        state,
+                        trap_code="RESUME_DUPLICATE_UNCERTAIN",
+                        reason=(
+                            f"These values were saved before the restart (commit "
+                            f"#{unscoped}) and no record identity is pinned, so it "
+                            "cannot be told whether saving again would duplicate the "
+                            "record. Handing the item to a person instead of saving."
+                        ),
+                        commit_index=unscoped,
+                    )
                 dup = self._v3.duplicate_of(state, task, action)
                 if dup is not None:
                     ep = self._v3.ep(state)
