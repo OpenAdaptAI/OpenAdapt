@@ -223,9 +223,12 @@ ROW_LABELS = ("Typed", "After the save", "Reopened the record", "Verdict")
 
 
 def after_save_line(check: ScreenCheck, marks: Marks) -> str:
-    return "  ".join(
-        f"{_mark(ok, marks)} {words}" for ok, words in after_save_rows(check)
-    )
+    """What the screen showed after the save, as plain words.
+
+    No checkmarks: a screen that looks saved is not the verdict.
+    """
+
+    return f" {marks.dot} ".join(words for _ok, words in after_save_rows(check))
 
 
 def checked_rows(outcome: Outcome, marks: Marks) -> Optional[list[tuple[str, str]]]:
@@ -249,7 +252,7 @@ def checked_rows(outcome: Outcome, marks: Marks) -> Optional[list[tuple[str, str
                 f'"{run.note}"',
                 after_save_line(run.check, marks),
                 reopened,
-                f"{marks.ok} VERIFIED  {seconds(run.seconds)}",
+                f"{marks.ok} VERIFIED",
             ),
         )
     )
@@ -265,14 +268,12 @@ def field_name(outcome: Outcome) -> Optional[str]:
 def catch_screen_line(facts: CatchFacts, marks: Marks) -> str:
     """The screen right after the bad save: what a glance would have seen."""
 
-    parts = [
-        f"{_mark(ok, marks)} {words}" for ok, words in after_save_rows(facts.check)
-    ]
+    parts = [words for _ok, words in after_save_rows(facts.check)]
     if facts.screen_said_saved:
-        parts.append(f'{marks.ok} "saved" message')
+        parts.append('"saved" message')
     if facts.screen_showed_note:
-        parts.append(f"{marks.ok} note shown")
-    return "  ".join(parts)
+        parts.append("note shown")
+    return f" {marks.dot} ".join(parts)
 
 
 def catch_reopened_line(
@@ -295,7 +296,9 @@ def catch_verdict(facts: CatchFacts) -> str:
             facts.transaction_outcome == "RECONCILIATION_REQUIRED" or facts.escalated
         )
         return (
-            "STOPPED and flagged for review" if flagged else "STOPPED, not marked done"
+            "STOPPED: a person needs to check the record"
+            if flagged
+            else "STOPPED, not marked done"
         )
     if facts.stopped:
         return "STOPPED, for another reason (see the report)"
@@ -402,8 +405,7 @@ def compile_seconds(outcome: Outcome, scene: Scene = MOCKMED) -> float:
 def program_detail(outcome: Outcome, scene: Scene) -> str:
     noun = "step" if outcome.program_steps == 1 else "steps"
     detail = f"{outcome.program_steps} {noun}"
-    if outcome.program_name:
-        detail += f", {outcome.program_name}"
+    detail += f", in {display_path(outcome.root / 'bundle')}"
     return detail if scene.act1_live else f"{detail}, certified under clinical-write"
 
 
@@ -800,7 +802,7 @@ class PlainView(_Base):
     def compiled(self, outcome: Outcome) -> None:
         self._step(
             3,
-            f"{self.marks.ok} Compile it into a program {self.marks.dot} "
+            f"{self.marks.ok} Compile a program {self.marks.dot} "
             f"{program_detail(outcome, self.scene)}  {seconds(compile_seconds(outcome, self.scene))}",
         )
 
@@ -1215,14 +1217,14 @@ class RichView(_Base):
                     (0, 0, 0, 3),
                 )
             )
-        with self._spinning("Compile it into a program", "from the recording"):
+        with self._spinning("Compile a program", "from the recording"):
             yield
 
     def compiled(self, outcome: Outcome) -> None:
         self._step_line(
             self.marks.ok,
             "green",
-            "Compile it into a program",
+            "Compile a program",
             program_detail(outcome, self.scene),
             compile_seconds(outcome, self.scene),
         )
@@ -1514,9 +1516,10 @@ class RichView(_Base):
         tone = "green" if facts.held else "red"
         copies = restart_view.copies_line(facts)
         self.console.print(
-            f"   [bold]Reopened the charts:[/] [{tone}]{_escape(copies)}[/]"
+            f"   [bold]Reopened the records:[/] [{tone}]{_escape(copies)}[/]"
         )
-        self.console.print(f"[dim]{_escape(restart_view.why_line(facts))}[/]")
+        if not facts.held:
+            self.console.print(f"[dim]{_escape(restart_view.why_line(facts))}[/]")
         summary = restart_view.summary_line(facts)
         if summary:
             self.console.print()
@@ -1675,7 +1678,7 @@ class RichView(_Base):
             if self.hyperlinks
             else REAL_SEALS_URL
         )
-        links.add_row("[dim]Examples (OpenEMR)[/]", f"[cyan]{real}[/]")
+        links.add_row("[dim]OpenEMR receipts[/]", f"[cyan]{real}[/]")
         self.console.print(links)
 
     def finale(self, outcome: Outcome, steps: NextSteps) -> None:

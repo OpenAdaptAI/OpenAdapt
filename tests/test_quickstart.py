@@ -521,7 +521,7 @@ def test_numbers_follow_the_runs(root):
     )
     output, outcome = _plain(engine)
 
-    assert "Compile it into a program · 9 steps, local-quickstart" in output
+    assert "Compile a program · 9 steps, in openadapt-quickstart/bundle" in output
     assert "Click Go" in output and "3.8s" in output
     assert "11.2s" in output  # run 2's own time
     assert "■ Stopped before saving" in output
@@ -554,10 +554,10 @@ def test_act_three_shows_the_stop_the_skip_and_one_save_per_note(root):
     assert lines[at - 1].startswith("1/2  Refer to physical therapy")
     assert lines[at - 1].endswith("✓ VERIFIED  3.1s")
     assert lines[at + 1] == "After restart:"
-    assert "· SKIPPED: already saved, not sent again  0.4s" in lines[at + 2]
+    assert "· SKIPPED: logged as saved before the kill  0.4s" in lines[at + 2]
     assert lines[at + 3].startswith("2/2  Repeat labs before next visit")
-    assert lines[at + 4] == ("Reopened the charts: each note appears once")
-    assert "Reopened the charts: each note appears once" in output
+    assert lines[at + 4] == ("Reopened the records: each note appears once")
+    assert "Reopened the records: each note appears once" in output
     assert outcome.restart is not None and outcome.restart.held
     assert "Next: Give your agent this task as a tool" in output
 
@@ -566,7 +566,7 @@ def test_act_three_shows_the_stop_the_skip_and_one_save_per_note(root):
     ("overrides", "shown"),
     [
         ({"copies": [2, 1]}, "note 1: 2 encounters, note 2: 1 encounter"),
-        ({"copies": [None, 1]}, "Reopened the charts: the chart couldn't be read"),
+        ({"copies": [None, 1]}, "Reopened the records: the chart couldn't be read"),
         ({"killed": False}, "✗ The runner was still running; it was not stopped"),
         ({"before": []}, "killed with SIGKILL before any note, before note 1"),
     ],
@@ -925,16 +925,16 @@ def test_terminal_view_tells_the_story_with_boxes_and_one_next_step(root):
     assert "Open › New Encounter › Triage › Note" in text
     assert "─  VERIFIED  ─" not in text  # rows, not a card
     assert "✓ VERIFIED" in text
-    assert "✓ form closed" in text and "✓ no error shown" in text
+    assert "form closed · no error shown" in text
     assert "Reopened the record" in text
     assert '✓ Note "Follow-up in two weeks"' in text
     assert "Run it against a faulty server" in text
     assert "✗ Note: typed value not found" in text
-    assert "■ STOPPED and flagged for review" in text
+    assert "■ STOPPED: a person needs to check the record" in text
     assert "Kill the runner mid-batch, then restart it" in text
     assert "■ Runner killed with SIGKILL after note 1, before note 2" in text
-    assert "SKIPPED: already saved, not sent again" in text
-    assert "Reopened the charts: each note appears once" in text
+    assert "SKIPPED: logged as saved before the kill" in text
+    assert "Reopened the records: each note appears once" in text
     assert "database" not in text
     assert "─ The screen" not in text
     assert "◆ Your receipt" in text and "●─●─●─●─●─◆" in text
@@ -1661,9 +1661,9 @@ def test_the_save_that_only_looks_fine_is_stopped_at_the_reopened_record(root):
     assert act.startswith("[5/6] Run it against a faulty server\n")
     assert "drops the note but still reports success" in act
     assert '"Recheck blood pressure next month"' in act
-    assert '✓ form closed  ✓ no error shown  ✓ "saved" message  ✓ note shown' in act
+    assert 'form closed · no error shown · "saved" message · note shown' in act
     assert "✗ Note: typed value not found" in act
-    assert "■ STOPPED and flagged for review" in act
+    assert "■ STOPPED: a person needs to check the record" in act
     assert "A person checks the record before anything is retried." not in act
     assert "Only the reopened record" not in act
     assert outcome.catch is not None and outcome.catch.caught
@@ -1719,7 +1719,7 @@ def test_openemr_has_no_looks_fine_act(root):
 def test_flagged_for_review_only_when_the_run_left_it_to_a_person(root):
     from openadapt.quickstart.view import catch_verdict
 
-    assert catch_verdict(_catch(root)) == "STOPPED and flagged for review"
+    assert catch_verdict(_catch(root)) == "STOPPED: a person needs to check the record"
     unflagged = _catch(root, transaction_outcome="HALTED", escalated=False)
     assert unflagged.caught
     assert catch_verdict(unflagged) == "STOPPED, not marked done"

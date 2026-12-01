@@ -57,7 +57,7 @@ class Scene:
     compiled_template: str = "Compiled into a program: {steps} steps."
     #: The first step's line once the app is up, and its dim detail.
     ready: str = "Clinic app ready"
-    ready_detail: str = "synthetic data, on this computer"
+    ready_detail: str = "on this computer"
     #: The record's name in the read-back card ("The reopened record").
     record_title: str = "The reopened record"
     #: True to show a checked run as rows (Typed, After the save, Reopened
@@ -198,9 +198,8 @@ class Scene:
 
 MOCKMED = Scene(
     intro=(
-        "a scripted agent records a task in a demo clinic app, then runs it. "
-        "After each save, OpenAdapt checks the screen and reopens the record "
-        "to see whether the note was stored."
+        "OpenAdapt turns a task shown once into a program and checks every "
+        "save it makes. Here a script stands in for you, in a demo clinic app."
     ),
     starting="Starting the synthetic clinic app",
     act1_where="in the demo clinic app",

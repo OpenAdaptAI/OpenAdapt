@@ -24,9 +24,9 @@ def note_status(run: NoteRun, marks: Any) -> str:
     if run.skipped:
         done = says_verified(run.ledger_outcome)
         why = (
-            "already saved, not sent again"
+            "logged as saved before the kill"
             if done
-            else "started before the kill, not sent again"
+            else "logged as started before the kill"
         )
         return f"{marks.dot} SKIPPED: {why}"
     if run.checked:
@@ -126,8 +126,9 @@ def plain_lines(facts: RestartFacts, marks: Any) -> list[str]:
     lines.append(stop_line(facts, marks))
     lines.append("After restart:")
     lines.extend(note_row(run, total, marks) for run in facts.after)
-    lines.append(f"Reopened the charts: {copies_line(facts)}")
-    lines.append(f"Why: {why_line(facts)}")
+    lines.append(f"Reopened the records: {copies_line(facts)}")
+    if not facts.held:
+        lines.append(f"Why: {why_line(facts)}")
     return lines
 
 
