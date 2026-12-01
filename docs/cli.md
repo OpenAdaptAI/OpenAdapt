@@ -17,7 +17,7 @@ installed `openadapt-flow` engine.
 Run `<task> --help` to see its arguments or related operations. For example:
 
 ```bash
-openadapt quickstart --break-it
+openadapt quickstart
 openadapt verify effect --help
 openadapt inspect lint bundle
 openadapt run --replay bundle --run-dir run
@@ -57,13 +57,14 @@ uv fetches Python 3.12 for the run. With `openadapt` installed, run
 
 `openadapt demo tutorial` is the command that writes a `VERIFIED` receipt. It
 runs the bundled synthetic MockMed workflow from recording through an
-independently verified Standard-profile result. `openadapt quickstart --break-it`
-(also `openadapt demo quickstart --break-it`; with uv, `uvx --python 3.12
-openadapt@latest quickstart --break-it`) is the halt demo. It reruns the same certified bundle against a backend that
-rejects the write after the app shows success. The independent read finds no
-saved record, and the run halts with transaction outcome
-`RECONCILIATION_REQUIRED`, so nothing is retried until a person checks the
-record.
+independently verified Standard-profile result. `openadapt quickstart`
+(also `openadapt demo quickstart`; with uv, `uvx --python 3.12
+openadapt@latest quickstart`) runs the same tutorial program, then a batch of
+two notes in a separate worker process. It stops that process with SIGKILL
+after note 1 is saved and checked, and restarts the batch with the same write
+ledger on disk. The restart finds note 1 in the ledger, sends no save for it,
+and saves note 2. The quickstart then reads each note's database and shows the
+note there once.
 
 The engine runs on Python 3.11 and 3.12. On Python 3.13 or newer, pip
 installs only the launcher and every engine command prints the fix:
