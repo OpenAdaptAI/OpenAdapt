@@ -19,6 +19,9 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 )
 
 _KEY_NAME = "ed25519.pem"
+#: Subdirectory of a worker's data dir that holds its demo key: the key that
+#: signs results about the bundled synthetic demo app, never the worker's key.
+DEMO_KEY_DIR = "demo"
 _PUB_NAME = "ed25519.pub"
 
 

@@ -61,6 +61,9 @@ def create_app(
             "service": "openadapt-execute-ref",
             "issuer": "self_signed",
             "issuer_key_fingerprint": store.fingerprint,
+            # Results about the bundled synthetic demo app are signed with
+            # this key instead. Pin issuer_key_fingerprint, not this one.
+            "demo_key_fingerprint": store.demo_fingerprint,
             "production_seal": False,
         }
 
@@ -95,7 +98,7 @@ def create_app(
         body = receipt.model_dump(mode="json")
         return JSONResponse(
             content=body,
-            headers=_issuer_headers(store),
+            headers=_issuer_headers(store, demo=store.is_demo_execution(execution_id)),
         )
 
     @app.get("/seals/{seal_id}", response_model=None)
@@ -107,6 +110,7 @@ def create_app(
         # Local analog of a public verify page: the seal has no PHI.
         del authorization
         seal = store.get_seal(seal_id)
+        demo = seal.issuer_key_fingerprint == store.demo_fingerprint
         accept = request.headers.get("accept", "")
         want_json = request.query_params.get("format") == "json" or (
             _JSON in accept and "text/html" not in accept
@@ -114,9 +118,12 @@ def create_app(
         if want_json:
             return JSONResponse(
                 content=seal.model_dump(mode="json"),
-                headers=_issuer_headers(store),
+                headers=_issuer_headers(store, demo=demo),
             )
-        return HTMLResponse(_render_seal_html(seal), headers=_issuer_headers(store))
+        return HTMLResponse(
+            _render_seal_html(seal, demo=demo),
+            headers=_issuer_headers(store, demo=demo),
+        )
 
     @app.post("/mcp", response_model=None)
     async def mcp_endpoint(
@@ -200,12 +207,17 @@ def _require_bearer(store: ExecuteService, authorization: Optional[str]) -> None
         raise HTTPException(status_code=401, detail="invalid bearer token")
 
 
-def _issuer_headers(store: ExecuteService) -> dict[str, str]:
-    return {
+def _issuer_headers(store: ExecuteService, *, demo: bool = False) -> dict[str, str]:
+    headers = {
         "X-OpenAdapt-Issuer": "self_signed",
-        "X-OpenAdapt-Issuer-Fingerprint": store.fingerprint,
+        "X-OpenAdapt-Issuer-Fingerprint": (
+            store.demo_fingerprint if demo else store.fingerprint
+        ),
         "X-OpenAdapt-Production-Seal": "false",
     }
+    if demo:
+        headers["X-OpenAdapt-Demo"] = "synthetic-demo-app"
+    return headers
 
 
 async def _json_object(request: Request) -> dict[str, Any]:
@@ -325,7 +337,7 @@ def _call_mcp_tool(store: ExecuteService, name: str, arguments: dict[str, Any]) 
     raise ExecuteServiceError(404, "unknown_tool", f"no MCP tool named {name!r}")
 
 
-def _render_seal_html(seal: SelfSignedSealV1) -> str:
+def _render_seal_html(seal: SelfSignedSealV1, *, demo: bool = False) -> str:
     receipt = seal.receipt
     outcome = html.escape(str(receipt.get("outcome", "")))
     receipt_id = html.escape(str(receipt.get("receipt_id", "")))
@@ -333,6 +345,12 @@ def _render_seal_html(seal: SelfSignedSealV1) -> str:
     digest = html.escape(str(receipt.get("workflow_digest", "")))
     fingerprint = html.escape(seal.issuer_key_fingerprint)
     notice = html.escape(seal.notice)
+    demo_banner = (
+        '\n  <div class="banner"><strong>Demo key.</strong> This run was on the '
+        "bundled synthetic demo app. It proves nothing about a real system.</div>"
+        if demo
+        else ""
+    )
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -349,7 +367,7 @@ def _render_seal_html(seal: SelfSignedSealV1) -> str:
 <body>
   <div class="banner">
     <strong>Self-signed.</strong> This is not an OpenAdapt production Seal.
-  </div>
+  </div>{demo_banner}
   <h1>Local Execute receipt</h1>
   <p>{notice}</p>
   <dl>

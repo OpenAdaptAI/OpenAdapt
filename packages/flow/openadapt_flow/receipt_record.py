@@ -567,11 +567,18 @@ def write_receipt_record(
     env: Optional[Mapping[str, str]] = None,
     expected_report: Optional["RunReport"] = None,
     handoff_ledgers: Sequence[Any] = (),
+    synthetic: bool = False,
 ) -> dict[str, Any]:
     """Write ``receipt.json`` and ``receipt.private.json`` for a finished run.
 
     ``handoff_ledgers`` (``openadapt_flow.handoffs.HandoffLedger``): the run's
     handoffs in them go on the receipt as counterparty confirmation lines.
+
+    ``synthetic``: the run was on a synthetic app (the tutorial, ``replay
+    --demo-app``). The receipt is signed with the demo key
+    (:func:`openadapt_flow.offline_seal.demo_signer_for`), never this
+    computer's Seal key, so it can't pass for proof about a real system. A
+    ``signer`` can't be combined with it.
 
     Idempotent: an existing receipt over the same report bytes is kept. A
     receipt over different bytes is never silently replaced.
@@ -586,6 +593,10 @@ def write_receipt_record(
         if sealed_set.is_sealed(run_dir)
         else mutation_lock(run_dir)
     )
+    if synthetic and signer is not None:
+        raise ReceiptRecordError(
+            "synthetic_signer", "a synthetic run is signed only with the demo key"
+        )
     with lock:
         return _write_locked(
             Path(run_dir),
@@ -595,6 +606,7 @@ def write_receipt_record(
             env,
             expected_report,
             handoff_ledgers,
+            synthetic,
         )
 
 
@@ -606,6 +618,7 @@ def _write_locked(
     env: Optional[Mapping[str, str]],
     expected_report: Optional["RunReport"],
     handoff_ledgers: Sequence[Any] = (),
+    synthetic: bool = False,
 ) -> dict[str, Any]:
     from openadapt_types import receipt as r
 
@@ -643,7 +656,12 @@ def _write_locked(
     digest = hashlib.sha256(raw).hexdigest()
     if flow_version is None:
         from openadapt_flow import __version__ as flow_version
-    chosen = signer or signer_for(home, env=env)
+    if synthetic:
+        from openadapt_flow.offline_seal import demo_signer_for, seal_home
+
+        chosen = demo_signer_for(home or seal_home(env))
+    else:
+        chosen = signer or signer_for(home, env=env)
     try:
         evidence_key = chosen.public_raw()
     except KeyUnavailable as exc:
@@ -676,7 +694,8 @@ def _write_locked(
         statement = _awaiting_counterparty(statement, placed)
     kid = r.key_id(chosen.public_raw())
     entry = chosen.registry_entry()
-    registry = [r.RoleKey(kid, entry["public_key"], "this_computer")]
+    role = "demo" if synthetic else "this_computer"
+    registry = [r.RoleKey(kid, entry["public_key"], role)]
     out = run_dir / RECEIPT_FILE
     private = run_dir / PRIVATE_FILE
     legacy = None
@@ -861,8 +880,12 @@ def receipt_after_run(
     *,
     require_opt_in: bool = False,
     expected_report: Optional["RunReport"] = None,
+    synthetic: bool = False,
 ) -> Optional[str]:
-    """CLI hook: write the run's receipt. Never raises, never changes the exit code."""
+    """CLI hook: write the run's receipt. Never raises, never changes the exit code.
+
+    ``synthetic`` signs with the demo key (see :func:`write_receipt_record`).
+    """
     env = os.environ if env is None else env
     if require_opt_in and env.get(ENV_MODE, "").strip().lower() not in {
         "1",
@@ -887,6 +910,7 @@ def receipt_after_run(
             env=env,
             expected_report=expected_report,
             handoff_ledgers=ledgers_for(env),
+            synthetic=synthetic,
         )
     except ImportError:
         return "receipt not written: openadapt-types is older than 0.25"
@@ -894,6 +918,11 @@ def receipt_after_run(
         return f"receipt not written: {exc.code}"
     except Exception as exc:  # a receipt failure must never change the run's result
         return f"receipt not written: {type(exc).__name__}"
+    if synthetic:
+        return (
+            f"receipt (demo key, synthetic app; it proves nothing about a real "
+            f"system): {Path(run_dir) / RECEIPT_FILE}"
+        )
     return f"receipt: {Path(run_dir) / RECEIPT_FILE}"
 
 
