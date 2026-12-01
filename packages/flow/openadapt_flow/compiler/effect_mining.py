@@ -592,19 +592,20 @@ def mark_labelled_field(
             + sep
             + r")"
         )
+        label_at = re.compile(
+            r"(?:^|" + sep + r")\s*" + re.escape(_norm_text(label)) + r"\s*[:\uff1a]"
+        )
         hits = [
             line
             for line in lines or []
             if bound.search(_norm_text(str(getattr(line, "text", ""))))
+            # The label once on the line: two values under one label is no read.
+            and len(label_at.findall(_norm_text(str(getattr(line, "text", ""))))) == 1
         ]
         if len(hits) != 1:
             continue
         x, y, w, h = hits[0].region
         param = (param_bindings or {}).get(value)
-        if param:
-            # The effect and its field read the same run input, so the
-            # effect's contract (and its hash) differs per run value.
-            effect.value = ValueExpr(param=param)
         spec.fields = [
             ReadbackField(
                 name=param or label,
@@ -616,6 +617,29 @@ def mark_labelled_field(
         ]
         changed = True
     return changed
+
+
+def bind_labelled_field_values(steps: list[Step]) -> int:
+    """Make a same-screen effect read the same run input as its marked field.
+
+    Run after the different-path pass (which reads the effect's demonstrated
+    literal). Then the effect's contract, and its hash, differ per run value.
+    Returns how many effects it bound.
+    """
+
+    bound = 0
+    for step in steps:
+        for effect in step.effects:
+            spec = effect.readback
+            if spec is None or spec.different_path or len(spec.fields) != 1:
+                continue
+            if not spec.fields[0].label:
+                continue  # only the labelled fields mark_labelled_field adds
+            field_value = spec.fields[0].value
+            if getattr(field_value, "param", None) and effect.value != field_value:
+                effect.value = field_value
+                bound += 1
+    return bound
 
 
 def _placeholder(step: Step) -> StepEffectMining:

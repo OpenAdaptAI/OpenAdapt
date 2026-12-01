@@ -1142,51 +1142,75 @@ _POST_SAVE_VIEW_JS = r"""
     return ['alert', 'status', 'log', 'alertdialog'].includes(role)
       || e.hasAttribute('aria-live') || STATUS.test(e.id || '') || STATUS.test(cls(e));
   };
-  const inside = (e, test) => {
-    for (let p = e; p && p !== body; p = p.parentElement) if (test(p)) return true;
+  const inside = (e, stop, test) => {
+    for (let p = e; p && p !== stop && p !== body; p = p.parentElement) if (test(p)) return true;
     return false;
   };
-  const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'OPTION', 'SELECT', 'TEXTAREA', 'INPUT']);
+  const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'OPTION', 'SELECT', 'TEXTAREA', 'INPUT', 'BUTTON']);
   const norm = (t) => (t || '').replace(/\s+/g, ' ').trim();
-  const blockOf = (e) => {
-    for (let p = e; p && p !== body; p = p.parentElement) {
-      const d = getComputedStyle(p).display;
-      if (d !== 'inline' && d !== 'contents') return p;
-    }
-    return body;
-  };
-  // Lines: visible text grouped by its block, outside status regions, tables
-  // and definition lists (those become their own records below).
-  const groups = new Map();
-  const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
-  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+  // A text node a person sees: rendered, opaque, on screen, not covered at
+  // its center, and not inside a control, editable content or a status
+  // region (below ``root``).
+  const seen = (n, root) => {
     const el = n.parentElement;
-    if (!el || !norm(n.textContent)) continue;
-    if (inside(el, (p) => SKIP.has(p.tagName) || p.isContentEditable)) continue;
-    if (inside(el, (p) => p.tagName === 'TABLE' || p.tagName === 'DL')) continue;
-    if (inside(el, isStatus) || !shown(el)) continue;
+    if (!el || !norm(n.textContent)) return false;
+    if (inside(el, root, (p) => SKIP.has(p.tagName) || p.isContentEditable || isStatus(p))) return false;
+    if (!shown(el)) return false;
     const range = document.createRange();
     range.selectNodeContents(n);
-    if (!onScreen(range.getBoundingClientRect())) continue;
-    const block = blockOf(el);
-    if (!groups.has(block)) groups.set(block, []);
-    groups.get(block).push(n.textContent);
-  }
-  const records = [];
-  for (const parts of groups.values()) {
-    for (const line of parts.join('').split('\n')) {
-      const text = norm(line);
-      if (text) records.push({ kind: 'line', text });
+    const r = range.getBoundingClientRect();
+    if (!onScreen(r)) return false;
+    const hit = document.elementFromPoint(
+      Math.min(Math.max(r.left + r.width / 2, 0), vw - 1),
+      Math.min(Math.max(r.top + r.height / 2, 0), vh - 1));
+    return !!hit && (hit === el || el.contains(hit) || hit.contains(el));
+  };
+  const isBlock = (e) => {
+    const d = getComputedStyle(e).display;
+    return d !== 'inline' && d !== 'contents';
+  };
+  // The lines of ``root``'s visible text, as rendered: whitespace collapses
+  // unless the element keeps it, and a <br> or a block starts a new line.
+  const linesOf = (root, skipNested) => {
+    const out = [''];
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, {
+      acceptNode: (node) => {
+        if (node.nodeType === 1) {
+          if (node !== root && skipNested && skipNested(node)) return NodeFilter.FILTER_REJECT;
+          return NodeFilter.FILTER_ACCEPT;
+        }
+        return NodeFilter.FILTER_ACCEPT;
+      },
+    });
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      if (n.nodeType === 1) {
+        if (n.tagName === 'BR' || isBlock(n)) out.push('');
+        continue;
+      }
+      if (!seen(n, root)) continue;
+      const ws = getComputedStyle(n.parentElement).whiteSpace || '';
+      const text = ws.startsWith('pre') || ws === 'break-spaces' ? n.textContent : n.textContent.replace(/\s+/g, ' ');
+      const parts = text.split('\n');
+      out[out.length - 1] += parts[0];
+      for (const part of parts.slice(1)) out.push(part);
     }
+    return out.map(norm).filter(Boolean);
+  };
+  const records = [];
+  for (const text of linesOf(body, (e) => e.tagName === 'TABLE' || e.tagName === 'DL' || isStatus(e))) {
+    records.push({ kind: 'line', text });
   }
+  const cellText = (c) => linesOf(c).join(' ');
   for (const table of body.querySelectorAll('table')) {
-    if (!shown(table) || inside(table, isStatus)) continue;
+    if (!shown(table) || inside(table, null, isStatus)) continue;
     const rows = [...table.rows];
+    // A cell that spans rows shifts the columns of the rows below it.
+    if (rows.some((row) => [...row.cells].some((c) => (c.rowSpan || 1) > 1))) continue;
     const head = table.tHead && table.tHead.rows[0] ? table.tHead.rows[0] : rows[0];
     if (!head) continue;
     const heads = [];
     for (const c of head.cells) {
-      for (let k = 0; k < (c.colSpan || 1); k++) heads.push(norm(c.innerText));
+      for (let k = 0; k < (c.colSpan || 1); k++) heads.push(cellText(c));
     }
     for (const row of rows) {
       if (row === head || !shown(row)) continue;
@@ -1194,33 +1218,37 @@ _POST_SAVE_VIEW_JS = r"""
       let col = 0;
       for (const c of row.cells) {
         const span = c.colSpan || 1;
-        if (span === 1 && heads[col] && shown(c) && !inside(c, isStatus)) pairs.push([heads[col], norm(c.innerText)]);
+        if (span === 1 && heads[col]) pairs.push([heads[col], cellText(c)]);
         col += span;
       }
       if (pairs.length) records.push({ kind: 'row', pairs });
     }
   }
   for (const dl of body.querySelectorAll('dl')) {
-    if (!shown(dl) || inside(dl, isStatus)) continue;
+    if (!shown(dl) || inside(dl, null, isStatus)) continue;
     const pairs = [];
     for (const dt of dl.querySelectorAll('dt')) {
       const dd = dt.nextElementSibling;
-      if (dd && dd.tagName === 'DD' && shown(dd)) pairs.push([norm(dt.innerText), norm(dd.innerText)]);
+      if (dd && dd.tagName === 'DD') pairs.push([cellText(dt), cellText(dd)]);
     }
     if (pairs.length) records.push({ kind: 'dl', pairs });
   }
   const statusTexts = [...body.querySelectorAll('*')]
-    .filter((e) => isStatus(e) && shown(e) && !inside(e.parentElement || body, isStatus))
+    .filter((e) => isStatus(e) && shown(e) && !inside(e.parentElement || body, null, isStatus))
     .map((e) => norm(e.innerText)).filter(Boolean);
   const errorTexts = [...body.querySelectorAll('*')].filter((e) => shown(e) && (
     (e.getAttribute('role') || '').toLowerCase() === 'alert' || ERROR.test(e.id || '') || ERROR.test(cls(e))))
     .map((e) => norm(e.innerText)).filter(Boolean);
   const invalid = [...body.querySelectorAll('[aria-invalid="true"]')].filter(shown).length;
+  // A control's key: its id, name or label when it has one (stable when
+  // other controls appear), else its element path.
   const keyOf = (e) => {
+    const named = e.id || e.getAttribute('name') || e.getAttribute('aria-label');
+    if (named) return e.tagName + '|' + named;
     const parts = [];
     for (let p = e; p && p !== body; p = p.parentElement) {
       const sib = p.parentElement ? [...p.parentElement.children].filter((c) => c.tagName === p.tagName) : [p];
-      parts.unshift(p.tagName + (p.id ? '#' + p.id : '') + ':' + sib.indexOf(p));
+      parts.unshift(p.tagName + ':' + sib.indexOf(p));
     }
     return parts.join('/');
   };
@@ -5856,8 +5884,11 @@ class PlaywrightBackend:
             if frame is not main:
                 try:
                     shown = frame.frame_element().evaluate(
-                        "e => e.checkVisibility({checkOpacity: true,"
-                        " checkVisibilityCSS: true})"
+                        "e => { const r = e.getBoundingClientRect();"
+                        " return e.checkVisibility({checkOpacity: true,"
+                        " checkVisibilityCSS: true}) && r.width > 0 && r.height > 0"
+                        " && r.bottom > 0 && r.right > 0 && r.top < innerHeight"
+                        " && r.left < innerWidth; }"
                     )
                 except Exception:
                     return None

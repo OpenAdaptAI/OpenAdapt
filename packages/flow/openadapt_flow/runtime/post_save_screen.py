@@ -25,13 +25,14 @@ The rules, each failing closed:
   longer text, or a line without the label, is not a read. The backend leaves
   out banners, toasts and status messages, and text that isn't on screen.
 - **New since the save.** The record must not have been on screen before the
-  save, so a record that was already showing proves nothing.
+  save, and no value may have been shown under its label before it in any
+  form: a record that was already showing proves nothing.
 - **Left edit mode.** No editable control that held an intended value before
   the save is still showing (even if it was cleared), and no editable control
   holds one after it.
 - **Error shown.** Any visible error region (``role=alert``, an id or class
-  naming an error), any ``aria-invalid`` control, or a new line or status
-  message with a failure word. A missing failure word is not proof: the
+  naming an error), any ``aria-invalid`` control, or a new line, table cell or
+  status message with a failure word (outside the saved values themselves). A missing failure word is not proof: the
   region and ``aria-invalid`` signals carry the check in any language.
 """
 
@@ -106,22 +107,39 @@ def _read(
     return found
 
 
-def _error_shown(before: Mapping[str, Any], after: Mapping[str, Any]) -> bool:
+def _texts(record: Mapping[str, Any]) -> list[str]:
+    if record.get("kind") == "line":
+        return [str(record.get("text") or "")]
+    return [cell for _, cell in _pairs(record)]
+
+
+def _error_shown(
+    before: Mapping[str, Any],
+    after: Mapping[str, Any],
+    intended: Sequence[tuple[Optional[str], str]],
+) -> bool:
     if any(_norm(t) for t in after.get("error_texts") or ()):
         return True
     if int(after.get("invalid_controls") or 0) > 0:
         return True
+    values = [_norm(v) for _, v in intended if _norm(v)]
+
+    def failure(text: str) -> bool:
+        # The saved values themselves ("No problem") are not error text.
+        rest = _norm(text)
+        for value in values:
+            rest = rest.replace(value, " ")
+        return bool(_FAILURE.search(rest))
+
     old = {_signature(r) for r in before.get("records") or () if isinstance(r, Mapping)}
     old_status = {_norm(t) for t in before.get("status_texts") or ()}
     for record in after.get("records") or ():
-        if not isinstance(record, Mapping) or record.get("kind") != "line":
+        if not isinstance(record, Mapping) or _signature(record) in old:
             continue
-        if _signature(record) not in old and _FAILURE.search(
-            str(record.get("text") or "")
-        ):
+        if any(failure(text) for text in _texts(record)):
             return True
     for text in after.get("status_texts") or ():
-        if _norm(text) not in old_status and _FAILURE.search(str(text)):
+        if _norm(text) not in old_status and failure(str(text)):
             return True
     return False
 
@@ -176,12 +194,22 @@ def observe(
         import openadapt_types.evidence  # noqa: F401
     except ImportError:  # pragma: no cover - openadapt-types before 0.25
         return None
-    old = {_signature(r) for r in before.get("records") or () if isinstance(r, Mapping)}
+    before_records = [r for r in before.get("records") or () if isinstance(r, Mapping)]
+    old = {_signature(r) for r in before_records}
+    # A value already shown under its label before the save, in any form,
+    # proves nothing about this save.
+    shown_before = [
+        any(_read(r, label, value) is True for r in before_records)
+        for label, value in intended
+    ]
     best_read = best_matched = 0
     for record in after.get("records") or ():
         if not isinstance(record, Mapping) or _signature(record) in old:
             continue
-        reads = [_read(record, label, value) for label, value in intended]
+        reads = [
+            None if was_shown else _read(record, label, value)
+            for (label, value), was_shown in zip(intended, shown_before)
+        ]
         read = sum(r is not None for r in reads)
         matched = sum(r is True for r in reads)
         if (matched, read) > (best_matched, best_read):
@@ -196,6 +224,6 @@ def observe(
         fields_read=best_read,
         fields_matched=best_matched,
         left_edit_mode=not _still_editing(before, after, intended),
-        error_shown=_error_shown(before, after),
+        error_shown=_error_shown(before, after, intended),
         banner_only=banner,
     )

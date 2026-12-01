@@ -178,9 +178,18 @@ def evidence_scope_for_run(
         if basis is None and isinstance(saves, list):
             basis = screen_basis(level, screen_checks or {}, saves)
     screen = level in (CheckLevel.SAME_SCREEN, CheckLevel.REOPENED)
+    # Only the checks of saves read at level 1 or 2 count; a check given for
+    # a save read at level 3 or 4 is not needed and is ignored.
+    screen_steps = {
+        str(s.get("step_id"))
+        for s in saves or ()
+        if isinstance(s, Mapping)
+        and str(s.get("checked_how")) in ("same_screen", "reopened")
+    }
+    relevant = [check for step, check in screen_checks.items() if step in screen_steps]
     extra: dict[str, Any] = {}
     if basis is not None and screen:
-        extra["screen_checks"] = list((screen_checks or {}).values())
+        extra["screen_checks"] = relevant
     return build_evidence_scope(
         level,
         basis=basis,
@@ -193,11 +202,7 @@ def evidence_scope_for_run(
         read_back_at=read_back_at if level > CheckLevel.UNCHECKED else None,
         not_covered=(
             "changes_after_read_back",
-            *(
-                ("fields_not_read",)
-                if _any_field_not_read(list((screen_checks or {}).values()))
-                else ()
-            ),
+            *(("fields_not_read",) if _any_field_not_read(relevant) else ()),
             # A run report records no per-read time yet.
             *(("read_back_time",) if read_back_at is None else ()),
         ),

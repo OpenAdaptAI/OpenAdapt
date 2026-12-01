@@ -191,13 +191,24 @@ def test_intended_values_are_the_edits_delivered_since_the_last_executed_save() 
         _result(skipped=True),
         params,
     )
+    assert rep._post_save_edits == [("Note", NOTE)]
+    # A select makes the edits unknown: no screen check for that save.
     track(
         rep,
         _step("c", ActionKind.SELECT_OPTION, text="Triage", label="Type"),
         _result(),
         params,
     )
-    assert rep._post_save_edits == [("Note", NOTE), ("Type", "Triage")]
+    assert rep._post_save_edits is None
+    track(rep, _step("d", ActionKind.TYPE, text="more", label="M"), _result(), params)
+    assert rep._post_save_edits is None
+    # A save that failed doesn't reset; one that succeeded does.
+    track(
+        rep, _step("save2", ActionKind.CLICK, effects=["e"]), _result(ok=False), params
+    )
+    assert rep._post_save_edits is None
+    track(rep, _step("save3", ActionKind.CLICK, effects=["e"]), _result(), params)
+    assert rep._post_save_edits == []
 
 
 def _report(screen, tier=4):
@@ -300,3 +311,60 @@ def test_the_receipt_takes_each_check_from_its_own_write() -> None:
         "results": [_write("a", complete), _write("a", complete)],
     }
     assert _evidence_scope(looped, "VERIFIED", lines[:1]) is None
+
+
+def test_a_saved_value_is_not_read_as_error_text() -> None:
+    intended = [("Note", "No problem")]
+    after = _view(records=[_line("Type: Triage | Note: No problem")])
+    check = observe(_view(records=[_line("Note")]), after, intended)
+    assert (check.fields_matched, check.error_shown) == (1, False)
+
+
+def _db_write(step_id, screen=None):
+    result = _write(step_id, screen)
+    result["effect_evidence"] = [
+        {
+            "verification_tier": 1,
+            "final_verdict": "confirmed",
+            "observed_effect": "present",
+        }
+    ]
+    return result
+
+
+def test_the_summary_cannot_excuse_a_write_without_a_check() -> None:
+    from openadapt_flow.receipt_record import _evidence_scope
+
+    complete = _check(SAVED)
+    lines = [{"check": "confirmed", "not_checked": []}] * 2
+    # The summary leaves write b out; b is a screen-level write with no check.
+    readback = {
+        "minimum": "same_screen",
+        "checked_how": "same_screen",
+        "label": "x",
+        "below_minimum": False,
+        "saves": [{"step_id": "a", "checked_how": "same_screen"}],
+    }
+    report = {"readback": readback, "results": [_write("a", complete), _write("b")]}
+    assert _evidence_scope(report, "VERIFIED", lines) is None
+
+
+def test_a_check_on_a_stronger_save_is_ignored() -> None:
+    from openadapt_flow.receipt_record import _evidence_scope
+
+    complete = _check(SAVED)
+    incomplete = _check(dict(SAVED, error_texts=["oops"]))
+    lines = [{"check": "confirmed", "not_checked": []}] * 2
+    readback = {
+        "minimum": "same_screen",
+        "checked_how": "same_screen",
+        "label": "x",
+        "below_minimum": False,
+        "saves": [],
+    }
+    report = {
+        "readback": readback,
+        "results": [_write("a", complete), _db_write("b", incomplete)],
+    }
+    scope = _evidence_scope(report, "VERIFIED", lines)
+    assert (scope["word"], scope["basis"]) == ("VERIFIED", "post_save_screen")

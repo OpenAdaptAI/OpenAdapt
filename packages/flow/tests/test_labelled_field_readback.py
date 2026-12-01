@@ -48,7 +48,12 @@ def test_the_labelled_line_is_marked_not_the_banner() -> None:
     assert field.label == "Note"
     assert field.source == "structure"
     assert field.value == ValueExpr(param="note")
-    # The effect reads the same run input, so its contract differs per value.
+    # After the different-path pass, the effect reads the same run input, so
+    # its contract (and hash) differs per run value.
+    from openadapt_flow.compiler.effect_mining import bind_labelled_field_values
+
+    assert step.effects[0].value == ValueExpr(literal=NOTE)
+    assert bind_labelled_field_values([step]) == 1
     assert step.effects[0].value == ValueExpr(param="note")
 
 
@@ -61,6 +66,7 @@ def test_nothing_is_marked_without_one_labelled_line() -> None:
         f"Notes: {NOTE}",
         f"Previous Note: {NOTE}",
         f"Note: {NOTE} and more",
+        f"Note: {NOTE} | Note: other",
     ):
         line = SimpleNamespace(text=text, region=(0, 0, 1, 1))
         assert not mark_labelled_field(_step(), [line], labels), text
@@ -100,6 +106,24 @@ def test_a_labelled_field_compares_only_its_bound_value() -> None:
     # value inside a longer one is not proof.
     assert _read(NOTE, "Note") is Verdict.INDETERMINATE
     assert _read("Dose: 5 to 10 mg", "Dose", expected="5") is not Verdict.CONFIRMED
+
+
+def test_a_labelled_field_keeps_its_value_kind() -> None:
+    verifier = OnScreenReadbackVerifier(backend=_Page("Code: A1234"))
+
+    def read(kind: str) -> Verdict:
+        field = ReadbackField(
+            name="code",
+            region=(0, 0, 10, 10),
+            value=ValueExpr(literal="A-1234"),
+            source="structure",
+            label="Code",
+            value_kind=kind,
+        )
+        return verifier._read_fields([field], {}).verdict
+
+    assert read("text") is not Verdict.CONFIRMED
+    assert read("code") is Verdict.CONFIRMED
 
 
 def test_an_unlabelled_field_keeps_its_old_bytes() -> None:

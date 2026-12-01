@@ -949,10 +949,27 @@ class OnScreenReadbackVerifier(VerifierAdapterBase):
                 reason="no readable text at the marked field",
                 expected_value=expected,
             )
-        seen = evaluate_field(expected, text, label=label)
-        if seen.basis == "label" and seen.verdict is Seen.MATCH:
+        kind = str(getattr(field, "value_kind", "text") or "text")
+        seen = evaluate_field(expected, text, label=label, kind=kind)  # type: ignore[arg-type]
+        bound = list(getattr(seen, "bound_values", ()) or ())
+        if seen.basis == "label" and kind == "date" and len(bound) == 1:
+            # A date compares with the field's declared day/month order.
+            comparison = compare_value(
+                bound[0],
+                expected,
+                kind="date",
+                source="structure",
+                date_order=getattr(field, "date_order", None),
+                exact=True,
+            )
+            seen_verdict = {"match": Seen.MATCH, "mismatch": Seen.MISMATCH}.get(
+                comparison, Seen.AMBIGUOUS
+            )
+        else:
+            seen_verdict = seen.verdict
+        if seen.basis == "label" and seen_verdict is Seen.MATCH:
             verdict, reason = Verdict.CONFIRMED, "the value is shown under its label"
-        elif seen.basis == "label" and seen.verdict is Seen.MISMATCH:
+        elif seen.basis == "label" and seen_verdict is Seen.MISMATCH:
             verdict, reason = Verdict.REFUTED, "another value is shown under the label"
         else:
             verdict, reason = (

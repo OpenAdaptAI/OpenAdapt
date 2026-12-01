@@ -1412,7 +1412,7 @@ class Replayer(
         require_secret_sources(params or {}, workflow.secret_params)
         # The edits delivered since the last executed save, for the post-save
         # screen check (runtime/post_save_screen.py).
-        self._post_save_edits: list[tuple[Optional[str], str]] = []
+        self._post_save_edits: Optional[list[tuple[Optional[str], str]]] = []
         managed_refusal = self._managed_dispatch_refusal()
         if managed_refusal is not None:
             raise ValueError(managed_refusal)
@@ -1994,6 +1994,10 @@ class Replayer(
 
         if resume_from is not None:
             from openadapt_flow.runtime.durable import resumed_step_results
+
+            # Edits made before the restart are not known here: the next save
+            # gets no post-save screen check.
+            self._post_save_edits = None
 
             resumed_results = resumed_step_results(
                 run_dir,
@@ -6409,25 +6413,27 @@ class Replayer(
     ) -> None:
         """Keep the edits this run delivered since its last executed save.
 
-        A type or select step that ran adds its value and its field's label
-        (secret inputs never: a screen doesn't show them). A save that ran
-        (a step with effects, not skipped by its guard) starts a new list.
+        A type step that ran adds its value and its field's label (secret
+        inputs never: a screen doesn't show them). A select step makes the
+        list unknown (``None``): the value a choice commits can differ from
+        the one picked (a calendar day shown as a full date), so that save
+        gets no post-save screen check. A save that ran and succeeded (a step
+        with effects, not skipped) starts a new list.
         """
 
-        edits = getattr(self, "_post_save_edits", None)
-        if edits is None:
-            edits = self._post_save_edits = []
+        edits = getattr(self, "_post_save_edits", [])
         if result.skipped:
             return
         if step.effects:
-            edits.clear()
+            if result.ok:
+                self._post_save_edits = []
             return
-        if not result.ok or step.action not in (
-            ActionKind.TYPE,
-            ActionKind.SELECT_OPTION,
-        ):
+        if edits is None or not result.ok:
             return
-        if getattr(step, "secret", False):
+        if step.action is ActionKind.SELECT_OPTION:
+            self._post_save_edits = None
+            return
+        if step.action is not ActionKind.TYPE or getattr(step, "secret", False):
             return
         if step.param is not None:
             if step.param not in params:
@@ -6438,6 +6444,7 @@ class Replayer(
         if value.strip():
             label = step.field_label if (step.field_label or "").strip() else None
             edits.append((label, value))
+            self._post_save_edits = edits
 
     def _run_step_timed(
         self,

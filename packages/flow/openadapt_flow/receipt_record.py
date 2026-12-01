@@ -505,6 +505,39 @@ def build_statement(
     return statement, openings
 
 
+def _saves_from_results(report: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """One ``{step_id, checked_how}`` per write result, from its own effect
+    evidence: the weakest level among its checks, ``unchecked`` when a
+    declared effect has no confirmed check."""
+
+    from openadapt_flow.check_level import CheckLevel
+    from openadapt_flow.readback_ladder import level_for_tier
+
+    saves: list[dict[str, Any]] = []
+    for result in report.get("results") or ():
+        if not isinstance(result, Mapping) or not result.get("effect_contract_hashes"):
+            continue
+        evidence = [
+            e for e in result.get("effect_evidence") or () if isinstance(e, Mapping)
+        ]
+        levels = [
+            level_for_tier(
+                e.get("verification_tier"),
+                confirmed=e.get("final_verdict") == "confirmed"
+                and e.get("observed_effect") == "present",
+            )
+            for e in evidence
+        ]
+        if not evidence or len(evidence) < len(
+            result.get("effect_contract_hashes") or ()
+        ):
+            levels.append(CheckLevel.UNCHECKED)
+        saves.append(
+            {"step_id": str(result.get("step_id")), "checked_how": min(levels).label}
+        )
+    return saves
+
+
 def _screen_read_every_field(result: Mapping[str, Any]) -> bool:
     """Whether the save's post-save screen check read every intended value
     field by field and found it, with the form closed and no error."""
@@ -554,6 +587,11 @@ def _evidence_scope(
             continue
         if isinstance(result.get("post_save_screen"), Mapping):
             screen_checks[step] = result["post_save_screen"]
+    if readback is not None:
+        # Which saves need a screen check comes from the writes themselves,
+        # never from the summary: a summary that leaves a write out, or
+        # states a stronger level for it, can't excuse its missing check.
+        readback = dict(readback, saves=_saves_from_results(report))
     try:
         scope = evidence_scope_for_run(readback, outcome, screen_checks=screen_checks)
     except ValueError:

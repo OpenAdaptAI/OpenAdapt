@@ -4455,6 +4455,7 @@ def _compile_recording(
     # (see compiler.effect_mining). Off by default → bundle byte-identical.
     if mine_effects:
         from openadapt_flow.compiler.effect_mining import (
+            bind_labelled_field_values,
             derive_different_path_readback,
             mark_labelled_field,
             mine_reference,
@@ -4577,6 +4578,7 @@ def _compile_recording(
                 "different-path (re-open) oracle",
                 upgraded,
             )
+        bind_labelled_field_values(steps)
 
     if admit_api_bindings:
         from openadapt_flow.compiler.binding_admission import (
