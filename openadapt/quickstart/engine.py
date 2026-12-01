@@ -18,6 +18,7 @@ Act 3 (stop the runner mid-batch, restart it) is :mod:`openadapt.quickstart.rest
 from __future__ import annotations
 
 import contextlib
+import importlib
 import inspect
 import json
 import threading
@@ -42,6 +43,14 @@ RUN_NOTES = (
 
 #: How often the step ticker reads the recorder's event log, in seconds.
 _TICK_S = 0.05
+
+#: Seed for a reproducible compile of the bundled tutorial. The tutorial's
+#: data is synthetic, so a public constant is safe here, and it makes every
+#: quickstart compile the same program with the same content digest (OpenAdapt
+#: Cloud pins that digest to list a published tutorial Seal). Never reuse it
+#: for a real recording: anyone who knows it can test guesses against the
+#: bundle's salted hashes.
+TUTORIAL_REPRODUCIBLE_SEED = b"openadapt-quickstart-mockmed-tutorial-v1"
 
 
 @dataclass
@@ -259,6 +268,21 @@ def _accepts(function: Callable[..., Any], name: str) -> bool:
         return False
 
 
+def _compiler_accepts(name: str) -> bool:
+    """Whether the installed compiler takes keyword ``name``.
+
+    ``compile_recording`` forwards ``**kwargs``, so the check reads the inner
+    compiler's signature. An older openadapt-flow without the keyword compiles
+    as before.
+    """
+    try:
+        _compile = importlib.import_module("openadapt_flow.compiler.compile")
+    except ImportError:
+        return False
+    inner = getattr(_compile, "_compile_recording", None)
+    return inner is not None and _accepts(inner, name)
+
+
 def _effect_counts(report: Any) -> tuple[int, int]:
     envelope = getattr(report, "outcome_envelope", None)
     if envelope is None:
@@ -446,12 +470,16 @@ class FlowEngine:
             consequential_step,
         )
 
+        reproducible: dict[str, Any] = {}
+        if _compiler_accepts("reproducible_seed"):
+            reproducible["reproducible_seed"] = TUTORIAL_REPRODUCIBLE_SEED
         workflow = compile_recording(
             self.recording_dir,
             self.bundle_dir,
             name=TUTORIAL_WORKFLOW_NAME,
             mine_effects=True,
             bind_effect_params=True,
+            **reproducible,
         )
         consequential_step(workflow)
         certify_tutorial(workflow)
