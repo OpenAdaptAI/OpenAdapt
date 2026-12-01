@@ -353,14 +353,18 @@ def kernel_receipt_to_dsse_record(
         channel = proof_summary["channel"] if proof_summary is not None else ""
         target_kind = "api" if channel in ("api_read", "sql_read") else "gui"
 
-        if state in ("COMMITTED", "EXEMPT") and proof_summary is not None:
+        # A channel this bridge does not grade earns no level: the line is not
+        # checked, never promoted to a level 3 ``fresh_reload`` read.
+        if (
+            state in ("COMMITTED", "EXEMPT")
+            and proof_summary is not None
+            and channel in _CHANNEL_LEVEL_AND_BASIS
+        ):
             check = "confirmed"
             strength = "read_back"
             not_checked: List[str] = []
             confirmed_count += 1
-            level_tuple = _CHANNEL_LEVEL_AND_BASIS.get(
-                channel, (3, "separate_session", "fresh_reload")
-            )
+            level_tuple = _CHANNEL_LEVEL_AND_BASIS[channel]
             if weakest_proof_level is None or level_tuple[0] < weakest_proof_level[0]:
                 weakest_proof_level = level_tuple
             obs_ts = proof_summary.get("observed_at_utc")

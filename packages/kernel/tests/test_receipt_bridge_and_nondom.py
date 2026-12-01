@@ -364,6 +364,12 @@ class MockCanvasBrowserBackend:
         if key == "Backspace" and self.focused_field is not None:
             self.fields[self.focused_field] = ""
 
+    def refresh(self) -> None:
+        """Reload the view: the editor closes, only what persisted shows."""
+        self.actions.append(("refresh", None))
+        self.fields = {k: "" for k in self.fields}
+        self.focused_field = None
+
 
 class MockCitrixWorkspaceBackend(MockCanvasBrowserBackend):
     """Stateful mock matching CitrixWorkspaceBackend (using press_key alias)."""
@@ -460,6 +466,7 @@ def test_nondom_executor_canvas_verified_autopilot_emits_verified_dsse_receipt()
         allow_commit=True,
         commit_intent="Click Submit Invoice",
         commit_ocr_text="Submit Invoice",
+        post_commit_refresh=backend.refresh,
     )
 
     assert res.outcome == "VERIFIED"
@@ -660,6 +667,7 @@ def test_nondom_executor_refuses_verified_receipt_when_ocr_readback_disagrees() 
         allow_commit=True,
         commit_intent="Submit",
         commit_ocr_text="Submit",
+        post_commit_refresh=backend.refresh,
     )
 
     assert res.outcome == "ESCALATED"
@@ -752,6 +760,7 @@ def test_nondom_executor_enforces_prepare_card_anti_rubber_stamping() -> None:
         allow_commit=True,
         commit_intent="Submit",
         commit_ocr_text="Submit",
+        post_commit_refresh=backend.refresh,
     )
     assert res_ok.outcome == "VERIFIED"
     assert res_ok.readback_verified is True
@@ -887,3 +896,97 @@ def test_nondom_autonomy_stage_override_can_lower_the_pack_stage() -> None:
     assert res.outcome == "READY_FOR_HUMAN_COMMIT"
     assert res.autonomy_stage == "DRAFT_TO_COMMIT"
     assert backend.submit_clicks == 0
+
+
+def _commit_executor(backend: Any, priv_pem: bytes) -> NonDomKernelExecutor:
+    grounder = _MockConstellationGrounder(
+        {
+            "account_id": (120, 80, 0.94),
+            "amount": (120, 140, 0.91),
+            "Submit Invoice": (300, 220, 0.96),
+        }
+    )
+    return NonDomKernelExecutor(
+        backend=backend,
+        grounder=grounder,
+        ocr_oracle=_mock_ocr_oracle,
+        surface="canvas",
+        private_key=priv_pem,
+    )
+
+
+def _commit(executor: NonDomKernelExecutor, **kwargs: Any) -> Any:
+    return executor.execute(
+        _make_pack(stage="VERIFIED_AUTOPILOT"),
+        {"account_id": "ACC-77201", "amount": "1250.00"},
+        allow_commit=True,
+        commit_intent="Click Submit Invoice",
+        commit_ocr_text="Submit Invoice",
+        **kwargs,
+    )
+
+
+def test_a_save_that_did_not_persist_is_never_verified_without_a_reload() -> None:
+    # Regression: with no reload, OCR read the editor the commit left on
+    # screen and signed VERIFIED with basis fresh_reload for a save that
+    # never persisted.
+    priv_pem, pub_pem = generate_ephemeral_ed25519_keypair()
+    backend = MockCanvasBrowserBackend(commit_persists=False)
+    res = _commit(_commit_executor(backend, priv_pem))
+    assert backend.committed == {}
+    assert res.outcome != "VERIFIED"
+    assert res.readback_verified is False
+    assert res.dsse_receipt is not None
+    ok, stmt, _ = verify_unified_dsse_receipt(res.dsse_receipt, pub_pem)
+    assert ok is True
+    assert stmt["predicate"]["outcome"] != "VERIFIED"
+    assert stmt["predicate"]["evidence_scope"]["word"] == "RECORDED"
+
+
+def test_a_reload_channel_needs_a_reload_even_when_the_save_persisted() -> None:
+    priv_pem, _ = generate_ephemeral_ed25519_keypair()
+    for channel in ("fresh_reload", "cross_tab"):
+        backend = MockCanvasBrowserBackend(commit_persists=True)
+        res = _commit(_commit_executor(backend, priv_pem), readback_channel=channel)
+        assert res.outcome == "ESCALATED"
+        assert res.reason == "readback_without_reload"
+        assert res.commit_executed is True
+
+
+def test_a_reload_shows_a_save_that_did_not_persist() -> None:
+    priv_pem, pub_pem = generate_ephemeral_ed25519_keypair()
+    backend = MockCanvasBrowserBackend(commit_persists=False)
+    res = _commit(_commit_executor(backend, priv_pem), post_commit_refresh=backend.refresh)
+    assert res.outcome == "ESCALATED"
+    assert res.reason == "post_commit_readback_mismatch"
+    persisted = MockCanvasBrowserBackend(commit_persists=True)
+    good = _commit(_commit_executor(persisted, priv_pem), post_commit_refresh=persisted.refresh)
+    assert good.outcome == "VERIFIED"
+    ok, stmt, _ = verify_unified_dsse_receipt(good.dsse_receipt, pub_pem)
+    assert ok and stmt["predicate"]["evidence_scope"]["basis"] == "fresh_reload"
+
+
+def test_an_async_reload_that_never_ran_is_not_a_reload() -> None:
+    priv_pem, _ = generate_ephemeral_ed25519_keypair()
+    backend = MockCanvasBrowserBackend(commit_persists=False)
+
+    async def refresh() -> None:  # never awaited by the executor
+        backend.refresh()
+
+    res = _commit(_commit_executor(backend, priv_pem), post_commit_refresh=refresh)
+    assert res.outcome == "ESCALATED"
+    assert res.reason == "readback_without_reload"
+    assert ("refresh", None) not in backend.actions
+
+
+def test_an_unknown_proof_channel_is_never_promoted_to_a_reload() -> None:
+    priv_pem, pub_pem = generate_ephemeral_ed25519_keypair()
+    receipt = _build_verified_kernel_receipt(priv_pem)
+    receipt.pop("sha256", None)
+    ob = next(iter(receipt["payload"]["obligations"].values()))
+    ob["proof"]["channel"] = "screen_glance"
+    envelope = kernel_receipt_to_dsse_record(receipt, priv_pem, surface="dom")
+    ok, stmt, reason = verify_unified_dsse_receipt(envelope, pub_pem)
+    assert ok, reason
+    assert stmt["predicate"]["outcome"] != "VERIFIED"
+    assert stmt["predicate"]["lines"][0]["check"] == "not_checked"
