@@ -23,7 +23,7 @@ def note_status(run: NoteRun, marks: Any) -> str:
 
     if run.skipped:
         done = says_verified(run.ledger_outcome)
-        why = "the ledger has it as done" if done else "the ledger has it as started"
+        why = "already done" if done else "started before the stop"
         return f"{marks.dot} SKIPPED: {why}, no save sent"
     if run.checked:
         return f"{marks.ok} VERIFIED"
@@ -43,7 +43,7 @@ def stop_line(facts: RestartFacts, marks: Any) -> str:
     count = len(facts.before)
     after = f"after note {count}" if count else "before any note"
     how = "with SIGKILL" if facts.signal else "hard"
-    return f"{marks.stop} Runner process stopped {how} {after}, before note {count + 1}"
+    return f"{marks.stop} Runner killed {how} {after}, before note {count + 1}"
 
 
 def copies_line(facts: RestartFacts) -> str:
@@ -61,16 +61,15 @@ def copies_line(facts: RestartFacts) -> str:
     # alone can't rule out a resend. Say "once" only when the restart report
     # shows note 1 skipped with no actions (``held``).
     if facts.held and all(count == 1 for count in facts.copies):
-        return "each note appears once (" + ", ".join(parts) + ")"
+        return "each note appears once"
     return ", ".join(parts)
 
 
 def why_line(facts: RestartFacts) -> str:
     if facts.held:
         return (
-            "OpenAdapt logs each note on disk before it saves it and marks it "
-            "done after the check. On restart it found note 1 done and sent no "
-            "save for it."
+            "OpenAdapt logs each note on disk before saving it and marks it "
+            "done once checked. On restart, note 1 was marked done."
         )
     if facts.restart_error:
         return (
@@ -86,7 +85,7 @@ def summary_line(facts: RestartFacts) -> Optional[str]:
     if not facts.held:
         return None
     if facts.copies and all(count == 1 for count in facts.copies):
-        return "Killed mid-batch and restarted: no note was saved twice."
+        return None  # "each note appears once" already says it
     return (
         "The runner was killed partway through the batch. On restart, "
         "OpenAdapt sent no save for note 1 and saved note 2."
@@ -120,9 +119,9 @@ def plain_lines(facts: RestartFacts, marks: Any) -> list[str]:
     total = len(facts.notes)
     lines = [note_row(run, total, marks) for run in facts.before]
     lines.append(stop_line(facts, marks))
-    lines.append("Restarted with the same ledger:")
+    lines.append("Restarted:")
     lines.extend(note_row(run, total, marks) for run in facts.after)
-    lines.append(f"Reopened the chart: {copies_line(facts)}")
+    lines.append(f"Reopened the charts: {copies_line(facts)}")
     lines.append(f"Why: {why_line(facts)}")
     return lines
 

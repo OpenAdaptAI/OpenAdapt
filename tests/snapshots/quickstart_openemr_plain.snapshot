@@ -15,7 +15,7 @@ Synthetic data only. Files go to openadapt-quickstart
       3/5  Grace Adeyemi                      ✓ checked in OpenEMR's record  30.3s
       4/5  Arlo Whitcombe                     ✓ checked in OpenEMR's record  30.4s
       5/5  Priya Raman                        ✓ checked in OpenEMR's record  30.5s
-      5 of 5 saved and checked · 0 AI calls · $0.00 · 0.5s
+      5 of 5 saved and checked · 0 model calls · $0.00 · 0.5s
 
 ✓ Saved and checked
   5 of 5 runs · 0 model calls · $0.00 · 0.5s
@@ -24,15 +24,15 @@ Synthetic data only. Files go to openadapt-quickstart
       OpenEMR already has a chart for Rosa Delgado. The next referral is a Rosa Delgado with another birth date.
       The screen:        "a matching chart: Delgado, Rosa, born 1958-03-27"
       OpenEMR's record:  0 new charts
-      OpenAdapt:         ■ Stopped before saving: possible duplicate  24.5s
+      Verdict:           ■ Stopped before saving: possible duplicate  24.5s
       Why: OpenEMR's duplicate check found an existing chart. The program saves only when it finds none, so it stopped before saving.
 
 The demonstration clicked Confirm Create New Patient here. Replaying those clicks would have saved a possible duplicate. OpenAdapt stopped.
 
 Your receipt: Signed
-  Signed by this computer
+  Signed on this computer
   key seal-ed25519-0123456789abcdef · 5 reports signed
-  Real receipts from OpenEMR runs: https://openadapt.ai/seals
+  Receipts from OpenEMR runs: https://openadapt.ai/seals
 
 Next: Give your agent this task as a tool
   claude mcp add openadapt -- openadapt agent serve --bundles openadapt-quickstart/bundle

@@ -195,8 +195,8 @@ class Scene:
 
 MOCKMED = Scene(
     intro=(
-        "watch OpenAdapt check each save the way a careful person would: "
-        "the screen after the save, then the record reopened."
+        "a demo agent saves clinic notes. OpenAdapt checks the screen after "
+        "each save, then reopens the record."
     ),
     starting="Starting the synthetic clinic app",
     act1_where="a demonstration in a synthetic clinic app",
@@ -206,17 +206,12 @@ MOCKMED = Scene(
     clean_title="VERIFIED",
     readback_title="Reopened the record",
     looks_fine_title="A save that only looks fine",
-    looks_fine_setup=(
-        "This time the clinic app keeps the encounter but drops its note, "
-        "and still says it saved."
-    ),
+    looks_fine_setup=("The app now drops the note but still says it saved."),
     looks_fine_running="Saving, then reopening the record",
     act3_title="Stop it mid-batch, then restart",
     act3_subtitle="the runner is stopped after note 1 of 2 and started again",
     act3_setup=(
-        "A batch of 2 new notes, each in its own copy of the clinic app. "
-        "The runner process is stopped hard after note 1 saves, then started "
-        "again."
+        "2 new notes. The runner is killed after note 1 saves, then restarted."
     ),
     confirm_prompt="Press Enter to start the batch",
     act3_running="Running the batch, stopping the runner, restarting it",

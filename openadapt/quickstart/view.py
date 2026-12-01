@@ -142,7 +142,7 @@ def runs_total_line(outcome: Outcome, marks: Marks, scene: Scene = MOCKMED) -> s
     return dot.join(
         [
             f"{outcome.checked} of {len(outcome.runs)} {scene.checked_total}",
-            f"{outcome.model_calls} AI calls",
+            f"{outcome.model_calls} model calls",
             f"${outcome.cost_usd:.2f}",
             seconds(outcome.act2_seconds),
         ]
@@ -239,7 +239,7 @@ def catch_verdict(facts: CatchFacts) -> str:
     """OpenAdapt's verdict on the bad save, in one word and a reason."""
 
     if facts.caught:
-        return "STOPPED: not marked done"
+        return "STOPPED, left for a person to check"
     if facts.stopped:
         return "STOPPED, for another reason (see the report)"
     if facts.verified:
@@ -250,6 +250,8 @@ def catch_verdict(facts: CatchFacts) -> str:
 def catch_next(facts: CatchFacts) -> Optional[str]:
     """Who decides next, when the run left the decision to a person."""
 
+    if facts.caught:
+        return None  # the verdict already says a person checks it
     if facts.transaction_outcome == "RECONCILIATION_REQUIRED" or facts.escalated:
         return "A person checks the record before anything is retried."
     return None
@@ -258,17 +260,9 @@ def catch_next(facts: CatchFacts) -> Optional[str]:
 def catch_aha(facts: CatchFacts) -> Optional[str]:
     """The one-line summary, only when the run showed all of it."""
 
-    if not facts.caught:
-        return None
-    if facts.screen_showed_note:
-        return (
-            "The screen after the save looked right and showed the note. "
-            "Only the reopened record showed the note was never kept."
-        )
-    return (
-        "The screen after the save looked right. Only the reopened record "
-        "showed the note was never kept."
-    )
+    # The rows above already say it: the screen looked right, the reopened
+    # record didn't. A closing sentence would only repeat them.
+    return None
 
 
 def tally_line(outcome: Outcome, marks: Marks) -> Optional[str]:
@@ -298,7 +292,7 @@ def tally_line(outcome: Outcome, marks: Marks) -> Optional[str]:
     if stopped:
         parts.append(f"{marks.stop} {stopped} STOPPED")
     if skipped:
-        parts.append(f"{skipped} SKIPPED, already saved")
+        parts.append(f"{skipped} SKIPPED (already saved)")
     parts.append(f"{outcome.model_calls} model calls")
     return dot.join(parts)
 
@@ -463,7 +457,7 @@ def seal_rows(outcome: Outcome, card: Optional[SealCard], marks: Marks) -> list[
         )
         lines.append(f"ed25519 over report sha256 {card.short_digest}")
     if outcome.seal is not None:
-        lines.append("Signed by this computer")
+        lines.append("Signed on this computer")
         reports = "report" if outcome.seal.sealed == 1 else "reports"
         lines.append(
             f"key {outcome.seal.key_id}{dot}{outcome.seal.sealed} {reports} signed"
@@ -802,7 +796,7 @@ class PlainView(_Base):
         return self._quiet()
 
     def looks_fine_result(self, facts: CatchFacts) -> None:
-        labels = ("Typed:", "After the save:", "Reopened the record:", "OpenAdapt:")
+        labels = ("Typed:", "After the save:", "Reopened the record:", "Verdict:")
         width = max(len(label) for label in labels) + 2
         typed, after, reopened, verdict = (f"{label:<{width}}" for label in labels)
         self._say(f'      {typed}"{facts.note}"')
@@ -830,7 +824,7 @@ class PlainView(_Base):
 
     def break_result(self, broken: BreakFacts) -> None:
         scene = self.scene
-        labels = ("The screen:", f"{scene.record_title}:", "OpenAdapt:")
+        labels = ("The screen:", f"{scene.record_title}:", "Verdict:")
         width = max(len(label) for label in labels) + 2
         screen, record, openadapt = (f"{label:<{width}}" for label in labels)
         self._say(f"      {screen}{scene.screen_line(broken)}")
@@ -852,7 +846,7 @@ class PlainView(_Base):
         self._say()
         tally = tally_line(outcome, self.marks)
         if tally:
-            self._say(f"Every run: {tally}")
+            self._say(f"All runs: {tally}")
             self._say()
         card = seal_card(outcome)
         if outcome.seal is not None:
@@ -863,7 +857,7 @@ class PlainView(_Base):
             if page is not None:
                 self._say(f"  Open it: {display_path(page)}")
                 self._say(f"    {seal_page_note(outcome)}")
-            self._say(f"  Real receipts from OpenEMR runs: {REAL_SEALS_URL}")
+            self._say(f"  Receipts from OpenEMR runs: {REAL_SEALS_URL}")
             self._publish(outcome, steps)
             self._say()
         if all_clear(outcome):
@@ -1378,7 +1372,7 @@ class RichView(_Base):
         style = "bold yellow" if facts.caught else "bold red"
         mark = self.marks.stop if facts.stopped else self.marks.no
         last.add_row(
-            "[bold]OpenAdapt[/]",
+            "[bold]Verdict[/]",
             f"[{style}]{mark} {_escape(catch_verdict(facts))}[/]  "
             f"[dim]{seconds(facts.seconds)}[/]",
         )
@@ -1413,13 +1407,13 @@ class RichView(_Base):
         tone = "bold yellow" if facts.killed else "bold red"
         stop = restart_view.stop_line(facts, self.marks)
         self.console.print(f"   [{tone}]{_escape(stop)}[/]")
-        self.console.print("   [bold]Restarted with the same ledger:[/]")
+        self.console.print("   [bold]Restarted:[/]")
         for run in facts.after:
             row(run)
         tone = "green" if facts.held else "red"
         copies = restart_view.copies_line(facts)
         self.console.print(
-            f"   [bold]Reopened the chart:[/] [{tone}]{_escape(copies)}[/]"
+            f"   [bold]Reopened the charts:[/] [{tone}]{_escape(copies)}[/]"
         )
         self.console.print(f"[dim]{_escape(restart_view.why_line(facts))}[/]")
         summary = restart_view.summary_line(facts)
@@ -1488,7 +1482,7 @@ class RichView(_Base):
         verdict = openadapt_verdict(broken, self.marks, scene)
         style = "bold yellow" if broken.stopped else "bold red"
         grid.add_row(
-            "[bold]OpenAdapt[/]",
+            "[bold]Verdict[/]",
             f"[{style}]{_escape(verdict)}[/]  [dim]{seconds(broken.seconds)}[/]",
         )
         self.console.print(grid)
@@ -1580,7 +1574,7 @@ class RichView(_Base):
             if self.hyperlinks
             else REAL_SEALS_URL
         )
-        links.add_row("[dim]Real receipts[/]", f"[cyan]{real}[/]")
+        links.add_row("[dim]OpenEMR receipts[/]", f"[cyan]{real}[/]")
         self.console.print(links)
 
     def finale(self, outcome: Outcome, steps: NextSteps) -> None:
@@ -1591,7 +1585,7 @@ class RichView(_Base):
         self.console.print()
         tally = tally_line(outcome, self.marks)
         if tally:
-            self.console.print(f"[bold]Every run[/]  {_escape(tally)}")
+            self.console.print(f"[bold]All runs[/]  {_escape(tally)}")
             self.console.print()
         if outcome.seal is not None:
             self._seal(outcome, seal_card(outcome))

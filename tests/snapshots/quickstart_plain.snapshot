@@ -1,4 +1,4 @@
-OpenAdapt quickstart: watch OpenAdapt check each save the way a careful person would: the screen after the save, then the record reopened.
+OpenAdapt quickstart: a demo agent saves clinic notes. OpenAdapt checks the screen after each save, then reopens the record.
 Synthetic data only. Files go to openadapt-quickstart
 
 [1/6] ✓ Clinic app ready · synthetic data, on this computer
@@ -16,7 +16,7 @@ Synthetic data only. Files go to openadapt-quickstart
       3/5  Refer to physical therapy          ✓ VERIFIED  2.8s
       4/5  Repeat labs before next visit      ✓ VERIFIED  2.9s
       5/5  No change to the care plan         ✓ VERIFIED  3.0s
-      5 of 5 VERIFIED · 0 AI calls · $0.00 · 0.5s
+      5 of 5 VERIFIED · 0 model calls · $0.00 · 0.5s
 
 ✓ VERIFIED
   After the save:
@@ -27,35 +27,30 @@ Synthetic data only. Files go to openadapt-quickstart
   5 of 5 runs · 0 model calls · $0.00 · 0.5s
 
 [5/6] A save that only looks fine
-      This time the clinic app keeps the encounter but drops its note, and still says it saved.
+      The app now drops the note but still says it saved.
       Typed:                "Recheck blood pressure next month"
       After the save:       ✓ form closed  ✓ no error shown  ✓ said "saved"  ✓ showed the note
       Reopened the record:  ✗ 0 of 1 typed values shown
-      OpenAdapt:            ■ STOPPED: not marked done  2.9s
-      A person checks the record before anything is retried.
-
-The screen after the save looked right and showed the note. Only the reopened record showed the note was never kept.
+      Verdict:              ■ STOPPED, left for a person to check  2.9s
 
 [6/6] Stop it mid-batch, then restart
-      A batch of 2 new notes, each in its own copy of the clinic app. The runner process is stopped hard after note 1 saves, then started again.
+      2 new notes. The runner is killed after note 1 saves, then restarted.
       1/2  Refer to physical therapy          ✓ VERIFIED  3.1s
-      ■ Runner process stopped with SIGKILL after note 1, before note 2
-      Restarted with the same ledger:
-      1/2  Refer to physical therapy          · SKIPPED: the ledger has it as done, no save sent  0.4s
+      ■ Runner killed with SIGKILL after note 1, before note 2
+      Restarted:
+      1/2  Refer to physical therapy          · SKIPPED: already done, no save sent  0.4s
       2/2  Repeat labs before next visit      ✓ VERIFIED  3.2s
-      Reopened the chart: each note appears once (note 1: 1 encounter, note 2: 1 encounter)
-      Why: OpenAdapt logs each note on disk before it saves it and marks it done after the check. On restart it found note 1 done and sent no save for it.
+      Reopened the charts: each note appears once
+      Why: OpenAdapt logs each note on disk before saving it and marks it done once checked. On restart, note 1 was marked done.
 
-Killed mid-batch and restarted: no note was saved twice.
-
-Every run: ✓ 7 VERIFIED · ■ 1 STOPPED · 1 SKIPPED, already saved · 0 model calls
+All runs: ✓ 7 VERIFIED · ■ 1 STOPPED · 1 SKIPPED (already saved) · 0 model calls
 
 Your receipt: Signed
-  Signed by this computer
+  Signed on this computer
   key seal-ed25519-0123456789abcdef · 5 reports signed
   Open it: openadapt-quickstart/run-1/seal.html
     checks the signature in your browser, offline; nothing is uploaded
-  Real receipts from OpenEMR runs: https://openadapt.ai/seals
+  Receipts from OpenEMR runs: https://openadapt.ai/seals
 
 Next: Give your agent this task as a tool
   claude mcp add openadapt -- openadapt agent serve --allow-run

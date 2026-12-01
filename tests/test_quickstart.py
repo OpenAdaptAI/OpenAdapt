@@ -525,7 +525,7 @@ def test_numbers_follow_the_runs(root):
     assert "Click Go" in output and "3.8s" in output
     assert "11.2s" in output  # run 2's own time
     assert "■ Stopped before saving" in output
-    assert "4 of 5 VERIFIED · 3 AI calls · $0.04" in output
+    assert "4 of 5 VERIFIED · 3 model calls · $0.04" in output
     assert "5 of 5" not in output
     assert "0 AI calls" not in output
     # The four checked runs.
@@ -550,19 +550,14 @@ def test_act_three_shows_the_stop_the_skip_and_one_save_per_note(root):
     act = output[output.index("[6/6] ") :]
     assert act.startswith("[6/6] Stop it mid-batch, then restart\n")
     lines = [line.strip() for line in act.splitlines()]
-    at = lines.index(
-        "■ Runner process stopped with SIGKILL after note 1, before note 2"
-    )
+    at = lines.index("■ Runner killed with SIGKILL after note 1, before note 2")
     assert lines[at - 1].startswith("1/2  Refer to physical therapy")
     assert lines[at - 1].endswith("✓ VERIFIED  3.1s")
-    assert lines[at + 1] == "Restarted with the same ledger:"
-    assert "· SKIPPED: the ledger has it as done, no save sent  0.4s" in lines[at + 2]
+    assert lines[at + 1] == "Restarted:"
+    assert "· SKIPPED: already done, no save sent  0.4s" in lines[at + 2]
     assert lines[at + 3].startswith("2/2  Repeat labs before next visit")
-    assert lines[at + 4] == (
-        "Reopened the chart: each note appears once "
-        "(note 1: 1 encounter, note 2: 1 encounter)"
-    )
-    assert "Killed mid-batch and restarted: no note was saved twice." in output
+    assert lines[at + 4] == ("Reopened the charts: each note appears once")
+    assert "Reopened the charts: each note appears once" in output
     assert outcome.restart is not None and outcome.restart.held
     assert "Next: Give your agent this task as a tool" in output
 
@@ -571,9 +566,9 @@ def test_act_three_shows_the_stop_the_skip_and_one_save_per_note(root):
     ("overrides", "shown"),
     [
         ({"copies": [2, 1]}, "note 1: 2 encounters, note 2: 1 encounter"),
-        ({"copies": [None, 1]}, "Reopened the chart: the chart couldn't be read"),
+        ({"copies": [None, 1]}, "Reopened the charts: the chart couldn't be read"),
         ({"killed": False}, "✗ The runner was still running; it was not stopped"),
-        ({"before": []}, "stopped with SIGKILL before any note, before note 1"),
+        ({"before": []}, "killed with SIGKILL before any note, before note 1"),
     ],
 )
 def test_a_restart_that_went_another_way_says_what_happened(root, overrides, shown):
@@ -703,10 +698,7 @@ def test_the_finale_names_the_persons_own_seal_then_the_real_ones(root):
         "    opened in your browser; it checks the signature in your browser, "
         "offline; nothing is uploaded"
     )
-    assert (
-        finale[at + 2]
-        == "  Real receipts from OpenEMR runs: https://openadapt.ai/seals"
-    )
+    assert finale[at + 2] == "  Receipts from OpenEMR runs: https://openadapt.ai/seals"
     # The person's own Seal opens; the side-by-side page does not.
     assert opened == [root / "run-1" / "seal.html"]
     assert outcome.seal_page_opened
@@ -934,11 +926,11 @@ def test_terminal_view_tells_the_story_with_boxes_and_one_next_step(root):
     assert '✓ Note  "Follow-up in two weeks"' in text
     assert "A save that only looks fine" in text
     assert "✗ 0 of 1 typed values shown" in text
-    assert "■ STOPPED: not marked done" in text
+    assert "■ STOPPED, left for a person to check" in text
     assert "Stop it mid-batch, then restart" in text
-    assert "■ Runner process stopped with SIGKILL after note 1, before note 2" in text
-    assert "SKIPPED: the ledger has it as done, no save sent" in text
-    assert "Reopened the chart: each note appears once" in text
+    assert "■ Runner killed with SIGKILL after note 1, before note 2" in text
+    assert "SKIPPED: already done, no save sent" in text
+    assert "Reopened the charts: each note appears once" in text
     assert "database" not in text
     assert "─ The screen" not in text
     assert "◆ Your receipt" in text and "●─●─●─●─●─◆" in text
@@ -1663,15 +1655,15 @@ def test_the_save_that_only_looks_fine_is_stopped_at_the_reopened_record(root):
     output, outcome = _plain(FakeEngine(root))
     act = output[output.index("[5/6] ") : output.index("[6/6] ")]
     assert act.startswith("[5/6] A save that only looks fine\n")
-    assert "keeps the encounter but drops its note" in act
+    assert "drops the note but still says it saved" in act
     assert '"Recheck blood pressure next month"' in act
     assert '✓ form closed  ✓ no error shown  ✓ said "saved"  ✓ showed the note' in act
     assert "✗ 0 of 1 typed values shown" in act
-    assert "■ STOPPED: not marked done" in act
-    assert "A person checks the record before anything is retried." in act
-    assert "Only the reopened record showed the note was never kept." in act
+    assert "■ STOPPED, left for a person to check" in act
+    assert "A person checks the record before anything is retried." not in act
+    assert "Only the reopened record" not in act
     assert outcome.catch is not None and outcome.catch.caught
-    assert "Every run: ✓ 7 VERIFIED · ■ 1 STOPPED · 1 SKIPPED" in output
+    assert "All runs: ✓ 7 VERIFIED · ■ 1 STOPPED · 1 SKIPPED" in output
 
 
 def test_a_screen_flag_the_run_did_not_observe_is_not_claimed(root):
