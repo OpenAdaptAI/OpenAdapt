@@ -181,9 +181,13 @@ def summarize_report(report: Any, floor: VerificationTier) -> Optional[dict[str,
         if len(evidence) < len(declared) or not evidence:
             levels.append(CheckLevel.UNCHECKED)
             all_confirmed = False
+        from openadapt_flow.post_save_level import with_screen_check
+
         save: dict[str, Any] = {
             "step_id": str(result.step_id),
-            "checked_how": weakest(levels).label,
+            "checked_how": with_screen_check(
+                weakest(levels), getattr(result, "post_save_screen", None)
+            ).label,
             "flow_tier": max(tiers) if tiers and len(tiers) == len(evidence) else None,
         }
         screen = getattr(result, "post_save_screen", None)

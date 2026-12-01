@@ -58,14 +58,19 @@ changes the run's exit code and calls no model.
   (`below_verified_level`). A regulated profile (`separate_session` or
   stronger) refuses to run a program whose saves can only be checked on the
   screen.
-- The post-save screen check reads the page right after the save, without
-  reopening the record. If the app shows the saved values from the
-  browser's own copy while the server dropped or refused one (an optimistic
-  screen), the check passes, and so would a person who looks only at that
-  page. A person who reopens the record, in an app whose record view reloads
-  from the server, would see the missing value: that is the
-  `reopened_record` check, which the runtime does not run yet. A separate
-  session or a system-of-record read also catches it.
+- When the post-save check is complete and reloading the page can't repeat
+  the save, the runtime then reopens the record the way a person does: it
+  loads the same page fresh in a new tab of the same session and reads every
+  typed value again. If they all show, the save is checked at level 2 and
+  the receipt names `reopened_record`. If one is missing (the browser showed
+  a value the server dropped or refused), the run stops at that save.
+  Reloading counts as safe when the save didn't load a new page, or when the
+  new page's address has no query string. Otherwise, or on a backend that
+  can't reopen, the check stays at level 1 (`post_save_screen`), and a value
+  the server dropped while the page still shows it can pass.
+- What a reopened check still can't see: an identical older record (same
+  values) that first appears after the save, and effects that happen on the
+  server later or are sent elsewhere (listed on every receipt).
 - Older receipts may say `SHOWN` for a re-read of the acting screen. They
   still verify, and `openadapt receipt verify` labels the word as the older
   format. Receipts written before the evidence scope existed, and a

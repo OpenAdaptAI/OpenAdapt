@@ -81,11 +81,12 @@ screen postcondition and is not graded.
   save, that the form left edit mode, no error was shown, and every intended
   value was read under its label and matched. The runtime records that check
   in a browser; on a backend that can't read the page, the receipt says
-  `RECORDED`. The check reads the page right after the save without
-  reopening the record, so a page that shows the browser's own copy of a save
-  the server dropped or refused passes it. Reopening the record (in an app
-  whose record view reloads from the server), a separate session or a
-  system-of-record read catches that; the runtime doesn't reopen yet.
+  `RECORDED`. When reloading the page can't repeat the save, the runtime
+  also reopens the record on a fresh page load and reads every value again
+  (`reopened_record`); a value the browser showed but the server didn't keep
+  stops the run there. Where it can't reopen safely, the check stays at the
+  post-save page, and such a value can pass; a separate session or a
+  system-of-record read catches it.
 
 `VERIFIED` means "as of the read-back time, the read showed this value". It
 does not mean the value persisted after that, and it does not mean the run

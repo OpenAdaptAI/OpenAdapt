@@ -2,8 +2,10 @@
 
 Drives MockMed in headless Chromium the way a person would (open the patient,
 start a triage encounter, type the note, press Save), takes the page view the
-runtime takes before and after the save, and prints the check
-(:func:`openadapt_flow.runtime.post_save_screen.observe`) for each fault mode.
+runtime takes before and after the save, reopens the record on a fresh page
+load, and prints the check
+(:func:`openadapt_flow.runtime.post_save_screen.observe`) after the save and
+after the reopen, for each fault mode.
 
 Usage (from packages/flow)::
 
@@ -24,8 +26,16 @@ FAULTS = ("ok", "timeout", "session", "partial", "optimistic")
 
 
 def probe(base_url: str, fault: str) -> dict:
+    import urllib.request
+
     from openadapt_flow.backends.playwright_backend import PlaywrightBackend
     from openadapt_flow.runtime.post_save_screen import observe
+
+    # Each fault starts from an empty record store, so an earlier probe's
+    # record (same note) can't stand in for this one.
+    urllib.request.urlopen(
+        urllib.request.Request(f"{base_url}/api/reset", data=b"{}", method="POST")
+    ).read()
 
     backend, close = PlaywrightBackend.launch(
         f"{base_url}/?fault={fault}#tasks", headless=True
@@ -40,10 +50,17 @@ def probe(base_url: str, fault: str) -> dict:
         page.click("#save-encounter")
         time.sleep(2.0)  # past MockMed's 1.2 s client timeout
         after = backend.post_save_view()
+        # Reopen the record the way a person would: a fresh load of the page.
+        reopened = backend.reopen_view()
     finally:
         close()
-    check = observe(before, after, [("Note", NOTE)])
-    return check.model_dump(mode="json") if check is not None else {}
+    intended = [("Note", NOTE)]
+    check = observe(before, after, intended)
+    again = observe(before, reopened, intended)
+    return {
+        "after_save": check.model_dump(mode="json") if check is not None else {},
+        "after_reopen": again.model_dump(mode="json") if again is not None else {},
+    }
 
 
 def main() -> int:

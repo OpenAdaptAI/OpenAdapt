@@ -5884,10 +5884,17 @@ class PlaywrightBackend:
         can't see might hold the error or the still-open form.
         """
         try:
-            frames = [f for f in self.page.frames if not f.is_detached()]
+            return self._view_of(self.page)
+        except Exception:  # noqa: BLE001 - evidence only
+            return None
+
+    def _view_of(self, page: Any) -> Optional[dict[str, Any]]:
+        """:meth:`post_save_view` of ``page``."""
+        try:
+            frames = [f for f in page.frames if not f.is_detached()]
         except Exception:
             return None
-        main = self.page.main_frame
+        main = page.main_frame
         merged: dict[str, Any] = {
             "records": [],
             "status_texts": [],
@@ -5929,6 +5936,62 @@ class PlaywrightBackend:
             if isinstance(count, int) and not isinstance(count, bool):
                 merged["invalid_controls"] += count
         return merged
+
+    def document_marker(self) -> Optional[dict[str, Any]]:
+        """Which document the page shows: ``{"origin": <time origin>, "url"}``.
+
+        Two markers with the same ``origin`` are the same document: the page
+        was not loaded again in between (a single-page app only changed its
+        route). None when the page can't be read.
+        """
+        try:
+            marker = self.page.evaluate(
+                "() => ({origin: performance.timeOrigin, url: location.href})"
+            )
+        except Exception:  # noqa: BLE001 - evidence only
+            return None
+        return marker if isinstance(marker, dict) else None
+
+    def reopen_view(self, timeout_s: float = 10.0) -> Optional[dict[str, Any]]:
+        """Reopen the page the save left, the way a person would, and read it.
+
+        Loads the current URL in a new tab of the same browser session (a
+        fresh GET page load that bypasses the cache) and returns its
+        :meth:`post_save_view`; the acting tab is left as it is. The caller
+        decides whether reloading this URL is safe. None when the page can't
+        be opened or read.
+        """
+        try:
+            url = self.page.url
+            context = self.page.context
+        except Exception:  # noqa: BLE001 - evidence only
+            return None
+        if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+            return None
+        page = None
+        try:
+            page = context.new_page()
+            page.set_extra_http_headers(
+                {"Cache-Control": "no-cache", "Pragma": "no-cache"}
+            )
+            page.set_viewport_size(
+                self.page.viewport_size or {"width": 1280, "height": 800}
+            )
+            page.goto(url, wait_until="load", timeout=timeout_s * 1000)
+            try:
+                page.wait_for_load_state("networkidle", timeout=timeout_s * 1000)
+            except Exception:  # noqa: BLE001 - a page that never idles is read as is
+                pass
+            page.wait_for_timeout(250)
+            return self._view_of(page)
+        except Exception:  # noqa: BLE001 - evidence only
+            return None
+        finally:
+            if page is not None:
+                try:
+                    page.close()
+                except Exception:  # noqa: BLE001
+                    pass
 
     def visible_text_present(self, text: str) -> Optional[bool]:
         """Is ``text`` rendered visibly in the viewport, per the DOM?

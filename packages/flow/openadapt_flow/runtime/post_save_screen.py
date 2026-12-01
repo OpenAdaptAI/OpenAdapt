@@ -30,6 +30,13 @@ The rules, each failing closed:
 - **Left edit mode.** No editable control that held an intended value before
   the save is still showing (even if it was cleared), and no editable control
   holds one after it.
+- **Reopened.** When the check above is complete and reloading the page is
+  safe, the record is reopened on a fresh page load (a new tab of the same
+  session) and read again by the same rules. Every value must show there
+  too, or the check is incomplete: a value the browser showed but the server
+  did not keep is caught here. Reloading is safe when the save did not load
+  a new document (the page was loaded by a plain request before the save),
+  or when the new address has no query string.
 - **Error shown.** Any visible error region (``role=alert``, an id or class
   naming an error), any ``aria-invalid`` control, or a new line, table cell or
   status message with a failure word (outside the saved values themselves). A missing failure word is not proof: the
@@ -44,7 +51,7 @@ from typing import Any, Mapping, Optional, Sequence
 
 from openadapt_flow.ir import PostSaveScreenEvidence
 
-__all__ = ["observe"]
+__all__ = ["observe", "reopen_is_safe", "with_reopen"]
 
 #: Failure words on a line or status message that appeared after the save.
 #: Only ever used to say an error is shown (never to say none is).
@@ -232,3 +239,51 @@ def observe(
         error_shown=_error_shown(before, after, intended),
         banner_only=banner,
     )
+
+
+def reopen_is_safe(
+    before: Optional[Mapping[str, Any]], after: Optional[Mapping[str, Any]]
+) -> bool:
+    """Whether loading the page the save left again can't repeat the save.
+
+    True when the save did not load a new document (same time origin: the
+    page was loaded by a plain request before the save and only its route
+    changed), or when it did and the new address has no query string (a
+    page reached after a save is normally a plain record address; one with a
+    query might be a request that writes). False when either marker is
+    missing.
+    """
+
+    from urllib.parse import urlsplit
+
+    if not isinstance(before, Mapping) or not isinstance(after, Mapping):
+        return False
+    url = after.get("url")
+    if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+        return False
+    if before.get("origin") is not None and before.get("origin") == after.get("origin"):
+        return True
+    return urlsplit(url).query == ""
+
+
+def with_reopen(
+    check: PostSaveScreenEvidence, reopened: Optional[PostSaveScreenEvidence]
+) -> PostSaveScreenEvidence:
+    """The post-save check after the record was reopened.
+
+    A complete reopen marks the check ``reopened``. A reopen that doesn't
+    show every value replaces it (``reopened``, incomplete), so the save
+    earns no basis. A reopen that couldn't be read leaves the check as it
+    was (level 1, not reopened).
+    """
+
+    if reopened is None:
+        return check
+    complete = (
+        reopened.fields_intended >= 1
+        and reopened.fields_matched == reopened.fields_intended
+        and reopened.error_shown is False
+    )
+    if complete:
+        return check.model_copy(update={"reopened": True})
+    return reopened.model_copy(update={"reopened": True})

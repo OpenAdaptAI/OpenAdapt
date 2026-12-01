@@ -532,8 +532,11 @@ def _saves_from_results(report: Mapping[str, Any]) -> list[dict[str, Any]]:
             result.get("effect_contract_hashes") or ()
         ):
             levels.append(CheckLevel.UNCHECKED)
+        from openadapt_flow.post_save_level import with_screen_check
+
+        level = with_screen_check(min(levels), result.get("post_save_screen"))
         saves.append(
-            {"step_id": str(result.get("step_id")), "checked_how": min(levels).label}
+            {"step_id": str(result.get("step_id")), "checked_how": level.label}
         )
     return saves
 

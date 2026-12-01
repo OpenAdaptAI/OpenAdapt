@@ -406,3 +406,61 @@ def test_a_mixed_run_takes_its_level_from_the_writes() -> None:
     }
     report = {"readback": readback, "results": [_db_write("a"), _write("b")]}
     assert _evidence_scope(report, "VERIFIED", lines) is None
+
+
+def test_reopening_is_safe_only_when_it_cannot_repeat_the_save() -> None:
+    from openadapt_flow.runtime.post_save_screen import reopen_is_safe
+
+    page = "http://app.test/?fault=ok#patient/p1"
+    same = {"origin": 1.0, "url": page}
+    assert reopen_is_safe(
+        {"origin": 1.0, "url": "http://app.test/?fault=ok#form"}, same
+    )
+    # The save loaded a new document: only a plain address is reloaded.
+    assert reopen_is_safe(
+        {"origin": 1.0}, {"origin": 2.0, "url": "http://app.test/records/7"}
+    )
+    assert not reopen_is_safe(
+        {"origin": 1.0}, {"origin": 2.0, "url": "http://app.test/save?id=7"}
+    )
+    assert not reopen_is_safe(None, same)
+    assert not reopen_is_safe({"origin": 1.0}, {"origin": 1.0, "url": "file:///x"})
+
+
+def test_a_reopen_marks_the_check_or_replaces_it() -> None:
+    from openadapt_flow.runtime.post_save_screen import with_reopen
+
+    complete = _check(SAVED)
+    assert with_reopen(complete, None) == complete
+    assert with_reopen(complete, complete).reopened is True
+    # The reopened record doesn't show the value the server dropped.
+    dropped = _check(_view(records=[_line("Type: Triage | Note:")]))
+    after = with_reopen(complete, dropped)
+    assert after.reopened is True and after.fields_matched == 0
+
+
+def test_a_complete_reopened_check_reaches_level_2_on_the_receipt() -> None:
+    from openadapt_flow.receipt_record import _evidence_scope
+    from openadapt_flow.runtime.post_save_screen import with_reopen
+
+    reopened = with_reopen(_check(SAVED), _check(SAVED))
+    lines = [{"check": "confirmed", "not_checked": []}]
+    readback = {
+        "minimum": "same_screen",
+        "checked_how": "same_screen",
+        "label": "x",
+        "below_minimum": False,
+        "saves": [],
+    }
+    scope = _evidence_scope(
+        {"readback": readback, "results": [_write("a", reopened)]}, "VERIFIED", lines
+    )
+    assert (scope["check_level"], scope["word"], scope["basis"]) == (
+        "reopened",
+        "VERIFIED",
+        "reopened_record",
+    )
+    readback_summary = summarize_report(
+        _report(reopened), VerificationTier.IMMEDIATE_SCREEN
+    )
+    assert readback_summary["checked_how"] == "reopened"

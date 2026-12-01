@@ -663,6 +663,32 @@ class EffectChecks(_Base):
             return None
         return snapshot if isinstance(snapshot, dict) else None
 
+    def _document_marker(self) -> Optional[dict[str, Any]]:
+        """Which document the page shows (``PlaywrightBackend.document_marker``),
+        or None when the backend can't say."""
+
+        marker = getattr(self.backend, "document_marker", None)
+        if not callable(marker):
+            return None
+        try:
+            value = marker()
+        except Exception:  # noqa: BLE001 - evidence only
+            return None
+        return value if isinstance(value, dict) else None
+
+    def _reopen_view(self) -> Optional[dict[str, Any]]:
+        """The page reopened on a fresh load (``PlaywrightBackend.reopen_view``),
+        or None when the backend can't reopen it."""
+
+        reopen = getattr(self.backend, "reopen_view", None)
+        if not callable(reopen):
+            return None
+        try:
+            view = reopen()
+        except Exception:  # noqa: BLE001 - evidence only
+            return None
+        return view if isinstance(view, dict) else None
+
     def _collect_server_responses(self, result: StepResult, mark: int) -> None:
         since = getattr(self.backend, "server_responses_since", None)
         if not callable(since):

@@ -6929,6 +6929,7 @@ class Replayer(
         # The page just before the save, for the post-save screen check
         # (runtime/post_save_screen.py); None when the backend can't read it.
         screen_before: Optional[dict[str, Any]] = None
+        document_before: Optional[dict[str, Any]] = None
         # The step's effect contracts with every ValueExpr bound to THIS run's
         # params (P0-3); resolved BEFORE the pre-state snapshot so verification
         # targets the record this run wrote, not the demonstration's.
@@ -7498,6 +7499,7 @@ class Replayer(
                         server_mark = self._server_response_mark()
                     if screen_before is None and effect_pre_state is not None:
                         screen_before = self._post_save_view()
+                        document_before = self._document_marker()
                     try:
                         self._active_delivery_resolution = resolution
                         self._active_delivery_region = matched_region
@@ -7871,16 +7873,47 @@ class Replayer(
                 # The post-save screen check: the settled page after the save,
                 # before any read-back re-navigates. Counts and flags only;
                 # evidence, never a failure.
-                from openadapt_flow.runtime.post_save_screen import observe
+                from openadapt_flow.runtime.post_save_screen import (
+                    observe,
+                    reopen_is_safe,
+                    with_reopen,
+                )
 
                 try:
-                    result.post_save_screen = observe(
-                        screen_before,
-                        self._post_save_view(),
-                        list(getattr(self, "_post_save_edits", None) or ()),
-                    )
+                    intended = list(getattr(self, "_post_save_edits", None) or ())
+                    check = observe(screen_before, self._post_save_view(), intended)
+                    if (
+                        check is not None
+                        and check.fields_matched == check.fields_intended
+                        and check.left_edit_mode is True
+                        and check.error_shown is False
+                        and reopen_is_safe(document_before, self._document_marker())
+                    ):
+                        # Reopen the record the way a person checks: a fresh
+                        # load of the page, read again field by field.
+                        check = with_reopen(
+                            check,
+                            observe(screen_before, self._reopen_view(), intended),
+                        )
+                    result.post_save_screen = check
                 except Exception:  # noqa: BLE001 - evidence only
                     result.post_save_screen = None
+                reopened = result.post_save_screen
+                if (
+                    reopened is not None
+                    and reopened.reopened
+                    and reopened.fields_matched < reopened.fields_intended
+                ):
+                    # The record, reopened on a fresh load, doesn't show every
+                    # value this save typed: the save didn't keep them. A
+                    # careful person stops here; so does the run.
+                    error = (
+                        f"Post-save check of step {step.id!r}: the reopened record "
+                        f"shows {reopened.fields_matched} of "
+                        f"{reopened.fields_intended} saved value(s) — the save "
+                        "may not have kept them; run halted"
+                    )
+                    result.failure_category = "safety_halt"
             if server_mark is not None:
                 # The server's own answer to the save: kept as evidence at a
                 # lower check level. It comes from the same transaction, so it
