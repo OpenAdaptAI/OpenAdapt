@@ -3557,6 +3557,11 @@ def _seal_publish_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--yes", action="store_true", help="publish without asking")
     parser.add_argument(
+        "--no-gallery",
+        action="store_true",
+        help="keep a sample-app run out of the public receipt gallery",
+    )
+    parser.add_argument(
         "--allow-ci",
         action="store_true",
         help="with --yes, publish even when CI is set",
@@ -3654,6 +3659,7 @@ def _publish_seal(argv: list[str]) -> int:
             dry_run=options.dry_run,
             names=options.names,
             github=options.github,
+            gallery=not options.no_gallery,
             endpoint_value=options.endpoint,
             say=click.echo,
             ask=_ask_line,
