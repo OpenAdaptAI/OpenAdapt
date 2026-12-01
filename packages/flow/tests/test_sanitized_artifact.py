@@ -5,9 +5,11 @@ import hashlib
 import io
 import json
 import re
+import types
+import typing
 import zipfile
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import httpx
 import jsonschema
@@ -2464,3 +2466,101 @@ def test_constellation_field_names_survive_ner_false_positives(tmp_path):
 
     assert manifest["execution_semantics"] == "preserved"
     assert _tree(tmp_path / "sanitized") == source
+
+
+def _declared_shapes(rel: str) -> dict[tuple[str, ...], str]:
+    from openadapt_flow.sanitized_artifact import _declared_bundle_files
+
+    return dict(_declared_bundle_files()[rel].fields)
+
+
+def _scalar_type(annotation: Any) -> Any:
+    """``Optional[float]`` -> ``float``; anything else unchanged."""
+    args = [a for a in typing.get_args(annotation) if a is not type(None)]
+    if (
+        typing.get_origin(annotation) in (typing.Union, types.UnionType)
+        and len(args) == 1
+    ):
+        return args[0]
+    return annotation
+
+
+def test_every_constellation_model_field_is_declared_with_its_shape():
+    from openadapt_flow.runtime.constellation_grounder import (
+        ConstellationToken,
+        TargetConstellation,
+    )
+
+    shapes = _declared_shapes("templates/constellations.json")
+    for model, prefix in (
+        (TargetConstellation, ("steps", "*")),
+        (ConstellationToken, ("steps", "*", "tokens", "*")),
+    ):
+        for name, info in model.model_fields.items():
+            kind = _scalar_type(info.annotation)
+            if model is TargetConstellation and name == "tokens":
+                continue  # declared field by field through ConstellationToken
+            if typing.get_origin(kind) is list:
+                assert (*prefix, name, "*") in shapes, name
+                assert shapes[(*prefix, name, "*")] != "number", name
+                continue
+            assert (*prefix, name) in shapes, f"{model.__name__}.{name} is undeclared"
+            if kind in (float, int, bool):
+                assert shapes[(*prefix, name)] == "number", name
+            else:
+                assert shapes[(*prefix, name)] != "number", name
+
+
+def test_every_layout_fingerprint_number_is_declared_as_a_number():
+    import dataclasses
+
+    from openadapt_flow.runtime.layout_drift import LayoutFingerprint
+
+    shapes = _declared_shapes("templates/layout_fingerprint.json")
+    hints = typing.get_type_hints(LayoutFingerprint)
+    for field in dataclasses.fields(LayoutFingerprint):
+        kind = _scalar_type(hints[field.name])
+        if kind in (float, int, bool):
+            assert shapes[("steps", "*", field.name)] == "number", field.name
+    assert shapes[("steps", "*", "viewport", "*")] == "number"
+
+
+def test_a_string_in_a_number_field_is_replaced_even_if_unrecognized(tmp_path):
+    from openadapt_flow.report_redaction import REDACTED
+
+    # The scrubber recognizes neither value: only the declared shape stops them.
+    privacy.set_text_scrubber(PresidioLikeScrubber())
+    bundle, keys = tmp_path / "bundle", tmp_path / "keys"
+    _wrap_files(bundle, keys=keys)
+    path = bundle / "templates" / "constellations.json"
+    constellations = json.loads(path.read_text())
+    step = constellations["steps"]["step_002"]
+    step["tokens"][0]["dx_norm"] = "Alvarez"
+    step["target_is_blank"] = "MRN 4471"
+    path.write_text(json.dumps(constellations), encoding="utf-8")
+    layout_path = bundle / "templates" / "layout_fingerprint.json"
+    layout = json.loads(layout_path.read_text())
+    layout["steps"]["step_002"]["lines"] = "Alvarez"
+    layout["steps"]["step_002"]["viewport"] = [1280, "MRN 4471"]
+    layout_path.write_text(json.dumps(layout), encoding="utf-8")
+
+    destination = tmp_path / "sanitized"
+    sanitize_artifact(bundle, destination, kind="bundle")
+
+    for rel, data in _tree(destination).items():
+        assert b"Alvarez" not in data, rel
+        assert b"MRN 4471" not in data, rel
+    out = json.loads((destination / "templates" / "constellations.json").read_text())
+    step = out["steps"]["step_002"]
+    assert step["tokens"][0]["dx_norm"] == REDACTED
+    assert step["target_is_blank"] == REDACTED
+    # Numbers and booleans beside them are kept as they were.
+    assert step["tokens"][0]["dy_norm"] == 0.0
+    assert step["row_band_mode"] is False
+    assert step["target_edge_density"] is None
+    out_layout = json.loads(
+        (destination / "templates" / "layout_fingerprint.json").read_text()
+    )
+    assert out_layout["steps"]["step_002"]["lines"] == REDACTED
+    assert out_layout["steps"]["step_002"]["viewport"] == [1280, REDACTED]
+    assert out_layout["steps"]["step_002"]["char_width"] == 8.4
