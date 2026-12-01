@@ -1,8 +1,17 @@
-# Post-merge batching: accept a later commit's green run (design only)
+# Post-merge batching: accept a later commit's green run
 
-Status: proposal for the coordinator. Nothing here is implemented. The release
-rule described under "Today" stays in force until a separate pull request
-changes it.
+Status: A is implemented in `scripts/ci/newest_green.py`, so it applies to
+release-package.yml, release-program-graph.yml and release-and-publish.yml.
+`desktop-release.yml` still uses the rule under "Today". B and C are not
+implemented.
+
+A shipped without B on purpose. A merge-queue push that lands several merges
+at once starts one push run, for its last commit, and that run's `scope`
+diffs against the previous tip, so it already runs the jobs of every package
+the batch changed. That is the case that stranded openadapt-flow 4.1.0 on
+2026-12-01. A later run that skipped a package's jobs is still refused.
+The script inspects at most five later commits' green runs, then the
+subject's own runs, as before.
 
 ## Problem
 

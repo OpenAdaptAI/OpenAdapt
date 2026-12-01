@@ -161,3 +161,193 @@ def test_every_released_package_has_a_rule() -> None:
     ]["inputs"]["package"]["options"]
     assert set(choices) - {"all"} <= set(NG.PACKAGES)
     assert {"desktop", "launcher", "program-graph"} <= set(NG.PACKAGES)
+
+
+# Proposal A (scripts/ci/post_merge_batching.md): a green push run on a later
+# first-parent commit whose package tree is identical to the subject's counts.
+
+FLOW_JOBS = [
+    {"name": "flow core lint (ruff, mypy)", "conclusion": "success"},
+    {"name": "flow core unit (shard 1/2)", "conclusion": "success"},
+    {"name": "flow core unit (shard 2/2)", "conclusion": "success"},
+    {"name": "flow core critical (golden)", "conclusion": "success"},
+]
+SKIPPED_JOBS = [{**job, "conclusion": "skipped"} for job in FLOW_JOBS]
+
+
+def _repo(tmp_path: Path) -> tuple[callable, dict[str, str]]:
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(tmp_path), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    def commit(name: str, path: str, text: str) -> str:
+        target = tmp_path / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+        git("add", "-A")
+        git("commit", "-qm", name)
+        return git("rev-parse", "HEAD")
+
+    git("init", "-q", "-b", "main")
+    git("config", "user.email", "t@example.com")
+    git("config", "user.name", "t")
+    shas = {
+        "base": commit("base", "packages/flow/a.py", "0"),
+        "subject": commit("subject", "packages/flow/a.py", "1"),
+        "batched": commit("batched", "openadapt/x.py", "1"),
+        "later": commit("later", "openadapt/x.py", "2"),
+        "tip": commit("tip", "README.md", "x"),
+    }
+    # A side branch off the subject that main never merged.
+    git("checkout", "-qb", "side", shas["subject"])
+    shas["side"] = commit("side", "README.md", "side")
+    git("checkout", "-q", "main")
+    return git, shas
+
+
+def _main(monkeypatch, tmp_path, runs: list[dict], jobs: dict[int, list[dict]]):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GITHUB_REPOSITORY", REPO)
+    calls = []
+
+    def fake_gh(path: str, key: str, paginate: bool = True) -> list[dict]:
+        calls.append(path)
+        if key == "jobs":
+            run_id = int(path.split("/runs/")[1].split("/")[0])
+            return jobs.get(run_id, [])
+        if "head_sha=" in path:
+            sha = path.split("head_sha=")[1].split("&")[0]
+            return [run for run in runs if run["head_sha"] == sha]
+        return [run for run in runs if run["conclusion"] == "success"]
+
+    monkeypatch.setattr(NG, "_gh", fake_gh)
+    out = tmp_path / "out"
+    code = NG.main(["flow", "--tip", "HEAD", "--github-output", str(out)])
+    return code, (out.read_text() if out.exists() else ""), calls
+
+
+def _green(sha: str, run_id: int) -> dict:
+    return _run(id=run_id, head_sha=sha, html_url=f"https://example/{run_id}")
+
+
+def test_candidates_run_from_the_tip_back_to_the_subject(tmp_path: Path) -> None:
+    _, shas = _repo(tmp_path)
+    import os
+
+    cwd = os.getcwd()
+    os.chdir(tmp_path)
+    try:
+        assert NG.candidates(shas["tip"], shas["subject"]) == [
+            shas["tip"],
+            shas["later"],
+            shas["batched"],
+            shas["subject"],
+        ]
+        assert NG.tree_equal(shas["subject"], shas["tip"], ["packages/flow"])
+        assert not NG.tree_equal(shas["base"], shas["tip"], ["packages/flow"])
+    finally:
+        os.chdir(cwd)
+
+
+def test_a_later_green_run_with_the_package_jobs_is_accepted(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # The subject's push was batched: it has no run of its own.
+    _, shas = _repo(tmp_path)
+    runs = [_green(shas["later"], 11), _green(shas["tip"], 12)]
+    code, out, _ = _main(monkeypatch, tmp_path, runs, {11: FLOW_JOBS, 12: SKIPPED_JOBS})
+    assert code == 0
+    assert out == f"sha={shas['later']}\nrun_id=11\n"
+
+
+def test_a_later_green_run_without_the_package_jobs_is_refused(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    _, shas = _repo(tmp_path)
+    runs = [_green(shas["later"], 11), _green(shas["tip"], 12)]
+    code, out, _ = _main(
+        monkeypatch, tmp_path, runs, {11: SKIPPED_JOBS, 12: SKIPPED_JOBS}
+    )
+    assert code == 1 and out == ""
+    assert "Refusing to release flow" in capsys.readouterr().err
+
+
+def test_a_run_on_a_commit_off_the_first_parent_path_is_refused(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _, shas = _repo(tmp_path)
+    code, out, calls = _main(
+        monkeypatch, tmp_path, [_green(shas["side"], 13)], {13: FLOW_JOBS}
+    )
+    assert code == 1 and out == ""
+    assert not any("/runs/13/" in call for call in calls)
+
+
+def test_a_run_from_another_branch_or_event_is_refused(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _, shas = _repo(tmp_path)
+    runs = [
+        {**_green(shas["later"], 14), "head_branch": "feature"},
+        {**_green(shas["later"], 15), "event": "workflow_dispatch"},
+        {**_green(shas["later"], 16), "repository": {"full_name": "fork/OpenAdapt"}},
+    ]
+    code, _, _ = _main(
+        monkeypatch, tmp_path, runs, {14: FLOW_JOBS, 15: FLOW_JOBS, 16: FLOW_JOBS}
+    )
+    assert code == 1
+
+
+def test_a_package_tree_change_after_the_subject_is_refused(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    # A wrong subject must fail closed: pretend git named the base commit.
+    _, shas = _repo(tmp_path)
+    monkeypatch.setattr(NG, "subject", lambda tip, paths: shas["base"])
+    code, out, _ = _main(
+        monkeypatch, tmp_path, [_green(shas["later"], 17)], {17: FLOW_JOBS}
+    )
+    assert code == 1 and out == ""
+    assert "differs from" in capsys.readouterr().err
+
+
+def test_the_subject_own_run_still_releases(tmp_path: Path, monkeypatch) -> None:
+    _, shas = _repo(tmp_path)
+    code, out, _ = _main(
+        monkeypatch, tmp_path, [_green(shas["subject"], 18)], {18: FLOW_JOBS}
+    )
+    assert code == 0
+    assert out == f"sha={shas['subject']}\nrun_id=18\n"
+
+
+def test_the_newest_qualifying_commit_wins(tmp_path: Path, monkeypatch) -> None:
+    _, shas = _repo(tmp_path)
+    runs = [_green(shas["subject"], 19), _green(shas["batched"], 20)]
+    code, out, _ = _main(monkeypatch, tmp_path, runs, {19: FLOW_JOBS, 20: FLOW_JOBS})
+    assert code == 0
+    assert out == f"sha={shas['batched']}\nrun_id=20\n"
+
+
+def test_later_run_lookups_are_bounded_but_the_subject_is_always_checked(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _, shas = _repo(tmp_path)
+    monkeypatch.setattr(NG, "MAX_LATER_RUNS", 1)
+    runs = [
+        _green(shas["tip"], 21),
+        _green(shas["later"], 22),
+        _green(shas["subject"], 23),
+    ]
+    code, out, calls = _main(
+        monkeypatch,
+        tmp_path,
+        runs,
+        {21: SKIPPED_JOBS, 22: FLOW_JOBS, 23: FLOW_JOBS},
+    )
+    assert code == 0
+    assert out == f"sha={shas['subject']}\nrun_id=23\n"
+    assert not any("/runs/22/" in call for call in calls)
