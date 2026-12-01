@@ -1219,6 +1219,31 @@ class TransducerV3Hooks:
             return None
         return same[0]
 
+    def unscoped_resume_duplicate(
+        self, state: EpisodeState, task: Any = None, action: Any = None
+    ) -> int | None:
+        """Without a pinned record identity, a save after a restart whose values
+        equal a commit from before the restart cannot be scoped to a record: it
+        may duplicate that commit. Return that commit so the item goes to a
+        person instead of being saved."""
+        ep = self.ep(state)
+        if [v for v in self.owner.pinned.values() if str(v).strip()]:
+            return None
+        if not any(w.restored for w in ep.writes):
+            return None
+        current = self._current_form(ep, action)
+        if not current:
+            return None
+        restored = {
+            idx: values
+            for (idx, was_restored), values in self._form_groups(ep).items()
+            if was_restored
+        }
+        for idx, values in restored.items():
+            if values == current:
+                return idx
+        return None
+
     def has_duplicate_commits(self, state: EpisodeState, task: Any = None) -> bool:
         """More commits on the pinned record carried identical values than the task names."""
         ep = self.ep(state)
