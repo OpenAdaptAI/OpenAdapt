@@ -1,10 +1,10 @@
-"""``openadapt quickstart``: show a task once, run it, break it.
+"""``openadapt quickstart``: show a task once, run it, stop and restart it.
 
 The first command anyone runs. It demonstrates one task in a synthetic clinic
 app (MockMed), compiles it into a program, runs the program on a new note and
-checks the save in the app's database, then makes one save fail
-silently: the screen says saved, the database has nothing, and
-OpenAdapt stops instead of reporting success.
+checks the save in the app's database. Then it starts a batch of two notes,
+stops the runner process hard after note 1 saves, and restarts it: the
+restart reads the write ledger on disk, skips note 1, and saves only note 2.
 """
 
 from __future__ import annotations
@@ -41,7 +41,7 @@ def next_steps(
     check (run once, at the finale) for an older ``openadapt`` on PATH.
     ``offer_publish`` is given only in a terminal outside CI, with an engine
     that can build public Seals. At the finale it asks once whether to put
-    the checked and stopped runs' Seals online. The offer appears only
+    the checked run's Seal online. The offer appears only
     when Cloud accepts hosted Seals.
     """
 
@@ -72,7 +72,7 @@ def run_quickstart(
     root: Path,
     *,
     visible: bool,
-    break_it: bool,
+    last_act: bool,
     verbose: bool,
     steps: Callable[[Outcome], NextSteps],
     stream: Optional[IO[str]] = None,
@@ -115,7 +115,7 @@ def run_quickstart(
                 engine,
                 view,
                 next_steps=steps,
-                break_it=break_it,
+                last_act=last_act,
                 interactive=interactive,
                 verbose=verbose,
                 # Only on request (--open), and only when this output is the
