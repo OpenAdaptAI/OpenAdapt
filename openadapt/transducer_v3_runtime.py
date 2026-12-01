@@ -195,6 +195,14 @@ class SavedWrite:
     value: str
     commit_index: int
     confirmed: bool = False
+    # Typed into the form that the commit saved (after the last non-commit
+    # click), as opposed to a search box on the way there.
+    in_form: bool = True
+    # Rebuilt from the on-disk WAL after a restart.
+    restored: bool = False
+    # The screen at commit time showed every pinned identity value: the save
+    # belongs to the pinned record.
+    on_record: bool = False
 
 
 @dataclass
@@ -228,6 +236,16 @@ class V3EpisodeState:
     writes: list[SavedWrite] = field(default_factory=list)
     typed_keys_since_commit: set[str] = field(default_factory=set)
     identity_seen: bool = False
+    # Keys typed since the last non-commit click: the form a commit saves.
+    # The current screen's controls: selector -> (field key, container). The
+    # container (frame or form, when the read-back provider reports one) tells
+    # which fields a save button submits.
+    screen_map: dict[str, tuple[str, str]] = field(default_factory=dict)
+    draft_containers: dict[str, str] = field(default_factory=dict)
+    writes_restored: bool = False
+    screen_on_record: bool = False
+    duplicate_warned: set[int] = field(default_factory=set)
+    reconciled_notified: set[int] = field(default_factory=set)
 
 
 class TransducerV3Hooks:
@@ -573,9 +591,19 @@ class TransducerV3Hooks:
     def note_commit(self, state: EpisodeState, action: Any) -> None:
         """Count a routed commit as a workspace write or a GUI/remote commit."""
         ep = self.ep(state)
+        form = self._form_of(ep, action)
         for key, value in ep.drafts.items():
-            ep.writes.append(SavedWrite(key, value, state.next_commit_index))
+            ep.writes.append(
+                SavedWrite(
+                    key,
+                    value,
+                    state.next_commit_index,
+                    in_form=key in form,
+                    on_record=ep.screen_on_record,
+                )
+            )
         ep.drafts.clear()
+        ep.draft_containers.clear()
         ep.typed_keys_since_commit.clear()
         raw = _raw(action) or {}
         remote = (
@@ -967,21 +995,6 @@ class TransducerV3Hooks:
         )
 
     # -- field-bound read-back ---------------------------------------------
-    @staticmethod
-    def _field_keys(observation: Any) -> dict[str, str]:
-        """selector -> field key (tag and visible label) for the screen's controls."""
-        raw_obs = _get(observation, "raw_observation")
-        dom = raw_obs.get("dom_elements") if isinstance(raw_obs, Mapping) else None
-        keys: dict[str, str] = {}
-        for el in dom or []:
-            if not isinstance(el, Mapping):
-                continue
-            selector = str(el.get("selector") or "")
-            label = _norm_text(el.get("text") or el.get("name") or "")
-            if selector and label:
-                keys[selector] = f"{str(el.get('tag') or '').lower()}|{label}"
-        return keys
-
     def _note_drafts(self, ep: V3EpisodeState, observation: Any, action: Any) -> None:
         """Remember which field each typed or selected value went into."""
         kind = _type(action)
@@ -1013,13 +1026,242 @@ class TransducerV3Hooks:
                     pairs.append((write.get("selector"), write.get("value")))
         if not pairs:
             return
-        keys = self._field_keys(observation)
+        smap = self._screen_map(observation)
         for target, value in pairs:
-            key = keys.get(str(target or ""))
-            if key is None or value is None:
+            hit = smap.get(str(target or ""))
+            if hit is None or value is None:
                 continue
+            key, container = hit
             ep.drafts[key] = str(value)
+            ep.draft_containers[key] = container
             ep.typed_keys_since_commit.add(key)
+
+    @staticmethod
+    def _screen_map(observation: Any) -> dict[str, tuple[str, str]]:
+        """selector -> (field key, container) for the screen's controls."""
+        raw_obs = _get(observation, "raw_observation")
+        dom = raw_obs.get("dom_elements") if isinstance(raw_obs, Mapping) else None
+        out: dict[str, tuple[str, str]] = {}
+        for el in dom or []:
+            if not isinstance(el, Mapping):
+                continue
+            selector = str(el.get("selector") or "")
+            label = _norm_text(el.get("text") or el.get("name") or "")
+            if selector and label:
+                container = str(
+                    el.get("container") or el.get("form") or el.get("frame") or ""
+                )
+                out[selector] = (
+                    f"{str(el.get('tag') or '').lower()}|{label}",
+                    container,
+                )
+        return out
+
+    def _form_of(self, ep: V3EpisodeState, action: Any) -> set[str]:
+        """Draft fields that a save submits: still on screen when the save is
+        clicked and, when the provider reports containers, in the save
+        control's container. A search box in another frame or form is not part
+        of the save; a click inside the form (a date picker, the next field)
+        does not take a field out of it."""
+        raw = _raw(action) or {}
+        target = str(
+            _get(action, "target_name")
+            or raw.get("target_name")
+            or raw.get("selector")
+            or (raw.get("parsed_json") or {}).get("target_name")
+            or ""
+        )
+        target_container = ep.screen_map.get(target, ("", ""))[1]
+        on_screen = {key: cont for key, cont in ep.screen_map.values()}
+        form: set[str] = set()
+        for key in ep.drafts:
+            if key not in on_screen:
+                continue
+            cont = ep.draft_containers.get(key, "") or on_screen[key]
+            if target_container and cont and cont != target_container:
+                continue
+            form.add(key)
+        return form
+
+    # -- crash resume -------------------------------------------------------
+    def field_writes_for(
+        self, state: EpisodeState, commit_index: int
+    ) -> list[dict[str, Any]]:
+        """The writes a commit saved, for the WAL, so a restart can confirm them."""
+        ep = self.ep(state)
+        return [
+            {
+                "field_key": w.field_key,
+                "value": w.value,
+                "in_form": w.in_form,
+                "on_record": w.on_record,
+            }
+            for w in ep.writes
+            if w.commit_index == commit_index and not w.restored
+        ]
+
+    def _restore_writes(self, state: EpisodeState, ep: V3EpisodeState) -> None:
+        """After a restart, rebuild each earlier commit's writes from the WAL."""
+        if ep.writes_restored or not state.loaded_from_cold_wal:
+            return
+        ep.writes_restored = True
+        for rec in state.saga_commits:
+            summary = (
+                rec.action_summary if isinstance(rec.action_summary, Mapping) else {}
+            )
+            for fw in summary.get("field_writes") or []:
+                if isinstance(fw, Mapping) and fw.get("field_key"):
+                    ep.writes.append(
+                        SavedWrite(
+                            str(fw["field_key"]),
+                            str(fw.get("value") or ""),
+                            rec.commit_index,
+                            in_form=bool(fw.get("in_form", True)),
+                            restored=True,
+                            on_record=bool(fw.get("on_record", False)),
+                        )
+                    )
+
+    @staticmethod
+    def _form_groups(
+        ep: V3EpisodeState, *, on_record_only: bool = False
+    ) -> dict[tuple[int, bool], dict[str, str]]:
+        """(commit index, restored) -> {field key: value} of what that commit's form saved."""
+        groups: dict[tuple[int, bool], dict[str, str]] = {}
+        for w in ep.writes:
+            if on_record_only and not w.on_record:
+                continue
+            if w.in_form and w.value.strip():
+                groups.setdefault((w.commit_index, w.restored), {})[w.field_key] = (
+                    _norm_text(w.value)
+                )
+        return groups
+
+    def _reconcile_restored(
+        self, state: EpisodeState, ep: V3EpisodeState, observation: Any
+    ) -> None:
+        """A commit from before the restart whose saved values are all on screen
+        again (for the pinned record) is stored: mark it verified and say so."""
+        for (idx, restored), _values in self._form_groups(ep).items():
+            if not restored or idx in ep.reconciled_notified:
+                continue
+            group = [
+                w
+                for w in ep.writes
+                if w.restored
+                and w.commit_index == idx
+                and w.in_form
+                and w.value.strip()
+            ]
+            if group and all(w.confirmed for w in group):
+                ep.reconciled_notified.add(idx)
+                self.owner._mark_verified(state, idx, tier=1)
+                self.owner._deliver_intervention(
+                    state,
+                    kind="COMMIT_ALREADY_SAVED",
+                    hint=(
+                        f"COMMIT_ALREADY_SAVED: the save from before the restart (commit "
+                        f"#{idx}) is already stored for this record; its values are on "
+                        "screen. Do not enter it again. Continue with what is left, or finish."
+                    ),
+                    delta_note=f"restored_commit_confirmed={idx}",
+                    fast_forward_obs=observation,
+                )
+
+    def _current_form(self, ep: V3EpisodeState, action: Any) -> dict[str, str]:
+        form = self._form_of(ep, action)
+        return {
+            k: _norm_text(v)
+            for k, v in ep.drafts.items()
+            if k in form and str(v).strip()
+        }
+
+    def _times_task_names(
+        self, state: EpisodeState, task: Any, values: Mapping[str, str]
+    ) -> int:
+        """How many times the instruction names this content (its longest value).
+        A task that wants two identical entries names the content twice."""
+        longest = max(values.values(), key=len, default="")
+        if len(longest) < _MIN_VERBATIM_CHARS:
+            return 1
+        return max(1, _norm_text(self._instruction(state, task)).count(longest))
+
+    def repeat_allowed(
+        self, state: EpisodeState, task: Any, action: Any = None
+    ) -> bool:
+        """The form about to be saved repeats earlier content the task asks for again."""
+        ep = self.ep(state)
+        current = self._current_form(ep, action)
+        if not current:
+            return False
+        same = sum(1 for v in self._form_groups(ep).values() if v == current)
+        return 0 < same < self._times_task_names(state, task, current)
+
+    def duplicate_of(
+        self, state: EpisodeState, task: Any = None, action: Any = None
+    ) -> int | None:
+        """The earlier commit, on the same pinned record, whose form saved exactly
+        the values about to be saved, beyond what the task asks for.
+
+        Saving the same values again on the same record makes a second entry,
+        or re-saves one that exists. A commit from before a restart counts even
+        if it was never confirmed: it may already be stored. The same values on
+        another record, or repeats the task names, are not duplicates. Without a
+        pinned record identity there is no record to scope to, so nothing is
+        refused.
+        """
+        ep = self.ep(state)
+        if not [v for v in self.owner.pinned.values() if str(v).strip()]:
+            return None
+        if not ep.screen_on_record:
+            return None
+        current = self._current_form(ep, action)
+        if not current:
+            return None
+        same = [
+            idx
+            for (idx, _r), values in self._form_groups(ep, on_record_only=True).items()
+            if values == current
+        ]
+        if not same or len(same) < self._times_task_names(state, task, current):
+            return None
+        return same[0]
+
+    def unscoped_resume_duplicate(
+        self, state: EpisodeState, task: Any = None, action: Any = None
+    ) -> int | None:
+        """Without a pinned record identity, a save after a restart whose values
+        equal a commit from before the restart cannot be scoped to a record: it
+        may duplicate that commit. Return that commit so the item goes to a
+        person instead of being saved."""
+        ep = self.ep(state)
+        if [v for v in self.owner.pinned.values() if str(v).strip()]:
+            return None
+        if not any(w.restored for w in ep.writes):
+            return None
+        current = self._current_form(ep, action)
+        if not current:
+            return None
+        restored = {
+            idx: values
+            for (idx, was_restored), values in self._form_groups(ep).items()
+            if was_restored
+        }
+        for idx, values in restored.items():
+            if values == current:
+                return idx
+        return None
+
+    def has_duplicate_commits(self, state: EpisodeState, task: Any = None) -> bool:
+        """More commits on the pinned record carried identical values than the task names."""
+        ep = self.ep(state)
+        groups = [v for v in self._form_groups(ep, on_record_only=True).values() if v]
+        for g in groups:
+            if sum(1 for h in groups if h == g) > self._times_task_names(
+                state, task, g
+            ):
+                return True
+        return False
 
     def observe_saved(self, state: EpisodeState, observation: Any, task: Any) -> None:
         """Confirm writes that reappear on a saved screen of the pinned record.
@@ -1034,14 +1276,18 @@ class TransducerV3Hooks:
         agent has not typed into that field since the save.
         """
         ep = self.ep(state)
+        ep.screen_map = self._screen_map(observation)
+        self._restore_writes(state, ep)
         pins = [_norm_text(v) for v in self.owner.pinned.values() if str(v).strip()]
-        if not pins or not ep.writes:
+        if not pins:
             return
         back = self.readback(state, observation, task)
         if back is None or back.get("is_toast") or back.get("is_editable"):
+            ep.screen_on_record = False
             return
         saved = _norm_text(back.get("readback_text") or "")
-        if not saved or not all(p in saved for p in pins):
+        ep.screen_on_record = bool(saved) and all(p in saved for p in pins)
+        if not ep.screen_on_record or not ep.writes:
             return
         ep.identity_seen = True
         raw_obs = _get(observation, "raw_observation")
@@ -1066,6 +1312,7 @@ class TransducerV3Hooks:
                     w.confirmed = True
             elif len(value) >= _MIN_VERBATIM_CHARS and _whole_token(value, saved):
                 w.confirmed = True
+        self._reconcile_restored(state, ep, observation)
 
     def _met_by_saved_writes(
         self, ob: CompiledFieldObligation, writes: Sequence[SavedWrite]
@@ -1210,6 +1457,13 @@ class TransducerV3Hooks:
                     is_toast=bool(back.get("is_toast")),
                     completeness_auditor=self.completeness_auditor,
                 )
+                if self.has_duplicate_commits(state, task):
+                    self._release_unverified(
+                        state,
+                        commit_idx,
+                        "Two saves carried the same values: the record may be duplicated.",
+                    )
+                    return action
                 if (
                     not diff.all_verified
                     and self.completeness_auditor is None

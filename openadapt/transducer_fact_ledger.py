@@ -701,6 +701,9 @@ class FactLedgerHooks:
             raw = _get(action, "raw_action")
             if isinstance(raw, Mapping) and raw.get("allow_duplicate") is True:
                 return action
+            v3 = getattr(owner, "_v3", None)
+            if v3 is not None and v3.repeat_allowed(state, task, action):
+                return action  # the task names this content again: not a re-submit
             key = submit_control_key(action)
             text = " ".join([submit_text(action), *state.form_latch.typed()])
             hit = state.form_latch.match(key, text)

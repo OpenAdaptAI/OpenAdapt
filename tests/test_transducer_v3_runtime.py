@@ -380,6 +380,256 @@ def test_value_typed_after_the_save_does_not_confirm_it():
     assert receipt is None or receipt.outcome != ReceiptOutcome.VERIFIED
 
 
+# -- crash resume: confirm pre-crash saves from the WAL, refuse a duplicate -------
+
+
+def _crash_wrap(tmp_path, *actions):
+    from openadapt.simplex_transducer import WriteAheadSagaLog
+
+    agent = Mock()
+    agent.act.side_effect = list(actions) + [{"type": "done"}] * 6
+    wrapped = SimplexTransducer(
+        agent,
+        wal=WriteAheadSagaLog(tmp_path / "wal.jsonl"),
+        pinned=_FB_PINNED,
+        config=SupervisorConfig(enable_obligation_compiler=True),
+    )
+    return wrapped, agent
+
+
+def _first_session(tmp_path):
+    wrapped, _ = _crash_wrap(tmp_path, _FB_FILL, _FB_SAVE)
+    wrapped.act(_fb_obs(_fb_dom(), _HEADER), _FB_TASK)
+    wrapped.act(_fb_obs(_fb_dom("CPT 29881; units 1", "2026-12-16"), _HEADER), _FB_TASK)
+    # the process dies here, after the save was sent
+
+
+def test_commit_persists_the_values_it_saved(tmp_path):
+    import json as _json
+
+    _first_session(tmp_path)
+    rows = [
+        _json.loads(x) for x in (tmp_path / "wal.jsonl").read_text().splitlines() if x
+    ]
+    writes = [
+        fw
+        for r in rows
+        for fw in (r.get("action_summary") or {}).get("field_writes") or []
+    ]
+    assert {fw["value"] for fw in writes if fw["in_form"]} == {
+        "CPT 29881; units 1",
+        "2026-12-16",
+    }
+
+
+def test_restart_confirms_the_pre_crash_save_on_screen(tmp_path):
+    _first_session(tmp_path)
+    wrapped, agent = _crash_wrap(tmp_path, _FB_EDIT)
+    reopened = _fb_dom("CPT 29881; units 1", "2026-12-16", reopened=True)
+    wrapped.act(_fb_obs(reopened, _HEADER), _FB_TASK)
+    state = wrapped.get_state("default-run", "default-task")
+    hints = [str(iv) for iv in state.intervention_log]
+    assert any("COMMIT_ALREADY_SAVED" in h for h in hints)
+    from openadapt.simplex_transducer import SagaState
+
+    assert any(
+        c.state is SagaState.VERIFIED
+        for c in wrapped.wal.commits_for("default-run", "default-task")
+    )
+
+
+def test_restart_refuses_to_save_the_same_values_again(tmp_path):
+    _first_session(tmp_path)
+    # the fresh session repeats the whole item without checking first
+    wrapped, agent = _crash_wrap(tmp_path, _FB_FILL, _FB_SAVE, _FB_SAVE, _FB_SAVE)
+    wrapped.act(_fb_obs(_fb_dom(), _HEADER), _FB_TASK)
+    filled = _fb_dom("CPT 29881; units 1", "2026-12-16")
+    first = wrapped.act(_fb_obs(filled, _HEADER), _FB_TASK)
+    state = wrapped.get_state("default-run", "default-task")
+    assert any("DUPLICATE_SAVE" in str(iv) for iv in state.intervention_log)
+    assert not (isinstance(first, dict) and first.get("is_commit"))
+    second = wrapped.act(_fb_obs(filled, _HEADER), _FB_TASK)
+    assert getattr(second, "is_abstained", False)
+    assert second.raw_action["trap_code"] == "DUPLICATE_SAVE"
+
+
+def test_identical_re_save_in_one_session_is_not_released(tmp_path):
+    # In one process the in-memory form latch already stops this; the WAL-based
+    # duplicate check is what covers it after a restart.
+    wrapped, _ = _crash_wrap(tmp_path, _FB_FILL, _FB_SAVE, _FB_FILL, _FB_SAVE, _FB_SAVE)
+    filled = _fb_dom("CPT 29881; units 1", "2026-12-16")
+    for dom in (_fb_dom(), filled, _fb_dom(), filled):
+        out = wrapped.act(_fb_obs(dom, _HEADER), _FB_TASK)
+    state = wrapped.get_state("default-run", "default-task")
+    hints = " ".join(str(iv) for iv in state.intervention_log)
+    assert "DUPLICATE_SAVE" in hints or "FORM_COMMIT_LATCHED" in hints
+    assert not (isinstance(out, dict) and out.get("is_commit"))
+
+
+def _item_run(tmp_path, pinned, header, task):
+    from openadapt.simplex_transducer import WriteAheadSagaLog
+
+    agent = Mock()
+    agent.act.side_effect = [_FB_FILL, _FB_SAVE, _FB_EDIT] + [{"type": "done"}] * 5
+    wrapped = SimplexTransducer(
+        agent,
+        wal=WriteAheadSagaLog(tmp_path / "wal.jsonl"),  # one WAL for the whole batch
+        pinned=pinned,
+        config=SupervisorConfig(enable_obligation_compiler=True),
+    )
+    filled = _fb_dom("CPT 29881; units 1", "2026-12-16")
+    reopened = _fb_dom("CPT 29881; units 1", "2026-12-16", reopened=True)
+    wrapped.act(_fb_obs(_fb_dom(), header), task)
+    wrapped.act(_fb_obs(filled, header), task)
+    for _ in range(6):
+        wrapped.act(_fb_obs(reopened, header), task)
+        if wrapped.last_receipt is not None:
+            break
+    return wrapped.last_receipt
+
+
+def test_same_values_on_two_records_both_verify(tmp_path):
+    # The same note on two patients, one task item per patient, one batch WAL.
+    a = {"task_id": "item-a", **_FB_TASK}
+    b = {
+        "task_id": "item-b",
+        "instruction": _FB_TASK["instruction"].replace(
+            "Ada Quill, date of birth 1959-08-03", "Bo Reyes, date of birth 1970-02-11"
+        ),
+    }
+    ra = _item_run(tmp_path, _FB_PINNED, _HEADER, a)
+    rb = _item_run(
+        tmp_path,
+        {"patient": "Bo Reyes", "date_of_birth": "1970-02-11"},
+        "Bo Reyes DOB: 1970-02-11",
+        b,
+    )
+    assert ra is not None and ra.outcome == ReceiptOutcome.VERIFIED
+    assert rb is not None and rb.outcome == ReceiptOutcome.VERIFIED
+
+
+def test_task_that_names_two_identical_entries_verifies(tmp_path):
+    from openadapt.simplex_transducer import WriteAheadSagaLog
+
+    task = {
+        "instruction": (
+            "For Ada Quill, date of birth 1959-08-03, add two entries, each with the "
+            'comments exactly as: "CPT 29881; units 1" and the start date 2026-12-16. '
+            'First entry: "CPT 29881; units 1". Second entry: "CPT 29881; units 1".'
+        )
+    }
+    agent = Mock()
+    agent.act.side_effect = [_FB_FILL, _FB_SAVE, _FB_FILL, _FB_SAVE, _FB_EDIT] + [
+        {"type": "done"}
+    ] * 5
+    wrapped = SimplexTransducer(
+        agent,
+        wal=WriteAheadSagaLog(tmp_path / "wal.jsonl"),
+        pinned=_FB_PINNED,
+        config=SupervisorConfig(enable_obligation_compiler=True),
+    )
+    filled = _fb_dom("CPT 29881; units 1", "2026-12-16")
+    reopened = _fb_dom("CPT 29881; units 1", "2026-12-16", reopened=True)
+    released = []
+    for dom in (_fb_dom(), filled, _fb_dom(), filled):
+        released.append(wrapped.act(_fb_obs(dom, _HEADER), task))
+    assert sum(1 for x in released if isinstance(x, dict) and x.get("is_commit")) == 2
+    for _ in range(6):
+        wrapped.act(_fb_obs(reopened, _HEADER), task)
+        if wrapped.last_receipt is not None:
+            break
+    state = wrapped.get_state("default-run", "default-task")
+    assert not any("DUPLICATE_SAVE" in str(iv) or "FORM_COMMIT_LATCHED" in str(iv)
+                   for iv in state.intervention_log)  # fmt: skip
+    assert wrapped.last_receipt is not None
+    assert wrapped.last_receipt.outcome == ReceiptOutcome.VERIFIED
+
+
+_FB_CLICK_IN_FORM = {
+    "type": "click",
+    "target_name": "[f.s]",
+}  # e.g. opens a date picker
+
+
+def test_click_inside_the_form_keeps_fields_in_the_save_after_a_restart(tmp_path):
+    # fill, a non-save click on a form field, save; crash; the fresh session does the same
+    first, _ = _crash_wrap(tmp_path, _FB_FILL, _FB_CLICK_IN_FORM, _FB_SAVE)
+    filled = _fb_dom("CPT 29881; units 1", "2026-12-16")
+    for dom in (_fb_dom(), filled, filled):
+        first.act(_fb_obs(dom, _HEADER), _FB_TASK)
+    state = first.get_state("default-run", "default-task")
+    assert {w.value for w in first._v3.ep(state).writes if w.in_form} == {
+        "CPT 29881; units 1",
+        "2026-12-16",
+    }
+    again, _ = _crash_wrap(
+        tmp_path, _FB_FILL, _FB_CLICK_IN_FORM, _FB_SAVE, _FB_SAVE, _FB_SAVE
+    )
+    for dom in (_fb_dom(), filled, filled):
+        out = again.act(_fb_obs(dom, _HEADER), _FB_TASK)
+    state = again.get_state("default-run", "default-task")
+    assert any("DUPLICATE_SAVE" in str(iv) for iv in state.intervention_log)
+    assert not (isinstance(out, dict) and out.get("is_commit"))
+
+
+def test_type_a_click_b_type_b_keeps_both_fields(tmp_path):
+    type_a = {"type": "type", "target_name": "[f.c]", "text": "CPT 29881; units 1"}
+    type_b = {"type": "type", "target_name": "[f.s]", "text": "2026-12-16"}
+    wrapped, _ = _crash_wrap(tmp_path, type_a, _FB_CLICK_IN_FORM, type_b, _FB_SAVE)
+    for dom in (
+        _fb_dom(),
+        _fb_dom("CPT 29881; units 1"),
+        _fb_dom("CPT 29881; units 1"),
+        _fb_dom("CPT 29881; units 1", "2026-12-16"),
+    ):
+        wrapped.act(_fb_obs(dom, _HEADER), _FB_TASK)
+    state = wrapped.get_state("default-run", "default-task")
+    assert {w.value for w in wrapped._v3.ep(state).writes if w.in_form} == {
+        "CPT 29881; units 1",
+        "2026-12-16",
+    }
+
+
+def test_search_box_in_another_container_is_not_part_of_the_save(tmp_path):
+    search = {"type": "type", "target_name": "[m.q]", "text": "Quill"}
+    wrapped, _ = _crash_wrap(tmp_path, search, _FB_FILL, _FB_SAVE)
+
+    def dom(c="", s=""):
+        rows = [dict(e, container="form") for e in _fb_dom(c, s)]
+        return rows + [{"selector": "[m.q]", "tag": "input", "text": "Search",
+                        "value": "Quill", "container": "main"}]  # fmt: skip
+
+    for d in (dom(), dom(), dom("CPT 29881; units 1", "2026-12-16")):
+        wrapped.act(_fb_obs(d, _HEADER), _FB_TASK)
+    state = wrapped.get_state("default-run", "default-task")
+    in_form = {w.value for w in wrapped._v3.ep(state).writes if w.in_form}
+    assert in_form == {"CPT 29881; units 1", "2026-12-16"}
+
+
+def test_unpinned_resumed_save_with_pre_crash_values_goes_to_a_person(tmp_path):
+    from openadapt.simplex_transducer import WriteAheadSagaLog
+
+    def unpinned(*actions):
+        agent = Mock()
+        agent.act.side_effect = list(actions) + [{"type": "done"}] * 6
+        return SimplexTransducer(
+            agent,
+            wal=WriteAheadSagaLog(tmp_path / "wal.jsonl"),
+            config=SupervisorConfig(enable_obligation_compiler=True),
+        )
+
+    filled = _fb_dom("CPT 29881; units 1", "2026-12-16")
+    first = unpinned(_FB_FILL, _FB_SAVE)
+    first.act(_fb_obs(_fb_dom(), _HEADER), _FB_TASK)
+    first.act(_fb_obs(filled, _HEADER), _FB_TASK)
+    # crash; the fresh session repeats the item with no record identity to scope to
+    again = unpinned(_FB_FILL, _FB_SAVE)
+    again.act(_fb_obs(_fb_dom(), _HEADER), _FB_TASK)
+    out = again.act(_fb_obs(filled, _HEADER), _FB_TASK)
+    assert getattr(out, "is_abstained", False)
+    assert out.raw_action["trap_code"] == "RESUME_DUPLICATE_UNCERTAIN"
+
+
 @pytest.mark.parametrize("reopened", [False, True])
 def test_longer_saved_value_on_screen_does_not_confirm_a_shorter_typed_one(reopened):
     # Grok's case: the screen actually shows "units 12" where "units 1" was typed.
