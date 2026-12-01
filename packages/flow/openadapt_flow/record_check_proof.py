@@ -157,15 +157,50 @@ def body_template(
     params: Mapping[str, str],
     default: Mapping[str, str],
 ) -> dict[str, str]:
-    """The save's JSON body with recorded values replaced by ``{param}``."""
+    """The save's JSON body with recorded values replaced by ``{param}``.
+
+    The fixture's default body stands in only when no write sent a JSON
+    object. A minimized capture's body is rebuilt from its kept fields, and
+    every one of them, session tokens and secrets included, must have been
+    kept: the proof sends this body, so a withheld field would be a field the
+    save sent and the proof doesn't. A write whose body the capture withheld,
+    or kept nothing of, refuses the proof instead of proving a default body.
+
+    A rebuilt body loses key order and empty objects or lists. That is
+    acceptable here, unlike for an API step: this template is already a flat
+    rendering of the save (top-level keys, every value as text), and it is
+    sent only to the caller's local proof fixture, never to the recorded app.
+    """
 
     import json
 
+    from openadapt_flow.capture_bodies import (
+        RECORD_HINT,
+        CaptureBodyRefused,
+        request_body,
+        request_hidden,
+    )
+
     lookup = {value: name for name, value in params.items()}
     for line in write_requests:
-        body = line.get("body")
+        what = f"{line.get('method')} {urlsplit(str(line.get('url') or '')).path}"
         try:
-            parsed = json.loads(body) if isinstance(body, str) else None
+            seen = request_body(line, what=what)
+        except CaptureBodyRefused as exc:
+            if not request_hidden(line):
+                continue  # a binary body: no raw capture holds more of it
+            raise ProofUnavailable(
+                f"the proof sends the save's body, and {exc.why}"
+            ) from exc
+        if seen.kind == "form":
+            continue  # a form post, as in a raw capture: not a JSON body
+        if seen.withheld_all:
+            raise ProofUnavailable(
+                f"the proof sends the save's body, and the capture withheld the "
+                f"{what}'s {', '.join(seen.withheld_all)}; {RECORD_HINT}"
+            )
+        try:
+            parsed = json.loads(seen.text) if seen.text is not None else None
         except ValueError:
             parsed = None
         if isinstance(parsed, dict) and parsed:
