@@ -213,8 +213,9 @@ run_arm() {
     scp "${SSH_OPTS[@]}" -q "ubuntu@$IP:stweb/out/*" "$OUT_DIR/$ARM/" 2>/dev/null || true
   done
   mkdir -p "$OUT_DIR/$ARM"
-  scp "${SSH_OPTS[@]}" -q "ubuntu@$IP:stweb/out/*" "$OUT_DIR/$ARM/"
-  scp "${SSH_OPTS[@]}" -q "ubuntu@$IP:stweb/remote.log" "$OUT_DIR/$ARM/remote.log"
+  # An arm whose setup failed has no output; keep going so its remote.log is still copied.
+  scp "${SSH_OPTS[@]}" -q "ubuntu@$IP:stweb/out/*" "$OUT_DIR/$ARM/" || echo "[$ARM] no output files" | tee -a "$LOG"
+  scp "${SSH_OPTS[@]}" -q "ubuntu@$IP:stweb/remote.log" "$OUT_DIR/$ARM/remote.log" || true
   ssh "${SSH_OPTS[@]}" "ubuntu@$IP" 'sudo tail -n 40 /var/log/webarena-boot.log' > "$OUT_DIR/$ARM/boot_tail.log" 2>&1 || true
   echo "[$ARM] done" | tee -a "$LOG"
 }

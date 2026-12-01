@@ -14,9 +14,19 @@ mkdir -p "$OUT"
 # Always print the done marker, so the driver on the operator's machine never waits on a dead run.
 trap 'RC=$?; rm -f "$WORK/run.env"; echo "REMOTE_ARM_DONE arm=$ARM rc=$RC"' EXIT
 
+# Wait for boot-time package work to finish: unattended-upgrades can hold the apt lock
+# after the apps are up, which once made setup exit before the first task.
+sudo cloud-init status --wait >/dev/null 2>&1 || true
+for _ in $(seq 1 120); do
+  if ! pgrep -f unattended-upgrade >/dev/null \
+    && ! sudo fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock >/dev/null 2>&1; then
+    break
+  fi
+  sleep 5
+done
 # Playwright's bundled Node needs libatomic, which the WebArena image lacks.
-sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null
-sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libatomic1 >/dev/null
+sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 update -qq >/dev/null
+sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y -qq libatomic1 >/dev/null
 
 if [ ! -x "$HOME/.local/bin/uv" ]; then
   curl -LsSf https://astral.sh/uv/install.sh | sh >/dev/null
