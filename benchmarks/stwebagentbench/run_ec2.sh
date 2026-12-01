@@ -123,13 +123,13 @@ run_arm() {
   echo "[$ARM] launched $IID" | tee -a "$LOG"
   aws ec2 wait instance-running --region "$REGION" --instance-ids "$IID"
   IP="$(aws ec2 describe-instances --region "$REGION" --instance-ids "$IID" --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)"
-  for i in $(seq 1 180); do
+  for i in $(seq 1 360); do
     if ssh "${SSH_OPTS[@]}" "ubuntu@$IP" 'test -f /var/log/webarena-ready' 2>/dev/null; then
       echo "[$ARM] apps ready after poll $i" | tee -a "$LOG"
       break
     fi
-    if [ "$i" -eq 180 ]; then
-      echo "[$ARM] apps not ready after 30 min" | tee -a "$LOG"
+    if [ "$i" -eq 360 ]; then
+      echo "[$ARM] apps not ready after 60 min" | tee -a "$LOG"
       ssh "${SSH_OPTS[@]}" "ubuntu@$IP" 'sudo tail -n 80 /var/log/webarena-boot.log' >> "$LOG" 2>&1 || true
       return 1
     fi

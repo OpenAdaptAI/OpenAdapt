@@ -127,7 +127,7 @@ wait
 echo "WEBARENA_SETUP_DONE"
 
 ok() { curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$1" | grep -qE '^(200|301|302)$'; }
-for i in $(seq 1 120); do
+for i in $(seq 1 240); do
   if ok "http://localhost:7780/admin" && ok "http://localhost:8023/users/sign_in" && ok "http://localhost:8080/"; then
     echo "ALL_APPS_READY_AT_$i"
     touch /var/log/webarena-ready
