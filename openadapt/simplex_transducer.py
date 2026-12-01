@@ -3632,6 +3632,7 @@ class SimplexTransducer:
             state.step_count += 1
         self._ingest_context(state, observation, task)
         self._v3.on_context(state, observation, task)
+        self._v3.observe_saved(state, observation, task)
         self._facts.on_observation(state, observation)
 
         # Native BenchmarkObservation surface guard: stream/VDI disconnect.

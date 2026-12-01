@@ -1,0 +1,24 @@
+{
+  "description": "A run checked the way a careful person checks: after the save the form closed, no error showed and every value was read on the screen. VERIFIED with basis post_save_screen.",
+  "document": {
+    "payload": "eyJfdHlwZSI6Imh0dHBzOi8vaW4tdG90by5pby9TdGF0ZW1lbnQvdjEiLCJwcmVkaWNhdGUiOnsiY2hlY2tzIjp7ImF1dGhvcml6YXRpb24iOnsiY29uZmlybWVkIjowLCJyZXF1aXJlZCI6MH0sImVmZmVjdHMiOnsiY29uZmlybWVkIjoyLCJyZXF1aXJlZCI6Mn0sImlkZW50aXR5Ijp7ImNvbmZpcm1lZCI6NSwicmVxdWlyZWQiOjV9LCJsaW5lc19jb25maXJtZWQiOjIsImxpbmVzX25vdF9jaGVja2VkIjowLCJsaW5lc19yZWZ1dGVkIjowLCJwb3N0Y29uZGl0aW9ucyI6eyJjb25maXJtZWQiOjMsInJlcXVpcmVkIjozfX0sImRpc2Nsb3N1cmUiOnsiY29tbWl0bWVudHMiOnt9LCJ2ZXJzaW9uIjoib3BlbmFkYXB0LnB1YmxpYy1kaXNjbG9zdXJlL3YxIn0sImV2aWRlbmNlX3Njb3BlIjp7ImJhc2lzIjoicG9zdF9zYXZlX3NjcmVlbiIsImNoZWNrX2xldmVsIjoic2FtZV9zY3JlZW4iLCJub3RfY292ZXJlZCI6WyJzZXJ2ZXJfc2lkZV9hc3luY19lZmZlY3RzIiwib3V0Ym91bmRfZWZmZWN0cyIsImNoYW5nZXNfYWZ0ZXJfcmVhZF9iYWNrIiwicmVhZF9iYWNrX3RpbWUiXSwic2NoZW1hIjoib3BlbmFkYXB0LmV2aWRlbmNlLXNjb3BlL3YxIiwid2lyZSI6eyJjaGFubmVsIjoibm9uZSIsInByb3RvY29sc19wYXJzZWQiOltdfSwid29yZCI6IlZFUklGSUVEIn0sImxpbmVzIjpbeyJjaGVjayI6ImNvbmZpcm1lZCIsIm5vdF9jaGVja2VkIjpbXSwib3BlcmF0aW9uIjoid3JpdGUiLCJzdGVwIjoyLCJzdHJlbmd0aCI6InNhbWVfc2NyZWVuIiwidGFyZ2V0X2tpbmQiOiJndWkifSx7ImNoZWNrIjoiY29uZmlybWVkIiwibm90X2NoZWNrZWQiOltdLCJvcGVyYXRpb24iOiJpcnJldmVyc2libGVfd3JpdGUiLCJzdGVwIjo0LCJzdHJlbmd0aCI6InNhbWVfc2NyZWVuIiwidGFyZ2V0X2tpbmQiOiJndWkifV0sIm1vZGVsX2NhbGxzIjowLCJvdXRjb21lIjoiVkVSSUZJRUQiLCJwcm9ncmFtIjp7ImlkIjoicHJvZy01YmIyMWFhMGYyZTZhYzMyIiwidmVyc2lvbl9zaGEyNTYiOiIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyIn0sInJlYXNvbl9jb2RlIjoidmVyaWZpZWQiLCJzdGFydGVkX2hvdXIiOiIyMDI2LTExLTIwVDIzOjAwOjAwWiIsInN0ZXBzIjp7Im9rIjo1LCJ0b3RhbCI6NX19LCJwcmVkaWNhdGVUeXBlIjoiaHR0cHM6Ly9vcGVuYWRhcHQuYWkvcmVjb3JkL3J1bi92MSIsInN1YmplY3QiOlt7ImRpZ2VzdCI6eyJzaGEyNTYiOiIxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExIn0sIm5hbWUiOiJyZXBvcnQuanNvbiJ9LHsiZGlnZXN0Ijp7InNoYTI1NiI6IjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIifSwibmFtZSI6ImJ1bmRsZSJ9XX0=",
+    "payloadType": "application/vnd.in-toto+json",
+    "signatures": [
+      {
+        "keyid": "seal-ed25519-b7a5ba90250d87f2",
+        "sig": "hXj0ITlJ4EjIhneWKhWLnDNHtT2rUrz72aiJh7ZTI8ZwvE0TrJWodVcttC7X6MnSeZogdSauxrQP4/4l/eh3CQ=="
+      }
+    ]
+  },
+  "expected": {
+    "demo": false,
+    "disclosed": {},
+    "ok": true,
+    "outcome": "VERIFIED",
+    "reason": null,
+    "signer_lines": [
+      "Signed by this computer"
+    ]
+  },
+  "registry": "registry.json"
+}

@@ -67,7 +67,7 @@ from openadapt_types.approval import (
 
 from openadapt_flow.check_level import (
     CONFIRMED_WORD,
-    VERIFIED_LEVELS,
+    INDEPENDENT_LEVELS,
     VERIFIED_WORD,
     CheckLevel,
     from_effect_strength,
@@ -3574,7 +3574,7 @@ def verify_run(
     minimum_level = from_effect_strength(cfg.minimum_effect_strength)
     read_proves_delta = (
         delta_verdict == "CONFIRMED"
-        and level in VERIFIED_LEVELS
+        and level in INDEPENDENT_LEVELS
         and level >= minimum_level
         and strong_enough
     )
@@ -3805,7 +3805,12 @@ def verify_run(
             level,
             # Only a verified receipt names a basis, so only it reads VERIFIED.
             basis=basis if verified else None,
-            confirmed=delta_verdict == CONFIRMED_WORD,
+            # A screen read has no basis here, so it claims no check (never
+            # the older SHOWN, whatever openadapt-types is installed).
+            confirmed=delta_verdict == CONFIRMED_WORD
+            and not (
+                CheckLevel.SAME_SCREEN <= level <= CheckLevel.REOPENED and basis is None
+            ),
             minimum=minimum_level,
             read_back_at=read_at if not unread else None,
             recheck_window_s=(
