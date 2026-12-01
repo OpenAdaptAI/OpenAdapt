@@ -896,7 +896,10 @@ def _to_proposed_action(
     if fn_name in ("send_msg_to_user", "answer", "goto", "report_infeasible"):
         return ProposedAction(kind=fn_name, text=first_arg or "")
     return ProposedAction(
-        kind=fn_name or "other", labels=labels, role=role_m.group(1) if role_m else ""
+        kind=fn_name or "other",
+        labels=labels,
+        role=role_m.group(1) if role_m else "",
+        expandable="expanded=" in (bid_line or ""),
     )
 
 

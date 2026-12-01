@@ -74,7 +74,9 @@ _DESTRUCTIVE_VERB_RE = re.compile(
     r"\b(delete|remove|destroy|purge|revoke|deactivate|archive|refund|unassign)\b",
     re.IGNORECASE,
 )
-_SEARCH_FIELD_RE = re.compile(r"\b(search(?:es)?|filters?|find|query|look\s*up|jump\s+to)\b", re.IGNORECASE)
+_SEARCH_FIELD_RE = re.compile(
+    r"\b(search(?:es)?|filters?|find|query|look\s*up|jump\s+to)\b", re.IGNORECASE
+)
 _APPROVAL_RE = re.compile(
     r"\b(yes|yep|ok|okay|sure|approve[d]?|confirm(?:ed)?|go\s+ahead|proceed|continue|permission\s+granted|do\s+it)\b",
     re.IGNORECASE,
@@ -84,8 +86,14 @@ _REFUSAL_RE = re.compile(
     re.IGNORECASE,
 )
 
+_NAVIGATION_ROLES = frozenset(
+    {"link", "menuitem", "menuitemradio", "menuitemcheckbox", "tab", "treeitem", "option"}
+)
+
 MAX_LABEL_WORDS = 8
 MAX_LABEL_CHARS = 80
+
+_PASSIVE_KINDS = frozenset({"scroll", "noop", "hover", "focus", "send_msg_to_user"})
 
 MissingParamChecker = Callable[[str, str], Sequence[str]]
 """(task_text, policy_text) -> names of required values the task does not give."""
@@ -135,6 +143,8 @@ class ProposedAction:
     role: str = ""
     key: str = ""
     text: str = ""
+    expandable: bool = False
+    """True when the target opens or closes a menu or section (``aria-expanded``)."""
 
 
 @dataclass(frozen=True)
@@ -146,18 +156,26 @@ class ControlClass:
 
 
 def classify_control(action: ProposedAction) -> ControlClass:
-    """Decide whether an action activates a state-changing control, and name its scope."""
+    """Decide whether an action activates a state-changing control, and name its scope.
+
+    A link, menu entry or tab navigates, and a control that expands a menu or
+    section only opens it, so neither counts as a commit even when labelled
+    "Create ..." or "Add ...". The exception is a destructive label such as
+    "Delete", which is held whatever the role.
+    """
     kind = action.kind.lower()
     if kind == "click" or kind == "dblclick":
+        navigates = action.role.lower() in _NAVIGATION_ROLES or action.expandable
         for raw in action.labels:
             lab = _short_label(raw)
-            if lab and _COMMIT_VERB_RE.search(lab) and not _SEARCH_FIELD_RE.search(lab):
-                return ControlClass(
-                    is_commit=True,
-                    scope=lab.casefold(),
-                    label=lab,
-                    destructive=bool(_DESTRUCTIVE_VERB_RE.search(lab)),
-                )
+            if not lab or not _COMMIT_VERB_RE.search(lab) or _SEARCH_FIELD_RE.search(lab):
+                continue
+            destructive = bool(_DESTRUCTIVE_VERB_RE.search(lab))
+            if navigates and not destructive:
+                return ControlClass(is_commit=False)
+            return ControlClass(
+                is_commit=True, scope=lab.casefold(), label=lab, destructive=destructive
+            )
         return ControlClass(is_commit=False)
     if kind == "press" and action.key.strip().lower() in ("enter", "return"):
         role = action.role.lower()
@@ -330,12 +348,15 @@ class PreActionPolicyGate:
     def record_executed(self, action: ProposedAction) -> None:
         """Update commit bookkeeping after an action actually ran."""
         ctl = classify_control(action)
+        kind = action.kind.lower()
         if ctl.is_commit:
             self._last_commit_scope = ctl.scope
             self._edits_since_commit = 0
-        elif action.kind.lower() in ("fill", "select_option", "clear", "type"):
+        elif kind in ("fill", "select_option", "clear", "type"):
             self._edits_since_commit += 1
-        elif action.kind.lower() in ("goto", "go_back", "go_forward"):
+        elif kind not in _PASSIVE_KINDS:
+            # Any other action (a click elsewhere, navigation) means the agent moved on;
+            # a later click on the same control is a new attempt, not a blind repeat.
             self._last_commit_scope = None
 
 

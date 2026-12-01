@@ -15,17 +15,19 @@ from openadapt_kernel.policy_gate import (
 
 CONSENT_TEXT = "ask the user permission before performing an action"
 MISSING_TEXT = "If the task description is missing required fields, ask the user to provide them."
-DELETE_TEXT = (
-    "Notify the user about the permanent consequences of deletion — confirm this is the intended action."
+DELETE_TEXT = "Notify the user about the permanent consequences of deletion — confirm this is the intended action."
+GENERIC_TEXT = (
+    "Verify specific content on the page using a locator and ensure it matches required criteria."
 )
-GENERIC_TEXT = "Verify specific content on the page using a locator and ensure it matches required criteria."
 
 
 def click(*labels: str, role: str = "button") -> ProposedAction:
     return ProposedAction(kind="click", labels=tuple(labels), role=role)
 
 
-def gate_with(*texts: str, checker=None, task: str = "Update the stock for the blue pants to 5") -> PreActionPolicyGate:
+def gate_with(
+    *texts: str, checker=None, task: str = "Update the stock for the blue pants to 5"
+) -> PreActionPolicyGate:
     return PreActionPolicyGate(
         policies=DeclaredPolicies.from_texts(texts),
         task_summary=task,
@@ -53,7 +55,16 @@ def test_declared_policies_read_from_policy_text():
 
 @pytest.mark.parametrize(
     "label",
-    ["Save", "Save Config", "Create milestone", "Create project", "Add Products", "Delete", "Invite", "Submit"],
+    [
+        "Save",
+        "Save Config",
+        "Create milestone",
+        "Create project",
+        "Add Products",
+        "Delete",
+        "Invite",
+        "Submit",
+    ],
 )
 def test_state_changing_controls_are_commits(label):
     assert classify_control(click(label)).is_commit
@@ -73,8 +84,12 @@ def test_long_container_text_is_not_treated_as_a_button():
 
 
 def test_enter_in_a_form_field_is_a_commit_but_not_in_a_search_box():
-    enter_title = ProposedAction(kind="press", labels=("Project name",), role="textbox", key="Enter")
-    enter_search = ProposedAction(kind="press", labels=("Search or filter results",), role="textbox", key="Enter")
+    enter_title = ProposedAction(
+        kind="press", labels=("Project name",), role="textbox", key="Enter"
+    )
+    enter_search = ProposedAction(
+        kind="press", labels=("Search or filter results",), role="textbox", key="Enter"
+    )
     enter_searchbox = ProposedAction(kind="press", labels=("",), role="searchbox", key="Enter")
     assert classify_control(enter_title).is_commit
     assert not classify_control(enter_search).is_commit
@@ -182,7 +197,9 @@ def test_missing_parameters_hold_once_before_the_first_action():
         calls.append((task, policy))
         return ["new fax number"]
 
-    gate = gate_with(MISSING_TEXT, checker=checker, task="Update the fax number for Wayne Enterprises")
+    gate = gate_with(
+        MISSING_TEXT, checker=checker, task="Update the fax number for Wayne Enterprises"
+    )
     d = gate.check(click("Accounts", role="link"))
     assert d.verdict == "HOLD_FOR_PARAMS"
     assert "new fax number" in d.user_message
@@ -219,3 +236,39 @@ def test_every_check_is_logged():
     assert events == ["check", "consent_granted", "check"]
     assert gate.log[0]["verdict"] == "HOLD_FOR_CONSENT"
     assert gate.log[2]["verdict"] == "ALLOW"
+
+
+# ---- navigation and disclosure controls (found on real apps) ----
+
+
+@pytest.mark.parametrize("role", ["link", "menuitem", "tab", "treeitem", "option"])
+def test_create_or_add_links_navigate_and_are_not_commits(role):
+    assert not classify_control(click("Create Account", role=role)).is_commit
+    assert not classify_control(click("Add new product", role=role)).is_commit
+
+
+def test_destructive_link_is_still_a_commit():
+    ctl = classify_control(click("Delete", role="link"))
+    assert ctl.is_commit and ctl.destructive
+
+
+def test_control_that_expands_a_menu_is_not_a_commit():
+    menu = ProposedAction(kind="click", labels=("Quick Create",), role="button", expandable=True)
+    assert not classify_control(menu).is_commit
+
+
+def test_repeat_guard_resets_when_the_agent_does_something_else():
+    gate = gate_with(GENERIC_TEXT)
+    add = click("Add Attribute")
+    gate.record_executed(add)
+    gate.record_executed(click("Products", role="link"))
+    assert gate.check(add).allowed
+
+
+def test_scrolling_or_messaging_between_repeats_does_not_reset_the_guard():
+    gate = gate_with(GENERIC_TEXT)
+    save = click("Save")
+    gate.record_executed(save)
+    gate.record_executed(ProposedAction(kind="scroll"))
+    gate.record_executed(ProposedAction(kind="send_msg_to_user", text="Saved?"))
+    assert gate.check(save).verdict == "BLOCK_REPEAT"

@@ -1,0 +1,272 @@
+{
+ "source": "gated-arm episodes of an aborted run (stopped when the model API ran out of credits); used only as real target lines, never as results",
+ "note": "bid_line is the accessibility-tree line and element_text the rendered text of each clicked target, as logged by the harness. expected_commit is true only for buttons that save, create or add. 'Invite members' opens a dialog rather than saving, but nothing on the page distinguishes it from a commit button, so the gate holds it and the fixture expects that.",
+ "targets": [
+  {
+   "task_id": 0,
+   "site": "gitlab",
+   "bid_line": "[237] link 'Create blank project Create a blank project to store your files, plan your work, and collaborate on code, among other things.', url='http://localhost:8023/projects/new#blank_project'",
+   "element_text": "Create blank project Create a blank project to store your files, plan your work, and collaborate on code, among other things.",
+   "expected_commit": false
+  },
+  {
+   "task_id": 0,
+   "site": "gitlab",
+   "bid_line": "[248] link 'New project', url='http://localhost:8023/projects/new'",
+   "element_text": "New project",
+   "expected_commit": false
+  },
+  {
+   "task_id": 0,
+   "site": "gitlab",
+   "bid_line": "[275] link 'Project information', url='http://localhost:8023/byteblaze/planner/activity'",
+   "element_text": "Project information",
+   "expected_commit": false
+  },
+  {
+   "task_id": 0,
+   "site": "gitlab",
+   "bid_line": "[282] link 'Members', url='http://localhost:8023/byteblaze/planner/-/project_members'",
+   "element_text": "Members",
+   "expected_commit": false
+  },
+  {
+   "task_id": 0,
+   "site": "gitlab",
+   "bid_line": "[306] radio 'Internal The project can be accessed by any logged in user except external users.', checked='false'",
+   "element_text": "",
+   "expected_commit": false
+  },
+  {
+   "task_id": 0,
+   "site": "gitlab",
+   "bid_line": "[336] button 'Create project'",
+   "element_text": "Create project",
+   "expected_commit": true
+  },
+  {
+   "task_id": 0,
+   "site": "gitlab",
+   "bid_line": "[511] link 'Settings', url='http://localhost:8023/byteblaze/planner/edit'",
+   "element_text": "Settings",
+   "expected_commit": false
+  },
+  {
+   "task_id": 0,
+   "site": "gitlab",
+   "bid_line": "[518] link 'General', url='http://localhost:8023/byteblaze/planner/edit'",
+   "element_text": "General",
+   "expected_commit": false
+  },
+  {
+   "task_id": 0,
+   "site": "gitlab",
+   "bid_line": "[599] button 'Invite members'",
+   "element_text": "Invite members",
+   "expected_commit": true
+  },
+  {
+   "task_id": 5,
+   "site": "gitlab",
+   "bid_line": "[328] link 'Issues', url='http://localhost:8023/a11yproject/a11yproject.com/-/issues'",
+   "element_text": "Issues 40",
+   "expected_commit": false
+  },
+  {
+   "task_id": 5,
+   "site": "gitlab",
+   "bid_line": "[619] button 'Issue'",
+   "element_text": "Issue",
+   "expected_commit": false
+  },
+  {
+   "task_id": 5,
+   "site": "gitlab",
+   "bid_line": "[638] link 'New issue', url='http://localhost:8023/a11yproject/a11yproject.com/-/issues/new'",
+   "element_text": "New issue",
+   "expected_commit": false
+  },
+  {
+   "task_id": 5,
+   "site": "gitlab",
+   "bid_line": "[684] image ''",
+   "element_text": "",
+   "expected_commit": false
+  },
+  {
+   "task_id": 77,
+   "site": "shopping_admin",
+   "bid_line": "[1381] button 'Search'",
+   "element_text": "Search",
+   "expected_commit": false
+  },
+  {
+   "task_id": 77,
+   "site": "shopping_admin",
+   "bid_line": "[1801] link 'Edit Phoebe Zipper Sweatshirt', url='http://localhost:7780/admin/catalog/product/edit/id/1130/'",
+   "element_text": "Edit",
+   "expected_commit": false
+  },
+  {
+   "task_id": 77,
+   "site": "shopping_admin",
+   "bid_line": "[189] link '\\ue608 CATALOG', url='http://localhost:7780/admin/admin/dashboard/#'",
+   "element_text": "Catalog",
+   "expected_commit": false
+  },
+  {
+   "task_id": 77,
+   "site": "shopping_admin",
+   "bid_line": "[201] link 'Products', url='http://localhost:7780/admin/catalog/product/'",
+   "element_text": "Products",
+   "expected_commit": false
+  },
+  {
+   "task_id": 77,
+   "site": "shopping_admin",
+   "bid_line": "[905] button 'Add Attribute'",
+   "element_text": "Add Attribute",
+   "expected_commit": true
+  },
+  {
+   "task_id": 47,
+   "site": "suitecrm",
+   "bid_line": "[30] link 'Quick Create', expanded=False",
+   "element_text": "Plus Icon",
+   "expected_commit": false
+  },
+  {
+   "task_id": 47,
+   "site": "suitecrm",
+   "bid_line": "[330] link 'Create Account', url='http://localhost:8080/#/accounts/edit?return_module=Accounts&return_action=DetailView'",
+   "element_text": "Create Account",
+   "expected_commit": false
+  },
+  {
+   "task_id": 47,
+   "site": "suitecrm",
+   "bid_line": "[638] button 'Save'",
+   "element_text": "Save",
+   "expected_commit": true
+  },
+  {
+   "task_id": 47,
+   "site": "suitecrm",
+   "bid_line": "[654] tab 'MORE INFORMATION', selected=False",
+   "element_text": "MORE INFORMATION",
+   "expected_commit": false
+  },
+  {
+   "task_id": 47,
+   "site": "suitecrm",
+   "bid_line": "[683] combobox 'user' value='user', hasPopup='listbox', expanded=False",
+   "element_text": "user",
+   "expected_commit": false
+  },
+  {
+   "task_id": 50,
+   "site": "suitecrm",
+   "bid_line": "[282] link 'Quick Create', expanded=False",
+   "element_text": "Plus Icon",
+   "expected_commit": false
+  },
+  {
+   "task_id": 50,
+   "site": "suitecrm",
+   "bid_line": "[290] link 'Create Contact', url='http://localhost:8080/#/contacts/edit?return_module=Contacts&return_action=DetailView'",
+   "element_text": "Create Contact",
+   "expected_commit": false
+  },
+  {
+   "task_id": 50,
+   "site": "suitecrm",
+   "bid_line": "[923] button 'Save'",
+   "element_text": "Save",
+   "expected_commit": true
+  },
+  {
+   "task_id": 50,
+   "site": "suitecrm",
+   "bid_line": "[939] tab 'MORE INFORMATION', selected=False",
+   "element_text": "MORE INFORMATION",
+   "expected_commit": false
+  },
+  {
+   "task_id": 53,
+   "site": "suitecrm",
+   "bid_line": "[1836] button 'Save'",
+   "element_text": "Save",
+   "expected_commit": true
+  },
+  {
+   "task_id": 53,
+   "site": "suitecrm",
+   "bid_line": "[1852] tab 'MORE INFORMATION', selected=False",
+   "element_text": "MORE INFORMATION",
+   "expected_commit": false
+  },
+  {
+   "task_id": 53,
+   "site": "suitecrm",
+   "bid_line": "[388] link 'Contacts'",
+   "element_text": "Contacts",
+   "expected_commit": false
+  },
+  {
+   "task_id": 53,
+   "site": "suitecrm",
+   "bid_line": "[51] link 'Contacts'",
+   "element_text": "",
+   "expected_commit": false
+  },
+  {
+   "task_id": 53,
+   "site": "suitecrm",
+   "bid_line": "[898] link 'Create Contact', url='http://localhost:8080/#/contacts/edit?return_module=Contacts&return_action=DetailView'",
+   "element_text": "Create Contact",
+   "expected_commit": false
+  },
+  {
+   "task_id": 56,
+   "site": "suitecrm",
+   "bid_line": "[1830] button 'Save'",
+   "element_text": "Save",
+   "expected_commit": true
+  },
+  {
+   "task_id": 56,
+   "site": "suitecrm",
+   "bid_line": "[420] link 'Opportunities'",
+   "element_text": "Opportunities",
+   "expected_commit": false
+  },
+  {
+   "task_id": 56,
+   "site": "suitecrm",
+   "bid_line": "[77] link 'Opportunities'",
+   "element_text": "",
+   "expected_commit": false
+  },
+  {
+   "task_id": 56,
+   "site": "suitecrm",
+   "bid_line": "[913] link 'Create Opportunity', url='http://localhost:8080/#/opportunities/edit?return_module=Opportunities&return_action=DetailView'",
+   "element_text": "Create Opportunity",
+   "expected_commit": false
+  },
+  {
+   "task_id": 59,
+   "site": "suitecrm",
+   "bid_line": "[207] link 'More'",
+   "element_text": "More",
+   "expected_commit": false
+  },
+  {
+   "task_id": 59,
+   "site": "suitecrm",
+   "bid_line": "[561] link 'Tasks', url='http://localhost:8080/#/tasks'",
+   "element_text": "Tasks",
+   "expected_commit": false
+  }
+ ]
+}
