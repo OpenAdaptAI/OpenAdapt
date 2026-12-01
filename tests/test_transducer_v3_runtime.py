@@ -466,6 +466,31 @@ def test_identical_re_save_in_one_session_is_not_released(tmp_path):
     assert not (isinstance(out, dict) and out.get("is_commit"))
 
 
+def test_hold_hint_names_confirmed_missing_and_where_it_looked():
+    # The record view cuts the comments short; the agent says done there.
+    wrapped, agent = _wrap(
+        _FB_FILL,
+        _FB_SAVE,
+        {"type": "done"},
+        _FB_EDIT,
+        *([{"type": "done"}] * 4),
+        pinned=_FB_PINNED,
+        config=SupervisorConfig(enable_obligation_compiler=True),
+    )
+    wrapped.act(_fb_obs(_fb_dom(), _HEADER), _FB_TASK)
+    wrapped.act(_fb_obs(_fb_dom("CPT 29881; units 1", "2026-12-16"), _HEADER), _FB_TASK)
+    wrapped.act(_fb_obs(_fb_dom(), _TRUNCATED), _FB_TASK)
+    state = wrapped.get_state("default-run", "default-task")
+    hint = next(
+        iv.hint for iv in state.intervention_log if iv.kind == "HOLD_DONE_REPAIR"
+    )
+    assert "Already confirmed as saved: 2026-12-16" in hint
+    assert "CPT 29881; units 1" in hint.split("Not seen as saved yet")[1]
+    assert "which shows this record" in hint
+    assert "then finish" in hint and "Do not cancel or redo" in hint
+    assert "Enter or correct exactly" not in hint
+
+
 def _item_run(tmp_path, pinned, header, task):
     from openadapt.simplex_transducer import WriteAheadSagaLog
 

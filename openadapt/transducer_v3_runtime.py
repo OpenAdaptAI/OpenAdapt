@@ -1314,6 +1314,49 @@ class TransducerV3Hooks:
                 w.confirmed = True
         self._reconcile_restored(state, ep, observation)
 
+    def _hold_hint(
+        self,
+        ep: V3EpisodeState,
+        missing: Sequence[CompiledFieldObligation],
+        back: Mapping[str, Any] | None,
+    ) -> str:
+        """Name what is confirmed, what is not, and where wrap looked.
+
+        Only when the caller pinned a record identity (field-bound read-back).
+        The hint never tells the agent to cancel or redo a form: a value that
+        is saved but not shown, or shown cut short, is read by reopening the
+        saved record.
+        """
+        pins = [str(v).strip() for v in self.owner.pinned.values() if str(v).strip()]
+        if not pins:
+            return ""
+        unmet = [ob for ob in missing if not self._met_by_saved_writes(ob, ep.writes)]
+        if not unmet:
+            return ""
+        saved = _norm_text((back or {}).get("readback_text") or "")
+        on_screen = bool(saved) and all(_norm_text(p) in saved for p in pins)
+        seen = sorted({w.value for w in ep.writes if w.confirmed and w.value.strip()})
+        where = (
+            "the current screen, which shows this record"
+            if on_screen
+            else "the current screen, which does not show this record's identity ("
+            + ", ".join(pins)
+            + ")"
+        )
+        lines = ["HOLD_DONE: not finished yet."]
+        if seen:
+            lines.append("Already confirmed as saved: " + "; ".join(seen)[:400] + ".")
+        lines.append(f"Not seen as saved yet (looked at {where}):")
+        lines += [f"- {o.label}: {o.expected_value}" for o in unmet]
+        lines.append(
+            "If one of these is saved but not shown, or shown cut short, open the saved "
+            "record where it is stored (for example its form) and read it there, "
+            "without changing or saving anything, then finish. If one is wrong or "
+            "missing, correct that field and save once. Do not cancel or redo a form "
+            "that is already correct."
+        )
+        return "\n".join(lines)
+
     def _met_by_saved_writes(
         self, ob: CompiledFieldObligation, writes: Sequence[SavedWrite]
     ) -> bool:
@@ -1491,7 +1534,8 @@ class TransducerV3Hooks:
                 if not diff.all_verified:
                     held = self._hold(
                         state, observation, task, history, budget,
-                        commit_idx + 10_000, "FIELD_OBLIGATIONS_MISSING", diff.reason,
+                        commit_idx + 10_000, "FIELD_OBLIGATIONS_MISSING",
+                        self._hold_hint(ep, diff.missing_obligations, back) or diff.reason,
                     )  # fmt: skip
                     if held is not None:
                         return held
