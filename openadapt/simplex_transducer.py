@@ -3826,7 +3826,7 @@ class SimplexTransducer:
             action = self._v3.egress_gate(state, action, observation, task, history)
 
             if self._is_commit_boundary(action):
-                dup = self._v3.duplicate_of(state, task)
+                dup = self._v3.duplicate_of(state, task, action)
                 if dup is not None:
                     ep = self._v3.ep(state)
                     if dup in ep.duplicate_warned:
