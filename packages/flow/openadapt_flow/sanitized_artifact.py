@@ -636,6 +636,9 @@ _SHAPES: dict[str, re.Pattern[str]] = {
         "section_id": r"[a-z]+-step_[0-9]+(?:[_.][0-9]+)*",
         # A code-defined enumeration value: state, tier, policy, kind.
         "enum": r"[A-Za-z][A-Za-z0-9_-]{0,63}",
+        # A number or a boolean. It matches no string: JSON numbers, booleans
+        # and nulls are kept as they are, and any string there is replaced.
+        "number": r"(?!)",
         # A principal that may leave the machine: a namespaced machine handle
         # (``ci:release``, ``agent:generic``, ``service:intake``), a key
         # fingerprint, a repair's policy or probe approver, or the keyed HMAC
@@ -1052,14 +1055,45 @@ def _declared_bundle_files() -> dict[str, _DeclaredFields]:
             "schema": "schema",
             "scale_landmarks.salt": "hex",
             "scale_landmarks.steps.*.*.*": "hex",
-            "steps.*.char_width": "enum",
-            "steps.*.lines": "enum",
-            "steps.*.text_height": "enum",
+            "steps.*.char_width": "number",
+            "steps.*.lines": "number",
+            "steps.*.text_height": "number",
             "steps.*.profile_sha256": "hex",
-            "steps.*.viewport.*": "enum",
+            "steps.*.viewport.*": "number",
         },
         keys={"scale_landmarks.steps": "step_id", "steps": "step_id"},
         schema=("schema", frozenset({"openadapt.layout-fingerprints/v1"})),
+    )
+    # The constellation grounder's per-step text neighbourhoods
+    # (runtime/constellation_grounder.py, TargetConstellation and
+    # ConstellationToken). The text the app showed is content. Every other
+    # field is a number or a boolean, declared so its name isn't scrubbed as
+    # text (NER reads ``dx_norm`` as an organization), and so a string placed
+    # there is replaced.
+    constellations = _DeclaredFields(
+        {
+            "schema": "schema",
+            "steps.*.intent": "step_id",
+            "steps.*.label": _CONTENT,
+            "steps.*.row_constant_tokens.*": _CONTENT,
+            "steps.*.tokens.*.text": _CONTENT,
+            "steps.*.tokens.*.norm_text": _CONTENT,
+            "steps.*.tokens.*.dx_norm": "number",
+            "steps.*.tokens.*.dy_norm": "number",
+            "steps.*.tokens.*.weight": "number",
+            "steps.*.tokens.*.is_immediate_label": "number",
+            "steps.*.median_token_height": "number",
+            "steps.*.target_w_norm": "number",
+            "steps.*.target_h_norm": "number",
+            "steps.*.target_is_blank": "number",
+            "steps.*.target_edge_density": "number",
+            "steps.*.target_ink_density": "number",
+            "steps.*.target_luma_std": "number",
+            "steps.*.target_frame_contrast": "number",
+            "steps.*.row_band_mode": "number",
+        },
+        keys={"steps": "step_id"},
+        schema=("schema", frozenset({"openadapt.constellations/v1"})),
     )
     draft = _DeclaredFields({"note": _CONTENT, "state": "enum"})
     return {
@@ -1068,6 +1102,7 @@ def _declared_bundle_files() -> dict[str, _DeclaredFields]:
         "readback/verify.yaml": readback,
         "sections.json": sections,
         "templates/layout_fingerprint.json": layout,
+        "templates/constellations.json": constellations,
         "jit_draft.json": draft,
     }
 
@@ -1118,6 +1153,16 @@ def _scrub_json_value(
     """
 
     if fields is not None and fields.invalid_reference_record(path, value):
+        from openadapt_flow.report_redaction import REDACTED
+
+        return REDACTED, []
+    if (
+        fields is not None
+        and isinstance(value, (dict, list))
+        and fields.shape_at(path) == "number"
+    ):
+        # A number field never holds a list or an object: nothing under it
+        # has a shape, so it would be left to the scrubber.
         from openadapt_flow.report_redaction import REDACTED
 
         return REDACTED, []
@@ -1194,6 +1239,13 @@ def _scrub_json_value(
         # A rejected reference is not safe merely because the PHI provider
         # did not recognize its token. Never preserve an invalid or opaque
         # auth identifier, including credentials shaped like valid names.
+        from openadapt_flow.report_redaction import REDACTED
+
+        scrubbed = REDACTED
+    elif shape == "number":
+        # A number or boolean field never holds text, so a string placed there
+        # is replaced whether or not the scrubber recognizes it ("Alvarez"
+        # and a record number both read as plain text to it).
         from openadapt_flow.report_redaction import REDACTED
 
         scrubbed = REDACTED

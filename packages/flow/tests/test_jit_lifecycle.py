@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -954,3 +955,196 @@ def test_cli_review_names_the_idempotency_key(tmp_path: Path, capsys) -> None:
         == 0
     )
     assert jit.status()["idempotency_keys"][0]["param"] == "claim_no"
+
+
+def test_confirming_parameters_recompiles_the_draft_in_plaintext(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under the default at-rest mode (no opt-out), confirming a parameter
+    recompiles the plaintext draft in plaintext, as the capture compiled it.
+    Sealing into the plaintext bundle refused, so every wrap with an input
+    ended RECONCILIATION_REQUIRED at the person's "ok"."""
+
+    from openadapt_flow import at_rest
+    from openadapt_flow.compiler import param_confirm
+
+    jit = _jit(tmp_path, task=TaskSignature("t.p", "Add {note}", {"note": str}))
+    monkeypatch.delenv(at_rest.OPT_OUT_ENV, raising=False)
+    monkeypatch.delenv(at_rest.ENCRYPT_ENV, raising=False)
+    monkeypatch.delenv(at_rest.MODE_ENV, raising=False)
+    assert at_rest.seal_new("a compiled bundle", jit.program_dir / "bundle")
+    sealed: list[bool] = []
+    monkeypatch.setattr(
+        param_confirm,
+        "decisions_from_accept_list",
+        lambda proposals, accept: [SimpleNamespace(step_id="step_000", name="note")],
+    )
+
+    def recompile(recording: Any, bundle: Path, **_kw: Any) -> None:
+        sealed.append(at_rest.seal_new("a compiled bundle", bundle))
+
+    monkeypatch.setattr(param_confirm, "apply_decisions", recompile)
+    # The stub doesn't add the parameter, so the step after it refuses; what
+    # matters is how the recompile was asked to write.
+    with pytest.raises(AdmissionError, match="parameters"):
+        jit.confirm_params(principal_id=REVIEWER, accept_params=["note"], confirm="ok")
+    assert sealed == [False]
+    # The plaintext choice lasted for the recompile only and changed no
+    # environment variable.
+    assert at_rest.seal_new("a compiled bundle", jit.program_dir / "bundle")
+    assert at_rest.OPT_OUT_ENV not in os.environ
+    assert at_rest.ENCRYPT_ENV not in os.environ
+
+
+def test_a_plaintext_draft_block_stays_on_its_own_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another thread (a concurrent tool call in a long-lived server) keeps
+    sealing while one thread recompiles a draft in plaintext."""
+
+    import threading
+
+    from openadapt_flow import at_rest
+
+    for name in (at_rest.OPT_OUT_ENV, at_rest.ENCRYPT_ENV, at_rest.MODE_ENV):
+        monkeypatch.delenv(name, raising=False)
+    inside = threading.Event()
+    done = threading.Event()
+    seen: list[bool] = []
+
+    def other() -> None:
+        inside.wait(5)
+        seen.append(at_rest.seal_new("a compiled bundle", tmp_path / "other"))
+        done.set()
+
+    worker = threading.Thread(target=other)
+    worker.start()
+    with at_rest.plaintext_draft("a JIT draft"):
+        assert not at_rest.seal_new("a compiled bundle", tmp_path / "draft")
+        inside.set()
+        done.wait(5)
+    worker.join(5)
+    assert seen == [True]
+
+
+def _bare_recordings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, count: int
+) -> list[Any]:
+    """Recordings whose capture does nothing, to watch only the at-rest choice."""
+
+    import importlib
+
+    from openadapt_flow import at_rest
+
+    compile_agent_module = importlib.import_module("openadapt_flow.jit.compile_agent")
+    Recording = compile_agent_module.Recording
+    for name in (at_rest.OPT_OUT_ENV, at_rest.ENCRYPT_ENV, at_rest.MODE_ENV):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(Recording, "_enter_capture", lambda self: self)
+    monkeypatch.setattr(Recording, "_exit_capture", lambda self, *exc: False)
+    return [
+        Recording(
+            SimpleNamespace(
+                withhold_credentials=False, program_dir=tmp_path / f"program{i}"
+            ),
+            {},
+            {},
+            "test",
+        )
+        for i in range(count)
+    ]
+
+
+def test_a_capture_writes_plaintext_without_touching_the_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The capture's plaintext choice is not an environment variable: a child
+    process it starts and every later write keep the default."""
+
+    import threading
+
+    from openadapt_flow import at_rest
+
+    (rec,) = _bare_recordings(tmp_path, monkeypatch, 1)
+    before = dict(os.environ)
+    inside = threading.Event()
+    done = threading.Event()
+    seen: list[bool] = []
+
+    def other() -> None:
+        inside.wait(5)
+        seen.append(at_rest.seal_new("a compiled bundle", tmp_path / "other"))
+        done.set()
+
+    worker = threading.Thread(target=other)
+    worker.start()
+    with rec:
+        assert dict(os.environ) == before
+        assert not at_rest.seal_new("a compiled bundle", tmp_path / "draft")
+        inside.set()
+        done.wait(5)
+    worker.join(5)
+    # Another thread kept sealing while the capture was open.
+    assert seen == [True]
+    assert dict(os.environ) == before
+    assert at_rest.seal_new("a compiled bundle", tmp_path / "after")
+
+
+def test_overlapping_captures_leave_plaintext_off_whatever_order_they_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two captures in one process, the first ending first: with the process
+    wide opt-out, the second restored the first's setting and left plaintext
+    on for the rest of the process."""
+
+    import threading
+
+    from openadapt_flow import at_rest
+
+    first, second = _bare_recordings(tmp_path, monkeypatch, 2)
+    started = threading.Event()
+    first_ended = threading.Event()
+    errors: list[BaseException] = []
+
+    def run_second() -> None:
+        try:
+            with second:
+                started.set()
+                first_ended.wait(5)
+                assert not at_rest.seal_new("a compiled bundle", tmp_path / "s")
+        except BaseException as exc:  # noqa: BLE001 - reported below
+            errors.append(exc)
+
+    worker = threading.Thread(target=run_second)
+    with first:
+        worker.start()
+        started.wait(5)
+    first_ended.set()
+    assert at_rest.seal_new("a compiled bundle", tmp_path / "between")
+    worker.join(5)
+    assert errors == []
+    assert at_rest.seal_new("a compiled bundle", tmp_path / "after")
+    assert at_rest.OPT_OUT_ENV not in os.environ
+    assert at_rest.ENCRYPT_ENV not in os.environ
+
+
+def test_strict_mode_refuses_the_draft_recompile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openadapt_flow import at_rest
+    from openadapt_flow.compiler import param_confirm
+
+    jit = _jit(tmp_path, task=TaskSignature("t.p", "Add {note}", {"note": str}))
+    monkeypatch.setenv(at_rest.MODE_ENV, "strict")
+    monkeypatch.setattr(
+        param_confirm,
+        "decisions_from_accept_list",
+        lambda proposals, accept: [SimpleNamespace(step_id="step_000", name="note")],
+    )
+    called: list[bool] = []
+    monkeypatch.setattr(
+        param_confirm, "apply_decisions", lambda *a, **k: called.append(True)
+    )
+    with pytest.raises(at_rest.AtRestRefused):
+        jit.confirm_params(principal_id=REVIEWER, accept_params=["note"], confirm="ok")
+    assert called == []

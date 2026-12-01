@@ -5,9 +5,11 @@ import hashlib
 import io
 import json
 import re
+import types
+import typing
 import zipfile
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import httpx
 import jsonschema
@@ -1503,6 +1505,41 @@ def _wrap_files(
         ),
         encoding="utf-8",
     )
+    (bundle / "templates" / "constellations.json").write_text(
+        json.dumps(
+            {
+                "schema": "openadapt.constellations/v1",
+                "steps": {
+                    "step_002": {
+                        "intent": "step_002",
+                        "label": "Save",
+                        "median_token_height": 20.0,
+                        "row_band_mode": False,
+                        "row_constant_tokens": ["notes"],
+                        "target_edge_density": None,
+                        "target_frame_contrast": None,
+                        "target_h_norm": 2.7,
+                        "target_ink_density": 0.12,
+                        "target_is_blank": False,
+                        "target_luma_std": None,
+                        "target_w_norm": 8.0,
+                        "tokens": [
+                            {
+                                "dx_norm": -1.5,
+                                "dy_norm": 0.0,
+                                "is_immediate_label": True,
+                                "norm_text": title.lower(),
+                                "text": title,
+                                "weight": 1.0,
+                            }
+                        ],
+                    }
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
     match = {"list": {"literal": literal}, "note": {"param": "note"}}
     import yaml
 
@@ -1634,6 +1671,13 @@ def test_wrap_program_content_fields_are_still_scrubbed(tmp_path):
     sections = json.loads((destination / "sections.json").read_text())
     assert sections["sections"][0]["title"] == "<PERSON>"
     assert sections["context"]["step_002"]["container"] == "<PERSON>"
+    constellations = json.loads(
+        (destination / "templates" / "constellations.json").read_text()
+    )
+    token = constellations["steps"]["step_002"]["tokens"][0]
+    assert token["text"] == "<PERSON>"
+    assert constellations["schema"] == "openadapt.constellations/v1"
+    assert token["dx_norm"] == -1.5
     # Structure around the scrubbed content is untouched.
     assert sections["schema"] == "openadapt.flow.sections/v1"
     assert sections["sections"][0]["steps"] == ["step_000"]
@@ -1761,6 +1805,10 @@ def test_a_wrap_file_with_another_schema_falls_back_to_general_scrubbing(tmp_pat
 
 def test_declared_wrap_file_names_and_schemas_match_their_owners():
     from openadapt_flow.jit import lifecycle
+    from openadapt_flow.runtime.constellation_grounder import (
+        CONSTELLATION_ASSET,
+        CONSTELLATION_SCHEMA,
+    )
     from openadapt_flow.runtime.layout_drift import (
         FINGERPRINT_ASSET,
         FINGERPRINT_SCHEMA,
@@ -1777,6 +1825,7 @@ def test_declared_wrap_file_names_and_schemas_match_their_owners():
         publish.READBACK_PATH: VERIFY_CONFIG_SCHEMA,
         "sections.json": ProgramSections.model_fields["schema_"].default,
         FINGERPRINT_ASSET: FINGERPRINT_SCHEMA,
+        CONSTELLATION_ASSET: CONSTELLATION_SCHEMA,
         lifecycle.DRAFT_MARKER: None,
     }
     assert set(declared) == set(expected)
@@ -2385,3 +2434,138 @@ def test_auth_reference_document_keeps_unambiguous_alias_bytes():
         known_paths=set(),
     )
     assert result is not None and result[0] == raw
+
+
+class FieldNameNerScrubber(PresidioLikeScrubber):
+    """Real NER tags generated field names as entities (``dx_norm`` as an
+    organization); a declared file must not let that change it."""
+
+    def scrub_text(self, text: str, is_separated: bool = False) -> str:
+        for name in ("dx_norm", "dy_norm", "median_token_height", "target_w_norm"):
+            text = text.replace(name, "<ORGANIZATION>")
+        return super().scrub_text(text, is_separated)
+
+
+def test_constellation_field_names_survive_ner_false_positives(tmp_path):
+    from openadapt_flow.runtime.constellation_grounder import (
+        ConstellationToken,
+        TargetConstellation,
+    )
+
+    privacy.set_text_scrubber(FieldNameNerScrubber())
+    bundle, keys = tmp_path / "bundle", tmp_path / "keys"
+    _wrap_files(bundle, keys=keys)
+    source = _tree(bundle)
+    # Every field the writer's models carry is in the fixture, so a field
+    # added to them later shows up here.
+    written = json.loads(source["templates/constellations.json"])["steps"]["step_002"]
+    assert set(written) == set(TargetConstellation.model_fields)
+    assert set(written["tokens"][0]) == set(ConstellationToken.model_fields)
+
+    manifest = sanitize_artifact(bundle, tmp_path / "sanitized", kind="bundle")
+
+    assert manifest["execution_semantics"] == "preserved"
+    assert _tree(tmp_path / "sanitized") == source
+
+
+def _declared_shapes(rel: str) -> dict[tuple[str, ...], str]:
+    from openadapt_flow.sanitized_artifact import _declared_bundle_files
+
+    return dict(_declared_bundle_files()[rel].fields)
+
+
+def _scalar_type(annotation: Any) -> Any:
+    """``Optional[float]`` -> ``float``; anything else unchanged."""
+    args = [a for a in typing.get_args(annotation) if a is not type(None)]
+    if (
+        typing.get_origin(annotation) in (typing.Union, types.UnionType)
+        and len(args) == 1
+    ):
+        return args[0]
+    return annotation
+
+
+def test_every_constellation_model_field_is_declared_with_its_shape():
+    from openadapt_flow.runtime.constellation_grounder import (
+        ConstellationToken,
+        TargetConstellation,
+    )
+
+    shapes = _declared_shapes("templates/constellations.json")
+    for model, prefix in (
+        (TargetConstellation, ("steps", "*")),
+        (ConstellationToken, ("steps", "*", "tokens", "*")),
+    ):
+        for name, info in model.model_fields.items():
+            kind = _scalar_type(info.annotation)
+            if model is TargetConstellation and name == "tokens":
+                continue  # declared field by field through ConstellationToken
+            if typing.get_origin(kind) is list:
+                assert (*prefix, name, "*") in shapes, name
+                assert shapes[(*prefix, name, "*")] != "number", name
+                continue
+            assert (*prefix, name) in shapes, f"{model.__name__}.{name} is undeclared"
+            if kind in (float, int, bool):
+                assert shapes[(*prefix, name)] == "number", name
+            else:
+                assert shapes[(*prefix, name)] != "number", name
+
+
+def test_every_layout_fingerprint_number_is_declared_as_a_number():
+    import dataclasses
+
+    from openadapt_flow.runtime.layout_drift import LayoutFingerprint
+
+    shapes = _declared_shapes("templates/layout_fingerprint.json")
+    hints = typing.get_type_hints(LayoutFingerprint)
+    for field in dataclasses.fields(LayoutFingerprint):
+        kind = _scalar_type(hints[field.name])
+        if kind in (float, int, bool):
+            assert shapes[("steps", "*", field.name)] == "number", field.name
+    assert shapes[("steps", "*", "viewport", "*")] == "number"
+
+
+def test_a_string_in_a_number_field_is_replaced_even_if_unrecognized(tmp_path):
+    from openadapt_flow.report_redaction import REDACTED
+
+    # The scrubber recognizes neither value: only the declared shape stops them.
+    privacy.set_text_scrubber(PresidioLikeScrubber())
+    bundle, keys = tmp_path / "bundle", tmp_path / "keys"
+    _wrap_files(bundle, keys=keys)
+    path = bundle / "templates" / "constellations.json"
+    constellations = json.loads(path.read_text())
+    step = constellations["steps"]["step_002"]
+    step["tokens"][0]["dx_norm"] = "Alvarez"
+    step["target_is_blank"] = "MRN 4471"
+    # Nothing under a list or object has a shape of its own.
+    step["tokens"][0]["weight"] = ["Alvarez"]
+    step["target_w_norm"] = {"Alvarez": "MRN 4471"}
+    path.write_text(json.dumps(constellations), encoding="utf-8")
+    layout_path = bundle / "templates" / "layout_fingerprint.json"
+    layout = json.loads(layout_path.read_text())
+    layout["steps"]["step_002"]["lines"] = "Alvarez"
+    layout["steps"]["step_002"]["viewport"] = [1280, "MRN 4471"]
+    layout_path.write_text(json.dumps(layout), encoding="utf-8")
+
+    destination = tmp_path / "sanitized"
+    sanitize_artifact(bundle, destination, kind="bundle")
+
+    for rel, data in _tree(destination).items():
+        assert b"Alvarez" not in data, rel
+        assert b"MRN 4471" not in data, rel
+    out = json.loads((destination / "templates" / "constellations.json").read_text())
+    step = out["steps"]["step_002"]
+    assert step["tokens"][0]["dx_norm"] == REDACTED
+    assert step["target_is_blank"] == REDACTED
+    assert step["tokens"][0]["weight"] == REDACTED
+    assert step["target_w_norm"] == REDACTED
+    # Numbers and booleans beside them are kept as they were.
+    assert step["tokens"][0]["dy_norm"] == 0.0
+    assert step["row_band_mode"] is False
+    assert step["target_edge_density"] is None
+    out_layout = json.loads(
+        (destination / "templates" / "layout_fingerprint.json").read_text()
+    )
+    assert out_layout["steps"]["step_002"]["lines"] == REDACTED
+    assert out_layout["steps"]["step_002"]["viewport"] == [1280, REDACTED]
+    assert out_layout["steps"]["step_002"]["char_width"] == 8.4
