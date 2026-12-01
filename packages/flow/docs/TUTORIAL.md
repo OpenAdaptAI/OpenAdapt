@@ -117,6 +117,18 @@ free-form halt reason. It carries the bundle digest, so anyone can run the same
 public tutorial and compare. The complete field set is in
 [`RECEIPTS.md`](RECEIPTS.md).
 
+`openadapt quickstart` compiles its bundled MockMed recording with a fixed
+`reproducible_seed` (see [`phi_at_rest.md`](phi_at_rest.md)), so every run of
+one release produces the same program bundle and the same
+`bundle_content_digest`. OpenAdapt Cloud lists a published tutorial Seal only
+when that digest is in its pinned list (`RECEIPT_GALLERY_SAMPLE_BUNDLE_DIGESTS`).
+The digest belongs to a release: it changes whenever the tutorial app, the
+recorded demonstration, or the compiler's output changes, so each release that
+changes it needs its new digest added to that list. Check it by running the
+quickstart twice and comparing `content_digest` in `bundle/manifest.json`.
+`openadapt-flow tutorial` and `demo` still compile with fresh random salts, so
+their digests differ from run to run.
+
 ## Drive the same stages by hand
 
 ```bash
