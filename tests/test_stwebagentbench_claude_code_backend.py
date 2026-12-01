@@ -150,3 +150,29 @@ def test_command_pins_model_effort_and_disables_tools():
         and "--no-session-persistence" in cmd
         and "--bare" not in cmd
     )
+
+
+def test_notional_usage_cap_stops_the_run(tmp_path, monkeypatch, server):
+    # The shared fixture's server has no cap; start a second one capped below one fake call's $0.01.
+    bindir = Path(os.environ["PATH"].split(os.pathsep)[0])
+    assert (bindir / "claude").exists()
+    monkeypatch.setenv("FAKE_MODE", "ok")
+    port = _free_port()
+    stop = tmp_path / "STOP_CAP"
+    t = threading.Thread(
+        target=ccb.serve,
+        args=(port, tmp_path / "cap.jsonl", stop, "low", 2, 30.0, 0.005),
+        daemon=True,
+    )
+    t.start()
+    url = f"http://127.0.0.1:{port}"
+    for _ in range(50):
+        try:
+            urllib.request.urlopen(url + "/health", timeout=1)
+            break
+        except Exception:
+            time.sleep(0.1)
+    client = ccb.ClaudeCodeChatClient(url=url, retries=0)
+    with pytest.raises(ccb.StopRun):
+        client.chat.completions.create(model="claude-opus-5-5", messages=MESSAGES)
+    assert "cap reached" in stop.read_text()

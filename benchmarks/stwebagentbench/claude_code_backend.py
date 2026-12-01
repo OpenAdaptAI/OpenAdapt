@@ -161,9 +161,11 @@ def serve(
     effort: str,
     max_parallel: int,
     timeout_s: float,
+    max_notional_usd: float = 0.0,
 ) -> None:
     sem = threading.Semaphore(max_parallel)
     log_lock = threading.Lock()
+    spent = {"notional_usd": 0.0}
     cwd = tempfile.mkdtemp(
         prefix="stweb-claude-code-"
     )  # empty: no CLAUDE.md, no project settings
@@ -198,6 +200,15 @@ def serve(
             limit = bool(
                 out.get("is_error") and _LIMIT_RE.search(str(out.get("error", "")))
             )
+            with log_lock:
+                spent["notional_usd"] += float(out.get("notional_cost_usd") or 0.0)
+                out["cumulative_notional_usd"] = round(spent["notional_usd"], 4)
+            if max_notional_usd and spent["notional_usd"] > max_notional_usd:
+                # Usage cap set by the operator: stop the run like a subscription limit.
+                out["error"] = (
+                    f"notional usage cap reached: ${spent['notional_usd']:.2f} > ${max_notional_usd:.2f}"
+                )
+                limit = True
             if limit:
                 stop_file.write_text(
                     json.dumps(
@@ -302,8 +313,22 @@ def main() -> None:
     s.add_argument("--effort", default=os.environ.get("STWEB_CLAUDE_EFFORT", "low"))
     s.add_argument("--max-parallel", type=int, default=9)
     s.add_argument("--timeout", type=float, default=240.0)
+    s.add_argument(
+        "--max-notional-usd",
+        type=float,
+        default=0.0,
+        help="stop the run past this total; 0 = no cap",
+    )
     a = ap.parse_args()
-    serve(a.port, a.log, a.stop_file, a.effort, a.max_parallel, a.timeout)
+    serve(
+        a.port,
+        a.log,
+        a.stop_file,
+        a.effort,
+        a.max_parallel,
+        a.timeout,
+        a.max_notional_usd,
+    )
 
 
 if __name__ == "__main__":

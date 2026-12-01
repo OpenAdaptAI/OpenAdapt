@@ -16,6 +16,7 @@
 #   OPENAI_ENV_FILE   file holding the model API key (default: .env at the repo root)
 #   STWEB_PROVIDER    openai (default, gpt-5.4), anthropic (Claude API, needs ANTHROPIC_API_KEY),
 #                     or claude_code (Claude through the operator's signed-in `claude -p`; no API key)
+#   STWEB_MAX_NOTIONAL_USD  claude_code only: stop the run once the CLI-reported usage passes this
 #   STWEB_MODEL       model ID (default: gpt-5.4, or claude-opus-5-5 for anthropic)
 set -euo pipefail
 
@@ -139,7 +140,8 @@ fi
 
 if [ "$PROVIDER" = "claude_code" ]; then
   python3 "$(dirname "$0")/claude_code_backend.py" serve --port "$CC_PORT" \
-    --log "$OUT_DIR/claude_code_calls.jsonl" --stop-file "$OUT_DIR/STOP" > "$OUT_DIR/claude_code_server.log" 2>&1 &
+    --log "$OUT_DIR/claude_code_calls.jsonl" --stop-file "$OUT_DIR/STOP" \
+    --max-notional-usd "${STWEB_MAX_NOTIONAL_USD:-0}" > "$OUT_DIR/claude_code_server.log" 2>&1 &
   BG_PIDS+=("$!")
   sleep 2
   curl -fs -o /dev/null --max-time 5 "http://127.0.0.1:${CC_PORT}/health" \
