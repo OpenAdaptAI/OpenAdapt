@@ -378,3 +378,89 @@ def test_value_typed_after_the_save_does_not_confirm_it():
     reopened = _fb_dom("CPT 29881; units 1", "2026-12-16", reopened=True)
     receipt = _fb_run(reopened, _HEADER, retype)
     assert receipt is None or receipt.outcome != ReceiptOutcome.VERIFIED
+
+
+# -- crash resume: confirm pre-crash saves from the WAL, refuse a duplicate -------
+
+
+def _crash_wrap(tmp_path, *actions):
+    from openadapt.simplex_transducer import WriteAheadSagaLog
+
+    agent = Mock()
+    agent.act.side_effect = list(actions) + [{"type": "done"}] * 6
+    wrapped = SimplexTransducer(
+        agent,
+        wal=WriteAheadSagaLog(tmp_path / "wal.jsonl"),
+        pinned=_FB_PINNED,
+        config=SupervisorConfig(enable_obligation_compiler=True),
+    )
+    return wrapped, agent
+
+
+def _first_session(tmp_path):
+    wrapped, _ = _crash_wrap(tmp_path, _FB_FILL, _FB_SAVE)
+    wrapped.act(_fb_obs(_fb_dom(), _HEADER), _FB_TASK)
+    wrapped.act(_fb_obs(_fb_dom("CPT 29881; units 1", "2026-12-16"), _HEADER), _FB_TASK)
+    # the process dies here, after the save was sent
+
+
+def test_commit_persists_the_values_it_saved(tmp_path):
+    import json as _json
+
+    _first_session(tmp_path)
+    rows = [
+        _json.loads(x) for x in (tmp_path / "wal.jsonl").read_text().splitlines() if x
+    ]
+    writes = [
+        fw
+        for r in rows
+        for fw in (r.get("action_summary") or {}).get("field_writes") or []
+    ]
+    assert {fw["value"] for fw in writes if fw["in_form"]} == {
+        "CPT 29881; units 1",
+        "2026-12-16",
+    }
+
+
+def test_restart_confirms_the_pre_crash_save_on_screen(tmp_path):
+    _first_session(tmp_path)
+    wrapped, agent = _crash_wrap(tmp_path, _FB_EDIT)
+    reopened = _fb_dom("CPT 29881; units 1", "2026-12-16", reopened=True)
+    wrapped.act(_fb_obs(reopened, _HEADER), _FB_TASK)
+    state = wrapped.get_state("default-run", "default-task")
+    hints = [str(iv) for iv in state.intervention_log]
+    assert any("COMMIT_ALREADY_SAVED" in h for h in hints)
+    from openadapt.simplex_transducer import SagaState
+
+    assert any(
+        c.state is SagaState.VERIFIED
+        for c in wrapped.wal.commits_for("default-run", "default-task")
+    )
+
+
+def test_restart_refuses_to_save_the_same_values_again(tmp_path):
+    _first_session(tmp_path)
+    # the fresh session repeats the whole item without checking first
+    wrapped, agent = _crash_wrap(tmp_path, _FB_FILL, _FB_SAVE, _FB_SAVE, _FB_SAVE)
+    wrapped.act(_fb_obs(_fb_dom(), _HEADER), _FB_TASK)
+    filled = _fb_dom("CPT 29881; units 1", "2026-12-16")
+    first = wrapped.act(_fb_obs(filled, _HEADER), _FB_TASK)
+    state = wrapped.get_state("default-run", "default-task")
+    assert any("DUPLICATE_SAVE" in str(iv) for iv in state.intervention_log)
+    assert not (isinstance(first, dict) and first.get("is_commit"))
+    second = wrapped.act(_fb_obs(filled, _HEADER), _FB_TASK)
+    assert getattr(second, "is_abstained", False)
+    assert second.raw_action["trap_code"] == "DUPLICATE_SAVE"
+
+
+def test_identical_re_save_in_one_session_is_not_released(tmp_path):
+    # In one process the in-memory form latch already stops this; the WAL-based
+    # duplicate check is what covers it after a restart.
+    wrapped, _ = _crash_wrap(tmp_path, _FB_FILL, _FB_SAVE, _FB_FILL, _FB_SAVE, _FB_SAVE)
+    filled = _fb_dom("CPT 29881; units 1", "2026-12-16")
+    for dom in (_fb_dom(), filled, _fb_dom(), filled):
+        out = wrapped.act(_fb_obs(dom, _HEADER), _FB_TASK)
+    state = wrapped.get_state("default-run", "default-task")
+    hints = " ".join(str(iv) for iv in state.intervention_log)
+    assert "DUPLICATE_SAVE" in hints or "FORM_COMMIT_LATCHED" in hints
+    assert not (isinstance(out, dict) and out.get("is_commit"))
