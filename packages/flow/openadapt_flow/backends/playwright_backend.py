@@ -1153,7 +1153,7 @@ _POST_SAVE_VIEW_JS = r"""
   // region (below ``root``).
   const seen = (n, root) => {
     const el = n.parentElement;
-    if (!el || !norm(n.textContent)) return false;
+    if (!el) return false;
     if (inside(el, root, (p) => SKIP.has(p.tagName) || p.isContentEditable || isStatus(p))) return false;
     if (!shown(el)) return false;
     const range = document.createRange();
@@ -1167,7 +1167,7 @@ _POST_SAVE_VIEW_JS = r"""
   };
   const isBlock = (e) => {
     const d = getComputedStyle(e).display;
-    return d !== 'inline' && d !== 'contents';
+    return d !== 'inline' && d !== 'contents' && d !== 'none';
   };
   // The lines of ``root``'s visible text, as rendered: whitespace collapses
   // unless the element keeps it, and a <br> or a block starts a new line.
@@ -1187,6 +1187,11 @@ _POST_SAVE_VIEW_JS = r"""
         if (n.tagName === 'BR' || isBlock(n)) out.push('');
         continue;
       }
+      if (!norm(n.textContent)) {
+        // Whitespace between inline elements is a space a person sees.
+        if (n.parentElement && shown(n.parentElement)) out[out.length - 1] += ' ';
+        continue;
+      }
       if (!seen(n, root)) continue;
       const ws = getComputedStyle(n.parentElement).whiteSpace || '';
       const text = ws.startsWith('pre') || ws === 'break-spaces' ? n.textContent : n.textContent.replace(/\s+/g, ' ');
@@ -1200,7 +1205,7 @@ _POST_SAVE_VIEW_JS = r"""
   for (const text of linesOf(body, (e) => e.tagName === 'TABLE' || e.tagName === 'DL' || isStatus(e))) {
     records.push({ kind: 'line', text });
   }
-  const cellText = (c) => linesOf(c).join(' ');
+  const cellText = (c) => (isStatus(c) ? '' : linesOf(c).join(' '));
   for (const table of body.querySelectorAll('table')) {
     if (!shown(table) || inside(table, null, isStatus)) continue;
     const rows = [...table.rows];
@@ -1208,6 +1213,14 @@ _POST_SAVE_VIEW_JS = r"""
     if (rows.some((row) => [...row.cells].some((c) => (c.rowSpan || 1) > 1))) continue;
     const head = table.tHead && table.tHead.rows[0] ? table.tHead.rows[0] : rows[0];
     if (!head) continue;
+    if (rows.length === 1) {
+      // A table with one row has no header to pair with: its cells are lines.
+      for (const c of head.cells) {
+        const text = cellText(c);
+        if (text) records.push({ kind: 'line', text });
+      }
+      continue;
+    }
     const heads = [];
     for (const c of head.cells) {
       for (let k = 0; k < (c.colSpan || 1); k++) heads.push(cellText(c));
@@ -1243,8 +1256,10 @@ _POST_SAVE_VIEW_JS = r"""
   // A control's key: its id, name or label when it has one (stable when
   // other controls appear), else its element path.
   const keyOf = (e) => {
-    const named = e.id || e.getAttribute('name') || e.getAttribute('aria-label');
-    if (named) return e.tagName + '|' + named;
+    const form = e.form ? [...document.forms].indexOf(e.form) : -1;
+    if (e.id) return e.tagName + '#' + e.id;
+    const named = e.getAttribute('name') || e.getAttribute('aria-label');
+    if (named) return e.tagName + '|' + form + '|' + named;
     const parts = [];
     for (let p = e; p && p !== body; p = p.parentElement) {
       const sib = p.parentElement ? [...p.parentElement.children].filter((c) => c.tagName === p.tagName) : [p];

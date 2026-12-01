@@ -600,7 +600,8 @@ def mark_labelled_field(
             for line in lines or []
             if bound.search(_norm_text(str(getattr(line, "text", ""))))
             # The label once on the line: two values under one label is no read.
-            and len(label_at.findall(_norm_text(str(getattr(line, "text", ""))))) == 1
+            # Counted on the raw line, before tabs collapse.
+            and len(label_at.findall(str(getattr(line, "text", "")).lower())) == 1
         ]
         if len(hits) != 1:
             continue

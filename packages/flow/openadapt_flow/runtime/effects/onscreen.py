@@ -952,7 +952,12 @@ class OnScreenReadbackVerifier(VerifierAdapterBase):
         kind = str(getattr(field, "value_kind", "text") or "text")
         seen = evaluate_field(expected, text, label=label, kind=kind)  # type: ignore[arg-type]
         bound = list(getattr(seen, "bound_values", ()) or ())
-        if seen.basis == "label" and kind == "date" and len(bound) == 1:
+        if (
+            seen.basis == "label"
+            and kind == "date"
+            and len(bound) == 1
+            and seen.verdict in (Seen.MATCH, Seen.MISMATCH)
+        ):
             # A date compares with the field's declared day/month order.
             comparison = compare_value(
                 bound[0],

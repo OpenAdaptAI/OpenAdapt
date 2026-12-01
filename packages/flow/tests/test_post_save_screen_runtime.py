@@ -368,3 +368,41 @@ def test_a_check_on_a_stronger_save_is_ignored() -> None:
     }
     scope = _evidence_scope(report, "VERIFIED", lines)
     assert (scope["word"], scope["basis"]) == ("VERIFIED", "post_save_screen")
+
+
+def test_a_short_saved_value_does_not_hide_a_failure_message() -> None:
+    intended = [("Note", "A")]
+    after = _view(records=[_line("Note: A")], status=["Save failed"])
+    assert observe(_view(records=[_line("Note")]), after, intended).error_shown
+
+
+def test_a_value_shared_with_an_older_record_still_reads_in_the_new_one() -> None:
+    intended = [("Type", "Triage"), ("Note", "green")]
+    before = _view(records=[_line("Type: Triage | Note: red")])
+    after = _view(
+        records=[_line("Type: Triage | Note: red"), _line("Type: Triage | Note: green")]
+    )
+    check = observe(before, after, intended)
+    assert (check.fields_read, check.fields_matched) == (2, 2)
+    # An older record that already showed every value proves nothing.
+    old = _view(records=[_line("Type: Triage | Note: green")])
+    moved = _view(
+        records=[{"kind": "row", "pairs": [["Type", "Triage"], ["Note", "green"]]}]
+    )
+    assert observe(old, moved, intended).fields_matched == 0
+
+
+def test_a_mixed_run_takes_its_level_from_the_writes() -> None:
+    from openadapt_flow.receipt_record import _evidence_scope
+
+    lines = [{"check": "confirmed", "not_checked": []}] * 2
+    # The summary was made from the database write alone.
+    readback = {
+        "minimum": "same_screen",
+        "checked_how": "system_of_record",
+        "label": "x",
+        "below_minimum": False,
+        "saves": [{"step_id": "a", "checked_how": "system_of_record"}],
+    }
+    report = {"readback": readback, "results": [_db_write("a"), _write("b")]}
+    assert _evidence_scope(report, "VERIFIED", lines) is None

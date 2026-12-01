@@ -25,7 +25,7 @@ The rules, each failing closed:
   longer text, or a line without the label, is not a read. The backend leaves
   out banners, toasts and status messages, and text that isn't on screen.
 - **New since the save.** The record must not have been on screen before the
-  save, and no value may have been shown under its label before it in any
+  save, and no record may have shown every intended value before it, in any
   form: a record that was already showing proves nothing.
 - **Left edit mode.** No editable control that held an intended value before
   the save is still showing (even if it was cleared), and no editable control
@@ -125,10 +125,12 @@ def _error_shown(
     values = [_norm(v) for _, v in intended if _norm(v)]
 
     def failure(text: str) -> bool:
-        # The saved values themselves ("No problem") are not error text.
+        # The saved values themselves ("No problem") are not error text; a
+        # value is left out only as whole words, so a short value can't
+        # erase part of a failure message.
         rest = _norm(text)
         for value in values:
-            rest = rest.replace(value, " ")
+            rest = re.sub(r"(?<!\w)" + re.escape(value) + r"(?!\w)", " ", rest)
         return bool(_FAILURE.search(rest))
 
     old = {_signature(r) for r in before.get("records") or () if isinstance(r, Mapping)}
@@ -196,12 +198,15 @@ def observe(
         return None
     before_records = [r for r in before.get("records") or () if isinstance(r, Mapping)]
     old = {_signature(r) for r in before_records}
-    # A value already shown under its label before the save, in any form,
-    # proves nothing about this save.
-    shown_before = [
-        any(_read(r, label, value) is True for r in before_records)
-        for label, value in intended
-    ]
+    # A record that already showed every intended value before the save, in
+    # any form, proves nothing about this save.
+    if any(
+        all(_read(r, label, value) is True for label, value in intended)
+        for r in before_records
+    ):
+        shown_before = [True] * len(intended)
+    else:
+        shown_before = [False] * len(intended)
     best_read = best_matched = 0
     for record in after.get("records") or ():
         if not isinstance(record, Mapping) or _signature(record) in old:

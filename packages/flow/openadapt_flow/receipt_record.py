@@ -591,7 +591,15 @@ def _evidence_scope(
         # Which saves need a screen check comes from the writes themselves,
         # never from the summary: a summary that leaves a write out, or
         # states a stronger level for it, can't excuse its missing check.
-        readback = dict(readback, saves=_saves_from_results(report))
+        saves = _saves_from_results(report)
+        readback = dict(readback, saves=saves)
+        if saves:
+            # The run's level is its weakest write's, from the writes too.
+            from openadapt_flow.check_level import CheckLevel
+
+            readback["checked_how"] = min(
+                CheckLevel.from_label(s["checked_how"]) for s in saves
+            ).label
     try:
         scope = evidence_scope_for_run(readback, outcome, screen_checks=screen_checks)
     except ValueError:

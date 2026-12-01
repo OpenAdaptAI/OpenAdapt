@@ -7864,6 +7864,9 @@ class Replayer(
                 error is None
                 and effect_pre_state is not None
                 and screen_before is not None
+                # A save made by a choice: the value it commits is not among
+                # the tracked edits, so it gets no screen check.
+                and step.action is not ActionKind.SELECT_OPTION
             ):
                 # The post-save screen check: the settled page after the save,
                 # before any read-back re-navigates. Counts and flags only;
