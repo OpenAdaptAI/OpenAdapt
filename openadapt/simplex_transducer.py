@@ -19,6 +19,7 @@ import struct
 import sys
 import tempfile
 import threading
+import time
 import uuid
 import zlib
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -34,7 +35,11 @@ from openadapt.transducer_fact_ledger import (
     is_non_gui_modality,
     verifier_passed,
 )
-from openadapt.transducer_fresh_view import SaveEvidenceVerdict, evaluate_save_evidence
+from openadapt.transducer_fresh_view import (
+    FetchObserver,
+    SaveEvidenceVerdict,
+    evaluate_save_evidence,
+)
 from openadapt.transducer_macros import MacroStore, StallRecoveryPlan
 from openadapt.transducer_obligations import (
     MicroHandoffResolution,
@@ -1686,6 +1691,8 @@ class EpisodeState:
     form_latch: FormCommitLatch = field(default_factory=FormCommitLatch)
     # Nesting depth of _route_action within one turn; bounds re-prompt loops.
     route_depth: int = 0
+    # (start, end, result) of the latest check the runtime timed itself.
+    last_check: Any = field(default=None, repr=False)
     # Latest commit index a fresh-view read-back verified (0: none), the
     # verdict that did, and why the last read-back was refused.
     save_evidence_commit: int = 0
@@ -1769,6 +1776,7 @@ class SimplexTransducer:
         sop_contract: Any = None,
         dual_egress: Any = None,
         compounding_handoff: Any = None,
+        fetch_observer: FetchObserver | None = None,
     ) -> None:
         if not callable(getattr(agent, "act", None)):
             raise TypeError(
@@ -1788,9 +1796,13 @@ class SimplexTransducer:
         )
         if cartridge is not None:
             self.cartridge_store.merge_cartridge(cartridge)
-        self.rung3_verifier = rung3_verifier
-        self.rung2_verifier = rung2_verifier
-        self.reopen_executor = reopen_executor
+        #: The runtime's own record of server reads (see
+        #: ``openadapt.transducer_fresh_view``). A save verifies only on a
+        #: fresh view this observer saw while the check ran.
+        self.fetch_observer = fetch_observer
+        self.rung3_verifier = self._timed_check(rung3_verifier)
+        self.rung2_verifier = self._timed_check(rung2_verifier)
+        self.reopen_executor = self._timed_check(reopen_executor)
         self.pinned: dict[str, Any] = dict(pinned or {})
         self._states_lock = threading.RLock()
         self._states: dict[tuple[str, str], EpisodeState] = {}
@@ -3089,6 +3101,10 @@ class SimplexTransducer:
                     value = _extract_attr_or_key(original, key, None)
                     if value is not None:
                         evidence[key] = value
+            last = state.last_check
+            if last is not None and last[2] is original:
+                with state._lock:
+                    state.last_check = (last[0], last[1], evidence)
             verdict = self._admit_save_evidence(state, evidence)
             if not verdict.ok:
                 return False, f"Not verified: {verdict.reason}.", None
@@ -3114,14 +3130,52 @@ class SimplexTransducer:
         ep = self._v3.ep(state)
         return not self._v3._only_workspace_commits(state, ep)
 
+    @staticmethod
+    def _timed_check(fn: Any) -> Any:
+        """Wrap a check so the runtime records when it ran and what it
+        returned; the fetch observer is asked about that window only."""
+
+        if fn is None:
+            return None
+
+        def timed(*args: Any, **kwargs: Any) -> Any:
+            start = time.time()
+            result = fn(*args, **kwargs)
+            end = time.time()
+            state = args[-1] if args else None
+            if isinstance(state, EpisodeState):
+                with state._lock:
+                    state.last_check = (start, end, result)
+            return result
+
+        timed.__wrapped__ = fn  # type: ignore[attr-defined]
+        return timed
+
+    def _observed_fetches(self, state: EpisodeState, result: Any) -> list[Any]:
+        """Fetches the observer saw while the check that returned ``result``
+        ran. Empty when there is no observer, or ``result`` did not come from
+        a check the runtime timed (a read-back carried in an observation)."""
+
+        last = state.last_check
+        if self.fetch_observer is None or last is None or last[2] is not result:
+            return []
+        # An observer that raises stops the step: nothing is admitted.
+        return list(self.fetch_observer.fetches_between(last[0], last[1]))
+
     def _admit_save_evidence(
         self, state: EpisodeState, result: Any
     ) -> SaveEvidenceVerdict:
         """Judge ``result`` with :func:`evaluate_save_evidence` against the
-        episode's required obligations; on success, record that the latest
-        commit has fresh-view evidence."""
+        episode's required obligations and the fetches the runtime observed
+        while it was produced; on success, record that the latest commit has
+        fresh-view evidence."""
 
-        verdict = evaluate_save_evidence(self._v3.ep(state).obligations, result)
+        verdict = evaluate_save_evidence(
+            self._v3.ep(state).obligations,
+            result,
+            self._observed_fetches(state, result),
+            agent_session=str(getattr(self.fetch_observer, "agent_session", "") or ""),
+        )
         with state._lock:
             if verdict.ok:
                 state.save_evidence_commit = max(1, state.next_commit_index - 1)

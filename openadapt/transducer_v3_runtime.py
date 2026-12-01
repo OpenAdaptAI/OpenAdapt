@@ -944,7 +944,12 @@ class TransducerV3Hooks:
         if text is None and self.owner.rung2_verifier is not None:
             res = self.owner.rung2_verifier(observation, task, state)
             if isinstance(res, Mapping) and res.get("readback_text") is not None:
-                return dict(res)
+                out = dict(res)
+                last = state.last_check
+                if last is not None and last[2] is res:
+                    with state._lock:
+                        state.last_check = (last[0], last[1], out)  # same check
+                return out
         if text is None:
             return None
         out = {
