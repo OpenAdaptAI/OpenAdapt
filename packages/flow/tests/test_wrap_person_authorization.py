@@ -131,6 +131,28 @@ def test_a_secret_value_is_never_written(tmp_path: Path) -> None:
     assert authority_.verify(purpose="teach", task_id="skill-0123456789abcdef").ok
 
 
+def test_the_statement_forbids_a_delete_request_and_reaches_the_guard(
+    tmp_path: Path,
+) -> None:
+    authority_ = _sign(tmp_path, "y")
+    st = authority_.verify(purpose="teach", task_id="skill-0123456789abcdef").statement
+    assert set(st.forbidden.actions) == {
+        "paste",
+        "right_click",
+        "download",
+        "file_upload",
+        "delete_request",
+    }
+    assert set(st.forbidden.actions) <= set(ta.FORBIDDEN_ACTIONS)
+    scope = authority_.scope(
+        purpose="teach", task_id="skill-0123456789abcdef", params={"note": "hello"}
+    )
+    # The first save the gate allows can't be a delete of the consented record.
+    url = "https://notes.example.test/app/notes/42"
+    assert scope.request_refusal("DELETE", url, None) == "forbidden_action"
+    assert scope.request_refusal("GET", url, None) is None
+
+
 def test_declining_creates_and_signs_nothing(tmp_path: Path) -> None:
     with pytest.raises(PersonAuthorizationError) as exc:
         _sign(tmp_path, "n")
@@ -159,6 +181,10 @@ def test_one_question_is_asked_and_it_is_plain(tmp_path: Path) -> None:
     text = "\n".join(shown)
     assert "save  one record where list = demo" in text
     assert "type  the values you passed for note" in text
+    assert (
+        "It may never paste, right-click, download files, upload files or send "
+        "a delete request." in text
+    )
     assert "hello" not in text
     assert "sha256" not in text
 
