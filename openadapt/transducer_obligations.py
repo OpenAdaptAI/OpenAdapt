@@ -406,16 +406,41 @@ def _write_value_proven(ob: CompiledFieldObligation, text: str) -> bool:
     never verifies against ``Dose: 50 mg``.
     """
 
+    lines = _field_lines(text)
+    names = {" ".join(label.lower().split()) for label in _labels(ob)}
+    exact = [
+        value for label, value in lines if " ".join(label.lower().split()) in names
+    ]
+    if exact:
+        # One field per line: the whole rest of the line is the field's value,
+        # including any ";" or run of spaces in it, and it alone decides.
+        return all(
+            _whole_line_value_matches(ob.expected_value, value) for value in exact
+        )
     for label in _labels(ob):
         result = evaluate_field(ob.expected_value, text, label=label)
         if result.basis == "label":
             return result.verdict is Verdict.MATCH
     wanted = set().union(*(_label_tokens(label) for label in _labels(ob))) or set()
-    for label, value in _field_lines(text):
+    for label, value in lines:
         if wanted & _label_tokens(label) and value.strip():
             if evaluate_field(ob.expected_value, value).verdict is Verdict.MATCH:
                 return True
     return False
+
+
+def _whole_line_value_matches(expected: str, value: str) -> bool:
+    """``value`` (a whole field value) is ``expected``, allowing only unit words
+    after a number (``5 mg`` for ``5``)."""
+
+    if evaluate_field(expected, value).verdict is Verdict.MATCH:
+        return True
+    if re.search(r";|\s{2,}", value):
+        return False
+    return (
+        evaluate_field(expected, f"Field: {value}", label="Field").verdict
+        is Verdict.MATCH
+    )
 
 
 def _identity_proven(ob: CompiledFieldObligation, text: str) -> bool:

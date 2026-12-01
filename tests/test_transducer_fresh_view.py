@@ -154,6 +154,25 @@ def test_five_never_matches_fifty_mg(readback: str, ok: bool) -> None:
     assert diff_readback_against_obligations(obligations, readback).all_verified is ok
 
 
+def test_a_free_text_value_with_a_semicolon_is_the_whole_line() -> None:
+    [ob] = compile_write_obligations(
+        'Set Remarks to: "Ships Monday; call first." Save.'
+    )
+    assert diff_readback_against_obligations(
+        [ob], "Remarks: Ships Monday; call first."
+    ).all_verified
+    [ob] = compile_write_obligations(
+        'Set Remarks to: "Ships Monday; call first." Save.'
+    )
+    assert not diff_readback_against_obligations(
+        [ob], "Remarks: Ships Monday"
+    ).all_verified
+    [ob] = compile_write_obligations('Set Remarks to: "Ships Monday" Save.')
+    assert not diff_readback_against_obligations(
+        [ob], "Remarks: Ships Monday; call first."
+    ).all_verified
+
+
 def test_label_variant_must_share_a_word_and_be_the_whole_field() -> None:
     [ob] = compile_write_obligations("Set Default Currency to 'EUR'.")
     assert diff_readback_against_obligations([ob], "Billing Currency: EUR").all_verified
