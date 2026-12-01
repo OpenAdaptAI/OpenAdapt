@@ -668,6 +668,7 @@
   "tests/test_report.py": 0.2,
   "tests/test_report_redaction.py": 0.7,
   "tests/test_report_transaction_outcome.py": 0.1,
+  "tests/test_reproducible_compile.py": 3.9,
   "tests/test_request_binding.py": 8.6,
   "tests/test_request_binding_integration.py": 12.4,
   "tests/test_resolver.py": 0.3,
