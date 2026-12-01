@@ -459,3 +459,82 @@ def test_hold_hint_names_confirmed_missing_and_where_it_looked():
     assert "which shows this record" in hint
     assert "then finish" in hint and "Do not cancel or redo" in hint
     assert "Enter or correct exactly" not in hint
+
+
+def _item_run(tmp_path, pinned, header, task):
+    from openadapt.simplex_transducer import WriteAheadSagaLog
+
+    agent = Mock()
+    agent.act.side_effect = [_FB_FILL, _FB_SAVE, _FB_EDIT] + [{"type": "done"}] * 5
+    wrapped = SimplexTransducer(
+        agent,
+        wal=WriteAheadSagaLog(tmp_path / "wal.jsonl"),  # one WAL for the whole batch
+        pinned=pinned,
+        config=SupervisorConfig(enable_obligation_compiler=True),
+    )
+    filled = _fb_dom("CPT 29881; units 1", "2026-12-16")
+    reopened = _fb_dom("CPT 29881; units 1", "2026-12-16", reopened=True)
+    wrapped.act(_fb_obs(_fb_dom(), header), task)
+    wrapped.act(_fb_obs(filled, header), task)
+    for _ in range(6):
+        wrapped.act(_fb_obs(reopened, header), task)
+        if wrapped.last_receipt is not None:
+            break
+    return wrapped.last_receipt
+
+
+def test_same_values_on_two_records_both_verify(tmp_path):
+    # The same note on two patients, one task item per patient, one batch WAL.
+    a = {"task_id": "item-a", **_FB_TASK}
+    b = {
+        "task_id": "item-b",
+        "instruction": _FB_TASK["instruction"].replace(
+            "Ada Quill, date of birth 1959-08-03", "Bo Reyes, date of birth 1970-02-11"
+        ),
+    }
+    ra = _item_run(tmp_path, _FB_PINNED, _HEADER, a)
+    rb = _item_run(
+        tmp_path,
+        {"patient": "Bo Reyes", "date_of_birth": "1970-02-11"},
+        "Bo Reyes DOB: 1970-02-11",
+        b,
+    )
+    assert ra is not None and ra.outcome == ReceiptOutcome.VERIFIED
+    assert rb is not None and rb.outcome == ReceiptOutcome.VERIFIED
+
+
+def test_task_that_names_two_identical_entries_verifies(tmp_path):
+    from openadapt.simplex_transducer import WriteAheadSagaLog
+
+    task = {
+        "instruction": (
+            "For Ada Quill, date of birth 1959-08-03, add two entries, each with the "
+            'comments exactly as: "CPT 29881; units 1" and the start date 2026-12-16. '
+            'First entry: "CPT 29881; units 1". Second entry: "CPT 29881; units 1".'
+        )
+    }
+    agent = Mock()
+    agent.act.side_effect = [_FB_FILL, _FB_SAVE, _FB_FILL, _FB_SAVE, _FB_EDIT] + [
+        {"type": "done"}
+    ] * 5
+    wrapped = SimplexTransducer(
+        agent,
+        wal=WriteAheadSagaLog(tmp_path / "wal.jsonl"),
+        pinned=_FB_PINNED,
+        config=SupervisorConfig(enable_obligation_compiler=True),
+    )
+    filled = _fb_dom("CPT 29881; units 1", "2026-12-16")
+    reopened = _fb_dom("CPT 29881; units 1", "2026-12-16", reopened=True)
+    released = []
+    for dom in (_fb_dom(), filled, _fb_dom(), filled):
+        released.append(wrapped.act(_fb_obs(dom, _HEADER), task))
+    assert sum(1 for x in released if isinstance(x, dict) and x.get("is_commit")) == 2
+    for _ in range(6):
+        wrapped.act(_fb_obs(reopened, _HEADER), task)
+        if wrapped.last_receipt is not None:
+            break
+    state = wrapped.get_state("default-run", "default-task")
+    assert not any("DUPLICATE_SAVE" in str(iv) or "FORM_COMMIT_LATCHED" in str(iv)
+                   for iv in state.intervention_log)  # fmt: skip
+    assert wrapped.last_receipt is not None
+    assert wrapped.last_receipt.outcome == ReceiptOutcome.VERIFIED

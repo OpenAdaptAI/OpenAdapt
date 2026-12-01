@@ -194,6 +194,9 @@ class SavedWrite:
     in_form: bool = True
     # Rebuilt from the on-disk WAL after a restart.
     restored: bool = False
+    # The screen at commit time showed every pinned identity value: the save
+    # belongs to the pinned record.
+    on_record: bool = False
 
 
 @dataclass
@@ -230,6 +233,7 @@ class V3EpisodeState:
     # Keys typed since the last non-commit click: the form a commit saves.
     form_keys: set[str] = field(default_factory=set)
     writes_restored: bool = False
+    screen_on_record: bool = False
     duplicate_warned: set[int] = field(default_factory=set)
     reconciled_notified: set[int] = field(default_factory=set)
 
@@ -578,7 +582,11 @@ class TransducerV3Hooks:
         for key, value in ep.drafts.items():
             ep.writes.append(
                 SavedWrite(
-                    key, value, state.next_commit_index, in_form=key in ep.form_keys
+                    key,
+                    value,
+                    state.next_commit_index,
+                    in_form=key in ep.form_keys,
+                    on_record=ep.screen_on_record,
                 )
             )
         ep.drafts.clear()
@@ -1038,7 +1046,12 @@ class TransducerV3Hooks:
         """The writes a commit saved, for the WAL, so a restart can confirm them."""
         ep = self.ep(state)
         return [
-            {"field_key": w.field_key, "value": w.value, "in_form": w.in_form}
+            {
+                "field_key": w.field_key,
+                "value": w.value,
+                "in_form": w.in_form,
+                "on_record": w.on_record,
+            }
             for w in ep.writes
             if w.commit_index == commit_index and not w.restored
         ]
@@ -1061,14 +1074,19 @@ class TransducerV3Hooks:
                             rec.commit_index,
                             in_form=bool(fw.get("in_form", True)),
                             restored=True,
+                            on_record=bool(fw.get("on_record", False)),
                         )
                     )
 
     @staticmethod
-    def _form_groups(ep: V3EpisodeState) -> dict[tuple[int, bool], dict[str, str]]:
+    def _form_groups(
+        ep: V3EpisodeState, *, on_record_only: bool = False
+    ) -> dict[tuple[int, bool], dict[str, str]]:
         """(commit index, restored) -> {field key: value} of what that commit's form saved."""
         groups: dict[tuple[int, bool], dict[str, str]] = {}
         for w in ep.writes:
+            if on_record_only and not w.on_record:
+                continue
             if w.in_form and w.value.strip():
                 groups.setdefault((w.commit_index, w.restored), {})[w.field_key] = (
                     _norm_text(w.value)
@@ -1106,29 +1124,70 @@ class TransducerV3Hooks:
                     fast_forward_obs=observation,
                 )
 
-    def duplicate_of(self, state: EpisodeState) -> int | None:
-        """The earlier commit whose form saved exactly the values about to be saved.
-
-        Saving the same values again makes a second record, or re-saves one that
-        exists; neither is needed. A commit from before a restart counts even if it
-        was never confirmed: it may already be stored.
-        """
-        ep = self.ep(state)
-        current = {
+    def _current_form(self, ep: V3EpisodeState) -> dict[str, str]:
+        return {
             k: _norm_text(v)
             for k, v in ep.drafts.items()
             if k in ep.form_keys and str(v).strip()
         }
+
+    def _times_task_names(
+        self, state: EpisodeState, task: Any, values: Mapping[str, str]
+    ) -> int:
+        """How many times the instruction names this content (its longest value).
+        A task that wants two identical entries names the content twice."""
+        longest = max(values.values(), key=len, default="")
+        if len(longest) < _MIN_VERBATIM_CHARS:
+            return 1
+        return max(1, _norm_text(self._instruction(state, task)).count(longest))
+
+    def repeat_allowed(self, state: EpisodeState, task: Any) -> bool:
+        """The form about to be saved repeats earlier content the task asks for again."""
+        ep = self.ep(state)
+        current = self._current_form(ep)
+        if not current:
+            return False
+        same = sum(1 for v in self._form_groups(ep).values() if v == current)
+        return 0 < same < self._times_task_names(state, task, current)
+
+    def duplicate_of(self, state: EpisodeState, task: Any = None) -> int | None:
+        """The earlier commit, on the same pinned record, whose form saved exactly
+        the values about to be saved, beyond what the task asks for.
+
+        Saving the same values again on the same record makes a second entry,
+        or re-saves one that exists. A commit from before a restart counts even
+        if it was never confirmed: it may already be stored. The same values on
+        another record, or repeats the task names, are not duplicates. Without a
+        pinned record identity there is no record to scope to, so nothing is
+        refused.
+        """
+        ep = self.ep(state)
+        if not [v for v in self.owner.pinned.values() if str(v).strip()]:
+            return None
+        if not ep.screen_on_record:
+            return None
+        current = self._current_form(ep)
         if not current:
             return None
-        for (idx, _restored), values in self._form_groups(ep).items():
-            if values == current:
-                return idx
-        return None
+        same = [
+            idx
+            for (idx, _r), values in self._form_groups(ep, on_record_only=True).items()
+            if values == current
+        ]
+        if not same or len(same) < self._times_task_names(state, task, current):
+            return None
+        return same[0]
 
-    def has_duplicate_commits(self, state: EpisodeState) -> bool:
-        groups = [v for v in self._form_groups(self.ep(state)).values() if v]
-        return any(groups[i] == groups[j] for i in range(len(groups)) for j in range(i))
+    def has_duplicate_commits(self, state: EpisodeState, task: Any = None) -> bool:
+        """More commits on the pinned record carried identical values than the task names."""
+        ep = self.ep(state)
+        groups = [v for v in self._form_groups(ep, on_record_only=True).values() if v]
+        for g in groups:
+            if sum(1 for h in groups if h == g) > self._times_task_names(
+                state, task, g
+            ):
+                return True
+        return False
 
     def observe_saved(self, state: EpisodeState, observation: Any, task: Any) -> None:
         """Confirm writes that reappear on a saved screen of the pinned record.
@@ -1145,13 +1204,15 @@ class TransducerV3Hooks:
         ep = self.ep(state)
         self._restore_writes(state, ep)
         pins = [_norm_text(v) for v in self.owner.pinned.values() if str(v).strip()]
-        if not pins or not ep.writes:
+        if not pins:
             return
         back = self.readback(state, observation, task)
         if back is None or back.get("is_toast") or back.get("is_editable"):
+            ep.screen_on_record = False
             return
         saved = _norm_text(back.get("readback_text") or "")
-        if not saved or not all(p in saved for p in pins):
+        ep.screen_on_record = bool(saved) and all(p in saved for p in pins)
+        if not ep.screen_on_record or not ep.writes:
             return
         ep.identity_seen = True
         raw_obs = _get(observation, "raw_observation")
@@ -1362,7 +1423,7 @@ class TransducerV3Hooks:
                     is_toast=bool(back.get("is_toast")),
                     completeness_auditor=self.completeness_auditor,
                 )
-                if self.has_duplicate_commits(state):
+                if self.has_duplicate_commits(state, task):
                     self._release_unverified(
                         state,
                         commit_idx,
