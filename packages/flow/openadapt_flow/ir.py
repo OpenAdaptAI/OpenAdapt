@@ -5189,6 +5189,7 @@ class StepResult(BaseModel):
     #: saw them. Evidence at check level ``same_screen``; never a check on its
     #: own. Empty (and omitted when serialized) on every other backend.
     server_responses: list[ServerResponseEvidence] = Field(default_factory=list)
+    post_save_screen: dict | None = Field(default=None, exclude_if=lambda v: v is None)
     #: Field-by-field read-back comparisons; omitted from the report when empty.
     effect_field_checks: list[EffectFieldCheck] = Field(default_factory=list)
     #: Machine-readable terminal category. ``report.halt`` remains useful
@@ -6145,6 +6146,7 @@ class ReadbackSave(BaseModel):
     #: The weakest Flow tier among the save's confirmed checks; None when any
     #: of its checks did not confirm.
     flow_tier: Optional[int] = Field(default=None, ge=1, le=4)
+    screen_check: dict | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class ReadbackLadder(BaseModel):

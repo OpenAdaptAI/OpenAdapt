@@ -4455,7 +4455,9 @@ def _compile_recording(
     # (see compiler.effect_mining). Off by default → bundle byte-identical.
     if mine_effects:
         from openadapt_flow.compiler.effect_mining import (
+            bind_labelled_field_values,
             derive_different_path_readback,
+            mark_labelled_field,
             mine_reference,
             mine_step_effects,
         )
@@ -4513,6 +4515,31 @@ def _compile_recording(
             i_event = int(event["i"])
             if _sa is not None:
                 view_lines[step.id] = cached_lines(i_event, "after", _sa)
+            if mined.disposition == "readback" and _sa is not None:
+                # Read the saved value where the record shows it under its
+                # label, not in a banner (effect_mining.mark_labelled_field).
+                # Labels of the fields typed for this save only: steps after
+                # the previous save, up to this one.
+                labels_by_value: dict[str, str] = {}
+                for earlier in steps[: steps.index(step)]:
+                    if earlier.effects:
+                        labels_by_value.clear()
+                    elif (
+                        earlier.action is ActionKind.TYPE
+                        and earlier.text
+                        and earlier.field_label
+                    ):
+                        labels_by_value[" ".join(earlier.text.lower().split())] = (
+                            earlier.field_label
+                        )
+                if mark_labelled_field(
+                    step,
+                    view_lines[step.id],
+                    labels_by_value,
+                    param_bindings=bindings or None,
+                    structural=isinstance(event.get("structural"), dict),
+                ):
+                    logger.info("effect-mining %s: read the labelled field", step.id)
             if mined.disposition == "readback" and _sb is not None and _sa is not None:
                 # A reference number the save's screen newly shows: same-screen
                 # evidence, and a way to find the record again.
@@ -4551,6 +4578,7 @@ def _compile_recording(
                 "different-path (re-open) oracle",
                 upgraded,
             )
+        bind_labelled_field_values(steps)
 
     if admit_api_bindings:
         from openadapt_flow.compiler.binding_admission import (
