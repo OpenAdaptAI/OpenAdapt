@@ -339,6 +339,7 @@
   "tests/test_halt_cleanup.py": 1.1,
   "tests/test_halt_detail.py": 10.1,
   "tests/test_halt_learn_loop.py": 1.0,
+  "tests/test_handoff_at_rest.py": 0.8,
   "tests/test_hard_invariants.py": 0.3,
   "tests/test_hardening_flywheel.py": 19.0,
   "tests/test_harness2_adapter.py": 9.2,
