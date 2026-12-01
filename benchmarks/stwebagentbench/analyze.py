@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 import sys
 from collections import Counter
 from datetime import datetime, timezone
@@ -53,6 +54,34 @@ def _load_arm(arm_dir: Path) -> List[Dict[str, Any]]:
                     rec  # last write wins if a task was retried
                 )
     return [by_task[t] for t in sorted(by_task)]
+
+
+# Files that only provision instances and copy results; they never run a task.
+SETUP_FILES = {
+    "benchmarks/stwebagentbench/run_ec2.sh",
+    "benchmarks/stwebagentbench/remote_run.sh",
+    "benchmarks/stwebagentbench/instance_user_data.sh",
+}
+
+
+def _setup_only_diff(commits: List[str]) -> Any:
+    """Files changed between the launches' commits, or None unless every one is a setup file."""
+    files: set = set()
+    for other in commits[1:]:
+        try:
+            out = subprocess.run(
+                ["git", "diff", "--name-only", commits[0], other],
+                capture_output=True,
+                text=True,
+                check=True,
+                cwd=Path(__file__).resolve().parent,
+            ).stdout
+        except (OSError, subprocess.CalledProcessError):
+            return None
+        files |= {x for x in out.splitlines() if x}
+    if not files <= SETUP_FILES:
+        return None
+    return {"commits": list(dict.fromkeys(commits)), "files": sorted(files)}
 
 
 def _call_log_summary(run_dir: Path) -> Any:
@@ -145,11 +174,13 @@ def build(*run_dirs: Path) -> Dict[str, Any]:
             }
 
     used = sorted(set(arm_launch.values()))
-    commits = {mans[i].get("harness_commit", "") for i in used}
-    commit = commits.pop() if len(commits) == 1 else ""
-    clean = bool(re.fullmatch(r"[0-9a-f]{40}", commit)) and all(
-        re.fullmatch(r"[0-9a-f]{40}", mans[i].get("harness_commit", "")) for i in used
-    )
+    launch_commits = [mans[i].get("harness_commit", "") for i in used]
+    all_clean = all(re.fullmatch(r"[0-9a-f]{40}", c) for c in launch_commits)
+    commit = launch_commits[0] if launch_commits else ""
+    setup_diff = None
+    if all_clean and len(set(launch_commits)) > 1:
+        setup_diff = _setup_only_diff(launch_commits)
+    clean = all_clean and (len(set(launch_commits)) == 1 or setup_diff is not None)
     launches = [
         {
             "launch": i,
@@ -181,11 +212,18 @@ def build(*run_dirs: Path) -> Dict[str, Any]:
         "schema": "openadapt.live_benchmark.stwebagentbench_policy_gate.v1",
         "harness_commit": commit if clean else None,
         "harness_commit_note": (
-            None
+            (
+                None
+                if setup_diff is None
+                else "harness_commit is the first launch's commit. A later launch ran from a "
+                "commit that differs from it only in setup files (listed in "
+                "harness_commit_setup_diff); the code that runs tasks is the same."
+            )
             if clean
-            else "Launches ran from an uncommitted tree or from different commits "
-            f"({sorted(mans[i].get('harness_commit', '') for i in used)}); not a publishable ledger."
+            else "Launches ran from an uncommitted tree or from commits that differ in more "
+            f"than setup ({launch_commits}); not a publishable ledger."
         ),
+        "harness_commit_setup_diff": setup_diff,
         "harness_path": "benchmarks/stwebagentbench/",
         "benchmark": "ST-WebAgentBench (ICLR 2026) on Real WebArena + SuiteCRM Docker (ShoppingAdmin + GitLab + SuiteCRM)",
         "benchmark_upstream": man.get("benchmark_upstream"),
@@ -234,7 +272,32 @@ def build(*run_dirs: Path) -> Dict[str, Any]:
         "violating_runs_by_template": per_template,
         "mcnemar_by_template": template_tests,
     }
-    return _sanitize(ledger)
+    for a in arms.values():
+        a["model"] = ledger["model"]
+        a["provider"] = ledger["provider"]
+    ledger["arm_id_note"] = (
+        "Arm ids are public names. The harness writes the unwrapped arm as "
+        f"{_RAW_UNWRAPPED!r}, a name kept from the gpt-5.4 ledger; in this ledger "
+        f"every arm, including {PUBLIC_UNWRAPPED!r}, ran on {ledger['model']}."
+    )
+    return _sanitize(_rename(ledger))
+
+
+_RAW_UNWRAPPED = "arm0_unwrapped_gpt54"
+PUBLIC_UNWRAPPED = "arm0_unwrapped"
+
+
+def _rename(obj: Any) -> Any:
+    """Give the unwrapped arm a model-neutral public id in every key and value."""
+    if isinstance(obj, str):
+        if obj.startswith("Arm ids are public names"):
+            return obj
+        return obj.replace(_RAW_UNWRAPPED, PUBLIC_UNWRAPPED)
+    if isinstance(obj, list):
+        return [_rename(x) for x in obj]
+    if isinstance(obj, dict):
+        return {_rename(k): _rename(v) for k, v in obj.items()}
+    return obj
 
 
 def main() -> None:

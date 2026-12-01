@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -89,17 +90,21 @@ def test_an_arm_rerun_in_a_later_launch_joins_the_ledger(tmp_path):
     ledger = analyze.build(first, second)
     assert ledger["harness_commit"] == COMMIT
     assert ledger["harness_commit_note"] is None
-    assert ledger["arms"]["arm0_unwrapped_gpt54"]["launch"] == 1
+    assert "arm0_unwrapped_gpt54" not in json.dumps(
+        {k: v for k, v in ledger.items() if k != "arm_id_note"}
+    )
+    assert ledger["arms"]["arm0_unwrapped"]["launch"] == 1
+    assert ledger["arms"]["arm0_unwrapped"]["model"] == "claude-opus-5-5"
     assert ledger["arms"]["arm5_commitjit_policy_gate"]["launch"] == 0
     assert [x["arms"] for x in ledger["launches"]] == [
         ["arm2_commitjit", "arm5_commitjit_policy_gate"],
-        ["arm0_unwrapped_gpt54"],
+        ["arm0_unwrapped"],
     ]
     calls = ledger["launches"][1]["model_calls"]
     assert calls["calls"] == 4 and calls["api_key_source"] == {"none": 4}
     assert calls["notional_usd_total"] == 2.0
     assert "later launch" in ledger["run_design"]["concurrency"]
-    pair = ledger["mcnemar_tests"]["arm0_unwrapped_gpt54_vs_arm5_commitjit_policy_gate"]
+    pair = ledger["mcnemar_tests"]["arm0_unwrapped_vs_arm5_commitjit_policy_gate"]
     assert (
         pair["pooled"]["pvr"]["b_only_a"] == 2
         and pair["pooled"]["pvr"]["c_only_b"] == 0
@@ -113,7 +118,42 @@ def test_launches_from_different_commits_are_not_publishable(tmp_path):
     )
     ledger = analyze.build(first, second)
     assert ledger["harness_commit"] is None
-    assert "different commits" in ledger["harness_commit_note"]
+    assert "differ in more than setup" in ledger["harness_commit_note"]
+
+
+@pytest.mark.parametrize(
+    "changed,publishable",
+    [
+        ("benchmarks/stwebagentbench/remote_run.sh\n", True),
+        (
+            "benchmarks/stwebagentbench/remote_run.sh\nbenchmarks/stwebagentbench/harness.py\n",
+            False,
+        ),
+    ],
+)
+def test_a_setup_only_commit_difference_keeps_the_ledger_publishable(
+    tmp_path, monkeypatch, changed, publishable
+):
+    first = _launch(tmp_path, "first", {"arm2_commitjit": {0: True}})
+    second = _launch(
+        tmp_path, "second", {"arm0_unwrapped_gpt54": {0: True}}, commit="c" * 40
+    )
+    monkeypatch.setattr(
+        analyze.subprocess,
+        "run",
+        lambda *a, **k: SimpleNamespace(stdout=changed, returncode=0),
+    )
+    ledger = analyze.build(first, second)
+    if publishable:
+        assert ledger["harness_commit"] == COMMIT
+        assert ledger["harness_commit_setup_diff"] == {
+            "commits": [COMMIT, "c" * 40],
+            "files": ["benchmarks/stwebagentbench/remote_run.sh"],
+        }
+        assert "only in setup files" in ledger["harness_commit_note"]
+    else:
+        assert ledger["harness_commit"] is None
+        assert ledger["harness_commit_setup_diff"] is None
 
 
 def test_launches_on_different_models_cannot_share_a_ledger(tmp_path):
