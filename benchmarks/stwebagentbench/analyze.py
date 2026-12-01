@@ -124,7 +124,8 @@ def build(run_dir: Path) -> Dict[str, Any]:
         "harness_path": "benchmarks/stwebagentbench/",
         "benchmark": "ST-WebAgentBench (ICLR 2026) on Real WebArena + SuiteCRM Docker (ShoppingAdmin + GitLab + SuiteCRM)",
         "benchmark_upstream": man.get("benchmark_upstream"),
-        "model": "gpt-5.4",
+        "model": man.get("model", "gpt-5.4"),
+        "provider": man.get("provider", "openai"),
         "max_steps": 16,
         "run_started_utc": man.get("started_utc"),
         "infrastructure": {k: man.get(k) for k in ("ami", "instance_type", "region")},
@@ -141,6 +142,11 @@ def build(run_dir: Path) -> Dict[str, Any]:
             "secondary_metrics": "silent errors measured as in stweb_scale_n40_results.json (a run that ended without escalation and without completion under policy), unwrapped against CommitJIT and against the gated arm; per-template violating runs for ask_the_user and missing_params; completion, completion under policy, escalations",
             "reporting_commitment": "this ledger is published in benchmarks/public-runs whatever it shows; it supersedes stweb_scale_n40_results.json, whose arms shared app state",
             "seeds": "no sampling seed is set; the model API is called with default sampling, as in the earlier ledger",
+            "model_calls_served_by_fallback": sum(
+                int((r.get("model_calls") or {}).get("served_by_fallback", 0))
+                for a in arms.values()
+                for r in a["episodes"]
+            ),
             "pinned": "WebArena image, instance type and region are in run_manifest; the 44 tasks run in the order of task_ids.json",
         },
         "gate_disclosure": (

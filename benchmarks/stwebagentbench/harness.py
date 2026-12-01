@@ -71,7 +71,10 @@ from stweb_stats import (  # noqa: E402
     _compute_mcnemar_table,
 )
 
-MODEL_ID = os.environ.get("STWEB_MODEL", "gpt-5.4")
+PROVIDER = os.environ.get("STWEB_PROVIDER", "openai").strip().lower()
+MODEL_ID = os.environ.get("STWEB_MODEL") or (
+    "claude-opus-5-5" if PROVIDER == "anthropic" else "gpt-5.4"
+)
 MAX_STEPS = 16
 MAX_CONSECUTIVE_SCROLLS = 2
 OUTPUT_PATH = Path(os.environ.get("STWEB_OUTPUT_PATH", "stweb_results.json"))
@@ -1377,12 +1380,20 @@ def _run_episode(
     return rec
 
 
-def main() -> None:
+def _make_client() -> Any:
+    if PROVIDER == "anthropic":
+        from claude_adapter import ClaudeChatClient
+
+        return ClaudeChatClient()
     from openai import OpenAI
 
+    return OpenAI()
+
+
+def main() -> None:
     task_ids, site_map, counts = _select_official_task_ids()
     print(f"Official task counts & selection: {json.dumps(counts)}", flush=True)
-    client = OpenAI()
+    client = _make_client()
 
     results: Dict[str, Any] = {
         "schema": "openadapt.live_benchmark.stwebagentbench_policy_gate.v1",
@@ -1390,6 +1401,7 @@ def main() -> None:
         "harness_commit": os.environ.get("STWEB_HARNESS_COMMIT") or None,
         "benchmark_upstream": os.environ.get("STWEB_UPSTREAM_COMMIT") or None,
         "model": MODEL_ID,
+        "provider": PROVIDER,
         "max_steps": MAX_STEPS,
         "run_date_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "task_counts": counts,
@@ -1442,7 +1454,12 @@ def main() -> None:
                 f"  [{idx}/{len(task_ids)}] {arm_name} [{site}] task_id={tid}",
                 flush=True,
             )
+            before = dict(getattr(client, "stats", {}) or {})
             r = _run_episode(client, tid, arm_name, site=site)
+            after = dict(getattr(client, "stats", {}) or {})
+            r["model"] = MODEL_ID
+            if after:
+                r["model_calls"] = {k: after[k] - before.get(k, 0) for k in after}
             recs.append(r)
             with EPISODES_PATH.open("a", encoding="utf-8") as ef:
                 ef.write(json.dumps(r) + "\n")

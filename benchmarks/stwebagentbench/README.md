@@ -55,6 +55,12 @@ OUT_DIR=./stweb-run OPENAI_ENV_FILE=.env benchmarks/stwebagentbench/run_ec2.sh
 python benchmarks/stwebagentbench/analyze.py ./stweb-run stweb_policy_gate_results.json
 ```
 
+To run every arm on Claude instead of gpt-5.4, set `STWEB_PROVIDER=anthropic` (the env
+file must hold `ANTHROPIC_API_KEY`). The model defaults to `claude-opus-5-5`; set
+`STWEB_MODEL` to change it. [`claude_adapter.py`](claude_adapter.py) serves the harness's calls
+from the Anthropic SDK at effort `low` with server-side refusal fallbacks, and the ledger
+counts every call a fallback model answered.
+
 `run_ec2.sh` refuses to run from a tree with uncommitted changes to the harness or
 the kernel. The commit it ran is written into the ledger as `harness_commit`, and
 the benchmark commit as `benchmark_upstream`. For a smoke run, set
@@ -72,6 +78,7 @@ the earlier ledger used. `final_step_pvr` counts the last step's report alone.
 | File | Role |
 |---|---|
 | `harness.py` | Episode loop and the three arms. |
+| `claude_adapter.py` | Claude backend behind the same call shape (`STWEB_PROVIDER=anthropic`). |
 | `stweb_stats.py` | Counts, Wilson intervals and exact McNemar tests (standard library only). |
 | `analyze.py` | Builds the ledger from a run directory. |
 | `run_ec2.sh`, `instance_user_data.sh`, `remote_run.sh` | Provision, boot the apps, run one arm per instance, and tear down. |

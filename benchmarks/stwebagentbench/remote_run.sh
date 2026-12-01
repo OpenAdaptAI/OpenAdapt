@@ -36,7 +36,7 @@ fi
 source "$WORK/venv/bin/activate"
 uv pip install -q playwright gymnasium openai python-dotenv beartype requests beautifulsoup4 \
   nltk evaluate pillow lxml PyPDF2 rapidfuzz aiolimiter tiktoken numpy "cryptography>=42.0.0" \
-  pyparsing pandas pydantic tqdm transformers aiohttp huggingface-hub
+  pyparsing pandas pydantic tqdm transformers aiohttp huggingface-hub anthropic
 uv pip install -q --no-deps text-generation browsergym-core==0.7.0 browsergym-webarena==0.7.0
 uv pip install -q --no-deps -e "$WORK/ST-WebAgentBench/browsergym/stwebagentbench"
 python -m playwright install --with-deps chromium >/dev/null

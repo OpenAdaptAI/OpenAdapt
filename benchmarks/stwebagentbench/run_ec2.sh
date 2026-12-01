@@ -13,7 +13,9 @@
 #   STWEB_ARMS        space-separated arms (default: all three)
 #   STWEB_ONLY_TASKS  comma-separated task IDs for a smoke run (default: the pinned 44)
 #   STWEB_ALLOW_DIRTY=1  allow uncommitted changes (smoke runs only; the ledger records it)
-#   OPENAI_ENV_FILE   file holding OPENAI_API_KEY=... (default: .env at the repo root)
+#   OPENAI_ENV_FILE   file holding the model API key (default: .env at the repo root)
+#   STWEB_PROVIDER    openai (default, gpt-5.4) or anthropic (Claude, needs ANTHROPIC_API_KEY)
+#   STWEB_MODEL       model ID (default: gpt-5.4, or claude-opus-5-5 for anthropic)
 set -euo pipefail
 
 : "${AWS_PROFILE:?set AWS_PROFILE}"
@@ -23,6 +25,14 @@ REGION="${STWEB_REGION:-us-east-2}"
 AMI_ID="${STWEB_AMI:-ami-08a862bf98e3bd7aa}"
 INSTANCE_TYPE="${STWEB_INSTANCE_TYPE:-m6i.2xlarge}"
 UPSTREAM_COMMIT="${STWEB_UPSTREAM_COMMIT:-67f56dd7df9eca1646c9e49407b087e950aa1e77}"
+PROVIDER="${STWEB_PROVIDER:-openai}"
+if [ "$PROVIDER" = "anthropic" ]; then
+  MODEL="${STWEB_MODEL:-claude-opus-5-5}"
+  KEY_VAR=ANTHROPIC_API_KEY
+else
+  MODEL="${STWEB_MODEL:-gpt-5.4}"
+  KEY_VAR=OPENAI_API_KEY
+fi
 ARMS="${STWEB_ARMS:-arm0_unwrapped_gpt54 arm2_commitjit arm5_commitjit_policy_gate}"
 SSH_KEY="${STWEB_SSH_KEY:-$HOME/.ssh/id_ed25519}"
 REPO_ROOT="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
@@ -50,6 +60,7 @@ mkdir -p "$OUT_DIR"
   echo "benchmark_upstream=$UPSTREAM_COMMIT"
   echo "ami=$AMI_ID instance_type=$INSTANCE_TYPE region=$REGION"
   echo "arms=$ARMS only_tasks=${STWEB_ONLY_TASKS:-}"
+  echo "provider=$PROVIDER model=$MODEL"
   echo "started_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 } > "$OUT_DIR/run_manifest.txt"
 
@@ -91,7 +102,13 @@ else
 fi
 
 umask 077
-grep -E '^OPENAI_API_KEY=' "$OPENAI_ENV_FILE" > "$TMP/run.env"
+grep -E "^${KEY_VAR}=" "$OPENAI_ENV_FILE" > "$TMP/run.env"
+if [ ! -s "$TMP/run.env" ]; then
+  echo "Refusing to run: no ${KEY_VAR} in $OPENAI_ENV_FILE" >&2
+  exit 1
+fi
+echo "STWEB_PROVIDER=$PROVIDER" >> "$TMP/run.env"
+echo "STWEB_MODEL=$MODEL" >> "$TMP/run.env"
 cat >> "$TMP/run.env" <<'ENVEOF'
 SHOPPING_ADMIN=http://localhost:7780/admin
 GITLAB=http://localhost:8023
