@@ -94,29 +94,34 @@ the run is a script. To admit without a person at the terminal, pass
 If the model key for `--provider` is not set, `wrap` stops before the agent
 starts with `[MISSING_MODEL_KEY]` and the variable to set. Nothing is recorded.
 
-`wrap` prints one JSON result and exits with:
+`wrap` prints one JSON result. `verified` says whether this call's own save
+was read back `VERIFIED`: run 1's save on a first run, the program's save on
+a later run. The exit status follows from it:
 
-| Exit status | Meaning |
+| Exit status | When |
 |---|---|
-| 0 | The run was read back `VERIFIED` (`verified: true`), or the program was admitted (`status: admitted`). |
-| 1 | Anything else that ran: a draft, a failed canary, a halted run, or an attempt that needs checking in the app (`RECONCILIATION_REQUIRED`). |
+| 0 | `verified` is `true`, or `status` is `admitted`. |
+| 1 | Anything else that ran, such as a run that halted or an attempt to check in the app (`RECONCILIATION_REQUIRED`). |
 | 2 | Nothing ran: a setup problem, a missing model key, or `wrap run` with no admitted program. |
 | 130 | Interrupted (Ctrl-C); the wrapped command was stopped. |
 
+Run 1 can save and be read back while the program is not admitted yet (a
+`draft`, or a failed canary), so check `status` as well as the exit status.
+
 A program is admitted only after its canary ended `VERIFIED`, so admission
 exits 0 even when `verified` is `false`. That happens when you run `wrap`
-again after a failed canary: run 1 already saved, so this attempt only runs
-the canary and admits the program. `wrap` then says on stderr that nothing was
-saved with your inputs in this attempt; `openadapt wrap run` with the same
-values saves them. When you wrap your own agent command (`-- COMMAND`) and it
-exits with an error, `wrap` exits with that command's status instead.
+again after a failed canary: the earlier attempt's run 1 already saved your
+values, so this attempt only runs the canary and admits the program. `wrap`
+says on stderr that this attempt saved nothing with your inputs. Check the
+app before you save the same values again. When you wrap your own agent
+command (`-- COMMAND`) and it exits with an error, `wrap` exits with that
+command's status instead.
 
 The first run writes a JIT draft (its recording, bundle and run folders) in
 plaintext. `wrap` prints one warning about it per run, and every plaintext
 write still gets a line in the plaintext ledger
 (`~/.openadapt/plaintext-at-rest.jsonl` by default). With
-`OPENADAPT_FLOW_AT_REST=strict`, the draft is refused before the agent
-starts.
+`OPENADAPT_FLOW_AT_REST=strict`, Flow refuses to write the plaintext draft.
 
 ## 5. Publish
 

@@ -738,22 +738,26 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 def _exit_status(result: Mapping[str, Any]) -> int:
-    """0 when this call ended in a verified save or an admitted program.
+    """0 when this call's save was read back VERIFIED or the program was admitted.
 
-    A program is admitted only after its canary (a test save in this call)
-    ended VERIFIED, so ``admitted`` is a success even when ``verified`` is
-    false: that is a retry that only admitted the kept draft, and this call
-    saved nothing with the caller's own inputs. Say so, so a script doesn't
-    take the admission for that save. Everything else is 1.
+    ``verified`` is this call's own save: run 1's record check on a first
+    run, the program's receipt and record check on a later run. A program
+    is admitted only after its canary (a test save in this call) ended
+    VERIFIED, so ``admitted`` is a success even when ``verified`` is false.
+    That is a retry that only admitted the kept draft: the earlier
+    attempt's run 1 made the save with these inputs, and this call made
+    none. Say so, so nobody saves the same values twice. Everything else
+    is 1.
     """
 
     if result.get("verified") is True:
         return 0
     if result.get("status") == "admitted":
         print(
-            "openadapt wrap: the program is admitted (its test save verified); "
-            "this call saved nothing with your inputs. To save them, run "
-            "openadapt wrap run with the same --task and --param values",
+            "openadapt wrap: the program is admitted (its test save verified). "
+            "This attempt saved nothing with your inputs: the earlier "
+            "attempt's first run made that save. Check the app before you "
+            "save these values again",
             file=sys.stderr,
         )
         return 0

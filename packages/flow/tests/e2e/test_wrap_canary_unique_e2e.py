@@ -211,7 +211,8 @@ def test_same_values_still_halt_and_a_cli_retry_admits_with_exit_zero(
     )
     note = "Recheck knee in ten days"
     result = _wrap(tmp_path, second, admitter, signer, note, "second")
-    assert result["status"] == "canary_failed", result
+    # Run 1 saved and was read back, so this exits 0; status tells the rest.
+    assert result["status"] == "canary_failed" and result["verified"] is True, result
     assert _notes(clinic).count(CANARY) == 2
     halts = [
         path

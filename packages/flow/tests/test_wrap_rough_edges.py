@@ -284,7 +284,9 @@ def test_admitted_exits_zero_and_says_nothing_was_saved_with_the_inputs(
     assert _exit_status({"status": "admitted", "verified": False}) == 0
     err = capsys.readouterr().err
     assert "admitted" in err and "saved nothing with your inputs" in err
-    assert "openadapt wrap run" in err
+    # The earlier attempt's run 1 made the save: never suggest saving again.
+    assert "earlier attempt" in err and "Check the app" in err
+    assert "wrap run" not in err
 
 
 def test_a_verified_run_exits_zero_quietly(
@@ -293,6 +295,12 @@ def test_a_verified_run_exits_zero_quietly(
     assert _exit_status({"status": "admitted", "verified": True}) == 0
     assert _exit_status({"status": "VERIFIED", "verified": True}) == 0
     assert capsys.readouterr().err == ""
+
+
+def test_a_read_back_run_1_exits_zero_before_admission() -> None:
+    # ``verified`` is this call's own save; ``status`` says what became of it.
+    assert _exit_status({"status": "draft", "verified": True}) == 0
+    assert _exit_status({"status": "canary_failed", "verified": True}) == 0
 
 
 @pytest.mark.parametrize(

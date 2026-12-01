@@ -1283,18 +1283,18 @@ class FirstRunCompiler:
                     "needs_person", str(exc), admission={"canaries": canaries}
                 )
             outcome = _receipt_outcome(receipt)
-            canaries.append(
-                {
-                    "status": result.status,
-                    "model_calls": result.model_calls,
-                    "receipt_outcome": outcome,
-                    "receipt": str(path) if path else None,
-                    "halt_reason": result.halt_reason,
-                    # Which input got the suffix, so the person can find the
-                    # canary's record in the app. Never a value.
-                    "stamp": stamp,
-                }
-            )
+            entry: dict[str, Any] = {
+                "status": result.status,
+                "model_calls": result.model_calls,
+                "receipt_outcome": outcome,
+                "receipt": str(path) if path else None,
+                "halt_reason": result.halt_reason,
+            }
+            if stamp is not None:
+                # Which input got the suffix, so the person can find the
+                # canary's record in the app. Never a value.
+                entry["stamp"] = stamp
+            canaries.append(entry)
             if result.status != "VERIFIED" or outcome != "VERIFIED":
                 return self._result(
                     "canary_failed",
