@@ -44,9 +44,9 @@ The screen after the save looked right and showed the note. Only the reopened re
       1/2  Refer to physical therapy          · SKIPPED: the ledger has it as done, no save sent  0.4s
       2/2  Repeat labs before next visit      ✓ VERIFIED  3.2s
       Reopened the chart: each note appears once (note 1: 1 encounter, note 2: 1 encounter)
-      Why: OpenAdapt writes each note in a ledger on disk before it saves it, and writes the outcome after the check. On restart it found note 1 marked done, so it sent no save for note 1 and saved only note 2.
+      Why: OpenAdapt logs each note on disk before it saves it and marks it done after the check. On restart it found note 1 done and sent no save for it.
 
-The runner was killed partway through the batch. On restart, OpenAdapt sent no save for note 1 and saved note 2.
+Killed mid-batch and restarted: no note was saved twice.
 
 Every run: ✓ 7 VERIFIED · ■ 1 STOPPED · 1 SKIPPED, already saved · 0 model calls
 

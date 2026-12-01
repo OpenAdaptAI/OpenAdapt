@@ -68,9 +68,9 @@ def copies_line(facts: RestartFacts) -> str:
 def why_line(facts: RestartFacts) -> str:
     if facts.held:
         return (
-            "OpenAdapt writes each note in a ledger on disk before it saves it, "
-            "and writes the outcome after the check. On restart it found note 1 "
-            "marked done, so it sent no save for note 1 and saved only note 2."
+            "OpenAdapt logs each note on disk before it saves it and marks it "
+            "done after the check. On restart it found note 1 done and sent no "
+            "save for it."
         )
     if facts.restart_error:
         return (
@@ -85,6 +85,8 @@ def summary_line(facts: RestartFacts) -> Optional[str]:
 
     if not facts.held:
         return None
+    if facts.copies and all(count == 1 for count in facts.copies):
+        return "Killed mid-batch and restarted: no note was saved twice."
     return (
         "The runner was killed partway through the batch. On restart, "
         "OpenAdapt sent no save for note 1 and saved note 2."

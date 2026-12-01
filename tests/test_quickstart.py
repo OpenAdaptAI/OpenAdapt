@@ -562,10 +562,7 @@ def test_act_three_shows_the_stop_the_skip_and_one_save_per_note(root):
         "Reopened the chart: each note appears once "
         "(note 1: 1 encounter, note 2: 1 encounter)"
     )
-    assert (
-        "The runner was killed partway through the batch. On restart, "
-        "OpenAdapt sent no save for note 1 and saved note 2." in output
-    )
+    assert "Killed mid-batch and restarted: no note was saved twice." in output
     assert outcome.restart is not None and outcome.restart.held
     assert "Next: Give your agent this task as a tool" in output
 
