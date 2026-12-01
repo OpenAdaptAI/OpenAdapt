@@ -12,6 +12,7 @@ from openadapt.simplex_transducer import (
     SimplexTransducer,
     SupervisorConfig,
     TransducerAction,
+    WriteAheadSagaLog,
 )
 from openadapt.transducer_fact_ledger import (
     FormCommitLatch,
@@ -490,6 +491,63 @@ def test_finalize_on_step_cap_does_not_promote_intermediate_commit_without_end_v
     state = tr.get_state("r1", "stepcap-intermediate-1")
     tr._mark_verified(state, 1, tier=1)
     # Now agent hits max_steps without calling done; end-state rung2 returns False.
-    receipt = tr.finalize_on_step_cap({"dom": "<div>still working</div>", "run_id": "r1"}, task)
+    receipt = tr.finalize_on_step_cap(
+        {"dom": "<div>still working</div>", "run_id": "r1"}, task
+    )
     assert receipt.outcome == "COMPLETED_UNVERIFIED"
     assert receipt.delivery_uncertain is True
+
+
+# -- Step cap with no save ------------------------------------------------
+
+
+def test_step_cap_without_any_commit_is_not_verified_by_rung2() -> None:
+    """An end-state check cannot vouch for a save the episode never made."""
+    agent = _Agent([_Action(type="click", target_name="Open chart")])
+    calls: list[int] = []
+
+    def rung2(observation: Any, task: Any, state: Any) -> bool:
+        calls.append(state.step_count)
+        return True
+
+    wrapped = SimplexTransducer(agent, rung2_verifier=rung2)
+    task = {"run_id": "r", "task_id": "cap-nocommit", "max_steps": 1}
+    wrapped.act({"url": "https://a/list"}, task)
+    receipt = wrapped.finalize_on_step_cap({"url": "https://a/list"}, task)
+    assert receipt.outcome == "COMPLETED_UNVERIFIED"
+    assert receipt.delivery_uncertain is True
+    assert receipt.commit_index == 0
+    assert "before any save" in receipt.reason
+    assert calls == []
+    assert not wrapped.wal.is_commit_verified("r", "cap-nocommit", 1)
+
+
+def test_step_cap_without_any_commit_ignores_proven_facts() -> None:
+    agent = _Agent([_Action(type="click", target_name="Archive")])
+    wrapped = SimplexTransducer(agent)
+    task = {"run_id": "r", "task_id": "cap-nocommit-facts", "required_facts": ["moved"]}
+    wrapped.act(_explorer("Documents", ["a.txt"]), task)
+    receipt = wrapped.finalize_on_step_cap(
+        _explorer("Archive", ["a.txt"], proven_facts=["moved"]), task
+    )
+    assert receipt.outcome == "COMPLETED_UNVERIFIED"
+
+
+def test_step_cap_after_resumed_commit_can_still_verify(tmp_path: Any) -> None:
+    """A commit written by an earlier process counts as a save to verify."""
+    wal_path = tmp_path / "session.wal"
+    first = SimplexTransducer(
+        _Agent([_Action(type="click", is_commit=True, target_name="Submit")]),
+        wal=WriteAheadSagaLog(wal_path),
+    )
+    task = {"run_id": "r", "task_id": "cap-resume", "max_steps": 1}
+    first.act({"url": "https://a/form"}, task)
+
+    resumed = SimplexTransducer(
+        _Agent([_Action(type="scroll")]),
+        wal=WriteAheadSagaLog(wal_path),
+        rung2_verifier=lambda o, t, s: bool(o.get("saved")),
+    )
+    receipt = resumed.finalize_on_step_cap({"url": "https://a/form", "saved": 1}, task)
+    assert receipt.outcome == "VERIFIED"
+    assert receipt.commit_index == 1

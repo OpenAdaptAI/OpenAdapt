@@ -115,6 +115,19 @@ def _get(obj: Any, name: str, default: Any = None) -> Any:
     return getattr(obj, name, default)
 
 
+def _episode_reached_commit(state: Any) -> bool:
+    """Return whether this episode reached at least one commit boundary.
+
+    True once a commit index advanced, a write-ahead record exists (including
+    one resumed from an earlier process), or a commit awaits verification.
+    """
+    return (
+        int(_get(state, "next_commit_index", 1) or 1) > 1
+        or bool(_get(state, "saga_commits", None))
+        or bool(_get(state, "pending_verification", False))
+    )
+
+
 def _has_value(value: Any) -> bool:
     if value is None:
         return False
@@ -825,7 +838,9 @@ class FactLedgerHooks:
         means remaining steps may be unfinished). Promotes to ``VERIFIED`` only
         when an explicit end-state verifier (Rung 3, Rung 2, a fresh
         ``verification_frame``, or all ``required_fact_ids``) holds and no
-        compiled task obligations remain unverified. Otherwise returns
+        compiled task obligations remain unverified. An episode that reached
+        no commit boundary has no save to verify, so it never becomes
+        ``VERIFIED`` here, whatever an end-state check says. Otherwise returns
         ``COMPLETED_UNVERIFIED`` with ``delivery_uncertain=True``.
         """
         owner = self.owner
@@ -847,6 +862,23 @@ class FactLedgerHooks:
                 delivery_uncertain=False,
                 commit_index=commit_idx,
                 reason=f"Step cap reached; evaluator files changed: {tampered}",
+            )
+        # A receipt certifies a save this episode made. With no commit boundary
+        # reached, an end-state check has no save to vouch for, so it must not
+        # stamp a commit that never happened as VERIFIED.
+        if not _episode_reached_commit(state):
+            return owner._emit_receipt(
+                state=state,
+                outcome="COMPLETED_UNVERIFIED",
+                oracle_tier=0,
+                observed_effect_strength=None,
+                authorization_passed=True,
+                identity_passed=True,
+                postcondition_passed=False,
+                effect_passed=False,
+                delivery_uncertain=True,
+                commit_index=0,
+                reason="Step cap reached before any save; nothing to verify.",
             )
         # Never promote to VERIFIED at step cap if compiled obligations are still open.
         v3 = getattr(owner, "_v3_runtime", None)

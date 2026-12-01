@@ -11,6 +11,11 @@ that file is uploaded, and only after the person says yes:
 * in a terminal, a y/N prompt that defaults to No;
 * anywhere else, ``--yes``; under CI, ``--yes --allow-ci``.
 
+A run on the synthetic tutorial app may also be listed in Cloud's public
+receipt gallery. Its question says so and takes a third answer, ``p``, to
+publish without listing it; ``--no-gallery`` does the same without a prompt.
+Either way the upload asks Cloud with ``?gallery=off``.
+
 Cloud checks the signature, stores the file behind an unguessable id and
 returns ``{id, url, delete_token}``. The token is saved to
 ``RUN_DIR/seal.publish.json`` (mode 0600) for ``openadapt seal unpublish``.
@@ -51,6 +56,20 @@ PROMPT = (
     "with the link can see it. It does not upload your inputs, screenshots or "
     "records. Type show for the exact bytes. Publish? [y/N] "
 )
+
+#: The question for a run on the synthetic tutorial app, which Cloud may also
+#: list in its public receipt gallery.
+SAMPLE_PROMPT = (
+    "This uploads the signed Seal to {host} and gives you a link. Anyone "
+    "with the link can see it. It does not upload your inputs, screenshots or "
+    "records. This run used the sample app, so it may also be listed in the "
+    "public receipt gallery; answer p to publish without listing it. "
+    "Type show for the exact bytes. Publish? [y/p/N] "
+)
+
+#: Answers to the consent question.
+YES = "yes"
+PRIVATE = "private"
 
 
 @dataclass(frozen=True)
@@ -228,19 +247,78 @@ def consent(
     return _ask_consent(PROMPT.format(host=host), ask, show)
 
 
-def _ask_consent(
+def consent_choice(
+    *,
+    yes: bool,
+    allow_ci: bool,
+    interactive: bool,
+    ask: Callable[[str], str],
+    host: str,
+    sample: bool,
+    gallery: bool = True,
+    show: Optional[Callable[[], None]] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Optional[str]:
+    """Like :func:`consent`, but returns ``YES``, ``PRIVATE`` or None.
+
+    ``PRIVATE`` means publish without a gallery listing. A sample-app run's
+    question offers it (answer ``p``); ``gallery=False`` (``--no-gallery``)
+    chooses it without asking. Any other run is never listed on publish, so
+    its question is unchanged.
+    """
+    if not sample:
+        return (
+            YES
+            if consent(
+                yes=yes,
+                allow_ci=allow_ci,
+                interactive=interactive,
+                ask=ask,
+                host=host,
+                show=show,
+                env=env,
+            )
+            else None
+        )
+    if in_ci(env) or yes or not interactive:
+        if not consent(
+            yes=yes,
+            allow_ci=allow_ci,
+            interactive=interactive,
+            ask=ask,
+            host=host,
+            show=show,
+            env=env,
+        ):
+            return None
+        return YES if gallery else PRIVATE
+    answer = _ask_answer(SAMPLE_PROMPT.format(host=host), ask, show)
+    if answer in ("y", "yes"):
+        return YES if gallery else PRIVATE
+    if answer in ("p", "private"):
+        return PRIVATE
+    return None
+
+
+def _ask_answer(
     prompt: str, ask: Callable[[str], str], show: Optional[Callable[[], None]]
-) -> bool:
-    """Inspect locally as often as requested; only an explicit yes authorizes a send."""
+) -> str:
+    """The person's answer after any number of local ``show`` requests; '' on EOF."""
     try:
         while True:
             answer = ask(prompt).strip().lower()
             if show is None or answer not in ("show", "s", "--show"):
-                break
+                return answer
             show()
     except EOFError:
-        return False
-    return answer in ("y", "yes")
+        return ""
+
+
+def _ask_consent(
+    prompt: str, ask: Callable[[str], str], show: Optional[Callable[[], None]]
+) -> bool:
+    """Inspect locally as often as requested; only an explicit yes authorizes a send."""
+    return _ask_answer(prompt, ask, show) in ("y", "yes")
 
 
 # -- building ---------------------------------------------------------------
@@ -433,13 +511,17 @@ def upload(
     *,
     origin: str,
     transport: Transport,
+    gallery: bool = True,
 ) -> dict[str, Any]:
-    """POST the exact bytes of ``public-seal.json``; save ``{id, url, delete_token}``."""
+    """POST the exact bytes of ``public-seal.json``; save ``{id, url, delete_token}``.
+
+    ``gallery=False`` asks Cloud not to list the Seal in its public gallery.
+    """
     body = public_bytes(doc)
     try:
         response = transport(
             "POST",
-            origin + API_PATH,
+            origin + API_PATH + ("" if gallery else "?gallery=off"),
             body,
             {"Content-Type": "application/json", "Accept": "application/json"},
         )
@@ -636,6 +718,12 @@ def check_link(
 # -- one publish, start to finish ----------------------------------------------
 
 
+def _is_sample(doc: Mapping[str, Any]) -> bool:
+    """True for a public Seal of a run on the synthetic tutorial app."""
+    card = doc.get("card") if isinstance(doc, Mapping) else None
+    return isinstance(card, Mapping) and card.get("provenance") == "synthetic-tutorial"
+
+
 def _module_transport() -> Transport:
     # Looked up at call time, so a test can replace the module's transport.
     return globals()["urllib_transport"]
@@ -651,6 +739,7 @@ def publish(
     github: Optional[str] = None,
     endpoint_value: Optional[str] = None,
     provenance: Optional[str] = None,
+    gallery: bool = True,
     interactive: Optional[bool] = None,
     ask: Callable[[str], str] = input,
     say: Callable[[str], None] = print,
@@ -677,20 +766,35 @@ def publish(
         return None
     if interactive is None:
         interactive = sys.stdin.isatty() and sys.stdout.isatty()
-    if not consent(
+    sample = _is_sample(doc)
+    choice = consent_choice(
         yes=yes,
         allow_ci=allow_ci,
         interactive=interactive,
         ask=ask,
         host=host_of(origin),
+        sample=sample,
+        gallery=gallery,
         show=lambda: say(public_bytes(doc).decode("utf-8")),
-    ):
+    )
+    if choice is None:
         say("Not published.")
         return None
     record = upload(
-        run_dir, doc, origin=origin, transport=transport or _module_transport()
+        run_dir,
+        doc,
+        origin=origin,
+        transport=transport or _module_transport(),
+        gallery=choice == YES,
     )
     say(f"Published: {record['url']}")
+    if sample:
+        say(
+            "Not listed in the public gallery."
+            if choice == PRIVATE
+            else "It may also be listed in the public receipt gallery. "
+            "Unpublishing removes it from both."
+        )
     say(f"Delete token saved to {run_dir / PUBLISH_FILE} (only you have it).")
     say(f"To take it down: {command(f'seal unpublish {_quote(run_dir)}')}")
     return str(record["url"])
@@ -705,7 +809,8 @@ PAIRS_STATUS_PATH = "/api/public/local-seal-pairs/status"
 QUICKSTART_PROMPT = (
     "This uploads {subjects} to {host} and gives you a link. "
     "Anyone with the link can see the public fields above. They hold no inputs, screenshots or "
-    "records, and the runs used synthetic data. Publish? [y/N] "
+    "records, and the runs used synthetic data. They may also be listed in the public receipt "
+    "gallery; answer p to publish without listing them. Publish? [y/p/N] "
 )
 
 
@@ -750,11 +855,13 @@ def publish_quickstart(
             say(public_bytes(doc).decode("utf-8"))
 
     subjects = "1 signed Seal" if len(docs) == 1 else f"{len(docs)} signed Seals"
-    if not _ask_consent(
+    answer = _ask_answer(
         QUICKSTART_PROMPT.format(subjects=subjects, host=host_of(origin)), ask, show
-    ):
+    )
+    if answer not in ("y", "yes", "p", "private"):
         say("Not published.")
         return None
+    gallery = answer in ("y", "yes")
     sender = transport or _module_transport()
     records = []
     for run_dir, doc in docs:
@@ -762,7 +869,9 @@ def publish_quickstart(
         if existing is not None and existing.get("id"):
             records.append(existing)
             continue
-        records.append(upload(run_dir, doc, origin=origin, transport=sender))
+        records.append(
+            upload(run_dir, doc, origin=origin, transport=sender, gallery=gallery)
+        )
     ids = [str(record["id"]) for record in records]
     if len(ids) > 1 and pairs_live(origin, transport=transport):
         link = pair_link(origin, ids)
@@ -771,6 +880,8 @@ def publish_quickstart(
         link = str(records[-1]["url"])
         for (run_dir, doc), record in zip(docs, records):
             say(f"Published {doc['card'].get('outcome', '')}: {record['url']}")
+    if not gallery:
+        say("Not listed in the public gallery.")
     say("Each run folder keeps its delete token. To take one down:")
     for run_dir, _ in docs:
         say(f"  {command(f'seal unpublish {_quote(run_dir)}')}")
@@ -789,6 +900,7 @@ __all__ = [
     "card_text",
     "check_link",
     "consent",
+    "consent_choice",
     "endpoint",
     "hosted_seals_live",
     "in_ci",
