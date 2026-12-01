@@ -693,6 +693,7 @@ _QUICKSTART_OPTIONS = frozenset(
         "--watch",
         "--open",
         "--headless",
+        "--no-restart",
         "--no-break",
         "--verbose",
         "--headed",
@@ -823,7 +824,7 @@ def _quickstart_own(root: Path, url: Optional[str], watch: bool) -> None:
     default="mockmed",
     show_default=True,
     help=(
-        "The app to run it in. mockmed is bundled (about 22 seconds, no Docker). "
+        "The app to run it in. mockmed is bundled (about 30 seconds, no Docker). "
         "openemr runs OpenEMR 8.0.0.3 in Docker from a clone of the repository; "
         "the first run downloads and installs it, later runs reuse it."
     ),
@@ -846,11 +847,16 @@ def _quickstart_own(root: Path, url: Optional[str], watch: bool) -> None:
     ),
 )
 @click.option(
-    "--no-break",
-    "no_break",
+    "--no-restart",
+    "no_restart",
     is_flag=True,
-    help="Skip the last part, where one save fails silently.",
+    help=(
+        "Skip the last part, where the runner is stopped partway through a "
+        "batch and restarted."
+    ),
 )
+# The old name of --no-restart, kept so existing scripts still work.
+@click.option("--no-break", "no_break", is_flag=True, hidden=True)
 @click.option(
     "--verbose",
     is_flag=True,
@@ -963,6 +969,7 @@ def quickstart(
     app: str,
     watch: bool,
     open_seal: bool,
+    no_restart: bool,
     no_break: bool,
     verbose: bool,
     more: bool,
@@ -982,13 +989,15 @@ def quickstart(
     headless: bool,
     break_it: bool,
 ) -> None:
-    """Show a task once, run it, then watch it catch a save that didn't happen.
+    """Show a task once, run it, then stop it mid-batch and restart it.
 
-    About 25 seconds, in a synthetic clinic app on this computer. OpenAdapt
+    About 30 seconds, in a synthetic clinic app on this computer. OpenAdapt
     turns one demonstration into a program, runs it on a new note and checks
-    the save in the app's database, then makes one save fail silently: the
-    screen says saved, the database has nothing, and OpenAdapt stops. The
-    program makes no AI calls. Nothing in the output directory is overwritten.
+    the save in the app's database. Then it starts a batch of two notes,
+    stops the runner process hard after note 1 saves, and starts it again:
+    the restart reads the write ledger on disk, skips note 1, and saves only
+    note 2. The program makes no AI calls. Nothing in the output directory is
+    overwritten.
 
     With --app openemr, the same three acts run on OpenEMR 8.0.0.3 in Docker,
     with the certified referral program: referrals registered at once and
@@ -1092,7 +1101,7 @@ def quickstart(
             outcome = run_quickstart(
                 root,
                 visible=visible,
-                break_it=not no_break,
+                last_act=not (no_restart or no_break),
                 verbose=verbose,
                 steps=steps,
                 interactive=False if yes else None,
@@ -1115,8 +1124,13 @@ def quickstart(
                 f"The quickstart stopped: {error}\nAnything it wrote is in {root}"
             ) from error
         raise
-    if outcome.checked != len(outcome.runs) or (
-        outcome.broken is not None and not outcome.broken.stopped
+    restart = outcome.restart
+    if (
+        outcome.checked != len(outcome.runs)
+        or (outcome.broken is not None and not outcome.broken.stopped)
+        # A restart that ran and went another way; one that couldn't start
+        # (no second process) was skipped, not failed.
+        or (restart is not None and not restart.error and not restart.held)
     ):
         raise click.exceptions.Exit(1)
 
@@ -3557,6 +3571,11 @@ def _seal_publish_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--yes", action="store_true", help="publish without asking")
     parser.add_argument(
+        "--no-gallery",
+        action="store_true",
+        help="keep a sample-app run out of the public receipt gallery",
+    )
+    parser.add_argument(
         "--allow-ci",
         action="store_true",
         help="with --yes, publish even when CI is set",
@@ -3654,6 +3673,7 @@ def _publish_seal(argv: list[str]) -> int:
             dry_run=options.dry_run,
             names=options.names,
             github=options.github,
+            gallery=not options.no_gallery,
             endpoint_value=options.endpoint,
             say=click.echo,
             ask=_ask_line,

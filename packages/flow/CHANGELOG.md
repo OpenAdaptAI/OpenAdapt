@@ -15,6 +15,59 @@
 
 <!-- version list -->
 
+## v4.1.0 (2026-11-30)
+
+### Self-serve wrap
+
+- `openadapt wrap --person` admits a program in two questions. Before the
+  agent's first run it shows what the agent may do (the app's origins, the
+  values passed, the declared text and the one record it may save) and asks
+  `Allow it? [y/N]`. The answer is recorded as the signed teach
+  authorization that admission requires, and the person's approver key and
+  roster are created on first use without a passphrase prompt. After the run
+  it asks `Admit this program if its test save verifies? [y/N]` once, for
+  the record checks, the step review and the admission, which happens only
+  after the canary is VERIFIED. Inputs are bound by digest. Before, the run
+  ended in `RECONCILIATION_REQUIRED` (`teach_auth_not_recorded`) (#2837).
+- Confirming a draft's parameters recompiles the plaintext draft in
+  plaintext, scoped to that thread. Under the default at-rest mode every
+  wrap with an input ended in `RECONCILIATION_REQUIRED` at the person's
+  confirmation (#2842).
+- `wrap publish` keeps `templates/constellations.json` intact. The outbound
+  scrubber treated it as free text, so every publish of a program with a
+  constellation was refused with `SANITIZATION_CHANGED_PROGRAM` (#2848).
+- A person at a terminal is stdin plus stdout or stderr, so the JSON result
+  of `wrap` can go to a file. An exception that `WrappedTask.call` turns into
+  `RECONCILIATION_REQUIRED` is now named, by type, on stderr.
+
+### Grounding and verification
+
+- An OCR constellation grounder resolves targets by the words around them,
+  scale-normalized, ahead of the image matcher. It handles icon-only targets
+  across a light/dark theme change, row actions and blank inputs.
+- Relative postconditions, semantic whole-run pixel gates, graded VERIFIED
+  floors and general on-screen read-back.
+- Closed-loop focus-before-write verification.
+- Exact read-back, and no retype without a verified clear (#2754).
+- Stricter evidence matching: labels bind only at a field's start or a hard
+  separator, lookalike values are refused before a guarded write, pagination
+  clicks bind to the found row, and dates and names match in one matcher.
+
+### Regulated desktops
+
+- A canvas backend and synthetic VDI pre-flight harnesses, a worklist
+  draft-to-commit co-pilot runner and clinic hooks wired into the replayer.
+- Opt-in zero-PHI paths: a Cloud Prepare bridge, a zero-data-retention VLM
+  grounder with Set-of-Mark tagging, and synthetic-twin masking.
+- MCP `continue_halted_run`, with a strict human sign-off boundary.
+
+### Native Windows
+
+- Windowless UIA controls (grid cells, headers, title bars, read-only
+  values) are read into approval evidence as digest-only or unverified, never
+  masked or complete.
+- The Windows agent refuses an exposed bind without a token.
+
 ## v4.0.1 (2026-11-25)
 
 ### Native Windows qualification
