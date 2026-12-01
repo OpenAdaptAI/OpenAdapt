@@ -780,6 +780,9 @@ class FactLedgerHooks:
         owner = self.owner
         ledger = state.fact_ledger
         if not ledger.unproven_facts(required):
+            if owner._save_gate_applies(state):
+                # Facts proven across views are not a fresh read of the save.
+                return None
             owner._mark_verified(state, commit_idx, tier=0)
             self._emit_verified(
                 state,
@@ -884,7 +887,9 @@ class FactLedgerHooks:
         # The v3 hooks live at ``owner._v3``; each episode's compiled
         # obligations hang off its state (``v3.ep(state)``).
         v3 = getattr(owner, "_v3", None)
-        if v3 is not None:
+        # With the fresh-view rule on, a save verifies only when a fresh read
+        # proves every required obligation, which the checks below enforce.
+        if v3 is not None and not owner._save_gate_applies(state):
             ep = v3.ep(state)
             if getattr(ep, "obligations", None):
                 from openadapt.transducer_obligations import ObligationStatus
@@ -892,7 +897,8 @@ class FactLedgerHooks:
                 unmet = [
                     o
                     for o in ep.obligations
-                    if getattr(o, "status", None) is not ObligationStatus.VERIFIED
+                    if getattr(o, "required", True)
+                    and getattr(o, "status", None) is not ObligationStatus.VERIFIED
                 ]
                 if unmet:
                     return owner._emit_receipt(
@@ -916,7 +922,9 @@ class FactLedgerHooks:
             (owner.rung2_verifier, 1, "Rung 2 independent-session"),
         )
         for verifier, tier, label in oracles:
-            if verifier is not None and _ok(verifier(observation, task, state)):
+            if verifier is not None and owner._admit_verifier_result(
+                state, verifier(observation, task, state)
+            ):
                 owner._mark_verified(state, commit_idx, tier=tier)
                 return self._emit_verified(
                     state,
@@ -926,7 +934,7 @@ class FactLedgerHooks:
                 )
         frame = _get(observation, "verification_frame")
         if frame is not None:
-            frame_ok, why, strength = owner._evaluate_verification_frame(frame)
+            frame_ok, why, strength = owner._evaluate_verification_frame(frame, state)
             if frame_ok and strength is not None:
                 tier = 1 if strength == "independent_session" else 0
                 owner._mark_verified(state, commit_idx, tier=tier)
@@ -935,7 +943,7 @@ class FactLedgerHooks:
                 )
         required = required_fact_ids(task, observation)
         missing = state.fact_ledger.unproven_facts(required)
-        if required and not missing:
+        if required and not missing and not owner._save_gate_applies(state):
             owner._mark_verified(state, commit_idx, tier=0)
             return self._emit_verified(
                 state,

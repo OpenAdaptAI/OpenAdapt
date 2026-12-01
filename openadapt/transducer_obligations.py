@@ -350,6 +350,10 @@ def _value_in_text(ob: CompiledFieldObligation, text: str) -> bool:
 
     if not ob.expected_value:
         return False
+    if ob.kind == "write":
+        return _write_value_proven(ob, text)
+    if ob.kind == "record_identity":
+        return _identity_proven(ob, text)
     if ob.kind == "identifier" and _other_ids_with_prefix(ob, text):
         return False
     kind = _evidence_kind(ob)
@@ -367,6 +371,65 @@ def _value_in_text(ob: CompiledFieldObligation, text: str) -> bool:
     return results[0].verdict is Verdict.MATCH
 
 
+_FIELD_LINE_RE = re.compile(
+    r"^[ \t]*(?P<label>[^:\n]{1,80}?)[ \t]*:[ \t]*(?P<value>.*?)[ \t]*$", re.M
+)
+_LABEL_STOPWORDS = frozenset(
+    {"the", "of", "for", "and", "in", "on", "to", "a", "an", "no", "id"}
+)
+
+
+def _field_lines(text: str) -> list[tuple[str, str]]:
+    """``(label, value)`` for every ``Label: value`` line of a read-back."""
+
+    return [(m.group("label"), m.group("value")) for m in _FIELD_LINE_RE.finditer(text)]
+
+
+def _label_tokens(label: str) -> set[str]:
+    return {
+        w
+        for w in re.findall(r"[a-z0-9]+", label.lower())
+        if len(w) > 1 and w not in _LABEL_STOPWORDS
+    }
+
+
+def _write_value_proven(ob: CompiledFieldObligation, text: str) -> bool:
+    """A written value is proven by the read-back's field for its label.
+
+    When the instruction's label binds on the read-back (``Tax ID: X``), every
+    bound value must equal the expected value under the strict matcher. When it
+    doesn't (the page calls the field ``Billing Currency`` where the
+    instruction said ``Default Currency``, or ``Customer Details`` where it
+    said ``details``), the value must be the whole value of a field whose
+    label shares a word with the instruction's label. A value found inside a
+    longer field, or only under an unrelated label, is not proof, so ``5``
+    never verifies against ``Dose: 50 mg``.
+    """
+
+    for label in _labels(ob):
+        result = evaluate_field(ob.expected_value, text, label=label)
+        if result.basis == "label":
+            return result.verdict is Verdict.MATCH
+    wanted = set().union(*(_label_tokens(label) for label in _labels(ob))) or set()
+    for label, value in _field_lines(text):
+        if wanted & _label_tokens(label) and value.strip():
+            if evaluate_field(ob.expected_value, value).verdict is Verdict.MATCH:
+                return True
+    return False
+
+
+def _identity_proven(ob: CompiledFieldObligation, text: str) -> bool:
+    """The record's identity is the whole value of some field on the read-back."""
+
+    if evaluate_field(ob.expected_value, text).verdict is Verdict.MATCH:
+        return True
+    return any(
+        value.strip()
+        and evaluate_field(ob.expected_value, value).verdict is Verdict.MATCH
+        for _label, value in _field_lines(text)
+    )
+
+
 def _value_located(ob: CompiledFieldObligation, text: str) -> bool:
     """The value appears in ``text`` as whole tokens. Locates, never proves."""
 
@@ -379,7 +442,15 @@ def compile_obligations_from_spec(
     task_instruction: str,
     structured_fields: Mapping[str, Any] | None = None,
 ) -> list[CompiledFieldObligation]:
-    """Extract typed, verifiable obligations from a spec or prompt."""
+    """Extract every typed fact (IDs, dates, amounts, codes, quoted phrases)
+    from a spec or prompt.
+
+    These are facts the text mentions, not values a run must save: a pasted
+    letter's dates and amounts come out too. The runtime compiles save
+    obligations with
+    :func:`openadapt.transducer_write_intents.compile_write_obligations` and
+    uses this function only for document facts, which are never required.
+    """
     out: list[CompiledFieldObligation] = []
     seen: set[tuple[str, str]] = set()
 
@@ -490,11 +561,16 @@ def merge_obligations_from_document(
     structured_fields: Mapping[str, Any] | None = None,
     task_instruction: str = "",
 ) -> list[CompiledFieldObligation]:
-    """Add obligations visible in a mid-episode document to ``existing``.
+    """Add facts visible in a mid-episode document to ``existing``.
 
+    A document's dates, amounts, codes and IDs are facts the agent may read,
+    not values the run must save, so each one is added with
+    ``required=False``: it is tracked, but it never blocks a run and never
+    counts toward verifying one. Values the instruction asks to be written
+    come from :func:`openadapt.transducer_write_intents.compile_write_obligations`.
     Existing obligations keep their status; duplicates (same kind and
     case-insensitive value) are not added. Returns a new list.
-    On worklists, only values already in scope can become obligations.
+    On worklists, only values already in scope are added.
     """
     merged = list(existing)
     seen = {_ob_key(o) for o in merged}
@@ -524,6 +600,7 @@ def merge_obligations_from_document(
         seen.add(key)
         if source_label and source_label not in ob.label:
             ob.label = f"{ob.label} ({source_label})"
+        ob.required = False
         merged.append(ob)
     return merged
 

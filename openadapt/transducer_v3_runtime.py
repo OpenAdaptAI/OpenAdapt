@@ -48,7 +48,6 @@ from openadapt.transducer_obligations import (
     ObligationStatus,
     apply_human_resolution,
     build_micro_handoff,
-    compile_obligations_from_spec,
     evaluate_readback_with_completeness,
     is_multi_record_list_view,
     mark_drafted_from_action,
@@ -64,6 +63,7 @@ from openadapt.transducer_shell_and_egress import (
     select_best_egress,
 )
 from openadapt.transducer_transactions import TransactionalWorkspaceGuard
+from openadapt.transducer_write_intents import compile_write_obligations
 
 if TYPE_CHECKING:  # pragma: no cover
     from openadapt.simplex_transducer import EpisodeState, SimplexTransducer
@@ -335,8 +335,15 @@ class TransducerV3Hooks:
         fields = (
             raw_cfg.get("structured_fields") if isinstance(raw_cfg, Mapping) else None
         )
-        if fields or self.owner.config.enable_obligation_compiler:
-            ep.obligations = compile_obligations_from_spec(
+        if (
+            fields
+            or self.owner.config.enable_obligation_compiler
+            or self.owner.config.require_fresh_view_for_saves
+        ):
+            # Only the values the instruction asks to be written (and the
+            # record they go to) are required. Facts the instruction or a
+            # document merely mention are not.
+            ep.obligations = compile_write_obligations(
                 self._instruction(state, task),
                 fields if isinstance(fields, Mapping) else None,
             )
@@ -940,11 +947,14 @@ class TransducerV3Hooks:
                 return dict(res)
         if text is None:
             return None
-        return {
+        out = {
             "readback_text": text,
             "is_editable": bool(raw_obs.get("is_editable")),
             "is_toast": bool(raw_obs.get("is_toast")),
         }
+        if raw_obs.get("fresh_view") is not None:
+            out["fresh_view"] = raw_obs.get("fresh_view")
+        return out
 
     def pre_done(
         self,
@@ -1045,7 +1055,8 @@ class TransducerV3Hooks:
                     return action
                 sop_ok = True
 
-        if ep.obligations or self.completeness_auditor is not None:
+        required = [o for o in ep.obligations if o.required]
+        if required or self.completeness_auditor is not None:
             back = self.readback(state, observation, task)
             if back is not None:
                 intake = "\n\n".join([self._instruction(state, task), *ep.intake_docs])
@@ -1066,9 +1077,33 @@ class TransducerV3Hooks:
                         return held
                     self._release_unverified(state, commit_idx, diff.reason)
                     return action
+                if not required:
+                    # Nothing the instruction asked to write is on the list:
+                    # an audit alone, or facts only mentioned in a document,
+                    # can't show a saved result.
+                    self._release_unverified(
+                        state,
+                        commit_idx,
+                        "Not verified: the instruction names no value to write, so "
+                        "the read-back can't show the saved result.",
+                    )
+                    return action
+                strength = "persisted_state_reacquisition"
+                note = ""
+                if owner._save_gate_applies(state):
+                    verdict = owner._admit_save_evidence(state, back)
+                    if not verdict.ok:
+                        self._release_unverified(
+                            state, commit_idx, f"Not verified: {verdict.reason}."
+                        )
+                        return action
+                    if verdict.fresh_view is not None:
+                        note = f" ({verdict.reason})"
+                        if verdict.fresh_view.kind == "separate_session":
+                            strength = "independent_session"
                 self._verified(
-                    state, commit_idx, 1, "persisted_state_reacquisition",
-                    "All compiled field obligations found in the saved read-back.",
+                    state, commit_idx, 1, strength,
+                    "All compiled field obligations found in the saved read-back." + note,
                 )  # fmt: skip
                 return action
 

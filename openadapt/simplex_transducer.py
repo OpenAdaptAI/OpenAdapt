@@ -34,6 +34,7 @@ from openadapt.transducer_fact_ledger import (
     is_non_gui_modality,
     verifier_passed,
 )
+from openadapt.transducer_fresh_view import SaveEvidenceVerdict, evaluate_save_evidence
 from openadapt.transducer_macros import MacroStore, StallRecoveryPlan
 from openadapt.transducer_obligations import (
     MicroHandoffResolution,
@@ -888,6 +889,11 @@ class SupervisorConfig:
     qualification_id: str = "qual-default-01"
     minimum_effect_strength: str = "independent_session"
     enable_obligation_compiler: bool = False
+    #: A save (a GUI or remote commit) is VERIFIED only on a fresh view of the
+    #: saved record (a recorded server fetch or a separate session) that shows
+    #: every value the instruction asked to be written. See
+    #: ``openadapt.transducer_fresh_view``.
+    require_fresh_view_for_saves: bool = True
 
     def __post_init__(self) -> None:
         if self.isolation_mode not in ("iid_ephemeral", "continual_persistent"):
@@ -918,6 +924,7 @@ class SupervisorConfig:
             "workflow_version": self.workflow_version,
             "qualification_id": self.qualification_id,
             "minimum_effect_strength": self.minimum_effect_strength,
+            "require_fresh_view_for_saves": self.require_fresh_view_for_saves,
         }
         return _sha256_hex(payload)
 
@@ -1679,6 +1686,11 @@ class EpisodeState:
     form_latch: FormCommitLatch = field(default_factory=FormCommitLatch)
     # Nesting depth of _route_action within one turn; bounds re-prompt loops.
     route_depth: int = 0
+    # Latest commit index a fresh-view read-back verified (0: none), the
+    # verdict that did, and why the last read-back was refused.
+    save_evidence_commit: int = 0
+    save_evidence: Any = field(default=None, repr=False)
+    save_evidence_refusal: str = ""
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
     def record_entity(self, anchor: SpanAnchor) -> None:
@@ -2903,6 +2915,22 @@ class SimplexTransducer:
         commit_index: int,
         reason: str,
     ) -> TransducerReceipt:
+        if (
+            outcome == "VERIFIED"
+            and self._save_gate_applies(state)
+            and not self._save_evidence_covers(state)
+        ):
+            why = state.save_evidence_refusal or (
+                "no fresh view of the saved record (a recorded server fetch or a "
+                "separate session) showed every value the instruction asked to write"
+            )
+            outcome = "COMPLETED_UNVERIFIED"
+            oracle_tier = 0
+            observed_effect_strength = None
+            effect_passed = False
+            postcondition_passed = False
+            delivery_uncertain = True
+            reason = f"VERIFIED withheld: {why}. Withheld claim: {reason}"
         safe_reason = str(self.vault.redact(reason))
         evidence_payload = {
             "run_id": state.run_id,
@@ -2989,11 +3017,17 @@ class SimplexTransducer:
                 statuses.add(str(item).strip().lower())
         return statuses
 
-    def _evaluate_verification_frame(self, frame: Any) -> tuple[bool, str, str | None]:
+    def _evaluate_verification_frame(
+        self, frame: Any, state: EpisodeState | None = None
+    ) -> tuple[bool, str, str | None]:
         """Verify non-editable, non-toast persisted delta + frame status.
+
+        With ``state`` and a save to verify, the frame must also pass the
+        fresh-view save check (:meth:`_admit_save_evidence`).
 
         Returns ``(verified, reason, observed_effect_strength)``.
         """
+        original = frame
         if not isinstance(frame, Mapping):
             # Support object attributes too
             frame = {
@@ -3048,11 +3082,73 @@ class SimplexTransducer:
             if frame.get("separate_session") is True
             else "persisted_state_reacquisition"
         )
+        if state is not None and self._save_gate_applies(state):
+            evidence = dict(original) if isinstance(original, Mapping) else dict(frame)
+            for key in ("readback_text", "fresh_view", "verified", "reason"):
+                if key not in evidence:
+                    value = _extract_attr_or_key(original, key, None)
+                    if value is not None:
+                        evidence[key] = value
+            verdict = self._admit_save_evidence(state, evidence)
+            if not verdict.ok:
+                return False, f"Not verified: {verdict.reason}.", None
+            strength = (
+                "independent_session"
+                if verdict.fresh_view is not None
+                and verdict.fresh_view.kind == "separate_session"
+                else "persisted_state_reacquisition"
+            )
         return (
             True,
             f"Verified persisted frame status={status_str or 'persisted'}.",
             strength,
         )
+
+    # -- fresh-view save check ---------------------------------------------
+    def _save_gate_applies(self, state: EpisodeState) -> bool:
+        """A save is being verified: the episode made a GUI or remote commit
+        (not only workspace writes) and the fresh-view rule is on."""
+
+        if not self.config.require_fresh_view_for_saves or not state.saga_commits:
+            return False
+        ep = self._v3.ep(state)
+        return not self._v3._only_workspace_commits(state, ep)
+
+    def _admit_save_evidence(
+        self, state: EpisodeState, result: Any
+    ) -> SaveEvidenceVerdict:
+        """Judge ``result`` with :func:`evaluate_save_evidence` against the
+        episode's required obligations; on success, record that the latest
+        commit has fresh-view evidence."""
+
+        verdict = evaluate_save_evidence(self._v3.ep(state).obligations, result)
+        with state._lock:
+            if verdict.ok:
+                state.save_evidence_commit = max(1, state.next_commit_index - 1)
+                state.save_evidence = verdict
+                state.save_evidence_refusal = ""
+            else:
+                state.save_evidence_refusal = verdict.reason
+        return verdict
+
+    def _admit_verifier_result(self, state: EpisodeState, result: Any) -> bool:
+        """A Rung 2 / Rung 3 verifier result counts: the verifier passed and,
+        for a save, its read-back passes the fresh-view save check."""
+
+        if not self._save_gate_applies(state):
+            return verifier_passed(result)
+        return self._admit_save_evidence(state, result).ok
+
+    def _save_evidence_covers(self, state: EpisodeState) -> bool:
+        """Fresh-view evidence was admitted after the latest commit."""
+
+        return state.save_evidence_commit >= max(1, state.next_commit_index - 1)
+
+    def _fresh_view_note(self, state: EpisodeState) -> str:
+        verdict = state.save_evidence
+        if not self._save_gate_applies(state) or verdict is None:
+            return ""
+        return f" ({verdict.reason})"
 
     def _compile_reopen_path(
         self,
@@ -3116,7 +3212,7 @@ class SimplexTransducer:
         # 1. Check Rung 3 / Rung 2 attached verifiers first
         if self.rung3_verifier is not None:
             res = self.rung3_verifier(observation, task, state)
-            ok = verifier_passed(res)
+            ok = self._admit_verifier_result(state, res)
             if ok:
                 self._mark_verified(state, commit_idx, tier=2)
                 self._emit_receipt(
@@ -3130,13 +3226,14 @@ class SimplexTransducer:
                     effect_passed=True,
                     delivery_uncertain=False,
                     commit_index=commit_idx,
-                    reason="Verified by attached Rung 3 system-of-record check.",
+                    reason="Verified by attached Rung 3 system-of-record check."
+                    + self._fresh_view_note(state),
                 )
                 return action
 
         if self.rung2_verifier is not None:
             res = self.rung2_verifier(observation, task, state)
-            ok = verifier_passed(res)
+            ok = self._admit_verifier_result(state, res)
             if ok:
                 self._mark_verified(state, commit_idx, tier=1)
                 self._emit_receipt(
@@ -3150,7 +3247,8 @@ class SimplexTransducer:
                     effect_passed=True,
                     delivery_uncertain=False,
                     commit_index=commit_idx,
-                    reason="Verified by attached Rung 2 independent-session check.",
+                    reason="Verified by attached Rung 2 independent-session check."
+                    + self._fresh_view_note(state),
                 )
                 return action
 
@@ -3160,7 +3258,9 @@ class SimplexTransducer:
                 for path_key, steps in cart.reopen_paths.items():
                     frame = self.reopen_executor(steps, observation, state)
                     if frame is not None:
-                        ok, reason, strength = self._evaluate_verification_frame(frame)
+                        ok, reason, strength = self._evaluate_verification_frame(
+                            frame, state
+                        )
                         if ok and strength is not None:
                             tier: Literal[0, 1, 2, 3] = (
                                 1 if strength == "independent_session" else 0
@@ -3184,7 +3284,7 @@ class SimplexTransducer:
         # 3. Check current observation if it already carries a reopened verification frame
         verif_frame = _extract_attr_or_key(observation, "verification_frame", None)
         if verif_frame is not None:
-            ok, reason, strength = self._evaluate_verification_frame(verif_frame)
+            ok, reason, strength = self._evaluate_verification_frame(verif_frame, state)
             if ok and strength is not None:
                 tier = 1 if strength == "independent_session" else 0
                 self._mark_verified(state, commit_idx, tier=tier)
@@ -3287,6 +3387,11 @@ class SimplexTransducer:
     def _mark_verified(
         self, state: EpisodeState, commit_index: int, *, tier: int
     ) -> None:
+        if self._save_gate_applies(state) and not self._save_evidence_covers(state):
+            # Every path that verifies a save goes through here: without a
+            # fresh-view read-back admitted since the latest commit, nothing
+            # is marked verified.
+            return
         with state._lock:
             state.pending_verification = False
             for ob in state.accrued_obligations:
@@ -3412,6 +3517,9 @@ class SimplexTransducer:
         if self.rung3_verifier is not None:
             res = self.rung3_verifier(observation, task, state)
             matched = self._extract_verified_indices(res, pending)
+            if matched and self._save_gate_applies(state):
+                if not self._admit_save_evidence(state, res).ok:
+                    matched = []
             for idx in matched:
                 self._mark_verified(state, idx, tier=2)
                 verified_indices.append(idx)
@@ -3420,6 +3528,9 @@ class SimplexTransducer:
         if pending and self.rung2_verifier is not None:
             res = self.rung2_verifier(observation, task, state)
             matched = self._extract_verified_indices(res, pending)
+            if matched and self._save_gate_applies(state):
+                if not self._admit_save_evidence(state, res).ok:
+                    matched = []
             for idx in matched:
                 self._mark_verified(state, idx, tier=1)
                 verified_indices.append(idx)
@@ -3432,7 +3543,9 @@ class SimplexTransducer:
                 for _path_key, steps in cart.reopen_paths.items():
                     frame = self.reopen_executor(steps, observation, state)
                     if frame is not None:
-                        ok, _reason, strength = self._evaluate_verification_frame(frame)
+                        ok, _reason, strength = self._evaluate_verification_frame(
+                            frame, state
+                        )
                         if ok and strength is not None:
                             tier = 1 if strength == "independent_session" else 0
                             for rec in list(pending):
@@ -3446,7 +3559,9 @@ class SimplexTransducer:
         if pending and include_verification_frame:
             verif_frame = _extract_attr_or_key(observation, "verification_frame", None)
             if verif_frame is not None:
-                ok, _reason, strength = self._evaluate_verification_frame(verif_frame)
+                ok, _reason, strength = self._evaluate_verification_frame(
+                    verif_frame, state
+                )
                 if ok and strength is not None:
                     tier = 1 if strength == "independent_session" else 0
                     reopen_steps = _extract_attr_or_key(
