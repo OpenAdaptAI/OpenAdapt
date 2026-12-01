@@ -1,0 +1,22 @@
+{
+  "os": "macOS",
+  "image": "developer Mac (Apple silicon), fresh uv venv",
+  "arch": "arm64",
+  "packages": {
+    "openadapt": "1.27.0",
+    "openadapt-flow": "4.1.0"
+  },
+  "runs": [
+    {
+      "run": 1,
+      "digest": "0415ae8cad2b953670f77c15e7cba42d556475af3f0c12ecf5fdcdf84a2a26b6",
+      "encrypted": true
+    },
+    {
+      "run": 2,
+      "digest": "0415ae8cad2b953670f77c15e7cba42d556475af3f0c12ecf5fdcdf84a2a26b6",
+      "encrypted": true
+    }
+  ],
+  "stable": true
+}
