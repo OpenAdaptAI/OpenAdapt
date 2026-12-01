@@ -1,7 +1,6 @@
 """The documented first command is one spelling everywhere it is printed.
 
-``uvx --python 3.12 openadapt@latest quickstart`` (with ``--break-it`` where
-the break is shown) gets the newest launcher on a Python the engine supports,
+``uvx --python 3.12 openadapt@latest quickstart`` gets the newest launcher on a Python the engine supports,
 with nothing installed first. The README (and so the PyPI description),
 llms-full.txt and the launcher's own Python fix all use it.
 """
@@ -35,7 +34,8 @@ def _texts() -> dict[str, str]:
 
 def test_readme_and_llms_full_use_the_documented_command():
     for name, text in _texts().items():
-        assert f"{COMMAND} --break-it" in text, name
+        assert f"{COMMAND}\n" in text, name
+        assert "--break-it" not in text, name
         # No other uvx spelling of the quickstart.
         for match in re.finditer(r"uvx [^\n`]*?quickstart", text):
             assert match.group(0) == COMMAND, (name, match.group(0))

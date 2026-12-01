@@ -8,7 +8,7 @@ says hosted Seals are live) is answered "n"; nothing is uploaded.
 
 Usage:
   python scripts/capture_quickstart_pty.py --out DIR --name NAME \
-      --term-program Apple_Terminal --cols 120 -- openadapt quickstart --break-it
+      --term-program Apple_Terminal --cols 120 -- openadapt quickstart
 """
 
 from __future__ import annotations
