@@ -2482,6 +2482,7 @@
     "openadapt_flow/policies/clinical-write.yaml",
     "openadapt_flow/policies/permissive.yaml",
     "openadapt_flow/policies/record-write.yaml",
+    "openadapt_flow/policies/screen-write.yaml",
     "openadapt_flow/registry_trusted_root.json",
     "openadapt_flow/secret_field_vocabulary.json",
     "openadapt_flow/taskgen/profiles/mockmed.yaml",

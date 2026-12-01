@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import IO, Any, Iterator, Mapping, Optional, Sequence
 
 from openadapt.quickstart import restart_view
-from openadapt.quickstart.engine import BreakFacts, DemoStep, RunFacts
+from openadapt.quickstart.engine import BreakFacts, CatchFacts, DemoStep, RunFacts
 from openadapt.quickstart.notices import (
     Notices,
     collect_notices,
@@ -31,6 +31,7 @@ from openadapt.quickstart.notices import (
     plaintext_line,
 )
 from openadapt.quickstart.scene import MOCKMED, Scene
+from openadapt.quickstart.screen_check import ScreenCheck
 from openadapt.quickstart.seal_link import SealCard, read_card
 from openadapt.quickstart.story import (
     REAL_SEALS_URL,
@@ -43,6 +44,8 @@ from openadapt.quickstart.story import (
 _LABEL_WIDTH = 40
 #: The number of steps in the story (the app, show, compile, run, act 3).
 STEPS = 5
+#: With the save that only looks fine (MockMed).
+STEPS_WITH_CATCH = 6
 #: Below this many columns the screen and the record stack instead of sitting
 #: side by side.
 _SIDE_BY_SIDE = 80
@@ -134,11 +137,11 @@ def skipped_break_line(scene: Scene = MOCKMED) -> str:
     return f"Skipped the last part ({scene.act3_title.lower()}): it would stop the same way."
 
 
-def runs_total_line(outcome: Outcome, marks: Marks) -> str:
+def runs_total_line(outcome: Outcome, marks: Marks, scene: Scene = MOCKMED) -> str:
     dot = f" {marks.dot} "
     return dot.join(
         [
-            f"{outcome.checked} of {len(outcome.runs)} saved and checked",
+            f"{outcome.checked} of {len(outcome.runs)} {scene.checked_total}",
             f"{outcome.model_calls} AI calls",
             f"${outcome.cost_usd:.2f}",
             seconds(outcome.act2_seconds),
@@ -175,6 +178,129 @@ def reconcile_line(broken: BreakFacts) -> Optional[str]:
         "A save may still have gone through, so a person checks the record "
         "before anything is retried."
     )
+
+
+def after_save_rows(check: ScreenCheck) -> list[tuple[Optional[bool], str]]:
+    """What the screen showed right after the save, as ``(ok, words)``.
+
+    ``ok`` is None for a flag the run didn't observe.
+    """
+
+    closed = {True: "form closed", False: "form still open"}
+    error = {False: "no error shown", True: "an error was shown"}
+    return [
+        (check.left_edit_mode, closed.get(check.left_edit_mode, "form not observed")),
+        (
+            None if check.error_shown is None else not check.error_shown,
+            error.get(check.error_shown, "errors not observed"),
+        ),
+    ]
+
+
+def _mark(ok: Optional[bool], marks: Marks) -> str:
+    if ok is None:
+        return marks.dot
+    return marks.ok if ok else marks.no
+
+
+def reopened_words(check: ScreenCheck) -> str:
+    """What reopening the record showed: how many typed values were there."""
+
+    if not check.reopened:
+        return "not reopened"
+    return f"{check.fields_matched} of {check.fields_intended} typed values shown"
+
+
+def checked_on_screen(run: RunFacts) -> bool:
+    """True when the run's report says how its save was checked on screen."""
+
+    return run.check.reopened or run.check.left_edit_mode is not None
+
+
+def catch_screen_line(facts: CatchFacts, marks: Marks) -> str:
+    """The screen right after the bad save: what a glance would have seen."""
+
+    parts = [
+        f"{_mark(ok, marks)} {words}" for ok, words in after_save_rows(facts.check)
+    ]
+    if facts.screen_said_saved:
+        parts.append(f'{marks.ok} said "saved"')
+    if facts.screen_showed_note:
+        parts.append(f"{marks.ok} showed the note")
+    return "  ".join(parts)
+
+
+def catch_reopened_line(facts: CatchFacts, marks: Marks) -> str:
+    mark = marks.ok if facts.check.reopened_ok else marks.no
+    return f"{mark} {reopened_words(facts.check)}"
+
+
+def catch_verdict(facts: CatchFacts) -> str:
+    """OpenAdapt's verdict on the bad save, in one word and a reason."""
+
+    if facts.caught:
+        return "STOPPED: not marked done"
+    if facts.stopped:
+        return "STOPPED, for another reason (see the report)"
+    if facts.verified:
+        return "VERIFIED (expected a stop; treat this build as broken)"
+    return facts.execution_outcome
+
+
+def catch_next(facts: CatchFacts) -> Optional[str]:
+    """Who decides next, when the run left the decision to a person."""
+
+    if facts.transaction_outcome == "RECONCILIATION_REQUIRED" or facts.escalated:
+        return "A person checks the record before anything is retried."
+    return None
+
+
+def catch_aha(facts: CatchFacts) -> Optional[str]:
+    """The one-line summary, only when the run showed all of it."""
+
+    if not facts.caught:
+        return None
+    if facts.screen_showed_note:
+        return (
+            "The screen after the save looked right and showed the note. "
+            "Only the reopened record showed the note was never kept."
+        )
+    return (
+        "The screen after the save looked right. Only the reopened record "
+        "showed the note was never kept."
+    )
+
+
+def tally_line(outcome: Outcome, marks: Marks) -> Optional[str]:
+    """Every save this quickstart checked, by verdict, from the run facts."""
+
+    verified = outcome.checked
+    stopped = 0
+    skipped = 0
+    if outcome.catch is not None:
+        if outcome.catch.verified:
+            verified += 1
+        elif outcome.catch.stopped:
+            stopped += 1
+    restart = outcome.restart
+    if restart is not None and not restart.error:
+        for run in restart.before + restart.after:
+            if run.skipped:
+                skipped += 1
+            elif run.checked:
+                verified += 1
+            else:
+                stopped += 1
+    if outcome.catch is None and restart is None:
+        return None
+    dot = f" {marks.dot} "
+    parts = [f"{marks.ok} {verified} VERIFIED"]
+    if stopped:
+        parts.append(f"{marks.stop} {stopped} STOPPED")
+    if skipped:
+        parts.append(f"{skipped} SKIPPED, already saved")
+    parts.append(f"{outcome.model_calls} model calls")
+    return dot.join(parts)
 
 
 def ready_detail(scene: Scene, summary: Optional[str]) -> str:
@@ -240,13 +366,14 @@ def all_clear(outcome: Outcome) -> bool:
     # that ran and went another way is.
     restart = outcome.restart
     restart_ok = restart is None or bool(restart.error) or restart.held
-    return all_clear_runs(outcome) and broke_ok and restart_ok
+    catch_ok = outcome.catch is None or outcome.catch.caught
+    return all_clear_runs(outcome) and broke_ok and restart_ok and catch_ok
 
 
-def clean_title(outcome: Outcome) -> str:
+def clean_title(outcome: Outcome, scene: Scene = MOCKMED) -> str:
     if all_clear_runs(outcome):
-        return "Saved and checked"
-    return f"{outcome.checked} of {len(outcome.runs)} saved and checked"
+        return scene.clean_title
+    return f"{outcome.checked} of {len(outcome.runs)} {scene.checked_total}"
 
 
 def readback_run(outcome: Outcome) -> Optional[RunFacts]:
@@ -281,6 +408,8 @@ def readback_rows(outcome: Outcome) -> list[tuple[str, str]]:
 
 
 def readback_heading(run: RunFacts, scene: Scene) -> str:
+    if scene.readback_title:
+        return scene.readback_title
     where = scene.record_title
     if where.startswith("The "):
         where = "the " + where[4:]
@@ -313,7 +442,7 @@ def seal_card(outcome: Outcome) -> Optional[SealCard]:
 def card_outcome(card: Optional[SealCard]) -> str:
     if card is None:
         return "Signed"
-    return "Saved and checked" if card.outcome == "VERIFIED" else card.outcome.title()
+    return "VERIFIED" if card.outcome == "VERIFIED" else card.outcome.upper()
 
 
 def seal_rows(outcome: Outcome, card: Optional[SealCard], marks: Marks) -> list[str]:
@@ -322,7 +451,7 @@ def seal_rows(outcome: Outcome, card: Optional[SealCard], marks: Marks) -> list[
     dot = f" {marks.dot} "
     lines = []
     if card is not None:
-        checks = "record check" + ("" if card.effects_required == 1 else "s")
+        checks = "save check" + ("" if card.effects_required == 1 else "s")
         lines.append(
             dot.join(
                 [
@@ -397,6 +526,11 @@ def failure_step(outcome: Outcome) -> tuple[str, str]:
         return (
             "A run didn't check out. Read its report",
             str(display_path(failed.report_md)),
+        )
+    if outcome.catch is not None and not outcome.catch.caught:
+        return (
+            "The save that only looked fine wasn't caught. Read its report",
+            str(display_path(outcome.catch.report_md)),
         )
     if outcome.broken is not None:
         return (
@@ -543,7 +677,8 @@ class PlainView(_Base):
         self.stream.flush()
 
     def _step(self, number: int, text: str) -> None:
-        self._say(f"[{number}/{STEPS}] {text}")
+        total = STEPS_WITH_CATCH if self.scene.looks_fine_title else STEPS
+        self._say(f"[{number}/{total}] {text}")
 
     @contextlib.contextmanager
     def _quiet(self) -> Iterator[None]:
@@ -584,7 +719,9 @@ class PlainView(_Base):
             self._step(4, f"{heading} {dot} {how}" if how else heading)
         else:
             self._say()
-            self._step(5, self.scene.act3_title)
+            self._step(number + 2, title)
+            if title == self.scene.looks_fine_title and subtitle:
+                self._say(f"      {subtitle}")
 
     def demo_step(self, step: DemoStep) -> None:
         self._demo.append(step)
@@ -615,12 +752,16 @@ class PlainView(_Base):
         )
 
     def runs_total(self, outcome: Outcome) -> None:
-        self._say(f"      {runs_total_line(outcome, self.marks)}")
+        self._say(f"      {runs_total_line(outcome, self.marks, self.scene)}")
         self._say()
         mark = self.marks.ok if all_clear_runs(outcome) else self.marks.stop
-        self._say(f"{mark} {clean_title(outcome)}")
+        self._say(f"{mark} {clean_title(outcome, self.scene)}")
         rows = readback_rows(outcome)
         run = readback_run(outcome)
+        if run is not None and checked_on_screen(run):
+            self._say("  After the save:")
+            for ok, words in after_save_rows(run.check):
+                self._say(f"    {_mark(ok, self.marks)} {words}")
         if rows and run is not None:
             self._say(f"  {readback_heading(run, self.scene)}:")
             width = max(len(name) for name, _ in rows)
@@ -657,6 +798,28 @@ class PlainView(_Base):
     def act3_running(self):
         return self._quiet()
 
+    def looks_fine_running(self):
+        return self._quiet()
+
+    def looks_fine_result(self, facts: CatchFacts) -> None:
+        labels = ("Typed:", "After the save:", "Reopened the record:", "OpenAdapt:")
+        width = max(len(label) for label in labels) + 2
+        typed, after, reopened, verdict = (f"{label:<{width}}" for label in labels)
+        self._say(f'      {typed}"{facts.note}"')
+        self._say(f"      {after}{catch_screen_line(facts, self.marks)}")
+        self._say(f"      {reopened}{catch_reopened_line(facts, self.marks)}")
+        mark = self.marks.stop if facts.stopped else self.marks.no
+        self._say(
+            f"      {verdict}{mark} {catch_verdict(facts)}  {seconds(facts.seconds)}"
+        )
+        then = catch_next(facts)
+        if then:
+            self._say(f"      {then}")
+        aha = catch_aha(facts)
+        if aha:
+            self._say()
+            self._say(aha)
+
     def restart_result(self, facts: Any) -> None:
         for line in restart_view.plain_lines(facts, self.marks):
             self._say(f"      {line}")
@@ -687,6 +850,10 @@ class PlainView(_Base):
 
     def finale(self, outcome: Outcome, steps: NextSteps) -> None:
         self._say()
+        tally = tally_line(outcome, self.marks)
+        if tally:
+            self._say(f"Every run: {tally}")
+            self._say()
         card = seal_card(outcome)
         if outcome.seal is not None:
             self._say(f"Your receipt: {card_outcome(card)}")
@@ -793,8 +960,10 @@ class RichView(_Base):
 
         from openadapt.quickstart.images import image_protocol
 
+        # record=True keeps what was printed (not the spinners), so the
+        # finale can save the run as one picture (quickstart.svg).
         self.console = console or Console(
-            file=stream, highlight=False, soft_wrap=False, width=width
+            file=stream, highlight=False, soft_wrap=False, width=width, record=True
         )
         if width is None and console is None and self.console.width > MAX_WIDTH:
             self.console.width = MAX_WIDTH
@@ -820,7 +989,9 @@ class RichView(_Base):
     # -- helpers ----------------------------------------------------------
 
     def _pause(self, value: float) -> None:
-        if self.animate:
+        # A short hold after a verdict, so a person can read it. Only on a
+        # live terminal, never in CI; it never stands in for work.
+        if self.animate and not os.environ.get("CI"):
             time.sleep(value)
 
     def _spin(self, title: str, detail: str = "") -> _Spinner:
@@ -917,7 +1088,20 @@ class RichView(_Base):
     def setup_done(self, text: str) -> None:
         self._ready = ready_detail(self.scene, text)
 
+    def _title(self, text: str) -> None:
+        """Name the terminal tab or window (OSC 0), on a live terminal only."""
+
+        if not self.animate:
+            return
+        clean = "".join(ch for ch in text if ch.isprintable())
+        try:
+            self.console.file.write(f"\x1b]0;{clean}\x07")
+            self.console.file.flush()
+        except (OSError, ValueError):
+            pass
+
     def act(self, number: int, title: str, subtitle: str) -> None:
+        self._title(f"OpenAdapt quickstart: {title}")
         if number == 1:
             if self._ready is None:
                 self._ready = ready_detail(self.scene, None)
@@ -926,6 +1110,9 @@ class RichView(_Base):
             self._spin("Show it once", subtitle)
         elif number == 2:
             self._run_title, self._run_detail = run_heading(subtitle)
+        elif title == self.scene.looks_fine_title:
+            self.console.print()
+            self._step_line(self.marks.arrow, "bold yellow", title, subtitle)
         else:
             self.console.print()
 
@@ -970,7 +1157,9 @@ class RichView(_Base):
     def _run_text(self, run: RunFacts) -> str:
         if run.checked:
             mark = f"[green]{self.marks.ok}[/]"
-            status = "checked" + (" on a second try" if run.repeated else "")
+            status = self.scene.checked_in + (
+                " on a second try" if run.repeated else ""
+            )
         else:
             mark = f"[red]{self.marks.stop}[/]"
             status = (
@@ -1067,12 +1256,30 @@ class RichView(_Base):
         clean = all_clear_runs(outcome)
         rows = readback_rows(outcome)
         run = readback_run(outcome)
+        after = (
+            after_save_rows(run.check)
+            if run is not None and checked_on_screen(run)
+            else []
+        )
         tone = "green" if clean else "red"
 
         def card(shown: int) -> Any:
             from rich.console import Group
 
             parts: list[Any] = []
+            if after:
+                parts.append("[dim]After the save[/]")
+                lines = Table.grid(padding=(0, 2))
+                lines.add_column(no_wrap=True)
+                for i, (ok, words) in enumerate(after):
+                    if i >= shown or ok is None:
+                        mark = f"[dim]{self.marks.dot}[/]"
+                    elif ok:
+                        mark = f"[green]{self.marks.ok}[/]"
+                    else:
+                        mark = f"[red]{self.marks.no}[/]"
+                    lines.add_row(f"  {mark} {_escape(words)}")
+                parts.extend([lines, ""])
             if rows and run is not None:
                 parts.append(f"[dim]{_escape(readback_heading(run, self.scene))}[/]")
                 fields = Table.grid(padding=(0, 2))
@@ -1081,7 +1288,7 @@ class RichView(_Base):
                 for i, (name, value) in enumerate(rows):
                     mark = (
                         f"[green]{self.marks.ok}[/]"
-                        if i < shown
+                        if i + len(after) < shown
                         else f"[dim]{self.marks.dot}[/]"
                     )
                     fields.add_row(
@@ -1094,7 +1301,7 @@ class RichView(_Base):
             )
             return Panel(
                 Group(*parts),
-                title=f"[bold {tone}] {_escape(clean_title(outcome))} [/]",
+                title=f"[bold {tone}] {_escape(clean_title(outcome, self.scene))} [/]",
                 title_align="left",
                 border_style=tone,
                 expand=False,
@@ -1102,7 +1309,8 @@ class RichView(_Base):
             )
 
         self.console.print()
-        if self.animate and rows:
+        ticks = len(after) + len(rows)
+        if self.animate and ticks:
             from rich.live import Live
 
             with Live(
@@ -1112,11 +1320,11 @@ class RichView(_Base):
                 redirect_stdout=False,
                 redirect_stderr=False,
             ) as live:
-                for shown in range(1, len(rows) + 1):
+                for shown in range(1, ticks + 1):
                     time.sleep(_TICK_S)
                     live.update(card(shown), refresh=True)
         else:
-            self.console.print(card(len(rows)))
+            self.console.print(card(ticks))
 
     def not_ready(self, explanation: str, skipped_break: bool) -> None:
         self.console.print(f"[yellow]{_escape(explanation)}[/]")
@@ -1142,6 +1350,47 @@ class RichView(_Base):
 
     def act3_running(self):
         return self._spinning(self.scene.act3_title, self.scene.act3_running)
+
+    def looks_fine_running(self):
+        return self._spinning(
+            self.scene.looks_fine_title, self.scene.looks_fine_running
+        )
+
+    def looks_fine_result(self, facts: CatchFacts) -> None:
+        from rich.padding import Padding
+        from rich.table import Table
+
+        label = len("Reopened the record")
+        grid = Table.grid(padding=(0, 2))
+        grid.add_column(no_wrap=True, width=label)
+        grid.add_column(overflow="fold")
+        grid.add_row("[dim]Typed[/]", f'[bold]"{_escape(facts.note)}"[/]')
+        screen = catch_screen_line(facts, self.marks)
+        grid.add_row("[dim]After the save[/]", f"[green]{_escape(screen)}[/]")
+        self.console.print(Padding(grid, (0, 0, 0, 3)))
+        self._pause(0.4)
+        reopened = catch_reopened_line(facts, self.marks)
+        tone = "green" if facts.check.reopened_ok else "bold red"
+        last = Table.grid(padding=(0, 2))
+        last.add_column(no_wrap=True, width=label)
+        last.add_column(overflow="fold")
+        last.add_row("[dim]Reopened the record[/]", f"[{tone}]{_escape(reopened)}[/]")
+        style = "bold yellow" if facts.caught else "bold red"
+        mark = self.marks.stop if facts.stopped else self.marks.no
+        last.add_row(
+            "[bold]OpenAdapt[/]",
+            f"[{style}]{mark} {_escape(catch_verdict(facts))}[/]  "
+            f"[dim]{seconds(facts.seconds)}[/]",
+        )
+        self.console.print(Padding(last, (0, 0, 0, 3)))
+        then = catch_next(facts)
+        if then:
+            self.console.print(f"   [dim]{_escape(then)}[/]")
+        aha = catch_aha(facts)
+        if aha:
+            self._pause(0.3)
+            self.console.print()
+            self.console.print(_escape(aha))
 
     def restart_result(self, facts: Any) -> None:
         if facts.error:
@@ -1169,7 +1418,9 @@ class RichView(_Base):
             row(run)
         tone = "green" if facts.held else "red"
         copies = restart_view.copies_line(facts)
-        self.console.print(f"   [bold]The database:[/] [{tone}]{_escape(copies)}[/]")
+        self.console.print(
+            f"   [bold]Reopened the chart:[/] [{tone}]{_escape(copies)}[/]"
+        )
         self.console.print(f"[dim]{_escape(restart_view.why_line(facts))}[/]")
         summary = restart_view.summary_line(facts)
         if summary:
@@ -1338,6 +1589,10 @@ class RichView(_Base):
 
         self._stop_spin()
         self.console.print()
+        tally = tally_line(outcome, self.marks)
+        if tally:
+            self.console.print(f"[bold]Every run[/]  {_escape(tally)}")
+            self.console.print()
         if outcome.seal is not None:
             self._seal(outcome, seal_card(outcome))
             runs = publish_runs(outcome)
@@ -1389,6 +1644,26 @@ class RichView(_Base):
             self.console.print(f"[dim]{_escape(notice)}[/]")
         if steps.shadow:
             self.console.print(f"[yellow]{_escape(steps.shadow)}[/]")
+        picture = self._save_picture(outcome.root)
+        if picture is not None:
+            self.console.print(
+                f"[dim]A picture of this run:[/] "
+                f"{self._link(picture, str(display_path(picture)))}",
+                soft_wrap=True,
+            )
+        self._title("OpenAdapt quickstart: done")
+
+    def _save_picture(self, root: Path) -> Optional[Path]:
+        """Save what this run printed as ``quickstart.svg`` in its folder."""
+
+        if not getattr(self.console, "record", False) or not root.is_dir():
+            return None
+        path = root / "quickstart.svg"
+        try:
+            self.console.save_svg(str(path), title="openadapt quickstart")
+        except (OSError, ValueError):
+            return None
+        return path
 
     def detail(self, lines: list[str]) -> None:
         for line in lines:

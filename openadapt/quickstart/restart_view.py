@@ -24,10 +24,10 @@ def note_status(run: NoteRun, marks: Any) -> str:
     if run.skipped:
         done = says_verified(run.ledger_outcome)
         why = "the ledger has it as done" if done else "the ledger has it as started"
-        return f"{marks.dot} Skipped: {why}, no save sent"
+        return f"{marks.dot} SKIPPED: {why}, no save sent"
     if run.checked:
-        return f"{marks.ok} checked in the database"
-    return f"{marks.stop} {run.transaction_outcome or run.execution_outcome}"
+        return f"{marks.ok} VERIFIED"
+    return f"{marks.stop} STOPPED: {run.transaction_outcome or run.execution_outcome}"
 
 
 def note_row(run: NoteRun, total: int, marks: Any) -> str:
@@ -47,29 +47,30 @@ def stop_line(facts: RestartFacts, marks: Any) -> str:
 
 
 def copies_line(facts: RestartFacts) -> str:
-    """How many records hold each note, read from the database after the restart."""
+    """How many encounters show each note on its reopened chart."""
 
     if not facts.copies:
-        return "not read"
+        return "not reopened"
+    if any(count is None for count in facts.copies):
+        return "the chart couldn't be read"
     parts = []
     for index, count in enumerate(facts.copies, 1):
-        noun = "record" if count == 1 else "records"
+        noun = "encounter" if count == 1 else "encounters"
         parts.append(f"note {index}: {count} {noun}")
-    # MockMed drops a save whose key it already holds, so a count of 1 alone
-    # can't rule out a resend. Say "saved once" only when the restart report
+    # The demo app drops a save whose key it already holds, so a count of 1
+    # alone can't rule out a resend. Say "once" only when the restart report
     # shows note 1 skipped with no actions (``held``).
     if facts.held and all(count == 1 for count in facts.copies):
-        return "each note saved once (" + ", ".join(parts) + ")"
+        return "each note appears once (" + ", ".join(parts) + ")"
     return ", ".join(parts)
 
 
 def why_line(facts: RestartFacts) -> str:
     if facts.held:
         return (
-            "OpenAdapt records each note in a ledger on disk before it saves "
-            "it, and records the outcome after the record check. On restart it "
-            "found note 1 marked done, so it sent no save for note 1 and saved "
-            "only note 2."
+            "OpenAdapt writes each note in a ledger on disk before it saves it, "
+            "and writes the outcome after the check. On restart it found note 1 "
+            "marked done, so it sent no save for note 1 and saved only note 2."
         )
     if facts.restart_error:
         return (
@@ -119,7 +120,7 @@ def plain_lines(facts: RestartFacts, marks: Any) -> list[str]:
     lines.append(stop_line(facts, marks))
     lines.append("Restarted with the same ledger:")
     lines.extend(note_row(run, total, marks) for run in facts.after)
-    lines.append(f"The database: {copies_line(facts)}")
+    lines.append(f"Reopened the chart: {copies_line(facts)}")
     lines.append(f"Why: {why_line(facts)}")
     return lines
 

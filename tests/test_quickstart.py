@@ -35,6 +35,7 @@ from openadapt.quickstart import next_steps, run_quickstart
 from openadapt.quickstart.engine import (
     RUN_NOTES,
     BreakFacts,
+    CatchFacts,
     DemoStep,
     RunFacts,
     SealFacts,
@@ -51,6 +52,7 @@ from openadapt.quickstart.images import (
 )
 from openadapt.quickstart.restart import NoteRun, RestartFacts
 from openadapt.quickstart.scene import MOCKMED, OPENEMR
+from openadapt.quickstart.screen_check import ScreenCheck
 from openadapt.quickstart.story import NextSteps, Outcome, run_story
 from openadapt.quickstart.view import Marks, PlainView, RichView, make_view, more_lines
 
@@ -99,6 +101,41 @@ def _run(root: Path, index: int, **overrides) -> RunFacts:
         effects_confirmed=2,
         seconds=2.5 + index / 10,
         plain_label="Done and checked",
+        check=_check(),
+    )
+    return replace(facts, **overrides)
+
+
+def _check(**overrides) -> ScreenCheck:
+    """A save checked on screen and in the reopened record, unless overridden."""
+
+    check = ScreenCheck(
+        checked_how="reopened",
+        fields_intended=1,
+        fields_read=1,
+        fields_matched=1,
+        left_edit_mode=True,
+        error_shown=False,
+        banner_only=False,
+        reopened=True,
+    )
+    return replace(check, **overrides)
+
+
+def _catch(root: Path, **overrides) -> CatchFacts:
+    """The save that only looks fine, caught at the reopened record."""
+
+    facts = CatchFacts(
+        run_dir=root / "run-looks-fine",
+        note=RUN_NOTES[1],
+        execution_outcome="HALTED",
+        transaction_outcome="RECONCILIATION_REQUIRED",
+        check=_check(checked_how="unchecked", fields_read=0, fields_matched=0),
+        escalated=True,
+        model_calls=0,
+        seconds=2.9,
+        screen_showed_note=True,
+        screen_said_saved=True,
     )
     return replace(facts, **overrides)
 
@@ -180,6 +217,7 @@ class FakeEngine:
         runs: Optional[dict[int, dict]] = None,
         broken: Optional[dict] = None,
         restart: Optional[dict] = None,
+        catch: Optional[dict] = None,
         act3: str = "restart",
         program_steps: int = 6,
         seal: Optional[SealFacts] = SealFacts("seal-ed25519-0123456789abcdef", 5),
@@ -196,11 +234,13 @@ class FakeEngine:
         self._runs = runs or {}
         self._broken = broken or {}
         self._restart = restart or {}
+        self._catch = catch or {}
         if act3 == "break":
             # OpenEMR's Act 3: the story finds no restart and runs break_it.
             self.scene = OPENEMR
             self.crash_restart = None
             self.prepare_restart = None
+            self.looks_fine = None
         else:
             self.scene = MOCKMED
         self._program_steps = program_steps
@@ -232,11 +272,11 @@ class FakeEngine:
         return "local-quickstart"
 
     def readback_fields(self):
-        return [
-            ("patient_id", "p1", None),
-            ("type", "Triage", None),
-            ("note", None, "note"),
-        ]
+        return [("Note", None, "note")]
+
+    def looks_fine(self):
+        self.calls.append("looks fine")
+        return _catch(self.root, **self._catch)
 
     def note_param(self):
         return self._note_param
@@ -346,12 +386,13 @@ def test_plain_output_runs_the_three_acts_in_order(root):
         "record",
         "compile",
         *(f"run {index}" for index in range(1, 6)),
+        "looks fine",
         "restart",
         "exit",
         "seal pages",
     ]
     assert engine.calls.index("seal") > engine.calls.index("run 5")
-    steps = [output.index(f"\n[{n}/5] ") for n in (1, 2, 3, 4, 5)]
+    steps = [output.index(f"\n[{n}/6] ") for n in (1, 2, 3, 4, 5, 6)]
     assert steps == sorted(steps)
     assert "\x1b[" not in output
 
@@ -368,7 +409,9 @@ def test_plain_output_has_no_internal_vocabulary(root):
         "RECONCILIATION_REQUIRED",
         "REJECTED_POLICY",
         "HALTED",
-        "VERIFIED",
+        # VERIFIED, STOPPED and SKIPPED are the verdict words a receipt shows;
+        # the quickstart uses them on purpose. The database is not the check.
+        "database",
         "system of record",
         "tier",
         "fixture",
@@ -482,12 +525,12 @@ def test_numbers_follow_the_runs(root):
     assert "Click Go" in output and "3.8s" in output
     assert "11.2s" in output  # run 2's own time
     assert "■ Stopped before saving" in output
-    assert "4 of 5 saved and checked · 3 AI calls · $0.04" in output
+    assert "4 of 5 VERIFIED · 3 AI calls · $0.04" in output
     assert "5 of 5" not in output
     assert "0 AI calls" not in output
     # The four checked runs.
     assert "key seal-ed25519-0123456789abcdef · 4 reports signed" in output
-    assert "■ 4 of 5 saved and checked" in output
+    assert "■ 4 of 5 VERIFIED" in output
     assert "4 of 5 runs · 3 model calls · $0.04 · " in output
     # A run that didn't check out replaces the next step with its report.
     assert "Next: A run didn't check out. Read its report" in output
@@ -498,25 +541,26 @@ def test_numbers_follow_the_runs(root):
 
 def test_a_repeated_run_says_so(root):
     output, _ = _plain(FakeEngine(root, runs={3: {"repeated": True}}))
-    assert "✓ checked in the database (on a second try)" in output
+    assert "✓ VERIFIED (on a second try)" in output
     assert output.count("second try") == 1
 
 
 def test_act_three_shows_the_stop_the_skip_and_one_save_per_note(root):
     output, outcome = _plain(FakeEngine(root))
-    act = output[output.index("[5/5] ") :]
-    assert act.startswith("[5/5] Stop it mid-batch, then restart\n")
+    act = output[output.index("[6/6] ") :]
+    assert act.startswith("[6/6] Stop it mid-batch, then restart\n")
     lines = [line.strip() for line in act.splitlines()]
     at = lines.index(
         "■ Runner process stopped with SIGKILL after note 1, before note 2"
     )
     assert lines[at - 1].startswith("1/2  Refer to physical therapy")
-    assert lines[at - 1].endswith("✓ checked in the database  3.1s")
+    assert lines[at - 1].endswith("✓ VERIFIED  3.1s")
     assert lines[at + 1] == "Restarted with the same ledger:"
-    assert "· Skipped: the ledger has it as done, no save sent  0.4s" in lines[at + 2]
+    assert "· SKIPPED: the ledger has it as done, no save sent  0.4s" in lines[at + 2]
     assert lines[at + 3].startswith("2/2  Repeat labs before next visit")
     assert lines[at + 4] == (
-        "The database: each note saved once (note 1: 1 record, note 2: 1 record)"
+        "Reopened the chart: each note appears once "
+        "(note 1: 1 encounter, note 2: 1 encounter)"
     )
     assert (
         "The runner was killed partway through the batch. On restart, "
@@ -529,7 +573,8 @@ def test_act_three_shows_the_stop_the_skip_and_one_save_per_note(root):
 @pytest.mark.parametrize(
     ("overrides", "shown"),
     [
-        ({"copies": [2, 1]}, "note 1: 2 records, note 2: 1 record"),
+        ({"copies": [2, 1]}, "note 1: 2 encounters, note 2: 1 encounter"),
+        ({"copies": [None, 1]}, "Reopened the chart: the chart couldn't be read"),
         ({"killed": False}, "✗ The runner was still running; it was not stopped"),
         ({"before": []}, "stopped with SIGKILL before any note, before note 1"),
     ],
@@ -576,7 +621,7 @@ def test_a_note_two_the_restart_skipped_is_not_a_success(root):
     output, _ = _plain(
         FakeEngine(root, restart={"after": [facts.after[0], second], "copies": [1, 0]})
     )
-    assert "note 2: 0 records" in output
+    assert "note 2: 0 encounters" in output
     assert "sent no save for note 1 and saved note 2" not in output
 
 
@@ -630,8 +675,8 @@ def test_a_stop_the_check_did_not_cause_is_not_the_demonstration(root):
 def test_an_engine_without_run_inputs_does_not_claim_new_notes(root):
     output, _ = _plain(FakeEngine(root, note_param=False))
     # Act 3's batch always gives each run its note; Act 2 is what this checks.
-    assert "new notes" not in output[: output.index("[5/5]")]
-    assert "[4/5] Run it 5 times · all at once" in output
+    assert "new notes" not in output[: output.index("[5/6]")]
+    assert "[4/6] Run it 5 times · all at once" in output
 
 
 @pytest.mark.parametrize(
@@ -714,7 +759,7 @@ def test_no_prompt_without_a_terminal(root, monkeypatch):
         root, visible=False, last_act=True, verbose=False, steps=_steps, stream=stream
     )
     assert "Press Enter" not in stream.getvalue()
-    assert "[5/5] Stop it mid-batch, then restart" in stream.getvalue()
+    assert "[6/6] Stop it mid-batch, then restart" in stream.getvalue()
 
 
 def test_a_terminal_gets_the_prompt_and_waiting_is_not_counted(root, monkeypatch):
@@ -886,13 +931,19 @@ def test_terminal_view_tells_the_story_with_boxes_and_one_next_step(root):
     assert "\x1b[" in output
     assert "✓  Clinic app ready" in text
     assert "Open › New Encounter › Triage › Note" in text
-    assert "─  Saved and checked  ─" in text
-    assert '✓ note        "Follow-up in two weeks"' in text
+    assert "─  VERIFIED  ─" in text
+    assert "✓ form closed" in text and "✓ no error shown" in text
+    assert "Reopened the record" in text
+    assert '✓ Note  "Follow-up in two weeks"' in text
+    assert "A save that only looks fine" in text
+    assert "✗ 0 of 1 typed values shown" in text
+    assert "■ STOPPED: not marked done" in text
     assert "Stop it mid-batch, then restart" in text
     assert "■ Runner process stopped with SIGKILL after note 1, before note 2" in text
-    assert "Skipped: the ledger has it as done, no save sent" in text
-    assert "The database: each note saved once" in text
-    assert "The screen" not in text
+    assert "SKIPPED: the ledger has it as done, no save sent" in text
+    assert "Reopened the chart: each note appears once" in text
+    assert "database" not in text
+    assert "─ The screen" not in text
     assert "◆ Your receipt" in text and "●─●─●─●─●─◆" in text
     assert "claude mcp add openadapt -- openadapt agent serve --allow-run" in text
     assert text.count("Next  ") == 1
@@ -945,12 +996,11 @@ def test_the_seal_card_reads_the_runs_receipt(root):
     (run / "receipt.json").write_text(json.dumps(RECEIPT))
     (run / "seal.json").write_text(json.dumps(SEAL))
     plain, _ = _plain(FakeEngine(root))
-    assert "Your receipt: Saved and checked" in plain
-    assert "6 of 6 steps · 2 of 2 record checks · 0 model calls" in plain
+    assert "Your receipt: VERIFIED" in plain
+    assert "6 of 6 steps · 2 of 2 save checks · 0 model calls" in plain
     assert "ed25519 over report sha256 6dd4a7f2d1ea" in plain
-    assert "VERIFIED" not in plain
     text = _visible(_rich(root, {}))
-    assert "6 of 6 steps · 2 of 2 record checks · 0 model calls" in text
+    assert "6 of 6 steps · 2 of 2 save checks · 0 model calls" in text
 
 
 RECEIPT = {
@@ -1605,3 +1655,69 @@ def test_quickstart_defaults_non_interactive_under_ci_even_with_tty(
         stream=_Terminal(),
     )
     assert seen["interactive"] is False
+
+
+# ---------------------------------------------------------------------------
+# The save that only looks fine
+# ---------------------------------------------------------------------------
+
+
+def test_the_save_that_only_looks_fine_is_stopped_at_the_reopened_record(root):
+    output, outcome = _plain(FakeEngine(root))
+    act = output[output.index("[5/6] ") : output.index("[6/6] ")]
+    assert act.startswith("[5/6] A save that only looks fine\n")
+    assert "keeps the encounter but drops its note" in act
+    assert '"Recheck blood pressure next month"' in act
+    assert '✓ form closed  ✓ no error shown  ✓ said "saved"  ✓ showed the note' in act
+    assert "✗ 0 of 1 typed values shown" in act
+    assert "■ STOPPED: not marked done" in act
+    assert "A person checks the record before anything is retried." in act
+    assert "Only the reopened record showed the note was never kept." in act
+    assert outcome.catch is not None and outcome.catch.caught
+    assert "Every run: ✓ 7 VERIFIED · ■ 1 STOPPED · 1 SKIPPED" in output
+
+
+def test_a_screen_flag_the_run_did_not_observe_is_not_claimed(root):
+    check = _check(
+        checked_how="unchecked",
+        fields_read=0,
+        fields_matched=0,
+        error_shown=None,
+    )
+    output, outcome = _plain(
+        FakeEngine(root, catch={"check": check, "screen_showed_note": False})
+    )
+    act = output[output.index("[5/6] ") : output.index("[6/6] ")]
+    assert "· errors not observed" in act
+    assert "no error shown" not in act
+    assert "showed the note" not in act
+    # Without the error flag the save's screen wasn't seen to look right, so
+    # the stop isn't attributed to the reopened record.
+    assert outcome.catch is not None and not outcome.catch.caught
+    assert "Only the reopened record" not in act
+    assert "Next: The save that only looked fine wasn't caught" in output
+
+
+def test_a_save_that_only_looks_fine_but_verified_fails_the_quickstart(root):
+    output, outcome = _plain(
+        FakeEngine(
+            root,
+            catch={
+                "execution_outcome": "VERIFIED",
+                "transaction_outcome": "VERIFIED",
+                "check": _check(),
+                "escalated": False,
+            },
+        )
+    )
+    assert "VERIFIED (expected a stop; treat this build as broken)" in output
+    assert "Next: The save that only looked fine wasn't caught" in output
+    assert "claude mcp add" not in output
+
+
+def test_openemr_has_no_looks_fine_act(root):
+    engine = FakeEngine(root, act3="break")
+    output, outcome = _plain(engine)
+    assert "looks fine" not in engine.calls
+    assert outcome.catch is None
+    assert "[5/5] " in output

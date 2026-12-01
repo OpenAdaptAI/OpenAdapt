@@ -41,7 +41,7 @@ After the tutorial run, the quickstart starts a batch of two notes in a
 separate worker process and stops that process with SIGKILL after note 1 is
 saved and checked. It restarts the batch with the same write ledger on disk.
 The restart finds note 1 in the ledger and sends no save for it, then saves
-note 2. Each note is in its database once.
+note 2. Reopening each chart shows each note once.
 
 ## Run the manual demo lifecycle
 
