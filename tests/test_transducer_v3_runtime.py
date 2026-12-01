@@ -461,6 +461,65 @@ def test_hold_hint_names_confirmed_missing_and_where_it_looked():
     assert "Enter or correct exactly" not in hint
 
 
+@pytest.mark.parametrize("click_before_save", [False, True])
+def test_typed_value_not_read_back_blocks_verified(click_before_save):
+    # The task names only the comments; the agent also typed a reference number,
+    # and the app dropped it on save. Obligations alone would verify.
+    fill = {
+        "type": "fill_form",
+        "raw_action": {
+            "form_plan": {
+                "fields": [
+                    {
+                        "selector": "[f.c]",
+                        "name": "Comments",
+                        "value": "CPT 29881; units 1",
+                    },
+                    {"selector": "[f.s]", "name": "From", "value": "2026-12-16"},
+                    {"selector": "[f.n]", "name": "Number", "value": "PA14689226"},
+                ]
+            }
+        },
+    }
+    dom_blank = _fb_dom() + [
+        {"selector": "[f.n]", "tag": "input", "text": "Number:", "value": ""}
+    ]
+    dom_filled = _fb_dom("CPT 29881; units 1", "2026-12-16") + [
+        {"selector": "[f.n]", "tag": "input", "text": "Number:", "value": "PA14689226"}
+    ]
+    reopened = _fb_dom("CPT 29881; units 1", "2026-12-16", reopened=True) + [
+        {
+            "selector": "[f.n]",
+            "tag": "input",
+            "text": "Number:",
+            "value": "",
+            "reopened": True,
+        }
+    ]
+    before_save = (
+        [{"type": "click", "target_name": "[f.s]"}] if click_before_save else []
+    )
+    wrapped, _ = _wrap(
+        fill, *before_save, _FB_SAVE, _FB_EDIT, *([{"type": "done"}] * 6),
+        pinned=_FB_PINNED, config=SupervisorConfig(enable_obligation_compiler=True),
+    )  # fmt: skip
+    wrapped.act(_fb_obs(dom_blank, _HEADER), _FB_TASK)
+    wrapped.act(_fb_obs(dom_filled, _HEADER), _FB_TASK)
+    if click_before_save:
+        wrapped.act(_fb_obs(dom_filled, _HEADER), _FB_TASK)
+    wrapped.act(_fb_obs(_fb_dom(), _TRUNCATED), _FB_TASK)
+    for _ in range(8):
+        wrapped.act(_fb_obs(reopened, _HEADER), _FB_TASK)
+        if wrapped.last_receipt is not None:
+            break
+    receipt = wrapped.last_receipt
+    assert receipt is not None  # the run finished
+    assert receipt.outcome != ReceiptOutcome.VERIFIED
+    state = wrapped.get_state("default-run", "default-task")
+    assert any("PA14689226" in iv.hint and "typed into a saved form" in iv.hint
+               for iv in state.intervention_log)  # fmt: skip
+
+
 def _item_run(tmp_path, pinned, header, task):
     from openadapt.simplex_transducer import WriteAheadSagaLog
 

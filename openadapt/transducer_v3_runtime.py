@@ -1312,6 +1312,59 @@ class TransducerV3Hooks:
                 w.confirmed = True
         self._reconcile_restored(state, ep, observation)
 
+    def _typed_values_gate(
+        self,
+        state: EpisodeState,
+        observation: Any,
+        task: Any,
+        history: Sequence[Any] | None,
+        budget: bool,
+        commit_idx: int,
+        action: Any,
+    ) -> Any | None:
+        """Hold, then release unverified, while a typed value is not read back."""
+        unseen = self._unseen_writes(self.ep(state))
+        if not unseen:
+            return None
+        hint = self._unseen_writes_hint(unseen)
+        held = self._hold(
+            state, observation, task, history, budget,
+            commit_idx + 20_000, "TYPED_VALUES_NOT_READ_BACK", hint,
+        )  # fmt: skip
+        if held is not None:
+            return held
+        self._release_unverified(state, commit_idx, hint)
+        return action
+
+    def _unseen_writes(self, ep: V3EpisodeState) -> list[SavedWrite]:
+        """Values typed into a saved form that were never read back as saved.
+
+        Only with a pinned record identity (field-bound read-back). Every value
+        the agent typed into the form a commit saved must reappear on a saved
+        screen of the record, whatever the field is called, before the run can
+        be verified. A value that was dropped, cut, or rewritten on save is
+        caught here even when no instruction obligation names it.
+        """
+        if not [v for v in self.owner.pinned.values() if str(v).strip()]:
+            return []
+        return [
+            w for w in ep.writes if w.in_form and w.value.strip() and not w.confirmed
+        ]
+
+    @staticmethod
+    def _unseen_writes_hint(unseen: Sequence[SavedWrite]) -> str:
+        lines = [
+            "HOLD_DONE: these values were typed into a saved form but have not been "
+            "seen as saved on this record yet:"
+        ]
+        lines += [f"- {w.field_key.split('|', 1)[-1]}: {w.value}" for w in unseen[:12]]
+        lines.append(
+            "Open the saved record where they are stored and read them, without "
+            "changing or saving anything, then finish. If one did not save, enter it "
+            "again in that field and save once."
+        )
+        return "\n".join(lines)
+
     def _hold_hint(
         self,
         ep: V3EpisodeState,
@@ -1515,6 +1568,17 @@ class TransducerV3Hooks:
                         self._met_by_saved_writes(ob, ep.writes)
                         for ob in diff.missing_obligations
                     ):
+                        gated = self._typed_values_gate(
+                            state,
+                            observation,
+                            task,
+                            history,
+                            budget,
+                            commit_idx,
+                            action,
+                        )
+                        if gated is not None:
+                            return gated
                         self._verified(
                             state, commit_idx, 1, "persisted_state_reacquisition",
                             "Every compiled field obligation is the pinned identity or a "
@@ -1531,6 +1595,11 @@ class TransducerV3Hooks:
                         return held
                     self._release_unverified(state, commit_idx, diff.reason)
                     return action
+                gated = self._typed_values_gate(
+                    state, observation, task, history, budget, commit_idx, action
+                )
+                if gated is not None:
+                    return gated
                 self._verified(
                     state, commit_idx, 1, "persisted_state_reacquisition",
                     "All compiled field obligations found in the saved read-back.",
