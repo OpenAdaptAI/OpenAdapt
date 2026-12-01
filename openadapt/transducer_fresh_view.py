@@ -3,14 +3,15 @@
 A save is VERIFIED only when the saved record was seen again in a fresh view
 and that view shows every value the instruction asked to be written:
 
-1. The view is fresh. Either the read-back records the server fetch that
-   produced it (``fresh_view={"kind": "server_reload", "fetches": [...]}``,
-   each fetch with a URL and a 2xx status), or it was read in a separate
-   session (``fresh_view={"kind": "separate_session", "session": "<id>"}``).
-   A same-screen read, an optimistic UI, a toast or a wire receipt is not a
-   fresh view. OpenAdapt checks the shape of this evidence, not how it was
-   gathered: the caller that reloads the record is the one that must observe
-   the fetch (for example from the browser's network events).
+1. The view is fresh, and the runtime saw it happen. While the check that
+   produced the read-back ran, the runtime's own fetch observer (attached at
+   wrap time, ``fetch_observer=``) recorded at least one read (``GET``) the
+   server answered with a 2xx status, not from a cache. A fetch from a
+   session other than the agent's counts as a separate session. Anything a
+   caller puts in the read-back itself, such as a ``fresh_view`` entry, is
+   ignored: a same-screen read, an optimistic UI, a toast, a wire receipt or
+   a fabricated fetch list never makes a view fresh. Without an observer, no
+   save verifies.
 2. The read-back is not an editable form or a toast, and the verifier that
    produced it did not refuse (``verified`` is not ``False``).
 3. At least one required ``write`` obligation exists, and every required
@@ -24,7 +25,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from openadapt.transducer_obligations import (
     CompiledFieldObligation,
@@ -32,10 +33,12 @@ from openadapt.transducer_obligations import (
 )
 
 __all__ = [
+    "FetchObserver",
     "FreshView",
+    "ObservedFetch",
     "SaveEvidenceVerdict",
     "evaluate_save_evidence",
-    "fresh_view_of",
+    "fresh_view_from_observed",
 ]
 
 
@@ -43,6 +46,32 @@ __all__ = [
 class FreshView:
     kind: Literal["server_reload", "separate_session"]
     evidence: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ObservedFetch:
+    """One request the runtime's fetch observer saw, with its wall-clock time
+    (``time.time()``) and the session that sent it."""
+
+    method: str
+    url: str
+    status: int
+    at: float
+    from_cache: bool = False
+    session: str = ""
+
+
+@runtime_checkable
+class FetchObserver(Protocol):
+    """Reports the requests it saw between two ``time.time()`` instants.
+
+    ``agent_session`` names the agent's own session; a fetch from any other
+    session is a separate-session read.
+    """
+
+    agent_session: str
+
+    def fetches_between(self, start: float, end: float) -> Sequence[ObservedFetch]: ...
 
 
 @dataclass
@@ -61,39 +90,43 @@ def _status_ok(status: Any) -> bool:
         return False
 
 
-def fresh_view_of(result: Any) -> FreshView | None:
-    """The fresh view a read-back declares, or ``None`` when it declares none
-    or its evidence is malformed."""
+def fresh_view_from_observed(
+    fetches: Sequence[ObservedFetch] | None, *, agent_session: str = ""
+) -> FreshView | None:
+    """A fresh view from fetches the runtime observed, or ``None``.
 
-    if not isinstance(result, Mapping):
+    Only reads (``GET``) answered 2xx and not from a cache count. Any of them
+    from a session other than ``agent_session`` makes it a separate session.
+    """
+
+    good = [
+        f
+        for f in fetches or ()
+        if isinstance(f, ObservedFetch)
+        and f.method.upper() == "GET"
+        and _status_ok(f.status)
+        and not f.from_cache
+        and f.url.strip()
+    ]
+    if not good:
         return None
-    view = result.get("fresh_view")
-    if not isinstance(view, Mapping):
-        return None
-    kind = view.get("kind")
-    if kind == "server_reload":
-        fetches = view.get("fetches")
-        if not isinstance(fetches, Sequence) or isinstance(fetches, (str, bytes)):
-            return None
-        good = tuple(
-            f"{f.get('method') or 'GET'} {f.get('url')} {int(f.get('status'))}"
-            for f in fetches
-            if isinstance(f, Mapping)
-            and str(f.get("url") or "").strip()
-            and _status_ok(f.get("status"))
-        )
-        return FreshView("server_reload", good) if good else None
-    if kind == "separate_session":
-        session = str(view.get("session") or view.get("session_id") or "").strip()
-        return FreshView("separate_session", (session,)) if session else None
-    return None
+    evidence = tuple(f"{f.method.upper()} {f.url} {int(f.status)}" for f in good)
+    if any(f.session and f.session != agent_session for f in good):
+        return FreshView("separate_session", evidence)
+    return FreshView("server_reload", evidence)
 
 
 def evaluate_save_evidence(
-    obligations: Sequence[CompiledFieldObligation], result: Any
+    obligations: Sequence[CompiledFieldObligation],
+    result: Any,
+    observed: Sequence[ObservedFetch] | None = None,
+    *,
+    agent_session: str = "",
 ) -> SaveEvidenceVerdict:
     """Whether ``result`` (a verifier's answer or a verification frame) may
-    verify a save against ``obligations``."""
+    verify a save against ``obligations``. ``observed`` holds the fetches the
+    runtime's observer saw while that check ran; a ``fresh_view`` entry in
+    ``result`` is ignored."""
 
     if not isinstance(result, Mapping):
         return SaveEvidenceVerdict(
@@ -108,12 +141,12 @@ def evaluate_save_evidence(
         return SaveEvidenceVerdict(False, "the read-back is a toast, not the record")
     if result.get("is_editable") is True or result.get("editable") is True:
         return SaveEvidenceVerdict(False, "the read-back is an editable form")
-    view = fresh_view_of(result)
+    view = fresh_view_from_observed(observed, agent_session=agent_session)
     if view is None:
         return SaveEvidenceVerdict(
             False,
-            "the read-back is not a fresh view: no server fetch or separate session "
-            "was recorded for it",
+            "the read-back is not a fresh view: the runtime observed no server read "
+            "while the check ran",
         )
     text = result.get("readback_text")
     if not isinstance(text, str) or not text.strip():

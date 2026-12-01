@@ -12,6 +12,7 @@ Two rules, tested together because each one alone lets a wrong VERIFIED out:
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +24,11 @@ from openadapt.simplex_transducer import (
     SimplexTransducer,
     SupervisorConfig,
 )
-from openadapt.transducer_fresh_view import evaluate_save_evidence, fresh_view_of
+from openadapt.transducer_fresh_view import (
+    ObservedFetch,
+    evaluate_save_evidence,
+    fresh_view_from_observed,
+)
 from openadapt.transducer_obligations import (
     CompiledFieldObligation,
     diff_readback_against_obligations,
@@ -191,62 +196,62 @@ def _obligations(text: str = INSTRUCTION) -> list[CompiledFieldObligation]:
     return compile_write_obligations(text)
 
 
+URL = "https://app.test/api/record/Delta%20Co"
+
+
+def _seen(
+    *, session: str = "", method: str = "GET", status: int = 200, cached: bool = False
+) -> list[ObservedFetch]:
+    return [ObservedFetch(method, URL, status, time.time(), cached, session)]
+
+
 @pytest.mark.parametrize(
-    "result, why",
+    "result, observed, why",
     [
-        (True, "no read-back"),
-        ({"verified": True, "readback_text": MATCH}, "not a fresh view"),
-        ({"verified": False, "readback_text": MATCH, "fresh_view": FRESH}, "refused"),
+        (True, _seen(), "no read-back"),
+        ({"verified": True, "readback_text": MATCH}, None, "not a fresh view"),
+        # A caller-supplied fresh view, however well formed, is ignored.
         (
-            {"readback_text": MATCH, "fresh_view": FRESH, "is_editable": True},
-            "editable",
-        ),
-        ({"readback_text": MATCH, "fresh_view": FRESH, "is_toast": True}, "toast"),
-        ({"readback_text": MISMATCH, "fresh_view": FRESH}, "doesn't show"),
-        ({"readback_text": WRONG_RECORD, "fresh_view": FRESH}, "doesn't show"),
-        (
-            {
-                "readback_text": MATCH,
-                "fresh_view": {
-                    "kind": "server_reload",
-                    "fetches": [{"url": "u", "status": 304}],
-                },
-            },
+            {"verified": True, "readback_text": MATCH, "fresh_view": FRESH},
+            None,
             "not a fresh view",
         ),
         (
             {
                 "readback_text": MATCH,
-                "fresh_view": {"kind": "server_reload", "fetches": []},
+                "fresh_view": {"kind": "separate_session", "session": "s"},
             },
+            [],
             "not a fresh view",
         ),
-        (
-            {"readback_text": MATCH, "fresh_view": {"kind": "separate_session"}},
-            "not a fresh view",
-        ),
-        (
-            {"readback_text": MATCH, "fresh_view": {"kind": "same_screen"}},
-            "not a fresh view",
-        ),
+        ({"readback_text": MATCH}, _seen(status=304), "not a fresh view"),
+        ({"readback_text": MATCH}, _seen(method="POST"), "not a fresh view"),
+        ({"readback_text": MATCH}, _seen(cached=True), "not a fresh view"),
+        ({"verified": False, "readback_text": MATCH}, _seen(), "refused"),
+        ({"readback_text": MATCH, "is_editable": True}, _seen(), "editable"),
+        ({"readback_text": MATCH, "is_toast": True}, _seen(), "toast"),
+        ({"readback_text": MISMATCH}, _seen(), "doesn't show"),
+        ({"readback_text": WRONG_RECORD}, _seen(), "doesn't show"),
     ],
 )
-def test_save_evidence_refusals(result: Any, why: str) -> None:
-    verdict = evaluate_save_evidence(_obligations(), result)
+def test_save_evidence_refusals(result: Any, observed: Any, why: str) -> None:
+    verdict = evaluate_save_evidence(_obligations(), result, observed)
     assert not verdict.ok and why in verdict.reason
 
 
-def test_save_evidence_accepts_a_fresh_reload_and_a_separate_session() -> None:
-    assert evaluate_save_evidence(
-        _obligations(), {"readback_text": MATCH, "fresh_view": FRESH}
-    ).ok
-    session = {"kind": "separate_session", "session": "audit-7"}
+def test_save_evidence_accepts_an_observed_reload_and_a_separate_session() -> None:
+    verdict = evaluate_save_evidence(_obligations(), {"readback_text": MATCH}, _seen())
+    assert verdict.ok and verdict.fresh_view.kind == "server_reload"
     verdict = evaluate_save_evidence(
-        _obligations(), {"readback_text": MATCH, "fresh_view": session}
+        _obligations(),
+        {"readback_text": MATCH},
+        _seen(session="audit-7"),
+        agent_session="agent",
     )
-    assert (
-        verdict.ok and fresh_view_of({"fresh_view": session}).kind == "separate_session"
-    )
+    assert verdict.ok and verdict.fresh_view.kind == "separate_session"
+    assert fresh_view_from_observed(
+        _seen(session="agent"), agent_session="agent"
+    ).kind == ("server_reload")
 
 
 def test_document_facts_alone_never_grant_verified() -> None:
@@ -254,9 +259,7 @@ def test_document_facts_alone_never_grant_verified() -> None:
         [], "Authorization AUTH-48213 approved 2026-05-01."
     )
     readback = "Authorization: AUTH-48213\nDate: 2026-05-01"
-    verdict = evaluate_save_evidence(
-        facts, {"readback_text": readback, "fresh_view": FRESH}
-    )
+    verdict = evaluate_save_evidence(facts, {"readback_text": readback}, _seen())
     assert not verdict.ok and "names no value to write" in verdict.reason
 
 
@@ -266,27 +269,40 @@ def test_unsaved_document_fact_never_blocks() -> None:
         'our motto is "quality first".'
     )
     verdict = evaluate_save_evidence(
-        _obligations(text), {"readback_text": MATCH, "fresh_view": FRESH}
+        _obligations(text), {"readback_text": MATCH}, _seen()
     )
     assert verdict.ok
 
 
 # -- every entry point that can verify a save -------------------------------------
 
+#: (verifier result, whether the runtime's observer sees a server read while
+#: the check runs).
 EVIDENCE = {
-    "no_fresh_view": {"verified": True, "readback_text": MATCH},
-    "fresh_mismatch": {
-        "verified": True,
-        "readback_text": MISMATCH,
-        "fresh_view": FRESH,
-    },
-    "fresh_wrong_record": {
-        "verified": True,
-        "readback_text": WRONG_RECORD,
-        "fresh_view": FRESH,
-    },
-    "fresh_match": {"verified": True, "readback_text": MATCH, "fresh_view": FRESH},
+    "no_fresh_view": ({"verified": True, "readback_text": MATCH}, False),
+    "fabricated_fresh_view": (
+        {"verified": True, "readback_text": MATCH, "fresh_view": FRESH},
+        False,
+    ),
+    "fresh_mismatch": ({"verified": True, "readback_text": MISMATCH}, True),
+    "fresh_wrong_record": ({"verified": True, "readback_text": WRONG_RECORD}, True),
+    "fresh_match": ({"verified": True, "readback_text": MATCH}, True),
 }
+
+
+class _Observer:
+    """Stands in for the runtime's network observer."""
+
+    agent_session = "agent"
+
+    def __init__(self) -> None:
+        self.fetches: list[ObservedFetch] = []
+
+    def see(self) -> None:
+        self.fetches.append(ObservedFetch("GET", URL, 200, time.time()))
+
+    def fetches_between(self, start: float, end: float) -> list[ObservedFetch]:
+        return [f for f in self.fetches if start <= f.at <= end]
 
 
 class _Agent:
@@ -315,18 +331,25 @@ def _frame(evidence: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _run(entry: str, evidence: dict[str, Any], tmp_path: Path) -> list[str]:
+def _run(entry: str, variant: str, tmp_path: Path) -> list[str]:
+    result, observe = EVIDENCE[variant]
+    observer = _Observer()
     calls = {"n": 0}
+
+    def answer() -> Any:
+        if observe:
+            observer.see()
+        return result
 
     def late(_o: Any, _t: Any, _s: Any) -> Any:
         # Refuses at the first (mid-episode) call, answers at DONE.
         calls["n"] += 1
-        return evidence if calls["n"] > 1 else {"verified": False}
+        return answer() if calls["n"] > 1 else {"verified": False}
 
     def always(_o: Any, _t: Any, _s: Any) -> Any:
-        return evidence
+        return answer()
 
-    options: dict[str, Any] = {}
+    options: dict[str, Any] = {"fetch_observer": observer}
     obs_done: dict[str, Any] = {"url": "https://app.test/record"}
     if entry == "rung2_done":
         options["rung2_verifier"] = late
@@ -335,19 +358,22 @@ def _run(entry: str, evidence: dict[str, Any], tmp_path: Path) -> list[str]:
     elif entry == "rung3_done":
         options["rung3_verifier"] = late
     elif entry == "verification_frame":
-        obs_done["verification_frame"] = _frame(evidence)
+        if observe:
+            observer.see()  # seen, but not during a check the runtime ran
+        obs_done["verification_frame"] = _frame(result)
     elif entry == "reopen_executor":
         store = AtomicCartridgeStore(tmp_path / "cart.json")
         store.merge_cartridge(
             AppCartridge("default", reopen_paths={"rec": [{"op": "open"}]})
         )
         options["cartridge_store"] = store
-        options["reopen_executor"] = lambda _steps, _o, _s: _frame(evidence)
-    elif entry in ("step_cap_rung2", "step_cap_frame"):
-        if entry == "step_cap_rung2":
-            options["rung2_verifier"] = late
-        else:
-            obs_done["verification_frame"] = _frame(evidence)
+        options["reopen_executor"] = lambda _steps, _o, _s: _frame(answer())
+    elif entry == "step_cap_rung2":
+        options["rung2_verifier"] = late
+    elif entry == "step_cap_frame":
+        if observe:
+            observer.see()
+        obs_done["verification_frame"] = _frame(result)
     tr = SimplexTransducer(
         _Agent([_commit(), {"type": "done"}, {"type": "done"}]), **options
     )
@@ -362,6 +388,7 @@ def _run(entry: str, evidence: dict[str, Any], tmp_path: Path) -> list[str]:
     return [str(r.outcome) for r in tr.get_state("r", entry).receipts]
 
 
+CARRIED_FRAMES = ("verification_frame", "step_cap_frame")
 ENTRIES = (
     "rung2_done",
     "rung2_reconcile",
@@ -378,8 +405,11 @@ ENTRIES = (
 def test_every_entry_point_verifies_only_on_a_fresh_matching_read(
     entry: str, variant: str, tmp_path: Path
 ) -> None:
-    outcomes = _run(entry, EVIDENCE[variant], tmp_path)
-    assert ("VERIFIED" in outcomes) is (variant == "fresh_match"), (
+    outcomes = _run(entry, variant, tmp_path)
+    # A frame carried in an observation was not produced by a check the
+    # runtime ran, so no fetch can be tied to it: it never verifies a save.
+    expected = variant == "fresh_match" and entry not in CARRIED_FRAMES
+    assert ("VERIFIED" in outcomes) is expected, (
         entry,
         variant,
         outcomes,
@@ -437,7 +467,15 @@ def _claim(tr: SimplexTransducer, state: Any) -> str:
 
 
 def test_evidence_for_an_earlier_commit_does_not_cover_a_later_one() -> None:
-    answers = [EVIDENCE["fresh_match"]]
+    observer = _Observer()
+    answers = [EVIDENCE["fresh_match"][0]]
+
+    def rung2(_o: Any, _t: Any, _s: Any) -> Any:
+        if answers:
+            observer.see()
+            return answers.pop(0)
+        return {"verified": False}
+
     tr = SimplexTransducer(
         _Agent(
             [
@@ -451,9 +489,8 @@ def test_evidence_for_an_earlier_commit_does_not_cover_a_later_one() -> None:
                 },
             ]
         ),
-        rung2_verifier=lambda _o, _t, _s: (
-            answers.pop(0) if answers else {"verified": False}
-        ),
+        rung2_verifier=rung2,
+        fetch_observer=observer,
     )
     task = _task("two-commits")
     tr.act({"url": "https://app.test/record"}, task)
@@ -483,6 +520,42 @@ def test_an_imperative_request_inside_a_document_compiles_and_can_only_block() -
     assert ("write", "Delivery Address", "9 Quay St") in [
         (o.kind, o.label, o.expected_value) for o in obligations
     ]
-    assert not evaluate_save_evidence(
-        obligations, {"readback_text": MATCH, "fresh_view": FRESH}
-    ).ok
+    assert not evaluate_save_evidence(obligations, {"readback_text": MATCH}, _seen()).ok
+
+
+def test_a_fabricated_fresh_view_is_refused_end_to_end() -> None:
+    """A verifier that invents a well-formed fresh view, with a matching
+    read-back, gets no VERIFIED: the runtime saw no server read."""
+
+    fabricated = {
+        "verified": True,
+        "readback_text": MATCH,
+        "fresh_view": {"kind": "separate_session", "session": "audit-1"},
+    }
+    for observer in (None, _Observer()):
+        tr = SimplexTransducer(
+            _Agent([_commit(), {"type": "done"}, {"type": "done"}]),
+            rung2_verifier=lambda _o, _t, _s: fabricated,
+            fetch_observer=observer,
+        )
+        task = _task("fabricated")
+        for _ in range(3):
+            tr.act({"url": "https://app.test/record"}, task)
+        state = tr.get_state("r", "fabricated")
+        assert "VERIFIED" not in [str(r.outcome) for r in state.receipts]
+        assert "observed no server read" in state.save_evidence_refusal
+
+
+def test_a_read_outside_the_check_window_does_not_count() -> None:
+    observer = _Observer()
+    observer.fetches.append(ObservedFetch("GET", URL, 200, time.time() - 60))
+    tr = SimplexTransducer(
+        _Agent([_commit(), {"type": "done"}, {"type": "done"}]),
+        rung2_verifier=lambda _o, _t, _s: {"verified": True, "readback_text": MATCH},
+        fetch_observer=observer,
+    )
+    task = _task("stale-read")
+    for _ in range(3):
+        tr.act({"url": "https://app.test/record"}, task)
+    outcomes = [str(r.outcome) for r in tr.get_state("r", "stale-read").receipts]
+    assert "VERIFIED" not in outcomes
