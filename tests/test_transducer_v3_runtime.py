@@ -81,7 +81,10 @@ def test_invalid_form_repairs_are_validated_and_do_not_draft(field, problem):
             field,
         ]
     )
-    form = {"type": "fill_form", "raw_action": {"fields": fields}}
+    form = {
+        "type": "fill_form",
+        "raw_action": {"fields": fields, "submit_selector": "#save"},
+    }
     wrapped, agent = _wrap(
         form,
         form,
@@ -95,6 +98,33 @@ def test_invalid_form_repairs_are_validated_and_do_not_draft(field, problem):
     assert agent.act.call_count == 2
     state = wrapped.get_state("default-run", "default-task")
     assert state.v3_ep.obligations[0].status is ObligationStatus.PENDING
+
+
+def test_fill_that_clears_a_field_without_saving_is_released():
+    # Clearing a search box and typing a date of birth in one fill saves nothing,
+    # so a blank value there must not halt the run.
+    form = {
+        "type": "fill_form",
+        "raw_action": {
+            "form_plan": {
+                "fields": [
+                    {"selector": "#name", "name": "Search by name", "value": ""},
+                    {
+                        "selector": "#dob",
+                        "name": "Search by DOB",
+                        "value": "1959-08-03",
+                    },
+                ]
+            }
+        },
+    }
+    wrapped, agent = _wrap(
+        form, config=SupervisorConfig(enable_obligation_compiler=True)
+    )
+
+    assert wrapped.act(_observation(), {"instruction": "Find the chart."}) is form
+    assert agent.act.call_count == 1
+    agent.on_supervisor_intervention.assert_not_called()
 
 
 def test_done_audits_entity_documents_and_uses_task_prompt_to_scope_worklists():
