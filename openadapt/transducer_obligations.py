@@ -517,7 +517,10 @@ def build_hold_done_prompt(missing: Sequence[CompiledFieldObligation]) -> str:
     ]
     lines += [f"- {o.label}: {o.expected_value}" for o in missing]
     lines.append(
-        "Enter or correct exactly these values, save, then re-check the saved view."
+        "If a value is wrong or missing, correct that field and save once. If it is "
+        "saved but not shown on this screen (or shown cut short), open the saved "
+        "record to show it, without changing or re-saving it, then finish. Do not "
+        "cancel or redo a form that is already correct."
     )
     return "\n".join(lines)
 
