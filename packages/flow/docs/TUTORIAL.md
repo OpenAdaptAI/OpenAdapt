@@ -118,9 +118,14 @@ public tutorial and compare. The complete field set is in
 [`RECEIPTS.md`](RECEIPTS.md).
 
 `openadapt quickstart` compiles its bundled MockMed recording with a fixed
-`reproducible_seed` (see [`phi_at_rest.md`](phi_at_rest.md)), so every run of
-one release produces the same program bundle and the same
-`bundle_content_digest`. OpenAdapt Cloud lists a published tutorial Seal only
+`reproducible_seed` (see [`phi_at_rest.md`](phi_at_rest.md)) when the installed
+openadapt-flow supports it, so repeated runs of one release produce the same
+program bundle and the same `bundle_content_digest`. This has been measured
+for headless runs on macOS. A run that encrypts its files at rest (the
+default) and one that doesn't give two different digests, since `encrypted`
+is part of the program. A visible (`--watch`) run or another operating system
+may render the screenshots differently and so give another digest. OpenAdapt
+Cloud lists a published tutorial Seal only
 when that digest is in its pinned list (`RECEIPT_GALLERY_SAMPLE_BUNDLE_DIGESTS`).
 The digest belongs to a release: it changes whenever the tutorial app, the
 recorded demonstration, or the compiler's output changes, so each release that

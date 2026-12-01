@@ -35,7 +35,15 @@ def _compile(tmp_path, monkeypatch):
 
 
 def test_the_tutorial_compile_passes_the_reproducible_seed(tmp_path, monkeypatch):
+    import openadapt_flow.compiler.compile as compile_module
+
     from openadapt.quickstart.engine import TUTORIAL_REPRODUCIBLE_SEED
+
+    def new_inner(recording_dir, out_bundle_dir, *, name, reproducible_seed=None):
+        raise AssertionError("not called")
+
+    # Independent of the installed openadapt-flow version.
+    monkeypatch.setattr(compile_module, "_compile_recording", new_inner)
 
     (kwargs,) = _compile(tmp_path, monkeypatch)
     assert kwargs["reproducible_seed"] == TUTORIAL_REPRODUCIBLE_SEED
