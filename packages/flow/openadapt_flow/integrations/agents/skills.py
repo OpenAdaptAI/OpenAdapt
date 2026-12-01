@@ -350,6 +350,7 @@ class SkillCache:
         environment: str = "",
         python: str = sys.executable,
         before_capture: Optional[Callable[[Any], None]] = None,
+        unique_canaries: bool = False,
         **compile_options: Any,
     ) -> None:
         if before_capture is not None and not callable(before_capture):
@@ -368,6 +369,9 @@ class SkillCache:
         self.environment = environment
         self.offer = offer
         self.canary_params = [dict(row) for row in canary_params]
+        #: Suffix one text input of each canary, per attempt, so canary
+        #: records from earlier attempts don't collide (``admit``).
+        self.unique_canaries = bool(unique_canaries)
         self.admitter = admitter
         self.person = person
         self.drop_fields = list(drop_fields)
@@ -915,6 +919,7 @@ class SkillCache:
             admitter=self.admitter,
             person=self.person,
             canary_params=self.canary_params,
+            unique_canaries=self.unique_canaries,
             model_key=self.model_key,
             before_capture=self.before_capture,
             **common,

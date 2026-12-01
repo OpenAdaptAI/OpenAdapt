@@ -648,7 +648,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             serve(task)
             return 0
-        with _commands_stopped_on_signal(agent is not None), _with_cdp_env(cdp_url):
+        from openadapt_flow import at_rest
+
+        # One plaintext-at-rest line for the whole run, not one per artifact
+        # of the JIT draft; the ledger still lists every write.
+        with (
+            _commands_stopped_on_signal(agent is not None),
+            _with_cdp_env(cdp_url),
+            at_rest.one_warning_line(),
+        ):
             result = task.call(
                 args.request_id, _with_secret_env(values, task.parameters)
             )
@@ -726,7 +734,30 @@ def main(argv: Sequence[str] | None = None) -> int:
     if isinstance(exit_code, int) and exit_code != 0:
         # The wrapped command's own failure is its exit status.
         return exit_code if 0 < exit_code < 256 else 1
-    return 0 if result.get("verified") is True else 1
+    return _exit_status(result)
+
+
+def _exit_status(result: Mapping[str, Any]) -> int:
+    """0 when this call ended in a verified save or an admitted program.
+
+    A program is admitted only after its canary (a test save in this call)
+    ended VERIFIED, so ``admitted`` is a success even when ``verified`` is
+    false: that is a retry that only admitted the kept draft, and this call
+    saved nothing with the caller's own inputs. Say so, so a script doesn't
+    take the admission for that save. Everything else is 1.
+    """
+
+    if result.get("verified") is True:
+        return 0
+    if result.get("status") == "admitted":
+        print(
+            "openadapt wrap: the program is admitted (its test save verified); "
+            "this call saved nothing with your inputs. To save them, run "
+            "openadapt wrap run with the same --task and --param values",
+            file=sys.stderr,
+        )
+        return 0
+    return 1
 
 
 if __name__ == "__main__":
