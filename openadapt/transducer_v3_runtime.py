@@ -189,6 +189,11 @@ class SavedWrite:
     value: str
     commit_index: int
     confirmed: bool = False
+    # Typed into the form that the commit saved (after the last non-commit
+    # click), as opposed to a search box on the way there.
+    in_form: bool = True
+    # Rebuilt from the on-disk WAL after a restart.
+    restored: bool = False
 
 
 @dataclass
@@ -222,6 +227,11 @@ class V3EpisodeState:
     writes: list[SavedWrite] = field(default_factory=list)
     typed_keys_since_commit: set[str] = field(default_factory=set)
     identity_seen: bool = False
+    # Keys typed since the last non-commit click: the form a commit saves.
+    form_keys: set[str] = field(default_factory=set)
+    writes_restored: bool = False
+    duplicate_warned: set[int] = field(default_factory=set)
+    reconciled_notified: set[int] = field(default_factory=set)
 
 
 class TransducerV3Hooks:
@@ -566,9 +576,14 @@ class TransducerV3Hooks:
         """Count a routed commit as a workspace write or a GUI/remote commit."""
         ep = self.ep(state)
         for key, value in ep.drafts.items():
-            ep.writes.append(SavedWrite(key, value, state.next_commit_index))
+            ep.writes.append(
+                SavedWrite(
+                    key, value, state.next_commit_index, in_form=key in ep.form_keys
+                )
+            )
         ep.drafts.clear()
         ep.typed_keys_since_commit.clear()
+        ep.form_keys.clear()
         raw = _raw(action) or {}
         remote = (
             raw.get("wire_mutation") is True
@@ -625,6 +640,8 @@ class TransducerV3Hooks:
         if kind in _EDIT_ACTION_TYPES or raw.get("fs_write") is True:
             ep.mutated = True
         self._note_drafts(ep, observation, action)
+        if kind == "click" and not self.owner._is_commit_boundary(action):
+            ep.form_keys.clear()  # a navigation click leaves the form
         if ep.obligations and kind in ("fill", "type", "input", "set_value"):
             text = _get(action, "text") or raw.get("value") or raw.get("text") or ""
             mark_drafted_from_action(ep.obligations, str(text))
@@ -1012,6 +1029,106 @@ class TransducerV3Hooks:
                 continue
             ep.drafts[key] = str(value)
             ep.typed_keys_since_commit.add(key)
+            ep.form_keys.add(key)
+
+    # -- crash resume -------------------------------------------------------
+    def field_writes_for(
+        self, state: EpisodeState, commit_index: int
+    ) -> list[dict[str, Any]]:
+        """The writes a commit saved, for the WAL, so a restart can confirm them."""
+        ep = self.ep(state)
+        return [
+            {"field_key": w.field_key, "value": w.value, "in_form": w.in_form}
+            for w in ep.writes
+            if w.commit_index == commit_index and not w.restored
+        ]
+
+    def _restore_writes(self, state: EpisodeState, ep: V3EpisodeState) -> None:
+        """After a restart, rebuild each earlier commit's writes from the WAL."""
+        if ep.writes_restored or not state.loaded_from_cold_wal:
+            return
+        ep.writes_restored = True
+        for rec in state.saga_commits:
+            summary = (
+                rec.action_summary if isinstance(rec.action_summary, Mapping) else {}
+            )
+            for fw in summary.get("field_writes") or []:
+                if isinstance(fw, Mapping) and fw.get("field_key"):
+                    ep.writes.append(
+                        SavedWrite(
+                            str(fw["field_key"]),
+                            str(fw.get("value") or ""),
+                            rec.commit_index,
+                            in_form=bool(fw.get("in_form", True)),
+                            restored=True,
+                        )
+                    )
+
+    @staticmethod
+    def _form_groups(ep: V3EpisodeState) -> dict[tuple[int, bool], dict[str, str]]:
+        """(commit index, restored) -> {field key: value} of what that commit's form saved."""
+        groups: dict[tuple[int, bool], dict[str, str]] = {}
+        for w in ep.writes:
+            if w.in_form and w.value.strip():
+                groups.setdefault((w.commit_index, w.restored), {})[w.field_key] = (
+                    _norm_text(w.value)
+                )
+        return groups
+
+    def _reconcile_restored(
+        self, state: EpisodeState, ep: V3EpisodeState, observation: Any
+    ) -> None:
+        """A commit from before the restart whose saved values are all on screen
+        again (for the pinned record) is stored: mark it verified and say so."""
+        for (idx, restored), _values in self._form_groups(ep).items():
+            if not restored or idx in ep.reconciled_notified:
+                continue
+            group = [
+                w
+                for w in ep.writes
+                if w.restored
+                and w.commit_index == idx
+                and w.in_form
+                and w.value.strip()
+            ]
+            if group and all(w.confirmed for w in group):
+                ep.reconciled_notified.add(idx)
+                self.owner._mark_verified(state, idx, tier=1)
+                self.owner._deliver_intervention(
+                    state,
+                    kind="COMMIT_ALREADY_SAVED",
+                    hint=(
+                        f"COMMIT_ALREADY_SAVED: the save from before the restart (commit "
+                        f"#{idx}) is already stored for this record; its values are on "
+                        "screen. Do not enter it again. Continue with what is left, or finish."
+                    ),
+                    delta_note=f"restored_commit_confirmed={idx}",
+                    fast_forward_obs=observation,
+                )
+
+    def duplicate_of(self, state: EpisodeState) -> int | None:
+        """The earlier commit whose form saved exactly the values about to be saved.
+
+        Saving the same values again makes a second record, or re-saves one that
+        exists; neither is needed. A commit from before a restart counts even if it
+        was never confirmed: it may already be stored.
+        """
+        ep = self.ep(state)
+        current = {
+            k: _norm_text(v)
+            for k, v in ep.drafts.items()
+            if k in ep.form_keys and str(v).strip()
+        }
+        if not current:
+            return None
+        for (idx, _restored), values in self._form_groups(ep).items():
+            if values == current:
+                return idx
+        return None
+
+    def has_duplicate_commits(self, state: EpisodeState) -> bool:
+        groups = [v for v in self._form_groups(self.ep(state)).values() if v]
+        return any(groups[i] == groups[j] for i in range(len(groups)) for j in range(i))
 
     def observe_saved(self, state: EpisodeState, observation: Any, task: Any) -> None:
         """Confirm writes that reappear on a saved screen of the pinned record.
@@ -1026,6 +1143,7 @@ class TransducerV3Hooks:
         agent has not typed into that field since the save.
         """
         ep = self.ep(state)
+        self._restore_writes(state, ep)
         pins = [_norm_text(v) for v in self.owner.pinned.values() if str(v).strip()]
         if not pins or not ep.writes:
             return
@@ -1056,6 +1174,7 @@ class TransducerV3Hooks:
                 w.confirmed = True
             elif len(value) >= _MIN_VERBATIM_CHARS and value in saved:
                 w.confirmed = True
+        self._reconcile_restored(state, ep, observation)
 
     def _met_by_saved_writes(
         self, ob: CompiledFieldObligation, writes: Sequence[SavedWrite]
@@ -1200,6 +1319,13 @@ class TransducerV3Hooks:
                     is_toast=bool(back.get("is_toast")),
                     completeness_auditor=self.completeness_auditor,
                 )
+                if self.has_duplicate_commits(state):
+                    self._release_unverified(
+                        state,
+                        commit_idx,
+                        "Two saves carried the same values: the record may be duplicated.",
+                    )
+                    return action
                 if (
                     not diff.all_verified
                     and self.completeness_auditor is None
