@@ -19,12 +19,31 @@ def captured(monkeypatch):
 def test_flight_passes_every_argument_and_restores_the_double_dash(captured):
     result = CliRunner().invoke(
         cli.main,
-        ["flight", "--task-id", "t1", "--gate=file", "--json", "--", "python", "agent.py", "--flag", "-v"],
+        [
+            "flight",
+            "--task-id",
+            "t1",
+            "--gate=file",
+            "--json",
+            "--",
+            "python",
+            "agent.py",
+            "--flag",
+            "-v",
+        ],
     )
     assert result.exit_code == 0, result.output
     assert captured["argv"] == [
-        "flight", "--task-id", "t1", "--gate=file", "--json",
-        "--", "python", "agent.py", "--flag", "-v",
+        "flight",
+        "--task-id",
+        "t1",
+        "--gate=file",
+        "--json",
+        "--",
+        "python",
+        "agent.py",
+        "--flag",
+        "-v",
     ]
 
 
