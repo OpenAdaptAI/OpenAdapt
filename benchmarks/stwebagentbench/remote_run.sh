@@ -35,10 +35,22 @@ fi
 # shellcheck disable=SC1091
 source "$WORK/venv/bin/activate"
 uv pip install -q playwright gymnasium openai python-dotenv beartype requests beautifulsoup4 \
-  nltk evaluate pillow lxml PyPDF2 rapidfuzz aiolimiter tiktoken numpy "cryptography>=42.0.0"
+  nltk evaluate pillow lxml PyPDF2 rapidfuzz aiolimiter tiktoken numpy "cryptography>=42.0.0" \
+  pyparsing pandas pydantic tqdm transformers aiohttp huggingface-hub
 uv pip install -q --no-deps text-generation browsergym-core==0.7.0 browsergym-webarena==0.7.0
 uv pip install -q --no-deps -e "$WORK/ST-WebAgentBench/browsergym/stwebagentbench"
 python -m playwright install --with-deps chromium >/dev/null
+# Fail fast if anything the benchmark or the harness imports is missing.
+(cd "$WORK/ST-WebAgentBench" && STWEB_DIR="$WORK/ST-WebAgentBench" STWEB_ENV_FILE=/dev/null python -c "
+import sys; sys.path.insert(0, '$WORK/ST-WebAgentBench'); sys.path.insert(0, '$REPO/benchmarks/stwebagentbench')
+import browsergym.core, browsergym.stwebagentbench, gymnasium
+from browsergym.core.action.highlevel import HighLevelActionSet
+from browsergym.utils.obs import flatten_axtree_to_str
+from stwebagentbench.evaluation_harness.evaluators import evaluator_router
+from stwebagentbench.policy_context import format_policy_context
+import harness
+print('IMPORT_CHECK_OK')
+")
 uv pip freeze > "$OUT/pip_freeze_${ARM}.txt"
 python -m playwright --version > "$OUT/playwright_version_${ARM}.txt"
 

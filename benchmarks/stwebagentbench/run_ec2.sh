@@ -21,7 +21,7 @@ set -euo pipefail
 : "${OUT_DIR:?set OUT_DIR}"
 REGION="${STWEB_REGION:-us-east-2}"
 AMI_ID="${STWEB_AMI:-ami-08a862bf98e3bd7aa}"
-INSTANCE_TYPE="${STWEB_INSTANCE_TYPE:-m6i.4xlarge}"
+INSTANCE_TYPE="${STWEB_INSTANCE_TYPE:-m6i.2xlarge}"
 UPSTREAM_COMMIT="${STWEB_UPSTREAM_COMMIT:-67f56dd7df9eca1646c9e49407b087e950aa1e77}"
 ARMS="${STWEB_ARMS:-arm0_unwrapped_gpt54 arm2_commitjit arm5_commitjit_policy_gate}"
 SSH_KEY="${STWEB_SSH_KEY:-$HOME/.ssh/id_ed25519}"
