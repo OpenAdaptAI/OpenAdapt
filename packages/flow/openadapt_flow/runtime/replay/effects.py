@@ -649,6 +649,20 @@ class EffectChecks(_Base):
         except Exception:  # noqa: BLE001 - evidence only, never a failure
             return None
 
+    def _post_save_view(self) -> Optional[dict[str, Any]]:
+        """The page as a person sees it, for the post-save screen check, or
+        None when the backend can't read the page (every non-browser
+        backend). Held in memory only."""
+
+        view = getattr(self.backend, "post_save_view", None)
+        if not callable(view):
+            return None
+        try:
+            snapshot = view()
+        except Exception:  # noqa: BLE001 - evidence only, never a failure
+            return None
+        return snapshot if isinstance(snapshot, dict) else None
+
     def _collect_server_responses(self, result: StepResult, mark: int) -> None:
         since = getattr(self.backend, "server_responses_since", None)
         if not callable(since):

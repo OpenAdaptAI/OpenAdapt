@@ -6877,6 +6877,9 @@ class Replayer(
         # Where the backend's log of server answers stood before the save, so
         # the answers to this step's write requests can be kept as evidence.
         server_mark: Optional[int] = None
+        # The page just before the save, for the post-save screen check
+        # (runtime/post_save_screen.py); None when the backend can't read it.
+        screen_before: Optional[dict[str, Any]] = None
         # The step's effect contracts with every ValueExpr bound to THIS run's
         # params (P0-3); resolved BEFORE the pre-state snapshot so verification
         # targets the record this run wrote, not the demonstration's.
@@ -7444,6 +7447,8 @@ class Replayer(
                             break
                     if server_mark is None and effect_pre_state is not None:
                         server_mark = self._server_response_mark()
+                    if screen_before is None and effect_pre_state is not None:
+                        screen_before = self._post_save_view()
                     try:
                         self._active_delivery_resolution = resolution
                         self._active_delivery_region = matched_region
@@ -7806,6 +7811,25 @@ class Replayer(
             # save, a phantom optimistic-UI success, a duplicate write, or a
             # lost update -- the EffectVerifier reads the REAL record and HALTs
             # on any non-CONFIRMED verdict (docs/design/EFFECT_VERIFIER.md).
+            if (
+                error is None
+                and effect_pre_state is not None
+                and screen_before is not None
+                and 0 <= step_index < len(workflow.steps)
+                and workflow.steps[step_index].id == step.id
+            ):
+                # The post-save screen check: the settled page after the save,
+                # before any read-back re-navigates. Counts and flags only.
+                from openadapt_flow.runtime.post_save_screen import (
+                    intended_values,
+                    observe,
+                )
+
+                result.post_save_screen = observe(
+                    screen_before,
+                    self._post_save_view(),
+                    intended_values(workflow.steps, step_index, params),
+                )
             if server_mark is not None:
                 # The server's own answer to the save: kept as evidence at a
                 # lower check level. It comes from the same transaction, so it

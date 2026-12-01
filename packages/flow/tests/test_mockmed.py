@@ -349,7 +349,7 @@ def test_drift_typelabel_relabels_and_swaps_but_keeps_type_value(
     page.click("#save-encounter")
     page.wait_for_selector("#saved-banner")
     row = page.locator("#encounter-list .enc-item").inner_text()
-    assert row.startswith("Triage —")
+    assert row.startswith("Type: Triage |")
     assert "Assessment" not in row
 
 

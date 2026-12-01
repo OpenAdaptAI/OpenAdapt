@@ -7312,7 +7312,9 @@
        "scroll",
        "read",
        "switch_surface",
-       "second_factor"
+       "second_factor",
+       "extract",
+       "paginate_until_eof"
       ],
       "title": "ActionKind",
       "type": "string"
@@ -9395,7 +9397,9 @@
        "scroll",
        "read",
        "switch_surface",
-       "second_factor"
+       "second_factor",
+       "extract",
+       "paginate_until_eof"
       ],
       "title": "ActionKind",
       "type": "string"
@@ -19663,6 +19667,132 @@
     "type": "object"
    }
   },
+  "PostSaveScreenEvidence": {
+   "validation": {
+    "additionalProperties": false,
+    "description": "What the screen showed right after one save, the way a careful person\nchecks their own work (:mod:`openadapt_flow.runtime.post_save_screen`).\n\nCounts and booleans only: never a value, a label or page text.\n\n- ``fields_intended``: values the run typed or chose for this save.\n- ``fields_read``: how many of them the post-save screen showed in a field\n  read (bound to their label, alone on a line, or in a labelled table\n  cell), outside a banner, toast or status message.\n- ``fields_matched``: how many of those read values matched exactly, and\n  appeared newly after the save.\n- ``left_edit_mode``: no visible editable control still holds an intended\n  value (True), one does (False), or the backend can't tell (None).\n- ``error_shown``: an error appeared after the save (True), none did\n  (False), or the backend can't tell (None).\n- ``banner_only``: the values showed only in a banner or status message.\n- ``reopened``: the acting session reopened the record before reading.",
+    "properties": {
+     "fields_intended": {
+      "minimum": 0,
+      "title": "Fields Intended",
+      "type": "integer"
+     },
+     "fields_read": {
+      "minimum": 0,
+      "title": "Fields Read",
+      "type": "integer"
+     },
+     "fields_matched": {
+      "minimum": 0,
+      "title": "Fields Matched",
+      "type": "integer"
+     },
+     "left_edit_mode": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Left Edit Mode"
+     },
+     "error_shown": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Error Shown"
+     },
+     "banner_only": {
+      "default": false,
+      "title": "Banner Only",
+      "type": "boolean"
+     },
+     "reopened": {
+      "default": false,
+      "title": "Reopened",
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "fields_intended",
+     "fields_read",
+     "fields_matched"
+    ],
+    "title": "PostSaveScreenEvidence",
+    "type": "object"
+   },
+   "serialization": {
+    "additionalProperties": false,
+    "description": "What the screen showed right after one save, the way a careful person\nchecks their own work (:mod:`openadapt_flow.runtime.post_save_screen`).\n\nCounts and booleans only: never a value, a label or page text.\n\n- ``fields_intended``: values the run typed or chose for this save.\n- ``fields_read``: how many of them the post-save screen showed in a field\n  read (bound to their label, alone on a line, or in a labelled table\n  cell), outside a banner, toast or status message.\n- ``fields_matched``: how many of those read values matched exactly, and\n  appeared newly after the save.\n- ``left_edit_mode``: no visible editable control still holds an intended\n  value (True), one does (False), or the backend can't tell (None).\n- ``error_shown``: an error appeared after the save (True), none did\n  (False), or the backend can't tell (None).\n- ``banner_only``: the values showed only in a banner or status message.\n- ``reopened``: the acting session reopened the record before reading.",
+    "properties": {
+     "fields_intended": {
+      "minimum": 0,
+      "title": "Fields Intended",
+      "type": "integer"
+     },
+     "fields_read": {
+      "minimum": 0,
+      "title": "Fields Read",
+      "type": "integer"
+     },
+     "fields_matched": {
+      "minimum": 0,
+      "title": "Fields Matched",
+      "type": "integer"
+     },
+     "left_edit_mode": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Left Edit Mode"
+     },
+     "error_shown": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Error Shown"
+     },
+     "banner_only": {
+      "default": false,
+      "title": "Banner Only",
+      "type": "boolean"
+     },
+     "reopened": {
+      "default": false,
+      "title": "Reopened",
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "fields_intended",
+     "fields_read",
+     "fields_matched"
+    ],
+    "title": "PostSaveScreenEvidence",
+    "type": "object"
+   }
+  },
   "Postcondition": {
    "validation": {
     "$defs": {
@@ -20009,7 +20139,9 @@
        "scroll",
        "read",
        "switch_surface",
-       "second_factor"
+       "second_factor",
+       "extract",
+       "paginate_until_eof"
       ],
       "title": "ActionKind",
       "type": "string"
@@ -20105,7 +20237,9 @@
        "scroll",
        "read",
        "switch_surface",
-       "second_factor"
+       "second_factor",
+       "extract",
+       "paginate_until_eof"
       ],
       "title": "ActionKind",
       "type": "string"
@@ -21531,7 +21665,9 @@
        "scroll",
        "read",
        "switch_surface",
-       "second_factor"
+       "second_factor",
+       "extract",
+       "paginate_until_eof"
       ],
       "title": "ActionKind",
       "type": "string"
@@ -26718,6 +26854,68 @@
   "ReadbackLadder": {
    "validation": {
     "$defs": {
+     "PostSaveScreenEvidence": {
+      "additionalProperties": false,
+      "description": "What the screen showed right after one save, the way a careful person\nchecks their own work (:mod:`openadapt_flow.runtime.post_save_screen`).\n\nCounts and booleans only: never a value, a label or page text.\n\n- ``fields_intended``: values the run typed or chose for this save.\n- ``fields_read``: how many of them the post-save screen showed in a field\n  read (bound to their label, alone on a line, or in a labelled table\n  cell), outside a banner, toast or status message.\n- ``fields_matched``: how many of those read values matched exactly, and\n  appeared newly after the save.\n- ``left_edit_mode``: no visible editable control still holds an intended\n  value (True), one does (False), or the backend can't tell (None).\n- ``error_shown``: an error appeared after the save (True), none did\n  (False), or the backend can't tell (None).\n- ``banner_only``: the values showed only in a banner or status message.\n- ``reopened``: the acting session reopened the record before reading.",
+      "properties": {
+       "fields_intended": {
+        "minimum": 0,
+        "title": "Fields Intended",
+        "type": "integer"
+       },
+       "fields_read": {
+        "minimum": 0,
+        "title": "Fields Read",
+        "type": "integer"
+       },
+       "fields_matched": {
+        "minimum": 0,
+        "title": "Fields Matched",
+        "type": "integer"
+       },
+       "left_edit_mode": {
+        "anyOf": [
+         {
+          "type": "boolean"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "title": "Left Edit Mode"
+       },
+       "error_shown": {
+        "anyOf": [
+         {
+          "type": "boolean"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "title": "Error Shown"
+       },
+       "banner_only": {
+        "default": false,
+        "title": "Banner Only",
+        "type": "boolean"
+       },
+       "reopened": {
+        "default": false,
+        "title": "Reopened",
+        "type": "boolean"
+       }
+      },
+      "required": [
+       "fields_intended",
+       "fields_read",
+       "fields_matched"
+      ],
+      "title": "PostSaveScreenEvidence",
+      "type": "object"
+     },
      "ReadbackSave": {
       "additionalProperties": false,
       "description": "How one save was checked (:mod:`openadapt_flow.readback_ladder`).",
@@ -26751,6 +26949,17 @@
         ],
         "default": null,
         "title": "Flow Tier"
+       },
+       "screen_check": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/PostSaveScreenEvidence"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null
        }
       },
       "required": [
@@ -26816,45 +27025,7 @@
    "serialization": {
     "$defs": {
      "ReadbackSave": {
-      "additionalProperties": false,
-      "description": "How one save was checked (:mod:`openadapt_flow.readback_ladder`).",
-      "properties": {
-       "step_id": {
-        "title": "Step Id",
-        "type": "string"
-       },
-       "checked_how": {
-        "enum": [
-         "unchecked",
-         "same_screen",
-         "reopened",
-         "separate_session",
-         "system_of_record",
-         "counterparty_confirmed"
-        ],
-        "title": "Checked How",
-        "type": "string"
-       },
-       "flow_tier": {
-        "anyOf": [
-         {
-          "maximum": 4,
-          "minimum": 1,
-          "type": "integer"
-         },
-         {
-          "type": "null"
-         }
-        ],
-        "default": null,
-        "title": "Flow Tier"
-       }
-      },
-      "required": [
-       "step_id",
-       "checked_how"
-      ],
-      "title": "ReadbackSave",
+      "additionalProperties": true,
       "type": "object"
      }
     },
@@ -26913,6 +27084,70 @@
   },
   "ReadbackSave": {
    "validation": {
+    "$defs": {
+     "PostSaveScreenEvidence": {
+      "additionalProperties": false,
+      "description": "What the screen showed right after one save, the way a careful person\nchecks their own work (:mod:`openadapt_flow.runtime.post_save_screen`).\n\nCounts and booleans only: never a value, a label or page text.\n\n- ``fields_intended``: values the run typed or chose for this save.\n- ``fields_read``: how many of them the post-save screen showed in a field\n  read (bound to their label, alone on a line, or in a labelled table\n  cell), outside a banner, toast or status message.\n- ``fields_matched``: how many of those read values matched exactly, and\n  appeared newly after the save.\n- ``left_edit_mode``: no visible editable control still holds an intended\n  value (True), one does (False), or the backend can't tell (None).\n- ``error_shown``: an error appeared after the save (True), none did\n  (False), or the backend can't tell (None).\n- ``banner_only``: the values showed only in a banner or status message.\n- ``reopened``: the acting session reopened the record before reading.",
+      "properties": {
+       "fields_intended": {
+        "minimum": 0,
+        "title": "Fields Intended",
+        "type": "integer"
+       },
+       "fields_read": {
+        "minimum": 0,
+        "title": "Fields Read",
+        "type": "integer"
+       },
+       "fields_matched": {
+        "minimum": 0,
+        "title": "Fields Matched",
+        "type": "integer"
+       },
+       "left_edit_mode": {
+        "anyOf": [
+         {
+          "type": "boolean"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "title": "Left Edit Mode"
+       },
+       "error_shown": {
+        "anyOf": [
+         {
+          "type": "boolean"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "title": "Error Shown"
+       },
+       "banner_only": {
+        "default": false,
+        "title": "Banner Only",
+        "type": "boolean"
+       },
+       "reopened": {
+        "default": false,
+        "title": "Reopened",
+        "type": "boolean"
+       }
+      },
+      "required": [
+       "fields_intended",
+       "fields_read",
+       "fields_matched"
+      ],
+      "title": "PostSaveScreenEvidence",
+      "type": "object"
+     }
+    },
     "additionalProperties": false,
     "description": "How one save was checked (:mod:`openadapt_flow.readback_ladder`).",
     "properties": {
@@ -26945,6 +27180,17 @@
       ],
       "default": null,
       "title": "Flow Tier"
+     },
+     "screen_check": {
+      "anyOf": [
+       {
+        "$ref": "#/$defs/PostSaveScreenEvidence"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null
      }
     },
     "required": [
@@ -26955,45 +27201,7 @@
     "type": "object"
    },
    "serialization": {
-    "additionalProperties": false,
-    "description": "How one save was checked (:mod:`openadapt_flow.readback_ladder`).",
-    "properties": {
-     "step_id": {
-      "title": "Step Id",
-      "type": "string"
-     },
-     "checked_how": {
-      "enum": [
-       "unchecked",
-       "same_screen",
-       "reopened",
-       "separate_session",
-       "system_of_record",
-       "counterparty_confirmed"
-      ],
-      "title": "Checked How",
-      "type": "string"
-     },
-     "flow_tier": {
-      "anyOf": [
-       {
-        "maximum": 4,
-        "minimum": 1,
-        "type": "integer"
-       },
-       {
-        "type": "null"
-       }
-      ],
-      "default": null,
-      "title": "Flow Tier"
-     }
-    },
-    "required": [
-     "step_id",
-     "checked_how"
-    ],
-    "title": "ReadbackSave",
+    "additionalProperties": true,
     "type": "object"
    }
   },
@@ -28446,7 +28654,9 @@
        "scroll",
        "read",
        "switch_surface",
-       "second_factor"
+       "second_factor",
+       "extract",
+       "paginate_until_eof"
       ],
       "title": "ActionKind",
       "type": "string"
@@ -32004,6 +32214,68 @@
       "title": "PixelIdentityEvidence",
       "type": "object"
      },
+     "PostSaveScreenEvidence": {
+      "additionalProperties": false,
+      "description": "What the screen showed right after one save, the way a careful person\nchecks their own work (:mod:`openadapt_flow.runtime.post_save_screen`).\n\nCounts and booleans only: never a value, a label or page text.\n\n- ``fields_intended``: values the run typed or chose for this save.\n- ``fields_read``: how many of them the post-save screen showed in a field\n  read (bound to their label, alone on a line, or in a labelled table\n  cell), outside a banner, toast or status message.\n- ``fields_matched``: how many of those read values matched exactly, and\n  appeared newly after the save.\n- ``left_edit_mode``: no visible editable control still holds an intended\n  value (True), one does (False), or the backend can't tell (None).\n- ``error_shown``: an error appeared after the save (True), none did\n  (False), or the backend can't tell (None).\n- ``banner_only``: the values showed only in a banner or status message.\n- ``reopened``: the acting session reopened the record before reading.",
+      "properties": {
+       "fields_intended": {
+        "minimum": 0,
+        "title": "Fields Intended",
+        "type": "integer"
+       },
+       "fields_read": {
+        "minimum": 0,
+        "title": "Fields Read",
+        "type": "integer"
+       },
+       "fields_matched": {
+        "minimum": 0,
+        "title": "Fields Matched",
+        "type": "integer"
+       },
+       "left_edit_mode": {
+        "anyOf": [
+         {
+          "type": "boolean"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "title": "Left Edit Mode"
+       },
+       "error_shown": {
+        "anyOf": [
+         {
+          "type": "boolean"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "title": "Error Shown"
+       },
+       "banner_only": {
+        "default": false,
+        "title": "Banner Only",
+        "type": "boolean"
+       },
+       "reopened": {
+        "default": false,
+        "title": "Reopened",
+        "type": "boolean"
+       }
+      },
+      "required": [
+       "fields_intended",
+       "fields_read",
+       "fields_matched"
+      ],
+      "title": "PostSaveScreenEvidence",
+      "type": "object"
+     },
      "PostconditionContractEvidence": {
       "additionalProperties": false,
       "description": "PHI-free proof for one postcondition contract on one result.\n\n``result_index`` binds the proof to the exact retained result occurrence,\nincluding repeated executions of the same program step.  The two digests\nbind it to the executable workflow and exact step contract without placing\nthe step id, predicate text, typed value, or other record-bearing content in\nthe control-plane envelope.\n\nAn explicit predicate and intrinsic TYPE/SELECT_OPTION readback are\nintentionally different contract kinds.  A successful input readback can\ntherefore never be counted as proof for a CLICK predicate.",
@@ -32687,6 +32959,17 @@
         ],
         "default": null,
         "title": "Flow Tier"
+       },
+       "screen_check": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/PostSaveScreenEvidence"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null
        }
       },
       "required": [
@@ -33872,6 +34155,17 @@
         },
         "title": "Server Responses",
         "type": "array"
+       },
+       "post_save_screen": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/PostSaveScreenEvidence"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null
        },
        "effect_field_checks": {
         "items": {
@@ -36803,7 +37097,9 @@
        "scroll",
        "read",
        "switch_surface",
-       "second_factor"
+       "second_factor",
+       "extract",
+       "paginate_until_eof"
       ],
       "title": "ActionKind",
       "type": "string"
@@ -40854,7 +41150,9 @@
        "scroll",
        "read",
        "switch_surface",
-       "second_factor"
+       "second_factor",
+       "extract",
+       "paginate_until_eof"
       ],
       "title": "ActionKind",
       "type": "string"
@@ -46701,6 +46999,68 @@
       "title": "PixelIdentityEvidence",
       "type": "object"
      },
+     "PostSaveScreenEvidence": {
+      "additionalProperties": false,
+      "description": "What the screen showed right after one save, the way a careful person\nchecks their own work (:mod:`openadapt_flow.runtime.post_save_screen`).\n\nCounts and booleans only: never a value, a label or page text.\n\n- ``fields_intended``: values the run typed or chose for this save.\n- ``fields_read``: how many of them the post-save screen showed in a field\n  read (bound to their label, alone on a line, or in a labelled table\n  cell), outside a banner, toast or status message.\n- ``fields_matched``: how many of those read values matched exactly, and\n  appeared newly after the save.\n- ``left_edit_mode``: no visible editable control still holds an intended\n  value (True), one does (False), or the backend can't tell (None).\n- ``error_shown``: an error appeared after the save (True), none did\n  (False), or the backend can't tell (None).\n- ``banner_only``: the values showed only in a banner or status message.\n- ``reopened``: the acting session reopened the record before reading.",
+      "properties": {
+       "fields_intended": {
+        "minimum": 0,
+        "title": "Fields Intended",
+        "type": "integer"
+       },
+       "fields_read": {
+        "minimum": 0,
+        "title": "Fields Read",
+        "type": "integer"
+       },
+       "fields_matched": {
+        "minimum": 0,
+        "title": "Fields Matched",
+        "type": "integer"
+       },
+       "left_edit_mode": {
+        "anyOf": [
+         {
+          "type": "boolean"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "title": "Left Edit Mode"
+       },
+       "error_shown": {
+        "anyOf": [
+         {
+          "type": "boolean"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "title": "Error Shown"
+       },
+       "banner_only": {
+        "default": false,
+        "title": "Banner Only",
+        "type": "boolean"
+       },
+       "reopened": {
+        "default": false,
+        "title": "Reopened",
+        "type": "boolean"
+       }
+      },
+      "required": [
+       "fields_intended",
+       "fields_read",
+       "fields_matched"
+      ],
+      "title": "PostSaveScreenEvidence",
+      "type": "object"
+     },
      "Predicate": {
       "description": "A deterministic condition over observed state (RFC \u00a72.2 ``Predicate``).\n\nUsed two ways in Phase 1: as a ``Step.wait_until`` readiness predicate (the\nreplayer polls it, BOUNDED by ``timeout_s``, and HALTS on timeout -- never\nproceeds-anyway) and as the condition inside a ``Guard``. Model-free by\nconstruction (see ``runtime.replayer._predicate_holds``); an unknown kind\nfails safe (does not hold).",
       "properties": {
@@ -47726,6 +48086,17 @@
       },
       "title": "Server Responses",
       "type": "array"
+     },
+     "post_save_screen": {
+      "anyOf": [
+       {
+        "$ref": "#/$defs/PostSaveScreenEvidence"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null
      },
      "effect_field_checks": {
       "items": {
@@ -50409,7 +50780,9 @@
        "scroll",
        "read",
        "switch_surface",
-       "second_factor"
+       "second_factor",
+       "extract",
+       "paginate_until_eof"
       ],
       "title": "ActionKind",
       "type": "string"
@@ -55504,7 +55877,9 @@
        "scroll",
        "read",
        "switch_surface",
-       "second_factor"
+       "second_factor",
+       "extract",
+       "paginate_until_eof"
       ],
       "title": "ActionKind",
       "type": "string"

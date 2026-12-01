@@ -422,7 +422,7 @@ def build_statement(
         outcome, reason = "UNKNOWN", "unverified_write"
     from openadapt_flow.check_level import VERIFIED_WORD
 
-    scope = _evidence_scope(report, outcome)
+    scope = _evidence_scope(report, outcome, lines)
     if (
         scope is None
         and outcome == VERIFIED_WORD
@@ -430,7 +430,7 @@ def build_statement(
     ):
         # Receipts say VERIFIED only on a level 3 or 4 read (check_level).
         outcome, reason = "UNKNOWN", "below_verified_level"
-        scope = _evidence_scope(report, outcome)
+        scope = _evidence_scope(report, outcome, lines)
     bundle = report.get("bundle_content_digest")
     bundle = bundle if isinstance(bundle, str) and _SHA256.fullmatch(bundle) else None
     version = bundle or report_sha256
@@ -506,7 +506,7 @@ def build_statement(
 
 
 def _evidence_scope(
-    report: Mapping[str, Any], outcome: str
+    report: Mapping[str, Any], outcome: str, lines: Sequence[Mapping[str, Any]] = ()
 ) -> Optional[dict[str, Any]]:
     """The run's evidence-scope block, or None when it can't be stated.
 
@@ -527,11 +527,19 @@ def _evidence_scope(
     readback = readback if isinstance(readback, Mapping) else None
     if readback is None and outcome == VERIFIED_WORD:
         return None
+    # Each save's post-save screen check, keyed by its step (repeated steps,
+    # as in a loop, earn nothing: the key must be unique).
+    screen_checks: dict[str, Any] = {}
+    for save in (readback or {}).get("saves") or ():
+        if isinstance(save, Mapping) and isinstance(save.get("screen_check"), Mapping):
+            screen_checks[str(save.get("step_id"))] = save["screen_check"]
     try:
-        scope = evidence_scope_for_run(readback, outcome)
+        scope = evidence_scope_for_run(readback, outcome, screen_checks=screen_checks)
     except ValueError:
         return None
-    if predicate_evidence_scope_problem({"outcome": outcome, "evidence_scope": scope}):
+    if predicate_evidence_scope_problem(
+        {"outcome": outcome, "lines": list(lines), "evidence_scope": scope}
+    ):
         return None
     return scope
 

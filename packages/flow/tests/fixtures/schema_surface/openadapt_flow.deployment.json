@@ -538,6 +538,26 @@
       "default": null,
       "title": "Rdp Window Title"
      },
+     "canvas_selector": {
+      "default": "canvas",
+      "title": "Canvas Selector",
+      "type": "string"
+     },
+     "canvas_width": {
+      "default": 1280,
+      "title": "Canvas Width",
+      "type": "integer"
+     },
+     "canvas_height": {
+      "default": 800,
+      "title": "Canvas Height",
+      "type": "integer"
+     },
+     "canvas_letterbox": {
+      "default": true,
+      "title": "Canvas Letterbox",
+      "type": "boolean"
+     },
      "remote_frame_contract": {
       "anyOf": [
        {
@@ -940,6 +960,26 @@
       ],
       "default": null,
       "title": "Rdp Window Title"
+     },
+     "canvas_selector": {
+      "default": "canvas",
+      "title": "Canvas Selector",
+      "type": "string"
+     },
+     "canvas_width": {
+      "default": 1280,
+      "title": "Canvas Width",
+      "type": "integer"
+     },
+     "canvas_height": {
+      "default": 800,
+      "title": "Canvas Height",
+      "type": "integer"
+     },
+     "canvas_letterbox": {
+      "default": true,
+      "title": "Canvas Letterbox",
+      "type": "boolean"
      },
      "remote_frame_contract": {
       "anyOf": [
@@ -1428,6 +1468,26 @@
         ],
         "default": null,
         "title": "Rdp Window Title"
+       },
+       "canvas_selector": {
+        "default": "canvas",
+        "title": "Canvas Selector",
+        "type": "string"
+       },
+       "canvas_width": {
+        "default": 1280,
+        "title": "Canvas Width",
+        "type": "integer"
+       },
+       "canvas_height": {
+        "default": 800,
+        "title": "Canvas Height",
+        "type": "integer"
+       },
+       "canvas_letterbox": {
+        "default": true,
+        "title": "Canvas Letterbox",
+        "type": "boolean"
        },
        "remote_frame_contract": {
         "anyOf": [

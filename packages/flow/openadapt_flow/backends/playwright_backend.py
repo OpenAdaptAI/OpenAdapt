@@ -1121,6 +1121,80 @@ _FIELD_GROUP_IDENTITY_JS = r"""(hit) => {
 # the frame-local center of each candidate's visible box. The caller still
 # hit-tests every candidate through the real frame chain (occlusion, clipping
 # by the parent frame) before believing it.
+#: The post-save view of one frame (see :meth:`PlaywrightBackend.post_save_view`).
+_POST_SAVE_VIEW_JS = r"""
+() => {
+  const STATUS = /banner|toast|snack|alert|notice|notif|flash/i;
+  const ERROR = /error|invalid/i;
+  const cls = (e) => (typeof e.className === 'string' ? e.className : '');
+  const visible = (e) => {
+    const s = getComputedStyle(e);
+    if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity) === 0) return false;
+    const r = e.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const isStatus = (e) => {
+    const role = (e.getAttribute('role') || '').toLowerCase();
+    return ['alert', 'status', 'log', 'alertdialog'].includes(role)
+      || e.hasAttribute('aria-live') || STATUS.test(e.id || '') || STATUS.test(cls(e));
+  };
+  const split = (t) => (t || '').split('\n').map((x) => x.trim()).filter(Boolean);
+  const body = document.body;
+  if (!body) return null;
+  const insideStatus = (e) => {
+    for (let p = e.parentElement; p && p !== body; p = p.parentElement) if (isStatus(p)) return true;
+    return false;
+  };
+  const statusEls = [...body.querySelectorAll('*')]
+    .filter((e) => isStatus(e) && visible(e) && !insideStatus(e));
+  const statusLines = statusEls.flatMap((e) => split(e.innerText));
+  const statusSet = new Set(statusLines);
+  const lines = split(body.innerText).filter((l) => !statusSet.has(l));
+  const errorEls = [...body.querySelectorAll('*')].filter((e) => visible(e) && (
+    (e.getAttribute('role') || '').toLowerCase() === 'alert' || ERROR.test(e.id || '') || ERROR.test(cls(e))));
+  const errorTexts = errorEls.map((e) => (e.innerText || '').trim()).filter(Boolean);
+  const invalid = [...body.querySelectorAll('[aria-invalid="true"]')].filter(visible).length;
+  const editable = [];
+  for (const e of body.querySelectorAll('input, textarea, select, [contenteditable="true"], [contenteditable=""]')) {
+    if (!visible(e)) continue;
+    if (e.tagName === 'INPUT') {
+      const t = (e.getAttribute('type') || 'text').toLowerCase();
+      if (['hidden', 'password', 'checkbox', 'radio', 'submit', 'button', 'reset', 'image', 'file'].includes(t)) continue;
+      if (e.readOnly || e.disabled) continue;
+      editable.push(e.value || '');
+    } else if (e.tagName === 'TEXTAREA') {
+      if (e.readOnly || e.disabled) continue;
+      editable.push(e.value || '');
+    } else if (e.tagName === 'SELECT') {
+      if (e.disabled) continue;
+      const o = e.selectedOptions && e.selectedOptions[0];
+      editable.push(o ? (o.text || o.value || '') : '');
+    } else {
+      editable.push(e.innerText || '');
+    }
+  }
+  const pairs = [];
+  for (const table of body.querySelectorAll('table')) {
+    if (!visible(table)) continue;
+    const headRow = table.querySelector('thead tr') || table.querySelector('tr');
+    if (!headRow) continue;
+    const heads = [...headRow.children].map((c) => (c.innerText || '').trim());
+    for (const row of table.querySelectorAll('tr')) {
+      if (row === headRow) continue;
+      [...row.children].forEach((cell, i) => {
+        if (heads[i] && visible(cell)) pairs.push([heads[i], (cell.innerText || '').trim()]);
+      });
+    }
+  }
+  for (const dt of body.querySelectorAll('dt')) {
+    const dd = dt.nextElementSibling;
+    if (dd && dd.tagName === 'DD' && visible(dd)) pairs.push([(dt.innerText || '').trim(), (dd.innerText || '').trim()]);
+  }
+  return { lines, status_lines: statusLines, error_texts: errorTexts,
+           invalid_controls: invalid, editable_values: editable, pairs };
+}
+"""
+
 _VISIBLE_TEXT_CANDIDATES_JS = r"""(target) => {
     // Recorded texts come from OCR, which drops spaces and misreads
     // punctuation ("October-2026-" for "October 2026"): keep letters and
@@ -5685,6 +5759,55 @@ class PlaywrightBackend:
         """
         tracker = getattr(self, "_quiescence", None)
         return getattr(tracker, "marker", None) if tracker is not None else None
+
+    def post_save_view(self) -> Optional[dict[str, Any]]:
+        """What a person sees on the page, for the post-save screen check.
+
+        In memory only (the caller keeps counts, never this text). Frames are
+        read in order; a frame that can't be read is skipped. Returns None
+        when no frame could be read. Keys:
+
+        - ``lines``: visible text lines outside banners, toasts and status
+          messages (``role`` alert/status/log, ``aria-live``, or an id or class
+          naming a banner, toast, alert, notice, flash or snackbar);
+        - ``status_lines``: visible text lines inside those regions;
+        - ``error_texts``: text of visible error regions (``role=alert``, an
+          id or class naming an error, or a control with ``aria-invalid``);
+        - ``invalid_controls``: how many visible controls are ``aria-invalid``;
+        - ``editable_values``: current values of visible editable controls
+          (text inputs, text areas, selects, editable content);
+        - ``pairs``: ``[label, value]`` from table headers and their cells and
+          from ``dt``/``dd`` pairs.
+        """
+        try:
+            frames = [f for f in self.page.frames if not f.is_detached()]
+        except Exception:
+            return None
+        merged: dict[str, Any] = {
+            "lines": [],
+            "status_lines": [],
+            "error_texts": [],
+            "invalid_controls": 0,
+            "editable_values": [],
+            "pairs": [],
+        }
+        read_any = False
+        for frame in frames:
+            try:
+                view = frame.evaluate(_POST_SAVE_VIEW_JS)
+            except Exception:
+                continue
+            if not isinstance(view, dict):
+                continue
+            read_any = True
+            for key in ("lines", "status_lines", "error_texts", "editable_values", "pairs"):
+                value = view.get(key)
+                if isinstance(value, list):
+                    merged[key].extend(value)
+            count = view.get("invalid_controls")
+            if isinstance(count, int) and not isinstance(count, bool):
+                merged["invalid_controls"] += count
+        return merged if read_any else None
 
     def visible_text_present(self, text: str) -> Optional[bool]:
         """Is ``text`` rendered visibly in the viewport, per the DOM?

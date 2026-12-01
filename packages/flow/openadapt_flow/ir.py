@@ -5132,6 +5132,37 @@ class CheckToClickRecheck(BaseModel):
     settled_on: Optional[int] = Field(default=None, ge=1)
 
 
+class PostSaveScreenEvidence(BaseModel):
+    """What the screen showed right after one save, the way a careful person
+    checks their own work (:mod:`openadapt_flow.runtime.post_save_screen`).
+
+    Counts and booleans only: never a value, a label or page text.
+
+    - ``fields_intended``: values the run typed or chose for this save.
+    - ``fields_read``: how many of them the post-save screen showed in a field
+      read (bound to their label, alone on a line, or in a labelled table
+      cell), outside a banner, toast or status message.
+    - ``fields_matched``: how many of those read values matched exactly, and
+      appeared newly after the save.
+    - ``left_edit_mode``: no visible editable control still holds an intended
+      value (True), one does (False), or the backend can't tell (None).
+    - ``error_shown``: an error appeared after the save (True), none did
+      (False), or the backend can't tell (None).
+    - ``banner_only``: the values showed only in a banner or status message.
+    - ``reopened``: the acting session reopened the record before reading.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    fields_intended: int = Field(ge=0)
+    fields_read: int = Field(ge=0)
+    fields_matched: int = Field(ge=0)
+    left_edit_mode: Optional[bool] = None
+    error_shown: Optional[bool] = None
+    banner_only: bool = False
+    reopened: bool = False
+
+
 class StepResult(BaseModel):
     step_id: str
     intent: str
@@ -5189,6 +5220,9 @@ class StepResult(BaseModel):
     #: saw them. Evidence at check level ``same_screen``; never a check on its
     #: own. Empty (and omitted when serialized) on every other backend.
     server_responses: list[ServerResponseEvidence] = Field(default_factory=list)
+    #: The post-save screen check of a save step, when the backend can read
+    #: the page; None (and omitted when serialized) otherwise.
+    post_save_screen: Optional[PostSaveScreenEvidence] = None
     #: Field-by-field read-back comparisons; omitted from the report when empty.
     effect_field_checks: list[EffectFieldCheck] = Field(default_factory=list)
     #: Machine-readable terminal category. ``report.halt`` remains useful
@@ -5316,6 +5350,8 @@ class StepResult(BaseModel):
             data.pop("effect_field_checks", None)
         if isinstance(data, dict) and not self.server_responses:
             data.pop("server_responses", None)
+        if isinstance(data, dict) and self.post_save_screen is None:
+            data.pop("post_save_screen", None)
         if isinstance(data, dict) and not self.check_to_click:
             data.pop("check_to_click", None)
         if isinstance(data, dict) and self.scroll_target_ready_before is None:
@@ -6145,6 +6181,17 @@ class ReadbackSave(BaseModel):
     #: The weakest Flow tier among the save's confirmed checks; None when any
     #: of its checks did not confirm.
     flow_tier: Optional[int] = Field(default=None, ge=1, le=4)
+    #: The save's post-save screen check, when one ran; omitted otherwise.
+    screen_check: Optional[PostSaveScreenEvidence] = None
+
+    @model_serializer(mode="wrap")
+    def _serialize_compatible(self, handler: Any) -> dict[str, Any]:
+        """Keep reports without a screen check byte-identical."""
+
+        data: dict[str, Any] = handler(self)
+        if isinstance(data, dict) and self.screen_check is None:
+            data.pop("screen_check", None)
+        return data
 
 
 class ReadbackLadder(BaseModel):

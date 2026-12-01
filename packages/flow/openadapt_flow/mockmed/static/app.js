@@ -314,8 +314,11 @@ function renderPatient(id) {
   var encs = state.encounters[p.id] || [];
   var encHtml;
   if (encs.length) {
+    // Each saved encounter shows its fields with their labels, the way a
+    // record view in a real EMR does, so a person checking the save reads
+    // each value under its label (not only in the "saved" banner).
     encHtml = '<ul id="encounter-list">' + encs.map(function (e) {
-      return '<li class="enc-item">' + esc(e.type) + ' — ' +
+      return '<li class="enc-item">Type: ' + esc(e.type) + ' | Note: ' +
         esc(e.note.slice(0, 60)) + '</li>';
     }).join('') + '</ul>';
   } else {
