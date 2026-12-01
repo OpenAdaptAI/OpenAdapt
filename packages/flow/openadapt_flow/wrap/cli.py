@@ -744,20 +744,19 @@ def _exit_status(result: Mapping[str, Any]) -> int:
     run, the program's receipt and record check on a later run. A program
     is admitted only after its canary (a test save in this call) ended
     VERIFIED, so ``admitted`` is a success even when ``verified`` is false.
-    That is a retry that only admitted the kept draft: the earlier
-    attempt's run 1 made the save with these inputs, and this call made
-    none. Say so, so nobody saves the same values twice. Everything else
-    is 1.
+    That is a retry that only admitted the kept draft (the earlier
+    attempt's run 1 made the save with these inputs), or a program that was
+    already admitted; either way this call made no save of its own. Say so,
+    so nobody saves the same values twice. Everything else is 1.
     """
 
     if result.get("verified") is True:
         return 0
     if result.get("status") == "admitted":
         print(
-            "openadapt wrap: the program is admitted (its test save verified). "
-            "This attempt saved nothing with your inputs: the earlier "
-            "attempt's first run made that save. Check the app before you "
-            "save these values again",
+            "openadapt wrap: the program is admitted. This attempt saved "
+            "nothing with your inputs; an earlier run may have saved them, "
+            "so check the app before you save these values again",
             file=sys.stderr,
         )
         return 0

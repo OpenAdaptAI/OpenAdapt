@@ -65,14 +65,19 @@ the demo list). `verifier` is the read that checks the save independently.
 
 `canary_params` are the values of the test save (the canary) that runs
 before the program is admitted. The canary is a real save, so choose values
-that are safe to write to the app. Each attempt adds a short random suffix to
-one text input, for example `canary note 1 oa3f9c2e`. Without the suffix, a
-second wrap of the same task, or a retry, would find the earlier canary's
-record too, and the check, which wants exactly one matching record, would
-stop the canary. The suffix goes on the longest plain-text input. It never
-goes on a sign-in input, or on an input the checks read as a code, a typed
-value such as a date, an email address or a URL. To save the values exactly
-as written, add `"unique_canaries": false`; then clean up the earlier
+that are safe to write to the app.
+
+The checks want exactly one record that matches the canary's values. If the
+app already has one, from an earlier wrap of the same task or an earlier
+attempt, `wrap` adds a short random suffix to one text input of that canary,
+for example `canary note 1 oa3f9c2e`. Otherwise the values are saved as
+written. The suffix goes on the longest input that the checks compare as plain
+text and whose value has a letter. It never goes on a sign-in input, an email
+address, a URL, or an input the checks declare as a code (`map`) or a typed
+value (`kind`). A field that accepts only certain text, such as a list of
+options stored as their labels or a date written in words, can still get it,
+and then the canary fails without saving anything wrong. To keep the values
+exactly as written, add `"unique_canaries": false` and remove the earlier
 canary's record before you wrap the task again.
 
 ## 4. Wrap the task

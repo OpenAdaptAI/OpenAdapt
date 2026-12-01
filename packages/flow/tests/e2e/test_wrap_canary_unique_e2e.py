@@ -6,8 +6,9 @@ canary and admission by a registered admitter key. The app is never reset
 between wraps, as on a staging server, and it does not dedupe saves (see
 ``_task_file``).
 
-- By default each canary's note gets a short suffix, so the second wrap's
-  canary is the only record that matches it and both wraps admit.
+- By default a canary whose values an earlier record already has gets a
+  short suffix on its note, so the second wrap's canary is the only record
+  that matches it and both wraps admit. The first canary is saved as written.
 - With ``"unique_canaries": false`` the second canary finds the first one's
   record too and halts: the record check still wants exactly one.
 - Retrying that draft through the CLI only admits it (no new save with the
@@ -173,9 +174,12 @@ def test_two_wraps_of_one_task_both_admit_without_a_reset(
         result = _wrap(tmp_path, task_file, admitter, signer, note, f"wrap-{n}")
         assert result["status"] == "admitted" and result["verified"] is True, result
     canaries = [note for note in _notes(clinic) if note.startswith(CANARY)]
-    # Two canary records, each with its own suffix, never the bare value.
-    assert len(canaries) == 2 and len(set(canaries)) == 2, canaries
-    assert all(note.startswith(CANARY + " oa") for note in canaries), canaries
+    # The first canary saved the value as written; the second found that
+    # record already there, so its value got a suffix.
+    assert len(canaries) == 2 and canaries[0] == CANARY, canaries
+    assert (
+        canaries[1].startswith(CANARY + " oa") and len(canaries[1]) == len(CANARY) + 9
+    )
 
 
 def test_same_values_still_halt_and_a_cli_retry_admits_with_exit_zero(

@@ -22,7 +22,14 @@ import pytest
 import yaml
 
 from openadapt_flow import at_rest, crypto, sealed_set
-from openadapt_flow.compile_agent.pipeline import _canary_stamp_param
+from openadapt_flow.compile_agent.pipeline import (
+    CONFIRMED_FILE,
+    RUN1_VALUES_FILE,
+    FirstRunCompiler,
+    _canary_stamp_param,
+    _canary_would_collide,
+    _write_run1_values,
+)
 from openadapt_flow.integrations.agents.recording import TaskSetupError, load_task
 from openadapt_flow.wrap.cli import _exit_status
 
@@ -226,6 +233,160 @@ def test_no_confirmed_checks_means_no_suffix(tmp_path: Path) -> None:
     )
 
 
+# -- 1. a suffix only when an earlier record could match ------------------------------
+
+
+def test_a_suffix_is_needed_only_when_a_record_already_matches(tmp_path: Path) -> None:
+    path = _confirmed(
+        tmp_path,
+        {
+            "list": {"literal": "demo"},
+            "note": {"param": "note"},
+            "state": {"param": "state", "map": {"Ohio": "OH"}},
+        },
+    )
+    row = {"note": "Canary  note", "state": "Ohio"}
+    # Nothing there yet (a first wrap): the values are saved as written.
+    assert not _canary_would_collide(path, [], row)
+    assert not _canary_would_collide(
+        path, [{"list": "demo", "note": "Follow-up"}, {"list": "other"}], row
+    )
+    # An earlier canary's record (case and spacing aside) would match too.
+    assert _canary_would_collide(path, [{"list": "demo", "note": "canary note"}], row)
+    # Another list's record never matches the claim's literal.
+    assert not _canary_would_collide(path, [{"list": "x", "note": "Canary note"}], row)
+
+
+def test_what_it_cannot_judge_counts_as_a_possible_match(tmp_path: Path) -> None:
+    path = _confirmed(tmp_path, {"note": {"param": "note"}})
+    assert _canary_would_collide(path, None, {"note": "a"})  # no read
+    assert _canary_would_collide(tmp_path / "missing.yaml", [], {"note": "a"})
+    routed = tmp_path / "routed.yaml"
+    routed.write_text(
+        yaml.safe_dump(
+            {
+                "effects": [
+                    {
+                        "kind": "record_written",
+                        "expected_count": 1,
+                        "probe": "surface=a|x",
+                        "match": {"note": {"param": "note"}},
+                    }
+                ]
+            }
+        )
+    )
+    assert _canary_would_collide(routed, [], {"note": "a"})
+
+
+class _Jit:
+    def __init__(self) -> None:
+        self.saved: list[dict] = []
+
+    def canary_params(self, params, *, principal_id):  # noqa: ANN001
+        self.saved.append(dict(params))
+
+    def admit_with_key(self, admitter):  # noqa: ANN001
+        return {"outcome": "admitted", "manifest": {"digest": "d"}}
+
+
+class _Result:
+    status = "VERIFIED"
+    model_calls = 0
+    halt_reason = None
+    detail = None
+
+
+def _compiler(tmp_path: Path, records: list[dict]) -> tuple[FirstRunCompiler, _Jit]:
+    """An admit() with its collaborators stubbed: the canary saves nothing."""
+
+    compiler = object.__new__(FirstRunCompiler)
+    jit = _Jit()
+    out = tmp_path / "task-key" / "compiled"
+    out.mkdir(parents=True)
+    _confirmed(out, {"list": {"literal": "demo"}, "note": {"param": "note"}})
+    (out / "verify.yaml").rename(out / CONFIRMED_FILE)
+    _write_run1_values(out / RUN1_VALUES_FILE, {"note": "run 1's note"})
+
+    class Task:
+        key = "task-key"
+        params = {"note": "str", "password": "str"}
+
+        @staticmethod
+        def validate(row):  # noqa: ANN001
+            return {k: str(v) for k, v in row.items()}
+
+    class Observer:
+        system_of_record = records
+
+    def governed(kind, values, run):  # noqa: ANN001
+        run()
+        return _Result(), {"receipt": {"outcome": "verified"}}, None
+
+    compiler.__dict__.update(
+        cache_dir=tmp_path,
+        task=Task,
+        observer=Observer,
+        expect={"list": "demo"},
+        _jit=lambda: jit,
+        _confirmed_config=lambda: None,
+        _public_params=lambda: ["note"],
+        _governed=governed,
+        _result=lambda status, detail, **kw: {"status": status, **kw},
+    )
+    return compiler, jit
+
+
+def test_admit_suffixes_a_public_input_when_an_earlier_canary_matches(
+    tmp_path: Path,
+) -> None:
+    compiler, jit = _compiler(tmp_path, [{"list": "demo", "note": "canary"}])
+    row = {"note": "canary", "password": "a long sign-in value"}
+    out = compiler.admit(admitter=object(), canary_params=[row], unique_canaries=True)
+    assert out["status"] == "admitted"
+    [saved] = jit.saved
+    assert saved["note"].startswith("canary oa") and len(saved["note"]) == 15
+    assert saved["password"] == row["password"]  # a secret never changes
+    [canary] = out["admission"]["canaries"]
+    assert canary["stamp"] == {"param": "note", "suffix": saved["note"][-8:]}
+
+
+def test_admit_saves_the_values_as_written_with_no_earlier_match(
+    tmp_path: Path,
+) -> None:
+    compiler, jit = _compiler(tmp_path, [{"list": "demo", "note": "other"}])
+    out = compiler.admit(
+        admitter=object(), canary_params=[{"note": "canary"}], unique_canaries=True
+    )
+    assert jit.saved == [{"note": "canary"}]
+    assert "stamp" not in out["admission"]["canaries"][0]
+
+
+def test_admit_keeps_the_values_when_the_option_is_off(tmp_path: Path) -> None:
+    compiler, jit = _compiler(tmp_path, [{"list": "demo", "note": "canary"}])
+    compiler.admit(admitter=object(), canary_params=[{"note": "canary"}])
+    assert jit.saved == [{"note": "canary"}]
+
+
+def test_the_terminal_canary_line_names_the_suffix(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from openadapt_flow.compile_agent.cli import _terminal_review
+
+    review = _terminal_review(lambda prompt: "ok")
+    shown = {
+        "canaries": [
+            {
+                "status": "VERIFIED",
+                "receipt_outcome": "VERIFIED",
+                "stamp": {"param": "note", "suffix": "oa1b2c3d"},
+            }
+        ]
+    }
+    assert review("admit", shown)
+    assert "note ends in oa1b2c3d" in capsys.readouterr().out
+
+
 # -- 1. the task file turns it on by default -------------------------------------
 
 
@@ -284,8 +445,8 @@ def test_admitted_exits_zero_and_says_nothing_was_saved_with_the_inputs(
     assert _exit_status({"status": "admitted", "verified": False}) == 0
     err = capsys.readouterr().err
     assert "admitted" in err and "saved nothing with your inputs" in err
-    # The earlier attempt's run 1 made the save: never suggest saving again.
-    assert "earlier attempt" in err and "Check the app" in err
+    # An earlier run made the save: never suggest saving again.
+    assert "check the app before you save" in err
     assert "wrap run" not in err
 
 

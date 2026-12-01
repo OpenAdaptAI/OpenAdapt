@@ -1197,12 +1197,13 @@ class FirstRunCompiler:
         Each canary also gets a verify-run receipt against the confirmed
         checks; a canary passes only when both end VERIFIED.
 
-        ``unique_canaries`` appends a short random suffix to one text input
-        of each canary (see :func:`_canary_stamp_param`), so the same canary
-        values saved by an earlier attempt or an earlier wrap of this task
-        can't make the record check find two matching records. The check
-        still wants exactly one. The values given are checked against run 1's
-        before the suffix is added.
+        ``unique_canaries``: when a record already in the system of record
+        matches what a canary would save (an earlier attempt's or an earlier
+        wrap's canary), a short random suffix goes on one text input of that
+        canary (see :func:`_canary_stamp_param`), so the record check doesn't
+        find two matching records. The check still wants exactly one. With
+        no such record the values are saved as given. The values given are
+        checked against run 1's before any suffix is added.
         """
 
         jit = self._jit()
@@ -1258,7 +1259,11 @@ class FirstRunCompiler:
                 else rows[min(i, len(rows) - 1)]
             )
             stamp: Optional[dict[str, str]] = None
-            if unique_canaries:
+            if unique_canaries and _canary_would_collide(
+                self.out_dir / CONFIRMED_FILE,
+                self.observer.system_of_record,
+                params,
+            ):
                 name = _canary_stamp_param(
                     self.out_dir / CONFIRMED_FILE, self._public_params(), params
                 )
@@ -1541,6 +1546,67 @@ def _duplicate_canary_rows(
     return None
 
 
+def _canary_would_collide(
+    confirmed: Path,
+    records: Optional[Sequence[Mapping[str, Any]]],
+    row: Mapping[str, Any],
+) -> bool:
+    """Whether a record already there could match what this canary saves.
+
+    Compares each new-record claim's match with every record: a literal with
+    the record's field, an input with the canary's value, ignoring case and
+    repeated spaces. Anything it can't judge counts as a possible match
+    (no read, a claim routed to another read, an input the checks read as a
+    code or a typed value), so the canary then gets its suffix.
+    """
+
+    import yaml
+
+    if records is None:
+        return True
+    try:
+        doc = yaml.safe_load(confirmed.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError):
+        return True
+    claims = [
+        effect
+        for effect in doc.get("effects") or []
+        if isinstance(effect, dict) and _claims_new_record(effect, count_new_only=False)
+    ]
+    if not claims:
+        return True
+
+    def text(value: Any) -> str:
+        return " ".join(str(value).split()).casefold()
+
+    def same(stored: Any, wanted: Any) -> bool:
+        if isinstance(wanted, dict):
+            if isinstance(wanted.get("param"), str):
+                keys = {k for k, v in wanted.items() if v is not None}
+                value = row.get(wanted["param"])
+                if not keys <= _STAMPABLE_BINDING_KEYS or value is None:
+                    return True
+                wanted = value
+            elif "literal" in wanted:
+                wanted = wanted["literal"]
+            else:
+                return True
+        if stored is None or wanted is None:
+            return stored is None and wanted is None
+        return text(stored) == text(wanted)
+
+    for claim in claims:
+        if str(claim.get("probe") or "").startswith(_SURFACE_ROUTE):
+            return True
+        match = claim.get("match") or {}
+        if not isinstance(match, dict) or not match:
+            return True
+        for record in records:
+            if all(same(record.get(field), want) for field, want in match.items()):
+                return True
+    return False
+
+
 #: Binding keys a stamped input may carry. ``map`` (a select's codes),
 #: ``kind`` (a typed value such as a date) and ``null`` mean the app or the
 #: check would not take arbitrary text, so such an input is never stamped.
@@ -1665,9 +1731,9 @@ def compile_first_run(
         canary_params: The values each canary saves, one mapping per canary
             (the last is reused). A canary is a real save on the record the
             task names, so choose values that are safe there. Required.
-        unique_canaries: Append a short random suffix to one text input of
-            each canary, so values saved by an earlier attempt don't collide
-            (see :meth:`FirstRunCompiler.admit`).
+        unique_canaries: When a record already matches a canary's values
+            (an earlier attempt's canary), add a short random suffix to one
+            text input of that canary (see :meth:`FirstRunCompiler.admit`).
         model_key: The customer's own model key, for a model-driven agent.
         reset: Called before every run to reset a test app. Tests only.
         before_capture: Trusted Python preparation/preflight on the exact

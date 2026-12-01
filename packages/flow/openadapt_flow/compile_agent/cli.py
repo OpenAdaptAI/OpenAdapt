@@ -327,8 +327,16 @@ def _terminal_review(
             prompt = "Type ok to confirm you reviewed every step: "
         else:
             for canary in shown["canaries"]:
+                stamp = canary.get("stamp") or {}
+                # The suffix tells the person which record the canary saved.
+                suffix = (
+                    f" ({stamp['param']} ends in {stamp['suffix']})"
+                    if stamp.get("param") and stamp.get("suffix")
+                    else ""
+                )
                 print(
-                    f"Canary: {canary['status']}, receipt {canary['receipt_outcome']}"
+                    f"Canary: {canary['status']}, receipt "
+                    f"{canary['receipt_outcome']}{suffix}"
                 )
             prompt = "Type ok to admit this program: "
         return ask(prompt).strip().lower() == "ok"
