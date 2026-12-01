@@ -231,7 +231,11 @@ class V3EpisodeState:
     typed_keys_since_commit: set[str] = field(default_factory=set)
     identity_seen: bool = False
     # Keys typed since the last non-commit click: the form a commit saves.
-    form_keys: set[str] = field(default_factory=set)
+    # The current screen's controls: selector -> (field key, container). The
+    # container (frame or form, when the read-back provider reports one) tells
+    # which fields a save button submits.
+    screen_map: dict[str, tuple[str, str]] = field(default_factory=dict)
+    draft_containers: dict[str, str] = field(default_factory=dict)
     writes_restored: bool = False
     screen_on_record: bool = False
     duplicate_warned: set[int] = field(default_factory=set)
@@ -579,19 +583,20 @@ class TransducerV3Hooks:
     def note_commit(self, state: EpisodeState, action: Any) -> None:
         """Count a routed commit as a workspace write or a GUI/remote commit."""
         ep = self.ep(state)
+        form = self._form_of(ep, action)
         for key, value in ep.drafts.items():
             ep.writes.append(
                 SavedWrite(
                     key,
                     value,
                     state.next_commit_index,
-                    in_form=key in ep.form_keys,
+                    in_form=key in form,
                     on_record=ep.screen_on_record,
                 )
             )
         ep.drafts.clear()
+        ep.draft_containers.clear()
         ep.typed_keys_since_commit.clear()
-        ep.form_keys.clear()
         raw = _raw(action) or {}
         remote = (
             raw.get("wire_mutation") is True
@@ -648,8 +653,6 @@ class TransducerV3Hooks:
         if kind in _EDIT_ACTION_TYPES or raw.get("fs_write") is True:
             ep.mutated = True
         self._note_drafts(ep, observation, action)
-        if kind == "click" and not self.owner._is_commit_boundary(action):
-            ep.form_keys.clear()  # a navigation click leaves the form
         if ep.obligations and kind in ("fill", "type", "input", "set_value"):
             text = _get(action, "text") or raw.get("value") or raw.get("text") or ""
             mark_drafted_from_action(ep.obligations, str(text))
@@ -984,21 +987,6 @@ class TransducerV3Hooks:
         )
 
     # -- field-bound read-back ---------------------------------------------
-    @staticmethod
-    def _field_keys(observation: Any) -> dict[str, str]:
-        """selector -> field key (tag and visible label) for the screen's controls."""
-        raw_obs = _get(observation, "raw_observation")
-        dom = raw_obs.get("dom_elements") if isinstance(raw_obs, Mapping) else None
-        keys: dict[str, str] = {}
-        for el in dom or []:
-            if not isinstance(el, Mapping):
-                continue
-            selector = str(el.get("selector") or "")
-            label = _norm_text(el.get("text") or el.get("name") or "")
-            if selector and label:
-                keys[selector] = f"{str(el.get('tag') or '').lower()}|{label}"
-        return keys
-
     def _note_drafts(self, ep: V3EpisodeState, observation: Any, action: Any) -> None:
         """Remember which field each typed or selected value went into."""
         kind = _type(action)
@@ -1030,14 +1018,62 @@ class TransducerV3Hooks:
                     pairs.append((write.get("selector"), write.get("value")))
         if not pairs:
             return
-        keys = self._field_keys(observation)
+        smap = self._screen_map(observation)
         for target, value in pairs:
-            key = keys.get(str(target or ""))
-            if key is None or value is None:
+            hit = smap.get(str(target or ""))
+            if hit is None or value is None:
                 continue
+            key, container = hit
             ep.drafts[key] = str(value)
+            ep.draft_containers[key] = container
             ep.typed_keys_since_commit.add(key)
-            ep.form_keys.add(key)
+
+    @staticmethod
+    def _screen_map(observation: Any) -> dict[str, tuple[str, str]]:
+        """selector -> (field key, container) for the screen's controls."""
+        raw_obs = _get(observation, "raw_observation")
+        dom = raw_obs.get("dom_elements") if isinstance(raw_obs, Mapping) else None
+        out: dict[str, tuple[str, str]] = {}
+        for el in dom or []:
+            if not isinstance(el, Mapping):
+                continue
+            selector = str(el.get("selector") or "")
+            label = _norm_text(el.get("text") or el.get("name") or "")
+            if selector and label:
+                container = str(
+                    el.get("container") or el.get("form") or el.get("frame") or ""
+                )
+                out[selector] = (
+                    f"{str(el.get('tag') or '').lower()}|{label}",
+                    container,
+                )
+        return out
+
+    def _form_of(self, ep: V3EpisodeState, action: Any) -> set[str]:
+        """Draft fields that a save submits: still on screen when the save is
+        clicked and, when the provider reports containers, in the save
+        control's container. A search box in another frame or form is not part
+        of the save; a click inside the form (a date picker, the next field)
+        does not take a field out of it."""
+        raw = _raw(action) or {}
+        target = str(
+            _get(action, "target_name")
+            or raw.get("target_name")
+            or raw.get("selector")
+            or (raw.get("parsed_json") or {}).get("target_name")
+            or ""
+        )
+        target_container = ep.screen_map.get(target, ("", ""))[1]
+        on_screen = {key: cont for key, cont in ep.screen_map.values()}
+        form: set[str] = set()
+        for key in ep.drafts:
+            if key not in on_screen:
+                continue
+            cont = ep.draft_containers.get(key, "") or on_screen[key]
+            if target_container and cont and cont != target_container:
+                continue
+            form.add(key)
+        return form
 
     # -- crash resume -------------------------------------------------------
     def field_writes_for(
@@ -1124,11 +1160,12 @@ class TransducerV3Hooks:
                     fast_forward_obs=observation,
                 )
 
-    def _current_form(self, ep: V3EpisodeState) -> dict[str, str]:
+    def _current_form(self, ep: V3EpisodeState, action: Any) -> dict[str, str]:
+        form = self._form_of(ep, action)
         return {
             k: _norm_text(v)
             for k, v in ep.drafts.items()
-            if k in ep.form_keys and str(v).strip()
+            if k in form and str(v).strip()
         }
 
     def _times_task_names(
@@ -1141,16 +1178,20 @@ class TransducerV3Hooks:
             return 1
         return max(1, _norm_text(self._instruction(state, task)).count(longest))
 
-    def repeat_allowed(self, state: EpisodeState, task: Any) -> bool:
+    def repeat_allowed(
+        self, state: EpisodeState, task: Any, action: Any = None
+    ) -> bool:
         """The form about to be saved repeats earlier content the task asks for again."""
         ep = self.ep(state)
-        current = self._current_form(ep)
+        current = self._current_form(ep, action)
         if not current:
             return False
         same = sum(1 for v in self._form_groups(ep).values() if v == current)
         return 0 < same < self._times_task_names(state, task, current)
 
-    def duplicate_of(self, state: EpisodeState, task: Any = None) -> int | None:
+    def duplicate_of(
+        self, state: EpisodeState, task: Any = None, action: Any = None
+    ) -> int | None:
         """The earlier commit, on the same pinned record, whose form saved exactly
         the values about to be saved, beyond what the task asks for.
 
@@ -1166,7 +1207,7 @@ class TransducerV3Hooks:
             return None
         if not ep.screen_on_record:
             return None
-        current = self._current_form(ep)
+        current = self._current_form(ep, action)
         if not current:
             return None
         same = [
@@ -1202,6 +1243,7 @@ class TransducerV3Hooks:
         agent has not typed into that field since the save.
         """
         ep = self.ep(state)
+        ep.screen_map = self._screen_map(observation)
         self._restore_writes(state, ep)
         pins = [_norm_text(v) for v in self.owner.pinned.values() if str(v).strip()]
         if not pins:

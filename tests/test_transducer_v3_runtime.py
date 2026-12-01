@@ -538,3 +538,64 @@ def test_task_that_names_two_identical_entries_verifies(tmp_path):
                    for iv in state.intervention_log)  # fmt: skip
     assert wrapped.last_receipt is not None
     assert wrapped.last_receipt.outcome == ReceiptOutcome.VERIFIED
+
+
+_FB_CLICK_IN_FORM = {
+    "type": "click",
+    "target_name": "[f.s]",
+}  # e.g. opens a date picker
+
+
+def test_click_inside_the_form_keeps_fields_in_the_save_after_a_restart(tmp_path):
+    # fill, a non-save click on a form field, save; crash; the fresh session does the same
+    first, _ = _crash_wrap(tmp_path, _FB_FILL, _FB_CLICK_IN_FORM, _FB_SAVE)
+    filled = _fb_dom("CPT 29881; units 1", "2026-12-16")
+    for dom in (_fb_dom(), filled, filled):
+        first.act(_fb_obs(dom, _HEADER), _FB_TASK)
+    state = first.get_state("default-run", "default-task")
+    assert {w.value for w in first._v3.ep(state).writes if w.in_form} == {
+        "CPT 29881; units 1",
+        "2026-12-16",
+    }
+    again, _ = _crash_wrap(
+        tmp_path, _FB_FILL, _FB_CLICK_IN_FORM, _FB_SAVE, _FB_SAVE, _FB_SAVE
+    )
+    for dom in (_fb_dom(), filled, filled):
+        out = again.act(_fb_obs(dom, _HEADER), _FB_TASK)
+    state = again.get_state("default-run", "default-task")
+    assert any("DUPLICATE_SAVE" in str(iv) for iv in state.intervention_log)
+    assert not (isinstance(out, dict) and out.get("is_commit"))
+
+
+def test_type_a_click_b_type_b_keeps_both_fields(tmp_path):
+    type_a = {"type": "type", "target_name": "[f.c]", "text": "CPT 29881; units 1"}
+    type_b = {"type": "type", "target_name": "[f.s]", "text": "2026-12-16"}
+    wrapped, _ = _crash_wrap(tmp_path, type_a, _FB_CLICK_IN_FORM, type_b, _FB_SAVE)
+    for dom in (
+        _fb_dom(),
+        _fb_dom("CPT 29881; units 1"),
+        _fb_dom("CPT 29881; units 1"),
+        _fb_dom("CPT 29881; units 1", "2026-12-16"),
+    ):
+        wrapped.act(_fb_obs(dom, _HEADER), _FB_TASK)
+    state = wrapped.get_state("default-run", "default-task")
+    assert {w.value for w in wrapped._v3.ep(state).writes if w.in_form} == {
+        "CPT 29881; units 1",
+        "2026-12-16",
+    }
+
+
+def test_search_box_in_another_container_is_not_part_of_the_save(tmp_path):
+    search = {"type": "type", "target_name": "[m.q]", "text": "Quill"}
+    wrapped, _ = _crash_wrap(tmp_path, search, _FB_FILL, _FB_SAVE)
+
+    def dom(c="", s=""):
+        rows = [dict(e, container="form") for e in _fb_dom(c, s)]
+        return rows + [{"selector": "[m.q]", "tag": "input", "text": "Search",
+                        "value": "Quill", "container": "main"}]  # fmt: skip
+
+    for d in (dom(), dom(), dom("CPT 29881; units 1", "2026-12-16")):
+        wrapped.act(_fb_obs(d, _HEADER), _FB_TASK)
+    state = wrapped.get_state("default-run", "default-task")
+    in_form = {w.value for w in wrapped._v3.ep(state).writes if w.in_form}
+    assert in_form == {"CPT 29881; units 1", "2026-12-16"}
