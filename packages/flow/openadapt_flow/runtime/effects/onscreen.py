@@ -821,8 +821,13 @@ class OnScreenReadbackVerifier(VerifierAdapterBase):
         *,
         value_kind: str = "text",
         date_order: Optional[str] = None,
+        label: Optional[str] = None,
     ) -> EffectVerdict:
         """Read the element at ``region``'s center from the page structure.
+
+        With ``label``, only the value bound to that label in the element's
+        text is compared (``Note: <value>``); without it, the whole text must
+        equal the value.
 
         ``displayed_text_at`` reads the DOM in the browser and the
         accessibility tree on macOS (AX) and Linux (AT-SPI). A pixel-only
@@ -854,7 +859,8 @@ class OnScreenReadbackVerifier(VerifierAdapterBase):
             )
         observed = _normalize(text)
         # Equality, not containment: a container element would contain the
-        # value next to other fields and confirm by accident.
+        # value next to other fields and confirm by accident. A labelled field
+        # compares only the value bound to its label.
         comparison = compare_value(
             observed,
             expected,
@@ -862,10 +868,12 @@ class OnScreenReadbackVerifier(VerifierAdapterBase):
             source="structure",
             date_order=date_order,
             exact=True,
+            label=label,
         )
         matched = comparison == "match"
         contained = (
-            not matched
+            label is None
+            and not matched
             and compare_value(
                 observed,
                 expected,
@@ -924,13 +932,22 @@ class OnScreenReadbackVerifier(VerifierAdapterBase):
                 )
             kind = getattr(field, "value_kind", "text")
             order = getattr(field, "date_order", None)
+            label = getattr(field, "label", None)
             if getattr(field, "source", "ocr") == "structure":
                 one = self._read_structure(
-                    want, tuple(field.region), value_kind=kind, date_order=order
+                    want,
+                    tuple(field.region),
+                    value_kind=kind,
+                    date_order=order,
+                    label=label,
                 )
             else:
                 one = self.read_back(
-                    want, region=tuple(field.region), value_kind=kind, date_order=order
+                    want,
+                    region=tuple(field.region),
+                    value_kind=kind,
+                    date_order=order,
+                    label=label,
                 )
             expected_all.append(f"{field.name}={want}")
             observed.append(f"{field.name}={one.observed_value or ''}")

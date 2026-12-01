@@ -48,12 +48,20 @@ changes the run's exit code and calls no model.
   server-side async and outbound effects, and, because a run report has no
   per-read time yet, `read_back_time`. `VERIFIED` means the read-back showed
   the value when it ran, not that it persisted.
-- The runtime's `report.json` does not yet record, per save, whether the form
-  left edit mode and whether an error was shown. So a run whose saves were
-  checked only on the acting screen earns no basis: its receipt says
-  `RECORDED`, with outcome `UNKNOWN` (`below_verified_level`). A regulated
-  profile (`separate_session` or stronger) also gets `UNKNOWN` for a run
-  checked below its floor.
+- In a browser, the runtime records a post-save screen check for each save
+  in `report.json` (`readback.saves[].screen_check`, counts and flags only):
+  how many typed values were read under their label and matched, whether
+  the form left edit mode, and whether an error appeared. A run checked on
+  the acting screen earns `post_save_screen` only when every save's check is
+  complete. Without that, and on a backend that can't read the page
+  (desktop, Citrix, RDP), its receipt says `RECORDED`, with outcome `UNKNOWN`
+  (`below_verified_level`). A regulated profile (`separate_session` or
+  stronger) refuses to run a program whose saves can only be checked on the
+  screen.
+- A screen check sees what a person would see. A page that shows a save the
+  server did not keep (an optimistic screen, a field the server dropped)
+  passes it, as it would fool a person. Reopening the record, a separate
+  session or a system-of-record read catches that.
 - Older receipts may say `SHOWN` for a re-read of the acting screen. They
   still verify, and `openadapt receipt verify` labels the word as the older
   format. Receipts written before the evidence scope existed, and a

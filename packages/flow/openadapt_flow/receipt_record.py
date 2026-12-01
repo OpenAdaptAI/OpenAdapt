@@ -146,7 +146,7 @@ def _line(
         not_checked.append("approved_unverified")
     if not declared and not ledger_effects:
         not_checked.append("effect_not_declared")
-    if not result.get("effect_field_checks"):
+    if not result.get("effect_field_checks") and not _screen_read_every_field(result):
         not_checked.append("field_values")
     if result.get("postconditions_ok") is None:
         not_checked.append("postconditions")
@@ -503,6 +503,18 @@ def build_statement(
     if approval is not None:
         statement["predicate"]["approval"] = approval
     return statement, openings
+
+
+def _screen_read_every_field(result: Mapping[str, Any]) -> bool:
+    """Whether the save's post-save screen check read every intended value
+    field by field and found it, with the form closed and no error."""
+
+    try:
+        from openadapt_types.check_level import ScreenCheck
+    except ImportError:  # pragma: no cover - openadapt-types before 0.25
+        return False
+    check = ScreenCheck.from_mapping(result.get("post_save_screen"))
+    return check is not None and check.complete
 
 
 def _evidence_scope(

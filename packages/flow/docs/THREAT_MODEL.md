@@ -79,8 +79,10 @@ screen postcondition and is not graded.
   they end `COMPLETED_UNVERIFIED`. The receipt names the basis
   `post_save_screen` or `reopened_record` only when the check recorded, per
   save, that the form left edit mode, no error was shown, and every intended
-  value was read and matched. The runtime's report does not record the first
-  two yet, so its receipts for these runs say `RECORDED`.
+  value was read under its label and matched. The runtime records that check
+  in a browser; on a backend that can't read the page, the receipt says
+  `RECORDED`. A page that shows a save the server did not keep passes this
+  check, as it would fool a person; a stronger check catches it.
 
 `VERIFIED` means "as of the read-back time, the read showed this value". It
 does not mean the value persisted after that, and it does not mean the run

@@ -564,6 +564,10 @@ class ReadbackField(BaseModel):
     #: ``date`` only: the order of a numeric date such as ``03/04/2026``.
     #: Unset, a numeric date that reads two ways is ambiguous.
     date_order: Optional[Literal["dmy", "mdy"]] = None
+    #: The field's label on the record screen (``Note`` in ``Note: ...``).
+    #: When set, the value must be the one bound to this label in the read
+    #: text; anything else on the line is not compared. Omitted when unset.
+    label: Optional[str] = Field(default=None, min_length=1, max_length=120)
 
     @model_serializer(mode="wrap")
     def _drop_default_source(self, handler: Any) -> dict[str, Any]:
@@ -574,6 +578,8 @@ class ReadbackField(BaseModel):
             data.pop("value_kind", None)
         if self.date_order is None:
             data.pop("date_order", None)
+        if self.label is None:
+            data.pop("label", None)
         return data
 
 

@@ -59,6 +59,7 @@ from openadapt_flow.runtime.effects.effect import (
     MIN_RENAV_ACTIONS,
     Effect,
     EffectKind,
+    ReadbackField,
     ReadbackGuard,
     ReadbackNav,
     ReadbackReference,
@@ -539,6 +540,70 @@ def _mine_onscreen_readback(
             "Non-default (weak) until a different-path re-open is derived."
         ),
     )
+
+
+def mark_labelled_field(
+    step: Step,
+    lines: Optional[list[Any]],
+    labels_by_value: Mapping[str, str],
+    *,
+    param_bindings: Optional[Mapping[str, str]] = None,
+    structural: bool = False,
+) -> bool:
+    """Point a same-screen read-back at the saved value's labelled field.
+
+    A same-screen read-back mined from a stable region can land on a banner
+    or toast ("Encounter saved — <value>"), which is not a field read. When
+    the save's after-frame shows the value bound to the label the person
+    typed it under (``Note: <value>``) on exactly one OCR line, mark that line
+    as the field to read, with its label, so the run reads the field the way
+    a careful person does. ``structural`` (a recording with page structure)
+    reads the field's element from the page; otherwise it is read by OCR.
+
+    ``labels_by_value`` maps a typed value (normalized) to the label of the
+    field it was typed into. Changes nothing when the value has no label, the
+    labelled line is missing or appears more than once, or the read-back
+    already has marked fields. Returns True when it marked a field.
+    """
+
+    changed = False
+    for effect in step.effects:
+        spec = effect.readback
+        if spec is None or spec.different_path or spec.fields or effect.value is None:
+            continue
+        value = effect.value.resolve({})
+        if not value:
+            continue
+        label = labels_by_value.get(_norm_text(value))
+        if not label:
+            continue
+        bound = re.compile(
+            r"(?<![a-z0-9])"
+            + re.escape(_norm_text(label))
+            + r"\s*[:\uff1a]\s*"
+            + re.escape(_norm_text(value))
+            + r"(?![a-z0-9])"
+        )
+        hits = [
+            line
+            for line in lines or []
+            if bound.search(_norm_text(str(getattr(line, "text", ""))))
+        ]
+        if len(hits) != 1:
+            continue
+        x, y, w, h = hits[0].region
+        param = (param_bindings or {}).get(value)
+        spec.fields = [
+            ReadbackField(
+                name=param or label,
+                region=(int(x), int(y), int(w), int(h)),
+                value=ValueExpr(param=param) if param else effect.value,
+                label=label,
+                source="structure" if structural else "ocr",
+            )
+        ]
+        changed = True
+    return changed
 
 
 def _placeholder(step: Step) -> StepEffectMining:

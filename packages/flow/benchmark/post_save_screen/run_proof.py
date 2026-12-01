@@ -70,14 +70,23 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path)
     parser.add_argument("--fault", default="ok", choices=("ok", "timeout"))
+    parser.add_argument(
+        "--profile", default="standard", choices=("standard", "regulated")
+    )
     args = parser.parse_args()
     out: Path = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
 
     from openadapt_flow.backends.playwright_backend import PlaywrightBackend
     from openadapt_flow.compiler import compile_recording
+    from openadapt_flow.deployment import DeploymentConfig, PolicySection
+    from openadapt_flow.execution_profiles import (
+        ExecutionProfile,
+        execution_profile_contract,
+    )
     from openadapt_flow.mockmed.fault_server import serve
     from openadapt_flow.receipt_record import write_receipt_record
+    from openadapt_flow.run_gate import build_runtime_authorization, evaluate_run_gate
     from openadapt_flow.runtime import Replayer
     from openadapt_flow.tutorial import record_tutorial
 
@@ -110,11 +119,42 @@ def main() -> int:
                 step.risk,
                 [e.probe[:60] for e in step.effects],
             )
+        workflow.save(bundle)  # re-seals the manifest, as `check admit` does
         entry = f"{base_url.rstrip('/')}/?fault={args.fault}#tasks"
-        run_dir = out / f"run-{args.fault}-{int(time.time())}"
+        run_dir = out / f"run-{args.fault}-{args.profile}-{int(time.time())}"
+        # The same gate the quickstart runs through. The verifier is the
+        # on-screen read-back (no database, no API): the save's own check.
+        # Policy "permissive": the strict packs (clinical-write, record-write)
+        # require a database effect and an idempotency key, which a customer
+        # without database access can't provide.
+        from openadapt_flow.runtime.effects.onscreen import OnScreenReadbackVerifier
+
+        verifier = OnScreenReadbackVerifier()
+        gate = evaluate_run_gate(
+            workflow,
+            bundle_dir=bundle,
+            deployment=DeploymentConfig(policy=PolicySection(policy="permissive")),
+            effect_verifier=verifier,
+            profile_contract=execution_profile_contract(ExecutionProfile(args.profile)),
+            effective_durable=True,
+            effective_require_settled=True,
+        )
+        if not gate.passed:
+            print(gate.render())
+            return 1
+        authorization = build_runtime_authorization(
+            workflow, gate, approval_source="post-save-screen-proof"
+        )
         backend, close = PlaywrightBackend.launch(entry, headless=True)
+        verifier.bind_backend(backend)
         try:
-            report = Replayer(backend, durable=True, require_settled=True).run(
+            report = Replayer(
+                backend,
+                effect_verifier=verifier,
+                governed_authorization=authorization,
+                durable=True,
+                require_settled=True,
+            ).run(
                 workflow.model_copy(deep=True),
                 params=None,
                 bundle_dir=bundle,
@@ -133,7 +173,7 @@ def main() -> int:
         write_receipt_record(run_dir)
         summary = _receipt_summary(run_dir)
         print(json.dumps(summary, indent=2))
-        (out / f"summary-{args.fault}.json").write_text(
+        (out / f"summary-{args.fault}-{args.profile}.json").write_text(
             json.dumps(summary, indent=2) + "\n"
         )
     finally:
