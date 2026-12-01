@@ -414,9 +414,10 @@ def _write_value_proven(ob: CompiledFieldObligation, text: str) -> bool:
     if exact:
         # One field per line: the whole rest of the line is the field's value,
         # including any ";" or run of spaces in it, and it alone decides.
-        return all(
-            _whole_line_value_matches(ob.expected_value, value) for value in exact
-        )
+        for value in exact:
+            if not _whole_line_value_matches(ob.expected_value, value):
+                return False
+        return True
     for label in _labels(ob):
         result = evaluate_field(ob.expected_value, text, label=label)
         if result.basis == "label":
@@ -448,11 +449,13 @@ def _identity_proven(ob: CompiledFieldObligation, text: str) -> bool:
 
     if evaluate_field(ob.expected_value, text).verdict is Verdict.MATCH:
         return True
-    return any(
-        value.strip()
-        and evaluate_field(ob.expected_value, value).verdict is Verdict.MATCH
-        for _label, value in _field_lines(text)
-    )
+    for _label, value in _field_lines(text):
+        if (
+            value.strip()
+            and evaluate_field(ob.expected_value, value).verdict is Verdict.MATCH
+        ):
+            return True
+    return False
 
 
 def _value_located(ob: CompiledFieldObligation, text: str) -> bool:

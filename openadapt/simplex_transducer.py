@@ -2916,7 +2916,7 @@ class SimplexTransducer:
         reason: str,
     ) -> TransducerReceipt:
         if (
-            outcome == "VERIFIED"
+            outcome == ReceiptOutcome.VERIFIED.value
             and self._save_gate_applies(state)
             and not self._save_evidence_covers(state)
         ):
