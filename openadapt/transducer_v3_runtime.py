@@ -176,6 +176,12 @@ def _norm_text(text: str) -> str:
     return re.sub(r"\s+", " ", str(text)).strip().lower()
 
 
+def _whole_token(value: str, text: str) -> bool:
+    """``value`` appears in ``text`` as a whole token: ``units 1`` is not found
+    inside ``units 12``, nor ``PA1468922`` inside ``PA14689226``."""
+    return re.search(rf"(?<![\w.-]){re.escape(value)}(?![\w-]|\.\w)", text) is not None
+
+
 #: A saved value shorter than this is too easy to find by chance on a page,
 #: so it confirms a write only in its own reopened field.
 _MIN_VERBATIM_CHARS = 6
@@ -1295,12 +1301,14 @@ class TransducerV3Hooks:
             if w.confirmed or not w.value.strip():
                 continue
             value = _norm_text(w.value)
-            if (
-                w.field_key not in ep.typed_keys_since_commit
-                and reopened.get(w.field_key) == value
-            ):
-                w.confirmed = True
-            elif len(value) >= _MIN_VERBATIM_CHARS and value in saved:
+            shown = reopened.get(w.field_key)
+            if shown is not None:
+                # The field itself is on screen in a reopened form: only an exact
+                # match there confirms it, and a different value there is never
+                # overruled by page text elsewhere.
+                if w.field_key not in ep.typed_keys_since_commit and shown == value:
+                    w.confirmed = True
+            elif len(value) >= _MIN_VERBATIM_CHARS and _whole_token(value, saved):
                 w.confirmed = True
         self._reconcile_restored(state, ep, observation)
 
