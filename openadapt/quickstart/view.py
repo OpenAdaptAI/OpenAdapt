@@ -2,11 +2,12 @@
 
 Five steps, each a plain-English line and a dim detail: the app starts, the
 task is shown once, it becomes a program, the program runs on new inputs, and
-the next save is broken on purpose. Then the person's Seal and one next step.
+the last act (on MockMed, the runner stopped mid-batch and restarted). Then
+the person's Seal and one next step.
 
 Both views say the same things in the same words (the helpers below). The
 live view adds spinners that resolve to check marks, a card that ticks off
-the read-back field by field, the screen and the record side by side, a
+the read-back field by field, OpenEMR's screen and record side by side, a
 drawn Seal and a clickable link to it. The plain view prints one line per
 fact with no color and no cursor moves, for logs, pipes, CI, ``NO_COLOR`` and
 ``TERM=dumb``. The engine's exact terms stay in each run's ``REPORT.md``.
@@ -21,6 +22,7 @@ import time
 from pathlib import Path
 from typing import IO, Any, Iterator, Mapping, Optional, Sequence
 
+from openadapt.quickstart import restart_view
 from openadapt.quickstart.engine import BreakFacts, DemoStep, RunFacts
 from openadapt.quickstart.notices import (
     Notices,
@@ -39,7 +41,7 @@ from openadapt.quickstart.story import (
 
 #: Width of the run-note column, so times line up.
 _LABEL_WIDTH = 40
-#: The number of steps in the story (the app, show, compile, run, break).
+#: The number of steps in the story (the app, show, compile, run, act 3).
 STEPS = 5
 #: Below this many columns the screen and the record stack instead of sitting
 #: side by side.
@@ -129,7 +131,7 @@ def run_status(run: RunFacts, marks: Marks, scene: Scene = MOCKMED) -> str:
 def skipped_break_line(scene: Scene = MOCKMED) -> str:
     """Why Act 3 didn't run when no run got a ready screen."""
 
-    return f"Skipped the last part ({scene.break_title.lower()}): it would stop the same way."
+    return f"Skipped the last part ({scene.act3_title.lower()}): it would stop the same way."
 
 
 def runs_total_line(outcome: Outcome, marks: Marks) -> str:
@@ -146,12 +148,6 @@ def runs_total_line(outcome: Outcome, marks: Marks) -> str:
 
 def database_line(broken: BreakFacts, scene: Scene = MOCKMED) -> str:
     return scene.database_line(broken)
-
-
-def bot_verdict(broken: BreakFacts, marks: Marks) -> Optional[str]:
-    """What a tool that trusts the screen would report, when the screen said so."""
-
-    return f"{marks.ok} Done" if broken.screen_showed_success else None
 
 
 def openadapt_verdict(broken: BreakFacts, marks: Marks, scene: Scene = MOCKMED) -> str:
@@ -240,7 +236,11 @@ def all_clear_runs(outcome: Outcome) -> bool:
 
 def all_clear(outcome: Outcome) -> bool:
     broke_ok = outcome.broken is None or outcome.broken.stopped
-    return all_clear_runs(outcome) and broke_ok
+    # A restart that couldn't run (no second process) isn't a failure; one
+    # that ran and went another way is.
+    restart = outcome.restart
+    restart_ok = restart is None or bool(restart.error) or restart.held
+    return all_clear_runs(outcome) and broke_ok and restart_ok
 
 
 def clean_title(outcome: Outcome) -> str:
@@ -362,18 +362,12 @@ def seal_page_note(outcome: Outcome) -> str:
 
 
 def publish_runs(outcome: Outcome) -> list[Path]:
-    """The runs whose Seals the finale offers: the first checked run, then the
-    stopped run when Act 3 signed one. The stopped run is the point of the
-    quickstart, so it goes online with the checked run or not at all."""
+    """The runs whose Seals the finale offers: the first checked run."""
 
     page = outcome.seal_pages.verified
     if outcome.seal is None or page is None:
         return []
-    runs = [page.parent]
-    broken = outcome.seal_pages.broken
-    if broken is not None and (broken.parent / "seal.json").is_file():
-        runs.append(broken.parent)
-    return runs
+    return [page.parent]
 
 
 def next_step(steps: NextSteps) -> tuple[str, str, str]:
@@ -406,8 +400,13 @@ def failure_step(outcome: Outcome) -> tuple[str, str]:
         )
     if outcome.broken is not None:
         return (
-            "The broken save didn't stop the program. Read its report",
+            "The referral didn't stop the program. Read its report",
             str(display_path(outcome.broken.report_md)),
+        )
+    if outcome.restart is not None and not outcome.restart.held:
+        return (
+            "The restart didn't go as expected. Read its reports",
+            str(display_path(outcome.restart.ledger.parent.parent)),
         )
     return ("Nothing ran. Read the reports", str(display_path(outcome.root)))
 
@@ -585,7 +584,7 @@ class PlainView(_Base):
             self._step(4, f"{heading} {dot} {how}" if how else heading)
         else:
             self._say()
-            self._step(5, self.scene.break_title)
+            self._step(5, self.scene.act3_title)
 
     def demo_step(self, step: DemoStep) -> None:
         self._demo.append(step)
@@ -634,8 +633,8 @@ class PlainView(_Base):
         if skipped_break:
             self._say(f"  {skipped_break_line(self.scene)}")
 
-    def break_setup(self) -> None:
-        self._say(f"      {self.scene.break_setup}")
+    def act3_setup(self) -> None:
+        self._say(f"      {self.scene.act3_setup}")
 
     def _ask(self, prompt: str) -> str:
         self.stream.write(f"  {prompt}")
@@ -655,24 +654,24 @@ class PlainView(_Base):
         except EOFError:
             self._say()
 
-    def breaking(self):
+    def act3_running(self):
         return self._quiet()
+
+    def restart_result(self, facts: Any) -> None:
+        for line in restart_view.plain_lines(facts, self.marks):
+            self._say(f"      {line}")
+        summary = restart_view.summary_line(facts)
+        if summary:
+            self._say()
+            self._say(summary)
 
     def break_result(self, broken: BreakFacts) -> None:
         scene = self.scene
-        labels = (
-            "The screen:",
-            f"{scene.record_title}:",
-            "A screen-trusting bot:",
-            "OpenAdapt:",
-        )
+        labels = ("The screen:", f"{scene.record_title}:", "OpenAdapt:")
         width = max(len(label) for label in labels) + 2
-        screen, record, bot_label, openadapt = (f"{label:<{width}}" for label in labels)
+        screen, record, openadapt = (f"{label:<{width}}" for label in labels)
         self._say(f"      {screen}{scene.screen_line(broken)}")
         self._say(f"      {record}{database_line(broken, scene)}")
-        bot = bot_verdict(broken, self.marks)
-        if bot:
-            self._say(f"      {bot_label}{bot}")
         self._say(
             f"      {openadapt}{openadapt_verdict(broken, self.marks, scene)}"
             f"  {seconds(broken.seconds)}"
@@ -1124,12 +1123,12 @@ class RichView(_Base):
         if skipped_break:
             self.console.print(f"[dim]{_escape(skipped_break_line(self.scene))}[/]")
 
-    def break_setup(self) -> None:
+    def act3_setup(self) -> None:
         self._step_line(
             self.marks.arrow,
             "bold yellow",
-            self.scene.break_title,
-            self.scene.break_setup,
+            self.scene.act3_title,
+            self.scene.act3_setup,
         )
 
     def _ask(self, prompt: str) -> str:
@@ -1141,8 +1140,41 @@ class RichView(_Base):
         except EOFError:
             self.console.print()
 
-    def breaking(self):
-        return self._spinning(self.scene.break_title, self.scene.breaking)
+    def act3_running(self):
+        return self._spinning(self.scene.act3_title, self.scene.act3_running)
+
+    def restart_result(self, facts: Any) -> None:
+        if facts.error:
+            self.console.print(
+                f"[yellow]{_escape(restart_view.skipped_line(facts))}[/]"
+            )
+            return
+        total = len(facts.notes)
+
+        def row(run: Any) -> None:
+            if run.skipped:
+                tone = "cyan"
+            else:
+                tone = "green" if run.checked else "red"
+            text = restart_view.note_row(run, total, self.marks)
+            self.console.print(f"   [{tone}]{_escape(text)}[/]")
+
+        for run in facts.before:
+            row(run)
+        tone = "bold yellow" if facts.killed else "bold red"
+        stop = restart_view.stop_line(facts, self.marks)
+        self.console.print(f"   [{tone}]{_escape(stop)}[/]")
+        self.console.print("   [bold]Restarted with the same ledger:[/]")
+        for run in facts.after:
+            row(run)
+        tone = "green" if facts.held else "red"
+        copies = restart_view.copies_line(facts)
+        self.console.print(f"   [bold]The database:[/] [{tone}]{_escape(copies)}[/]")
+        self.console.print(f"[dim]{_escape(restart_view.why_line(facts))}[/]")
+        summary = restart_view.summary_line(facts)
+        if summary:
+            self.console.print()
+            self.console.print(_escape(summary))
 
     def break_result(self, broken: BreakFacts) -> None:
         # The screen and the record as text, in every terminal; the
@@ -1155,12 +1187,7 @@ class RichView(_Base):
         self._verdicts(broken)
 
     def _record_text(self, broken: BreakFacts) -> str:
-        """The record's line: a red cross only where the screen claimed a save."""
-
-        line = _escape(database_line(broken, self.scene))
-        if self.scene.screen_claims_success:
-            return f"[bold red]{self.marks.no} {line}[/]"
-        return f"[bold]{line}[/]"
+        return f"[bold]{_escape(database_line(broken, self.scene))}[/]"
 
     def _side_by_side(self, broken: BreakFacts) -> None:
         from rich.panel import Panel
@@ -1168,19 +1195,18 @@ class RichView(_Base):
 
         scene = self.scene
         quote = scene.screen_words(broken)
-        claims = scene.screen_claims_success and broken.screen_showed_success
         screen = Panel(
-            f"[green]{self.marks.ok}[/] {_escape(quote)}" if claims else _escape(quote),
+            _escape(quote),
             title="[bold]The screen[/]",
             title_align="left",
-            border_style="green" if claims else "dim",
+            border_style="dim",
             padding=(1, 2),
         )
         record = Panel(
             self._record_text(broken),
             title=f"[bold]{_escape(scene.record_title)}[/]",
             title_align="left",
-            border_style="red" if scene.screen_claims_success else "dim",
+            border_style="dim",
             padding=(1, 2),
         )
         self.console.print()
@@ -1208,9 +1234,6 @@ class RichView(_Base):
         grid = Table.grid(padding=(0, 2))
         grid.add_column(no_wrap=True)
         grid.add_column()
-        bot = bot_verdict(broken, self.marks)
-        if bot:
-            grid.add_row("[dim]A screen-trusting bot[/]", f"[red]{_escape(bot)}[/]")
         verdict = openadapt_verdict(broken, self.marks, scene)
         style = "bold yellow" if broken.stopped else "bold red"
         grid.add_row(
@@ -1222,9 +1245,9 @@ class RichView(_Base):
         reconcile = reconcile_line(broken)
         if reconcile:
             self.console.print(f"[dim]{_escape(reconcile)}[/]")
-        # Where the screen showed no false success (OpenEMR), the side by
-        # side doesn't say what replaying the clicks would have done.
-        aha = None if scene.screen_claims_success else aha_line(broken, scene)
+        # The side by side doesn't say what replaying the clicks would have
+        # done; this line does.
+        aha = aha_line(broken, scene)
         if aha:
             self.console.print()
             self.console.print(_escape(aha))

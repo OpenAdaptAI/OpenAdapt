@@ -427,7 +427,7 @@ def test_plain_output_matches_the_snapshot(root):
 def test_act_three_reads_as_a_stop_before_a_duplicate(root):
     output, outcome = _plain(FakeOpenEMR(root))
     assert "■ Stopped before saving: possible duplicate" in output
-    assert "OpenEMR's record:       0 new charts" in output
+    assert "OpenEMR's record:  0 new charts" in output
     assert "A screen-trusting bot" not in output, "nothing on screen claimed success"
     assert outcome.broken is not None and outcome.broken.stopped
 
@@ -592,7 +592,7 @@ def test_real_openemr_quickstart(tmp_path, monkeypatch):
     outcome = run_quickstart(
         root,
         visible=False,
-        break_it=True,
+        last_act=True,
         verbose=False,
         steps=_steps,
         stream=stream,

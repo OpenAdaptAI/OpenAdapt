@@ -9,7 +9,21 @@ from typing import Any
 FIELD_KEYS = frozenset(
     {"kind", "rect", "text", "state", "value_proof", "value_identity"}
 )
-FIELD_KINDS = frozenset({"title_bar", "edit", "value", "text", "state"})
+#: A windowless, read-only control's UIA value read twice (no second source).
+#: It enters the approval digest only, never masks pixels, and never counts
+#: as a complete value or as read-back evidence.
+UIA_ONLY_UNVERIFIED = "uia_only_unverified"
+#: The same read for a control whose provider gives no RuntimeId (WinForms
+#: grid cells and headers), bound by its structural path instead. Weaker
+#: than a RuntimeId binding: a same-type, same-bounds, same-index swap reads
+#: as the same control. Digest only, never masked, never complete.
+UIA_ONLY_STRUCTURAL = "uia_only_structural"
+UNVERIFIED_KINDS = frozenset({UIA_ONLY_UNVERIFIED, UIA_ONLY_STRUCTURAL})
+FIELD_KINDS = frozenset({"title_bar", "edit", "value", "text", "state"}) | (
+    UNVERIFIED_KINDS
+)
+#: Kinds whose rectangle is never painted out of the OCR read.
+UNMASKED_KINDS = frozenset({"state", "value"}) | UNVERIFIED_KINDS
 FIELD_STATES = frozenset({None, "on", "off", "indeterminate", "selected", "unselected"})
 
 # The host checks the format it understands, independently of the deployed
@@ -64,7 +78,9 @@ def valid_form_field(field: Any, *, pid: int | None = None) -> bool:
 
     ``text`` without a value proof is the established visible-label channel;
     value-backed cells must carry a proof. Containers and empty values enter
-    the digest but leave their pixels visible. A proof is observation metadata,
+    the digest but leave their pixels visible. ``uia_only_unverified`` (a
+    windowless control's value) and ``uia_only_structural`` never
+    carry a proof, never mask, and are never complete values. A proof is observation metadata,
     not a signature or caller-provided authorization.
     """
     try:
@@ -83,7 +99,7 @@ def valid_form_field(field: Any, *, pid: int | None = None) -> bool:
             or rect[2] <= 0
             or rect[3] <= 0
             or (kind in {"edit", "value"} and (proof is None or state is not None))
-            or (kind in {"title_bar", "state"} and proof is not None)
+            or (kind in {"title_bar", "state"} | UNVERIFIED_KINDS and proof is not None)
             or (kind == "state" and (text != "" or state is None))
         ):
             return False

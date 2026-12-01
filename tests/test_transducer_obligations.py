@@ -74,10 +74,12 @@ def test_rejects_toast_and_editable(kw):
 def test_partial_coverage_refused_and_prompt_lists_only_missing():
     obs = compile_obligations_from_spec(PROMPT)
     mark_drafted_from_action(obs, "99213")
-    r = diff_readback_against_obligations(obs, "REF-2024-0017 MRN-889123 e11.9")
+    r = diff_readback_against_obligations(
+        obs, "Reference: REF-2024-0017\nPatient MRN: MRN-889123\nSeen for e11.9"
+    )
     assert not r.all_verified and r.coverage_ratio < 1.0
     miss = {o.expected_value for o in r.missing_obligations}
-    assert "E11.9" in miss  # codes are case-sensitive
+    assert "E11.9" in miss  # in the text, but not the value of any field
     assert "REF-2024-0017" not in miss and "REF-2024-0017" not in r.reason
     assert "HOLD_DONE" in r.reason and "99213" in r.reason
     cpt = next(o for o in obs if o.kind == "cpt")
@@ -88,12 +90,114 @@ def test_partial_coverage_refused_and_prompt_lists_only_missing():
 def test_full_coverage_verifies_with_normalised_free_text():
     obs = compile_obligations_from_spec(PROMPT)
     text = (
-        "REF-2024-0017 MRN-889123 99213 J1745 E11.9 2025-03-04 03/05/2025 "
-        "$1,250.00 Failed   Conservative Therapy"
+        "Reference: REF-2024-0017\nMRN: MRN-889123\nCPT: 99213 | HCPCS: J1745\n"
+        "Diagnosis: e11.9\nService date: 2025-03-04\nEncounter date: 03/05/2025\n"
+        "Cost: $1,250.00\nNote: Failed Conservative Therapy"
     )
     r = diff_readback_against_obligations(obs, text)
     assert r.all_verified and r.coverage_ratio == 1.0 and not r.missing_obligations
     assert all(o.status is ObligationStatus.VERIFIED for o in obs)
+
+
+def test_values_only_found_in_page_text_are_not_verified():
+    # The same values as above, run together with no labels: each one is
+    # present, none is shown to be a field's value.
+    obs = compile_obligations_from_spec(PROMPT)
+    text = (
+        "REF-2024-0017 MRN-889123 99213 J1745 E11.9 2025-03-04 03/05/2025 "
+        "$1,250.00 Failed   Conservative Therapy"
+    )
+    r = diff_readback_against_obligations(obs, text)
+    assert not r.all_verified and r.coverage_ratio == 0.0
+
+
+@pytest.mark.parametrize(
+    "spec, fields, readback",
+    [
+        ("Charge $250.", None, "Charge: $1,250.00"),
+        ("Visit on 2026-11-29.", None, "Visit: 2026-11"),
+        ("", {"patient": "John Smith"}, "Patient: John Smith-Jones"),
+        (
+            "Open MRN-104.",
+            None,
+            "Worklist: MRN-104 Jane Doe | Open chart: MRN-207 Bob Roe",
+        ),
+        ("", {"dose": "5"}, "Dose: 50 mg"),
+        ("", {"mrn": "1234"}, "MRN: 12345"),
+        ("", {"dose": "5"}, "Dose: 5 mg\nDose: 10 mg"),
+        # A label that says the value isn't this record's saved value.
+        ("File CLM-1234.", None, "Error: CLM-1234"),
+        ("Charge $250.00.", None, "Not saved: $250.00"),
+        (
+            'Note "failed conservative therapy".',
+            None,
+            "Required phrase missing: failed conservative therapy",
+        ),
+        ("File CLM-1234.", None, "Previous claim: CLM-1234"),
+        ("Open MRN-104.", None, "Worklist: MRN-104 Jane Doe"),
+        ("Code E11.9.", None, "Diagnosis: E11.9 I10"),
+        ("Open MRN-104.", None, "Chart\nMRN: MRN-104 (Jane Doe)"),
+    ],
+)
+def test_loose_matches_never_verify(spec, fields, readback):
+    obs = compile_obligations_from_spec(spec, fields)
+    assert obs
+    r = diff_readback_against_obligations(obs, readback)
+    assert not r.all_verified
+    assert all(o.status is not ObligationStatus.VERIFIED for o in obs)
+
+
+@pytest.mark.parametrize(
+    "spec, fields, readback",
+    [
+        ("Charge $250.", None, "Charge: $250.00"),
+        ("Visit on 2026-11-29.", None, "Visit: Nov 29, 2026"),
+        ("", {"patient": "John Smith"}, "Patient: John Smith\nDOB: 1990-01-01"),
+        ("Open MRN-104.", None, "Chart\nMRN: MRN-104"),
+        ("Open MRN-104.", None, "Medical Record Number: MRN-104"),
+        ("File CLM-1234.", None, "Claim No.: CLM-1234"),
+        ("Charge $250.00.", None, "Total charge: $250.00"),
+        ("", {"dose": "5"}, "Dose: 5 mg"),
+        ("", {"patient_name": "Jane Roe"}, "Patient name: Jane Roe"),
+    ],
+)
+def test_bound_values_verify(spec, fields, readback):
+    obs = compile_obligations_from_spec(spec, fields)
+    r = diff_readback_against_obligations(obs, readback)
+    assert r.all_verified, r.reason
+
+
+@pytest.mark.parametrize(
+    "readback, verified",
+    [
+        # A worklist: two claim IDs, so the page doesn't show which was saved.
+        ("Claim ID: CLM-1234 | Claim ID: CLM-5678", False),
+        ("Open: CLM-1234\nNext: CLM-5678", False),
+        # The same ID in two fields is still two fields carrying the prefix.
+        ("Claim ID: CLM-1234\nParent claim: CLM-1234", False),
+        # One field holds the ID.
+        ("Claim ID: CLM-1234", True),
+        ("Claim ID: CLM-1234\nStatus: Filed", True),
+    ],
+)
+def test_prefix_labelled_id_needs_the_one_field_with_its_prefix(readback, verified):
+    obs = compile_obligations_from_spec("File claim CLM-1234.")
+    assert [o.label for o in obs] == ["CLM"]
+    assert diff_readback_against_obligations(obs, readback).all_verified is verified
+
+
+@pytest.mark.parametrize(
+    "readback",
+    [
+        # Sentences and toasts report that a save was claimed, not the record.
+        "Saved CLM-3 and REF-20.",
+        "CLM-1234 saved, total $1,250.00",
+    ],
+)
+def test_sentence_readbacks_do_not_verify(readback):
+    obs = compile_obligations_from_spec("File CLM-1234 and CLM-3, REF-20, $1,250.00.")
+    r = diff_readback_against_obligations(obs, readback)
+    assert not r.all_verified
 
 
 def test_empty_obligations_vacuous():
@@ -244,3 +348,59 @@ def test_completeness_pass_and_exception_and_toast():
         completeness_auditor=lambda c, r: called.append(1) or {"complete": True},
     )
     assert not toast.all_verified and not called
+
+
+@pytest.mark.parametrize(
+    "spec, readback",
+    [
+        # Failure context before the label, on the same line.
+        ("File CLM-1234.", "Error: Claim ID: CLM-1234 already exists"),
+        ("File CLM-1234.", "Error - Claim ID: CLM-1234"),
+        # Failure words after the value.
+        ("File CLM-1234.", "Claim ID: CLM-1234 not found"),
+        ("File CLM-1234.", "Claim ID: CLM-1234 rejected by payer"),
+        ("Charge $250.00.", "Charge: $250.00 failed"),
+        ("Charge $250.00.", "Copay: $250.00 not posted"),
+        # Page labels that don't name the obligation.
+        ("Charge $250.00.", "Unable to post: $250.00"),
+        ("File CLM-1234.", "Warning: CLM-1234"),
+        ("File CLM-1234.", "Filter: CLM-1234"),
+        ("File CLM-1234.", "Find: CLM-1234"),
+        ("File CLM-1234.", "Expected: CLM-1234"),
+        ("File CLM-1234.", "Task: CLM-1234"),
+        ("File CLM-1234.", "Prev claim: CLM-1234"),
+        ("File CLM-1234.", "Earlier claim: CLM-1234"),
+        ("File CLM-1234.", "Superseded by: CLM-1234"),
+        ("Code E11.9.", "Excluded: E11.9"),
+        ("File CLM-1234.", "Locked: CLM-1234"),
+        ("File CLM-1234.", "Undo: CLM-1234"),
+        ("Visit on 2026-11-29.", "Due: 2026-11-29"),
+        ("Visit on 2026-11-29.", "Today: 2026-11-29"),
+        ("Charge $250.00.", "Balance due: $250.00"),
+        ("Charge $250.00.", "Requested: $250.00"),
+        ("Charge $250.00.", "Copay: $250.00"),
+        # Context inside the bound value.
+        ("Charge $250.00.", "Charge: $250.00 (pending)"),
+        ("File CLM-1234.", "Claim ID: CLM-1234 (void)"),
+        ("Code E11.9.", "Diagnosis: E11.9 ruled out"),
+        ("Visit on 2026-11-29.", "Visit date: 2026-11-29 (if confirmed)"),
+        # Labels that share an ID prefix's letters or initials but name
+        # another record.
+        ("Open chart MRN-104.", "Maternal MRN: MRN-104"),
+        ("Open chart MRN-104.", "Mother Record Number: MRN-104"),
+        ("File claim CLM-1234.", "Claimant ID: CLM-1234"),
+        ("Open chart MRN-104.", "Merged MRN: MRN-104"),
+        # A modifier after an earlier field on the same line.
+        ("Open chart MRN-1.", "Name: Jane Doe Previous MRN: MRN-1"),
+        ("File claim CLM-1.", "Patient: Jane Doe Old Claim ID: CLM-1"),
+        ("File claim CLM-1.", "Status: superseded Claim ID: CLM-1"),
+        ("Open chart MRN-1.", "Previous | MRN: MRN-1"),
+        ("Open chart MRN-1.", "Previous:  MRN: MRN-1"),
+    ],
+)
+def test_page_labels_must_name_the_obligation_and_carry_no_failure(spec, readback):
+    obs = compile_obligations_from_spec(spec)
+    assert obs
+    r = diff_readback_against_obligations(obs, readback)
+    assert not r.all_verified
+    assert all(o.status is not ObligationStatus.VERIFIED for o in obs)

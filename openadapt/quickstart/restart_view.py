@@ -1,0 +1,137 @@
+"""The words for Act 3 on MockMed (stop mid-batch, restart), for both views.
+
+Every line is built from :class:`~openadapt.quickstart.restart.RestartFacts`,
+so a run that goes another way prints what happened, not the plan.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Optional
+
+from openadapt.quickstart.restart import NoteRun, RestartFacts, says_verified
+
+#: Width of the note column, so the statuses line up.
+NOTE_WIDTH = 34
+
+
+def _seconds(value: float) -> str:
+    return f"{value:.1f}s"
+
+
+def note_status(run: NoteRun, marks: Any) -> str:
+    """One note's result: checked, skipped by the ledger, or what stopped it."""
+
+    if run.skipped:
+        done = says_verified(run.ledger_outcome)
+        why = "the ledger has it as done" if done else "the ledger has it as started"
+        return f"{marks.dot} Skipped: {why}, no save sent"
+    if run.checked:
+        return f"{marks.ok} checked in the database"
+    return f"{marks.stop} {run.transaction_outcome or run.execution_outcome}"
+
+
+def note_row(run: NoteRun, total: int, marks: Any) -> str:
+    return (
+        f"{run.index}/{total}  {run.note:<{NOTE_WIDTH}} "
+        f"{note_status(run, marks)}  {_seconds(run.seconds)}"
+    )
+
+
+def stop_line(facts: RestartFacts, marks: Any) -> str:
+    if not facts.killed:
+        return f"{marks.no} The runner was still running; it was not stopped"
+    count = len(facts.before)
+    after = f"after note {count}" if count else "before any note"
+    how = "with SIGKILL" if facts.signal else "hard"
+    return f"{marks.stop} Runner process stopped {how} {after}, before note {count + 1}"
+
+
+def copies_line(facts: RestartFacts) -> str:
+    """How many records hold each note, read from the database after the restart."""
+
+    if not facts.copies:
+        return "not read"
+    parts = []
+    for index, count in enumerate(facts.copies, 1):
+        noun = "record" if count == 1 else "records"
+        parts.append(f"note {index}: {count} {noun}")
+    # MockMed drops a save whose key it already holds, so a count of 1 alone
+    # can't rule out a resend. Say "saved once" only when the restart report
+    # shows note 1 skipped with no actions (``held``).
+    if facts.held and all(count == 1 for count in facts.copies):
+        return "each note saved once (" + ", ".join(parts) + ")"
+    return ", ".join(parts)
+
+
+def why_line(facts: RestartFacts) -> str:
+    if facts.held:
+        return (
+            "OpenAdapt records each note in a ledger on disk before it saves "
+            "it, and records the outcome after the record check. On restart it "
+            "found note 1 marked done, so it sent no save for note 1 and saved "
+            "only note 2."
+        )
+    if facts.restart_error:
+        return (
+            f"The restart stopped with an error ({facts.restart_error}). The "
+            "reports say what each run did."
+        )
+    return "The restart didn't go as expected. The reports say what each run did."
+
+
+def summary_line(facts: RestartFacts) -> Optional[str]:
+    """The one-line summary, only when the run showed all of it."""
+
+    if not facts.held:
+        return None
+    return (
+        "The runner was killed partway through the batch. On restart, "
+        "OpenAdapt sent no save for note 1 and saved note 2."
+    )
+
+
+def skipped_line(facts: RestartFacts) -> str:
+    return f"Skipped this part: {facts.error}."
+
+
+def detail_lines(facts: RestartFacts) -> list[str]:
+    """Act 3's engine detail, for ``--verbose``."""
+
+    lines = [f"ledger {facts.ledger}"]
+    for label, runs in (("before the stop", facts.before), ("restart", facts.after)):
+        for run in runs:
+            lines.append(
+                f"{label}, note {run.index}: execution {run.execution_outcome}, "
+                f"transaction {run.transaction_outcome}, idempotent replay "
+                f"{run.skipped}, ledger outcome {run.ledger_outcome}, "
+                f"{run.actions} actions; report {run.report_md}"
+            )
+    return lines
+
+
+def plain_lines(facts: RestartFacts, marks: Any) -> list[str]:
+    """Act 3's result as plain lines (the plain view indents them)."""
+
+    if facts.error:
+        return [skipped_line(facts)]
+    total = len(facts.notes)
+    lines = [note_row(run, total, marks) for run in facts.before]
+    lines.append(stop_line(facts, marks))
+    lines.append("Restarted with the same ledger:")
+    lines.extend(note_row(run, total, marks) for run in facts.after)
+    lines.append(f"The database: {copies_line(facts)}")
+    lines.append(f"Why: {why_line(facts)}")
+    return lines
+
+
+__all__ = [
+    "copies_line",
+    "detail_lines",
+    "note_row",
+    "note_status",
+    "plain_lines",
+    "skipped_line",
+    "stop_line",
+    "summary_line",
+    "why_line",
+]

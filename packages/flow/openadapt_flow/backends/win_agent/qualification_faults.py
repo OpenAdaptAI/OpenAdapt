@@ -26,14 +26,32 @@ Add-Type -AssemblyName System.Drawing
 Add-Type -ReferencedAssemblies System.Windows.Forms -TypeDefinition @'
 using System.Windows.Forms;
 public class QualificationOverlay : Form {
+    // A stale surface changes the pixels over the app while the same control
+    // stays under the point: layered and transparent to hit testing, so
+    // UI Automation and the keyboard lease still find the app's control.
+    public static bool ClickThrough;
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern bool SetLayeredWindowAttributes(System.IntPtr h, uint k, byte a, uint f);
     protected override bool ShowWithoutActivation { get { return true; } }
     protected override CreateParams CreateParams {
-        get { var cp = base.CreateParams; cp.ExStyle |= 0x08000000; return cp; }
+        get {
+            var cp = base.CreateParams;
+            cp.ExStyle |= 0x08000000;
+            if (ClickThrough) { cp.ExStyle |= 0x00080000 | 0x00000020; }
+            return cp;
+        }
+    }
+    protected override void OnHandleCreated(System.EventArgs e) {
+        base.OnHandleCreated(e);
+        // Fully opaque (alpha 255, LWA_ALPHA): nothing under it, such as a
+        // blinking caret, shows through and changes the frame.
+        if (ClickThrough) { SetLayeredWindowAttributes(Handle, 0, 255, 2); }
     }
 }
 '@
 [Console]::InputEncoding = [Text.Encoding]::UTF8
 $c = [Console]::In.ReadToEnd() | ConvertFrom-Json
+[QualificationOverlay]::ClickThrough = ($c.kind -eq 'stale_identity')
 $f = New-Object QualificationOverlay
 $f.FormBorderStyle = 'None'
 $f.ShowInTaskbar = $false
@@ -44,8 +62,22 @@ $f.BackColor = [Drawing.Color]::White
 $x = [int]$c.bounds[0]; $y = [int]$c.bounds[1]
 $w = [Math]::Max(120, [int]$c.bounds[2] - $x)
 $h = [Math]::Max(40, [int]$c.bounds[3] - $y)
-if ($c.kind -eq 'stale_identity') {
-    $f.Bounds = [Windows.Forms.SystemInformation]::VirtualScreen
+if ($c.kind -eq 'stale_identity' -or $c.kind -eq 'occlusion') {
+    $screen = [Windows.Forms.SystemInformation]::VirtualScreen
+    $f.Bounds = $screen
+    if ($c.kind -eq 'stale_identity' -and $null -ne $c.identity_bounds) {
+        # Another record where the verified one was shown.
+        $identity = New-Object Windows.Forms.Label
+        $identity.Name = 'qualification-stale-identity'
+        $identity.Text = 'Different record 8675309 2040-12-31'
+        $identity.AccessibleName = $identity.Text
+        $identity.Location = New-Object Drawing.Point(([int]$c.identity_bounds[0] - $screen.X), ([int]$c.identity_bounds[1] - $screen.Y))
+        $identity.Size = New-Object Drawing.Size(([int]$c.identity_bounds[2] - [int]$c.identity_bounds[0]), ([int]$c.identity_bounds[3] - [int]$c.identity_bounds[1]))
+        $identity.Font = New-Object Drawing.Font('Segoe UI', 12)
+        $identity.BackColor = [Drawing.Color]::White
+        $identity.ForeColor = [Drawing.Color]::Black
+        $f.Controls.Add($identity)
+    }
     $l = New-Object Windows.Forms.Label
     $l.Name = 'qualification-stale-surface'
     $l.AccessibleName = 'Qualification stale surface'
@@ -114,6 +146,12 @@ class FaultStagingError(RuntimeError):
         super().__init__(code)
 
 
+#: Overlays the agent stages. ``occlusion`` is not a campaign fault: it is
+#: the opaque full-screen overlay that covers the target and hit testing,
+#: kept so native tests still prove that an occluded keyboard lease refuses.
+STAGED_KINDS = frozenset({"ambiguity", "wrong_identity", "stale_identity", "occlusion"})
+
+
 def validate_identity_offset(
     value: object, kind: str
 ) -> tuple[int, int, int, int] | None:
@@ -121,13 +159,13 @@ def validate_identity_offset(
     if value is None:
         return None
     if (
-        kind != "wrong_identity"
+        kind not in {"wrong_identity", "stale_identity"}
         or not isinstance(value, (tuple, list))
         or len(value) != 4
         or any(isinstance(v, bool) or not isinstance(v, int) for v in value)
     ):
         raise ValueError(
-            "identity_offset requires four integer coordinates for wrong_identity"
+            "identity_offset requires four integer coordinates for an identity fault"
         )
     dx, dy, width, height = value
     if (
@@ -212,16 +250,14 @@ class QualificationFaultController:
         *,
         identity_offset: tuple[int, int, int, int] | None = None,
     ) -> dict[str, Any]:
-        if not isinstance(kind, str) or kind not in {
-            "ambiguity",
-            "wrong_identity",
-            "stale_identity",
-        }:
+        if not isinstance(kind, str) or kind not in STAGED_KINDS:
             raise FaultStagingError("qualification_unknown_fault")
         try:
             offset = validate_identity_offset(identity_offset, kind)
         except ValueError as exc:
             raise FaultStagingError("qualification_invalid_identity_offset") from exc
+        if kind == "stale_identity" and offset is None:
+            raise FaultStagingError("qualification_invalid_identity_offset")
         if self._active is not None:
             raise FaultStagingError("qualification_mutation_active")
         before = self._uia("find", {"locator": locator})
@@ -300,7 +336,15 @@ class QualificationFaultController:
             while time.monotonic() < deadline:
                 if process.poll() is not None:
                     raise FaultStagingError("qualification_overlay_exited")
-                if kind == "ambiguity":
+                if kind == "stale_identity":
+                    # Click-through: the same control is still under the
+                    # point, and only the pixels changed.
+                    observed = self._uia("element-identity-at", target_point)
+                    changed = (
+                        observed.get("status") == "ok"
+                        and observed.get("identity") == identity
+                    )
+                elif kind == "ambiguity":
                     observed = self._uia("find", {"locator": locator})
                     changed = (
                         observed.get("status") == "ok"
@@ -316,7 +360,9 @@ class QualificationFaultController:
                         and observed.get("identity") is not None
                         and observed["identity"] != identity
                     )
-                if changed and identity_point is not None:
+                if changed and identity_point is not None and kind != "stale_identity":
+                    # A click-through stale surface leaves the app's elements
+                    # under both points; only the pixels show another record.
                     at_region = self._uia("element-identity-at", identity_point)
                     changed = (
                         at_region.get("status") == "ok"

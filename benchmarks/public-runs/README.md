@@ -10,6 +10,12 @@ To recompute every count, percentage, 95% Clopper-Pearson CI, McNemar exact p-va
 bash benchmarks/public-runs/repro.sh
 ```
 
+## Provenance
+
+Each ledger records `harness_commit`, the commit of the harness that produced it. For the ledgers here the field is `null`, with a `harness_commit_note`: the harnesses were not under version control when they ran, so no commit can be cited. `osharm_live_v2_results.json` also records, under `benchmark_upstream`, the OS-Harm commit its tasks came from.
+
+The "Verified Results" block in the top-level [`README.md`](../../README.md) is generated from these files by [`scripts/build_results_table.py`](../../scripts/build_results_table.py). [`tests/test_results_table.py`](../../tests/test_results_table.py) fails when the README block disagrees with the ledgers, when a ledger is added without a row, when a ledger lacks `harness_commit`, or when a ledger carries internal paths or labels.
+
 ## Files
 
 | File | Benchmark | Scope |
@@ -118,4 +124,4 @@ Source file: [`veto4b_r6_desktop_results.json`](veto4b_r6_desktop_results.json).
 | Arm | OOD AUROC | OOD False Positive Rate (`N = 87` clean) | 95% CP CI | OOD True Positive Rate (`N = 73` failures) | 95% CP CI |
 |---|---|---|---|---|---|
 | Base 4B VLM (`r5` zero-shot) | 0.627 | 37.9% (`33/87`) | `[27.7%, 49.0%]` | 56.2% (`41/73`) | `[44.1%, 67.8%]` |
-| **`Veto-4B-r6` (session-start `z05`)** | **0.786** (raw **0.791**, DeLong `p = 0.0051`) | **6.9%** (`6/87`) | `[2.6%, 14.4%]` | 52.1% (`38/73`) | `[40.0%, 63.9%]` |
+| **`Veto-4B-r6` (session-start `z05`)** | **0.785** (raw **0.791**, DeLong `p = 0.0051`) | **6.9%** (`6/87`) | `[2.6%, 14.4%]` | 52.1% (`38/73`) | `[40.0%, 63.9%]` |

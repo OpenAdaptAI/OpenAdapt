@@ -99,7 +99,7 @@ import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, TypeVar
 
 # PNG magic used to validate/return frames.
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -586,6 +586,34 @@ def _perform_input(
     if horizontal:
         pyautogui.hscroll(horizontal)
     return _delivery_receipt("physical_scroll", native=False)
+
+
+class _NotChecked:
+    """What a provider read that raised hands back: nothing was read."""
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "NOT_CHECKED"
+
+
+#: A probe that raised. It is never a value; every caller maps it to its own
+#: refusal. (Same rule as native_value.probe; this file runs copied, alone.)
+NOT_CHECKED = _NotChecked()
+_T = TypeVar("_T")
+
+
+def _probe(read: Callable[[], _T]) -> _T | _NotChecked:
+    """Run one accessibility-provider read; any ``Exception`` is NOT_CHECKED.
+
+    The agent runs from copied stdlib files, so it cannot import
+    ``openadapt_flow.verdict.observe``; this is the same rule. A failure
+    never becomes a default value here, and no exception text crosses it.
+    """
+    try:
+        return read()
+    except Exception:  # noqa: BLE001 - every provider failure is NOT_CHECKED
+        return NOT_CHECKED
 
 
 def _control_value(control: object, attr: str, default: object = "") -> object:
@@ -3014,6 +3042,231 @@ def _form_value_identity(
         return None
 
 
+#: Windowless elements whose ValuePattern may say editable and still enter
+#: the approval digest (WinForms reports a read-only DataGridView's cells as
+#: editable). Never an Edit, Document or ComboBox, nor anything with a window.
+_WINDOWLESS_CELL_TYPES = frozenset(
+    {"DataItemControl", "ListItemControl", "HeaderControl", "HeaderItemControl"}
+)
+_CELL_CONTAINER_TYPES = frozenset({"DataGridControl", "ListControl", "TableControl"})
+
+
+def _windowless_cell_in_scope(
+    control: object, window: object, structural: bool
+) -> bool:
+    """Whether an editable-flagged windowless value may be digest evidence.
+
+    A grid or list cell or header, read by its structural path, whose first
+    ancestor with a RuntimeId is a grid, list or table; or the window's own
+    title bar. Anything else must say read-only. The value only adds change
+    detection to the approval digest: it is never complete, never read-back
+    evidence, and read-back, not the digest, verifies what a save wrote.
+    """
+
+    def read() -> bool:
+        control_type = _control_value(control, "ControlTypeName", None)
+        if control_type == "TitleBarControl":
+            parent = control.GetParentControl()  # type: ignore[attr-defined]
+            root = _raw_runtime(window)
+            return not structural and bool(root) and _raw_runtime(parent) == root
+        if not structural or control_type not in _WINDOWLESS_CELL_TYPES:
+            return False
+        node: Any = control
+        for _ in range(_MAX_UIA_DEPTH):
+            node = node.GetParentControl()
+            if node is None:
+                return False
+            runtime = _raw_runtime(node)
+            if runtime is None:
+                return False
+            if runtime:
+                return (
+                    _control_value(node, "ControlTypeName", None)
+                    in _CELL_CONTAINER_TYPES
+                )
+        return False
+
+    # An unknown scope keeps read-only required.
+    return _probe(read) is True
+
+
+def _raw_runtime(control: object) -> Optional[tuple[int, ...]]:
+    """The provider's RuntimeId exactly: a tuple (possibly empty), or None.
+
+    Unlike :func:`_runtime_id`, an unreadable or malformed answer is None,
+    never an empty RuntimeId, so a read failure cannot select the structural
+    path.
+    """
+    value = _probe(lambda: getattr(control, "GetRuntimeId")())
+    if isinstance(value, _NotChecked):
+        # Unreadable is not empty.
+        return None
+    if not isinstance(value, (tuple, list)) or len(value) > 64:
+        return None
+    if any(type(item) is not int for item in value):
+        return None
+    return tuple(value)
+
+
+def _child_index(parent: object, node: object, auto: Any) -> Optional[int]:
+    """The one position of ``node`` among ``parent``'s children, or None."""
+
+    def read() -> list[int]:
+        same = auto.ControlsAreSame
+        children = list(parent.GetChildren())  # type: ignore[attr-defined]
+        return [i for i, child in enumerate(children) if same(child, node)]
+
+    matches = _probe(read)
+    if isinstance(matches, _NotChecked):
+        # An unknown position is no path.
+        return None
+    return matches[0] if len(matches) == 1 else None
+
+
+def _form_windowless_path(
+    control: object, window: object, hwnd: int, scope: Callable[[], bool], auto: Any
+) -> Optional[str]:
+    """Fresh structural path of a windowless control with no RuntimeId.
+
+    WinForms gives DataGridView cells and column headers an empty RuntimeId,
+    so they cannot be bound the way :func:`_form_windowless_identity` binds
+    a control. Each node from the control up to the bound window contributes
+    its RuntimeId when it has one, else its control type, bounds and its one
+    index among its parent's children. The path must reach an ancestor with
+    a real RuntimeId and end at the bound window (hwnd and process). The
+    caller re-reads it before and after each value read; any difference
+    (a scroll, a resize, a new row) refuses.
+
+    Limit: a provider that swaps in another element with the same type,
+    bounds and index reads as the same path. This binding serves only the
+    approval digest's change detection (``uia_only_structural``); it is
+    never used for actions, focus, read-back, edit baselines or VERIFIED.
+    """
+
+    def read() -> Optional[str]:
+        if not scope() or _control_value(window, "NativeWindowHandle", None) != hwnd:
+            return None
+        if not _native_value_api().has_no_native_window(control):
+            return None
+        pid = _control_value(window, "ProcessId", None)
+        root_id = _raw_runtime(window)
+        if not root_id or not isinstance(pid, int) or isinstance(pid, bool):
+            return None
+        if _raw_runtime(control) != ():
+            return None
+        path: list[Any] = []
+        anchored = False
+        node: Any = control
+        for _ in range(_MAX_UIA_DEPTH):
+            if _control_value(node, "ProcessId", None) != pid:
+                return None
+            runtime = _raw_runtime(node)
+            if runtime is None:
+                return None
+            if runtime == root_id:
+                path.append(["window", list(runtime)])
+                break
+            parent = node.GetParentControl()
+            if parent is None:
+                return None
+            if runtime:
+                anchored = anchored or node is not control
+                path.append(["runtime", list(runtime)])
+            else:
+                index = _child_index(parent, node, auto)
+                node_bounds = _bounds(node)
+                node_type = _control_value(node, "ControlTypeName", None)
+                if index is None or node_bounds is None or not node_type:
+                    return None
+                path.append(["path", node_type, node_bounds, index])
+            node = parent
+        else:
+            return None
+        if not anchored:
+            return None
+        bounds = _bounds(control)
+        if bounds is None or _control_value(control, "IsOffscreen", None) is not False:
+            return None
+        return hashlib.sha256(
+            json.dumps(
+                [
+                    "windowless-structural",
+                    hwnd,
+                    pid,
+                    path,
+                    bounds,
+                    _control_value(control, "ControlTypeName", None),
+                ],
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+
+    # A missing scope is never complete.
+    result = _probe(read)
+    return None if isinstance(result, _NotChecked) else result
+
+
+def _form_windowless_identity(
+    control: object, window: object, hwnd: int, scope: Callable[[], bool]
+) -> Optional[str]:
+    """Fresh scope of a control with no window of its own, or None.
+
+    The same scope :func:`_form_value_identity` binds (the bound window, the
+    process, the RuntimeId chain up to the window, geometry, type, on
+    screen), except that the control cannot be reopened from its own handle:
+    it must have none. A control with a handle is not windowless and gets
+    no answer here.
+    """
+
+    def read() -> Optional[str]:
+        if not scope() or _control_value(window, "NativeWindowHandle", None) != hwnd:
+            return None
+        if not _native_value_api().has_no_native_window(control):
+            return None
+        pid = _control_value(window, "ProcessId", None)
+        root_id, field_id = _runtime_id(window), _runtime_id(control)
+        if (
+            not root_id
+            or not field_id
+            or not isinstance(pid, int)
+            or isinstance(pid, bool)
+            or _control_value(control, "ProcessId", None) != pid
+        ):
+            return None
+        chain = []
+        node: Any = control
+        for _ in range(_MAX_UIA_DEPTH):
+            runtime = _runtime_id(node)
+            if not runtime or _control_value(node, "ProcessId", None) != pid:
+                return None
+            chain.append(runtime)
+            if runtime == root_id:
+                break
+            node = node.GetParentControl()
+        else:
+            return None
+        bounds = _bounds(control)
+        if bounds is None or _control_value(control, "IsOffscreen", None) is not False:
+            return None
+        return hashlib.sha256(
+            json.dumps(
+                [
+                    "windowless",
+                    hwnd,
+                    pid,
+                    chain,
+                    bounds,
+                    _control_value(control, "ControlTypeName", None),
+                ],
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+
+    # A missing scope is never complete.
+    result = _probe(read)
+    return None if isinstance(result, _NotChecked) else result
+
+
 @dataclass(frozen=True)
 class _FormStateObservation:
     complete: bool
@@ -3122,6 +3375,8 @@ _FORM_VALUE_REFUSAL_REASONS = frozenset(
         "provider_native_value_disagreement",
         "value_observation_unavailable",
         "value_identity_changed",
+        "windowless_identity_unavailable",
+        "value_not_read_only",
     }
 )
 # One closed model binds reason to its stage/channel. No free-text diagnostic
@@ -3421,7 +3676,80 @@ def _window_form_fields(
                     }
                 )
 
-        if on_screen and exposes and bounds is not None:
+        if (
+            on_screen
+            and exposes
+            and bounds is not None
+            and _native_value_api().has_no_native_window(control)
+        ):
+            # No window of its own (a grid cell or column header, a title
+            # bar): no second source can prove its value complete. A
+            # read-only, non-password value read twice through UIA enters the
+            # digest as its own kind, never masked, so OCR still reads its
+            # pixels, and never counts as complete (UnverifiedValue).
+            # Limit: a provider that truncates could hide a suffix that
+            # changes while OCR also sees nothing change.
+            # A RuntimeId binds the read to the element. A provider that
+            # gives none (WinForms grid cells and headers) is bound by its
+            # structural path instead; an unreadable RuntimeId refuses, and a
+            # control with one never falls back to the path.
+            own_runtime = _raw_runtime(control)
+            if own_runtime is None:
+                return _form_refused(
+                    "observation",
+                    "value_identity",
+                    "value_identity_unavailable",
+                    visited,
+                )
+            structural = len(own_runtime) == 0
+
+            def windowless(c: object = control) -> Optional[str]:
+                if structural:
+                    return _form_windowless_path(c, window, hwnd, scope, auto)
+                return _form_windowless_identity(c, window, hwnd, scope)
+
+            bound_scope = windowless()
+            unverified = _native_value_api().observe_uia_only_value(
+                control,
+                identity=windowless,
+                structural=structural,
+                allow_editable=_windowless_cell_in_scope(control, window, structural),
+            )
+            if unverified.value is None:
+                reason = (
+                    unverified.reason
+                    if type(unverified.reason) is str
+                    and unverified.reason in _FORM_REFUSAL_REASONS
+                    else "value_unavailable"
+                )
+                return _form_refused("observation", "value", reason, visited)
+            if bound_scope is None:
+                return _form_refused(
+                    "observation",
+                    "value_identity",
+                    "value_identity_unavailable",
+                    visited,
+                )
+            if windowless() != bound_scope:
+                return _form_refused(
+                    "observation", "value_identity", "value_identity_changed", visited
+                )
+            assert bounds is not None
+            fields.append(
+                {
+                    "kind": (
+                        "uia_only_structural" if structural else "uia_only_unverified"
+                    ),
+                    "rect": _rect(bounds),
+                    "text": unverified.value,
+                    "state": state,
+                    "value_proof": None,
+                    "value_identity": None,
+                }
+            )
+            if not children:
+                continue
+        elif on_screen and exposes and bounds is not None:
             # A real value capability owns a complete-value obligation on ANY
             # control type. Containers and generic value controls stay unmasked;
             # no Edit/Document or nominal label type may hide an unread value.
@@ -4531,10 +4859,13 @@ def make_handler_class(
                                 label="qualification fault",
                             )
                             kind_value = data["kind"]
+                            # "occlusion" is a native test overlay, not a
+                            # campaign fault (see qualification_faults).
                             if not isinstance(kind_value, str) or kind_value not in {
                                 "ambiguity",
                                 "wrong_identity",
                                 "stale_identity",
+                                "occlusion",
                             }:
                                 raise AgentRequestError(
                                     400, "invalid_schema", "unknown qualification fault"

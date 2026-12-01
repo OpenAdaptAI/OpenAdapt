@@ -17,6 +17,11 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# Read-only token for every job. No job here writes to the repository; a job
+# that needs more must grant it on the job itself.
+permissions:
+  contents: read
+
 jobs:
   run-ci:
     if: github.event.pull_request.draft != true
@@ -39,7 +44,7 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
 
@@ -67,7 +72,7 @@ jobs:
 
       - name: Set up Python ${{ matrix.python-version }}
         if: steps.scope.outputs.run == 'true'
-        uses: actions/setup-python@v7.1.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
 
