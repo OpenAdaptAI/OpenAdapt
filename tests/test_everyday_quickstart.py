@@ -27,9 +27,7 @@ try:
     )
     from openadapt_flow.runtime.effects.local_state import LocalStateVerifier
     from openadapt_flow.verify_run import VerifyConfig
-except (
-    ImportError
-):  # launcher CI installs released openadapt-flow without everyday probes
+except ImportError:  # launcher CI installs released openadapt-flow without everyday probes
     _MacosCalendarEventSource = None  # type: ignore[assignment]
     _MacosNightShiftSource = None  # type: ignore[assignment]
     LocalStateVerifier = None  # type: ignore[assignment]

@@ -105,9 +105,7 @@ def _package_ruleset(pattern: str, *rule_types: str) -> dict:
         "openadapt-kernel",
     ],
 )
-def test_release_hosting_accepts_a_package_tag_under_its_own_rules(
-    package: str,
-) -> None:
+def test_release_hosting_accepts_a_package_tag_under_its_own_rules(package: str) -> None:
     MODULE.verify_release_hosting_documents(
         {"enabled": True},
         [
@@ -129,12 +127,7 @@ def test_release_hosting_launcher_rules_do_not_cover_a_package_tag() -> None:
 
 @pytest.mark.parametrize(
     "tag",
-    [
-        "openadapt-v2.2.0",
-        "openadapt-viewer-v1.0.0",
-        "flow-v2.2.0",
-        "openadapt-flow-2.2.0",
-    ],
+    ["openadapt-v2.2.0", "openadapt-viewer-v1.0.0", "flow-v2.2.0", "openadapt-flow-2.2.0"],
 )
 def test_release_hosting_refuses_a_tag_outside_the_package_list(tag: str) -> None:
     with pytest.raises(ValueError, match="release tag must be"):

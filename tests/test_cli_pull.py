@@ -12,9 +12,7 @@ def test_pull_forwards_arguments(monkeypatch) -> None:
     monkeypatch.setattr(cli, "_flow_verbs", lambda: frozenset({"pull"}))
     monkeypatch.setattr(cli, "_require_supported_python", lambda: None)
     monkeypatch.setattr(cli, "_invoke_flow", lambda argv: seen.append(argv) or 0)
-    result = CliRunner().invoke(
-        cli.main, ["pull", "openemr/new-referral", "--out", "x"]
-    )
+    result = CliRunner().invoke(cli.main, ["pull", "openemr/new-referral", "--out", "x"])
     assert result.exit_code == 0
     assert seen == [["pull", "openemr/new-referral", "--out", "x"]]
 

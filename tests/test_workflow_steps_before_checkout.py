@@ -24,13 +24,9 @@ def test_no_run_step_before_checkout_uses_a_repo_directory() -> None:
     problems = []
     for path in sorted(WORKFLOWS.glob("*.yml")):
         workflow = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-        default = ((workflow.get("defaults") or {}).get("run") or {}).get(
-            "working-directory"
-        )
+        default = ((workflow.get("defaults") or {}).get("run") or {}).get("working-directory")
         for name, job in (workflow.get("jobs") or {}).items():
-            job_default = ((job.get("defaults") or {}).get("run") or {}).get(
-                "working-directory", default
-            )
+            job_default = ((job.get("defaults") or {}).get("run") or {}).get("working-directory", default)
             checked_out = False
             for step in job.get("steps") or []:
                 if "actions/checkout" in str(step.get("uses", "")):
@@ -38,7 +34,5 @@ def test_no_run_step_before_checkout_uses_a_repo_directory() -> None:
                 if "run" in step and not checked_out:
                     directory = step.get("working-directory", job_default)
                     if _inside_repo(directory):
-                        problems.append(
-                            f"{path.name}:{name}:{step.get('name')} -> {directory}"
-                        )
+                        problems.append(f"{path.name}:{name}:{step.get('name')} -> {directory}")
     assert problems == [], "\n".join(problems)

@@ -363,9 +363,8 @@ def test_a_held_run_is_checked_through_the_real_reader(
 
     db = tmp_path / "patients.db"
     env = {**os.environ, "PN_DB": str(db)}
-    subprocess.run(
-        [sys.executable, str(PN_DB), "seed"], env=env, check=True, capture_output=True
-    )
+    subprocess.run([sys.executable, str(PN_DB), "seed"], env=env, check=True,
+                   capture_output=True)
     seed_rows = _read_all(db)
     if column is not None:
         con = sqlite3.connect(db)
@@ -401,9 +400,8 @@ def test_a_halted_target_note_changed_to_null_through_real_reader_fails(
 
     db = tmp_path / f"patients_{phase}.db"
     env = {**os.environ, "PN_DB": str(db)}
-    subprocess.run(
-        [sys.executable, str(PN_DB), "seed"], env=env, check=True, capture_output=True
-    )
+    subprocess.run([sys.executable, str(PN_DB), "seed"], env=env, check=True,
+                   capture_output=True)
 
     seed_rows = _read_all(db)
     evidence = _passing()
@@ -427,7 +425,5 @@ def test_a_halted_target_note_changed_to_null_through_real_reader_fails(
     evidence[phase]["rows"] = _read_all(db)
     problems = check.check(evidence)
     assert f"{phase}: the target holds an unexpected note" in problems
-    assert (
-        f"{phase}: the target was written but the outcome is 'HALTED_BEFORE_EFFECT'"
-        in problems
-    )
+    assert f"{phase}: the target was written but the outcome is 'HALTED_BEFORE_EFFECT'" in problems
+

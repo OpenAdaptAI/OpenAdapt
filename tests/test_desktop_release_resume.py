@@ -158,9 +158,7 @@ def test_a_resume_is_bound_to_the_tag_not_to_mains_current_tree() -> None:
         "Require that commit's Packages run and its desktop jobs to have passed",
         "Require that main has not changed Desktop since that commit",
     ):
-        assert gate[name]["if"].startswith("steps.state.outputs.release == 'true'"), (
-            name
-        )
+        assert gate[name]["if"].startswith("steps.state.outputs.release == 'true'"), name
     # A resume leaves the release output empty, so nothing builds.
     assert _jobs()["gate"]["outputs"]["release"] == "${{ steps.fresh.outputs.release }}"
     branch = _resume_branch()

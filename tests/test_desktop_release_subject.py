@@ -96,9 +96,7 @@ def test_every_event_takes_the_newest_first_parent_desktop_commit() -> None:
     run = _gate_steps()[SUBJECT_STEP]["run"]
     # One subject rule for every event, never the run that started this one.
     assert run.count('subject="$(git log') == 1
-    assert (
-        'subject="$(git log -1 --first-parent --format=%H "${GITHUB_SHA}" -- .)"' in run
-    )
+    assert 'subject="$(git log -1 --first-parent --format=%H "${GITHUB_SHA}" -- .)"' in run
     assert 'subject="${PACKAGES_HEAD_SHA}"' not in run
     assert 'subject="${GITHUB_SHA}"' not in run
     # The run that started this one must still be on the history that is built.
@@ -139,10 +137,7 @@ def test_only_a_history_without_desktop_changes_is_not_a_candidate() -> None:
 
 def test_a_partly_published_version_warns_on_unrelated_runs() -> None:
     run = _gate_steps()[STATE_STEP]["run"]
-    assert (
-        _gate_steps()[STATE_STEP]["env"]["SUBJECT"]
-        == "${{ steps.subject.outputs.sha }}"
-    )
+    assert _gate_steps()[STATE_STEP]["env"]["SUBJECT"] == "${{ steps.subject.outputs.sha }}"
     # Warns on another commit's Packages run or a schedule; still fails a
     # dispatch and the Desktop commit's own run.
     quiet = (
@@ -184,7 +179,7 @@ def test_the_subjects_latest_successful_push_run_decides() -> None:
     step = _gate_steps()[PACKAGES_STEP]
     assert step["id"] == "packages"
     run = step["run"]
-    lookup = run.split('passed="$(gh api', 1)[1].split(')"', 1)[0]
+    lookup = run.split('passed="$(gh api', 1)[1].split(")\"", 1)[0]
     for clause in (
         'head_sha="${SUBJECT}"',
         "event=push",
@@ -248,12 +243,10 @@ def test_a_release_requires_macos_and_windows_on_the_oldest_python() -> None:
     run = _gate_steps()[PACKAGES_STEP]["run"]
     assert "for os in macos-latest windows-latest; do" in run
     assert 'job="desktop test / Python engine tests (${os}, py3.11)"' in run
-    assert 'grep -qxF "$(printf \'success\\t%s\' "${job}")"' in run
+    assert "grep -qxF \"$(printf 'success\\t%s' \"${job}\")\"" in run
 
 
-def test_the_push_matrix_keeps_the_oldest_python_while_a_version_is_unreleased() -> (
-    None
-):
+def test_the_push_matrix_keeps_the_oldest_python_while_a_version_is_unreleased() -> None:
     path = Path(__file__).resolve().parents[1] / ".github/workflows/desktop-test.yml"
     jobs = yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"]
     pending = jobs["release-pending"]
@@ -267,9 +260,6 @@ def test_the_push_matrix_keeps_the_oldest_python_while_a_version_is_unreleased()
     assert tests["needs"] == "release-pending"
     assert tests["if"] == "${{ !cancelled() }}"
     exclude = tests["strategy"]["matrix"]["exclude"]
-    assert (
-        "github.event_name == 'push' && needs.release-pending.outputs.pending == 'false'"
-        in exclude
-    )
+    assert "github.event_name == 'push' && needs.release-pending.outputs.pending == 'false'" in exclude
     assert '{"os":"macos-latest","python-version":"3.11"}' in exclude
     assert '{"os":"windows-latest","python-version":"3.11"}' in exclude

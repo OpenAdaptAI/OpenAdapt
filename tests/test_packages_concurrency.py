@@ -23,9 +23,7 @@ from typing import Any
 import pytest
 import yaml
 
-WORKFLOW = (
-    Path(__file__).resolve().parents[1] / ".github" / "workflows" / "packages.yml"
-)
+WORKFLOW = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "packages.yml"
 
 
 def _concurrency(workflow: Path = WORKFLOW) -> dict[str, str]:
@@ -183,9 +181,7 @@ def _push(run_id: int, sha: str, commits: int = 2) -> dict[str, Any]:
             "ref": "refs/heads/main",
             "event": {
                 "head_commit": {"id": sha},
-                "commits": [
-                    {"id": f"{sha}{i}", "modified": []} for i in range(commits)
-                ],
+                "commits": [{"id": f"{sha}{i}", "modified": []} for i in range(commits)],
             },
         }
     }
@@ -203,14 +199,10 @@ def _pull_request(number: int, run_id: int) -> dict[str, Any]:
 
 
 def _other(event_name: str, run_id: int, sha: str = "same") -> dict[str, Any]:
-    return {
-        "github": {"event_name": event_name, "sha": sha, "run_id": run_id, "event": {}}
-    }
+    return {"github": {"event_name": event_name, "sha": sha, "run_id": run_id, "event": {}}}
 
 
-def _group_and_cancel(
-    context: dict[str, Any], workflow: Path = WORKFLOW
-) -> tuple[str, bool]:
+def _group_and_cancel(context: dict[str, Any], workflow: Path = WORKFLOW) -> tuple[str, bool]:
     concurrency = _concurrency(workflow)
     group = _evaluate(concurrency["group"], context)
     cancel = _evaluate(str(concurrency["cancel-in-progress"]), context)
@@ -221,9 +213,7 @@ def _group_and_cancel(
 def _desktop_push_survives(workflow: Path = WORKFLOW) -> bool:
     # The #1574 sequence: a Desktop-changing merge, then an unrelated merge.
     desktop_group, _ = _group_and_cancel(_push(40210206361, "05a84be7e"), workflow)
-    later_group, later_cancels = _group_and_cancel(
-        _push(40210715609, "a016fd67e"), workflow
-    )
+    later_group, later_cancels = _group_and_cancel(_push(40210715609, "a016fd67e"), workflow)
     return desktop_group != later_group or not later_cancels
 
 
@@ -267,9 +257,7 @@ def test_the_rule_does_not_read_the_push_payloads_file_lists() -> None:
     assert "github.event.commits" not in str(concurrency["cancel-in-progress"])
 
 
-def test_the_old_payload_rule_would_have_cancelled_the_desktop_push(
-    tmp_path: Path,
-) -> None:
+def test_the_old_payload_rule_would_have_cancelled_the_desktop_push(tmp_path: Path) -> None:
     # Guards the evaluator itself: the rule this replaced fails the #1574 case.
     old = tmp_path / "packages.yml"
     old.write_text(
@@ -297,13 +285,7 @@ def test_the_evaluator_reads_github_semantics() -> None:
     # || and && return operands, missing properties are null, ! negates.
     context = {"github": {"a": 0, "b": "x", "event": {"commits": [{"m": ["a/b"]}]}}}
     assert _evaluate("${{ github.a || github.b }}", context) == "x"
-    assert (
-        _evaluate("${{ github.event.pull_request.number || 'none' }}", context)
-        == "none"
-    )
+    assert _evaluate("${{ github.event.pull_request.number || 'none' }}", context) == "none"
     assert _evaluate("${{ !github.event.commits[19] && 'short' }}", context) == "short"
     assert _evaluate("p-${{ github.b == 'x' }}", context) == "p-true"
-    assert (
-        _evaluate("${{ contains(toJSON(github.event.commits), 'a/b') }}", context)
-        == "true"
-    )
+    assert _evaluate("${{ contains(toJSON(github.event.commits), 'a/b') }}", context) == "true"
