@@ -1027,6 +1027,107 @@ def test_a_plaintext_draft_block_stays_on_its_own_thread(
     assert seen == [True]
 
 
+def _bare_recordings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, count: int
+) -> list[Any]:
+    """Recordings whose capture does nothing, to watch only the at-rest choice."""
+
+    import importlib
+
+    from openadapt_flow import at_rest
+
+    compile_agent_module = importlib.import_module("openadapt_flow.jit.compile_agent")
+    Recording = compile_agent_module.Recording
+    for name in (at_rest.OPT_OUT_ENV, at_rest.ENCRYPT_ENV, at_rest.MODE_ENV):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(Recording, "_enter_capture", lambda self: self)
+    monkeypatch.setattr(Recording, "_exit_capture", lambda self, *exc: False)
+    return [
+        Recording(
+            SimpleNamespace(
+                withhold_credentials=False, program_dir=tmp_path / f"program{i}"
+            ),
+            {},
+            {},
+            "test",
+        )
+        for i in range(count)
+    ]
+
+
+def test_a_capture_writes_plaintext_without_touching_the_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The capture's plaintext choice is not an environment variable: a child
+    process it starts and every later write keep the default."""
+
+    import threading
+
+    from openadapt_flow import at_rest
+
+    (rec,) = _bare_recordings(tmp_path, monkeypatch, 1)
+    before = dict(os.environ)
+    inside = threading.Event()
+    done = threading.Event()
+    seen: list[bool] = []
+
+    def other() -> None:
+        inside.wait(5)
+        seen.append(at_rest.seal_new("a compiled bundle", tmp_path / "other"))
+        done.set()
+
+    worker = threading.Thread(target=other)
+    worker.start()
+    with rec:
+        assert dict(os.environ) == before
+        assert not at_rest.seal_new("a compiled bundle", tmp_path / "draft")
+        inside.set()
+        done.wait(5)
+    worker.join(5)
+    # Another thread kept sealing while the capture was open.
+    assert seen == [True]
+    assert dict(os.environ) == before
+    assert at_rest.seal_new("a compiled bundle", tmp_path / "after")
+
+
+def test_overlapping_captures_leave_plaintext_off_whatever_order_they_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two captures in one process, the first ending first: with the process
+    wide opt-out, the second restored the first's setting and left plaintext
+    on for the rest of the process."""
+
+    import threading
+
+    from openadapt_flow import at_rest
+
+    first, second = _bare_recordings(tmp_path, monkeypatch, 2)
+    started = threading.Event()
+    first_ended = threading.Event()
+    errors: list[BaseException] = []
+
+    def run_second() -> None:
+        try:
+            with second:
+                started.set()
+                first_ended.wait(5)
+                assert not at_rest.seal_new("a compiled bundle", tmp_path / "s")
+        except BaseException as exc:  # noqa: BLE001 - reported below
+            errors.append(exc)
+
+    worker = threading.Thread(target=run_second)
+    with first:
+        worker.start()
+        started.wait(5)
+    first_ended.set()
+    assert at_rest.seal_new("a compiled bundle", tmp_path / "between")
+    worker.join(5)
+    assert errors == []
+    assert at_rest.seal_new("a compiled bundle", tmp_path / "after")
+    assert at_rest.OPT_OUT_ENV not in os.environ
+    assert at_rest.ENCRYPT_ENV not in os.environ
+
+
 def test_strict_mode_refuses_the_draft_recompile(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

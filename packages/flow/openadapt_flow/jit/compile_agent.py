@@ -543,15 +543,18 @@ class Recording:
         plaintext by design: the draft lifecycle re-seals and signs the
         bundle's files directly. Under the default (encryption on), this
         capture is named on stderr and in the plaintext ledger, and strict
-        mode refuses it before anything is recorded. The opt-out lasts for
-        this capture only."""
+        mode refuses it before anything is recorded. The plaintext choice
+        lasts for this capture only, on this thread only
+        (:func:`~openadapt_flow.at_rest.plaintext_draft`): it changes no
+        environment variable, so another thread, a child process, an
+        overlapping capture and everything after this one keep the default."""
         from openadapt_flow import at_rest
 
         at_rest.unsealed_write(
             "a JIT draft (its recording and bundle are plaintext by design)",
             self._owner.program_dir,
         )
-        self._plaintext.enter_context(at_rest.opted_out("a JIT draft"))
+        self._plaintext.enter_context(at_rest.plaintext_draft("a JIT draft"))
         try:
             return self._enter_capture()
         except BaseException:
