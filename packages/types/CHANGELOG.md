@@ -1,7 +1,17 @@
 # CHANGELOG
 
 
-## Unreleased
+## v0.24.3 (2026-12-01)
+
+Compatibility: for every input 0.24.2 accepts, `outcome_word` and
+`build_evidence_scope` return the same word except for a confirmed level 1
+or level 2 check with no basis. That check was `SHOWN` and is now `RECORDED`,
+or `ATTESTED` when an operator attested it. Both words were already valid at
+those levels in 0.24.2, and they are consistent with the same `record/run/v1`
+outcomes as `SHOWN`. No word becomes stronger and no call that worked now
+raises. `SHOWN` blocks written earlier still validate. openadapt-flow 4.1.0, which accepts
+`>=0.24.2,<0.25.0`, needs this release to name the `post_save_screen` and
+`reopened_record` bases on its receipts; with 0.24.2 it names none.
 
 - `check_level`: the post-save screen check earns `VERIFIED`. New bases
   `post_save_screen` (level 1) and `reopened_record` (level 2) are handed out
