@@ -81,6 +81,14 @@ openadapt-flow item-approval decline RUN_DIR ... --reason wrong_values
   is gone, another of the app's windows reaches outside that frame, or a
   monitor sits left of or above the primary one (the window's frame and the
   screenshot's pixels would then be offset), it reads the whole screen.
+  Each text box, label and button that has its own window is read by its
+  value, proved complete by two independent sources. A control drawn by its
+  parent, with no window of its own (a grid cell or column header, a title
+  bar), can't be proved that way. When it is read-only and not a password
+  field, its UI Automation value is read twice, must match, and enters the
+  digest as its own kind; the screen text there is still read too. Any
+  other control without a proof stops the item. See
+  [Limits](LIMITS.md#windows-approval-controls-without-their-own-window).
   Elsewhere it reads the words on the screen. An API step prepares its
   request again instead; a request whose digest changed stops the item
   before the save, and the GUI steps don't run in its place.

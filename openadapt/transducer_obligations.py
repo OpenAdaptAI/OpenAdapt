@@ -15,6 +15,14 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Iterator
 
+from openadapt._evidence import (
+    EvidenceKind,
+    Verdict,
+    evaluate_field,
+    has_negation_or_modal,
+    occurrences,
+)
+
 __all__ = [
     "CompiledFieldObligation",
     "MicroHandoffResolution",
@@ -77,24 +85,262 @@ _CPT_CTX_RE = re.compile(r"(?:CPT|procedure|HCPCS)\D{0,25}?\b(\d{5})\b", re.IGNO
 _HCPCS_RE = re.compile(r"\b[A-V]\d{4}\b")
 _ICD_RE = re.compile(r"\b[A-TV-Z]\d{2}(?:\.[0-9A-Za-z]{1,4})?\b")
 
-# Free-text kinds compare after whitespace/case normalisation.
-_LOOSE_KINDS = frozenset({"date", "phrase", "field"})
+#: How each obligation kind compares (``openadapt._evidence``). A kind not
+#: listed is guessed from the value's shape.
+_EVIDENCE_KINDS: dict[str, EvidenceKind] = {
+    "identifier": "code",
+    "cpt": "code",
+    "hcpcs": "code",
+    "icd10": "code",
+    "amount": "currency",
+    "date": "date",
+    "phrase": "text",
+    "narrative_criterion": "text",
+}
 
 
 def _norm(text: str) -> str:
     return " ".join(str(text).lower().split())
 
 
-def _is_loose(ob: CompiledFieldObligation) -> bool:
-    return (not ob.exact_match) or ob.kind in _LOOSE_KINDS
+def _evidence_kind(ob: CompiledFieldObligation) -> EvidenceKind:
+    return _EVIDENCE_KINDS.get(ob.kind, "auto")
+
+
+def _labels(ob: CompiledFieldObligation) -> list[str]:
+    """The label as written and with ``_`` read as a space, without a
+    ``(document)`` source note."""
+
+    base = re.sub(r"\s*\([^)]*\)\s*$", "", ob.label or "").strip()
+    out: list[str] = []
+    for label in (base, base.replace("_", " ")):
+        if label and label not in out:
+            out.append(label)
+    return out
+
+
+#: Kinds whose label comes from the prompt ("date", "CPT code", an ID's own
+#: prefix), not from the page. Their value must be the whole value of some
+#: ``Label: value`` field on the page instead.
+_PROMPT_LABEL_KINDS = frozenset(
+    {
+        "identifier",
+        "cpt",
+        "hcpcs",
+        "icd10",
+        "amount",
+        "date",
+        "phrase",
+        "narrative_criterion",
+    }
+)
+#: A ``Label:`` / ``Label =`` on the page: up to four words, before a colon,
+#: an equals sign or a hash.
+_PAGE_LABEL_RE = re.compile(
+    r"(?<![\w-])([^\W\d_][\w./#-]*(?:[ ][^\W\d_][\w./#-]*){0,3})[\"']?[ \t]*[:=#]"
+)
+
+
+#: The page-label words that name each prompt kind. A value whose label came
+#: from the prompt verifies on a page field only when every word of that
+#: field's label is here, in the obligation's own label, or (for an ID) names
+#: the ID's prefix. ``Copay:``, ``Balance due:``, ``Filter:``, ``Expected:``,
+#: ``Due:`` and ``Prev claim:`` don't name the obligation.
+_KIND_LABEL_WORDS: dict[str, frozenset[str]] = {
+    "amount": frozenset(
+        {
+            "amount",
+            "charge",
+            "charges",
+            "total",
+            "fee",
+            "fees",
+            "price",
+            "cost",
+            "billed",
+        }
+    ),
+    "date": frozenset({"date", "service", "visit", "encounter", "dos", "of"}),
+    "cpt": frozenset({"cpt", "code", "procedure", "proc", "px"}),
+    "hcpcs": frozenset({"hcpcs", "code", "procedure", "proc", "px", "supply"}),
+    "icd10": frozenset({"icd", "code", "diagnosis", "diag", "dx"}),
+    "identifier": frozenset({"id", "number", "num", "ref", "reference", "record"}),
+    "phrase": frozenset(
+        {
+            "note",
+            "notes",
+            "comment",
+            "comments",
+            "text",
+            "description",
+            "reason",
+            "narrative",
+            "summary",
+            "remark",
+            "remarks",
+            "memo",
+            "message",
+            "details",
+        }
+    ),  # fmt: skip
+}
+_KIND_LABEL_WORDS["narrative_criterion"] = _KIND_LABEL_WORDS["phrase"]
+
+
+#: What each listed ID prefix (``_ID_RE``) is called on a page. A page label
+#: names an ID only through its prefix itself, these words, or the generic ID
+#: words, never by sharing letters: ``Claimant ID``, ``Maternal MRN`` and
+#: ``Mother Record Number`` name another record.
+_PREFIX_WORDS: dict[str, frozenset[str]] = {
+    "REF": frozenset({"reference"}),
+    "CLM": frozenset({"claim"}),
+    "PA": frozenset({"prior", "authorization", "auth"}),
+    "ORD": frozenset({"order"}),
+    "MRN": frozenset({"medical", "record", "number"}),
+    "POL": frozenset({"policy"}),
+    "DEN": frozenset({"denial"}),
+    "FAX": frozenset({"fax"}),
+    "AUTH": frozenset({"authorization", "auth"}),
+}
+
+
+def _label_names_obligation(ob: CompiledFieldObligation, label: str) -> bool:
+    """Every word of the page label names the obligation: a word of its kind
+    (``_KIND_LABEL_WORDS``), of its own label, or, for an ID, its prefix or
+    a listed name for it (``_PREFIX_WORDS``)."""
+
+    words = re.findall(r"[a-z]+", _abbreviated_label(label))
+    if not words:
+        return False
+    allowed = _KIND_LABEL_WORDS.get(ob.kind, frozenset()) | set(
+        re.findall(r"[a-z]+", (ob.label or "").lower())
+    )
+    prefix = _id_prefix(ob)
+    if prefix is not None:
+        allowed |= {prefix.lower()} | _PREFIX_WORDS.get(prefix, frozenset())
+    return set(words) <= allowed
+
+
+def _abbreviated_label(label: str) -> str:
+    """``Claim No.`` / ``Claim #`` read as ``claim number``."""
+
+    return re.sub(r"\bno\b\.?|#", " number ", label.lower())
+
+
+def _label_lines(label: str, text: str) -> list[str]:
+    pattern = re.compile(rf"(?<![\w-]){re.escape(label)}[\"']?[ \t]*[:=#]", re.I)
+    return [line for line in text.splitlines() if pattern.search(line)]
+
+
+def _labelled_by_page(ob: CompiledFieldObligation, text: str) -> bool:
+    """The value is the whole bound value of a ``Label: value`` field whose
+    label names the obligation (``Charge:`` for an amount, ``Visit date:`` for
+    a date, ``Claim ID:`` for ``CLM-1234``), on a line with no negation,
+    failure or modal word (``Error``, ``not found``, ``Unable``, ``pending``).
+
+    A page label is evidence of position, so it must also name what the value
+    is: ``Copay: $250.00`` doesn't verify a charge, and ``Due: 2026-11-29``
+    doesn't verify a visit date. An ID whose only label is its own prefix
+    (``CLM``) must be the value of the one field on the page that holds an
+    ID with that prefix: with two such fields (a worklist, a header for
+    another record) it can't verify.
+    """
+
+    kind = _evidence_kind(ob)
+    labels = dict.fromkeys(m.group(1).strip() for m in _PAGE_LABEL_RE.finditer(text))
+    results = {
+        label: evaluate_field(ob.expected_value, text, label=label, kind=kind)
+        for label in labels
+    }
+    prefix = _id_prefix(ob)
+    if prefix is not None:
+        carrying = [
+            label
+            for label, result in results.items()
+            if prefix
+            in {p for value in result.bound_values for p, _ in _structured_ids(value)}
+        ]
+        if len(carrying) != 1:
+            return False
+        results = {carrying[0]: results[carrying[0]]}
+    for label, result in results.items():
+        if result.basis != "label" or result.verdict is not Verdict.MATCH:
+            continue
+        if not _label_names_obligation(ob, label):
+            continue
+        lines = _label_lines(label, text)
+        refusing = [
+            line
+            for line in lines
+            if has_negation_or_modal(
+                re.sub(re.escape(ob.expected_value), " ", line, flags=re.IGNORECASE)
+            )
+        ]
+        if lines and not refusing:
+            return True
+    return False
+
+
+def _id_prefix(ob: CompiledFieldObligation) -> str | None:
+    """The prefix of a structured-ID obligation (``CLM`` for ``CLM-1234``)."""
+
+    if ob.kind != "identifier":
+        return None
+    match = _STRUCTURED_ID_RE.fullmatch(ob.expected_value.strip())
+    return match.group(1).upper() if match else None
+
+
+def _other_ids_with_prefix(ob: CompiledFieldObligation, text: str) -> bool:
+    """Another ID with the same prefix is on the page (a worklist, a header
+    for a different record): the read-back can't show which one was saved."""
+
+    match = _STRUCTURED_ID_RE.fullmatch(ob.expected_value.strip())
+    if match is None:
+        return False
+    prefix = match.group(1).upper()
+    want = ob.expected_value.strip().lower()
+    return any(
+        p == prefix and value.lower() != want for p, value in _structured_ids(text)
+    )
 
 
 def _value_in_text(ob: CompiledFieldObligation, text: str) -> bool:
+    """True only when ``text`` proves the value (the shared strict matcher).
+
+    The value must be bound to the obligation's label (``Dose: 5 mg``), be
+    the whole read-back, or, for a kind whose label came from the prompt, be
+    the whole value of some ``Label: value`` field on the page. A value merely
+    found in longer text, a label with two values, a value inside a longer
+    token (``250`` in ``$1,250.00``) or an ID next to another ID with the
+    same prefix is not proof. Callers that only need to locate a value use
+    :func:`_value_located`.
+    """
+
     if not ob.expected_value:
         return False
-    if _is_loose(ob):
-        return _norm(ob.expected_value) in _norm(text)
-    return ob.expected_value in text
+    if ob.kind == "identifier" and _other_ids_with_prefix(ob, text):
+        return False
+    kind = _evidence_kind(ob)
+    if ob.kind in _PROMPT_LABEL_KINDS:
+        # The prompt's label ("date") would bind inside "Service date".
+        whole = evaluate_field(ob.expected_value, text, kind=kind)
+        return whole.verdict is Verdict.MATCH or _labelled_by_page(ob, text)
+    results = [
+        evaluate_field(ob.expected_value, text, label=label, kind=kind)
+        for label in _labels(ob) or [None]
+    ]
+    bound = {r.verdict for r in results if r.basis == "label"}
+    if bound:
+        return bound == {Verdict.MATCH}
+    return results[0].verdict is Verdict.MATCH
+
+
+def _value_located(ob: CompiledFieldObligation, text: str) -> bool:
+    """The value appears in ``text`` as whole tokens. Locates, never proves."""
+
+    if not ob.expected_value:
+        return False
+    return occurrences(ob.expected_value, text, kind=_evidence_kind(ob)) > 0
 
 
 def compile_obligations_from_spec(
@@ -259,7 +505,7 @@ def mark_drafted_from_action(
         if ob.status in (
             ObligationStatus.PENDING,
             ObligationStatus.MISSING,
-        ) and _value_in_text(ob, action_text_or_value or ""):
+        ) and _value_located(ob, action_text_or_value or ""):
             ob.status = ObligationStatus.DRAFTED
             marked.append(ob.field_id)
     return marked
@@ -283,7 +529,11 @@ def diff_readback_against_obligations(
     is_editable: bool = False,
     is_toast: bool = False,
 ) -> ObligationDiffResult:
-    """Compare a read-back to obligations; verified only at 100% coverage."""
+    """Compare a read-back to obligations; verified only at 100% coverage.
+
+    Each value must be proven by the shared strict matcher: bound to its
+    label or the whole read-back, never only found somewhere in the text.
+    """
     required = [o for o in obligations if o.required]
     if is_toast or is_editable:
         what = "a toast" if is_toast else "an editable field"

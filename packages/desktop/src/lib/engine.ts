@@ -121,7 +121,7 @@ export const CMD = {
   CHROME_PROFILE_CLOSE: "chrome_profile_close",
   CHROME_PROFILE_REVOKE: "chrome_profile_revoke",
   AUTHORING_PIN_TARGET: "authoring_pin_target",
-  // config / settings (lane, phi_mode, hosted host)
+  // config / settings (lane, hosted host)
   GET_CONFIG: "get_config",
   SET_CONFIG: "set_config",
   // Usage-stats consent and the update check (openadapt_desktop/privacy_settings.py).
