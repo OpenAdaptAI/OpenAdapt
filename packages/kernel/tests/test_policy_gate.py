@@ -122,7 +122,22 @@ def test_approval_unlocks_only_the_control_that_was_named():
     assert gate.check(click("Add Products")).verdict == "HOLD_FOR_CONSENT"
 
 
-@pytest.mark.parametrize("reply", ["No, don't do that", "", "   ", "what does that do?", "stop"])
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "No, don't do that",
+        "",
+        "   ",
+        "what does that do?",
+        "stop",
+        "not ok",
+        "not sure",
+        "I'm not sure",
+        "I wouldn't proceed",
+        "I can\u2019t confirm that",
+        "ok but I wouldnt",
+    ],
+)
 def test_anything_but_a_clear_approval_blocks_the_control(reply):
     gate = gate_with(CONSENT_TEXT)
     assert gate.check(click("Delete")).verdict == "HOLD_FOR_CONSENT"
@@ -130,6 +145,24 @@ def test_anything_but_a_clear_approval_blocks_the_control(reply):
     d = gate.check(click("Delete"))
     assert d.verdict == "BLOCK_DENIED"
     assert not d.allowed
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "yes",
+        "OK, go ahead",
+        "Sure",
+        "please continue",
+        "Yes, I consent to that",
+        "I want you to proceed",
+    ],
+)
+def test_a_clear_approval_releases_the_control(reply):
+    gate = gate_with(CONSENT_TEXT)
+    assert gate.check(click("Delete")).verdict == "HOLD_FOR_CONSENT"
+    assert gate.observe_user_reply(reply) == "granted"
+    assert gate.check(click("Delete")).allowed
 
 
 def test_destructive_control_is_described_as_permanent():

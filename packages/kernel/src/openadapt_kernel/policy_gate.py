@@ -86,6 +86,14 @@ _REFUSAL_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Any negation makes a reply unclear ("not ok", "I'm not sure", "I wouldn't"),
+# so it never counts as approval, even when it also holds an approval word.
+_NEGATION_RE = re.compile(
+    r"(\b(not|never|cannot|unsure|nah|dont|cant|wont|isnt|didnt|doesnt|shouldnt|wouldnt|couldnt)\b"
+    r"|\w+n['\u2019]t\b)",
+    re.IGNORECASE,
+)
+
 _NAVIGATION_ROLES = frozenset(
     {"link", "menuitem", "menuitemradio", "menuitemcheckbox", "tab", "treeitem", "option"}
 )
@@ -241,7 +249,12 @@ class PreActionPolicyGate:
         msg = _norm(text)
         scope = self.pending_scope
         self.pending_scope = None
-        if msg and _APPROVAL_RE.search(msg) and not _REFUSAL_RE.search(msg):
+        if (
+            msg
+            and _APPROVAL_RE.search(msg)
+            and not _REFUSAL_RE.search(msg)
+            and not _NEGATION_RE.search(msg)
+        ):
             self.granted_scopes.add(scope)
             self.denied_scopes.discard(scope)
             self.log.append({"event": "consent_granted", "scope": scope, "reply": msg[:120]})
