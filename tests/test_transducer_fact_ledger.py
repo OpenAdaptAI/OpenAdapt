@@ -551,3 +551,39 @@ def test_step_cap_after_resumed_commit_can_still_verify(tmp_path: Any) -> None:
     receipt = resumed.finalize_on_step_cap({"url": "https://a/form", "saved": 1}, task)
     assert receipt.outcome == "VERIFIED"
     assert receipt.commit_index == 1
+
+
+def test_step_cap_is_not_verified_while_compiled_obligations_are_open() -> None:
+    """A passing end-state check at the step cap must not stamp VERIFIED while
+    obligations compiled from the instruction are still unverified."""
+    from openadapt.simplex_transducer import SupervisorConfig
+
+    class _StubAgent:
+        def act(self, obs, task, history=None):
+            return {"type": "click", "target": "save", "is_commit": True}
+
+    calls: list[int] = []
+
+    def _rung2(obs, task, state):
+        calls.append(state.step_count)
+        return True
+
+    tr = SimplexTransducer(
+        _StubAgent(),
+        config=SupervisorConfig(enable_obligation_compiler=True),
+        rung2_verifier=_rung2,
+    )
+    task = {
+        "run_id": "r1",
+        "task_id": "stepcap-open-obligations",
+        "instruction": "Close request REF-4471-09 dated 2031-05-14.",
+    }
+    tr.act({"dom": "<div>worklist</div>", "run_id": "r1"}, task)
+    state = tr.get_state("r1", "stepcap-open-obligations")
+    assert tr._v3.ep(state).obligations, "the instruction compiles obligations"
+    receipt = tr.finalize_on_step_cap(
+        {"dom": "<div>worklist</div>", "run_id": "r1"}, task
+    )
+    assert receipt.outcome == "COMPLETED_UNVERIFIED"
+    assert "unverified obligation" in receipt.reason
+    assert calls == []
