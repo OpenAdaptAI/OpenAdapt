@@ -598,3 +598,13 @@ def test_unpinned_resumed_save_with_pre_crash_values_goes_to_a_person(tmp_path):
     out = again.act(_fb_obs(filled, _HEADER), _FB_TASK)
     assert getattr(out, "is_abstained", False)
     assert out.raw_action["trap_code"] == "RESUME_DUPLICATE_UNCERTAIN"
+
+
+@pytest.mark.parametrize("reopened", [False, True])
+def test_longer_saved_value_on_screen_does_not_confirm_a_shorter_typed_one(reopened):
+    # Grok's case: the screen actually shows "units 12" where "units 1" was typed.
+    shown = "Comments: CPT 29881; units 12\nFrom: 2026-12-16"
+    dom = _fb_dom("CPT 29881; units 12", "2026-12-16", reopened=reopened)
+    receipt = _fb_run(dom, f"{_HEADER}\n{shown}")
+    assert receipt is not None  # the run finished
+    assert receipt.outcome != ReceiptOutcome.VERIFIED
