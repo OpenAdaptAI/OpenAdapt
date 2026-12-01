@@ -551,3 +551,102 @@ def test_step_cap_after_resumed_commit_can_still_verify(tmp_path: Any) -> None:
     receipt = resumed.finalize_on_step_cap({"url": "https://a/form", "saved": 1}, task)
     assert receipt.outcome == "VERIFIED"
     assert receipt.commit_index == 1
+
+
+# -- Step cap with open task obligations ----------------------------------
+
+
+def test_step_cap_with_an_open_obligation_is_never_verified() -> None:
+    """A run that reaches the step cap with a compiled task obligation still
+    open must not be stamped VERIFIED, even when an end-state check passes.
+
+    The guard used to look the obligations up on an attribute that does not
+    exist, so it never ran and Rung 2 promoted the run anyway.
+    """
+    from openadapt.transducer_obligations import (
+        CompiledFieldObligation,
+        ObligationStatus,
+    )
+
+    agent = _Agent([_Action(type="click", is_commit=True, target_name="Submit")])
+    wrapped = SimplexTransducer(agent, rung2_verifier=lambda o, t, s: True)
+    task = {"run_id": "r", "task_id": "cap-open-obligation", "max_steps": 1}
+    wrapped.act({"url": "https://a/form"}, task)
+    state = wrapped.get_state("r", "cap-open-obligation")
+    episode = wrapped._v3.ep(state)
+    episode.obligations = [
+        CompiledFieldObligation(
+            field_id="decision",
+            kind="select",
+            label="Decision",
+            expected_value="Approved",
+            status=ObligationStatus.VERIFIED,
+        ),
+        CompiledFieldObligation(
+            field_id="note",
+            kind="text",
+            label="Note",
+            expected_value="Auth number entered",
+            status=ObligationStatus.PENDING,
+        ),
+    ]
+    receipt = wrapped.finalize_on_step_cap({"url": "https://a/form"}, task)
+    assert receipt.outcome == "COMPLETED_UNVERIFIED"
+    assert receipt.delivery_uncertain is True
+    assert not wrapped.wal.is_commit_verified("r", "cap-open-obligation", 1)
+
+
+def test_step_cap_with_every_obligation_met_can_still_verify() -> None:
+    from openadapt.transducer_obligations import (
+        CompiledFieldObligation,
+        ObligationStatus,
+    )
+
+    agent = _Agent([_Action(type="click", is_commit=True, target_name="Submit")])
+    wrapped = SimplexTransducer(agent, rung2_verifier=lambda o, t, s: True)
+    task = {"run_id": "r", "task_id": "cap-all-met", "max_steps": 1}
+    wrapped.act({"url": "https://a/form"}, task)
+    state = wrapped.get_state("r", "cap-all-met")
+    wrapped._v3.ep(state).obligations = [
+        CompiledFieldObligation(
+            field_id="decision",
+            kind="select",
+            label="Decision",
+            expected_value="Approved",
+            status=ObligationStatus.VERIFIED,
+        ),
+    ]
+    receipt = wrapped.finalize_on_step_cap({"url": "https://a/form"}, task)
+    assert receipt.outcome == "VERIFIED"
+
+
+def test_resumed_step_cap_with_a_compiled_task_is_not_verified(tmp_path: Any) -> None:
+    """After a restart, obligations compiled through the normal ``act`` path in
+    the first process are gone from memory; the step cap must not read that as
+    "nothing outstanding" and stamp the resumed commit VERIFIED."""
+    wal_path = tmp_path / "session.wal"
+    task = {
+        "run_id": "r",
+        "task_id": "cap-resume-compiled",
+        "max_steps": 1,
+        "raw_config": {
+            "task_prompt": "Record the authorization number.",
+            "structured_fields": {"auth_number": "A-12345"},
+        },
+    }
+    first = SimplexTransducer(
+        _Agent([_Action(type="click", is_commit=True, target_name="Submit")]),
+        wal=WriteAheadSagaLog(wal_path),
+    )
+    first.act({"url": "https://a/form"}, task)
+    assert first._v3.ep(first.get_state("r", "cap-resume-compiled")).obligations
+
+    resumed = SimplexTransducer(
+        _Agent([_Action(type="scroll")]),
+        wal=WriteAheadSagaLog(wal_path),
+        rung2_verifier=lambda o, t, s: True,
+    )
+    receipt = resumed.finalize_on_step_cap({"url": "https://a/form"}, task)
+    assert receipt.outcome == "COMPLETED_UNVERIFIED"
+    assert receipt.delivery_uncertain is True
+    assert not resumed.wal.is_commit_verified("r", "cap-resume-compiled", 1)
