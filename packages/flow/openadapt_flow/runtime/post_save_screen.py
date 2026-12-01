@@ -277,8 +277,18 @@ def observe(
         fields_intended=len(intended),
         fields_read=best_read,
         fields_matched=best_matched,
-        left_edit_mode=not _still_editing(before, after, intended),
-        error_shown=_error_shown(before, after, intended),
+        # A flag the view didn't observe is None (nobody looked), never
+        # "form closed" or "no error".
+        left_edit_mode=(
+            not _still_editing(before, after, intended)
+            if "editables" in after
+            else None
+        ),
+        error_shown=(
+            _error_shown(before, after, intended)
+            if "error_texts" in after and "invalid_controls" in after
+            else None
+        ),
         banner_only=banner,
     )
 
@@ -313,31 +323,32 @@ def with_reopen(
 ) -> PostSaveScreenEvidence:
     """The post-save check after the record was reopened.
 
-    A complete reopen marks the check ``reopened``. A reopen that doesn't
-    show every value replaces it (``reopened``, incomplete), so the save
-    earns no basis. A reopen that couldn't be read leaves the check as it
-    was (level 1, not reopened).
+    The reopened page's own check replaces the one taken right after the
+    save, marked ``reopened``, so the receipt carries what the reopen saw. It
+    earns ``reopened_record`` only when complete by the same rule as
+    :attr:`openadapt_types.check_level.ScreenCheck.complete`: every value
+    read and matched, no form still holding them, no error, not only a
+    banner. A reopen that couldn't be read leaves the check as it was (level
+    1, not reopened).
     """
 
     if reopened is None:
         return check
-    complete = (
-        reopened.fields_intended >= 1
-        and reopened.fields_matched == reopened.fields_intended
-        and reopened.error_shown is False
-    )
-    if complete:
-        return check.model_copy(update={"reopened": True})
     return reopened.model_copy(update={"reopened": True})
 
 
 def _complete(check: Optional[PostSaveScreenEvidence]) -> bool:
+    """The rule of ``ScreenCheck.complete``: every intended value read and
+    matched, the form left edit mode, no error, not only a banner."""
+
     return (
         check is not None
         and check.fields_intended >= 1
+        and check.fields_read == check.fields_intended
         and check.fields_matched == check.fields_intended
         and check.left_edit_mode is True
         and check.error_shown is False
+        and check.banner_only is False
     )
 
 

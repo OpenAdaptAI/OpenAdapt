@@ -476,3 +476,86 @@ def test_a_complete_reopened_check_reaches_level_2_on_the_receipt() -> None:
         _report(reopened), VerificationTier.IMMEDIATE_SCREEN
     )
     assert readback_summary["checked_how"] == "reopened"
+
+
+def _reopened_scope(reopen_view):
+    """The receipt scope for one save whose post-save check was complete and
+    whose reopened page showed ``reopen_view``."""
+
+    from openadapt_flow.receipt_record import _evidence_scope
+    from openadapt_flow.runtime.post_save_screen import with_reopen
+
+    check = with_reopen(_check(SAVED), _check(reopen_view))
+    readback = {
+        "minimum": "same_screen",
+        "checked_how": "same_screen",
+        "label": "x",
+        "below_minimum": False,
+        "saves": [],
+    }
+    lines = [{"check": "confirmed", "not_checked": []}]
+    scope = _evidence_scope(
+        {"readback": readback, "results": [_write("a", check)]}, "VERIFIED", lines
+    )
+    return check, scope
+
+
+def test_a_reopen_that_still_shows_the_form_earns_no_reopened_record() -> None:
+    # Review case: the reopened page reads the value but still shows the
+    # editable holding it.
+    still_editing = dict(
+        SAVED, editables=[{"key": "main:TEXTAREA#note", "value": NOTE, "rich": False}]
+    )
+    check, scope = _reopened_scope(still_editing)
+    assert check.reopened is True and check.left_edit_mode is False
+    assert scope is None or scope.get("basis") != "reopened_record"
+
+
+def test_a_banner_only_reopen_earns_no_reopened_record() -> None:
+    banner = _view(records=[_line("Encounters")], status=[f"Encounter saved — {NOTE}"])
+    check, scope = _reopened_scope(banner)
+    assert check.banner_only is True and check.fields_read == 0
+    assert scope is None or scope.get("basis") != "reopened_record"
+
+
+def test_a_reopen_that_reads_fewer_fields_earns_no_reopened_record() -> None:
+    from openadapt_flow.receipt_record import _evidence_scope
+    from openadapt_flow.runtime.post_save_screen import with_reopen
+
+    intended = [("Type", "Triage"), ("Note", NOTE)]
+    after = observe(FORM, SAVED, intended)
+    assert (after.fields_read, after.fields_matched) == (2, 2)
+    fewer = observe(FORM, _view(records=[_line(f"Note: {NOTE}")]), intended)
+    check = with_reopen(after, fewer)
+    assert (check.reopened, check.fields_read, check.fields_matched) == (True, 1, 1)
+    readback = {
+        "minimum": "same_screen",
+        "checked_how": "same_screen",
+        "label": "x",
+        "below_minimum": False,
+        "saves": [],
+    }
+    lines = [{"check": "confirmed", "not_checked": []}]
+    scope = _evidence_scope(
+        {"readback": readback, "results": [_write("a", check)]}, "VERIFIED", lines
+    )
+    assert scope is None or scope.get("basis") != "reopened_record"
+
+
+def test_the_receipt_carries_the_reopens_own_flags() -> None:
+    from openadapt_flow.runtime.post_save_screen import with_reopen
+
+    # The reopen showed an error the post-save page didn't.
+    reopened = _check(dict(SAVED, error_texts=["Record locked"]))
+    check = with_reopen(_check(SAVED), reopened)
+    assert (check.reopened, check.error_shown) == (True, True)
+
+
+def test_a_flag_the_view_did_not_observe_is_none() -> None:
+    bare = {"records": SAVED["records"], "status_texts": []}
+    check = observe(FORM, bare, INTENDED)
+    assert (check.left_edit_mode, check.error_shown) == (None, None)
+    # Only the error signals missing.
+    partial = dict(bare, editables=[])
+    check = observe(FORM, partial, INTENDED)
+    assert (check.left_edit_mode, check.error_shown) == (True, None)
