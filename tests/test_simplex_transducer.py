@@ -27,6 +27,12 @@ from openadapt.simplex_transducer import (
     WriteAheadSagaLog,
 )
 
+#: These tests exercise WAL, reconcile, ledger and cartridge mechanics with
+#: bare-boolean verifiers. Under the default rule a save verifies only on a
+#: fresh-view read-back that shows every written value (tested in
+#: test_transducer_fresh_view.py), so they opt out of it.
+_LEGACY_SAVE_RULE = SupervisorConfig(require_fresh_view_for_saves=False)
+
 
 @dataclass
 class _FakeAction:
@@ -279,6 +285,7 @@ def test_hold_done_draft_to_submitted_repair_and_cartridge_compile(
         supervisor_config=SupervisorConfig(
             isolation_mode="continual_persistent",
             cartridge_path=cart_file,
+            require_fresh_view_for_saves=False,
         ),
     )
     task = {
@@ -689,7 +696,9 @@ def test_cold_resume_blocks_amnesic_duplicate_commit_by_content_key(
     )
     wrapped1 = openadapt.wrap(
         agent1,
-        supervisor_config=SupervisorConfig(wal_dir=wal_dir),
+        supervisor_config=SupervisorConfig(
+            wal_dir=wal_dir, require_fresh_view_for_saves=False
+        ),
         rung3_verifier=_rung3,
     )
     out1 = wrapped1.act({}, task)
@@ -711,7 +720,9 @@ def test_cold_resume_blocks_amnesic_duplicate_commit_by_content_key(
     agent2 = _ScriptedBenchmarkAgent([commit_a, commit_b])
     wrapped2 = openadapt.wrap(
         agent2,
-        supervisor_config=SupervisorConfig(wal_dir=wal_dir),
+        supervisor_config=SupervisorConfig(
+            wal_dir=wal_dir, require_fresh_view_for_saves=False
+        ),
     )
     out2 = wrapped2.act({}, task)
     assert out2.text == "Item-Beta"
@@ -731,7 +742,11 @@ def test_cold_resume_blocks_amnesic_duplicate_commit_by_content_key(
     agent3 = _ScriptedBenchmarkAgent([commit_a, commit_a, commit_a, commit_a])
     wrapped3 = openadapt.wrap(
         agent3,
-        supervisor_config=SupervisorConfig(wal_dir=wal_dir, max_repairs_per_commit=2),
+        supervisor_config=SupervisorConfig(
+            wal_dir=wal_dir,
+            max_repairs_per_commit=2,
+            require_fresh_view_for_saves=False,
+        ),
     )
     res3 = wrapped3.act({}, task)
     assert isinstance(res3, TransducerAction)
@@ -768,7 +783,9 @@ def test_cold_start_pending_effect_reconciliation_and_rung2_step_reconcile(
 
     wrapped = openadapt.wrap(
         agent,
-        supervisor_config=SupervisorConfig(wal_dir=wal_dir),
+        supervisor_config=SupervisorConfig(
+            wal_dir=wal_dir, require_fresh_view_for_saves=False
+        ),
         rung3_verifier=_rung3,
         rung2_verifier=_rung2,
     )
@@ -1159,7 +1176,11 @@ def test_coordinate_jitter_wal_dedup_and_commit_verified_intervention(
     )
     wrapped = openadapt.wrap(
         agent,
-        supervisor_config=SupervisorConfig(wal_dir=wal_dir, max_repairs_per_commit=2),
+        supervisor_config=SupervisorConfig(
+            wal_dir=wal_dir,
+            max_repairs_per_commit=2,
+            require_fresh_view_for_saves=False,
+        ),
         rung3_verifier=_rung3,
     )
     task = {"run_id": "r-jit", "task_id": "t-jit"}
@@ -1616,7 +1637,9 @@ def test_v4_item_auditor_is_the_single_egress_gate() -> None:
     assert sorted(calls) == ["agenda at 3 PM", "secret salary data"]
 
 
-def test_v4_mid_episode_document_obligations_hold_done() -> None:
+def test_v4_mid_episode_document_facts_never_hold_or_verify_done() -> None:
+    """A fact read from a document (a fax cover's authorization number) is not
+    a value the run must save: it neither holds DONE nor verifies it."""
     agent = _ScriptedBenchmarkAgent(
         [
             _NativeAction(type="wait"),
@@ -1637,11 +1660,15 @@ def test_v4_mid_episode_document_obligations_hold_done() -> None:
         _NativeObservation(raw_observation={"readback_text": "Saved. Patient: Jane."}),
         task,
     )
-    assert any(
+    assert not any(
         "FIELD_OBLIGATIONS_MISSING" in i["delta_note"] for i in agent.interventions
     )
-    assert wrapped.last_receipt is not None
-    assert wrapped.last_receipt.outcome == "COMPLETED_UNVERIFIED"
+    state = wrapped.get_state("default-run", "auth")
+    facts = [
+        o for o in wrapped._v3.ep(state).obligations if "AUTH-48213" in o.expected_value
+    ]
+    assert facts and not any(o.required for o in facts)
+    assert wrapped.last_receipt is None or wrapped.last_receipt.outcome != "VERIFIED"
     assert out is not None
 
 
