@@ -1,7 +1,7 @@
 {
  "app_state": {
   "banner": "Encounter saved — Golden triage booking three months",
-  "enc_item": "Triage — Golden triage booking three months",
+  "enc_item": "Type: Triage | Note: Golden triage booking three months",
   "hash": "#patient/p1"
  },
  "artifacts": {
@@ -25,7 +25,7 @@
   "steps/step_008_before.png": "5a220b78381249c1280c32a8fe1dafd896b68a32c019677f7c9014f07dee66c2",
   "steps/step_009_after.png": "3dd75cc7bda6990a869d201700fef88a58f8cb6a967089e8476fff3d8c5fac89",
   "steps/step_009_before.png": "60e0a3d48905c71fbf650de8a62c6c86d69bf48eef8d5a3469aea064c9127616",
-  "steps/step_010_after.png": "b67a417320935e61795d3fc117b99c301045cfb1cc9cfb1f51515d4ecc36e5b9",
+  "steps/step_010_after.png": "4360219e6d4d3d8057e8bf7e41fa005aff7c328eefc06e43a8743ce82bf92a11",
   "steps/step_010_before.png": "bbb8dfdecf30b0454ba805fc4566d211ac6e7b958e76f75ee00df1c8dc11a304"
  },
  "environment": {
