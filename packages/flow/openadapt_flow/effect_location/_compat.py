@@ -64,4 +64,7 @@ def word(level: Any, basis: Optional[str], *, confirmed: bool) -> Optional[str]:
 
     if _outcome_word is None:
         return None
-    return str(_outcome_word(level, basis, confirmed=confirmed))
+    chosen = str(_outcome_word(level, basis, confirmed=confirmed))
+    # An older openadapt-types still says SHOWN for a screen read without a
+    # basis; current receipts say it claims no check.
+    return "RECORDED" if chosen == "SHOWN" else chosen

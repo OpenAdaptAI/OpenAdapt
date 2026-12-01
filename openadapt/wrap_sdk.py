@@ -58,6 +58,7 @@ __all__ = [
     "check_wrap_receipt",
     "verify_wrap_receipt",
     "wrap",
+    "wrap_receipt_word",
 ]
 
 F = TypeVar("F", bound=Callable[..., Any])
@@ -625,6 +626,71 @@ def _receipt_names(data: Mapping[str, Any]) -> set[str]:
         except ValueError:
             pass
     return names
+
+
+def wrap_receipt_word(
+    receipt: WrapReceipt | Mapping[str, Any],
+    contract_receipt: Mapping[str, Any] | None = None,
+) -> str:
+    """The receipt word for a wrap receipt, the same word every path uses.
+
+    A wrap receipt carries no evidence of its own: ``checked_how`` is what the
+    caller declared for its check, not what was read. So only a Contract's
+    read-back can earn a word stronger than ``RECORDED``. Pass that read-back's
+    receipt (``contract_receipt``, a ``verify-run`` receipt whose digest is the
+    wrap receipt's ``contract_receipt_sha256``) and the word is the one its
+    evidence-scope block states, for example ``VERIFIED`` with basis
+    ``system_api``. Anything else is ``RECORDED``: a wrap receipt whose own
+    digest does not match its fields, an outcome other than confirmed, no
+    contract receipt, a contract digest that does not match, a contract
+    receipt that fails ``verify-run``'s own checks or whose outcome is not
+    ``verified``, or a block that does not validate. This checks integrity, not who signed: use
+    :func:`check_wrap_receipt` for that.
+
+    The word is derived, never signed, so receipts keep their exact bytes.
+    """
+
+    data = receipt.to_dict() if isinstance(receipt, WrapReceipt) else receipt
+    if (
+        not isinstance(data, Mapping)
+        or data.get("schema") != RECEIPT_SCHEMA
+        or data.get("outcome") != WrapOutcome.CONFIRMED.value
+    ):
+        return "RECORDED"
+    try:
+        if _sha256_hex(_digest_payload(data)) != data.get("sha256"):
+            return "RECORDED"
+    except (TypeError, ValueError):
+        return "RECORDED"
+    digest = data.get("contract_receipt_sha256")
+    if not isinstance(contract_receipt, Mapping) or not isinstance(digest, str):
+        return "RECORDED"
+    try:
+        from openadapt_flow.verifier import Outcome, classify
+        from openadapt_flow.verify_run import receipt_problem, receipt_sha256
+        from openadapt_types.evidence_scope import evidence_scope_problem
+    except ImportError:  # pragma: no cover - the flow extra is not installed
+        return "RECORDED"
+    try:
+        if receipt_sha256(contract_receipt) != digest:
+            return "RECORDED"
+        if receipt_problem(contract_receipt) is not None:
+            return "RECORDED"
+        # Only an outcome verify-run classifies as confirmed supports the
+        # wrapper's "confirmed" (a verified rollback, for one, does not).
+        confirmed, _retry = classify(
+            str(contract_receipt.get("outcome")),
+            contract_receipt.get("checked") or {},
+            {},
+        )
+        if confirmed is not Outcome.CONFIRMED:
+            return "RECORDED"
+    except (TypeError, ValueError, KeyError, AttributeError):
+        return "RECORDED"
+    block = contract_receipt.get("evidence_scope")
+    if evidence_scope_problem(block) is not None:
+        return "RECORDED"
+    return str(block["word"])  # type: ignore[index]
 
 
 def check_wrap_receipt(

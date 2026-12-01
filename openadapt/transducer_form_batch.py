@@ -139,8 +139,13 @@ def validate_form_plan(
             missing.append(label or field_id)
     if not plan.fields:
         problems.append("plan has no fields")
-    for name in blank:
-        problems.append(f"{name}: blank value")
+    # A blank value clears a field. In a plan that also submits, that would save an
+    # empty field, so it is refused. A plan with no submit writes nothing durable
+    # (clearing a search box before typing a new query, say); the save that
+    # follows is its own commit and gets its own checks.
+    if plan.submit_selector:
+        for name in blank:
+            problems.append(f"{name}: blank value")
     for name in missing:
         problems.append(f"{name}: required value missing")
     bad = bool(problems)

@@ -2,6 +2,20 @@
 
 <!-- version list -->
 
+## v1.26.0 (2026-11-30)
+
+### Features
+
+- `openadapt quickstart` act 3 now stops the runner partway through a batch
+  of notes and starts it again. The restarted run reads the write-ahead log,
+  skips the note that was already saved, and finishes the rest, so the note is
+  saved once (#2840).
+
+### Bug fixes
+
+- A wrapped run that reaches its step cap without having made a save is no
+  longer marked VERIFIED (#2836).
+
 ## v1.25.0 (2026-11-30)
 
 ### Features

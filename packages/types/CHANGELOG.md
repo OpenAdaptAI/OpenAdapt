@@ -3,6 +3,39 @@
 
 ## Unreleased
 
+- `check_level`: the post-save screen check earns `VERIFIED`. New bases
+  `post_save_screen` (level 1) and `reopened_record` (level 2) are handed out
+  only by `post_save_screen_basis`, from a `ScreenCheck` that says every
+  intended value was read on the screen field by field and matched, the form
+  left edit mode, and no error is shown. A banner or toast alone, a field not
+  read, or a flag nobody observed earns no basis, and the word is
+  `RECORDED`. `outcome_word` and `build_evidence_scope` now default
+  `minimum` to `same_screen` and no longer clamp it to `separate_session`; a
+  regulated caller passes `separate_session`. `VERIFIED_LEVELS` now lists
+  levels 1 to 4 (the levels the word may name); the new `INDEPENDENT_LEVELS`
+  lists levels 3 and 4. `outcome_word` never returns `SHOWN` any more.
+  `ScreenCheck` refuses a value that is not a count or a flag (a boolean
+  count, a string flag), and `from_mapping` refuses a mapping with any other
+  key. `screen_basis_for(level, checks)` is the one rule for a result with
+  one check per save: every check complete and reaching `level`.
+  `build_evidence_scope` refuses a screen basis unless `screen_checks` earns
+  it.
+- `evidence_scope`: `VERIFIED` is valid at levels 1 to 4 with a basis that
+  reaches that level. `SHOWN` is kept in `OutcomeWord` and still validates at
+  levels 1 and 2 so older receipts verify; it may not name a basis.
+  `legacy_word` and `LEGACY_WORDS` let tools label it as the older format.
+  A block that names a screen basis and lists `fields_not_read` does not
+  validate, whatever its word. A `record/run/v1` receipt with a screen basis
+  is refused unless every line is confirmed and none lists `field_values` as
+  not checked.
+  A block with a new basis does not validate under openadapt-types 0.24.x.
+- Test vectors: `valid-evidence-scope-post-save-screen` (a signed
+  `VERIFIED` receipt with basis `post_save_screen`) and
+  `older-evidence-scope-shown` (an older `SHOWN` receipt that still
+  verifies), `evidence-scope-screen-with-unread-fields` and
+  `evidence-scope-screen-with-unchecked-write` (both refused), plus `vectors/screen-check/cases.json`, shared by the types,
+  Flow, kernel and launcher tests.
+
 - `evidence`: one strict matcher for deciding whether text on a screen or
   page proves a value or a commit. `match_field` returns `MATCH`, `MISMATCH`
   or `AMBIGUOUS`, and only `MATCH` may pass. A value bound to its label is

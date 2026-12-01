@@ -69,6 +69,9 @@ def _describe(result: Any, say: Say, indent: str = "  ") -> None:
         + (f" ({reason})" if reason else "")
         + ", as the run recorded it. A receipt doesn't grade the run."
     )
+    scope = predicate.get("evidence_scope")
+    if isinstance(scope, dict):
+        say(f"{indent}{_check_line(scope)}")
     checks = predicate.get("checks", {})
     lines = predicate.get("lines", [])
     say(
@@ -79,6 +82,25 @@ def _describe(result: Any, say: Say, indent: str = "  ") -> None:
     )
     for name, value in sorted(result.disclosed.items()):
         say(f"{indent}{name}: {value}")
+
+
+def _check_line(scope: dict[str, Any]) -> str:
+    """One line naming how the run's writes were checked, from its
+    evidence-scope block. An older ``SHOWN`` block says it is the older
+    format."""
+
+    word = _one_line(scope.get("word"))
+    level = _one_line(scope.get("check_level"))
+    # The one older word, named here so the label works with any installed
+    # openadapt-types (``openadapt_types.evidence_scope.LEGACY_WORDS``).
+    if scope.get("word") == "SHOWN":
+        return (
+            f"Check: {word} ({OLDER}: the acting screen was read again; level {level})"
+        )
+    basis = scope.get("basis")
+    return f"Check: {word} (level {level}" + (
+        f", basis {_one_line(basis)})" if basis else ")"
+    )
 
 
 def verify_record_file(

@@ -3,8 +3,8 @@
 Every number the quickstart prints comes from here, and everything here comes
 from the engine's own artifacts: the recorder's ``events.jsonl``, the compiled
 workflow, each run's report, the demo app's database (read out of band, at a
-path the app never calls), and the halted run's screenshot. Nothing is
-scripted output.
+path the app never calls), and Act 3's write ledger. Nothing is scripted
+output.
 
 The stages are the tutorial's own (:mod:`openadapt_flow.tutorial`): record
 against MockMed's database-backed server, compile with mined record checks,
@@ -12,6 +12,7 @@ certify under ``clinical-write``, and run under the Standard profile through
 the unchanged fail-closed run gate. The quickstart adds two things: the
 program runs on a new note (the demonstration typed another), and the record
 checks read that run's note (``bind_effect_params``) so a new note can be checked.
+Act 3 (stop the runner mid-batch, restart it) is :mod:`openadapt.quickstart.restart`.
 """
 
 from __future__ import annotations
@@ -23,9 +24,12 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
 
 from openadapt.quickstart.scene import MOCKMED
+
+if TYPE_CHECKING:
+    from openadapt.quickstart.restart import RestartFacts
 
 #: Synthetic notes for the five runs. None of them is clinical advice.
 RUN_NOTES = (
@@ -35,10 +39,6 @@ RUN_NOTES = (
     "Repeat labs before next visit",
     "No change to the care plan",
 )
-
-#: The part of the 1280x800 screenshot that holds the patient banner and the
-#: saved message (the same crop the side-by-side page shows).
-SCREEN_CROP = (0, 0, 640, 320)
 
 #: How often the step ticker reads the recorder's event log, in seconds.
 _TICK_S = 0.05
@@ -126,7 +126,7 @@ def not_ready_explanation(visible: bool) -> str:
 
 @dataclass
 class BreakFacts:
-    """The rerun against a database that rejects the write."""
+    """OpenEMR's Act 3: the run on a referral that matches an existing chart."""
 
     run_dir: Path
     fault: str
@@ -173,12 +173,10 @@ class SealFacts:
 
 @dataclass
 class SealPages:
-    """The offline Seal pages the finale wrote (``seal.html`` in a run folder)."""
+    """The offline Seal page the finale wrote (``seal.html`` in a run folder)."""
 
     #: The first checked run's page: the one the finale opens.
     verified: Optional[Path] = None
-    #: The stopped run's page, when Act 3 ran.
-    broken: Optional[Path] = None
 
 
 def demo_step_label(event: dict[str, Any]) -> Optional[str]:
@@ -270,27 +268,6 @@ def _effect_counts(report: Any) -> tuple[int, int]:
     )
 
 
-def read_screen_text(screenshot: Path) -> Optional[str]:
-    """Read the saved message off the halted run's screenshot.
-
-    The engine's halt record keeps the on-screen text as its OCR read it at
-    screen scale, which can run words together. Reading the same pixels at
-    twice the scale gives the words back. Returns the line that says
-    "saved", or None when no line does.
-    """
-
-    from openadapt_flow.vision.ocr import ocr, upscale_png
-
-    from openadapt.quickstart.images import crop_png
-
-    try:
-        png = upscale_png(crop_png(screenshot, SCREEN_CROP), 2)
-        lines = [str(line.text).strip() for line in ocr(png)]
-    except Exception:  # noqa: BLE001 - the screenshot itself still shows it
-        return None
-    return next((line for line in lines if "saved" in line.lower()), None)
-
-
 def run_program(
     *,
     base_url: str,
@@ -375,52 +352,6 @@ def run_program(
     return facts
 
 
-class EarlyScreenRead:
-    """Read a screenshot on a thread as soon as it appears on disk.
-
-    :meth:`text_for` returns the text only for the same file with the same
-    bytes as were read; anything else is read again by the caller.
-    """
-
-    def __init__(self, path: Path) -> None:
-        self._path = path
-        self._stop = threading.Event()
-        self._digest: Optional[str] = None
-        self._text: Optional[str] = None
-        self._thread = threading.Thread(target=self._loop, name="quickstart-screen")
-        self._thread.daemon = True
-        self._thread.start()
-
-    def _loop(self) -> None:
-        while not self._stop.wait(_TICK_S):
-            if _artifact_is_file(self._path):
-                time.sleep(_TICK_S)  # let the writer finish the file
-                digest = _sha256(self._path)
-                self._text = read_screen_text(self._path)
-                self._digest = digest
-                return
-
-    def stop(self) -> None:
-        self._stop.set()
-
-    def text_for(self, path: Path) -> Optional[str]:
-        self._thread.join(timeout=10)
-        if self._digest is None or Path(path).resolve() != self._path.resolve():
-            return None
-        return self._text if _sha256(Path(path)) == self._digest else None
-
-
-def _sha256(path: Path) -> Optional[str]:
-    import hashlib
-
-    from openadapt_flow import sealed_set
-
-    try:
-        return hashlib.sha256(sealed_set.read_bytes(path)).hexdigest()
-    except (OSError, sealed_set.SealedSetError):
-        return None
-
-
 def _artifact_is_file(path: Path) -> bool:
     """Whether a run file exists, encrypted or not."""
     from openadapt_flow import sealed_set
@@ -451,6 +382,7 @@ class FlowEngine:
         self._base_url: Optional[str] = None
         self._pool: Any = None
         self._starter: Any = None
+        self._restart_worker: Any = None
         self._progress: Callable[[str, bool], None] = lambda _text, _milestone: None
 
     # -- lifetime ---------------------------------------------------------
@@ -672,91 +604,44 @@ class FlowEngine:
 
         return_focus_to_terminal(visible=self.visible)
 
-    def break_it(self) -> BreakFacts:
-        """Rerun the same program while the database rejects the save.
+    def prepare_restart(self) -> None:
+        """Start Act 3's batch worker now, so it is ready when Act 3 begins."""
 
-        A run that never got a ready screen (it stopped before its first
-        action and wrote nothing) runs once more in ``run-broken-retry``.
+        from openadapt.quickstart.restart import BatchWorker
+        from openadapt.quickstart.workers import worker_browser
+
+        if self._restart_worker is not None:
+            return
+        try:
+            browser = worker_browser(self.visible) or ""
+            self._restart_worker = BatchWorker(visible=self.visible, browser=browser)
+        except Exception:  # noqa: BLE001 - Act 3 then says it was skipped
+            self._restart_worker = None
+            return
+        self._stack.callback(self._restart_worker.close)
+
+    def crash_restart(self) -> "RestartFacts":
+        """Act 3: stop the runner hard after note 1 of a batch, then restart it.
+
+        See :mod:`openadapt.quickstart.restart`.
         """
 
-        broken = self._break_once(self.root / "run-broken")
-        if broken.not_ready:
-            again = self._break_once(self.root / "run-broken-retry")
-            again.seconds += broken.seconds
-            return again
-        return broken
+        from openadapt_flow.mockmed.fault_server import serve
 
-    def _break_once(self, run_dir: Path) -> BreakFacts:
-        from openadapt_flow.demo_proof import _final_frame, _load_report
-        from openadapt_flow.tutorial import _run_break_it, consequential_step
+        from openadapt.quickstart.restart import crash_and_restart
 
         assert self.workflow is not None
-        save = consequential_step(self.workflow).id
-        # The save step's screenshot lands before the engine's wait on the
-        # database, so it can be read during that wait.
-        self._early = EarlyScreenRead(run_dir / "steps" / f"{save}_after.png")
-        started = time.monotonic()
-        try:
-            result = _run_break_it(
-                workflow=self.workflow,
-                bundle_dir=self.bundle_dir,
-                run_dir=run_dir,
-                headed=self.visible,
-                say=lambda message: None,
-            )
-        finally:
-            self._early.stop()
-        seconds = time.monotonic() - started
-        report = _load_report(Path(result.run_dir))
-        screenshot = _final_frame(Path(result.run_dir), report) if report else None
-        screen_text = None  # read by read_screen(), alongside the page
-        broken = BreakFacts(
-            run_dir=Path(result.run_dir),
-            fault=result.fault,
-            execution_outcome=str(result.execution_outcome),
-            transaction_outcome=result.transaction_outcome,
-            screen_showed_success=bool(result.screen_claimed_success),
-            screen_text=screen_text,
-            screenshot=screenshot,
-            new_records=int(result.system_of_record_records),
-            effects_required=int(result.effects_required),
-            effects_refuted=int(result.effects_refuted),
-            halt_reason=str(result.halt_reason),
-            model_calls=int(getattr(report, "model_calls", 0) or 0),
-            seconds=seconds,
-            # The record check read the save back and refuted it: the
-            # silent failure this act injects, not some other refusal.
-            stop_attributed=int(result.effects_refuted) > 0,
-            not_ready=starting_state_not_ready(
-                result.execution_outcome,
-                result.transaction_outcome,
-                result.halt_reason,
-            ),
-            result=result,
+        if self._restart_worker is None:
+            self.prepare_restart()
+        worker, self._restart_worker = self._restart_worker, None
+        return crash_and_restart(
+            root=self.root,
+            workflow=self.workflow,
+            bundle_dir=self.bundle_dir,
+            visible=self.visible,
+            worker=worker,
+            serve=serve,
         )
-        if broken.not_ready:
-            broken.explanation = not_ready_explanation(self.visible)
-        return broken
-
-    def read_screen(self, broken: BreakFacts) -> Optional[str]:
-        """What the halted run's screen said.
-
-        The saved message read off its screenshot (:func:`read_screen_text`),
-        else the success text the engine itself observed on screen when it
-        checked the step, else None.
-        """
-
-        text = None
-        if broken.screenshot is not None:
-            early = getattr(self, "_early", None)
-            if early is not None:
-                text = early.text_for(broken.screenshot)
-            if text is None:
-                text = read_screen_text(broken.screenshot)
-        if text is None:
-            claim = getattr(broken.result, "screen_claim_text", None)
-            text = str(claim).strip() if claim else None
-        return text
 
     # -- finale -----------------------------------------------------------
 
@@ -769,28 +654,12 @@ class FlowEngine:
 
         return seal_runs(runs)
 
-    def seal_broken(self, broken: BreakFacts) -> bool:
-        """Sign the stopped run's report too; True once its Seal is written.
-
-        Its Seal says the report is the one the run wrote, stop and all.
-        Engines without offline Seals sign nothing.
-        """
-
-        try:
-            from openadapt_flow.offline_seal import seal_home, seal_run
-        except ImportError:
-            return False
-        seal_run(broken.run_dir, home=seal_home(), enqueue=False)
-        write_run_receipts([broken.run_dir])
-        return (broken.run_dir / "seal.json").is_file()
-
     def seal_pages(
         self,
         runs: list[RunFacts],
-        broken: Optional[BreakFacts],
         command: Optional[Callable[[Path], str]] = None,
     ) -> SealPages:
-        """Write the Seal pages: the first checked run's and the stopped run's.
+        """Write the Seal page of the first checked run.
 
         Only a sealed run gets a page. Each page is the offline viewer with
         that run's files in it (:mod:`openadapt.seal_view`); nothing leaves
@@ -827,50 +696,7 @@ class FlowEngine:
         )
         if first is not None and (first.run_dir / "seal.json").is_file():
             pages.verified = page(first.run_dir, f"Run {first.index} of {len(runs)}")
-        if broken is not None and (broken.run_dir / "seal.json").is_file():
-            pages.broken = page(broken.run_dir, "The run with the failed save")
         return pages
-
-    def write_page(self, first: RunFacts, broken: BreakFacts) -> Optional[Path]:
-        """Write the side-by-side page (``openadapt flow demo``'s page)."""
-
-        from openadapt_flow import demo_proof
-        from openadapt_flow.tutorial import TutorialResult
-
-        report = demo_proof._load_report(first.run_dir)
-        tier: Optional[int] = None
-        for step in getattr(report, "results", []) or []:
-            for evidence in step.effect_evidence:
-                if (
-                    evidence.final_verdict == "confirmed"
-                    and evidence.verification_tier is not None
-                ):
-                    value = int(evidence.verification_tier)
-                    tier = value if tier is None else min(tier, value)
-        receipts = {
-            kind: first.run_dir / f"receipt.{kind}"
-            for kind in ("json", "md", "png")
-            if _artifact_is_file(first.run_dir / f"receipt.{kind}")
-        }
-        result = TutorialResult(
-            recording_dir=self.recording_dir,
-            bundle_dir=self.bundle_dir,
-            run_dir=first.run_dir,
-            execution_outcome=first.execution_outcome,
-            transaction_outcome=first.transaction_outcome,
-            execution_profile=getattr(report, "execution_profile", None),
-            transaction_billable=getattr(report, "transaction_billable", None),
-            model_calls=first.model_calls,
-            effects_required=first.effects_required,
-            effects_confirmed=first.effects_confirmed,
-            effect_tier=tier,
-            bundle_digest=getattr(report, "bundle_content_digest", None),
-            system_of_record_records=first.records,
-            receipt_paths=receipts,
-            break_it=broken.result,
-        )
-        evidence = demo_proof.collect_evidence(result, self.root)
-        return demo_proof.write_demo_page(evidence)
 
 
 def seal_runs(runs: list[RunFacts]) -> Optional[SealFacts]:
@@ -1008,7 +834,6 @@ __all__ = [
     "demo_step_label",
     "display_available",
     "open_page",
-    "read_screen_text",
     "readback_fields",
     "return_focus_to_terminal",
 ]
