@@ -197,6 +197,9 @@ class V3EpisodeState:
     # to: shell or file writes in the workspace, versus GUI / remote commits.
     workspace_commits: int = 0
     non_workspace_commits: int = 0
+    # The action chosen on the previous screen: the one whose effect the
+    # current screen shows (for the no-progress detector).
+    prev_step_action: dict[str, str] | None = None
 
 
 class TransducerV3Hooks:
@@ -623,17 +626,20 @@ class TransducerV3Hooks:
             if (accepts_kwargs or name in keyword_names)
             and (value := _get(raw_obs, name, _get(observation, name))) is not None
         }
+        # This observation is the screen the previous action produced, so the
+        # previous action is the one it says something about. The action chosen
+        # on this screen has not run yet.
+        led_here = ep.prev_step_action
+        ep.prev_step_action = {
+            "action": kind,
+            "selector": str(raw.get("selector") or _get(action, "target_name") or ""),
+            "value": str(_get(action, "text") or raw.get("value") or ""),
+        }
         plan = observe_step(
             str(_get(observation, "url", "") or ""),
             dom,
             shot if isinstance(shot, bytes) else None,
-            {
-                "action": kind,
-                "selector": str(
-                    raw.get("selector") or _get(action, "target_name") or ""
-                ),
-                "value": str(_get(action, "text") or raw.get("value") or ""),
-            },
+            led_here,
             **optional_inputs,
         )
         if plan is not None and plan.is_stalled:
