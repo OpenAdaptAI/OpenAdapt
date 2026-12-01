@@ -574,3 +574,27 @@ def test_search_box_in_another_container_is_not_part_of_the_save(tmp_path):
     state = wrapped.get_state("default-run", "default-task")
     in_form = {w.value for w in wrapped._v3.ep(state).writes if w.in_form}
     assert in_form == {"CPT 29881; units 1", "2026-12-16"}
+
+
+def test_unpinned_resumed_save_with_pre_crash_values_goes_to_a_person(tmp_path):
+    from openadapt.simplex_transducer import WriteAheadSagaLog
+
+    def unpinned(*actions):
+        agent = Mock()
+        agent.act.side_effect = list(actions) + [{"type": "done"}] * 6
+        return SimplexTransducer(
+            agent,
+            wal=WriteAheadSagaLog(tmp_path / "wal.jsonl"),
+            config=SupervisorConfig(enable_obligation_compiler=True),
+        )
+
+    filled = _fb_dom("CPT 29881; units 1", "2026-12-16")
+    first = unpinned(_FB_FILL, _FB_SAVE)
+    first.act(_fb_obs(_fb_dom(), _HEADER), _FB_TASK)
+    first.act(_fb_obs(filled, _HEADER), _FB_TASK)
+    # crash; the fresh session repeats the item with no record identity to scope to
+    again = unpinned(_FB_FILL, _FB_SAVE)
+    again.act(_fb_obs(_fb_dom(), _HEADER), _FB_TASK)
+    out = again.act(_fb_obs(filled, _HEADER), _FB_TASK)
+    assert getattr(out, "is_abstained", False)
+    assert out.raw_action["trap_code"] == "RESUME_DUPLICATE_UNCERTAIN"
