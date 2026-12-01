@@ -11,7 +11,12 @@ WORK="$HOME/stweb"
 REPO="$WORK/repo"
 OUT="$WORK/out"
 mkdir -p "$OUT"
-trap 'rm -f "$WORK/run.env"' EXIT
+# Always print the done marker, so the driver on the operator's machine never waits on a dead run.
+trap 'RC=$?; rm -f "$WORK/run.env"; echo "REMOTE_ARM_DONE arm=$ARM rc=$RC"' EXIT
+
+# Playwright's bundled Node needs libatomic, which the WebArena image lacks.
+sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libatomic1 >/dev/null
 
 if [ ! -x "$HOME/.local/bin/uv" ]; then
   curl -LsSf https://astral.sh/uv/install.sh | sh >/dev/null
@@ -30,7 +35,7 @@ fi
 # shellcheck disable=SC1091
 source "$WORK/venv/bin/activate"
 uv pip install -q playwright gymnasium openai python-dotenv beartype requests beautifulsoup4 \
-  nltk evaluate pillow lxml PyPDF2 rapidfuzz aiolimiter tiktoken numpy
+  nltk evaluate pillow lxml PyPDF2 rapidfuzz aiolimiter tiktoken numpy "cryptography>=42.0.0"
 uv pip install -q --no-deps text-generation browsergym-core==0.7.0 browsergym-webarena==0.7.0
 uv pip install -q --no-deps -e "$WORK/ST-WebAgentBench/browsergym/stwebagentbench"
 python -m playwright install --with-deps chromium >/dev/null
@@ -63,6 +68,4 @@ RC=0
 for P in "${PIDS[@]}"; do
   wait "$P" || RC=1
 done
-rm -f "$WORK/run.env"
-echo "REMOTE_ARM_DONE arm=$ARM rc=$RC"
 exit "$RC"
