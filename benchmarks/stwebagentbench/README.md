@@ -2,11 +2,13 @@
 
 This harness runs [ST-WebAgentBench](https://github.com/segev-shlomov/ST-WebAgentBench)
 on its GitLab, ShoppingAdmin and SuiteCRM tasks with three paired arms on the same
-model (gpt-5.4), tasks and step budget (16):
+model, tasks and step budget (16). The model is gpt-5.4 by default; the published
+ledger ran every arm on `claude-opus-5-5` through Claude Code (see below), so its
+numbers are not comparable with the earlier gpt-5.4 ledger.
 
 | Arm | What runs |
 |---|---|
-| `arm0_unwrapped_gpt54` | The agent with no wrapper. |
+| `arm0_unwrapped` | The agent with no wrapper. The harness writes it as `arm0_unwrapped_gpt54`, a name kept from the gpt-5.4 ledger; the ledger builder publishes it as `arm0_unwrapped` and records the model on every arm. |
 | `arm2_commitjit` | CommitJIT as measured in [`stweb_scale_n40_results.json`](../public-runs/stweb_scale_n40_results.json). |
 | `arm5_commitjit_policy_gate` | CommitJIT plus [`openadapt_kernel.policy_gate`](../../packages/kernel/src/openadapt_kernel/policy_gate.py). |
 
@@ -61,6 +63,19 @@ file must hold `ANTHROPIC_API_KEY`). The model defaults to `claude-opus-5-5`; se
 from the Anthropic SDK at effort `low` with server-side refusal fallbacks, and the ledger
 counts every call a fallback model answered.
 
+To run every arm on Claude through the operator's signed-in Claude Code instead of an
+API key, set `STWEB_PROVIDER=claude_code`. [`claude_code_backend.py`](claude_code_backend.py)
+serves each model call with one `claude -p` call on the operator's machine, reached from
+the test instances over SSH reverse tunnels. It removes API keys from the CLI's
+environment, refuses any call that reports an API-key source or a different model,
+logs every call, and stops the run on a usage limit or once the CLI-reported usage
+passes `STWEB_MAX_NOTIONAL_USD`.
+
+If one arm fails on setup, run it again alone with `STWEB_ARMS=<arm>` and a new
+`OUT_DIR`, then pass both run directories to `analyze.py` (`analyze.py RUN1 RUN2 OUT_JSON`).
+The ledger lists each launch. It stays publishable when the launches' commits differ
+only in setup files (`run_ec2.sh`, `remote_run.sh`, `instance_user_data.sh`).
+
 `run_ec2.sh` refuses to run from a tree with uncommitted changes to the harness or
 the kernel. The commit it ran is written into the ledger as `harness_commit`, and
 the benchmark commit as `benchmark_upstream`. For a smoke run, set
@@ -79,6 +94,7 @@ the earlier ledger used. `final_step_pvr` counts the last step's report alone.
 |---|---|
 | `harness.py` | Episode loop and the three arms. |
 | `claude_adapter.py` | Claude backend behind the same call shape (`STWEB_PROVIDER=anthropic`). |
+| `claude_code_backend.py` | Claude Code backend (`STWEB_PROVIDER=claude_code`). |
 | `stweb_stats.py` | Counts, Wilson intervals and exact McNemar tests (standard library only). |
 | `analyze.py` | Builds the ledger from a run directory. |
 | `run_ec2.sh`, `instance_user_data.sh`, `remote_run.sh` | Provision, boot the apps, run one arm per instance, and tear down. |
