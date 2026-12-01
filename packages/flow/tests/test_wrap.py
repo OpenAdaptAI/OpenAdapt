@@ -130,7 +130,9 @@ def test_lost_owner_never_resends_even_after_restart(tmp_path: Any) -> None:
     assert len(cache.calls) == 1
 
 
-def test_late_failure_retains_request_without_exception_text(tmp_path: Any) -> None:
+def test_late_failure_retains_request_without_exception_text(
+    tmp_path: Any, capsys: Any
+) -> None:
     class FailedCache(RecordingCache):
         def run(self, prompt: str, params: Any, agent: Any) -> SkillRun:
             self.calls.append((prompt, params, agent))
@@ -149,6 +151,11 @@ def test_late_failure_retains_request_without_exception_text(tmp_path: Any) -> N
     assert task.call("request-1", {"note": "synthetic"})["replayed"] is True
     assert len(cache.calls) == 1
     assert "private exception" not in str(result)
+    # stderr names the error's type, so the person can find the cause, and
+    # never its message.
+    err = capsys.readouterr().err
+    assert "builtins.RuntimeError" in err and result["run_id"] in err
+    assert "private exception" not in err
 
 
 def test_private_agent_summary_is_not_a_transport_artifact(tmp_path: Any) -> None:

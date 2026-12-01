@@ -65,10 +65,10 @@ safe_agent = openadapt.wrap(your_agent, wal=WriteAheadSagaLog("session.wal"))
 
 ### Try It in 30 Seconds
 
-Run the local smoke test against a bundled demo server (no account or API key required), or trigger a deliberate drift to inspect a halted run and its signed receipt:
+Run the quickstart against a bundled demo app (no account or API key required). It shows a task once, runs the compiled program and checks the save in the app's database, then stops the runner partway through a batch and restarts it: the restart skips the note that was already saved and saves only the next one.
 
 ```bash
-uvx --python 3.12 openadapt@latest quickstart --break-it
+uvx --python 3.12 openadapt@latest quickstart
 ```
 
 ### Wrap an Agent or Serve Compiled Workflows over MCP

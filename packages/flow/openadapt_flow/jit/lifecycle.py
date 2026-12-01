@@ -924,11 +924,13 @@ def _task_params(
 
 
 def _has_terminal() -> bool:
-    """True when stdin and stdout are an interactive terminal."""
+    """True when a person can answer here: stdin is an interactive terminal,
+    and so is stdout or stderr (``wrap`` keeps stdout for its JSON result,
+    which may go to a file, and talks to the person on stderr)."""
 
     import sys
 
-    return sys.stdin.isatty() and sys.stdout.isatty()
+    return sys.stdin.isatty() and (sys.stdout.isatty() or sys.stderr.isatty())
 
 
 def _confirm_ok(confirm: object) -> bool:
@@ -1006,14 +1008,25 @@ def confirm_params(
         except ValueError as exc:
             raise AdmissionError(str(exc)) from exc
         if decisions:
-            apply_decisions(
-                candidate["compiled_recording"],
-                bundle,
-                name=candidate["task"]["task_id"],
-                decisions=decisions,
-                mine_effects=bool(candidate.get("mine_effects", True)),
-                bind_effect_params=True,
+            from openadapt_flow import at_rest
+
+            # The draft is plaintext by design (mark_draft refuses a sealed
+            # one), like the capture that compiled it first. Recompile it the
+            # same way: under the default mode the compiler would otherwise
+            # try to seal into the plaintext bundle and refuse.
+            at_rest.unsealed_write(
+                "a JIT draft (its recording and bundle are plaintext by design)",
+                program,
             )
+            with at_rest.plaintext_draft("a JIT draft"):
+                apply_decisions(
+                    candidate["compiled_recording"],
+                    bundle,
+                    name=candidate["task"]["task_id"],
+                    decisions=decisions,
+                    mine_effects=bool(candidate.get("mine_effects", True)),
+                    bind_effect_params=True,
+                )
             mark_draft(bundle)
         candidate["params_applied"] = sorted(accept_params)
         # The recompiled bundle has a new digest; the recorder is unchanged.
