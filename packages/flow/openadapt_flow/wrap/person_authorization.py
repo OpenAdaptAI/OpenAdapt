@@ -124,7 +124,7 @@ def _spec(setup: Any, values: Mapping[str, str]) -> tuple[str, dict[str, Any]]:
         *map(str, common.get("on_screen") or ()),
         *map(str, common.get("constants") or ()),
     ]
-    spec = {
+    spec: dict[str, Any] = {
         "task": {"task_id": task_id, "summary": summary},
         # Repair re-checks the admitted program's authorization for "repair".
         "purposes": ["teach", "repair"],
