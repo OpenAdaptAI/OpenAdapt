@@ -28,7 +28,9 @@ Two choices are made by the script, standing in for the person who reviews the p
 | `session` | The login page | Nothing read |
 | `partial`, `optimistic` | The note as saved, although the server dropped or rejected it | Complete |
 
-The last row is the limit of a careful person's check. The page shows a save the server did not keep, and a person looking at it would be fooled the same way. Reopening the record (`reopened_record`), a separate session, or a system-of-record read catches it. That is why those are stronger bases on the same word.
+Why the last row passes: under `partial` the server stores the encounter with an empty note, and under `optimistic` it refuses the write. In both cases MockMed renders the saved encounter from the browser's own memory. MockMed has no screen that reads encounters back from the server: after a reload, the record view shows no encounters at all, for `ok` as well. So in MockMed no person can see the dropped note through the app.
+
+In an app whose record view reloads from the server, a person who reopens the record would see the note missing. The post-save screen check reads the page right after the save and does not reopen, so it would still pass there. Reopening the record is the `reopened_record` check, which the runtime does not run yet. A separate session or a system-of-record read also catches it.
 
 ## What was changed to get here
 

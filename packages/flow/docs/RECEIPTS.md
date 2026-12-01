@@ -58,10 +58,14 @@ changes the run's exit code and calls no model.
   (`below_verified_level`). A regulated profile (`separate_session` or
   stronger) refuses to run a program whose saves can only be checked on the
   screen.
-- A screen check sees what a person would see. A page that shows a save the
-  server did not keep (an optimistic screen, a field the server dropped)
-  passes it, as it would fool a person. Reopening the record, a separate
-  session or a system-of-record read catches that.
+- The post-save screen check reads the page right after the save, without
+  reopening the record. If the app shows the saved values from the
+  browser's own copy while the server dropped or refused one (an optimistic
+  screen), the check passes, and so would a person who looks only at that
+  page. A person who reopens the record, in an app whose record view reloads
+  from the server, would see the missing value: that is the
+  `reopened_record` check, which the runtime does not run yet. A separate
+  session or a system-of-record read also catches it.
 - Older receipts may say `SHOWN` for a re-read of the acting screen. They
   still verify, and `openadapt receipt verify` labels the word as the older
   format. Receipts written before the evidence scope existed, and a
