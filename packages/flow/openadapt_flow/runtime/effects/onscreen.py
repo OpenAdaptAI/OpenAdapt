@@ -904,6 +904,8 @@ class OnScreenReadbackVerifier(VerifierAdapterBase):
         )
 
     def _read_labelled(self, field: Any, expected: str, label: str) -> EffectVerdict:
+        from openadapt_flow.runtime.post_save_screen import NOT_CHECKED
+
         """Read a labelled field: only the value bound to ``label`` counts.
 
         The marked element (page structure) or region (OCR) is read whole,
@@ -933,12 +935,12 @@ class OnScreenReadbackVerifier(VerifierAdapterBase):
                 try:
                     text = reader(x + w // 2, y + h // 2)
                 except Exception:  # noqa: BLE001 - an unreadable field is uncertain
-                    text = None
+                    text = NOT_CHECKED
         else:
             try:
                 text, conf = self._read_region((x, y, w, h))
             except Exception:  # noqa: BLE001 - an unreadable field is uncertain
-                text, conf = None, 0.0
+                text, conf = NOT_CHECKED, 0.0
             if conf < READABLE_CONF:
                 text = None
         if not text or not text.strip():

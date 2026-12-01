@@ -507,38 +507,42 @@ def build_statement(
 
 def _saves_from_results(report: Mapping[str, Any]) -> list[dict[str, Any]]:
     """One ``{step_id, checked_how}`` per write result, from its own effect
-    evidence: the weakest level among its checks, ``unchecked`` when a
-    declared effect has no confirmed check."""
+    evidence and post-save screen check, by the same rule the run report's
+    ``readback`` block uses (:func:`openadapt_flow.readback_ladder.summarize_report`)."""
 
-    from openadapt_flow.check_level import CheckLevel
-    from openadapt_flow.readback_ladder import level_for_tier
+    from types import SimpleNamespace
 
-    saves: list[dict[str, Any]] = []
+    from openadapt_flow.readback_ladder import summarize_report
+    from openadapt_flow.verification import VerificationTier
+
+    results = []
     for result in report.get("results") or ():
-        if not isinstance(result, Mapping) or not result.get("effect_contract_hashes"):
+        if not isinstance(result, Mapping):
             continue
         evidence = [
-            e for e in result.get("effect_evidence") or () if isinstance(e, Mapping)
-        ]
-        levels = [
-            level_for_tier(
-                e.get("verification_tier"),
-                confirmed=e.get("final_verdict") == "confirmed"
-                and e.get("observed_effect") == "present",
+            SimpleNamespace(
+                verification_tier=e.get("verification_tier"),
+                final_verdict=e.get("final_verdict"),
+                observed_effect=e.get("observed_effect"),
             )
-            for e in evidence
+            for e in result.get("effect_evidence") or ()
+            if isinstance(e, Mapping)
         ]
-        if not evidence or len(evidence) < len(
-            result.get("effect_contract_hashes") or ()
-        ):
-            levels.append(CheckLevel.UNCHECKED)
-        from openadapt_flow.post_save_level import with_screen_check
-
-        level = with_screen_check(min(levels), result.get("post_save_screen"))
-        saves.append(
-            {"step_id": str(result.get("step_id")), "checked_how": level.label}
+        results.append(
+            SimpleNamespace(
+                step_id=result.get("step_id"),
+                effect_evidence=evidence,
+                effect_contract_hashes=list(result.get("effect_contract_hashes") or ()),
+                post_save_screen=result.get("post_save_screen"),
+            )
         )
-    return saves
+    summary = summarize_report(
+        SimpleNamespace(results=results), VerificationTier.IMMEDIATE_SCREEN
+    )
+    return [
+        {"step_id": save["step_id"], "checked_how": save["checked_how"]}
+        for save in (summary or {}).get("saves") or ()
+    ]
 
 
 def _screen_read_every_field(result: Mapping[str, Any]) -> bool:

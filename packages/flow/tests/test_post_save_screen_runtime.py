@@ -11,10 +11,9 @@ import json
 from types import SimpleNamespace
 
 from openadapt_flow.evidence_basis import evidence_scope_for_run
-from openadapt_flow.ir import ActionKind, PostSaveScreenEvidence
+from openadapt_flow.ir import ActionKind
 from openadapt_flow.readback_ladder import summarize_report
-from openadapt_flow.runtime.post_save_screen import observe
-from openadapt_flow.runtime.replayer import Replayer
+from openadapt_flow.runtime.post_save_screen import PostSaveScreenEvidence, observe
 from openadapt_flow.verification import VerificationTier
 
 NOTE = "Follow-up in two weeks"
@@ -158,57 +157,70 @@ def _result(ok=True, skipped=False):
 
 
 def test_intended_values_are_the_edits_delivered_since_the_last_executed_save() -> None:
-    rep = Replayer.__new__(Replayer)
-    track = Replayer._track_post_save_edit
+    from openadapt_flow.runtime.post_save_screen import track_edit
+
     params = {"note": NOTE, "pw": "secret"}
-    track(rep, _step("a", ActionKind.TYPE, text="old", label="Old"), _result(), params)
-    track(rep, _step("save1", ActionKind.CLICK, effects=["e"]), _result(), params)
-    track(
-        rep, _step("b", ActionKind.TYPE, param="note", label="Note"), _result(), params
-    )
-    track(
-        rep,
-        _step("pw", ActionKind.TYPE, param="pw", label="Password", secret=True),
-        _result(),
-        params,
-    )
-    track(
-        rep,
-        _step("x", ActionKind.TYPE, text="nope", label="X"),
-        _result(ok=False),
-        params,
-    )
-    track(
-        rep,
-        _step("g", ActionKind.TYPE, text="skipped", label="G"),
-        _result(skipped=True),
-        params,
-    )
+    state = None
+
+    def track(step, result=None, index=1):
+        nonlocal state
+        state = track_edit(state, "run-1", step, result or _result(), params, index)
+        return state["edits"]
+
+    assert track(_step("a", ActionKind.TYPE, text="old", label="Old"), index=0) == [
+        ("Old", "old")
+    ]
+    assert track(_step("save1", ActionKind.CLICK, effects=["e"])) == []
+    track(_step("b", ActionKind.TYPE, param="note", label="Note"))
+    track(_step("pw", ActionKind.TYPE, param="pw", label="Password", secret=True))
+    track(_step("x", ActionKind.TYPE, text="nope", label="X"), _result(ok=False))
+    track(_step("g", ActionKind.TYPE, text="skipped", label="G"), _result(skipped=True))
     # A save skipped by its guard doesn't cut the edits.
-    track(
-        rep,
-        _step("save-skipped", ActionKind.CLICK, effects=["e"]),
-        _result(skipped=True),
-        params,
+    edits = track(
+        _step("save-skipped", ActionKind.CLICK, effects=["e"]), _result(skipped=True)
     )
-    assert rep._post_save_edits == [("Note", NOTE)]
+    assert edits == [("Note", NOTE)]
     # A select makes the edits unknown: no screen check for that save.
-    track(
-        rep,
-        _step("c", ActionKind.SELECT_OPTION, text="Triage", label="Type"),
+    assert (
+        track(_step("c", ActionKind.SELECT_OPTION, text="Triage", label="Type")) is None
+    )
+    assert track(_step("d", ActionKind.TYPE, text="more", label="M")) is None
+    # A save that failed doesn't reset; one that succeeded does.
+    assert (
+        track(_step("save2", ActionKind.CLICK, effects=["e"]), _result(ok=False))
+        is None
+    )
+    assert track(_step("save3", ActionKind.CLICK, effects=["e"])) == []
+    # A new run starts a new list; a run whose first tracked step isn't its
+    # first (a resumed run) doesn't know the earlier edits.
+    state = track_edit(
+        state,
+        "run-2",
+        _step("e", ActionKind.TYPE, text="x", label="X"),
         _result(),
         params,
+        0,
     )
-    assert rep._post_save_edits is None
-    track(rep, _step("d", ActionKind.TYPE, text="more", label="M"), _result(), params)
-    assert rep._post_save_edits is None
-    # A save that failed doesn't reset; one that succeeded does.
-    track(
-        rep, _step("save2", ActionKind.CLICK, effects=["e"]), _result(ok=False), params
+    assert state["edits"] == [("X", "x")]
+    state = track_edit(
+        state,
+        "run-3",
+        _step("f", ActionKind.TYPE, text="y", label="Y"),
+        _result(),
+        params,
+        4,
     )
-    assert rep._post_save_edits is None
-    track(rep, _step("save3", ActionKind.CLICK, effects=["e"]), _result(), params)
-    assert rep._post_save_edits == []
+    assert state["edits"] is None
+
+
+def test_a_save_made_by_a_choice_gets_no_check() -> None:
+    from openadapt_flow.runtime.post_save_screen import track_edit
+
+    result = SimpleNamespace(ok=True, skipped=False, post_save_screen={"x": 1})
+    track_edit(
+        None, "r", _step("s", ActionKind.SELECT_OPTION, effects=["e"]), result, {}, 0
+    )
+    assert result.post_save_screen is None
 
 
 def _report(screen, tier=4):

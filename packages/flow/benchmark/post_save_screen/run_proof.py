@@ -67,7 +67,7 @@ def _receipt_summary(run_dir: Path) -> dict[str, Any]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("out", type=Path)
     parser.add_argument("--fault", default="ok", choices=("ok", "timeout", "partial"))
     parser.add_argument(

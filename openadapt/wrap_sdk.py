@@ -666,6 +666,7 @@ def wrap_receipt_word(
     if not isinstance(contract_receipt, Mapping) or not isinstance(digest, str):
         return "RECORDED"
     try:
+        from openadapt_flow.verifier import Outcome, classify
         from openadapt_flow.verify_run import receipt_problem, receipt_sha256
         from openadapt_types.evidence_scope import evidence_scope_problem
     except ImportError:  # pragma: no cover - the flow extra is not installed
@@ -675,9 +676,14 @@ def wrap_receipt_word(
             return "RECORDED"
         if receipt_problem(contract_receipt) is not None:
             return "RECORDED"
-        # Only a verified write supports the wrapper's "confirmed" (a
-        # verified rollback, for one, does not).
-        if contract_receipt.get("outcome") != "verified":
+        # Only an outcome verify-run classifies as confirmed supports the
+        # wrapper's "confirmed" (a verified rollback, for one, does not).
+        confirmed, _retry = classify(
+            str(contract_receipt.get("outcome")),
+            contract_receipt.get("checked") or {},
+            {},
+        )
+        if confirmed is not Outcome.CONFIRMED:
             return "RECORDED"
     except (TypeError, ValueError, KeyError, AttributeError):
         return "RECORDED"

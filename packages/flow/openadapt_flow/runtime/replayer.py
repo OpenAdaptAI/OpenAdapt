@@ -1410,9 +1410,6 @@ class Replayer(
             state (or an unhandled failure). ``success`` reflects that outcome.
         """
         require_secret_sources(params or {}, workflow.secret_params)
-        # The edits delivered since the last executed save, for the post-save
-        # screen check (runtime/post_save_screen.py).
-        self._post_save_edits: Optional[list[tuple[Optional[str], str]]] = []
         managed_refusal = self._managed_dispatch_refusal()
         if managed_refusal is not None:
             raise ValueError(managed_refusal)
@@ -1994,10 +1991,6 @@ class Replayer(
 
         if resume_from is not None:
             from openadapt_flow.runtime.durable import resumed_step_results
-
-            # Edits made before the restart are not known here: the next save
-            # gets no post-save screen check.
-            self._post_save_edits = None
 
             resumed_results = resumed_step_results(
                 run_dir,
@@ -6403,48 +6396,7 @@ class Replayer(
             self._egress.drain(result)
             if result is not None:
                 result.timings = timer.result_ms(result.elapsed_ms or None)
-                self._track_post_save_edit(step, result, kwargs.get("params") or {})
-
-    def _track_post_save_edit(
-        self,
-        step: Step,
-        result: StepResult,
-        params: Mapping[str, RuntimeParamScalar],
-    ) -> None:
-        """Keep the edits this run delivered since its last executed save.
-
-        A type step that ran adds its value and its field's label (secret
-        inputs never: a screen doesn't show them). A select step makes the
-        list unknown (``None``): the value a choice commits can differ from
-        the one picked (a calendar day shown as a full date), so that save
-        gets no post-save screen check. A save that ran and succeeded (a step
-        with effects, not skipped) starts a new list.
-        """
-
-        edits = getattr(self, "_post_save_edits", [])
-        if result.skipped:
-            return
-        if step.effects:
-            if result.ok:
-                self._post_save_edits = []
-            return
-        if edits is None or not result.ok:
-            return
-        if step.action is ActionKind.SELECT_OPTION:
-            self._post_save_edits = None
-            return
-        if step.action is not ActionKind.TYPE or getattr(step, "secret", False):
-            return
-        if step.param is not None:
-            if step.param not in params:
-                return
-            value = runtime_param_text(params[step.param])
-        else:
-            value = step.text or ""
-        if value.strip():
-            label = step.field_label if (step.field_label or "").strip() else None
-            edits.append((label, value))
-            self._post_save_edits = edits
+                self._track_post_save_edit(step, result, kwargs)
 
     def _run_step_timed(
         self,
@@ -6926,10 +6878,6 @@ class Replayer(
         # Where the backend's log of server answers stood before the save, so
         # the answers to this step's write requests can be kept as evidence.
         server_mark: Optional[int] = None
-        # The page just before the save, for the post-save screen check
-        # (runtime/post_save_screen.py); None when the backend can't read it.
-        screen_before: Optional[dict[str, Any]] = None
-        document_before: Optional[dict[str, Any]] = None
         # The step's effect contracts with every ValueExpr bound to THIS run's
         # params (P0-3); resolved BEFORE the pre-state snapshot so verification
         # targets the record this run wrote, not the demonstration's.
@@ -7497,9 +7445,6 @@ class Replayer(
                             break
                     if server_mark is None and effect_pre_state is not None:
                         server_mark = self._server_response_mark()
-                    if screen_before is None and effect_pre_state is not None:
-                        screen_before = self._post_save_view()
-                        document_before = self._document_marker()
                     try:
                         self._active_delivery_resolution = resolution
                         self._active_delivery_region = matched_region
@@ -7862,58 +7807,6 @@ class Replayer(
             # save, a phantom optimistic-UI success, a duplicate write, or a
             # lost update -- the EffectVerifier reads the REAL record and HALTs
             # on any non-CONFIRMED verdict (docs/design/EFFECT_VERIFIER.md).
-            if (
-                error is None
-                and effect_pre_state is not None
-                and screen_before is not None
-                # A save made by a choice: the value it commits is not among
-                # the tracked edits, so it gets no screen check.
-                and step.action is not ActionKind.SELECT_OPTION
-            ):
-                # The post-save screen check: the settled page after the save,
-                # before any read-back re-navigates. Counts and flags only;
-                # evidence, never a failure.
-                from openadapt_flow.runtime.post_save_screen import (
-                    observe,
-                    reopen_is_safe,
-                    with_reopen,
-                )
-
-                try:
-                    intended = list(getattr(self, "_post_save_edits", None) or ())
-                    check = observe(screen_before, self._post_save_view(), intended)
-                    if (
-                        check is not None
-                        and check.fields_matched == check.fields_intended
-                        and check.left_edit_mode is True
-                        and check.error_shown is False
-                        and reopen_is_safe(document_before, self._document_marker())
-                    ):
-                        # Reopen the record the way a person checks: a fresh
-                        # load of the page, read again field by field.
-                        check = with_reopen(
-                            check,
-                            observe(screen_before, self._reopen_view(), intended),
-                        )
-                    result.post_save_screen = check
-                except Exception:  # noqa: BLE001 - evidence only
-                    result.post_save_screen = None
-                reopened = result.post_save_screen
-                if (
-                    reopened is not None
-                    and reopened.reopened
-                    and reopened.fields_matched < reopened.fields_intended
-                ):
-                    # The record, reopened on a fresh load, doesn't show every
-                    # value this save typed: the save didn't keep them. A
-                    # careful person stops here; so does the run.
-                    error = (
-                        f"Post-save check of step {step.id!r}: the reopened record "
-                        f"shows {reopened.fields_matched} of "
-                        f"{reopened.fields_intended} saved value(s) — the save "
-                        "may not have kept them; run halted"
-                    )
-                    result.failure_category = "safety_halt"
             if server_mark is not None:
                 # The server's own answer to the save: kept as evidence at a
                 # lower check level. It comes from the same transaction, so it

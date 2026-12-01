@@ -180,7 +180,7 @@ class TestLayoutSwapMidRun:
         assert report.success is True, describe(report, state)
         assert state["hash"] == "#patient/p1"
         assert state["enc_item"] is not None
-        assert state["enc_item"].startswith("Triage"), describe(report, state)
+        assert state["enc_item"].startswith("Type: Triage"), describe(report, state)
 
 
 class TestDialogOverFieldWhileTyping:
