@@ -278,3 +278,113 @@ def test_stall_detector_receives_only_supported_optional_inputs(signature, expec
         {"action": "click", "selector": "Open", "value": ""},
         **expected,
     )
+
+
+# -- field-bound read-back: a save confirmed where its values reappear ----------
+
+_FB_TASK = {
+    "instruction": (
+        "For Ada Quill, date of birth 1959-08-03, enter the comments exactly as: "
+        '"CPT 29881; units 1" and the start date 2026-12-16. Save it.'
+    )
+}
+_FB_PINNED = {"patient": "Ada Quill", "date_of_birth": "1959-08-03"}
+
+
+def _fb_dom(comments="", start="", *, reopened=False):
+    return [
+        {"selector": "[f.c]", "tag": "input", "text": "Comments", "value": comments,
+         "reopened": reopened},
+        {"selector": "[f.s]", "tag": "input", "text": "From:", "value": start,
+         "reopened": reopened},
+        {"selector": "[f.save]", "tag": "button", "text": "Save", "value": ""},
+    ]  # fmt: skip
+
+
+def _fb_obs(dom, readback):
+    return _observation(dom_elements=dom, readback_text=readback)
+
+
+_FB_FILL = {
+    "type": "fill_form",
+    "raw_action": {
+        "form_plan": {
+            "fields": [
+                {
+                    "selector": "[f.c]",
+                    "name": "Comments",
+                    "value": "CPT 29881; units 1",
+                },
+                {"selector": "[f.s]", "name": "From", "value": "2026-12-16"},
+            ]
+        }
+    },
+}
+_FB_SAVE = {"type": "click", "target_name": "[f.save]", "is_commit": True}
+_FB_EDIT = {"type": "click", "target_name": "[f.edit]"}
+_HEADER = "Ada Quill DOB: 1959-08-03"
+# The record view after the save cuts each value short, as some apps do.
+_TRUNCATED = f"{_HEADER}\nComments: CPT 29881;\nFrom: 2026-12-16"
+
+
+def _fb_run(after_save_dom, after_save_readback, *before_reopen):
+    # before_reopen actions run on the record view right after the save.
+    actions = [_FB_FILL, _FB_SAVE, *before_reopen, _FB_EDIT, {"type": "done"}]
+    wrapped, _ = _wrap(
+        *actions,
+        *([{"type": "done"}] * 4),
+        pinned=_FB_PINNED,
+        config=SupervisorConfig(enable_obligation_compiler=True),
+    )
+    wrapped.act(_fb_obs(_fb_dom(), _HEADER), _FB_TASK)
+    wrapped.act(_fb_obs(_fb_dom("CPT 29881; units 1", "2026-12-16"), _HEADER), _FB_TASK)
+    for _ in range(len(before_reopen) + 1):
+        wrapped.act(_fb_obs(_fb_dom(), _TRUNCATED), _FB_TASK)
+    for _ in range(5):
+        wrapped.act(_fb_obs(after_save_dom, after_save_readback), _FB_TASK)
+        receipt = wrapped.last_receipt
+        if receipt is not None:
+            break
+    return wrapped.last_receipt
+
+
+def test_save_confirmed_in_reopened_untouched_form_verifies():
+    reopened = _fb_dom("CPT 29881; units 1", "2026-12-16", reopened=True)
+    receipt = _fb_run(reopened, _HEADER)
+    assert receipt is not None and receipt.outcome == ReceiptOutcome.VERIFIED
+
+
+def test_reopened_form_on_another_record_does_not_verify():
+    reopened = _fb_dom("CPT 29881; units 1", "2026-12-16", reopened=True)
+    receipt = _fb_run(reopened, "Ada Quill DOB: 1966-04-24")
+    assert receipt is None or receipt.outcome != ReceiptOutcome.VERIFIED
+
+
+def test_form_without_reload_evidence_does_not_verify():
+    # A failed save that leaves the typed values in the form.
+    echoed = _fb_dom("CPT 29881; units 1", "2026-12-16", reopened=False)
+    receipt = _fb_run(echoed, _HEADER)
+    assert receipt is None or receipt.outcome != ReceiptOutcome.VERIFIED
+
+
+def test_longer_saved_value_does_not_meet_a_shorter_one():
+    reopened = _fb_dom("CPT 29881; units 12", "2026-12-16", reopened=True)
+    receipt = _fb_run(reopened, _HEADER)
+    assert receipt is None or receipt.outcome != ReceiptOutcome.VERIFIED
+
+
+def test_value_typed_after_the_save_does_not_confirm_it():
+    retype = {"type": "type", "target_name": "[f.c]", "text": "CPT 29881; units 1"}
+    reopened = _fb_dom("CPT 29881; units 1", "2026-12-16", reopened=True)
+    receipt = _fb_run(reopened, _HEADER, retype)
+    assert receipt is None or receipt.outcome != ReceiptOutcome.VERIFIED
+
+
+@pytest.mark.parametrize("reopened", [False, True])
+def test_longer_saved_value_on_screen_does_not_confirm_a_shorter_typed_one(reopened):
+    # Grok's case: the screen actually shows "units 12" where "units 1" was typed.
+    shown = "Comments: CPT 29881; units 12\nFrom: 2026-12-16"
+    dom = _fb_dom("CPT 29881; units 12", "2026-12-16", reopened=reopened)
+    receipt = _fb_run(dom, f"{_HEADER}\n{shown}")
+    assert receipt is not None  # the run finished
+    assert receipt.outcome != ReceiptOutcome.VERIFIED
