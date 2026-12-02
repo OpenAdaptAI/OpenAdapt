@@ -504,15 +504,20 @@ def test_absent_is_final_release_is_fenced_against_stale_holder(
     assert ok.outcome is SettleOutcome.RETRY_SAFE
     assert b.claim("app", "k1").decision is ClaimDecision.GRANTED
 
-    # Stale holder: "a" settles on a claim that "b" took over meanwhile.
+    # Stale holder: "a" tries to settle on a claim that "b" took over meanwhile.
     stale = a.claim("app", "k2")
     clock.now += 11
     fresh = b.claim("app", "k2")
     assert fresh.decision is ClaimDecision.TAKEOVER
-    result = settle.run(
-        lambda: SubmitStatus.UNCERTAIN, app="app", item_key="k2", lease=a, claim=stale
-    )
-    assert result.outcome is SettleOutcome.RETRY_SAFE
+    sent: list[int] = []
+
+    def _submit() -> SubmitStatus:
+        sent.append(1)
+        return SubmitStatus.UNCERTAIN
+
+    result = settle.run(_submit, app="app", item_key="k2", lease=a, claim=stale)
+    assert result.outcome is SettleOutcome.WAIT
+    assert sent == []  # no second submit
     assert a.release(stale, even_if_uncertain=True) is False
     rec = b.status("app", "k2")
     assert rec is not None and rec.holder == "b" and rec.state is LeaseState.PENDING

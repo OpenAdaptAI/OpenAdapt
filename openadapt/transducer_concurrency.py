@@ -737,6 +737,13 @@ class BoundedSettleAndReconcile:
                     lease_committed=committed,
                 )
 
+        # Confirm the claim is still ours right before sending. A worker that
+        # stalled past its TTL must not submit an item someone else now holds.
+        if lease is not None and claim is not None and not lease.heartbeat(claim):
+            return SettleResult(
+                SettleOutcome.WAIT, "the claim was lost before submitting", claim=claim
+            )
+
         value: Any = None
         try:
             value = submit()
