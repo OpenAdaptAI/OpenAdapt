@@ -192,6 +192,20 @@ def __getattr__(name: str):
 
         return locals()[name]
 
+    # Concurrent-worker lease and settle primitives (stdlib-only at import time)
+    if name in (
+        "BoundedSettleAndReconcile",
+        "SettleOutcome",
+        "SharedWorkLease",
+    ):
+        from openadapt.transducer_concurrency import (  # noqa: F401
+            BoundedSettleAndReconcile,
+            SettleOutcome,
+            SharedWorkLease,
+        )
+
+        return locals()[name]
+
     # Demo library lives in openadapt-evals
     if name == "DemoLibrary":
         try:
@@ -238,6 +252,10 @@ __all__ = [
     "TransducerReceipt",
     "TrustLevel",
     "WriteAheadSagaLog",
+    # Concurrent-worker lease and settle primitives
+    "BoundedSettleAndReconcile",
+    "SettleOutcome",
+    "SharedWorkLease",
     # From kernel (canonical runtime)
     "CommitInterceptor",
     "ObligationLedger",

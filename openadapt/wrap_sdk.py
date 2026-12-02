@@ -2503,6 +2503,7 @@ def wrap(
     sop_contract: Any = None,
     dual_egress: Any = None,
     compounding_handoff: Any = None,
+    work_lease: Any = None,
 ) -> Any:
     """Wrap a Python function, coroutine, tool, or agent with commit-boundary checks.
 
@@ -2521,6 +2522,11 @@ def wrap(
     ``checked_how`` declares how ``check`` reads the result. Without it a
     ``check`` is recorded as ``caller_check``; a value the check returns in a
     mapping is ignored, so a check can't claim ``system_of_record`` for itself.
+
+    ``work_lease`` (a ``SharedWorkLease``) lets several workers share one queue
+    of items. It applies to ``.act`` agents only: an episode claims the task's
+    ``work_item_key`` before its first commit, waits while another worker holds
+    it, and stops instead of saving an item another worker already committed.
     """
     if check is not None and expect is not None:
         raise ValueError("pass either check= or expect=, not both")
@@ -2618,6 +2624,12 @@ def wrap(
                 sop_contract=sop_contract,
                 dual_egress=dual_egress,
                 compounding_handoff=compounding_handoff,
+                work_lease=work_lease,
+            )
+        if work_lease is not None:
+            raise TypeError(
+                "work_lease applies to agents exposing .act; use "
+                "BoundedSettleAndReconcile(...).run(submit, lease=...) for a function"
             )
         if callable(obj) and not inspect.isclass(obj):
             action_name = (
