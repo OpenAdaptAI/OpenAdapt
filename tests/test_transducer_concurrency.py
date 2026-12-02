@@ -22,6 +22,7 @@ from openadapt.transducer_concurrency import (
     LeaseState,
     ReadBack,
     SettleOutcome,
+    SettleResult,
     SharedWorkLease,
     SubmitStatus,
     canonical_item_key,
@@ -376,7 +377,7 @@ def test_dropped_ack_reconciles_after_backoff_polls_with_zero_duplicates(
     result = settle.run(lambda: app.submit("k"), app="app", item_key="k", lease=lease)
 
     assert result.outcome is SettleOutcome.COMMITTED
-    assert result.submit_status is SubmitStatus.UNCERTAIN
+    assert result.submit_status is SubmitStatus.UNKNOWN
     assert result.submits == 1 and app.submits == 1
     assert result.read_backs == (ReadBack.ABSENT, ReadBack.ABSENT, ReadBack.PRESENT)
     assert result.delays == (1.0, 2.0, 4.0)
@@ -469,7 +470,7 @@ def test_absent_is_final_retry_safe_only_when_every_poll_is_absent() -> None:
         sleep=clock.sleep,
         clock=clock,
     )
-    r = settle.run(lambda: SubmitStatus.UNCERTAIN, app="a", item_key="k")
+    r = settle.run(lambda: SubmitStatus.UNKNOWN, app="a", item_key="k")
     assert r.outcome is SettleOutcome.RETRY_SAFE
 
     unknown = iter([ReadBack.ABSENT, ReadBack.ABSENT, ReadBack.UNKNOWN, None])
@@ -480,7 +481,7 @@ def test_absent_is_final_retry_safe_only_when_every_poll_is_absent() -> None:
         sleep=clock.sleep,
         clock=clock,
     )
-    r2 = settle2.run(lambda: SubmitStatus.UNCERTAIN, app="a", item_key="k")
+    r2 = settle2.run(lambda: SubmitStatus.UNKNOWN, app="a", item_key="k")
     assert r2.outcome is SettleOutcome.COMPLETED_UNVERIFIED
 
 
@@ -500,7 +501,7 @@ def test_absent_is_final_release_is_fenced_against_stale_holder(
         sleep=clock.sleep,
         clock=clock,
     )
-    ok = settle.run(lambda: SubmitStatus.UNCERTAIN, app="app", item_key="k1", lease=a)
+    ok = settle.run(lambda: SubmitStatus.UNKNOWN, app="app", item_key="k1", lease=a)
     assert ok.outcome is SettleOutcome.RETRY_SAFE
     assert b.claim("app", "k1").decision is ClaimDecision.GRANTED
 
@@ -513,7 +514,7 @@ def test_absent_is_final_release_is_fenced_against_stale_holder(
 
     def _submit() -> SubmitStatus:
         sent.append(1)
-        return SubmitStatus.UNCERTAIN
+        return SubmitStatus.UNKNOWN
 
     result = settle.run(_submit, app="app", item_key="k2", lease=a, claim=stale)
     assert result.outcome is SettleOutcome.WAIT
@@ -556,11 +557,67 @@ def test_unknown_read_backs_never_mean_retry() -> None:
         raise RuntimeError("page did not load")
 
     settle = BoundedSettleAndReconcile(
-        read_back=_broken, absent_is_final=True, sleep=clock.sleep, clock=clock
+        read_back=_broken,
+        absent_is_final=True,
+        check_before_submit=False,
+        sleep=clock.sleep,
+        clock=clock,
     )
-    r = settle.run(lambda: SubmitStatus.UNCERTAIN, app="a", item_key="k")
+    r = settle.run(lambda: SubmitStatus.UNKNOWN, app="a", item_key="k")
     assert r.outcome is SettleOutcome.COMPLETED_UNVERIFIED
     assert set(r.read_backs) == {ReadBack.UNKNOWN}
+
+
+@pytest.mark.parametrize("outcome", ["unknown", "none", "raises"])
+def test_unconfirmed_absence_before_submit_sends_nothing(
+    tmp_path: Path, outcome: str
+) -> None:
+    clock = _Clock()
+    lease = SharedWorkLease(tmp_path / "l.db", worker_id="a", clock=clock)
+    other = SharedWorkLease(tmp_path / "l.db", worker_id="b", clock=clock)
+    calls: list[int] = []
+
+    def _read() -> ReadBack | None:
+        if outcome == "raises":
+            raise RuntimeError("403 forbidden")
+        return ReadBack.UNKNOWN if outcome == "unknown" else None
+
+    settle = BoundedSettleAndReconcile(read_back=_read, sleep=clock.sleep, clock=clock)
+    r = settle.run(lambda: calls.append(1), app="app", item_key="k", lease=lease)
+    assert r.outcome is SettleOutcome.UNCHECKED
+    assert r.submits == 0 and calls == []
+    assert r.read_backs == (ReadBack.UNKNOWN,)
+    # Nothing was sent, so the item is free for a later, checkable attempt.
+    assert other.claim("app", "k").decision is ClaimDecision.GRANTED
+
+
+def test_submit_outlasting_ttl_cannot_be_taken_over(tmp_path: Path) -> None:
+    clock = _Clock()
+    lease_a = SharedWorkLease(tmp_path / "l.db", worker_id="a", ttl_s=10, clock=clock)
+    lease_b = SharedWorkLease(tmp_path / "l.db", worker_id="b", ttl_s=10, clock=clock)
+    b_sent: list[int] = []
+    b_results: list[SettleResult] = []
+    settle_b = BoundedSettleAndReconcile(
+        read_back=lambda: ReadBack.ABSENT, sleep=clock.sleep, clock=clock
+    )
+
+    def _slow_submit() -> None:
+        clock.now += 11  # the send outlasts A's TTL
+        b_results.append(
+            settle_b.run(
+                lambda: b_sent.append(1), app="app", item_key="k", lease=lease_b
+            )
+        )
+
+    settle_a = BoundedSettleAndReconcile(
+        read_back=lambda: ReadBack.ABSENT, sleep=clock.sleep, clock=clock
+    )
+    r = settle_a.run(_slow_submit, app="app", item_key="k", lease=lease_a)
+    assert r.submits == 1
+    assert b_sent == []
+    assert b_results[0].outcome is SettleOutcome.WAIT
+    assert b_results[0].claim is not None
+    assert b_results[0].claim.decision is ClaimDecision.HELD_UNCERTAIN
 
 
 def test_record_already_present_skips_submit(tmp_path: Path) -> None:
@@ -691,6 +748,24 @@ def test_transducer_heartbeats_held_claim_each_step(tmp_path: Path) -> None:
     assert later is not None and later.expires_at == first.expires_at + 5
     t.reset(run_id="r", task_id="t")
     assert t._lease.claim_for(t.get_state("r", "t")) is None
+
+
+def test_transducer_stops_releasing_commits_after_claim_is_lost(
+    tmp_path: Path,
+) -> None:
+    clock = _Clock()
+    lease_a = SharedWorkLease(tmp_path / "l.db", worker_id="a", ttl_s=10, clock=clock)
+    lease_b = SharedWorkLease(tmp_path / "l.db", worker_id="b", ttl_s=10, clock=clock)
+    t = SimplexTransducer(_Agent([_save(), _save()]), work_lease=lease_a)
+    task = {"run_id": "r", "task_id": "t", "item_key": "k"}
+    assert t.act({}, task).is_commit is True
+
+    clock.now += 11
+    assert lease_b.claim("", "k").decision is ClaimDecision.TAKEOVER
+
+    second = t.act({}, task)
+    assert isinstance(second, TransducerAction) and second.is_abstained
+    assert second.raw_action["trap_code"] == "WORK_LEASE_LOST"
 
 
 def test_wrap_rejects_work_lease_for_plain_function(tmp_path: Path) -> None:

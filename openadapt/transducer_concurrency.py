@@ -12,14 +12,18 @@
   fence, so a holder that wakes up after a takeover cannot commit.
 * ``BoundedSettleAndReconcile`` runs one submit when its response may be lost
   (a dropped HTTP response, a proxy timeout) or the app saves in a background
-  job. It never re-submits on an uncertain outcome. It marks the lease as
-  uncertain, waits with bounded backoff and reopens the record the way a person
-  would (``read_back``) until the record shows up or the budget runs out. The
-  result is ``COMMITTED``, ``RETRY_SAFE`` (only when nothing could have been
-  saved) or ``COMPLETED_UNVERIFIED``.
+  job. It sends only after reopening the record shows it is absent, and it
+  marks the lease as uncertain before sending, so nobody takes the item over
+  while the send is in flight. It never re-submits on an uncertain outcome. It
+  waits with bounded backoff and reopens the record the way a person would
+  (``read_back``) until the record shows up or the budget runs out. The result
+  is ``COMMITTED``, ``RETRY_SAFE`` (only when nothing could have been saved),
+  ``COMPLETED_UNVERIFIED`` or ``UNCHECKED`` (absence could not be confirmed,
+  so nothing was sent).
 * ``WorkLeaseHooks`` connects a lease to one ``SimplexTransducer``: an episode
   claims its work item before its first commit is released, renews the claim
-  every step and marks it committed once a commit is verified.
+  every step, stops releasing commits once the claim is lost, and marks it
+  committed once a commit is verified.
 
 Nothing here names an application. Apps and item keys are whatever the caller
 or the task carries.
@@ -505,7 +509,8 @@ class SubmitStatus(str, enum.Enum):
     """What the submit call itself reported."""
 
     ACKED = "ACKED"
-    UNCERTAIN = "UNCERTAIN"
+    UNKNOWN = "UNKNOWN"
+    """The submit raised after it may have reached the server."""
     NOT_SENT = "NOT_SENT"
 
 
@@ -523,6 +528,9 @@ class SettleOutcome(str, enum.Enum):
     """A submit for this item is settling or unverified; no second submit."""
     WAIT = "WAIT"
     """Another worker holds the item."""
+    UNCHECKED = "UNCHECKED"
+    """Reopening the record before submitting could not show it was absent, so
+    nothing was sent and the lease was released."""
 
 
 @dataclass(frozen=True)
@@ -555,10 +563,15 @@ class BoundedSettleAndReconcile:
     the list, open the item) and returns a ``ReadBack`` or a bool (True means
     present, False means absent). An exception counts as ``UNKNOWN``.
 
+    With ``check_before_submit`` (the default) the record is reopened first.
+    ``PRESENT`` ends with ``ALREADY_COMMITTED``; anything but ``ABSENT`` ends
+    with ``UNCHECKED`` and nothing is sent. Before sending, the lease is marked
+    uncertain, so a send that outlasts the TTL cannot be taken over.
+
     ``submit`` may return a ``SubmitStatus``; any other value counts as
     ``ACKED``. An exception in ``not_sent_errors`` means the request never left
-    (``NOT_SENT``). Any other exception counts as ``UNCERTAIN``: the request
-    may have reached the server. An uncertain submit is never repeated here.
+    (``NOT_SENT``). Any other exception counts as ``UNKNOWN``: the request may
+    have reached the server. An uncertain submit is never repeated here.
 
     After a submit, ``read_back`` runs up to ``max_polls`` times. The waits
     before each poll start at ``initial_delay_s`` and grow by ``backoff`` up
@@ -614,11 +627,6 @@ class BoundedSettleAndReconcile:
         if value is False:
             return ReadBack.ABSENT
         return ReadBack.UNKNOWN
-
-    def _classify(self, exc: BaseException) -> SubmitStatus:
-        if isinstance(exc, self.not_sent_errors):
-            return SubmitStatus.NOT_SENT
-        return SubmitStatus.UNCERTAIN
 
     def unverified(self) -> dict[tuple[str, str], str]:
         """Items this instance left ``COMPLETED_UNVERIFIED``, with the reason."""
@@ -736,21 +744,40 @@ class BoundedSettleAndReconcile:
                     claim=claim,
                     lease_committed=committed,
                 )
+            if before is not ReadBack.ABSENT:
+                if lease is not None and claim is not None:
+                    lease.release(claim, note=f"read-back {before.value} before submit")
+                return SettleResult(
+                    SettleOutcome.UNCHECKED,
+                    f"the record could not be shown absent before submitting "
+                    f"({before.value}); nothing was sent",
+                    read_backs=(before,),
+                    claim=claim,
+                )
 
-        # Confirm the claim is still ours right before sending. A worker that
-        # stalled past its TTL must not submit an item someone else now holds.
-        if lease is not None and claim is not None and not lease.heartbeat(claim):
-            return SettleResult(
-                SettleOutcome.WAIT, "the claim was lost before submitting", claim=claim
-            )
+        # Confirm the claim is still ours and hold it as uncertain before
+        # sending. A worker that stalled past its TTL must not submit an item
+        # someone else now holds, and a send that outlasts the TTL must not let
+        # another worker take the item over and send it again.
+        if lease is not None and claim is not None:
+            if not (
+                lease.heartbeat(claim)
+                and lease.mark_uncertain(claim, note="submit in flight")
+            ):
+                return SettleResult(
+                    SettleOutcome.WAIT,
+                    "the claim was lost before submitting",
+                    claim=claim,
+                )
 
         value: Any = None
         try:
             value = submit()
-        except BaseException as exc:
-            if not isinstance(exc, Exception):
-                raise
-            status = self._classify(exc)
+        except self.not_sent_errors as exc:
+            status = SubmitStatus.NOT_SENT
+            detail = f"{type(exc).__name__}: {exc}"
+        except Exception as exc:
+            status = SubmitStatus.UNKNOWN
             detail = f"{type(exc).__name__}: {exc}"
         else:
             status = value if isinstance(value, SubmitStatus) else SubmitStatus.ACKED
@@ -758,7 +785,7 @@ class BoundedSettleAndReconcile:
 
         if status is SubmitStatus.NOT_SENT:
             if lease is not None and claim is not None:
-                lease.release(claim, note=f"not sent: {detail}")
+                lease.release(claim, note=f"not sent: {detail}", even_if_uncertain=True)
             return SettleResult(
                 SettleOutcome.RETRY_SAFE,
                 f"the submit was not sent ({detail})",
@@ -768,7 +795,7 @@ class BoundedSettleAndReconcile:
             )
 
         # Any sent submit may land, even an acknowledged one whose record is not
-        # visible yet. Hold the item as uncertain while settling so that, if this
+        # visible yet. The item stays uncertain while settling so that, if this
         # worker dies now, no other worker takes it over and submits again.
         if lease is not None and claim is not None:
             lease.mark_uncertain(claim, note=f"settling after {detail} submit")
@@ -890,7 +917,9 @@ class WorkLeaseHooks:
     commit is released. If another worker holds the item the commit is
     replaced by a wait; if the item is already committed the episode stops
     with ``WORK_ITEM_ALREADY_COMMITTED``. The claim is renewed every step and
-    committed once a commit is verified. A claim whose commit was never
+    before every later commit; once it is lost (taken over after its TTL) the
+    episode stops with ``WORK_LEASE_LOST`` instead of releasing the commit. It
+    is committed once a commit is verified. A claim whose commit was never
     verified is not released when the episode ends: the save may have landed,
     so the TTL (or a settle step) decides.
     """
@@ -914,8 +943,21 @@ class WorkLeaseHooks:
         self, state: EpisodeState, action: Any, observation: Any, task: Any
     ) -> Any:
         """Return *action* if this episode may commit it, else a wait or a stop."""
-        if self.lease is None or self.claim_for(state) is not None:
+        if self.lease is None:
             return action
+        held = self.claim_for(state)
+        if held is not None:
+            if self.lease.heartbeat(held):
+                return action
+            return self.owner._abstain_action(
+                state,
+                trap_code="WORK_LEASE_LOST",
+                reason=(
+                    f"Work item {held.item_key!r} was taken over by another "
+                    "worker; not releasing another commit for it."
+                ),
+                commit_index=state.next_commit_index,
+            )
         item = work_item_for(task, observation)
         if item is None:
             return action
