@@ -493,6 +493,26 @@ class FormCommitLatch:
             self._pending = still_pending
             return latched
 
+    def latch_now(
+        self, control_key: str, text: str, *, step_index: int, commit_index: int
+    ) -> LatchedSubmit:
+        """Latch a submit whose outcome was settled outside the screen loop.
+
+        Used when a read-back already showed the save, or when a submit with an
+        unknown outcome must not be repeated, so no later frame is needed.
+        """
+        tokens = _semantic_tokens(text)
+        entry = LatchedSubmit(
+            control_key=control_key,
+            semantic_hash=_token_hash(tokens),
+            tokens=tokens,
+            step_index=int(step_index),
+            commit_index=int(commit_index),
+        )
+        with self._lock:
+            self._latched.setdefault(control_key, []).append(entry)
+        return entry
+
     def match(self, control_key: str, text: str) -> LatchedSubmit | None:
         tokens = _semantic_tokens(text)
         digest = _token_hash(tokens)
