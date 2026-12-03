@@ -82,9 +82,19 @@ def _inference_contract(value: Any) -> dict[str, Any]:
     }
 
 
+def _rapidocr3_inference_contract(value: Any) -> dict[str, Any]:
+    """Bind a rapidocr 3.x session's execution providers."""
+
+    return {"providers": list(value.session.get_providers())}
+
+
 def _rapidocr_contract(engine: Any) -> dict[str, Any]:
     """Return the reviewed, behavior-affecting RapidOCR configuration."""
 
+    from openadapt_flow.vision.rapidocr_engine import Rapidocr3Engine
+
+    if isinstance(engine, Rapidocr3Engine):
+        return _rapidocr3_contract(engine)
     detector = engine.text_det
     classifier = engine.text_cls
     recognizer = engine.text_rec
@@ -134,13 +144,71 @@ def _rapidocr_contract(engine: Any) -> dict[str, Any]:
     }
 
 
+def _rapidocr3_contract(wrapper: Any) -> dict[str, Any]:
+    """Return the same configuration for rapidocr 3.x (Python 3.13 and newer).
+
+    The ``type`` and the model digests differ from the 1.x contract, so a
+    guard proven under one distribution never passes under the other.
+    """
+
+    engine = wrapper.engine
+    detector = engine.text_det
+    classifier = engine.text_cls
+    recognizer = engine.text_rec
+    detector_post = detector.postprocess_op
+    classifier_post = classifier.postprocess_op
+    recognizer_post = recognizer.postprocess_op
+    return {
+        "type": f"{type(engine).__module__}.{type(engine).__qualname__}",
+        "model_sha256": dict(wrapper.model_sha256),
+        "text_score": float(engine.text_score),
+        "min_height": int(engine.min_height),
+        "width_height_ratio": int(engine.width_height_ratio),
+        "use_det": bool(engine.use_det),
+        "use_cls": bool(engine.use_cls),
+        "use_rec": bool(engine.use_rec),
+        "max_side_len": int(engine.max_side_len),
+        "min_side_len": int(engine.min_side_len),
+        "detector": {
+            "limit_side_len": int(detector.limit_side_len),
+            "limit_type": str(detector.limit_type),
+            "mean": list(detector.mean),
+            "std": list(detector.std),
+            "postprocess": {
+                "thresh": float(detector_post.thresh),
+                "box_thresh": float(detector_post.box_thresh),
+                "max_candidates": int(detector_post.max_candidates),
+                "unclip_ratio": float(detector_post.unclip_ratio),
+                "min_size": int(detector_post.min_size),
+                "score_mode": str(detector_post.score_mode),
+                "dilation_kernel": _array_contract(detector_post.dilation_kernel),
+            },
+            "inference": _rapidocr3_inference_contract(detector.session),
+        },
+        "classifier": {
+            "image_shape": list(classifier.cls_image_shape),
+            "batch_num": int(classifier.cls_batch_num),
+            "threshold": float(classifier.cls_thresh),
+            "labels_sha256": _contract_digest(list(classifier_post.label_list)),
+            "inference": _rapidocr3_inference_contract(classifier.session),
+        },
+        "recognizer": {
+            "image_shape": list(recognizer.rec_image_shape),
+            "batch_num": int(recognizer.rec_batch_num),
+            "characters_sha256": _contract_digest(recognizer_post.character),
+            "character_index_sha256": _contract_digest(recognizer_post.dict),
+            "inference": _rapidocr3_inference_contract(recognizer.session),
+        },
+    }
+
+
 @lru_cache(maxsize=1)
 def _default_ocr_contract_state() -> Any:
     """Build the lazy default OCR contract once per runtime process."""
 
-    from rapidocr_onnxruntime import RapidOCR
+    from openadapt_flow.vision.rapidocr_engine import create_engine
 
-    return _rapidocr_contract(RapidOCR())
+    return _rapidocr_contract(create_engine())
 
 
 def program_predicate_contract() -> dict[str, Any]:
@@ -167,8 +235,10 @@ def program_predicate_contract() -> dict[str, Any]:
         engine_contract = _default_ocr_contract_state()
     else:
         engine_contract = _rapidocr_contract(engine)
+    from openadapt_flow.vision.rapidocr_engine import distribution
+
     return {
-        "ocr_backend": "rapidocr-onnxruntime",
+        "ocr_backend": distribution(),
         "ocr_engine": engine_contract,
     }
 

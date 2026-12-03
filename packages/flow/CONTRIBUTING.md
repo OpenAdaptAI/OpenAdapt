@@ -15,7 +15,9 @@ playwright install chromium
 pytest -q
 ```
 
-Python 3.11 and 3.12 are supported and exercised in CI.
+Python 3.11 and 3.12 are supported and exercised in CI on every change.
+Python 3.13 and 3.14 are supported and run Flow's unit suite after each merge
+to main.
 
 ## The checks CI runs (run them locally first)
 

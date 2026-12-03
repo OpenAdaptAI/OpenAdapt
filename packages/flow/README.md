@@ -250,7 +250,9 @@ print(report.transaction_outcome)  # COMPLETED_UNVERIFIED: a rehearsal
 `accept_params` names the field-label proposals to turn into parameters (see
 `bundle/param_proposals.json`); unlisted ones stay recorded constants.
 
-Python 3.11 and 3.12 are supported. On Windows `cmd.exe`, use double
+Python 3.11 to 3.14 are supported. Python 3.13 and 3.14 read the screen with
+rapidocr 3.8.4 on the same PP-OCRv4 models as rapidocr-onnxruntime 1.4.4, the
+OCR engine Flow's safety measurements used. On Windows `cmd.exe`, use double
 quotes: `pip install "openadapt-flow[browser]"`.
 
 `lint` lists what the bundle still needs, such as a record check for a write. It exits 1 only for an `error`; a fresh recording usually has a few

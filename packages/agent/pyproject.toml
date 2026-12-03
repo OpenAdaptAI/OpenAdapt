@@ -7,8 +7,8 @@ name = "openadapt-agent"
 version = "2.2.4"
 description = "Let your AI agent enter information in apps with no API and get back whether it saved (MCP and Agent Skills)"
 readme = "README.md"
-# openadapt-flow pins <3.13 (rapidocr-onnxruntime); this package inherits it.
-requires-python = ">=3.11,<3.13"
+# Matches openadapt-flow's range; see the comment above its requires-python.
+requires-python = ">=3.11,<3.15"
 license = "MIT"
 authors = [
     {name = "Richard Abrich", email = "richard@openadapt.ai"}
@@ -22,6 +22,8 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
