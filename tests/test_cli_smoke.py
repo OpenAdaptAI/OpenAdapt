@@ -381,13 +381,13 @@ def test_launcher_flow_and_substrate_extras_metadata():
     every native/remote backend, without installing OS bindings elsewhere.
 
     Every engine requirement also carries the supported-Python marker, so pip
-    on Python 3.13+ installs this launcher (which prints the remedy) instead
+    on Python 3.15+ installs this launcher (which prints the remedy) instead
     of backtracking to an unrelated old release."""
     metadata = tomllib.loads(
         (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text()
     )["project"]
     extras = metadata["optional-dependencies"]
-    supported = "python_version < '3.13'"
+    supported = "python_version < '3.15'"
 
     assert (
         metadata["dependencies"].count(

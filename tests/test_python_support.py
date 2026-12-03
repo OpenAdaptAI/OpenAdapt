@@ -10,7 +10,8 @@ Two install bugs motivate this file.
    quickstart` then failed with "No such command". The launcher now installs
    on any Python >=3.11, every engine requirement carries a marker, and every
    engine command on an unsupported interpreter prints how to install with
-   Python 3.12.
+   Python 3.12. Since Flow runs on 3.13 and 3.14, the marker is <3.15 and the
+   first unsupported Python is 3.15.
 2. The Flow tutorial prints `openadapt-flow record ...` as its next step. The
    uv installer exposes only `openadapt`, so that command failed there. The
    launcher rewrites Flow's printed commands to `openadapt flow ...`, which
@@ -88,11 +89,9 @@ def test_every_engine_requirement_is_gated_to_supported_python():
     for requirement in engine:
         assert requirement.marker is not None, str(requirement)
         for platform in ("linux", "darwin", "win32"):
-            unsupported = _environment(_dotted(FIRST_UNSUPPORTED), platform)
-            assert not requirement.marker.evaluate(unsupported), str(requirement)
-            assert not requirement.marker.evaluate(_environment("3.14", platform)), str(
-                requirement
-            )
+            for python in (FIRST_UNSUPPORTED, (3, FIRST_UNSUPPORTED[1] + 1)):
+                unsupported = _environment(_dotted(python), platform)
+                assert not requirement.marker.evaluate(unsupported), str(requirement)
 
 
 @pytest.mark.parametrize("minor", range(OLDEST[1], NEWEST[1] + 1))
@@ -133,8 +132,9 @@ def test_engine_markers_match_the_cli_supported_range():
 def test_ci_guard_runs_on_the_first_unsupported_pythons():
     workflow = (ROOT / ".github" / "workflows" / "main.yml").read_text()
     guard = workflow[workflow.index("unsupported-python-guard:") :]
-    for python in (_dotted(FIRST_UNSUPPORTED), "3.14"):
-        assert f"'{python}'" in guard
+    assert f"'{_dotted(FIRST_UNSUPPORTED)}'" in guard
+    # The first unsupported Python is a prerelease until it ships.
+    assert "allow-prereleases: true" in guard
 
 
 def test_ci_guard_resolves_the_launcher_by_name():
@@ -155,13 +155,13 @@ def test_ci_guard_resolves_the_launcher_by_name():
 @pytest.fixture()
 def unsupported_python(monkeypatch):
     # Patch the launcher's view only: replacing sys.version_info itself sends
-    # pytest and the standard library down 3.14-only code paths.
-    monkeypatch.setattr("openadapt.cli._python_minor", lambda: (3, 14))
+    # pytest and the standard library down code paths for that version.
+    monkeypatch.setattr("openadapt.cli._python_minor", lambda: FIRST_UNSUPPORTED)
 
 
 @pytest.fixture()
 def supported_python(monkeypatch):
-    # Lets the tests below run unchanged in the CI guard on Python 3.13+.
+    # Lets the tests below run unchanged in the CI guard on an unsupported Python.
     monkeypatch.setattr("openadapt.cli._python_minor", lambda: NEWEST)
 
 
@@ -184,8 +184,8 @@ def no_engine_import(monkeypatch):
 
 
 def _assert_remedy(output: str) -> None:
-    assert "OpenAdapt needs Python 3.11–3.12" in output
-    assert "This is Python 3.14" in output
+    assert f"OpenAdapt needs Python {cli._SUPPORTED_RANGE}" in output
+    assert f"This is Python {_dotted(FIRST_UNSUPPORTED)}" in output
     assert "uv tool install --python 3.12 openadapt" in output
 
 
