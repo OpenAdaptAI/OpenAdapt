@@ -1,9 +1,10 @@
 """``openadapt-flow demo``: two real runs and one page that shows the difference.
 
 The bundled tutorial already proves the product's claim in text. ``--break-it``
-reruns the same checked automation against an app that paints "Encounter saved"
-and then drops the write; the engine reads the record, finds nothing, and
-stops. The two final screenshots are byte-identical. Only the record check
+reruns the same checked automation against an app whose save keeps the
+encounter but drops the typed note, while the screen still shows "Encounter
+saved" and the note. The engine reads the record back, finds the note blank,
+and stops. The two final screenshots are byte-identical. Only the record check
 tells the runs apart.
 
 This module runs that pair and writes one self-contained HTML page that shows
@@ -18,7 +19,7 @@ Every statement on the page comes from the two runs' own evidence:
   :func:`openadapt_flow.plain_outcome.plain_result`, never from the coarse
   ``HALTED`` label, so the page never says "nothing was written" for a run the
   engine left at ``RECONCILIATION_REQUIRED``;
-* record counts come from the demo app's own store, read out of band;
+* note counts come from the demo app's own store, read out of band;
 * the screenshots are the retained ``after`` frames of each run's last step,
   and "identical" is printed only when their SHA-256 digests match;
 * the person's choices come from the halted run's ``pending_escalation.json``.
@@ -157,7 +158,8 @@ class RunEvidence:
     execution_outcome: str
     transaction_outcome: Optional[str]
     plain: PlainResult
-    #: Rows in the demo app's store after the run, read out of band.
+    #: Notes in the demo app's store that read exactly as typed, after the
+    #: run, read out of band.
     records: int
     #: True when the app painted its success message at the save step.
     screen_showed_success: Optional[bool]
@@ -175,6 +177,8 @@ class RunEvidence:
     screen_text: Optional[str] = None
     #: The engine's own halt reason, verbatim.
     halt_reason: str = ""
+    #: All rows in the demo app's store after the run, typed note or not.
+    rows_in_store: Optional[int] = None
 
 
 @dataclass
@@ -405,7 +409,9 @@ def collect_evidence(result: Any, out_dir: Path) -> DemoEvidence:
         execution_outcome=str(result.execution_outcome),
         transaction_outcome=result.transaction_outcome,
         plain=plain_result(result.transaction_outcome, result.execution_outcome),
+        # A VERIFIED run confirmed the note as typed, so each row counts.
         records=int(result.system_of_record_records),
+        rows_in_store=int(result.system_of_record_records),
         screen_showed_success=clean_screen_ok,
         final_screenshot=clean_frame,
         final_screenshot_sha256=_sha256(clean_frame) if clean_frame else None,
@@ -423,7 +429,8 @@ def collect_evidence(result: Any, out_dir: Path) -> DemoEvidence:
         execution_outcome=str(broken.execution_outcome),
         transaction_outcome=broken.transaction_outcome,
         plain=plain_result(broken.transaction_outcome, broken.execution_outcome),
-        records=int(broken.system_of_record_records),
+        records=int(broken.notes_as_typed),
+        rows_in_store=int(broken.system_of_record_records),
         screen_showed_success=bool(broken.screen_claimed_success),
         final_screenshot=broken_frame,
         final_screenshot_sha256=_sha256(broken_frame) if broken_frame else None,
@@ -456,6 +463,10 @@ def collect_evidence(result: Any, out_dir: Path) -> DemoEvidence:
 # ---------------------------------------------------------------------------
 
 
+def _rows(run: RunEvidence) -> int:
+    return run.records if run.rows_in_store is None else run.rows_in_store
+
+
 def _notes(count: int) -> str:
     return f"{count} note" if count == 1 else f"{count} notes"
 
@@ -475,10 +486,10 @@ _STOPPED_KEYS = frozenset({"check_the_record", "stopped_before_saving"})
 def run_headline(run: RunEvidence) -> str:
     """The card title for one run.
 
-    The "note never reached the record" title needs all three facts: the
-    transaction outcome is a stop (never done or unchecked), the app painted
-    its success message, and the record check found nothing. Otherwise the
-    title is the plain result's own label.
+    The "record is missing the typed note" title needs all three facts: the
+    transaction outcome is a stop (never done or unchecked), the app showed
+    its saved message, and the record check found no note as typed.
+    Otherwise the title is the plain result's own label.
     """
 
     if (
@@ -487,7 +498,7 @@ def run_headline(run: RunEvidence) -> str:
         and run.screen_showed_success
         and run.records == 0
     ):
-        return "Stopped: the note never reached the record"
+        return "Stopped: the record is missing the typed note"
     return run.plain.label
 
 
@@ -501,10 +512,16 @@ def run_explanation(run: RunEvidence) -> str:
             "then did it report the run as done."
         )
     if run.records == 0 and plain.key == "check_the_record":
-        # The record check found nothing, but the engine did not prove that
-        # no part of the save landed. Say both, and never claim absence.
+        # The record check found no note as typed, but the engine did not
+        # prove that no part of the save landed. Say both, and never claim
+        # absence.
+        found = (
+            "the saved encounter, but not the note that was typed"
+            if run.rows_in_store
+            else "no note"
+        )
         return (
-            "The record check found no note. OpenAdapt only says nothing was "
+            f"The record check found {found}. OpenAdapt only says nothing was "
             "saved when it can prove it, so a person checks the record before "
             "anything is retried."
         )
@@ -832,7 +849,7 @@ def _run_card(
             f'<span class="chip tone-{_e(tone)}">{_icon(tone)}'
             f"{_e(run.plain.label)}</span>"
         )
-    unit = "note" if run.records == 1 else "notes"
+    unit = "typed note" if run.records == 1 else "typed notes"
     screen = _e(_screen_words(run.screen_showed_success))
     figure = _frame_figure(run, alt, root)
     did = _e(what_openadapt_did(run, asked_a_person=asked_a_person))
@@ -935,7 +952,7 @@ def _technical_details(evidence: DemoEvidence) -> str:
                 f"{clean.effects_confirmed}/{clean.effects_required} by an "
                 "independent read of the system of record",
             ),
-            ("records in the store", clean.records),
+            ("records in the store", _rows(clean)),
             ("model calls", clean.model_calls),
             ("run time", ms(clean.total_ms)),
             ("final frame SHA-256", clean.final_screenshot_sha256 or "none"),
@@ -949,15 +966,16 @@ def _technical_details(evidence: DemoEvidence) -> str:
             ("transaction_outcome", broken.transaction_outcome or "not recorded"),
             (
                 "injected fault",
-                f"{evidence.fault!r}: the server rejects the write after the "
-                "app shows success",
+                f"{evidence.fault!r}: the save keeps the encounter but drops "
+                "the typed note, and the app still shows it as saved",
             ),
             (
                 "effects refuted",
                 f"{broken.effects_refuted}/{broken.effects_required} by an "
                 "independent read of the system of record",
             ),
-            ("records in the store", broken.records),
+            ("records in the store", _rows(broken)),
+            ("notes as typed", broken.records),
             ("on-screen text (OCR)", broken.screen_text or "none"),
             ("engine halt reason", broken.halt_reason or "none"),
             ("model calls", broken.model_calls),
@@ -975,7 +993,7 @@ def _technical_details(evidence: DemoEvidence) -> str:
     reconcile_note = ""
     if broken.transaction_outcome == "RECONCILIATION_REQUIRED":
         reconcile_note = (
-            f"<p>The store held {broken.records} rows after the run, and the "
+            f"<p>The store held {_rows(broken)} rows after the run, and the "
             "run still ended <code>RECONCILIATION_REQUIRED</code>, not "
             "<code>HALTED_BEFORE_EFFECT</code>. The save declared "
             f"{broken.effects_required} effects, and the record check refuted "

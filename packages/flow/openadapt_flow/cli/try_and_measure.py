@@ -127,10 +127,10 @@ def register_tutorial(
         dest="break_it",
         help=(
             "After the clean VERIFIED run, rerun the SAME certified bundle "
-            "against a backend that silently rejects the write AFTER the app "
-            "paints its success banner -- and watch the engine HALT instead of "
-            "believing the screen. The halted run's evidence lands in "
-            "<out>/run-broken/REPORT.md"
+            "against an app whose save keeps the encounter but drops the typed "
+            "note while still showing it as saved -- and watch the engine HALT "
+            "when it reopens the record and finds the note blank. The halted "
+            "run's evidence lands in <out>/run-broken/REPORT.md"
         ),
     )
     p.set_defaults(func=main._cmd_tutorial)

@@ -2107,15 +2107,21 @@ def _print_break_it_narrative(broken: "BreakItResult") -> None:
     )
     if broken.screen_claim_text:
         claim += f'\n                       (observed on screen: "{broken.screen_claim_text}")'
-    print("\n--- break-it: the same certified bundle, with the save set to fail ---")
-    print(f"\n  Injected fault:      {broken.fault!r} -- the server rejects the write")
+    print(
+        "\n--- break-it: the same certified bundle, with a save that drops the note ---"
+    )
+    print(
+        f"\n  Injected fault:      {broken.fault!r} -- the app saves the encounter "
+        "but drops the typed note"
+    )
     print(f"  On screen:           {claim}")
     print(
         "  The verifier found:  "
         f"{broken.effects_refuted}/{broken.effects_required} declared effect(s) "
-        "REFUTED by an independent\n"
-        "                       read of the system of record, which holds "
-        f"{broken.system_of_record_records} record(s)"
+        "REFUTED by reading the record\n"
+        "                       back: "
+        f"{broken.system_of_record_records} encounter(s), "
+        f"{broken.notes_as_typed} with the note as typed"
     )
     print(
         f"  The engine did:      {broken.execution_outcome} at the consequential "
@@ -2127,9 +2133,13 @@ def _print_break_it_narrative(broken: "BreakItResult") -> None:
 
     plain = plain_result(broken.transaction_outcome, broken.execution_outcome)
     print(f"  Result:              {plain.label}. {plain.meaning}")
+    if broken.system_of_record_records and not broken.notes_as_typed:
+        found = "the encounter with its note blank"
+    else:
+        found = "something other than what was typed"
     print(
-        "\n  The screen looked the same as a good save. The record check found "
-        "no new note,\n  so the engine stopped instead of reporting done."
+        "\n  The screen looked the same as a good save. The record read back held"
+        f"\n  {found}, so the engine stopped instead of reporting done."
     )
     print(f"\n  Engine's own words:  {broken.halt_reason}")
     print(
@@ -2187,7 +2197,7 @@ def _cmd_demo(args: argparse.Namespace) -> int:
 
     Composes the unchanged tutorial path (``run_tutorial(..., break_it=True)``):
     the same record, compile, certify, and Standard-profile run, then the same
-    bundle against the ``optimistic`` fault. Presentation only: the page and
+    bundle against the ``partial`` fault. Presentation only: the page and
     the short summary read each run's ``transaction_outcome`` and artifacts.
 
     Exit codes: 0 when the pair showed the difference (the first run ended
