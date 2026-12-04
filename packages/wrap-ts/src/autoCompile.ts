@@ -72,15 +72,20 @@ import { settleOnce, type ReadBack, type SettleOptions, type SettleResult } from
  * confirms one filled field only, so one parameter typed into two fields is
  * refused before Save. A field whose selector a repair chose is looked up by
  * its parameter only, never by a selector, on every later replay too; with
- * `requireReopen: false` no field is repaired. An emptied field is bound to
+ * `requireReopen: false` no field is repaired, and a cached program with a
+ * repaired field stops before anything is done. A saved repair also sets
+ * `check_reopened`, so every later replay reads the reopened record. An emptied field is bound to
  * a parameter only through `fieldParams`. Page text can't tie a value to its
  * field or to the record (a "No contact C-1042" page shows the id and the
  * word "contact"), so a text answer from `reopenText` never confirms a save.
  *
- * The program file has the same format and digest as the one Python's
- * `openadapt.auto_compile` writes.
+ * The program file is this SDK's own format. Version 2 marks repaired steps;
+ * a version 1 file (written before repairs were marked) can hold a repaired
+ * selector with nothing to say so, and is refused. Python's
+ * `openadapt.auto_compile` writes a different program format: programs are
+ * not shared between the two, receipts are.
  */
-export const PROGRAM_SCHEMA = 'openadapt.auto_compile.program/v1'
+export const PROGRAM_SCHEMA = 'openadapt.wrap_ts.program/v2'
 
 /** Words that mean a save went wrong on most screens. A word already visible before Run 1's save is dropped. */
 export const DEFAULT_ERROR_MARKERS: readonly string[] = [
@@ -238,6 +243,12 @@ export interface StagedCard {
     commitTarget: string
     /** Selector to the value typed into it. */
     fields: Record<string, string>
+    /**
+     * Selector to the parameter the compiler bound it to (`fieldParams`, or
+     * the one parameter with its value), or null when none. The sign-off card
+     * shows these bindings; it never guesses them again from the values.
+     */
+    bindings: Record<string, string | null>
     params: Params
     steps: ProgramStep[]
 }
@@ -323,7 +334,8 @@ export interface AutoCompileOptions {
     /**
      * Default true: `VERIFIED` needs the reopened record, so a driver without
      * `reopenText` stops before anything is typed. With false, the check reads
-     * only the post-save screen and the receipt says `same_screen`.
+     * only the post-save screen and the receipt says `same_screen`, and a
+     * cached program with a repaired field stops before anything is done.
      */
     requireReopen?: boolean
     /**
@@ -338,8 +350,9 @@ export interface AutoCompileOptions {
      * checked under its parameter in the reopened record, on that run and on
      * every later replay, so with `requireReopen: false` a failed fill stops
      * the run before the save instead. In an `id`, `name`, `class` or `for`
-     * on the masked page, only words of `reusableTargets`, `commitTargets`
-     * and `safeClickTargets` stay readable.
+     * on the masked page, only a whole value or class that `reusableTargets`,
+     * `commitTargets` or `safeClickTargets` names for that attribute (and
+     * tag, when the selector gives one) stays readable.
      */
     onDriftRepair?: (request: DriftRepairRequest) => MaybePromise<string | null | undefined>
     /**
@@ -487,6 +500,10 @@ export function parseProgram(raw: unknown): CompiledProgram {
     if (digest !== r.sha256) throw new Error('program file was changed after it was compiled')
     if (body.steps.some((s) => s.op === 'click' && s.target === body.commit_target)) {
         throw new Error('the program clicks the save control before the save; replaying it would save twice')
+    }
+    if (body.steps.some((s) => s.repaired === true) && !body.check_reopened) {
+        // A saved repair always sets check_reopened: the screen can't tell which field a repaired value landed in.
+        throw new Error('the program has a repaired field but does not read the reopened record')
     }
     return { ...body, sha256: digest }
 }
@@ -996,6 +1013,7 @@ export class AutoCompiler {
                 itemKey,
                 commitTarget: target,
                 fields: { ...staged },
+                bindings: Object.fromEntries(bindings),
                 params: { ...params },
                 steps: frozen.map((s) => ({ ...s })),
             }
@@ -1352,6 +1370,10 @@ export class AutoCompiler {
         if (fixed) return stopBefore(`the program types a fixed value into ${fixed.target}, which would repeat Run 1's value`, 'fixed_value')
         const unsafe = this.unsafeStep(program.steps, program.commit_target)
         if (unsafe !== null) return stopBefore(unsafe, 'step_not_replayable')
+        if (!this.requireReopen && program.steps.some((s) => s.repaired === true)) {
+            // A repaired selector is a guess that only the reopened record, read by parameter, can confirm.
+            return stopBefore('the program has a repaired field, which only the reopened record can confirm, and requireReopen is false', 'repair_unverifiable')
+        }
         const itemKey = canonicalItemKey(...program.item_key_fields.map((k) => params[k]))
         const reopen = driver.reopenText
         // One decision for both: stop without a reopen, and read the reopened record when one is needed.
@@ -1459,7 +1481,8 @@ export class AutoCompiler {
                 const to = repaired.find((r) => r.stepIndex === i)?.to
                 return to === undefined ? { ...s } : { ...s, target: to, repaired: true }
             })
-            const body = programBody({ ...program, steps })
+            // Every later replay reads the reopened record too: the screen can't confirm a repaired field.
+            const body = programBody({ ...program, steps, check_reopened: true })
             saved = { ...body, sha256: sha256Hex(canonicalJson(body)) }
             const which = repaired.map((r) => `step ${r.stepIndex}`).join(', ')
             try {
@@ -1487,8 +1510,9 @@ export class AutoCompiler {
 
     /**
      * Ask `onDriftRepair` for a new selector. It sees the page with every
-     * parameter value and typed value masked, every selector word not in the
-     * declared targets masked, the failing selector masked the same way, the parameter as a generated slot (`param_<n>`, n counting
+     * parameter value and typed value masked, every id, class and name the
+     * declared targets don't name for that attribute masked, the failing
+     * selector masked the same way, the parameter as a generated slot (`param_<n>`, n counting
      * the program's sorted parameter names) unless `repairParamNames` lists
      * it, and a fixed error code instead of the driver's message. Any failure
      * here, including a page the masker can't parse, means no repair.
@@ -1509,13 +1533,13 @@ export class AutoCompiler {
             const html = await driver.html()
             if (typeof html !== 'string') return null
             const values = [...Object.values(params).map(String), ...program.steps.map((s) => s.value ?? '')]
-            // Only the words of selectors written in the caller's code stay readable in an id or class.
+            // Only ids, classes and names that selectors in the caller's code declare stay readable.
             const declared = [
                 ...(this.options.reusableTargets ?? []),
                 ...(this.options.commitTargets ?? []),
                 ...(this.options.safeClickTargets ?? []),
             ]
-            const masked = maskHtmlForRepair(html, values, { staticLabels: this.options.repairLabels ?? [], staticWords: declared })
+            const masked = maskHtmlForRepair(html, values, { staticLabels: this.options.repairLabels ?? [], staticSelectors: declared })
             let param: string | null = null
             if (step.param !== null) {
                 // A runtime parameter name can itself be a record code, so it goes as a slot unless declared.

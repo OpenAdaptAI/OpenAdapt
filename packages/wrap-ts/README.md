@@ -232,9 +232,10 @@ result.receipt.checked_how // 'same_screen'
 A program compiled from a reopened check keeps asking for `reopenText` in
 later runs, whatever `requireReopen` says, and a program compiled with
 `requireReopen: false` is checked against the reopened record when the
-compiler now requires it. With `requireReopen: false` no field is repaired:
-the post-save screen shows a value wherever it landed, so a failed fill
-stops the run before the save.
+compiler now requires it. With `requireReopen: false` no field is repaired,
+and a cached program with a repaired field stops before typing:
+the post-save screen shows a value wherever it landed, so a failed fill or
+repaired field stops the run before the save.
 
 ### Saves outside `submit`
 
@@ -304,12 +305,13 @@ steps that would write one selector stop the run before the save too, and so
 does a second failed fill once one field was repaired: two repaired fields
 could trade places. The repaired field is checked in the reopened record
 under its parameter only, never under a selector: a read that follows the
-page's selectors agrees with any guess. The cached program marks the step
-`"repaired": true`, so every later replay checks it under its parameter
-too (the key is written only on a repaired step, so a program with no repair
-keeps Python's bytes and digest). So a repair that sent a value to the
-wrong field is refuted, and a repair is confirmed only when `reopenText`
-keys fields by parameter. A field filled with no parameter (a cleared one)
+page's selectors agrees with any guess. The cached program uses schema `openadapt.auto_compile.program/v2` and marks
+repaired steps `"repaired": true`, so every later replay checks repaired fields
+under their parameter too (version 1 files written before repairs were marked
+are refused). Receipts and item keys are cross-language compatible with Python's
+`openadapt.wrap_sdk`, while program files use this SDK's v2 schema. So a repair
+that sent a value to the wrong field is refuted, and a repair is confirmed only
+when `reopenText` keys fields by parameter. A field filled with no parameter (a cleared one)
 is never repaired. The repaired selector is written to the
 program only when the run ends `VERIFIED`; otherwise the program on disk is
 unchanged. Clicks are never repaired, since a new click target could be the
@@ -400,10 +402,12 @@ sends no save and its reason says why.
 Times on the wire are ISO-8601 strings; epoch seconds are read too. `decideClaim`, `applyHeld` and
 `applyResolve` are the rules as pure functions, for a server to reuse. A
 network error on `claim` or `status` throws `LeaseUnavailable` and the run
-stops; it is never read as a free record. On `reserve` and `commit` a lost
-or unreadable answer (a dropped connection, a 5xx) throws too, since the
-server may have done it: `settleOnce` then reads the row, so a commit that
-landed before its answer was lost still ends `COMMITTED`.
+stops; it is never read as a free record. On `commit`, a lost or unreadable
+answer (a dropped connection, a 5xx) throws too and `settleOnce` checks the
+fenced row via `status`, so a commit that landed before its answer was lost
+still ends `COMMITTED`. On `reserve`, a lost or unreadable answer returns
+`WAIT` immediately with zero sends; if the reservation landed on the server
+before the reply dropped, the row remains uncertain until reconciled.
 
 ## Sign-off before the save
 
@@ -426,10 +430,12 @@ the staged save to a sign-off queue and waits for a person:
    is no longer `pending`.
 
 Only `approved` lets the save go, and only when it arrives before
-`timeoutMs` runs out, counted from before the enqueue request: a slow
-enqueue uses up the same budget. `rejected`, an answer for another card, an HTTP or
-network error, or an approval that comes back after the deadline all mean no
-save.
+`timeoutMs` runs out, counted from before the enqueue request (a slow
+enqueue uses up the same budget) AND the server's `signed_audit_payload.merged_bindings`
+matches the exact `staged_bindings` sent on enqueue with no added
+`parameter_values` overrides. `rejected`, a binding override, an answer for
+another card, an HTTP or network error, or an approval that comes back after
+the deadline all mean no save.
 
 ## Tests
 
@@ -449,8 +455,8 @@ page, with no raw value in what the hook sees and the repair saved only after
 a checked save; `RemoteWorkLease`
 against a local server that enforces openadapt-cloud's request rules (HMAC
 item keys, app and note codes, ISO times, `ttl_s` range); `cloudPrepareGate` approved, rejected, timed out and
-unreachable; and receipts, programs and item keys read across Python and
-TypeScript. `test/safety.test.ts` covers overlapping saves, clicks that may save,
+unreachable; and receipts and item keys verified across Python and
+TypeScript (plus v2 program digest and v1 refusal checks). `test/safety.test.ts` covers overlapping saves, clicks that may save,
 blank optional fields, missing records, late approvals and lease locks. One
 test drives a real headless Chromium against a local form and reopens each
 saved contact in a new tab; it is skipped when

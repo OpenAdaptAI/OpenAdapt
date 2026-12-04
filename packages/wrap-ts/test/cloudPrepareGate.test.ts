@@ -8,12 +8,17 @@ import { FakeFormApp, close, formAgent, listen, readJson, sendJson, tempDir } fr
 const ROWAN = { name: 'Rowan Vale', email: 'rowan@example.com', contact_id: 'C-1001' }
 const FAST = { initialDelayMs: 0, maxPolls: 2, budgetMs: 1000 }
 
-/** A sign-off queue: answers each status poll from `answers` in turn (the last one repeats). */
+/**
+ * A sign-off queue: answers each status poll from `answers` in turn (the last
+ * one repeats). An `approved` answer with no `resolution` gets the one the
+ * cloud store returns for an unchanged approval: the staged bindings, merged.
+ */
 function prepareServer(answers: (cardId: string) => unknown[], options: { failEnqueue?: number } = {}) {
     const bodies: string[] = []
     const auth: string[] = []
     let polls = 0
     let cardId = ''
+    let staged: unknown = {}
     const server = createServer(async (req, res) => {
         auth.push(String(req.headers.authorization ?? ''))
         const url = new URL(req.url ?? '/', 'http://x')
@@ -23,10 +28,14 @@ function prepareServer(answers: (cardId: string) => unknown[], options: { failEn
             bodies.push(JSON.stringify(body))
             if (options.failEnqueue) return sendJson(res, options.failEnqueue, { error: 'down' })
             cardId = body.card.card_id
+            staged = (body.card as { staged_bindings?: unknown }).staged_bindings
             return sendJson(res, 200, { accepted: true })
         }
         const list = answers(url.searchParams.get('card_id') ?? '')
-        const answer = list[Math.min(polls, list.length - 1)]
+        let answer = list[Math.min(polls, list.length - 1)] as Record<string, unknown>
+        if (answer?.status === 'approved' && !('resolution' in answer)) {
+            answer = { ...answer, resolution: { merged_bindings: staged, resolution: { slot_bindings: {}, approve_all: true } } }
+        }
         polls += 1
         return sendJson(res, 200, answer)
     })
@@ -99,6 +108,7 @@ test('pending past the timeout, an unreachable queue, a refused enqueue, or anot
         itemKey: 'c-1001',
         commitTarget: '#save',
         fields: { '#name': 'Rowan Vale' },
+        bindings: { '#name': 'name' },
         params: { name: 'Rowan Vale', contact_id: 'C-1001' },
         steps: [],
     }
@@ -139,6 +149,7 @@ test('zeroPhiPrepareCard sends generated slots for selectors and drops a workflo
             itemKey: 'c-1001',
             commitTarget: '#save',
             fields: { "input[value='Rowan Vale']": 'Rowan Vale', '#note': 'typed by hand', '#copy': 'twin' },
+            bindings: { "input[value='Rowan Vale']": 'name', '#note': null, '#copy': null },
             params: { name: 'Rowan Vale', contact_id: 'C-1001', a: 'twin', b: 'twin' },
             steps: [{ op: 'goto', target: 'https://crm.example.com/c/C-1001/edit', value: null, param: null, check: false }],
         },

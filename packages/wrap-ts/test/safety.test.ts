@@ -6,6 +6,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { chmodSync, mkdirSync, utimesSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { hostname } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -548,7 +549,7 @@ test('#6 a ">" inside a quoted attribute, custom names and ids never reach the r
     const html =
         '<form><input value="x>Rowan Vale" data-rowan-vale="C-1001"><x-patient-c1001 title=\'a > Rowan\'>Sasha</x-patient-c1001>' +
         '<label>Email<input id="email"></label></form>'
-    const masked = maskHtmlForRepair(html, [ROWAN.name], { staticLabels: ['Email'], staticWords: ['#email'] })
+    const masked = maskHtmlForRepair(html, [ROWAN.name], { staticLabels: ['Email'], staticSelectors: ['#email'] })
     for (const raw of ['Rowan', 'rowan', 'Vale', 'vale', 'C-1001', '1001', 'Sasha', 'patient', 'c1001']) {
         assert.ok(!masked.html.replace(/SYM_[0-9A-F]{8}/g, 'SYM').includes(raw), `${raw} in ${masked.html}`)
     }
@@ -579,7 +580,7 @@ test('#6 re-review: a typed check mark and another record\'s "outpatient" never 
         '<form><label>Status<input id="status" value="✓"></label>' +
         '<label>Visit<input name="visit" value="Outpatient" title="Outpatient"></label></form>' +
         '<ul><li data-row="r-77">Outpatient</li><li>Email</li></ul>'
-    const masked = maskHtmlForRepair(html, ['✓'], { staticLabels: ['Status'], staticWords: ['#status'] })
+    const masked = maskHtmlForRepair(html, ['✓'], { staticLabels: ['Status'], staticSelectors: ['#status'] })
     const visible = masked.html.replace(/SYM_[0-9A-F]{8}/g, 'SYM')
     for (const raw of ['✓', 'Outpatient', 'outpatient', 'r-77', '<li>Email']) assert.ok(!visible.includes(raw), `${raw} in ${masked.html}`)
     // Declared labels and selector attributes stay readable for the repair agent.
@@ -619,6 +620,7 @@ test('#7 a value the agent typed on its own is scrubbed from labels, selectors a
             itemKey: 'c-1001',
             commitTarget: 'button[title="Save Vale"]',
             fields: { '[aria-label="Rowan"]': 'Rowan Vale', '#contact-id': 'C-1001', '#status': 'active' },
+            bindings: { '[aria-label="Rowan"]': null, '#contact-id': 'contact_id', '#status': null },
             params: { contact_id: 'C-1001' },
             steps: [{ op: 'fill', target: '#middle', value: 'Quill', param: null, check: true }],
         },
@@ -639,6 +641,7 @@ test('#7 re-review: a typed value equal to a parameter name is not sent as that 
             itemKey: 'c-1001',
             commitTarget: '#save',
             fields: { '#contact-id': 'C-1001', '#note': 'contact_id' },
+            bindings: { '#contact-id': 'contact_id', '#note': null },
             params: { contact_id: 'C-1001' },
             steps: [],
         },
@@ -656,6 +659,7 @@ test('#7 re-review: a row id only in a selector is never sent; trusted labels ar
         itemKey: 'c-1001',
         commitTarget: 'tr[data-row="r-77"] button.save',
         fields: { 'tr[data-row="r-77"] input.name': 'Rowan Vale', '#email': 'rowan@example.com' },
+        bindings: { 'tr[data-row="r-77"] input.name': 'name', '#email': 'email' },
         params: { name: 'Rowan Vale', email: 'rowan@example.com' },
         steps: [],
     }
@@ -674,7 +678,7 @@ test('#7 re-review: a row id only in a selector is never sent; trusted labels ar
 
 test('#8 an approval that arrives after the deadline is refused', async () => {
     let now = 0
-    const card: StagedCard = { workflowId: 'w', app: 'crm', itemKey: 'k', commitTarget: '#save', fields: {}, params: {}, steps: [] }
+    const card: StagedCard = { workflowId: 'w', app: 'crm', itemKey: 'k', commitTarget: '#save', fields: {}, bindings: {}, params: {}, steps: [] }
     let cardId = ''
     const fetchImpl = (async (_url: string, init: RequestInit) => {
         if (init.method === 'POST') {
@@ -712,7 +716,7 @@ test('#8 an approval that arrives after the deadline is refused', async () => {
 test('#8 re-review: a slow enqueue uses up the approval window', async () => {
     let now = 0
     let polls = 0
-    const card: StagedCard = { workflowId: 'w', app: 'crm', itemKey: 'k', commitTarget: '#save', fields: {}, params: {}, steps: [] }
+    const card: StagedCard = { workflowId: 'w', app: 'crm', itemKey: 'k', commitTarget: '#save', fields: {}, bindings: {}, params: {}, steps: [] }
     let cardId = ''
     const gate = cloudPrepareGate('http://q.test', {
         timeoutMs: 1_000,
@@ -1094,6 +1098,7 @@ test('third review #7: a record code in a parameter name or the first URL is nev
         itemKey: 'k',
         commitTarget: '#save',
         fields: { '#name': 'Rowan Vale', '#note': 'hello' },
+        bindings: { '#name': 'rec_A77Q', '#note': 'note' },
         // The record code exists only in a parameter name and in the first page's host.
         params: { rec_A77Q: 'Rowan Vale', note: 'hello' },
         steps: [{ op: 'goto', target: 'https://a77q.portal.example/new', value: null, param: null, check: false }],
@@ -1419,8 +1424,8 @@ test('fourth review #5: the repair hook gets a parameter slot, a fixed error cod
     assert.equal(req.param, 'param_2')
     assert.equal(req.error, 'selector_not_found')
     assert.ok(!/outpatient/i.test(JSON.stringify(req).replace(/SYM_[0-9A-F]{8}/g, 'SYM')), JSON.stringify(req))
-    // Words of declared selectors stay readable, so the agent can still find the field; "field" is not declared.
-    assert.match(req.maskedHtml, /<input id="email-address" class="email-SYM_[0-9A-F]{8}">/)
+    // A declared id stays readable, so the agent can still find the field; the undeclared class goes whole.
+    assert.match(req.maskedHtml, /<input id="email-address" class="SYM_[0-9A-F]{8}">/)
 
     // A name the caller declares is sent as it is.
     const dir2 = tempDir(t)
@@ -1450,6 +1455,7 @@ test('fourth review: generated approval bindings never share a name with a decla
             itemKey: 'k',
             commitTarget: '#save',
             fields: { '#a': 'x1', '#b': 'y2' },
+            bindings: { '#a': 'alpha', '#b': 'param_1' },
             params: { alpha: 'x1', param_1: 'y2' },
             steps: [],
         },
@@ -1461,7 +1467,7 @@ test('fourth review: generated approval bindings never share a name with a decla
     assert.deepEqual(bindings, ['$param_1', '$param_2'])
     // An ordinary declared name is still sent as it is.
     const plain = zeroPhiPrepareCard(
-        { workflowId: 'w', app: 'crm', itemKey: 'k', commitTarget: '#save', fields: { '#a': 'x1' }, params: { alpha: 'x1' }, steps: [] },
+        { workflowId: 'w', app: 'crm', itemKey: 'k', commitTarget: '#save', fields: { '#a': 'x1' }, bindings: { '#a': 'alpha' }, params: { alpha: 'x1' }, steps: [] },
         'ac_fixed',
         { paramNames: ['alpha'] },
     )
@@ -1685,7 +1691,7 @@ test('fifth review #5: a form control\'s class, id or data name built from anoth
     const html =
         '<form><input class="visit-outpatient" id="visit-outpatient-17" name="outpatient" data-outpatient="1">' +
         '<label for="outpatient-17">Email<input id="email" class="field"></label></form>'
-    const masked = maskHtmlForRepair(html, [], { staticLabels: ['Email'], staticWords: ['#email', '#save'] })
+    const masked = maskHtmlForRepair(html, [], { staticLabels: ['Email'], staticSelectors: ['#email', '#save'] })
     assert.ok(!/outpatient|visit|17/i.test(masked.html.replace(/SYM_[0-9A-F]{8}/g, 'SYM')), masked.html)
     assert.match(masked.html, /<input id="email" class="SYM_[0-9A-F]{8}">/, 'only declared selector words stay readable')
     assert.equal(masked.unmask(masked.html), html)
@@ -1771,6 +1777,172 @@ test('fifth review: a lost commit answer is checked against the fenced row, so a
     assert.equal(run.settle?.leaseCommitted, true)
     assert.equal(run.receipt.outcome, 'confirmed')
     assert.ok([...rows.values()].some((r) => r.state === 'COMMITTED' && r.holder === remote.workerId))
+})
+
+test('sixth review #1: a cached program with a repaired field stops before typing when requireReopen is false', async (t) => {
+    const dir = tempDir(t)
+    const app = new FakeFormApp()
+    app.reopenKeys = 'params'
+    const compiler = autoCompile(
+        formAgent(),
+        options(dir, {
+            onDriftRepair: () => '#email-address',
+            reusableTargets: [...FORM_TARGETS, '#email-address'],
+        }),
+    )
+    assert.equal((await compiler.run(app.driver(), ROWAN)).outcome, 'VERIFIED')
+    app.selectors.email = '#email-address'
+    const repaired = await compiler.run(app.driver(), SASHA)
+    assert.equal(repaired.outcome, 'VERIFIED', repaired.reason)
+    assert.equal(repaired.repaired.length, 1)
+
+    // Switching back to screen-only mode must refuse the cached repaired program before Save.
+    const screenCompiler = autoCompile(
+        formAgent(),
+        options(dir, { requireReopen: false, reusableTargets: [...FORM_TARGETS, '#email-address'] }),
+    )
+    const screenDriver = () => {
+        const d: Partial<ReturnType<typeof app.driver>> = app.driver()
+        delete d.reopenText
+        return d as Parameters<typeof screenCompiler.run>[0]
+    }
+    const blocked = await screenCompiler.run(screenDriver(), { ...SASHA, contact_id: 'C-1099', email: 'third@example.com' })
+    assert.equal(blocked.outcome, 'STOPPED', blocked.reason)
+    assert.equal(blocked.reasonCode, 'repair_unverifiable')
+    assert.equal(blocked.submits, 0)
+    assert.equal(blocked.receipt.outcome, 'blocked')
+    assert.equal(app.saves.length, 2, 'no third save occurs under requireReopen: false')
+})
+
+test('sixth review #2: a version 1 program file written before repairs were marked is refused before typing', async (t) => {
+    const dir = tempDir(t)
+    const app = new FakeFormApp()
+    const compiler = autoCompile(formAgent(), options(dir))
+    assert.equal((await compiler.run(app.driver(), ROWAN)).outcome, 'VERIFIED')
+    const current = (await compiler.loadProgram()) as CompiledProgram
+    // Downgrade schema to version 1 without the `repaired` marker, matching the prior SDK head.
+    const { sha256: _old, ...body } = {
+        ...current,
+        schema: 'openadapt.auto_compile.program/v1',
+        steps: current.steps.map((s) => {
+            const copy = { ...s }
+            delete copy.repaired
+            return copy
+        }),
+    }
+    writeFileSync(compiler.programPath, JSON.stringify({ ...body, sha256: sha256Hex(canonicalJson(body)) }))
+    const warm = await compiler.run(app.driver(), SASHA)
+    assert.equal(warm.outcome, 'STOPPED', warm.reason)
+    assert.equal(warm.submits, 0)
+    assert.equal(warm.receipt.outcome, 'blocked')
+    assert.equal(app.saves.length, 1, 'v1 cache is refused without saving')
+})
+
+test('sixth review #3: another record visit type in a control class or id never leaks even when an attribute word is declared elsewhere', () => {
+    const html =
+        '<form>' +
+        '<input id="email" class="email-outpatient" name="outpatient" data-visit="outpatient">' +
+        '<input id="outpatient-email" class="field">' +
+        '<label for="outpatient-email">Email</label>' +
+        '</form>'
+    const masked = maskHtmlForRepair(html, [], {
+        staticLabels: ['Email'],
+        staticSelectors: ['#email', '#save'],
+    })
+    const stripped = masked.html.replace(/SYM_[0-9A-F]{8}/g, 'SYM')
+    assert.ok(!/outpatient|visit/i.test(stripped), masked.html)
+    assert.equal(masked.unmask(masked.html), html)
+})
+
+test('sixth review #4: two parameters with identical values keep distinct slots on the sign-off card via card.bindings', async (t) => {
+    const dir = tempDir(t)
+    const app = new FakeFormApp()
+    app.selectors.email = '#contact-name'
+    const seenCards: StagedCard[] = []
+    const agent = agentWith(async (d, p) => {
+        await d.goto('http://app.test/contacts/new')
+        await d.fill('#name', String(p.name))
+        await d.fill('#contact-name', String(p.contact_name))
+        await d.fill('#contact-id', String(p.contact_id))
+        await d.submit('#save')
+    })
+    const compiler = autoCompile(
+        agent,
+        options(dir, {
+            reusableTargets: ['#name', '#contact-name', '#contact-id', '#save'],
+            fieldParams: { '#name': 'name', '#contact-name': 'contact_name', '#contact-id': 'contact_id' },
+            onBeforeCommit: (card) => {
+                seenCards.push(card)
+                return false
+            },
+        }),
+    )
+    const run = await compiler.run(app.driver(), {
+        name: 'Rowan Patel',
+        contact_name: 'Rowan Patel',
+        contact_id: 'C-1042',
+    })
+    assert.equal(run.outcome, 'STOPPED')
+    assert.equal(seenCards.length, 1)
+    const prepared = zeroPhiPrepareCard(seenCards[0] as StagedCard, 'card-ident')
+    const values = Object.values(prepared.staged_bindings)
+    assert.ok(!values.includes('(not sent)'), JSON.stringify(prepared.staged_bindings))
+    assert.equal(new Set(values).size, 3, JSON.stringify(prepared.staged_bindings))
+    assert.equal(prepared.unresolved_slots.length, 0)
+})
+
+test('sixth review #5: cloudPrepareGate refuses an approval that overrides staged bindings or supplies extra parameter values', async (t) => {
+    let mode: 'override-binding' | 'extra-params' = 'override-binding'
+    const srv = createServer((req, res) => {
+        const u = new URL(req.url ?? '/', 'http://127.0.0.1')
+        if (req.method === 'POST' && u.pathname === '/api/prepare') {
+            let raw = ''
+            req.on('data', (c) => (raw += c))
+            req.on('end', () => {
+                const body = JSON.parse(raw)
+                res.writeHead(201, { 'content-type': 'application/json' })
+                res.end(JSON.stringify({ accepted: true, card: body.card }))
+            })
+            return
+        }
+        if (req.method === 'GET' && u.pathname === '/api/prepare') {
+            const cardId = u.searchParams.get('card_id') ?? ''
+            const resolution =
+                mode === 'override-binding'
+                    ? {
+                          signed_audit_payload: {
+                              merged_bindings: { field_1: '$param_2', field_2: '$param_1' },
+                          },
+                      }
+                    : {
+                          parameter_values: { field_1: 'override@example.com' },
+                          signed_audit_payload: {
+                              merged_bindings: { field_1: '$param_2', field_2: '$param_3', field_3: '$param_1' },
+                          },
+                      }
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ card_id: cardId, status: 'approved', resolution }))
+            return
+        }
+        res.writeHead(404).end()
+    })
+    const url = await listen(srv)
+    t.after(() => close(srv))
+    const gate = cloudPrepareGate(url, { apiKey: 'test-key', pollMs: 10, timeoutMs: 2000 })
+    const card: StagedCard = {
+        app: 'crm',
+        workflowId: 'new-contact',
+        itemKey: 'c-1001',
+        commitTarget: '#save',
+        fields: { '#name': 'Rowan', '#email': 'rowan@example.com', '#contact-id': 'C-1001' },
+        bindings: { '#name': 'name', '#email': 'email', '#contact-id': 'contact_id' },
+        params: { name: 'Rowan', email: 'rowan@example.com', contact_id: 'C-1001' },
+        steps: [],
+    }
+    mode = 'override-binding'
+    assert.equal(await gate(card), false, 'changed merged_bindings must be rejected')
+    mode = 'extra-params'
+    assert.equal(await gate(card), false, 'extra parameter_values must be rejected')
 })
 
 // -- receipts and keys across languages ---------------------------------------

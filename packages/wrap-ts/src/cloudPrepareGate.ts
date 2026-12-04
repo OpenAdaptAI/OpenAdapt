@@ -47,11 +47,14 @@ export interface PrepareCardConfig {
  * run's parameters. A selector can name a record (`tr[data-row="r-77"]`) in
  * a way no value check can see, so each field is sent as a generated slot
  * (`field_1`, `field_2`, ...), or as the label `config.labels` gives for its
- * selector. Each field is bound to the parameter it came from as a generated
- * slot (`$param_<n>`, n counting the sorted parameter names), or as `$name`
- * when `config.paramNames` lists the name and it isn't of the reserved form
- * `param_<n>`, or to `(not sent)` when its value
- * matches no single parameter. The origin is `config.portalOrigin` reduced to
+ * selector. Each field is bound to the parameter the compiler bound it to
+ * (`card.bindings`: `fieldParams`, or the one parameter with its value; an
+ * emptied field bound through `fieldParams` included) as a generated slot
+ * (`$param_<n>`, n counting the sorted parameter names), or as `$name` when
+ * `config.paramNames` lists the name and it isn't of the reserved form
+ * `param_<n>`, or to `(not sent)` when the compiler bound it to none. The
+ * binding is never guessed again from the values, so two fields whose
+ * parameters held the same value keep their own slots. The origin is `config.portalOrigin` reduced to
  * scheme and host, else `app`. Labels, names and the origin come from the
  * caller's code; one that contains a value the run holds, or shares a word
  * with one, is still replaced by its slot. The summary names only the
@@ -78,13 +81,13 @@ export function zeroPhiPrepareCard(card: StagedCard, cardId?: string, config: Pr
     const bindings: Record<string, string> = {}
     const outLabels: Record<string, string> = {}
     const selectors: Record<string, string> = {}
-    Object.entries(card.fields).forEach(([target, value], index) => {
-        const sources = paramNames.filter((k) => String(card.params[k]) === value)
-        const only = sources[0]
+    const bound = card.bindings ?? {}
+    Object.keys(card.fields).forEach((target, index) => {
+        const param = Object.hasOwn(bound, target) ? bound[target] : null
         let binding = NOT_SENT
-        if (sources.length === 1 && only !== undefined && normalizeText(value)) {
-            const named = trustedNames.has(only) && VAR_NAME.test(only) && !GENERATED.test(only) && !leaks(only)
-            binding = named ? `$${only}` : `$param_${paramNames.indexOf(only) + 1}`
+        if (typeof param === 'string' && Object.hasOwn(card.params, param)) {
+            const named = trustedNames.has(param) && VAR_NAME.test(param) && !GENERATED.test(param) && !leaks(param)
+            binding = named ? `$${param}` : `$param_${paramNames.indexOf(param) + 1}`
         }
         bindings[String(index)] = binding
         const slot = `field_${index + 1}`
@@ -115,6 +118,41 @@ export function zeroPhiPrepareCard(card: StagedCard, cardId?: string, config: Pr
         commit_mode: 'DRAFT_TO_COMMIT',
         redacted_preview: true,
     }
+}
+
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
+
+/**
+ * Why an approval doesn't approve exactly `card`, or null when it does. The
+ * save that follows types the staged values, so anything the reviewer
+ * changed on the card would be approved and never sent.
+ */
+function approvalChanges(answer: Record<string, unknown>, card: PrepareCard): string | null {
+    const signed = answer.resolution
+    if (!isRecord(signed) || !isRecord(signed.merged_bindings)) return 'the approval carries no bindings to compare with the staged card'
+    const merged = signed.merged_bindings
+    const staged = card.staged_bindings
+    const keys = new Set([...Object.keys(merged), ...Object.keys(staged)])
+    for (const k of keys) {
+        if (!Object.hasOwn(staged, k)) return `the approval binds field ${k}, which was not staged`
+        if (!Object.hasOwn(merged, k)) return `the approval leaves out field ${k}`
+        if (String(merged[k]) !== staged[k]) return `the approval binds field ${k} to another parameter than the staged card`
+    }
+    const choice = signed.resolution
+    if (isRecord(choice)) {
+        if (isRecord(choice.parameter_values) && Object.keys(choice.parameter_values).length) {
+            return 'the approval supplies parameter values the staged save does not hold'
+        }
+        if (typeof choice.prose_text === 'string' && choice.prose_text.trim()) return 'the approval supplies text the staged save does not hold'
+    }
+    if (isRecord(answer.card) && isRecord(answer.card.staged_bindings)) {
+        const server = answer.card.staged_bindings
+        const same =
+            Object.keys(server).length === Object.keys(staged).length &&
+            Object.entries(staged).every(([k, v]) => Object.hasOwn(server, k) && String(server[k]) === v)
+        if (!same) return 'the card the server holds is not the card that was staged'
+    }
+    return null
 }
 
 export interface CloudPrepareGateOptions {
@@ -148,10 +186,15 @@ export interface CloudPrepareGate {
  * It posts `{"type": "enqueue", "card": zeroPhiPrepareCard(card)}` to
  * `<baseUrl>/api/prepare` (`Authorization: Bearer <apiKey>`), then polls
  * `GET <baseUrl>/api/prepare?card_id=<id>` every `pollMs`. It returns true
- * only when the status is `approved` and arrives before `timeoutMs` has
- * passed since the enqueue started. `rejected`, `not_found`, an answer for a
- * different card, any HTTP or network error, and a late answer all return
- * false, and then nothing is saved.
+ * only when the status is `approved`, arrives before `timeoutMs` has
+ * passed since the enqueue started, and approves exactly the staged card:
+ * the answer's `resolution.merged_bindings` must equal the card's
+ * `staged_bindings`, and the resolution may add no parameter values or text.
+ * The browser holds the staged values, so a reviewer's corrected binding
+ * would be approved on the card and never typed; that approval returns
+ * false. `rejected`, `not_found`, an answer for a different card, an
+ * approval with no bindings to compare, any HTTP or network error, and a
+ * late answer all return false too, and then nothing is saved.
  */
 export function cloudPrepareGate(baseUrl: string, options: CloudPrepareGateOptions = {}): CloudPrepareGate {
     const url = `${baseUrl.replace(/\/+$/, '')}/api/prepare`
@@ -223,7 +266,12 @@ export function cloudPrepareGate(baseUrl: string, options: CloudPrepareGateOptio
             const status = (answer as { status?: unknown }).status
             if (now() >= deadline) return late()
             gate.lastStatus = String(status)
-            if (status === 'approved') return true
+            if (status === 'approved') {
+                const changed = approvalChanges(answer as Record<string, unknown>, payload)
+                if (changed === null) return true
+                gate.lastStatus = `approved with changes, not saved: ${changed}`
+                return false
+            }
             if (status !== 'pending') return false
             await sleep(Math.min(pollMs, Math.max(0, deadline - now())))
         }

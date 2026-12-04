@@ -5,11 +5,14 @@ import { test } from 'node:test'
 
 import {
     FileWorkLease,
+    PROGRAM_SCHEMA,
     autoCompile,
     canonicalItemKey,
+    canonicalJson,
     generateSigningKey,
     maskHtmlForRepair,
     parseProgram,
+    sha256Hex,
     verifyReceipt,
     wrapPlaywrightPage,
     type AgentAction,
@@ -299,8 +302,18 @@ test('params that do not match the program stop the run', async (t) => {
     assert.match(run.reason, /don't match/)
 })
 
-test("a program written by Python's auto_compile loads, with the same digest", () => {
-    const raw = JSON.parse(readFileSync(new URL('../../test/fixtures/python-program.json', import.meta.url), 'utf8'))
+test('a version 1 program and a Python program are refused; a version 2 program keeps its digest', () => {
+    // Written before repaired steps were marked: a repaired selector in it would look like Run 1's.
+    const v1 = JSON.parse(readFileSync(new URL('../../test/fixtures/v1-program.json', import.meta.url), 'utf8'))
+    assert.equal(v1.schema, 'openadapt.auto_compile.program/v1')
+    assert.throws(() => parseProgram(v1), /not an auto-compile program/)
+    // Python's openadapt.auto_compile writes its own program format (v3 at the time of writing).
+    assert.throws(() => parseProgram({ ...v1, schema: 'openadapt.auto_compile.program/v3' }), /not an auto-compile program/)
+
+    assert.equal(PROGRAM_SCHEMA, 'openadapt.wrap_ts.program/v2')
+    const { sha256: _old, ...rest } = v1
+    const body = { ...rest, schema: PROGRAM_SCHEMA }
+    const raw = { ...body, sha256: sha256Hex(canonicalJson(body)) }
     const program = parseProgram(raw)
     assert.equal(program.sha256, raw.sha256)
     assert.equal(program.steps[2]?.value, 'café ✓')
@@ -557,7 +570,7 @@ test('maskHtmlForRepair keeps structure and form words, hides every value, and u
     const html =
         '<!-- Rowan --><style>.x{content:"Rowan"}</style><form class="patient Rowan"><label>Name<input id="name" value="Rowan Vale"></label>' +
         "<p data-x='Sasha Kerr'>Sasha Kerr, C-1002</p><button type=submit>Save</button><button>Save Note</button></form>"
-    const masked = maskHtmlForRepair(html, ['Rowan Vale', 'save note'], { staticLabels: ['Name', 'Save'], staticWords: ['#name'] })
+    const masked = maskHtmlForRepair(html, ['Rowan Vale', 'save note'], { staticLabels: ['Name', 'Save'], staticSelectors: ['#name'] })
     assertNoRawValues(masked.html)
     assert.match(masked.html, /^<form class="SYM_[0-9A-F]{8} SYM_[0-9A-F]{8}"><label>Name<input id="name" value="SYM_/)
     assert.match(masked.html, /<button type=submit>SYM_[0-9A-F]{8}<\/button>/, 'a form word inside a value is hidden too')
