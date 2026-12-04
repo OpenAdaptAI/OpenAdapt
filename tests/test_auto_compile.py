@@ -2625,7 +2625,7 @@ def test_reopen_url_bad_port_refused_and_receipt_redacts_record_id(tmp_path, app
                 return Tab()
 
     bad_port = PlaywrightDriver(Page(), reopen_url="https://h:abc/m/{member_id}")
-    with pytest.raises(ValueError, match="port"):
+    with pytest.raises(ValueError, match="valid absolute"):
         bad_port.check_reopen({"member_id": "SECRET-99"})
 
     rel = PlaywrightDriver(Page(), reopen_url="/m/{member_id}")
@@ -2646,3 +2646,110 @@ def test_canonical_item_key_separates_pipe_boundaries_and_is_idempotent():
     assert canonical_item_key(k1) == k1
     assert canonical_item_key(k2) == k2
     assert canonical_item_key("ORG-1", "M-0001") == "org-1|m-0001"
+
+
+# ---------------------------------------------------------------------------
+# review findings on 7f5b2eee (Codex), one test each
+# ---------------------------------------------------------------------------
+
+
+def test_legacy_pipe_lease_blocks_duplicate_save_on_upgrade(tmp_path, app, key):
+    lease = SharedWorkLease(tmp_path / "lease.sqlite3")
+    old = lease.claim("members", "north|west|ref-9")
+    assert old.granted
+    lease.commit(old, note="prior_version")
+
+    compiler = auto_compile(
+        StepAgent(),
+        workflow_id="new-member",
+        app="members",
+        cache_dir=tmp_path / "cache",
+        signing_key=key,
+        lease=lease,
+        key=("name", "member_id"),
+        safe_clicks=("#new",),
+        settle_options=FAST_SETTLE,
+    )
+    res = compiler.run(
+        FakeDriver(app),
+        {"name": "NORTH|WEST", "email": "ada@example.org", "member_id": "REF-9"},
+    )
+    assert res.outcome is AutoRunOutcome.STOPPED and res.submits == 0
+    assert "legacy key format" in res.reason and app.save_clicks == 0
+
+
+def test_overwritten_clear_with_independent_cleared_notes_stops_before_save(
+    tmp_path, app, key
+):
+    app.fields = set(FIELDS) | {"#notes"}
+
+    def agent(driver: Any, params: dict[str, str]) -> None:
+        driver.click("#new")
+        driver.fill("#name", params["name"])
+        driver.fill("#email", params["email"])
+        driver.fill("#email", params["backup_email"])
+        driver.fill("#notes", "")
+        driver.fill("#member_id", params["member_id"])
+        driver.submit("#save")
+
+    params = {**_params(1), "email": "", "backup_email": "ops@example.org"}
+    compiler = _compiler(tmp_path, agent, key)
+    res = compiler.run(FakeDriver(app), params)
+    assert res.outcome is AutoRunOutcome.STOPPED and res.submits == 0
+    assert "overwritten" in res.reason and app.save_clicks == 0
+
+
+def test_css_single_pass_unescape_catches_literal_backslash_id():
+    from openadapt.auto_compile import _holds
+
+    assert _holds(r"#saveROW\\42", r"ROW\42", record=True)
+
+
+def test_adjacent_line_error_before_known_label_and_alias_expected_value(
+    tmp_path, app, key
+):
+    class SavedLabelDriver(ApprovalPageDriver):
+        def click(self, target: str) -> None:
+            super().click(target)
+            if target == "#new":
+                self.screen = "New member\nSaved (required)"
+
+    driver = SavedLabelDriver(app)
+    driver.page_text = "Saved (required)"
+    compiler = _compiler(tmp_path, StepAgent(), key)
+    assert compiler.run(driver, _params(1)).compiled
+
+    replay = SavedLabelDriver(app)
+    replay.page_text = "Not\nSaved (required)"
+    res = compiler.run(replay, _params(2))
+    assert res.outcome is AutoRunOutcome.STOPPED and "reopened:error_text" in res.reason
+
+
+def test_repair_mask_hides_status_new_and_name_hyphens():
+    masked, tokens = mask_dom_for_repair(
+        '<form><label>New <input name="---" aria-label="New"></label></form>', []
+    )
+    assert "New" not in masked and "---" not in masked
+    assert {"New", "---"} <= set(tokens.values())
+
+
+def test_reopen_url_malformed_ipv4_and_bracketed_host_redacted(tmp_path, app, key):
+    class Tab:
+        def close(self) -> None:
+            pass
+
+    class Page:
+        class context:  # noqa: N801
+            @staticmethod
+            def new_page() -> Tab:
+                return Tab()
+
+    bad_ip = PlaywrightDriver(Page(), reopen_url="http://999.0.0.1/m/{member_id}")
+    with pytest.raises(ValueError):
+        bad_ip.check_reopen({"member_id": "SECRET-99"})
+
+    bad_bracket = PlaywrightDriver(Page(), reopen_url="http://[{member_id}]/m")
+    compiler = _compiler(tmp_path, StepAgent(), key)
+    res = compiler.run(bad_bracket, {**_params(1), "member_id": "SECRET-99"})
+    assert res.outcome is AutoRunOutcome.STOPPED and res.submits == 0
+    assert "SECRET-99" not in res.reason and "SECRET-99" not in res.receipt.reason

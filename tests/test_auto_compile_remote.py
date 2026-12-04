@@ -519,11 +519,11 @@ def test_auto_compile_picks_up_the_lease_url(tmp_path, lease_server, monkeypatch
     app = FakeApp()
     compiler = _compiler(tmp_path)
 
-    first = compiler.run(FakeDriver(app), _params(1))
+    first = compiler.run(FakeDriver(app), {**_params(1), "name": "Rowan Lovelace 1"})
     assert first.outcome is AutoRunOutcome.VERIFIED and first.agent_calls == 6
-    second = compiler.run(FakeDriver(app), _params(2))
+    second = compiler.run(FakeDriver(app), {**_params(2), "name": "Rowan Lovelace 2"})
     assert second.outcome is AutoRunOutcome.VERIFIED and second.agent_calls == 0
-    again = compiler.run(FakeDriver(app), _params(2))
+    again = compiler.run(FakeDriver(app), {**_params(2), "name": "Rowan Lovelace 2"})
     assert again.outcome is AutoRunOutcome.DUPLICATE_SKIPPED
     assert app.save_clicks == 2
 
@@ -542,9 +542,10 @@ def test_auto_compile_picks_up_the_lease_url(tmp_path, lease_server, monkeypatch
     seen, faults = _SERVERS[url]
     assert faults["refused"] == []
     wire = "\n".join(seen).lower()
-    # Check non-hex personal strings (avoid 3-char hex strings like "ada" that
-    # can appear by chance inside a random UUID4 holder id).
-    assert all(w not in wire for w in ("m-0001", "m-0002", "lovelace", "example.org"))
+    # Check non-hex personal strings (given name, surname, record IDs, domain).
+    assert all(
+        w not in wire for w in ("m-0001", "m-0002", "rowan", "lovelace", "example.org")
+    )
 
 
 def test_explicit_lease_wins_over_the_env(tmp_path, monkeypatch):

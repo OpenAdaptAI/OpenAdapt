@@ -168,6 +168,7 @@ import hashlib
 import hmac
 import html
 import inspect
+import ipaddress
 import json
 import os
 import re
@@ -189,6 +190,7 @@ from openadapt.transducer_concurrency import (
     BoundedSettleAndReconcile,
     ClaimDecision,
     LeaseClaim,
+    LeaseState,
     LeaseUnavailable,
     ReadBack,
     RemoteWorkLease,
@@ -221,9 +223,11 @@ __all__ = [
 #: v4 refuses a record ID anywhere inside a target unless the target is in
 #: ``reusable_targets`` (and records which ones were), and keeps the lines
 #: that showed an error word on Run 1's reopened record instead of counts.
+#: v5 decodes CSS escapes in a single pass and checks reopened errors across
+#: adjacent lines without dropping known labels first.
 #: An older file is refused, never replayed: it may leave a parameter untyped,
 #: save through Run 1's record or skip an error word.
-PROGRAM_SCHEMA = "openadapt.auto_compile.program/v4"
+PROGRAM_SCHEMA = "openadapt.auto_compile.program/v5"
 
 #: Words that mean a save went wrong on most screens. Each surface is judged
 #: against its own earlier showings: the screen after the save against this
@@ -302,10 +306,21 @@ _SUBMIT_CONTROL_JS = """el => {
     return false;
   };
   if (activatesSubmit(el)) return true;
-  if (el.querySelectorAll) {
-    for (const child of el.querySelectorAll('button, input, label')) {
-      if (submits(child)) return true;
-      if (child.tagName.toLowerCase() === 'label' && submits(child.control)) return true;
+  const seen = new Set();
+  const stack = [el];
+  while (stack.length) {
+    const cur = stack.pop();
+    if (!cur || seen.has(cur)) continue;
+    seen.add(cur);
+    if (cur !== el) {
+      if (submits(cur)) return true;
+      if (cur.tagName && cur.tagName.toLowerCase() === 'label' && submits(cur.control)) return true;
+    }
+    if (cur.shadowRoot) {
+      for (const ch of cur.shadowRoot.children) stack.push(ch);
+    }
+    if (cur.children) {
+      for (const ch of cur.children) stack.push(ch);
     }
   }
   const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
@@ -462,20 +477,45 @@ class PlaywrightDriver:
     def _validate_reopen_url(self, params: Mapping[str, Any]) -> str:
         url = self._reopen_address(params)
         if any(ord(c) <= 0x20 or ord(c) == 0x7F for c in url):
-            raise ValueError("reopen_url must not contain spaces or control characters")
-        parsed = urllib.parse.urlsplit(url)
+            raise ValueError("reopen_url is not a valid absolute http/https URL")
+        try:
+            parsed = urllib.parse.urlsplit(url)
+            port = parsed.port
+        except ValueError as exc:
+            raise ValueError(
+                "reopen_url is not a valid absolute http/https URL"
+            ) from exc
         if (
             parsed.scheme not in ("http", "https")
             or not parsed.netloc
             or not parsed.hostname
         ):
             raise ValueError("reopen_url must resolve to an absolute http/https URL")
-        try:
-            port = parsed.port
-        except ValueError as exc:
-            raise ValueError("reopen_url has an invalid port") from exc
         if port is not None and not (1 <= port <= 65535):
             raise ValueError("reopen_url has an out-of-range port")
+        host = parsed.hostname
+        if all(part.isdigit() for part in host.split(".") if part) and "." in host:
+            try:
+                ipaddress.IPv4Address(host)
+            except ValueError as exc:
+                raise ValueError(
+                    "reopen_url is not a valid absolute http/https URL"
+                ) from exc
+        evaluate = getattr(self.page, "evaluate", None)
+        if callable(evaluate):
+            try:
+                ok = evaluate(
+                    "u => { const p = new URL(u); return p.protocol === 'http:' || p.protocol === 'https:'; }",
+                    url,
+                )
+            except Exception as exc:
+                raise ValueError(
+                    "reopen_url is not a valid absolute http/https URL"
+                ) from exc
+            if ok is not True:
+                raise ValueError(
+                    "reopen_url must resolve to an absolute http/https URL"
+                )
         return url
 
     def _resolved_reopen_url(self, params: Mapping[str, Any]) -> str:
@@ -822,19 +862,20 @@ def _error_lines(
     return counts, by_digest
 
 
-_CSS_HEX_ESCAPE = re.compile(r"\\([0-9a-fA-F]{1,6})[ \t\r\n\f]?")
-_CSS_CHAR_ESCAPE = re.compile(r"\\([^\n\r\f0-9a-fA-F])")
+_CSS_ESCAPE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})[ \t\r\n\f]?|([^\n\r\f0-9a-fA-F]))")
 
 
 def _css_unescape(text: str) -> str:
-    """Decode CSS identifier escapes (``\\:``, ``\\3a ``) so record IDs
-    escaped in a selector are still recognized."""
+    """Decode CSS identifier escapes (``\\:``, ``\\3a ``, ``\\\\``) in a single
+    pass so record IDs escaped in a selector are still recognized."""
 
-    def _hex(match: re.Match[str]) -> str:
-        code = int(match.group(1), 16)
-        return chr(code) if 1 <= code <= 0x10FFFF else "\ufffd"
+    def _one(match: re.Match[str]) -> str:
+        if match.group(1) is not None:
+            code = int(match.group(1), 16)
+            return chr(code) if 1 <= code <= 0x10FFFF else "\ufffd"
+        return match.group(2)
 
-    return _CSS_CHAR_ESCAPE.sub(r"\1", _CSS_HEX_ESCAPE.sub(_hex, text))
+    return _CSS_ESCAPE.sub(_one, text)
 
 
 def _key_fields(
@@ -963,8 +1004,15 @@ def _reopener(
             detail = ready.reason
             for v in params.values():
                 sv = str(v).strip()
-                if sv and sv in detail:
-                    detail = detail.replace(sv, "(redacted)")
+                if not sv:
+                    continue
+                for form in (
+                    sv,
+                    urllib.parse.quote(sv, safe=""),
+                    urllib.parse.quote_plus(sv),
+                ):
+                    if form and form in detail:
+                        detail = detail.replace(form, "(redacted)")
             return None, f"{ready.exc_type}: {detail}"
         if not isinstance(ready, Observed) or ready.value is not True:
             return None, ""
@@ -982,19 +1030,16 @@ def _reopener(
 #: repair also reads the words the caller lists in ``repair_labels``.
 _FORM_VOCAB: frozenset[str] = frozenset(
     (
-        "add address back button cancel checkbox city clear close confirm "
-        "continue country create date delete description dob edit email field "
-        "first form input label last login middle name new next note notes "
-        "number ok password phone postal previous radio remove required reset "
-        "save search select send submit text textarea title type update "
-        "username value zip"
+        "address button checkbox dob email field first form input label last "
+        "login middle name password phone postal radio required save search "
+        "select send submit text textarea username zip"
     ).split()
 )
 _PLACEHOLDER = re.compile(r"SYM_[0-9A-F]{8}")
 _WORD = re.compile(r"SYM_[0-9A-F]{8}|\w+|[^\s\w]+")
 _ID_ATTR_TOKEN = re.compile(r"SYM_[0-9A-F]{8}|\w+|[^\s\w-]+")
 _SELECTOR_TOKEN = re.compile(r"""SYM_[0-9A-F]{8}|\w+|[^\s\w#.\-:\[\]()="',/>]+""")
-_ID_ATTRS = frozenset({"id", "name", "for"})
+_ID_ATTRS = frozenset({"id", "for"})
 _CONTROL_ID = re.compile(r"""^(?:\[data-oa-control=["']?(c\d+)["']?\]|(c\d+))$""")
 #: The only tags and attributes a repair agent sees. Everything else (table
 #: cells, links, option lists, prefilled values, data-* attributes, custom
@@ -1376,28 +1421,37 @@ class _ScreenCheck:
 
             def no_error(seen: object, surface: str = surface) -> tuple[Any, str]:
                 if isinstance(seen, ReopenedRecord):
-                    # Check the page text as-is (without stripping typed values)
-                    # plus any field whose value differs from what was expected.
+                    # Use resolved field bindings so an expected value returned
+                    # under its parameter alias (e.g. "Approval required") is
+                    # recognized as that field rather than an extra error.
+                    resolved = self._entries(seen.fields)
+                    expected_by_key = {
+                        rk: self.expected[fname] for fname, rk in resolved.items()
+                    }
                     extra_fields = [
                         str(v)
                         for k, v in seen.fields.items()
-                        if k not in self.expected
-                        or _fold(str(v)) != _fold(self.expected[k])
+                        if k not in expected_by_key
+                        or _fold(str(v)) != _fold(expected_by_key[k])
                     ]
                     text = "\n".join([*extra_fields, seen.page_text])
                 elif isinstance(seen, Mapping):
+                    resolved = self._entries(seen)
+                    expected_by_key = {
+                        rk: self.expected[fname] for fname, rk in resolved.items()
+                    }
                     text = "\n".join(
                         str(v)
                         for k, v in seen.items()
-                        if k not in self.expected
-                        or _fold(str(v)) != _fold(self.expected[k])
+                        if k not in expected_by_key
+                        or _fold(str(v)) != _fold(expected_by_key[k])
                     )
                 else:
                     text = str(seen)
                 if surface == "reopened":
                     lines: dict[str, int] = {}
                     found: list[str] = []
-                    remaining: list[str] = []
+                    allowed_budget: dict[str, int] = {}
                     for raw in text.splitlines():
                         cleaned = _fold(raw)
                         if not cleaned:
@@ -1410,14 +1464,20 @@ class _ScreenCheck:
                                 for marker in markers_on_line:
                                     if marker not in found:
                                         found.append(marker)
-                        else:
-                            remaining.append(cleaned)
+                            else:
+                                for m, n in _marker_counts(
+                                    cleaned, self.markers
+                                ).items():
+                                    allowed_budget[m] = allowed_budget.get(m, 0) + n
                     self.reopened_lines = lines
-                    # Catch multi-word error text split across consecutive lines
-                    # (e.g. "Not\nsaved") after removing known label lines.
-                    for marker in _markers_in(" ".join(remaining), self.markers):
-                        if marker not in found:
-                            found.append(marker)
+                    # Check full text across ALL adjacent line breaks BEFORE
+                    # removing known label lines so "Not\nSaved (required)" is
+                    # caught whenever full-text marker counts exceed what the
+                    # matched floor lines alone account for.
+                    full_counts = _marker_counts(text, self.markers)
+                    for m, n in full_counts.items():
+                        if n > allowed_budget.get(m, 0) and m not in found:
+                            found.append(m)
                     if found:
                         return Status.REFUTED, "error text: " + ", ".join(found)
                     return Status.HELD, "no error text"
@@ -1793,6 +1853,32 @@ class AutoCompiler:
         return self._warm(driver, params, program)
 
     # -- lease --------------------------------------------------------------
+    def _legacy_lease_conflict(self, lease: Any, item_key: str) -> str | None:
+        """Upgrade safety: if ``item_key`` uses the ``json:[...]`` encoding for
+        a multi-part key containing ``|``, check whether an older worker already
+        recorded a committed, pending, or uncertain lease under the legacy
+        pipe-joined key."""
+        if not item_key.startswith("json:"):
+            return None
+        try:
+            parts = json.loads(item_key[5:])
+        except ValueError:
+            return None
+        if not isinstance(parts, list):
+            return None
+        legacy_key = "|".join(str(p) for p in parts)
+        legacy = lease.status(self.app, legacy_key)
+        if legacy is not None and (
+            legacy.state in (LeaseState.COMMITTED, LeaseState.PENDING)
+            or legacy.uncertain
+        ):
+            return (
+                f"an existing lease record ({legacy.state.value}"
+                + (", uncertain" if legacy.uncertain else "")
+                + ") matches the legacy key format; hold for reconciliation"
+            )
+        return None
+
     def _claim(self, lease: Any, item_key: str) -> LeaseClaim:
         claim = lease.claim(self.app, item_key)
         # Another worker holds the record, maybe with its save in flight. Wait
@@ -1884,6 +1970,15 @@ class AutoCompiler:
             return self._cannot_reopen("cold", item_key, params, detail=reopen_detail)
         try:
             lease = self._lease()
+            legacy_why = self._legacy_lease_conflict(lease, item_key)
+            if legacy_why is not None:
+                return self._result(
+                    AutoRunOutcome.STOPPED,
+                    "cold",
+                    item_key=item_key,
+                    reason=legacy_why,
+                    params=params,
+                )
             claim = self._claim(lease, item_key)
         except LeaseUnavailable as exc:
             return self._no_lease(exc, "cold", item_key, params)
@@ -1907,18 +2002,15 @@ class AutoCompiler:
                     "it may have saved, so the record is held for a person"
                 )
             fields = {s.target: s.value or "" for s in recorder.steps if s.op == "fill"}
+            # Destination-level overwrite check: if any field was filled with a
+            # parameter's value and later overwritten to a different value,
+            # refuse before Save (do not let another field cancel it out).
             overwritten_vals = {
                 (s.value or "")
                 for s in recorder.steps
                 if s.op == "fill" and fields.get(s.target) != (s.value or "")
             }
-            lost = sorted(
-                k
-                for k, v in params.items()
-                if str(v) in overwritten_vals
-                and sum(1 for fv in fields.values() if fv == str(v))
-                < sum(1 for pv in params.values() if str(pv) == str(v))
-            )
+            lost = sorted(k for k, v in params.items() if str(v) in overwritten_vals)
             if lost:
                 # Typed, then overwritten in the same field: the save would
                 # drop that value and no check would look for it.
@@ -2318,6 +2410,16 @@ class AutoCompiler:
             )
         try:
             lease = self._lease()
+            legacy_why = self._legacy_lease_conflict(lease, item_key)
+            if legacy_why is not None:
+                return self._result(
+                    AutoRunOutcome.STOPPED,
+                    "warm",
+                    item_key=item_key,
+                    reason=legacy_why,
+                    params=params,
+                    program=program,
+                )
             claim = self._claim(lease, item_key)
         except LeaseUnavailable as exc:
             return self._no_lease(exc, "warm", item_key, params)
