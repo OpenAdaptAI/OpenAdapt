@@ -38,10 +38,11 @@ from openadapt_flow.runtime.effects.desktop_readback_sessions import (
     BackendSessionDriver,
     build_desktop_readback_verifier,
 )
+from tests._ocr_support import require_ocr_engine
 
 from ._desktop_readback_support import KioskLookupTransport
 
-pytest.importorskip("rapidocr_onnxruntime")
+require_ocr_engine()
 
 PARAMS = {
     "appointment_slot": "2026-11-02 09:30",
