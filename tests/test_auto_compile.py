@@ -2705,12 +2705,45 @@ def test_pipe_in_multi_part_key_stops_before_save(tmp_path, app, key):
         safe_clicks=("#new",),
         settle_options=FAST_SETTLE,
     )
-    res = compiler.run(
-        FakeDriver(app),
+    for bad in (
         {"name": "NORTH|WEST", "email": "ada@example.org", "member_id": "REF-9"},
+        {"name": "", "email": "ada@example.org", "member_id": "NORTH|WEST"},
+        {"name": "JSON:region", "email": "ada@example.org", "member_id": "42"},
+        {"name": "", "email": "ada@example.org", "member_id": "JSON:region"},
+    ):
+        res = compiler.run(FakeDriver(app), bad)
+        assert res.outcome is AutoRunOutcome.STOPPED and res.submits == 0
+        assert "multi-part" in res.reason and app.save_clicks == 0
+
+    # Single-field keys starting with json: remain valid and idempotent.
+    single = auto_compile(
+        StepAgent(),
+        workflow_id="single-json",
+        app="members",
+        cache_dir=tmp_path / "cache-single",
+        signing_key=key,
+        lease=lease,
+        key=("member_id",),
+        safe_clicks=("#new",),
+        settle_options=FAST_SETTLE,
     )
+    row = {"name": "Ada", "email": "ada@example.org", "member_id": "JSON:42"}
+    assert single.run(FakeDriver(app), row).verified
+    again = single.run(FakeDriver(app), row)
+    assert again.outcome is AutoRunOutcome.DUPLICATE_SKIPPED and again.submits == 0
+
+
+def test_v5_cached_program_is_refused_before_replay(tmp_path, app, key):
+    compiler = _compiler(tmp_path, StepAgent(), key)
+    assert compiler.run(FakeDriver(app), _params(1)).compiled
+    raw = json.loads(compiler.program_path.read_text())
+    raw["schema"] = "openadapt.auto_compile.program/v5"
+    compiler.program_path.write_text(json.dumps(raw))
+    with pytest.raises(ValueError, match="v6"):
+        compiler.load_program()
+    res = compiler.run(FakeDriver(app), _params(2))
     assert res.outcome is AutoRunOutcome.STOPPED and res.submits == 0
-    assert "multi-part" in res.reason and app.save_clicks == 0
+    assert "v6" in res.reason and app.save_clicks == 1
 
 
 def test_blank_email_plus_independent_cleared_notes_does_not_compile_both_to_email(

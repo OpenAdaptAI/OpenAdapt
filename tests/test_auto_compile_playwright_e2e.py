@@ -594,8 +594,12 @@ def test_click_landing_on_a_descendant_submit_button_is_refused(browser):
 
 
 def test_closed_shadow_root_host_is_refused_as_ordinary_click(browser):
-    """Both a standard ``<div>`` and a custom element hosting a closed shadow
-    root are refused as ordinary clicks, while a plain ``<div>`` still passes."""
+    """A closed shadow root with a submit button classifies as submit; opaque
+    closed shadow roots, static custom elements, and elements with no hit point
+    classify as unknown (``None``) and are refused without calling ``on_submit``
+    or sending an ordinary click, while a plain visible ``<div>`` still passes."""
+    from openadapt.auto_compile import CommitRejected, _Recorder
+
     context = browser.new_context()
     page = context.new_page()
     try:
@@ -603,24 +607,38 @@ def test_closed_shadow_root_host_is_refused_as_ordinary_click(browser):
             '<form onsubmit="window.sent = (window.sent || 0) + 1; return false">'
             '<div id="closed-div" style="width:160px;height:40px"></div>'
             '<my-save id="closed-ce" style="display:block;width:160px;height:40px"></my-save>'
+            '<my-badge id="static-ce" style="display:block;width:160px;height:40px">Info</my-badge>'
+            '<div id="hidden-div" style="display:none">Hidden</div>'
             '<div id="plain-div" style="width:160px;height:40px">'
             '<button type="button">Close</button></div>'
             "</form>"
             "<script>"
             "const r1 = document.getElementById('closed-div').attachShadow({mode: 'closed'});"
-            'r1.innerHTML = \'<form><button type="submit" style="width:160px;height:40px"><span>Save</span></button></form>\';'
+            "const f1 = document.createElement('form');"
+            'f1.innerHTML = \'<button type="submit" style="width:160px;height:40px"><span>Save</span></button>\';'
+            "r1.appendChild(f1);"
             "const r2 = document.getElementById('closed-ce').attachShadow({mode: 'closed'});"
             'r2.innerHTML = \'<button type="button" style="width:160px;height:40px">Action</button>\';'
             "</script>"
         )
         driver = PlaywrightDriver(page, timeout_ms=1500)
         assert driver.is_submit_control("#closed-div") is True
-        assert driver.is_submit_control("#closed-ce") is True
+        assert driver.is_submit_control("#closed-ce") is None
+        assert driver.is_submit_control("#static-ce") is None
+        assert driver.is_submit_control("#hidden-div") is None
         assert driver.is_submit_control("#plain-div") is False
+
         with pytest.raises(RuntimeError, match="submits its form"):
             driver.click_unless_submit("#closed-div")
-        with pytest.raises(RuntimeError, match="submits its form"):
-            driver.click_unless_submit("#closed-ce")
+        for target in ("#closed-ce", "#static-ce", "#hidden-div"):
+            with pytest.raises(RuntimeError, match="could not be read"):
+                driver.click_unless_submit(target)
+            submitted: list[str] = []
+            recorder = _Recorder(driver, submitted.append)
+            with pytest.raises(CommitRejected, match="could not be read"):
+                recorder.click(target)
+            assert submitted == [], target
+
         driver.click_unless_submit("#plain-div")
         assert page.evaluate("window.sent || 0") == 0
     finally:

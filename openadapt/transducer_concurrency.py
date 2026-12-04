@@ -117,6 +117,8 @@ def canonical_item_key(*parts: Any) -> str:
             raise ValueError("multi-part item keys may not contain '|'")
         if text:
             out.append(text)
+    if len(parts) > 1 and out and out[0].startswith("json:"):
+        raise ValueError("multi-part item keys may not start with 'json:'")
     return "|".join(out)
 
 

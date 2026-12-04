@@ -226,7 +226,7 @@ __all__ = [
 #: adjacent lines without dropping known labels first.
 #: An older file is refused, never replayed: it may leave a parameter untyped,
 #: save through Run 1's record or skip an error word.
-PROGRAM_SCHEMA = "openadapt.auto_compile.program/v5"
+PROGRAM_SCHEMA = "openadapt.auto_compile.program/v6"
 
 #: Words that mean a save went wrong on most screens. Each surface is judged
 #: against its own earlier showings: the screen after the save against this
@@ -304,7 +304,8 @@ _SUBMIT_CONTROL_JS = """el => {
     if (hit && hit.tagName.toLowerCase() === 'label') return submits(hit.control);
     return false;
   };
-  if (activatesSubmit(el)) return true;
+  if (activatesSubmit(el)) return 'submit';
+  let opaque = false;
   const seen = new Set();
   const stack = [el];
   while (stack.length) {
@@ -312,10 +313,10 @@ _SUBMIT_CONTROL_JS = """el => {
     if (!cur || seen.has(cur)) continue;
     seen.add(cur);
     if (cur !== el) {
-      if (submits(cur)) return true;
-      if (cur.tagName && cur.tagName.toLowerCase() === 'label' && submits(cur.control)) return true;
+      if (submits(cur)) return 'submit';
+      if (cur.tagName && cur.tagName.toLowerCase() === 'label' && submits(cur.control)) return 'submit';
     }
-    if (cur.tagName && cur.tagName.includes('-') && !cur.shadowRoot) return true;
+    if (cur.tagName && cur.tagName.includes('-') && !cur.shadowRoot) opaque = true;
     if (cur.shadowRoot) {
       for (const ch of cur.shadowRoot.children) stack.push(ch);
     }
@@ -347,10 +348,10 @@ _SUBMIT_CONTROL_JS = """el => {
       if (!inner || inner === target) break;
       target = inner;
     }
-    if (target && target.tagName && target.tagName.includes('-') && !target.shadowRoot) return true;
-    if (activatesSubmit(target)) return true;
+    if (activatesSubmit(target)) return 'submit';
+    if (target && target.tagName && target.tagName.includes('-') && !target.shadowRoot) opaque = true;
   }
-  return false;
+  return opaque ? 'unknown' : 'safe';
 }"""
 
 
@@ -388,20 +389,21 @@ _CDP_SUBMIT_OR_CLOSED_JS = """function() {
     }
     return false;
   };
+  let sawClosed = false;
   let cur = this && this.nodeType === 1 ? this : (this ? this.parentElement : null);
   while (cur) {
     const hit = cur.closest ? cur.closest('button, input, label') : null;
-    if (submits(cur) || submits(hit)) return true;
-    if (hit && hit.tagName && hit.tagName.toLowerCase() === 'label' && submits(hit.control)) return true;
+    if (submits(cur) || submits(hit)) return 'submit';
+    if (hit && hit.tagName && hit.tagName.toLowerCase() === 'label' && submits(hit.control)) return 'submit';
     const root = cur.getRootNode ? cur.getRootNode() : null;
     if (root && root.host) {
-      if (root.mode === 'closed') return true;
+      if (root.mode === 'closed') sawClosed = true;
       cur = root.host;
     } else {
       break;
     }
   }
-  return false;
+  return sawClosed ? 'unknown' : 'safe';
 }"""
 
 
@@ -666,16 +668,25 @@ class PlaywrightDriver:
             raise LookupError(f"{target} matches {count} elements, not one")
         return locator.element_handle(timeout=self.timeout_ms)
 
-    def _is_submit_handle(self, handle: Any) -> bool:
-        if handle.evaluate(_SUBMIT_CONTROL_JS) is not False:
-            return True
+    def _classify_click_handle(self, handle: Any) -> str:
+        """Return ``'submit'`` for a confirmed submit control, ``'safe'`` for
+        an ordinary click target confirmed free of submit controls and opaque
+        closed shadow roots, or ``'unknown'`` when the target cannot be
+        classified (refused as both an ordinary click and a save)."""
+        js_role = handle.evaluate(_SUBMIT_CONTROL_JS)
+        if js_role is True or js_role == "submit":
+            return "submit"
+        if js_role is False:
+            js_role = "safe"
+        if js_role not in ("safe", "unknown"):
+            return "unknown"
         context = getattr(self.page, "context", None)
         new_cdp = getattr(context, "new_cdp_session", None)
         if not callable(new_cdp):
-            return False
+            return js_role
         coords = handle.evaluate(_HIT_POINT_JS)
         if not (isinstance(coords, list) and len(coords) == 2):
-            return False
+            return "unknown"
         cdp = new_cdp(self.page)
         try:
             loc = cdp.send(
@@ -683,17 +694,11 @@ class PlaywrightDriver:
             )
             backend_id = loc.get("backendNodeId")
             if backend_id is None:
-                return True
-            desc = cdp.send(
-                "DOM.describeNode",
-                {"backendNodeId": backend_id, "depth": -1, "pierce": True},
-            )
-            if _node_has_closed_shadow(desc.get("node") or {}):
-                return True
+                return "unknown"
             resolved = cdp.send("DOM.resolveNode", {"backendNodeId": backend_id})
             obj_id = (resolved.get("object") or {}).get("objectId")
             if not obj_id:
-                return True
+                return "unknown"
             out = cdp.send(
                 "Runtime.callFunctionOn",
                 {
@@ -702,24 +707,46 @@ class PlaywrightDriver:
                     "returnByValue": True,
                 },
             )
-            return (out.get("result") or {}).get("value") is not False
+            cdp_role = (out.get("result") or {}).get("value")
+            if cdp_role == "submit":
+                return "submit"
+            if cdp_role != "safe":
+                return "unknown"
+            desc = cdp.send(
+                "DOM.describeNode",
+                {"backendNodeId": backend_id, "depth": -1, "pierce": True},
+            )
+            if _node_has_closed_shadow(desc.get("node") or {}):
+                return "unknown"
+            return "unknown" if js_role == "unknown" else "safe"
         except Exception:
-            return True
+            return "unknown"
         finally:
             _quietly(cdp.detach)
 
-    def is_submit_control(self, target: str) -> bool:
-        """True when ``target`` is a button or input that submits its form, or
-        holds an opaque closed shadow root. Raises when ``target`` matches no
-        element or several."""
-        return self._is_submit_handle(self._one(target))
+    def is_submit_control(self, target: str) -> bool | None:
+        """``True`` when ``target`` is a confirmed submit control, ``False``
+        when confirmed not to submit, or ``None`` when its role is opaque or
+        cannot be classified (which callers refuse without clicking or saving).
+        Raises when ``target`` matches no element or several."""
+        role = self._classify_click_handle(self._one(target))
+        if role == "submit":
+            return True
+        if role == "safe":
+            return False
+        return None
 
     def click_unless_submit(self, target: str) -> Any:
-        """Click ``target`` only if the element is not a submit control,
+        """Click ``target`` only if the element is confirmed not to submit,
         asking and clicking the same element. Raises otherwise."""
         handle = self._one(target)
-        if self._is_submit_handle(handle):
+        role = self._classify_click_handle(handle)
+        if role == "submit":
             raise RuntimeError(f"{target} submits its form; it was not clicked")
+        if role != "safe":
+            raise RuntimeError(
+                f"the role of {target} could not be read; it was not clicked"
+            )
         return handle.click(timeout=self.timeout_ms)
 
     def dom(self) -> str:
@@ -2805,7 +2832,7 @@ class AutoCompiler:
         probe = getattr(driver, "is_submit_control", None)
         if callable(probe):
             role = observe(lambda: probe(proposed))
-            if isinstance(role, Observed) and role.value is True:
+            if isinstance(role, Observed) and role.value is not False:
                 return None, "; drift repair proposed a control that submits the form"
         return proposed, ""
 
