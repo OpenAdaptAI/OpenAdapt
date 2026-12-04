@@ -691,7 +691,13 @@ def test_zero_phi_card_names_parameters_not_values():
     )
     out = zero_phi_prepare_card(card)
     assert out["staged_bindings"] == {"0": "$name", "1": "$email", "2": "(not sent)"}
-    assert out["control_selectors"] == {"0": "#name", "1": "#email", "2": "#plan"}
+    # Local identifiers and form words only: never the page's selectors.
+    assert out["control_selectors"] == {
+        "0": "control_0",
+        "1": "control_1",
+        "2": "control_2",
+    }
+    assert out["control_labels"] == {"0": "name", "1": "email", "2": "plan"}
     blob = json.dumps(out)
     assert all(v not in blob for v in params.values())
     assert "gold" not in blob and "m-0007" not in blob
@@ -786,7 +792,7 @@ def test_card_never_carries_a_typed_literal_or_url_credentials():
     assert "platinum" not in blob and "Ada" not in blob
     assert "hunter2" not in blob and "ops" not in blob
     assert out["portal_origin"] == "https://crm.example:8443"
-    assert out["control_labels"]["1"] == "(not sent)"
+    assert out["control_labels"]["1"] == "plan"
 
 
 def test_gate_does_not_queue_a_card_that_still_shows_a_value(prepare_server):
@@ -800,3 +806,60 @@ def test_gate_does_not_queue_a_card_that_still_shows_a_value(prepare_server):
 
     assert _card_leaks({**out, "workflow_summary": "for Ada"}, ["Ada"])
     assert state["bodies"] == []
+
+
+def test_gate_checks_the_budget_before_the_enqueue(prepare_server):
+    """A zero-second gate sends no request at all, and the enqueue's own
+    timeout is bounded by the time left."""
+    url, state = prepare_server
+    card = StagedCard("w", "a", "k", "#save", {}, {}, ())
+    gate = cloud_prepare_gate(url, API_KEY, timeout_s=0.0, request_timeout_s=10.0)
+    assert gate(card) is False
+    assert gate.last_status.startswith("not queued: timed out")
+    assert state["bodies"] == []
+
+    timeouts: list[float] = []
+    bounded = cloud_prepare_gate(
+        url, API_KEY, timeout_s=0.5, request_timeout_s=10.0, poll_s=0.01
+    )
+    real_call = bounded._call
+
+    def call(u: str, body: Any = None, *, timeout_s: float) -> Any:
+        timeouts.append(timeout_s)
+        return real_call(u, body, timeout_s=timeout_s)
+
+    bounded._call = call
+    bounded(card)
+    assert timeouts and max(timeouts) <= 0.5
+
+
+def test_fenced_calls_send_nothing_for_a_claim_this_client_did_not_grant(tmp_path):
+    """A ``SharedWorkLease`` claim has the same type as a remote one but holds
+    the plain item key; it must not reach the wire."""
+    sent: list[Any] = []
+    remote = RemoteWorkLease("http://127.0.0.1:9", API_KEY, hmac_key=HMAC_KEY)
+    remote._request = lambda *a, **k: sent.append((a, k)) or (200, {"ok": True})
+    local = SharedWorkLease(tmp_path / "lease.sqlite3", worker_id=remote.worker_id)
+    claim = local.claim("crm", "ada lovelace m-0001")
+    assert claim.granted and claim.item_key == "ada lovelace m-0001"
+
+    assert remote.heartbeat(claim) is False
+    assert remote.commit(claim) is False
+    assert remote.release(claim) is False
+    assert remote.mark_uncertain(claim) is False
+    # A digest-shaped key this client never granted is refused too.
+    forged = LeaseClaim(
+        "crm", "a" * 64, remote.worker_id, ClaimDecision.GRANTED, fence=1
+    )
+    assert remote.heartbeat(forged) is False
+    assert sent == []
+
+
+def test_fenced_calls_work_for_a_claim_this_client_granted(lease_server):
+    url, _path, calls = lease_server
+    remote = RemoteWorkLease(url, API_KEY, hmac_key=HMAC_KEY)
+    claim = remote.claim("crm", "m-9")
+    assert claim.granted and remote.heartbeat(claim) and remote.commit(claim)
+    # The ended claim is forgotten: nothing more is sent for it.
+    before = len(calls)
+    assert remote.heartbeat(claim) is False and len(calls) == before

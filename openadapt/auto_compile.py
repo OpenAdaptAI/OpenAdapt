@@ -10,19 +10,23 @@
   ``driver.submit(target)``, a step action of type ``submit``, or a
   ``driver.click(target)`` on a save control (see "Which clicks are saves"
   below). After the save the screen is read back and the record is reopened.
-  When every typed value shows on both and no new error text appeared, the
+  When the reopened record holds every typed value in that value's own
+  field, the screen shows each one and no new error text appeared, the
   run is ``VERIFIED`` and the trace is compiled into a program: the steps
   with each typed value replaced by the parameter it came from, the post-save
   check to repeat, and the parameters that name the record. The program is a
   JSON file under ``cache_dir`` that carries its own SHA-256. The trace ends
   at the save: a step the agent tries after it is refused and not run, and
   the run is not compiled. A trace is compiled only when Run 2 can't type
-  Run 1's data: every typed value must equal exactly one parameter (or its
-  field is listed in ``constants``), every parameter that doesn't name the
-  record must be typed somewhere, and no ``goto`` address may hold a
+  Run 1's data or act on Run 1's record: a field listed in ``constants``
+  keeps its typed value, every other typed value must equal exactly one
+  parameter, every parameter must be typed somewhere unless it names the
+  record (listed in ``key=``, or with an id-like name when ``key`` is not
+  given) and is not empty, and no ``goto`` address or selector may hold a
   parameter value.
 * **Run 2..N (warm).** The program is replayed with the new parameters. The
-  agent is never called (``agent_calls == 0``).
+  agent is never called (``agent_calls == 0``). Every field this run types a
+  value into is checked, also one that was empty on Run 1.
 
 Both runs claim ``(app, item key)`` in a work lease before touching the form
 and send the save through ``BoundedSettleAndReconcile``, so two workers or a
@@ -57,20 +61,26 @@ trusted_keys=[...])`` checks a signed receipt offline.
 
 **The post-save check reopens the record.** A success banner can repeat the
 typed values while the store dropped one of them, so the screen after the
-save is not enough for ``VERIFIED``. The driver must have
-``reopen_text(params)`` (``PlaywrightDriver(page, reopen_url=...)`` opens the
-record in a new tab), and the check runs on the post-save screen and on the
-reopened record. A value missing from the reopened record stops the run and
-leaves the lease held as uncertain. Each field needs its own showing: a value
-found only inside a longer value (a record ID ``LOT-ALPHA-101`` holding the
-name ``ALPHA``) does not count, and two fields with one value need it shown
-twice. ``reopen_text`` may instead return a mapping of field selector to the
-value the reopened record holds; then each field is compared with its own
-entry only. A driver that can't reopen stops before
-anything is typed, unless the caller passes ``require_reopen=False``; then
-the check reads only the screen and the receipt says ``same_screen``. Values
-are matched as whole words on case- and space-folded text; an empty value is
-never taken as shown. Nothing here names an application.
+save is not enough for ``VERIFIED``. The driver must be able to reopen the
+record (``PlaywrightDriver(page, reopen_url=..., reopen_fields=...)`` opens
+it in a new tab and reads each field from its own element), and the check
+runs on the post-save screen and on the reopened record. The reopened
+record must be read field by field: ``reopen_text(params)`` (or
+``read_reopened(params, fields)``) returns a mapping of field selector, or
+parameter name, to the value the record holds, and each field is compared
+with its own entry only. Page text is never evidence for a field of the
+reopened record, because the value can show elsewhere on the page (a help
+footer) after the store dropped it; a field that wasn't read, or holds
+another value, stops the run and leaves the lease held as uncertain. On
+the post-save screen each field needs its own showing on top of every
+showing the screen already had before the save (page chrome): a value found
+only inside a longer value (a record ID ``LOT-ALPHA-101`` holding the name
+``ALPHA``) does not count, and two fields with one value need it shown
+twice. A driver that can't reopen stops before anything is typed, unless
+the caller passes ``require_reopen=False``; then the check reads only the
+screen and the receipt says ``same_screen``. Values are matched as whole
+words on case- and space-folded text; an empty value is never taken as
+shown. Nothing here names an application.
 
 **Which clicks are saves.** The agent gets a recording driver with only
 ``goto``, ``fill``, ``click``, ``submit`` and ``screen_text``; the raw page
@@ -80,20 +90,29 @@ its target is in ``commit_targets`` or the driver reports a submit control
 (``PlaywrightDriver`` asks the page whether the element submits its form).
 Any other click must be listed in ``safe_clicks``, even before anything is
 typed (a form may be prefilled, and a script can save from any element);
-otherwise it is refused and the run stops with nothing sent. A compiled
-program never clicks its save control as a step, and on replay each
-recorded click is checked again: one the page now reports as a submit
-control is not clicked and the run stops.
+otherwise it is refused and the run stops with nothing sent. The page is
+asked before every click, also one in ``safe_clicks``: a listed click the
+page reports as a submit control, or one whose role can't be read, is
+refused. A compiled program never clicks its save control as a step, and
+on replay each recorded click is checked again against the compiler's
+current ``safe_clicks`` and the page: one no longer listed, or one the page
+now reports as a submit control (or whose role can't be read), is not
+clicked and the run stops before the save.
 
 **Repairing a renamed field.** When a replayed ``fill`` step's selector no
 longer matches, ``on_drift_repair(masked_dom, failed_selector)`` may propose
-a new one. It sees the page's structure with every word that isn't a common
-form word replaced by a placeholder (``mask_dom_for_repair``), so neither a
-typed value nor other data on the page (other records, names, dates) leaves
-the computer through it. Placeholders in the answer are turned back into
-words on this computer. The proposed selector is used for that one run; the
-program file is updated only when the run ends ``VERIFIED``, under a lock so
-two workers can't both replace it. Clicks are never repaired, and a proposal
+a new one. It sees only an outline of the page's form controls: their
+labels and a few allowlisted attributes, with every word that isn't a
+common form word replaced by a placeholder (``mask_dom_for_repair``), and
+a local identifier per control. Page text, other attributes and option
+lists are dropped, so neither a typed value nor other data on the page
+(other records, names, categories, identifiers) leaves the computer
+through it. The answer may be a selector, whose placeholders are turned
+back into words on this computer, or a control's local identifier
+(``c3``). The proposed selector is used for that one run; the program file
+is updated only when the run ends ``VERIFIED``, under an operating-system
+file lock held across the comparison and the replacement, so two workers
+can't both replace it. Clicks are never repaired, and a proposal
 that is a save control (``commit_target``, ``commit_targets``, or an element
 the page reports as a submit control) is refused.
 
@@ -127,7 +146,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from http.client import HTTPException
 from pathlib import Path
@@ -224,6 +243,13 @@ _SUBMIT_CONTROL_JS = """el => {
 }"""
 
 
+_READ_FIELD_JS = """el => {
+  const tag = el.tagName.toLowerCase();
+  if (tag === 'input' || tag === 'textarea' || tag === 'select') return el.value;
+  return el.innerText;
+}"""
+
+
 class PlaywrightDriver:
     """A ``Driver`` over a Playwright ``Page`` (sync API).
 
@@ -234,9 +260,19 @@ class PlaywrightDriver:
     string filled with the run's parameters (URL-quoted), such as
     ``"https://app.example/members/{member_id}"``, or a callable
     ``reopen_url(params) -> url``. The record is opened in a new tab of the
-    same browser session, read, and the tab closed. ``reopen_fn(params) ->
-    text`` replaces that with your own read. A subclass may also override
-    ``reopen_text``. With none of these the driver can't reopen.
+    same browser session, each field is read from its own element, and the
+    tab closed. A field is read from the element ``reopen_fields`` names for
+    its parameter (or its form selector), such as ``{"email":
+    "#member-email"}``; without ``reopen_fields`` each field is read from the
+    same selector it was typed into, as on an edit page. An input, textarea
+    or select gives its value, any other element its text; a selector that
+    matches no element, or several, leaves the field unread, and the run
+    stops. ``reopen_fn(params)`` replaces that with your own read and should
+    return a mapping of form selector (or parameter name) to the value the
+    record holds: page text is never taken as a field's value, because the
+    same text can show elsewhere on the page (a help footer, say). A
+    subclass may also override ``reopen_text``. With none of these the
+    driver can't reopen.
     """
 
     def __init__(
@@ -245,12 +281,14 @@ class PlaywrightDriver:
         *,
         timeout_ms: float = 5000,
         reopen_url: str | Callable[[Mapping[str, Any]], str] | None = None,
-        reopen_fn: Callable[[Mapping[str, Any]], str] | None = None,
+        reopen_fn: Callable[[Mapping[str, Any]], Any] | None = None,
+        reopen_fields: Mapping[str, str] | None = None,
     ) -> None:
         self.page = page
         self.timeout_ms = timeout_ms
         self.reopen_url = reopen_url
         self.reopen_fn = reopen_fn
+        self.reopen_fields = dict(reopen_fields) if reopen_fields else None
 
     @property
     def can_reopen(self) -> bool:
@@ -260,20 +298,60 @@ class PlaywrightDriver:
             or type(self).reopen_text is not PlaywrightDriver.reopen_text
         )
 
-    def reopen_text(self, params: Mapping[str, Any]) -> str:
-        if self.reopen_fn is not None:
-            return str(self.reopen_fn(dict(params)))
+    def _reopen_address(self, params: Mapping[str, Any]) -> str:
         if self.reopen_url is None:
             raise RuntimeError("this driver has no reopen_url or reopen_fn")
         if callable(self.reopen_url):
-            url = str(self.reopen_url(dict(params)))
-        else:
-            quoted = {k: urllib.parse.quote(str(v), safe="") for k, v in params.items()}
-            url = self.reopen_url.format(**quoted)
+            return str(self.reopen_url(dict(params)))
+        quoted = {k: urllib.parse.quote(str(v), safe="") for k, v in params.items()}
+        return self.reopen_url.format(**quoted)
+
+    def reopen_text(self, params: Mapping[str, Any]) -> Any:
+        """The reopened record's page text (or ``reopen_fn``'s answer, a
+        mapping kept as it is)."""
+        if self.reopen_fn is not None:
+            got = self.reopen_fn(dict(params))
+            return dict(got) if isinstance(got, Mapping) else str(got)
         tab = self.page.context.new_page()
         try:
-            tab.goto(url, timeout=self.timeout_ms)
+            tab.goto(self._reopen_address(params), timeout=self.timeout_ms)
             return str(tab.inner_text("body", timeout=self.timeout_ms))
+        finally:
+            tab.close()
+
+    def read_reopened(
+        self, params: Mapping[str, Any], fields: Mapping[str, str | None]
+    ) -> Any:
+        """Each field's own value in the reopened record.
+
+        ``fields`` maps each form selector to its parameter name (None for a
+        constant). Returns a mapping of form selector to value; a field
+        whose element can't be found once is left out.
+        """
+        if self.reopen_fn is not None or (
+            type(self).reopen_text is not PlaywrightDriver.reopen_text
+        ):
+            return self.reopen_text(params)
+        tab = self.page.context.new_page()
+        try:
+            tab.goto(self._reopen_address(params), timeout=self.timeout_ms)
+            out: dict[str, str] = {}
+            for target, param in fields.items():
+                if self.reopen_fields is None:
+                    where: str | None = target
+                else:
+                    where = self.reopen_fields.get(
+                        param or "", self.reopen_fields.get(target)
+                    )
+                if not where:
+                    continue
+                found = tab.locator(where)
+                if found.count() != 1:
+                    continue
+                out[target] = str(
+                    found.first.evaluate(_READ_FIELD_JS, timeout=self.timeout_ms)
+                )
+            return out
         finally:
             tab.close()
 
@@ -317,7 +395,11 @@ class StagedCard:
 
 @dataclass(frozen=True)
 class ProgramStep:
-    """One replayable step. A ``fill`` takes its value from ``param`` when set."""
+    """One replayable step. A ``fill`` takes its value from ``param`` when set.
+
+    ``check`` is read from older program files and not used: what a run
+    checks comes from the values that run types.
+    """
 
     op: str
     target: str
@@ -485,22 +567,51 @@ def _key_fields(
         if missing:
             raise KeyError(f"key fields not in params: {missing}")
         return tuple(key)
-    idish = tuple(
+    return _idish(params) or tuple(sorted(params))
+
+
+def _idish(params: Mapping[str, Any]) -> tuple[str, ...]:
+    """The parameters whose names look like a record's own identifier."""
+    return tuple(
         k
         for k in sorted(params)
         if k.casefold() in _ID_NAMES or k.casefold().endswith(_ID_SUFFIXES)
     )
-    return idish or tuple(sorted(params))
 
 
-def _reopener(driver: Any, params: Mapping[str, Any]) -> Callable[[], Any] | None:
-    """A no-argument read of the reopened record, or None when the driver
-    can't reopen (no ``reopen_text``, or ``can_reopen`` is False)."""
+def _holds(target: str, value: str) -> bool:
+    """True when the step target ``target`` (an address or a selector) holds
+    ``value``: anywhere in it for a value of three or more characters, else
+    as a whole word with ``_`` and ``-`` taken as separators. Checked on the
+    URL-unquoted target too."""
+    needle = _fold(value)
+    if not needle:
+        return False
+    for text in {target, urllib.parse.unquote_plus(target)}:
+        folded = _fold(text)
+        if len(needle) >= 3 and needle in folded:
+            return True
+        spaced = re.sub(r"[_\-]+", " ", folded)
+        if _shows(needle, folded) or _shows(re.sub(r"[_\-]+", " ", needle), spaced):
+            return True
+    return False
+
+
+def _reopener(
+    driver: Any, params: Mapping[str, Any]
+) -> Callable[[Mapping[str, str | None]], Any] | None:
+    """A read of the reopened record, given ``{form selector: parameter}``,
+    or None when the driver can't reopen (no ``reopen_text``, or
+    ``can_reopen`` is False). ``read_reopened(params, fields)`` is used when
+    the driver has it."""
     reopen = getattr(driver, "reopen_text", None)
     if not callable(reopen) or getattr(driver, "can_reopen", True) is False:
         return None
     frozen = dict(params)
-    return lambda: reopen(dict(frozen))
+    by_field = getattr(driver, "read_reopened", None)
+    if callable(by_field):
+        return lambda fields: by_field(dict(frozen), dict(fields))
+    return lambda _fields: reopen(dict(frozen))
 
 
 #: Form words a repair agent may read: the TypeScript package's list
@@ -524,21 +635,29 @@ _UI_VOCAB: frozenset[str] = frozenset(
 )
 _PLACEHOLDER = re.compile(r"SYM_[0-9A-F]{8}")
 _WORD = re.compile(r"SYM_[0-9A-F]{8}|\w+")
-_DROPPED = re.compile(
-    r"<!--.*?-->|<(script|style)\b[^>]*>.*?</\1\s*>", re.IGNORECASE | re.DOTALL
+_CONTROL_ID = re.compile(r"""^(?:\[data-oa-control=["']?(c\d+)["']?\]|(c\d+))$""")
+#: The only tags and attributes a repair agent sees. Everything else (table
+#: cells, links, option lists, prefilled values, data-* attributes, custom
+#: tags) is dropped, so other records' data and identifiers can't ride along.
+_REPAIR_TAGS = frozenset(
+    {"form", "fieldset", "legend", "label", "input", "select", "textarea", "button"}
 )
-_TAG = re.compile(r"<[^>]*>")
-_TAG_NAME = re.compile(r"^</?\s*[A-Za-z][\w:-]*")
-_ATTR_VALUE = re.compile(r"""(=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))""")
+_REPAIR_ATTRS = ("id", "name", "type", "role", "for", "aria-label", "placeholder")
+#: Tags whose text is shown (masked): a control's own caption.
+_REPAIR_TEXT_TAGS = frozenset({"label", "legend", "button"})
+_CONTROL_TAGS = frozenset({"input", "select", "textarea", "button"})
+_VOID_TAGS = frozenset({"input"})
 
 
 class _RepairMask:
-    """One page's word placeholders (``SYM_1A2B3C4D``) for drift repair.
+    """One page's control outline for drift repair.
 
-    Every word in text and attribute values becomes a placeholder unless it
-    is a common form word, and a word from any of ``values`` always does.
-    Tag and attribute names stay, so the structure stays. The placeholders
-    come from an HMAC under a key made for this one mask.
+    Only form controls, their labels and allowlisted attributes stay. Every
+    word in an attribute value or caption becomes a placeholder
+    (``SYM_1A2B3C4D``) unless it is a common form word, and a word from any
+    of ``values`` always does. Each control also gets a local identifier
+    (``data-oa-control="c3"``) that a repair may answer with. The
+    placeholders come from an HMAC under a key made for this one mask.
     """
 
     def __init__(self, values: Any) -> None:
@@ -550,6 +669,8 @@ class _RepairMask:
         self._secret = {w.casefold() for v in self.values for w in _WORD.findall(v)}
         self._to_sym: dict[str, str] = {}
         self.tokens: dict[str, str] = {}
+        #: Local control id -> the selector it stands for on this page.
+        self.controls: dict[str, str | None] = {}
 
     def _symbol(self, match: re.Match[str]) -> str:
         word = match.group(0)
@@ -572,29 +693,64 @@ class _RepairMask:
     def text(self, text: str) -> str:
         return _WORD.sub(self._symbol, text)
 
-    def _tag(self, tag: str) -> str:
-        name = _TAG_NAME.match(tag)
-        head = name.group(0) if name else "<"
-
-        def value(m: re.Match[str]) -> str:
-            eq, dq, sq, bare = m.groups()
-            if dq is not None:
-                return f'{eq}"{self.text(dq)}"'
-            if sq is not None:
-                return f"{eq}'{self.text(sq)}'"
-            return eq + self.text(bare or "")
-
-        return head + _ATTR_VALUE.sub(value, tag[len(head) :])
+    def _selector(self, tag: str, attrs: Mapping[str, str]) -> str | None:
+        if attrs.get("id"):
+            return "#" + _css_ident(attrs["id"])
+        if attrs.get("name"):
+            return f'{tag}[name="{_css_string(attrs["name"])}"]'
+        return None
 
     def html(self, page: str) -> str:
-        stripped = _DROPPED.sub("", page)
+        from html.parser import HTMLParser
+
+        mask = self
         out: list[str] = []
-        last = 0
-        for m in _TAG.finditer(stripped):
-            out.append(self.text(stripped[last : m.start()]))
-            out.append(self._tag(m.group(0)))
-            last = m.end()
-        out.append(self.text(stripped[last:]))
+
+        class Outline(HTMLParser):
+            def __init__(self) -> None:
+                super().__init__(convert_charrefs=True)
+                self.captions = 0
+                self.hidden = 0  # inside script, style, option or textarea
+
+            def handle_starttag(
+                self, tag: str, raw: list[tuple[str, str | None]]
+            ) -> None:
+                if tag in ("script", "style", "option", "textarea", "template"):
+                    self.hidden += 1
+                if tag not in _REPAIR_TAGS:
+                    return
+                attrs = {k: v or "" for k, v in raw if k in _REPAIR_ATTRS}
+                parts = [f'{k}="{html.escape(mask.text(v))}"' for k, v in attrs.items()]
+                if tag in _CONTROL_TAGS:
+                    cid = f"c{len(mask.controls) + 1}"
+                    mask.controls[cid] = mask._selector(tag, attrs)
+                    parts.append(f'data-oa-control="{cid}"')
+                out.append(f"<{tag}" + "".join(" " + p for p in parts) + ">")
+                if tag in _REPAIR_TEXT_TAGS:
+                    self.captions += 1
+
+            def handle_startendtag(
+                self, tag: str, raw: list[tuple[str, str | None]]
+            ) -> None:
+                self.handle_starttag(tag, raw)
+                if tag not in _VOID_TAGS:
+                    self.handle_endtag(tag)
+
+            def handle_endtag(self, tag: str) -> None:
+                if tag in ("script", "style", "option", "textarea", "template"):
+                    self.hidden = max(0, self.hidden - 1)
+                if tag in _REPAIR_TAGS and tag not in _VOID_TAGS:
+                    out.append(f"</{tag}>")
+                    if tag in _REPAIR_TEXT_TAGS:
+                        self.captions = max(0, self.captions - 1)
+
+            def handle_data(self, data: str) -> None:
+                if self.captions and not self.hidden and data.strip():
+                    out.append(html.escape(mask.text(" ".join(data.split()))))
+
+        parser = Outline()
+        parser.feed(page)
+        parser.close()
         masked = "".join(out)
         self.check(masked)
         return masked
@@ -608,20 +764,39 @@ class _RepairMask:
                 raise ValueError("a typed value can still be read after masking")
 
     def unmask(self, text: str) -> str:
+        """A repair's answer in this page's terms: a local control id
+        (``c3``) becomes that control's selector, placeholders their words."""
+        local = _CONTROL_ID.match(text.strip())
+        if local is not None:
+            return self.controls.get(local.group(1) or local.group(2)) or ""
         return _PLACEHOLDER.sub(lambda m: self.tokens.get(m.group(0), m.group(0)), text)
 
 
+def _css_ident(word: str) -> str:
+    return re.sub(r"([^\w-])", lambda m: "\\" + m.group(1), word)
+
+
+def _css_string(word: str) -> str:
+    return word.replace("\\", "\\\\").replace('"', '\\"')
+
+
 def mask_dom_for_repair(html_text: str, raw_values: Any) -> tuple[str, dict[str, str]]:
-    """``html_text`` with every word that isn't a common form word replaced.
+    """An outline of the form controls in ``html_text``, with every word that
+    isn't a common form word replaced.
 
     Returns ``(masked, tokens)``. ``tokens`` maps each ``SYM_XXXXXXXX``
-    placeholder back to its word and stays on this computer. Tag names,
-    attribute names and nesting stay, so a repair agent can still find a
-    control by its ``id`` or label ("email", "save"). Every other word in
-    text and attribute values is replaced, so the page's own data (other
-    records, names, dates) is hidden as well as the typed values. A word that
-    is part of any value in ``raw_values`` is always replaced, even a common
-    form word. Scripts, styles and comments are dropped.
+    placeholder back to its word and stays on this computer. Only form
+    controls (``input``, ``select``, ``textarea``, ``button``), their
+    ``label``, ``legend``, ``fieldset`` and ``form``, the attributes
+    ``id name type role for aria-label placeholder`` and the captions of
+    labels and buttons are kept, so a repair agent can still find a control
+    by its ``id`` or label ("email", "save"). Everything else is dropped:
+    table cells and other page text, links, option lists, prefilled values,
+    other attributes (``data-*`` names can hold a record identifier),
+    scripts, styles and comments. Each control carries a local
+    ``data-oa-control="cN"`` the repair may answer with. A word that is
+    part of any value in ``raw_values`` is always replaced, even a common
+    form word.
 
     After masking, the text is unescaped and unquoted and searched again; if
     any value can still be read from it, ``ValueError`` is raised and nothing
@@ -643,40 +818,47 @@ def _action_field(action: Any, *names: str) -> Any:
     return None
 
 
-@contextmanager
-def _file_lock(
-    lock: Path, *, timeout_s: float = 10.0, stale_s: float = 60.0
-) -> Iterator[None]:
-    """Hold ``lock`` (a file made with ``O_EXCL``) across processes.
-
-    Raises ``TimeoutError`` when another holder keeps it past ``timeout_s``.
-    A lock file older than ``stale_s`` is taken to belong to a dead process.
-    """
-    deadline = time.monotonic() + timeout_s
-    while True:
-        try:
-            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            break
-        except FileExistsError:
-            try:
-                if time.time() - lock.stat().st_mtime > stale_s:
-                    lock.unlink()
-                    continue
-            except FileNotFoundError:
-                continue
-            except OSError:
-                pass
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"{lock} is held by another process") from None
-            time.sleep(0.01)
+def _try_lock(fd: int) -> bool:
+    """Take an exclusive lock on ``fd`` without waiting; False when held."""
     try:
+        import fcntl
+    except ImportError:  # Windows
+        import msvcrt
+
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return False
+        return True
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
+
+
+@contextmanager
+def _file_lock(lock: Path, *, timeout_s: float = 10.0) -> Iterator[None]:
+    """Hold an exclusive lock on the file ``lock`` across processes.
+
+    The operating system owns the lock (``flock``, or ``msvcrt.locking`` on
+    Windows): it is held for as long as this holder keeps the file open,
+    however slow or suspended it is, and freed when the holder exits or
+    dies. The file is never deleted, so one holder can't remove another's
+    lock. Raises ``TimeoutError`` when another holder keeps it past
+    ``timeout_s``.
+    """
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        deadline = time.monotonic() + timeout_s
+        while not _try_lock(fd):
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"{lock} is held by another process")
+            time.sleep(0.01)
         yield
     finally:
+        # Closing the file frees the lock.
         os.close(fd)
-        try:
-            lock.unlink()
-        except OSError:
-            pass
 
 
 def _quietly(call: Callable[[], Any]) -> Any:
@@ -701,8 +883,13 @@ class _ScreenCheck:
     run_id: str
     expected: Mapping[str, str]
     markers: tuple[str, ...]
-    reopen: Callable[[], Any] | None
+    reopen: Callable[[Mapping[str, str | None]], Any] | None
     context: tuple[str, ...] = ()
+    #: Each field's parameter name, so a read keyed by parameter also counts.
+    aliases: Mapping[str, str] = field(default_factory=dict)
+    #: The screen just before the save: a value it already showed (page
+    #: chrome, a help footer) is not evidence on the screen after it.
+    baseline: str = ""
     passed: bool = False
     refuted: bool = False
     reason: str = "not run"
@@ -727,7 +914,9 @@ class _ScreenCheck:
 
         surfaces: list[tuple[str, Callable[[], Any]]] = [("post_save_screen", screen)]
         if self.reopen is not None:
-            surfaces.append(("reopened", self.reopen))
+            reopen = self.reopen
+            fields = {t: self.aliases.get(t) for t in self.expected}
+            surfaces.append(("reopened", lambda: reopen(fields)))
         subjects: list[Any] = []
         results: list[Any] = []
         for surface, read in surfaces:
@@ -742,22 +931,38 @@ class _ScreenCheck:
 
             for name, value in self.expected.items():
 
-                def judge(seen: object, name: str = name, value: str = value) -> Any:
+                def judge(
+                    seen: object,
+                    name: str = name,
+                    value: str = value,
+                    surface: str = surface,
+                ) -> Any:
                     if not _fold(value):
                         return Status.NOT_CHECKED, "an empty value can't be seen"
                     if isinstance(seen, Mapping):
                         # The read gave each field's own value: compare that one.
-                        if name not in seen:
+                        key = name if name in seen else self.aliases.get(name)
+                        if key is None or key not in seen:
                             return Status.NOT_CHECKED, "the field was not read"
-                        if _fold(str(seen[name])) == _fold(value):
+                        if _fold(str(seen[key])) == _fold(value):
                             return Status.HELD, "field holds the value"
                         return Status.REFUTED, "field holds another value"
+                    if surface == "reopened":
+                        # Page text can show the value somewhere else (a help
+                        # footer, another record): not the field's own value.
+                        return (
+                            Status.NOT_CHECKED,
+                            "the reopened record was read as page text, not "
+                            "field by field",
+                        )
                     # Each field needs its own showing: not inside a longer
-                    # value (a record ID holding the name), and one per field
-                    # when two fields hold the same value.
+                    # value (a record ID holding the name), one per field when
+                    # two fields hold the same value, and on top of every
+                    # showing the screen had before the save.
                     need = sum(_fold(v) == _fold(value) for v in self.expected.values())
                     others = (*self.expected.values(), *self.context)
-                    if _own_showings(value, str(seen), others) >= need:
+                    had = _own_showings(value, self.baseline, others)
+                    if _own_showings(value, str(seen), others) >= need + had:
                         return Status.HELD, "value shown"
                     return Status.REFUTED, "value not shown on its own"
 
@@ -849,19 +1054,36 @@ class _Recorder:
         self.refusal = why
         raise CommitRejected(why)
 
-    def _is_save(self, target: str) -> bool:
-        if target in self._commit_targets:
-            return True
-        if target in self._safe_clicks:
-            return False
+    def _role(self, target: str) -> bool | None:
+        """What the page says the element is: True for a submit control,
+        False for one that isn't, None when there is no probe. A probe that
+        fails or answers anything else refuses the click."""
         from openadapt_flow.verdict import Observed, observe
 
         probe = getattr(self._driver, "is_submit_control", None)
         if not callable(probe):
-            return False
-        # A probe that fails proves nothing; the click is then refused.
+            return None
         answer = observe(lambda: probe(target))
-        return isinstance(answer, Observed) and answer.value is True
+        if isinstance(answer, Observed) and isinstance(answer.value, bool):
+            return answer.value
+        self._refuse(
+            f"the role of {target} could not be read, so it may save; it was "
+            "not clicked"
+        )
+        return None  # not reached
+
+    def _is_save(self, target: str) -> bool:
+        if target in self._commit_targets:
+            return True
+        # The page is asked even for a click listed in safe_clicks: the
+        # element may submit its form now, whatever the list says.
+        role = self._role(target)
+        if role is True and target in self._safe_clicks:
+            self._refuse(
+                f"{target} is listed in safe_clicks but the page reports it "
+                "submits its form; it was not clicked"
+            )
+        return role is True
 
     def goto(self, url: str) -> None:
         self._closed()
@@ -989,8 +1211,8 @@ class AutoCompiler:
         """Write ``program`` atomically. With ``replacing``, write only if the
         file still holds that program (another worker may have changed it)."""
         path = self.program_path
-        path.parent.mkdir(parents=True, exist_ok=True)
         try:
+            path.parent.mkdir(parents=True, exist_ok=True)
             with _file_lock(path.with_suffix(".lock")):
                 if replacing is not None:
                     try:
@@ -1000,12 +1222,20 @@ class AutoCompiler:
                     if current is None or current.sha256 != replacing.sha256:
                         return None
                 fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    json.dump(program.to_json(), fh, indent=2, sort_keys=True)
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                os.replace(tmp, path)
-        except TimeoutError:
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        json.dump(program.to_json(), fh, indent=2, sort_keys=True)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    os.replace(tmp, path)
+                except BaseException:
+                    with suppress(OSError):
+                        os.unlink(tmp)
+                    raise
+        except OSError:
+            # A lock held past its wait (TimeoutError is an OSError) or a
+            # failed write: the save already happened, so the run still
+            # returns its receipt, with the program not stored.
             return None
         return path
 
@@ -1195,6 +1425,11 @@ class AutoCompiler:
                 raise CommitRejected("the screen could not be read before the save")
             already = _markers_in(before.value, self.error_markers)
             markers = tuple(m for m in self.error_markers if m not in already)
+            aliases = {}
+            for selector, typed in fields.items():
+                sources = [k for k, v in params.items() if str(v) == typed]
+                if len(sources) == 1:
+                    aliases[selector] = sources[0]
             check = _ScreenCheck(
                 app=self.app,
                 run_id=run_id,
@@ -1202,6 +1437,8 @@ class AutoCompiler:
                 markers=markers,
                 reopen=reopen,
                 context=tuple(str(v) for v in params.values()),
+                aliases=aliases,
+                baseline=before.value,
             )
             state["check"] = check
             state["commit_target"] = target
@@ -1315,7 +1552,13 @@ class AutoCompiler:
         )
         path = self._save_program(program) if program is not None else None
         if program is not None and path is None:
-            program, why_not = None, "the program file is locked by another worker"
+            program, why_not = (
+                None,
+                (
+                    "the program file could not be written (locked by another "
+                    "worker, or a write error)"
+                ),
+            )
         return self._result(
             AutoRunOutcome.VERIFIED,
             "cold",
@@ -1400,20 +1643,25 @@ class AutoCompiler:
         out: list[ProgramStep] = []
         bound: set[str] = set()
         for step in steps:
-            if step.op == "goto":
-                url = urllib.parse.unquote_plus(step.target)
-                inside = sorted(k for k, v in values.items() if _shows(v, url))
-                if inside:
-                    return None, (
-                        f"a goto address holds the value of {', '.join(inside)}, "
-                        "so Run 2 would open Run 1's record"
-                    )
-                out.append(step)
-                continue
+            # A target that holds a parameter value (``/records/row_101``,
+            # ``#row-101 .edit``) points at Run 1's record; Run 2 would open
+            # or change that record, so the trace is not compiled.
+            inside = sorted(k for k, v in values.items() if _holds(step.target, v))
+            if inside:
+                where = "goto address" if step.op == "goto" else "selector"
+                return None, (
+                    f"a {where} holds the value of {', '.join(inside)}, so "
+                    "Run 2 would open Run 1's record"
+                )
             if step.op != "fill":
                 out.append(step)
                 continue
             value = step.value or ""
+            if step.target in self.constants:
+                # Declared the same on every run: never bound to a parameter
+                # that happened to hold the same value on Run 1.
+                out.append(ProgramStep("fill", step.target, value=value))
+                continue
             sources = sorted(k for k, v in values.items() if v == value)
             if len(sources) > 1:
                 return None, (
@@ -1422,18 +1670,7 @@ class AutoCompiler:
                 )
             if sources:
                 bound.add(sources[0])
-                out.append(
-                    ProgramStep(
-                        "fill", step.target, param=sources[0], check=bool(_fold(value))
-                    )
-                )
-                continue
-            if step.target in self.constants:
-                out.append(
-                    ProgramStep(
-                        "fill", step.target, value=value, check=bool(_fold(value))
-                    )
-                )
+                out.append(ProgramStep("fill", step.target, param=sources[0]))
                 continue
             inside = sorted(
                 k for k, v in values.items() if _fold(v) and _shows(v, value)
@@ -1448,7 +1685,17 @@ class AutoCompiler:
                 + "; pass it as its own parameter, or list the field in "
                 "constants= when it is the same on every run"
             )
-        unused = sorted(k for k in values if k not in bound and k not in key_fields)
+        # A parameter that names the record may go untyped (it can be the
+        # reopened record's address), but only one declared in key= or with
+        # an id-like name, and never an empty one: when every parameter is a
+        # key field only because none looks like an id, an untyped one would
+        # be dropped on every later run.
+        exempt = set(self.key) if self.key is not None else set(_idish(values))
+        unused = sorted(
+            k
+            for k in values
+            if k not in bound and not (k in exempt and _fold(values[k]))
+        )
         if unused:
             return None, (
                 f"parameter(s) {', '.join(unused)} were not typed into any field "
@@ -1475,7 +1722,7 @@ class AutoCompiler:
     def _warm(
         self, driver: Any, params: dict[str, Any], program: CompiledProgram
     ) -> AutoRunResult:
-        from openadapt_flow.verdict import Errored
+        from openadapt_flow.verdict import Errored, Observed, observe
 
         if set(params) != set(program.params):
             return self._result(
@@ -1557,11 +1804,25 @@ class AutoCompiler:
                     program=program,
                 )
 
+        # What this run must show comes from this run's values: a field left
+        # empty on Run 1 is checked as soon as a later run types into it.
         expected = {
             s.target: str(params[s.param]) if s.param else (s.value or "")
             for s in steps
-            if s.op == "fill" and s.check
+            if s.op == "fill"
         }
+        expected = {k: v for k, v in expected.items() if _fold(v)}
+        before = observe(driver.screen_text)
+        if not isinstance(before, Observed) or not isinstance(before.value, str):
+            _quietly(lambda: lease.release(claim, note="screen_unreadable"))
+            return self._result(
+                AutoRunOutcome.STOPPED,
+                "warm",
+                item_key=item_key,
+                reason="the screen could not be read before the save; nothing was saved",
+                params=params,
+                program=program,
+            )
         check = _ScreenCheck(
             app=self.app,
             run_id=uuid.uuid4().hex,
@@ -1569,6 +1830,8 @@ class AutoCompiler:
             markers=program.error_markers,
             reopen=reopen,
             context=tuple(str(v) for v in params.values()),
+            aliases={s.target: s.param for s in steps if s.op == "fill" and s.param},
+            baseline=before.value,
         )
         sent: dict[str, bool] = {}
 
@@ -1626,7 +1889,8 @@ class AutoCompiler:
             reason += f"; repaired {changes}; " + (
                 "program updated"
                 if path is not None
-                else "program not updated: the file changed during the run"
+                else "program not updated: the file changed during the run or "
+                "could not be written"
             )
         return self._result(
             AutoRunOutcome.VERIFIED,
@@ -1663,10 +1927,18 @@ class AutoCompiler:
 
             return observe(stop)
 
-        # A recorded click is checked again before it is sent: the page may
-        # have changed so the element now saves the form.
+        # A recorded click is checked again before it is sent, against this
+        # compiler's lists and the page as it is now: the list may have
+        # changed, or the element may now save the form.
+        if step.op != "click":
+            return refuse(f"unknown step {step.op!r}; it was not run")
         if step.target == program.commit_target or step.target in self.commit_targets:
             return refuse(f"{step.target} is a save control; it is never a step")
+        if step.target not in self.safe_clicks:
+            return refuse(
+                f"{step.target} is not in safe_clicks now, so nothing says it "
+                "never saves; it was not clicked"
+            )
         probe = getattr(driver, "is_submit_control", None)
         if callable(probe):
             role = observe(lambda: probe(step.target))
@@ -1897,9 +2169,13 @@ def zero_phi_prepare_card(
     """The sign-off card for ``card`` with no typed value in it.
 
     Each filled field is bound to the parameter it came from (``$name``), or
-    to ``(not sent)`` when its value matches no single parameter. Any other
-    text that contains a parameter value or a typed value (a selector, the
-    app name, the workflow id) is replaced by ``(not sent)`` too. The origin
+    to ``(not sent)`` when its value matches no single parameter. A field's
+    selector is never sent: ``control_selectors`` holds local identifiers
+    (``control_0``) and ``control_labels`` only the common form words of the
+    selector (``#row-r98765-email`` gives ``row email``), so a record
+    identifier in a selector stays here even when it is none of this run's
+    values. Any other text that contains a parameter value or a typed value
+    (the app name, the workflow id) is replaced by ``(not sent)``. The origin
     is the scheme, host and port only, never a user name or password in the
     URL. The card id is random, so it says nothing about the record.
 
@@ -1913,6 +2189,19 @@ def zero_phi_prepare_card(
         low = _fold(text)
         return _NOT_SENT if any(v in low for v in folded) else text
 
+    secret_words = {w.casefold() for v in secrets for w in _WORD.findall(v)}
+
+    def label(selector: str, fallback: str) -> str:
+        # Only common form words from the selector: a record's identifier
+        # in it (``#row-r98765-email``) is dropped even when it is none of
+        # this run's values.
+        words = [
+            w.casefold()
+            for w in re.findall(r"[A-Za-z]+", selector)
+            if w.casefold() in _UI_VOCAB and w.casefold() not in secret_words
+        ]
+        return " ".join(dict.fromkeys(words)) or fallback
+
     bindings: dict[str, str] = {}
     labels: dict[str, str] = {}
     selectors: dict[str, str] = {}
@@ -1922,8 +2211,9 @@ def zero_phi_prepare_card(
             bindings[str(index)] = f"${sources[0]}"
         else:
             bindings[str(index)] = _NOT_SENT
-        labels[str(index)] = scrub(target)
-        selectors[str(index)] = scrub(target)
+        labels[str(index)] = label(target, f"field {index}")
+        # A local identifier, never the page's selector.
+        selectors[str(index)] = f"control_{index}"
     origin = ""
     for step in card.steps:
         if step.op == "goto":
@@ -1936,7 +2226,7 @@ def zero_phi_prepare_card(
     origin = scrub(origin or f"app:{card.app}")
     summary = scrub(
         f"{card.workflow_id}: {len(card.fields)} field(s) staged, "
-        f"saved by {card.commit_target}"
+        f"saved by {label(card.commit_target, 'the save control')}"
     )
     payload = {
         "card_id": card_id or f"ac_{uuid.uuid4().hex}",
@@ -2006,11 +2296,16 @@ class _CloudPrepareGate:
         card_id = payload["card_id"]
         self.last_card_id = card_id
         deadline = self.clock() + max(0.0, self.timeout_s)
+        # The enqueue counts against the same budget as the polls.
+        left = deadline - self.clock()
+        if left <= 0:
+            self.last_status = "not queued: timed out before the enqueue"
+            return False
         try:
             sent = self._call(
                 self.url,
                 {"type": "enqueue", "card": payload},
-                timeout_s=self.request_timeout_s,
+                timeout_s=max(0.001, min(self.request_timeout_s, left)),
             )
         except (urllib.error.URLError, OSError, ValueError, HTTPException) as exc:
             self.last_status = f"not queued: {exc}"

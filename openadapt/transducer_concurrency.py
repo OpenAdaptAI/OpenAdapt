@@ -537,6 +537,7 @@ class LeaseConfigurationError(LeaseUnavailable, ValueError):
 LEASE_ITEM_KEY_RE = re.compile(r"^[0-9a-f]{64}$")
 LEASE_APP_RE = re.compile(r"^[a-z0-9][a-z0-9._:-]{0,99}$")
 LEASE_HOLDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 LEASE_NOTE_RE = re.compile(r"^[A-Za-z0-9_.:-]{0,64}$")
 LEASE_MIN_TTL_S = 1.0
 LEASE_MAX_TTL_S = 3600.0
@@ -617,7 +618,9 @@ class RemoteWorkLease(_LeaseWaits):
     epoch seconds.
 
     A ``LeaseClaim`` from ``claim`` carries the normalized app and the
-    digest, which the fenced calls send back as they are. ``status`` and
+    digest, which the fenced calls send back. They send nothing for a claim
+    this client did not grant (a ``SharedWorkLease`` claim holds the plain
+    item key): they return ``False`` before any request. ``status`` and
     ``wait`` take the plain item key and hash it.
 
     A ``record`` has the ``LeaseRecord`` fields. The server makes every claim
@@ -669,6 +672,9 @@ class RemoteWorkLease(_LeaseWaits):
             )
         self._hmac_key = bytes(key_bytes)
         self._opener = no_redirect_opener()
+        # (app, digest, holder, fence) of every claim this client granted.
+        self._granted: set[tuple[str, str, str, int]] = set()
+        self._granted_lock = threading.Lock()
 
     @staticmethod
     def _ttl(ttl_s: float) -> float:
@@ -731,8 +737,29 @@ class RemoteWorkLease(_LeaseWaits):
         except ValueError as exc:
             raise LeaseUnavailable(f"{where}: not JSON ({status})") from exc
 
+    def _issued(self, claim: LeaseClaim) -> bool:
+        """True only for a claim this client's ``claim`` granted.
+
+        Checked before any request: a ``LeaseClaim`` from another lease has
+        the same type but may hold a plain item key, which must not leave.
+        """
+        if not (
+            isinstance(claim, LeaseClaim)
+            and claim.granted
+            and isinstance(claim.item_key, str)
+            and _DIGEST_RE.fullmatch(claim.item_key)
+            and isinstance(claim.app, str)
+            and LEASE_APP_RE.fullmatch(claim.app)
+            and claim.holder == self.worker_id
+        ):
+            return False
+        with self._granted_lock:
+            return (claim.app, claim.item_key, claim.holder, claim.fence) in (
+                self._granted
+            )
+
     def _held_call(self, verb: str, claim: LeaseClaim, **extra: Any) -> bool:
-        if not claim.granted:
+        if not self._issued(claim):
             return False
         if "note" in extra:
             extra["note"] = lease_note(extra["note"])
@@ -747,9 +774,16 @@ class RemoteWorkLease(_LeaseWaits):
             status, payload = self._request("POST", verb, body)
         except LeaseUnavailable:
             return False
-        return (
+        ok = (
             status == 200 and isinstance(payload, Mapping) and payload.get("ok") is True
         )
+        if ok and verb in ("commit", "release"):
+            # The claim has ended; the server refuses it from now on.
+            with self._granted_lock:
+                self._granted.discard(
+                    (claim.app, claim.item_key, claim.holder, claim.fence)
+                )
+        return ok
 
     @staticmethod
     def _record(raw: Any) -> LeaseRecord | None:
@@ -800,8 +834,12 @@ class RemoteWorkLease(_LeaseWaits):
             expires_at = _epoch(payload.get("expires_at")) or 0.0
         except (ValueError, TypeError, KeyError) as exc:
             raise LeaseUnavailable(f"claim answer can't be read: {exc}") from exc
-        if decision in (ClaimDecision.GRANTED, ClaimDecision.TAKEOVER) and fence < 1:
+        granted = decision in (ClaimDecision.GRANTED, ClaimDecision.TAKEOVER)
+        if granted and fence < 1:
             raise LeaseUnavailable("claim granted without a fence")
+        if granted:
+            with self._granted_lock:
+                self._granted.add((wire_app, wire_key, self.worker_id, fence))
         return LeaseClaim(
             wire_app,
             wire_key,

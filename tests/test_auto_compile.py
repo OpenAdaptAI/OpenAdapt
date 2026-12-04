@@ -109,12 +109,13 @@ class FakeDriver(ScreenOnlyDriver):
             f'<form>{inputs}<button id="save">Save</button></form><p>{self.screen}</p>'
         )
 
-    def reopen_text(self, params: dict[str, Any]) -> str:
+    def reopen_text(self, params: dict[str, Any]) -> dict[str, str]:
+        """Each field's stored value, read from the reopened record."""
         with self.app.lock:
             for rec in self.app.records:
                 if rec.get("#member_id") == params["member_id"]:
-                    return "Member record: " + " ".join(rec.values())
-        return "No member found"
+                    return dict(rec)
+        return {}
 
 
 ReopeningDriver = FakeDriver
@@ -391,8 +392,9 @@ def test_value_missing_after_save_stops_and_blocks_retry(tmp_path, app, key):
     assert result.submits == 1
     assert "reopened:#email" in result.reason
     assert "post_save_screen:#email" not in result.reason
-    assert result.receipt.outcome == "refuted" and not result.receipt.verified
-    assert result.receipt.checked_how == "reopened"
+    # The reopened record has no email field to read: not shown, so uncertain.
+    assert result.receipt.outcome == "uncertain" and not result.receipt.verified
+    assert result.receipt.checked_how == "unchecked"
     record = _lease_state(tmp_path, "m-0004")
     assert record.state is LeaseState.PENDING and record.uncertain
     # A retry must not save again while the first save is unexplained.
@@ -429,7 +431,7 @@ def test_run1_partial_save_behind_a_full_banner_stops_and_compiles_nothing(
     assert result.outcome is AutoRunOutcome.STOPPED and not result.verified
     assert result.submits == 1 and "reopened:#name" in result.reason
     assert not result.compiled and compiler.load_program() is None
-    assert result.receipt.outcome == "refuted" and not result.receipt.verified
+    assert result.receipt.outcome == "uncertain" and not result.receipt.verified
     record = _lease_state(tmp_path, "m-0001")
     assert record.state is LeaseState.PENDING and record.uncertain
 
@@ -771,7 +773,8 @@ def test_playwright_driver_reports_submit_controls(tmp_path, app, key):
     safe = _Recorder(driver, lambda t: None, safe_clicks=("#menu",))
     page.calls.clear()
     assert safe.click("#menu") is None
-    assert page.calls == [("click", "#menu")]
+    # A listed click is still probed before it is sent.
+    assert page.calls == [("probe", "#menu"), ("click", "#menu")]
 
 
 def test_commit_and_safe_lists_must_not_overlap(tmp_path, key):
@@ -835,8 +838,14 @@ def test_mask_dom_hides_every_value_in_every_form():
     for raw in ("ada", "lovelace", "example", "tom", "jerry", "m", "0001", "0"):
         assert raw not in _words(masked), (raw, masked)
     assert "%40" not in masked
+    # Prefilled values, links and page text are dropped; only the control stays.
+    assert masked == '<input data-oa-control="c1">' and tokens == {}
+    labelled, tokens = mask_dom_for_repair(
+        '<label>Ada Lovelace</label><input id="M-0001">', values
+    )
+    assert "ada" not in _words(labelled) and "0001" not in _words(labelled)
     # The placeholders map back to the page's words and stay on this computer.
-    assert {"Ada", "Lovelace", "ADA", "LOVELACE", "0001"} <= set(tokens.values())
+    assert {"Ada", "Lovelace", "0001"} <= set(tokens.values())
     assert all(re.fullmatch(r"SYM_[0-9A-F]{8}", t) for t in tokens)
 
 
@@ -852,18 +861,20 @@ def test_mask_dom_hides_other_records_and_keeps_form_words():
         assert raw not in _words(masked), (raw, masked)
     assert "MRN" not in masked and "<script" not in masked
     assert 'id="email"' in masked and ">Save</button>" in masked
-    assert 'type="submit"' in masked and "<td>" in masked
+    assert 'type="submit"' in masked and "<td" not in masked
 
 
 def test_mask_dom_masks_a_form_word_that_is_a_typed_value():
-    masked, _ = mask_dom_for_repair('<p>Status: Open</p><b id="status">', ["Open"])
+    masked, _ = mask_dom_for_repair(
+        '<label>Status: Open</label><input id="status">', ["Open"]
+    )
     assert "open" not in _words(masked) and 'id="status"' in masked
 
 
 def test_mask_dom_refuses_a_value_it_cant_hide():
     # A value with no letters or digits has no word to replace.
     with pytest.raises(ValueError):
-        mask_dom_for_repair("<p>#!#</p>", ["#!#"])
+        mask_dom_for_repair("<label>#!#</label>", ["#!#"])
 
 
 class _Repair:
@@ -898,8 +909,9 @@ def test_drift_repair_sees_no_typed_value(tmp_path, app, key):
             assert word not in _words(twin), (word, twin)
     # The name was typed into the page before the email step failed; the
     # form words and structure stay readable.
-    assert 'id="name" value="SYM_' in twin and 'id="email"' not in twin
-    assert '<button id="save">Save</button>' in twin
+    assert 'id="name"' in twin and 'id="email"' not in twin
+    assert "value=" not in twin  # what the page holds is never shown
+    assert '<button id="save" data-oa-control="c5">Save</button>' in twin
 
 
 def test_drift_repair_that_verifies_updates_the_program(tmp_path, app, key):
@@ -1312,3 +1324,422 @@ def test_two_concurrent_repairs_replace_the_program_once(tmp_path, app, key):
     for t in threads:
         t.join()
     assert sum(r is not None for r in results) == 1
+
+
+# ---------------------------------------------------------------------------
+# evidence must come from the field itself
+# ---------------------------------------------------------------------------
+
+
+class FooterDriver(FakeDriver):
+    """The reopened record is read as page text, and its help footer repeats
+    the typed email whether or not the store kept it."""
+
+    def reopen_text(self, params: dict[str, Any]) -> str:
+        rec = super().reopen_text(params)
+        return (
+            "Member record: "
+            + " ".join(rec.values())
+            + (f" Questions? Write to {params['email']}")
+        )
+
+
+def test_dropped_value_in_a_reopened_help_footer_is_not_verified(tmp_path, app, key):
+    app.drop_on_save = "#email"
+    compiler = _compiler(tmp_path, StepAgent(), key)
+
+    result = compiler.run(FooterDriver(app), _params(1))
+
+    assert result.outcome is AutoRunOutcome.STOPPED, result.reason
+    assert "reopened:#email" in result.reason and not result.compiled
+    assert result.receipt.outcome == "uncertain" and not result.receipt.verified
+    assert compiler.load_program() is None
+    assert _lease_state(tmp_path, "m-0001").uncertain
+
+
+def test_reopened_page_text_never_verifies_even_when_every_value_is_kept(
+    tmp_path, app, key
+):
+    result = _compiler(tmp_path, StepAgent(), key).run(FooterDriver(app), _params(1))
+    assert result.outcome is AutoRunOutcome.STOPPED and not result.compiled
+    assert "reopened:#name" in result.reason and "reopened:#email" in result.reason
+
+
+class ChromeDriver(ScreenOnlyDriver):
+    """A screen whose page chrome shows the email before and after the save;
+    the banner after the save shows only what the store kept."""
+
+    def click(self, target: str) -> None:
+        super().click(target)
+        if target == "#save":
+            kept = self.app.records[-1]
+            self.screen = "Member saved. " + " ".join(kept.values())
+
+    def screen_text(self) -> str:
+        return f"{self.screen} Help: {self.footer}"
+
+    footer = ""
+
+
+def test_value_already_in_the_pre_save_page_chrome_is_not_evidence(tmp_path, app, key):
+    app.drop_on_save = "#email"
+    driver = ChromeDriver(app)
+    driver.footer = _params(1)["email"]
+    compiler = _compiler(tmp_path, StepAgent(), key, require_reopen=False)
+
+    result = compiler.run(driver, _params(1))
+
+    assert result.outcome is AutoRunOutcome.STOPPED, result.reason
+    assert "post_save_screen:#email" in result.reason
+    assert compiler.load_program() is None
+
+    clean = ChromeDriver(FakeApp())
+    clean.footer = "help@example.org"
+    other = _compiler(tmp_path / "b", StepAgent(), key, require_reopen=False)
+    assert other.run(clean, _params(2)).verified
+
+
+def test_playwright_reopen_reads_each_field_from_its_own_element():
+    class Locator:
+        def __init__(self, tab: Any, sel: str) -> None:
+            self.tab, self.sel, self.first = tab, sel, self
+
+        def count(self) -> int:
+            return {"#rec-email": 1, "#name": 1, "#dup": 2}.get(self.sel, 0)
+
+        def evaluate(self, _js: str, timeout: float) -> str:
+            return {"#rec-email": "ada@example.org", "#name": "Ada"}[self.sel]
+
+    class Tab:
+        def goto(self, url, timeout):
+            pass
+
+        def locator(self, sel):
+            return Locator(self, sel)
+
+        def inner_text(self, sel, timeout):
+            return "Ada ada@example.org Questions? ada@example.org"
+
+        def close(self):
+            pass
+
+    class Context:
+        def new_page(self):
+            return Tab()
+
+    class Page:
+        context = Context()
+
+    fields = {"#name": "name", "#email": "email", "#tier": None}
+    driver = PlaywrightDriver(Page(), reopen_url="https://h/m/{member_id}")
+    # Without reopen_fields each field is read from the selector it was typed into.
+    assert driver.read_reopened({"member_id": "1"}, fields) == {"#name": "Ada"}
+    mapped = PlaywrightDriver(
+        Page(),
+        reopen_url="https://h/m/{member_id}",
+        reopen_fields={"email": "#rec-email", "#tier": "#dup"},
+    )
+    # A field mapped by parameter is read there; an ambiguous one is left out.
+    assert mapped.read_reopened({"member_id": "1"}, fields) == {
+        "#email": "ada@example.org"
+    }
+
+
+def test_playwright_reopen_fn_mapping_is_kept_not_turned_into_text():
+    record = {"#email": "ada@example.org"}
+    driver = PlaywrightDriver(object(), reopen_fn=lambda _p: record)
+    assert driver.reopen_text({}) == record
+    assert driver.read_reopened({}, {"#email": "email"}) == record
+
+
+# ---------------------------------------------------------------------------
+# every click is authorized and probed when it is sent
+# ---------------------------------------------------------------------------
+
+
+def test_safe_click_that_now_submits_is_refused_on_run1(tmp_path, app, key):
+    seen: list[Any] = []
+    driver = ProbingDriver(app)
+    driver.submits = frozenset({"#save", "#new"})  # "#new" is listed but saves
+
+    def gate(card: Any) -> bool:
+        seen.append(card)
+        return True
+
+    result = _compiler(tmp_path, StepAgent(), key, on_before_commit=gate).run(
+        driver, _params(1)
+    )
+
+    assert result.outcome is AutoRunOutcome.STOPPED, result.reason
+    assert "listed in safe_clicks but the page reports it submits" in result.reason
+    assert app.save_clicks == 0 and result.submits == 0 and not seen
+    assert result.receipt.outcome == "blocked"
+
+
+def test_click_whose_role_cant_be_read_is_refused_on_run1(tmp_path, app, key):
+    class Broken(FakeDriver):
+        def is_submit_control(self, target: str) -> bool:
+            raise TimeoutError("probe timed out")
+
+    result = _compiler(tmp_path, StepAgent(), key).run(Broken(app), _params(1))
+    assert result.outcome is AutoRunOutcome.STOPPED and app.save_clicks == 0
+    assert "could not be read" in result.reason
+
+
+def test_replayed_click_no_longer_in_safe_clicks_is_not_sent(tmp_path, app, key):
+    assert (
+        _compiler(tmp_path, StepAgent(), key).run(FakeDriver(app), _params(1)).compiled
+    )
+    # Same cache, the list cleared, and a driver with no role probe.
+    strict = _compiler(tmp_path, StepAgent(), key, safe_clicks=())
+    clicks: list[str] = []
+
+    class Counting(FakeDriver):
+        def click(self, target: str) -> None:
+            clicks.append(target)
+            super().click(target)
+
+    result = strict.run(Counting(app), _params(2))
+
+    assert result.outcome is AutoRunOutcome.STOPPED and result.submits == 0
+    assert "not in safe_clicks" in result.reason
+    assert clicks == [] and app.save_clicks == 1 and app.commits_for("M-0002") == 0
+    assert _lease_state(tmp_path, "m-0002").state is LeaseState.RELEASED
+
+
+# ---------------------------------------------------------------------------
+# obligations come from this run's values
+# ---------------------------------------------------------------------------
+
+
+def test_field_empty_on_run1_is_checked_when_run2_types_into_it(tmp_path, app, key):
+    compiler = _compiler(tmp_path, StepAgent(), key)
+    first = compiler.run(FakeDriver(app), {**_params(1), "email": ""})
+    assert first.verified and first.compiled, first.reason
+    app.drop_on_save = "#email"
+
+    result = compiler.run(FakeDriver(app), _params(2))
+
+    assert result.outcome is AutoRunOutcome.STOPPED, result.reason
+    assert "reopened:#email" in result.reason and result.submits == 1
+    assert result.receipt.outcome != "confirmed"
+
+
+def test_untyped_parameter_is_not_exempt_when_no_key_is_declared(tmp_path, app, key):
+    """``name`` and ``notes``: no ID-like name, so both are key fields only by
+    the fallback. ``notes`` was skipped on Run 1; it must not be dropped on
+    every later run."""
+    app.fields = {"#name"}
+
+    def script(driver: Any, params: dict[str, str]) -> None:
+        driver.click("#new")
+        driver.fill("#name", params["name"])
+        driver.submit("#save")
+
+    class NameDriver(FakeDriver):
+        def reopen_text(self, params: dict[str, Any]) -> dict[str, str]:
+            for rec in self.app.records:
+                if rec.get("#name") == params["name"]:
+                    return dict(rec)
+            return {}
+
+    compiler = _compiler(tmp_path, script, key)
+    result = compiler.run(NameDriver(app), {"name": "Ada", "notes": ""})
+    assert result.verified and not result.compiled
+    assert "notes" in result.reason and compiler.load_program() is None
+
+
+# ---------------------------------------------------------------------------
+# replay can't open Run 1's record or change a constant
+# ---------------------------------------------------------------------------
+
+
+def test_record_id_inside_a_path_segment_is_not_compiled(tmp_path, app, key):
+    def script(driver: Any, params: dict[str, str]) -> None:
+        driver.goto(f"https://crm.example/records/row_{params['member_id']}")
+        for name in ("name", "email", "member_id"):
+            driver.fill(f"#{name}", params[name])
+        driver.submit("#save")
+
+    params = {**_params(1), "member_id": "101"}
+    result = _compiler(tmp_path, script, key).run(GotoDriver(app), params)
+    assert result.verified and not result.compiled
+    assert "Run 1's record" in result.reason
+
+
+def test_record_specific_selector_is_not_compiled(tmp_path, app, key):
+    app.fields = app.fields | {"#row-101-note"}
+
+    def script(driver: Any, params: dict[str, str]) -> None:
+        driver.click("#new")
+        for name in ("name", "email", "member_id"):
+            driver.fill(f"#{name}", params[name])
+        driver.fill(f"#row-{params['member_id']}-note", params["name"])
+        driver.submit("#save")
+
+    params = {**_params(1), "member_id": "101"}
+    result = _compiler(tmp_path, script, key).run(FakeDriver(app), params)
+    assert result.verified and not result.compiled
+    assert "selector holds the value of member_id" in result.reason
+
+
+def test_declared_constant_is_never_bound_to_a_parameter(tmp_path, app, key):
+    app.fields = app.fields | {"#color", "#shade"}
+    values = {
+        "#name": "{name}",
+        "#email": "{email}",
+        "#member_id": "{member_id}",
+        "#color": "amber",
+        "#shade": "{shade}",
+    }
+    compiler = _compiler(tmp_path, _typing(values), key, constants=("#color",))
+    assert compiler.run(FakeDriver(app), {**_params(1), "shade": "amber"}).compiled
+    step = [s for s in compiler.load_program().steps if s.target == "#color"][0]
+    assert step.value == "amber" and step.param is None
+
+    result = compiler.run(FakeDriver(app), {**_params(2), "shade": "blue"})
+
+    assert result.verified, result.reason
+    assert app.records[-1]["#color"] == "amber"
+    assert app.records[-1]["#shade"] == "blue"
+
+
+# ---------------------------------------------------------------------------
+# repair and sign-off payloads carry only control metadata
+# ---------------------------------------------------------------------------
+
+
+def test_mask_dom_drops_record_data_outside_control_metadata():
+    page = (
+        "<table><tr><td>Outpatient</td><td>R-77812</td></tr></table>"
+        '<form data-rec-r77812="1"><rec-r77812>x</rec-r77812>'
+        '<label for="email">Email</label>'
+        '<input id="email" name="email" value="outpatient" data-row-r77812="y">'
+        '<select name="plan"><option>Grace Hopper</option></select>'
+        '<button id="save" type="submit">Save</button></form>'
+    )
+    masked, _tokens = mask_dom_for_repair(page, ["Ada"])
+    assert "r77812" not in masked.lower() and "outpatient" not in masked.lower()
+    assert "grace" not in masked.lower() and "<td" not in masked
+    assert 'name="email"' in masked and ">Save</button>" in masked
+
+
+def test_drift_repair_may_answer_with_a_local_control_id(tmp_path, app, key):
+    def repair(twin: str, failed: str) -> str | None:
+        found = re.search(r'name="email" data-oa-control="(c\d+)"', twin)
+        return found.group(1) if found else None
+
+    class NamedDriver(FakeDriver):
+        def dom(self) -> str:
+            return (
+                '<form><input id="name"><input id="email_address" name="email">'
+                '<input id="member_id"></form>'
+            )
+
+    compiler = _compiler(tmp_path, StepAgent(), key, on_drift_repair=repair)
+    assert compiler.run(NamedDriver(app), _params(1)).verified
+    app.fields = (app.fields - {"#email"}) | {"#email_address"}
+
+    healed = compiler.run(NamedDriver(app), _params(2))
+
+    assert healed.verified, healed.reason
+    assert healed.repaired == (("#email", "#email_address"),)
+
+
+def test_card_never_carries_a_record_specific_selector():
+    from openadapt.auto_compile import zero_phi_prepare_card
+
+    card = StagedCard(
+        workflow_id="new-member",
+        app="members",
+        item_key="m-0001",
+        commit_target="#save-r98765",
+        fields={"#row-r98765-email": "ada@example.org"},
+        params={"email": "ada@example.org", "member_id": "M-0001"},
+        steps=(),
+    )
+    out = zero_phi_prepare_card(card)
+    blob = json.dumps(out).lower()
+    assert "r98765" not in blob
+    assert out["control_selectors"] == {"0": "control_0"}
+    assert out["control_labels"] == {"0": "row email"}
+    assert out["staged_bindings"] == {"0": "$email"}
+
+
+# ---------------------------------------------------------------------------
+# a save always returns its receipt
+# ---------------------------------------------------------------------------
+
+
+def test_non_ed25519_pem_is_refused_before_any_run(tmp_path, app):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    pem = ec.generate_private_key(ec.SECP256R1()).private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+    with pytest.raises(TypeError, match="Ed25519"):
+        auto_compile(StepAgent(), workflow_id="w", cache_dir=tmp_path, signing_key=pem)
+    path = tmp_path / "ec.pem"
+    path.write_bytes(pem)
+    with pytest.raises(TypeError, match="Ed25519"):
+        auto_compile(StepAgent(), workflow_id="w", cache_dir=tmp_path, signing_key=path)
+    assert app.save_clicks == 0
+
+
+def test_program_write_error_still_returns_the_saves_receipt(
+    tmp_path, app, key, monkeypatch
+):
+    import openadapt.auto_compile as ac
+
+    def broken_replace(_src: Any, _dst: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(ac.os, "replace", broken_replace)
+    compiler = _compiler(tmp_path, StepAgent(), key)
+
+    result = compiler.run(FakeDriver(app), _params(1))
+
+    assert result.verified and not result.compiled, result.reason
+    assert "could not be written" in result.reason
+    assert result.submits == 1 and app.save_clicks == 1
+    assert _trusted(result.receipt, key)
+    assert compiler.load_program() is None
+    assert not list((tmp_path / "programs").glob("*.tmp"))
+    assert _lease_state(tmp_path, "m-0001").state is LeaseState.COMMITTED
+
+
+# ---------------------------------------------------------------------------
+# the program lock belongs to its holder
+# ---------------------------------------------------------------------------
+
+
+def test_program_lock_is_never_taken_from_a_live_holder(tmp_path, monkeypatch):
+    import openadapt.auto_compile as ac
+
+    lock = tmp_path / "p.lock"
+    entered = threading.Event()
+    leave = threading.Event()
+
+    def holder() -> None:
+        with ac._file_lock(lock):
+            entered.set()
+            leave.wait(5)
+
+    thread = threading.Thread(target=holder)
+    thread.start()
+    assert entered.wait(5)
+    real_time = time.time
+    # Long past the old 60-second staleness rule: the holder is still alive.
+    monkeypatch.setattr(ac.time, "time", lambda: real_time() + 3600)
+    with pytest.raises(TimeoutError):
+        with ac._file_lock(lock, timeout_s=0.2):
+            pass
+    leave.set()
+    thread.join(5)
+    # The first holder's exit leaves the file and frees the lock.
+    assert lock.exists()
+    with ac._file_lock(lock, timeout_s=1.0):
+        pass

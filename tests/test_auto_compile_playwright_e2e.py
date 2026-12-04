@@ -42,6 +42,7 @@ class MemberSite:
         self.typed: dict[str, dict[str, str]] = {}
         self.posts = 0
         self.drift = ""
+        self.footer = False
 
     def find(self, member_id: str) -> dict[str, str] | None:
         with self.lock:
@@ -69,11 +70,16 @@ def _form(drift: str) -> str:
 </form>"""
 
 
-def _record_page(title: str, rec: dict[str, str]) -> str:
+def _record_page(title: str, rec: dict[str, str], footer: str = "") -> str:
     rows = "".join(
-        f"<dt>{html.escape(k)}</dt><dd>{html.escape(v)}</dd>" for k, v in rec.items()
+        f'<dt>{html.escape(k)}</dt><dd data-field="{html.escape(k)}">'
+        f"{html.escape(v)}</dd>"
+        for k, v in rec.items()
     )
-    return f"<!doctype html><title>{title}</title><h1>{title}</h1><dl>{rows}</dl>"
+    help_footer = f"<footer>Questions? Write to {html.escape(footer)}</footer>"
+    return f"<!doctype html><title>{title}</title><h1>{title}</h1><dl>{rows}</dl>" + (
+        help_footer if footer else ""
+    )
 
 
 def _handler(site: MemberSite) -> type[BaseHTTPRequestHandler]:
@@ -105,7 +111,11 @@ def _handler(site: MemberSite) -> type[BaseHTTPRequestHandler]:
                     shown = site.typed.get(member_id, rec)
                     self._page(200, _record_page("Member saved", shown))
                 else:
-                    self._page(200, _record_page("Member record", rec))
+                    # The help footer repeats the address that was typed,
+                    # whether or not the store kept it.
+                    typed = site.typed.get(member_id, {}).get("email", "")
+                    footer = typed if site.footer else ""
+                    self._page(200, _record_page("Member record", rec, footer))
             else:
                 self._page(404, "<h1>Not found</h1>")
 
@@ -207,6 +217,9 @@ def _make_run(browser, base, cache_dir, *, save="submit", **options):
                 context.new_page(),
                 timeout_ms=1500,
                 reopen_url=f"{base}/record/{{member_id}}",
+                reopen_fields={
+                    k: f'[data-field="{k}"]' for k in ("name", "email", "member_id")
+                },
             )
             return compiler.run(driver, params)
         finally:
@@ -306,7 +319,8 @@ def test_partial_save_behind_a_full_banner_stops(run, site):
     assert "post_save_screen:#email" not in result.reason  # the banner held
     assert state.typed["M-0005"]["email"] == "ada5@example.org"
     assert "email" not in state.find("M-0005")
-    assert result.receipt.outcome == "refuted"
+    # The record page has no email element to read: not shown, so uncertain.
+    assert result.receipt.outcome == "uncertain"
     state.drift = ""
     retry = run(_params(5))
     assert retry.outcome is AutoRunOutcome.STOPPED and state.posts == 2
@@ -358,7 +372,7 @@ def test_renamed_field_is_repaired_from_a_masked_page(make_run, site):
         # "email" is a common form word and stays readable. The placeholder
         # is turned back into the real id on this computer.
         seen.append((twin, failed))
-        found = re.search(r'<input id="(SYM_[0-9A-F]{8})" name="email">', twin)
+        found = re.search(r'<input id="(SYM_[0-9A-F]{8})" name="email"', twin)
         return f"#{found.group(1)}" if found else None
 
     run = make_run(on_drift_repair=repair)
@@ -376,3 +390,16 @@ def test_renamed_field_is_repaired_from_a_masked_page(make_run, site):
         assert value not in twin
     assert "email_address" not in twin and "Ada" not in twin
     assert "#email_address" in [s.target for s in run.compiler.load_program().steps]
+
+
+def test_dropped_field_shown_in_a_help_footer_is_not_verified(run, site):
+    """The store drops the email; the reopened page still shows the typed
+    address in its help footer. Only the field's own element counts."""
+    _base, state = site
+    state.drift, state.footer = "partial", True
+    result = run(_params(1))
+    assert result.outcome is AutoRunOutcome.STOPPED, result.reason
+    assert "reopened:#email" in result.reason
+    assert result.submits == 1 and not result.compiled
+    assert run.compiler.load_program() is None
+    assert result.receipt.outcome in ("uncertain", "refuted")

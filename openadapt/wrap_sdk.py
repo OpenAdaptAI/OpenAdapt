@@ -216,18 +216,27 @@ def _load_signing_key(signing_key: Any) -> Any:
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+    def ed25519(pem: bytes) -> Any:
+        # A valid PEM of another key type (EC, RSA) loads but can't sign a
+        # receipt, so it is refused here, before any run touches a form.
+        key = serialization.load_pem_private_key(pem, password=None)
+        if not isinstance(key, Ed25519PrivateKey):
+            raise TypeError(
+                f"signing_key must be an Ed25519 key, not {type(key).__name__}"
+            )
+        return key
+
     if isinstance(signing_key, Ed25519PrivateKey):
         return signing_key
     if isinstance(signing_key, (bytes, bytearray)):
         raw = bytes(signing_key)
         if len(raw) == 32:
             return Ed25519PrivateKey.from_private_bytes(raw)
-        return serialization.load_pem_private_key(raw, password=None)
+        return ed25519(raw)
     if isinstance(signing_key, Path) or (
         isinstance(signing_key, str) and Path(signing_key).is_file()
     ):
-        pem = Path(signing_key).read_bytes()
-        return serialization.load_pem_private_key(pem, password=None)
+        return ed25519(Path(signing_key).read_bytes())
     if isinstance(signing_key, str):
         stripped = signing_key.strip()
         if len(stripped) == 64:
@@ -235,9 +244,7 @@ def _load_signing_key(signing_key: Any) -> Any:
                 return Ed25519PrivateKey.from_private_bytes(bytes.fromhex(stripped))
             except ValueError:
                 pass
-        return serialization.load_pem_private_key(
-            stripped.encode("utf-8"), password=None
-        )
+        return ed25519(stripped.encode("utf-8"))
     raise TypeError(
         "signing_key must be an Ed25519PrivateKey, 32-byte seed, 64-char hex seed, or PEM path"
     )

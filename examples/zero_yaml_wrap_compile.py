@@ -6,8 +6,9 @@ new values in 0 agent calls. Run 3 repeats Run 2's record and is skipped.
     python examples/zero_yaml_wrap_compile.py
 
 The in-memory form below stands in for a page so this runs anywhere. With a
-real browser pass ``openadapt.PlaywrightDriver(page, reopen_url=...)``
-instead; ``reopen_url`` is where a person would reopen the saved record.
+real browser pass ``openadapt.PlaywrightDriver(page, reopen_url=...,
+reopen_fields=...)`` instead; ``reopen_url`` is where a person would reopen
+the saved record and ``reopen_fields`` where each field shows on it.
 """
 
 import tempfile
@@ -36,10 +37,12 @@ class Form:
         return self.screen
 
     def reopen_text(self, params):
+        # Each field's own stored value, not the page text: the same text can
+        # show elsewhere on a page (a help footer) after the store dropped it.
         for record in self.saved:
             if record.get("#email") == params["email"]:
-                return "Contact: " + " ".join(record.values())
-        return "No contact found"
+                return dict(record)
+        return {}
 
 
 def agent(driver, params):
