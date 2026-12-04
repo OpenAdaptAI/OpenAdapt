@@ -16,9 +16,12 @@
 * **Run 2..N (warm).** The program is replayed with the new parameters. The
   agent is never called (``agent_calls == 0``).
 
-Both runs claim ``(app, item key)`` in a ``SharedWorkLease`` before touching
-the form and send the save through ``BoundedSettleAndReconcile``, so two
-workers or a retry cannot save the same record twice. The lease carries the
+Both runs claim ``(app, item key)`` in a work lease before touching the form
+and send the save through ``BoundedSettleAndReconcile``, so two workers or a
+retry cannot save the same record twice. The lease is ``lease=`` when given;
+else a ``RemoteWorkLease`` when ``OPENADAPT_LEASE_URL`` is set (with
+``OPENADAPT_API_KEY`` as its key), so workers on several machines share one;
+else a ``SharedWorkLease`` SQLite file under ``cache_dir``. The lease carries the
 idempotency: the settle step does not reopen the record before saving
 (``check_before_submit=False``), because a post-save screen can't show a
 record absent before it exists. After the save the settle step reads the
@@ -46,6 +49,10 @@ reopened record too and the receipt says ``reopened``. Values are matched as
 whole words on case- and space-folded text; an empty value is never taken as
 shown. Nothing here names an application.
 
+``cloud_prepare_gate(base_url, api_key)`` builds an ``on_before_commit`` that
+sends a zero-PHI copy of the staged card to a sign-off queue and waits for a
+person to approve it. Rejected, unanswered or unreachable means no save.
+
 This is the in-process path for a Python agent. The governed path, with
 admission, canary runs and an MCP tool, is ``openadapt flow wrap``.
 """
@@ -58,7 +65,11 @@ import json
 import os
 import re
 import tempfile
+import time
 import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -69,7 +80,9 @@ from openadapt.transducer_concurrency import (
     BoundedSettleAndReconcile,
     ClaimDecision,
     LeaseClaim,
+    LeaseUnavailable,
     ReadBack,
+    RemoteWorkLease,
     SettleOutcome,
     SettleResult,
     SharedWorkLease,
@@ -86,6 +99,8 @@ __all__ = [
     "ProgramStep",
     "StagedCard",
     "auto_compile",
+    "cloud_prepare_gate",
+    "zero_phi_prepare_card",
 ]
 
 PROGRAM_SCHEMA = "openadapt.auto_compile.program/v1"
@@ -500,6 +515,7 @@ class AutoCompiler:
     signing_key: Any = None
     error_markers: tuple[str, ...] = DEFAULT_ERROR_MARKERS
     max_agent_steps: int = 50
+    lease: Any = None
     lease_ttl_s: float = 60.0
     lease_wait_s: float = 30.0
     lease_poll_s: float = 0.25
@@ -534,8 +550,18 @@ class AutoCompiler:
         os.replace(tmp, path)
         return path
 
-    def _lease(self) -> SharedWorkLease:
+    def _lease(self) -> Any:
+        if self.lease is not None:
+            return self.lease
         # One worker id per run: two runs in one process must not share a claim.
+        url = os.environ.get("OPENADAPT_LEASE_URL", "").strip()
+        if url:
+            return RemoteWorkLease(
+                url,
+                api_key=os.environ.get("OPENADAPT_API_KEY") or None,
+                worker_id=f"{os.getpid()}-{uuid.uuid4().hex[:12]}",
+                ttl_s=self.lease_ttl_s,
+            )
         return SharedWorkLease(
             Path(self.cache_dir) / "lease.sqlite3",
             worker_id=f"{os.getpid()}-{uuid.uuid4().hex[:12]}",
@@ -577,7 +603,7 @@ class AutoCompiler:
         return self._warm(driver, params, program)
 
     # -- lease --------------------------------------------------------------
-    def _claim(self, lease: SharedWorkLease, item_key: str) -> LeaseClaim:
+    def _claim(self, lease: Any, item_key: str) -> LeaseClaim:
         claim = lease.claim(self.app, item_key)
         # Another worker holds the record, maybe with its save in flight. Wait
         # for it to end: a commit means skip, a release means ours to do. A
@@ -592,6 +618,17 @@ class AutoCompiler:
             )
             claim = lease.claim(self.app, item_key)
         return claim
+
+    def _no_lease(
+        self, exc: Exception, mode: str, item_key: str, params: Mapping[str, Any]
+    ) -> AutoRunResult:
+        return self._result(
+            AutoRunOutcome.STOPPED,
+            mode,
+            item_key=item_key,
+            reason=f"the work lease could not be reached ({exc}); nothing was done",
+            params=params,
+        )
 
     def _not_granted(
         self, claim: LeaseClaim, mode: str, item_key: str, params: Mapping[str, Any]
@@ -629,7 +666,10 @@ class AutoCompiler:
             )
         item_key = canonical_item_key(*(params[k] for k in key_fields))
         lease = self._lease()
-        claim = self._claim(lease, item_key)
+        try:
+            claim = self._claim(lease, item_key)
+        except LeaseUnavailable as exc:
+            return self._no_lease(exc, "cold", item_key, params)
         if not claim.granted:
             return self._not_granted(claim, "cold", item_key, params)
 
@@ -857,7 +897,10 @@ class AutoCompiler:
                 program=program,
             )
         lease = self._lease()
-        claim = self._claim(lease, item_key)
+        try:
+            claim = self._claim(lease, item_key)
+        except LeaseUnavailable as exc:
+            return self._no_lease(exc, "warm", item_key, params)
         if not claim.granted:
             return self._not_granted(claim, "warm", item_key, params)
 
@@ -1050,6 +1093,175 @@ def auto_compile(agent: Any, *, workflow_id: str, **options: Any) -> AutoCompile
     """``auto_compile(agent, workflow_id="new-contact").run(driver, params)``.
 
     See ``AutoCompiler`` for the options (``app``, ``cache_dir``, ``key``,
-    ``on_before_commit``, ``signing_key``, ``settle_options``).
+    ``on_before_commit``, ``signing_key``, ``lease``, ``settle_options``).
     """
     return AutoCompiler(agent, workflow_id, **options)
+
+
+# ---------------------------------------------------------------------------
+# sign-off before the save
+# ---------------------------------------------------------------------------
+
+_VAR_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_NOT_SENT = "(not sent)"
+
+
+def zero_phi_prepare_card(
+    card: StagedCard, *, card_id: str | None = None
+) -> dict[str, Any]:
+    """The sign-off card for ``card`` with no typed value in it.
+
+    Each filled field is bound to the parameter it came from (``$name``), or
+    to ``(not sent)`` when its value matches no single parameter. Any other
+    text that contains a parameter value (a selector, the app name, the
+    workflow id) is replaced by ``(not sent)`` too. The card id is random, so
+    it says nothing about the record. A reviewer sees which fields will be
+    saved from which parameters; the values stay on this computer.
+    """
+    values = [_fold(str(v)) for v in card.params.values() if _fold(str(v))]
+
+    def scrub(text: str) -> str:
+        folded = _fold(text)
+        return _NOT_SENT if any(v in folded for v in values) else text
+
+    bindings: dict[str, str] = {}
+    labels: dict[str, str] = {}
+    selectors: dict[str, str] = {}
+    for index, (target, value) in enumerate(card.fields.items()):
+        sources = [k for k, v in card.params.items() if str(v) == value]
+        if len(sources) == 1 and _fold(value) and _VAR_NAME.match(sources[0]):
+            bindings[str(index)] = f"${sources[0]}"
+        else:
+            bindings[str(index)] = _NOT_SENT
+        labels[str(index)] = scrub(target)
+        selectors[str(index)] = scrub(target)
+    origin = ""
+    for step in card.steps:
+        if step.op == "goto":
+            url = urllib.parse.urlsplit(step.target)
+            if url.scheme and url.netloc:
+                origin = f"{url.scheme}://{url.netloc}"
+            break
+    origin = scrub(origin or f"app:{card.app}")
+    summary = scrub(
+        f"{card.workflow_id}: {len(card.fields)} field(s) staged, "
+        f"saved by {card.commit_target}"
+    )
+    return {
+        "card_id": card_id or f"ac_{uuid.uuid4().hex}",
+        "portal_origin": origin if origin != _NOT_SENT else "app",
+        "staged_bindings": bindings,
+        "unresolved_slots": [],
+        "control_labels": labels,
+        "control_selectors": selectors,
+        "created_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "workflow_summary": summary,
+        "commit_mode": "DRAFT_TO_COMMIT",
+        "redacted_preview": True,
+    }
+
+
+class _CloudPrepareGate:
+    """The callable ``cloud_prepare_gate`` returns."""
+
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str | None,
+        *,
+        timeout_s: float,
+        poll_s: float,
+        request_timeout_s: float,
+        sleep: Callable[[float], None],
+        clock: Callable[[], float],
+    ) -> None:
+        self.url = base_url.rstrip("/") + "/api/prepare"
+        self.api_key = api_key or None
+        self.timeout_s = timeout_s
+        self.poll_s = poll_s
+        self.request_timeout_s = request_timeout_s
+        self.sleep = sleep
+        self.clock = clock
+        self.last_card_id: str | None = None
+        self.last_status: str = "not sent"
+
+    def _call(self, url: str, body: Mapping[str, Any] | None = None) -> Any:
+        headers = {"Accept": "application/json"}
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        req = urllib.request.Request(
+            url, data=data, headers=headers, method="POST" if data else "GET"
+        )
+        with urllib.request.urlopen(req, timeout=self.request_timeout_s) as resp:
+            return json.loads(resp.read() or b"null")
+
+    def __call__(self, card: StagedCard) -> bool:
+        payload = zero_phi_prepare_card(card)
+        card_id = payload["card_id"]
+        self.last_card_id = card_id
+        try:
+            sent = self._call(self.url, {"type": "enqueue", "card": payload})
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            self.last_status = f"not queued: {exc}"
+            return False
+        if not isinstance(sent, Mapping) or sent.get("accepted") is not True:
+            self.last_status = f"not queued: {sent!r}"
+            return False
+        query = self.url + "?" + urllib.parse.urlencode({"card_id": card_id})
+        deadline = self.clock() + max(0.0, self.timeout_s)
+        while True:
+            try:
+                answer = self._call(query)
+            except (urllib.error.URLError, OSError, ValueError) as exc:
+                self.last_status = f"status unreadable: {exc}"
+                return False
+            status = answer.get("status") if isinstance(answer, Mapping) else None
+            if not isinstance(answer, Mapping) or answer.get("card_id") != card_id:
+                self.last_status = f"status for another card: {answer!r}"
+                return False
+            self.last_status = str(status)
+            if status == "approved":
+                return True
+            if status != "pending":
+                return False
+            if self.clock() >= deadline:
+                self.last_status = "timed out while pending"
+                return False
+            self.sleep(self.poll_s)
+
+
+def cloud_prepare_gate(
+    base_url: str,
+    api_key: str | None = None,
+    *,
+    timeout_s: float = 600.0,
+    poll_s: float = 2.0,
+    request_timeout_s: float = 10.0,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> Callable[[StagedCard], bool]:
+    """An ``on_before_commit`` that waits for a person to sign off the save.
+
+    It posts ``{"type": "enqueue", "card": zero_phi_prepare_card(card)}`` to
+    ``<base_url>/api/prepare`` (``Authorization: Bearer <api_key>``), then
+    polls ``GET <base_url>/api/prepare?card_id=<id>`` every ``poll_s``. It
+    returns True only when the status is ``approved``. ``rejected``,
+    ``not_found``, an answer for a different card, any HTTP or network error,
+    and ``timeout_s`` passing while ``pending`` all return False, and then
+    ``auto_compile`` sends nothing.
+
+    The returned callable keeps ``last_card_id`` and ``last_status`` for logs.
+    """
+    return _CloudPrepareGate(
+        base_url,
+        api_key,
+        timeout_s=timeout_s,
+        poll_s=poll_s,
+        request_timeout_s=request_timeout_s,
+        sleep=sleep,
+        clock=clock,
+    )

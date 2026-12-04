@@ -123,6 +123,12 @@ def _params(n: int) -> dict[str, str]:
     }
 
 
+@pytest.fixture(autouse=True)
+def _local_lease(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A lease server set in the shell must not take these runs over.
+    monkeypatch.delenv("OPENADAPT_LEASE_URL", raising=False)
+
+
 @pytest.fixture
 def key() -> Ed25519PrivateKey:
     return Ed25519PrivateKey.generate()
