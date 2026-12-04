@@ -1584,6 +1584,8 @@ jobs:
               found = None
           assert found is None, f"rapidocr-onnxruntime {found} installed"
           PY
+      - name: Install Chromium
+        run: python -m playwright install --with-deps chromium
       - name: OCR, vision and identity tests
         run: >-
           pytest -q -n auto --dist loadfile
@@ -1593,7 +1595,6 @@ jobs:
           tests/test_identity*.py
       - name: Browser tutorial, verified save and halt
         run: |
-          python -m playwright install --with-deps chromium
           mkdir -p "$RUNNER_TEMP/tutorial" && cd "$RUNNER_TEMP/tutorial"
           openadapt-flow tutorial --break-it | tee tutorial.log
           grep -q "transaction     VERIFIED" tutorial.log
