@@ -269,7 +269,9 @@ def test_run1_compiles_run2_replays_duplicate_skips_drift_stops(run, site):
         ("fill", "#member_id", "member_id"),
     ]
     assert program.commit_target == "#save"
-    assert "required" not in program.error_markers  # on the form before saving
+    # "required" labels the form; it is kept and judged per run and surface.
+    assert "required" in program.error_markers
+    assert program.reopened_marker_counts == {}
 
     second = run(_params(2))
     assert second.outcome is AutoRunOutcome.VERIFIED, second.reason
@@ -450,3 +452,112 @@ def test_caption_inside_a_submit_button_is_a_save_control(make_run, site, browse
     result = run(_params(1))
     assert result.outcome is AutoRunOutcome.STOPPED and result.submits == 0
     assert "submits its form" in result.reason and state.posts == 0
+
+
+def test_two_selectors_for_one_element_never_verify_two_fields(browser, site):
+    """``[data-field="email"]`` and ``dd[data-field="email"]`` are one element
+    of the reopened record: neither field is read from it."""
+    base, state = site
+    state.records.append(_params(1))
+    context = browser.new_context()
+    try:
+        driver = PlaywrightDriver(
+            context.new_page(),
+            reopen_url=f"{base}/record/{{member_id}}",
+            reopen_fields={
+                "email": '[data-field="email"]',
+                "backup_email": 'dd[data-field="email"]',
+                "member_id": '[data-field="member_id"]',
+            },
+        )
+        read = driver.read_reopened(
+            _params(1),
+            {"#email": "email", "#backup": "backup_email", "#member_id": "member_id"},
+        )
+    finally:
+        context.close()
+    assert read.fields == {"#member_id": "M-0001"}
+
+
+def test_button_with_an_unknown_type_is_a_submit_control(browser, tmp_path):
+    """The browser treats ``type="save-now"`` as a submit button. It is held,
+    never clicked as a listed safe click, on Run 1 and on replay."""
+    from openadapt.auto_compile import (
+        CommitRejected,
+        CompiledProgram,
+        ProgramStep,
+        _Recorder,
+    )
+
+    context = browser.new_context()
+    page = context.new_page()
+    try:
+        page.set_content(
+            '<form onsubmit="window.sent = (window.sent || 0) + 1; return false">'
+            '<button id="go" type="save-now">Go</button>'
+            '<button class="twin" type="button">A</button>'
+            '<button class="twin" type="button">B</button></form>'
+        )
+        driver = PlaywrightDriver(page, timeout_ms=1500)
+        assert driver.is_submit_control("#go") is True
+        with pytest.raises(LookupError, match="matches 2 elements"):
+            driver.is_submit_control(".twin")
+
+        recorder = _Recorder(driver, lambda _t: None, safe_clicks=("#go",))
+        with pytest.raises(CommitRejected, match="submits its form"):
+            recorder.click("#go")
+
+        compiler = auto_compile(
+            lambda d, p: None,
+            workflow_id="w",
+            cache_dir=tmp_path,
+            signing_key=False,
+            safe_clicks=("#go",),
+        )
+        program = CompiledProgram(
+            workflow_id="w",
+            app="app",
+            steps=(ProgramStep("click", "#go"),),
+            commit_target="#save",
+            params=(),
+            item_key_fields=(),
+            error_markers=(),
+            check_reopened=True,
+            source_trace_sha256="",
+        )
+        done = compiler._replay_step(driver, program.steps[0], {}, program)
+        assert "submits its form" in done.reason
+        with pytest.raises(RuntimeError, match="submits its form"):
+            driver.click_unless_submit("#go")
+        assert page.evaluate("window.sent || 0") == 0
+    finally:
+        context.close()
+
+
+def test_page_that_cant_open_a_second_tab_stops_before_typing(browser, site, tmp_path):
+    """A page from ``browser.new_page()`` can't open the verification tab.
+    The run stops before the form is touched, not after the save."""
+    base, state = site
+    typed: list[str] = []
+
+    def agent(driver: Any, params: dict[str, Any]) -> None:
+        typed.append("called")
+        driver.goto(f"{base}/form")
+        driver.fill("#name", params["name"])
+        driver.submit("#save")
+
+    compiler = auto_compile(
+        agent, workflow_id="new-member", cache_dir=tmp_path, signing_key=False
+    )
+    page = browser.new_page()
+    try:
+        driver = PlaywrightDriver(page, reopen_url=f"{base}/record/{{member_id}}")
+        assert driver.can_reopen
+        with pytest.raises(Exception, match="new_context"):
+            driver.check_reopen()
+        result = compiler.run(driver, _params(1))
+    finally:
+        page.close()
+    assert result.outcome is AutoRunOutcome.STOPPED and result.submits == 0
+    assert "browser.new_context()" in result.reason
+    assert typed == [] and state.posts == 0

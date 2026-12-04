@@ -787,7 +787,7 @@ def test_card_never_carries_a_typed_literal_or_url_credentials():
             ProgramStep("fill", "#plan-platinum", value="platinum"),
         ),
     )
-    out = zero_phi_prepare_card(card)
+    out = zero_phi_prepare_card(card, card_id="ac_test")
     blob = json.dumps(out)
     assert "platinum" not in blob and "Ada" not in blob
     assert "hunter2" not in blob and "ops" not in blob
@@ -800,7 +800,8 @@ def test_gate_does_not_queue_a_card_that_still_shows_a_value(prepare_server):
     # The workflow id itself holds the typed value; it is scrubbed, and the
     # final check would refuse the card if anything were left.
     card = StagedCard("ada-lovelace", "a", "k", "#save", {"#n": "Ada"}, {}, ())
-    out = zero_phi_prepare_card(card)
+    # A fixed card id: a random hex id can hold "ada" by chance.
+    out = zero_phi_prepare_card(card, card_id="ac_test")
     assert "ada" not in json.dumps(out).lower().replace("(not sent)", "")
     from openadapt.auto_compile import _card_leaks
 

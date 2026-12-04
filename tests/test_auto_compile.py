@@ -235,9 +235,10 @@ def test_run1_calls_agent_compiles_and_verifies(tmp_path, app, key):
     ]
     assert program.commit_target == "#save"
     assert program.item_key_fields == ("member_id",)
-    # "required" was on the form before the save, so it is not an error marker.
-    assert "required" not in program.error_markers
-    assert "error" in program.error_markers
+    # Every error word is kept. "required" on the form before the save is
+    # judged against each run's own screen, not dropped for good.
+    assert {"required", "error"} <= set(program.error_markers)
+    assert program.reopened_marker_counts == {}
     assert _lease_state(tmp_path, "m-0001").state is LeaseState.COMMITTED
 
 
@@ -565,8 +566,9 @@ def test_playwright_driver_calls_the_page():
         def fill(self, sel, value, timeout):
             calls.append(("fill", sel, value, timeout))
 
-        def click(self, sel, timeout):
-            calls.append(("click", sel, timeout))
+        def click(self, sel, timeout, strict):
+            # strict: a selector that matches several elements raises.
+            calls.append(("click", sel, timeout, strict))
 
         def inner_text(self, sel):
             return "body text"
@@ -579,7 +581,7 @@ def test_playwright_driver_calls_the_page():
     assert calls == [
         ("goto", "http://localhost/new"),
         ("fill", "#a", "b", 100),
-        ("click", "#save", 100),
+        ("click", "#save", 100, True),
     ]
 
 
@@ -619,16 +621,22 @@ class _Page:
     def locator(self, sel: str) -> Any:
         page = self
 
-        class Locator:
-            first = None
-
-            def evaluate(self, _js: str, timeout: float) -> bool:
+        class Handle:
+            def evaluate(self, _js: str) -> bool:
                 page.calls.append(("probe", sel))
                 return sel == "#save"
 
-        loc = Locator()
-        loc.first = loc
-        return loc
+            def click(self, timeout: float) -> None:
+                page.calls.append(("click", sel))
+
+        class Locator:
+            def count(self) -> int:
+                return 1
+
+            def element_handle(self, timeout: float) -> Handle:
+                return Handle()
+
+        return Locator()
 
 
 def test_recorder_has_no_raw_page():
@@ -789,8 +797,9 @@ def test_playwright_driver_reports_submit_controls(tmp_path, app, key):
     safe = _Recorder(driver, lambda t: None, safe_clicks=("#menu",))
     page.calls.clear()
     assert safe.click("#menu") is None
-    # A listed click is still probed before it is sent.
-    assert page.calls == [("probe", "#menu"), ("click", "#menu")]
+    # A listed click is still probed before it is sent, and asked again on
+    # the very element that is clicked.
+    assert page.calls == [("probe", "#menu"), ("probe", "#menu"), ("click", "#menu")]
 
 
 def test_commit_and_safe_lists_must_not_overlap(tmp_path, key):
@@ -1419,12 +1428,15 @@ def test_value_already_in_the_pre_save_page_chrome_is_not_evidence(tmp_path, app
 def test_playwright_reopen_reads_each_field_from_its_own_element():
     class Locator:
         def __init__(self, tab: Any, sel: str) -> None:
-            self.tab, self.sel, self.first = tab, sel, self
+            self.tab, self.sel = tab, sel
 
         def count(self) -> int:
             return {"#rec-email": 1, "#name": 1, "#dup": 2}.get(self.sel, 0)
 
-        def evaluate(self, _js: str, timeout: float) -> str:
+        def element_handle(self, timeout: float) -> Any:
+            return self
+
+        def evaluate(self, _js: str) -> str:
             return {"#rec-email": "ada@example.org", "#name": "Ada"}[self.sel]
 
     class Tab:
@@ -1433,6 +1445,9 @@ def test_playwright_reopen_reads_each_field_from_its_own_element():
 
         def locator(self, sel):
             return Locator(self, sel)
+
+        def evaluate(self, _js: str, handles: list[Any]) -> list[bool]:
+            return [True for _ in handles]
 
         def inner_text(self, sel, timeout):
             return "Ada ada@example.org Questions? ada@example.org"
@@ -1809,13 +1824,18 @@ def test_one_stored_value_never_stands_for_two_fields(tmp_path, app, key):
 def test_playwright_reopen_never_reads_two_fields_from_one_element():
     class Locator:
         def __init__(self, sel: str) -> None:
-            self.sel, self.first = sel, self
+            self.sel = sel
 
         def count(self) -> int:
             return 1
 
-        def evaluate(self, _js: str, timeout: float) -> str:
+        def element_handle(self, timeout: float) -> Any:
+            return element  # every selector finds the same element
+
+        def evaluate(self, _js: str) -> str:
             return "ada@example.org"
+
+    element = Locator("#e")
 
     class Tab:
         def goto(self, url, timeout):
@@ -1823,6 +1843,9 @@ def test_playwright_reopen_never_reads_two_fields_from_one_element():
 
         def locator(self, sel):
             return Locator(sel)
+
+        def evaluate(self, _js: str, handles: list[Any]) -> list[bool]:
+            return [handles.count(h) == 1 for h in handles]
 
         def inner_text(self, sel, timeout):
             return ""
@@ -2022,7 +2045,7 @@ def test_mask_dom_hides_an_unrelated_records_category():
     )
     masked, _ = mask_dom_for_repair(page, [])
     assert "outpatient" not in masked.lower()
-    # A word the program's own selectors use stays readable.
+    # A word the caller lists (its repair_labels) stays readable.
     trusted, _ = mask_dom_for_repair(page, [], trusted_words=["outpatient"])
     assert "Outpatient" in trusted
 
@@ -2097,3 +2120,203 @@ def test_cold_publisher_never_overwrites_a_newer_program(tmp_path, app, key):
     assert result.verified and not result.compiled, result.reason
     assert "another worker published one first" in result.reason
     assert compiler.load_program().sha256 == repaired.sha256
+
+
+# ---------------------------------------------------------------------------
+# review findings on 6da29f41 (Codex), one test each
+# ---------------------------------------------------------------------------
+
+
+class ApprovalPageDriver(FakeDriver):
+    """The reopened record's page text is ``page_text``; its fields hold."""
+
+    page_text = ""
+
+    def reopen_text(self, params: dict[str, Any]) -> Any:
+        from openadapt.auto_compile import ReopenedRecord
+
+        return ReopenedRecord(
+            fields=super().reopen_text(params), page_text=self.page_text
+        )
+
+
+def test_error_word_on_the_form_still_counts_on_a_later_reopened_record(
+    tmp_path, app, key
+):
+    """Run 1's form says "required", so the old program dropped that word for
+    good. Run 2's reopened record says "Approval required": it stops."""
+    compiler = _compiler(tmp_path, StepAgent(), key)
+    assert compiler.run(ApprovalPageDriver(app), _params(1)).compiled
+
+    driver = ApprovalPageDriver(app)
+    driver.page_text = "Member record. Approval required"
+    result = compiler.run(driver, _params(2))
+
+    assert result.outcome is AutoRunOutcome.STOPPED, result.reason
+    assert "reopened:error_text" in result.reason and result.submits == 1
+
+
+def test_error_word_shown_on_run1s_reopened_record_is_its_floor(tmp_path, app, key):
+    """A word Run 1's verified reopened record already showed once (a field
+    label) may show once again, not twice."""
+    driver = ApprovalPageDriver(app)
+    driver.page_text = "Email (required)"
+    driver.click("#new")  # the form shows "required" before Run 1's save
+    compiler = _compiler(tmp_path, StepAgent(), key)
+    assert compiler.run(driver, _params(1)).compiled
+    assert compiler.load_program().reopened_marker_counts == {"required": 1}
+
+    same = ApprovalPageDriver(app)
+    same.page_text = "Email (required)"
+    assert compiler.run(same, _params(2)).verified
+
+    more = ApprovalPageDriver(app)
+    more.page_text = "Email (required) Approval required"
+    stopped = compiler.run(more, _params(3))
+    assert stopped.outcome is AutoRunOutcome.STOPPED
+    assert "reopened:error_text" in stopped.reason
+
+
+def _overwriting(second: str) -> Any:
+    """Types the email, then types parameter ``second`` over it."""
+
+    def script(driver: Any, params: dict[str, str]) -> None:
+        driver.click("#new")
+        driver.fill("#name", params["name"])
+        driver.fill("#email", params["email"])
+        driver.fill("#email", params[second])
+        driver.fill("#member_id", params["member_id"])
+        driver.submit("#save")
+
+    return script
+
+
+def test_parameter_typed_then_overwritten_is_never_saved(tmp_path, app, key):
+    params = {**_params(1), "backup_email": "ops@example.org"}
+    compiler = _compiler(tmp_path, _overwriting("backup_email"), key)
+
+    result = compiler.run(FakeDriver(app), params)
+
+    assert result.outcome is AutoRunOutcome.STOPPED and result.submits == 0
+    assert "value of email was typed and then overwritten" in result.reason
+    assert app.save_clicks == 0 and compiler.load_program() is None
+
+
+def test_program_whose_only_fill_for_a_parameter_is_overwritten_is_not_replayed(
+    tmp_path, app, key
+):
+    import dataclasses
+
+    from openadapt.auto_compile import ProgramStep
+
+    compiler = _compiler(tmp_path, StepAgent(), key)
+    assert compiler.run(FakeDriver(app), _params(1)).compiled
+    program = compiler.load_program()
+    steps = list(program.steps)
+    at = next(i for i, s in enumerate(steps) if s.target == "#email") + 1
+    steps.insert(at, ProgramStep("fill", "#email", param="backup", field="#email"))
+    widened = dataclasses.replace(
+        program, steps=tuple(steps), params=(*program.params, "backup")
+    )
+    compiler.program_path.write_text(json.dumps(widened.to_json()))
+
+    driver = FakeDriver(app)
+    result = compiler.run(driver, {**_params(2), "backup": "ops@example.org"})
+
+    assert result.outcome is AutoRunOutcome.STOPPED and result.submits == 0
+    assert "types no field for email" in result.reason and driver.form == {}
+
+
+def test_cleared_field_on_a_same_screen_check_is_not_verified(tmp_path, app, key):
+    compiler = _compiler(tmp_path, StepAgent(), key, require_reopen=False)
+    assert compiler.run(ScreenOnlyDriver(app), _params(1)).compiled
+
+    result = compiler.run(ScreenOnlyDriver(app), {**_params(2), "email": ""})
+
+    assert result.outcome is AutoRunOutcome.STOPPED, result.reason
+    assert "post_save_screen:#email" in result.reason
+    assert result.receipt.identity["result"] != "VERIFIED"
+
+
+class ShortRowSaveDriver(FakeDriver):
+    """Each record row has its own save button, ``#save<member id>``."""
+
+    def click(self, target: str) -> None:
+        super().click("#save" if target.startswith("#save") else target)
+
+    def is_submit_control(self, target: str) -> bool:
+        return target.startswith("#save")
+
+
+def test_short_record_id_inside_the_save_selector_is_not_compiled(tmp_path, app, key):
+    def script(driver: Any, params: dict[str, str]) -> None:
+        driver.click("#new")
+        for name in ("name", "email", "member_id"):
+            driver.fill(f"#{name}", params[name])
+        driver.submit(f"#save{params['member_id']}")
+
+    compiler = _compiler(tmp_path, script, key)
+    result = compiler.run(ShortRowSaveDriver(app), {**_params(1), "member_id": "7"})
+
+    assert result.verified and not result.compiled
+    assert "save selector holds the value of member_id" in result.reason
+    assert compiler.load_program() is None
+
+
+def test_short_value_rule_splits_letters_and_digits_only_for_record_ids():
+    from openadapt.auto_compile import _holds
+
+    assert _holds("#save7", "7", record=True)
+    assert _holds("#row7-edit", "7", record=True)
+    assert not _holds("#save17", "7", record=True)
+    # A short value that doesn't name the record keeps the whole-word rule,
+    # so a quantity of 1 doesn't refuse every /api/v1/ address.
+    assert not _holds("https://crm.example/api/v1/new", "1")
+
+
+def test_repair_naming_a_short_record_id_is_refused(tmp_path, app, key):
+    compiler = _drift(tmp_path, app, key, _Repair("#email8"))
+    before = compiler.program_path.read_bytes()
+
+    result = compiler.run(FakeDriver(app), {**_params(8), "member_id": "8"})
+
+    assert result.outcome is AutoRunOutcome.STOPPED and result.submits == 0
+    assert "names a typed value" in result.reason
+    assert compiler.program_path.read_bytes() == before
+
+
+class OutpatientDriver(GotoDriver):
+    """A page whose renamed email box sits under an "Outpatient" caption."""
+
+    def dom(self) -> str:
+        return (
+            '<form><label>Outpatient <input id="email_address" '
+            'aria-label="Outpatient email"></label></form>'
+        )
+
+
+def test_words_of_recorded_addresses_never_reach_the_repair_hook(tmp_path, app, key):
+    """Run 1 opened ``/outpatient/new``; that word is still masked on the
+    page the repair hook sees, unless the caller lists it in repair_labels."""
+
+    def script(driver: Any, params: dict[str, str]) -> None:
+        driver.goto("https://crm.example/outpatient/new")
+        for name in ("name", "email", "member_id"):
+            driver.fill(f"#{name}", params[name])
+        driver.submit("#save")
+
+    for labels, shown in (((), False), (("outpatient",), True)):
+        repair = _Repair(None)
+        compiler = _compiler(
+            tmp_path / str(shown),
+            script,
+            key,
+            on_drift_repair=repair,
+            repair_labels=labels,
+        )
+        assert compiler.run(GotoDriver(FakeApp()), _params(1)).compiled
+        drifted = FakeApp()
+        drifted.fields = (drifted.fields - {"#email"}) | {"#email_address"}
+        compiler.run(OutpatientDriver(drifted), _params(2))
+        twin = repair.seen[0][0]
+        assert ("outpatient" in twin.lower()) is shown
