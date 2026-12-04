@@ -15,13 +15,25 @@ export type SettleOutcome =
     | 'COMMIT_REFUSED'
     /** A save ran but the record never showed within the budget. The item stays held as uncertain. */
     | 'COMPLETED_UNVERIFIED'
-    /** The claim was lost before the save; nothing was sent. */
+    /** The claim was lost, or its row couldn't be read, before the save; nothing was sent. */
     | 'WAIT'
+    /**
+     * The claim was already marked uncertain: an earlier save on it may have
+     * landed. Nothing was sent; a person must check the record and `resolve` it.
+     */
+    | 'NEEDS_RECONCILE'
 
 export interface SettleResult {
     outcome: SettleOutcome
     reason: string
+    /** Times the save callback was called: 0 or 1. */
     submits: number
+    /**
+     * True once the save callback was called and it may have sent the save:
+     * false when it was never called or threw `SaveNotSent`. Independent of
+     * how settling ended, so a lease error after the click can't hide it.
+     */
+    dispatched: boolean
     submitStatus: SubmitStatus | null
     readBacks: ReadBack[]
     delaysMs: number[]
@@ -69,17 +81,30 @@ export const SETTLE_NOTES = {
 
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 
+// Claims with a settleOnce running in this process. Taken synchronously, before
+// the first await, so two calls on one claim can't both read it as clear.
+const inFlight = new Set<string>()
+
 /**
  * Send one save and decide what happened, as Python's
  * `BoundedSettleAndReconcile` does with `check_before_submit=False`.
  *
+ * The save is sent only from a clear claim. The claim's row is read first;
+ * when it is already marked uncertain (an earlier save on it may have
+ * landed), missing or unreadable, nothing is sent and the outcome is
+ * `NEEDS_RECONCILE` or `WAIT`. A second call on a claim whose `settleOnce` is
+ * still running in this process returns `WAIT` without reading anything. The
+ * `WorkLease` interface has no compare-and-set, so this guard holds within
+ * one process; a claim object copied to another process is not covered.
+ *
  * Before the click the claim is renewed and marked uncertain, so a worker that
  * stalled past its TTL can't save an item someone else now holds, and a save
  * that outlasts the TTL can't be taken over and sent again. The click is never
- * repeated. A `SaveNotSent` releases the item only when the claim wasn't
- * already marked uncertain before this call. Afterwards `readBack` runs up to `maxPolls` times with growing
- * waits; `PRESENT` commits the lease. Anything else leaves the lease held as
- * uncertain until a person checks the record.
+ * repeated. A `SaveNotSent` releases the item. Afterwards `readBack` runs up to
+ * `maxPolls` times with growing waits; `PRESENT` commits the lease. Anything
+ * else leaves the lease held as uncertain until a person checks the record.
+ * Once the click was sent, a lease error never throws: it ends as
+ * `COMPLETED_UNVERIFIED`, or `COMMITTED` when the row shows this claim's commit.
  */
 export async function settleOnce(args: {
     submit: () => Promise<unknown>
@@ -88,34 +113,72 @@ export async function settleOnce(args: {
     claim: LeaseClaim
     options?: SettleOptions
 }): Promise<SettleResult> {
-    const { submit, readBack, lease, claim } = args
+    const { claim } = args
     const o = args.options ?? {}
+    if ((o.maxPolls ?? 4) < 1) throw new RangeError('maxPolls must be at least 1')
+    if ((o.backoff ?? 2) < 1) throw new RangeError('backoff must be at least 1')
+    const id = JSON.stringify([claim.app, claim.itemKey, claim.holder, claim.fence])
+    if (inFlight.has(id)) {
+        return {
+            outcome: 'WAIT',
+            reason: 'a save on this claim is already being settled; nothing was sent',
+            submits: 0,
+            dispatched: false,
+            submitStatus: null,
+            readBacks: [],
+            delaysMs: [],
+            leaseCommitted: false,
+        }
+    }
+    inFlight.add(id)
+    try {
+        return await settle(args, o)
+    } finally {
+        inFlight.delete(id)
+    }
+}
+
+async function settle(
+    args: { submit: () => Promise<unknown>; readBack: () => Promise<ReadBack>; lease: WorkLease; claim: LeaseClaim },
+    o: SettleOptions,
+): Promise<SettleResult> {
+    const { submit, readBack, lease, claim } = args
     const maxPolls = o.maxPolls ?? 4
     const backoff = o.backoff ?? 2
-    if (maxPolls < 1) throw new RangeError('maxPolls must be at least 1')
-    if (backoff < 1) throw new RangeError('backoff must be at least 1')
     const sleep = o.sleep ?? defaultSleep
     const now = o.now ?? Date.now
     const budget = o.budgetMs ?? 15_000
     const notSent = o.notSentCodes ?? []
     const result = (fields: Partial<SettleResult> & Pick<SettleResult, 'outcome' | 'reason'>): SettleResult => ({
         submits: 0,
+        dispatched: false,
         submitStatus: null,
         readBacks: [],
         delaysMs: [],
         leaseCommitted: false,
         ...fields,
     })
+    // After the click, a lease call that throws must not hide that the save went out.
+    const quietly = async <T>(call: () => Promise<T>, fallback: T): Promise<T> => {
+        try {
+            return await call()
+        } catch {
+            return fallback
+        }
+    }
 
-    // A claim already marked uncertain holds an earlier write that may have
-    // landed. This save's SaveNotSent says nothing about that one, so it must
-    // not free the item. An unreadable status counts as uncertain.
-    let earlierUncertain: boolean
+    let row: Awaited<ReturnType<WorkLease['status']>>
     try {
-        const row = await lease.status(claim.app, claim.itemKey)
-        earlierUncertain = row === null || row.uncertain
-    } catch {
-        earlierUncertain = true
+        row = await lease.status(claim.app, claim.itemKey)
+    } catch (err) {
+        return result({ outcome: 'WAIT', reason: `the claim's row could not be read (${errorName(err)}); nothing was sent` })
+    }
+    if (row === null) return result({ outcome: 'WAIT', reason: 'the claim has no row; nothing was sent' })
+    if (row.uncertain) {
+        return result({
+            outcome: 'NEEDS_RECONCILE',
+            reason: 'the claim is already marked uncertain by an earlier save that may have landed; nothing was sent',
+        })
     }
     if (!((await lease.heartbeat(claim)) && (await lease.markUncertain(claim, SETTLE_NOTES.inFlight)))) {
         return result({ outcome: 'WAIT', reason: 'the claim was lost before the save' })
@@ -130,19 +193,11 @@ export async function settleOnce(args: {
     } catch (err) {
         const code = (err as NodeJS.ErrnoException)?.code
         status = err instanceof SaveNotSent || (typeof code === 'string' && notSent.includes(code)) ? 'NOT_SENT' : 'UNKNOWN'
-        detail = `${(err as Error)?.name ?? 'Error'}: ${(err as Error)?.message ?? String(err)}`
+        detail = errorName(err)
     }
 
     if (status === 'NOT_SENT') {
-        if (earlierUncertain) {
-            return result({
-                outcome: 'COMPLETED_UNVERIFIED',
-                reason: `the save was not sent (${detail}), but the item was already marked uncertain by an earlier write; it stays held`,
-                submits: 1,
-                submitStatus: status,
-            })
-        }
-        if (await lease.release(claim, { note: SETTLE_NOTES.notSent, evenIfUncertain: true })) {
+        if (await quietly(() => lease.release(claim, { note: SETTLE_NOTES.notSent, evenIfUncertain: true }), false)) {
             return result({ outcome: 'RETRY_SAFE', reason: `the save was not sent (${detail})`, submits: 1, submitStatus: status })
         }
         // Not released: the item stays held as uncertain, so a retry isn't safe yet.
@@ -154,7 +209,8 @@ export async function settleOnce(args: {
         })
     }
 
-    await lease.markUncertain(claim, SETTLE_NOTES.settling)
+    const sent = { submits: 1, dispatched: true, submitStatus: status }
+    await quietly(() => lease.markUncertain(claim, SETTLE_NOTES.settling), false)
     const reads: ReadBack[] = []
     const waited: number[] = []
     const started = now()
@@ -165,7 +221,7 @@ export async function settleOnce(args: {
         if (now() - started + wait > budget) break
         if (wait > 0) await sleep(wait)
         waited.push(wait)
-        await lease.heartbeat(claim)
+        await quietly(() => lease.heartbeat(claim), false)
         let seen: ReadBack
         try {
             seen = await readBack()
@@ -174,14 +230,34 @@ export async function settleOnce(args: {
         }
         reads.push(seen)
         if (seen === 'PRESENT') {
-            const committed = await lease.commit(claim, SETTLE_NOTES.verified)
+            let committed: boolean
+            let lost = ''
+            try {
+                committed = await lease.commit(claim, SETTLE_NOTES.verified)
+            } catch (err) {
+                // The commit may have landed before its answer was lost: read the row.
+                const after = await quietly(() => lease.status(claim.app, claim.itemKey), null)
+                committed =
+                    after !== null &&
+                    after.state === 'COMMITTED' &&
+                    after.holder === claim.holder &&
+                    after.fence === claim.fence
+                if (!committed) lost = errorName(err)
+            }
+            const base = `record seen on read ${reads.length} after a ${status} save`
+            if (lost) {
+                return result({
+                    ...sent,
+                    outcome: 'COMPLETED_UNVERIFIED',
+                    reason: `${base}, but the lease commit failed (${lost}) and the row doesn't show it; the item stays held`,
+                    readBacks: reads,
+                    delaysMs: waited,
+                })
+            }
             return result({
+                ...sent,
                 outcome: committed ? 'COMMITTED' : 'COMMIT_REFUSED',
-                reason: committed
-                    ? `record seen on read ${reads.length} after a ${status} save`
-                    : `record seen on read ${reads.length} after a ${status} save, but the lease refused the commit`,
-                submits: 1,
-                submitStatus: status,
+                reason: committed ? base : `${base}, but the lease refused the commit`,
                 readBacks: reads,
                 delaysMs: waited,
                 leaseCommitted: committed,
@@ -192,13 +268,10 @@ export async function settleOnce(args: {
     const sum = waited.reduce((a, b) => a + b, 0)
     const how = status === 'ACKED' ? status : `${status} (${detail})`
     const reason = `${how} save; record not seen in ${reads.length} reads over ${(sum / 1000).toFixed(1)}s`
-    await lease.markUncertain(claim, SETTLE_NOTES.unverified)
-    return result({
-        outcome: 'COMPLETED_UNVERIFIED',
-        reason,
-        submits: 1,
-        submitStatus: status,
-        readBacks: reads,
-        delaysMs: waited,
-    })
+    await quietly(() => lease.markUncertain(claim, SETTLE_NOTES.unverified), false)
+    return result({ ...sent, outcome: 'COMPLETED_UNVERIFIED', reason, readBacks: reads, delaysMs: waited })
+}
+
+function errorName(err: unknown): string {
+    return `${(err as Error)?.name ?? 'Error'}: ${(err as Error)?.message ?? String(err)}`
 }

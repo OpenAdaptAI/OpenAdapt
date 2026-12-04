@@ -21,25 +21,42 @@ export interface PrepareCard {
     redacted_preview: true
 }
 
+/** Names and an origin from your code, the only descriptive text the card may carry besides labels. */
+export interface PrepareCardConfig {
+    /** Labels for selectors (`{'#email': 'Email'}`). Fields without one go as `field_<n>`. */
+    labels?: Record<string, string>
+    /**
+     * Parameter names that may be sent as they are (`['email', 'name']`).
+     * Every other parameter goes as `$param_<n>`: a runtime parameter name can
+     * itself be a record code.
+     */
+    paramNames?: readonly string[]
+    /** The portal's origin (`https://crm.example.com`). Default `app`: the first page's URL can name a record. */
+    portalOrigin?: string
+}
+
 /**
  * The sign-off card for `card` with no typed value in it, in the shape
  * Python's `openadapt.auto_compile.zero_phi_prepare_card` builds.
  *
- * Nothing on the card is copied from the page or the agent's trace. A
- * selector can name a record (`tr[data-row="r-77"]`) in a way no value
- * check can see, so each field is sent as a generated slot (`field_1`,
- * `field_2`, ...), or as the label `labels` gives for its selector. `labels`
- * comes from the caller's code; a label that contains a value the run holds,
- * or shares a word with one, is still replaced by its slot. Each field is
- * bound to the parameter it came from (`$name`), or to `(not sent)` when its
- * value matches no single parameter. A parameter name that contains or
- * shares a word with a value (the agent typed `contact_id` somewhere) is sent
- * as `$param_<n>` instead. The summary names only the workflow and the field
- * count, and the origin only the host of the first page, each checked the
- * same way. The card id is random. A reviewer sees how many fields will be
- * saved and from which parameters; the values stay on this computer.
+ * Nothing on the card is copied from the page, the agent's trace or the
+ * run's parameters. A selector can name a record (`tr[data-row="r-77"]`) in
+ * a way no value check can see, so each field is sent as a generated slot
+ * (`field_1`, `field_2`, ...), or as the label `config.labels` gives for its
+ * selector. Each field is bound to the parameter it came from as a generated
+ * slot (`$param_<n>`, n counting the sorted parameter names), or as `$name`
+ * when `config.paramNames` lists the name, or to `(not sent)` when its value
+ * matches no single parameter. The origin is `config.portalOrigin` reduced to
+ * scheme and host, else `app`. Labels, names and the origin come from the
+ * caller's code; one that contains a value the run holds, or shares a word
+ * with one, is still replaced by its slot. The summary names only the
+ * workflow and the field count, checked the same way. The card id is random.
+ * A reviewer sees how many fields will be saved and from which parameters;
+ * the values stay on this computer.
  */
-export function zeroPhiPrepareCard(card: StagedCard, cardId?: string, labels: Record<string, string> = {}): PrepareCard {
+export function zeroPhiPrepareCard(card: StagedCard, cardId?: string, config: PrepareCardConfig = {}): PrepareCard {
+    const labels = config.labels ?? {}
+    const trustedNames = new Set(config.paramNames ?? [])
     const raw = [
         ...Object.values(card.params).map(String),
         ...Object.values(card.fields),
@@ -61,7 +78,8 @@ export function zeroPhiPrepareCard(card: StagedCard, cardId?: string, labels: Re
         const only = sources[0]
         let binding = NOT_SENT
         if (sources.length === 1 && only !== undefined && normalizeText(value)) {
-            binding = VAR_NAME.test(only) && !leaks(only) ? `$${only}` : `$param_${paramNames.indexOf(only) + 1}`
+            const named = trustedNames.has(only) && VAR_NAME.test(only) && !leaks(only)
+            binding = named ? `$${only}` : `$param_${paramNames.indexOf(only) + 1}`
         }
         bindings[String(index)] = binding
         const slot = `field_${index + 1}`
@@ -70,10 +88,9 @@ export function zeroPhiPrepareCard(card: StagedCard, cardId?: string, labels: Re
         selectors[String(index)] = slot
     })
     let origin = ''
-    const firstGoto = card.steps.find((s) => s.op === 'goto')
-    if (firstGoto) {
+    if (config.portalOrigin) {
         try {
-            const url = new URL(firstGoto.target)
+            const url = new URL(config.portalOrigin)
             if (url.protocol && url.host) origin = `${url.protocol}//${url.host}`
         } catch {
             // Not an absolute URL.
@@ -107,6 +124,10 @@ export interface CloudPrepareGateOptions {
     now?: () => number
     /** Labels for selectors, written in your code (`{'#email': 'Email'}`). Fields without one go as `field_<n>`. */
     labels?: Record<string, string>
+    /** Parameter names, written in your code, that may be sent as they are. Others go as `$param_<n>`. */
+    paramNames?: readonly string[]
+    /** The portal's origin, written in your code. Default `app`. */
+    portalOrigin?: string
 }
 
 /** The callable `cloudPrepareGate` returns, with the last card id and status for logs. */
@@ -161,7 +182,11 @@ export function cloudPrepareGate(baseUrl: string, options: CloudPrepareGateOptio
             return false
         }
         const left = () => Math.min(requestTimeoutMs, Math.max(1, deadline - now()))
-        const payload = zeroPhiPrepareCard(card, undefined, options.labels)
+        const payload = zeroPhiPrepareCard(card, undefined, {
+            labels: options.labels,
+            paramNames: options.paramNames,
+            portalOrigin: options.portalOrigin,
+        })
         const cardId = payload.card_id
         gate.lastCardId = cardId
         let sent: unknown

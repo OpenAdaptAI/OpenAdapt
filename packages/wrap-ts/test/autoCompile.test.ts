@@ -19,7 +19,7 @@ import {
     type StagedCard,
     type StepAgent,
 } from '../src/index.js'
-import { FakeFormApp, formAgent, tempDir } from './helpers.js'
+import { FORM_TARGETS, FakeFormApp, formAgent, tempDir } from './helpers.js'
 
 const ROWAN = { name: 'Rowan Vale', email: 'rowan@example.com', contact_id: 'C-1001' }
 const SASHA = { name: 'Sasha Kerr', email: 'sasha@example.com', contact_id: 'C-1002' }
@@ -36,6 +36,7 @@ function options(cacheDir: string, extra: Partial<AutoCompileOptions> = {}): Aut
         leaseWaitMs: 2000,
         leasePollMs: 10,
         reusableUrls: ['http://app.test/contacts/new'],
+        reusableTargets: FORM_TARGETS,
         ...extra,
     }
 }
@@ -556,7 +557,7 @@ test('maskHtmlForRepair keeps structure and form words, hides every value, and u
     const html =
         '<!-- Rowan --><style>.x{content:"Rowan"}</style><form class="patient Rowan"><label>Name<input id="name" value="Rowan Vale"></label>' +
         "<p data-x='Sasha Kerr'>Sasha Kerr, C-1002</p><button type=submit>Save</button><button>Save Note</button></form>"
-    const masked = maskHtmlForRepair(html, ['Rowan Vale', 'save note'])
+    const masked = maskHtmlForRepair(html, ['Rowan Vale', 'save note'], { staticLabels: ['Name', 'Save'] })
     assertNoRawValues(masked.html)
     assert.match(masked.html, /^<form class="SYM_[0-9A-F]{8} SYM_[0-9A-F]{8}"><label>Name<input id="name" value="SYM_/)
     assert.match(masked.html, /<button type=submit>SYM_[0-9A-F]{8}<\/button>/, 'a form word inside a value is hidden too')
@@ -568,11 +569,17 @@ test('maskHtmlForRepair keeps structure and form words, hides every value, and u
     assert.notEqual(maskHtmlForRepair(html).html.match(/SYM_\w+/)?.[0], maskHtmlForRepair(html).html.match(/SYM_\w+/)?.[0], 'a fresh key per mask')
 })
 
+/** The form's labels, and the moved email field declared as a control that is the same for every record. */
+const REPAIRABLE = {
+    repairLabels: ['Name', 'Email', 'Contact ID', 'Save'],
+    reusableTargets: [...FORM_TARGETS, '#email-address'],
+}
+
 /** A structural repair agent: finds the input under the label that names the failed field, from the masked page only. */
 function labelRepair(seen: DriftRepairRequest[]) {
     return (req: DriftRepairRequest): string | null => {
         seen.push(req)
-        const label = { name: 'Name', email: 'Email', contact_id: 'SYM_[0-9A-F]{8} ID' }[req.param as string]
+        const label = { name: 'Name', email: 'Email', contact_id: 'Contact ID' }[req.param as string]
         const id = new RegExp(`<label>${label}<input id="([^"]+)"`).exec(req.maskedHtml)?.[1]
         return id ? `#${id}` : null
     }
@@ -582,7 +589,7 @@ test('onDriftRepair sees a masked page, and its selector is saved only after a V
     const dir = tempDir(t)
     const app = new FakeFormApp()
     const seen: DriftRepairRequest[] = []
-    const compiler = autoCompile(formAgent(), options(dir, { onDriftRepair: labelRepair(seen) }))
+    const compiler = autoCompile(formAgent(), options(dir, { onDriftRepair: labelRepair(seen), ...REPAIRABLE }))
     const run1 = await compiler.run(app.driver(), ROWAN)
     assert.equal(run1.outcome, 'VERIFIED', run1.reason)
     const before = await compiler.loadProgram()
@@ -618,7 +625,7 @@ test('onDriftRepair sees a masked page, and its selector is saved only after a V
 test('a repaired selector that does not lead to a checked save is never saved', async (t) => {
     const dir = tempDir(t)
     const app = new FakeFormApp()
-    const compiler = autoCompile(formAgent(), options(dir, { onDriftRepair: labelRepair([]) }))
+    const compiler = autoCompile(formAgent(), options(dir, { onDriftRepair: labelRepair([]), ...REPAIRABLE }))
     assert.equal((await compiler.run(app.driver(), ROWAN)).outcome, 'VERIFIED')
     const before = await compiler.loadProgram()
 

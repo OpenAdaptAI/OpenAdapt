@@ -51,6 +51,9 @@ const compiler = autoCompile(agent, {
     signingKey: privateKeyPem,
     // The page every record starts from. A goto anywhere else is not compiled.
     reusableUrls: ['https://crm.example.com/contacts/new'],
+    // The controls on it that are the same for every record. A fill or Save
+    // on any other selector (one row of a list, say) is not compiled.
+    reusableTargets: ['#name', '#email', '#contact-id', '#save'],
 })
 const browser = await chromium.launch()
 const page = await browser.newPage()
@@ -132,17 +135,27 @@ parameter's value (a formatted or combined value, or one the agent made up:
 pass it as a parameter), when a parameter with a value was never typed into
 a field, when a `goto` opens a URL that is not in `reusableUrls` (an edit
 page such as `/contacts/abcdef/edit` names one record however its slug
-looks), or when a URL or selector holds a parameter value. An empty fill
-binds no parameter.
+looks), when a filled field or the Save control is not in `reusableTargets`
+(on a page that lists every record, `#row-alpha .email` names one row
+though nothing in it matches a parameter), when one field is filled twice,
+or when a URL or selector holds a parameter value. An empty fill binds no
+parameter.
 
 **Run 2..N.** The program is replayed with the new parameters, then saved and
 checked the same way. The agent is never called. A parameter that has a value
 but that no step types (say Run 1 left an optional email blank) stops the run
 before anything is done, so the value can't be dropped without a word. The
 cached program is held to the compile rules again before anything is done:
-a `goto` outside `reusableUrls` or a click outside `safeClickTargets` stops
-the run, so a program cached before an option changed, or written elsewhere,
-can't open Run 1's record or click an undeclared control.
+a `goto` outside `reusableUrls`, a field or Save control outside
+`reusableTargets`, a field filled twice or a click outside `safeClickTargets`
+stops the run, so a program cached before an option changed, or written
+elsewhere, can't open or write Run 1's record or click an undeclared control.
+
+When the program can't be written to the cache (a read-only directory, a
+full disk) after a save was checked, the run still returns `VERIFIED` with a
+`confirmed` receipt and the code `verified_cache_failed`
+(`verified_repair_cache_failed` for a repaired replay, whose old program
+stays cached).
 
 Parameters must be strings, finite numbers or booleans: `run` throws a
 `TypeError` for NaN, Infinity or an object before anything is claimed or
@@ -168,8 +181,12 @@ confirmed also stops, and leaves the record held as uncertain: no retry or
 other worker saves it again until a person checks the record and calls
 `lease.resolve(app, itemKey, committed)`. An error from the save click never frees the record by itself: only a
 `SaveNotSent` thrown by the driver (it knows nothing was sent) releases it
-for a retry, and only when no earlier write had already marked the record
-uncertain.
+for a retry. `settleOnce` sends a save only from a clear claim: on a claim
+an earlier write already marked uncertain it sends nothing and returns
+`NEEDS_RECONCILE`, and a second call on a claim whose settle is still
+running in the same process returns `WAIT`. (The lease interface has no
+compare-and-set, so that last guard covers one process; a claim object is
+not meant to be shared across processes.)
 
 ### The reopened record
 
@@ -235,11 +252,15 @@ fails, for example because a field's id changed. The request carries the page
 from `driver.html()` (`page.content()` under `wrapPlaywrightPage`) after
 `maskHtmlForRepair`: each tag is parsed and written again from its parts;
 standard HTML tag and attribute names stay and any other name is masked.
-Common form words ("Email", "Save", "name") stay readable only where a page
-names its controls: text directly in a label, button, legend, heading or
-table header, and the selector attributes (`id`, `name`, `class`, `for`,
-`type`, `role`, `aria-label`, `placeholder`); every other word there becomes
-a placeholder like `SYM_1A2B3C4D`. Every other attribute value (`value`,
+Common form words ("email", "save", "name") stay readable only in the
+selector attributes the app's code writes (`id`, `name`, `class`, `for`,
+`type`, `role`); every other word there becomes a placeholder like
+`SYM_1A2B3C4D`. Text a page shows can be another record's data even where it
+names a control (a row header that holds a visit type), so the text of a
+label, button, legend, heading or table header, and `aria-label` and
+`placeholder`, stays readable only when it is exactly one of `repairLabels`
+(label texts from your code, such as `['Email', 'Save']`) and holds no word
+of the run's values; otherwise it is one placeholder. Every other attribute value (`value`,
 `title`, `data-*`, ...) and every text run elsewhere (a list item, a table
 cell, another record's row) is replaced whole by one placeholder, symbols
 and form words included. The run's parameter values and typed values are
@@ -250,8 +271,10 @@ way, and the parameter is named, never its value. So a repair agent, local or
 hosted, gets the page's structure and no field values.
 
 Return a selector (placeholders are turned back into the real words) or
-`null`. It is tried once. A selector that is the save control or a field
-another step fills is refused. The repaired selector is written to the
+`null`. It is tried once. A selector that is the save control, a field
+another step fills, one an earlier repair in the run already chose, or one
+not in `reusableTargets` is refused, and the run stops before the save. Two
+steps that would write one selector stop the run before the save too. The repaired selector is written to the
 program only when the run ends `VERIFIED`; otherwise the program on disk is
 unchanged. Clicks are never repaired, since a new click target could be the
 save control. `result.repaired` lists what was replaced.
@@ -265,8 +288,12 @@ writes:
 | --- | --- |
 | `confirmed` | `VERIFIED` |
 | `refuted` | The save click went through and the screen shows the values missing or error text |
-| `uncertain` | A save was sent and its result is unknown, for example the Save button moved and the click failed |
-| `blocked` | Nothing was sent |
+| `uncertain` | A save was sent and its result is unknown, for example the Save button moved and the click failed, or the lease failed after the click |
+| `blocked` | Nothing was sent, including a click that threw `SaveNotSent` |
+
+`receipt.dispatched` is true when the save click was made and may have sent
+the save, whatever happened to the lease afterwards; `identity.submits`
+counts click attempts.
 
 The digest covers a canonical JSON payload; the signature is Ed25519 over a
 domain string plus that payload. `verifyReceipt(receipt, trustedKeys)` checks
@@ -337,12 +364,17 @@ stops; it is never read as a free record.
 the staged save to a sign-off queue and waits for a person:
 
 1. `POST <baseUrl>/api/prepare` with `{type: 'enqueue', card}`, where `card`
-   is `zeroPhiPrepareCard(staged)`. Nothing on it is copied from the page:
-   each field goes as a generated slot (`field_1`, ...) or the label you
-   give for its selector in `labels`, and is bound to its parameter name
-   (`$name`), or `$param_<n>` when that name holds or shares a word with a
-   value the run typed. The summary is the workflow id and the field count.
-   No typed value or selector leaves the computer.
+   is `zeroPhiPrepareCard(staged)`. Nothing on it is copied from the page,
+   the trace or the run's parameters: each field goes as a generated slot
+   (`field_1`, ...) or the label you give for its selector in `labels`, and
+   is bound to a generated parameter slot (`$param_<n>`), or to `$name` when
+   `paramNames` lists the name. A runtime parameter name can itself be a
+   record code, so only names from your code go as they are. The origin is
+   `portalOrigin` (scheme and host) when you give it, else `app`; the first
+   page's URL can name a record. A label, name or origin that holds or
+   shares a word with a value the run typed goes as its slot anyway. The
+   summary is the workflow id and the field count. No typed value or
+   selector leaves the computer.
 2. `GET <baseUrl>/api/prepare?card_id=<id>` every `pollMs` until the status
    is no longer `pending`.
 

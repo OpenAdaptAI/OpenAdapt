@@ -28,13 +28,14 @@ export {
     type StepAgent,
 } from './autoCompile.js'
 export { canonicalItemKey, canonicalJson, casefold, normalizeText, sha256Hex } from './canonical.js'
-export { maskHtmlForRepair, type DriftRepairRequest, type MaskedPage } from './driftRepair.js'
+export { maskHtmlForRepair, type DriftRepairRequest, type MaskOptions, type MaskedPage } from './driftRepair.js'
 export {
     cloudPrepareGate,
     zeroPhiPrepareCard,
     type CloudPrepareGate,
     type CloudPrepareGateOptions,
     type PrepareCard,
+    type PrepareCardConfig,
 } from './cloudPrepareGate.js'
 export {
     FileWorkLease,

@@ -129,6 +129,9 @@ export class FakeFormApp {
 }
 
 /** Fills the form from params and saves it: what an LLM agent would do on Run 1. */
+/** The new-contact form's fields and Save button: the same controls for every record. */
+export const FORM_TARGETS: readonly string[] = ['#name', '#email', '#contact-id', '#save']
+
 export function formAgent(base = 'http://app.test') {
     const agent = async (
         d: { goto(u: string): Promise<unknown>; fill(t: string, v: string): Promise<unknown>; submit(t: string): Promise<void> },

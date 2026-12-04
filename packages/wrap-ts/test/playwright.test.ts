@@ -42,6 +42,7 @@ test('headless Chromium: Run 1 compiles, Run 2 replays with 0 agent calls, a mov
         settle: { initialDelayMs: 100, maxPolls: 3, budgetMs: 5000 },
         leaseWaitMs: 200,
         reusableUrls: [`${app.url}/contacts/new`],
+        reusableTargets: ['#name', '#email', '#contact-id', '#save'],
     })
     // Open the saved contact in a new tab and read its fields, as a person would.
     const reopenText = async (params: Record<string, string | number | boolean>) => {

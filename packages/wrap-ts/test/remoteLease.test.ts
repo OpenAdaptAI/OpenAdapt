@@ -12,7 +12,7 @@ import {
     leaseItemDigest,
     recordFromWire,
 } from '../src/index.js'
-import { CONTRACT, FakeFormApp, close, formAgent, leaseServer, listen, tempDir } from './helpers.js'
+import { CONTRACT, FORM_TARGETS, FakeFormApp, close, formAgent, leaseServer, listen, tempDir } from './helpers.js'
 
 const ROWAN = { name: 'Rowan Vale', email: 'rowan@example.com', contact_id: 'C-1001' }
 const SASHA = { name: 'Sasha Kerr', email: 'sasha@example.com', contact_id: 'C-1002' }
@@ -219,6 +219,7 @@ test('OPENADAPT_LEASE_URL makes autoCompile share a remote lease: Run 1, Run 2, 
         signingKey: keys.privateKeyPem,
         settle: FAST,
         reusableUrls: ['http://app.test/contacts/new'],
+        reusableTargets: FORM_TARGETS,
     })
 
     const run1 = await compiler.run(app.driver(), ROWAN)

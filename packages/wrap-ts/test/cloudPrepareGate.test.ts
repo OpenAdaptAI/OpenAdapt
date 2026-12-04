@@ -46,7 +46,13 @@ test('approved after two pending polls; the card carries no typed value', async 
     ])
     const url = await listen(q.server)
     t.after(() => close(q.server))
-    const gate = cloudPrepareGate(url, { apiKey: 'sk-1', pollMs: 1, ...fastClock() })
+    const gate = cloudPrepareGate(url, {
+        apiKey: 'sk-1',
+        pollMs: 1,
+        paramNames: ['name', 'email', 'contact_id'],
+        portalOrigin: 'http://app.test/contacts/new',
+        ...fastClock(),
+    })
     const app = new FakeFormApp()
     const run = await autoCompile(formAgent(), {
         workflowId: 'new-contact',
@@ -137,6 +143,7 @@ test('zeroPhiPrepareCard sends generated slots for selectors and drops a workflo
             steps: [{ op: 'goto', target: 'https://crm.example.com/c/C-1001/edit', value: null, param: null, check: false }],
         },
         'ac_fixed',
+        { paramNames: ['name', 'contact_id'], portalOrigin: 'https://crm.example.com' },
     )
     assert.equal(card.card_id, 'ac_fixed')
     assert.deepEqual(card.staged_bindings, { 0: '$name', 1: '(not sent)', 2: '(not sent)' })

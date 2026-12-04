@@ -55,11 +55,14 @@ import { settleOnce, type ReadBack, type SettleOptions, type SettleResult } from
  * Only a trace that replays to the next record is compiled: every typed
  * value must come from exactly one parameter, every parameter with a value
  * must be typed somewhere, every `goto` must open one of `reusableUrls` (a
- * page that is the same for every record, such as the new-record form), and
- * no URL or selector may hold a parameter value. On replay, the same rules
- * are checked again against the cached program before anything is done: a
- * parameter with a value that no step types, a `goto` outside
- * `reusableUrls` or a click outside `safeClickTargets` stops the run.
+ * page that is the same for every record, such as the new-record form),
+ * every filled field and the Save control must be one of `reusableTargets`
+ * (a control that is the same for every record, not one row of a list),
+ * no field may be filled twice, and no URL or selector may hold a parameter
+ * value. On replay, the same rules are checked again against the cached
+ * program before anything is done: a parameter with a value that no step
+ * types, a `goto` outside `reusableUrls`, a field or Save control outside
+ * `reusableTargets` or a click outside `safeClickTargets` stops the run.
  *
  * `VERIFIED` needs the reopened record as fields keyed by the selectors the
  * run filled: each value, an emptied field included, must equal its own
@@ -279,6 +282,15 @@ export interface AutoCompileOptions {
      */
     reusableUrls?: readonly string[]
     /**
+     * Selectors that name the same control for every record: the new-record
+     * form's fields and its Save button. A selector can name one row of a
+     * shared page (`#row-rowan input.email`) with nothing in it that matches a
+     * parameter, so every filled field and the Save control must be listed
+     * here, or the trace is not compiled, a cached program stops before
+     * anything is done, and a repair that proposes another selector is refused.
+     */
+    reusableTargets?: readonly string[]
+    /**
      * Default true: `VERIFIED` needs the reopened record, so a driver without
      * `reopenText` stops before anything is typed. With false, the check reads
      * only the post-save screen and the receipt says `same_screen`.
@@ -290,8 +302,16 @@ export interface AutoCompileOptions {
      * placeholders from the masked page, or null. The new selector is tried
      * once; it is written to the program only when the run ends `VERIFIED`.
      * Clicks are never repaired: a new click target could be the save control.
+     * The new selector must be one of `reusableTargets`.
      */
     onDriftRepair?: (request: DriftRepairRequest) => MaybePromise<string | null | undefined>
+    /**
+     * Label texts written in your code (`'Email'`, `'Save'`) that `onDriftRepair`
+     * may see as they are. Every other heading, table header, button, label,
+     * `aria-label` and `placeholder` text reaches it as one placeholder,
+     * since such text can be another record's data.
+     */
+    repairLabels?: readonly string[]
     /** Ed25519 private key (PEM or KeyObject) that signs every receipt. Without it receipts carry a digest only. */
     signingKey?: SigningKey
     errorMarkers?: readonly string[]
@@ -680,6 +700,10 @@ export class AutoCompiler {
         return this.options.safeClickTargets?.includes(target) ?? false
     }
 
+    private isReusableTarget(target: string): boolean {
+        return this.options.reusableTargets?.includes(target) ?? false
+    }
+
     private isReusableUrl(url: string): boolean {
         return this.options.reusableUrls?.includes(url) ?? false
     }
@@ -732,6 +756,44 @@ export class AutoCompiler {
 
     private settleOptions(): SettleOptions {
         return { initialDelayMs: 500, maxPolls: 4, budgetMs: 15_000, ...this.options.settle }
+    }
+
+    /**
+     * `settleOnce`, never throwing. A lease call that throws before the click
+     * means nothing was sent; one that throws after it (settleOnce catches
+     * those, but a custom lease may not) still leaves `dispatched: true`, so
+     * the receipt can't say a sent save was blocked.
+     */
+    private async settle(
+        click: () => Promise<unknown>,
+        readBack: () => Promise<ReadBack>,
+        lease: WorkLease,
+        claim: LeaseClaim,
+    ): Promise<SettleResult> {
+        let dispatched = false
+        try {
+            return await settleOnce({
+                submit: async () => {
+                    dispatched = true
+                    return click()
+                },
+                readBack,
+                lease,
+                claim,
+                options: this.settleOptions(),
+            })
+        } catch (err) {
+            return {
+                outcome: dispatched ? 'COMPLETED_UNVERIFIED' : 'WAIT',
+                reason: `the lease failed ${dispatched ? 'after' : 'before'} the save (${errorText(err)})`,
+                submits: dispatched ? 1 : 0,
+                dispatched,
+                submitStatus: dispatched ? 'UNKNOWN' : null,
+                readBacks: [],
+                delaysMs: [],
+                leaseCommitted: false,
+            }
+        }
     }
 
     // -- Run 1 ----------------------------------------------------------------
@@ -865,13 +927,12 @@ export class AutoCompiler {
             )
             commitTarget = target
             const screenCheck = check
-            settled = await settleOnce({
-                submit: async () => driver.click(target),
-                readBack: () => screenCheck.read(async () => driver.screenText()),
+            settled = await this.settle(
+                async () => driver.click(target),
+                () => screenCheck.read(async () => driver.screenText()),
                 lease,
                 claim,
-                options: this.settleOptions(),
-            })
+            )
         }
 
         const recorder: RecordingDriver = {
@@ -969,17 +1030,31 @@ export class AutoCompiler {
             })
         }
         const compiled = this.compile(steps, commitTarget, params, fields, screen)
-        const path = typeof compiled === 'string' ? null : await this.saveProgram(compiled)
+        const verified = { itemKey, params, agentCalls: calls.n, settle: done, checkedHow: screen.checkedHow }
+        if (typeof compiled === 'string') {
+            return this.result('VERIFIED', 'cold', {
+                ...verified,
+                reason: `saved and checked (${screen.reason}); not compiled: ${compiled}`,
+                code: 'verified_not_compiled',
+            })
+        }
+        let path: string
+        try {
+            path = await this.saveProgram(compiled)
+        } catch (err) {
+            // The record is saved and the lease committed: the receipt must say so, cache or no cache.
+            return this.result('VERIFIED', 'cold', {
+                ...verified,
+                reason: `saved and checked (${screen.reason}); compiled, but the program could not be cached: ${errorText(err)}`,
+                code: 'verified_cache_failed',
+            })
+        }
         return this.result('VERIFIED', 'cold', {
-            itemKey,
-            reason: `saved and checked (${screen.reason}); ` + (typeof compiled === 'string' ? `not compiled: ${compiled}` : 'compiled'),
-            code: typeof compiled === 'string' ? 'verified_not_compiled' : 'verified_compiled',
-            params,
-            agentCalls: calls.n,
-            settle: done,
-            checkedHow: screen.checkedHow,
-            compiled: typeof compiled !== 'string',
-            program: typeof compiled === 'string' ? null : compiled,
+            ...verified,
+            reason: `saved and checked (${screen.reason}); compiled`,
+            code: 'verified_compiled',
+            compiled: true,
+            program: compiled,
             programPath: path,
         })
     }
@@ -1085,7 +1160,20 @@ export class AutoCompiler {
      * option changed, or written elsewhere, is held to the same rules.
      */
     private unsafeStep(steps: readonly ProgramStep[], commitTarget: string): string | null {
+        if (!this.isReusableTarget(commitTarget)) {
+            return `the Save control ${JSON.stringify(commitTarget)} is not in reusableTargets, so a replay could save another record's row`
+        }
+        const filled = new Set<string>()
         for (const step of steps) {
+            if (step.op === 'fill') {
+                if (!this.isReusableTarget(step.target)) {
+                    return `the field ${JSON.stringify(step.target)} is not in reusableTargets, so a replay could write into another record's row`
+                }
+                if (filled.has(step.target)) {
+                    return `the field ${JSON.stringify(step.target)} is filled twice, so one value would overwrite the other`
+                }
+                filled.add(step.target)
+            }
             if (step.op === 'click' && step.target === commitTarget) return `the steps click the save control ${commitTarget} before the save`
             if (step.op === 'click' && !this.isSafeClick(step.target)) {
                 return `the steps click ${JSON.stringify(step.target)}, which is not in safeClickTargets, so it might save outside the gate`
@@ -1153,7 +1241,8 @@ export class AutoCompiler {
                     try {
                         await doStep(step, target)
                     } catch (err) {
-                        const fixedTarget = await this.repairTarget(driver, params, program, index, step, err)
+                        const taken = new Set(repaired.map((r) => r.to))
+                        const fixedTarget = await this.repairTarget(driver, params, program, index, step, err, taken)
                         if (fixedTarget === null) throw err
                         await doStep(step, fixedTarget)
                         repaired.push({ stepIndex: index, from: step.target, to: fixedTarget })
@@ -1166,8 +1255,19 @@ export class AutoCompiler {
                 }
                 if (step.op === 'fill') {
                     // Every filled field, an emptied one included, is checked in the reopened record, keyed
-                    // by the selector filled. A repair never picks a selector another step writes, so two
-                    // fields' checks can't merge into one.
+                    // by the selector filled. Two steps that wrote one selector would leave one value and
+                    // one check for two fields, so that stops before the save.
+                    if (Object.hasOwn(expected, target)) {
+                        await lease.release(claim, { note: LEASE_NOTES.driftStopped })
+                        return this.result('STOPPED', 'warm', {
+                            itemKey,
+                            reason: `step ${index} wrote ${target}, which an earlier step already wrote; nothing was saved`,
+                            code: 'conflicting_targets',
+                            params,
+                            program,
+                            repaired,
+                        })
+                    }
                     expected[target] = step.param ? String(params[step.param]) : (step.value ?? '')
                 }
             }
@@ -1180,30 +1280,38 @@ export class AutoCompiler {
             program.error_markers,
             useReopen && reopen ? async () => reopen.call(driver, { ...params }) : null,
         )
-        const settled = await settleOnce({
-            submit: async () => driver.click(program.commit_target),
-            readBack: () => check.read(async () => driver.screenText()),
+        const settled = await this.settle(
+            async () => driver.click(program.commit_target),
+            () => check.read(async () => driver.screenText()),
             lease,
             claim,
-            options: this.settleOptions(),
-        })
+        )
         if (!this.confirmed(settled, check)) {
             // A repaired selector that didn't lead to a checked save is never kept.
             return this.unconfirmed(settled, check, 'warm', itemKey, params, 0, lease, claim, program, repaired)
         }
         let saved = program
         let note = ''
+        let code = 'verified_replayed'
         if (repaired.length) {
             const steps = program.steps.map((s, i) => ({ ...s, target: repaired.find((r) => r.stepIndex === i)?.to ?? s.target }))
             const body = programBody({ ...program, steps })
             saved = { ...body, sha256: sha256Hex(canonicalJson(body)) }
-            await this.saveProgram(saved)
-            note = `; repaired ${repaired.map((r) => `step ${r.stepIndex}`).join(', ')} and saved the program`
+            const which = repaired.map((r) => `step ${r.stepIndex}`).join(', ')
+            try {
+                await this.saveProgram(saved)
+                note = `; repaired ${which} and saved the program`
+                code = 'verified_repaired'
+            } catch (err) {
+                // The record is saved and the lease committed: report that; the old program stays cached.
+                note = `; repaired ${which}, but the program could not be cached: ${errorText(err)}`
+                code = 'verified_repair_cache_failed'
+            }
         }
         return this.result('VERIFIED', 'warm', {
             itemKey,
             reason: `replayed with no agent; ${check.reason}${note}`,
-            code: repaired.length ? 'verified_repaired' : 'verified_replayed',
+            code,
             params,
             settle: settled,
             checkedHow: check.checkedHow,
@@ -1226,6 +1334,7 @@ export class AutoCompiler {
         index: number,
         step: ProgramStep,
         err: unknown,
+        taken: ReadonlySet<string>,
     ): Promise<string | null> {
         const hook = this.options.onDriftRepair
         // Only fills: a repaired click could land on the save control and save outside the lease.
@@ -1234,7 +1343,7 @@ export class AutoCompiler {
             const html = await driver.html()
             if (typeof html !== 'string') return null
             const values = [...Object.values(params).map(String), ...program.steps.map((s) => s.value ?? '')]
-            const masked = maskHtmlForRepair(html, values)
+            const masked = maskHtmlForRepair(html, values, { staticLabels: this.options.repairLabels ?? [] })
             const answer = await hook({
                 workflowId: this.workflowId,
                 app: this.app,
@@ -1247,8 +1356,10 @@ export class AutoCompiler {
             })
             if (typeof answer !== 'string' || !answer.trim()) return null
             const fixed = masked.unmask(answer.trim())
-            // Never the save control, and never a field another step writes: one value would overwrite the other.
-            if (fixed === program.commit_target || program.steps.some((s) => s.target === fixed)) return null
+            // Never the save control, never a field another step or an earlier repair writes (one value
+            // would overwrite the other), and only a control declared the same for every record.
+            if (fixed === program.commit_target || program.steps.some((s) => s.target === fixed) || taken.has(fixed)) return null
+            if (!this.isReusableTarget(fixed)) return null
             return fixed
         } catch {
             return null
@@ -1293,11 +1404,13 @@ export class AutoCompiler {
 
     private result(outcome: AutoRunOutcome, mode: 'cold' | 'warm', f: ResultFields): AutoRunResult {
         const submits = f.settle?.submits ?? 0
+        // Whether the save may have gone out, not how many times the callback ran or how settling ended.
+        const dispatched = f.settle?.dispatched ?? false
         let receiptOutcome: ReceiptOutcome
         let checkedHow: CheckedHow = f.checkedHow ?? 'unchecked'
         if (outcome === 'VERIFIED') receiptOutcome = 'confirmed'
-        else if (submits && f.refuted) receiptOutcome = 'refuted'
-        else if (submits) receiptOutcome = 'uncertain'
+        else if (dispatched && f.refuted) receiptOutcome = 'refuted'
+        else if (dispatched) receiptOutcome = 'uncertain'
         else {
             receiptOutcome = 'blocked'
             checkedHow = 'unchecked'
@@ -1319,7 +1432,7 @@ export class AutoCompiler {
                 action: `auto_compile:${this.workflowId}`,
                 requestKey: sha256Hex(canonicalJson({ app: this.app, item_key: f.itemKey })),
                 argumentsSha256: sha256Hex(canonicalJson(f.params)),
-                dispatched: submits > 0,
+                dispatched,
                 identity: {
                     workflow_id: this.workflowId,
                     app: this.app,
