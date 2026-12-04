@@ -595,9 +595,11 @@ def test_click_landing_on_a_descendant_submit_button_is_refused(browser):
 
 def test_closed_shadow_root_host_is_refused_as_ordinary_click(browser):
     """A closed shadow root with a submit button classifies as submit; opaque
-    closed shadow roots, static custom elements, and elements with no hit point
-    classify as unknown (``None``) and are refused without calling ``on_submit``
-    or sending an ordinary click, while a plain visible ``<div>`` still passes."""
+    closed shadow roots (including a standard ``<div>`` projecting slotted
+    light-DOM text), static custom elements (even holding a hidden submit
+    button), and hidden targets with no hit point classify as unknown
+    (``None``) and are refused without calling ``on_submit`` or sending an
+    ordinary click, while a plain visible ``<div>`` still passes."""
     from openadapt.auto_compile import CommitRejected, _Recorder
 
     context = browser.new_context()
@@ -606,8 +608,12 @@ def test_closed_shadow_root_host_is_refused_as_ordinary_click(browser):
         page.set_content(
             '<form onsubmit="window.sent = (window.sent || 0) + 1; return false">'
             '<div id="closed-div" style="width:160px;height:40px"></div>'
+            '<div id="slotted-closed" style="width:160px;height:40px"><span>Click me</span></div>'
             '<my-save id="closed-ce" style="display:block;width:160px;height:40px"></my-save>'
-            '<my-badge id="static-ce" style="display:block;width:160px;height:40px">Info</my-badge>'
+            '<my-badge id="static-ce" style="display:block;width:160px;height:40px">Info'
+            '<button type="submit" style="display:none">HiddenInCustom</button></my-badge>'
+            '<button id="hidden-submit" type="submit" style="display:none">HiddenSubmit</button>'
+            '<div id="hidden-wrap" style="display:none"><button type="submit">WrapSubmit</button></div>'
             '<div id="hidden-div" style="display:none">Hidden</div>'
             '<div id="plain-div" style="width:160px;height:40px">'
             '<button type="button">Close</button></div>'
@@ -619,24 +625,43 @@ def test_closed_shadow_root_host_is_refused_as_ordinary_click(browser):
             "r1.appendChild(f1);"
             "const r2 = document.getElementById('closed-ce').attachShadow({mode: 'closed'});"
             'r2.innerHTML = \'<button type="button" style="width:160px;height:40px">Action</button>\';'
+            "const r3 = document.getElementById('slotted-closed').attachShadow({mode: 'closed'});"
+            'r3.innerHTML = \'<button type="button" style="width:160px;height:40px"><slot></slot></button>\';'
             "</script>"
         )
         driver = PlaywrightDriver(page, timeout_ms=1500)
         assert driver.is_submit_control("#closed-div") is True
-        assert driver.is_submit_control("#closed-ce") is None
-        assert driver.is_submit_control("#static-ce") is None
-        assert driver.is_submit_control("#hidden-div") is None
+        for target in (
+            "#slotted-closed",
+            "#closed-ce",
+            "#static-ce",
+            "#hidden-submit",
+            "#hidden-wrap",
+            "#hidden-div",
+        ):
+            assert driver.is_submit_control(target) is None, target
         assert driver.is_submit_control("#plain-div") is False
 
         with pytest.raises(RuntimeError, match="submits its form"):
             driver.click_unless_submit("#closed-div")
-        for target in ("#closed-ce", "#static-ce", "#hidden-div"):
+        for target in (
+            "#slotted-closed",
+            "#closed-ce",
+            "#static-ce",
+            "#hidden-submit",
+            "#hidden-wrap",
+            "#hidden-div",
+        ):
             with pytest.raises(RuntimeError, match="could not be read"):
                 driver.click_unless_submit(target)
             submitted: list[str] = []
-            recorder = _Recorder(driver, submitted.append)
+            recorder = _Recorder(driver, submitted.append, safe_clicks=(target,))
             with pytest.raises(CommitRejected, match="could not be read"):
                 recorder.click(target)
+            assert submitted == [], target
+            unlisted = _Recorder(driver, submitted.append)
+            with pytest.raises(CommitRejected, match="could not be read"):
+                unlisted.click(target)
             assert submitted == [], target
 
         driver.click_unless_submit("#plain-div")

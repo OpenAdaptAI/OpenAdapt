@@ -304,18 +304,60 @@ _SUBMIT_CONTROL_JS = """el => {
     if (hit && hit.tagName.toLowerCase() === 'label') return submits(hit.control);
     return false;
   };
-  if (activatesSubmit(el)) return 'submit';
+  const r0 = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+  if (!r0 || r0.width <= 0 || r0.height <= 0) return 'unknown';
+  let rect = r0;
+  let cx = rect.left + rect.width / 2;
+  let cy = rect.top + rect.height / 2;
+  if (
+    cx < 0 || cy < 0 ||
+    cx > window.innerWidth || cy > window.innerHeight
+  ) {
+    if (el.scrollIntoView) {
+      el.scrollIntoView({ block: 'center', inline: 'center' });
+      rect = el.getBoundingClientRect();
+      if (!rect || rect.width <= 0 || rect.height <= 0) return 'unknown';
+      cx = rect.left + rect.width / 2;
+      cy = rect.top + rect.height / 2;
+    }
+  }
+  if (cx < 0 || cy < 0 || cx > window.innerWidth || cy > window.innerHeight) {
+    return 'unknown';
+  }
+  const root = el.getRootNode ? el.getRootNode() : document;
+  let target = (root && root.elementFromPoint)
+    ? root.elementFromPoint(cx, cy)
+    : document.elementFromPoint(cx, cy);
+  if (!target) return 'unknown';
   let opaque = false;
+  while (target && target.shadowRoot && target.shadowRoot.elementFromPoint) {
+    const inner = target.shadowRoot.elementFromPoint(cx, cy);
+    if (!inner || inner === target) break;
+    target = inner;
+  }
+  let up = target;
+  let hitsEl = false;
+  const seenUp = new Set();
+  while (up && !seenUp.has(up)) {
+    seenUp.add(up);
+    if (up === el) hitsEl = true;
+    if (activatesSubmit(up)) return 'submit';
+    if (up.tagName && up.tagName.includes('-') && !up.shadowRoot) opaque = true;
+    const parent = up.parentElement;
+    if (parent) {
+      up = parent;
+    } else {
+      const upRoot = up.getRootNode ? up.getRootNode() : null;
+      up = upRoot && upRoot.host ? upRoot.host : null;
+    }
+  }
+  if (!hitsEl) opaque = true;
   const seen = new Set();
   const stack = [el];
   while (stack.length) {
     const cur = stack.pop();
     if (!cur || seen.has(cur)) continue;
     seen.add(cur);
-    if (cur !== el) {
-      if (submits(cur)) return 'submit';
-      if (cur.tagName && cur.tagName.toLowerCase() === 'label' && submits(cur.control)) return 'submit';
-    }
     if (cur.tagName && cur.tagName.includes('-') && !cur.shadowRoot) opaque = true;
     if (cur.shadowRoot) {
       for (const ch of cur.shadowRoot.children) stack.push(ch);
@@ -323,33 +365,6 @@ _SUBMIT_CONTROL_JS = """el => {
     if (cur.children) {
       for (const ch of cur.children) stack.push(ch);
     }
-  }
-  const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
-  if (rect && rect.width > 0 && rect.height > 0) {
-    let cx = rect.left + rect.width / 2;
-    let cy = rect.top + rect.height / 2;
-    if (
-      cx < 0 || cy < 0 ||
-      cx > window.innerWidth || cy > window.innerHeight
-    ) {
-      if (el.scrollIntoView) {
-        el.scrollIntoView({ block: 'center', inline: 'center' });
-        const r2 = el.getBoundingClientRect();
-        cx = r2.left + r2.width / 2;
-        cy = r2.top + r2.height / 2;
-      }
-    }
-    const root = el.getRootNode ? el.getRootNode() : document;
-    let target = (root && root.elementFromPoint)
-      ? root.elementFromPoint(cx, cy)
-      : document.elementFromPoint(cx, cy);
-    while (target && target.shadowRoot && target.shadowRoot.elementFromPoint) {
-      const inner = target.shadowRoot.elementFromPoint(cx, cy);
-      if (!inner || inner === target) break;
-      target = inner;
-    }
-    if (activatesSubmit(target)) return 'submit';
-    if (target && target.tagName && target.tagName.includes('-') && !target.shadowRoot) opaque = true;
   }
   return opaque ? 'unknown' : 'safe';
 }"""
@@ -379,14 +394,9 @@ _CDP_SUBMIT_OR_CLOSED_JS = """function() {
   const submits = node => {
     if (!node || !node.tagName) return false;
     const tag = node.tagName.toLowerCase();
-    if (tag === 'input') {
-      const t = (node.getAttribute('type') || 'text').toLowerCase();
-      return t === 'submit' || t === 'image';
-    }
-    if (tag === 'button') {
-      const t = (node.getAttribute('type') || 'submit').toLowerCase();
-      return t === 'submit' && Boolean(node.form || node.closest('form'));
-    }
+    const type = String(node.type || '').toLowerCase();
+    if (tag === 'input') return type === 'submit' || type === 'image';
+    if (tag === 'button') return type === 'submit' && Boolean(node.form);
     return false;
   };
   let sawClosed = false;
@@ -404,6 +414,25 @@ _CDP_SUBMIT_OR_CLOSED_JS = """function() {
     }
   }
   return sawClosed ? 'unknown' : 'safe';
+}"""
+
+
+_CDP_ANCESTORS_JS = """function() {
+  const out = [];
+  const seen = new Set();
+  let c = this && this.nodeType === 1 ? this : (this ? this.parentElement : null);
+  while (c && !seen.has(c)) {
+    seen.add(c);
+    out.push(c);
+    const parent = c.parentElement;
+    if (parent) {
+      c = parent;
+    } else {
+      const root = c.getRootNode ? c.getRootNode() : null;
+      c = root && root.host ? root.host : null;
+    }
+  }
+  return out;
 }"""
 
 
@@ -718,6 +747,32 @@ class PlaywrightDriver:
             )
             if _node_has_closed_shadow(desc.get("node") or {}):
                 return "unknown"
+            anc = cdp.send(
+                "Runtime.callFunctionOn",
+                {
+                    "objectId": obj_id,
+                    "functionDeclaration": _CDP_ANCESTORS_JS,
+                    "returnByValue": False,
+                },
+            )
+            anc_id = (anc.get("result") or {}).get("objectId")
+            if not anc_id:
+                return "unknown"
+            props = cdp.send(
+                "Runtime.getProperties",
+                {"objectId": anc_id, "ownProperties": True},
+            )
+            for prop in props.get("result") or ():
+                if not str(prop.get("name", "")).isdigit():
+                    continue
+                item_oid = (prop.get("value") or {}).get("objectId")
+                if not item_oid:
+                    continue
+                anc_desc = cdp.send(
+                    "DOM.describeNode", {"objectId": item_oid, "depth": 0}
+                )
+                if _node_has_closed_shadow(anc_desc.get("node") or {}):
+                    return "unknown"
             return "unknown" if js_role == "unknown" else "safe"
         except Exception:
             return "unknown"
