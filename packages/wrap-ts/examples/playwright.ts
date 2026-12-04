@@ -48,9 +48,9 @@ const compiler = autoCompile(agent, { workflowId: 'new-contact', app: 'demo-crm'
 
 try {
     const people = [
-        { name: 'Ada Lovelace', email: 'ada@example.com', contact_id: 'C-1001' },
-        { name: 'Grace Hopper', email: 'grace@example.com', contact_id: 'C-1002' },
-        { name: 'Grace Hopper', email: 'grace@example.com', contact_id: 'C-1002' },
+        { name: 'Rowan Vale', email: 'rowan@example.com', contact_id: 'C-1001' },
+        { name: 'Sasha Kerr', email: 'sasha@example.com', contact_id: 'C-1002' },
+        { name: 'Sasha Kerr', email: 'sasha@example.com', contact_id: 'C-1002' },
     ]
     for (const params of people) {
         const page = await browser.newPage()

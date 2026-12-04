@@ -74,6 +74,22 @@ export function generateSigningKey(): KeyPairPem {
     }
 }
 
+/**
+ * Load and check an Ed25519 private key for signing. Throws when it is not
+ * one, so a caller can find a bad key before anything is saved.
+ */
+export function loadSigningKey(key: SigningKey): KeyObject {
+    let priv: KeyObject
+    try {
+        priv = typeof key === 'string' ? createPrivateKey(key) : key
+    } catch (err) {
+        throw new TypeError(`signingKey can't be read: ${(err as Error).message.split('\n')[0]}`)
+    }
+    if (!priv || typeof priv !== 'object' || priv.type !== 'private') throw new TypeError('signingKey must be a private key')
+    rawPublicKey(priv)
+    return priv
+}
+
 /** The raw 32-byte Ed25519 public key. */
 export function rawPublicKey(key: KeyObject): Buffer {
     const pub = key.type === 'private' ? createPublicKey(key) : key
@@ -155,8 +171,7 @@ export function buildReceipt(fields: ReceiptFields, signingKey?: SigningKey): Re
         key_fingerprint: null,
     }
     if (signingKey === undefined) return receipt
-    const priv = typeof signingKey === 'string' ? createPrivateKey(signingKey) : signingKey
-    if (priv.type !== 'private') throw new TypeError('signingKey must be a private key')
+    const priv = loadSigningKey(signingKey)
     const raw = rawPublicKey(priv)
     const fingerprint = sha256Hex(raw)
     receipt.signature = sign(null, Buffer.from(SIGNING_DOMAIN + canonical, 'utf8'), priv).toString('base64')

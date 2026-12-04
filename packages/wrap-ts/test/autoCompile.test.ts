@@ -21,8 +21,8 @@ import {
 } from '../src/index.js'
 import { FakeFormApp, formAgent, tempDir } from './helpers.js'
 
-const ADA = { name: 'Ada Lovelace', email: 'ada@example.com', contact_id: 'C-1001' }
-const GRACE = { name: 'Grace Hopper', email: 'grace@example.com', contact_id: 'C-1002' }
+const ROWAN = { name: 'Rowan Vale', email: 'rowan@example.com', contact_id: 'C-1001' }
+const SASHA = { name: 'Sasha Kerr', email: 'sasha@example.com', contact_id: 'C-1002' }
 const KEYS = generateSigningKey()
 const FAST = { initialDelayMs: 0, maxPolls: 2, budgetMs: 1000 }
 
@@ -45,7 +45,7 @@ test('Run 1 compiles the agent run; Run 2 replays it with 0 agent calls', async 
     const agent = formAgent()
     const compiler = autoCompile(agent, options(dir))
 
-    const run1 = await compiler.run(app.driver(), ADA)
+    const run1 = await compiler.run(app.driver(), ROWAN)
     assert.equal(run1.outcome, 'VERIFIED', run1.reason)
     assert.equal(run1.mode, 'cold')
     assert.equal(run1.compiled, true)
@@ -73,9 +73,9 @@ test('Run 1 compiles the agent run; Run 2 replays it with 0 agent calls', async 
     assert.ok(!program.error_markers.includes('required'))
     assert.ok(program.error_markers.includes('error'))
     // No typed value is stored in the program.
-    assert.ok(!readFileSync(run1.programPath as string, 'utf8').includes('Ada'))
+    assert.ok(!readFileSync(run1.programPath as string, 'utf8').includes('Rowan'))
 
-    const run2 = await compiler.run(app.driver(), GRACE)
+    const run2 = await compiler.run(app.driver(), SASHA)
     assert.equal(run2.outcome, 'VERIFIED', run2.reason)
     assert.equal(run2.mode, 'warm')
     assert.equal(run2.agentCalls, 0)
@@ -86,8 +86,8 @@ test('Run 1 compiles the agent run; Run 2 replays it with 0 agent calls', async 
     assert.equal(run2.receipt.contract_receipt_sha256, program.sha256)
     assert.ok(verifyReceipt(run2.receipt, KEYS.publicKeyPem))
     assert.deepEqual(app.saves, [
-        { name: 'Ada Lovelace', email: 'ada@example.com', id: 'C-1001' },
-        { name: 'Grace Hopper', email: 'grace@example.com', id: 'C-1002' },
+        { name: 'Rowan Vale', email: 'rowan@example.com', id: 'C-1001' },
+        { name: 'Sasha Kerr', email: 'sasha@example.com', id: 'C-1002' },
     ])
 })
 
@@ -111,10 +111,10 @@ test('a step agent counts one call per action, and Run 2 makes none', async (t) 
         },
     }
     const compiler = autoCompile(agent, options(dir))
-    const run1 = await compiler.run(app.driver(), ADA)
+    const run1 = await compiler.run(app.driver(), ROWAN)
     assert.equal(run1.outcome, 'VERIFIED', run1.reason)
     assert.equal(run1.agentCalls, 6)
-    const run2 = await compiler.run(app.driver(), GRACE)
+    const run2 = await compiler.run(app.driver(), SASHA)
     assert.equal(run2.outcome, 'VERIFIED', run2.reason)
     assert.equal(run2.agentCalls, 0)
     assert.equal(acts, 6)
@@ -124,9 +124,9 @@ test('the same record a second time is skipped without touching the form', async
     const dir = tempDir(t)
     const app = new FakeFormApp()
     const compiler = autoCompile(formAgent(), options(dir))
-    assert.equal((await compiler.run(app.driver(), ADA)).outcome, 'VERIFIED')
+    assert.equal((await compiler.run(app.driver(), ROWAN)).outcome, 'VERIFIED')
     const driver = app.driver()
-    const again = await compiler.run(driver, { ...ADA, name: 'ada  LOVELACE' })
+    const again = await compiler.run(driver, { ...ROWAN, name: 'rowan  VALE' })
     assert.equal(again.outcome, 'DUPLICATE_SKIPPED', again.reason)
     assert.equal(again.submits, 0)
     assert.deepEqual(driver.attempts, [])
@@ -141,14 +141,14 @@ test('concurrent workers save one record exactly once, warm and cold', async (t)
 
     // Cold: no program yet, five workers race Run 1 for the same contact.
     const coldAgents = Array.from({ length: 5 }, () => formAgent())
-    const cold = await Promise.all(coldAgents.map((a) => autoCompile(a, options(dir)).run(app.driver(), ADA)))
+    const cold = await Promise.all(coldAgents.map((a) => autoCompile(a, options(dir)).run(app.driver(), ROWAN)))
     assert.deepEqual(cold.map((r) => r.outcome).sort(), ['DUPLICATE_SKIPPED', 'DUPLICATE_SKIPPED', 'DUPLICATE_SKIPPED', 'DUPLICATE_SKIPPED', 'VERIFIED'])
     assert.equal(app.savesFor('C-1001'), 1)
     assert.equal(coldAgents.reduce((n, a) => n + a.calls, 0), 1, 'only the winner called its agent')
 
     // Warm: eight workers replay the program for one new contact at once.
     const warm = await Promise.all(
-        Array.from({ length: 8 }, () => autoCompile(formAgent(), options(dir)).run(app.driver(), GRACE)),
+        Array.from({ length: 8 }, () => autoCompile(formAgent(), options(dir)).run(app.driver(), SASHA)),
     )
     const verified = warm.filter((r) => r.outcome === 'VERIFIED')
     assert.equal(verified.length, 1, warm.map((r) => `${r.outcome}: ${r.reason}`).join('\n'))
@@ -162,10 +162,10 @@ test('UI drift on a field stops before the save; nothing is sent', async (t) => 
     const dir = tempDir(t)
     const app = new FakeFormApp()
     const compiler = autoCompile(formAgent(), options(dir))
-    assert.equal((await compiler.run(app.driver(), ADA)).outcome, 'VERIFIED')
+    assert.equal((await compiler.run(app.driver(), ROWAN)).outcome, 'VERIFIED')
 
     app.selectors.email = '#email-address'
-    const run = await compiler.run(app.driver(), GRACE)
+    const run = await compiler.run(app.driver(), SASHA)
     assert.equal(run.outcome, 'STOPPED')
     assert.match(run.reason, /step 2 \(fill #email\) failed: TimeoutError/)
     assert.equal(run.submits, 0)
@@ -180,10 +180,10 @@ test('UI drift on the save button stops as UNCERTAIN and holds the record', asyn
     const dir = tempDir(t)
     const app = new FakeFormApp()
     const compiler = autoCompile(formAgent(), options(dir, { leaseWaitMs: 50 }))
-    assert.equal((await compiler.run(app.driver(), ADA)).outcome, 'VERIFIED')
+    assert.equal((await compiler.run(app.driver(), ROWAN)).outcome, 'VERIFIED')
 
     app.selectors.save = '#save-contact'
-    const run = await compiler.run(app.driver(), GRACE)
+    const run = await compiler.run(app.driver(), SASHA)
     assert.equal(run.outcome, 'STOPPED', run.reason)
     assert.equal(run.receipt.outcome, 'uncertain')
     assert.equal(run.receipt.checked_how, 'unchecked')
@@ -200,14 +200,14 @@ test('UI drift on the save button stops as UNCERTAIN and holds the record', asyn
     // A retry stops without clicking Save again, even with the app fixed.
     app.selectors.save = '#save'
     const attemptsBefore = app.saveAttempts
-    const retry = await compiler.run(app.driver(), GRACE)
+    const retry = await compiler.run(app.driver(), SASHA)
     assert.equal(retry.outcome, 'STOPPED')
     assert.match(retry.reason, /HELD_UNCERTAIN/)
     assert.equal(app.saveAttempts, attemptsBefore)
 
     // A person checks the record, finds it absent, and releases it.
     assert.equal(await lease.resolve('crm', 'c-1002', false, 'checked: not saved'), true)
-    const after = await compiler.run(app.driver(), GRACE)
+    const after = await compiler.run(app.driver(), SASHA)
     assert.equal(after.outcome, 'VERIFIED', after.reason)
     assert.equal(app.savesFor('C-1002'), 1)
 })
@@ -216,9 +216,9 @@ test('a save whose screen does not show the values is REFUTED', async (t) => {
     const dir = tempDir(t)
     const app = new FakeFormApp()
     const compiler = autoCompile(formAgent(), options(dir))
-    assert.equal((await compiler.run(app.driver(), ADA)).outcome, 'VERIFIED')
+    assert.equal((await compiler.run(app.driver(), ROWAN)).outcome, 'VERIFIED')
     app.savedPage = () => 'Contact saved.'
-    const run = await compiler.run(app.driver(), GRACE)
+    const run = await compiler.run(app.driver(), SASHA)
     assert.equal(run.outcome, 'STOPPED')
     assert.equal(run.receipt.outcome, 'refuted')
     assert.equal(run.receipt.checked_how, 'reopened')
@@ -229,7 +229,7 @@ test('error text after the save stops the run', async (t) => {
     const dir = tempDir(t)
     const app = new FakeFormApp()
     app.savedPage = (r) => `Could not save ${r.name} ${r.email} ${r.id}: try again`
-    const run = await autoCompile(formAgent(), options(dir)).run(app.driver(), ADA)
+    const run = await autoCompile(formAgent(), options(dir)).run(app.driver(), ROWAN)
     assert.equal(run.outcome, 'STOPPED')
     assert.equal(run.compiled, false)
     assert.match(run.reason, /error text could not, try again/)
@@ -248,7 +248,7 @@ test('onBeforeCommit sees the staged card and can refuse the save', async (t) =>
             },
         }),
     )
-    const run = await compiler.run(app.driver(), ADA)
+    const run = await compiler.run(app.driver(), ROWAN)
     assert.equal(run.outcome, 'STOPPED')
     assert.match(run.reason, /refused/)
     assert.equal(run.submits, 0)
@@ -257,7 +257,7 @@ test('onBeforeCommit sees the staged card and can refuse the save', async (t) =>
     assert.equal(app.saveAttempts, 0)
     assert.equal(await compiler.loadProgram(), null)
     assert.equal(cards.length, 1)
-    assert.deepEqual(cards[0]?.fields, { '#name': 'Ada Lovelace', '#email': 'ada@example.com', '#contact-id': 'C-1001' })
+    assert.deepEqual(cards[0]?.fields, { '#name': 'Rowan Vale', '#email': 'rowan@example.com', '#contact-id': 'C-1001' })
     assert.equal(cards[0]?.commitTarget, '#save')
     assert.equal(cards[0]?.itemKey, 'c-1001')
     const lease = new FileWorkLease(join(dir, 'lease'))
@@ -265,11 +265,11 @@ test('onBeforeCommit sees the staged card and can refuse the save', async (t) =>
 
     // A hook that answers anything but true, or throws, also refuses.
     for (const hook of [async () => 'yes' as unknown as boolean, () => { throw new Error('queue down') }]) {
-        const r = await autoCompile(formAgent(), options(dir, { onBeforeCommit: hook })).run(app.driver(), ADA)
+        const r = await autoCompile(formAgent(), options(dir, { onBeforeCommit: hook })).run(app.driver(), ROWAN)
         assert.equal(r.outcome, 'STOPPED')
         assert.equal(app.saveAttempts, 0)
     }
-    const ok = await autoCompile(formAgent(), options(dir, { onBeforeCommit: async () => true })).run(app.driver(), ADA)
+    const ok = await autoCompile(formAgent(), options(dir, { onBeforeCommit: async () => true })).run(app.driver(), ROWAN)
     assert.equal(ok.outcome, 'VERIFIED', ok.reason)
 })
 
@@ -277,11 +277,11 @@ test('a changed program file stops the run', async (t) => {
     const dir = tempDir(t)
     const app = new FakeFormApp()
     const compiler = autoCompile(formAgent(), options(dir))
-    const run1 = await compiler.run(app.driver(), ADA)
+    const run1 = await compiler.run(app.driver(), ROWAN)
     const raw = JSON.parse(readFileSync(run1.programPath as string, 'utf8'))
     raw.commit_target = '#delete'
     writeFileSync(run1.programPath as string, JSON.stringify(raw))
-    const run2 = await compiler.run(app.driver(), GRACE)
+    const run2 = await compiler.run(app.driver(), SASHA)
     assert.equal(run2.outcome, 'STOPPED')
     assert.match(run2.reason, /changed after it was compiled/)
     assert.equal(app.saves.length, 1)
@@ -291,7 +291,7 @@ test('params that do not match the program stop the run', async (t) => {
     const dir = tempDir(t)
     const app = new FakeFormApp()
     const compiler = autoCompile(formAgent(), options(dir))
-    await compiler.run(app.driver(), ADA)
+    await compiler.run(app.driver(), ROWAN)
     const run = await compiler.run(app.driver(), { name: 'x', contact_id: 'C-9' })
     assert.equal(run.outcome, 'STOPPED')
     assert.match(run.reason, /don't match/)
@@ -306,7 +306,7 @@ test("a program written by Python's auto_compile loads, with the same digest", (
 })
 
 test('item keys fold case, width and spacing', () => {
-    assert.equal(canonicalItemKey('  C-1001 ', null, 'ＡＤＡ  Lovelace'), 'c-1001|ada lovelace')
+    assert.equal(canonicalItemKey('  C-1001 ', null, 'ＲＯＷＡＮ  Vale'), 'c-1001|rowan vale')
 })
 
 test('wrapPlaywrightPage passes a short timeout and reads the body text', async () => {
@@ -347,7 +347,7 @@ test('a plain click on Save, never through submit, keeps the record held as unce
         await d.click('#save')
     }
     const compiler = autoCompile(agent, options(dir, { leaseWaitMs: 50, onBeforeCommit: (c) => (cards.push(c), true) }))
-    const run = await compiler.run(app.driver(), ADA)
+    const run = await compiler.run(app.driver(), ROWAN)
     assert.equal(run.outcome, 'STOPPED', run.reason)
     assert.equal(run.compiled, false)
     assert.equal(run.receipt.outcome, 'uncertain')
@@ -358,7 +358,7 @@ test('a plain click on Save, never through submit, keeps the record held as unce
     assert.equal(row?.uncertain, true)
 
     // A retry does not save the record a second time.
-    const retry = await compiler.run(app.driver(), ADA)
+    const retry = await compiler.run(app.driver(), ROWAN)
     assert.equal(retry.outcome, 'STOPPED')
     assert.match(retry.reason, /HELD_UNCERTAIN/)
     assert.equal(app.savesFor('C-1001'), 1)
@@ -369,14 +369,14 @@ test('a step agent click on Save without commit is not a free save either', asyn
     const app = new FakeFormApp()
     const plan: AgentAction[] = [
         { type: 'goto', url: 'http://app.test/contacts/new' },
-        { type: 'fill', target: '#name', value: ADA.name },
-        { type: 'fill', target: '#email', value: ADA.email },
-        { type: 'fill', target: '#contact-id', value: ADA.contact_id },
+        { type: 'fill', target: '#name', value: ROWAN.name },
+        { type: 'fill', target: '#email', value: ROWAN.email },
+        { type: 'fill', target: '#contact-id', value: ROWAN.contact_id },
         { type: 'click', target: '#save' },
         { type: 'done' },
     ]
     const agent: StepAgent = { act: (o) => plan[o.step] as AgentAction }
-    const run = await autoCompile(agent, options(dir)).run(app.driver(), ADA)
+    const run = await autoCompile(agent, options(dir)).run(app.driver(), ROWAN)
     assert.equal(run.outcome, 'STOPPED', run.reason)
     assert.equal(run.receipt.outcome, 'uncertain')
     assert.equal((await new FileWorkLease(join(dir, 'lease')).status('crm', 'c-1001'))?.uncertain, true)
@@ -394,7 +394,7 @@ test('with commitTargets, a click on Save goes through the gate and is compiled 
         await d.click('#save')
     }
     const compiler = autoCompile(agent, options(dir, { commitTargets: ['#save'], onBeforeCommit: (c) => (cards.push(c), true) }))
-    const run1 = await compiler.run(app.driver(), ADA)
+    const run1 = await compiler.run(app.driver(), ROWAN)
     assert.equal(run1.outcome, 'VERIFIED', run1.reason)
     assert.equal(run1.compiled, true)
     assert.equal(cards.length, 1)
@@ -402,13 +402,13 @@ test('with commitTargets, a click on Save goes through the gate and is compiled 
     const program = parseProgram(JSON.parse(readFileSync(run1.programPath as string, 'utf8')))
     assert.ok(!program.steps.some((s) => s.target === '#save'), 'the save is not also a step')
 
-    const run2 = await compiler.run(app.driver(), GRACE)
+    const run2 = await compiler.run(app.driver(), SASHA)
     assert.equal(run2.outcome, 'VERIFIED', run2.reason)
     assert.equal(app.saveClicks, 2, 'one click per record')
 
     // A refused card means the click is never sent.
     const refuse = autoCompile(agent, options(tempDir(t), { commitTargets: ['#save'], onBeforeCommit: () => false }))
-    const refused = await refuse.run(app.driver(), { ...ADA, contact_id: 'C-9' })
+    const refused = await refuse.run(app.driver(), { ...ROWAN, contact_id: 'C-9' })
     assert.equal(refused.outcome, 'STOPPED')
     assert.equal(refused.receipt.outcome, 'blocked')
     assert.equal(app.savesFor('C-9'), 0)
@@ -426,7 +426,7 @@ test('a click on Save and then submit on it: the submit is refused and the recor
         await d.click('#save')
         await d.submit('#save')
     }
-    const run = await autoCompile(agent, options(dir, { onBeforeCommit: () => (hookCalls++, true) })).run(app.driver(), ADA)
+    const run = await autoCompile(agent, options(dir, { onBeforeCommit: () => (hookCalls++, true) })).run(app.driver(), ROWAN)
     assert.equal(run.outcome, 'STOPPED', run.reason)
     assert.equal(run.compiled, false)
     assert.equal(hookCalls, 0)
@@ -447,7 +447,7 @@ test('after the save, the recording driver refuses more steps and the run is not
         await d.submit('#save')
         await d.click('#save')
     }
-    const run = await autoCompile(agent, options(dir)).run(app.driver(), ADA)
+    const run = await autoCompile(agent, options(dir)).run(app.driver(), ROWAN)
     assert.equal(run.outcome, 'VERIFIED', run.reason)
     assert.equal(run.compiled, false)
     assert.match(run.reason, /not compiled: the agent acted after the save/)
@@ -457,7 +457,7 @@ test('after the save, the recording driver refuses more steps and the run is not
 test('a program that clicks the save control as a step is refused', async (t) => {
     const dir = tempDir(t)
     const app = new FakeFormApp()
-    const run1 = await autoCompile(formAgent(), options(dir)).run(app.driver(), ADA)
+    const run1 = await autoCompile(formAgent(), options(dir)).run(app.driver(), ROWAN)
     const raw = JSON.parse(readFileSync(run1.programPath as string, 'utf8'))
     raw.steps.push({ op: 'click', target: '#save', value: null, param: null, check: false })
     assert.throws(() => parseProgram(raw), /changed after it was compiled/)
@@ -470,9 +470,9 @@ test('the banner shows the typed values but the reopened record dropped one: STO
     const app = new FakeFormApp()
     app.dropField = 'email'
     const compiler = autoCompile(formAgent(), options(dir, { leaseWaitMs: 50 }))
-    const run = await compiler.run(app.driver(), ADA)
+    const run = await compiler.run(app.driver(), ROWAN)
     // The same-screen read alone would have passed.
-    assert.match(app.savedPage({ name: ADA.name, email: ADA.email, id: ADA.contact_id }), /ada@example\.com/)
+    assert.match(app.savedPage({ name: ROWAN.name, email: ROWAN.email, id: ROWAN.contact_id }), /rowan@example\.com/)
     assert.equal(run.outcome, 'STOPPED', run.reason)
     assert.notEqual(run.outcome, 'VERIFIED')
     assert.equal(run.compiled, false)
@@ -486,7 +486,7 @@ test('the banner shows the typed values but the reopened record dropped one: STO
     assert.equal(row?.uncertain, true)
     assert.equal(app.savesFor('C-1001'), 1)
     // A retry does not save it again.
-    assert.match((await compiler.run(app.driver(), ADA)).reason, /HELD_UNCERTAIN/)
+    assert.match((await compiler.run(app.driver(), ROWAN)).reason, /HELD_UNCERTAIN/)
     assert.equal(app.savesFor('C-1001'), 1)
 })
 
@@ -494,16 +494,16 @@ test('with reopenText, a good save is VERIFIED as reopened and Run 2 checks the 
     const dir = tempDir(t)
     const app = new FakeFormApp()
     const compiler = autoCompile(formAgent(), options(dir))
-    const run1 = await compiler.run(app.driver(), ADA)
+    const run1 = await compiler.run(app.driver(), ROWAN)
     assert.equal(run1.outcome, 'VERIFIED', run1.reason)
     assert.equal(run1.receipt.checked_how, 'reopened')
     assert.equal((await compiler.loadProgram())?.check_reopened, true)
-    const noReopen = await compiler.run(app.driver({ reopen: false }), GRACE)
+    const noReopen = await compiler.run(app.driver({ reopen: false }), SASHA)
     assert.equal(noReopen.outcome, 'STOPPED')
     assert.match(noReopen.reason, /can't reopen/)
     assert.equal(app.savesFor('C-1002'), 0)
     app.dropField = 'name'
-    const run2 = await compiler.run(app.driver(), GRACE)
+    const run2 = await compiler.run(app.driver(), SASHA)
     assert.equal(run2.outcome, 'STOPPED', run2.reason)
     assert.equal(run2.receipt.outcome, 'refuted')
 })
@@ -514,7 +514,7 @@ test('by default a driver that cannot reopen stops before anything is typed', as
     const agent = formAgent()
     const compiler = autoCompile(agent, options(dir))
     const driver = app.driver({ reopen: false })
-    const run = await compiler.run(driver, ADA)
+    const run = await compiler.run(driver, ROWAN)
     assert.equal(run.outcome, 'STOPPED', run.reason)
     assert.match(run.reason, /requireReopen: false/)
     assert.equal(agent.calls, 0)
@@ -531,8 +531,8 @@ test('requireReopen: false checks the post-save screen only and the receipt says
     const dir = tempDir(t)
     const app = new FakeFormApp()
     const compiler = autoCompile(formAgent(), options(dir, { requireReopen: false }))
-    const run1 = await compiler.run(app.driver({ reopen: false }), ADA)
-    const run2 = await compiler.run(app.driver({ reopen: false }), GRACE)
+    const run1 = await compiler.run(app.driver({ reopen: false }), ROWAN)
+    const run2 = await compiler.run(app.driver({ reopen: false }), SASHA)
     assert.equal(run1.outcome, 'VERIFIED', run1.reason)
     assert.equal(run2.outcome, 'VERIFIED', run2.reason)
     assert.equal(run2.agentCalls, 0)
@@ -541,7 +541,7 @@ test('requireReopen: false checks the post-save screen only and the receipt says
     assert.ok(verifyReceipt(run2.receipt, KEYS.publicKeyPem))
     assert.equal((await compiler.loadProgram())?.check_reopened, false)
     // A compiler on the default asks for the reopened record even though the program does not.
-    const strict = await autoCompile(formAgent(), options(dir)).run(app.driver({ reopen: false }), { ...GRACE, contact_id: 'C-1003' })
+    const strict = await autoCompile(formAgent(), options(dir)).run(app.driver({ reopen: false }), { ...SASHA, contact_id: 'C-1003' })
     assert.equal(strict.outcome, 'STOPPED')
     assert.match(strict.reason, /can't reopen/)
     assert.equal(app.savesFor('C-1003'), 0)
@@ -549,23 +549,26 @@ test('requireReopen: false checks the post-save screen only and the receipt says
 
 // -- drift repair --------------------------------------------------------------
 
-const RAW_WORDS = [ADA, GRACE].flatMap((p) => Object.values(p)).flatMap((v) => v.split(/[^\p{L}\p{N}]+/u)).filter((w) => w.length >= 3)
+const RAW_WORDS = [ROWAN, SASHA].flatMap((p) => Object.values(p)).flatMap((v) => v.split(/[^\p{L}\p{N}]+/u)).filter((w) => w.length >= 3)
 
 function assertNoRawValues(text: string): void {
-    for (const word of RAW_WORDS) assert.ok(!text.toLowerCase().includes(word.toLowerCase()), `masked text contains ${word}`)
+    // Placeholders are random hex, so one can contain digits like 1002 by chance.
+    const bare = text.replace(/SYM_[0-9A-F]{8}/g, 'SYM').toLowerCase()
+    for (const word of RAW_WORDS) assert.ok(!bare.includes(word.toLowerCase()), `masked text contains ${word}`)
 }
 
 test('maskHtmlForRepair keeps structure and form words, hides every value, and unmasks its own placeholders', () => {
     const html =
-        '<!-- Ada --><style>.x{content:"Ada"}</style><form class="patient Ada"><label>Name<input id="name" value="Ada Lovelace"></label>' +
-        "<p data-x='Grace Hopper'>Grace Hopper, C-1002</p><button type=submit>Save</button><button>Save Note</button></form>"
-    const masked = maskHtmlForRepair(html, ['Ada Lovelace', 'save note'])
+        '<!-- Rowan --><style>.x{content:"Rowan"}</style><form class="patient Rowan"><label>Name<input id="name" value="Rowan Vale"></label>' +
+        "<p data-x='Sasha Kerr'>Sasha Kerr, C-1002</p><button type=submit>Save</button><button>Save Note</button></form>"
+    const masked = maskHtmlForRepair(html, ['Rowan Vale', 'save note'])
     assertNoRawValues(masked.html)
     assert.match(masked.html, /^<form class="SYM_[0-9A-F]{8} SYM_[0-9A-F]{8}"><label>Name<input id="name" value="SYM_/)
     assert.match(masked.html, /<button type=submit>SYM_[0-9A-F]{8}<\/button>/, 'a form word inside a value is hidden too')
     assert.equal(masked.unmask(masked.html), html.replace(/<!--.*?-->|<style>.*?<\/style>/g, ''))
-    const sym = /data-x='(SYM_[0-9A-F]{8}) /.exec(masked.html)?.[1] as string
-    assert.equal(masked.unmask(`p[data-x^="${sym}"]`), 'p[data-x^="Grace"]')
+    // A custom attribute name is masked like text: only standard names stay readable.
+    const sym = /data-SYM_[0-9A-F]{8}='(SYM_[0-9A-F]{8}) /.exec(masked.html)?.[1] as string
+    assert.equal(masked.unmask(`p[data-x^="${sym}"]`), 'p[data-x^="Sasha"]')
     assert.notEqual(maskHtmlForRepair(html).html.match(/SYM_\w+/)?.[0], maskHtmlForRepair(html).html.match(/SYM_\w+/)?.[0], 'a fresh key per mask')
 })
 
@@ -584,12 +587,12 @@ test('onDriftRepair sees a masked page, and its selector is saved only after a V
     const app = new FakeFormApp()
     const seen: DriftRepairRequest[] = []
     const compiler = autoCompile(formAgent(), options(dir, { onDriftRepair: labelRepair(seen) }))
-    const run1 = await compiler.run(app.driver(), ADA)
+    const run1 = await compiler.run(app.driver(), ROWAN)
     assert.equal(run1.outcome, 'VERIFIED', run1.reason)
     const before = await compiler.loadProgram()
 
     app.selectors.email = '#email-address'
-    const run2 = await compiler.run(app.driver(), GRACE)
+    const run2 = await compiler.run(app.driver(), SASHA)
     assert.equal(run2.outcome, 'VERIFIED', run2.reason)
     assert.equal(run2.agentCalls, 0)
     assert.deepEqual(run2.repaired, [{ stepIndex: 2, from: '#email', to: '#email-address' }])
@@ -599,7 +602,7 @@ test('onDriftRepair sees a masked page, and its selector is saved only after a V
     const req = seen[0] as DriftRepairRequest
     assert.equal(req.param, 'email')
     assert.equal(req.op, 'fill')
-    // Ada is in the page's list of saved contacts and Grace's name is typed in the form: neither leaves.
+    // Rowan is in the page's list of saved contacts and Sasha's name is typed in the form: neither leaves.
     assertNoRawValues(JSON.stringify(req))
     assert.ok(!req.maskedHtml.includes('<script'))
     assert.match(req.maskedHtml, /<label>Email<input id="email-SYM_[0-9A-F]{8}"/)
@@ -610,7 +613,7 @@ test('onDriftRepair sees a masked page, and its selector is saved only after a V
     assert.equal(after?.source_trace_sha256, before?.source_trace_sha256)
 
     // Run 3 uses the saved selector and asks for no repair.
-    const run3 = await compiler.run(app.driver(), { name: 'Alan Turing', email: 'alan@example.com', contact_id: 'C-1003' })
+    const run3 = await compiler.run(app.driver(), { name: 'Jordan Pike', email: 'jordan@example.com', contact_id: 'C-1003' })
     assert.equal(run3.outcome, 'VERIFIED', run3.reason)
     assert.deepEqual(run3.repaired, [])
     assert.equal(seen.length, 1)
@@ -620,13 +623,13 @@ test('a repaired selector that does not lead to a checked save is never saved', 
     const dir = tempDir(t)
     const app = new FakeFormApp()
     const compiler = autoCompile(formAgent(), options(dir, { onDriftRepair: labelRepair([]) }))
-    assert.equal((await compiler.run(app.driver(), ADA)).outcome, 'VERIFIED')
+    assert.equal((await compiler.run(app.driver(), ROWAN)).outcome, 'VERIFIED')
     const before = await compiler.loadProgram()
 
     // The repair finds the moved field, but the store drops what goes into it.
     app.selectors.email = '#email-address'
     app.savedPage = (r) => `Contact saved. ${r.name} ID ${r.id}`
-    const run = await compiler.run(app.driver(), GRACE)
+    const run = await compiler.run(app.driver(), SASHA)
     assert.equal(run.outcome, 'STOPPED', run.reason)
     assert.deepEqual(run.repaired, [{ stepIndex: 2, from: '#email', to: '#email-address' }])
     assert.equal((await compiler.loadProgram())?.sha256, before?.sha256)
@@ -638,9 +641,9 @@ test('a repair that points at the save control or at a field another step fills 
         const dir = tempDir(t)
         const app = new FakeFormApp()
         const compiler = autoCompile(formAgent(), options(dir, { onDriftRepair: () => answer }))
-        assert.equal((await compiler.run(app.driver(), ADA)).outcome, 'VERIFIED')
+        assert.equal((await compiler.run(app.driver(), ROWAN)).outcome, 'VERIFIED')
         app.selectors.email = '#email-address'
-        const run = await compiler.run(app.driver(), GRACE)
+        const run = await compiler.run(app.driver(), SASHA)
         assert.equal(run.outcome, 'STOPPED', answer)
         assert.equal(run.submits, 0)
         assert.deepEqual(run.repaired, [])
@@ -652,9 +655,9 @@ test('without onDriftRepair, or when it has no answer, a drifted field stops bef
     const dir = tempDir(t)
     const app = new FakeFormApp()
     const compiler = autoCompile(formAgent(), options(dir, { onDriftRepair: () => null }))
-    assert.equal((await compiler.run(app.driver(), ADA)).outcome, 'VERIFIED')
+    assert.equal((await compiler.run(app.driver(), ROWAN)).outcome, 'VERIFIED')
     app.selectors.email = '#email-address'
-    const run = await compiler.run(app.driver(), GRACE)
+    const run = await compiler.run(app.driver(), SASHA)
     assert.equal(run.outcome, 'STOPPED')
     assert.equal(run.submits, 0)
     assert.equal(app.savesFor('C-1002'), 0)

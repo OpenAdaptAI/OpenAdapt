@@ -3,13 +3,20 @@ import { createHmac, randomBytes } from 'node:crypto'
 /**
  * A masked copy of a page for a repair agent that must never see field values.
  *
- * `maskHtmlForRepair(html, values)` keeps the page's structure (tag names,
- * attribute names, the order and nesting of elements) and replaces every word
- * in text and in attribute values with a placeholder like `SYM_1A2B3C4D`. Common
- * form words ("save", "email", "button") stay readable so a repair agent can
- * find a control by its label. A word that is part of any value in `values` is
- * always replaced, even when it is a common form word. Script and style bodies
- * and comments are dropped.
+ * `maskHtmlForRepair(html, values)` keeps the page's structure and replaces
+ * every word in text and in attribute values with a placeholder like
+ * `SYM_1A2B3C4D`. Common form words ("save", "email", "button") stay readable
+ * so a repair agent can find a control by its label. A word that is part of
+ * any value in `values` is always replaced, even when it is a common form
+ * word. Script and style elements and comments are dropped.
+ *
+ * Each tag is parsed (quotes and all) and written again from its parts.
+ * Standard HTML tag and attribute names are kept; any other name (a custom
+ * element, `data-patient-17`) is masked word by word like text, so an
+ * identifier in a name doesn't leak either. Input the parser doesn't handle
+ * (an unclosed tag, quote, comment or script, a processing instruction)
+ * throws instead of passing anything through, and then no repair is asked
+ * for.
  *
  * Placeholders come from an HMAC with a key made for this one mask, so the same
  * word gets the same placeholder within one page and a different one next
@@ -45,11 +52,48 @@ const UI_VOCAB: ReadonlySet<string> = new Set(
     ).split(' '),
 )
 
+const HTML_TAGS: ReadonlySet<string> = new Set(
+    (
+        'a abbr address area article aside audio b base bdi bdo blockquote body br button canvas caption ' +
+        'center cite code col colgroup data datalist dd del details dfn dialog div dl dt em embed fieldset ' +
+        'figcaption figure font footer form h1 h2 h3 h4 h5 h6 head header hgroup hr html i iframe img input ' +
+        'ins kbd label legend li link main map mark menu meta meter nav noscript object ol optgroup option ' +
+        'output p param picture pre progress q rp rt ruby s samp search section select slot small source ' +
+        'span strong sub summary sup table tbody td template textarea tfoot th thead time title tr track u ' +
+        'ul var video wbr svg path g circle rect line polyline polygon ellipse text tspan use defs symbol'
+    ).split(' '),
+)
+
+const HTML_ATTRS: ReadonlySet<string> = new Set(
+    (
+        'accept action alt autocomplete autofocus charset checked class cols colspan content contenteditable ' +
+        'cx cy d dir disabled draggable enctype fill for form formaction height hidden href http-equiv id ' +
+        'lang list max maxlength method min minlength multiple name novalidate pattern placeholder points r ' +
+        'readonly rel required role rows rowspan selected size span src step stroke style tabindex target ' +
+        'title type value viewbox width x y xmlns'
+    ).split(' '),
+)
+
 const PLACEHOLDER = /SYM_[0-9A-F]{8}/g
 const WORD = /SYM_[0-9A-F]{8}|[\p{L}\p{M}\p{N}_]+/gu
-const DROPPED = /<!--[\s\S]*?-->|<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi
-const TAG = /<[^>]*>/g
-const ATTR_VALUE = /(=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g
+const NAME_START = /[A-Za-z]/
+const TAG_NAME = /[A-Za-z][A-Za-z0-9:_.-]*/y
+const ATTR_NAME = /[^\s"'>/=<`]+/y
+const SPACE = /\s*/y
+const BARE_VALUE = /[^\s>]+/y
+const RAW_TEXT = new Set(['script', 'style'])
+
+class UnsupportedHtml extends Error {
+    constructor(message: string) {
+        super(`can't mask this page: ${message}`)
+        this.name = 'UnsupportedHtml'
+    }
+}
+
+function sticky(re: RegExp, text: string, at: number): string {
+    re.lastIndex = at
+    return re.exec(text)?.[0] ?? ''
+}
 
 export function maskHtmlForRepair(html: string, values: readonly string[] = []): MaskedPage {
     const key = randomBytes(32)
@@ -72,24 +116,112 @@ export function maskHtmlForRepair(html: string, values: readonly string[] = []):
         return sym
     }
     const maskText = (text: string): string => text.replace(WORD, symbol)
-    const maskTag = (tag: string): string => {
-        const name = /^<\/?\s*[A-Za-z][\w:-]*/.exec(tag)?.[0] ?? '<'
-        const rest = tag.slice(name.length).replace(ATTR_VALUE, (_m, eq: string, dq?: string, sq?: string, bare?: string) => {
-            if (dq !== undefined) return `${eq}"${maskText(dq)}"`
-            if (sq !== undefined) return `${eq}'${maskText(sq)}'`
-            return `${eq}${maskText(bare ?? '')}`
-        })
-        return name + rest
+    const tagName = (name: string): string => (HTML_TAGS.has(name.toLowerCase()) ? name : maskText(name))
+    const attrName = (name: string): string => {
+        const low = name.toLowerCase()
+        if (HTML_ATTRS.has(low)) return name
+        const prefix = /^(aria|data)-/i.exec(name)?.[0] ?? ''
+        return prefix + maskText(name.slice(prefix.length))
     }
 
-    const stripped = String(html).replace(DROPPED, '')
+    const src = String(html)
+    const lower = src.toLowerCase()
+    const n = src.length
     let out = ''
-    let last = 0
-    for (const m of stripped.matchAll(TAG)) {
-        out += maskText(stripped.slice(last, m.index)) + maskTag(m[0])
-        last = (m.index ?? 0) + m[0].length
+    let i = 0
+    while (i < n) {
+        const lt = src.indexOf('<', i)
+        if (lt < 0) {
+            out += maskText(src.slice(i))
+            break
+        }
+        out += maskText(src.slice(i, lt))
+        if (src.startsWith('<!--', lt)) {
+            const end = src.indexOf('-->', lt + 4)
+            if (end < 0) throw new UnsupportedHtml('unclosed comment')
+            i = end + 3
+            continue
+        }
+        const next = src[lt + 1] ?? ''
+        if (next === '!') {
+            const doctype = /^<!doctype\s+html\s*>/i.exec(src.slice(lt, lt + 64))
+            if (!doctype) throw new UnsupportedHtml('a <! declaration other than <!doctype html>')
+            out += '<!doctype html>'
+            i = lt + doctype[0].length
+            continue
+        }
+        if (next === '?') throw new UnsupportedHtml('a processing instruction')
+        const closing = next === '/'
+        let j = lt + (closing ? 2 : 1)
+        if (!NAME_START.test(src[j] ?? '')) {
+            // A "<" that starts no tag is text.
+            out += '<'
+            i = lt + 1
+            continue
+        }
+        const name = sticky(TAG_NAME, src, j)
+        j += name.length
+        let tag = `<${closing ? '/' : ''}${tagName(name)}`
+        for (;;) {
+            const ws = sticky(SPACE, src, j)
+            j += ws.length
+            if (j >= n) throw new UnsupportedHtml(`unclosed <${name}> tag`)
+            const c = src[j]
+            if (c === '>') {
+                tag += `${ws}>`
+                j += 1
+                break
+            }
+            if (c === '/' && src[j + 1] === '>') {
+                tag += `${ws}/>`
+                j += 2
+                break
+            }
+            if (c === '/') {
+                j += 1
+                continue
+            }
+            const attr = sticky(ATTR_NAME, src, j)
+            if (!attr) throw new UnsupportedHtml(`unexpected ${JSON.stringify(c)} in <${name}>`)
+            j += attr.length
+            tag += ws + attrName(attr)
+            const before = sticky(SPACE, src, j)
+            if (src[j + before.length] !== '=') continue
+            j += before.length + 1
+            const after = sticky(SPACE, src, j)
+            j += after.length
+            const q = src[j]
+            let value: string
+            let quote = ''
+            if (q === '"' || q === "'") {
+                const close = src.indexOf(q, j + 1)
+                if (close < 0) throw new UnsupportedHtml(`unclosed quote in <${name}>`)
+                value = src.slice(j + 1, close)
+                quote = q
+                j = close + 1
+            } else {
+                value = sticky(BARE_VALUE, src, j)
+                if (!value || /["'<=`]/.test(value)) throw new UnsupportedHtml(`a bad unquoted value in <${name}>`)
+                j += value.length
+            }
+            tag += `${before}=${after}${quote}${maskText(value)}${quote}`
+        }
+        const low = name.toLowerCase()
+        if (!closing && RAW_TEXT.has(low) && !tag.endsWith('/>')) {
+            // Drop the element and its body.
+            const endTag = lower.indexOf(`</${low}`, j)
+            const gt = endTag < 0 ? -1 : src.indexOf('>', endTag)
+            if (gt < 0) throw new UnsupportedHtml(`unclosed <${low}>`)
+            i = gt + 1
+            continue
+        }
+        if (RAW_TEXT.has(low)) {
+            i = j
+            continue
+        }
+        out += tag
+        i = j
     }
-    out += maskText(stripped.slice(last))
 
     return {
         html: out,

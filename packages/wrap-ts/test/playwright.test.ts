@@ -61,16 +61,16 @@ test('headless Chromium: Run 1 compiles, Run 2 replays with 0 agent calls, a mov
         }
     }
 
-    const run1 = await runOn({ name: 'Ada Lovelace', email: 'ada@example.com', contact_id: 'C-1001' })
+    const run1 = await runOn({ name: 'Rowan Vale', email: 'rowan@example.com', contact_id: 'C-1001' })
     assert.equal(run1.outcome, 'VERIFIED', run1.reason)
     assert.equal(run1.compiled, true)
     assert.equal(run1.receipt.checked_how, 'reopened')
-    const run2 = await runOn({ name: 'Grace Hopper', email: 'grace@example.com', contact_id: 'C-1002' })
+    const run2 = await runOn({ name: 'Sasha Kerr', email: 'sasha@example.com', contact_id: 'C-1002' })
     assert.equal(run2.outcome, 'VERIFIED', run2.reason)
     assert.equal(run2.agentCalls, 0)
     assert.equal(calls, 1)
     assert.ok(verifyReceipt(run2.receipt, keys.publicKeyPem))
-    const dup = await runOn({ name: 'Grace Hopper', email: 'grace@example.com', contact_id: 'C-1002' })
+    const dup = await runOn({ name: 'Sasha Kerr', email: 'sasha@example.com', contact_id: 'C-1002' })
     assert.equal(dup.outcome, 'DUPLICATE_SKIPPED')
     assert.deepEqual(
         app.saved.map((r) => r.contact_id),
@@ -78,7 +78,7 @@ test('headless Chromium: Run 1 compiles, Run 2 replays with 0 agent calls, a mov
     )
 
     app.options.saveButtonId = 'save-contact'
-    const drift = await runOn({ name: 'Alan Turing', email: 'alan@example.com', contact_id: 'C-1003' }, 1000)
+    const drift = await runOn({ name: 'Jordan Pike', email: 'jordan@example.com', contact_id: 'C-1003' }, 1000)
     assert.equal(drift.outcome, 'STOPPED')
     assert.equal(drift.receipt.outcome, 'uncertain')
     assert.match(drift.reason, /UNKNOWN \(TimeoutError/)

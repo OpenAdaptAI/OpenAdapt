@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { randomUUID, type KeyObject } from 'node:crypto'
 import { mkdir, open, readFile, rename } from 'node:fs/promises'
 import { join } from 'node:path'
 
@@ -6,6 +6,7 @@ import { canonicalItemKey, canonicalJson, normalizeText, sha256Hex } from './can
 import { maskHtmlForRepair, type DriftRepairRequest } from './driftRepair.js'
 import {
     FileWorkLease,
+    LeaseConfigError,
     LeaseUnavailable,
     RemoteWorkLease,
     isGranted,
@@ -14,7 +15,7 @@ import {
     type LeaseClaim,
     type WorkLease,
 } from './lease.js'
-import { buildReceipt, type CheckedHow, type Receipt, type ReceiptOutcome, type SigningKey } from './receipt.js'
+import { buildReceipt, loadSigningKey, type CheckedHow, type Receipt, type ReceiptOutcome, type SigningKey } from './receipt.js'
 import { settleOnce, type ReadBack, type SettleOptions, type SettleResult } from './settle.js'
 
 /**
@@ -41,14 +42,24 @@ import { settleOnce, type ReadBack, type SettleOptions, type SettleResult } from
  * was sent but not confirmed leaves the lease held as uncertain, so a retry
  * stops until a person checks the record.
  *
- * Only `submit` is gated, so a plain `click` on the save control would save
- * with no `onBeforeCommit` and no lease commit. List the save controls in
- * `commitTargets` and a `click` on one goes through `submit`. Without that
- * list, any click may have been a save: a Run 1 that clicked and never called
- * `submit` keeps the record held as uncertain, and a `submit` on a control the
- * agent already clicked is refused. After the save, the recording driver
- * refuses every further `goto`, `fill` and `click`. The agent must use the
- * driver it is given; a page it holds on its own is not seen.
+ * Only `submit` is gated. List the save controls in `commitTargets` and a
+ * `click` on one goes through `submit`. Any other click may still save (an
+ * alternate selector for the same button, say), so before it is sent the
+ * record is marked uncertain in the lease, in Run 1 and on replay. A run with
+ * such a click that doesn't end in a checked save keeps the record held until
+ * a person checks it. Clicks on `safeClickTargets` (a tab, a menu) are sent
+ * without that hold. A `submit` on a control the agent already clicked is
+ * refused. Once `submit` starts, the recording driver refuses every further
+ * `goto`, `fill`, `click` and `submit`, and a second action while the save
+ * is being decided cancels it. The agent must use the driver it is given; a
+ * page it holds on its own is not seen.
+ *
+ * Only a trace that replays to the next record is compiled: every typed
+ * value must come from exactly one parameter, every parameter with a value
+ * must be typed somewhere, and no URL or selector may hold a parameter value
+ * or a record id. On replay, a parameter with a value that no step types
+ * stops the run before anything is done, so a field Run 1 left blank can't
+ * be dropped silently.
  *
  * The program file has the same format and digest as the one Python's
  * `openadapt.auto_compile` writes.
@@ -71,10 +82,38 @@ const ID_SUFFIXES = ['_id', '_code', '_key', '_no', '_num', '_number']
 const ID_NAMES = new Set(['id', 'key', 'code', 'number'])
 const TERMINAL_ACTIONS = new Set(['done', 'answer', 'infeasible', 'finish', 'terminate'])
 
+/** Words on a reopened page that mean the record wasn't found. */
+export const NOT_FOUND_MARKERS: readonly string[] = [
+    'not found',
+    'no record',
+    'no records',
+    'no results',
+    'no matching',
+    'does not exist',
+    'no such',
+]
+
+/** The note codes autoCompile writes to the lease (settleOnce adds its own). */
+export const LEASE_NOTES = {
+    run1NoSave: 'run1_no_save',
+    refused: 'refused_before_commit',
+    clickInFlight: 'click_in_flight',
+    clickUngated: 'click_ungated',
+    readbackRefuted: 'readback_refuted',
+    driftStopped: 'drift_stopped',
+} as const
+
 export type AutoRunOutcome = 'VERIFIED' | 'STOPPED' | 'DUPLICATE_SKIPPED'
 export type Params = Record<string, string | number | boolean>
 
 type MaybePromise<T> = T | Promise<T>
+
+/**
+ * What `reopenText` returns: the reopened page's text; or the record's fields
+ * keyed by the selectors the run filled (the strongest form: each value is
+ * compared with its own field); or null when the record isn't there.
+ */
+export type Reopened = string | Record<string, string | number> | null
 
 /**
  * What the compiler needs from a page. `goto` is optional; `reopenText` is
@@ -86,8 +125,8 @@ export interface Driver {
     click(target: string): MaybePromise<unknown>
     /** The visible text of the page. */
     screenText(): MaybePromise<string>
-    /** Open the saved record again (a list search, a detail page) and return its text. */
-    reopenText?(params: Params): MaybePromise<string>
+    /** Open the saved record again (a list search, a detail page) and return its text, its fields, or null. */
+    reopenText?(params: Params): MaybePromise<Reopened>
     /** The page's HTML. Only `onDriftRepair` uses it, after masking. */
     html?(): MaybePromise<string>
 }
@@ -120,7 +159,7 @@ export interface PageLike {
  */
 export function wrapPlaywrightPage(
     page: PageLike,
-    options: { timeoutMs?: number; reopenText?: (params: Params) => Promise<string> } = {},
+    options: { timeoutMs?: number; reopenText?: (params: Params) => Promise<Reopened> } = {},
 ): Driver {
     const timeout = options.timeoutMs ?? 5000
     const driver: Driver = {
@@ -221,6 +260,12 @@ export interface AutoCompileOptions {
     onBeforeCommit?: (card: StagedCard) => MaybePromise<boolean>
     /** Selectors of the controls that save. In Run 1 a `click` on one goes through `submit`. */
     commitTargets?: readonly string[]
+    /**
+     * Selectors of controls that never save (a tab, a dropdown). Clicks on
+     * them are sent without first marking the record uncertain. Every other
+     * click is treated as one that may save.
+     */
+    safeClickTargets?: readonly string[]
     /**
      * Default true: `VERIFIED` needs the reopened record, so a driver without
      * `reopenText` stops before anything is typed. With false, the check reads
@@ -362,6 +407,13 @@ export function parseProgram(raw: unknown): CompiledProgram {
 /**
  * The post-save check: the typed values on screen, none of the error words.
  * One read passes only when every value shows on every surface it reads.
+ *
+ * The reopened record needs positive evidence that it exists. Null, or a
+ * page with "not found" wording, refutes the save. A page that shows only the
+ * values used to look the record up (its id) proves nothing, since a "no
+ * contact C-1001" page shows them too, so that read doesn't pass. When
+ * `reopenText` returns the record's fields, each value must equal its own
+ * field.
  */
 class ScreenCheck {
     passed = false
@@ -371,7 +423,9 @@ class ScreenCheck {
     constructor(
         readonly expected: Record<string, string>,
         readonly markers: readonly string[],
-        readonly reopen: (() => Promise<string>) | null,
+        readonly reopen: (() => Promise<unknown>) | null,
+        /** The key-field values, normalized: the ones a lookup can echo back. */
+        readonly echoes: ReadonlySet<string> = new Set(),
     ) {}
 
     get checkedHow(): CheckedHow {
@@ -379,42 +433,72 @@ class ScreenCheck {
     }
 
     async read(screen: () => Promise<string>): Promise<ReadBack> {
-        const surfaces: [string, () => Promise<string>][] = [['post_save_screen', screen]]
+        const surfaces: [string, () => Promise<unknown>][] = [['post_save_screen', screen]]
         if (this.reopen) surfaces.push(['reopened', this.reopen])
+        const names = Object.keys(this.expected)
         let held = 0
         let total = 0
         const problems: string[] = []
         let refuted = false
         for (const [surface, read] of surfaces) {
-            let text: string | null = null
+            const reopened = surface === 'reopened'
+            let value: unknown
             let why = ''
             try {
-                const value: unknown = await read()
-                if (typeof value === 'string') text = value
-                else why = `read returned ${typeof value}`
+                value = await read()
             } catch (err) {
                 why = errorText(err)
+                value = undefined
             }
-            const names = Object.keys(this.expected)
             total += names.length + 1
-            if (text === null) {
-                problems.push(`${surface}: unreadable (${why})`)
+            if (reopened && value === null) {
+                refuted = true
+                problems.push('reopened: the record was not found')
                 continue
             }
+            if (reopened && value !== undefined && typeof value === 'object' && !Array.isArray(value)) {
+                const record = value as Record<string, unknown>
+                for (const name of names) {
+                    const got = Object.hasOwn(record, name) ? record[name] : undefined
+                    const same =
+                        (typeof got === 'string' || typeof got === 'number') &&
+                        normalizeText(String(got)) === normalizeText(this.expected[name] as string)
+                    if (same) held += 1
+                    else {
+                        refuted = true
+                        problems.push(`reopened:${name} holds a different value`)
+                    }
+                }
+                held += 1 // a record came back, so it exists
+                continue
+            }
+            if (typeof value !== 'string') {
+                problems.push(`${surface}: unreadable (${why || `read returned ${value === undefined ? 'nothing' : typeof value}`})`)
+                continue
+            }
+            const text = value
+            let fresh = 0
             for (const name of names) {
-                if (shows(this.expected[name] as string, text)) held += 1
-                else {
+                const want = this.expected[name] as string
+                if (shows(want, text)) {
+                    held += 1
+                    if (!this.echoes.has(normalizeText(want))) fresh += 1
+                } else {
                     refuted = true
                     problems.push(`${surface}:${name} not shown`)
                 }
             }
-            const found = markersIn(text, this.markers)
+            const found = markersIn(text, reopened ? [...this.markers, ...NOT_FOUND_MARKERS] : this.markers)
             if (found.length) {
                 refuted = true
                 problems.push(`${surface}: error text ${found.join(', ')}`)
             } else held += 1
+            if (reopened && names.length > 0 && fresh === 0) {
+                total += 1
+                problems.push('reopened: only the values used to look the record up show, and a "not found" page can show those too')
+            }
         }
-        if (Object.keys(this.expected).length === 0) {
+        if (names.length === 0) {
             // "No error text" alone proves nothing.
             total += 1
             problems.push('no typed value to look for')
@@ -426,6 +510,18 @@ class ScreenCheck {
         // the save may have landed wrong. So never ABSENT, only PRESENT or UNKNOWN.
         return this.passed ? 'PRESENT' : 'UNKNOWN'
     }
+}
+
+/** Tokens in a URL's path, query or fragment that look like a record id: all digits, or a long token with a digit. */
+function recordLikeTokens(target: string): string[] {
+    let rest = target
+    try {
+        const url = new URL(target)
+        rest = `${url.pathname}${url.search}${url.hash}`
+    } catch {
+        // Not an absolute URL: look at all of it.
+    }
+    return (rest.match(/[A-Za-z0-9]+/g) ?? []).filter((t) => /\d/.test(t) && (/^\d+$/.test(t) || t.length >= 6))
 }
 
 let warnedUnsigned = false
@@ -456,6 +552,7 @@ export class AutoCompiler {
     readonly app: string
     readonly cacheDir: string
     private readonly options: AutoCompileOptions
+    private readonly signingKey: KeyObject | undefined
 
     constructor(agent: Agent, options: AutoCompileOptions) {
         if (!options.workflowId?.trim()) throw new RangeError('workflowId must not be empty')
@@ -464,6 +561,8 @@ export class AutoCompiler {
         this.workflowId = options.workflowId
         this.app = options.app ?? 'app'
         this.cacheDir = options.cacheDir ?? join('.openadapt', 'auto_compile')
+        // A bad key must show up now, not after a record was saved.
+        this.signingKey = options.signingKey === undefined ? undefined : loadSigningKey(options.signingKey)
     }
 
     get programPath(): string {
@@ -539,6 +638,10 @@ export class AutoCompiler {
         })
     }
 
+    private isSafeClick(target: string): boolean {
+        return this.options.safeClickTargets?.includes(target) ?? false
+    }
+
     // -- lease ----------------------------------------------------------------
     private async claim(lease: WorkLease, itemKey: string): Promise<LeaseClaim> {
         let claim = await lease.claim(this.app, itemKey)
@@ -556,44 +659,39 @@ export class AutoCompiler {
         return claim
     }
 
-    private claimOrStop(
-        claimed: LeaseClaim | Error,
+    /** A lease and a claim on the item, or the result that stops the run. */
+    private async claimOrStop(
         mode: 'cold' | 'warm',
         itemKey: string,
         params: Params,
         program?: CompiledProgram,
-    ): AutoRunResult | null {
-        if (claimed instanceof Error) {
-            return this.result('STOPPED', mode, {
-                itemKey,
-                reason: `the work lease could not be reached (${claimed.message}); nothing was done`,
-                params,
-                program,
-            })
+    ): Promise<{ lease: WorkLease; claim: LeaseClaim } | AutoRunResult> {
+        const stop = (reason: string, outcome: AutoRunOutcome = 'STOPPED') =>
+            this.result(outcome, mode, { itemKey, reason, params, program })
+        if (!itemKey) return stop('every key field is empty, so the record has no key; nothing was done')
+        let lease: WorkLease
+        let claimed: LeaseClaim
+        try {
+            lease = this.newLease()
+            claimed = await this.claim(lease, itemKey)
+        } catch (err) {
+            if (err instanceof LeaseConfigError) return stop(`the work lease is not set up: ${err.message}`)
+            if (err instanceof LeaseUnavailable || (err as NodeJS.ErrnoException)?.code) {
+                return stop(`the work lease could not be reached (${(err as Error).message}); nothing was done`)
+            }
+            throw err
         }
-        if (isGranted(claimed)) return null
-        if (claimed.decision === 'SKIP_COMMITTED') {
-            return this.result('DUPLICATE_SKIPPED', mode, {
-                itemKey,
-                reason: 'this record was already saved; nothing was done',
-                params,
-                program,
-            })
-        }
-        return this.result('STOPPED', mode, {
-            itemKey,
-            reason: `record is held by ${claimed.record?.holder ?? '?'} (${claimed.decision}); nothing was done`,
-            params,
-            program,
-        })
+        if (isGranted(claimed)) return { lease, claim: claimed }
+        if (claimed.decision === 'SKIP_COMMITTED') return stop('this record was already saved; nothing was done', 'DUPLICATE_SKIPPED')
+        return stop(`record is held by ${claimed.record?.holder ?? '?'} (${claimed.decision}); nothing was done`)
     }
 
-    private async tryClaim(lease: WorkLease, itemKey: string): Promise<LeaseClaim | Error> {
+    /** Mark the claim uncertain before a click that may save. False: the hold wasn't taken, so don't click. */
+    private async holdForClick(lease: WorkLease, claim: LeaseClaim): Promise<boolean> {
         try {
-            return await this.claim(lease, itemKey)
-        } catch (err) {
-            if (err instanceof LeaseUnavailable || (err as NodeJS.ErrnoException)?.code) return err as Error
-            throw err
+            return (await lease.heartbeat(claim)) && (await lease.markUncertain(claim, LEASE_NOTES.clickInFlight))
+        } catch {
+            return false
         }
     }
 
@@ -611,11 +709,9 @@ export class AutoCompiler {
         }
         const itemKey = canonicalItemKey(...fields.map((k) => params[k]))
         if (this.requireReopen && !driver.reopenText) return this.cannotReopen('cold', itemKey, params)
-        const lease = this.newLease()
-        const claimed = await this.tryClaim(lease, itemKey)
-        const stop = this.claimOrStop(claimed, 'cold', itemKey, params)
-        if (stop) return stop
-        const claim = claimed as LeaseClaim
+        const got = await this.claimOrStop('cold', itemKey, params)
+        if (!('claim' in got)) return got
+        const { lease, claim } = got
 
         const markersAll = this.options.errorMarkers ?? DEFAULT_ERROR_MARKERS
         const steps: ProgramStep[] = []
@@ -627,6 +723,12 @@ export class AutoCompiler {
         // A click outside `submit` that may have saved the record.
         let ungated: string | null = null
         let clickedOutsideGate = false
+        let heldForClick = false
+        // Set synchronously when submit starts, so two saves can't both pass the guard.
+        let sealed = false
+        // An action tried while the save was being decided: the save is cancelled.
+        let interfered = false
+        let inflight = 0
         const closed = () => {
             if (rejected) throw new CommitRejected('the save was refused; the run is over')
             if (settled !== null) {
@@ -634,21 +736,42 @@ export class AutoCompiler {
                 rejected = true
                 throw new CommitRejected('the save was sent; nothing more is done in this run')
             }
+            if (sealed) {
+                interfered = true
+                throw new CommitRejected('the save is being decided; no other action runs meanwhile')
+            }
+        }
+        const track = async <T>(fn: () => Promise<T>): Promise<T> => {
+            inflight += 1
+            try {
+                return await fn()
+            } finally {
+                inflight -= 1
+            }
         }
 
         const submit = async (target: string): Promise<void> => {
-            if (settled !== null) {
+            // Everything up to the first await runs at once, so a second call sees `sealed`.
+            if (sealed || settled !== null) {
+                interfered = true
                 rejected = true
-                throw new CommitRejected('a second save in one run is not compiled')
+                throw new CommitRejected('a second save in one run is refused')
             }
             closed()
+            sealed = true
+            if (inflight > 0) {
+                rejected = true
+                throw new CommitRejected('another action was still running when the save was asked for; the save was not sent')
+            }
             if (steps.some((s) => s.op === 'click' && s.target === target)) {
                 rejected = true
                 ungated = target
                 throw new CommitRejected(`${target} was already clicked outside submit; the save may have been sent ungated`)
             }
+            // The card and the check are frozen here: nothing can change the staged steps from now on.
+            const frozen = steps.map((s) => ({ ...s }))
             const staged: Record<string, string> = {}
-            for (const s of steps) if (s.op === 'fill') staged[s.target] = s.value ?? ''
+            for (const s of frozen) if (s.op === 'fill') staged[s.target] = s.value ?? ''
             const card: StagedCard = {
                 workflowId: this.workflowId,
                 app: this.app,
@@ -656,7 +779,7 @@ export class AutoCompiler {
                 commitTarget: target,
                 fields: { ...staged },
                 params: { ...params },
-                steps: steps.map((s) => ({ ...s })),
+                steps: frozen.map((s) => ({ ...s })),
             }
             const hook = this.options.onBeforeCommit
             if (hook) {
@@ -672,6 +795,10 @@ export class AutoCompiler {
                     throw new CommitRejected('onBeforeCommit refused the save')
                 }
             }
+            if (interfered) {
+                rejected = true
+                throw new CommitRejected('the agent acted while the save was being decided; the save was not sent')
+            }
             let before: string
             try {
                 before = await driver.screenText()
@@ -679,6 +806,10 @@ export class AutoCompiler {
             } catch {
                 rejected = true
                 throw new CommitRejected('the screen could not be read before the save')
+            }
+            if (interfered) {
+                rejected = true
+                throw new CommitRejected('the agent acted while the save was being decided; the save was not sent')
             }
             const already = new Set(markersIn(before, markersAll))
             const expected: Record<string, string> = {}
@@ -688,6 +819,7 @@ export class AutoCompiler {
                 expected,
                 markersAll.filter((m) => !already.has(m)),
                 reopen ? async () => reopen.call(driver, { ...params }) : null,
+                new Set(fields.map((k) => normalizeText(String(params[k])))),
             )
             commitTarget = target
             const screenCheck = check
@@ -704,23 +836,39 @@ export class AutoCompiler {
             goto: async (url) => {
                 closed()
                 if (!driver.goto) throw new TypeError('this driver has no goto')
-                const out = await driver.goto(url)
-                steps.push({ op: 'goto', target: String(url), value: null, param: null, check: false })
-                return out
+                return track(async () => {
+                    const out = await (driver.goto as (u: string) => MaybePromise<unknown>)(url)
+                    steps.push({ op: 'goto', target: String(url), value: null, param: null, check: false })
+                    return out
+                })
             },
             fill: async (target, value) => {
                 closed()
-                const out = await driver.fill(target, String(value))
-                steps.push({ op: 'fill', target: String(target), value: String(value), param: null, check: false })
-                return out
+                return track(async () => {
+                    const out = await driver.fill(target, String(value))
+                    steps.push({ op: 'fill', target: String(target), value: String(value), param: null, check: false })
+                    return out
+                })
             },
             click: async (target) => {
-                if (commitTargets?.includes(String(target))) return submit(String(target))
+                const t = String(target)
+                if (commitTargets?.includes(t)) return submit(t)
                 closed()
-                if (!commitTargets) clickedOutsideGate = true
-                const out = await driver.click(target)
-                steps.push({ op: 'click', target: String(target), value: null, param: null, check: false })
-                return out
+                return track(async () => {
+                    if (!this.isSafeClick(t)) {
+                        // This click may save (another selector for the same button). Hold the record first, so a
+                        // crash or a refused card after it can't free the record for a second save.
+                        if (!heldForClick && !(await this.holdForClick(lease, claim))) {
+                            rejected = true
+                            throw new CommitRejected(`the lease could not hold the record before clicking ${t}; the click was not sent`)
+                        }
+                        heldForClick = true
+                        clickedOutsideGate = true
+                    }
+                    const out = await driver.click(t)
+                    steps.push({ op: 'click', target: t, value: null, param: null, check: false })
+                    return out
+                })
             },
             screenText: async () => driver.screenText(),
             submit,
@@ -748,8 +896,8 @@ export class AutoCompiler {
                 const why =
                     maybeSaved !== null
                         ? `${maybeSaved} was clicked before submit, so the save may have been sent outside the gate`
-                        : 'the agent clicked outside submit and never saved through it, so a click may have saved the record (list the save controls in commitTargets to rule that out)'
-                await lease.markUncertain(claim, why)
+                        : 'the agent clicked outside submit and never saved through it, so a click may have saved the record (list controls that never save in safeClickTargets to rule that out)'
+                await lease.markUncertain(claim, LEASE_NOTES.clickUngated)
                 return this.result('STOPPED', 'cold', {
                     itemKey,
                     reason: `${why}; the record stays held until a person checks it`,
@@ -758,7 +906,7 @@ export class AutoCompiler {
                     maybeSent: true,
                 })
             }
-            await lease.release(claim, { note: 'run 1 ended before a save' })
+            await lease.release(claim, { note: rejected ? LEASE_NOTES.refused : LEASE_NOTES.run1NoSave })
             let reason: string
             if (rejected) reason = 'the save was refused before it was sent'
             else if (agentError !== null) reason = `agent stopped before a save: ${errorText(agentError)}`
@@ -767,7 +915,7 @@ export class AutoCompiler {
             return this.result('STOPPED', 'cold', { itemKey, reason, params, agentCalls: calls.n })
         }
         if (!this.confirmed(done, screen)) {
-            return this.unconfirmed(done, screen, 'cold', itemKey, params, calls.n)
+            return this.unconfirmed(done, screen, 'cold', itemKey, params, calls.n, lease, claim)
         }
         if (rejected || agentError !== null) {
             // The save landed and was checked, but the agent did more after it.
@@ -825,6 +973,14 @@ export class AutoCompiler {
         throw new Error(`agent did not finish in ${max} steps`)
     }
 
+    /**
+     * The program for a verified Run 1, or why it can't be one. A program must
+     * replay to the next record, so a trace is not compiled when Run 2 would
+     * repeat anything of Run 1's record: a typed value no single parameter
+     * explains (a formatted or combined value, or one the agent made up), a
+     * parameter with a value that no step types, or a URL or selector that
+     * holds a parameter value or a record id.
+     */
     private compile(
         steps: ProgramStep[],
         commitTarget: string,
@@ -835,21 +991,44 @@ export class AutoCompiler {
         if (steps.some((s) => s.op === 'click' && s.target === commitTarget)) {
             return `the trace clicks the save control ${commitTarget} before the save`
         }
+        const valued = Object.keys(params)
+            .filter((k) => normalizeText(String(params[k])) !== '')
+            .sort()
+        const holdsValue = (text: string): string | undefined => valued.find((k) => shows(String(params[k]), text))
+        for (const target of [...steps.map((s) => s.target), commitTarget]) {
+            const k = holdsValue(target)
+            if (k !== undefined) return `the selector or URL ${JSON.stringify(target)} holds the value of ${k}, so a replay would act on Run 1's record`
+        }
+        for (const step of steps) {
+            const ids = step.op === 'goto' ? recordLikeTokens(step.target) : []
+            if (ids.length) return `the URL ${JSON.stringify(step.target)} looks like it names one record, so a replay would open Run 1's record`
+        }
         const out: ProgramStep[] = []
+        const bound = new Set<string>()
         for (const step of steps) {
             if (step.op !== 'fill') {
                 out.push({ ...step })
                 continue
             }
             const value = step.value ?? ''
+            if (normalizeText(value) === '') {
+                // An empty fill clears the field; it says nothing about which parameter it was, so it binds none.
+                out.push({ op: 'fill', target: step.target, value, param: null, check: false })
+                continue
+            }
             const sources = Object.keys(params).filter((k) => String(params[k]) === value)
-            const typed = normalizeText(value) !== ''
-            if (sources.length > 1 && typed) {
+            if (sources.length > 1) {
                 return `the value typed into ${step.target} matches several parameters (${sources.sort().join(', ')})`
             }
-            if (sources.length && typed) out.push({ op: 'fill', target: step.target, value: null, param: sources[0] as string, check: true })
-            else out.push({ op: 'fill', target: step.target, value, param: null, check: typed })
+            const source = sources[0]
+            if (source === undefined) {
+                return `the value typed into ${step.target} is not one parameter's value, so a replay would type Run 1's value; pass it as a parameter`
+            }
+            bound.add(source)
+            out.push({ op: 'fill', target: step.target, value: null, param: source, check: true })
         }
+        const untyped = valued.filter((k) => !bound.has(k))
+        if (untyped.length) return `${untyped.join(', ')} ${untyped.length > 1 ? 'were' : 'was'} not typed into any field, so a replay couldn't use ${untyped.length > 1 ? 'them' : 'it'}`
         const trace = [...steps.map((s) => ({ ...s })), { op: 'submit', target: commitTarget }]
         const body = programBody({
             schema: PROGRAM_SCHEMA,
@@ -868,28 +1047,36 @@ export class AutoCompiler {
 
     // -- Run 2..N ---------------------------------------------------------------
     private async warm(driver: Driver, params: Params, program: CompiledProgram): Promise<AutoRunResult> {
+        const stopBefore = (reason: string, itemKey = '') =>
+            this.result('STOPPED', 'warm', { itemKey, reason: `${reason}; nothing was done`, params, program })
         const given = Object.keys(params).sort()
         if (given.join('\n') !== [...program.params].sort().join('\n')) {
-            return this.result('STOPPED', 'warm', {
-                itemKey: '',
-                reason: `params ${JSON.stringify(given)} don't match the program's ${JSON.stringify(program.params)}; nothing was done`,
-                params,
-                program,
-            })
+            return stopBefore(`params ${JSON.stringify(given)} don't match the program's ${JSON.stringify(program.params)}`)
         }
+        // A parameter with a value that no step types would be dropped without a word.
+        const typed = new Set(program.steps.filter((s) => s.op === 'fill' && s.param).map((s) => s.param as string))
+        const dropped = given.filter((k) => !typed.has(k) && normalizeText(String(params[k])) !== '')
+        if (dropped.length) {
+            return stopBefore(
+                `${dropped.join(', ')} ${dropped.length > 1 ? 'have values' : 'has a value'} but no step of the program types ` +
+                    `${dropped.length > 1 ? 'them' : 'it'} (Run 1 left ${dropped.length > 1 ? 'them' : 'it'} blank or never typed ` +
+                    `${dropped.length > 1 ? 'them' : 'it'}), so the replay would drop ${dropped.length > 1 ? 'them' : 'it'}`,
+            )
+        }
+        const fixed = program.steps.find((s) => s.op === 'fill' && !s.param && normalizeText(s.value ?? '') !== '')
+        if (fixed) return stopBefore(`the program types a fixed value into ${fixed.target}, which would repeat Run 1's value`)
         const itemKey = canonicalItemKey(...program.item_key_fields.map((k) => params[k]))
         const reopen = driver.reopenText
-        if ((this.requireReopen || program.check_reopened) && !reopen) {
-            return this.cannotReopen('warm', itemKey, params, program)
-        }
-        const lease = this.newLease()
-        const claimed = await this.tryClaim(lease, itemKey)
-        const stop = this.claimOrStop(claimed, 'warm', itemKey, params, program)
-        if (stop) return stop
-        const claim = claimed as LeaseClaim
+        // One decision for both: stop without a reopen, and read the reopened record when one is needed.
+        const useReopen = this.requireReopen || program.check_reopened
+        if (useReopen && !reopen) return this.cannotReopen('warm', itemKey, params, program)
+        const got = await this.claimOrStop('warm', itemKey, params, program)
+        if (!('claim' in got)) return got
+        const { lease, claim } = got
 
         const expected: Record<string, string> = {}
         const repaired: { stepIndex: number; from: string; to: string }[] = []
+        let clicked = false
         const doStep = async (step: ProgramStep, target: string): Promise<void> => {
             if (step.op === 'goto') {
                 if (!driver.goto) throw new TypeError(`this driver can't open ${target}`)
@@ -897,34 +1084,47 @@ export class AutoCompiler {
             } else if (step.op === 'fill') {
                 await driver.fill(target, step.param ? String(params[step.param]) : (step.value ?? ''))
             } else {
+                if (!this.isSafeClick(target) && !clicked) {
+                    // A click may save: hold the record before it, as Run 1 did.
+                    if (!(await this.holdForClick(lease, claim))) throw new Error(`the lease could not hold the record before clicking ${target}`)
+                    clicked = true
+                }
                 await driver.click(target)
             }
         }
         const alive = keepAlive(lease, claim)
         try {
             for (const [index, step] of program.steps.entries()) {
-                let target = step.target
                 try {
                     try {
-                        await doStep(step, target)
+                        await doStep(step, step.target)
                     } catch (err) {
-                        const fixed = await this.repairTarget(driver, params, program, index, step, err)
-                        if (fixed === null) throw err
-                        await doStep(step, fixed)
-                        repaired.push({ stepIndex: index, from: step.target, to: fixed })
-                        target = fixed
+                        const fixedTarget = await this.repairTarget(driver, params, program, index, step, err)
+                        if (fixedTarget === null) throw err
+                        await doStep(step, fixedTarget)
+                        repaired.push({ stepIndex: index, from: step.target, to: fixedTarget })
                     }
                 } catch (err) {
-                    await lease.release(claim, { note: `step ${index} failed before the save` })
-                    return this.result('STOPPED', 'warm', {
-                        itemKey,
-                        reason: `step ${index} (${step.op} ${step.target}) failed: ${errorText(err)}; nothing was saved`,
-                        params,
-                        program,
-                    })
+                    const reason = `step ${index} (${step.op} ${step.target}) failed: ${errorText(err)}`
+                    if (clicked) {
+                        // An earlier click may have saved: keep the record held.
+                        await lease.markUncertain(claim, LEASE_NOTES.clickUngated)
+                        return this.result('STOPPED', 'warm', {
+                            itemKey,
+                            reason: `${reason}; a click before it may have saved, so the record stays held until a person checks it`,
+                            params,
+                            program,
+                            maybeSent: true,
+                        })
+                    }
+                    await lease.release(claim, { note: LEASE_NOTES.driftStopped })
+                    return this.result('STOPPED', 'warm', { itemKey, reason: `${reason}; nothing was saved`, params, program })
                 }
-                // Keyed by the compiled target, so a repair can't merge two fields' checks into one.
-                if (step.op === 'fill' && step.check) expected[step.target] = step.param ? String(params[step.param]) : (step.value ?? '')
+                if (step.op === 'fill' && step.check) {
+                    const value = step.param ? String(params[step.param]) : (step.value ?? '')
+                    // Keyed by the compiled target, so a repair can't merge two fields' checks into one.
+                    if (normalizeText(value)) expected[step.target] = value
+                }
             }
         } finally {
             await alive.stop()
@@ -933,7 +1133,8 @@ export class AutoCompiler {
         const check = new ScreenCheck(
             expected,
             program.error_markers,
-            program.check_reopened && reopen ? async () => reopen.call(driver, { ...params }) : null,
+            useReopen && reopen ? async () => reopen.call(driver, { ...params }) : null,
+            new Set(program.item_key_fields.map((k) => normalizeText(String(params[k])))),
         )
         const settled = await settleOnce({
             submit: async () => driver.click(program.commit_target),
@@ -944,7 +1145,7 @@ export class AutoCompiler {
         })
         if (!this.confirmed(settled, check)) {
             // A repaired selector that didn't lead to a checked save is never kept.
-            return this.unconfirmed(settled, check, 'warm', itemKey, params, 0, program, repaired)
+            return this.unconfirmed(settled, check, 'warm', itemKey, params, 0, lease, claim, program, repaired)
         }
         let saved = program
         let note = ''
@@ -970,7 +1171,8 @@ export class AutoCompiler {
     /**
      * Ask `onDriftRepair` for a new selector. It sees the page with every
      * parameter value and typed value masked, and the failing selector and
-     * error masked the same way. Any failure here means no repair.
+     * error masked the same way. Any failure here, including a page the
+     * masker can't parse, means no repair.
      */
     private async repairTarget(
         driver: Driver,
@@ -1013,20 +1215,23 @@ export class AutoCompiler {
         return settled.outcome === 'COMMITTED' && settled.leaseCommitted && check.passed
     }
 
-    private unconfirmed(
+    private async unconfirmed(
         settled: SettleResult,
         check: ScreenCheck,
         mode: 'cold' | 'warm',
         itemKey: string,
         params: Params,
         agentCalls: number,
+        lease: WorkLease,
+        claim: LeaseClaim,
         program?: CompiledProgram,
         repaired?: { stepIndex: number; from: string; to: string }[],
-    ): AutoRunResult {
+    ): Promise<AutoRunResult> {
         // A screen can only refute a save whose click went through. When the
         // click itself failed (the control moved or vanished), the run can't
         // tell whether anything was saved, so the receipt says uncertain.
         const refuted = check.refuted && settled.submitStatus === 'ACKED'
+        if (refuted) await lease.markUncertain(claim, LEASE_NOTES.readbackRefuted)
         return this.result('STOPPED', mode, {
             itemKey,
             reason: `save ${settled.outcome}: ${settled.reason}; post-save check: ${check.reason}`,
@@ -1052,7 +1257,7 @@ export class AutoCompiler {
             checkedHow = 'unchecked'
         }
         const programSha = f.program?.sha256 ?? null
-        const key = this.options.signingKey
+        const key = this.signingKey
         if (key === undefined && !warnedUnsigned) {
             warnedUnsigned = true
             process.emitWarning(
@@ -1072,14 +1277,15 @@ export class AutoCompiler {
                 identity: {
                     workflow_id: this.workflowId,
                     app: this.app,
-                    item_key: f.itemKey,
+                    // A digest, never the key itself: the key is a record's name or number.
+                    item_key_sha256: f.itemKey ? sha256Hex(f.itemKey) : null,
                     mode,
                     result: outcome,
                     agent_calls: f.agentCalls ?? 0,
                     submits,
                     program_sha256: programSha,
                 },
-                declaredBy: { workflow_id: 'caller', app: 'caller', item_key: 'auto_compile' },
+                declaredBy: { workflow_id: 'caller', app: 'caller', item_key_sha256: 'auto_compile' },
                 reason: f.reason,
                 contractReceiptSha256: programSha,
             },

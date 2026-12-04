@@ -9,8 +9,10 @@ export type SubmitStatus = 'ACKED' | 'UNKNOWN' | 'NOT_SENT'
 export type SettleOutcome =
     /** The record was seen after this save. */
     | 'COMMITTED'
-    /** The save never left this computer; the lease was released. */
+    /** The save never left this computer (the click threw `SaveNotSent`); the lease was released. */
     | 'RETRY_SAFE'
+    /** The record was seen, but the lease refused the commit: the claim was lost. The item is not marked saved. */
+    | 'COMMIT_REFUSED'
     /** A save ran but the record never showed within the budget. The item stays held as uncertain. */
     | 'COMPLETED_UNVERIFIED'
     /** The claim was lost before the save; nothing was sent. */
@@ -33,11 +35,37 @@ export interface SettleOptions {
     maxDelayMs?: number
     /** Polling stops once the next wait would pass this. */
     budgetMs?: number
-    /** Errors whose `code` means the request never left (default: connection refused). */
+    /**
+     * Error `code`s that prove the save never left. Default none: an error
+     * from the click callback can come after the write was sent (a refused
+     * follow-up request, say), so only `SaveNotSent` or a code listed here
+     * counts.
+     */
     notSentCodes?: readonly string[]
     sleep?: (ms: number) => Promise<void>
     now?: () => number
 }
+
+/**
+ * Throw this from a save callback only when you know nothing was sent (the
+ * button was disabled, a check before the request failed). Then the lease is
+ * released and the item may be retried. Any other error leaves it held.
+ */
+export class SaveNotSent extends Error {
+    constructor(message: string) {
+        super(message)
+        this.name = 'SaveNotSent'
+    }
+}
+
+/** The note codes settleOnce writes to the lease. */
+export const SETTLE_NOTES = {
+    inFlight: 'submit_in_flight',
+    notSent: 'not_sent',
+    settling: 'settling',
+    verified: 'save_verified',
+    unverified: 'save_unverified',
+} as const
 
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 
@@ -68,7 +96,7 @@ export async function settleOnce(args: {
     const sleep = o.sleep ?? defaultSleep
     const now = o.now ?? Date.now
     const budget = o.budgetMs ?? 15_000
-    const notSent = o.notSentCodes ?? ['ECONNREFUSED']
+    const notSent = o.notSentCodes ?? []
     const result = (fields: Partial<SettleResult> & Pick<SettleResult, 'outcome' | 'reason'>): SettleResult => ({
         submits: 0,
         submitStatus: null,
@@ -78,7 +106,7 @@ export async function settleOnce(args: {
         ...fields,
     })
 
-    if (!((await lease.heartbeat(claim)) && (await lease.markUncertain(claim, 'submit in flight')))) {
+    if (!((await lease.heartbeat(claim)) && (await lease.markUncertain(claim, SETTLE_NOTES.inFlight)))) {
         return result({ outcome: 'WAIT', reason: 'the claim was lost before the save' })
     }
 
@@ -90,16 +118,24 @@ export async function settleOnce(args: {
         detail = 'ACKED'
     } catch (err) {
         const code = (err as NodeJS.ErrnoException)?.code
-        status = typeof code === 'string' && notSent.includes(code) ? 'NOT_SENT' : 'UNKNOWN'
+        status = err instanceof SaveNotSent || (typeof code === 'string' && notSent.includes(code)) ? 'NOT_SENT' : 'UNKNOWN'
         detail = `${(err as Error)?.name ?? 'Error'}: ${(err as Error)?.message ?? String(err)}`
     }
 
     if (status === 'NOT_SENT') {
-        await lease.release(claim, { note: `not sent: ${detail}`, evenIfUncertain: true })
-        return result({ outcome: 'RETRY_SAFE', reason: `the save was not sent (${detail})`, submits: 1, submitStatus: status })
+        if (await lease.release(claim, { note: SETTLE_NOTES.notSent, evenIfUncertain: true })) {
+            return result({ outcome: 'RETRY_SAFE', reason: `the save was not sent (${detail})`, submits: 1, submitStatus: status })
+        }
+        // Not released: the item stays held as uncertain, so a retry isn't safe yet.
+        return result({
+            outcome: 'COMPLETED_UNVERIFIED',
+            reason: `the save was not sent (${detail}), but the lease could not be released; the item stays held`,
+            submits: 1,
+            submitStatus: status,
+        })
     }
 
-    await lease.markUncertain(claim, `settling after ${status} save`)
+    await lease.markUncertain(claim, SETTLE_NOTES.settling)
     const reads: ReadBack[] = []
     const waited: number[] = []
     const started = now()
@@ -119,10 +155,12 @@ export async function settleOnce(args: {
         }
         reads.push(seen)
         if (seen === 'PRESENT') {
-            const committed = await lease.commit(claim)
+            const committed = await lease.commit(claim, SETTLE_NOTES.verified)
             return result({
-                outcome: 'COMMITTED',
-                reason: `record seen on read ${reads.length} after a ${status} save`,
+                outcome: committed ? 'COMMITTED' : 'COMMIT_REFUSED',
+                reason: committed
+                    ? `record seen on read ${reads.length} after a ${status} save`
+                    : `record seen on read ${reads.length} after a ${status} save, but the lease refused the commit`,
                 submits: 1,
                 submitStatus: status,
                 readBacks: reads,
@@ -135,7 +173,7 @@ export async function settleOnce(args: {
     const sum = waited.reduce((a, b) => a + b, 0)
     const how = status === 'ACKED' ? status : `${status} (${detail})`
     const reason = `${how} save; record not seen in ${reads.length} reads over ${(sum / 1000).toFixed(1)}s`
-    await lease.markUncertain(claim, reason)
+    await lease.markUncertain(claim, SETTLE_NOTES.unverified)
     return result({
         outcome: 'COMPLETED_UNVERIFIED',
         reason,

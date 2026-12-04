@@ -5,7 +5,7 @@ import { test } from 'node:test'
 import { autoCompile, cloudPrepareGate, zeroPhiPrepareCard, type StagedCard } from '../src/index.js'
 import { FakeFormApp, close, formAgent, listen, readJson, sendJson, tempDir } from './helpers.js'
 
-const ADA = { name: 'Ada Lovelace', email: 'ada@example.com', contact_id: 'C-1001' }
+const ROWAN = { name: 'Rowan Vale', email: 'rowan@example.com', contact_id: 'C-1001' }
 const FAST = { initialDelayMs: 0, maxPolls: 2, budgetMs: 1000 }
 
 /** A sign-off queue: answers each status poll from `answers` in turn (the last one repeats). */
@@ -53,7 +53,7 @@ test('approved after two pending polls; the card carries no typed value', async 
         cacheDir: tempDir(t),
         onBeforeCommit: gate,
         settle: FAST,
-    }).run(app.driver(), ADA)
+    }).run(app.driver(), ROWAN)
     assert.equal(run.outcome, 'VERIFIED', run.reason)
     assert.equal(q.polls(), 3)
     assert.equal(gate.lastStatus, 'approved')
@@ -61,7 +61,7 @@ test('approved after two pending polls; the card carries no typed value', async 
     assert.ok(q.auth.every((a) => a === 'Bearer sk-1'))
 
     const sent = q.bodies[0] as string
-    for (const value of ['Ada', 'Lovelace', 'ada@example.com', 'C-1001', 'c-1001']) {
+    for (const value of ['Rowan', 'Vale', 'rowan@example.com', 'C-1001', 'c-1001']) {
         assert.ok(!sent.toLowerCase().includes(value.toLowerCase()), `${value} was sent`)
     }
     const card = JSON.parse(sent).card
@@ -79,7 +79,7 @@ test('rejected means no save', async (t) => {
         workflowId: 'new-contact',
         cacheDir: tempDir(t),
         onBeforeCommit: cloudPrepareGate(url, { pollMs: 1 }),
-    }).run(app.driver(), ADA)
+    }).run(app.driver(), ROWAN)
     assert.equal(run.outcome, 'STOPPED')
     assert.equal(run.submits, 0)
     assert.equal(run.receipt.outcome, 'blocked')
@@ -92,8 +92,8 @@ test('pending past the timeout, an unreachable queue, a refused enqueue, or anot
         app: 'crm',
         itemKey: 'c-1001',
         commitTarget: '#save',
-        fields: { '#name': 'Ada Lovelace' },
-        params: { name: 'Ada Lovelace', contact_id: 'C-1001' },
+        fields: { '#name': 'Rowan Vale' },
+        params: { name: 'Rowan Vale', contact_id: 'C-1001' },
         steps: [],
     }
 
@@ -103,7 +103,8 @@ test('pending past the timeout, an unreachable queue, a refused enqueue, or anot
     const gate = cloudPrepareGate(url, { timeoutMs: 10_000, pollMs: 2_000, ...fastClock() })
     assert.equal(await gate(card), false)
     assert.equal(gate.lastStatus, 'timed out while pending')
-    assert.equal(pending.polls(), 6)
+    // Polls at 0, 2, 4, 6 and 8 s; at 10 s the deadline has passed, so no sixth poll is sent.
+    assert.equal(pending.polls(), 5)
 
     const unreachable = cloudPrepareGate('http://127.0.0.1:9', { requestTimeoutMs: 2000 })
     assert.equal(await unreachable(card), false)
@@ -131,8 +132,8 @@ test('zeroPhiPrepareCard scrubs any label, origin or summary that contains a val
             app: 'crm',
             itemKey: 'c-1001',
             commitTarget: '#save',
-            fields: { "input[value='Ada Lovelace']": 'Ada Lovelace', '#note': 'typed by hand', '#copy': 'twin' },
-            params: { name: 'Ada Lovelace', contact_id: 'C-1001', a: 'twin', b: 'twin' },
+            fields: { "input[value='Rowan Vale']": 'Rowan Vale', '#note': 'typed by hand', '#copy': 'twin' },
+            params: { name: 'Rowan Vale', contact_id: 'C-1001', a: 'twin', b: 'twin' },
             steps: [{ op: 'goto', target: 'https://crm.example.com/c/C-1001/edit', value: null, param: null, check: false }],
         },
         'ac_fixed',

@@ -1,9 +1,9 @@
-import { randomUUID } from 'node:crypto'
+import { createHmac, randomUUID } from 'node:crypto'
 import { mkdir, open, readFile, rename, rm, stat } from 'node:fs/promises'
 import { hostname } from 'node:os'
 import { join } from 'node:path'
 
-import { sha256Hex } from './canonical.js'
+import { canonicalItemKey, sha256Hex } from './canonical.js'
 
 /**
  * A work lease makes sure one record is saved once, however many workers or
@@ -79,6 +79,14 @@ export class LeaseUnavailable extends Error {
     }
 }
 
+/** The lease is set up wrong (no HMAC key, an app name the server won't take). Nothing was sent. */
+export class LeaseConfigError extends LeaseUnavailable {
+    constructor(message: string) {
+        super(message)
+        this.name = 'LeaseConfigError'
+    }
+}
+
 export function newWorkerId(): string {
     return `${process.pid}-${randomUUID().replaceAll('-', '').slice(0, 12)}`
 }
@@ -102,6 +110,7 @@ export function decideClaim(
         claim: { app, itemKey, holder, decision, fence: 0, expiresAt: 0, previousHolder: '', record: rec },
         next: null,
     })
+    if (rec !== null && !STATES.includes(rec.state)) throw new LeaseUnavailable(`unknown lease state ${String(rec.state)}`)
     if (rec?.state === 'COMMITTED') return refused('SKIP_COMMITTED')
     if (rec?.state === 'PENDING') {
         if (rec.uncertain) return refused('HELD_UNCERTAIN')
@@ -246,6 +255,8 @@ export interface FileWorkLeaseOptions {
 interface LockOwner {
     pid: number
     host: string
+    /** Random per acquisition, so a holder only ever removes its own lock. */
+    token: string
 }
 
 /**
@@ -279,57 +290,98 @@ export class FileWorkLease implements WorkLease {
         return { row: join(this.dir, `${name}.json`), lock: join(this.dir, `${name}.lock`) }
     }
 
-    private async lock(lockDir: string): Promise<void> {
+    /** Take the item's lock and return this acquisition's token. */
+    private async lock(lockDir: string): Promise<string> {
         await mkdir(this.dir, { recursive: true })
         const deadline = Date.now() + this.lockTimeoutMs
         let wait = 2
         for (;;) {
+            const token = randomUUID()
             try {
                 await mkdir(lockDir)
-                const owner: LockOwner = { pid: process.pid, host: hostname() }
-                await writeSynced(join(lockDir, 'owner'), JSON.stringify(owner))
-                return
             } catch (err) {
                 if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err
-            }
-            if (await this.lockIsStale(lockDir)) {
-                // Move it aside first, so two processes can't both remove it.
-                // A lock is only stale after a crash; the window in which a
-                // second breaker could move a fresh lock aside is the few
-                // milliseconds between the two staleness checks.
-                const aside = `${lockDir}.stale-${randomUUID()}`
-                try {
-                    await rename(lockDir, aside)
-                    await rm(aside, { recursive: true, force: true })
-                } catch {
-                    // Someone else broke it first.
+                const stale = await this.staleToken(lockDir)
+                if (stale !== null) {
+                    await this.breakLock(lockDir, stale)
+                    continue
                 }
+                if (Date.now() >= deadline) throw new LeaseUnavailable(`lock ${lockDir} was not free in ${this.lockTimeoutMs} ms`)
+                await sleep(wait + Math.random() * wait)
+                wait = Math.min(wait * 2, 50)
                 continue
             }
-            if (Date.now() >= deadline) throw new LeaseUnavailable(`lock ${lockDir} was not free in ${this.lockTimeoutMs} ms`)
-            await sleep(wait + Math.random() * wait)
-            wait = Math.min(wait * 2, 50)
+            const owner: LockOwner = { pid: process.pid, host: hostname(), token }
+            await writeSynced(join(lockDir, 'owner'), JSON.stringify(owner))
+            return token
         }
     }
 
-    private async lockIsStale(lockDir: string): Promise<boolean> {
+    private async readOwner(lockDir: string): Promise<LockOwner | null> {
         try {
-            const owner = JSON.parse(await readFile(join(lockDir, 'owner'), 'utf8')) as LockOwner
-            if (owner.host === hostname() && owner.pid !== process.pid) {
-                try {
-                    process.kill(owner.pid, 0)
-                } catch (err) {
-                    if ((err as NodeJS.ErrnoException).code === 'ESRCH') return true
-                }
+            const owner = JSON.parse(await readFile(join(lockDir, 'owner'), 'utf8')) as Partial<LockOwner>
+            if (typeof owner?.pid !== 'number' || typeof owner.host !== 'string') return null
+            // An owner file from before tokens: it can be judged stale, but never matches a live holder's token.
+            return { pid: owner.pid, host: owner.host, token: typeof owner.token === 'string' ? owner.token : '' }
+        } catch {
+            return null
+        }
+    }
+
+    /**
+     * The token of a lock left by a crashed process, or null while its holder
+     * may still be running. A holder on this machine whose process is alive is
+     * never stale, however long it takes. Age alone counts only when the
+     * owner can't be checked: no owner file (a crash between mkdir and
+     * writing it) or an owner on another host. Returns '' for a lock with no
+     * owner file.
+     */
+    private async staleToken(lockDir: string): Promise<string | null> {
+        const owner = await this.readOwner(lockDir)
+        if (owner && owner.host === hostname()) {
+            if (owner.pid === process.pid) return null
+            try {
+                process.kill(owner.pid, 0)
+                return null
+            } catch (err) {
+                return (err as NodeJS.ErrnoException).code === 'ESRCH' ? owner.token : null
             }
-        } catch {
-            // No owner file yet: the holder is between mkdir and writing it.
         }
         try {
-            return Date.now() - (await stat(lockDir)).mtimeMs > this.staleLockMs
+            const old = Date.now() - (await stat(lockDir)).mtimeMs > this.staleLockMs
+            return old ? (owner?.token ?? '') : null
         } catch {
-            return false
+            return null
         }
+    }
+
+    /**
+     * Move a stale lock aside, then check it is the one judged stale. If
+     * another process replaced it in between, put the new one back.
+     */
+    private async breakLock(lockDir: string, staleToken: string): Promise<void> {
+        const aside = `${lockDir}.stale-${randomUUID()}`
+        try {
+            await rename(lockDir, aside)
+        } catch {
+            return // someone else broke it first
+        }
+        const moved = await this.readOwner(aside)
+        if ((moved?.token ?? '') !== staleToken) {
+            try {
+                await rename(aside, lockDir)
+                return
+            } catch {
+                // A third process locked it meanwhile; leave the moved lock aside for its owner to find gone.
+            }
+        }
+        await rm(aside, { recursive: true, force: true })
+    }
+
+    /** Remove the lock only if it is still the one this call took. */
+    private async unlock(lockDir: string, token: string): Promise<void> {
+        const owner = await this.readOwner(lockDir)
+        if (owner?.token === token) await rm(lockDir, { recursive: true, force: true })
     }
 
     private async withRow<T>(
@@ -338,18 +390,22 @@ export class FileWorkLease implements WorkLease {
         change: (rec: LeaseRecord | null) => { out: T; next: LeaseRecord | null },
     ): Promise<T> {
         const { row, lock } = this.paths(app, itemKey)
-        await this.lock(lock)
+        const token = await this.lock(lock)
         try {
             const rec = await readRow(row)
             const { out, next } = change(rec)
             if (next !== null) {
                 const tmp = `${row}.${process.pid}.${randomUUID()}.tmp`
                 await writeSynced(tmp, JSON.stringify(next))
+                if ((await this.readOwner(lock))?.token !== token) {
+                    await rm(tmp, { force: true })
+                    throw new LeaseUnavailable(`lock ${lock} was taken from this call; nothing was written`)
+                }
                 await rename(tmp, row)
             }
             return out
         } finally {
-            await rm(lock, { recursive: true, force: true })
+            await this.unlock(lock, token)
         }
     }
 
@@ -416,7 +472,28 @@ async function readRow(path: string): Promise<LeaseRecord | null> {
         if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null
         throw err
     }
-    return JSON.parse(text) as LeaseRecord
+    let raw: unknown
+    try {
+        raw = JSON.parse(text)
+    } catch {
+        throw new LeaseUnavailable(`lease row ${path} is not JSON`)
+    }
+    return checkRecord(raw, path)
+}
+
+/** A stored row, checked field by field. A row that isn't one is never read as free. */
+function checkRecord(raw: unknown, where: string): LeaseRecord {
+    const r = raw as Record<string, unknown>
+    const bad = (why: string) => new LeaseUnavailable(`lease row ${where} can't be used: ${why}`)
+    if (!r || typeof r !== 'object' || Array.isArray(r)) throw bad('not an object')
+    if (typeof r.state !== 'string' || !STATES.includes(r.state)) throw bad(`unknown state ${JSON.stringify(r.state)}`)
+    if (typeof r.app !== 'string' || typeof r.itemKey !== 'string' || typeof r.holder !== 'string') throw bad('app, itemKey or holder missing')
+    if (typeof r.fence !== 'number' || !Number.isSafeInteger(r.fence) || r.fence < 1) throw bad('fence is not a positive integer')
+    if (typeof r.uncertain !== 'boolean') throw bad('uncertain is not a boolean')
+    for (const k of ['claimedAt', 'expiresAt'] as const) if (typeof r[k] !== 'number' || !Number.isFinite(r[k])) throw bad(`${k} is not a number`)
+    if (r.committedAt !== null && (typeof r.committedAt !== 'number' || !Number.isFinite(r.committedAt))) throw bad('committedAt is not a number')
+    if (typeof r.note !== 'string') throw bad('note is not text')
+    return r as unknown as LeaseRecord
 }
 
 async function writeSynced(path: string, text: string): Promise<void> {
@@ -435,6 +512,14 @@ async function writeSynced(path: string, text: string): Promise<void> {
 
 export interface RemoteWorkLeaseOptions {
     apiKey?: string | null
+    /**
+     * The key for the item-key HMAC (UTF-8 text or bytes, at least 16 bytes).
+     * Default `OPENADAPT_LEASE_HMAC_KEY`. The server stores only
+     * `HMAC-SHA256(key, canonicalItemKey(itemKey))`, so it never sees a
+     * record's name or number; every worker that shares the lease needs the
+     * same key, and the server must not have it.
+     */
+    hmacKey?: string | Uint8Array
     workerId?: string
     ttlMs?: number
     /** Per-request timeout. */
@@ -442,7 +527,7 @@ export interface RemoteWorkLeaseOptions {
     fetch?: typeof fetch
 }
 
-/** A row on the wire: snake_case, times in epoch seconds. */
+/** A row on the wire: snake_case, times as ISO-8601 strings (epoch seconds are read too). */
 export interface WireLeaseRecord {
     app: string
     item_key: string
@@ -450,13 +535,14 @@ export interface WireLeaseRecord {
     fence: number
     state: LeaseState
     uncertain: boolean
-    claimed_at: number
-    expires_at: number
-    committed_at: number | null
+    claimed_at: string
+    expires_at: string
+    committed_at: string | null
     note: string
 }
 
 export function recordToWire(rec: LeaseRecord): WireLeaseRecord {
+    const iso = (ms: number) => new Date(ms).toISOString()
     return {
         app: rec.app,
         item_key: rec.itemKey,
@@ -464,11 +550,21 @@ export function recordToWire(rec: LeaseRecord): WireLeaseRecord {
         fence: rec.fence,
         state: rec.state,
         uncertain: rec.uncertain,
-        claimed_at: rec.claimedAt / 1000,
-        expires_at: rec.expiresAt / 1000,
-        committed_at: rec.committedAt === null ? null : rec.committedAt / 1000,
+        claimed_at: iso(rec.claimedAt),
+        expires_at: iso(rec.expiresAt),
+        committed_at: rec.committedAt === null ? null : iso(rec.committedAt),
         note: rec.note,
     }
+}
+
+/** A wire time in epoch milliseconds: an ISO-8601 string, or a number of epoch seconds. */
+export function wireTimeMs(value: unknown, name: string): number {
+    if (typeof value === 'number' && Number.isFinite(value)) return value * 1000
+    if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(value)) {
+        const ms = Date.parse(value)
+        if (Number.isFinite(ms)) return ms
+    }
+    throw new TypeError(`${name} is not an ISO-8601 time or epoch seconds: ${JSON.stringify(value)}`)
 }
 
 const STATES: readonly string[] = ['PENDING', 'COMMITTED', 'RELEASED']
@@ -479,49 +575,99 @@ export function recordFromWire(raw: unknown): LeaseRecord | null {
     if (typeof raw !== 'object' || Array.isArray(raw)) throw new TypeError('a lease record is an object')
     const r = raw as Record<string, unknown>
     if (typeof r.state !== 'string' || !STATES.includes(r.state)) throw new TypeError(`unknown lease state ${String(r.state)}`)
-    const num = (v: unknown, name: string): number => {
-        const n = Number(v)
-        if (!Number.isFinite(n)) throw new TypeError(`${name} is not a number`)
-        return n
-    }
+    if (typeof r.fence !== 'number' || !Number.isSafeInteger(r.fence) || r.fence < 0) throw new TypeError('fence is not an integer')
+    if (typeof r.uncertain !== 'boolean') throw new TypeError('uncertain is not a boolean')
     return {
         app: String(r.app ?? ''),
         itemKey: String(r.item_key ?? ''),
         holder: String(r.holder ?? ''),
-        fence: num(r.fence, 'fence'),
+        fence: r.fence,
         state: r.state as LeaseState,
-        uncertain: Boolean(r.uncertain),
-        claimedAt: num(r.claimed_at, 'claimed_at') * 1000,
-        expiresAt: num(r.expires_at, 'expires_at') * 1000,
-        committedAt: r.committed_at === null || r.committed_at === undefined ? null : num(r.committed_at, 'committed_at') * 1000,
+        uncertain: r.uncertain,
+        claimedAt: wireTimeMs(r.claimed_at, 'claimed_at'),
+        expiresAt: wireTimeMs(r.expires_at, 'expires_at'),
+        committedAt: r.committed_at === null || r.committed_at === undefined ? null : wireTimeMs(r.committed_at, 'committed_at'),
         note: String(r.note ?? ''),
     }
 }
 
+/** What the lease server accepts, from openadapt-cloud's `/api/v1/leases`. */
+export const WIRE_ITEM_KEY = /^[0-9a-f]{64}$/
+export const WIRE_APP = /^[a-z0-9][a-z0-9._:-]{0,99}$/
+export const WIRE_NOTE = /^[A-Za-z0-9_.:-]{0,64}$/
+export const WIRE_TTL_S = { min: 1, max: 3600 } as const
+
+/** The bytes of an HMAC key, or a `LeaseConfigError` when there is none or it is too short. */
+export function leaseHmacKey(key: string | Uint8Array | null | undefined): Buffer {
+    const bytes = typeof key === 'string' ? Buffer.from(key, 'utf8') : key ? Buffer.from(key) : Buffer.alloc(0)
+    if (bytes.length === 0) {
+        throw new LeaseConfigError(
+            'a remote work lease needs an HMAC key for item keys: pass hmacKey or set OPENADAPT_LEASE_HMAC_KEY ' +
+                '(the same secret on every worker, never on the server); nothing was sent',
+        )
+    }
+    if (bytes.length < 16) throw new LeaseConfigError('the lease HMAC key must be at least 16 bytes; nothing was sent')
+    return bytes
+}
+
+/** `HMAC-SHA256(key, canonicalItemKey(itemKey))` as lowercase hex: the only form of an item key that leaves this computer. */
+export function leaseItemDigest(key: string | Uint8Array, itemKey: string): string {
+    const canonical = canonicalItemKey(itemKey)
+    if (!canonical) throw new LeaseConfigError('the item key is empty; nothing was sent')
+    return createHmac('sha256', leaseHmacKey(key)).update(canonical, 'utf8').digest('hex')
+}
+
+/** The app name as the server takes it: trimmed and lower-cased, or a `LeaseConfigError`. */
+export function wireApp(app: string): string {
+    const out = String(app).trim().toLowerCase()
+    if (!WIRE_APP.test(out)) {
+        throw new LeaseConfigError(
+            `app ${JSON.stringify(out)} is not a lease code (a-z, 0-9, then up to 99 of a-z 0-9 . _ : -); nothing was sent`,
+        )
+    }
+    return out
+}
+
+/** A note as the server takes it. Free text could carry a name, so anything else is sent as `redacted`. */
+export function wireNote(note: string | undefined): string {
+    const text = note ?? ''
+    return WIRE_NOTE.test(text) ? text : 'redacted'
+}
+
+/** A TTL in whole-or-fractional seconds, inside the server's 1..3600 range. */
+export function wireTtlS(ttlMs: number): number {
+    return Math.min(WIRE_TTL_S.max, Math.max(WIRE_TTL_S.min, ttlMs / 1000))
+}
+
 /**
- * The `FileWorkLease` calls over HTTP, for workers on several machines. Each
- * call is one JSON request to `<baseUrl>/api/v1/leases/<verb>`, with
- * `Authorization: Bearer <apiKey>` when a key is given:
+ * The `FileWorkLease` calls over HTTP, for workers on several machines,
+ * against openadapt-cloud's lease API. Each call is one JSON request to
+ * `<baseUrl>/api/v1/leases/<verb>`, with `Authorization: Bearer <apiKey>`
+ * when a key is given:
  *
  * - `POST claim` `{app, item_key, holder, ttl_s}` answers
- *   `{decision, fence, expires_at, previous_holder, record}`.
+ *   `{decision, granted, fence, expires_at, previous_holder, record}`.
  * - `POST heartbeat` `{app, item_key, holder, fence, ttl_s}`, `POST commit`
  *   and `POST uncertain` `{..., note}`, and `POST release`
- *   `{..., note, even_if_uncertain}` answer `{"ok": true}`, or 409 when the
- *   claim no longer holds the item.
+ *   `{..., note, even_if_uncertain}` answer `{"ok": true, record}`, or 409
+ *   (404 for an unknown item) with `{"ok": false, reason, record}`.
  * - `GET status?app=&item_key=` answers `{record}` (`null` when unknown).
  *
- * Times on the wire are epoch seconds. The server makes every decision with
- * the rules above. A network error or an unreadable answer on `claim` or
- * `status` throws `LeaseUnavailable`, so a dropped connection never reads as a
- * free item; on the fenced calls it returns false, which callers already
- * treat as a lost claim.
+ * What is sent is what the server accepts, and no more: `item_key` is
+ * `leaseItemDigest(hmacKey, itemKey)` (64 lowercase hex), `app` is trimmed
+ * and lower-cased, `note` is a short code (`wireNote`), and `ttl_s` is kept
+ * inside 1..3600. Times come back as ISO-8601 strings. The server makes
+ * every decision with the rules above. A network error or an unreadable
+ * answer on `claim` or `status` throws `LeaseUnavailable`, so a dropped
+ * connection never reads as a free item; on the fenced calls it returns
+ * false, which callers already treat as a lost claim.
  */
 export class RemoteWorkLease implements WorkLease {
     readonly baseUrl: string
     readonly workerId: string
     readonly ttlMs: number
     private readonly apiKey: string | null
+    private readonly hmacKey: Buffer
     private readonly timeoutMs: number
     private readonly fetchImpl: typeof fetch
 
@@ -530,10 +676,16 @@ export class RemoteWorkLease implements WorkLease {
         if (options.ttlMs !== undefined && !(options.ttlMs > 0)) throw new RangeError('ttlMs must be positive')
         this.baseUrl = baseUrl.replace(/\/+$/, '')
         this.apiKey = options.apiKey || null
+        this.hmacKey = leaseHmacKey(options.hmacKey ?? process.env.OPENADAPT_LEASE_HMAC_KEY)
         this.workerId = options.workerId ?? newWorkerId()
         this.ttlMs = options.ttlMs ?? 60_000
         this.timeoutMs = options.timeoutMs ?? 10_000
         this.fetchImpl = options.fetch ?? fetch
+    }
+
+    /** The `app` and `item_key` this lease sends for an item. */
+    wireKey(app: string, itemKey: string): { app: string; item_key: string } {
+        return { app: wireApp(app), item_key: leaseItemDigest(this.hmacKey, itemKey) }
     }
 
     private async request(method: 'GET' | 'POST', verb: string, body: Record<string, unknown>): Promise<{ status: number; payload: unknown }> {
@@ -553,22 +705,21 @@ export class RemoteWorkLease implements WorkLease {
             resp = await this.fetchImpl(url, { method, headers, body: data, signal: AbortSignal.timeout(this.timeoutMs) })
             text = await resp.text()
         } catch (err) {
-            throw new LeaseUnavailable(`${method} ${url}: ${(err as Error).message}`)
+            throw new LeaseUnavailable(`${method} ${this.baseUrl}/api/v1/leases/${verb}: ${(err as Error).message}`)
         }
         try {
             return { status: resp.status, payload: text ? JSON.parse(text) : null }
         } catch {
-            throw new LeaseUnavailable(`${method} ${url}: not JSON (${resp.status})`)
+            throw new LeaseUnavailable(`${method} ${this.baseUrl}/api/v1/leases/${verb}: not JSON (${resp.status})`)
         }
     }
 
     async claim(app: string, itemKey: string, options: { ttlMs?: number } = {}): Promise<LeaseClaim> {
         const ttl = options.ttlMs ?? this.ttlMs
         const { status, payload } = await this.request('POST', 'claim', {
-            app,
-            item_key: itemKey,
+            ...this.wireKey(app, itemKey),
             holder: this.workerId,
-            ttl_s: ttl / 1000,
+            ttl_s: wireTtlS(ttl),
         })
         if (status !== 200 || !payload || typeof payload !== 'object') {
             throw new LeaseUnavailable(`claim answered ${status}: ${JSON.stringify(payload)}`)
@@ -578,17 +729,20 @@ export class RemoteWorkLease implements WorkLease {
             throw new LeaseUnavailable(`claim answer has no known decision: ${JSON.stringify(p.decision)}`)
         }
         let record: LeaseRecord | null
+        let expiresAt = 0
         try {
             record = recordFromWire(p.record)
+            if (p.expires_at !== null && p.expires_at !== undefined) expiresAt = wireTimeMs(p.expires_at, 'expires_at')
         } catch (err) {
             throw new LeaseUnavailable(`claim answer can't be read: ${(err as Error).message}`)
         }
         const decision = p.decision as ClaimDecision
-        const fence = Number(p.fence ?? 0)
-        const expires = Number(p.expires_at ?? 0)
-        if (!Number.isFinite(fence) || !Number.isFinite(expires)) throw new LeaseUnavailable('claim answer has a bad fence or expiry')
-        if ((decision === 'GRANTED' || decision === 'TAKEOVER') && fence < 1) {
-            throw new LeaseUnavailable('claim granted without a fence')
+        const fence = p.fence ?? 0
+        if (typeof fence !== 'number' || !Number.isSafeInteger(fence)) throw new LeaseUnavailable('claim answer has a bad fence')
+        const granted = decision === 'GRANTED' || decision === 'TAKEOVER'
+        if (granted && (fence < 1 || expiresAt <= 0)) throw new LeaseUnavailable('claim granted without a fence or an expiry')
+        if (typeof p.granted === 'boolean' && p.granted !== granted) {
+            throw new LeaseUnavailable(`claim answer says granted=${p.granted} with decision ${decision}`)
         }
         return {
             app,
@@ -596,7 +750,7 @@ export class RemoteWorkLease implements WorkLease {
             holder: this.workerId,
             decision,
             fence,
-            expiresAt: expires * 1000,
+            expiresAt,
             previousHolder: String(p.previous_holder ?? ''),
             record,
         }
@@ -606,8 +760,7 @@ export class RemoteWorkLease implements WorkLease {
         if (!isGranted(claim)) return false
         try {
             const { status, payload } = await this.request('POST', verb, {
-                app: claim.app,
-                item_key: claim.itemKey,
+                ...this.wireKey(claim.app, claim.itemKey),
                 holder: claim.holder,
                 fence: claim.fence,
                 ...extra,
@@ -620,23 +773,23 @@ export class RemoteWorkLease implements WorkLease {
     }
 
     heartbeat(claim: LeaseClaim, options: { ttlMs?: number } = {}): Promise<boolean> {
-        return this.held(claim, 'heartbeat', { ttl_s: (options.ttlMs ?? this.ttlMs) / 1000 })
+        return this.held(claim, 'heartbeat', { ttl_s: wireTtlS(options.ttlMs ?? this.ttlMs) })
     }
 
     commit(claim: LeaseClaim, note = ''): Promise<boolean> {
-        return this.held(claim, 'commit', { note })
+        return this.held(claim, 'commit', { note: wireNote(note) })
     }
 
     release(claim: LeaseClaim, options: ReleaseOptions = {}): Promise<boolean> {
-        return this.held(claim, 'release', { note: options.note ?? '', even_if_uncertain: options.evenIfUncertain ?? false })
+        return this.held(claim, 'release', { note: wireNote(options.note), even_if_uncertain: options.evenIfUncertain ?? false })
     }
 
     markUncertain(claim: LeaseClaim, note = ''): Promise<boolean> {
-        return this.held(claim, 'uncertain', { note })
+        return this.held(claim, 'uncertain', { note: wireNote(note) })
     }
 
     async status(app: string, itemKey: string): Promise<LeaseRecord | null> {
-        const { status, payload } = await this.request('GET', 'status', { app, item_key: itemKey })
+        const { status, payload } = await this.request('GET', 'status', this.wireKey(app, itemKey))
         if (status !== 200 || !payload || typeof payload !== 'object') {
             throw new LeaseUnavailable(`status answered ${status}: ${JSON.stringify(payload)}`)
         }

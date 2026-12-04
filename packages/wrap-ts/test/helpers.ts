@@ -35,6 +35,13 @@ export class FakeFormApp {
     saveDelayMs = 0
     /** A field the store drops on save while the page still shows what was typed. */
     dropField: string | null = null
+    /** False: the store keeps nothing, while the page still says saved. */
+    persist = true
+    /** Other selectors that reach the same Save button. */
+    saveAliases: string[] = []
+    /** A control that never saves (a tab). */
+    tab = '#details-tab'
+    tabClicks = 0
     saves: Record<string, string>[] = []
     saveClicks = 0
     saveAttempts = 0
@@ -61,7 +68,7 @@ export class FakeFormApp {
         return {
             attempts,
             goto(url: string) {
-                if (!url.endsWith('/contacts/new')) throw new Error(`404 ${url}`)
+                if (!/\/contacts\/(new|[^/?#]+\/edit)$/.test(url)) throw new Error(`404 ${url}`)
                 page = 'form'
                 fields = {}
             },
@@ -73,14 +80,19 @@ export class FakeFormApp {
             },
             async click(target: string) {
                 attempts.push(`click ${target}`)
-                if (target === '#save' || target === app.selectors.save) app.saveAttempts += 1
-                if (page !== 'form' || target !== app.selectors.save) throw new TimeoutError(`waiting for locator('${target}')`)
+                const isSave = target === app.selectors.save || app.saveAliases.includes(target)
+                if (target === '#save' || isSave) app.saveAttempts += 1
+                if (page === 'form' && target === app.tab) {
+                    app.tabClicks += 1
+                    return
+                }
+                if (page !== 'form' || !isSave) throw new TimeoutError(`waiting for locator('${target}')`)
                 app.saveClicks += 1
                 if (app.saveDelayMs) await sleep(app.saveDelayMs)
                 last = { ...fields }
                 const stored = { ...fields }
                 if (app.dropField) delete stored[app.dropField]
-                app.saves.push(stored)
+                if (app.persist) app.saves.push(stored)
                 page = 'saved'
             },
             html() {
@@ -148,44 +160,90 @@ export function sendJson(res: ServerResponse, status: number, payload: unknown):
     res.end(JSON.stringify(payload))
 }
 
+/** What openadapt-cloud's lease API accepts, restated here so the tests hold the client to it. */
+export const CONTRACT = {
+    itemKey: /^[0-9a-f]{64}$/,
+    app: /^[a-z0-9][a-z0-9._:-]{0,99}$/,
+    holder: /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/,
+    note: /^[A-Za-z0-9_.:-]{0,64}$/,
+    ttl: { min: 1, max: 3600 },
+}
+
+/** Every request body or query the server saw, for contract checks. */
+export interface SeenRequest {
+    verb: string
+    body: Record<string, unknown>
+}
+
 /**
- * A lease server that answers RemoteWorkLease's protocol, with the same rules
- * (decideClaim / applyHeld) over an in-memory table. For tests only.
+ * A lease server that holds RemoteWorkLease to openadapt-cloud's lease API
+ * contract, with the same rules (decideClaim / applyHeld) over an in-memory
+ * table. It refuses what that API refuses: an item key that isn't 64 lowercase
+ * hex (422), an app that isn't a lowercase code, a note that isn't a short
+ * code (422), a ttl_s outside 1..3600, a fence that isn't a positive
+ * integer. It answers the way that API does: ISO-8601 times, `granted` on a
+ * claim, `expires_at: null` when not granted, and `{ok: false, reason,
+ * record}` with 409 (404 for an unknown item) on a refused fenced call. For
+ * tests only.
  */
 export function leaseServer(options: { apiKey?: string } = {}) {
     const rows = new Map<string, LeaseRecord>()
     const auth: string[] = []
+    const seen: SeenRequest[] = []
+    const rejected: string[] = []
+    const refuse = (res: ServerResponse, status: number, error: string) => {
+        rejected.push(error)
+        sendJson(res, status, { error })
+    }
     const server = createServer(async (req, res) => {
         auth.push(String(req.headers.authorization ?? ''))
         if (options.apiKey && req.headers.authorization !== `Bearer ${options.apiKey}`) return sendJson(res, 401, { error: 'unauthorized' })
         const url = new URL(req.url ?? '/', 'http://x')
         const verb = url.pathname.replace('/api/v1/leases/', '')
         const now = Date.now()
-        if (req.method === 'GET' && verb === 'status') {
-            const rec = rows.get(`${url.searchParams.get('app')}\n${url.searchParams.get('item_key')}`) ?? null
-            return sendJson(res, 200, { record: rec && recordToWire(rec) })
-        }
-        const b = (await readJson(req)) as Record<string, unknown>
+        const b: Record<string, unknown> =
+            req.method === 'GET' ? Object.fromEntries(url.searchParams) : ((await readJson(req)) as Record<string, unknown>)
+        seen.push({ verb, body: b })
+        if (typeof b.app !== 'string' || !CONTRACT.app.test(b.app)) return refuse(res, 400, 'bad app')
+        if (typeof b.item_key !== 'string' || !CONTRACT.itemKey.test(b.item_key)) return refuse(res, 422, 'bad item_key')
         const key = `${b.app}\n${b.item_key}`
+        const wire = (rec: LeaseRecord | null | undefined) => (rec ? recordToWire(rec) : null)
+        if (req.method === 'GET' && verb === 'status') return sendJson(res, 200, { app: b.app, item_key: b.item_key, record: wire(rows.get(key)) })
+        if (typeof b.holder !== 'string' || !CONTRACT.holder.test(b.holder)) return refuse(res, 400, 'bad holder')
+        if (b.note !== undefined && (typeof b.note !== 'string' || !CONTRACT.note.test(b.note))) return refuse(res, 422, 'bad note')
+        if (b.ttl_s !== undefined && (typeof b.ttl_s !== 'number' || b.ttl_s < CONTRACT.ttl.min || b.ttl_s > CONTRACT.ttl.max)) {
+            return refuse(res, 400, 'bad ttl_s')
+        }
+        const ttlMs = (typeof b.ttl_s === 'number' ? b.ttl_s : 60) * 1000
         if (verb === 'claim') {
-            const { claim, next } = decideClaim(rows.get(key) ?? null, String(b.app), String(b.item_key), String(b.holder), now, Number(b.ttl_s) * 1000)
+            const { claim, next } = decideClaim(rows.get(key) ?? null, b.app, b.item_key, b.holder, now, ttlMs)
             if (next) rows.set(key, next)
+            const granted = claim.decision === 'GRANTED' || claim.decision === 'TAKEOVER'
             return sendJson(res, 200, {
+                app: b.app,
+                item_key: b.item_key,
+                holder: b.holder,
                 decision: claim.decision,
+                granted,
                 fence: claim.fence,
-                expires_at: claim.expiresAt / 1000,
+                expires_at: granted ? new Date(claim.expiresAt).toISOString() : null,
                 previous_holder: claim.previousHolder,
-                record: claim.record && recordToWire(claim.record),
+                record: wire(claim.record),
             })
         }
-        const next = applyHeld(rows.get(key) ?? null, { holder: String(b.holder), fence: Number(b.fence) }, verb as HeldVerb, now, {
-            ttlMs: Number(b.ttl_s ?? 0) * 1000,
+        if (typeof b.fence !== 'number' || !Number.isSafeInteger(b.fence) || b.fence < 1) return refuse(res, 400, 'bad fence')
+        if (verb === 'release' && b.even_if_uncertain !== undefined && typeof b.even_if_uncertain !== 'boolean') {
+            return refuse(res, 400, 'bad even_if_uncertain')
+        }
+        const before = rows.get(key) ?? null
+        const next = applyHeld(before, { holder: b.holder, fence: b.fence }, verb as HeldVerb, now, {
+            ttlMs,
             note: String(b.note ?? ''),
-            evenIfUncertain: Boolean(b.even_if_uncertain),
+            evenIfUncertain: b.even_if_uncertain === true,
         })
-        if (next === null) return sendJson(res, 409, { ok: false })
+        if (next === null) return sendJson(res, before ? 409 : 404, { ok: false, error: 'lease_refused', record: wire(before) })
         rows.set(key, next)
-        return sendJson(res, 200, { ok: true })
+        return sendJson(res, 200, { ok: true, record: wire(next) })
     })
-    return { server, rows, auth }
+    return { server, rows, auth, seen, rejected }
 }

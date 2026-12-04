@@ -5,6 +5,7 @@ import { normalizeText } from './canonical.js'
 
 const VAR_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
 const NOT_SENT = '(not sent)'
+const WORD = /[\p{L}\p{M}\p{N}]+/gu
 
 /** The sign-off card `cloudPrepareGate` sends. It holds no typed value. */
 export interface PrepareCard {
@@ -25,19 +26,27 @@ export interface PrepareCard {
  * Python's `openadapt.auto_compile.zero_phi_prepare_card` builds.
  *
  * Each filled field is bound to the parameter it came from (`$name`), or to
- * `(not sent)` when its value matches no single parameter. Any other text
- * that contains a parameter value (a selector, the app name, the workflow id)
- * is replaced by `(not sent)` too. The card id is random, so it says nothing
- * about the record. A reviewer sees which fields will be saved from which
+ * `(not sent)` when its value matches no single parameter. Every other text
+ * on the card (a selector, the save control, the origin, the workflow id) is
+ * checked against every value the run holds: the parameters, each staged
+ * field value and each typed step value, including values the agent typed on
+ * its own. Text that contains one of them, or shares a word with one, is
+ * replaced by `(not sent)`. The card id is random, so it says nothing about
+ * the record. A reviewer sees which fields will be saved from which
  * parameters; the values stay on this computer.
  */
 export function zeroPhiPrepareCard(card: StagedCard, cardId?: string): PrepareCard {
-    const values = Object.values(card.params)
-        .map((v) => normalizeText(String(v)))
-        .filter(Boolean)
+    const raw = [
+        ...Object.values(card.params).map(String),
+        ...Object.values(card.fields),
+        ...card.steps.map((s) => s.value ?? ''),
+    ]
+    const values = raw.map((v) => normalizeText(v)).filter(Boolean)
+    const valueWords = new Set(values.flatMap((v) => v.match(WORD) ?? []))
     const scrub = (text: string): string => {
         const folded = normalizeText(text)
-        return values.some((v) => folded.includes(v)) ? NOT_SENT : text
+        if (values.some((v) => folded.includes(v))) return NOT_SENT
+        return (folded.match(WORD) ?? []).some((w) => valueWords.has(w)) ? NOT_SENT : text
     }
     const bindings: Record<string, string> = {}
     const labels: Record<string, string> = {}
@@ -117,7 +126,7 @@ export function cloudPrepareGate(baseUrl: string, options: CloudPrepareGateOptio
     const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
     const now = options.now ?? Date.now
 
-    const call = async (target: string, body?: unknown): Promise<unknown> => {
+    const call = async (target: string, body?: unknown, waitMs = requestTimeoutMs): Promise<unknown> => {
         const headers: Record<string, string> = { Accept: 'application/json' }
         if (body !== undefined) headers['Content-Type'] = 'application/json'
         if (apiKey) headers.Authorization = `Bearer ${apiKey}`
@@ -125,7 +134,7 @@ export function cloudPrepareGate(baseUrl: string, options: CloudPrepareGateOptio
             method: body !== undefined ? 'POST' : 'GET',
             headers,
             body: body !== undefined ? JSON.stringify(body) : undefined,
-            signal: AbortSignal.timeout(requestTimeoutMs),
+            signal: AbortSignal.timeout(waitMs),
         })
         const text = await resp.text()
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
@@ -149,10 +158,16 @@ export function cloudPrepareGate(baseUrl: string, options: CloudPrepareGateOptio
         }
         const query = `${url}?${new URLSearchParams({ card_id: cardId })}`
         const deadline = now() + Math.max(0, timeoutMs)
+        const late = () => {
+            gate.lastStatus = 'timed out while pending'
+            return false
+        }
         for (;;) {
+            // An approval that arrives after the deadline doesn't count: check before asking and after the answer.
+            if (now() >= deadline) return late()
             let answer: unknown
             try {
-                answer = await call(query)
+                answer = await call(query, undefined, Math.min(requestTimeoutMs, Math.max(1, deadline - now())))
             } catch (err) {
                 gate.lastStatus = `status unreadable: ${(err as Error).message}`
                 return false
@@ -162,14 +177,11 @@ export function cloudPrepareGate(baseUrl: string, options: CloudPrepareGateOptio
                 return false
             }
             const status = (answer as { status?: unknown }).status
+            if (now() >= deadline) return late()
             gate.lastStatus = String(status)
             if (status === 'approved') return true
             if (status !== 'pending') return false
-            if (now() >= deadline) {
-                gate.lastStatus = 'timed out while pending'
-                return false
-            }
-            await sleep(pollMs)
+            await sleep(Math.min(pollMs, Math.max(0, deadline - now())))
         }
     }) as CloudPrepareGate
     gate.lastCardId = null

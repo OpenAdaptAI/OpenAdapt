@@ -62,8 +62,8 @@ async function reopenText(params) {
 }
 
 const result = await compiler.run(wrapPlaywrightPage(page, { reopenText }), {
-    name: 'Grace Hopper',
-    email: 'grace@example.com',
+    name: 'Sasha Kerr',
+    email: 'sasha@example.com',
     contact_id: 'C-1002',
 })
 result.outcome // 'VERIFIED', 'DUPLICATE_SKIPPED' or 'STOPPED'
@@ -113,8 +113,17 @@ appeared, the run is `VERIFIED` and the program is written to
 replaced by the name of the parameter it came from, so the program holds no
 values.
 
+A trace is compiled only when it will replay to the next record. Run 1 is
+still `VERIFIED` but not compiled when a typed value isn't exactly one
+parameter's value (a formatted or combined value, or one the agent made up:
+pass it as a parameter), when a parameter with a value was never typed into
+a field, or when a URL or selector holds a parameter value or looks like a
+record id (`/contacts/48213/edit`). An empty fill binds no parameter.
+
 **Run 2..N.** The program is replayed with the new parameters, then saved and
-checked the same way. The agent is never called.
+checked the same way. The agent is never called. A parameter that has a value
+but that no step types (say Run 1 left an optional email blank) stops the run
+before anything is done, so the value can't be dropped without a word.
 
 The parameters that name the record (the item key) are `key` when given, else
 the ones named like an id (`id`, `*_id`, `*_code`, `*_number`, ...), else all
@@ -134,13 +143,22 @@ refused, the lease can't be reached, or the driver can't reopen the record
 (see below). A run whose save was sent but not
 confirmed also stops, and leaves the record held as uncertain: no retry or
 other worker saves it again until a person checks the record and calls
-`lease.resolve(app, itemKey, committed)`.
+`lease.resolve(app, itemKey, committed)`. An error from the save click never frees the record by itself: only a
+`SaveNotSent` thrown by the driver (it knows nothing was sent) releases it
+for a retry.
 
 ### The reopened record
 
 `reopenText(params)` opens the saved record again (a detail page, a list
 search, best in a new tab) and returns its text. `wrapPlaywrightPage(page, {
-reopenText })` passes it through. A success banner that still shows the typed
+reopenText })` passes it through. It may instead return the record's fields
+keyed by the selectors the run filled (each value is then compared with its
+own field), or `null` when the record isn't there.
+
+The reopened read needs positive evidence that the record exists. `null`, or
+text with "not found" wording (`not found`, `no results`, `no such`, ...),
+refutes the save. Text that shows only the key values used to look the
+record up doesn't pass, since a "no contact C-1001" page shows them too. A success banner that still shows the typed
 values does not pass when the reopened record lost one: the run stops, nothing
 is compiled, and the record stays held as uncertain. The receipt's
 `checked_how` is `reopened`.
@@ -159,23 +177,30 @@ result.receipt.checked_how // 'same_screen'
 ```
 
 A program compiled from a reopened check keeps asking for `reopenText` in
-later runs, whatever `requireReopen` says.
+later runs, whatever `requireReopen` says, and a program compiled with
+`requireReopen: false` is checked against the reopened record when the
+compiler now requires it.
 
 ### Saves outside `submit`
 
 Only `submit` goes through `onBeforeCommit` and the lease, so a plain `click`
-on the save control would save with neither. Two rules close that:
+on the save control would save with neither. These rules close that:
 
 - List the save controls in `commitTargets` (`['#save']`). A `click` on one of
   them goes through `submit`, and is never recorded as a step, so Run 2 does
   not click it twice.
-- Without `commitTargets`, any click may have been a save. A Run 1 that
-  clicked and never called `submit` stops with the record held as uncertain
-  and an `uncertain` receipt. A `submit` on a control the agent already
-  clicked is refused, with the record held the same way.
+- Any other click may still save (another selector for the same button), so
+  before it is sent the record is marked uncertain in the lease, in Run 1 and
+  on replay. A run with such a click that doesn't end in a checked save stops
+  with the record held and an `uncertain` receipt. List controls that never
+  save (a tab, a menu) in `safeClickTargets` to click them without the hold.
+- A `submit` on a control the agent already clicked is refused, with the
+  record held the same way.
 
-After the save, the recording driver refuses any further `goto`, `fill` or
-`click`, and the run is not compiled. A program that clicks its save control
+Once `submit` starts, the recording driver refuses any further `goto`,
+`fill`, `click` or `submit`. A second `submit`, or any action while
+`onBeforeCommit` is deciding, cancels the save. After the save the run is
+not compiled if the agent tried to do more. A program that clicks its save control
 as a step is refused when loaded. The agent must use the driver it is given:
 a page object it holds on its own is not seen.
 
@@ -184,11 +209,14 @@ a page object it holds on its own is not seen.
 `onDriftRepair(request)` is called in Run 2..N when a `fill` before the save
 fails, for example because a field's id changed. The request carries the page
 from `driver.html()` (`page.content()` under `wrapPlaywrightPage`) after
-`maskHtmlForRepair`: tag and attribute names stay, common form words
+`maskHtmlForRepair`: each tag is parsed and written again from its parts;
+standard HTML tag and attribute names stay and any other name is masked;
+common form words
 ("Email", "Save", "name") stay, and every other word in text and attribute
 values becomes a placeholder like `SYM_1A2B3C4D`. Words from the run's
 parameter values and typed values are always replaced. Scripts, styles and
-comments are dropped. The failed selector and the error are masked the same
+comments are dropped. A page the parser can't read (an unclosed tag, quote
+or comment) is never sent: no repair is asked for. The failed selector and the error are masked the same
 way, and the parameter is named, never its value. So a repair agent, local or
 hosted, gets the page's structure and no field values.
 
@@ -224,24 +252,41 @@ shows a receipt is intact but not who wrote it.
 ## Work leases
 
 The lease is `lease` when given; else a `RemoteWorkLease` when
-`OPENADAPT_LEASE_URL` is set (with `OPENADAPT_API_KEY` as its bearer key);
-else a `FileWorkLease` in `<cacheDir>/lease`.
+`OPENADAPT_LEASE_URL` is set (with `OPENADAPT_API_KEY` as its bearer key and
+`OPENADAPT_LEASE_HMAC_KEY` as its item-key secret); else a `FileWorkLease` in
+`<cacheDir>/lease`.
 
 `FileWorkLease` keeps one JSON file per record and takes a per-record lock
-with `mkdir`, so any number of processes on one machine can share it.
+with `mkdir`, so any number of processes on one machine can share it. A lock
+whose owner process is still alive is never broken, however old it is, and a
+holder only ever removes its own lock. A row it can't read (an unknown state,
+a bad fence) stops the run rather than counting as free.
 
-`RemoteWorkLease` is for workers on several machines. It sends each call as
-JSON to `<baseUrl>/api/v1/leases/<verb>`:
+`RemoteWorkLease` is for workers on several machines, against
+openadapt-cloud's lease API. It sends only what that server accepts:
+
+- `item_key` is `HMAC-SHA256(hmacKey, canonicalItemKey(itemKey))` as 64
+  lowercase hex, so no record name or number reaches the server. Pass
+  `hmacKey` (16 bytes or more) or set `OPENADAPT_LEASE_HMAC_KEY`; every
+  worker needs the same key and the server must not have it. Without one,
+  the lease refuses to start and the run stops before anything is done.
+- `app` is trimmed and lower-cased and must match `^[a-z0-9][a-z0-9._:-]{0,99}$`.
+- `note` is a short code (`submit_in_flight`, `save_verified`,
+  `refused_before_commit`, `readback_refuted`, `drift_stopped`, ...); any
+  other text is sent as `redacted`.
+- `ttl_s` is kept within 1..3600.
+
+Each call is JSON to `<baseUrl>/api/v1/leases/<verb>`:
 
 | Call | Body | Answer |
 | --- | --- | --- |
-| `POST claim` | `{app, item_key, holder, ttl_s}` | `{decision, fence, expires_at, previous_holder, record}` |
-| `POST heartbeat` | `{app, item_key, holder, fence, ttl_s}` | `{ok: true}`, or 409 when the claim is lost |
+| `POST claim` | `{app, item_key, holder, ttl_s}` | `{decision, granted, fence, expires_at, previous_holder, record}` |
+| `POST heartbeat` | `{app, item_key, holder, fence, ttl_s}` | `{ok: true, record}`, or 409 when the claim is lost |
 | `POST commit`, `POST uncertain` | `{app, item_key, holder, fence, note}` | same |
 | `POST release` | `{..., note, even_if_uncertain}` | same |
 | `GET status?app=&item_key=` | | `{record}` |
 
-Times on the wire are epoch seconds. `decideClaim`, `applyHeld` and
+Times on the wire are ISO-8601 strings; epoch seconds are read too. `decideClaim`, `applyHeld` and
 `applyResolve` are the rules as pure functions, for a server to reuse. A
 network error on `claim` or `status` throws `LeaseUnavailable` and the run
 stops; it is never read as a free record.
@@ -253,13 +298,17 @@ the staged save to a sign-off queue and waits for a person:
 
 1. `POST <baseUrl>/api/prepare` with `{type: 'enqueue', card}`, where `card`
    is `zeroPhiPrepareCard(staged)`: each field is bound to its parameter name
-   (`$name`), and any text containing a typed value is replaced by
-   `(not sent)`. No typed value leaves the computer.
+   (`$name`), and any label, selector or summary that contains, or shares a
+   word with, any value the run holds (parameters, staged fields and values
+   the agent typed on its own) is replaced by `(not sent)`. No typed value
+   leaves the computer.
 2. `GET <baseUrl>/api/prepare?card_id=<id>` every `pollMs` until the status
    is no longer `pending`.
 
-Only `approved` lets the save go. `rejected`, an answer for another card, an
-HTTP or network error, or `timeoutMs` passing while pending all mean no save.
+Only `approved` lets the save go, and only when it arrives before
+`timeoutMs` runs out. `rejected`, an answer for another card, an HTTP or
+network error, or an approval that comes back after the deadline all mean no
+save.
 
 ## Tests
 
@@ -277,8 +326,11 @@ reopened record lost (stops, held, not compiled); a driver that can't reopen
 (stops before typing) and `requireReopen: false` (`same_screen`); drift repair on a masked
 page, with no raw value in what the hook sees and the repair saved only after
 a checked save; `RemoteWorkLease`
-against a local server; `cloudPrepareGate` approved, rejected, timed out and
-unreachable; and receipts and programs read across Python and TypeScript. One
+against a local server that enforces openadapt-cloud's request rules (HMAC
+item keys, app and note codes, ISO times, `ttl_s` range); `cloudPrepareGate` approved, rejected, timed out and
+unreachable; and receipts, programs and item keys read across Python and
+TypeScript. `test/safety.test.ts` covers overlapping saves, clicks that may save,
+blank optional fields, missing records, late approvals and lease locks. One
 test drives a real headless Chromium against a local form and reopens each
 saved contact in a new tab; it is skipped when
 no Playwright Chromium is installed

@@ -2,6 +2,8 @@ export {
     AutoCompiler,
     CommitRejected,
     DEFAULT_ERROR_MARKERS,
+    LEASE_NOTES,
+    NOT_FOUND_MARKERS,
     PROGRAM_SCHEMA,
     autoCompile,
     parseProgram,
@@ -21,10 +23,11 @@ export {
     type Params,
     type ProgramStep,
     type RecordingDriver,
+    type Reopened,
     type StagedCard,
     type StepAgent,
 } from './autoCompile.js'
-export { canonicalItemKey, canonicalJson, normalizeText, sha256Hex } from './canonical.js'
+export { canonicalItemKey, canonicalJson, casefold, normalizeText, sha256Hex } from './canonical.js'
 export { maskHtmlForRepair, type DriftRepairRequest, type MaskedPage } from './driftRepair.js'
 export {
     cloudPrepareGate,
@@ -35,18 +38,29 @@ export {
 } from './cloudPrepareGate.js'
 export {
     FileWorkLease,
+    LeaseConfigError,
     LeaseUnavailable,
     RemoteWorkLease,
+    WIRE_APP,
+    WIRE_ITEM_KEY,
+    WIRE_NOTE,
+    WIRE_TTL_S,
     applyHeld,
     applyResolve,
     decideClaim,
     holds,
     isGranted,
     keepAlive,
+    leaseHmacKey,
+    leaseItemDigest,
     newWorkerId,
     recordFromWire,
     recordToWire,
     waitForItem,
+    wireApp,
+    wireNote,
+    wireTimeMs,
+    wireTtlS,
     type ClaimDecision,
     type FileWorkLeaseOptions,
     type HeldVerb,
@@ -67,6 +81,7 @@ export {
     generateSigningKey,
     keyId,
     loadPublicKey,
+    loadSigningKey,
     rawPublicKey,
     verifyReceipt,
     type CheckedHow,
@@ -80,4 +95,4 @@ export {
     type SigningKey,
     type TrustedKey,
 } from './receipt.js'
-export { settleOnce, type ReadBack, type SettleOptions, type SettleOutcome, type SettleResult, type SubmitStatus } from './settle.js'
+export { SETTLE_NOTES, SaveNotSent, settleOnce, type ReadBack, type SettleOptions, type SettleOutcome, type SettleResult, type SubmitStatus } from './settle.js'

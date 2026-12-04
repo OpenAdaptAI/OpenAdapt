@@ -21,10 +21,24 @@ export function canonicalJson(value: unknown): string {
     if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
     if (typeof value === 'object') {
         const obj = value as Record<string, unknown>
-        const keys = Object.keys(obj).filter((k) => obj[k] !== undefined).sort()
+        const keys = Object.keys(obj).filter((k) => obj[k] !== undefined).sort(byCodePoint)
         return `{${keys.map((k) => `${asciiString(k)}:${canonicalJson(obj[k])}`).join(',')}}`
     }
     throw new TypeError(`canonical JSON cannot hold a ${typeof value}`)
+}
+
+/**
+ * Python sorts dict keys by code point; JavaScript's default sort compares
+ * UTF-16 code units, which puts U+10000 before U+E000.
+ */
+function byCodePoint(a: string, b: string): number {
+    const x = [...a]
+    const y = [...b]
+    for (let i = 0; i < Math.min(x.length, y.length); i++) {
+        const d = (x[i] as string).codePointAt(0)! - (y[i] as string).codePointAt(0)!
+        if (d !== 0) return d
+    }
+    return x.length - y.length
 }
 
 function asciiString(text: string): string {
@@ -41,16 +55,36 @@ export function sha256Hex(data: string | Uint8Array): string {
 }
 
 /**
+ * Python's `str.casefold()` on NFKC text. `toLowerCase` alone misses the
+ * letters whose fold differs from their lower case (German ß folds to "ss",
+ * final sigma to σ); upper-casing first and lower-casing again catches those.
+ * Cherokee folds to its capital letters, and dotless ı stays as it is.
+ */
+export function casefold(text: string): string {
+    let out = ''
+    for (const ch of text.normalize('NFKC').toLowerCase()) {
+        const cp = ch.codePointAt(0) as number
+        if ((cp >= 0xab70 && cp <= 0xabbf) || (cp >= 0x13f8 && cp <= 0x13fd)) out += ch.toUpperCase()
+        else if (cp === 0x131) out += ch
+        else out += ch.toUpperCase().toLowerCase()
+    }
+    return out
+}
+
+// The characters Python's `str.split()` splits on. JavaScript's `\s` also
+// matches U+FEFF and misses U+001C..U+001F and U+0085.
+const PY_SPACE = /[\t\n\v\f\r\x1c-\x1f \x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/
+
+/**
  * One stable key for a work item, as Python's `canonical_item_key` builds it:
- * each part NFKC-normalized, lower-cased and with whitespace runs collapsed,
- * empty parts dropped, joined with `|`. JavaScript has no `casefold`, so a few
- * letters (German ß, for one) can key differently from Python.
+ * each part NFKC-normalized, case-folded and with whitespace runs collapsed,
+ * empty parts dropped, joined with `|`.
  */
 export function canonicalItemKey(...parts: unknown[]): string {
     const out: string[] = []
     for (const part of parts) {
         if (part === null || part === undefined) continue
-        const text = String(part).normalize('NFKC').toLowerCase().split(/\s+/).filter(Boolean).join(' ')
+        const text = casefold(String(part)).split(PY_SPACE).filter(Boolean).join(' ')
         if (text) out.push(text)
     }
     return out.join('|')
