@@ -697,7 +697,7 @@ def test_zero_phi_card_names_parameters_not_values():
         "1": "control_1",
         "2": "control_2",
     }
-    assert out["control_labels"] == {"0": "name", "1": "email", "2": "plan"}
+    assert out["control_labels"] == {"0": "field 0", "1": "field 1", "2": "field 2"}
     blob = json.dumps(out)
     assert all(v not in blob for v in params.values())
     assert "gold" not in blob and "m-0007" not in blob
@@ -792,7 +792,7 @@ def test_card_never_carries_a_typed_literal_or_url_credentials():
     assert "platinum" not in blob and "Ada" not in blob
     assert "hunter2" not in blob and "ops" not in blob
     assert out["portal_origin"] == "https://crm.example:8443"
-    assert out["control_labels"]["1"] == "plan"
+    assert out["control_labels"]["1"] == "field 1"
 
 
 def test_gate_does_not_queue_a_card_that_still_shows_a_value(prepare_server):
@@ -831,6 +831,26 @@ def test_gate_checks_the_budget_before_the_enqueue(prepare_server):
     bounded._call = call
     bounded(card)
     assert timeouts and max(timeouts) <= 0.5
+
+
+def test_gate_never_waits_longer_than_the_budget_left():
+    """With 0.4 ms left, neither request may wait 1 ms."""
+    card = StagedCard("w", "a", "k", "#save", {}, {}, ())
+    times = iter([0.0])
+    gate = cloud_prepare_gate(
+        "http://127.0.0.1:9", API_KEY, timeout_s=1.0, clock=lambda: next(times, 0.9996)
+    )
+    timeouts: list[float] = []
+
+    def call(u: str, body: Any = None, *, timeout_s: float) -> Any:
+        timeouts.append(timeout_s)
+        if body is not None:
+            return {"accepted": True}
+        return {"card_id": gate.last_card_id, "status": "rejected"}
+
+    gate._call = call
+    assert gate(card) is False
+    assert len(timeouts) == 2 and max(timeouts) <= 0.0004 + 1e-9
 
 
 def test_fenced_calls_send_nothing_for_a_claim_this_client_did_not_grant(tmp_path):

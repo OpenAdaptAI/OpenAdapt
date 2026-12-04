@@ -43,6 +43,7 @@ class MemberSite:
         self.posts = 0
         self.drift = ""
         self.footer = False
+        self.record_error = False
 
     def find(self, member_id: str) -> dict[str, str] | None:
         with self.lock:
@@ -66,19 +67,23 @@ def _form(drift: str) -> str:
 <label>Name (required) <input id="name" name="name"></label>
 {email}
 <label>Member ID (required) <input id="member_id" name="member_id"></label>
-<button id="{button}" type="submit">Save member</button>
+<button id="{button}" type="submit"><span id="save-caption">Save member</span></button>
 </form>"""
 
 
-def _record_page(title: str, rec: dict[str, str], footer: str = "") -> str:
+def _record_page(
+    title: str, rec: dict[str, str], footer: str = "", error: bool = False
+) -> str:
     rows = "".join(
         f'<dt>{html.escape(k)}</dt><dd data-field="{html.escape(k)}">'
         f"{html.escape(v)}</dd>"
         for k, v in rec.items()
     )
     help_footer = f"<footer>Questions? Write to {html.escape(footer)}</footer>"
-    return f"<!doctype html><title>{title}</title><h1>{title}</h1><dl>{rows}</dl>" + (
-        help_footer if footer else ""
+    alert = '<p role="alert">Error: not saved</p>' if error else ""
+    return (
+        f"<!doctype html><title>{title}</title><h1>{title}</h1>{alert}<dl>{rows}</dl>"
+        + (help_footer if footer else "")
     )
 
 
@@ -115,7 +120,10 @@ def _handler(site: MemberSite) -> type[BaseHTTPRequestHandler]:
                     # whether or not the store kept it.
                     typed = site.typed.get(member_id, {}).get("email", "")
                     footer = typed if site.footer else ""
-                    self._page(200, _record_page("Member record", rec, footer))
+                    self._page(
+                        200,
+                        _record_page("Member record", rec, footer, site.record_error),
+                    )
             else:
                 self._page(404, "<h1>Not found</h1>")
 
@@ -192,6 +200,8 @@ def _make_run(browser, base, cache_dir, *, save="submit", **options):
         driver.fill("#member_id", params["member_id"])
         if save == "click":
             driver.click("#save")
+        elif save == "caption":
+            driver.click("#save-caption")
         elif save == "raw_page":
             driver.page.click("#save")
         else:
@@ -403,3 +413,40 @@ def test_dropped_field_shown_in_a_help_footer_is_not_verified(run, site):
     assert result.submits == 1 and not result.compiled
     assert run.compiler.load_program() is None
     assert result.receipt.outcome in ("uncertain", "refuted")
+
+
+def test_error_on_the_reopened_record_page_stops(run, site):
+    """Every field of the reopened record holds its value, but the page says
+    ``Error: not saved`` beside them. The page's text is read apart from the
+    fields, so the error stops the run."""
+    _base, state = site
+    state.record_error = True
+    result = run(_params(1))
+    assert result.outcome is AutoRunOutcome.STOPPED, result.reason
+    assert "reopened:error_text" in result.reason
+    assert "reopened:#email" not in result.reason
+    assert not result.compiled and run.compiler.load_program() is None
+
+
+def test_caption_inside_a_submit_button_is_a_save_control(make_run, site, browser):
+    """Clicking the caption ``<span>`` activates the submit button around it,
+    so listing the caption in safe_clicks doesn't make it an ordinary click."""
+    base, state = site
+    page = browser.new_page()
+    try:
+        page.set_content(
+            '<form><button type="submit"><span id="cap">Save</span></button>'
+            '<label id="go-label" for="go">Go</label><input id="go" type="submit">'
+            '<button type="button"><span id="plain">Close</span></button></form>'
+        )
+        driver = PlaywrightDriver(page)
+        assert driver.is_submit_control("#cap") is True
+        assert driver.is_submit_control("#go-label") is True
+        assert driver.is_submit_control("#plain") is False
+    finally:
+        page.close()
+
+    run = make_run(save="caption", safe_clicks=("#save-caption",))
+    result = run(_params(1))
+    assert result.outcome is AutoRunOutcome.STOPPED and result.submits == 0
+    assert "submits its form" in result.reason and state.posts == 0
