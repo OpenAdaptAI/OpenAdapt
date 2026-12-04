@@ -112,7 +112,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
         with:
           enable-cache: true
           cache-dependency-glob: packages/flow/uv.lock
@@ -364,13 +364,13 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
         with:
           enable-cache: true
           cache-dependency-glob: packages/flow/uv.lock
           cache-suffix: freerdp-replay
       - name: Install the RDP client, shadow server and virtual display
-        uses: OpenAdaptAI/OpenAdapt/.github/actions/apt-install@94f724c7dc0b0995a7108b7b99bbb53f0749cb68
+        uses: OpenAdaptAI/OpenAdapt/.github/actions/apt-install@9c5f57827876151bc28ae5f1e0317560411c665b
         with:
           packages: xvfb freerdp3-x11 freerdp3-shadow-x11 xdotool imagemagick python3-tk
       - name: Check the RDP and display tools are on PATH
@@ -434,13 +434,13 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
         with:
           enable-cache: true
           cache-dependency-glob: packages/flow/uv.lock
           cache-suffix: check-it-gtk
       - name: Install X11, D-Bus, GTK3 and AT-SPI
-        uses: OpenAdaptAI/OpenAdapt/.github/actions/apt-install@94f724c7dc0b0995a7108b7b99bbb53f0749cb68
+        uses: OpenAdaptAI/OpenAdapt/.github/actions/apt-install@9c5f57827876151bc28ae5f1e0317560411c665b
         with:
           packages: >-
             at-spi2-core dbus-x11 gir1.2-atspi-2.0 gir1.2-gtk-3.0 libatk-adaptor
