@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import builtins
 import sys
 import tomllib
 import types
 from pathlib import Path
+from typing import Any
 
 import pytest
 from packaging.requirements import Requirement
@@ -77,13 +79,45 @@ def test_both_installed_picks_the_engine_this_python_pins(
     assert rapidocr_engine.distribution() == expected
 
 
-def test_a_broken_engine_install_raises_instead_of_reporting_none(
+@pytest.mark.parametrize(
+    ("version", "present", "missing"),
+    [
+        ((3, 13), "rapidocr_onnxruntime", "rapidocr"),
+        ((3, 12), "rapidocr", "rapidocr_onnxruntime"),
+    ],
+)
+def test_only_the_other_engine_installed_gives_no_engine(
     monkeypatch: pytest.MonkeyPatch,
+    version: tuple[int, int],
+    present: str,
+    missing: str,
 ) -> None:
-    def broken(name: str) -> None:
-        raise ModuleNotFoundError("No module named 'omegaconf'", name="omegaconf")
+    # On 3.13+ a leftover rapidocr-onnxruntime 1.4.4 must never read the screen.
+    monkeypatch.setattr(rapidocr_engine.sys, "version_info", version)
+    monkeypatch.setitem(sys.modules, present, types.ModuleType(present))
+    monkeypatch.setitem(sys.modules, missing, None)
+    for call in (rapidocr_engine.distribution, rapidocr_engine.create_engine):
+        with pytest.raises(ModuleNotFoundError) as caught:
+            call()
+        assert caught.value.name == missing
 
-    monkeypatch.setattr(rapidocr_engine.importlib, "import_module", broken)
+
+@pytest.mark.parametrize(
+    ("version", "module"), [((3, 12), "rapidocr_onnxruntime"), ((3, 13), "rapidocr")]
+)
+def test_a_broken_engine_install_raises_instead_of_reporting_none(
+    monkeypatch: pytest.MonkeyPatch, version: tuple[int, int], module: str
+) -> None:
+    real_import = builtins.__import__
+
+    def broken(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == module:
+            raise ModuleNotFoundError("No module named 'omegaconf'", name="omegaconf")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(rapidocr_engine.sys, "version_info", version)
+    monkeypatch.delitem(sys.modules, module, raising=False)
+    monkeypatch.setattr(builtins, "__import__", broken)
     with pytest.raises(ModuleNotFoundError) as caught:
         rapidocr_engine.distribution()
     assert caught.value.name == "omegaconf"

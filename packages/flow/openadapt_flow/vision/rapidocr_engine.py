@@ -17,7 +17,6 @@ the engine never takes its download branch.
 from __future__ import annotations
 
 import hashlib
-import importlib
 import os
 import sys
 from pathlib import Path
@@ -41,46 +40,32 @@ _V4_MODELS = {
 }
 
 
-#: Distribution and module name pairs; the 1.x engine first.
-_ENGINES = (("rapidocr-onnxruntime", "rapidocr_onnxruntime"), ("rapidocr", "rapidocr"))
-
 #: Module names whose absence means no engine is installed, as opposed to an
 #: installed engine missing one of its own dependencies.
-ENGINE_MODULES = frozenset(module for _, module in _ENGINES)
-
-
-def _candidates() -> tuple[tuple[str, str], ...]:
-    """Return the engines in the order this Python's ``vision`` extra pins them.
-
-    Matches the ``python_version`` markers in pyproject.toml: 3.13 and newer
-    install ``rapidocr``, older Pythons ``rapidocr-onnxruntime``.
-    """
-    return _ENGINES[::-1] if sys.version_info >= (3, 13) else _ENGINES
+ENGINE_MODULES = frozenset({"rapidocr_onnxruntime", "rapidocr"})
 
 
 def distribution() -> str:
-    """Return the installed RapidOCR distribution the engine will use.
+    """Return the RapidOCR distribution this Python's ``vision`` extra pins.
 
-    The distribution this Python's ``vision`` extra pins wins: an environment
-    upgraded from 3.12 to 3.13 that still has ``rapidocr-onnxruntime`` uses
-    ``rapidocr``, and the reverse on 3.12.
+    Matches the ``python_version`` markers in pyproject.toml: 3.13 and newer
+    use ``rapidocr``, older Pythons ``rapidocr-onnxruntime``. Each Python uses
+    only its own engine. An environment upgraded to 3.13 that still holds
+    ``rapidocr-onnxruntime`` but not ``rapidocr`` has no OCR engine, because
+    1.4.4 does not support 3.13.
 
     Raises:
-        ModuleNotFoundError: Neither distribution is installed. ``name`` is
-            the preferred module so the CLI's vision hint names the extra. An
+        ModuleNotFoundError: The pinned distribution is not installed. ``name``
+            is its module so the CLI's vision hint names the extra. An
             installed engine missing a dependency raises that module's error.
     """
-    candidates = _candidates()
-    for dist, module in candidates:
-        try:
-            importlib.import_module(module)
-        except ModuleNotFoundError as exc:
-            if exc.name != module:
-                raise
-            continue
-        return dist
-    module = candidates[0][1]
-    raise ModuleNotFoundError(f"No module named '{module}'", name=module)
+    if sys.version_info >= (3, 13):
+        import rapidocr  # noqa: F401
+
+        return "rapidocr"
+    import rapidocr_onnxruntime  # noqa: F401
+
+    return "rapidocr-onnxruntime"
 
 
 def create_engine(threads: Optional[int] = None) -> Any:
