@@ -53,7 +53,7 @@ test('Run 1 compiles the agent run; Run 2 replays it with 0 agent calls', async 
     assert.equal(run1.submits, 1)
     assert.equal(run1.itemKey, 'c-1001')
     assert.equal(run1.receipt.outcome, 'confirmed')
-    assert.equal(run1.receipt.checked_how, 'same_screen')
+    assert.equal(run1.receipt.checked_how, 'reopened')
     assert.ok(verifyReceipt(run1.receipt, KEYS.publicKeyPem))
 
     const program = parseProgram(JSON.parse(readFileSync(run1.programPath as string, 'utf8')))
@@ -221,7 +221,7 @@ test('a save whose screen does not show the values is REFUTED', async (t) => {
     const run = await compiler.run(app.driver(), GRACE)
     assert.equal(run.outcome, 'STOPPED')
     assert.equal(run.receipt.outcome, 'refuted')
-    assert.equal(run.receipt.checked_how, 'same_screen')
+    assert.equal(run.receipt.checked_how, 'reopened')
     assert.match(run.reason, /post_save_screen:#name not shown/)
 })
 
@@ -470,7 +470,7 @@ test('the banner shows the typed values but the reopened record dropped one: STO
     const app = new FakeFormApp()
     app.dropField = 'email'
     const compiler = autoCompile(formAgent(), options(dir, { leaseWaitMs: 50 }))
-    const run = await compiler.run(app.driver({ reopen: true }), ADA)
+    const run = await compiler.run(app.driver(), ADA)
     // The same-screen read alone would have passed.
     assert.match(app.savedPage({ name: ADA.name, email: ADA.email, id: ADA.contact_id }), /ada@example\.com/)
     assert.equal(run.outcome, 'STOPPED', run.reason)
@@ -486,7 +486,7 @@ test('the banner shows the typed values but the reopened record dropped one: STO
     assert.equal(row?.uncertain, true)
     assert.equal(app.savesFor('C-1001'), 1)
     // A retry does not save it again.
-    assert.match((await compiler.run(app.driver({ reopen: true }), ADA)).reason, /HELD_UNCERTAIN/)
+    assert.match((await compiler.run(app.driver(), ADA)).reason, /HELD_UNCERTAIN/)
     assert.equal(app.savesFor('C-1001'), 1)
 })
 
@@ -494,17 +494,57 @@ test('with reopenText, a good save is VERIFIED as reopened and Run 2 checks the 
     const dir = tempDir(t)
     const app = new FakeFormApp()
     const compiler = autoCompile(formAgent(), options(dir))
-    const run1 = await compiler.run(app.driver({ reopen: true }), ADA)
+    const run1 = await compiler.run(app.driver(), ADA)
     assert.equal(run1.outcome, 'VERIFIED', run1.reason)
     assert.equal(run1.receipt.checked_how, 'reopened')
     assert.equal((await compiler.loadProgram())?.check_reopened, true)
-    const noReopen = await compiler.run(app.driver(), GRACE)
+    const noReopen = await compiler.run(app.driver({ reopen: false }), GRACE)
     assert.equal(noReopen.outcome, 'STOPPED')
     assert.match(noReopen.reason, /can't reopen/)
+    assert.equal(app.savesFor('C-1002'), 0)
     app.dropField = 'name'
-    const run2 = await compiler.run(app.driver({ reopen: true }), GRACE)
+    const run2 = await compiler.run(app.driver(), GRACE)
     assert.equal(run2.outcome, 'STOPPED', run2.reason)
     assert.equal(run2.receipt.outcome, 'refuted')
+})
+
+test('by default a driver that cannot reopen stops before anything is typed', async (t) => {
+    const dir = tempDir(t)
+    const app = new FakeFormApp()
+    const agent = formAgent()
+    const compiler = autoCompile(agent, options(dir))
+    const driver = app.driver({ reopen: false })
+    const run = await compiler.run(driver, ADA)
+    assert.equal(run.outcome, 'STOPPED', run.reason)
+    assert.match(run.reason, /requireReopen: false/)
+    assert.equal(agent.calls, 0)
+    assert.equal(run.submits, 0)
+    assert.deepEqual(driver.attempts, [])
+    assert.equal(app.saveAttempts, 0)
+    assert.equal(run.compiled, false)
+    assert.equal(run.receipt.outcome, 'blocked')
+    assert.equal(run.receipt.dispatched, false)
+    assert.equal(await new FileWorkLease(join(dir, 'lease')).status('crm', 'c-1001'), null)
+})
+
+test('requireReopen: false checks the post-save screen only and the receipt says same_screen', async (t) => {
+    const dir = tempDir(t)
+    const app = new FakeFormApp()
+    const compiler = autoCompile(formAgent(), options(dir, { requireReopen: false }))
+    const run1 = await compiler.run(app.driver({ reopen: false }), ADA)
+    const run2 = await compiler.run(app.driver({ reopen: false }), GRACE)
+    assert.equal(run1.outcome, 'VERIFIED', run1.reason)
+    assert.equal(run2.outcome, 'VERIFIED', run2.reason)
+    assert.equal(run2.agentCalls, 0)
+    assert.equal(run1.receipt.checked_how, 'same_screen')
+    assert.equal(run2.receipt.checked_how, 'same_screen')
+    assert.ok(verifyReceipt(run2.receipt, KEYS.publicKeyPem))
+    assert.equal((await compiler.loadProgram())?.check_reopened, false)
+    // A compiler on the default asks for the reopened record even though the program does not.
+    const strict = await autoCompile(formAgent(), options(dir)).run(app.driver({ reopen: false }), { ...GRACE, contact_id: 'C-1003' })
+    assert.equal(strict.outcome, 'STOPPED')
+    assert.match(strict.reason, /can't reopen/)
+    assert.equal(app.savesFor('C-1003'), 0)
 })
 
 // -- drift repair --------------------------------------------------------------

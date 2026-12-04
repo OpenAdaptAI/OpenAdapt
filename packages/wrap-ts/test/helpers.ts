@@ -49,6 +49,7 @@ export class FakeFormApp {
         return r ? `Contact ${r.id}\nName: ${r.name ?? ''}\nEmail: ${r.email ?? ''}` : `No contact ${id}`
     }
 
+    /** A driver over the app. `reopen: false` leaves out `reopenText`, as a screen-only driver would. */
     driver(options: { reopen?: boolean } = {}): Driver & { attempts: string[] } {
         const app = this
         let page: 'blank' | 'form' | 'saved' = 'blank'
@@ -101,7 +102,7 @@ export class FakeFormApp {
                 if (page === 'saved') return app.savedPage(last)
                 return ''
             },
-            ...(options.reopen ? { reopenText: (p: Record<string, string | number | boolean>) => app.recordText(String(p.contact_id)) } : {}),
+            ...(options.reopen !== false ? { reopenText: (p: Record<string, string | number | boolean>) => app.recordText(String(p.contact_id)) } : {}),
         }
     }
 }

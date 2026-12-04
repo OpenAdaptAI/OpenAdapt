@@ -18,6 +18,9 @@
     "LICENSE",
     "README.md"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "engines": {
     "node": ">=20"
   },
@@ -25,7 +28,8 @@
     "build": "tsc -p tsconfig.json",
     "build:test": "tsc -p tsconfig.test.json",
     "test": "tsc -p tsconfig.test.json && node --test build/test/*.test.js",
-    "clean": "node -e \"for (const d of ['dist','build']) require('node:fs').rmSync(d,{recursive:true,force:true})\""
+    "clean": "node -e \"for (const d of ['dist','build']) require('node:fs').rmSync(d,{recursive:true,force:true})\"",
+    "prepublishOnly": "npm run clean && npm run build"
   },
   "peerDependencies": {
     "playwright": ">=1.40"

@@ -49,7 +49,19 @@ const compiler = autoCompile(agent, { workflowId: 'new-contact', app: 'crm', sig
 const browser = await chromium.launch()
 const page = await browser.newPage()
 
-const result = await compiler.run(wrapPlaywrightPage(page), {
+// Open the saved record in a new tab and return its text, so the check reads
+// the stored record and not only the success page.
+async function reopenText(params) {
+    const tab = await browser.newPage()
+    try {
+        await tab.goto(`https://crm.example.com/contacts/${params.contact_id}`)
+        return await tab.innerText('body')
+    } finally {
+        await tab.close()
+    }
+}
+
+const result = await compiler.run(wrapPlaywrightPage(page, { reopenText }), {
     name: 'Grace Hopper',
     email: 'grace@example.com',
     contact_id: 'C-1002',
@@ -67,9 +79,9 @@ npm run build:test && node build/examples/playwright.js
 ```
 
 ```text
-C-1001: VERIFIED (cold), agent calls 1, saves 1, receipt confirmed, signature verifies
-C-1002: VERIFIED (warm), agent calls 0, saves 1, receipt confirmed, signature verifies
-C-1002: DUPLICATE_SKIPPED (warm), agent calls 0, saves 0, receipt blocked, signature verifies
+C-1001: VERIFIED (cold), agent calls 1, saves 1, receipt confirmed (reopened), signature verifies
+C-1002: VERIFIED (warm), agent calls 0, saves 1, receipt confirmed (reopened), signature verifies
+C-1002: DUPLICATE_SKIPPED (warm), agent calls 0, saves 0, receipt blocked (unchecked), signature verifies
 the app saved 2 contacts
 ```
 
@@ -93,9 +105,10 @@ Action types are `goto`, `fill`, `click`, `submit` (or `click` with
 through a recording driver. Filling fields is never held. The save is: before
 it is sent, `onBeforeCommit(card)` (when given) sees the staged values, and
 anything but `true` means nothing is sent. After the save the visible page
-text is read back. When every typed value shows on it as whole words and no
-new error text (`error`, `invalid`, `failed`, `could not` and others) appeared,
-the run is `VERIFIED` and the program is written to
+text is read back, and the saved record is reopened with the driver's
+`reopenText(params)`. When every typed value shows on both as whole words and
+no new error text (`error`, `invalid`, `failed`, `could not` and others)
+appeared, the run is `VERIFIED` and the program is written to
 `.openadapt/auto_compile/programs/` (or `cacheDir`). Each typed value is
 replaced by the name of the parameter it came from, so the program holds no
 values.
@@ -117,17 +130,36 @@ Every run ends with one word:
 
 A run stops, and saves nothing, when a step's field is gone, the parameters
 don't match the program, the program file was changed, `onBeforeCommit`
-refused, or the lease can't be reached. A run whose save was sent but not
+refused, the lease can't be reached, or the driver can't reopen the record
+(see below). A run whose save was sent but not
 confirmed also stops, and leaves the record held as uncertain: no retry or
 other worker saves it again until a person checks the record and calls
 `lease.resolve(app, itemKey, committed)`.
 
-When the driver has `reopenText(params)` (open the saved record again and
-return its text), the check also runs on the reopened record, and every value
-must show on both. A success banner that still shows the typed values does not
-pass when the reopened record lost one: the run stops, nothing is compiled,
-and the record stays held as uncertain. `wrapPlaywrightPage(page, {
-reopenText })` passes it through.
+### The reopened record
+
+`reopenText(params)` opens the saved record again (a detail page, a list
+search, best in a new tab) and returns its text. `wrapPlaywrightPage(page, {
+reopenText })` passes it through. A success banner that still shows the typed
+values does not pass when the reopened record lost one: the run stops, nothing
+is compiled, and the record stays held as uncertain. The receipt's
+`checked_how` is `reopened`.
+
+`requireReopen` defaults to `true`, as `require_reopen` does in Python: a
+driver without `reopenText` stops before the agent is called or anything is
+typed, with a `blocked` receipt. A success screen alone can't show a value the
+store dropped. When the app has no way to reopen a record, pass
+`requireReopen: false`; the check then reads only the post-save screen and the
+receipt says `same_screen`:
+
+```ts
+const compiler = autoCompile(agent, { workflowId: 'new-contact', requireReopen: false, signingKey: privateKeyPem })
+const result = await compiler.run(wrapPlaywrightPage(page), params)
+result.receipt.checked_how // 'same_screen'
+```
+
+A program compiled from a reopened check keeps asking for `reopenText` in
+later runs, whatever `requireReopen` says.
 
 ### Saves outside `submit`
 
@@ -241,12 +273,14 @@ workers racing for one record (one save); eight processes racing for one
 lease file; a renamed field (stops, nothing sent) and a renamed Save button
 (stops as uncertain, retry held); `onBeforeCommit` refusing; a click on Save
 outside `submit` (held as uncertain); a success banner that shows a value the
-reopened record lost (stops, held, not compiled); drift repair on a masked
+reopened record lost (stops, held, not compiled); a driver that can't reopen
+(stops before typing) and `requireReopen: false` (`same_screen`); drift repair on a masked
 page, with no raw value in what the hook sees and the repair saved only after
 a checked save; `RemoteWorkLease`
 against a local server; `cloudPrepareGate` approved, rejected, timed out and
 unreachable; and receipts and programs read across Python and TypeScript. One
-test drives a real headless Chromium against a local form; it is skipped when
+test drives a real headless Chromium against a local form and reopens each
+saved contact in a new tab; it is skipped when
 no Playwright Chromium is installed
 (`npx playwright-core install chromium-headless-shell`), and fails instead
 when `CI` is set. The receipt tests run `python3` (with `cryptography`) on

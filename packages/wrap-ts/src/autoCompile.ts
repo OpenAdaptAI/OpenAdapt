@@ -76,7 +76,10 @@ export type Params = Record<string, string | number | boolean>
 
 type MaybePromise<T> = T | Promise<T>
 
-/** What the compiler needs from a page. `goto` and `reopenText` are optional. */
+/**
+ * What the compiler needs from a page. `goto` is optional; `reopenText` is
+ * required for `VERIFIED` unless `requireReopen: false`.
+ */
 export interface Driver {
     goto?(url: string): MaybePromise<unknown>
     fill(target: string, value: string): MaybePromise<unknown>
@@ -111,8 +114,9 @@ export interface PageLike {
 /**
  * A `Driver` over a Playwright `Page`. `timeoutMs` is short on purpose: a
  * selector that no longer matches should stop the run quickly, not wait half
- * a minute. Pass `reopenText` to have the post-save check also read the
- * reopened record.
+ * a minute. Pass `reopenText` (open the saved record, say in a new tab, and
+ * return its text) so the post-save check also reads the reopened record;
+ * without it the compiler stops before typing unless `requireReopen: false`.
  */
 export function wrapPlaywrightPage(
     page: PageLike,
@@ -217,6 +221,12 @@ export interface AutoCompileOptions {
     onBeforeCommit?: (card: StagedCard) => MaybePromise<boolean>
     /** Selectors of the controls that save. In Run 1 a `click` on one goes through `submit`. */
     commitTargets?: readonly string[]
+    /**
+     * Default true: `VERIFIED` needs the reopened record, so a driver without
+     * `reopenText` stops before anything is typed. With false, the check reads
+     * only the post-save screen and the receipt says `same_screen`.
+     */
+    requireReopen?: boolean
     /**
      * Called in Run 2..N when a `fill` before the save fails, with a masked
      * copy of the page (no field values). Return a new selector, using the
@@ -513,6 +523,22 @@ export class AutoCompiler {
         return program === null ? this.cold(driver, params) : this.warm(driver, params, program)
     }
 
+    private get requireReopen(): boolean {
+        return this.options.requireReopen ?? true
+    }
+
+    private cannotReopen(mode: 'cold' | 'warm', itemKey: string, params: Params, program?: CompiledProgram): AutoRunResult {
+        return this.result('STOPPED', mode, {
+            itemKey,
+            reason:
+                "this driver can't reopen the saved record, and a success screen alone can't show a value " +
+                'the store dropped; give the driver reopenText (wrapPlaywrightPage(page, { reopenText })) ' +
+                'or pass requireReopen: false; nothing was done',
+            params,
+            program,
+        })
+    }
+
     // -- lease ----------------------------------------------------------------
     private async claim(lease: WorkLease, itemKey: string): Promise<LeaseClaim> {
         let claim = await lease.claim(this.app, itemKey)
@@ -584,6 +610,7 @@ export class AutoCompiler {
             return this.result('STOPPED', 'cold', { itemKey: '', reason: (err as Error).message, params })
         }
         const itemKey = canonicalItemKey(...fields.map((k) => params[k]))
+        if (this.requireReopen && !driver.reopenText) return this.cannotReopen('cold', itemKey, params)
         const lease = this.newLease()
         const claimed = await this.tryClaim(lease, itemKey)
         const stop = this.claimOrStop(claimed, 'cold', itemKey, params)
@@ -852,13 +879,8 @@ export class AutoCompiler {
         }
         const itemKey = canonicalItemKey(...program.item_key_fields.map((k) => params[k]))
         const reopen = driver.reopenText
-        if (program.check_reopened && !reopen) {
-            return this.result('STOPPED', 'warm', {
-                itemKey,
-                reason: "the program checks the reopened record, and this driver can't reopen",
-                params,
-                program,
-            })
+        if ((this.requireReopen || program.check_reopened) && !reopen) {
+            return this.cannotReopen('warm', itemKey, params, program)
         }
         const lease = this.newLease()
         const claimed = await this.tryClaim(lease, itemKey)

@@ -42,10 +42,20 @@ test('headless Chromium: Run 1 compiles, Run 2 replays with 0 agent calls, a mov
         settle: { initialDelayMs: 100, maxPolls: 3, budgetMs: 5000 },
         leaseWaitMs: 200,
     })
+    // Open the saved contact in a new tab and read it, as a person would.
+    const reopenText = async (p: Record<string, string | number | boolean>) => {
+        const tab = await b.newPage()
+        try {
+            await tab.goto(`${app.url}/contacts/${encodeURIComponent(String(p.contact_id))}`)
+            return await tab.innerText('body')
+        } finally {
+            await tab.close()
+        }
+    }
     const runOn = async (params: Record<string, string>, timeoutMs = 5000) => {
         const page = await b.newPage()
         try {
-            return await compiler.run(wrapPlaywrightPage(page, { timeoutMs }), params)
+            return await compiler.run(wrapPlaywrightPage(page, { timeoutMs, reopenText }), params)
         } finally {
             await page.close()
         }
@@ -54,6 +64,7 @@ test('headless Chromium: Run 1 compiles, Run 2 replays with 0 agent calls, a mov
     const run1 = await runOn({ name: 'Ada Lovelace', email: 'ada@example.com', contact_id: 'C-1001' })
     assert.equal(run1.outcome, 'VERIFIED', run1.reason)
     assert.equal(run1.compiled, true)
+    assert.equal(run1.receipt.checked_how, 'reopened')
     const run2 = await runOn({ name: 'Grace Hopper', email: 'grace@example.com', contact_id: 'C-1002' })
     assert.equal(run2.outcome, 'VERIFIED', run2.reason)
     assert.equal(run2.agentCalls, 0)
