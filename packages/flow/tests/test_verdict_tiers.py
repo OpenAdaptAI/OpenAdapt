@@ -526,3 +526,65 @@ def test_settling_ignores_motion_outside_the_scope(
         stop.set()
         t.join(timeout=5)
     assert r.outcome.value == "CONFIRMED", r.reasons
+
+
+# -- failures inside the helpers that must not fail a check (#2825) ---------------------
+
+
+def test_the_retry_wait_ends_on_a_database_error_instead_of_raising(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    c = Contract.from_dict(contract(store), name="c")
+
+    class Locked:
+        def capture_pre_state(self) -> Any:
+            raise sqlite3.OperationalError("database is locked")
+
+    import openadapt_flow.verify_run as verify_run
+
+    monkeypatch.setattr(verify_run, "_build_verifier", lambda cfg, params: Locked())
+    # Only a wait: the error ends it, and the judge that follows reads again.
+    assert (
+        await_effects(
+            c, {"note": "New", "user": ACTOR}, budget_s=8, sleep=lambda s: None
+        )
+        == 0
+    )
+
+
+def test_the_retry_wait_ends_when_building_the_reader_hits_a_database_error(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    c = Contract.from_dict(contract(store), name="c")
+
+    def locked(cfg: Any, params: Any) -> Any:
+        raise sqlite3.OperationalError("database is locked")
+
+    import openadapt_flow.verify_run as verify_run
+
+    monkeypatch.setattr(verify_run, "_build_verifier", locked)
+    assert (
+        await_effects(
+            c, {"note": "New", "user": ACTOR}, budget_s=8, sleep=lambda s: None
+        )
+        == 0
+    )
+
+
+def test_the_enforcement_log_never_raises_on_a_database_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class R:
+        write_id = "a"
+        outcome = type("O", (), {"value": "CONFIRMED"})()
+        tier = ""
+
+    def locked(*args: Any, **kwargs: Any) -> Any:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.delenv("OPENADAPT_ENFORCEMENT", raising=False)
+    monkeypatch.setattr(enforcement, "_append", locked)
+    monkeypatch.setattr(enforcement, "status", locked)
+    assert enforcement.observe("sha256:" + "1" * 64, R()) == "shadow"
+    monkeypatch.setenv("OPENADAPT_ENFORCEMENT", "gating")
+    assert enforcement.observe("sha256:" + "1" * 64, R()) == "gating"
