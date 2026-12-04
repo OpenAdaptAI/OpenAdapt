@@ -733,3 +733,20 @@ def test_engine_drops_short_pin_repeated_only_in_a_header_name():
         request_body={"pin": SHORT_PIN, "note": "ordinary note"},
     )
     assert redact_network_save(line) is None
+
+
+def test_saves_from_tabs_outside_the_recording_are_not_captured():
+    """A POST from a tab the recording was not started on is never queued."""
+    results = _run(
+        [
+            {"mode": "record", "tabId": 7},
+            {"request": _request(tabId=8)},  # another tab: e.g. webmail
+            {"state": True},
+            {"request": _request(tabId=7)},
+            {"state": True},
+        ]
+    )
+    states = [r for r in results if "networkListening" in r]
+    assert states[0]["queued"] == []
+    assert states[0]["pendingSaves"] == 0
+    assert len(states[1]["queued"]) == 1
