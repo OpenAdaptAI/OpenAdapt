@@ -302,6 +302,12 @@ _SUBMIT_CONTROL_JS = """el => {
     return false;
   };
   if (activatesSubmit(el)) return true;
+  if (el.querySelectorAll) {
+    for (const child of el.querySelectorAll('button, input, label')) {
+      if (submits(child)) return true;
+      if (child.tagName.toLowerCase() === 'label' && submits(child.control)) return true;
+    }
+  }
   const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
   if (rect && rect.width > 0 && rect.height > 0) {
     let cx = rect.left + rect.width / 2;
@@ -455,9 +461,21 @@ class PlaywrightDriver:
 
     def _validate_reopen_url(self, params: Mapping[str, Any]) -> str:
         url = self._reopen_address(params)
+        if any(ord(c) <= 0x20 or ord(c) == 0x7F for c in url):
+            raise ValueError("reopen_url must not contain spaces or control characters")
         parsed = urllib.parse.urlsplit(url)
-        if not parsed.scheme or not parsed.netloc:
-            raise ValueError(f"reopen_url must resolve to an absolute URL, got {url!r}")
+        if (
+            parsed.scheme not in ("http", "https")
+            or not parsed.netloc
+            or not parsed.hostname
+        ):
+            raise ValueError("reopen_url must resolve to an absolute http/https URL")
+        try:
+            port = parsed.port
+        except ValueError as exc:
+            raise ValueError("reopen_url has an invalid port") from exc
+        if port is not None and not (1 <= port <= 65535):
+            raise ValueError("reopen_url has an out-of-range port")
         return url
 
     def _resolved_reopen_url(self, params: Mapping[str, Any]) -> str:
@@ -784,31 +802,15 @@ def _marker_counts(text: str, markers: tuple[str, ...]) -> dict[str, int]:
     return out
 
 
-def _scrub_line(line: str, values: Any) -> str:
-    """Fold ``line`` and strip this run's typed values so stable label lines
-    produce the same digest across records."""
-    folded = _fold(line)
-    if not folded:
-        return ""
-    needles = sorted(
-        {f for f in (_fold(str(v)) for v in values) if f},
-        key=len,
-        reverse=True,
-    )
-    for needle in needles:
-        folded = re.sub(rf"(?<!\w){re.escape(needle)}(?!\w)", " ", folded)
-    return " ".join(folded.split())
-
-
 def _error_lines(
-    text: str, markers: tuple[str, ...], values: Any = ()
+    text: str, markers: tuple[str, ...]
 ) -> tuple[dict[str, int], dict[str, tuple[str, ...]]]:
-    """Digest and count each line of ``text`` that shows any error marker
-    after removing this run's values, along with the markers on each digest."""
+    """Digest and count each line of ``text`` that shows any error marker,
+    along with the markers on each digest."""
     counts: dict[str, int] = {}
     by_digest: dict[str, tuple[str, ...]] = {}
     for raw in text.splitlines():
-        cleaned = _scrub_line(raw, values)
+        cleaned = _fold(raw)
         if not cleaned:
             continue
         found = _markers_in(cleaned, markers)
@@ -818,6 +820,21 @@ def _error_lines(
         counts[digest] = counts.get(digest, 0) + 1
         by_digest[digest] = found
     return counts, by_digest
+
+
+_CSS_HEX_ESCAPE = re.compile(r"\\([0-9a-fA-F]{1,6})[ \t\r\n\f]?")
+_CSS_CHAR_ESCAPE = re.compile(r"\\([^\n\r\f0-9a-fA-F])")
+
+
+def _css_unescape(text: str) -> str:
+    """Decode CSS identifier escapes (``\\:``, ``\\3a ``) so record IDs
+    escaped in a selector are still recognized."""
+
+    def _hex(match: re.Match[str]) -> str:
+        code = int(match.group(1), 16)
+        return chr(code) if 1 <= code <= 0x10FFFF else "\ufffd"
+
+    return _CSS_CHAR_ESCAPE.sub(r"\1", _CSS_HEX_ESCAPE.sub(_hex, text))
 
 
 def _key_fields(
@@ -853,7 +870,13 @@ def _holds(target: str, value: str, *, record: bool = False) -> bool:
     needle = _fold(value)
     if not needle:
         return False
-    for text in {target, urllib.parse.unquote_plus(target)}:
+    unquoted = urllib.parse.unquote_plus(target)
+    for text in {
+        target,
+        unquoted,
+        _css_unescape(target),
+        _css_unescape(unquoted),
+    }:
         folded = _fold(text)
         if (record or len(needle) >= 3) and needle in folded:
             return True
@@ -937,7 +960,12 @@ def _reopener(
             (lambda: check(dict(params))) if takes_params else (lambda: check())
         )
         if isinstance(ready, Errored):
-            return None, f"{ready.exc_type}: {ready.reason}"
+            detail = ready.reason
+            for v in params.values():
+                sv = str(v).strip()
+                if sv and sv in detail:
+                    detail = detail.replace(sv, "(redacted)")
+            return None, f"{ready.exc_type}: {detail}"
         if not isinstance(ready, Observed) or ready.value is not True:
             return None, ""
     frozen = dict(params)
@@ -956,15 +984,17 @@ _FORM_VOCAB: frozenset[str] = frozenset(
     (
         "add address back button cancel checkbox city clear close confirm "
         "continue country create date delete description dob edit email field "
-        "first form input label last login middle name new next no note notes "
+        "first form input label last login middle name new next note notes "
         "number ok password phone postal previous radio remove required reset "
         "save search select send submit text textarea title type update "
-        "username value yes zip"
+        "username value zip"
     ).split()
 )
 _PLACEHOLDER = re.compile(r"SYM_[0-9A-F]{8}")
-_WORD = re.compile(r"SYM_[0-9A-F]{8}|\w+|[^\s\w-]+")
+_WORD = re.compile(r"SYM_[0-9A-F]{8}|\w+|[^\s\w]+")
+_ID_ATTR_TOKEN = re.compile(r"SYM_[0-9A-F]{8}|\w+|[^\s\w-]+")
 _SELECTOR_TOKEN = re.compile(r"""SYM_[0-9A-F]{8}|\w+|[^\s\w#.\-:\[\]()="',/>]+""")
+_ID_ATTRS = frozenset({"id", "name", "for"})
 _CONTROL_ID = re.compile(r"""^(?:\[data-oa-control=["']?(c\d+)["']?\]|(c\d+))$""")
 #: The only tags and attributes a repair agent sees. Everything else (table
 #: cells, links, option lists, prefilled values, data-* attributes, custom
@@ -1025,6 +1055,11 @@ class _RepairMask:
     def text(self, text: str) -> str:
         return _WORD.sub(self._symbol, text)
 
+    def attr_text(self, attr: str, text: str) -> str:
+        if attr in _ID_ATTRS:
+            return _ID_ATTR_TOKEN.sub(self._symbol, text)
+        return _WORD.sub(self._symbol, text)
+
     def selector_text(self, text: str) -> str:
         return _SELECTOR_TOKEN.sub(self._symbol, text)
 
@@ -1055,7 +1090,10 @@ class _RepairMask:
                 if tag not in _REPAIR_TAGS:
                     return
                 attrs = {k: v or "" for k, v in raw if k in _REPAIR_ATTRS}
-                parts = [f'{k}="{html.escape(mask.text(v))}"' for k, v in attrs.items()]
+                parts = [
+                    f'{k}="{html.escape(mask.attr_text(k, v))}"'
+                    for k, v in attrs.items()
+                ]
                 if tag in _CONTROL_TAGS:
                     cid = f"c{len(mask.controls) + 1}"
                     mask.controls[cid] = mask._selector(tag, attrs)
@@ -1338,24 +1376,48 @@ class _ScreenCheck:
 
             def no_error(seen: object, surface: str = surface) -> tuple[Any, str]:
                 if isinstance(seen, ReopenedRecord):
-                    # The page's text, read apart from the fields: an error
-                    # shown beside correct fields still stops the run.
-                    text = "\n".join([*map(str, seen.fields.values()), seen.page_text])
+                    # Check the page text as-is (without stripping typed values)
+                    # plus any field whose value differs from what was expected.
+                    extra_fields = [
+                        str(v)
+                        for k, v in seen.fields.items()
+                        if k not in self.expected
+                        or _fold(str(v)) != _fold(self.expected[k])
+                    ]
+                    text = "\n".join([*extra_fields, seen.page_text])
                 elif isinstance(seen, Mapping):
-                    text = "\n".join(str(v) for v in seen.values())
+                    text = "\n".join(
+                        str(v)
+                        for k, v in seen.items()
+                        if k not in self.expected
+                        or _fold(str(v)) != _fold(self.expected[k])
+                    )
                 else:
                     text = str(seen)
                 if surface == "reopened":
-                    lines, by_digest = _error_lines(
-                        text, self.markers, (*self.expected.values(), *self.context)
-                    )
-                    self.reopened_lines = lines
+                    lines: dict[str, int] = {}
                     found: list[str] = []
-                    for digest, count in lines.items():
-                        if count > self.reopened_floor.get(digest, 0):
-                            for marker in by_digest[digest]:
-                                if marker not in found:
-                                    found.append(marker)
+                    remaining: list[str] = []
+                    for raw in text.splitlines():
+                        cleaned = _fold(raw)
+                        if not cleaned:
+                            continue
+                        markers_on_line = _markers_in(cleaned, self.markers)
+                        if markers_on_line:
+                            digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
+                            lines[digest] = lines.get(digest, 0) + 1
+                            if lines[digest] > self.reopened_floor.get(digest, 0):
+                                for marker in markers_on_line:
+                                    if marker not in found:
+                                        found.append(marker)
+                        else:
+                            remaining.append(cleaned)
+                    self.reopened_lines = lines
+                    # Catch multi-word error text split across consecutive lines
+                    # (e.g. "Not\nsaved") after removing known label lines.
+                    for marker in _markers_in(" ".join(remaining), self.markers):
+                        if marker not in found:
+                            found.append(marker)
                     if found:
                         return Status.REFUTED, "error text: " + ", ".join(found)
                     return Status.HELD, "no error text"
@@ -1845,13 +1907,17 @@ class AutoCompiler:
                     "it may have saved, so the record is held for a person"
                 )
             fields = {s.target: s.value or "" for s in recorder.steps if s.op == "fill"}
+            overwritten_vals = {
+                (s.value or "")
+                for s in recorder.steps
+                if s.op == "fill" and fields.get(s.target) != (s.value or "")
+            }
             lost = sorted(
                 k
                 for k, v in params.items()
-                if str(v) not in fields.values()
-                and any(
-                    s.op == "fill" and (s.value or "") == str(v) for s in recorder.steps
-                )
+                if str(v) in overwritten_vals
+                and sum(1 for fv in fields.values() if fv == str(v))
+                < sum(1 for pv in params.values() if str(pv) == str(v))
             )
             if lost:
                 # Typed, then overwritten in the same field: the save would
@@ -1893,11 +1959,7 @@ class AutoCompiler:
                 context=tuple(str(v) for v in params.values()),
                 aliases=aliases,
                 baseline=before.value,
-                reopened_floor=_error_lines(
-                    before.value,
-                    self.error_markers,
-                    (*fields.values(), *(str(v) for v in params.values())),
-                )[0],
+                reopened_floor=_error_lines(before.value, self.error_markers)[0],
             )
             state["check"] = check
             state["commit_target"] = target

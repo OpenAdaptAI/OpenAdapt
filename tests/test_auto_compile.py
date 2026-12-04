@@ -898,12 +898,14 @@ def test_mask_dom_masks_a_form_word_that_is_a_typed_value():
 
 
 def test_mask_dom_refuses_a_value_it_cant_hide():
-    # Non-hyphen symbols are masked, while a value made solely of hyphens
-    # (kept to preserve attribute/id separators) is caught by the post-mask check.
-    masked, tokens = mask_dom_for_repair("<label>#!#</label>", ["#!#"])
-    assert "#!#" not in masked and "#!#" in tokens.values()
+    # Captions mask every non-word run (including hyphens and symbols); only
+    # hyphens inside id/name/for stay as separators, and mask.check catches any
+    # raw value that survives.
+    masked, tokens = mask_dom_for_repair("<label>#!# --- Yes</label>", ["#!#"])
+    assert "#!#" not in masked and "---" not in masked and "Yes" not in masked
+    assert {"#!#", "---", "Yes"} <= set(tokens.values())
     with pytest.raises(ValueError):
-        mask_dom_for_repair("<label>---</label>", ["---"])
+        mask_dom_for_repair('<input id="---">', ["---"])
 
 
 class _Repair:
@@ -2543,3 +2545,104 @@ def test_reopen_template_missing_a_parameter_stops_before_the_agent(tmp_path, ap
     assert result.outcome is AutoRunOutcome.STOPPED and result.submits == 0
     assert "patient_id" in result.reason and called == []
     assert app.save_clicks == 0
+
+
+# ---------------------------------------------------------------------------
+# review findings on b82f6a7f (Codex), one test each
+# ---------------------------------------------------------------------------
+
+
+def test_css_escaped_record_id_in_selector_is_not_compiled():
+    from openadapt.auto_compile import _holds
+
+    assert _holds(r"#saveROW\:42", "ROW:42", record=True)
+    assert _holds(r"#saveROW\3a 42", "ROW:42", record=True)
+
+
+def test_reopened_error_across_newlines_and_matching_typed_value_both_stop(
+    tmp_path, app, key
+):
+    compiler = _compiler(tmp_path, StepAgent(), key)
+    assert compiler.run(ApprovalPageDriver(app), _params(1)).compiled
+
+    split_err = ApprovalPageDriver(app)
+    split_err.page_text = "Member record\nNot\nsaved"
+    res1 = compiler.run(split_err, _params(2))
+    assert (
+        res1.outcome is AutoRunOutcome.STOPPED and "reopened:error_text" in res1.reason
+    )
+
+    same_word = ApprovalPageDriver(app)
+    same_word.page_text = "Not saved"
+    res2 = compiler.run(same_word, {**_params(3), "name": "Saved"})
+    assert (
+        res2.outcome is AutoRunOutcome.STOPPED and "reopened:error_text" in res2.reason
+    )
+
+
+def test_second_empty_field_does_not_hide_overwritten_clear(tmp_path, app, key):
+    app.fields = set(FIELDS) | {"#notes"}
+
+    def agent(driver: Any, params: dict[str, str]) -> None:
+        driver.click("#new")
+        driver.fill("#name", params["name"])
+        driver.fill("#email", params["email"])
+        driver.fill("#email", params["backup_email"])
+        driver.fill("#notes", params["notes"])
+        driver.fill("#member_id", params["member_id"])
+        driver.submit("#save")
+
+    params = {
+        **_params(1),
+        "email": "",
+        "notes": "",
+        "backup_email": "ops@example.org",
+    }
+    compiler = _compiler(tmp_path, agent, key)
+    result = compiler.run(FakeDriver(app), params)
+    assert result.outcome is AutoRunOutcome.STOPPED and result.submits == 0
+    assert "overwritten" in result.reason and app.save_clicks == 0
+
+
+def test_unrelated_hyphens_and_yes_never_reach_repair_hook():
+    masked, tokens = mask_dom_for_repair(
+        '<form><label>--- <input id="email_box" aria-label="--- Yes"></label></form>',
+        [],
+    )
+    assert "---" not in masked and "Yes" not in masked
+    assert {"---", "Yes"} <= set(tokens.values())
+
+
+def test_reopen_url_bad_port_refused_and_receipt_redacts_record_id(tmp_path, app, key):
+    class Tab:
+        def close(self) -> None:
+            pass
+
+    class Page:
+        class context:  # noqa: N801
+            @staticmethod
+            def new_page() -> Tab:
+                return Tab()
+
+    bad_port = PlaywrightDriver(Page(), reopen_url="https://h:abc/m/{member_id}")
+    with pytest.raises(ValueError, match="port"):
+        bad_port.check_reopen({"member_id": "SECRET-99"})
+
+    rel = PlaywrightDriver(Page(), reopen_url="/m/{member_id}")
+    compiler = _compiler(tmp_path, StepAgent(), key)
+    result = compiler.run(rel, {**_params(1), "member_id": "SECRET-99"})
+    assert result.outcome is AutoRunOutcome.STOPPED and result.submits == 0
+    assert "SECRET-99" not in result.reason
+    assert "SECRET-99" not in result.receipt.reason
+
+
+def test_canonical_item_key_separates_pipe_boundaries_and_is_idempotent():
+    from openadapt.transducer_concurrency import canonical_item_key
+
+    k1 = canonical_item_key("NORTH|WEST", "REF-9")
+    k2 = canonical_item_key("NORTH", "WEST|REF-9")
+    k3 = canonical_item_key("NORTH", "WEST", "REF-9")
+    assert len({k1, k2, k3}) == 3
+    assert canonical_item_key(k1) == k1
+    assert canonical_item_key(k2) == k2
+    assert canonical_item_key("ORG-1", "M-0001") == "org-1|m-0001"

@@ -542,7 +542,9 @@ def test_auto_compile_picks_up_the_lease_url(tmp_path, lease_server, monkeypatch
     seen, faults = _SERVERS[url]
     assert faults["refused"] == []
     wire = "\n".join(seen).lower()
-    assert all(w not in wire for w in ("m-0001", "m-0002", "ada", "lovelace"))
+    # Check non-hex personal strings (avoid 3-char hex strings like "ada" that
+    # can appear by chance inside a random UUID4 holder id).
+    assert all(w not in wire for w in ("m-0001", "m-0002", "lovelace", "example.org"))
 
 
 def test_explicit_lease_wins_over_the_env(tmp_path, monkeypatch):
