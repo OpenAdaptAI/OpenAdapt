@@ -75,43 +75,22 @@ export function casefold(text: string): string {
 // matches U+FEFF and misses U+001C..U+001F and U+0085.
 const PY_SPACE = /[\t\n\v\f\r\x1c-\x1f \x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/
 
-// Code points whose NFKC or case-folding changed between Unicode 15.1
-// (Python 3.12/3.13) and Unicode 16.0 (Node 22 / Python 3.14). Rejecting
-// them prevents Node and Python workers from hashing the same string ID
-// to different lease keys.
-const UNICODE_VERSION_AMBIGUOUS: readonly [number, number][] = [
-    [0x1c89, 0x1c89],
-    [0xa7cb, 0xa7cc],
-    [0xa7ce, 0xa7ce],
-    [0xa7d2, 0xa7d2],
-    [0xa7d4, 0xa7d4],
-    [0xa7da, 0xa7da],
-    [0xa7dc, 0xa7dc],
-    [0xa7f1, 0xa7f1],
-    [0x10d50, 0x10d65],
-    [0x16ea0, 0x16eb8],
-    [0x1ccd6, 0x1ccf9],
-]
-
-function isVersionAmbiguous(cp: number): boolean {
-    for (const [lo, hi] of UNICODE_VERSION_AMBIGUOUS) {
-        if (cp >= lo && cp <= hi) return true
-    }
-    return false
-}
+// Printable ASCII plus ASCII whitespace only: guarantees identical NFKC,
+// case-folding, and whitespace splitting across every Unicode, Node, and
+// Python runtime (including arbitrary combining sequences).
+const ASCII_KEY_CHARS = /^[\t\n\v\f\r\x20-\x7e]*$/
 
 /**
  * One stable key for a work item, as Python's `canonical_item_key` builds it:
- * each string part NFKC-normalized, case-folded and with whitespace runs
- * collapsed, empty parts dropped, joined with `|` (or `json:[...]` when a
- * multi-part key contains `|` or starts with `json:` so boundaries never
- * collide while single-part calls stay idempotent).
+ * each ASCII string part lower-cased and with ASCII whitespace runs collapsed,
+ * empty parts dropped, joined with `|` (or `json:[...]` when a multi-part key
+ * contains `|` or starts with `json:` so boundaries never collide while
+ * single-part calls stay idempotent).
  *
  * Non-string parts (such as JSON numbers `42.0` vs `42` or `0.000001` vs
- * `1e-06`) and Unicode code points whose case-folding differs across Python
- * 3.12 (Unicode 15.1) and Node 22 (Unicode 16.0) are rejected with
- * `TypeError`, so Python and TypeScript workers never claim separate leases
- * on the same record.
+ * `1e-06`) and non-ASCII characters (whose NFKC/NFC/casefold rules vary across
+ * Node and Python Unicode versions) are rejected with `TypeError` so Python
+ * and TypeScript workers never claim separate leases on the same record.
  */
 export function canonicalItemKey(...parts: readonly (string | null | undefined)[]): string {
     const out: string[] = []
@@ -122,15 +101,12 @@ export function canonicalItemKey(...parts: readonly (string | null | undefined)[
                 `canonicalItemKey requires string parts (got ${typeof part}); pass numeric IDs as strings so Python and TypeScript compute the same lease key`,
             )
         }
-        for (const ch of part) {
-            const cp = ch.codePointAt(0) as number
-            if (isVersionAmbiguous(cp)) {
-                throw new TypeError(
-                    `canonicalItemKey rejected U+${cp.toString(16).toUpperCase().padStart(4, '0')} because its case-folding differs across Unicode 15.1 and 16.0 runtimes`,
-                )
-            }
+        if (!ASCII_KEY_CHARS.test(part)) {
+            throw new TypeError(
+                'canonicalItemKey requires ASCII string parts so Python and TypeScript runtimes always compute identical lease digests',
+            )
         }
-        const text = casefold(part).split(PY_SPACE).filter(Boolean).join(' ')
+        const text = part.toLowerCase().split(PY_SPACE).filter(Boolean).join(' ')
         if (text) out.push(text)
     }
     if (out.length > 1 && (out.some((p) => p.includes('|')) || out[0]?.startsWith('json:'))) {

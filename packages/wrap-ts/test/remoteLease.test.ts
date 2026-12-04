@@ -100,10 +100,10 @@ test('cloud lease wire contract: every request matches the server regexes, and n
     assert.equal([...rows.keys()][0], `crm-prod\n${digest('c-1001')}`)
 })
 
-test('the item key digest folds case, width and spacing like canonical_item_key before the HMAC', () => {
+test('the item key digest folds ASCII case and spacing before the HMAC and rejects non-ASCII', () => {
     assert.equal(leaseItemDigest(HMAC_KEY, '  C-1001 '), digest('c-1001'))
-    assert.equal(leaseItemDigest(HMAC_KEY, 'ＣＯ-1001'), digest('co-1001'))
-    assert.equal(leaseItemDigest(HMAC_KEY, 'Straße'), digest('strasse'), 'ß folds to ss, as Python casefold does')
+    assert.equal(leaseItemDigest(HMAC_KEY, 'CO\t-1001'), digest('co -1001'))
+    assert.throws(() => leaseItemDigest(HMAC_KEY, 'Straße'), TypeError)
     assert.notEqual(leaseItemDigest('another-key-0123456789', 'c-1001'), digest('c-1001'))
     assert.throws(() => leaseItemDigest(HMAC_KEY, '   '), LeaseConfigError)
 })

@@ -178,6 +178,12 @@ function approvalChanges(answer: Record<string, unknown>, card: PrepareCard): st
     if (typeof choice.approve_all !== 'boolean' || !isRecord(choice.slot_bindings)) {
         return 'the nested approval resolution is incomplete'
     }
+    if (typeof choice.operator_id !== 'string' || !choice.operator_id.trim()) {
+        return 'the nested approval resolution carries no operator_id'
+    }
+    if (typeof choice.resolved_at_utc !== 'string' || !choice.resolved_at_utc.trim()) {
+        return 'the nested approval resolution carries no resolved_at_utc'
+    }
     if (isRecord(choice.parameter_values) && Object.keys(choice.parameter_values).length) {
         return 'the approval supplies parameter values the staged save does not hold'
     }

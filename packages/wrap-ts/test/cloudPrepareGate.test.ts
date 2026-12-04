@@ -43,7 +43,13 @@ function prepareServer(answers: (cardId: string) => unknown[], options: { failEn
                     commit_mode: enqueuedCard.commit_mode,
                     action: 'approve',
                     merged_bindings: enqueuedCard.staged_bindings,
-                    resolution: { card_id: enqueuedCard.card_id, slot_bindings: {}, approve_all: true },
+                    resolution: {
+                        card_id: enqueuedCard.card_id,
+                        operator_id: 'op_test',
+                        resolved_at_utc: '2026-12-04T00:00:00Z',
+                        slot_bindings: {},
+                        approve_all: true,
+                    },
                 },
             }
         }

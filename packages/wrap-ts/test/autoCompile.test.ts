@@ -320,8 +320,8 @@ test('a version 1 program and a Python program are refused; a version 2 program 
     assert.throws(() => parseProgram({ ...raw, commit_target: '#other' }), /changed after it was compiled/)
 })
 
-test('item keys fold case, width and spacing', () => {
-    assert.equal(canonicalItemKey('  C-1001 ', null, 'ＲＯＷＡＮ  Vale'), 'c-1001|rowan vale')
+test('item keys fold case and spacing for ASCII IDs', () => {
+    assert.equal(canonicalItemKey('  C-1001 ', null, 'ROWAN  Vale'), 'c-1001|rowan vale')
 })
 
 test('wrapPlaywrightPage passes a short timeout and reads the body text', async () => {

@@ -1902,6 +1902,8 @@ test('sixth review #5: cloudPrepareGate refuses an approval that overrides stage
         | 'added-portal-name'
         | 'missing-commit-mode'
         | 'missing-nested-resolution'
+        | 'missing-operator-id'
+        | 'missing-resolved-at'
         | 'wrong-action'
         | 'wrong-res-card-id'
         | 'non-string-binding'
@@ -1930,7 +1932,13 @@ test('sixth review #5: cloudPrepareGate refuses an approval that overrides stage
                 commit_mode: enqueued.commit_mode,
                 action: 'approve',
                 merged_bindings: baseBindings,
-                resolution: { card_id: cardId, slot_bindings: {}, approve_all: true },
+                resolution: {
+                    card_id: cardId,
+                    operator_id: 'op_reviewer',
+                    resolved_at_utc: '2026-12-04T00:00:00Z',
+                    slot_bindings: {},
+                    approve_all: true,
+                },
             }
             let returnedCard: Record<string, unknown> | undefined = baseCard
             if (mode === 'override-binding') {
@@ -1951,6 +1959,10 @@ test('sixth review #5: cloudPrepareGate refuses an approval that overrides stage
                 delete baseResolution.commit_mode
             } else if (mode === 'missing-nested-resolution') {
                 delete baseResolution.resolution
+            } else if (mode === 'missing-operator-id') {
+                delete (baseResolution.resolution as Record<string, unknown>).operator_id
+            } else if (mode === 'missing-resolved-at') {
+                delete (baseResolution.resolution as Record<string, unknown>).resolved_at_utc
             } else if (mode === 'wrong-action') {
                 baseResolution.action = 'reject'
             } else if (mode === 'wrong-res-card-id') {
@@ -1991,6 +2003,8 @@ test('sixth review #5: cloudPrepareGate refuses an approval that overrides stage
         'added-portal-name',
         'missing-commit-mode',
         'missing-nested-resolution',
+        'missing-operator-id',
+        'missing-resolved-at',
         'wrong-action',
         'wrong-res-card-id',
         'non-string-binding',
@@ -2058,17 +2072,39 @@ test('seventh review #3: selector context is not dropped across containers of th
     assert.match(maskedExact.html, /<button class="compact">/)
     assert.equal((maskedExact.html.match(/compact/g) ?? []).length, 1, maskedExact.html)
     assert.ok(!maskedExact.html.includes('outpatient'), maskedExact.html)
+
+    // Multi-word [class~="compact outpatient"] matches nothing in CSS and must unmask nothing.
+    const maskedMulti = maskHtmlForRepair(exactHtml, [], {
+        staticSelectors: ['button[class~="compact outpatient"]'],
+    })
+    assert.ok(!maskedMulti.html.includes('compact') && !maskedMulti.html.includes('outpatient'), maskedMulti.html)
 })
 
-test('seventh review #6: canonicalItemKey rejects numeric IDs and Unicode-15.1/16.0 divergent code points', async (t) => {
+test('seventh review #6: canonicalItemKey rejects numeric IDs and non-ASCII sequences, and checks legacy pipe rows on upgrade', async (t) => {
     assert.throws(() => canonicalItemKey(42 as unknown as string), TypeError)
     assert.throws(() => canonicalItemKey(0.000001 as unknown as string), TypeError)
     assert.throws(() => canonicalItemKey('ID-\u1c89'), TypeError)
+    assert.throws(() => canonicalItemKey('ID-\u{105d2}\u0307'), TypeError)
 
     const k1 = canonicalItemKey('NORTH|WEST', 'REF-9')
     const k2 = canonicalItemKey('NORTH', 'WEST|REF-9')
     assert.notEqual(k1, k2)
     assert.equal(canonicalItemKey(k1), k1)
+
+    // Upgrade compatibility: an existing committed legacy pipe row blocks a duplicate save.
+    const dir = tempDir(t)
+    const lease = new FileWorkLease(join(dir, 'lease.json'))
+    const prior = await lease.claim('crm', 'north|west|ref-9')
+    assert.equal(prior.decision, 'GRANTED')
+    await lease.commit(prior, 'prior_version')
+    const appLegacy = new FakeFormApp()
+    const upgraded = await autoCompile(formAgent(), {
+        ...options(dir, { lease, key: ['name', 'contact_id'] }),
+    }).run(appLegacy.driver(), { name: 'NORTH|WEST', email: 'r@example.com', contact_id: 'REF-9' })
+    assert.equal(upgraded.outcome, 'STOPPED', upgraded.reason)
+    assert.equal(upgraded.reasonCode, 'legacy_lease_conflict')
+    assert.equal(upgraded.submits, 0)
+    assert.equal(appLegacy.saveAttempts, 0)
 
     const app = new FakeFormApp()
     const res = await autoCompile(formAgent(), {
@@ -2091,13 +2127,11 @@ test('canonical JSON sorts keys by code point, as Python does', { skip: pythonSk
     assert.equal(canonicalJson(value), py)
 })
 
-test('canonicalItemKey matches Python canonical_item_key, casefold and stringified numeric IDs included', { skip: pythonSkip }, () => {
+test('canonicalItemKey matches Python canonical_item_key across ASCII IDs and stringified numbers', { skip: pythonSkip }, () => {
     const rawJson = JSON.stringify([
-        ['  Straße ', 'ΣΊΣΥΦΟΣ'],
-        ['ＡＢＣ\u00a0 def', 'ﬁle'],
-        ['Ꭰꭰ', 'İı'],
-        ['a\u001fb', '\u2003x\u3000y'],
+        ['  C-1001 ', 'ROWAN  Vale'],
         ['42', '42.0', '0.000001'],
+        ['  abc\t\ndef  ', 'X-Y_Z'],
     ])
     const parts = JSON.parse(rawJson) as string[][]
     const py = runPython(

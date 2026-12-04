@@ -157,6 +157,8 @@ export interface MaskOptions {
 }
 
 const collapse = (text: string): string => text.replace(/\s+/g, ' ').trim()
+const HTML_ASCII_SPACE = /[ \t\n\f\r]+/
+const HTML_ASCII_CLASS_TOKEN = /[^ \t\n\f\r]+/g
 
 interface CompoundRule {
     tag: string | null
@@ -245,12 +247,12 @@ function parseDeclaredRules(selectors: readonly string[]): {
                         break
                     }
                     if (attr === 'class' && m[2] === '~') {
-                        const parts = value.split(/\s+/).filter(Boolean)
-                        if (!parts.length) {
+                        // CSS [class~="..."] matches nothing when the operand is empty or contains ASCII whitespace.
+                        if (!value || HTML_ASCII_SPACE.test(value)) {
                             ok = false
                             break
                         }
-                        for (const v of parts) attrs.push(['class', v, 'token'])
+                        attrs.push(['class', value, 'token'])
                     } else if (attr === 'class') {
                         if (!value.trim()) {
                             ok = false
@@ -348,7 +350,7 @@ export function maskHtmlForRepair(html: string, values: readonly string[] = [], 
     const maskSelectorAttr = (attr: string, value: string, allowed: ReadonlySet<string>): string => {
         if (attr === 'class') {
             if (allowed.has(`class-exact\u0000${value}`)) return value
-            return value.replace(/\S+/g, (c) => (allowed.has(`class\u0000${c}`) ? c : symbol(c)))
+            return value.replace(HTML_ASCII_CLASS_TOKEN, (c) => (allowed.has(`class\u0000${c}`) ? c : symbol(c)))
         }
         const whole = value.trim()
         const ok =
@@ -494,7 +496,7 @@ export function maskHtmlForRepair(html: string, values: readonly string[] = [], 
                 const aLow = p.attr.toLowerCase()
                 if (aLow === 'class') {
                     if (!elemAttrs.has('class')) elemAttrs.set('class', p.value)
-                    for (const tok of p.value.split(/\s+/).filter(Boolean)) elemClasses.add(tok)
+                    for (const tok of p.value.split(HTML_ASCII_SPACE).filter(Boolean)) elemClasses.add(tok)
                 } else if (SELECTOR_ATTRS.has(aLow) && !elemAttrs.has(aLow)) {
                     elemAttrs.set(aLow, p.value)
                 }
