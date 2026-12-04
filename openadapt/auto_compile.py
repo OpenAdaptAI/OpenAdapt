@@ -938,6 +938,14 @@ class AutoCompiler:
             if "settle" in state:
                 recorder.rejected = True
                 raise CommitRejected("a second save in one run is not compiled")
+            if any(s.op == "click" and s.target == target for s in recorder.steps):
+                # The control now named as the save was already clicked as a
+                # plain step, so it may have saved once already.
+                state["clicked_before"] = True
+                recorder._refuse(
+                    f"{target} was already clicked as a step before the save; "
+                    "it may have saved, so the record is held for a person"
+                )
             fields = {s.target: s.value or "" for s in recorder.steps if s.op == "fill"}
             card = StagedCard(
                 workflow_id=self.workflow_id,
@@ -985,6 +993,18 @@ class AutoCompiler:
         with lease.keep_alive(claim):
             outcome = observe(lambda: self._drive_agent(recorder, params, calls))
         settled: SettleResult | None = state.get("settle")
+        if settled is None and state.get("clicked_before"):
+            lease.mark_uncertain(claim, note="the save control was clicked as a step")
+            return self._result(
+                AutoRunOutcome.STOPPED,
+                "cold",
+                item_key=item_key,
+                reason=f"{recorder.refusal}; the save was not sent again",
+                params=params,
+                agent_calls=calls["n"],
+                # The plain click on that control counts as a save sent.
+                submits=1,
+            )
         if settled is None:
             lease.release(claim, note="run 1 ended before a save")
             if recorder.refusal:

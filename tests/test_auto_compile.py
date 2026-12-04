@@ -744,7 +744,13 @@ def test_save_clicked_as_a_step_and_submitted_is_not_compiled(tmp_path, app, key
 
     compiler = _compiler(tmp_path, script, key, safe_clicks=("#save",))
     result = compiler.run(FakeDriver(app), _params(1))
+    # The misdeclared click saved once; the held save is not sent again, and
+    # the record stays held for a person instead of being freed for a retry.
+    assert result.outcome is AutoRunOutcome.STOPPED and app.save_clicks == 1
+    assert result.submits == 1 and result.receipt.outcome == "uncertain"
     assert not result.compiled and compiler.load_program() is None
+    record = _lease_state(tmp_path, "m-0001")
+    assert record.state is LeaseState.PENDING and record.uncertain
 
 
 def test_playwright_driver_reports_submit_controls(tmp_path, app, key):
