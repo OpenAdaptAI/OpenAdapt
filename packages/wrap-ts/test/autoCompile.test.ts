@@ -35,6 +35,7 @@ function options(cacheDir: string, extra: Partial<AutoCompileOptions> = {}): Aut
         settle: FAST,
         leaseWaitMs: 2000,
         leasePollMs: 10,
+        reusableUrls: ['http://app.test/contacts/new'],
         ...extra,
     }
 }
@@ -335,7 +336,7 @@ test('wrapPlaywrightPage passes a short timeout and reads the body text', async 
 
 // -- ungated saves -------------------------------------------------------------
 
-test('a plain click on Save, never through submit, keeps the record held as uncertain', async (t) => {
+test('a plain click on Save, never through submit, is refused before it reaches the page', async (t) => {
     const dir = tempDir(t)
     const app = new FakeFormApp()
     const cards: StagedCard[] = []
@@ -350,21 +351,16 @@ test('a plain click on Save, never through submit, keeps the record held as unce
     const run = await compiler.run(app.driver(), ROWAN)
     assert.equal(run.outcome, 'STOPPED', run.reason)
     assert.equal(run.compiled, false)
-    assert.equal(run.receipt.outcome, 'uncertain')
-    assert.equal(run.receipt.dispatched, true)
-    assert.match(run.reason, /clicked outside submit/)
-    assert.equal(app.savesFor('C-1001'), 1, 'the click did save')
+    assert.equal(run.receipt.outcome, 'blocked')
+    assert.equal(run.receipt.dispatched, false)
+    assert.match(run.reason, /might save outside the gate/)
+    assert.equal(app.saveAttempts, 0, 'the click was never sent')
+    assert.equal(cards.length, 0)
     const row = await new FileWorkLease(join(dir, 'lease')).status('crm', 'c-1001')
-    assert.equal(row?.uncertain, true)
-
-    // A retry does not save the record a second time.
-    const retry = await compiler.run(app.driver(), ROWAN)
-    assert.equal(retry.outcome, 'STOPPED')
-    assert.match(retry.reason, /HELD_UNCERTAIN/)
-    assert.equal(app.savesFor('C-1001'), 1)
+    assert.equal(row?.state, 'RELEASED')
 })
 
-test('a step agent click on Save without commit is not a free save either', async (t) => {
+test('a step agent click on Save without commit is refused too', async (t) => {
     const dir = tempDir(t)
     const app = new FakeFormApp()
     const plan: AgentAction[] = [
@@ -378,8 +374,8 @@ test('a step agent click on Save without commit is not a free save either', asyn
     const agent: StepAgent = { act: (o) => plan[o.step] as AgentAction }
     const run = await autoCompile(agent, options(dir)).run(app.driver(), ROWAN)
     assert.equal(run.outcome, 'STOPPED', run.reason)
-    assert.equal(run.receipt.outcome, 'uncertain')
-    assert.equal((await new FileWorkLease(join(dir, 'lease')).status('crm', 'c-1001'))?.uncertain, true)
+    assert.equal(run.receipt.outcome, 'blocked')
+    assert.equal(app.saveAttempts, 0)
 })
 
 test('with commitTargets, a click on Save goes through the gate and is compiled once', async (t) => {
@@ -414,26 +410,25 @@ test('with commitTargets, a click on Save goes through the gate and is compiled 
     assert.equal(app.savesFor('C-9'), 0)
 })
 
-test('a click on Save and then submit on it: the submit is refused and the record held', async (t) => {
+test('a safe click on a control and then submit on it: the submit is refused', async (t) => {
     const dir = tempDir(t)
     const app = new FakeFormApp()
     let hookCalls = 0
     const agent: FunctionAgent = async (d, p) => {
         await d.goto('http://app.test/contacts/new')
         await d.fill('#name', String(p.name))
-        await d.fill('#email', String(p.email))
-        await d.fill('#contact-id', String(p.contact_id))
-        await d.click('#save')
-        await d.submit('#save')
+        await d.click('#details-tab')
+        await d.submit('#details-tab')
     }
-    const run = await autoCompile(agent, options(dir, { onBeforeCommit: () => (hookCalls++, true) })).run(app.driver(), ROWAN)
+    const run = await autoCompile(agent, options(dir, { safeClickTargets: ['#details-tab'], onBeforeCommit: () => (hookCalls++, true) })).run(
+        app.driver(),
+        ROWAN,
+    )
     assert.equal(run.outcome, 'STOPPED', run.reason)
-    assert.equal(run.compiled, false)
     assert.equal(hookCalls, 0)
-    assert.equal(app.saveClicks, 1)
-    assert.match(run.reason, /#save was clicked before submit/)
-    assert.equal(run.receipt.outcome, 'uncertain')
-    assert.equal((await new FileWorkLease(join(dir, 'lease')).status('crm', 'c-1001'))?.uncertain, true)
+    assert.equal(app.tabClicks, 1)
+    assert.match(run.reason, /already clicked as a control that never saves/)
+    assert.equal(run.receipt.outcome, 'blocked')
 })
 
 test('after the save, the recording driver refuses more steps and the run is not compiled', async (t) => {
@@ -478,7 +473,7 @@ test('the banner shows the typed values but the reopened record dropped one: STO
     assert.equal(run.compiled, false)
     assert.equal(run.programPath, null)
     assert.equal(await compiler.loadProgram(), null)
-    assert.match(run.reason, /reopened:#email not shown/)
+    assert.match(run.reason, /reopened:#email holds a different value/)
     assert.equal(run.receipt.outcome, 'refuted')
     assert.equal(run.receipt.checked_how, 'reopened')
     const row = await new FileWorkLease(join(dir, 'lease')).status('crm', 'c-1001')
@@ -567,8 +562,9 @@ test('maskHtmlForRepair keeps structure and form words, hides every value, and u
     assert.match(masked.html, /<button type=submit>SYM_[0-9A-F]{8}<\/button>/, 'a form word inside a value is hidden too')
     assert.equal(masked.unmask(masked.html), html.replace(/<!--.*?-->|<style>.*?<\/style>/g, ''))
     // A custom attribute name is masked like text: only standard names stay readable.
-    const sym = /data-SYM_[0-9A-F]{8}='(SYM_[0-9A-F]{8}) /.exec(masked.html)?.[1] as string
-    assert.equal(masked.unmask(`p[data-x^="${sym}"]`), 'p[data-x^="Sasha"]')
+    // A data-bearing value is replaced whole, by one placeholder.
+    const sym = /data-SYM_[0-9A-F]{8}='(SYM_[0-9A-F]{8})'/.exec(masked.html)?.[1] as string
+    assert.equal(masked.unmask(`p[data-x="${sym}"]`), 'p[data-x="Sasha Kerr"]')
     assert.notEqual(maskHtmlForRepair(html).html.match(/SYM_\w+/)?.[0], maskHtmlForRepair(html).html.match(/SYM_\w+/)?.[0], 'a fresh key per mask')
 })
 

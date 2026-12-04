@@ -4,11 +4,18 @@ import { createHmac, randomBytes } from 'node:crypto'
  * A masked copy of a page for a repair agent that must never see field values.
  *
  * `maskHtmlForRepair(html, values)` keeps the page's structure and replaces
- * every word in text and in attribute values with a placeholder like
- * `SYM_1A2B3C4D`. Common form words ("save", "email", "button") stay readable
- * so a repair agent can find a control by its label. A word that is part of
- * any value in `values` is always replaced, even when it is a common form
- * word. Script and style elements and comments are dropped.
+ * what the page holds with placeholders like `SYM_1A2B3C4D`. Common form
+ * words ("save", "email", "button") stay readable only where a page names
+ * its controls: text directly inside a label, button, legend, heading or
+ * table header, and the attributes a selector uses (`id`, `name`, `class`,
+ * `for`, `type`, `role`, `aria-label`, `placeholder`). Everything else that
+ * can carry data is replaced whole, by one placeholder: every other
+ * attribute value (`value`, `title`, `data-*`, ...) and every text run in
+ * any other element (a list item, a table cell, another record's row), so
+ * no word or symbol of it survives, UI word or not. Each value in `values`
+ * is replaced wherever it appears verbatim, symbols included, before
+ * anything else; a word that is part of one is always replaced, even a
+ * common form word. Script and style elements and comments are dropped.
  *
  * Each tag is parsed (quotes and all) and written again from its parts.
  * Standard HTML tag and attribute names are kept; any other name (a custom
@@ -82,6 +89,13 @@ const ATTR_NAME = /[^\s"'>/=<`]+/y
 const SPACE = /\s*/y
 const BARE_VALUE = /[^\s>]+/y
 const RAW_TEXT = new Set(['script', 'style'])
+// Elements whose own text names a control.
+const LABEL_TAGS = new Set(['label', 'button', 'legend', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'th', 'caption', 'summary'])
+// Attributes a selector is built from: masked word by word, UI words kept.
+const SELECTOR_ATTRS = new Set(['id', 'name', 'class', 'for', 'type', 'role', 'aria-label', 'placeholder'])
+const VOID_TAGS = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr'])
+// After word masking, only these may remain of a label or selector; anything else (a check mark) means data.
+const PLAIN_REST = /^[\x20-\x7e\s]*$/
 
 class UnsupportedHtml extends Error {
     constructor(message: string) {
@@ -102,10 +116,10 @@ export function maskHtmlForRepair(html: string, values: readonly string[] = []):
     const toSym = new Map<string, string>()
     const toRaw = new Map<string, string>()
 
-    const symbol = (word: string): string => {
+    const symbol = (word: string, whole = false): string => {
         if (/^SYM_[0-9A-F]{8}$/.test(word) && toRaw.has(word)) return word
         const low = word.toLowerCase()
-        if (UI_VOCAB.has(low) && !secret.has(low)) return word
+        if (!whole && UI_VOCAB.has(low) && !secret.has(low)) return word
         const known = toSym.get(word)
         if (known) return known
         const sym = `SYM_${createHmac('sha256', key).update(word, 'utf8').digest('hex').slice(0, 8).toUpperCase()}`
@@ -115,7 +129,25 @@ export function maskHtmlForRepair(html: string, values: readonly string[] = []):
         toRaw.set(sym, word)
         return sym
     }
-    const maskText = (text: string): string => text.replace(WORD, symbol)
+    // Longest first, so a value that contains another is replaced whole.
+    const verbatim = [...new Set(values.map(String).filter((v) => v.trim()))].sort((a, b) => b.length - a.length)
+    const maskValues = (text: string): string => {
+        let out = text
+        for (const v of verbatim) if (out.includes(v)) out = out.split(v).join(symbol(v, true))
+        return out
+    }
+    const maskText = (text: string): string => maskValues(text).replace(WORD, (w) => symbol(w))
+    /** Mask word by word, keeping UI words; whole when anything but plain ASCII would be left. */
+    const maskLabel = (text: string): string => {
+        const words = maskText(text)
+        return PLAIN_REST.test(words.replace(PLACEHOLDER, '')) ? words : maskWhole(text)
+    }
+    /** One placeholder for the whole run, leading and trailing space kept. */
+    const maskWhole = (text: string): string => {
+        const m = /^(\s*)([\s\S]*?)(\s*)$/.exec(text) as RegExpExecArray
+        return m[2] ? `${m[1]}${symbol(m[2], true)}${m[3]}` : text
+    }
+    const stack: string[] = []
     const tagName = (name: string): string => (HTML_TAGS.has(name.toLowerCase()) ? name : maskText(name))
     const attrName = (name: string): string => {
         const low = name.toLowerCase()
@@ -123,6 +155,10 @@ export function maskHtmlForRepair(html: string, values: readonly string[] = []):
         const prefix = /^(aria|data)-/i.exec(name)?.[0] ?? ''
         return prefix + maskText(name.slice(prefix.length))
     }
+
+    const maskBody = (text: string): string => (LABEL_TAGS.has(stack[stack.length - 1] ?? '') ? maskLabel(text) : maskWhole(text))
+    const maskAttr = (name: string, value: string): string =>
+        SELECTOR_ATTRS.has(name.toLowerCase()) ? maskLabel(value) : maskWhole(value)
 
     const src = String(html)
     const lower = src.toLowerCase()
@@ -132,10 +168,10 @@ export function maskHtmlForRepair(html: string, values: readonly string[] = []):
     while (i < n) {
         const lt = src.indexOf('<', i)
         if (lt < 0) {
-            out += maskText(src.slice(i))
+            out += maskBody(src.slice(i))
             break
         }
-        out += maskText(src.slice(i, lt))
+        out += maskBody(src.slice(i, lt))
         if (src.startsWith('<!--', lt)) {
             const end = src.indexOf('-->', lt + 4)
             if (end < 0) throw new UnsupportedHtml('unclosed comment')
@@ -204,7 +240,7 @@ export function maskHtmlForRepair(html: string, values: readonly string[] = []):
                 if (!value || /["'<=`]/.test(value)) throw new UnsupportedHtml(`a bad unquoted value in <${name}>`)
                 j += value.length
             }
-            tag += `${before}=${after}${quote}${maskText(value)}${quote}`
+            tag += `${before}=${after}${quote}${maskAttr(attr, value)}${quote}`
         }
         const low = name.toLowerCase()
         if (!closing && RAW_TEXT.has(low) && !tag.endsWith('/>')) {
@@ -219,6 +255,10 @@ export function maskHtmlForRepair(html: string, values: readonly string[] = []):
             i = j
             continue
         }
+        if (closing) {
+            const at = stack.lastIndexOf(low)
+            if (at >= 0) stack.length = at
+        } else if (!VOID_TAGS.has(low) && !tag.endsWith('/>')) stack.push(low)
         out += tag
         i = j
     }

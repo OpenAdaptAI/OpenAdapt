@@ -8,10 +8,12 @@
 // one save. With the `playwright` package installed, import `chromium` from
 // 'playwright' instead of 'playwright-core'.
 //
-// `reopenText` opens the saved contact in a new tab, so the check reads the
-// stored record and not only the success page. A driver without it stops
-// before typing; pass `requireReopen: false` to check the screen alone (the
-// receipt then says `same_screen`).
+// `reopenText` opens the saved contact in a new tab and returns its fields
+// keyed by the selectors the agent filled, so the check compares each stored
+// value with what was typed, not only the success page. A driver without it
+// stops before typing; pass `requireReopen: false` to check the screen alone
+// (the receipt then says `same_screen`). `reusableUrls` names the one page
+// every record starts from, so the run can be compiled.
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -37,14 +39,23 @@ const agent: FunctionAgent = async (driver, params) => {
 const reopenText = async (params: Record<string, string | number | boolean>) => {
     const tab = await browser.newPage()
     try {
-        await tab.goto(`${app.url}/contacts/${encodeURIComponent(String(params.contact_id))}`)
-        return await tab.innerText('body')
+        const resp = await tab.goto(`${app.url}/contacts/${encodeURIComponent(String(params.contact_id))}`)
+        if (!resp || resp.status() === 404) return null
+        return await tab.$$eval('[data-field]', (els) =>
+            Object.fromEntries(els.map((e) => [e.getAttribute('data-field') ?? '', e.textContent ?? ''])),
+        )
     } finally {
         await tab.close()
     }
 }
 
-const compiler = autoCompile(agent, { workflowId: 'new-contact', app: 'demo-crm', cacheDir, signingKey: privateKeyPem })
+const compiler = autoCompile(agent, {
+    workflowId: 'new-contact',
+    app: 'demo-crm',
+    cacheDir,
+    signingKey: privateKeyPem,
+    reusableUrls: [`${app.url}/contacts/new`],
+})
 
 try {
     const people = [

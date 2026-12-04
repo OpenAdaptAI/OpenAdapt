@@ -22,20 +22,24 @@ export interface PrepareCard {
 }
 
 /**
- * The sign-off card for `card` with no typed value in it, the same card
+ * The sign-off card for `card` with no typed value in it, in the shape
  * Python's `openadapt.auto_compile.zero_phi_prepare_card` builds.
  *
- * Each filled field is bound to the parameter it came from (`$name`), or to
- * `(not sent)` when its value matches no single parameter. Every other text
- * on the card (a selector, the save control, the origin, the workflow id) is
- * checked against every value the run holds: the parameters, each staged
- * field value and each typed step value, including values the agent typed on
- * its own. Text that contains one of them, or shares a word with one, is
- * replaced by `(not sent)`. The card id is random, so it says nothing about
- * the record. A reviewer sees which fields will be saved from which
- * parameters; the values stay on this computer.
+ * Nothing on the card is copied from the page or the agent's trace. A
+ * selector can name a record (`tr[data-row="r-77"]`) in a way no value
+ * check can see, so each field is sent as a generated slot (`field_1`,
+ * `field_2`, ...), or as the label `labels` gives for its selector. `labels`
+ * comes from the caller's code; a label that contains a value the run holds,
+ * or shares a word with one, is still replaced by its slot. Each field is
+ * bound to the parameter it came from (`$name`), or to `(not sent)` when its
+ * value matches no single parameter. A parameter name that contains or
+ * shares a word with a value (the agent typed `contact_id` somewhere) is sent
+ * as `$param_<n>` instead. The summary names only the workflow and the field
+ * count, and the origin only the host of the first page, each checked the
+ * same way. The card id is random. A reviewer sees how many fields will be
+ * saved and from which parameters; the values stay on this computer.
  */
-export function zeroPhiPrepareCard(card: StagedCard, cardId?: string): PrepareCard {
+export function zeroPhiPrepareCard(card: StagedCard, cardId?: string, labels: Record<string, string> = {}): PrepareCard {
     const raw = [
         ...Object.values(card.params).map(String),
         ...Object.values(card.fields),
@@ -43,21 +47,27 @@ export function zeroPhiPrepareCard(card: StagedCard, cardId?: string): PrepareCa
     ]
     const values = raw.map((v) => normalizeText(v)).filter(Boolean)
     const valueWords = new Set(values.flatMap((v) => v.match(WORD) ?? []))
-    const scrub = (text: string): string => {
+    const leaks = (text: string): boolean => {
         const folded = normalizeText(text)
-        if (values.some((v) => folded.includes(v))) return NOT_SENT
-        return (folded.match(WORD) ?? []).some((w) => valueWords.has(w)) ? NOT_SENT : text
+        if (values.some((v) => folded.includes(v))) return true
+        return (folded.match(WORD) ?? []).some((w) => valueWords.has(w))
     }
+    const paramNames = Object.keys(card.params).sort()
     const bindings: Record<string, string> = {}
-    const labels: Record<string, string> = {}
+    const outLabels: Record<string, string> = {}
     const selectors: Record<string, string> = {}
     Object.entries(card.fields).forEach(([target, value], index) => {
-        const sources = Object.keys(card.params).filter((k) => String(card.params[k]) === value)
+        const sources = paramNames.filter((k) => String(card.params[k]) === value)
         const only = sources[0]
-        bindings[String(index)] =
-            sources.length === 1 && only !== undefined && normalizeText(value) && VAR_NAME.test(only) ? `$${only}` : NOT_SENT
-        labels[String(index)] = scrub(target)
-        selectors[String(index)] = scrub(target)
+        let binding = NOT_SENT
+        if (sources.length === 1 && only !== undefined && normalizeText(value)) {
+            binding = VAR_NAME.test(only) && !leaks(only) ? `$${only}` : `$param_${paramNames.indexOf(only) + 1}`
+        }
+        bindings[String(index)] = binding
+        const slot = `field_${index + 1}`
+        const label = labels[target]
+        outLabels[String(index)] = label !== undefined && label.trim() && !leaks(label) ? label : slot
+        selectors[String(index)] = slot
     })
     let origin = ''
     const firstGoto = card.steps.find((s) => s.op === 'goto')
@@ -69,19 +79,17 @@ export function zeroPhiPrepareCard(card: StagedCard, cardId?: string): PrepareCa
             // Not an absolute URL.
         }
     }
-    origin = scrub(origin || `app:${card.app}`)
-    const summary = scrub(
-        `${card.workflowId}: ${Object.keys(card.fields).length} field(s) staged, saved by ${card.commitTarget}`,
-    )
+    if (!origin || leaks(origin)) origin = 'app'
+    const workflow = leaks(card.workflowId) ? 'workflow' : card.workflowId
     return {
         card_id: cardId ?? `ac_${randomUUID().replaceAll('-', '')}`,
-        portal_origin: origin !== NOT_SENT ? origin : 'app',
+        portal_origin: origin,
         staged_bindings: bindings,
         unresolved_slots: [],
-        control_labels: labels,
+        control_labels: outLabels,
         control_selectors: selectors,
         created_at_utc: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
-        workflow_summary: summary,
+        workflow_summary: `${workflow}: ${Object.keys(card.fields).length} field(s) staged`,
         commit_mode: 'DRAFT_TO_COMMIT',
         redacted_preview: true,
     }
@@ -97,6 +105,8 @@ export interface CloudPrepareGateOptions {
     fetch?: typeof fetch
     sleep?: (ms: number) => Promise<void>
     now?: () => number
+    /** Labels for selectors, written in your code (`{'#email': 'Email'}`). Fields without one go as `field_<n>`. */
+    labels?: Record<string, string>
 }
 
 /** The callable `cloudPrepareGate` returns, with the last card id and status for logs. */
@@ -112,9 +122,10 @@ export interface CloudPrepareGate {
  * It posts `{"type": "enqueue", "card": zeroPhiPrepareCard(card)}` to
  * `<baseUrl>/api/prepare` (`Authorization: Bearer <apiKey>`), then polls
  * `GET <baseUrl>/api/prepare?card_id=<id>` every `pollMs`. It returns true
- * only when the status is `approved`. `rejected`, `not_found`, an answer for
- * a different card, any HTTP or network error, and `timeoutMs` passing while
- * `pending` all return false, and then nothing is saved.
+ * only when the status is `approved` and arrives before `timeoutMs` has
+ * passed since the enqueue started. `rejected`, `not_found`, an answer for a
+ * different card, any HTTP or network error, and a late answer all return
+ * false, and then nothing is saved.
  */
 export function cloudPrepareGate(baseUrl: string, options: CloudPrepareGateOptions = {}): CloudPrepareGate {
     const url = `${baseUrl.replace(/\/+$/, '')}/api/prepare`
@@ -142,12 +153,20 @@ export function cloudPrepareGate(baseUrl: string, options: CloudPrepareGateOptio
     }
 
     const gate = (async (card: StagedCard): Promise<boolean> => {
-        const payload = zeroPhiPrepareCard(card)
+        // The card can be pending on the server as soon as the POST arrives, so the
+        // deadline starts before it and both requests share the one budget.
+        const deadline = now() + Math.max(0, timeoutMs)
+        const late = () => {
+            gate.lastStatus = 'timed out while pending'
+            return false
+        }
+        const left = () => Math.min(requestTimeoutMs, Math.max(1, deadline - now()))
+        const payload = zeroPhiPrepareCard(card, undefined, options.labels)
         const cardId = payload.card_id
         gate.lastCardId = cardId
         let sent: unknown
         try {
-            sent = await call(url, { type: 'enqueue', card: payload })
+            sent = await call(url, { type: 'enqueue', card: payload }, left())
         } catch (err) {
             gate.lastStatus = `not queued: ${(err as Error).message}`
             return false
@@ -157,17 +176,12 @@ export function cloudPrepareGate(baseUrl: string, options: CloudPrepareGateOptio
             return false
         }
         const query = `${url}?${new URLSearchParams({ card_id: cardId })}`
-        const deadline = now() + Math.max(0, timeoutMs)
-        const late = () => {
-            gate.lastStatus = 'timed out while pending'
-            return false
-        }
         for (;;) {
             // An approval that arrives after the deadline doesn't count: check before asking and after the answer.
             if (now() >= deadline) return late()
             let answer: unknown
             try {
-                answer = await call(query, undefined, Math.min(requestTimeoutMs, Math.max(1, deadline - now())))
+                answer = await call(query, undefined, left())
             } catch (err) {
                 gate.lastStatus = `status unreadable: ${(err as Error).message}`
                 return false

@@ -1,4 +1,5 @@
-// One test or more for each blocking issue in the adversarial review of PR #2906.
+// One test or more for each blocking issue in the adversarial reviews of PR #2906
+// (the first review, and the re-review of 2a528d9c, marked "re-review").
 import assert from 'node:assert/strict'
 import { mkdirSync, utimesSync, writeFileSync } from 'node:fs'
 import { hostname } from 'node:os'
@@ -7,7 +8,9 @@ import { test } from 'node:test'
 
 import {
     FileWorkLease,
+    LeaseConfigError,
     LeaseUnavailable,
+    RemoteWorkLease,
     SaveNotSent,
     autoCompile,
     canonicalItemKey,
@@ -41,6 +44,7 @@ function options(cacheDir: string, extra: Partial<AutoCompileOptions> = {}): Aut
         settle: FAST,
         leaseWaitMs: 50,
         leasePollMs: 10,
+        reusableUrls: ['http://app.test/contacts/new'],
         ...extra,
     }
 }
@@ -147,6 +151,57 @@ test('#1 a cached program that types a fixed value refuses to replay it', async 
     assert.equal(app.savesFor('C-1002'), 0)
 })
 
+test('#1 re-review: an edit URL with an alphabetic slug is not compiled, so record 2 never opens record 1', async (t) => {
+    const dir = tempDir(t)
+    const app = new FakeFormApp()
+    // Each record's edit page has its own letters-only slug: no digit, no parameter value.
+    const slugs: Record<string, string> = { 'C-1001': 'abcdef', 'C-1002': 'ghijkl' }
+    const agent = agentWith(async (d, p) => {
+        await d.goto(`http://app.test/contacts/${slugs[String(p.contact_id)]}/edit`)
+        await d.fill('#name', String(p.name))
+        await d.fill('#email', String(p.email))
+        await d.fill('#contact-id', String(p.contact_id))
+        await d.submit('#save')
+    })
+    const compiler = autoCompile(agent, options(dir))
+    const run1 = await compiler.run(app.driver(), ROWAN)
+    assert.equal(run1.outcome, 'VERIFIED', run1.reason)
+    assert.equal(run1.compiled, false)
+    assert.match(run1.reason, /not in reusableUrls/)
+    assert.equal(await compiler.loadProgram(), null)
+    // Run 2 is another cold run through the agent, on Sasha's own URL.
+    const driver = app.driver()
+    const gotos: string[] = []
+    const goto = driver.goto!.bind(driver)
+    driver.goto = (u: string) => (gotos.push(u), goto(u))
+    const run2 = await compiler.run(driver, SASHA)
+    assert.equal(run2.mode, 'cold')
+    assert.ok(gotos.every((u) => !u.includes('abcdef')), gotos.join(' '))
+})
+
+test('#1 re-review: a cached program whose goto is not in reusableUrls stops on load', async (t) => {
+    const dir = tempDir(t)
+    const app = new FakeFormApp()
+    const edit = 'http://app.test/contacts/abcdef/edit'
+    const agent = agentWith(async (d, p) => {
+        await d.goto(edit)
+        await d.fill('#name', String(p.name))
+        await d.fill('#email', String(p.email))
+        await d.fill('#contact-id', String(p.contact_id))
+        await d.submit('#save')
+    })
+    // Compiled while the URL was declared reusable (or by an older version, or elsewhere).
+    assert.equal((await autoCompile(agent, options(dir, { reusableUrls: [edit] })).run(app.driver(), ROWAN)).compiled, true)
+    const driver = app.driver()
+    const run = await autoCompile(agent, options(dir)).run(driver, SASHA)
+    assert.equal(run.outcome, 'STOPPED')
+    assert.equal(run.mode, 'warm')
+    assert.match(run.reason, /not in reusableUrls/)
+    assert.deepEqual(driver.attempts, [])
+    assert.equal(app.savesFor('C-1002'), 0)
+    assert.equal(await lease(dir).status('crm', 'c-1002'), null)
+})
+
 // -- 2. two submissions on one claim ------------------------------------------
 
 test('#2 two overlapping submits: at most one click, and here none', async (t) => {
@@ -228,19 +283,51 @@ test('#2 a submit while another action is still running is refused', async (t) =
     assert.equal(app.saveClicks, 0)
 })
 
+test('#2 re-review: a submit the agent did not await decides the result before it is signed', async (t) => {
+    const dir = tempDir(t)
+    const app = new FakeFormApp()
+    app.saveDelayMs = 30
+    const agent = agentWith(async (d, p) => {
+        await d.goto('http://app.test/contacts/new')
+        await d.fill('#name', String(p.name))
+        await d.fill('#email', String(p.email))
+        await d.fill('#contact-id', String(p.contact_id))
+        void d.submit('#save') // returns while the click is still in flight
+    })
+    const run = await autoCompile(agent, options(dir)).run(app.driver(), ROWAN)
+    assert.equal(app.savesFor('C-1001'), 1)
+    assert.equal(run.outcome, 'VERIFIED', run.reason)
+    assert.equal(run.receipt.outcome, 'confirmed')
+    assert.equal(run.receipt.dispatched, true)
+    assert.equal((await lease(dir).status('crm', 'c-1001'))?.state, 'COMMITTED')
+})
+
+test('#2 re-review: a call the agent starts after the result is decided never reaches the page', async (t) => {
+    const dir = tempDir(t)
+    const app = new FakeFormApp()
+    let late: Promise<unknown> | null = null
+    const agent = agentWith(async (d) => {
+        setTimeout(() => {
+            late = d.submit('#save')
+            late.catch(() => {}) // checked below
+        }, 30)
+    })
+    const driver = app.driver()
+    const run = await autoCompile(agent, options(dir)).run(driver, ROWAN)
+    assert.equal(run.outcome, 'STOPPED')
+    await new Promise((r) => setTimeout(r, 60))
+    await assert.rejects(late as unknown as Promise<unknown>, /the run is over/)
+    assert.equal(app.saveAttempts, 0)
+})
+
 // -- 3. a plain click that saves ----------------------------------------------
 
-test('#3 an alternate selector for Save, with commitTargets set: the record is held uncertain before the click', async (t) => {
+test('#3 re-review: an alternate Save selector never reaches the driver, before or after approval', async (t) => {
     const dir = tempDir(t)
     const app = new FakeFormApp()
     app.saveAliases = ['form button#save']
     const driver = app.driver()
-    const click = driver.click.bind(driver)
-    const rowsAtClick: (boolean | undefined)[] = []
-    driver.click = async (target: string) => {
-        rowsAtClick.push((await lease(dir).status('crm', 'c-1001'))?.uncertain)
-        return click(target)
-    }
+    let hookCalls = 0
     const agent = agentWith(async (d, p) => {
         await d.goto('http://app.test/contacts/new')
         await d.fill('#name', String(p.name))
@@ -248,20 +335,40 @@ test('#3 an alternate selector for Save, with commitTargets set: the record is h
         await d.fill('#contact-id', String(p.contact_id))
         await d.click('form button#save')
     })
-    const compiler = autoCompile(agent, options(dir, { commitTargets: ['#save'], onBeforeCommit: () => true }))
+    const compiler = autoCompile(agent, options(dir, { commitTargets: ['#save'], onBeforeCommit: () => (hookCalls++, true) }))
     const run = await compiler.run(driver, ROWAN)
-    assert.deepEqual(rowsAtClick, [true], 'the hold was durable before the click went out')
     assert.equal(run.outcome, 'STOPPED', run.reason)
-    assert.equal(run.receipt.outcome, 'uncertain')
+    assert.match(run.reason, /not in commitTargets or safeClickTargets/)
+    assert.ok(!driver.attempts.includes('click form button#save'), 'the alias click was never sent')
+    assert.equal(hookCalls, 0)
+    assert.equal(app.saveAttempts, 0)
+    assert.equal(app.savesFor('C-1001'), 0)
+    assert.equal(run.receipt.outcome, 'blocked')
+    assert.equal(run.receipt.dispatched, false)
+    assert.equal((await lease(dir).status('crm', 'c-1001'))?.state, 'RELEASED')
+})
+
+test('#3 re-review: after a refused alias click, submit sends exactly one Save click', async (t) => {
+    const dir = tempDir(t)
+    const app = new FakeFormApp()
+    app.saveAliases = ['form button#save']
+    const agent = agentWith(async (d, p) => {
+        await d.goto('http://app.test/contacts/new')
+        await d.fill('#name', String(p.name))
+        await d.fill('#email', String(p.email))
+        await d.fill('#contact-id', String(p.contact_id))
+        await assert.rejects(d.click('form button#save'), /might save outside the gate/)
+        await d.submit('#save')
+    })
+    const run = await autoCompile(agent, options(dir)).run(app.driver(), ROWAN)
+    // The refused click never reached the page, so the gated submit is the only save.
+    assert.equal(run.outcome, 'VERIFIED', run.reason)
+    assert.equal(app.saveAttempts, 1)
     assert.equal(app.savesFor('C-1001'), 1)
-    const retry = await compiler.run(app.driver(), ROWAN)
-    assert.match(retry.reason, /HELD_UNCERTAIN/)
-    assert.equal(app.savesFor('C-1001'), 1, 'no second save')
+    assert.equal(run.submits, 1)
 })
 
-test('#3 a refused card after a plain click keeps the record held', async (t) => {
-    const dir = tempDir(t)
-    const app = new FakeFormApp()
+test('#3 an undeclared click is refused; a declared safe click is sent and replayed', async (t) => {
     const agent = agentWith(async (d, p) => {
         await d.goto('http://app.test/contacts/new')
         await d.click('#details-tab')
@@ -270,22 +377,25 @@ test('#3 a refused card after a plain click keeps the record held', async (t) =>
         await d.fill('#contact-id', String(p.contact_id))
         await d.submit('#save')
     })
-    const run = await autoCompile(agent, options(dir, { commitTargets: ['#save'], onBeforeCommit: () => false })).run(app.driver(), ROWAN)
-    assert.equal(run.outcome, 'STOPPED')
-    assert.equal(run.receipt.outcome, 'uncertain')
-    assert.equal((await lease(dir).status('crm', 'c-1001'))?.uncertain, true)
+    const dir = tempDir(t)
+    const app = new FakeFormApp()
+    const refused = await autoCompile(agent, options(dir)).run(app.driver(), ROWAN)
+    assert.equal(refused.outcome, 'STOPPED')
+    assert.equal(app.tabClicks, 0)
+    assert.equal(refused.receipt.outcome, 'blocked')
+    assert.equal((await lease(dir).status('crm', 'c-1001'))?.state, 'RELEASED')
 
-    // Declared as never saving, the same click doesn't hold the record.
     const dir2 = tempDir(t)
-    const safe = await autoCompile(
-        agent,
-        options(dir2, { commitTargets: ['#save'], safeClickTargets: ['#details-tab'], onBeforeCommit: () => false }),
-    ).run(app.driver(), ROWAN)
-    assert.equal(safe.receipt.outcome, 'blocked')
-    assert.equal((await lease(dir2).status('crm', 'c-1001'))?.state, 'RELEASED')
+    const safe = autoCompile(agent, options(dir2, { safeClickTargets: ['#details-tab'] }))
+    const run1 = await safe.run(app.driver(), ROWAN)
+    assert.equal(run1.compiled, true, run1.reason)
+    const run2 = await safe.run(app.driver(), SASHA)
+    assert.equal(run2.outcome, 'VERIFIED', run2.reason)
+    assert.equal(app.tabClicks, 2)
+    assert.throws(() => autoCompile(agent, options(dir2, { commitTargets: ['#save'], safeClickTargets: ['#save'] })), RangeError)
 })
 
-test('#3 warm replay holds the record before a recorded click, and keeps it held if a later step fails', async (t) => {
+test('#3 re-review: a cached program with a click outside safeClickTargets stops before anything', async (t) => {
     const dir = tempDir(t)
     const app = new FakeFormApp()
     const agent = agentWith(async (d, p) => {
@@ -296,28 +406,32 @@ test('#3 warm replay holds the record before a recorded click, and keeps it held
         await d.fill('#contact-id', String(p.contact_id))
         await d.submit('#save')
     })
-    const compiler = autoCompile(agent, options(dir))
-    const run1 = await compiler.run(app.driver(), ROWAN)
-    assert.equal(run1.compiled, true, run1.reason)
-
+    assert.equal((await autoCompile(agent, options(dir, { safeClickTargets: ['#details-tab'] })).run(app.driver(), ROWAN)).compiled, true)
     const driver = app.driver()
-    const click = driver.click.bind(driver)
-    const seen: (boolean | undefined)[] = []
-    driver.click = async (target: string) => {
-        if (target === '#details-tab') seen.push((await lease(dir).status('crm', 'c-1002'))?.uncertain)
-        return click(target)
-    }
-    const run2 = await compiler.run(driver, SASHA)
-    assert.equal(run2.outcome, 'VERIFIED', run2.reason)
-    assert.deepEqual(seen, [true])
-    assert.equal((await lease(dir).status('crm', 'c-1002'))?.state, 'COMMITTED')
+    const run = await autoCompile(agent, options(dir)).run(driver, SASHA)
+    assert.equal(run.outcome, 'STOPPED')
+    assert.match(run.reason, /not in safeClickTargets/)
+    assert.deepEqual(driver.attempts, [])
+    assert.equal(await lease(dir).status('crm', 'c-1002'), null)
+})
 
-    app.selectors.email = '#email-address'
-    const run3 = await compiler.run(app.driver(), { name: 'Jordan Pike', email: 'jordan@example.com', contact_id: 'C-1003' })
-    assert.equal(run3.outcome, 'STOPPED')
-    assert.equal(run3.receipt.outcome, 'uncertain')
-    assert.match(run3.reason, /a click before it may have saved/)
-    assert.equal((await lease(dir).status('crm', 'c-1003'))?.uncertain, true)
+test('#3 re-review: SaveNotSent does not free a claim an earlier write already marked uncertain', async (t) => {
+    const { l, claim } = claimOn(tempDir(t))
+    const c = await claim
+    await l.markUncertain(c, 'earlier_write')
+    const result = await settleOnce({
+        submit: async () => {
+            throw new SaveNotSent('button disabled')
+        },
+        readBack: async () => 'UNKNOWN',
+        lease: l,
+        claim: c,
+        options: FAST,
+    })
+    assert.equal(result.outcome, 'COMPLETED_UNVERIFIED')
+    const row = await l.status('crm', 'k')
+    assert.equal(row?.state, 'PENDING')
+    assert.equal(row?.uncertain, true)
 })
 
 // -- 4. strict replay must reopen ---------------------------------------------
@@ -331,12 +445,53 @@ test('#4 a program compiled with requireReopen: false still reopens under the de
     assert.equal(run.outcome, 'STOPPED', run.reason)
     assert.equal(run.receipt.outcome, 'refuted')
     assert.equal(run.receipt.checked_how, 'reopened')
-    assert.match(run.reason, /reopened:#email not shown/)
+    assert.match(run.reason, /reopened:#email holds a different value/)
+})
+
+test('#4 re-review: replay that clears a field is refuted when the record still holds the old value', async (t) => {
+    const dir = tempDir(t)
+    const app = new FakeFormApp()
+    const compiler = autoCompile(formAgent(), options(dir))
+    assert.equal((await compiler.run(app.driver(), ROWAN)).compiled, true)
+    const driver = app.driver()
+    // The store kept the old email although the replay typed an empty one.
+    driver.reopenText = () => ({ '#name': SASHA.name, '#email': 'old@example.com', '#contact-id': SASHA.contact_id })
+    const run = await compiler.run(driver, { ...SASHA, email: '' })
+    assert.equal(run.outcome, 'STOPPED', run.reason)
+    assert.match(run.reason, /reopened:#email holds a different value/)
+    assert.equal(run.receipt.outcome, 'refuted')
+    assert.equal((await lease(dir).status('crm', 'c-1002'))?.uncertain, true)
+
+    // The record really emptied: VERIFIED.
+    const ok = app.driver()
+    ok.reopenText = () => ({ '#name': 'Jordan Pike', '#email': '', '#contact-id': 'C-1003' })
+    const cleared = await compiler.run(ok, { name: 'Jordan Pike', email: '', contact_id: 'C-1003' })
+    assert.equal(cleared.outcome, 'VERIFIED', cleared.reason)
 })
 
 // -- 5. a missing record is not a positive read-back --------------------------
 
-test('#5 an id-only form whose record is missing: the echoed id is not evidence', async (t) => {
+test('#5 re-review: "No contact C-1042" for a record named Contact never confirms', async (t) => {
+    const params = { name: 'Contact', email: 'c@example.com', contact_id: 'C-1042' }
+    for (const shape of ['text', 'fields'] as const) {
+        const dir = tempDir(t)
+        const app = new FakeFormApp()
+        app.persist = false // the success page still shows every value
+        const driver = app.driver()
+        if (shape === 'text') driver.reopenText = (p) => app.recordText(String(p.contact_id)) as never
+        const run = await autoCompile(formAgent(), options(dir, { requireReopen: true })).run(driver, params)
+        assert.equal(app.recordText('C-1042'), 'No contact C-1042')
+        assert.equal(run.outcome, 'STOPPED', run.reason)
+        assert.notEqual(run.receipt.outcome, 'confirmed')
+        assert.equal(run.compiled, false)
+        assert.match(run.reason, shape === 'text' ? /text can't tie a value to its field/ : /record was not found/)
+        const row = await lease(dir).status('crm', 'c-1042')
+        assert.equal(row?.state, 'PENDING', 'the lease is not committed')
+        assert.equal(row?.uncertain, true)
+    }
+})
+
+test('#5 an id-only form whose record is missing is refuted', async (t) => {
     const dir = tempDir(t)
     const app = new FakeFormApp()
     app.persist = false
@@ -346,29 +501,27 @@ test('#5 an id-only form whose record is missing: the echoed id is not evidence'
         await d.submit('#save')
     })
     const run = await autoCompile(agent, options(dir)).run(app.driver(), { contact_id: 'C-1001' })
-    assert.match(app.recordText('C-1001'), /C-1001/, 'the missing-record page echoes the id')
     assert.equal(run.outcome, 'STOPPED', run.reason)
-    assert.match(run.reason, /only the values used to look the record up/)
+    assert.match(run.reason, /record was not found/)
     assert.equal((await lease(dir).status('crm', 'c-1001'))?.uncertain, true)
 })
 
-test('#5 "not found" wording, null and a record whose field differs all refute; matching fields verify', async (t) => {
-    const cases: [unknown, string, RegExp | null][] = [
-        ['No results for Rowan Vale rowan@example.com C-1001', 'STOPPED', /error text no results/],
-        [null, 'STOPPED', /record was not found/],
-        [{ '#name': 'Rowan Vale', '#email': 'other@example.com', '#contact-id': 'C-1001' }, 'STOPPED', /#email holds a different value/],
-        [{ '#name': 'rowan  vale', '#email': 'rowan@example.com', '#contact-id': 'C-1001' }, 'VERIFIED', null],
+test('#5 null, a missing field and a different field refute; text proves nothing; matching fields verify', async (t) => {
+    const cases: [unknown, string, string, RegExp | null][] = [
+        ['Rowan Vale rowan@example.com C-1001', 'STOPPED', 'uncertain', /text can't tie/],
+        [null, 'STOPPED', 'refuted', /record was not found/],
+        [{ '#name': 'Rowan Vale', '#email': 'other@example.com', '#contact-id': 'C-1001' }, 'STOPPED', 'refuted', /#email holds a different value/],
+        [{ '#name': 'Rowan Vale', '#contact-id': 'C-1001' }, 'STOPPED', 'refuted', /#email is not in the record/],
+        [{ '#name': 'rowan  vale', '#email': 'rowan@example.com', '#contact-id': 'C-1001' }, 'VERIFIED', 'confirmed', null],
     ]
-    for (const [answer, outcome, why] of cases) {
+    for (const [answer, outcome, receipt, why] of cases) {
         const dir = tempDir(t)
         const app = new FakeFormApp()
-        const driver = { ...app.driver(), reopenText: () => answer as string }
+        const driver = { ...app.driver(), reopenText: () => answer as never }
         const run = await autoCompile(formAgent(), options(dir)).run(driver, ROWAN)
         assert.equal(run.outcome, outcome, run.reason)
-        if (why) {
-            assert.match(run.reason, why)
-            assert.equal(run.receipt.outcome, 'refuted')
-        }
+        assert.equal(run.receipt.outcome, receipt)
+        if (why) assert.match(run.reason, why)
     }
 })
 
@@ -404,6 +557,37 @@ test('#6 input the masker cannot parse throws, and the run asks for no repair', 
     assert.equal(app.savesFor('C-1002'), 0)
 })
 
+test('#6 re-review: a typed check mark and another record\'s "outpatient" never reach the repair hook', () => {
+    const html =
+        '<form><label>Status<input id="status" value="✓"></label>' +
+        '<label>Visit<input name="visit" value="Outpatient" title="Outpatient"></label></form>' +
+        '<ul><li data-row="r-77">Outpatient</li><li>Email</li></ul>'
+    const masked = maskHtmlForRepair(html, ['✓'])
+    const visible = masked.html.replace(/SYM_[0-9A-F]{8}/g, 'SYM')
+    for (const raw of ['✓', 'Outpatient', 'outpatient', 'r-77', '<li>Email']) assert.ok(!visible.includes(raw), `${raw} in ${masked.html}`)
+    // Labels and selector attributes stay readable for the repair agent.
+    assert.match(masked.html, /<label>Status<input id="status" value="SYM_[0-9A-F]{8}">/)
+    // "visit" is not a common form word, so the label and name are masked too; value and title go whole.
+    assert.match(masked.html, /<label>SYM_[0-9A-F]{8}<input name="SYM_[0-9A-F]{8}" value="(SYM_[0-9A-F]{8})" title="\1">/)
+    assert.equal(masked.unmask(masked.html), html)
+    // A selector or an error that holds the check mark is masked too.
+    assert.ok(!masked.mask('input[value="✓"]').includes('✓'))
+})
+
+test('#6 re-review: the hook gets a masked page with no value of this or another record', async (t) => {
+    const dir = tempDir(t)
+    const app = new FakeFormApp()
+    const seen: DriftRepairRequest[] = []
+    const compiler = autoCompile(formAgent(), options(dir, { onDriftRepair: (r) => (seen.push(r), '#email-address') }))
+    await compiler.run(app.driver(), { ...ROWAN, name: 'Outpatient ✓' })
+    app.selectors.email = '#email-address'
+    const run = await compiler.run(app.driver(), SASHA)
+    assert.equal(run.outcome, 'VERIFIED', run.reason)
+    assert.equal(seen.length, 1)
+    const out = JSON.stringify(seen[0]).replace(/SYM_[0-9A-F]{8}/g, 'SYM')
+    for (const raw of ['Outpatient', '✓', 'Rowan', 'rowan@example.com', 'C-1001', 'Sasha']) assert.ok(!out.includes(raw), `${raw} in ${out}`)
+})
+
 // -- 7. the prepare card ------------------------------------------------------
 
 test('#7 a value the agent typed on its own is scrubbed from labels, selectors and the summary', () => {
@@ -421,9 +605,45 @@ test('#7 a value the agent typed on its own is scrubbed from labels, selectors a
     )
     const out = JSON.stringify(card)
     for (const raw of ['Rowan', 'Vale', 'C-1001', 'Quill']) assert.ok(!out.includes(raw), `${raw} in ${out}`)
-    assert.equal(card.control_labels['0'], '(not sent)')
-    assert.equal(card.control_labels['1'], '#contact-id')
-    assert.equal(card.workflow_summary, '(not sent)')
+    assert.equal(card.control_labels['0'], 'field_1')
+    assert.equal(card.control_labels['1'], 'field_2')
+    assert.equal(card.workflow_summary, 'new-contact: 3 field(s) staged')
+})
+
+test('#7 re-review: a typed value equal to a parameter name is not sent as that binding', () => {
+    const card = zeroPhiPrepareCard(
+        {
+            workflowId: 'new-contact',
+            app: 'crm',
+            itemKey: 'c-1001',
+            commitTarget: '#save',
+            fields: { '#contact-id': 'C-1001', '#note': 'contact_id' },
+            params: { contact_id: 'C-1001' },
+            steps: [],
+        },
+        'ac_fixed',
+    )
+    assert.ok(!JSON.stringify(card).includes('contact_id'), JSON.stringify(card))
+    assert.equal(card.staged_bindings['0'], '$param_1')
+    assert.equal(card.staged_bindings['1'], '(not sent)')
+})
+
+test('#7 re-review: a row id only in a selector is never sent; trusted labels are', () => {
+    const staged: StagedCard = {
+        workflowId: 'new-contact',
+        app: 'crm',
+        itemKey: 'c-1001',
+        commitTarget: 'tr[data-row="r-77"] button.save',
+        fields: { 'tr[data-row="r-77"] input.name': 'Rowan Vale', '#email': 'rowan@example.com' },
+        params: { name: 'Rowan Vale', email: 'rowan@example.com' },
+        steps: [],
+    }
+    const card = zeroPhiPrepareCard(staged, 'ac_fixed', { '#email': 'Email', 'tr[data-row="r-77"] input.name': 'Rowan' })
+    const out = JSON.stringify(card)
+    for (const raw of ['r-77', 'data-row', 'Rowan', 'button.save']) assert.ok(!out.includes(raw), `${raw} in ${out}`)
+    assert.deepEqual(card.control_selectors, { 0: 'field_1', 1: 'field_2' })
+    assert.deepEqual(card.control_labels, { 0: 'field_1', 1: 'Email' })
+    assert.deepEqual(card.staged_bindings, { 0: '$name', 1: '$email' })
 })
 
 // -- 8. a late approval -------------------------------------------------------
@@ -465,13 +685,38 @@ test('#8 an approval that arrives after the deadline is refused', async () => {
     assert.equal(polls, 1)
 })
 
+test('#8 re-review: a slow enqueue uses up the approval window', async () => {
+    let now = 0
+    let polls = 0
+    const card: StagedCard = { workflowId: 'w', app: 'crm', itemKey: 'k', commitTarget: '#save', fields: {}, params: {}, steps: [] }
+    let cardId = ''
+    const gate = cloudPrepareGate('http://q.test', {
+        timeoutMs: 1_000,
+        now: () => now,
+        sleep: async () => {},
+        fetch: (async (_u: string, init: RequestInit) => {
+            if (init.method === 'POST') {
+                cardId = JSON.parse(String(init.body)).card.card_id
+                now += 5_000 // the enqueue acknowledgment arrives after the deadline
+                return new Response(JSON.stringify({ accepted: true }))
+            }
+            polls += 1
+            return new Response(JSON.stringify({ card_id: cardId, status: 'approved' }))
+        }) as typeof fetch,
+    })
+    assert.equal(await gate(card), false)
+    assert.equal(gate.lastStatus, 'timed out while pending')
+    assert.equal(polls, 0, 'no status request after the deadline')
+})
+
 // -- 9. the file lock and stored rows -----------------------------------------
 
-test('#9 a lock held by a live process is never broken for being old; a dead owner\'s lock is', async (t) => {
+test('#9 re-review: no lock is ever broken, live or dead owner; recovery is by hand', async (t) => {
     const dir = tempDir(t)
     const probe = new FileWorkLease(dir)
     await probe.claim('crm', 'k') // creates the directory and learns the lock name
-    const lockName = (await import('node:fs')).readdirSync(dir).find((f) => f.endsWith('.json'))!.replace('.json', '.lock')
+    const fs = await import('node:fs')
+    const lockName = fs.readdirSync(dir).find((f) => f.endsWith('.json'))!.replace('.json', '.lock')
     const lockDir = join(dir, lockName)
     const plant = (pid: number) => {
         mkdirSync(lockDir)
@@ -479,14 +724,22 @@ test('#9 a lock held by a live process is never broken for being old; a dead own
         const old = new Date(Date.now() - 3_600_000)
         utimesSync(lockDir, old, old)
     }
-    plant(process.ppid) // alive, and not us
-    const contender = new FileWorkLease(dir, { staleLockMs: 10, lockTimeoutMs: 200 })
-    await assert.rejects(contender.status('crm', 'k').then(() => contender.claim('crm', 'k')), LeaseUnavailable)
-    ;(await import('node:fs')).rmSync(lockDir, { recursive: true })
-
-    plant(2 ** 22 + 12345) // no such process
-    const claim = await contender.claim('crm', 'k')
-    assert.equal(claim.decision, 'WAIT', 'the stale lock was broken and the row read')
+    const contender = new FileWorkLease(dir, { lockTimeoutMs: 200 })
+    for (const pid of [process.ppid, 2 ** 22 + 12345]) {
+        plant(pid) // alive and not us; then no such process
+        await assert.rejects(contender.claim('crm', 'k'), LeaseUnavailable)
+        await assert.rejects(contender.status('crm', 'k').then(() => contender.claim('crm', 'k')), LeaseUnavailable)
+        // The lock was not moved or replaced: same owner, nothing set aside.
+        assert.equal(JSON.parse(fs.readFileSync(join(lockDir, 'owner'), 'utf8')).token, 'planted')
+        assert.deepEqual(fs.readdirSync(dir).filter((f) => f.includes('.stale')), [])
+        fs.rmSync(lockDir, { recursive: true })
+    }
+    await assert.rejects(
+        (plant(2 ** 22 + 12345), contender.claim('crm', 'k')),
+        /no longer runs; nothing was done/,
+    )
+    fs.rmSync(lockDir, { recursive: true }) // a person checked and removed it
+    assert.equal((await contender.claim('crm', 'k')).decision, 'WAIT')
 })
 
 test('#9 a stored row with an unknown state is never read as free', async (t) => {
@@ -562,6 +815,51 @@ test('#11 a bad signing key is refused before any driver call', async (t) => {
     }
     assert.equal(agent.calls, 0)
     assert.equal(app.saveAttempts, 0)
+})
+
+test('#11 re-review: a NaN parameter is refused before any claim or driver call', async (t) => {
+    const dir = tempDir(t)
+    const app = new FakeFormApp()
+    const agent = formAgent()
+    const driver = app.driver()
+    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY]) {
+        await assert.rejects(autoCompile(agent, options(dir)).run(driver, { ...ROWAN, email: bad }), TypeError)
+    }
+    assert.equal(agent.calls, 0)
+    assert.deepEqual(driver.attempts, [])
+    assert.equal(app.saves.length, 0)
+    assert.equal(await lease(dir).status('crm', 'c-1001'), null)
+})
+
+// -- receipt privacy and the lease holder (re-review) ------------------------
+
+test('re-review: the signed reason is a code; a declined URL with the record id stays local', async (t) => {
+    const dir = tempDir(t)
+    const app = new FakeFormApp()
+    const agent = agentWith(async (d, p) => {
+        await d.goto(`http://app.test/contacts/${p.contact_id}/edit`)
+        await d.fill('#name', String(p.name))
+        await d.fill('#email', String(p.email))
+        await d.fill('#contact-id', String(p.contact_id))
+        await d.submit('#save')
+    })
+    const run = await autoCompile(agent, options(dir)).run(app.driver(), ROWAN)
+    assert.equal(run.compiled, false)
+    assert.match(run.reason, /C-1001/, 'the local reason names the URL')
+    assert.equal(run.reasonCode, 'verified_not_compiled')
+    assert.equal(run.receipt.reason, 'verified_not_compiled')
+    const signed = JSON.stringify(run.receipt)
+    for (const raw of ['C-1001', 'c-1001', 'Rowan', 'rowan@example.com', '/edit']) assert.ok(!signed.includes(raw), `${raw} in ${signed}`)
+})
+
+test('re-review: a RemoteWorkLease holder the server would refuse is refused before any request', async () => {
+    let requests = 0
+    const fetchImpl = (async () => (requests++, new Response('{}'))) as typeof fetch
+    for (const workerId of ['worker one', '-lead', '', 'x'.repeat(129)]) {
+        assert.throws(() => new RemoteWorkLease('http://l.test', { workerId, hmacKey: 'k'.repeat(32), fetch: fetchImpl }), LeaseConfigError)
+    }
+    assert.equal(requests, 0)
+    assert.equal(new RemoteWorkLease('http://l.test', { workerId: 'w-1.a:b', hmacKey: 'k'.repeat(32), fetch: fetchImpl }).workerId, 'w-1.a:b')
 })
 
 // -- receipts and keys across languages ---------------------------------------

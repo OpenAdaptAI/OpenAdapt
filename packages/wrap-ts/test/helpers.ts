@@ -56,6 +56,15 @@ export class FakeFormApp {
         return r ? `Contact ${r.id}\nName: ${r.name ?? ''}\nEmail: ${r.email ?? ''}` : `No contact ${id}`
     }
 
+    /** The stored record's fields keyed by the form's selectors, or null: what a detail page or API read returns. */
+    recordFields(id: string): Record<string, string> | null {
+        const r = this.saves.filter((s) => s.id === id).pop()
+        if (!r) return null
+        const out: Record<string, string> = {}
+        for (const k of ['name', 'email', 'id'] as const) out[this.selectors[k]] = r[k] ?? ''
+        return out
+    }
+
     /** A driver over the app. `reopen: false` leaves out `reopenText`, as a screen-only driver would. */
     driver(options: { reopen?: boolean } = {}): Driver & { attempts: string[] } {
         const app = this
@@ -114,7 +123,7 @@ export class FakeFormApp {
                 if (page === 'saved') return app.savedPage(last)
                 return ''
             },
-            ...(options.reopen !== false ? { reopenText: (p: Record<string, string | number | boolean>) => app.recordText(String(p.contact_id)) } : {}),
+            ...(options.reopen !== false ? { reopenText: (p: Record<string, string | number | boolean>) => app.recordFields(String(p.contact_id)) } : {}),
         }
     }
 }

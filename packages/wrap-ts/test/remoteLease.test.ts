@@ -212,7 +212,14 @@ test('OPENADAPT_LEASE_URL makes autoCompile share a remote lease: Run 1, Run 2, 
     const keys = generateSigningKey()
     const app = new FakeFormApp()
     const agent = formAgent()
-    const compiler = autoCompile(agent, { workflowId: 'new-contact', app: 'crm', cacheDir: tempDir(t), signingKey: keys.privateKeyPem, settle: FAST })
+    const compiler = autoCompile(agent, {
+        workflowId: 'new-contact',
+        app: 'crm',
+        cacheDir: tempDir(t),
+        signingKey: keys.privateKeyPem,
+        settle: FAST,
+        reusableUrls: ['http://app.test/contacts/new'],
+    })
 
     const run1 = await compiler.run(app.driver(), ROWAN)
     assert.equal(run1.outcome, 'VERIFIED', run1.reason)

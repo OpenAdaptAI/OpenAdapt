@@ -41,13 +41,17 @@ test('headless Chromium: Run 1 compiles, Run 2 replays with 0 agent calls, a mov
         signingKey: keys.privateKeyPem,
         settle: { initialDelayMs: 100, maxPolls: 3, budgetMs: 5000 },
         leaseWaitMs: 200,
+        reusableUrls: [`${app.url}/contacts/new`],
     })
-    // Open the saved contact in a new tab and read it, as a person would.
-    const reopenText = async (p: Record<string, string | number | boolean>) => {
+    // Open the saved contact in a new tab and read its fields, as a person would.
+    const reopenText = async (params: Record<string, string | number | boolean>) => {
         const tab = await b.newPage()
         try {
-            await tab.goto(`${app.url}/contacts/${encodeURIComponent(String(p.contact_id))}`)
-            return await tab.innerText('body')
+            const resp = await tab.goto(`${app.url}/contacts/${encodeURIComponent(String(params.contact_id))}`)
+            if (!resp || resp.status() === 404) return null
+            return await tab.$$eval('[data-field]', (els) =>
+                Object.fromEntries(els.map((e) => [e.getAttribute('data-field') ?? '', e.textContent ?? ''])),
+            )
         } finally {
             await tab.close()
         }

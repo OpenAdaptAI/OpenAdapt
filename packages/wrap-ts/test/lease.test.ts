@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -88,7 +88,7 @@ test('eight processes race for one item: exactly one is granted', async (t) => {
     assert.deepEqual(decisions, ['GRANTED', 'WAIT', 'WAIT', 'WAIT', 'WAIT', 'WAIT', 'WAIT', 'WAIT'])
 })
 
-test("a lock left by a process that died is broken", async (t) => {
+test("a lock left by a process that died is never broken: calls refuse until a person removes it", async (t) => {
     const dir = tempDir(t)
     const lease = new FileWorkLease(dir, { workerId: 'a', lockTimeoutMs: 2000 })
     // Find the lock name the lease uses by claiming once, then plant a dead owner's lock.
@@ -99,6 +99,8 @@ test("a lock left by a process that died is broken", async (t) => {
     const lockDir = join(dir, row.replace(/\.json$/, '.lock'))
     mkdirSync(lockDir)
     writeFileSync(join(lockDir, 'owner'), JSON.stringify({ pid: 2 ** 22 + 12345, host: (await import('node:os')).hostname() }))
+    await assert.rejects(lease.claim('crm', 'dead'), /no longer runs; nothing was done/)
+    rmSync(lockDir, { recursive: true })
     const again = await lease.claim('crm', 'dead')
     assert.equal(again.decision, 'GRANTED')
 })

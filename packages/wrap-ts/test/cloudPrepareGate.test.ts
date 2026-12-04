@@ -125,7 +125,7 @@ test('pending past the timeout, an unreachable queue, a refused enqueue, or anot
     assert.match(otherGate.lastStatus, /another card/)
 })
 
-test('zeroPhiPrepareCard scrubs any label, origin or summary that contains a value', () => {
+test('zeroPhiPrepareCard sends generated slots for selectors and drops a workflow id that holds a value', () => {
     const card = zeroPhiPrepareCard(
         {
             workflowId: 'update-C-1001',
@@ -140,8 +140,9 @@ test('zeroPhiPrepareCard scrubs any label, origin or summary that contains a val
     )
     assert.equal(card.card_id, 'ac_fixed')
     assert.deepEqual(card.staged_bindings, { 0: '$name', 1: '(not sent)', 2: '(not sent)' })
-    assert.equal(card.control_labels['0'], '(not sent)')
-    assert.equal(card.control_labels['1'], '#note')
+    assert.deepEqual(card.control_labels, { 0: 'field_1', 1: 'field_2', 2: 'field_3' })
+    assert.deepEqual(card.control_selectors, { 0: 'field_1', 1: 'field_2', 2: 'field_3' })
     assert.equal(card.portal_origin, 'https://crm.example.com')
-    assert.equal(card.workflow_summary, '(not sent)')
+    assert.equal(card.workflow_summary, 'workflow: 3 field(s) staged')
+    assert.ok(!JSON.stringify(card).includes('C-1001'))
 })

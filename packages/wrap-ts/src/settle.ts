@@ -76,7 +76,8 @@ const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(r
  * Before the click the claim is renewed and marked uncertain, so a worker that
  * stalled past its TTL can't save an item someone else now holds, and a save
  * that outlasts the TTL can't be taken over and sent again. The click is never
- * repeated. Afterwards `readBack` runs up to `maxPolls` times with growing
+ * repeated. A `SaveNotSent` releases the item only when the claim wasn't
+ * already marked uncertain before this call. Afterwards `readBack` runs up to `maxPolls` times with growing
  * waits; `PRESENT` commits the lease. Anything else leaves the lease held as
  * uncertain until a person checks the record.
  */
@@ -106,6 +107,16 @@ export async function settleOnce(args: {
         ...fields,
     })
 
+    // A claim already marked uncertain holds an earlier write that may have
+    // landed. This save's SaveNotSent says nothing about that one, so it must
+    // not free the item. An unreadable status counts as uncertain.
+    let earlierUncertain: boolean
+    try {
+        const row = await lease.status(claim.app, claim.itemKey)
+        earlierUncertain = row === null || row.uncertain
+    } catch {
+        earlierUncertain = true
+    }
     if (!((await lease.heartbeat(claim)) && (await lease.markUncertain(claim, SETTLE_NOTES.inFlight)))) {
         return result({ outcome: 'WAIT', reason: 'the claim was lost before the save' })
     }
@@ -123,6 +134,14 @@ export async function settleOnce(args: {
     }
 
     if (status === 'NOT_SENT') {
+        if (earlierUncertain) {
+            return result({
+                outcome: 'COMPLETED_UNVERIFIED',
+                reason: `the save was not sent (${detail}), but the item was already marked uncertain by an earlier write; it stays held`,
+                submits: 1,
+                submitStatus: status,
+            })
+        }
         if (await lease.release(claim, { note: SETTLE_NOTES.notSent, evenIfUncertain: true })) {
             return result({ outcome: 'RETRY_SAFE', reason: `the save was not sent (${detail})`, submits: 1, submitStatus: status })
         }

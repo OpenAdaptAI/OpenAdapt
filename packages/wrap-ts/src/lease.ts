@@ -1,5 +1,5 @@
 import { createHmac, randomUUID } from 'node:crypto'
-import { mkdir, open, readFile, rename, rm, stat } from 'node:fs/promises'
+import { mkdir, open, readFile, rename, rm } from 'node:fs/promises'
 import { hostname } from 'node:os'
 import { join } from 'node:path'
 
@@ -86,6 +86,9 @@ export class LeaseConfigError extends LeaseUnavailable {
         this.name = 'LeaseConfigError'
     }
 }
+
+/** The holders openadapt-cloud's lease API accepts. */
+const WIRE_HOLDER = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/
 
 export function newWorkerId(): string {
     return `${process.pid}-${randomUUID().replaceAll('-', '').slice(0, 12)}`
@@ -244,8 +247,6 @@ export function keepAlive(lease: WorkLease, claim: LeaseClaim, intervalMs?: numb
 export interface FileWorkLeaseOptions {
     workerId?: string
     ttlMs?: number
-    /** A lock directory older than this is taken as left behind by a crashed process. */
-    staleLockMs?: number
     /** How long one call waits for the item's lock before giving up. */
     lockTimeoutMs?: number
     /** A wall clock shared by every worker, since expiry times are compared across processes. */
@@ -264,14 +265,15 @@ interface LockOwner {
  * SHA-256 of `(app, itemKey)`. Each call takes the item's lock (a directory
  * made with `mkdir`, which only one process can create), reads the row,
  * applies the rule, writes a temporary file, syncs it and renames it over the
- * row. Any number of processes on this machine may share the directory. For
- * workers on several machines, use `RemoteWorkLease`.
+ * row. Any number of processes on this machine may share the directory. A
+ * lock left by a crashed process is never broken automatically: calls on that
+ * item throw `LeaseUnavailable` until a person removes it. For workers on
+ * several machines, use `RemoteWorkLease`.
  */
 export class FileWorkLease implements WorkLease {
     readonly dir: string
     readonly workerId: string
     readonly ttlMs: number
-    private readonly staleLockMs: number
     private readonly lockTimeoutMs: number
     private readonly now: () => number
 
@@ -280,7 +282,6 @@ export class FileWorkLease implements WorkLease {
         this.dir = dir
         this.workerId = options.workerId ?? newWorkerId()
         this.ttlMs = options.ttlMs ?? 60_000
-        this.staleLockMs = options.staleLockMs ?? 30_000
         this.lockTimeoutMs = options.lockTimeoutMs ?? 30_000
         this.now = options.now ?? Date.now
     }
@@ -290,7 +291,15 @@ export class FileWorkLease implements WorkLease {
         return { row: join(this.dir, `${name}.json`), lock: join(this.dir, `${name}.lock`) }
     }
 
-    /** Take the item's lock and return this acquisition's token. */
+    /**
+     * Take the item's lock and return this acquisition's token. A lock is
+     * never broken by this class: moving another process's lock aside and
+     * checking it afterwards can't be made one step, so a recovery could move
+     * a live owner's lock and let two calls in. A lock whose owner is gone
+     * (its process on this machine no longer runs) throws `LeaseUnavailable`
+     * at once, naming the directory to remove after checking; any other held
+     * lock is waited for until `lockTimeoutMs`.
+     */
     private async lock(lockDir: string): Promise<string> {
         await mkdir(this.dir, { recursive: true })
         const deadline = Date.now() + this.lockTimeoutMs
@@ -301,10 +310,12 @@ export class FileWorkLease implements WorkLease {
                 await mkdir(lockDir)
             } catch (err) {
                 if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err
-                const stale = await this.staleToken(lockDir)
-                if (stale !== null) {
-                    await this.breakLock(lockDir, stale)
-                    continue
+                const dead = await this.deadOwner(lockDir)
+                if (dead !== null) {
+                    throw new LeaseUnavailable(
+                        `lock ${lockDir} was left by process ${dead}, which no longer runs; nothing was done. ` +
+                            'Check that no worker uses this lease directory, then remove the lock directory',
+                    )
                 }
                 if (Date.now() >= deadline) throw new LeaseUnavailable(`lock ${lockDir} was not free in ${this.lockTimeoutMs} ms`)
                 await sleep(wait + Math.random() * wait)
@@ -321,61 +332,22 @@ export class FileWorkLease implements WorkLease {
         try {
             const owner = JSON.parse(await readFile(join(lockDir, 'owner'), 'utf8')) as Partial<LockOwner>
             if (typeof owner?.pid !== 'number' || typeof owner.host !== 'string') return null
-            // An owner file from before tokens: it can be judged stale, but never matches a live holder's token.
             return { pid: owner.pid, host: owner.host, token: typeof owner.token === 'string' ? owner.token : '' }
         } catch {
             return null
         }
     }
 
-    /**
-     * The token of a lock left by a crashed process, or null while its holder
-     * may still be running. A holder on this machine whose process is alive is
-     * never stale, however long it takes. Age alone counts only when the
-     * owner can't be checked: no owner file (a crash between mkdir and
-     * writing it) or an owner on another host. Returns '' for a lock with no
-     * owner file.
-     */
-    private async staleToken(lockDir: string): Promise<string | null> {
+    /** The pid of a lock owner on this machine whose process is gone, or null. */
+    private async deadOwner(lockDir: string): Promise<number | null> {
         const owner = await this.readOwner(lockDir)
-        if (owner && owner.host === hostname()) {
-            if (owner.pid === process.pid) return null
-            try {
-                process.kill(owner.pid, 0)
-                return null
-            } catch (err) {
-                return (err as NodeJS.ErrnoException).code === 'ESRCH' ? owner.token : null
-            }
-        }
+        if (!owner || owner.host !== hostname() || owner.pid === process.pid) return null
         try {
-            const old = Date.now() - (await stat(lockDir)).mtimeMs > this.staleLockMs
-            return old ? (owner?.token ?? '') : null
-        } catch {
+            process.kill(owner.pid, 0)
             return null
+        } catch (err) {
+            return (err as NodeJS.ErrnoException).code === 'ESRCH' ? owner.pid : null
         }
-    }
-
-    /**
-     * Move a stale lock aside, then check it is the one judged stale. If
-     * another process replaced it in between, put the new one back.
-     */
-    private async breakLock(lockDir: string, staleToken: string): Promise<void> {
-        const aside = `${lockDir}.stale-${randomUUID()}`
-        try {
-            await rename(lockDir, aside)
-        } catch {
-            return // someone else broke it first
-        }
-        const moved = await this.readOwner(aside)
-        if ((moved?.token ?? '') !== staleToken) {
-            try {
-                await rename(aside, lockDir)
-                return
-            } catch {
-                // A third process locked it meanwhile; leave the moved lock aside for its owner to find gone.
-            }
-        }
-        await rm(aside, { recursive: true, force: true })
     }
 
     /** Remove the lock only if it is still the one this call took. */
@@ -674,10 +646,15 @@ export class RemoteWorkLease implements WorkLease {
     constructor(baseUrl: string, options: RemoteWorkLeaseOptions = {}) {
         if (!baseUrl.trim()) throw new RangeError('baseUrl must not be empty')
         if (options.ttlMs !== undefined && !(options.ttlMs > 0)) throw new RangeError('ttlMs must be positive')
+        const holder = options.workerId ?? newWorkerId()
+        // The server refuses any other holder, after the request was sent; refuse it here first.
+        if (!WIRE_HOLDER.test(holder)) {
+            throw new LeaseConfigError(`workerId ${JSON.stringify(holder)} must be 1-128 of A-Z a-z 0-9 . _ : - and start with a letter or digit`)
+        }
         this.baseUrl = baseUrl.replace(/\/+$/, '')
         this.apiKey = options.apiKey || null
         this.hmacKey = leaseHmacKey(options.hmacKey ?? process.env.OPENADAPT_LEASE_HMAC_KEY)
-        this.workerId = options.workerId ?? newWorkerId()
+        this.workerId = holder
         this.ttlMs = options.ttlMs ?? 60_000
         this.timeoutMs = options.timeoutMs ?? 10_000
         this.fetchImpl = options.fetch ?? fetch

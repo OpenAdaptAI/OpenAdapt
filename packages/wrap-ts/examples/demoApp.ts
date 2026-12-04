@@ -45,8 +45,11 @@ export async function startDemoApp(): Promise<{
         const id = req.method === 'GET' ? /^\/contacts\/([^/]+)$/.exec(url.pathname)?.[1] : undefined
         const contact = id === undefined ? undefined : [...saved].reverse().find((r) => r.contact_id === decodeURIComponent(id))
         if (contact) {
-            res.end(`<!doctype html><title>Contact</title><h1>Contact ${escape(contact.contact_id ?? '')}</h1>
-<dl><dt>Name</dt><dd>${escape(contact.name ?? '')}</dd><dt>Email</dt><dd>${escape(contact.email ?? '')}</dd></dl>`)
+            // Each value is tagged with the form field it was typed into, so a reopen can read it field by field.
+            res.end(`<!doctype html><title>Contact</title><h1>Contact</h1>
+<dl><dt>Name</dt><dd data-field="#name">${escape(contact.name ?? '')}</dd>
+<dt>Email</dt><dd data-field="#email">${escape(contact.email ?? '')}</dd>
+<dt>ID</dt><dd data-field="#contact-id">${escape(contact.contact_id ?? '')}</dd></dl>`)
             return
         }
         res.statusCode = 404
