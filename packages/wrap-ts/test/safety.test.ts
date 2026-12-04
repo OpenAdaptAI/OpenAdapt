@@ -1891,8 +1891,19 @@ test('sixth review #4: two parameters with identical values keep distinct slots 
     assert.equal(prepared.unresolved_slots.length, 0)
 })
 
-test('sixth review #5: cloudPrepareGate refuses an approval that overrides staged bindings or supplies extra parameter values', async (t) => {
-    let mode: 'override-binding' | 'extra-params' = 'override-binding'
+test('sixth review #5: cloudPrepareGate refuses an approval that overrides staged bindings, supplies extra parameter values, or changes the card', async (t) => {
+    type Mode =
+        | 'ok'
+        | 'override-binding'
+        | 'extra-params'
+        | 'missing-card'
+        | 'changed-labels'
+        | 'changed-origin'
+        | 'wrong-action'
+        | 'wrong-res-card-id'
+        | 'non-string-binding'
+    let mode: Mode = 'ok'
+    let enqueued: Record<string, unknown> = {}
     const srv = createServer((req, res) => {
         const u = new URL(req.url ?? '/', 'http://127.0.0.1')
         if (req.method === 'POST' && u.pathname === '/api/prepare') {
@@ -1900,6 +1911,7 @@ test('sixth review #5: cloudPrepareGate refuses an approval that overrides stage
             req.on('data', (c) => (raw += c))
             req.on('end', () => {
                 const body = JSON.parse(raw)
+                enqueued = body.card
                 res.writeHead(201, { 'content-type': 'application/json' })
                 res.end(JSON.stringify({ accepted: true, card: body.card }))
             })
@@ -1907,21 +1919,40 @@ test('sixth review #5: cloudPrepareGate refuses an approval that overrides stage
         }
         if (req.method === 'GET' && u.pathname === '/api/prepare') {
             const cardId = u.searchParams.get('card_id') ?? ''
-            const resolution =
-                mode === 'override-binding'
-                    ? {
-                          signed_audit_payload: {
-                              merged_bindings: { field_1: '$param_2', field_2: '$param_1' },
-                          },
-                      }
-                    : {
-                          parameter_values: { field_1: 'override@example.com' },
-                          signed_audit_payload: {
-                              merged_bindings: { field_1: '$param_2', field_2: '$param_3', field_3: '$param_1' },
-                          },
-                      }
+            const baseCard = structuredClone(enqueued)
+            const baseBindings = structuredClone(enqueued.staged_bindings as Record<string, string>)
+            const baseResolution: Record<string, unknown> = {
+                card_id: cardId,
+                portal_origin: enqueued.portal_origin,
+                commit_mode: enqueued.commit_mode,
+                action: 'approve',
+                merged_bindings: baseBindings,
+                resolution: { card_id: cardId, slot_bindings: {}, approve_all: true },
+            }
+            let returnedCard: Record<string, unknown> | undefined = baseCard
+            if (mode === 'override-binding') {
+                baseResolution.merged_bindings = { ...baseBindings, '0': '$param_2' }
+            } else if (mode === 'extra-params') {
+                ;(baseResolution.resolution as Record<string, unknown>).parameter_values = {
+                    field_0: 'override@example.com',
+                }
+            } else if (mode === 'missing-card') {
+                returnedCard = undefined
+            } else if (mode === 'changed-labels') {
+                baseCard.control_labels = { ...(baseCard.control_labels as Record<string, string>), '0': 'Wire amount' }
+            } else if (mode === 'changed-origin') {
+                baseCard.portal_origin = 'https://other.example'
+            } else if (mode === 'wrong-action') {
+                baseResolution.action = 'reject'
+            } else if (mode === 'wrong-res-card-id') {
+                baseResolution.card_id = 'ac_other'
+            } else if (mode === 'non-string-binding') {
+                baseResolution.merged_bindings = { ...baseBindings, '0': ['$param_0'] }
+            }
+            const payload: Record<string, unknown> = { card_id: cardId, status: 'approved', resolution: baseResolution }
+            if (returnedCard !== undefined) payload.card = returnedCard
             res.writeHead(200, { 'content-type': 'application/json' })
-            res.end(JSON.stringify({ card_id: cardId, status: 'approved', resolution }))
+            res.end(JSON.stringify(payload))
             return
         }
         res.writeHead(404).end()
@@ -1939,10 +1970,86 @@ test('sixth review #5: cloudPrepareGate refuses an approval that overrides stage
         params: { name: 'Rowan', email: 'rowan@example.com', contact_id: 'C-1001' },
         steps: [],
     }
-    mode = 'override-binding'
-    assert.equal(await gate(card), false, 'changed merged_bindings must be rejected')
-    mode = 'extra-params'
-    assert.equal(await gate(card), false, 'extra parameter_values must be rejected')
+    mode = 'ok'
+    assert.equal(await gate(card), true, 'exact unchanged approval must succeed')
+    for (const bad of [
+        'override-binding',
+        'extra-params',
+        'missing-card',
+        'changed-labels',
+        'changed-origin',
+        'wrong-action',
+        'wrong-res-card-id',
+        'non-string-binding',
+    ] as const) {
+        mode = bad
+        assert.equal(await gate(card), false, `${bad} must be rejected`)
+    }
+})
+
+test('seventh review #1: requireReopen false disables drift repair even when cache has check_reopened true and driver can reopen', async (t) => {
+    const dir = tempDir(t)
+    const app = new FakeFormApp()
+    app.reopenKeys = 'params'
+    const first = await autoCompile(
+        formAgent(),
+        options(dir, { reusableTargets: [...FORM_TARGETS, '#email-moved'] }),
+    ).run(app.driver(), ROWAN)
+    assert.equal(first.outcome, 'VERIFIED', first.reason)
+    assert.equal(first.compiled, true, first.reason)
+
+    app.selectors.email = '#email-moved'
+    let hookCalls = 0
+    const replay = await autoCompile(
+        formAgent(),
+        options(dir, {
+            requireReopen: false,
+            reusableTargets: [...FORM_TARGETS, '#email-moved'],
+            onDriftRepair: () => {
+                hookCalls += 1
+                return '#email-moved'
+            },
+        }),
+    ).run(app.driver(), SASHA)
+    assert.equal(replay.outcome, 'STOPPED', replay.reason)
+    assert.equal(replay.reasonCode, 'repair_unverifiable')
+    assert.equal(replay.submits, 0)
+    assert.equal(hookCalls, 0)
+})
+
+test('seventh review #3: selector context is not dropped across containers of the same tag', () => {
+    const html =
+        '<div class="toolbar"><button class="outpatient">Filter</button></div>' +
+        '<div class="patient-row"><button class="outpatient">Row</button></div>' +
+        '<button id="toolbar-btn" class="outpatient">Top</button>' +
+        '<button id="row-2" class="outpatient">Other</button>'
+    const maskedA = maskHtmlForRepair(html, [], {
+        staticSelectors: ['.toolbar button.outpatient'],
+    })
+    assert.ok(!maskedA.html.includes('outpatient'), `combinator selector must not unmask class on any button: ${maskedA.html}`)
+
+    const maskedB = maskHtmlForRepair(html, [], {
+        staticSelectors: ['button#toolbar-btn.outpatient'],
+    })
+    assert.match(maskedB.html, /<button id="toolbar-btn" class="outpatient">/)
+    assert.doesNotMatch(maskedB.html, /<button id="SYM_[0-9A-F]{8}" class="outpatient">/)
+})
+
+test('seventh review #6: canonicalItemKey rejects numeric IDs so Python and TypeScript never split leases on 42.0 or 0.000001', async (t) => {
+    assert.throws(() => canonicalItemKey(42 as unknown as string), TypeError)
+    assert.throws(() => canonicalItemKey(0.000001 as unknown as string), TypeError)
+
+    const app = new FakeFormApp()
+    const res = await autoCompile(formAgent(), {
+        workflowId: 'num-key',
+        cacheDir: tempDir(t),
+        settle: FAST,
+        key: ['contact_id'],
+    }).run(app.driver(), { name: 'Rowan', email: 'rowan@example.com', contact_id: 42 as unknown as string })
+    assert.equal(res.outcome, 'STOPPED')
+    assert.match(res.reason, /requires string parts/)
+    assert.equal(res.submits, 0)
+    assert.equal(app.saveAttempts, 0)
 })
 
 // -- receipts and keys across languages ---------------------------------------
@@ -1953,8 +2060,15 @@ test('canonical JSON sorts keys by code point, as Python does', { skip: pythonSk
     assert.equal(canonicalJson(value), py)
 })
 
-test('canonicalItemKey matches Python canonical_item_key, casefold included', { skip: pythonSkip }, () => {
-    const parts = [['  Straße ', 'ΣΊΣΥΦΟΣ'], ['ＡＢＣ  def', 'ﬁle'], ['Ꭰꭰ', 'İı'], ['a\u001fb', ' x　y']]
+test('canonicalItemKey matches Python canonical_item_key, casefold and stringified numeric IDs included', { skip: pythonSkip }, () => {
+    const rawJson = JSON.stringify([
+        ['  Straße ', 'ΣΊΣΥΦΟΣ'],
+        ['ＡＢＣ\u00a0 def', 'ﬁle'],
+        ['Ꭰꭰ', 'İı'],
+        ['a\u001fb', '\u2003x\u3000y'],
+        ['42', '42.0', '0.000001'],
+    ])
+    const parts = JSON.parse(rawJson) as string[][]
     const py = runPython(
         'import json, sys\nfrom openadapt.transducer_concurrency import canonical_item_key\nprint(json.dumps([canonical_item_key(*p) for p in json.load(sys.stdin)]))',
         parts,

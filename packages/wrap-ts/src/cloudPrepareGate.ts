@@ -122,35 +122,73 @@ export function zeroPhiPrepareCard(card: StagedCard, cardId?: string, config: Pr
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
 
+function exactStringMapEqual(actual: unknown, expected: Record<string, string>): boolean {
+    if (!isRecord(actual)) return false
+    const expectedKeys = Object.keys(expected)
+    const actualKeys = Object.keys(actual)
+    if (actualKeys.length !== expectedKeys.length) return false
+    return expectedKeys.every((k) => Object.hasOwn(actual, k) && typeof actual[k] === 'string' && actual[k] === expected[k])
+}
+
 /**
  * Why an approval doesn't approve exactly `card`, or null when it does. The
- * save that follows types the staged values, so anything the reviewer
- * changed on the card would be approved and never sent.
+ * save that follows types the staged values, so anything the reviewer saw
+ * differently or changed on the card would be approved and never sent.
  */
 function approvalChanges(answer: Record<string, unknown>, card: PrepareCard): string | null {
+    const serverCard = answer.card
+    if (!isRecord(serverCard)) return 'the approval carries no card to compare with the staged card'
+    if (serverCard.card_id !== card.card_id) return 'the returned card_id does not match the staged card'
+    if (serverCard.portal_origin !== card.portal_origin) return 'the returned portal_origin does not match the staged card'
+    if (serverCard.workflow_summary !== card.workflow_summary) return 'the returned workflow_summary does not match the staged card'
+    if (serverCard.commit_mode !== card.commit_mode) return 'the returned commit_mode does not match the staged card'
+    if (serverCard.redacted_preview !== card.redacted_preview) return 'the returned redacted_preview does not match the staged card'
+    if (!Array.isArray(serverCard.unresolved_slots) || serverCard.unresolved_slots.length !== 0) {
+        return 'the returned card has unresolved slots'
+    }
+    if (!exactStringMapEqual(serverCard.staged_bindings, card.staged_bindings)) {
+        return 'the card the server holds does not match the staged bindings'
+    }
+    if (!exactStringMapEqual(serverCard.control_labels, card.control_labels)) {
+        return 'the card the server holds does not match the staged control labels'
+    }
+    if (!exactStringMapEqual(serverCard.control_selectors, card.control_selectors)) {
+        return 'the card the server holds does not match the staged control selectors'
+    }
+
     const signed = answer.resolution
-    if (!isRecord(signed) || !isRecord(signed.merged_bindings)) return 'the approval carries no bindings to compare with the staged card'
+    if (!isRecord(signed)) return 'the approval carries no resolution to verify'
+    if (signed.card_id !== card.card_id) return 'the approval resolution is for another card'
+    if (signed.action !== 'approve') return 'the approval resolution action is not approve'
+    if (signed.portal_origin !== card.portal_origin) return 'the approval resolution portal_origin does not match the staged card'
+    if (signed.commit_mode !== undefined && signed.commit_mode !== card.commit_mode) {
+        return 'the approval resolution commit_mode does not match the staged card'
+    }
+    if (typeof signed.prose_text === 'string' && signed.prose_text.trim()) {
+        return 'the approval supplies text the staged save does not hold'
+    }
+    if (!isRecord(signed.merged_bindings)) return 'the approval carries no bindings to compare with the staged card'
     const merged = signed.merged_bindings
     const staged = card.staged_bindings
     const keys = new Set([...Object.keys(merged), ...Object.keys(staged)])
     for (const k of keys) {
         if (!Object.hasOwn(staged, k)) return `the approval binds field ${k}, which was not staged`
         if (!Object.hasOwn(merged, k)) return `the approval leaves out field ${k}`
-        if (String(merged[k]) !== staged[k]) return `the approval binds field ${k} to another parameter than the staged card`
+        if (typeof merged[k] !== 'string' || merged[k] !== staged[k]) {
+            return `the approval binds field ${k} to another parameter than the staged card`
+        }
     }
     const choice = signed.resolution
     if (isRecord(choice)) {
+        if (choice.card_id !== undefined && choice.card_id !== card.card_id) {
+            return 'the nested approval resolution is for another card'
+        }
         if (isRecord(choice.parameter_values) && Object.keys(choice.parameter_values).length) {
             return 'the approval supplies parameter values the staged save does not hold'
         }
-        if (typeof choice.prose_text === 'string' && choice.prose_text.trim()) return 'the approval supplies text the staged save does not hold'
-    }
-    if (isRecord(answer.card) && isRecord(answer.card.staged_bindings)) {
-        const server = answer.card.staged_bindings
-        const same =
-            Object.keys(server).length === Object.keys(staged).length &&
-            Object.entries(staged).every(([k, v]) => Object.hasOwn(server, k) && String(server[k]) === v)
-        if (!same) return 'the card the server holds is not the card that was staged'
+        if (typeof choice.prose_text === 'string' && choice.prose_text.trim()) {
+            return 'the approval supplies text the staged save does not hold'
+        }
     }
     return null
 }

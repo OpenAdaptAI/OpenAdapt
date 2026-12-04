@@ -214,8 +214,7 @@ export interface ProgramStep {
     /**
      * Set when `onDriftRepair` chose this step's selector. The reopened
      * record must then show the field under its parameter, on this replay and
-     * every later one. Written only when true, so a program with no repair
-     * has the same bytes and digest as Python's.
+     * every later one. Written only when true.
      */
     repaired?: boolean
 }
@@ -901,12 +900,13 @@ export class AutoCompiler {
     // -- Run 1 ----------------------------------------------------------------
     private async cold(driver: Driver, params: Params): Promise<AutoRunResult> {
         let fields: string[]
+        let itemKey: string
         try {
             fields = keyFields(params, this.options.key)
+            itemKey = canonicalItemKey(...(fields.map((k) => params[k]) as (string | null | undefined)[]))
         } catch (err) {
             return this.result('STOPPED', 'cold', { itemKey: '', reason: (err as Error).message, code: 'bad_key', params })
         }
-        const itemKey = canonicalItemKey(...fields.map((k) => params[k]))
         if (this.requireReopen && !driver.reopenText) return this.cannotReopen('cold', itemKey, params)
         const got = await this.claimOrStop('cold', itemKey, params)
         if (!('claim' in got)) return got
@@ -1374,7 +1374,12 @@ export class AutoCompiler {
             // A repaired selector is a guess that only the reopened record, read by parameter, can confirm.
             return stopBefore('the program has a repaired field, which only the reopened record can confirm, and requireReopen is false', 'repair_unverifiable')
         }
-        const itemKey = canonicalItemKey(...program.item_key_fields.map((k) => params[k]))
+        let itemKey: string
+        try {
+            itemKey = canonicalItemKey(...(program.item_key_fields.map((k) => params[k]) as (string | null | undefined)[]))
+        } catch (err) {
+            return stopBefore((err as Error).message, 'bad_key')
+        }
         const reopen = driver.reopenText
         // One decision for both: stop without a reopen, and read the reopened record when one is needed.
         const useReopen = this.requireReopen || program.check_reopened
@@ -1418,7 +1423,7 @@ export class AutoCompiler {
                                 'ambiguous_repair',
                             )
                         }
-                        if (!(useReopen && reopen) && step.op === 'fill' && this.options.onDriftRepair) {
+                        if (!(this.requireReopen && useReopen && reopen) && step.op === 'fill' && this.options.onDriftRepair) {
                             // The post-save screen shows a value wherever it landed, so it can't tell a repair
                             // that filled the right field from one that filled another.
                             return await stopBeforeSave(

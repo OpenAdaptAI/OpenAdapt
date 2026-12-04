@@ -77,14 +77,24 @@ const PY_SPACE = /[\t\n\v\f\r\x1c-\x1f \x85\xa0\u1680\u2000-\u200a\u2028\u2029\u
 
 /**
  * One stable key for a work item, as Python's `canonical_item_key` builds it:
- * each part NFKC-normalized, case-folded and with whitespace runs collapsed,
- * empty parts dropped, joined with `|`.
+ * each string part NFKC-normalized, case-folded and with whitespace runs
+ * collapsed, empty parts dropped, joined with `|`.
+ *
+ * Non-string parts (such as JSON numbers `42.0` vs `42` or `0.000001` vs
+ * `1e-06`) are rejected with `TypeError`, because JavaScript and Python
+ * stringify identical JSON numbers differently and would claim separate
+ * leases on the same record.
  */
-export function canonicalItemKey(...parts: unknown[]): string {
+export function canonicalItemKey(...parts: readonly (string | null | undefined)[]): string {
     const out: string[] = []
     for (const part of parts) {
         if (part === null || part === undefined) continue
-        const text = casefold(String(part)).split(PY_SPACE).filter(Boolean).join(' ')
+        if (typeof part !== 'string') {
+            throw new TypeError(
+                `canonicalItemKey requires string parts (got ${typeof part}); pass numeric IDs as strings so Python and TypeScript compute the same lease key`,
+            )
+        }
+        const text = casefold(part).split(PY_SPACE).filter(Boolean).join(' ')
         if (text) out.push(text)
     }
     return out.join('|')

@@ -305,11 +305,13 @@ steps that would write one selector stop the run before the save too, and so
 does a second failed fill once one field was repaired: two repaired fields
 could trade places. The repaired field is checked in the reopened record
 under its parameter only, never under a selector: a read that follows the
-page's selectors agrees with any guess. The cached program uses schema `openadapt.auto_compile.program/v2` and marks
+page's selectors agrees with any guess. The cached program uses schema `openadapt.wrap_ts.program/v2` and marks
 repaired steps `"repaired": true`, so every later replay checks repaired fields
 under their parameter too (version 1 files written before repairs were marked
-are refused). Receipts and item keys are cross-language compatible with Python's
-`openadapt.wrap_sdk`, while program files use this SDK's v2 schema. So a repair
+are refused). Receipts and string item keys are cross-language compatible with
+Python's `openadapt.wrap_sdk` (numeric item key parts are refused so Python and
+TypeScript cannot compute different digests from the same JSON), while program
+files use this SDK's v2 schema. So a repair
 that sent a value to the wrong field is refuted, and a repair is confirmed only
 when `reopenText` keys fields by parameter. A field filled with no parameter (a cleared one)
 is never repaired. The repaired selector is written to the

@@ -157,74 +157,122 @@ export interface MaskOptions {
 }
 
 const collapse = (text: string): string => text.replace(/\s+/g, ' ').trim()
-const partKey = (attr: string, value: string, tag: string): string => `${attr}\u0000${value}\u0000${tag}`
+
+interface CompoundRule {
+    tag: string | null
+    attrs: [string, string][]
+}
 
 /**
- * What declared selectors make readable: `attr\0value\0tag` for each id,
- * class and `name`/`for` value, tag `''` when the selector names none; the
- * values alone; and the tags.
+ * Split a selector list on top-level commas (outside `[...]`, `(...)`, quotes).
  */
-function declaredParts(selectors: readonly string[]): { parts: Set<string>; values: Set<string>; tags: Set<string> } {
-    const parts = new Set<string>()
+function splitSelectorList(raw: string): string[] {
+    const out: string[] = []
+    let start = 0
+    let bracket = 0
+    let paren = 0
+    let quote = ''
+    for (let i = 0; i < raw.length; i++) {
+        const c = raw[i] as string
+        if (quote) {
+            if (c === '\\') i += 1
+            else if (c === quote) quote = ''
+            continue
+        }
+        if (c === '"' || c === "'") quote = c
+        else if (c === '[') bracket += 1
+        else if (c === ']' && bracket > 0) bracket -= 1
+        else if (c === '(') paren += 1
+        else if (c === ')' && paren > 0) paren -= 1
+        else if (c === ',' && bracket === 0 && paren === 0) {
+            out.push(raw.slice(start, i))
+            start = i + 1
+        }
+    }
+    out.push(raw.slice(start))
+    return out
+}
+
+/**
+ * Parse only single-element compound selectors (no ancestor/sibling
+ * combinators, pseudo-classes, wildcards, or unchecked attribute predicates).
+ * A selector with container context (such as `.toolbar button.outpatient`) is
+ * skipped rather than flattening `.outpatient` onto unrelated buttons.
+ */
+function parseDeclaredRules(selectors: readonly string[]): {
+    rules: CompoundRule[]
+    idOnlyIds: Set<string>
+    values: Set<string>
+    tags: Set<string>
+} {
+    const rules: CompoundRule[] = []
+    const idOnlyIds = new Set<string>()
     const values = new Set<string>()
     const tags = new Set<string>()
     for (const raw of selectors) {
-        const sel = String(raw)
-        let tag = ''
-        const found: [string, string][] = []
-        const flush = () => {
-            for (const [attr, value] of found) {
-                parts.add(partKey(attr, value, tag))
-                values.add(value)
-            }
-            found.length = 0
-            tag = ''
-        }
-        let i = 0
-        while (i < sel.length) {
-            const c = sel[i] as string
-            if (/[\s>+~,]/.test(c)) {
-                flush()
-                i += 1
-            } else if (c === '#' || c === '.') {
-                const ident = sticky(IDENT, sel, i + 1)
-                if (ident) found.push([c === '#' ? 'id' : 'class', ident])
-                i += 1 + ident.length
-            } else if (c === '[') {
-                const end = sel.indexOf(']', i)
-                if (end < 0) break
-                const m = ATTR_SELECTOR.exec(sel.slice(i + 1, end))
-                const attr = m?.[1]?.toLowerCase() ?? ''
-                const value = m?.[3] ?? m?.[4] ?? m?.[5]
-                // Only an exact or whole-word match names a whole value.
-                if (m && value !== undefined && SELECTOR_ATTRS.has(attr) && (m[2] === '' || (m[2] === '~' && attr === 'class'))) {
-                    for (const v of attr === 'class' ? value.split(/\s+/).filter(Boolean) : [value]) found.push([attr, v])
+        for (const piece of splitSelectorList(String(raw))) {
+            const sel = piece.trim()
+            if (!sel) continue
+            let tag: string | null = null
+            const attrs: [string, string][] = []
+            let ok = true
+            let i = 0
+            while (i < sel.length) {
+                const c = sel[i] as string
+                if (/[\s>+~:*]/.test(c)) {
+                    ok = false
+                    break
                 }
-                i = end + 1
-            } else if (c === ':') {
-                // A pseudo-class and its argument name nothing readable.
-                i += 1 + (sel[i + 1] === ':' ? 1 : 0)
-                i += sticky(IDENT, sel, i).length
-                if (sel[i] === '(') {
-                    let depth = 0
-                    for (; i < sel.length; i++) {
-                        if (sel[i] === '(') depth += 1
-                        else if (sel[i] === ')' && --depth === 0) break
+                if (c === '#' || c === '.') {
+                    const ident = sticky(IDENT, sel, i + 1)
+                    if (!ident) {
+                        ok = false
+                        break
                     }
-                    i += 1
-                }
-            } else {
-                const ident = sticky(IDENT, sel, i)
-                if (ident) {
+                    attrs.push([c === '#' ? 'id' : 'class', ident])
+                    i += 1 + ident.length
+                } else if (c === '[') {
+                    const end = sel.indexOf(']', i)
+                    if (end < 0) {
+                        ok = false
+                        break
+                    }
+                    const m = ATTR_SELECTOR.exec(sel.slice(i + 1, end))
+                    const attr = m?.[1]?.toLowerCase() ?? ''
+                    const value = m?.[3] ?? m?.[4] ?? m?.[5]
+                    if (!m || value === undefined || !SELECTOR_ATTRS.has(attr) || (m[2] !== '' && !(m[2] === '~' && attr === 'class'))) {
+                        ok = false
+                        break
+                    }
+                    const parts = attr === 'class' ? value.split(/\s+/).filter(Boolean) : [value]
+                    if (!parts.length) {
+                        ok = false
+                        break
+                    }
+                    for (const v of parts) attrs.push([attr, v])
+                    i = end + 1
+                } else {
+                    if (i !== 0) {
+                        ok = false
+                        break
+                    }
+                    const ident = sticky(IDENT, sel, i)
+                    if (!ident) {
+                        ok = false
+                        break
+                    }
                     tag = ident.toLowerCase()
-                    tags.add(tag)
                     i += ident.length
-                } else i += 1
+                }
             }
+            if (!ok || !attrs.length) continue
+            rules.push({ tag, attrs })
+            if (tag) tags.add(tag)
+            for (const [, v] of attrs) values.add(v)
+            if (attrs.length === 1 && attrs[0]?.[0] === 'id') idOnlyIds.add(attrs[0][1])
         }
-        flush()
     }
-    return { parts, values, tags }
+    return { rules, idOnlyIds, values, tags }
 }
 
 export function maskHtmlForRepair(html: string, values: readonly string[] = [], options: MaskOptions = {}): MaskedPage {
@@ -233,7 +281,7 @@ export function maskHtmlForRepair(html: string, values: readonly string[] = [], 
     for (const v of values) for (const w of String(v).match(WORD) ?? []) secret.add(w.toLowerCase())
     const statics = new Set((options.staticLabels ?? []).map((l) => collapse(String(l))).filter(Boolean))
     const declaredSelectors = new Set((options.staticSelectors ?? []).map(String))
-    const declared = declaredParts([...declaredSelectors])
+    const declared = parseDeclaredRules([...declaredSelectors])
     const toSym = new Map<string, string>()
     const toRaw = new Map<string, string>()
 
@@ -258,17 +306,32 @@ export function maskHtmlForRepair(html: string, values: readonly string[] = [], 
         const m = /^(\s*)([\s\S]*?)(\s*)$/.exec(text) as RegExpExecArray
         return m[2] ? `${m[1]}${symbol(m[2])}${m[3]}` : text
     }
-    const isDeclared = (attr: string, value: string, tag: string): boolean =>
-        !leaks(value) && (declared.parts.has(partKey(attr, value, '')) || declared.parts.has(partKey(attr, value, tag)))
+    /** Attribute values permitted to stay readable on one specific element. */
+    const allowedOnElement = (tagLow: string, attrs: ReadonlyMap<string, string>, classes: ReadonlySet<string>): Set<string> => {
+        const ok = new Set<string>()
+        for (const rule of declared.rules) {
+            if (rule.tag !== null && rule.tag !== tagLow) continue
+            const matches = rule.attrs.every(([attr, val]) =>
+                attr === 'class' ? classes.has(val) : (attrs.get(attr)?.trim() ?? '') === val,
+            )
+            if (!matches) continue
+            for (const [attr, val] of rule.attrs) {
+                if (!leaks(val)) ok.add(`${attr}\u0000${val}`)
+            }
+        }
+        return ok
+    }
     /**
-     * `id`, `name`, `for`: the whole value stays only when a declared selector
-     * names it for that attribute (a label's `for` may name a declared id).
-     * `class`: each class stays only when declared as a class.
+     * `id`, `name`, `for`: kept only when a declared single-element selector
+     * matches this exact element (a label's `for` may name an id-only rule).
+     * `class`: each class stays only when a rule matching this element names it.
      */
-    const maskSelectorAttr = (attr: string, value: string, tag: string): string => {
-        if (attr === 'class') return value.replace(/\S+/g, (c) => (isDeclared('class', c, tag) ? c : symbol(c)))
+    const maskSelectorAttr = (attr: string, value: string, allowed: ReadonlySet<string>): string => {
+        if (attr === 'class') return value.replace(/\S+/g, (c) => (allowed.has(`class\u0000${c}`) ? c : symbol(c)))
         const whole = value.trim()
-        const ok = isDeclared(attr, whole, tag) || (attr === 'for' && !leaks(whole) && [...declared.parts].some((p) => p.startsWith(partKey('id', whole, ''))))
+        const ok =
+            allowed.has(`${attr}\u0000${whole}`) ||
+            (attr === 'for' && !leaks(whole) && declared.idOnlyIds.has(whole))
         return ok ? value : maskWhole(value)
     }
     /** `type` and `role` stay only when the whole value is one HTML or ARIA defines for this element. */
@@ -308,10 +371,10 @@ export function maskHtmlForRepair(html: string, values: readonly string[] = [], 
     /** A declared static label stays as it is, unless a value's word is in it; anything else goes whole. */
     const maskShown = (text: string): string => (statics.has(collapse(text)) && !leaks(text) ? text : maskWhole(text))
     const maskBody = (text: string): string => (LABEL_TAGS.has(stack[stack.length - 1] ?? '') ? maskShown(text) : maskWhole(text))
-    const maskAttr = (name: string, value: string, tag: string): string => {
+    const maskAttr = (name: string, value: string, tag: string, allowed: ReadonlySet<string>): string => {
         const low = name.toLowerCase()
         if (low === 'type' || low === 'role') return maskEnum(low, value, tag)
-        if (SELECTOR_ATTRS.has(low)) return maskSelectorAttr(low, value, tag)
+        if (SELECTOR_ATTRS.has(low)) return maskSelectorAttr(low, value, allowed)
         return LABEL_ATTRS.has(low) ? maskShown(value) : maskWhole(value)
     }
 
@@ -352,19 +415,21 @@ export function maskHtmlForRepair(html: string, values: readonly string[] = [], 
         }
         const name = sticky(TAG_NAME, src, j)
         j += name.length
-        let tag = `<${closing ? '/' : ''}${tagName(name)}`
+        const low = name.toLowerCase()
+        const parsedAttrs: { ws: string; attr: string; hasVal: boolean; before: string; after: string; quote: string; value: string }[] = []
+        let endMarker = ''
         for (;;) {
             const ws = sticky(SPACE, src, j)
             j += ws.length
             if (j >= n) throw new UnsupportedHtml(`unclosed <${name}> tag`)
             const c = src[j]
             if (c === '>') {
-                tag += `${ws}>`
+                endMarker = `${ws}>`
                 j += 1
                 break
             }
             if (c === '/' && src[j + 1] === '>') {
-                tag += `${ws}/>`
+                endMarker = `${ws}/>`
                 j += 2
                 break
             }
@@ -375,9 +440,11 @@ export function maskHtmlForRepair(html: string, values: readonly string[] = [], 
             const attr = sticky(ATTR_NAME, src, j)
             if (!attr) throw new UnsupportedHtml(`unexpected ${JSON.stringify(c)} in <${name}>`)
             j += attr.length
-            tag += ws + attrName(attr)
             const before = sticky(SPACE, src, j)
-            if (src[j + before.length] !== '=') continue
+            if (src[j + before.length] !== '=') {
+                parsedAttrs.push({ ws, attr, hasVal: false, before: '', after: '', quote: '', value: '' })
+                continue
+            }
             j += before.length + 1
             const after = sticky(SPACE, src, j)
             j += after.length
@@ -395,9 +462,30 @@ export function maskHtmlForRepair(html: string, values: readonly string[] = [], 
                 if (!value || /["'<=`]/.test(value)) throw new UnsupportedHtml(`a bad unquoted value in <${name}>`)
                 j += value.length
             }
-            tag += `${before}=${after}${quote}${maskAttr(attr, value, name.toLowerCase())}${quote}`
+            parsedAttrs.push({ ws, attr, hasVal: true, before, after, quote, value })
         }
-        const low = name.toLowerCase()
+        const elemAttrs = new Map<string, string>()
+        const elemClasses = new Set<string>()
+        if (!closing) {
+            for (const p of parsedAttrs) {
+                if (!p.hasVal) continue
+                const aLow = p.attr.toLowerCase()
+                if (aLow === 'class') {
+                    for (const tok of p.value.split(/\s+/).filter(Boolean)) elemClasses.add(tok)
+                } else if (SELECTOR_ATTRS.has(aLow) && !elemAttrs.has(aLow)) {
+                    elemAttrs.set(aLow, p.value)
+                }
+            }
+        }
+        const allowed = closing ? new Set<string>() : allowedOnElement(low, elemAttrs, elemClasses)
+        let tag = `<${closing ? '/' : ''}${tagName(name)}`
+        for (const p of parsedAttrs) {
+            tag += p.ws + attrName(p.attr)
+            if (p.hasVal) {
+                tag += `${p.before}=${p.after}${p.quote}${maskAttr(p.attr, p.value, low, allowed)}${p.quote}`
+            }
+        }
+        tag += endMarker
         if (!closing && RAW_TEXT.has(low) && !tag.endsWith('/>')) {
             // Drop the element and its body.
             const endTag = lower.indexOf(`</${low}`, j)

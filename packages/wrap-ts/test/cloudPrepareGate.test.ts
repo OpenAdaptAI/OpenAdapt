@@ -18,23 +18,34 @@ function prepareServer(answers: (cardId: string) => unknown[], options: { failEn
     const auth: string[] = []
     let polls = 0
     let cardId = ''
-    let staged: unknown = {}
+    let enqueuedCard: Record<string, unknown> | null = null
     const server = createServer(async (req, res) => {
         auth.push(String(req.headers.authorization ?? ''))
         const url = new URL(req.url ?? '/', 'http://x')
         if (url.pathname !== '/api/prepare') return sendJson(res, 404, {})
         if (req.method === 'POST') {
-            const body = (await readJson(req)) as { type: string; card: { card_id: string } }
+            const body = (await readJson(req)) as { type: string; card: Record<string, unknown> }
             bodies.push(JSON.stringify(body))
             if (options.failEnqueue) return sendJson(res, options.failEnqueue, { error: 'down' })
-            cardId = body.card.card_id
-            staged = (body.card as { staged_bindings?: unknown }).staged_bindings
-            return sendJson(res, 200, { accepted: true })
+            cardId = String(body.card.card_id ?? '')
+            enqueuedCard = body.card
+            return sendJson(res, 200, { accepted: true, card: body.card })
         }
         const list = answers(url.searchParams.get('card_id') ?? '')
         let answer = list[Math.min(polls, list.length - 1)] as Record<string, unknown>
-        if (answer?.status === 'approved' && !('resolution' in answer)) {
-            answer = { ...answer, resolution: { merged_bindings: staged, resolution: { slot_bindings: {}, approve_all: true } } }
+        if (answer?.status === 'approved' && !('resolution' in answer) && enqueuedCard) {
+            answer = {
+                ...answer,
+                card: enqueuedCard,
+                resolution: {
+                    card_id: enqueuedCard.card_id,
+                    portal_origin: enqueuedCard.portal_origin,
+                    commit_mode: enqueuedCard.commit_mode,
+                    action: 'approve',
+                    merged_bindings: enqueuedCard.staged_bindings,
+                    resolution: { card_id: enqueuedCard.card_id, slot_bindings: {}, approve_all: true },
+                },
+            }
         }
         polls += 1
         return sendJson(res, 200, answer)
