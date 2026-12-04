@@ -777,6 +777,75 @@ def test_clipped_container_and_visibility_hidden_overlap(browser):
         context.close()
 
 
+def test_offscreen_scroll_producing_fractional_scroll_offset_is_refused(browser):
+    """Under ``--force-device-scale-factor=2``, ``scrollIntoView`` on an
+    offscreen row lands on a fractional ``scrollY`` (e.g. ``630.5``). Every
+    entry point starting from an unscrolled page must check the scroll offset
+    *after* scrolling and refuse with zero clicks and zero submits."""
+    from openadapt.auto_compile import CommitRejected, _Recorder
+
+    html = (
+        '<body style="margin:0">'
+        '<form onsubmit="window.sent = (window.sent || 0) + 1; return false">'
+        '<div style="width:1200px;height:1800px;position:relative">'
+        '<div id="offscreen-row" style="position:absolute;left:210px;top:750px;width:500px;height:61px;border:8px solid #333;box-sizing:border-box;background:#eee">'
+        '<button type="button" style="position:absolute;left:100px;top:0;width:80px;height:45px">Info</button>'
+        "</div></div></form>"
+        "<script>"
+        "window.clicks = 0;"
+        "document.addEventListener('click', () => { window.clicks += 1; });"
+        "</script></body>"
+    )
+
+    hidpi = browser.browser_type.launch(
+        headless=True, args=["--force-device-scale-factor=2"]
+    )
+    try:
+
+        def _fresh_page():
+            ctx = hidpi.new_context(viewport={"width": 440, "height": 300})
+            pg = ctx.new_page()
+            pg.set_content(html)
+            assert pg.evaluate("[window.scrollX, window.scrollY]") == [0, 0]
+            return ctx, pg
+
+        ctx, pg = _fresh_page()
+        try:
+            driver = PlaywrightDriver(pg, timeout_ms=1500)
+            assert driver.is_submit_control("#offscreen-row") is None
+            sy = pg.evaluate("window.scrollY")
+            assert not float(sy).is_integer(), sy
+            assert pg.evaluate("window.clicks") == 0
+        finally:
+            ctx.close()
+
+        ctx, pg = _fresh_page()
+        try:
+            driver = PlaywrightDriver(pg, timeout_ms=1500)
+            with pytest.raises(RuntimeError, match="could not be read"):
+                driver.click_unless_submit("#offscreen-row")
+            assert pg.evaluate("window.clicks") == 0
+            assert pg.evaluate("window.sent || 0") == 0
+        finally:
+            ctx.close()
+
+        for kwargs in ({}, {"safe_clicks": ("#offscreen-row",)}):
+            ctx, pg = _fresh_page()
+            try:
+                driver = PlaywrightDriver(pg, timeout_ms=1500)
+                submitted: list[str] = []
+                rec = _Recorder(driver, submitted.append, **kwargs)
+                with pytest.raises(CommitRejected, match="could not be read"):
+                    rec.click("#offscreen-row")
+                assert submitted == []
+                assert pg.evaluate("window.clicks") == 0
+                assert pg.evaluate("window.sent || 0") == 0
+            finally:
+                ctx.close()
+    finally:
+        hidpi.close()
+
+
 def test_reopen_url_missing_a_parameter_stops_before_typing(browser, site, tmp_path):
     """The reopen template names ``patient_id``, which the run doesn't have.
     On a page that can open a second tab, the run still stops before the

@@ -331,8 +331,7 @@ _SUBMIT_CONTROL_JS = """el => {
   const bb = style ? (parseFloat(style.borderBottomWidth) || 0) : 0;
   if (
     !Number.isInteger(bl) || !Number.isInteger(br) ||
-    !Number.isInteger(bt) || !Number.isInteger(bb) ||
-    !Number.isInteger(window.scrollX) || !Number.isInteger(window.scrollY)
+    !Number.isInteger(bt) || !Number.isInteger(bb)
   ) {
     return { role: 'unknown' };
   }
@@ -359,10 +358,15 @@ _SUBMIT_CONTROL_JS = """el => {
     vis = visiblePad(rect);
   }
   if (!vis) return { role: 'unknown' };
-  const dx = Math.floor((vis.left + vis.right) / 2 + window.scrollX);
-  const dy = Math.floor((vis.top + vis.bottom) / 2 + window.scrollY);
-  const cx = dx - window.scrollX;
-  const cy = dy - window.scrollY;
+  const sx = window.scrollX;
+  const sy = window.scrollY;
+  if (!Number.isInteger(sx) || !Number.isInteger(sy)) {
+    return { role: 'unknown' };
+  }
+  const dx = Math.floor((vis.left + vis.right) / 2 + sx);
+  const dy = Math.floor((vis.top + vis.bottom) / 2 + sy);
+  const cx = dx - sx;
+  const cy = dy - sy;
   if (cx < vis.left || cx >= vis.right || cy < vis.top || cy >= vis.bottom) {
     return { role: 'unknown' };
   }
