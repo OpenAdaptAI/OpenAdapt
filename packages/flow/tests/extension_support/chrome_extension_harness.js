@@ -310,7 +310,8 @@ for (const step of steps) {
   }
   if (kind === 'background') {
     const api = context.__openadaptExtensionBackground;
-    if (step.mode === 'record') api.setRecording(true);
+    if (step.mode === 'record') // A recording is bound to one tab; tab 7 unless the step names another.
+    api.setRecording(true, step.tabId === undefined ? 7 : step.tabId);
     else if (step.mode === 'idle') api.setRecording(false);
     else if (step.evidence) {
       chrome.runtime.onMessage._deliver({
