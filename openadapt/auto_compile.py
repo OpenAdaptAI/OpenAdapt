@@ -304,31 +304,39 @@ _SUBMIT_CONTROL_JS = """el => {
     if (hit && hit.tagName.toLowerCase() === 'label') return submits(hit.control);
     return false;
   };
-  const r0 = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
-  if (!r0 || r0.width <= 0 || r0.height <= 0) return 'unknown';
-  let rect = r0;
-  let cx = rect.left + rect.width / 2;
-  let cy = rect.top + rect.height / 2;
-  if (
-    cx < 0 || cy < 0 ||
-    cx > window.innerWidth || cy > window.innerHeight
-  ) {
-    if (el.scrollIntoView) {
-      el.scrollIntoView({ block: 'center', inline: 'center' });
-      rect = el.getBoundingClientRect();
-      if (!rect || rect.width <= 0 || rect.height <= 0) return 'unknown';
-      cx = rect.left + rect.width / 2;
-      cy = rect.top + rect.height / 2;
-    }
+  const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
+  if (style && (style.visibility === 'hidden' || style.visibility === 'collapse')) {
+    return { role: 'unknown' };
   }
-  if (cx < 0 || cy < 0 || cx > window.innerWidth || cy > window.innerHeight) {
-    return 'unknown';
+  const visibleBox = r => {
+    if (!r || r.width <= 0 || r.height <= 0) return null;
+    const left = Math.max(r.left, 0);
+    const right = Math.min(r.right, window.innerWidth);
+    const top = Math.max(r.top, 0);
+    const bottom = Math.min(r.bottom, window.innerHeight);
+    if (right <= left || bottom <= top) return null;
+    return { left, right, top, bottom };
+  };
+  let rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+  if (!rect || rect.width <= 0 || rect.height <= 0) return { role: 'unknown' };
+  let vis = visibleBox(rect);
+  if (!vis && el.scrollIntoView) {
+    el.scrollIntoView({ block: 'center', inline: 'center' });
+    rect = el.getBoundingClientRect();
+    vis = visibleBox(rect);
   }
+  if (!vis) return { role: 'unknown' };
+  const cx = (vis.left + vis.right) / 2;
+  const cy = (vis.top + vis.bottom) / 2;
+  const dx = Math.round(cx + window.scrollX);
+  const dy = Math.round(cy + window.scrollY);
+  const rx = cx - rect.left;
+  const ry = cy - rect.top;
   const root = el.getRootNode ? el.getRootNode() : document;
   let target = (root && root.elementFromPoint)
     ? root.elementFromPoint(cx, cy)
     : document.elementFromPoint(cx, cy);
-  if (!target) return 'unknown';
+  if (!target) return { role: 'unknown' };
   let opaque = false;
   while (target && target.shadowRoot && target.shadowRoot.elementFromPoint) {
     const inner = target.shadowRoot.elementFromPoint(cx, cy);
@@ -337,11 +345,12 @@ _SUBMIT_CONTROL_JS = """el => {
   }
   let up = target;
   let hitsEl = false;
+  let hitSubmit = false;
   const seenUp = new Set();
   while (up && !seenUp.has(up)) {
     seenUp.add(up);
     if (up === el) hitsEl = true;
-    if (activatesSubmit(up)) return 'submit';
+    if (activatesSubmit(up)) hitSubmit = true;
     if (up.tagName && up.tagName.includes('-') && !up.shadowRoot) opaque = true;
     const parent = up.parentElement;
     if (parent) {
@@ -351,13 +360,18 @@ _SUBMIT_CONTROL_JS = """el => {
       up = upRoot && upRoot.host ? upRoot.host : null;
     }
   }
-  if (!hitsEl) opaque = true;
+  if (!hitsEl) return { role: 'unknown' };
+  if (hitSubmit) return { role: 'submit', dx, dy, rx, ry };
   const seen = new Set();
   const stack = [el];
   while (stack.length) {
     const cur = stack.pop();
     if (!cur || seen.has(cur)) continue;
     seen.add(cur);
+    if (cur !== el) {
+      if (submits(cur)) opaque = true;
+      if (cur.tagName && cur.tagName.toLowerCase() === 'label' && submits(cur.control)) opaque = true;
+    }
     if (cur.tagName && cur.tagName.includes('-') && !cur.shadowRoot) opaque = true;
     if (cur.shadowRoot) {
       for (const ch of cur.shadowRoot.children) stack.push(ch);
@@ -366,27 +380,7 @@ _SUBMIT_CONTROL_JS = """el => {
       for (const ch of cur.children) stack.push(ch);
     }
   }
-  return opaque ? 'unknown' : 'safe';
-}"""
-
-
-_HIT_POINT_JS = """el => {
-  const r0 = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
-  if (!r0 || r0.width <= 0 || r0.height <= 0) return null;
-  let r = r0;
-  const vx = r.left + r.width / 2;
-  const vy = r.top + r.height / 2;
-  if (vx < 0 || vy < 0 || vx > window.innerWidth || vy > window.innerHeight) {
-    if (el.scrollIntoView) {
-      el.scrollIntoView({ block: 'center', inline: 'center' });
-      r = el.getBoundingClientRect();
-    }
-  }
-  if (!r || r.width <= 0 || r.height <= 0) return null;
-  return [
-    Math.round(r.left + window.scrollX + r.width / 2),
-    Math.round(r.top + window.scrollY + r.height / 2),
-  ];
+  return { role: opaque ? 'unknown' : 'safe', dx, dy, rx, ry };
 }"""
 
 
@@ -697,37 +691,52 @@ class PlaywrightDriver:
             raise LookupError(f"{target} matches {count} elements, not one")
         return locator.element_handle(timeout=self.timeout_ms)
 
-    def _classify_click_handle(self, handle: Any) -> str:
-        """Return ``'submit'`` for a confirmed submit control, ``'safe'`` for
-        an ordinary click target confirmed free of submit controls and opaque
-        closed shadow roots, or ``'unknown'`` when the target cannot be
-        classified (refused as both an ordinary click and a save)."""
-        js_role = handle.evaluate(_SUBMIT_CONTROL_JS)
-        if js_role is True or js_role == "submit":
-            return "submit"
-        if js_role is False:
-            js_role = "safe"
+    def _classify_click_handle(
+        self, handle: Any
+    ) -> tuple[str, dict[str, float] | None]:
+        """Return ``(role, position)`` where ``role`` is ``'submit'`` for a
+        confirmed submit control at the hit point, ``'safe'`` for an ordinary
+        click target confirmed free of submit controls and opaque closed shadow
+        roots, or ``'unknown'`` when the target cannot be classified. When
+        ``position`` is present it is the exact element-relative point verified
+        by classification, so dispatch clicks the same point."""
+        probe = handle.evaluate(_SUBMIT_CONTROL_JS)
+        if probe is True:
+            return "submit", None
+        if probe is False:
+            return "safe", None
+        if not isinstance(probe, Mapping):
+            return "unknown", None
+        js_role = probe.get("role")
+        dx = probe.get("dx")
+        dy = probe.get("dy")
+        rx = probe.get("rx")
+        ry = probe.get("ry")
+        pos = (
+            {"x": float(rx), "y": float(ry)}
+            if isinstance(rx, (int, float)) and isinstance(ry, (int, float))
+            else None
+        )
+        if js_role == "submit":
+            return "submit", pos
         if js_role not in ("safe", "unknown"):
-            return "unknown"
+            return "unknown", None
+        if not (isinstance(dx, (int, float)) and isinstance(dy, (int, float))):
+            return "unknown", None
         context = getattr(self.page, "context", None)
         new_cdp = getattr(context, "new_cdp_session", None)
         if not callable(new_cdp):
-            return js_role
-        coords = handle.evaluate(_HIT_POINT_JS)
-        if not (isinstance(coords, list) and len(coords) == 2):
-            return "unknown"
+            return (js_role, pos if js_role == "safe" else None)
         cdp = new_cdp(self.page)
         try:
-            loc = cdp.send(
-                "DOM.getNodeForLocation", {"x": int(coords[0]), "y": int(coords[1])}
-            )
+            loc = cdp.send("DOM.getNodeForLocation", {"x": int(dx), "y": int(dy)})
             backend_id = loc.get("backendNodeId")
             if backend_id is None:
-                return "unknown"
+                return "unknown", None
             resolved = cdp.send("DOM.resolveNode", {"backendNodeId": backend_id})
             obj_id = (resolved.get("object") or {}).get("objectId")
             if not obj_id:
-                return "unknown"
+                return "unknown", None
             out = cdp.send(
                 "Runtime.callFunctionOn",
                 {
@@ -738,15 +747,15 @@ class PlaywrightDriver:
             )
             cdp_role = (out.get("result") or {}).get("value")
             if cdp_role == "submit":
-                return "submit"
+                return "submit", pos
             if cdp_role != "safe":
-                return "unknown"
+                return "unknown", None
             desc = cdp.send(
                 "DOM.describeNode",
                 {"backendNodeId": backend_id, "depth": -1, "pierce": True},
             )
             if _node_has_closed_shadow(desc.get("node") or {}):
-                return "unknown"
+                return "unknown", None
             anc = cdp.send(
                 "Runtime.callFunctionOn",
                 {
@@ -757,7 +766,7 @@ class PlaywrightDriver:
             )
             anc_id = (anc.get("result") or {}).get("objectId")
             if not anc_id:
-                return "unknown"
+                return "unknown", None
             props = cdp.send(
                 "Runtime.getProperties",
                 {"objectId": anc_id, "ownProperties": True},
@@ -772,10 +781,10 @@ class PlaywrightDriver:
                     "DOM.describeNode", {"objectId": item_oid, "depth": 0}
                 )
                 if _node_has_closed_shadow(anc_desc.get("node") or {}):
-                    return "unknown"
-            return "unknown" if js_role == "unknown" else "safe"
+                    return "unknown", None
+            return ("unknown", None) if js_role == "unknown" else ("safe", pos)
         except Exception:
-            return "unknown"
+            return "unknown", None
         finally:
             _quietly(cdp.detach)
 
@@ -784,7 +793,7 @@ class PlaywrightDriver:
         when confirmed not to submit, or ``None`` when its role is opaque or
         cannot be classified (which callers refuse without clicking or saving).
         Raises when ``target`` matches no element or several."""
-        role = self._classify_click_handle(self._one(target))
+        role, _ = self._classify_click_handle(self._one(target))
         if role == "submit":
             return True
         if role == "safe":
@@ -793,15 +802,18 @@ class PlaywrightDriver:
 
     def click_unless_submit(self, target: str) -> Any:
         """Click ``target`` only if the element is confirmed not to submit,
-        asking and clicking the same element. Raises otherwise."""
+        asking and clicking the same element at the same point. Raises
+        otherwise."""
         handle = self._one(target)
-        role = self._classify_click_handle(handle)
+        role, pos = self._classify_click_handle(handle)
         if role == "submit":
             raise RuntimeError(f"{target} submits its form; it was not clicked")
         if role != "safe":
             raise RuntimeError(
                 f"the role of {target} could not be read; it was not clicked"
             )
+        if pos is not None:
+            return handle.click(position=pos, timeout=self.timeout_ms)
         return handle.click(timeout=self.timeout_ms)
 
     def dom(self) -> str:

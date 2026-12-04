@@ -670,6 +670,59 @@ def test_closed_shadow_root_host_is_refused_as_ordinary_click(browser):
         context.close()
 
 
+def test_clipped_container_and_visibility_hidden_overlap(browser):
+    """A container clipped by the viewport is classified and clicked at the
+    same visible intersection point (so a submit button there is refused), and
+    a ``visibility:hidden`` button overlapping a visible sibling submit button
+    returns ``None`` and never triggers ``on_submit``."""
+    from openadapt.auto_compile import CommitRejected, _Recorder
+
+    context = browser.new_context(viewport={"width": 440, "height": 300})
+    page = context.new_page()
+    try:
+        page.set_content(
+            '<form onsubmit="window.sent = (window.sent || 0) + 1; return false">'
+            '<div id="row" style="position:fixed;left:200px;top:20px;width:500px;height:60px;background:#eee">'
+            '<button id="row-sub" type="submit" style="position:absolute;left:90px;top:0;width:80px;height:60px">Save</button>'
+            "</div>"
+            '<div id="safe-row" style="position:fixed;left:200px;top:100px;width:500px;height:60px;background:#eee">'
+            '<button id="safe-btn" type="button" style="position:absolute;left:90px;top:0;width:80px;height:60px">Info</button>'
+            "</div>"
+            '<div style="position:fixed;left:20px;top:200px;width:120px;height:40px">'
+            '<button id="vis-sub" type="submit" style="position:absolute;inset:0">RealSave</button>'
+            '<button id="hidden-over" type="submit" style="position:absolute;inset:0;visibility:hidden">Ghost</button>'
+            "</div>"
+            "</form>"
+        )
+        driver = PlaywrightDriver(page, timeout_ms=1500)
+
+        # Clipped container: visible region is x in [200, 440], center x=320 hits #row-sub (x in [290, 370]).
+        assert driver.is_submit_control("#row") is True
+        with pytest.raises(RuntimeError, match="submits its form"):
+            driver.click_unless_submit("#row")
+        recorder = _Recorder(driver, lambda _t: None, safe_clicks=("#row",))
+        with pytest.raises(CommitRejected, match="submits its form"):
+            recorder.click("#row")
+
+        # Identical clipped container with an inert button passes and clicks the verified point.
+        assert driver.is_submit_control("#safe-row") is False
+        driver.click_unless_submit("#safe-row")
+
+        # visibility:hidden button overlapping a visible sibling submit button returns None and never invokes on_submit.
+        assert driver.is_submit_control("#hidden-over") is None
+        with pytest.raises(RuntimeError, match="could not be read"):
+            driver.click_unless_submit("#hidden-over")
+        submitted: list[str] = []
+        for kwargs in ({}, {"safe_clicks": ("#hidden-over",)}):
+            rec = _Recorder(driver, submitted.append, **kwargs)
+            with pytest.raises(CommitRejected, match="could not be read"):
+                rec.click("#hidden-over")
+        assert submitted == []
+        assert page.evaluate("window.sent || 0") == 0
+    finally:
+        context.close()
+
+
 def test_reopen_url_missing_a_parameter_stops_before_typing(browser, site, tmp_path):
     """The reopen template names ``patient_id``, which the run doesn't have.
     On a page that can open a second tab, the run still stops before the
