@@ -37,6 +37,8 @@ export class FakeFormApp {
     dropField: string | null = null
     /** False: the store keeps nothing, while the page still says saved. */
     persist = true
+    /** Other selectors that reach a field (a second control bound to the same value). */
+    fieldAliases: Record<string, 'name' | 'email' | 'id'> = {}
     /** Other selectors that reach the same Save button. */
     saveAliases: string[] = []
     /** A control that never saves (a tab). */
@@ -56,10 +58,18 @@ export class FakeFormApp {
         return r ? `Contact ${r.id}\nName: ${r.name ?? ''}\nEmail: ${r.email ?? ''}` : `No contact ${id}`
     }
 
-    /** The stored record's fields keyed by the form's selectors, or null: what a detail page or API read returns. */
+    /**
+     * How `recordFields` names fields: by the form's current selectors (a read
+     * that follows a redesign), or by parameter name (an API read written in
+     * the caller's code, which no redesign changes).
+     */
+    reopenKeys: 'selectors' | 'params' = 'selectors'
+
+    /** The stored record's fields, or null: what a detail page or API read returns. */
     recordFields(id: string): Record<string, string> | null {
         const r = this.saves.filter((s) => s.id === id).pop()
         if (!r) return null
+        if (this.reopenKeys === 'params') return { name: r.name ?? '', email: r.email ?? '', contact_id: r.id ?? '' }
         const out: Record<string, string> = {}
         for (const k of ['name', 'email', 'id'] as const) out[this.selectors[k]] = r[k] ?? ''
         return out
@@ -73,7 +83,8 @@ export class FakeFormApp {
         let last: Record<string, string> = {}
         const attempts: string[] = []
         const field = (sel: string): string | undefined =>
-            (Object.entries(app.selectors) as [string, string][]).find(([k, v]) => k !== 'save' && v === sel)?.[0]
+            (Object.entries(app.selectors) as [string, string][]).find(([k, v]) => k !== 'save' && v === sel)?.[0] ??
+            app.fieldAliases[sel]
         return {
             attempts,
             goto(url: string) {

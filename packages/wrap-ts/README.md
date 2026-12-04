@@ -135,9 +135,10 @@ parameter's value (a formatted or combined value, or one the agent made up:
 pass it as a parameter), when a parameter with a value was never typed into
 a field, when a `goto` opens a URL that is not in `reusableUrls` (an edit
 page such as `/contacts/abcdef/edit` names one record however its slug
-looks), when a filled field or the Save control is not in `reusableTargets`
-(on a page that lists every record, `#row-alpha .email` names one row
-though nothing in it matches a parameter), when one field is filled twice,
+looks), when a filled field, a clicked control or the Save control is not in
+`reusableTargets` (on a page that lists every record, `#row-alpha .email` or
+`#row-alpha .edit` names one row though nothing in it matches a parameter),
+when one field is filled twice,
 or when a URL or selector holds a parameter value. An empty fill binds no
 parameter.
 
@@ -146,7 +147,7 @@ checked the same way. The agent is never called. A parameter that has a value
 but that no step types (say Run 1 left an optional email blank) stops the run
 before anything is done, so the value can't be dropped without a word. The
 cached program is held to the compile rules again before anything is done:
-a `goto` outside `reusableUrls`, a field or Save control outside
+a `goto` outside `reusableUrls`, a field, click or Save control outside
 `reusableTargets`, a field filled twice or a click outside `safeClickTargets`
 stops the run, so a program cached before an option changed, or written
 elsewhere, can't open or write Run 1's record or click an undeclared control.
@@ -181,19 +182,21 @@ confirmed also stops, and leaves the record held as uncertain: no retry or
 other worker saves it again until a person checks the record and calls
 `lease.resolve(app, itemKey, committed)`. An error from the save click never frees the record by itself: only a
 `SaveNotSent` thrown by the driver (it knows nothing was sent) releases it
-for a retry. `settleOnce` sends a save only from a clear claim: on a claim
-an earlier write already marked uncertain it sends nothing and returns
-`NEEDS_RECONCILE`, and a second call on a claim whose settle is still
-running in the same process returns `WAIT`. (The lease interface has no
-compare-and-set, so that last guard covers one process; a claim object is
-not meant to be shared across processes.)
+for a retry. `settleOnce` sends a save only after `lease.reserve(claim)`
+succeeds: one lease operation that marks the row uncertain only when the
+claim still holds it and it is not uncertain yet. On a claim an earlier or
+concurrent save already reserved it sends nothing and returns
+`NEEDS_RECONCILE`; on a lost claim it returns `WAIT`. Two calls with one
+claim, in one process or in several, never both send.
 
 ### The reopened record
 
 `reopenText(params)` opens the saved record again (a detail page or an API
-read, best in a new tab) and returns its fields keyed by the selectors the
-run filled, or `null` when the record isn't there. `wrapPlaywrightPage(page,
-{ reopenText })` passes it through.
+read, best in a new tab) and returns its fields, or `null` when the record
+isn't there. Key each field by the parameter its value came from (`name`,
+`email`) or by the selector the program fills (`#name`); a parameter key is
+looked up first. `wrapPlaywrightPage(page, { reopenText })` passes it
+through.
 
 Every filled field must be in the record and equal what was typed into it,
 an emptied field included: a replay that clears the email is refuted when the
@@ -231,10 +234,15 @@ driver sends no other click that could save:
   them goes through `submit`, and is never recorded as a step, so Run 2 does
   not click it twice.
 - List controls that never save (a tab, a menu) in `safeClickTargets`. Only
-  these clicks are sent outside `submit`, in Run 1 and on replay.
+  these clicks are sent outside `submit`, in Run 1 and on replay. A click
+  that never saves can still choose a record (a row's Edit button), so a
+  trace is compiled and replayed only when each clicked control is also in
+  `reusableTargets`.
 - Any other click is refused before it reaches the page, since it may be
   another selector for Save. A selector can't be in both lists.
 - A `submit` on a control the agent already clicked as safe is refused.
+- A `submit` after one field was filled twice with different values is
+  refused: the first value would be lost and never checked.
 
 Once `submit` starts, the recording driver refuses any further `goto`,
 `fill`, `click` or `submit`. A second `submit`, or any action while
@@ -254,8 +262,11 @@ from `driver.html()` (`page.content()` under `wrapPlaywrightPage`) after
 standard HTML tag and attribute names stay and any other name is masked.
 Common form words ("email", "save", "name") stay readable only in the
 selector attributes the app's code writes (`id`, `name`, `class`, `for`,
-`type`, `role`); every other word there becomes a placeholder like
-`SYM_1A2B3C4D`. Text a page shows can be another record's data even where it
+`type`, `role`) of a form control (`input`, `select`, `textarea`, `button`,
+`label`, `option`, `form`, `fieldset`), and in `type` and `role` anywhere;
+every other word there becomes a placeholder like `SYM_1A2B3C4D`. On a row
+or a list item an id or class can be built from a record's data
+(`class="visit-outpatient"`), so every word of it is replaced. Text a page shows can be another record's data even where it
 names a control (a row header that holds a visit type), so the text of a
 label, button, legend, heading or table header, and `aria-label` and
 `placeholder`, stays readable only when it is exactly one of `repairLabels`
@@ -266,15 +277,23 @@ cell, another record's row) is replaced whole by one placeholder, symbols
 and form words included. The run's parameter values and typed values are
 replaced wherever they appear, symbols and all. Scripts, styles and
 comments are dropped. A page the parser can't read (an unclosed tag, quote
-or comment) is never sent: no repair is asked for. The failed selector and the error are masked the same
-way, and the parameter is named, never its value. So a repair agent, local or
+or comment) is never sent: no repair is asked for. The failed selector is masked the same
+way. The error is a fixed code (`selector_not_found` or `step_failed`), never
+the driver's message. The parameter goes as a generated slot (`param_<n>`, n
+counting the sorted parameter names), or by name when `repairParamNames`
+lists it (names from your code, such as `['email']`); never its value. So a repair agent, local or
 hosted, gets the page's structure and no field values.
 
 Return a selector (placeholders are turned back into the real words) or
 `null`. It is tried once. A selector that is the save control, a field
 another step fills, one an earlier repair in the run already chose, or one
 not in `reusableTargets` is refused, and the run stops before the save. Two
-steps that would write one selector stop the run before the save too. The repaired selector is written to the
+steps that would write one selector stop the run before the save too, and so
+does a second failed fill once one field was repaired: two repaired fields
+could trade places. The repaired field is checked in the reopened record
+under its parameter or the program's selector, never under the new selector,
+so a repair that sent a value to the wrong field is refuted; key
+`reopenText` by parameter when fields may be repaired. The repaired selector is written to the
 program only when the run ends `VERIFIED`; otherwise the program on disk is
 unchanged. Clicks are never repaired, since a new click target could be the
 save control. `result.repaired` lists what was replaced.

@@ -68,6 +68,15 @@ export interface WorkLease {
     commit(claim: LeaseClaim, note?: string): Promise<boolean>
     release(claim: LeaseClaim, options?: ReleaseOptions): Promise<boolean>
     markUncertain(claim: LeaseClaim, note?: string): Promise<boolean>
+    /**
+     * Reserve the one save on this claim: in one step, mark the row uncertain
+     * only when the claim still holds it and it is not uncertain yet. False
+     * when the claim was lost or a save is already reserved or in doubt.
+     * `settleOnce` sends a save only after this returns true, so two callers
+     * with one claim (two processes, two copies of this module) can't both
+     * send it.
+     */
+    reserve(claim: LeaseClaim, note?: string): Promise<boolean>
     status(app: string, itemKey: string): Promise<LeaseRecord | null>
 }
 
@@ -145,7 +154,7 @@ export function holds(rec: LeaseRecord | null, claim: { holder: string; fence: n
     return rec !== null && rec.state === 'PENDING' && rec.holder === claim.holder && rec.fence === claim.fence
 }
 
-export type HeldVerb = 'heartbeat' | 'commit' | 'release' | 'uncertain'
+export type HeldVerb = 'heartbeat' | 'commit' | 'release' | 'uncertain' | 'reserve'
 
 /** Apply a fenced call to `rec`. Returns the new row, or null when the call is refused. */
 export function applyHeld(
@@ -165,6 +174,10 @@ export function applyHeld(
             if (rec.uncertain && !options.evenIfUncertain) return null
             return { ...rec, state: 'RELEASED', uncertain: false, note: options.note ?? '' }
         case 'uncertain':
+            return { ...rec, uncertain: true, note: options.note ?? '' }
+        case 'reserve':
+            // Clear to in flight, or refused: the row can't already be in doubt.
+            if (rec.uncertain) return null
             return { ...rec, uncertain: true, note: options.note ?? '' }
     }
 }
@@ -423,6 +436,10 @@ export class FileWorkLease implements WorkLease {
         return this.held(claim, 'uncertain', { note })
     }
 
+    reserve(claim: LeaseClaim, note = ''): Promise<boolean> {
+        return this.held(claim, 'reserve', { note })
+    }
+
     /** Settle an item after a person checked the record, whoever holds it. */
     resolve(app: string, itemKey: string, committed: boolean, note = ''): Promise<boolean> {
         return this.withRow(app, itemKey, (rec) => {
@@ -619,11 +636,15 @@ export function wireTtlS(ttlMs: number): number {
  *
  * - `POST claim` `{app, item_key, holder, ttl_s}` answers
  *   `{decision, granted, fence, expires_at, previous_holder, record}`.
- * - `POST heartbeat` `{app, item_key, holder, fence, ttl_s}`, `POST commit`
- *   and `POST uncertain` `{..., note}`, and `POST release`
+ * - `POST heartbeat` `{app, item_key, holder, fence, ttl_s}`, `POST commit`,
+ *   `POST uncertain` and `POST reserve` `{..., note}`, and `POST release`
  *   `{..., note, even_if_uncertain}` answer `{"ok": true, record}`, or 409
  *   (404 for an unknown item) with `{"ok": false, reason, record}`.
  * - `GET status?app=&item_key=` answers `{record}` (`null` when unknown).
+ *
+ * `reserve` is `uncertain` that the server refuses (409) when the row is
+ * already uncertain, done in one transaction. A server without the verb
+ * answers 404, which reads as a refused reservation, so no save is sent.
  *
  * What is sent is what the server accepts, and no more: `item_key` is
  * `leaseItemDigest(hmacKey, itemKey)` (64 lowercase hex), `app` is trimmed
@@ -763,6 +784,10 @@ export class RemoteWorkLease implements WorkLease {
 
     markUncertain(claim: LeaseClaim, note = ''): Promise<boolean> {
         return this.held(claim, 'uncertain', { note: wireNote(note) })
+    }
+
+    reserve(claim: LeaseClaim, note = ''): Promise<boolean> {
+        return this.held(claim, 'reserve', { note: wireNote(note) })
     }
 
     async status(app: string, itemKey: string): Promise<LeaseRecord | null> {

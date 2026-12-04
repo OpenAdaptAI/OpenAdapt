@@ -572,6 +572,7 @@ test('maskHtmlForRepair keeps structure and form words, hides every value, and u
 /** The form's labels, and the moved email field declared as a control that is the same for every record. */
 const REPAIRABLE = {
     repairLabels: ['Name', 'Email', 'Contact ID', 'Save'],
+    repairParamNames: ['name', 'email', 'contact_id'],
     reusableTargets: [...FORM_TARGETS, '#email-address'],
 }
 
@@ -588,6 +589,8 @@ function labelRepair(seen: DriftRepairRequest[]) {
 test('onDriftRepair sees a masked page, and its selector is saved only after a VERIFIED save', async (t) => {
     const dir = tempDir(t)
     const app = new FakeFormApp()
+    // An API read keyed by parameter: the repaired field is checked under its parameter, not its new selector.
+    app.reopenKeys = 'params'
     const seen: DriftRepairRequest[] = []
     const compiler = autoCompile(formAgent(), options(dir, { onDriftRepair: labelRepair(seen), ...REPAIRABLE }))
     const run1 = await compiler.run(app.driver(), ROWAN)
@@ -625,6 +628,7 @@ test('onDriftRepair sees a masked page, and its selector is saved only after a V
 test('a repaired selector that does not lead to a checked save is never saved', async (t) => {
     const dir = tempDir(t)
     const app = new FakeFormApp()
+    app.reopenKeys = 'params'
     const compiler = autoCompile(formAgent(), options(dir, { onDriftRepair: labelRepair([]), ...REPAIRABLE }))
     assert.equal((await compiler.run(app.driver(), ROWAN)).outcome, 'VERIFIED')
     const before = await compiler.loadProgram()

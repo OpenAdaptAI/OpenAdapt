@@ -7,7 +7,11 @@ import { createHmac, randomBytes } from 'node:crypto'
  * structure and replaces what the page holds with placeholders like
  * `SYM_1A2B3C4D`. Common form words ("save", "email", "button") stay
  * readable only in the attributes a selector is built from (`id`, `name`,
- * `class`, `for`, `type`, `role`), which the app's code writes. Text a page
+ * `class`, `for`, `type`, `role`) of a form control (`input`, `select`,
+ * `textarea`, `button`, `label`, `option`, `form`, `fieldset`), and in
+ * `type` and `role` anywhere. On any other element an id or class can be
+ * built from a record's data (a row's `class="visit-outpatient"`), so every
+ * word of it becomes a placeholder. Text a page
  * shows can be data even where it names a control (a row header or a
  * heading that holds another record's visit type), so the text of a label,
  * button, legend, heading or table header, and `aria-label` and
@@ -96,8 +100,13 @@ const BARE_VALUE = /[^\s>]+/y
 const RAW_TEXT = new Set(['script', 'style'])
 // Elements whose own text names a control: readable only when it is a declared static label.
 const LABEL_TAGS = new Set(['label', 'button', 'legend', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'th', 'caption', 'summary'])
-// Attributes a selector is built from: masked word by word, UI words kept.
+// Attributes a selector is built from: masked word by word, UI words kept, on a form control only.
 const SELECTOR_ATTRS = new Set(['id', 'name', 'class', 'for', 'type', 'role'])
+// Values HTML and ARIA enumerate (`type="email"`, `role="tab"`): UI words kept on any element.
+const ENUM_ATTRS = new Set(['type', 'role'])
+// The elements a repaired fill can target. On any other element (a row, a list item) an id or class
+// can be built from a record's data (`class="visit-outpatient"`), so every word of it is replaced.
+const FORM_TAGS = new Set(['form', 'fieldset', 'label', 'input', 'select', 'option', 'textarea', 'button'])
 // Attributes that hold shown text: like LABEL_TAGS text.
 const LABEL_ATTRS = new Set(['aria-label', 'placeholder'])
 const VOID_TAGS = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr'])
@@ -181,9 +190,14 @@ export function maskHtmlForRepair(html: string, values: readonly string[] = [], 
         return ok ? text : maskWhole(text)
     }
     const maskBody = (text: string): string => (LABEL_TAGS.has(stack[stack.length - 1] ?? '') ? maskShown(text) : maskWhole(text))
-    const maskAttr = (name: string, value: string): string => {
+    /** Every word replaced, UI words too; whole when anything but plain ASCII would be left. */
+    const maskWords = (text: string): string => {
+        const words = maskValues(text).replace(WORD, (w) => symbol(w, true))
+        return PLAIN_REST.test(words.replace(PLACEHOLDER, '')) ? words : maskWhole(text)
+    }
+    const maskAttr = (tag: string, name: string, value: string): string => {
         const low = name.toLowerCase()
-        if (SELECTOR_ATTRS.has(low)) return maskLabel(value)
+        if (SELECTOR_ATTRS.has(low)) return ENUM_ATTRS.has(low) || FORM_TAGS.has(tag) ? maskLabel(value) : maskWords(value)
         return LABEL_ATTRS.has(low) ? maskShown(value) : maskWhole(value)
     }
 
@@ -267,7 +281,7 @@ export function maskHtmlForRepair(html: string, values: readonly string[] = [], 
                 if (!value || /["'<=`]/.test(value)) throw new UnsupportedHtml(`a bad unquoted value in <${name}>`)
                 j += value.length
             }
-            tag += `${before}=${after}${quote}${maskAttr(attr, value)}${quote}`
+            tag += `${before}=${after}${quote}${maskAttr(name.toLowerCase(), attr, value)}${quote}`
         }
         const low = name.toLowerCase()
         if (!closing && RAW_TEXT.has(low) && !tag.endsWith('/>')) {
@@ -305,9 +319,12 @@ export interface DriftRepairRequest {
     op: 'goto' | 'fill' | 'click'
     /** The selector that failed, masked. */
     target: string
-    /** For a fill: the parameter name the value comes from (never the value). */
+    /**
+     * For a fill: the parameter the value comes from, as `param_<n>` unless
+     * `repairParamNames` lists its name. Never the value.
+     */
     param: string | null
-    /** The driver's error, masked. */
+    /** A fixed code, never the driver's message: `selector_not_found` (a Playwright timeout) or `step_failed`. */
     error: string
     /** The page now, masked by `maskHtmlForRepair`. */
     maskedHtml: string

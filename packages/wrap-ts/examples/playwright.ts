@@ -9,11 +9,14 @@
 // 'playwright' instead of 'playwright-core'.
 //
 // `reopenText` opens the saved contact in a new tab and returns its fields
-// keyed by the selectors the agent filled, so the check compares each stored
+// keyed by the selectors the agent filled (keying by parameter name works too,
+// and survives a repaired selector), so the check compares each stored
 // value with what was typed, not only the success page. A driver without it
 // stops before typing; pass `requireReopen: false` to check the screen alone
 // (the receipt then says `same_screen`). `reusableUrls` names the one page
-// every record starts from, so the run can be compiled.
+// every record starts from and `reusableTargets` the controls on it that are
+// the same for every record; without both the run is not compiled, and Run 2
+// calls the agent again.
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -55,6 +58,7 @@ const compiler = autoCompile(agent, {
     cacheDir,
     signingKey: privateKeyPem,
     reusableUrls: [`${app.url}/contacts/new`],
+    reusableTargets: ['#name', '#email', '#contact-id', '#save'],
 })
 
 try {

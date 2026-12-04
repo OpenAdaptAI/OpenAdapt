@@ -1,11 +1,14 @@
 // One test or more for each blocking issue in the adversarial reviews of PR #2906
-// (the first review, the re-review of 2a528d9c, marked "re-review", and the
-// third review of f4cbe2c5, marked "third review").
+// (the first review, the re-review of 2a528d9c, marked "re-review", the third
+// review of f4cbe2c5, marked "third review", and the fourth review of
+// 96300fe4, marked "fourth review").
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { chmodSync, mkdirSync, utimesSync, writeFileSync } from 'node:fs'
 import { hostname } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
 
 import {
     FileWorkLease,
@@ -29,7 +32,7 @@ import {
     type WorkLease,
     verifyReceipt,
 } from '../src/index.js'
-import { FORM_TARGETS, FakeFormApp, formAgent, tempDir } from './helpers.js'
+import { FORM_TARGETS, FakeFormApp, TimeoutError, close, formAgent, leaseServer, listen, tempDir } from './helpers.js'
 import { pythonSkip, runPython } from './python.js'
 
 const ROWAN = { name: 'Rowan Vale', email: 'rowan@example.com', contact_id: 'C-1001' }
@@ -389,7 +392,7 @@ test('#3 an undeclared click is refused; a declared safe click is sent and repla
     assert.equal((await lease(dir).status('crm', 'c-1001'))?.state, 'RELEASED')
 
     const dir2 = tempDir(t)
-    const safe = autoCompile(agent, options(dir2, { safeClickTargets: ['#details-tab'] }))
+    const safe = autoCompile(agent, options(dir2, { safeClickTargets: ['#details-tab'], reusableTargets: [...FORM_TARGETS, '#details-tab'] }))
     const run1 = await safe.run(app.driver(), ROWAN)
     assert.equal(run1.compiled, true, run1.reason)
     const run2 = await safe.run(app.driver(), SASHA)
@@ -409,9 +412,13 @@ test('#3 re-review: a cached program with a click outside safeClickTargets stops
         await d.fill('#contact-id', String(p.contact_id))
         await d.submit('#save')
     })
-    assert.equal((await autoCompile(agent, options(dir, { safeClickTargets: ['#details-tab'] })).run(app.driver(), ROWAN)).compiled, true)
+    const tabTargets = [...FORM_TARGETS, '#details-tab']
+    assert.equal(
+        (await autoCompile(agent, options(dir, { safeClickTargets: ['#details-tab'], reusableTargets: tabTargets })).run(app.driver(), ROWAN)).compiled,
+        true,
+    )
     const driver = app.driver()
-    const run = await autoCompile(agent, options(dir)).run(driver, SASHA)
+    const run = await autoCompile(agent, options(dir, { reusableTargets: tabTargets })).run(driver, SASHA)
     assert.equal(run.outcome, 'STOPPED')
     assert.match(run.reason, /not in safeClickTargets/)
     assert.deepEqual(driver.attempts, [])
@@ -589,6 +596,7 @@ test('#6 re-review: the hook gets a masked page with no value of this or another
         formAgent(),
         options(dir, { onDriftRepair: (r) => (seen.push(r), '#email-address'), reusableTargets: [...FORM_TARGETS, '#email-address'] }),
     )
+    app.reopenKeys = 'params'
     await compiler.run(app.driver(), { ...ROWAN, name: 'Outpatient ✓' })
     app.selectors.email = '#email-address'
     const run = await compiler.run(app.driver(), SASHA)
@@ -944,8 +952,8 @@ test('third review #4/#5: two repairs to one selector stop before Save; a field 
     app.selectors.email = '#mail'
     const run = await compiler.run(app.driver(), SASHA)
     assert.equal(run.outcome, 'STOPPED', run.reason)
-    assert.equal(run.reasonCode, 'step_failed')
-    // The first repair ran; the second, to the same selector, was refused and the run stopped.
+    assert.equal(run.reasonCode, 'ambiguous_repair')
+    // The first repair ran; a second failed fill in the same run stops before Save.
     assert.deepEqual(run.repaired, [{ stepIndex: 1, from: '#name', to: '#full-name' }])
     assert.equal(run.submits, 0)
     assert.equal(run.receipt.outcome, 'blocked')
@@ -962,9 +970,13 @@ test('third review #4/#5: two repairs to one selector stop before Save; a field 
         await d.fill('#contact-id', String(p.contact_id))
         await d.submit('#save')
     })
-    const once = await autoCompile(twice, options(tempDir(t))).run(new FakeFormApp().driver(), ROWAN)
+    const twiceApp = new FakeFormApp()
+    const once = await autoCompile(twice, options(tempDir(t))).run(twiceApp.driver(), ROWAN)
     assert.equal(once.compiled, false)
     assert.match(once.reason, /filled twice/)
+    // Since the fourth review this is refused before Save, not only left uncompiled.
+    assert.equal(once.outcome, 'STOPPED')
+    assert.equal(twiceApp.saveClicks, 0)
 })
 
 test('third review #2/#10: the signed receipt says what happened at Save, whatever the lease does after', async (t) => {
@@ -1050,7 +1062,10 @@ test('third review #10: settling again on a held claim never sends a second save
     }
     const both = await Promise.all([0, 1].map(() => settleOnce({ submit: slow, readBack: async () => 'PRESENT', lease: other.l, claim: c2, options: FAST })))
     assert.equal(sent, 1)
-    assert.deepEqual(both.map((r) => r.outcome).sort(), ['COMMITTED', 'WAIT'])
+    // The loser finds the row reserved (NEEDS_RECONCILE) or already committed (WAIT); it sends nothing.
+    const loser2 = both.find((r) => r.outcome !== 'COMMITTED')
+    assert.equal(both.filter((r) => r.outcome === 'COMMITTED').length, 1)
+    assert.ok(loser2 && ['NEEDS_RECONCILE', 'WAIT'].includes(loser2.outcome) && !loser2.dispatched, loser2?.outcome)
 })
 
 test('third review #6: headings, row headers, buttons and accessible labels reach the repair hook masked', () => {
@@ -1113,6 +1128,7 @@ test('third review #11: a program that cannot be cached still returns the confir
     {
         const dir = tempDir(t)
         const app = new FakeFormApp()
+        app.reopenKeys = 'params'
         const compiler = autoCompile(
             formAgent(),
             options(dir, { onDriftRepair: () => '#email-address', reusableTargets: [...FORM_TARGETS, '#email-address'] }),
@@ -1133,6 +1149,324 @@ test('third review #11: a program that cannot be cached still returns the confir
         assert.equal(run.receipt.outcome, 'confirmed')
         assert.equal((await compiler.loadProgram())?.sha256, before?.sha256, 'the old program stays cached')
     }
+})
+
+// -- fourth review -------------------------------------------------------------
+
+test('fourth review #1: two repaired fields that trade places stop before Save', async (t) => {
+    const dir = tempDir(t)
+    const app = new FakeFormApp()
+    // The swap the review found: each renamed field is repaired to the other's new selector.
+    const swap: Record<string, string> = { '#name': '#mail', '#email': '#full-name' }
+    const compiler = autoCompile(
+        formAgent(),
+        options(dir, {
+            onDriftRepair: (r) => swap[r.target.replace(/SYM_[0-9A-F]{8}/g, '')] ?? swap[r.target] ?? null,
+            repairLabels: ['Name', 'Email'],
+            reusableTargets: [...FORM_TARGETS, '#full-name', '#mail'],
+        }),
+    )
+    assert.equal((await compiler.run(app.driver(), ROWAN)).outcome, 'VERIFIED')
+    const before = await compiler.loadProgram()
+    app.selectors.name = '#full-name'
+    app.selectors.email = '#mail'
+    const run = await compiler.run(app.driver(), SASHA)
+    assert.equal(run.outcome, 'STOPPED', run.reason)
+    assert.equal(run.reasonCode, 'ambiguous_repair')
+    assert.equal(run.repaired.length, 1)
+    assert.equal(run.submits, 0)
+    assert.equal(run.receipt.outcome, 'blocked')
+    assert.equal(app.saveClicks, 1, 'only Run 1 clicked Save')
+    assert.equal(app.savesFor('C-1002'), 0)
+    assert.equal((await compiler.loadProgram())?.sha256, before?.sha256)
+})
+
+test('fourth review #1: a repaired field is checked under its parameter, never under the selector the repair proposed', async (t) => {
+    // A reopen that follows the page's current selectors agrees with any repair, so it can't confirm one.
+    const dir = tempDir(t)
+    const app = new FakeFormApp()
+    const compiler = autoCompile(
+        formAgent(),
+        options(dir, { onDriftRepair: () => '#email-address', reusableTargets: [...FORM_TARGETS, '#email-address'] }),
+    )
+    assert.equal((await compiler.run(app.driver(), ROWAN)).outcome, 'VERIFIED')
+    const before = await compiler.loadProgram()
+    app.selectors.email = '#email-address'
+    const run = await compiler.run(app.driver(), SASHA)
+    assert.equal(run.outcome, 'STOPPED', run.reason)
+    assert.match(run.reason, /reopened:#email is not in the record \(looked for email, #email\)/)
+    assert.notEqual(run.receipt.outcome, 'confirmed')
+    assert.equal((await lease(dir).status('crm', 'c-1002'))?.uncertain, true, 'held for a person to check')
+    assert.equal((await compiler.loadProgram())?.sha256, before?.sha256, 'the guess is not cached')
+
+    // The same repair, checked against a record keyed by parameter (an API read in the caller's code).
+    const dir2 = tempDir(t)
+    const app2 = new FakeFormApp()
+    app2.reopenKeys = 'params'
+    const compiler2 = autoCompile(
+        formAgent(),
+        options(dir2, { onDriftRepair: () => '#email-address', reusableTargets: [...FORM_TARGETS, '#email-address'] }),
+    )
+    assert.equal((await compiler2.run(app2.driver(), ROWAN)).outcome, 'VERIFIED')
+    app2.selectors.email = '#email-address'
+    const ok = await compiler2.run(app2.driver(), SASHA)
+    assert.equal(ok.outcome, 'VERIFIED', ok.reason)
+    assert.equal(ok.receipt.outcome, 'confirmed')
+    // A repair that sends the email into another control bound to the name is refuted by the same record.
+    const dir3 = tempDir(t)
+    const app3 = new FakeFormApp()
+    app3.reopenKeys = 'params'
+    app3.fieldAliases['#display-name'] = 'name'
+    const misrouted = autoCompile(
+        formAgent(),
+        options(dir3, { onDriftRepair: () => '#display-name', reusableTargets: [...FORM_TARGETS, '#display-name'] }),
+    )
+    assert.equal((await misrouted.run(app3.driver(), ROWAN)).outcome, 'VERIFIED')
+    const kept = await misrouted.loadProgram()
+    app3.selectors.email = '#mail'
+    const bad = await misrouted.run(app3.driver(), SASHA)
+    assert.equal(bad.outcome, 'STOPPED', bad.reason)
+    assert.match(bad.reason, /reopened:#email holds a different value/)
+    assert.equal(bad.receipt.outcome, 'refuted')
+    assert.equal((await misrouted.loadProgram())?.sha256, kept?.sha256)
+})
+
+test('fourth review #1: a Run 1 that fills one field with two different values is refused before Save', async (t) => {
+    const app = new FakeFormApp()
+    const agent = agentWith(async (d, p) => {
+        await d.goto('http://app.test/contacts/new')
+        await d.fill('#name', String(p.name))
+        await d.fill('#email', String(p.name))
+        await d.fill('#email', String(p.email))
+        await d.fill('#contact-id', String(p.contact_id))
+        await d.submit('#save')
+    })
+    let cards = 0
+    const run = await autoCompile(agent, options(tempDir(t), { onBeforeCommit: () => (cards++, true) })).run(app.driver(), ROWAN)
+    assert.equal(run.outcome, 'STOPPED')
+    assert.equal(run.reasonCode, 'save_refused')
+    assert.match(run.reason, /#email was filled twice with different values/)
+    assert.equal(run.receipt.outcome, 'blocked')
+    assert.equal(cards, 0, 'no card for a save whose first value would be lost')
+    assert.equal(app.saveClicks, 0)
+})
+
+test('fourth review #2: a click that picks a record (a row Edit button) is not compiled or replayed unless reusable', async (t) => {
+    const app = new FakeFormApp()
+    app.tab = '#recent li:first-child .edit'
+    const agent = agentWith(async (d, p) => {
+        await d.goto('http://app.test/contacts/new')
+        await d.click('#recent li:first-child .edit')
+        await d.fill('#name', String(p.name))
+        await d.fill('#email', String(p.email))
+        await d.fill('#contact-id', String(p.contact_id))
+        await d.submit('#save')
+    })
+    const safe = { safeClickTargets: ['#recent li:first-child .edit'] }
+    const run1 = await autoCompile(agent, options(tempDir(t), safe)).run(app.driver(), ROWAN)
+    assert.equal(run1.outcome, 'VERIFIED', run1.reason)
+    assert.equal(run1.compiled, false)
+    assert.match(run1.reason, /not in reusableTargets, so a replay could open Run 1's record for editing/)
+
+    // A program cached while the click was declared reusable stops before anything once it no longer is.
+    const dir = tempDir(t)
+    const loose = { ...safe, reusableTargets: [...FORM_TARGETS, '#recent li:first-child .edit'] }
+    assert.equal((await autoCompile(agent, options(dir, loose)).run(app.driver(), ROWAN)).compiled, true)
+    const driver = app.driver()
+    const run2 = await autoCompile(agent, options(dir, safe)).run(driver, SASHA)
+    assert.equal(run2.outcome, 'STOPPED')
+    assert.equal(run2.reasonCode, 'step_not_replayable')
+    assert.deepEqual(driver.attempts, [])
+    assert.equal(await lease(dir).status('crm', 'c-1002'), null)
+})
+
+test('fourth review #3: a failed lease note after a refuted save still returns the signed refuted receipt', async (t) => {
+    const dir = tempDir(t)
+    const app = new FakeFormApp()
+    const l = lease(dir)
+    const flaky: WorkLease = Object.assign(Object.create(l), {
+        markUncertain: async (c: LeaseClaim, note?: string) => {
+            if (note === 'readback_refuted') throw new Error('disk full')
+            return l.markUncertain(c, note)
+        },
+    })
+    const compiler = autoCompile(formAgent(), options(dir, { lease: flaky }))
+    assert.equal((await compiler.run(app.driver(), ROWAN)).outcome, 'VERIFIED')
+    app.dropField = 'email'
+    const run = await compiler.run(app.driver(), SASHA)
+    assert.equal(app.savesFor('C-1002'), 1)
+    assert.equal(run.outcome, 'STOPPED')
+    assert.equal(run.mode, 'warm')
+    assert.equal(run.receipt.outcome, 'refuted')
+    assert.equal(run.receipt.dispatched, true)
+    assert.ok(verifyReceipt(run.receipt, KEYS.publicKeyPem))
+    const row = await l.status('crm', 'c-1002')
+    assert.equal(row?.state, 'PENDING')
+    assert.equal(row?.uncertain, true, 'still held for a person to check')
+})
+
+test('fourth review #4: the save is reserved by one lease operation, across module copies and stores', async (t) => {
+    // Two copies of the module (two bundles, two processes) sharing one claim: one save at most.
+    const copy = (await import(`../src/settle.js?copy=${Date.now()}`)) as { settleOnce: typeof settleOnce }
+    assert.notEqual(copy.settleOnce, settleOnce)
+    const dir = tempDir(t)
+    const a = new FileWorkLease(dir, { workerId: 'w1' })
+    const b = new FileWorkLease(dir, { workerId: 'w1' })
+    const c = await a.claim('crm', 'k')
+    let sent = 0
+    const slow = async () => {
+        sent += 1
+        await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    const outcomes = await Promise.all([
+        settleOnce({ submit: slow, readBack: async () => 'PRESENT', lease: a, claim: c, options: FAST }),
+        copy.settleOnce({ submit: slow, readBack: async () => 'PRESENT', lease: b, claim: c, options: FAST }),
+    ])
+    assert.equal(sent, 1)
+    assert.equal(outcomes.filter((r) => r.outcome === 'COMMITTED').length, 1)
+    const loser = outcomes.find((r) => r.outcome !== 'COMMITTED')
+    assert.ok(loser && ['NEEDS_RECONCILE', 'WAIT'].includes(loser.outcome) && !loser.dispatched, loser?.outcome)
+
+    // Two independent stores with the same worker and item: each has its own claim, and each saves once.
+    const one = new FileWorkLease(tempDir(t), { workerId: 'w1' })
+    const two = new FileWorkLease(tempDir(t), { workerId: 'w1' })
+    const [c1, c2] = await Promise.all([one.claim('crm', 'k'), two.claim('crm', 'k')])
+    assert.deepEqual([c1.fence, c2.fence], [1, 1])
+    const both = await Promise.all([
+        settleOnce({ submit: slow, readBack: async () => 'PRESENT', lease: one, claim: c1, options: FAST }),
+        settleOnce({ submit: slow, readBack: async () => 'PRESENT', lease: two, claim: c2, options: FAST }),
+    ])
+    assert.deepEqual(both.map((r) => r.outcome), ['COMMITTED', 'COMMITTED'])
+    assert.equal((await two.status('crm', 'k'))?.state, 'COMMITTED', 'no row left pending')
+
+    // reserve is clear-to-in-flight only; markUncertain stays a note on a row already in doubt.
+    const l = new FileWorkLease(tempDir(t))
+    const held = await l.claim('crm', 'k')
+    assert.equal(await l.reserve(held, 'submit_in_flight'), true)
+    assert.equal(await l.reserve(held, 'submit_in_flight'), false)
+    assert.equal(await l.markUncertain(held, 'settling'), true)
+})
+
+test('fourth review #4: RemoteWorkLease reserves with its own verb; a server without it gets no save', async (t) => {
+    const { server, seen } = leaseServer()
+    const url = await listen(server)
+    t.after(() => close(server))
+    const remote = (fetchImpl?: typeof fetch) => new RemoteWorkLease(url, { hmacKey: 'test-lease-hmac-key-0123456789', fetch: fetchImpl })
+    const r = remote()
+    const c = await r.claim('crm', 'c-1001')
+    assert.equal(await r.reserve(c, 'submit_in_flight'), true)
+    assert.equal(await r.reserve(c, 'submit_in_flight'), false, 'the server refuses a second reservation')
+    assert.ok(seen.some((q) => q.verb === 'reserve'))
+
+    // An older server answers 404 for the verb: the reservation fails and nothing is sent.
+    const old = remote(async (input, init) =>
+        String(input).endsWith('/reserve') ? new Response(JSON.stringify({ error: 'not found' }), { status: 404 }) : fetch(input, init),
+    )
+    const c2 = await old.claim('crm', 'c-1002')
+    let sent = 0
+    const result = await settleOnce({
+        submit: async () => {
+            sent += 1
+        },
+        readBack: async () => 'PRESENT',
+        lease: old,
+        claim: c2,
+        options: FAST,
+    })
+    assert.equal(sent, 0)
+    assert.equal(result.outcome, 'WAIT')
+    assert.equal(result.dispatched, false)
+})
+
+test('fourth review #5: the repair hook gets a parameter slot, a fixed error code, and no data in a row class', async (t) => {
+    const dir = tempDir(t)
+    const app = new FakeFormApp()
+    app.reopenKeys = 'params'
+    const seen: DriftRepairRequest[] = []
+    const compiler = autoCompile(
+        formAgent(),
+        options(dir, { onDriftRepair: (r) => (seen.push(r), '#email-address'), reusableTargets: [...FORM_TARGETS, '#email-address'] }),
+    )
+    assert.equal((await compiler.run(app.driver(), ROWAN)).outcome, 'VERIFIED')
+    app.selectors.email = '#email-address'
+    const driver = app.driver()
+    const fill = driver.fill.bind(driver)
+    driver.fill = (target: string, value: string) => {
+        if (target === '#email') throw new TimeoutError("waiting for locator('#email') in the outpatient row")
+        return fill(target, value)
+    }
+    driver.html = () =>
+        '<ul><li class="visit-outpatient" id="row-outpatient">x</li></ul>' +
+        '<form><label>Email<input id="email-address" class="email-field"></label></form>'
+    const run = await compiler.run(driver, SASHA)
+    assert.equal(run.outcome, 'VERIFIED', run.reason)
+    const req = seen[0] as DriftRepairRequest
+    // Sorted names: contact_id, email, name.
+    assert.equal(req.param, 'param_2')
+    assert.equal(req.error, 'selector_not_found')
+    assert.ok(!/outpatient/i.test(JSON.stringify(req).replace(/SYM_[0-9A-F]{8}/g, 'SYM')), JSON.stringify(req))
+    // Form controls keep their common words, so the agent can still find the field.
+    assert.match(req.maskedHtml, /<input id="email-SYM_[0-9A-F]{8}" class="email-field">/)
+
+    // A name the caller declares is sent as it is.
+    const dir2 = tempDir(t)
+    const app2 = new FakeFormApp()
+    app2.reopenKeys = 'params'
+    const named: DriftRepairRequest[] = []
+    const compiler2 = autoCompile(
+        formAgent(),
+        options(dir2, {
+            onDriftRepair: (r) => (named.push(r), '#email-address'),
+            repairParamNames: ['email'],
+            reusableTargets: [...FORM_TARGETS, '#email-address'],
+        }),
+    )
+    assert.equal((await compiler2.run(app2.driver(), ROWAN)).outcome, 'VERIFIED')
+    app2.selectors.email = '#email-address'
+    assert.equal((await compiler2.run(app2.driver(), SASHA)).outcome, 'VERIFIED')
+    assert.equal(named[0]?.param, 'email')
+    assert.equal(named[0]?.error, 'selector_not_found')
+})
+
+test('fourth review: generated approval bindings never share a name with a declared one', () => {
+    const card = zeroPhiPrepareCard(
+        {
+            workflowId: 'w',
+            app: 'crm',
+            itemKey: 'k',
+            commitTarget: '#save',
+            fields: { '#a': 'x1', '#b': 'y2' },
+            params: { alpha: 'x1', param_1: 'y2' },
+            steps: [],
+        },
+        'ac_fixed',
+        { paramNames: ['param_1'] },
+    )
+    const bindings = Object.values(card.staged_bindings)
+    assert.equal(new Set(bindings).size, 2, JSON.stringify(bindings))
+    assert.deepEqual(bindings, ['$param_1', '$param_2'])
+    // An ordinary declared name is still sent as it is.
+    const plain = zeroPhiPrepareCard(
+        { workflowId: 'w', app: 'crm', itemKey: 'k', commitTarget: '#save', fields: { '#a': 'x1' }, params: { alpha: 'x1' }, steps: [] },
+        'ac_fixed',
+        { paramNames: ['alpha'] },
+    )
+    assert.deepEqual(Object.values(plain.staged_bindings), ['$alpha'])
+})
+
+test('fourth review: the shipped Playwright example replays Run 2 with 0 agent calls', (t) => {
+    const example = fileURLToPath(new URL('../examples/playwright.js', import.meta.url))
+    const out = spawnSync(process.execPath, [example], { encoding: 'utf8', timeout: 120_000 })
+    if (out.status !== 0 && !process.env.CI && /Executable doesn't exist|browserType\.launch/.test(out.stderr)) {
+        t.skip('no Playwright Chromium')
+        return
+    }
+    assert.equal(out.status, 0, out.stderr)
+    const lines = out.stdout.trim().split('\n')
+    assert.match(lines[0] ?? '', /^C-1001: VERIFIED \(cold\), agent calls 1, saves 1, receipt confirmed \(reopened\), signature verifies$/)
+    assert.match(lines[1] ?? '', /^C-1002: VERIFIED \(warm\), agent calls 0, saves 1, receipt confirmed \(reopened\), signature verifies$/)
+    assert.match(lines[2] ?? '', /^C-1002: DUPLICATE_SKIPPED \(warm\), agent calls 0, saves 0, receipt blocked \(unchecked\), signature verifies$/)
+    assert.equal(lines[3], 'the app saved 2 contacts')
 })
 
 // -- receipts and keys across languages ---------------------------------------

@@ -4,6 +4,9 @@ import type { StagedCard } from './autoCompile.js'
 import { normalizeText } from './canonical.js'
 
 const VAR_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
+// Generated bindings are `$param_<n>`. A declared name of that shape is sent as its own slot, so two
+// bindings never share a name.
+const GENERATED = /^param_\d+$/i
 const NOT_SENT = '(not sent)'
 const WORD = /[\p{L}\p{M}\p{N}]+/gu
 
@@ -28,7 +31,8 @@ export interface PrepareCardConfig {
     /**
      * Parameter names that may be sent as they are (`['email', 'name']`).
      * Every other parameter goes as `$param_<n>`: a runtime parameter name can
-     * itself be a record code.
+     * itself be a record code. `param_<n>` is kept for generated slots, so a
+     * listed name of that shape goes as its own slot too.
      */
     paramNames?: readonly string[]
     /** The portal's origin (`https://crm.example.com`). Default `app`: the first page's URL can name a record. */
@@ -45,7 +49,8 @@ export interface PrepareCardConfig {
  * (`field_1`, `field_2`, ...), or as the label `config.labels` gives for its
  * selector. Each field is bound to the parameter it came from as a generated
  * slot (`$param_<n>`, n counting the sorted parameter names), or as `$name`
- * when `config.paramNames` lists the name, or to `(not sent)` when its value
+ * when `config.paramNames` lists the name and it isn't of the reserved form
+ * `param_<n>`, or to `(not sent)` when its value
  * matches no single parameter. The origin is `config.portalOrigin` reduced to
  * scheme and host, else `app`. Labels, names and the origin come from the
  * caller's code; one that contains a value the run holds, or shares a word
@@ -78,7 +83,7 @@ export function zeroPhiPrepareCard(card: StagedCard, cardId?: string, config: Pr
         const only = sources[0]
         let binding = NOT_SENT
         if (sources.length === 1 && only !== undefined && normalizeText(value)) {
-            const named = trustedNames.has(only) && VAR_NAME.test(only) && !leaks(only)
+            const named = trustedNames.has(only) && VAR_NAME.test(only) && !GENERATED.test(only) && !leaks(only)
             binding = named ? `$${only}` : `$param_${paramNames.indexOf(only) + 1}`
         }
         bindings[String(index)] = binding
