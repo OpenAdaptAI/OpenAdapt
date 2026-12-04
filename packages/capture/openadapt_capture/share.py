@@ -44,44 +44,25 @@ def _find_wormhole() -> str | None:
     return None
 
 
-def _install_wormhole() -> str | None:
-    """Attempt to install magic-wormhole.
-
-    Returns:
-        Path to wormhole executable if successful, None otherwise.
-    """
-    print("Installing magic-wormhole...")
-    try:
-        subprocess.run(
-            [sys.executable, "-m", "pip", "install", "magic-wormhole"],
-            check=True,
-            capture_output=True,
-        )
-        print("magic-wormhole installed")
-    except subprocess.CalledProcessError as e:
-        print(f"Failed to install magic-wormhole: {e}")
-        return None
-
-    # Find the newly installed binary
-    path = _find_wormhole()
-    if path:
-        return path
-
-    print("magic-wormhole installed but 'wormhole' command not found on PATH.")
-    print(f"Try adding {Path(sys.executable).parent / 'Scripts'} to your PATH.")
-    return None
+WORMHOLE_INSTALL_HINT = "pip install 'openadapt-capture[share]'"
 
 
 def _ensure_wormhole() -> str | None:
-    """Ensure magic-wormhole is available, install if needed.
+    """Return the wormhole executable, or None with install instructions.
+
+    Sharing never installs software on its own: a runtime ``pip install``
+    would change the user's environment without their say. The ``share``
+    extra declares the supported magic-wormhole versions.
 
     Returns:
-        Path to wormhole executable, or None if unavailable.
+        Path to wormhole executable, or None if it is not installed.
     """
     path = _find_wormhole()
     if path:
         return path
-    return _install_wormhole()
+    print("✗ magic-wormhole is not installed, so nothing was sent or received.")
+    print(f"  Install it with: {WORMHOLE_INSTALL_HINT}")
+    return None
 
 
 OPT_OUT_LEDGER = "share-unscrubbed.jsonl"
