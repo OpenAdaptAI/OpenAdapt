@@ -308,30 +308,55 @@ _SUBMIT_CONTROL_JS = """el => {
   if (style && (style.visibility === 'hidden' || style.visibility === 'collapse')) {
     return { role: 'unknown' };
   }
-  const visibleBox = r => {
+  for (let a = el; a && a.nodeType === 1; ) {
+    const as = window.getComputedStyle ? window.getComputedStyle(a) : null;
+    if (as && as.transform && as.transform !== 'none') {
+      return { role: 'unknown' };
+    }
+    const p = a.parentElement;
+    if (p) {
+      a = p;
+    } else {
+      const ar = a.getRootNode ? a.getRootNode() : null;
+      a = ar && ar.host ? ar.host : null;
+    }
+  }
+  const bl = style ? (parseFloat(style.borderLeftWidth) || 0) : 0;
+  const br = style ? (parseFloat(style.borderRightWidth) || 0) : 0;
+  const bt = style ? (parseFloat(style.borderTopWidth) || 0) : 0;
+  const bb = style ? (parseFloat(style.borderBottomWidth) || 0) : 0;
+  const visiblePad = r => {
     if (!r || r.width <= 0 || r.height <= 0) return null;
-    const left = Math.max(r.left, 0);
-    const right = Math.min(r.right, window.innerWidth);
-    const top = Math.max(r.top, 0);
-    const bottom = Math.min(r.bottom, window.innerHeight);
+    const padL = r.left + bl;
+    const padR = r.right - br;
+    const padT = r.top + bt;
+    const padB = r.bottom - bb;
+    if (padR <= padL || padB <= padT) return null;
+    const left = Math.max(padL, 0);
+    const right = Math.min(padR, window.innerWidth);
+    const top = Math.max(padT, 0);
+    const bottom = Math.min(padB, window.innerHeight);
     if (right <= left || bottom <= top) return null;
-    return { left, right, top, bottom };
+    return { padL, padT, left, right, top, bottom };
   };
   let rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
   if (!rect || rect.width <= 0 || rect.height <= 0) return { role: 'unknown' };
-  let vis = visibleBox(rect);
+  let vis = visiblePad(rect);
   if (!vis && el.scrollIntoView) {
     el.scrollIntoView({ block: 'center', inline: 'center' });
     rect = el.getBoundingClientRect();
-    vis = visibleBox(rect);
+    vis = visiblePad(rect);
   }
   if (!vis) return { role: 'unknown' };
-  const cx = (vis.left + vis.right) / 2;
-  const cy = (vis.top + vis.bottom) / 2;
-  const dx = Math.round(cx + window.scrollX);
-  const dy = Math.round(cy + window.scrollY);
-  const rx = cx - rect.left;
-  const ry = cy - rect.top;
+  const dx = Math.floor((vis.left + vis.right) / 2 + window.scrollX);
+  const dy = Math.floor((vis.top + vis.bottom) / 2 + window.scrollY);
+  const cx = dx - window.scrollX;
+  const cy = dy - window.scrollY;
+  if (cx < vis.left || cx >= vis.right || cy < vis.top || cy >= vis.bottom) {
+    return { role: 'unknown' };
+  }
+  const rx = cx - vis.padL;
+  const ry = cy - vis.padT;
   const root = el.getRootNode ? el.getRootNode() : document;
   let target = (root && root.elementFromPoint)
     ? root.elementFromPoint(cx, cy)

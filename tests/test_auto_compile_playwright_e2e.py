@@ -672,8 +672,9 @@ def test_closed_shadow_root_host_is_refused_as_ordinary_click(browser):
 
 def test_clipped_container_and_visibility_hidden_overlap(browser):
     """A container clipped by the viewport is classified and clicked at the
-    same visible intersection point (so a submit button there is refused), and
-    a ``visibility:hidden`` button overlapping a visible sibling submit button
+    same integer visible padding-box point across JS, CDP, and Playwright
+    (even with an 8 px border or a fractional visible center), and a
+    ``visibility:hidden`` button overlapping a visible sibling submit button
     returns ``None`` and never triggers ``on_submit``."""
     from openadapt.auto_compile import CommitRejected, _Recorder
 
@@ -682,17 +683,25 @@ def test_clipped_container_and_visibility_hidden_overlap(browser):
     try:
         page.set_content(
             '<form onsubmit="window.sent = (window.sent || 0) + 1; return false">'
-            '<div id="row" style="position:fixed;left:200px;top:20px;width:500px;height:60px;background:#eee">'
-            '<button id="row-sub" type="submit" style="position:absolute;left:90px;top:0;width:80px;height:60px">Save</button>'
+            '<div id="row" style="position:fixed;left:200px;top:10px;width:500px;height:50px;background:#eee">'
+            '<button id="row-sub" type="submit" style="position:absolute;left:90px;top:0;width:80px;height:50px">Save</button>'
             "</div>"
-            '<div id="safe-row" style="position:fixed;left:200px;top:100px;width:500px;height:60px;background:#eee">'
-            '<button id="safe-btn" type="button" style="position:absolute;left:90px;top:0;width:80px;height:60px">Info</button>'
+            '<div id="bordered-row" style="position:fixed;left:200px;top:70px;width:500px;height:60px;border:8px solid #333;box-sizing:border-box;background:#eee">'
+            '<button id="b-child" type="button" style="position:absolute;left:96px;top:0;width:40px;height:44px">Info</button>'
             "</div>"
-            '<div style="position:fixed;left:20px;top:200px;width:120px;height:40px">'
+            '<div id="frac-row" style="position:fixed;left:201px;top:140px;width:500px;height:50px;background:#eee">'
+            '<button id="f-left" type="button" style="position:absolute;left:100px;top:0;width:20px;height:50px">L</button>'
+            '<button id="f-right" type="button" style="position:absolute;left:120px;top:0;width:20px;height:50px">R</button>'
+            "</div>"
+            '<div style="position:fixed;left:20px;top:210px;width:120px;height:40px">'
             '<button id="vis-sub" type="submit" style="position:absolute;inset:0">RealSave</button>'
             '<button id="hidden-over" type="submit" style="position:absolute;inset:0;visibility:hidden">Ghost</button>'
             "</div>"
             "</form>"
+            "<script>"
+            "window.clicks = [];"
+            "document.addEventListener('click', e => window.clicks.push({id: e.target.id, x: e.clientX, y: e.clientY}));"
+            "</script>"
         )
         driver = PlaywrightDriver(page, timeout_ms=1500)
 
@@ -704,9 +713,23 @@ def test_clipped_container_and_visibility_hidden_overlap(browser):
         with pytest.raises(CommitRejected, match="submits its form"):
             recorder.click("#row")
 
-        # Identical clipped container with an inert button passes and clicks the verified point.
-        assert driver.is_submit_control("#safe-row") is False
-        driver.click_unless_submit("#safe-row")
+        # Bordered (8 px) clipped container: padding box starts at x=208, visible center x=324, y=100 hits #b-child.
+        assert driver.is_submit_control("#bordered-row") is False
+        driver.click_unless_submit("#bordered-row")
+        assert page.evaluate("window.clicks[window.clicks.length - 1]") == {
+            "id": "b-child",
+            "x": 324,
+            "y": 100,
+        }
+
+        # Fractional visible center (x=320.5): JS, CDP, and dispatch all use integer x=320, y=165 -> #f-left.
+        assert driver.is_submit_control("#frac-row") is False
+        driver.click_unless_submit("#frac-row")
+        assert page.evaluate("window.clicks[window.clicks.length - 1]") == {
+            "id": "f-left",
+            "x": 320,
+            "y": 165,
+        }
 
         # visibility:hidden button overlapping a visible sibling submit button returns None and never invokes on_submit.
         assert driver.is_submit_control("#hidden-over") is None
