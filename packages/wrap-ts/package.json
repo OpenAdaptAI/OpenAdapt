@@ -1,0 +1,59 @@
+{
+  "name": "@openadapt/wrap",
+  "version": "0.1.0",
+  "description": "Compile a TypeScript browser agent's first good run into a replayable program, with a per-item lease so a form is submitted once and an Ed25519-signed receipt for every run.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "build:test": "tsc -p tsconfig.test.json",
+    "test": "tsc -p tsconfig.test.json && node --test build/test/*.test.js",
+    "clean": "node -e \"for (const d of ['dist','build']) require('node:fs').rmSync(d,{recursive:true,force:true})\""
+  },
+  "peerDependencies": {
+    "playwright": ">=1.40"
+  },
+  "peerDependenciesMeta": {
+    "playwright": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/node": "22.20.7",
+    "playwright-core": "1.65.2",
+    "typescript": "7.0.2"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/OpenAdaptAI/OpenAdapt.git",
+    "directory": "packages/wrap-ts"
+  },
+  "homepage": "https://github.com/OpenAdaptAI/OpenAdapt/tree/main/packages/wrap-ts#readme",
+  "bugs": "https://github.com/OpenAdaptAI/OpenAdapt/issues",
+  "keywords": [
+    "openadapt",
+    "playwright",
+    "stagehand",
+    "agent",
+    "idempotency",
+    "ed25519",
+    "receipt"
+  ]
+}
