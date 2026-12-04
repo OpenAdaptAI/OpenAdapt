@@ -820,12 +820,25 @@ export class RemoteWorkLease implements WorkLease {
     }
 
     async status(app: string, itemKey: string): Promise<LeaseRecord | null> {
-        const { status, payload } = await this.request('GET', 'status', this.wireKey(app, itemKey))
-        if (status !== 200 || !payload || typeof payload !== 'object') {
+        const { app: wireApp, item_key: wireItemKey } = this.wireKey(app, itemKey)
+        const { status, payload } = await this.request('GET', 'status', { app: wireApp, item_key: wireItemKey })
+        if (
+            status !== 200 ||
+            !payload ||
+            typeof payload !== 'object' ||
+            Array.isArray(payload) ||
+            !Object.hasOwn(payload, 'record')
+        ) {
             throw new LeaseUnavailable(`status answered ${status}: ${JSON.stringify(payload)}`)
         }
+        const raw = (payload as { record: unknown }).record
+        if (raw === null) return null
         try {
-            return recordFromWire((payload as { record?: unknown }).record)
+            const parsed = recordFromWire(raw)
+            if (!parsed || parsed.app !== wireApp || parsed.itemKey !== wireItemKey) {
+                throw new Error('record does not match requested app and item_key')
+            }
+            return parsed
         } catch (err) {
             throw new LeaseUnavailable(`status answer can't be read: ${(err as Error).message}`)
         }

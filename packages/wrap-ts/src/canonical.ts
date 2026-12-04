@@ -83,14 +83,14 @@ const ASCII_KEY_CHARS = /^[\t\n\v\f\r\x20-\x7e]*$/
 /**
  * One stable key for a work item, as Python's `canonical_item_key` builds it:
  * each ASCII string part lower-cased and with ASCII whitespace runs collapsed,
- * empty parts dropped, joined with `|` (or `json:[...]` when a multi-part key
- * contains `|` or starts with `json:` so boundaries never collide while
- * single-part calls stay idempotent).
+ * empty parts dropped, joined with `|`.
  *
  * Non-string parts (such as JSON numbers `42.0` vs `42` or `0.000001` vs
- * `1e-06`) and non-ASCII characters (whose NFKC/NFC/casefold rules vary across
- * Node and Python Unicode versions) are rejected with `TypeError` so Python
- * and TypeScript workers never claim separate leases on the same record.
+ * `1e-06`), non-ASCII characters (whose NFKC/NFC/casefold rules vary across
+ * Node and Python Unicode versions), and `|` inside any component of a
+ * multi-part key (which would collide component boundaries without changing
+ * the existing `|` wire format) are rejected with `TypeError` so Python,
+ * TypeScript, and older workers always share one authoritative lease key.
  */
 export function canonicalItemKey(...parts: readonly (string | null | undefined)[]): string {
     const out: string[] = []
@@ -109,8 +109,8 @@ export function canonicalItemKey(...parts: readonly (string | null | undefined)[
         const text = part.toLowerCase().split(PY_SPACE).filter(Boolean).join(' ')
         if (text) out.push(text)
     }
-    if (out.length > 1 && (out.some((p) => p.includes('|')) || out[0]?.startsWith('json:'))) {
-        return `json:${JSON.stringify(out)}`
+    if (out.length > 1 && out.some((p) => p.includes('|'))) {
+        throw new TypeError('canonicalItemKey multi-part components may not contain "|"')
     }
     return out.join('|')
 }

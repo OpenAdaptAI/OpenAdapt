@@ -840,20 +840,6 @@ export class AutoCompiler {
         let claimed: LeaseClaim
         try {
             lease = this.newLease()
-            if (itemKey.startsWith('json:')) {
-                // Upgrade safety: an older worker joined multi-part keys with `|` even when a
-                // component contained `|`. Check that legacy key before claiming so an upgraded
-                // worker never double-saves a record already committed or held under the old format.
-                const parts = JSON.parse(itemKey.slice(5)) as string[]
-                const legacyKey = parts.join('|')
-                const legacy = await lease.status(this.app, legacyKey)
-                if (legacy && (legacy.state === 'COMMITTED' || legacy.state === 'PENDING' || legacy.uncertain)) {
-                    return stop(
-                        `an existing lease record (${legacy.state}${legacy.uncertain ? ', uncertain' : ''}) matches the legacy key format; hold for reconciliation`,
-                        'legacy_lease_conflict',
-                    )
-                }
-            }
             claimed = await this.claim(lease, itemKey)
         } catch (err) {
             if (err instanceof LeaseConfigError) return stop(`the work lease is not set up: ${err.message}`, 'lease_not_set_up')

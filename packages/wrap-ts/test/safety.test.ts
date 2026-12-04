@@ -2080,31 +2080,32 @@ test('seventh review #3: selector context is not dropped across containers of th
     assert.ok(!maskedMulti.html.includes('compact') && !maskedMulti.html.includes('outpatient'), maskedMulti.html)
 })
 
-test('seventh review #6: canonicalItemKey rejects numeric IDs and non-ASCII sequences, and checks legacy pipe rows on upgrade', async (t) => {
+test('seventh review #6: canonicalItemKey rejects numeric IDs, non-ASCII sequences, and pipe-containing multi-part keys while keeping single-part JSON:42 valid', async (t) => {
     assert.throws(() => canonicalItemKey(42 as unknown as string), TypeError)
     assert.throws(() => canonicalItemKey(0.000001 as unknown as string), TypeError)
     assert.throws(() => canonicalItemKey('ID-\u1c89'), TypeError)
     assert.throws(() => canonicalItemKey('ID-\u{105d2}\u0307'), TypeError)
+    assert.throws(() => canonicalItemKey('NORTH|WEST', 'REF-9'), TypeError)
+    assert.throws(() => canonicalItemKey('NORTH', 'WEST|REF-9'), TypeError)
 
-    const k1 = canonicalItemKey('NORTH|WEST', 'REF-9')
-    const k2 = canonicalItemKey('NORTH', 'WEST|REF-9')
-    assert.notEqual(k1, k2)
-    assert.equal(canonicalItemKey(k1), k1)
+    // Single-part IDs starting with "JSON:" stay valid and save cleanly.
+    const appJsonId = new FakeFormApp()
+    const okJsonId = await autoCompile(formAgent(), {
+        ...options(tempDir(t), { key: ['contact_id'] }),
+    }).run(appJsonId.driver(), { name: 'Rowan', email: 'r@example.com', contact_id: 'JSON:42' })
+    assert.equal(okJsonId.outcome, 'VERIFIED', okJsonId.reason)
+    assert.equal(okJsonId.itemKey, 'json:42')
+    assert.equal(okJsonId.submits, 1)
 
-    // Upgrade compatibility: an existing committed legacy pipe row blocks a duplicate save.
-    const dir = tempDir(t)
-    const lease = new FileWorkLease(join(dir, 'lease.json'))
-    const prior = await lease.claim('crm', 'north|west|ref-9')
-    assert.equal(prior.decision, 'GRANTED')
-    await lease.commit(prior, 'prior_version')
-    const appLegacy = new FakeFormApp()
-    const upgraded = await autoCompile(formAgent(), {
-        ...options(dir, { lease, key: ['name', 'contact_id'] }),
-    }).run(appLegacy.driver(), { name: 'NORTH|WEST', email: 'r@example.com', contact_id: 'REF-9' })
-    assert.equal(upgraded.outcome, 'STOPPED', upgraded.reason)
-    assert.equal(upgraded.reasonCode, 'legacy_lease_conflict')
-    assert.equal(upgraded.submits, 0)
-    assert.equal(appLegacy.saveAttempts, 0)
+    // Multi-part keys containing "|" stop before Save with bad_key so no format migration split is possible.
+    const appPipe = new FakeFormApp()
+    const pipeRes = await autoCompile(formAgent(), {
+        ...options(tempDir(t), { key: ['name', 'contact_id'] }),
+    }).run(appPipe.driver(), { name: 'NORTH|WEST', email: 'r@example.com', contact_id: 'REF-9' })
+    assert.equal(pipeRes.outcome, 'STOPPED', pipeRes.reason)
+    assert.equal(pipeRes.reasonCode, 'bad_key')
+    assert.equal(pipeRes.submits, 0)
+    assert.equal(appPipe.saveAttempts, 0)
 
     const app = new FakeFormApp()
     const res = await autoCompile(formAgent(), {
@@ -2117,6 +2118,16 @@ test('seventh review #6: canonicalItemKey rejects numeric IDs and non-ASCII sequ
     assert.match(res.reason, /requires string parts/)
     assert.equal(res.submits, 0)
     assert.equal(app.saveAttempts, 0)
+
+    // RemoteWorkLease.status must reject a 200 payload missing the explicit `record` field.
+    const badSrv = createServer((_req, res) => {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ok: true }))
+    })
+    const badUrl = await listen(badSrv)
+    t.after(() => close(badSrv))
+    const remote = new RemoteWorkLease(badUrl, { hmacKey: '0123456789abcdef0123456789abcdef' })
+    await assert.rejects(() => remote.status('crm', 'c-1001'), LeaseUnavailable)
 })
 
 // -- receipts and keys across languages ---------------------------------------
