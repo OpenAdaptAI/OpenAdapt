@@ -2079,8 +2079,8 @@ def _cmd_tutorial(args: argparse.Namespace) -> int:
         _print_break_it_narrative(result.break_it)
     elif result.execution_outcome == "VERIFIED":
         print(
-            "\nNext: rerun this same bundle with the save set to fail -- and "
-            f"watch the engine halt:\n  {command('tutorial --break-it')}\n"
+            "\nNext: rerun this same bundle on a save that drops the note -- "
+            f"and watch the engine halt:\n  {command('tutorial --break-it')}\n"
             "Or see both runs side by side on one page:\n"
             f"  {command('demo')}"
         )
@@ -2118,7 +2118,7 @@ def _demo_progress() -> Optional[Callable[[str], None]]:
         if match:
             text = f"Run 1, step {match.group(1)} of 5: {match.group(2)}"
         elif message.startswith("[break-it]"):
-            text = "Run 2: the same task, with the save set to fail"
+            text = "Run 2: the same task, on a save that drops the note"
         else:
             return
         sys.stdout.write("\r\033[K" + text[:100])

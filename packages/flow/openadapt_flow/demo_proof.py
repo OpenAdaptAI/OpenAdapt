@@ -1039,7 +1039,7 @@ def _technical_details(evidence: DemoEvidence) -> str:
     run can't be resumed here.</p>
     {reconcile_note}
     <h3>Run 1: normal save</h3>{run1}
-    <h3>Run 2: save set to fail</h3>{run2}
+    <h3>Run 2: save that drops the note</h3>{run2}
     {options_block}
     <h3>Commands</h3>
     {command_rows}
@@ -1070,7 +1070,7 @@ def render_demo_page(evidence: DemoEvidence) -> str:
     )
     broken_card = _run_card(
         evidence.broken,
-        "save set to fail",
+        "save that drops the note",
         "Final screen of run 2: the same saved message",
         evidence.out_dir,
         asked_a_person=asked,

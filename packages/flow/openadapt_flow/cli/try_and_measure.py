@@ -21,11 +21,11 @@ def register_demo(
         "demo",
         help=(
             "See the proof in one command: a checked run and a run whose save "
-            "fails, side by side on one page (fake clinic data, no AI calls)"
+            "drops the note, side by side on one page (fake clinic data, no AI calls)"
         ),
         description=(
             "Run the bundled tutorial twice on a fake clinic app: once with a "
-            "normal save, and once with the save set to fail on the server. "
+            "normal save, and once with a save that drops the typed note. "
             "Writes one self-contained HTML "
             "page with both final screens, the record check for each run, and "
             "what a person sees when a run stops, and opens it when a display "
