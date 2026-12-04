@@ -190,7 +190,6 @@ from openadapt.transducer_concurrency import (
     BoundedSettleAndReconcile,
     ClaimDecision,
     LeaseClaim,
-    LeaseState,
     LeaseUnavailable,
     ReadBack,
     RemoteWorkLease,
@@ -316,6 +315,7 @@ _SUBMIT_CONTROL_JS = """el => {
       if (submits(cur)) return true;
       if (cur.tagName && cur.tagName.toLowerCase() === 'label' && submits(cur.control)) return true;
     }
+    if (cur.tagName && cur.tagName.includes('-') && !cur.shadowRoot) return true;
     if (cur.shadowRoot) {
       for (const ch of cur.shadowRoot.children) stack.push(ch);
     }
@@ -347,10 +347,74 @@ _SUBMIT_CONTROL_JS = """el => {
       if (!inner || inner === target) break;
       target = inner;
     }
+    if (target && target.tagName && target.tagName.includes('-') && !target.shadowRoot) return true;
     if (activatesSubmit(target)) return true;
   }
   return false;
 }"""
+
+
+_HIT_POINT_JS = """el => {
+  const r0 = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+  if (!r0 || r0.width <= 0 || r0.height <= 0) return null;
+  let r = r0;
+  const vx = r.left + r.width / 2;
+  const vy = r.top + r.height / 2;
+  if (vx < 0 || vy < 0 || vx > window.innerWidth || vy > window.innerHeight) {
+    if (el.scrollIntoView) {
+      el.scrollIntoView({ block: 'center', inline: 'center' });
+      r = el.getBoundingClientRect();
+    }
+  }
+  if (!r || r.width <= 0 || r.height <= 0) return null;
+  return [
+    Math.round(r.left + window.scrollX + r.width / 2),
+    Math.round(r.top + window.scrollY + r.height / 2),
+  ];
+}"""
+
+
+_CDP_SUBMIT_OR_CLOSED_JS = """function() {
+  const submits = node => {
+    if (!node || !node.tagName) return false;
+    const tag = node.tagName.toLowerCase();
+    if (tag === 'input') {
+      const t = (node.getAttribute('type') || 'text').toLowerCase();
+      return t === 'submit' || t === 'image';
+    }
+    if (tag === 'button') {
+      const t = (node.getAttribute('type') || 'submit').toLowerCase();
+      return t === 'submit' && Boolean(node.form || node.closest('form'));
+    }
+    return false;
+  };
+  let cur = this && this.nodeType === 1 ? this : (this ? this.parentElement : null);
+  while (cur) {
+    const hit = cur.closest ? cur.closest('button, input, label') : null;
+    if (submits(cur) || submits(hit)) return true;
+    if (hit && hit.tagName && hit.tagName.toLowerCase() === 'label' && submits(hit.control)) return true;
+    const root = cur.getRootNode ? cur.getRootNode() : null;
+    if (root && root.host) {
+      if (root.mode === 'closed') return true;
+      cur = root.host;
+    } else {
+      break;
+    }
+  }
+  return false;
+}"""
+
+
+def _node_has_closed_shadow(node: Mapping[str, Any]) -> bool:
+    for sr in node.get("shadowRoots") or ():
+        if sr.get("shadowRootType") == "closed":
+            return True
+        if _node_has_closed_shadow(sr):
+            return True
+    for child in node.get("children") or ():
+        if _node_has_closed_shadow(child):
+            return True
+    return False
 
 
 #: For each element, True when no other element in the list is it, holds
@@ -449,21 +513,23 @@ class PlaywrightDriver:
         )
 
     def check_reopen(self, params: Mapping[str, Any] | None = None) -> bool:
-        """True when the record can be reopened: for ``reopen_url``, resolves
-        and validates the URL against ``params`` (when given), caches it for
-        verification, and opens and closes a sibling tab in this page's
-        context. Raises when the template misses a parameter, the URL is not
-        absolute, or Playwright refuses the tab (a page from
-        ``browser.new_page()``)."""
+        """True when the record can be reopened: for ``reopen_url``, opens a
+        blank sibling tab in this page's context, validates the resolved URL in
+        that trusted blank tab using the browser's own ``new URL()`` parser
+        (never exposing the URL to the active page's scripts), caches it for
+        verification, and closes the tab."""
         if not self.can_reopen:
             return False
         if self.reopen_fn is None and (
             type(self).reopen_text is PlaywrightDriver.reopen_text
         ):
-            if params is not None:
-                url = self._validate_reopen_url(params)
-                self._checked_reopen = (_sha256(dict(params)), url)
-            self.page.context.new_page().close()
+            tab = self.page.context.new_page()
+            try:
+                if params is not None:
+                    url = self._validate_reopen_url(params, evaluator=tab)
+                    self._checked_reopen = (_sha256(dict(params)), url)
+            finally:
+                tab.close()
         return True
 
     def _reopen_address(self, params: Mapping[str, Any]) -> str:
@@ -474,10 +540,28 @@ class PlaywrightDriver:
         quoted = {k: urllib.parse.quote(str(v), safe="") for k, v in params.items()}
         return self.reopen_url.format(**quoted)
 
-    def _validate_reopen_url(self, params: Mapping[str, Any]) -> str:
+    def _validate_reopen_url(
+        self, params: Mapping[str, Any], *, evaluator: Any = None
+    ) -> str:
         url = self._reopen_address(params)
         if any(ord(c) <= 0x20 or ord(c) == 0x7F for c in url):
             raise ValueError("reopen_url is not a valid absolute http/https URL")
+        evaluate = getattr(evaluator, "evaluate", None)
+        if callable(evaluate):
+            try:
+                ok = evaluate(
+                    "u => { const p = new URL(u); return (p.protocol === 'http:' || p.protocol === 'https:') && p.hostname.length > 0; }",
+                    url,
+                )
+            except Exception as exc:
+                raise ValueError(
+                    "reopen_url is not a valid absolute http/https URL"
+                ) from exc
+            if ok is not True:
+                raise ValueError(
+                    "reopen_url must resolve to an absolute http/https URL"
+                )
+            return url
         try:
             parsed = urllib.parse.urlsplit(url)
             port = parsed.port
@@ -493,29 +577,18 @@ class PlaywrightDriver:
             raise ValueError("reopen_url must resolve to an absolute http/https URL")
         if port is not None and not (1 <= port <= 65535):
             raise ValueError("reopen_url has an out-of-range port")
-        host = parsed.hostname
-        if all(part.isdigit() for part in host.split(".") if part) and "." in host:
+        host = parsed.hostname.rstrip(".")
+        if (
+            host
+            and all(part.isdigit() for part in host.split(".") if part)
+            and "." in host
+        ):
             try:
                 ipaddress.IPv4Address(host)
             except ValueError as exc:
                 raise ValueError(
                     "reopen_url is not a valid absolute http/https URL"
                 ) from exc
-        evaluate = getattr(self.page, "evaluate", None)
-        if callable(evaluate):
-            try:
-                ok = evaluate(
-                    "u => { const p = new URL(u); return p.protocol === 'http:' || p.protocol === 'https:'; }",
-                    url,
-                )
-            except Exception as exc:
-                raise ValueError(
-                    "reopen_url is not a valid absolute http/https URL"
-                ) from exc
-            if ok is not True:
-                raise ValueError(
-                    "reopen_url must resolve to an absolute http/https URL"
-                )
         return url
 
     def _resolved_reopen_url(self, params: Mapping[str, Any]) -> str:
@@ -593,16 +666,59 @@ class PlaywrightDriver:
             raise LookupError(f"{target} matches {count} elements, not one")
         return locator.element_handle(timeout=self.timeout_ms)
 
+    def _is_submit_handle(self, handle: Any) -> bool:
+        if handle.evaluate(_SUBMIT_CONTROL_JS) is not False:
+            return True
+        context = getattr(self.page, "context", None)
+        new_cdp = getattr(context, "new_cdp_session", None)
+        if not callable(new_cdp):
+            return False
+        coords = handle.evaluate(_HIT_POINT_JS)
+        if not (isinstance(coords, list) and len(coords) == 2):
+            return False
+        cdp = new_cdp(self.page)
+        try:
+            loc = cdp.send(
+                "DOM.getNodeForLocation", {"x": int(coords[0]), "y": int(coords[1])}
+            )
+            backend_id = loc.get("backendNodeId")
+            if backend_id is None:
+                return True
+            desc = cdp.send(
+                "DOM.describeNode",
+                {"backendNodeId": backend_id, "depth": -1, "pierce": True},
+            )
+            if _node_has_closed_shadow(desc.get("node") or {}):
+                return True
+            resolved = cdp.send("DOM.resolveNode", {"backendNodeId": backend_id})
+            obj_id = (resolved.get("object") or {}).get("objectId")
+            if not obj_id:
+                return True
+            out = cdp.send(
+                "Runtime.callFunctionOn",
+                {
+                    "objectId": obj_id,
+                    "functionDeclaration": _CDP_SUBMIT_OR_CLOSED_JS,
+                    "returnByValue": True,
+                },
+            )
+            return (out.get("result") or {}).get("value") is not False
+        except Exception:
+            return True
+        finally:
+            _quietly(cdp.detach)
+
     def is_submit_control(self, target: str) -> bool:
-        """True when ``target`` is a button or input that submits its form.
-        Raises when ``target`` matches no element or several."""
-        return bool(self._one(target).evaluate(_SUBMIT_CONTROL_JS))
+        """True when ``target`` is a button or input that submits its form, or
+        holds an opaque closed shadow root. Raises when ``target`` matches no
+        element or several."""
+        return self._is_submit_handle(self._one(target))
 
     def click_unless_submit(self, target: str) -> Any:
         """Click ``target`` only if the element is not a submit control,
         asking and clicking the same element. Raises otherwise."""
         handle = self._one(target)
-        if handle.evaluate(_SUBMIT_CONTROL_JS) is not False:
+        if self._is_submit_handle(handle):
             raise RuntimeError(f"{target} submits its form; it was not clicked")
         return handle.click(timeout=self.timeout_ms)
 
@@ -1023,18 +1139,10 @@ def _reopener(
     return (lambda _fields: reopen(dict(frozen))), ""
 
 
-#: Words that name a kind of form control or field, never a record's data:
-#: the only words a repair agent reads as they are. Domain words (a visit
-#: category such as "outpatient", a plan, a status) are left out, because
-#: an unrelated record's data can sit in a control's caption or label. A
-#: repair also reads the words the caller lists in ``repair_labels``.
-_FORM_VOCAB: frozenset[str] = frozenset(
-    (
-        "address button checkbox dob email field first form input label last "
-        "login middle name password phone postal radio required save search "
-        "select send submit text textarea username zip"
-    ).split()
-)
+#: Untrusted page words are never passed through by default; a repair sees
+#: local control IDs (``data-oa-control="cN"``), form tags, and only the words
+#: explicitly listed by the caller in ``repair_labels``.
+_FORM_VOCAB: frozenset[str] = frozenset()
 _PLACEHOLDER = re.compile(r"SYM_[0-9A-F]{8}")
 _WORD = re.compile(r"SYM_[0-9A-F]{8}|\w+|[^\s\w]+")
 _ID_ATTR_TOKEN = re.compile(r"SYM_[0-9A-F]{8}|\w+|[^\s\w-]+")
@@ -1853,32 +1961,6 @@ class AutoCompiler:
         return self._warm(driver, params, program)
 
     # -- lease --------------------------------------------------------------
-    def _legacy_lease_conflict(self, lease: Any, item_key: str) -> str | None:
-        """Upgrade safety: if ``item_key`` uses the ``json:[...]`` encoding for
-        a multi-part key containing ``|``, check whether an older worker already
-        recorded a committed, pending, or uncertain lease under the legacy
-        pipe-joined key."""
-        if not item_key.startswith("json:"):
-            return None
-        try:
-            parts = json.loads(item_key[5:])
-        except ValueError:
-            return None
-        if not isinstance(parts, list):
-            return None
-        legacy_key = "|".join(str(p) for p in parts)
-        legacy = lease.status(self.app, legacy_key)
-        if legacy is not None and (
-            legacy.state in (LeaseState.COMMITTED, LeaseState.PENDING)
-            or legacy.uncertain
-        ):
-            return (
-                f"an existing lease record ({legacy.state.value}"
-                + (", uncertain" if legacy.uncertain else "")
-                + ") matches the legacy key format; hold for reconciliation"
-            )
-        return None
-
     def _claim(self, lease: Any, item_key: str) -> LeaseClaim:
         claim = lease.claim(self.app, item_key)
         # Another worker holds the record, maybe with its save in flight. Wait
@@ -1956,7 +2038,8 @@ class AutoCompiler:
 
         try:
             key_fields = _key_fields(params, self.key)
-        except KeyError as exc:
+            item_key = canonical_item_key(*(params[k] for k in key_fields))
+        except (KeyError, ValueError) as exc:
             return self._result(
                 AutoRunOutcome.STOPPED,
                 "cold",
@@ -1964,26 +2047,17 @@ class AutoCompiler:
                 reason=str(exc),
                 params=params,
             )
-        item_key = canonical_item_key(*(params[k] for k in key_fields))
-        reopen, reopen_detail = _reopener(driver, params)
-        if self.require_reopen and reopen is None:
-            return self._cannot_reopen("cold", item_key, params, detail=reopen_detail)
         try:
             lease = self._lease()
-            legacy_why = self._legacy_lease_conflict(lease, item_key)
-            if legacy_why is not None:
-                return self._result(
-                    AutoRunOutcome.STOPPED,
-                    "cold",
-                    item_key=item_key,
-                    reason=legacy_why,
-                    params=params,
-                )
             claim = self._claim(lease, item_key)
         except LeaseUnavailable as exc:
             return self._no_lease(exc, "cold", item_key, params)
         if not claim.granted:
             return self._not_granted(claim, "cold", item_key, params)
+        reopen, reopen_detail = _reopener(driver, params)
+        if self.require_reopen and reopen is None:
+            _quietly(lambda: lease.release(claim, note="cannot_reopen"))
+            return self._cannot_reopen("cold", item_key, params, detail=reopen_detail)
 
         run_id = uuid.uuid4().hex
         state: dict[str, Any] = {}
@@ -2268,6 +2342,7 @@ class AutoCompiler:
                 )
         out: list[ProgramStep] = []
         bound: set[str] = set()
+        bound_target: dict[str, str] = {}
         # Only a field's last fill reaches the save: a parameter typed into a
         # field that a later fill overwrites is not bound by it.
         last = {s.target: i for i, s in enumerate(steps) if s.op == "fill"}
@@ -2307,12 +2382,22 @@ class AutoCompiler:
                     f"parameters ({', '.join(sources)})"
                 )
             if sources:
+                param = sources[0]
                 if last[step.target] == index:
-                    bound.add(sources[0])
+                    if (
+                        not _fold(value)
+                        and param in bound_target
+                        and bound_target[param] != step.target
+                    ):
+                        return None, (
+                            f"empty parameter {param} matched multiple cleared fields "
+                            f"({bound_target[param]} and {step.target}), so Run 2 "
+                            "would type it into both; list cleared fields in constants="
+                        )
+                    bound.add(param)
+                    bound_target[param] = step.target
                 out.append(
-                    ProgramStep(
-                        "fill", step.target, param=sources[0], field=step.target
-                    )
+                    ProgramStep("fill", step.target, param=param, field=step.target)
                 )
                 continue
             inside = sorted(
@@ -2381,7 +2466,17 @@ class AutoCompiler:
                 params=params,
                 program=program,
             )
-        item_key = program.item_key(params)
+        try:
+            item_key = program.item_key(params)
+        except ValueError as exc:
+            return self._result(
+                AutoRunOutcome.STOPPED,
+                "warm",
+                item_key="",
+                reason=str(exc),
+                params=params,
+                program=program,
+            )
         stale = self._stale(program, params)
         if stale:
             return self._result(
@@ -2403,28 +2498,19 @@ class AutoCompiler:
                 params=params,
                 program=program,
             )
-        reopen, reopen_detail = _reopener(driver, params)
-        if (self.require_reopen or program.check_reopened) and reopen is None:
-            return self._cannot_reopen(
-                "warm", item_key, params, program, detail=reopen_detail
-            )
         try:
             lease = self._lease()
-            legacy_why = self._legacy_lease_conflict(lease, item_key)
-            if legacy_why is not None:
-                return self._result(
-                    AutoRunOutcome.STOPPED,
-                    "warm",
-                    item_key=item_key,
-                    reason=legacy_why,
-                    params=params,
-                    program=program,
-                )
             claim = self._claim(lease, item_key)
         except LeaseUnavailable as exc:
             return self._no_lease(exc, "warm", item_key, params)
         if not claim.granted:
             return self._not_granted(claim, "warm", item_key, params)
+        reopen, reopen_detail = _reopener(driver, params)
+        if (self.require_reopen or program.check_reopened) and reopen is None:
+            _quietly(lambda: lease.release(claim, note="cannot_reopen"))
+            return self._cannot_reopen(
+                "warm", item_key, params, program, detail=reopen_detail
+            )
 
         steps = list(program.steps)
         repaired: list[tuple[str, str]] = []

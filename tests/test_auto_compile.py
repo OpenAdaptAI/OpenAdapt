@@ -882,17 +882,28 @@ def test_mask_dom_hides_other_records_and_keeps_form_words():
         '<label for="email">Email</label><input id="email" name="email">'
         '<button id="save" type="submit">Save</button>'
     )
-    masked, _tokens = mask_dom_for_repair(page, ["Ada"])
+    masked, _tokens = mask_dom_for_repair(
+        page, ["Ada"], trusted_words=["email", "save", "submit"]
+    )
     for raw in ("grace", "hopper", "1906", "12", "09", "active", "alan", "turing"):
         assert raw not in _words(masked), (raw, masked)
     assert "MRN" not in masked and "<script" not in masked
     assert 'id="email"' in masked and ">Save</button>" in masked
     assert 'type="submit"' in masked and "<td" not in masked
+    # Without caller-supplied trusted_words, even "Email" and "Phone" are masked.
+    default_masked, _ = mask_dom_for_repair(
+        '<label>Phone</label><input aria-label="Email">', []
+    )
+    assert "phone" not in _words(default_masked) and "email" not in _words(
+        default_masked
+    )
 
 
 def test_mask_dom_masks_a_form_word_that_is_a_typed_value():
     masked, _ = mask_dom_for_repair(
-        '<label>Name: New</label><input id="name">', ["New"]
+        '<label>Name: New</label><input id="name">',
+        ["New"],
+        trusted_words=["name", "new"],
     )
     assert "new" not in _words(masked) and 'id="name"' in masked
 
@@ -918,8 +929,14 @@ class _Repair:
         return self.answer
 
 
-def _drift(tmp_path, app, key, repair):
-    compiler = _compiler(tmp_path, StepAgent(), key, on_drift_repair=repair)
+def _drift(tmp_path, app, key, repair, *, repair_labels=("email",)):
+    compiler = _compiler(
+        tmp_path,
+        StepAgent(),
+        key,
+        on_drift_repair=repair,
+        repair_labels=repair_labels,
+    )
     assert compiler.run(FakeDriver(app), _params(1)).verified
     app.fields = (app.fields - {"#email"}) | {"#email_address"}
     app.renamed = {"#email_address": "#email"}
@@ -928,7 +945,9 @@ def _drift(tmp_path, app, key, repair):
 
 def test_drift_repair_sees_no_typed_value(tmp_path, app, key):
     repair = _Repair("#email_address")
-    compiler = _drift(tmp_path, app, key, repair)
+    compiler = _drift(
+        tmp_path, app, key, repair, repair_labels=("name", "email", "save")
+    )
 
     compiler.run(FakeDriver(app), _params(3))
 
@@ -1107,7 +1126,13 @@ def test_replayed_click_that_now_saves_is_not_sent(tmp_path, app, key):
 
 def test_drift_repair_never_repairs_a_click(tmp_path, app, key):
     repair = _Repair("#save")
-    compiler = _compiler(tmp_path, StepAgent(), key, on_drift_repair=repair)
+    compiler = _compiler(
+        tmp_path,
+        StepAgent(),
+        key,
+        on_drift_repair=repair,
+        repair_labels=("email",),
+    )
     assert compiler.run(FakeDriver(app), _params(1)).compiled
 
     class Renamed(FakeDriver):
@@ -1659,7 +1684,9 @@ def test_mask_dom_drops_record_data_outside_control_metadata():
         '<select name="plan"><option>Grace Hopper</option></select>'
         '<button id="save" type="submit">Save</button></form>'
     )
-    masked, _tokens = mask_dom_for_repair(page, ["Ada"])
+    masked, _tokens = mask_dom_for_repair(
+        page, ["Ada"], trusted_words=["email", "save", "submit"]
+    )
     assert "r77812" not in masked.lower() and "outpatient" not in masked.lower()
     assert "grace" not in masked.lower() and "<td" not in masked
     assert 'name="email"' in masked and ">Save</button>" in masked
@@ -1677,7 +1704,13 @@ def test_drift_repair_may_answer_with_a_local_control_id(tmp_path, app, key):
                 '<input id="member_id"></form>'
             )
 
-    compiler = _compiler(tmp_path, StepAgent(), key, on_drift_repair=repair)
+    compiler = _compiler(
+        tmp_path,
+        StepAgent(),
+        key,
+        on_drift_repair=repair,
+        repair_labels=("email",),
+    )
     assert compiler.run(NamedDriver(app), _params(1)).verified
     app.fields = (app.fields - {"#email"}) | {"#email_address"}
     app.renamed = {"#email_address": "#email"}
@@ -1880,7 +1913,13 @@ def test_repair_into_another_stored_field_never_verifies_itself(tmp_path, app, k
     finds it missing, and the repair is not cached."""
     app.fields |= {"#notes"}
     repair = _Repair("#notes")
-    compiler = _compiler(tmp_path, StepAgent(), key, on_drift_repair=repair)
+    compiler = _compiler(
+        tmp_path,
+        StepAgent(),
+        key,
+        on_drift_repair=repair,
+        repair_labels=("email",),
+    )
     assert compiler.run(FakeDriver(app), _params(1)).verified
     app.fields = (app.fields - {"#email"}) | {"#email_address"}
     before = compiler.program_path.read_bytes()
@@ -2485,8 +2524,9 @@ def test_symbols_from_the_page_never_reach_the_repair_hook(tmp_path, app, key):
 
     twin, _failed = repair.seen[0]
     assert not set("★☆✓+") & set(twin), twin
-    assert "Save" in twin  # form words stay readable
-    masked, tokens = mask_dom_for_repair("<label>★★★☆☆ Email</label>", [])
+    masked, tokens = mask_dom_for_repair(
+        "<label>★★★☆☆ Email</label>", [], trusted_words=["Email"]
+    )
     assert "★" not in masked and "★★★☆☆" in tokens.values() and "Email" in masked
 
 
@@ -2639,13 +2679,12 @@ def test_reopen_url_bad_port_refused_and_receipt_redacts_record_id(tmp_path, app
 def test_canonical_item_key_separates_pipe_boundaries_and_is_idempotent():
     from openadapt.transducer_concurrency import canonical_item_key
 
-    k1 = canonical_item_key("NORTH|WEST", "REF-9")
-    k2 = canonical_item_key("NORTH", "WEST|REF-9")
-    k3 = canonical_item_key("NORTH", "WEST", "REF-9")
-    assert len({k1, k2, k3}) == 3
-    assert canonical_item_key(k1) == k1
-    assert canonical_item_key(k2) == k2
+    with pytest.raises(ValueError, match="multi-part"):
+        canonical_item_key("NORTH|WEST", "REF-9")
+    with pytest.raises(ValueError, match="multi-part"):
+        canonical_item_key("", "NORTH|WEST")
     assert canonical_item_key("ORG-1", "M-0001") == "org-1|m-0001"
+    assert canonical_item_key("JSON:42") == "json:42"
 
 
 # ---------------------------------------------------------------------------
@@ -2653,12 +2692,8 @@ def test_canonical_item_key_separates_pipe_boundaries_and_is_idempotent():
 # ---------------------------------------------------------------------------
 
 
-def test_legacy_pipe_lease_blocks_duplicate_save_on_upgrade(tmp_path, app, key):
+def test_pipe_in_multi_part_key_stops_before_save(tmp_path, app, key):
     lease = SharedWorkLease(tmp_path / "lease.sqlite3")
-    old = lease.claim("members", "north|west|ref-9")
-    assert old.granted
-    lease.commit(old, note="prior_version")
-
     compiler = auto_compile(
         StepAgent(),
         workflow_id="new-member",
@@ -2675,7 +2710,28 @@ def test_legacy_pipe_lease_blocks_duplicate_save_on_upgrade(tmp_path, app, key):
         {"name": "NORTH|WEST", "email": "ada@example.org", "member_id": "REF-9"},
     )
     assert res.outcome is AutoRunOutcome.STOPPED and res.submits == 0
-    assert "legacy key format" in res.reason and app.save_clicks == 0
+    assert "multi-part" in res.reason and app.save_clicks == 0
+
+
+def test_blank_email_plus_independent_cleared_notes_does_not_compile_both_to_email(
+    tmp_path, app, key
+):
+    app.fields = set(FIELDS) | {"#notes"}
+
+    def agent(driver: Any, params: dict[str, str]) -> None:
+        driver.click("#new")
+        driver.fill("#name", params["name"])
+        driver.fill("#email", params["email"])
+        driver.fill("#notes", "")
+        driver.fill("#member_id", params["member_id"])
+        driver.submit("#save")
+
+    params = {**_params(1), "email": ""}
+    compiler = _compiler(tmp_path, agent, key)
+    res = compiler.run(FakeDriver(app), params)
+    assert res.verified and not res.compiled, res.reason
+    assert "matched multiple cleared fields" in res.reason
+    assert compiler.load_program() is None
 
 
 def test_overwritten_clear_with_independent_cleared_notes_stops_before_save(

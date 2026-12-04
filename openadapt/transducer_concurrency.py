@@ -103,12 +103,9 @@ def canonical_item_key(*parts: Any) -> str:
     """One stable key for a work item, whatever spacing or case the source used.
 
     Each part is NFKC-normalized, case-folded and has its runs of whitespace
-    collapsed; empty parts are dropped. Ordinary multi-part keys are joined
-    with ``|`` (matching existing lease records). When a multi-part key has
-    ``|`` inside a component (or starts with ``json:``), it is encoded as
-    ``json:[...]`` so component boundaries never collide (``("north|west",
-    "ref-9")`` vs ``("north", "west|ref-9")``) while single-part calls stay
-    idempotent.
+    collapsed; empty parts are dropped. Multi-part keys are joined with ``|``,
+    and ``|`` inside a component of a multi-part key raises ``ValueError`` so
+    component boundaries never collide without changing the shared wire format.
     """
     out: list[str] = []
     for part in parts:
@@ -116,10 +113,10 @@ def canonical_item_key(*parts: Any) -> str:
             continue
         text = unicodedata.normalize("NFKC", str(part)).casefold()
         text = " ".join(text.split())
+        if len(parts) > 1 and "|" in text:
+            raise ValueError("multi-part item keys may not contain '|'")
         if text:
             out.append(text)
-    if len(out) > 1 and (any("|" in p for p in out) or out[0].startswith("json:")):
-        return "json:" + json.dumps(out, ensure_ascii=False, separators=(",", ":"))
     return "|".join(out)
 
 

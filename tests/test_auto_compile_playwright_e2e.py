@@ -387,7 +387,7 @@ def test_renamed_field_is_repaired_from_a_masked_page(make_run, site):
         found = re.search(r'<input id="(SYM_[0-9A-F]{8})" name="email"', twin)
         return f"#{found.group(1)}" if found else None
 
-    run = make_run(on_drift_repair=repair)
+    run = make_run(on_drift_repair=repair, repair_labels=("email",))
     assert run(_params(1)).verified
     state.drift = "rename_field"
 
@@ -588,6 +588,40 @@ def test_click_landing_on_a_descendant_submit_button_is_refused(browser):
         with pytest.raises(CommitRejected, match="submits its form"):
             recorder.click("#panel")
         driver.click_unless_submit("#plain")
+        assert page.evaluate("window.sent || 0") == 0
+    finally:
+        context.close()
+
+
+def test_closed_shadow_root_host_is_refused_as_ordinary_click(browser):
+    """Both a standard ``<div>`` and a custom element hosting a closed shadow
+    root are refused as ordinary clicks, while a plain ``<div>`` still passes."""
+    context = browser.new_context()
+    page = context.new_page()
+    try:
+        page.set_content(
+            '<form onsubmit="window.sent = (window.sent || 0) + 1; return false">'
+            '<div id="closed-div" style="width:160px;height:40px"></div>'
+            '<my-save id="closed-ce" style="display:block;width:160px;height:40px"></my-save>'
+            '<div id="plain-div" style="width:160px;height:40px">'
+            '<button type="button">Close</button></div>'
+            "</form>"
+            "<script>"
+            "const r1 = document.getElementById('closed-div').attachShadow({mode: 'closed'});"
+            'r1.innerHTML = \'<form><button type="submit" style="width:160px;height:40px"><span>Save</span></button></form>\';'
+            "const r2 = document.getElementById('closed-ce').attachShadow({mode: 'closed'});"
+            'r2.innerHTML = \'<button type="button" style="width:160px;height:40px">Action</button>\';'
+            "</script>"
+        )
+        driver = PlaywrightDriver(page, timeout_ms=1500)
+        assert driver.is_submit_control("#closed-div") is True
+        assert driver.is_submit_control("#closed-ce") is True
+        assert driver.is_submit_control("#plain-div") is False
+        with pytest.raises(RuntimeError, match="submits its form"):
+            driver.click_unless_submit("#closed-div")
+        with pytest.raises(RuntimeError, match="submits its form"):
+            driver.click_unless_submit("#closed-ce")
+        driver.click_unless_submit("#plain-div")
         assert page.evaluate("window.sent || 0") == 0
     finally:
         context.close()
