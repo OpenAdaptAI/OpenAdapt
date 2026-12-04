@@ -639,6 +639,16 @@ required-environments = [
     "python_version == '3.11' and sys_platform == 'darwin'",
     "python_version == '3.11' and sys_platform == 'win32'",
 ]
+# A required environment is satisfied by an sdist, so the lock kept NumPy
+# 2.2.6, SciPy 1.15.3, scikit-image 0.25.2 and contourpy 1.3.2 for Python 3.14
+# too. None has a cp314 wheel and a locked 3.14 install failed building them.
+# These floors apply to the lock only; 3.11 to 3.13 keep their versions.
+constraint-dependencies = [
+    "numpy>=2.3.3; python_version >= '3.14'",
+    "scipy>=1.16.2; python_version >= '3.14'",
+    "scikit-image>=0.26; python_version >= '3.14'",
+    "contourpy>=1.3.3; python_version >= '3.14'",
+]
 
 [tool.ruff]
 target-version = "py311"

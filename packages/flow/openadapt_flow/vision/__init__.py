@@ -203,12 +203,13 @@ def _rapidocr3_contract(wrapper: Any) -> dict[str, Any]:
 
 
 @lru_cache(maxsize=1)
-def _default_ocr_contract_state() -> Any:
-    """Build the lazy default OCR contract once per runtime process."""
+def _default_ocr_contract_state() -> tuple[str, dict[str, Any]]:
+    """Build the lazy default OCR backend and contract once per process."""
 
-    from openadapt_flow.vision.rapidocr_engine import create_engine
+    from openadapt_flow.vision.rapidocr_engine import create_engine, engine_distribution
 
-    return _rapidocr_contract(create_engine())
+    engine = create_engine()
+    return engine_distribution(engine), _rapidocr_contract(engine)
 
 
 def program_predicate_contract() -> dict[str, Any]:
@@ -232,15 +233,17 @@ def program_predicate_contract() -> dict[str, Any]:
         # produces the same semantic configuration before and after lazy
         # initialization, while the dependency artifact digest binds its exact
         # models and native runtime.
-        engine_contract = _default_ocr_contract_state()
+        backend, engine_contract = _default_ocr_contract_state()
     else:
-        engine_contract = _rapidocr_contract(engine)
-    from openadapt_flow.vision.rapidocr_engine import distribution
+        from openadapt_flow.vision.rapidocr_engine import engine_distribution
 
-    return {
-        "ocr_backend": distribution(),
-        "ocr_engine": engine_contract,
-    }
+        backend, engine_contract = (
+            engine_distribution(engine),
+            _rapidocr_contract(engine),
+        )
+    # The backend names the engine that reads the screen, not whichever
+    # distribution happens to import first.
+    return {"ocr_backend": backend, "ocr_engine": engine_contract}
 
 
 __all__ = [

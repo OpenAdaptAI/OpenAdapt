@@ -11,10 +11,16 @@ import pytest
 
 
 def require_ocr_engine() -> str:
-    """Return the installed distribution, or skip the calling test or module."""
-    from openadapt_flow.vision.rapidocr_engine import distribution
+    """Return the installed distribution, or skip the calling test or module.
+
+    Only a missing engine skips. An installed engine that cannot import one
+    of its own dependencies is a broken install and fails the test.
+    """
+    from openadapt_flow.vision.rapidocr_engine import ENGINE_MODULES, distribution
 
     try:
         return distribution()
-    except ModuleNotFoundError:
+    except ModuleNotFoundError as exc:
+        if exc.name not in ENGINE_MODULES:
+            raise
         pytest.skip("no RapidOCR distribution installed", allow_module_level=True)

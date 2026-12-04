@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import sys
 import tomllib
+import types
 from pathlib import Path
 
 import pytest
 from packaging.requirements import Requirement
 
 from openadapt_flow.vision import rapidocr_engine
+from openadapt_flow.vision_hint import VISION_MODULES
+from tests._ocr_support import require_ocr_engine
 
 PYPROJECT = Path(__file__).resolve().parents[1] / "pyproject.toml"
 
@@ -38,15 +41,55 @@ def test_rapidocr_3_is_pinned_to_the_pp_ocrv4_releases() -> None:
     assert "3.9.0" not in rapidocr.specifier
 
 
+@pytest.mark.parametrize(
+    ("version", "module"),
+    [((3, 12), "rapidocr_onnxruntime"), ((3, 13), "rapidocr")],
+)
 def test_neither_distribution_names_the_vision_module(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, version: tuple[int, int], module: str
 ) -> None:
+    monkeypatch.setattr(rapidocr_engine.sys, "version_info", version)
     monkeypatch.setitem(sys.modules, "rapidocr_onnxruntime", None)
     monkeypatch.setitem(sys.modules, "rapidocr", None)
     with pytest.raises(ModuleNotFoundError) as caught:
         rapidocr_engine.distribution()
     # The CLI's vision hint matches on this name and prints the install command.
-    assert caught.value.name == "rapidocr_onnxruntime"
+    assert caught.value.name == module
+    assert module in VISION_MODULES
+
+
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [
+        ((3, 11), "rapidocr-onnxruntime"),
+        ((3, 12), "rapidocr-onnxruntime"),
+        ((3, 13), "rapidocr"),
+        ((3, 14), "rapidocr"),
+    ],
+)
+def test_both_installed_picks_the_engine_this_python_pins(
+    monkeypatch: pytest.MonkeyPatch, version: tuple[int, int], expected: str
+) -> None:
+    # An environment upgraded to 3.13 can still hold rapidocr-onnxruntime.
+    monkeypatch.setattr(rapidocr_engine.sys, "version_info", version)
+    monkeypatch.setitem(sys.modules, "rapidocr_onnxruntime", types.ModuleType("x"))
+    monkeypatch.setitem(sys.modules, "rapidocr", types.ModuleType("y"))
+    assert rapidocr_engine.distribution() == expected
+
+
+def test_a_broken_engine_install_raises_instead_of_reporting_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def broken(name: str) -> None:
+        raise ModuleNotFoundError("No module named 'omegaconf'", name="omegaconf")
+
+    monkeypatch.setattr(rapidocr_engine.importlib, "import_module", broken)
+    with pytest.raises(ModuleNotFoundError) as caught:
+        rapidocr_engine.distribution()
+    assert caught.value.name == "omegaconf"
+    # The test helper must not turn it into a skip either.
+    with pytest.raises(ModuleNotFoundError):
+        require_ocr_engine()
 
 
 def _require_rapidocr_3() -> None:
@@ -84,3 +127,44 @@ def test_rapidocr_3_contract_names_its_distribution_and_models() -> None:
     assert contract["model_sha256"] == {
         stage: digest for stage, (_name, digest) in rapidocr_engine._V4_MODELS.items()
     }
+
+
+def test_rapidocr_3_contract_reports_the_engine_in_use(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _require_rapidocr_3()
+    from openadapt_flow.vision import ocr as ocr_module
+    from openadapt_flow.vision import program_predicate_contract
+
+    monkeypatch.setattr(
+        sys.modules[ocr_module.__module__], "_engine", rapidocr_engine.Rapidocr3Engine()
+    )
+    # Even when the 1.x distribution imports too, the backend is the one used.
+    monkeypatch.setitem(sys.modules, "rapidocr_onnxruntime", types.ModuleType("x"))
+    assert program_predicate_contract()["ocr_backend"] == "rapidocr"
+
+
+@pytest.mark.parametrize("distribution", ["rapidocr", "rapidocr-onnxruntime"])
+def test_evaluator_contract_changes_with_the_ocr_release(
+    monkeypatch: pytest.MonkeyPatch, distribution: str
+) -> None:
+    import importlib.metadata
+
+    from openadapt_flow.runtime import program_predicates
+
+    real_version = importlib.metadata.version
+
+    def contract() -> str:
+        program_predicates._evaluator_contract_for_implementation.cache_clear()
+        return program_predicates._evaluator_contract_for_implementation(object)
+
+    before = contract()
+
+    def patched(name: str) -> str:
+        return "99.0.0" if name == distribution else real_version(name)
+
+    monkeypatch.setattr(importlib.metadata, "version", patched)
+    try:
+        assert contract() != before
+    finally:
+        program_predicates._evaluator_contract_for_implementation.cache_clear()

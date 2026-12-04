@@ -1594,6 +1594,8 @@ jobs:
           tests/test_dense_surface.py tests/test_lookup_detect.py
           tests/test_identity*.py
       - name: Browser tutorial, verified save and halt
+        # bash -eo pipefail: a failing tutorial fails the step through tee.
+        shell: bash
         run: |
           mkdir -p "$RUNNER_TEMP/tutorial" && cd "$RUNNER_TEMP/tutorial"
           openadapt-flow tutorial --break-it | tee tutorial.log
