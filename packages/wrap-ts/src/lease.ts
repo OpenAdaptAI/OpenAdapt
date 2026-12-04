@@ -831,8 +831,29 @@ export class RemoteWorkLease implements WorkLease {
         ) {
             throw new LeaseUnavailable(`status answered ${status}: ${JSON.stringify(payload)}`)
         }
-        const raw = (payload as { record: unknown }).record
+        const obj = payload as Record<string, unknown>
+        if (
+            typeof obj.app !== 'string' ||
+            obj.app !== wireApp ||
+            typeof obj.item_key !== 'string' ||
+            obj.item_key !== wireItemKey
+        ) {
+            throw new LeaseUnavailable('status answer does not match requested app and item_key')
+        }
+        const raw = obj.record
         if (raw === null) return null
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+            throw new LeaseUnavailable('status record is not an object')
+        }
+        const rawObj = raw as Record<string, unknown>
+        if (
+            typeof rawObj.app !== 'string' ||
+            rawObj.app !== wireApp ||
+            typeof rawObj.item_key !== 'string' ||
+            rawObj.item_key !== wireItemKey
+        ) {
+            throw new LeaseUnavailable('status record does not match requested app and item_key')
+        }
         try {
             const parsed = recordFromWire(raw)
             if (!parsed || parsed.app !== wireApp || parsed.itemKey !== wireItemKey) {

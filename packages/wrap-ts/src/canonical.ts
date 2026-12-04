@@ -107,10 +107,13 @@ export function canonicalItemKey(...parts: readonly (string | null | undefined)[
             )
         }
         const text = part.toLowerCase().split(PY_SPACE).filter(Boolean).join(' ')
+        if (parts.length > 1 && text.includes('|')) {
+            throw new TypeError('canonicalItemKey multi-part components may not contain "|"')
+        }
         if (text) out.push(text)
     }
-    if (out.length > 1 && out.some((p) => p.includes('|'))) {
-        throw new TypeError('canonicalItemKey multi-part components may not contain "|"')
+    if (parts.length > 1 && out[0]?.startsWith('json:')) {
+        throw new TypeError('canonicalItemKey multi-part keys may not start with "json:"')
     }
     return out.join('|')
 }

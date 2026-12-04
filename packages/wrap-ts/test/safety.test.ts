@@ -22,6 +22,7 @@ import {
     canonicalItemKey,
     canonicalJson,
     cloudPrepareGate,
+    leaseItemDigest,
     sha256Hex,
     generateSigningKey,
     maskHtmlForRepair,
@@ -2087,6 +2088,9 @@ test('seventh review #6: canonicalItemKey rejects numeric IDs, non-ASCII sequenc
     assert.throws(() => canonicalItemKey('ID-\u{105d2}\u0307'), TypeError)
     assert.throws(() => canonicalItemKey('NORTH|WEST', 'REF-9'), TypeError)
     assert.throws(() => canonicalItemKey('NORTH', 'WEST|REF-9'), TypeError)
+    assert.throws(() => canonicalItemKey('', 'NORTH|WEST'), TypeError)
+    assert.throws(() => canonicalItemKey('   ', 'NORTH|WEST'), TypeError)
+    assert.throws(() => canonicalItemKey('JSON:ZONE', 'REF-9'), TypeError)
 
     // Single-part IDs starting with "JSON:" stay valid and save cleanly.
     const appJsonId = new FakeFormApp()
@@ -2119,14 +2123,37 @@ test('seventh review #6: canonicalItemKey rejects numeric IDs, non-ASCII sequenc
     assert.equal(res.submits, 0)
     assert.equal(app.saveAttempts, 0)
 
-    // RemoteWorkLease.status must reject a 200 payload missing the explicit `record` field.
+    // RemoteWorkLease.status must reject missing `record`, mismatched `app`/`item_key` on `record: null`,
+    // and non-string identity fields inside a populated record.
+    let statusBody: unknown = { ok: true }
     const badSrv = createServer((_req, res) => {
         res.writeHead(200, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ ok: true }))
+        res.end(JSON.stringify(statusBody))
     })
     const badUrl = await listen(badSrv)
     t.after(() => close(badSrv))
     const remote = new RemoteWorkLease(badUrl, { hmacKey: '0123456789abcdef0123456789abcdef' })
+    statusBody = { ok: true }
+    await assert.rejects(() => remote.status('crm', 'c-1001'), LeaseUnavailable)
+    statusBody = { app: 'other', item_key: '0'.repeat(64), record: null }
+    await assert.rejects(() => remote.status('crm', 'c-1001'), LeaseUnavailable)
+    const expectedKey = leaseItemDigest('0123456789abcdef0123456789abcdef', 'c-1001')
+    statusBody = {
+        app: 'crm',
+        item_key: expectedKey,
+        record: {
+            app: ['crm'],
+            item_key: [expectedKey],
+            holder: 'w',
+            fence: 1,
+            state: 'COMMITTED',
+            uncertain: false,
+            claimed_at: '2026-12-04T00:00:00Z',
+            expires_at: '2026-12-04T00:01:00Z',
+            committed_at: '2026-12-04T00:00:05Z',
+            note: '',
+        },
+    }
     await assert.rejects(() => remote.status('crm', 'c-1001'), LeaseUnavailable)
 })
 
