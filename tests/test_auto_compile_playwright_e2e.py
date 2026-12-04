@@ -693,6 +693,10 @@ def test_clipped_container_and_visibility_hidden_overlap(browser):
             '<button id="f-left" type="button" style="position:absolute;left:100px;top:0;width:20px;height:50px">L</button>'
             '<button id="f-right" type="button" style="position:absolute;left:120px;top:0;width:20px;height:50px">R</button>'
             "</div>"
+            '<div id="zoom-row" style="position:fixed;left:180px;top:200px;width:500px;height:60px;border:8px solid #333;box-sizing:border-box;zoom:1.2;pointer-events:auto">'
+            '<span id="z-left" style="position:absolute;left:0;top:0;width:88.75px;height:100%">L</span>'
+            '<span id="z-right" style="position:absolute;left:88.75px;top:0;width:120px;height:100%">R</span>'
+            "</div>"
             '<div style="position:fixed;left:20px;top:210px;width:120px;height:40px">'
             '<button id="vis-sub" type="submit" style="position:absolute;inset:0">RealSave</button>'
             '<button id="hidden-over" type="submit" style="position:absolute;inset:0;visibility:hidden">Ghost</button>'
@@ -723,13 +727,40 @@ def test_clipped_container_and_visibility_hidden_overlap(browser):
         }
 
         # Fractional visible center (x=320.5): JS, CDP, and dispatch all use integer x=320, y=165 -> #f-left.
-        assert driver.is_submit_control("#frac-row") is False
-        driver.click_unless_submit("#frac-row")
+        from unittest.mock import patch
+
+        from playwright.sync_api import CDPSession
+
+        cdp_points: list[tuple[int, int]] = []
+        orig_send = CDPSession.send
+
+        def _trace_send(self_cdp: Any, method: str, params: Any = None) -> Any:
+            if method == "DOM.getNodeForLocation" and isinstance(params, dict):
+                cdp_points.append((params["x"], params["y"]))
+            return orig_send(self_cdp, method, params)
+
+        with patch.object(CDPSession, "send", _trace_send):
+            assert driver.is_submit_control("#frac-row") is False
+            driver.click_unless_submit("#frac-row")
+        assert cdp_points == [(320, 165), (320, 165)]
         assert page.evaluate("window.clicks[window.clicks.length - 1]") == {
             "id": "f-left",
             "x": 320,
             "y": 165,
         }
+
+        # CSS zoom (1.2) with an 8 px border yields fractional computed border (7.5px); refused as unknown.
+        clicks_before_zoom = page.evaluate("window.clicks.length")
+        assert driver.is_submit_control("#zoom-row") is None
+        with pytest.raises(RuntimeError, match="could not be read"):
+            driver.click_unless_submit("#zoom-row")
+        zoom_submits: list[str] = []
+        for kwargs in ({}, {"safe_clicks": ("#zoom-row",)}):
+            rec = _Recorder(driver, zoom_submits.append, **kwargs)
+            with pytest.raises(CommitRejected, match="could not be read"):
+                rec.click("#zoom-row")
+        assert zoom_submits == []
+        assert page.evaluate("window.clicks.length") == clicks_before_zoom
 
         # visibility:hidden button overlapping a visible sibling submit button returns None and never invokes on_submit.
         assert driver.is_submit_control("#hidden-over") is None

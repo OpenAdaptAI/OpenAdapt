@@ -313,6 +313,10 @@ _SUBMIT_CONTROL_JS = """el => {
     if (as && as.transform && as.transform !== 'none') {
       return { role: 'unknown' };
     }
+    if (as && as.zoom && as.zoom !== 'normal') {
+      const z = parseFloat(as.zoom);
+      if (!Number.isFinite(z) || z !== 1) return { role: 'unknown' };
+    }
     const p = a.parentElement;
     if (p) {
       a = p;
@@ -325,6 +329,13 @@ _SUBMIT_CONTROL_JS = """el => {
   const br = style ? (parseFloat(style.borderRightWidth) || 0) : 0;
   const bt = style ? (parseFloat(style.borderTopWidth) || 0) : 0;
   const bb = style ? (parseFloat(style.borderBottomWidth) || 0) : 0;
+  if (
+    !Number.isInteger(bl) || !Number.isInteger(br) ||
+    !Number.isInteger(bt) || !Number.isInteger(bb) ||
+    !Number.isInteger(window.scrollX) || !Number.isInteger(window.scrollY)
+  ) {
+    return { role: 'unknown' };
+  }
   const visiblePad = r => {
     if (!r || r.width <= 0 || r.height <= 0) return null;
     const padL = r.left + bl;
