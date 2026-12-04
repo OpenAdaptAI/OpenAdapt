@@ -1537,6 +1537,71 @@ jobs:
           sys.exit(1 if not cases or skipped else 0)
           PY
 
+  # Python 3.13 and 3.14 read the screen with rapidocr 3.8.4 instead of
+  # rapidocr-onnxruntime 1.4.4, which stops at 3.12. Both ship the same
+  # PP-OCRv4 models (openadapt_flow/vision/rapidocr_engine.py checks their
+  # SHA-256). This lane runs the OCR, vision and identity tests on those
+  # interpreters, then the browser tutorial: one verified save and one halt.
+  flow-new-python:
+    name: flow OCR and tutorial (py${{ matrix.python-version }})
+    needs: scope
+    # Post-merge tier (main and nightly); a pull request runs Python 3.12.
+    if: needs.scope.outputs.flow == 'true' && github.event_name != 'pull_request' && github.event_name != 'merge_group'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.13", "3.14"]
+    defaults:
+      run:
+        working-directory: packages/flow
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: packages/flow/uv.lock
+          cache-suffix: flow-new-python-py${{ matrix.python-version }}
+      - name: Install from the lock
+        run: >-
+          python ../../scripts/ci/locked_install.py --lock 'packages/flow[dev]'
+          --editable packages/types --editable packages/flow
+      - name: The 3.13+ OCR engine is installed and the 1.x one is not
+        run: |
+          python - <<'PY'
+          from importlib.metadata import PackageNotFoundError, version
+
+          print("rapidocr", version("rapidocr"))
+          try:
+              found = version("rapidocr-onnxruntime")
+          except PackageNotFoundError:
+              found = None
+          assert found is None, f"rapidocr-onnxruntime {found} installed"
+          PY
+      - name: Install Chromium
+        run: python -m playwright install --with-deps chromium
+      - name: OCR, vision and identity tests
+        run: >-
+          pytest -q -n auto --dist loadfile
+          tests/test_rapidocr_engine.py tests/test_ocr_backends.py
+          tests/test_ocr_resolution_safety.py tests/test_vision.py
+          tests/test_dense_surface.py tests/test_lookup_detect.py
+          tests/test_identity*.py
+      - name: Browser tutorial, verified save and halt
+        # bash -eo pipefail: a failing tutorial fails the step through tee.
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/tutorial" && cd "$RUNNER_TEMP/tutorial"
+          openadapt-flow tutorial --break-it | tee tutorial.log
+          grep -q "transaction     VERIFIED" tutorial.log
+          grep -q "RECONCILIATION_REQUIRED" tutorial.log
+
   # Native Linux on a real AT-SPI registry: an isolated Xvfb display, session
   # D-Bus and GTK3 apps. qualify_linux_atspi.py drives LinuxBackend on its
   # fixture (three clean, three ambiguous and three stale-target trials, each
@@ -2136,6 +2201,7 @@ jobs:
       - flow-agent-frameworks
       - flow-native-census
       - flow-linux-atspi
+      - flow-new-python
       - capture-linux
       - capture-macos
       - capture-windows
@@ -2192,6 +2258,7 @@ jobs:
               "flow-agent-frameworks": "flow_agent_frameworks",
               "flow-native-census": "flow",
               "flow-linux-atspi": "flow",
+              "flow-new-python": "flow",
               "capture-linux": "capture",
               "capture-macos": "capture",
               "capture-windows": "capture",
@@ -2213,6 +2280,7 @@ jobs:
               "capture-windows",
               "flow-native-census",
               "flow-linux-atspi",
+              "flow-new-python",
           }
           # Merge queue runs flow-unit too so semantic merge conflicts across
           # concurrent PRs touching flow/types/verify cannot land on main.

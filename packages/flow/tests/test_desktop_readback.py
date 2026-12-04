@@ -46,6 +46,7 @@ from openadapt_flow.runtime.effects.desktop_readback_sessions import (
     build_desktop_readback_verifier,
 )
 from openadapt_flow.verification import VerificationTier, verifier_effect_tier
+from tests._ocr_support import require_ocr_engine
 
 from ._desktop_readback_support import (
     LOOKUP_REGION,
@@ -380,7 +381,7 @@ def _kiosk_spec(**overrides: Any) -> DesktopReadbackSpec:
 
 @pytest.fixture()
 def kiosk(tmp_path: Path) -> KioskLookupTransport:
-    pytest.importorskip("rapidocr_onnxruntime")
+    require_ocr_engine()
     return KioskLookupTransport(tmp_path / "appointments.sqlite3")
 
 
@@ -989,7 +990,7 @@ def _window_verifier(open_backend: Any, kind: str) -> Any:
 
 
 def test_kiosk_through_a_citrix_window(tmp_path: Path) -> None:
-    pytest.importorskip("rapidocr_onnxruntime")
+    require_ocr_engine()
     from openadapt_flow.backends.citrix_workspace import CitrixWorkspaceBackend
     from openadapt_flow.backends.remote_display import WindowInfo
 
@@ -1031,7 +1032,7 @@ def test_kiosk_through_a_citrix_window(tmp_path: Path) -> None:
 
 
 def test_kiosk_through_a_macos_window(tmp_path: Path) -> None:
-    pytest.importorskip("rapidocr_onnxruntime")
+    require_ocr_engine()
     from openadapt_flow.backends.macos_backend import MacOSBackend
     from openadapt_flow.backends.remote_display import WindowInfo
 

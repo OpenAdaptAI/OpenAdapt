@@ -602,6 +602,7 @@
   "tests/test_qualify_verifier_session.py": 0.1,
   "tests/test_quickstart_lifecycle.py": 0.1,
   "tests/test_quiescent_read_setup.py": 30.5,
+  "tests/test_rapidocr_engine.py": 0.1,
   "tests/test_rdp_backend.py": 15.0,
   "tests/test_rdp_ladder_qualification.py": 2.4,
   "tests/test_rdp_multiapp_campaign_contract.py": 0.1,
