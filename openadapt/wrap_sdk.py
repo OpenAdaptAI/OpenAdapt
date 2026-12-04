@@ -2479,10 +2479,20 @@ def _auto_compile_bridge(
         raise TypeError("auto_compile must be a workflow id or a mapping of options")
     if "workflow_id" not in options:
         raise TypeError("auto_compile needs a workflow_id")
-    if signing_key is not None:
-        options.setdefault("signing_key", signing_key)
-    if work_lease is not None:
-        options.setdefault("lease", work_lease)
+    # An outer value fills a nested option that is missing or None; two
+    # different explicit values are a mistake, not a silent choice.
+    for name, outer in (("signing_key", signing_key), ("lease", work_lease)):
+        if outer is None:
+            continue
+        inner = options.get(name)
+        if inner is not None and inner is not outer:
+            raise TypeError(
+                f"auto_compile[{name!r}] and wrap({'work_lease' if name == 'lease' else name}=) "
+                "are both set; pass one"
+            )
+        options[name] = outer
+    # Built now, so a bad option or signing key fails before any form is touched.
+    AutoCompiler(object(), **options)
     if target is None:
         return lambda agent: AutoCompiler(agent, **options)
     return AutoCompiler(target, **options)

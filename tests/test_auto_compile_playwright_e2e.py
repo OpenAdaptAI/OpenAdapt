@@ -15,6 +15,7 @@ Skips only when Playwright or its Chromium build is not installed.
 from __future__ import annotations
 
 import html
+import re
 import threading
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -353,8 +354,12 @@ def test_renamed_field_is_repaired_from_a_masked_page(make_run, site):
     seen: list[tuple[str, str]] = []
 
     def repair(twin: str, failed: str) -> str | None:
+        # The id is a placeholder in the masked page; the name attribute
+        # "email" is a common form word and stays readable. The placeholder
+        # is turned back into the real id on this computer.
         seen.append((twin, failed))
-        return "#email_address" if 'id="email_address"' in twin else None
+        found = re.search(r'<input id="(SYM_[0-9A-F]{8})" name="email">', twin)
+        return f"#{found.group(1)}" if found else None
 
     run = make_run(on_drift_repair=repair)
     assert run(_params(1)).verified
@@ -369,4 +374,5 @@ def test_renamed_field_is_repaired_from_a_masked_page(make_run, site):
     assert failed == "#email"
     for value in _params(6).values():
         assert value not in twin
+    assert "email_address" not in twin and "Ada" not in twin
     assert "#email_address" in [s.target for s in run.compiler.load_program().steps]
