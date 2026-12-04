@@ -1,4 +1,4 @@
-import type { LeaseClaim, WorkLease } from './lease.js'
+import { holds, type LeaseClaim, type WorkLease } from './lease.js'
 
 /** What one read of the screen after the save showed. */
 export type ReadBack = 'PRESENT' | 'UNKNOWN'
@@ -173,7 +173,7 @@ async function settle(
     } catch (err) {
         return result({ outcome: 'WAIT', reason: `the claim's row could not be read (${errorName(err)}); nothing was sent` })
     }
-    if (row === null) return result({ outcome: 'WAIT', reason: 'the claim has no row; nothing was sent' })
+    if (!holds(row, claim)) return result({ outcome: 'WAIT', reason: 'the claim was lost before the save; nothing was sent' })
     if (row.uncertain) {
         return result({
             outcome: 'NEEDS_RECONCILE',

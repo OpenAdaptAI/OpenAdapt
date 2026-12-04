@@ -1251,7 +1251,14 @@ export class AutoCompiler {
                 } catch (err) {
                     const reason = `step ${index} (${step.op} ${step.target}) failed: ${errorText(err)}`
                     await lease.release(claim, { note: LEASE_NOTES.driftStopped })
-                    return this.result('STOPPED', 'warm', { itemKey, reason: `${reason}; nothing was saved`, code: 'step_failed', params, program })
+                    return this.result('STOPPED', 'warm', {
+                        itemKey,
+                        reason: `${reason}; nothing was saved`,
+                        code: 'step_failed',
+                        params,
+                        program,
+                        repaired,
+                    })
                 }
                 if (step.op === 'fill') {
                     // Every filled field, an emptied one included, is checked in the reopened record, keyed

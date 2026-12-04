@@ -945,7 +945,8 @@ test('third review #4/#5: two repairs to one selector stop before Save; a field 
     const run = await compiler.run(app.driver(), SASHA)
     assert.equal(run.outcome, 'STOPPED', run.reason)
     assert.equal(run.reasonCode, 'step_failed')
-    assert.deepEqual(run.repaired, [], 'the run stopped at the second repair')
+    // The first repair ran; the second, to the same selector, was refused and the run stopped.
+    assert.deepEqual(run.repaired, [{ stepIndex: 1, from: '#name', to: '#full-name' }])
     assert.equal(run.submits, 0)
     assert.equal(run.receipt.outcome, 'blocked')
     assert.equal(app.saveClicks, 1, 'only Run 1 clicked Save')
