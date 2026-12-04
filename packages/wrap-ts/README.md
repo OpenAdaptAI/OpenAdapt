@@ -393,7 +393,7 @@ Each call is JSON to `<baseUrl>/api/v1/leases/<verb>`:
 | `POST commit`, `POST uncertain` | `{app, item_key, holder, fence, note}` | same |
 | `POST reserve` | `{app, item_key, holder, fence, note}` | same; 409 with `reason: already_uncertain` or `expired` when refused |
 | `POST release` | `{..., note, even_if_uncertain}` | same |
-| `GET status?app=&item_key=` | | `{record}` |
+| `GET status?app=&item_key=` | | `{app, item_key, record}` |
 
 `POST reserve` marks a held claim uncertain at most once, in one
 transaction: it is how `settleOnce` reserves the one save. openadapt-cloud
