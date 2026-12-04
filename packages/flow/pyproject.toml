@@ -47,9 +47,9 @@ license = { text = "MIT" }
 # Requires-Python <3.13. Python 3.13 and 3.14 install rapidocr 3.8.4 instead,
 # which ships byte-identical PP-OCRv4 models (openadapt_flow/vision/
 # rapidocr_engine.py checks their SHA-256). Its code around the models differs,
-# so the dense-surface study was rerun with it and gave the same verdict on all
-# 480 trials (benchmark/dense_surface/RAPIDOCR3_PY313.md). Other OCR-based
-# measurements were made with rapidocr-onnxruntime only. The upper bound stays
+# so the OCR-based identity studies were rerun with each engine and gave the
+# same results (benchmark/dense_surface/RAPIDOCR3_PY313.md); rerun them again
+# before moving either engine to a new release. The upper bound stays
 # one minor past the newest Python onnxruntime publishes wheels for, so pip on
 # a newer Python resolves the launcher without the engine instead of failing.
 requires-python = ">=3.11,<3.15"
