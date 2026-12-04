@@ -69,8 +69,7 @@ import { settleOnce, type ReadBack, type SettleOptions, type SettleResult } from
  * `VERIFIED` needs the reopened record as fields keyed by the parameter each
  * value came from or by the selector the program fills: each value, an
  * emptied field included, must equal its own field. A field whose selector a
- * repair replaced is looked up by its parameter or the program's selector,
- * never by the new selector. Page text can't tie a value to its field or to the record (a "No
+ * repair replaced is looked up by its parameter only, never by a selector. Page text can't tie a value to its field or to the record (a "No
  * contact C-1042" page shows the id and the word "contact"), so a text
  * answer from `reopenText` never confirms a save.
  *
@@ -123,8 +122,8 @@ type MaybePromise<T> = T | Promise<T>
  * What `reopenText` returns: the saved record's fields, or null when the
  * record isn't there. Key each field by the parameter its value comes from
  * (`name`, `email`) or by the selector the program fills (`#name`). A
- * parameter key is looked up first. After a repair only these keys count,
- * never the new selector, so key by parameter if fields may be repaired. Each
+ * parameter key is looked up first. A repaired field is looked up by its
+ * parameter only, so key by parameter if fields may be repaired. Each
  * typed value is compared with its own field. Any other answer (page text,
  * say) is not evidence of the record and never confirms a save.
  */
@@ -472,15 +471,16 @@ interface ExpectedField {
 }
 
 /**
- * The names a reopened record may give a filled field. The parameter name
- * comes first: it names the field whatever selector reached it. A selector
- * a repair proposed is the repair's guess, so it is never one of the keys;
- * the program's own selector for that step is used instead.
+ * The names a reopened record may give a filled field: the parameter its
+ * value came from, then the program's selector. A repaired field has only
+ * its parameter. The selector a repair proposed is the repair's guess, so it
+ * never counts; and the old selector would stop matching once the repaired
+ * program is cached, so a repair is confirmed only under the one name every
+ * later replay checks too.
  */
-function fieldKeys(param: string | null, programTarget: string, usedTarget: string): string[] {
-    const keys = param ? [param] : []
-    keys.push(usedTarget === programTarget ? usedTarget : programTarget)
-    return keys
+function fieldKeys(param: string | null, programTarget: string, repaired: boolean): string[] {
+    if (repaired) return param ? [param] : []
+    return param ? [param, programTarget] : [programTarget]
 }
 
 /**
@@ -934,7 +934,7 @@ export class AutoCompiler {
             }
             const expected = Object.entries(staged).map(([target, value]): ExpectedField => {
                 const sources = normalizeText(value) ? Object.keys(params).filter((k) => String(params[k]) === value) : []
-                return { name: target, value, keys: fieldKeys(sources.length === 1 ? (sources[0] as string) : null, target, target) }
+                return { name: target, value, keys: fieldKeys(sources.length === 1 ? (sources[0] as string) : null, target, false) }
             })
             const card: StagedCard = {
                 workflowId: this.workflowId,
@@ -1339,7 +1339,7 @@ export class AutoCompiler {
                     expected.push({
                         name: step.target,
                         value: step.param ? String(params[step.param]) : (step.value ?? ''),
-                        keys: fieldKeys(step.param, step.target, target),
+                        keys: fieldKeys(step.param, step.target, target !== step.target),
                     })
                 }
             }
@@ -1410,8 +1410,9 @@ export class AutoCompiler {
         err: unknown,
     ): Promise<string | null> {
         const hook = this.options.onDriftRepair
-        // Only fills: a repaired click could land on the save control and save outside the lease.
-        if (!hook || !driver.html || step.op !== 'fill') return null
+        // Only fills: a repaired click could land on the save control and save outside the lease. Only
+        // fills with a parameter: the reopened record confirms a repaired field under its parameter.
+        if (!hook || !driver.html || step.op !== 'fill' || step.param === null) return null
         try {
             const html = await driver.html()
             if (typeof html !== 'string') return null

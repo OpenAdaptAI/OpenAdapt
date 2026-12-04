@@ -1194,10 +1194,21 @@ test('fourth review #1: a repaired field is checked under its parameter, never u
     app.selectors.email = '#email-address'
     const run = await compiler.run(app.driver(), SASHA)
     assert.equal(run.outcome, 'STOPPED', run.reason)
-    assert.match(run.reason, /reopened:#email is not in the record \(looked for email, #email\)/)
+    assert.match(run.reason, /reopened:#email is not in the record \(looked for email\)/)
     assert.notEqual(run.receipt.outcome, 'confirmed')
     assert.equal((await lease(dir).status('crm', 'c-1002'))?.uncertain, true, 'held for a person to check')
     assert.equal((await compiler.loadProgram())?.sha256, before?.sha256, 'the guess is not cached')
+
+    // Nor can a read keyed by the program's old selector: once the repair was cached, the next replay
+    // would look for the new selector and never match, so only the parameter confirms a repair.
+    const fixedKeys = app.driver()
+    fixedKeys.reopenText = (p) => {
+        const r = app.saves.filter((x) => x.id === String(p.contact_id)).pop()
+        return r ? { '#name': r.name ?? '', '#email': r.email ?? '', '#contact-id': r.id ?? '' } : null
+    }
+    const old = await compiler.run(fixedKeys, { name: 'Jordan Pike', email: 'jordan@example.com', contact_id: 'C-1003' })
+    assert.equal(old.outcome, 'STOPPED', old.reason)
+    assert.equal((await compiler.loadProgram())?.sha256, before?.sha256)
 
     // The same repair, checked against a record keyed by parameter (an API read in the caller's code).
     const dir2 = tempDir(t)

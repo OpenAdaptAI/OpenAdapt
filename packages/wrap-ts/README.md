@@ -59,17 +59,17 @@ const browser = await chromium.launch()
 const page = await browser.newPage()
 
 // Open the saved record in a new tab and return its fields keyed by the
-// selectors the agent filled, so each stored value is compared with what was
-// typed. Null when the record isn't there.
+// parameter each value came from, so each stored value is compared with what
+// was typed. Null when the record isn't there.
 async function reopenText(params) {
     const tab = await browser.newPage()
     try {
         const resp = await tab.goto(`https://crm.example.com/contacts/${params.contact_id}`)
         if (!resp || resp.status() === 404) return null
         return {
-            '#name': await tab.innerText('.contact-name'),
-            '#email': await tab.innerText('.contact-email'),
-            '#contact-id': await tab.innerText('.contact-id'),
+            name: await tab.innerText('.contact-name'),
+            email: await tab.innerText('.contact-email'),
+            contact_id: await tab.innerText('.contact-id'),
         }
     } finally {
         await tab.close()
@@ -195,7 +195,8 @@ claim, in one process or in several, never both send.
 read, best in a new tab) and returns its fields, or `null` when the record
 isn't there. Key each field by the parameter its value came from (`name`,
 `email`) or by the selector the program fills (`#name`); a parameter key is
-looked up first. `wrapPlaywrightPage(page, { reopenText })` passes it
+looked up first. Selector keys work only while no field is repaired: a
+repaired field is looked up by its parameter alone (see below). `wrapPlaywrightPage(page, { reopenText })` passes it
 through.
 
 Every filled field must be in the record and equal what was typed into it,
@@ -291,9 +292,12 @@ not in `reusableTargets` is refused, and the run stops before the save. Two
 steps that would write one selector stop the run before the save too, and so
 does a second failed fill once one field was repaired: two repaired fields
 could trade places. The repaired field is checked in the reopened record
-under its parameter or the program's selector, never under the new selector,
-so a repair that sent a value to the wrong field is refuted; key
-`reopenText` by parameter when fields may be repaired. The repaired selector is written to the
+under its parameter only, never under a selector: a read that follows the
+page's selectors agrees with any guess, and the old selector stops matching
+once the repaired program is cached. So a repair that sent a value to the
+wrong field is refuted, and a repair is confirmed only when `reopenText`
+keys fields by parameter. A field filled with no parameter (a cleared one)
+is never repaired. The repaired selector is written to the
 program only when the run ends `VERIFIED`; otherwise the program on disk is
 unchanged. Clicks are never repaired, since a new click target could be the
 save control. `result.repaired` lists what was replaced.
