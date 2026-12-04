@@ -5,11 +5,13 @@
 
 * **Run 1 (cold).** No program is cached for the workflow yet, so the agent
   does the task through a recording driver. Filling fields is never gated.
-  The one save (``driver.submit(target)``, or a step action of type
-  ``submit``) is held: ``on_before_commit(card)`` sees the staged values and
-  may refuse, and then nothing is sent. After the save the screen is read
-  back. When every typed value shows on it and no new error text appeared,
-  the run is ``VERIFIED`` and the trace is compiled into a program: the steps
+  The one save is held: ``on_before_commit(card)`` sees the staged values
+  and may refuse, and then nothing is sent. The save is
+  ``driver.submit(target)``, a step action of type ``submit``, or a
+  ``driver.click(target)`` on a save control (see "Which clicks are saves"
+  below). After the save the screen is read back and the record is reopened.
+  When every typed value shows on both and no new error text appeared, the
+  run is ``VERIFIED`` and the trace is compiled into a program: the steps
   with each typed value replaced by the parameter it came from, the post-save
   check to repeat, and the parameters that name the record. The program is a
   JSON file under ``cache_dir`` that carries its own SHA-256.
@@ -43,11 +45,35 @@ signed with this computer's ``openadapt trust init`` key by default or with
 ``signing_key=``. ``verify_wrap_receipt(result.receipt, trusted_keys=[...])``
 checks it offline.
 
-What the post-save check reads is the visible screen text (``same_screen``).
-When the driver also has ``reopen_text(params)``, the check runs on the
-reopened record too and the receipt says ``reopened``. Values are matched as
-whole words on case- and space-folded text; an empty value is never taken as
-shown. Nothing here names an application.
+**The post-save check reopens the record.** A success banner can repeat the
+typed values while the store dropped one of them, so the screen after the
+save is not enough for ``VERIFIED``. The driver must have
+``reopen_text(params)`` (``PlaywrightDriver(page, reopen_url=...)`` opens the
+record in a new tab), and the check runs on the post-save screen and on the
+reopened record. A value missing from the reopened record stops the run and
+leaves the lease held as uncertain. A driver that can't reopen stops before
+anything is typed, unless the caller passes ``require_reopen=False``; then
+the check reads only the screen and the receipt says ``same_screen``. Values
+are matched as whole words on case- and space-folded text; an empty value is
+never taken as shown. Nothing here names an application.
+
+**Which clicks are saves.** The agent gets a recording driver with only
+``goto``, ``fill``, ``click``, ``submit`` and ``screen_text``; the raw page
+is not reachable through it. A ``click`` goes through the held save when its
+target is in ``commit_targets`` or the driver reports a submit control
+(``PlaywrightDriver`` asks the page whether the element submits its form).
+Before anything is typed, other clicks run and are recorded. After a value
+is typed, a click that is neither a save nor in ``safe_clicks`` is refused
+and the run stops with nothing sent, because it might save the form outside
+the held save. A compiled program never clicks its save control as a step.
+
+**Repairing a renamed field.** When a replayed step's selector no longer
+matches, ``on_drift_repair(masked_dom, failed_selector)`` may propose a new
+one. It sees the page with every parameter value and typed value replaced by
+``{{FIELD_n}}`` (``mask_dom_for_repair``), so no typed value leaves the
+computer through it. The proposed selector is used for that one run; the
+program file is updated only when the run ends ``VERIFIED``. The save
+control is not repaired: a missing save control stops the run as before.
 
 ``cloud_prepare_gate(base_url, api_key)`` builds an ``on_before_commit`` that
 sends a zero-PHI copy of the staged card to a sign-off queue and waits for a
@@ -59,8 +85,10 @@ admission, canary runs and an MCP tool, is ``openadapt flow wrap``.
 
 from __future__ import annotations
 
+import dataclasses
 import enum
 import hashlib
+import html
 import json
 import os
 import re
@@ -100,6 +128,7 @@ __all__ = [
     "StagedCard",
     "auto_compile",
     "cloud_prepare_gate",
+    "mask_dom_for_repair",
     "zero_phi_prepare_card",
 ]
 
@@ -141,7 +170,13 @@ class AutoRunOutcome(str, enum.Enum):
 
 
 class Driver(Protocol):
-    """What the compiler needs from a page. ``goto`` and ``reopen_text`` are optional."""
+    """What the compiler needs from a page.
+
+    Optional: ``goto(url)``; ``reopen_text(params)``, the reopened record's
+    text (required for ``VERIFIED`` unless ``require_reopen=False``);
+    ``is_submit_control(target)``; and ``dom()``, the page HTML that drift
+    repair masks.
+    """
 
     def fill(self, target: str, value: str) -> Any: ...
 
@@ -150,16 +185,75 @@ class Driver(Protocol):
     def screen_text(self) -> str: ...
 
 
+_SUBMIT_CONTROL_JS = """el => {
+  const tag = el.tagName.toLowerCase();
+  const type = (el.getAttribute('type') || '').toLowerCase();
+  if (tag === 'input') return type === 'submit' || type === 'image';
+  if (tag === 'button') return (type === '' || type === 'submit') && !!el.form;
+  return false;
+}"""
+
+
 class PlaywrightDriver:
     """A ``Driver`` over a Playwright ``Page`` (sync API).
 
     ``timeout_ms`` is short on purpose: a selector that no longer matches
     should stop the run quickly, not wait half a minute.
+
+    ``reopen_url`` lets the post-save check reopen the saved record: a format
+    string filled with the run's parameters (URL-quoted), such as
+    ``"https://app.example/members/{member_id}"``, or a callable
+    ``reopen_url(params) -> url``. The record is opened in a new tab of the
+    same browser session, read, and the tab closed. ``reopen_fn(params) ->
+    text`` replaces that with your own read. A subclass may also override
+    ``reopen_text``. With none of these the driver can't reopen.
     """
 
-    def __init__(self, page: Any, *, timeout_ms: float = 5000) -> None:
+    def __init__(
+        self,
+        page: Any,
+        *,
+        timeout_ms: float = 5000,
+        reopen_url: str | Callable[[Mapping[str, Any]], str] | None = None,
+        reopen_fn: Callable[[Mapping[str, Any]], str] | None = None,
+    ) -> None:
         self.page = page
         self.timeout_ms = timeout_ms
+        self.reopen_url = reopen_url
+        self.reopen_fn = reopen_fn
+
+    @property
+    def can_reopen(self) -> bool:
+        return (
+            self.reopen_url is not None
+            or self.reopen_fn is not None
+            or type(self).reopen_text is not PlaywrightDriver.reopen_text
+        )
+
+    def reopen_text(self, params: Mapping[str, Any]) -> str:
+        if self.reopen_fn is not None:
+            return str(self.reopen_fn(dict(params)))
+        if self.reopen_url is None:
+            raise RuntimeError("this driver has no reopen_url or reopen_fn")
+        if callable(self.reopen_url):
+            url = str(self.reopen_url(dict(params)))
+        else:
+            quoted = {k: urllib.parse.quote(str(v), safe="") for k, v in params.items()}
+            url = self.reopen_url.format(**quoted)
+        tab = self.page.context.new_page()
+        try:
+            tab.goto(url, timeout=self.timeout_ms)
+            return str(tab.inner_text("body", timeout=self.timeout_ms))
+        finally:
+            tab.close()
+
+    def is_submit_control(self, target: str) -> bool:
+        """True when ``target`` is a button or input that submits its form."""
+        locator = self.page.locator(target).first
+        return bool(locator.evaluate(_SUBMIT_CONTROL_JS, timeout=self.timeout_ms))
+
+    def dom(self) -> str:
+        return str(self.page.content())
 
     def goto(self, url: str) -> Any:
         return self.page.goto(url)
@@ -297,6 +391,7 @@ class AutoRunResult:
     program_path: Path | None = None
     program_sha256: str | None = None
     settle: SettleResult | None = None
+    repaired: tuple[tuple[str, str], ...] = ()
 
     @property
     def verified(self) -> bool:
@@ -345,6 +440,68 @@ def _key_fields(
         if k.casefold() in _ID_NAMES or k.casefold().endswith(_ID_SUFFIXES)
     )
     return idish or tuple(sorted(params))
+
+
+def _reopener(driver: Any, params: Mapping[str, Any]) -> Callable[[], Any] | None:
+    """A no-argument read of the reopened record, or None when the driver
+    can't reopen (no ``reopen_text``, or ``can_reopen`` is False)."""
+    reopen = getattr(driver, "reopen_text", None)
+    if not callable(reopen) or getattr(driver, "can_reopen", True) is False:
+        return None
+    frozen = dict(params)
+    return lambda: reopen(dict(frozen))
+
+
+_TOKEN = re.compile(r"\{\{FIELD_\d+\}\}")
+
+
+def mask_dom_for_repair(html_text: str, raw_values: Any) -> tuple[str, dict[str, str]]:
+    """``html_text`` with every value in ``raw_values`` replaced by a token.
+
+    Returns ``(masked, tokens)``. ``tokens`` maps each ``{{FIELD_n}}`` back to
+    its value and stays on this computer. Matching ignores case and treats
+    any run of spaces in a value as any run of spaces in the page. The
+    HTML-escaped and URL-quoted forms of each value are replaced too. Longer
+    values go first, so a value inside another is not left half-masked.
+
+    After masking, the text is unescaped and unquoted and searched again; if
+    any value can still be read from it, ``ValueError`` is raised and nothing
+    should be sent.
+    """
+    values = sorted(
+        {str(v) for v in raw_values if v is not None and str(v).strip()},
+        key=lambda v: (-len(v), v),
+    )
+    # Mask with marks that hold no letters or digits, so a short value such
+    # as "0" can't match inside an earlier token. Swap in the tokens last.
+    marks: dict[str, str] = {}
+    tokens: dict[str, str] = {}
+    out = html_text
+    for index, value in enumerate(values):
+        mark = "\ue000" + chr(0xE100 + index) + "\ue001"
+        token = "{{FIELD_%d}}" % index
+        marks[mark] = token
+        tokens[token] = value
+        forms = {
+            value,
+            html.escape(value, quote=False),
+            html.escape(value),
+            urllib.parse.quote(value),
+            urllib.parse.quote(value, safe=""),
+            urllib.parse.quote_plus(value),
+        }
+        for form in sorted(forms, key=lambda f: (-len(f), f)):
+            pattern = r"\s+".join(re.escape(part) for part in form.split())
+            out = re.sub(pattern, lambda _m, mark=mark: mark, out, flags=re.IGNORECASE)
+    readable = _fold(html.unescape(urllib.parse.unquote_plus(out)))
+    for mark in marks:
+        readable = readable.replace(_fold(mark), " ")
+    for value in values:
+        if _fold(value) in readable:
+            raise ValueError("a typed value can still be read after masking")
+    for mark, token in marks.items():
+        out = out.replace(mark, token)
+    return out, tokens
 
 
 def _action_field(action: Any, *names: str) -> Any:
@@ -448,20 +605,58 @@ class _ScreenCheck:
 
 
 class _Recorder:
-    """The driver an agent gets in Run 1: records every step, gates the save."""
+    """The driver an agent gets in Run 1: records every step, holds the save.
 
-    def __init__(self, driver: Any, on_submit: Callable[[str], None]) -> None:
+    It has no ``__getattr__``: the agent can't reach the raw page or driver
+    through it, so it can't save around the held save.
+    """
+
+    def __init__(
+        self,
+        driver: Any,
+        on_submit: Callable[[str], None],
+        *,
+        commit_targets: tuple[str, ...] = (),
+        safe_clicks: tuple[str, ...] = (),
+    ) -> None:
         self._driver = driver
         self._on_submit = on_submit
+        self._commit_targets = frozenset(commit_targets)
+        self._safe_clicks = frozenset(safe_clicks)
+        self._typed = False
         self.steps: list[ProgramStep] = []
         self.rejected = False
+        self.refusal: str | None = None
 
     def __getattr__(self, name: str) -> Any:
-        return getattr(self._driver, name)
+        raise AttributeError(
+            f"the recording driver has no {name!r}: an agent gets only goto, "
+            "fill, click, submit and screen_text, so every save goes through "
+            "the held save"
+        )
 
     def _closed(self) -> None:
         if self.rejected:
             raise CommitRejected("the save was refused; the run is over")
+
+    def _refuse(self, why: str) -> None:
+        self.rejected = True
+        self.refusal = why
+        raise CommitRejected(why)
+
+    def _is_save(self, target: str) -> bool:
+        if target in self._commit_targets:
+            return True
+        if target in self._safe_clicks:
+            return False
+        from openadapt_flow.verdict import Observed, observe
+
+        probe = getattr(self._driver, "is_submit_control", None)
+        if not callable(probe):
+            return False
+        # A probe that fails proves nothing; after typing the click is refused.
+        answer = observe(lambda: probe(target))
+        return isinstance(answer, Observed) and answer.value is True
 
     def goto(self, url: str) -> Any:
         self._closed()
@@ -472,13 +667,23 @@ class _Recorder:
     def fill(self, target: str, value: str) -> Any:
         self._closed()
         out = self._driver.fill(target, value)
+        self._typed = True
         self.steps.append(ProgramStep("fill", str(target), value=str(value)))
         return out
 
     def click(self, target: str) -> Any:
         self._closed()
+        target = str(target)
+        if self._is_save(target):
+            return self.submit(target)
+        if self._typed and target not in self._safe_clicks:
+            self._refuse(
+                f"click {target} after typing might save outside the held save; "
+                "name the save control in commit_targets=, list clicks that "
+                "never save in safe_clicks=, or call driver.submit()"
+            )
         out = self._driver.click(target)
-        self.steps.append(ProgramStep("click", str(target)))
+        self.steps.append(ProgramStep("click", target))
         return out
 
     def submit(self, target: str) -> None:
@@ -504,6 +709,11 @@ class AutoCompiler:
     ``{"type": "fill", "target": "#name", "value": "Ada"}``; types are
     ``goto``, ``fill``, ``click``, ``submit`` and ``done``. Each ``act`` call is
     one agent call; a plain callable counts as one.
+
+    ``require_reopen`` (default True) means ``VERIFIED`` needs the reopened
+    record; ``commit_targets`` and ``safe_clicks`` say which clicks are saves
+    and which never save; ``on_drift_repair`` may propose a selector for a
+    renamed field. The module docstring explains each.
     """
 
     agent: Any
@@ -520,11 +730,23 @@ class AutoCompiler:
     lease_wait_s: float = 30.0
     lease_poll_s: float = 0.25
     settle_options: Mapping[str, Any] = field(default_factory=dict)
+    require_reopen: bool = True
+    commit_targets: tuple[str, ...] = ()
+    safe_clicks: tuple[str, ...] = ()
+    on_drift_repair: Callable[[str, str], str | None] | None = None
 
     def __post_init__(self) -> None:
         if not self.workflow_id.strip():
             raise ValueError("workflow_id must not be empty")
         self.cache_dir = Path(self.cache_dir).expanduser()
+        for name in ("commit_targets", "safe_clicks"):
+            value = getattr(self, name)
+            if isinstance(value, str):
+                raise TypeError(f"{name} must be a tuple of selectors, not a string")
+            setattr(self, name, tuple(str(t) for t in value))
+        both = set(self.commit_targets) & set(self.safe_clicks)
+        if both:
+            raise ValueError(f"in both commit_targets and safe_clicks: {sorted(both)}")
 
     # -- storage ------------------------------------------------------------
     @property
@@ -539,8 +761,19 @@ class AutoCompiler:
             return None
         return CompiledProgram.from_json(json.loads(path.read_text("utf-8")))
 
-    def _save_program(self, program: CompiledProgram) -> Path:
+    def _save_program(
+        self, program: CompiledProgram, *, replacing: CompiledProgram | None = None
+    ) -> Path | None:
+        """Write ``program`` atomically. With ``replacing``, write only if the
+        file still holds that program (another worker may have changed it)."""
         path = self.program_path
+        if replacing is not None:
+            try:
+                current = self.load_program()
+            except (OSError, ValueError, KeyError, TypeError):
+                return None
+            if current is None or current.sha256 != replacing.sha256:
+                return None
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -619,6 +852,27 @@ class AutoCompiler:
             claim = lease.claim(self.app, item_key)
         return claim
 
+    def _cannot_reopen(
+        self,
+        mode: str,
+        item_key: str,
+        params: Mapping[str, Any],
+        program: CompiledProgram | None = None,
+    ) -> AutoRunResult:
+        return self._result(
+            AutoRunOutcome.STOPPED,
+            mode,
+            item_key=item_key,
+            reason=(
+                "this driver can't reopen the saved record, and a success screen "
+                "alone can't show a value the store dropped; give the driver "
+                "reopen_text (PlaywrightDriver(page, reopen_url=...)) or pass "
+                "require_reopen=False; nothing was done"
+            ),
+            params=params,
+            program=program,
+        )
+
     def _no_lease(
         self, exc: Exception, mode: str, item_key: str, params: Mapping[str, Any]
     ) -> AutoRunResult:
@@ -665,6 +919,9 @@ class AutoCompiler:
                 params=params,
             )
         item_key = canonical_item_key(*(params[k] for k in key_fields))
+        reopen = _reopener(driver, params)
+        if self.require_reopen and reopen is None:
+            return self._cannot_reopen("cold", item_key, params)
         lease = self._lease()
         try:
             claim = self._claim(lease, item_key)
@@ -701,13 +958,12 @@ class AutoCompiler:
                 raise CommitRejected("the screen could not be read before the save")
             already = _markers_in(before.value, self.error_markers)
             markers = tuple(m for m in self.error_markers if m not in already)
-            reopen = getattr(driver, "reopen_text", None)
             check = _ScreenCheck(
                 app=self.app,
                 run_id=run_id,
                 expected={k: v for k, v in fields.items() if _fold(v)},
                 markers=markers,
-                reopen=(lambda: reopen(dict(params))) if callable(reopen) else None,
+                reopen=reopen,
             )
             state["check"] = check
             state["commit_target"] = target
@@ -719,14 +975,21 @@ class AutoCompiler:
                 claim=claim,
             )
 
-        recorder = _Recorder(driver, on_submit)
+        recorder = _Recorder(
+            driver,
+            on_submit,
+            commit_targets=self.commit_targets,
+            safe_clicks=self.safe_clicks,
+        )
         calls = {"n": 0}
         with lease.keep_alive(claim):
             outcome = observe(lambda: self._drive_agent(recorder, params, calls))
         settled: SettleResult | None = state.get("settle")
         if settled is None:
             lease.release(claim, note="run 1 ended before a save")
-            if recorder.rejected:
+            if recorder.refusal:
+                reason = f"{recorder.refusal}; nothing was sent"
+            elif recorder.rejected:
                 reason = "the save was refused before it was sent"
             elif isinstance(outcome, Errored):
                 reason = (
@@ -831,6 +1094,13 @@ class AutoCompiler:
         key_fields: tuple[str, ...],
         check: _ScreenCheck,
     ) -> tuple[CompiledProgram | None, str]:
+        saves = {commit_target, *self.commit_targets}
+        for step in steps:
+            if step.op == "click" and step.target in saves:
+                return None, (
+                    f"the trace clicks the save control {step.target} as a step; "
+                    "replaying it would save twice"
+                )
         out: list[ProgramStep] = []
         for step in steps:
             if step.op != "fill":
@@ -870,7 +1140,7 @@ class AutoCompiler:
     def _warm(
         self, driver: Any, params: dict[str, Any], program: CompiledProgram
     ) -> AutoRunResult:
-        from openadapt_flow.verdict import Errored, observe
+        from openadapt_flow.verdict import Errored
 
         if set(params) != set(program.params):
             return self._result(
@@ -885,17 +1155,20 @@ class AutoCompiler:
                 program=program,
             )
         item_key = program.item_key(params)
-        if program.check_reopened and not callable(
-            getattr(driver, "reopen_text", None)
+        if any(
+            s.op == "click" and s.target == program.commit_target for s in program.steps
         ):
             return self._result(
                 AutoRunOutcome.STOPPED,
                 "warm",
                 item_key=item_key,
-                reason="the program checks the reopened record, and this driver can't reopen",
+                reason="the program clicks its save control as a step; nothing was done",
                 params=params,
                 program=program,
             )
+        reopen = _reopener(driver, params)
+        if (self.require_reopen or program.check_reopened) and reopen is None:
+            return self._cannot_reopen("warm", item_key, params, program)
         lease = self._lease()
         try:
             claim = self._claim(lease, item_key)
@@ -904,28 +1177,37 @@ class AutoCompiler:
         if not claim.granted:
             return self._not_granted(claim, "warm", item_key, params)
 
-        expected: dict[str, str] = {}
-        for index, step in enumerate(program.steps):
-            if step.op == "goto":
-                goto = getattr(driver, "goto", None)
-                if not callable(goto):
-                    lease.release(claim, note="driver has no goto")
-                    return self._result(
-                        AutoRunOutcome.STOPPED,
-                        "warm",
-                        item_key=item_key,
-                        reason=f"step {index}: this driver can't open {step.target}",
-                        params=params,
-                        program=program,
+        steps = list(program.steps)
+        repaired: list[tuple[str, str]] = []
+        for index, step in enumerate(steps):
+            if step.op == "goto" and not callable(getattr(driver, "goto", None)):
+                lease.release(claim, note="driver has no goto")
+                return self._result(
+                    AutoRunOutcome.STOPPED,
+                    "warm",
+                    item_key=item_key,
+                    reason=f"step {index}: this driver can't open {step.target}",
+                    params=params,
+                    program=program,
+                )
+            done = self._replay_step(driver, step, params)
+            note = ""
+            if isinstance(done, Errored) and not repaired and step.op != "goto":
+                proposed, note = self._repair(driver, step.target, params, program)
+                taken = {s.target for i, s in enumerate(steps) if i != index}
+                if proposed is not None and proposed in taken:
+                    note = (
+                        f"; drift repair proposed {proposed}, which another step uses"
                     )
-                done = observe(lambda t=step.target: goto(t))
-            elif step.op == "fill":
-                value = str(params[step.param]) if step.param else (step.value or "")
-                if step.check:
-                    expected[step.target] = value
-                done = observe(lambda t=step.target, v=value: driver.fill(t, v))
-            else:
-                done = observe(lambda t=step.target: driver.click(t))
+                    proposed = None
+                if proposed is not None:
+                    fixed = dataclasses.replace(step, target=proposed)
+                    done = self._replay_step(driver, fixed, params)
+                    if isinstance(done, Errored):
+                        note = f"; repair {proposed} failed too"
+                    else:
+                        repaired.append((step.target, proposed))
+                        steps[index] = fixed
             if isinstance(done, Errored):
                 lease.release(claim, note=f"step {index} failed before the save")
                 return self._result(
@@ -934,19 +1216,23 @@ class AutoCompiler:
                     item_key=item_key,
                     reason=(
                         f"step {index} ({step.op} {step.target}) failed: "
-                        f"{done.exc_type}: {done.reason}; nothing was saved"
+                        f"{done.exc_type}: {done.reason}{note}; nothing was saved"
                     ),
                     params=params,
                     program=program,
                 )
 
-        reopen = getattr(driver, "reopen_text", None)
+        expected = {
+            s.target: str(params[s.param]) if s.param else (s.value or "")
+            for s in steps
+            if s.op == "fill" and s.check
+        }
         check = _ScreenCheck(
             app=self.app,
             run_id=uuid.uuid4().hex,
             expected=expected,
             markers=program.error_markers,
-            reopen=(lambda: reopen(dict(params))) if program.check_reopened else None,
+            reopen=reopen,
         )
         settled = self._settler(check, driver).run(
             lambda: driver.click(program.commit_target),
@@ -956,21 +1242,87 @@ class AutoCompiler:
             claim=claim,
         )
         if not self._confirmed(settled, check):
+            # A repaired selector that didn't verify is never kept.
             return self._unconfirmed(
                 settled, check, "warm", item_key, params, program=program
+            )
+        used = program
+        path: Path | None = self.program_path
+        reason = f"replayed with no agent; {check.reason}"
+        if repaired:
+            used = dataclasses.replace(
+                program, steps=tuple(steps), check_reopened=reopen is not None
+            )
+            path = self._save_program(used, replacing=program)
+            changes = ", ".join(f"{old} -> {new}" for old, new in repaired)
+            reason += f"; repaired {changes}; " + (
+                "program updated"
+                if path is not None
+                else "program not updated: the file changed during the run"
             )
         return self._result(
             AutoRunOutcome.VERIFIED,
             "warm",
             item_key=item_key,
-            reason=f"replayed with no agent; {check.reason}",
+            reason=reason,
             params=params,
             submits=settled.submits,
             checked_how=check.checked_how,
             settle=settled,
-            program=program,
-            program_path=self.program_path,
+            program=used,
+            program_path=path,
+            repaired=tuple(repaired),
         )
+
+    @staticmethod
+    def _replay_step(driver: Any, step: ProgramStep, params: Mapping[str, Any]) -> Any:
+        from openadapt_flow.verdict import observe
+
+        if step.op == "goto":
+            return observe(lambda: driver.goto(step.target))
+        if step.op == "fill":
+            value = str(params[step.param]) if step.param else (step.value or "")
+            return observe(lambda: driver.fill(step.target, value))
+        return observe(lambda: driver.click(step.target))
+
+    def _repair(
+        self,
+        driver: Any,
+        failed: str,
+        params: Mapping[str, Any],
+        program: CompiledProgram,
+    ) -> tuple[str | None, str]:
+        """Ask ``on_drift_repair`` for a new selector, showing it only the
+        masked page. Returns ``(selector or None, note for the reason)``."""
+        from openadapt_flow.verdict import Observed, observe
+
+        hook = self.on_drift_repair
+        if hook is None:
+            return None, ""
+        dom = getattr(driver, "dom", None)
+        if not callable(dom):
+            return None, "; no drift repair: the driver can't read the page"
+        page = observe(dom)
+        if not isinstance(page, Observed) or not isinstance(page.value, str):
+            return None, "; no drift repair: the page could not be read"
+        raw = [*params.values(), *(s.value for s in program.steps if s.value)]
+        try:
+            twin, _tokens = mask_dom_for_repair(page.value, raw)
+            masked_failed, _ = mask_dom_for_repair(failed, raw)
+        except ValueError as exc:
+            return None, f"; no drift repair: {exc}"
+        answer = observe(lambda: hook(twin, masked_failed))
+        if not isinstance(answer, Observed) or not isinstance(answer.value, str):
+            return None, "; drift repair proposed no selector"
+        proposed = answer.value.strip()
+        if not proposed or proposed == failed:
+            return None, "; drift repair proposed no new selector"
+        if _TOKEN.search(proposed):
+            return (
+                None,
+                f"; drift repair proposed {proposed}, which names a typed value",
+            )
+        return proposed, ""
 
     # -- outcomes -----------------------------------------------------------
     @staticmethod
@@ -1025,6 +1377,7 @@ class AutoCompiler:
         compiled: bool = False,
         program: CompiledProgram | None = None,
         program_path: Path | None = None,
+        repaired: tuple[tuple[str, str], ...] = (),
     ) -> AutoRunResult:
         from openadapt.wrap_sdk import (
             WrapOutcome,
@@ -1086,6 +1439,7 @@ class AutoCompiler:
             program_path=program_path,
             program_sha256=program_sha,
             settle=settle,
+            repaired=repaired,
         )
 
 
@@ -1093,7 +1447,10 @@ def auto_compile(agent: Any, *, workflow_id: str, **options: Any) -> AutoCompile
     """``auto_compile(agent, workflow_id="new-contact").run(driver, params)``.
 
     See ``AutoCompiler`` for the options (``app``, ``cache_dir``, ``key``,
-    ``on_before_commit``, ``signing_key``, ``lease``, ``settle_options``).
+    ``on_before_commit``, ``signing_key``, ``lease``, ``settle_options``,
+    ``require_reopen``, ``commit_targets``, ``safe_clicks``,
+    ``on_drift_repair``). ``openadapt.wrap(agent, auto_compile={...})`` builds
+    the same thing.
     """
     return AutoCompiler(agent, workflow_id, **options)
 

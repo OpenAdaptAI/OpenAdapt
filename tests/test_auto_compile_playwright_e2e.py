@@ -1,11 +1,13 @@
 """``auto_compile`` on a real headless Chromium against a real HTML form.
 
 A stdlib ``http.server`` serves a member form. Saving is a real ``POST``
-followed by a redirect to a confirmation page that shows the saved values.
-``/record/<member_id>`` shows a saved record again, and the test opens it in
-a separate browser context, the way a person would reopen the record.
-``/drift?mode=drop_field`` makes the form leave out the email field and
-``/drift?mode=rename_button`` gives the save button another id.
+followed by a redirect to a confirmation page that, like many apps, repeats
+what was typed. ``/record/<member_id>`` shows what the store kept, and
+``PlaywrightDriver(reopen_url=...)`` opens it in a new tab, the way a person
+reopens the record. Drift modes: ``drop_field`` leaves out the email field,
+``rename_button`` gives the save button another id, ``rename_field`` gives
+the email input another id, and ``partial`` stores the record without the
+email while the confirmation page still shows it.
 
 Skips only when Playwright or its Chromium build is not installed.
 """
@@ -36,6 +38,7 @@ class MemberSite:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.records: list[dict[str, str]] = []
+        self.typed: dict[str, dict[str, str]] = {}
         self.posts = 0
         self.drift = ""
 
@@ -48,10 +51,11 @@ class MemberSite:
 
 
 def _form(drift: str) -> str:
+    email_id = "email_address" if drift == "rename_field" else "email"
     email = (
         ""
         if drift == "drop_field"
-        else '<label>Email (required) <input id="email" name="email"></label>'
+        else f'<label>Email (required) <input id="{email_id}" name="email"></label>'
     )
     button = "submit-member" if drift == "rename_button" else "save"
     return f"""<!doctype html><title>New member</title>
@@ -97,7 +101,8 @@ def _handler(site: MemberSite) -> type[BaseHTTPRequestHandler]:
                 if rec is None:
                     self._page(404, "<h1>No member with that ID</h1>")
                 elif url.path.startswith("/saved/"):
-                    self._page(200, _record_page("Member saved", rec))
+                    shown = site.typed.get(member_id, rec)
+                    self._page(200, _record_page("Member saved", shown))
                 else:
                     self._page(200, _record_page("Member record", rec))
             else:
@@ -112,6 +117,9 @@ def _handler(site: MemberSite) -> type[BaseHTTPRequestHandler]:
             rec = {k: v[0] for k, v in form.items()}
             with site.lock:
                 site.posts += 1
+                site.typed[rec.get("member_id", "")] = dict(rec)
+                if site.drift == "partial":
+                    rec.pop("email", None)
                 site.records.append(rec)
             self.send_response(303)
             self.send_header("Location", f"/saved/{quote(rec.get('member_id', ''))}")
@@ -150,24 +158,6 @@ def browser() -> Iterator[Any]:
         pw.stop()
 
 
-class MemberDriver(PlaywrightDriver):
-    """A tab on the form; ``reopen_text`` opens the record in a new session."""
-
-    def __init__(self, page: Any, base: str, browser: Any) -> None:
-        super().__init__(page, timeout_ms=1500)
-        self.base = base
-        self.browser = browser
-
-    def reopen_text(self, params: dict[str, Any]) -> str:
-        context = self.browser.new_context()
-        try:
-            page = context.new_page()
-            page.goto(f"{self.base}/record/{quote(str(params['member_id']))}")
-            return str(page.inner_text("body"))
-        finally:
-            context.close()
-
-
 def _params(n: int) -> dict[str, str]:
     return {
         "name": f"Ada Lovelace {n}",
@@ -176,11 +166,10 @@ def _params(n: int) -> dict[str, str]:
     }
 
 
-@pytest.fixture
-def run(browser, site, tmp_path, monkeypatch):
-    """``run(params)`` drives one fresh tab through the same compiler."""
-    monkeypatch.delenv("OPENADAPT_LEASE_URL", raising=False)
-    base, _state = site
+def _make_run(browser, base, cache_dir, *, save="submit", **options):
+    """``run(params)`` drives one fresh tab through one compiler. ``save`` is
+    how the agent saves: ``submit``, ``click`` (clicks the button itself) or
+    ``raw_page`` (reaches for the Playwright page)."""
     agent_calls: list[dict[str, Any]] = []
 
     def agent(driver: Any, params: dict[str, Any]) -> None:
@@ -190,24 +179,34 @@ def run(browser, site, tmp_path, monkeypatch):
         driver.fill("#name", params["name"])
         driver.fill("#email", params["email"])
         driver.fill("#member_id", params["member_id"])
-        driver.submit("#save")
+        if save == "click":
+            driver.click("#save")
+        elif save == "raw_page":
+            driver.page.click("#save")
+        else:
+            driver.submit("#save")
 
     key = Ed25519PrivateKey.generate()
     compiler = auto_compile(
         agent,
         workflow_id="new-member",
         app="member-site",
-        cache_dir=tmp_path,
+        cache_dir=cache_dir,
         signing_key=key,
         settle_options=SETTLE,
         lease_wait_s=1.0,
         lease_poll_s=0.05,
+        **options,
     )
 
     def _run(params: dict[str, str]) -> Any:
         context = browser.new_context()
         try:
-            driver = MemberDriver(context.new_page(), base, browser)
+            driver = PlaywrightDriver(
+                context.new_page(),
+                timeout_ms=1500,
+                reopen_url=f"{base}/record/{{member_id}}",
+            )
             return compiler.run(driver, params)
         finally:
             context.close()
@@ -216,6 +215,19 @@ def run(browser, site, tmp_path, monkeypatch):
     _run.key = key
     _run.agent_calls = agent_calls
     return _run
+
+
+@pytest.fixture
+def make_run(browser, site, tmp_path, monkeypatch):
+    monkeypatch.delenv("OPENADAPT_LEASE_URL", raising=False)
+    base, _state = site
+    count = iter(range(100))
+    return lambda **kw: _make_run(browser, base, tmp_path / str(next(count)), **kw)
+
+
+@pytest.fixture
+def run(make_run):
+    return make_run()
 
 
 def test_run1_compiles_run2_replays_duplicate_skips_drift_stops(run, site):
@@ -277,3 +289,84 @@ def test_renamed_save_button_stops_and_holds_the_record(run, site):
     state.drift = ""
     retry = run(_params(4))
     assert retry.outcome is AutoRunOutcome.STOPPED and state.posts == 1
+
+
+def test_partial_save_behind_a_full_banner_stops(run, site):
+    """The confirmation page shows every typed value; the stored record has
+    no email. Reopening it in a new tab catches that."""
+    _base, state = site
+    assert run(_params(1)).verified
+
+    state.drift = "partial"
+    result = run(_params(5))
+    assert result.outcome is AutoRunOutcome.STOPPED and not result.verified
+    assert result.submits == 1
+    assert "reopened:#email" in result.reason
+    assert "post_save_screen:#email" not in result.reason  # the banner held
+    assert state.typed["M-0005"]["email"] == "ada5@example.org"
+    assert "email" not in state.find("M-0005")
+    assert result.receipt.outcome == "refuted"
+    state.drift = ""
+    retry = run(_params(5))
+    assert retry.outcome is AutoRunOutcome.STOPPED and state.posts == 2
+
+
+def test_partial_save_on_run1_compiles_nothing(run, site):
+    _base, state = site
+    state.drift = "partial"
+    result = run(_params(1))
+    assert result.outcome is AutoRunOutcome.STOPPED
+    assert result.submits == 1 and not result.compiled
+    assert run.compiler.load_program() is None
+
+
+def test_clicking_the_real_submit_button_is_held(make_run, site):
+    """No commit_targets: the page says #save submits its form, so the
+    agent's own click goes through the held save."""
+    _base, state = site
+    cards: list[Any] = []
+    run = make_run(save="click", on_before_commit=lambda c: cards.append(c) or True)
+
+    first = run(_params(1))
+    assert first.verified and first.compiled, first.reason
+    assert len(cards) == 1 and cards[0].commit_target == "#save"
+    program = run.compiler.load_program()
+    assert all(s.op != "click" for s in program.steps)
+    assert state.posts == 1
+
+    second = run(_params(2))
+    assert second.verified and second.submits == 1 and state.posts == 2
+
+    refused = make_run(save="click", on_before_commit=lambda c: False)(_params(3))
+    assert refused.outcome is AutoRunOutcome.STOPPED and state.posts == 2
+
+
+def test_agent_cannot_reach_the_raw_page(make_run, site):
+    _base, state = site
+    result = make_run(save="raw_page")(_params(1))
+    assert result.outcome is AutoRunOutcome.STOPPED
+    assert "AttributeError" in result.reason and state.posts == 0
+
+
+def test_renamed_field_is_repaired_from_a_masked_page(make_run, site):
+    _base, state = site
+    seen: list[tuple[str, str]] = []
+
+    def repair(twin: str, failed: str) -> str | None:
+        seen.append((twin, failed))
+        return "#email_address" if 'id="email_address"' in twin else None
+
+    run = make_run(on_drift_repair=repair)
+    assert run(_params(1)).verified
+    state.drift = "rename_field"
+
+    healed = run(_params(6))
+    assert healed.outcome is AutoRunOutcome.VERIFIED, healed.reason
+    assert healed.repaired == (("#email", "#email_address"),)
+    assert healed.receipt.checked_how == "reopened"
+    assert state.find("M-0006")["email"] == "ada6@example.org"
+    twin, failed = seen[0]
+    assert failed == "#email"
+    for value in _params(6).values():
+        assert value not in twin
+    assert "#email_address" in [s.target for s in run.compiler.load_program().steps]

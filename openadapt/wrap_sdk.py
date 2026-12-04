@@ -2462,6 +2462,32 @@ class WrappedAgentProxy:
         return f"WrappedAgentProxy({inner!r})"
 
 
+def _auto_compile_bridge(
+    target: Any,
+    spec: Mapping[str, Any] | str,
+    *,
+    signing_key: Any,
+    work_lease: Any,
+) -> Any:
+    from openadapt.auto_compile import AutoCompiler
+
+    if isinstance(spec, str):
+        options: dict[str, Any] = {"workflow_id": spec}
+    elif isinstance(spec, Mapping):
+        options = dict(spec)
+    else:
+        raise TypeError("auto_compile must be a workflow id or a mapping of options")
+    if "workflow_id" not in options:
+        raise TypeError("auto_compile needs a workflow_id")
+    if signing_key is not None:
+        options.setdefault("signing_key", signing_key)
+    if work_lease is not None:
+        options.setdefault("lease", work_lease)
+    if target is None:
+        return lambda agent: AutoCompiler(agent, **options)
+    return AutoCompiler(target, **options)
+
+
 def wrap(
     target: Any = None,
     *,
@@ -2504,6 +2530,7 @@ def wrap(
     dual_egress: Any = None,
     compounding_handoff: Any = None,
     work_lease: Any = None,
+    auto_compile: Mapping[str, Any] | str | None = None,
 ) -> Any:
     """Wrap a Python function, coroutine, tool, or agent with commit-boundary checks.
 
@@ -2527,7 +2554,30 @@ def wrap(
     of items. It applies to ``.act`` agents only: an episode claims the task's
     ``work_item_key`` before its first commit, waits while another worker holds
     it, and stops instead of saving an item another worker already committed.
+
+    ``auto_compile`` turns a browser agent into one that runs once and is then
+    replayed with no agent: ``openadapt.wrap(agent, auto_compile="new-member")``
+    (the workflow id) or ``auto_compile={"workflow_id": ..., **options}``
+    returns an ``openadapt.auto_compile.AutoCompiler``; call
+    ``.run(driver, params)`` on it. ``signing_key`` and ``work_lease`` carry
+    over; the other ``wrap`` options don't apply there and raise ``TypeError``.
     """
+    if auto_compile is not None:
+        bound = dict(locals())
+        unused = sorted(
+            name
+            for name, param in inspect.signature(wrap).parameters.items()
+            if name not in ("target", "auto_compile", "signing_key", "work_lease")
+            and bound[name] is not param.default
+        )
+        if unused:
+            raise TypeError(
+                "these wrap() options don't apply with auto_compile: "
+                + ", ".join(unused)
+            )
+        return _auto_compile_bridge(
+            target, auto_compile, signing_key=signing_key, work_lease=work_lease
+        )
     if check is not None and expect is not None:
         raise ValueError("pass either check= or expect=, not both")
     resolved_check = check if check is not None else expect
