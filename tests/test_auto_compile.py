@@ -14,6 +14,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 import openadapt
 from openadapt.auto_compile import (
+    DEFAULT_ERROR_MARKERS,
     AutoCompiler,
     AutoRunOutcome,
     CommitRejected,
@@ -238,7 +239,7 @@ def test_run1_calls_agent_compiles_and_verifies(tmp_path, app, key):
     # Every error word is kept. "required" on the form before the save is
     # judged against each run's own screen, not dropped for good.
     assert {"required", "error"} <= set(program.error_markers)
-    assert program.reopened_marker_counts == {}
+    assert program.reopened_error_lines == {}
     assert _lease_state(tmp_path, "m-0001").state is LeaseState.COMMITTED
 
 
@@ -897,9 +898,12 @@ def test_mask_dom_masks_a_form_word_that_is_a_typed_value():
 
 
 def test_mask_dom_refuses_a_value_it_cant_hide():
-    # A value with no letters or digits has no word to replace.
+    # Non-hyphen symbols are masked, while a value made solely of hyphens
+    # (kept to preserve attribute/id separators) is caught by the post-mask check.
+    masked, tokens = mask_dom_for_repair("<label>#!#</label>", ["#!#"])
+    assert "#!#" not in masked and "#!#" in tokens.values()
     with pytest.raises(ValueError):
-        mask_dom_for_repair("<label>#!#</label>", ["#!#"])
+        mask_dom_for_repair("<label>---</label>", ["---"])
 
 
 class _Repair:
@@ -2157,21 +2161,20 @@ def test_error_word_on_the_form_still_counts_on_a_later_reopened_record(
 
 
 def test_error_word_shown_on_run1s_reopened_record_is_its_floor(tmp_path, app, key):
-    """A word Run 1's verified reopened record already showed once (a field
-    label) may show once again, not twice."""
-    driver = ApprovalPageDriver(app)
+    """A label line Run 1's verified reopened record already showed once
+    (matching the form) may show once again, not twice."""
+    driver = LabelledFormDriver(app)
     driver.page_text = "Email (required)"
-    driver.click("#new")  # the form shows "required" before Run 1's save
     compiler = _compiler(tmp_path, StepAgent(), key)
     assert compiler.run(driver, _params(1)).compiled
-    assert compiler.load_program().reopened_marker_counts == {"required": 1}
+    assert list(compiler.load_program().reopened_error_lines.values()) == [1]
 
-    same = ApprovalPageDriver(app)
+    same = LabelledFormDriver(app)
     same.page_text = "Email (required)"
     assert compiler.run(same, _params(2)).verified
 
-    more = ApprovalPageDriver(app)
-    more.page_text = "Email (required) Approval required"
+    more = LabelledFormDriver(app)
+    more.page_text = "Email (required)\nEmail (required)"
     stopped = compiler.run(more, _params(3))
     assert stopped.outcome is AutoRunOutcome.STOPPED
     assert "reopened:error_text" in stopped.reason
@@ -2268,7 +2271,7 @@ def test_short_value_rule_splits_letters_and_digits_only_for_record_ids():
 
     assert _holds("#save7", "7", record=True)
     assert _holds("#row7-edit", "7", record=True)
-    assert not _holds("#save17", "7", record=True)
+    assert _holds("#save17", "7", record=True)
     # A short value that doesn't name the record keeps the whole-word rule,
     # so a quantity of 1 doesn't refuse every /api/v1/ address.
     assert not _holds("https://crm.example/api/v1/new", "1")
@@ -2320,3 +2323,223 @@ def test_words_of_recorded_addresses_never_reach_the_repair_hook(tmp_path, app, 
         compiler.run(OutpatientDriver(drifted), _params(2))
         twin = repair.seen[0][0]
         assert ("outpatient" in twin.lower()) is shown
+
+
+# ---------------------------------------------------------------------------
+# review findings on 2110fabe (Codex), one test each
+# ---------------------------------------------------------------------------
+
+
+class LabelledFormDriver(ApprovalPageDriver):
+    """A form that labels its email box "Email (required)" on its own line."""
+
+    def click(self, target: str) -> None:
+        super().click(target)
+        if target == "#new":
+            self.screen = "New member\nName\nEmail (required)\nMember ID"
+
+
+def _row_save(driver: Any, params: dict[str, str]) -> None:
+    """Saves through the row button ``#save<member id>``."""
+    driver.click("#new")
+    for name in ("name", "email", "member_id"):
+        driver.fill(f"#{name}", params[name])
+    driver.submit(f"#save{params['member_id']}")
+
+
+def test_letter_record_id_inside_the_save_selector_is_not_compiled(tmp_path, app, key):
+    """Record ``Q`` saved through ``#saveQ``: a replay for ``Z`` would click
+    Q's button, so the trace is not compiled and ``Z`` is never replayed."""
+    compiler = _compiler(tmp_path, _row_save, key)
+    result = compiler.run(ShortRowSaveDriver(app), {**_params(1), "member_id": "Q"})
+
+    assert result.verified and not result.compiled, result.reason
+    assert "save selector holds the value of member_id" in result.reason
+    assert compiler.load_program() is None
+    from openadapt.auto_compile import _holds
+
+    assert _holds("#saveQ", "Q", record=True) and _holds("#saveq", "Q", record=True)
+
+
+def test_target_holding_a_record_id_compiles_only_when_declared_reusable(
+    tmp_path, app, key
+):
+    """Record ``e`` is inside ``#email`` and ``#save``. Those targets are the
+    same for every record only when the caller says so in reusable_targets;
+    a cached program that relied on a target no longer listed is refused."""
+    targets = ("#new", "#name", "#email", "#member_id", "#save")
+    params = {**_params(1), "member_id": "e"}
+
+    refused = _compiler(tmp_path / "a", StepAgent(), key)
+    first = refused.run(FakeDriver(app), params)
+    assert first.verified and not first.compiled
+    assert "holds the value of member_id" in first.reason
+
+    compiler = _compiler(tmp_path / "b", StepAgent(), key, reusable_targets=targets)
+    assert compiler.run(FakeDriver(app), {**params, "member_id": "em"}).compiled
+    program = compiler.load_program()
+    assert set(program.reusable_targets) == {"#email", "#member_id"}
+
+    narrowed = _compiler(
+        tmp_path / "b", StepAgent(), key, reusable_targets=("#new", "#save")
+    )
+    driver = FakeDriver(app)
+    stale = narrowed.run(driver, {**_params(3), "member_id": "M-0003"})
+    assert stale.outcome is AutoRunOutcome.STOPPED and stale.submits == 0
+    assert "not in reusable_targets" in stale.reason and driver.form == {}
+
+
+def test_repair_naming_a_letter_record_id_is_refused(tmp_path, app, key):
+    compiler = _drift(tmp_path, app, key, _Repair("#emailQ"))
+    before = compiler.program_path.read_bytes()
+
+    result = compiler.run(FakeDriver(app), {**_params(8), "member_id": "Q"})
+
+    assert result.outcome is AutoRunOutcome.STOPPED and result.submits == 0
+    assert "names a typed value" in result.reason
+    assert compiler.program_path.read_bytes() == before
+
+
+def test_one_reopened_entry_never_counts_as_a_field_name_and_an_alias():
+    """``email`` is one field's own key and another field's parameter. The
+    store dropped ``#billing``; the one ``email`` entry can't vouch for both."""
+    from openadapt.auto_compile import _ScreenCheck
+
+    check = _ScreenCheck(
+        app="a",
+        run_id="r",
+        expected={"email": "ada@example.org", "#billing": "ada@example.org"},
+        markers=DEFAULT_ERROR_MARKERS,
+        reopen=lambda _fields: {"email": "ada@example.org"},
+        aliases={"#billing": "email"},
+    )
+    check.read(lambda: "Saved ada@example.org ada@example.org")
+
+    assert not check.passed, check.reason
+    assert "reopened:#billing" in check.reason
+
+
+def test_new_error_sentence_on_run1s_reopened_record_stops(tmp_path, app, key):
+    """The form says "required" as a label. Run 1's reopened record says
+    "Approval required": a new sentence, not the label, so nothing compiles."""
+    driver = ApprovalPageDriver(app)
+    driver.page_text = "Member record\nApproval required"
+    compiler = _compiler(tmp_path, StepAgent(), key)
+
+    result = compiler.run(driver, _params(1))
+
+    assert result.outcome is AutoRunOutcome.STOPPED, result.reason
+    assert "reopened:error_text" in result.reason and result.submits == 1
+    assert compiler.load_program() is None
+
+
+def test_label_learned_on_run1_does_not_cover_a_new_error_sentence(tmp_path, app, key):
+    """Run 1's reopened record shows the label "Email (required)" once. A
+    replay whose record instead says "Approval required" stops, though the
+    word "required" shows once on both."""
+    driver = LabelledFormDriver(app)
+    driver.page_text = "Email (required)"
+    compiler = _compiler(tmp_path, StepAgent(), key)
+    assert compiler.run(driver, _params(1)).compiled
+
+    other = LabelledFormDriver(app)
+    other.page_text = "Approval required"
+    result = compiler.run(other, _params(2))
+
+    assert result.outcome is AutoRunOutcome.STOPPED, result.reason
+    assert "reopened:error_text" in result.reason
+
+
+def test_cleared_parameter_overwritten_before_the_save_is_never_saved(
+    tmp_path, app, key
+):
+    """``email`` is empty: the agent clears the box, then types the backup
+    address over it. The save would store the backup, so nothing is sent."""
+    params = {**_params(1), "email": "", "backup_email": "ops@example.org"}
+    compiler = _compiler(tmp_path, _overwriting("backup_email"), key)
+
+    result = compiler.run(FakeDriver(app), params)
+
+    assert result.outcome is AutoRunOutcome.STOPPED and result.submits == 0
+    assert "value of email was typed and then overwritten" in result.reason
+    assert app.save_clicks == 0 and app.records == []
+
+
+class RatingDriver(FakeDriver):
+    """The renamed email box sits under another record's star rating."""
+
+    def dom(self) -> str:
+        return (
+            '<form><label>★★★☆☆ <input id="email_address" aria-label="★★★☆☆ +">'
+            '</label><button id="save">Save ✓</button></form>'
+        )
+
+
+def test_symbols_from_the_page_never_reach_the_repair_hook(tmp_path, app, key):
+    repair = _Repair(None)
+    compiler = _drift(tmp_path, app, key, repair)
+
+    compiler.run(RatingDriver(app), _params(3))
+
+    twin, _failed = repair.seen[0]
+    assert not set("★☆✓+") & set(twin), twin
+    assert "Save" in twin  # form words stay readable
+    masked, tokens = mask_dom_for_repair("<label>★★★☆☆ Email</label>", [])
+    assert "★" not in masked and "★★★☆☆" in tokens.values() and "Email" in masked
+
+
+def test_reopen_address_is_resolved_before_typing_and_reused(tmp_path):
+    """A template naming a parameter the run doesn't have fails in
+    check_reopen, before the form. A good address is resolved once there and
+    the very same string is opened after the save."""
+    opened: list[str] = []
+
+    class Tab:
+        def goto(self, url, timeout):
+            opened.append(url)
+
+        def locator(self, sel):
+            raise AssertionError("not reached")
+
+        def inner_text(self, sel, timeout):
+            return "Member record"
+
+        def close(self):
+            pass
+
+    class Page:
+        class context:  # noqa: N801
+            @staticmethod
+            def new_page():
+                return Tab()
+
+    missing = PlaywrightDriver(Page(), reopen_url="https://h/m/{patient_id}")
+    with pytest.raises(KeyError, match="patient_id"):
+        missing.check_reopen({"member_id": "M 1"})
+    relative = PlaywrightDriver(Page(), reopen_url="/m/{member_id}")
+    with pytest.raises(ValueError, match="absolute"):
+        relative.check_reopen({"member_id": "M 1"})
+
+    answers = iter(["https://h/m/first", "https://h/m/second"])
+    driver = PlaywrightDriver(Page(), reopen_url=lambda _p: next(answers))
+    assert driver.check_reopen({"member_id": "M 1"}) is True
+    assert driver.reopen_text({"member_id": "M 1"}) == "Member record"
+    assert opened == ["https://h/m/first"]
+
+
+def test_reopen_template_missing_a_parameter_stops_before_the_agent(tmp_path, app, key):
+    called: list[str] = []
+
+    class MissingParamDriver(FakeDriver):
+        def check_reopen(self, params: dict[str, Any]) -> bool:
+            return "{patient_id}".format(**params) != ""
+
+    def agent(driver: Any, params: dict[str, str]) -> None:
+        called.append("agent")
+
+    compiler = _compiler(tmp_path, agent, key)
+    result = compiler.run(MissingParamDriver(app), _params(1))
+
+    assert result.outcome is AutoRunOutcome.STOPPED and result.submits == 0
+    assert "patient_id" in result.reason and called == []
+    assert app.save_clicks == 0

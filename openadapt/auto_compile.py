@@ -167,6 +167,7 @@ import enum
 import hashlib
 import hmac
 import html
+import inspect
 import json
 import os
 import re
@@ -217,9 +218,12 @@ __all__ = [
 #: v2 adds each fill's ``field`` (its Run 1 selector) and checks the save
 #: selector for record values. v3 keeps every error word and the count of each
 #: on Run 1's reopened record, and refuses short record IDs inside selectors.
+#: v4 refuses a record ID anywhere inside a target unless the target is in
+#: ``reusable_targets`` (and records which ones were), and keeps the lines
+#: that showed an error word on Run 1's reopened record instead of counts.
 #: An older file is refused, never replayed: it may leave a parameter untyped,
 #: save through Run 1's record or skip an error word.
-PROGRAM_SCHEMA = "openadapt.auto_compile.program/v3"
+PROGRAM_SCHEMA = "openadapt.auto_compile.program/v4"
 
 #: Words that mean a save went wrong on most screens. Each surface is judged
 #: against its own earlier showings: the screen after the save against this
@@ -276,7 +280,9 @@ class Driver(Protocol):
 
 #: True when a click on ``el`` can submit a form: ``el`` itself, the button
 #: or input it sits inside (a caption ``<span>`` inside a submit button
-#: activates the button), or the control a ``<label>`` around it points at.
+#: activates the button), the control a ``<label>`` around it points at, or
+#: the element that Playwright's center pointer click on ``el`` actually hits
+#: (e.g., a descendant submit button covering a container's center).
 #: The browser's own ``type`` is read, not the attribute: a button whose
 #: ``type`` attribute is missing or unknown (``type="save-now"``) submits.
 _SUBMIT_CONTROL_JS = """el => {
@@ -288,9 +294,40 @@ _SUBMIT_CONTROL_JS = """el => {
     if (tag === 'button') return type === 'submit' && !!c.form;
     return false;
   };
-  const hit = el.closest('button, input, label');
-  if (submits(el) || submits(hit)) return true;
-  if (hit && hit.tagName.toLowerCase() === 'label') return submits(hit.control);
+  const activatesSubmit = node => {
+    if (!node) return false;
+    const hit = node.closest ? node.closest('button, input, label') : null;
+    if (submits(node) || submits(hit)) return true;
+    if (hit && hit.tagName.toLowerCase() === 'label') return submits(hit.control);
+    return false;
+  };
+  if (activatesSubmit(el)) return true;
+  const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+  if (rect && rect.width > 0 && rect.height > 0) {
+    let cx = rect.left + rect.width / 2;
+    let cy = rect.top + rect.height / 2;
+    if (
+      cx < 0 || cy < 0 ||
+      cx > window.innerWidth || cy > window.innerHeight
+    ) {
+      if (el.scrollIntoView) {
+        el.scrollIntoView({ block: 'center', inline: 'center' });
+        const r2 = el.getBoundingClientRect();
+        cx = r2.left + r2.width / 2;
+        cy = r2.top + r2.height / 2;
+      }
+    }
+    const root = el.getRootNode ? el.getRootNode() : document;
+    let target = (root && root.elementFromPoint)
+      ? root.elementFromPoint(cx, cy)
+      : document.elementFromPoint(cx, cy);
+    while (target && target.shadowRoot && target.shadowRoot.elementFromPoint) {
+      const inner = target.shadowRoot.elementFromPoint(cx, cy);
+      if (!inner || inner === target) break;
+      target = inner;
+    }
+    if (activatesSubmit(target)) return true;
+  }
   return false;
 }"""
 
@@ -380,6 +417,7 @@ class PlaywrightDriver:
         self.reopen_url = reopen_url
         self.reopen_fn = reopen_fn
         self.reopen_fields = dict(reopen_fields) if reopen_fields else None
+        self._checked_reopen: tuple[str, str] | None = None
 
     @property
     def can_reopen(self) -> bool:
@@ -389,16 +427,21 @@ class PlaywrightDriver:
             or type(self).reopen_text is not PlaywrightDriver.reopen_text
         )
 
-    def check_reopen(self) -> bool:
-        """True when the record can be reopened: for ``reopen_url``, a
-        sibling tab opens (and is closed again) in this page's context.
-        Raises when Playwright refuses the tab (a page from
+    def check_reopen(self, params: Mapping[str, Any] | None = None) -> bool:
+        """True when the record can be reopened: for ``reopen_url``, resolves
+        and validates the URL against ``params`` (when given), caches it for
+        verification, and opens and closes a sibling tab in this page's
+        context. Raises when the template misses a parameter, the URL is not
+        absolute, or Playwright refuses the tab (a page from
         ``browser.new_page()``)."""
         if not self.can_reopen:
             return False
         if self.reopen_fn is None and (
             type(self).reopen_text is PlaywrightDriver.reopen_text
         ):
+            if params is not None:
+                url = self._validate_reopen_url(params)
+                self._checked_reopen = (_sha256(dict(params)), url)
             self.page.context.new_page().close()
         return True
 
@@ -410,6 +453,19 @@ class PlaywrightDriver:
         quoted = {k: urllib.parse.quote(str(v), safe="") for k, v in params.items()}
         return self.reopen_url.format(**quoted)
 
+    def _validate_reopen_url(self, params: Mapping[str, Any]) -> str:
+        url = self._reopen_address(params)
+        parsed = urllib.parse.urlsplit(url)
+        if not parsed.scheme or not parsed.netloc:
+            raise ValueError(f"reopen_url must resolve to an absolute URL, got {url!r}")
+        return url
+
+    def _resolved_reopen_url(self, params: Mapping[str, Any]) -> str:
+        key = _sha256(dict(params))
+        if self._checked_reopen is not None and self._checked_reopen[0] == key:
+            return self._checked_reopen[1]
+        return self._validate_reopen_url(params)
+
     def reopen_text(self, params: Mapping[str, Any]) -> Any:
         """The reopened record's page text (or ``reopen_fn``'s answer, a
         mapping kept as it is)."""
@@ -420,7 +476,7 @@ class PlaywrightDriver:
             return dict(got) if isinstance(got, Mapping) else str(got)
         tab = self.page.context.new_page()
         try:
-            tab.goto(self._reopen_address(params), timeout=self.timeout_ms)
+            tab.goto(self._resolved_reopen_url(params), timeout=self.timeout_ms)
             return str(tab.inner_text("body", timeout=self.timeout_ms))
         finally:
             tab.close()
@@ -441,7 +497,7 @@ class PlaywrightDriver:
             return self.reopen_text(params)
         tab = self.page.context.new_page()
         try:
-            tab.goto(self._reopen_address(params), timeout=self.timeout_ms)
+            tab.goto(self._resolved_reopen_url(params), timeout=self.timeout_ms)
             places: dict[str, str] = {}
             for target, param in fields.items():
                 if self.reopen_fields is None:
@@ -582,9 +638,15 @@ class CompiledProgram:
     error_markers: tuple[str, ...]
     check_reopened: bool
     source_trace_sha256: str
-    #: How often each error word showed on Run 1's verified reopened record;
-    #: a later reopened record may show it no more often.
-    reopened_marker_counts: Mapping[str, int] = field(default_factory=dict)
+    #: Each line of Run 1's verified reopened record that showed an error
+    #: word, as a SHA-256 of the folded line with Run 1's values taken out,
+    #: and how often it showed. A later reopened record may show an error word
+    #: only on such a line, and no more often.
+    reopened_error_lines: Mapping[str, int] = field(default_factory=dict)
+    #: Targets that hold a record value only as a short piece (record ``e``
+    #: in ``#email``) and were compiled because ``reusable_targets`` listed
+    #: them. A replay stops when one is no longer listed.
+    reusable_targets: tuple[str, ...] = ()
 
     def body(self) -> dict[str, Any]:
         return {
@@ -598,7 +660,8 @@ class CompiledProgram:
             "error_markers": list(self.error_markers),
             "check_reopened": self.check_reopened,
             "source_trace_sha256": self.source_trace_sha256,
-            "reopened_marker_counts": dict(sorted(self.reopened_marker_counts.items())),
+            "reopened_error_lines": dict(sorted(self.reopened_error_lines.items())),
+            "reusable_targets": list(self.reusable_targets),
         }
 
     @property
@@ -626,9 +689,10 @@ class CompiledProgram:
             error_markers=tuple(str(m) for m in raw["error_markers"]),
             check_reopened=bool(raw["check_reopened"]),
             source_trace_sha256=str(raw["source_trace_sha256"]),
-            reopened_marker_counts={
-                str(k): int(v) for k, v in raw["reopened_marker_counts"].items()
+            reopened_error_lines={
+                str(k): int(v) for k, v in raw["reopened_error_lines"].items()
             },
+            reusable_targets=tuple(str(t) for t in raw["reusable_targets"]),
         )
         if program.sha256 != raw.get("sha256"):
             raise ValueError("program file was changed after it was compiled")
@@ -720,6 +784,42 @@ def _marker_counts(text: str, markers: tuple[str, ...]) -> dict[str, int]:
     return out
 
 
+def _scrub_line(line: str, values: Any) -> str:
+    """Fold ``line`` and strip this run's typed values so stable label lines
+    produce the same digest across records."""
+    folded = _fold(line)
+    if not folded:
+        return ""
+    needles = sorted(
+        {f for f in (_fold(str(v)) for v in values) if f},
+        key=len,
+        reverse=True,
+    )
+    for needle in needles:
+        folded = re.sub(rf"(?<!\w){re.escape(needle)}(?!\w)", " ", folded)
+    return " ".join(folded.split())
+
+
+def _error_lines(
+    text: str, markers: tuple[str, ...], values: Any = ()
+) -> tuple[dict[str, int], dict[str, tuple[str, ...]]]:
+    """Digest and count each line of ``text`` that shows any error marker
+    after removing this run's values, along with the markers on each digest."""
+    counts: dict[str, int] = {}
+    by_digest: dict[str, tuple[str, ...]] = {}
+    for raw in text.splitlines():
+        cleaned = _scrub_line(raw, values)
+        if not cleaned:
+            continue
+        found = _markers_in(cleaned, markers)
+        if not found:
+            continue
+        digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
+        counts[digest] = counts.get(digest, 0) + 1
+        by_digest[digest] = found
+    return counts, by_digest
+
+
 def _key_fields(
     params: Mapping[str, Any], key: tuple[str, ...] | None
 ) -> tuple[str, ...]:
@@ -742,34 +842,52 @@ def _idish(params: Mapping[str, Any]) -> tuple[str, ...]:
     )
 
 
-def _apart(text: str) -> str:
-    """``text`` with ``_`` and ``-`` as spaces and a space between letters
-    and digits: ``save7`` reads ``save 7``, ``row_101`` reads ``row 101``."""
-    spaced = re.sub(r"[_\-]+", " ", text)
-    return re.sub(r"(?<=[^\W\d_])(?=\d)|(?<=\d)(?=[^\W\d_])", " ", spaced)
-
-
 def _holds(target: str, value: str, *, record: bool = False) -> bool:
     """True when the step target ``target`` (an address or a selector) holds
     ``value``: anywhere in it for a value of three or more characters, else
     as a whole word with ``_`` and ``-`` taken as separators. A ``record``
-    value (one that names the record) is also found where letters meet
-    digits, so record ``7`` is found in ``#save7`` (and in ``/v7/``: a short
-    ID that can't be told apart is refused). Checked on the URL-unquoted
-    target too."""
+    value (one that names the record) is found anywhere in it, whatever its
+    length or the letters around it: record ``Q`` is in ``#saveQ`` and
+    record ``7`` in ``#save17``, because nothing tells a short ID apart from
+    the rest of a selector. Checked on the URL-unquoted target too."""
     needle = _fold(value)
     if not needle:
         return False
     for text in {target, urllib.parse.unquote_plus(target)}:
         folded = _fold(text)
-        if len(needle) >= 3 and needle in folded:
+        if (record or len(needle) >= 3) and needle in folded:
             return True
         spaced = re.sub(r"[_\-]+", " ", folded)
         if _shows(needle, folded) or _shows(re.sub(r"[_\-]+", " ", needle), spaced):
             return True
-        if record and _shows(_apart(needle), _apart(folded)):
-            return True
     return False
+
+
+def _held_values(
+    target: str,
+    values: Mapping[str, str],
+    record_keys: Any,
+    reusable: Any = (),
+) -> tuple[list[str], bool]:
+    """The parameters whose value ``target`` holds, and whether ``target``
+    was let through only because it is in ``reusable``.
+
+    A target listed in ``reusable`` (the caller's ``reusable_targets``) is
+    the same for every record, so a record value found inside it only as a
+    short piece (record ``e`` in ``#email``) is not counted. A value found
+    by the ordinary rule always is.
+    """
+    inside: list[str] = []
+    waived = False
+    for name, value in values.items():
+        if _holds(target, value):
+            inside.append(name)
+        elif name in record_keys and _holds(target, value, record=True):
+            if target in reusable:
+                waived = True
+            else:
+                inside.append(name)
+    return sorted(inside), waived
 
 
 def _plain_click(driver: Any, target: str) -> Any:
@@ -783,27 +901,50 @@ def _plain_click(driver: Any, target: str) -> Any:
 
 def _reopener(
     driver: Any, params: Mapping[str, Any]
-) -> Callable[[Mapping[str, str | None]], Any] | None:
+) -> tuple[Callable[[Mapping[str, str | None]], Any] | None, str]:
     """A read of the reopened record, given ``{form selector: parameter}``,
-    or None when the driver can't reopen (no ``reopen_text``, ``can_reopen``
-    is False, or ``check_reopen()`` doesn't answer True). This runs before
-    anything is typed. ``read_reopened(params, fields)`` is used when the
-    driver has it."""
-    from openadapt_flow.verdict import Observed, observe
+    or ``(None, detail)`` when the driver can't reopen (no ``reopen_text``,
+    ``can_reopen`` is False, or ``check_reopen`` fails or doesn't answer True).
+    This runs before anything is typed. ``read_reopened(params, fields)`` is
+    used when the driver has it."""
+    from openadapt_flow.verdict import Errored, Observed, observe
 
     reopen = getattr(driver, "reopen_text", None)
     if not callable(reopen) or getattr(driver, "can_reopen", True) is False:
-        return None
+        return None, ""
     check = getattr(driver, "check_reopen", None)
     if callable(check):
-        ready = observe(check)
+        takes_params = False
+        try:
+            sig = inspect.signature(check)
+            positional = [
+                p
+                for p in sig.parameters.values()
+                if p.kind
+                in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                )
+            ]
+            has_varargs = any(
+                p.kind is inspect.Parameter.VAR_POSITIONAL
+                for p in sig.parameters.values()
+            )
+            takes_params = bool(positional) or has_varargs
+        except (TypeError, ValueError):
+            takes_params = False
+        ready = observe(
+            (lambda: check(dict(params))) if takes_params else (lambda: check())
+        )
+        if isinstance(ready, Errored):
+            return None, f"{ready.exc_type}: {ready.reason}"
         if not isinstance(ready, Observed) or ready.value is not True:
-            return None
+            return None, ""
     frozen = dict(params)
     by_field = getattr(driver, "read_reopened", None)
     if callable(by_field):
-        return lambda fields: by_field(dict(frozen), dict(fields))
-    return lambda _fields: reopen(dict(frozen))
+        return (lambda fields: by_field(dict(frozen), dict(fields))), ""
+    return (lambda _fields: reopen(dict(frozen))), ""
 
 
 #: Words that name a kind of form control or field, never a record's data:
@@ -822,7 +963,8 @@ _FORM_VOCAB: frozenset[str] = frozenset(
     ).split()
 )
 _PLACEHOLDER = re.compile(r"SYM_[0-9A-F]{8}")
-_WORD = re.compile(r"SYM_[0-9A-F]{8}|\w+")
+_WORD = re.compile(r"SYM_[0-9A-F]{8}|\w+|[^\s\w-]+")
+_SELECTOR_TOKEN = re.compile(r"""SYM_[0-9A-F]{8}|\w+|[^\s\w#.\-:\[\]()="',/>]+""")
 _CONTROL_ID = re.compile(r"""^(?:\[data-oa-control=["']?(c\d+)["']?\]|(c\d+))$""")
 #: The only tags and attributes a repair agent sees. Everything else (table
 #: cells, links, option lists, prefilled values, data-* attributes, custom
@@ -882,6 +1024,9 @@ class _RepairMask:
 
     def text(self, text: str) -> str:
         return _WORD.sub(self._symbol, text)
+
+    def selector_text(self, text: str) -> str:
+        return _SELECTOR_TOKEN.sub(self._symbol, text)
 
     def _selector(self, tag: str, attrs: Mapping[str, str]) -> str | None:
         if attrs.get("id"):
@@ -1090,11 +1235,12 @@ class _ScreenCheck:
     #: chrome, a help footer) is not evidence on the screen after it, and an
     #: error word counts there only beyond its showings on it.
     baseline: str = ""
-    #: How often each error word may show on the reopened record: Run 1's
-    #: own pre-save screen on Run 1, Run 1's reopened record after that.
+    #: Each error-bearing line (by SHA-256 of the value-scrubbed folded line)
+    #: that may show on the reopened record and how often: Run 1's own
+    #: pre-save screen on Run 1, Run 1's reopened record after that.
     reopened_floor: Mapping[str, int] = field(default_factory=dict)
-    #: Each error word's count on the last reopened read.
-    reopened_counts: dict[str, int] = field(default_factory=dict)
+    #: Each error-bearing line's count on the last reopened read.
+    reopened_lines: dict[str, int] = field(default_factory=dict)
     passed: bool = False
     refuted: bool = False
     reason: str = "not run"
@@ -1160,7 +1306,7 @@ class _ScreenCheck:
                         seen = seen.fields
                     if isinstance(seen, Mapping):
                         # The read gave each field's own value: compare that one.
-                        key = self._entry(name, seen)
+                        key = self._entries(seen).get(name)
                         if key is None:
                             return Status.NOT_CHECKED, "the field was not read"
                         if _fold(str(seen[key])) == _fold(value):
@@ -1194,17 +1340,27 @@ class _ScreenCheck:
                 if isinstance(seen, ReopenedRecord):
                     # The page's text, read apart from the fields: an error
                     # shown beside correct fields still stops the run.
-                    text = " ".join([*map(str, seen.fields.values()), seen.page_text])
+                    text = "\n".join([*map(str, seen.fields.values()), seen.page_text])
                 elif isinstance(seen, Mapping):
-                    text = " ".join(str(v) for v in seen.values())
+                    text = "\n".join(str(v) for v in seen.values())
                 else:
                     text = str(seen)
-                counts = _marker_counts(text, self.markers)
                 if surface == "reopened":
-                    self.reopened_counts = counts
-                    floor = self.reopened_floor
-                else:
-                    floor = _marker_counts(self.baseline, self.markers)
+                    lines, by_digest = _error_lines(
+                        text, self.markers, (*self.expected.values(), *self.context)
+                    )
+                    self.reopened_lines = lines
+                    found: list[str] = []
+                    for digest, count in lines.items():
+                        if count > self.reopened_floor.get(digest, 0):
+                            for marker in by_digest[digest]:
+                                if marker not in found:
+                                    found.append(marker)
+                    if found:
+                        return Status.REFUTED, "error text: " + ", ".join(found)
+                    return Status.HELD, "no error text"
+                counts = _marker_counts(text, self.markers)
+                floor = _marker_counts(self.baseline, self.markers)
                 found = [m for m, n in counts.items() if n > floor.get(m, 0)]
                 if found:
                     return Status.REFUTED, "error text: " + ", ".join(found)
@@ -1233,20 +1389,27 @@ class _ScreenCheck:
         # step can never call a refuted save safe to retry.
         return ReadBack.PRESENT if self.passed else ReadBack.UNKNOWN
 
-    def _entry(self, name: str, seen: Mapping[str, Any]) -> str | None:
-        """The key of ``seen`` that holds field ``name``'s own value, or None.
+    def _entries(self, seen: Mapping[str, Any]) -> dict[str, str]:
+        """Which key of ``seen`` holds each checked field's own value.
 
-        The field's own key counts. Its parameter name counts only when no
-        other checked field has that parameter: two fields typed from one
-        parameter need an entry each.
+        Each key of ``seen`` goes to at most one field. A field's own key
+        counts. Its parameter name counts only when no checked field is
+        named that and no other checked field has that parameter: an entry
+        keyed ``email`` belongs to a field named ``email`` and can't also
+        stand for ``#billing`` typed from parameter ``email``, and two
+        fields typed from one parameter need an entry each.
         """
-        if name in seen:
-            return name
-        param = self.aliases.get(name)
-        if param is None or param not in seen:
-            return None
-        sharing = [t for t in self.expected if self.aliases.get(t) == param]
-        return param if sharing == [name] else None
+        out = {name: name for name in self.expected if name in seen}
+        for name in self.expected:
+            param = self.aliases.get(name)
+            if name in out or param is None or param not in seen:
+                continue
+            if param in self.expected or param in out.values():
+                continue
+            sharing = [t for t in self.expected if self.aliases.get(t) == param]
+            if sharing == [name]:
+                out[name] = param
+        return out
 
 
 class _Recorder:
@@ -1421,6 +1584,7 @@ class AutoCompiler:
     on_drift_repair: Callable[[str, str], str | None] | None = None
     constants: tuple[str, ...] = ()
     repair_labels: tuple[str, ...] = ()
+    reusable_targets: tuple[str, ...] = ()
     _key: list[Any] = field(default_factory=list, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -1437,7 +1601,13 @@ class AutoCompiler:
             self._key.append(_load_signing_key(self.signing_key))
         elif self.signing_key is False:
             self._key.append(None)
-        for name in ("commit_targets", "safe_clicks", "constants", "repair_labels"):
+        for name in (
+            "commit_targets",
+            "safe_clicks",
+            "constants",
+            "repair_labels",
+            "reusable_targets",
+        ):
             value = getattr(self, name)
             if isinstance(value, str):
                 raise TypeError(f"{name} must be a tuple of selectors, not a string")
@@ -1583,13 +1753,15 @@ class AutoCompiler:
         item_key: str,
         params: Mapping[str, Any],
         program: CompiledProgram | None = None,
+        detail: str = "",
     ) -> AutoRunResult:
+        extra = f" ({detail})" if detail else ""
         return self._result(
             AutoRunOutcome.STOPPED,
             mode,
             item_key=item_key,
             reason=(
-                "this driver can't reopen the saved record, and a success screen "
+                f"this driver can't reopen the saved record{extra}, and a success screen "
                 "alone can't show a value the store dropped; give the driver "
                 "reopen_text (PlaywrightDriver(page, reopen_url=...), on a page "
                 "made with browser.new_context().new_page() so it can open a "
@@ -1645,9 +1817,9 @@ class AutoCompiler:
                 params=params,
             )
         item_key = canonical_item_key(*(params[k] for k in key_fields))
-        reopen = _reopener(driver, params)
+        reopen, reopen_detail = _reopener(driver, params)
         if self.require_reopen and reopen is None:
-            return self._cannot_reopen("cold", item_key, params)
+            return self._cannot_reopen("cold", item_key, params, detail=reopen_detail)
         try:
             lease = self._lease()
             claim = self._claim(lease, item_key)
@@ -1676,9 +1848,10 @@ class AutoCompiler:
             lost = sorted(
                 k
                 for k, v in params.items()
-                if _fold(str(v))
-                and str(v) not in fields.values()
-                and any(s.op == "fill" and s.value == str(v) for s in recorder.steps)
+                if str(v) not in fields.values()
+                and any(
+                    s.op == "fill" and (s.value or "") == str(v) for s in recorder.steps
+                )
             )
             if lost:
                 # Typed, then overwritten in the same field: the save would
@@ -1720,7 +1893,11 @@ class AutoCompiler:
                 context=tuple(str(v) for v in params.values()),
                 aliases=aliases,
                 baseline=before.value,
-                reopened_floor=_marker_counts(before.value, self.error_markers),
+                reopened_floor=_error_lines(
+                    before.value,
+                    self.error_markers,
+                    (*fields.values(), *(str(v) for v in params.values())),
+                )[0],
             )
             state["check"] = check
             state["commit_target"] = target
@@ -1916,15 +2093,17 @@ class AutoCompiler:
         on Run 1's record, so it is not compiled.
         """
         values = {k: str(v) for k, v in params.items()}
-        inside = sorted(
-            k
-            for k, v in values.items()
-            if _holds(commit_target, v, record=k in key_fields)
+        reusable: set[str] = set()
+        inside, waived = _held_values(
+            commit_target, values, key_fields, self.reusable_targets
         )
+        if waived:
+            reusable.add(commit_target)
         if inside:
             return None, (
                 f"the save selector holds the value of {', '.join(inside)}, so "
-                "Run 2 would save through Run 1's record"
+                "Run 2 would save through Run 1's record (list it in "
+                "reusable_targets when it is the same for every record)"
             )
         saves = {commit_target, *self.commit_targets}
         for step in steps:
@@ -1940,18 +2119,21 @@ class AutoCompiler:
         last = {s.target: i for i, s in enumerate(steps) if s.op == "fill"}
         for index, step in enumerate(steps):
             # A target that holds a parameter value (``/records/row_101``,
-            # ``#row-101 .edit``) points at Run 1's record; Run 2 would open
-            # or change that record, so the trace is not compiled.
-            inside = sorted(
-                k
-                for k, v in values.items()
-                if _holds(step.target, v, record=k in key_fields)
+            # ``#row-101 .edit``, ``#saveQ`` for record ``Q``) points at Run
+            # 1's record; Run 2 would open or change that record, so the
+            # trace is not compiled. A target the caller declared the same
+            # for every record may hold a short record value as a piece.
+            inside, waived = _held_values(
+                step.target, values, key_fields, self.reusable_targets
             )
+            if waived:
+                reusable.add(step.target)
             if inside:
                 where = "goto address" if step.op == "goto" else "selector"
                 return None, (
                     f"a {where} holds the value of {', '.join(inside)}, so "
-                    "Run 2 would open Run 1's record"
+                    "Run 2 would open Run 1's record (list it in "
+                    "reusable_targets when it is the same for every record)"
                 )
             if step.op != "fill":
                 out.append(step)
@@ -2022,9 +2204,8 @@ class AutoCompiler:
             error_markers=check.markers,
             check_reopened=check.reopen is not None,
             source_trace_sha256=_sha256(trace),
-            reopened_marker_counts={
-                m: n for m, n in check.reopened_counts.items() if n
-            },
+            reopened_error_lines=dict(check.reopened_lines),
+            reusable_targets=tuple(sorted(reusable)),
         )
         return program, ""
 
@@ -2068,9 +2249,11 @@ class AutoCompiler:
                 params=params,
                 program=program,
             )
-        reopen = _reopener(driver, params)
+        reopen, reopen_detail = _reopener(driver, params)
         if (self.require_reopen or program.check_reopened) and reopen is None:
-            return self._cannot_reopen("warm", item_key, params, program)
+            return self._cannot_reopen(
+                "warm", item_key, params, program, detail=reopen_detail
+            )
         try:
             lease = self._lease()
             claim = self._claim(lease, item_key)
@@ -2161,7 +2344,7 @@ class AutoCompiler:
             context=tuple(str(v) for v in params.values()),
             aliases={s.identity: s.param for s in steps if s.op == "fill" and s.param},
             baseline=before.value,
-            reopened_floor=program.reopened_marker_counts,
+            reopened_floor=program.reopened_error_lines,
         )
         sent: dict[str, bool] = {}
 
@@ -2290,7 +2473,9 @@ class AutoCompiler:
         The program is checked again before every replay, the same way it was
         checked when compiled: each parameter is typed into a field, or names
         the record (``key=``, or an id-like name when no key is given) and is
-        not empty, and the save selector holds no value of this run.
+        not empty, the save selector holds no value of this run, and every
+        target compiled only because ``reusable_targets`` listed it is still
+        listed.
         """
         # Only a field's last fill reaches the save.
         last = {s.identity: s for s in program.steps if s.op == "fill"}
@@ -2307,12 +2492,17 @@ class AutoCompiler:
                 f"the program types no field for {', '.join(unused)}, so this run "
                 "would ignore them"
             )
-        inside = sorted(
-            k
-            for k, v in params.items()
-            if _holds(
-                program.commit_target, str(v), record=k in program.item_key_fields
+        dropped = sorted(set(program.reusable_targets) - set(self.reusable_targets))
+        if dropped:
+            return (
+                f"the program was compiled with {', '.join(dropped)} in "
+                "reusable_targets, and it is not in reusable_targets now"
             )
+        inside, _waived = _held_values(
+            program.commit_target,
+            {k: str(v) for k, v in params.items()},
+            program.item_key_fields,
+            self.reusable_targets,
         )
         if inside:
             return f"the program's save selector holds the value of {', '.join(inside)}"
@@ -2344,7 +2534,7 @@ class AutoCompiler:
         mask = _RepairMask(raw, self.repair_labels)
         try:
             twin = mask.html(page.value)
-            masked_failed = mask.text(failed)
+            masked_failed = mask.selector_text(failed)
             mask.check(masked_failed)
         except ValueError as exc:
             return None, f"; no drift repair: {exc}"
@@ -2487,7 +2677,7 @@ def auto_compile(agent: Any, *, workflow_id: str, **options: Any) -> AutoCompile
     See ``AutoCompiler`` for the options (``app``, ``cache_dir``, ``key``,
     ``on_before_commit``, ``signing_key``, ``lease``, ``settle_options``,
     ``require_reopen``, ``commit_targets``, ``safe_clicks``, ``constants``,
-    ``on_drift_repair``, ``repair_labels``). ``openadapt.wrap(agent, auto_compile={...})`` builds
+    ``on_drift_repair``, ``repair_labels``, ``reusable_targets``). ``openadapt.wrap(agent, auto_compile={...})`` builds
     the same thing.
     """
     return AutoCompiler(agent, workflow_id, **options)
