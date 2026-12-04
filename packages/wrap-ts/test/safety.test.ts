@@ -1899,6 +1899,9 @@ test('sixth review #5: cloudPrepareGate refuses an approval that overrides stage
         | 'missing-card'
         | 'changed-labels'
         | 'changed-origin'
+        | 'added-portal-name'
+        | 'missing-commit-mode'
+        | 'missing-nested-resolution'
         | 'wrong-action'
         | 'wrong-res-card-id'
         | 'non-string-binding'
@@ -1942,12 +1945,19 @@ test('sixth review #5: cloudPrepareGate refuses an approval that overrides stage
                 baseCard.control_labels = { ...(baseCard.control_labels as Record<string, string>), '0': 'Wire amount' }
             } else if (mode === 'changed-origin') {
                 baseCard.portal_origin = 'https://other.example'
+            } else if (mode === 'added-portal-name') {
+                baseCard.portal_name = 'Wrong Portal'
+            } else if (mode === 'missing-commit-mode') {
+                delete baseResolution.commit_mode
+            } else if (mode === 'missing-nested-resolution') {
+                delete baseResolution.resolution
             } else if (mode === 'wrong-action') {
                 baseResolution.action = 'reject'
             } else if (mode === 'wrong-res-card-id') {
                 baseResolution.card_id = 'ac_other'
             } else if (mode === 'non-string-binding') {
-                baseResolution.merged_bindings = { ...baseBindings, '0': ['$param_0'] }
+                // Same underlying string value wrapped in an array, so String() coercion would pass.
+                baseResolution.merged_bindings = { ...baseBindings, '0': [baseBindings['0']] }
             }
             const payload: Record<string, unknown> = { card_id: cardId, status: 'approved', resolution: baseResolution }
             if (returnedCard !== undefined) payload.card = returnedCard
@@ -1978,6 +1988,9 @@ test('sixth review #5: cloudPrepareGate refuses an approval that overrides stage
         'missing-card',
         'changed-labels',
         'changed-origin',
+        'added-portal-name',
+        'missing-commit-mode',
+        'missing-nested-resolution',
         'wrong-action',
         'wrong-res-card-id',
         'non-string-binding',
@@ -2033,11 +2046,29 @@ test('seventh review #3: selector context is not dropped across containers of th
     })
     assert.match(maskedB.html, /<button id="toolbar-btn" class="outpatient">/)
     assert.doesNotMatch(maskedB.html, /<button id="SYM_[0-9A-F]{8}" class="outpatient">/)
+
+    // Exact [class="compact"] matches only exact class attribute equality, not extra classes.
+    const exactHtml =
+        '<button class="compact">One</button>' +
+        '<button class="compact outpatient">Two</button>' +
+        '<button class="outpatient compact">Three</button>'
+    const maskedExact = maskHtmlForRepair(exactHtml, [], {
+        staticSelectors: ['button[class="compact"]'],
+    })
+    assert.match(maskedExact.html, /<button class="compact">/)
+    assert.equal((maskedExact.html.match(/compact/g) ?? []).length, 1, maskedExact.html)
+    assert.ok(!maskedExact.html.includes('outpatient'), maskedExact.html)
 })
 
-test('seventh review #6: canonicalItemKey rejects numeric IDs so Python and TypeScript never split leases on 42.0 or 0.000001', async (t) => {
+test('seventh review #6: canonicalItemKey rejects numeric IDs and Unicode-15.1/16.0 divergent code points', async (t) => {
     assert.throws(() => canonicalItemKey(42 as unknown as string), TypeError)
     assert.throws(() => canonicalItemKey(0.000001 as unknown as string), TypeError)
+    assert.throws(() => canonicalItemKey('ID-\u1c89'), TypeError)
+
+    const k1 = canonicalItemKey('NORTH|WEST', 'REF-9')
+    const k2 = canonicalItemKey('NORTH', 'WEST|REF-9')
+    assert.notEqual(k1, k2)
+    assert.equal(canonicalItemKey(k1), k1)
 
     const app = new FakeFormApp()
     const res = await autoCompile(formAgent(), {

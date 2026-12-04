@@ -160,7 +160,7 @@ const collapse = (text: string): string => text.replace(/\s+/g, ' ').trim()
 
 interface CompoundRule {
     tag: string | null
-    attrs: [string, string][]
+    attrs: [string, string, 'exact' | 'token'][]
 }
 
 /**
@@ -214,7 +214,7 @@ function parseDeclaredRules(selectors: readonly string[]): {
             const sel = piece.trim()
             if (!sel) continue
             let tag: string | null = null
-            const attrs: [string, string][] = []
+            const attrs: [string, string, 'exact' | 'token'][] = []
             let ok = true
             let i = 0
             while (i < sel.length) {
@@ -229,7 +229,7 @@ function parseDeclaredRules(selectors: readonly string[]): {
                         ok = false
                         break
                     }
-                    attrs.push([c === '#' ? 'id' : 'class', ident])
+                    attrs.push(c === '#' ? ['id', ident, 'exact'] : ['class', ident, 'token'])
                     i += 1 + ident.length
                 } else if (c === '[') {
                     const end = sel.indexOf(']', i)
@@ -244,12 +244,22 @@ function parseDeclaredRules(selectors: readonly string[]): {
                         ok = false
                         break
                     }
-                    const parts = attr === 'class' ? value.split(/\s+/).filter(Boolean) : [value]
-                    if (!parts.length) {
-                        ok = false
-                        break
+                    if (attr === 'class' && m[2] === '~') {
+                        const parts = value.split(/\s+/).filter(Boolean)
+                        if (!parts.length) {
+                            ok = false
+                            break
+                        }
+                        for (const v of parts) attrs.push(['class', v, 'token'])
+                    } else if (attr === 'class') {
+                        if (!value.trim()) {
+                            ok = false
+                            break
+                        }
+                        attrs.push(['class', value, 'exact'])
+                    } else {
+                        attrs.push([attr, value, 'exact'])
                     }
-                    for (const v of parts) attrs.push([attr, v])
                     i = end + 1
                 } else {
                     if (i !== 0) {
@@ -307,16 +317,24 @@ export function maskHtmlForRepair(html: string, values: readonly string[] = [], 
         return m[2] ? `${m[1]}${symbol(m[2])}${m[3]}` : text
     }
     /** Attribute values permitted to stay readable on one specific element. */
-    const allowedOnElement = (tagLow: string, attrs: ReadonlyMap<string, string>, classes: ReadonlySet<string>): Set<string> => {
+    const allowedOnElement = (
+        tagLow: string,
+        attrs: ReadonlyMap<string, string>,
+        classes: ReadonlySet<string>,
+    ): Set<string> => {
         const ok = new Set<string>()
         for (const rule of declared.rules) {
             if (rule.tag !== null && rule.tag !== tagLow) continue
-            const matches = rule.attrs.every(([attr, val]) =>
-                attr === 'class' ? classes.has(val) : (attrs.get(attr)?.trim() ?? '') === val,
-            )
+            const matches = rule.attrs.every(([attr, val, op]) => {
+                if (attr === 'class' && op === 'token') return classes.has(val)
+                if (attr === 'class' && op === 'exact') return attrs.get('class') === val
+                return (attrs.get(attr)?.trim() ?? '') === val
+            })
             if (!matches) continue
-            for (const [attr, val] of rule.attrs) {
-                if (!leaks(val)) ok.add(`${attr}\u0000${val}`)
+            for (const [attr, val, op] of rule.attrs) {
+                if (!leaks(val)) {
+                    ok.add(attr === 'class' && op === 'exact' ? `class-exact\u0000${val}` : `${attr}\u0000${val}`)
+                }
             }
         }
         return ok
@@ -324,10 +342,14 @@ export function maskHtmlForRepair(html: string, values: readonly string[] = [], 
     /**
      * `id`, `name`, `for`: kept only when a declared single-element selector
      * matches this exact element (a label's `for` may name an id-only rule).
-     * `class`: each class stays only when a rule matching this element names it.
+     * `class`: exact `[class="..."]` keeps the full attribute only on exact
+     * match; `.cls` / `[class~="cls"]` keeps only matched tokens.
      */
     const maskSelectorAttr = (attr: string, value: string, allowed: ReadonlySet<string>): string => {
-        if (attr === 'class') return value.replace(/\S+/g, (c) => (allowed.has(`class\u0000${c}`) ? c : symbol(c)))
+        if (attr === 'class') {
+            if (allowed.has(`class-exact\u0000${value}`)) return value
+            return value.replace(/\S+/g, (c) => (allowed.has(`class\u0000${c}`) ? c : symbol(c)))
+        }
         const whole = value.trim()
         const ok =
             allowed.has(`${attr}\u0000${whole}`) ||
@@ -471,6 +493,7 @@ export function maskHtmlForRepair(html: string, values: readonly string[] = [], 
                 if (!p.hasVal) continue
                 const aLow = p.attr.toLowerCase()
                 if (aLow === 'class') {
+                    if (!elemAttrs.has('class')) elemAttrs.set('class', p.value)
                     for (const tok of p.value.split(/\s+/).filter(Boolean)) elemClasses.add(tok)
                 } else if (SELECTOR_ATTRS.has(aLow) && !elemAttrs.has(aLow)) {
                     elemAttrs.set(aLow, p.value)
