@@ -5,13 +5,14 @@ import { createHmac, randomBytes } from 'node:crypto'
  *
  * `maskHtmlForRepair(html, values, { staticLabels })` keeps the page's
  * structure and replaces what the page holds with placeholders like
- * `SYM_1A2B3C4D`. Common form words ("save", "email", "button") stay
- * readable only in the attributes a selector is built from (`id`, `name`,
- * `class`, `for`, `type`, `role`) of a form control (`input`, `select`,
- * `textarea`, `button`, `label`, `option`, `form`, `fieldset`), and in
- * `type` and `role` anywhere. On any other element an id or class can be
- * built from a record's data (a row's `class="visit-outpatient"`), so every
- * word of it becomes a placeholder. Text a page
+ * `SYM_1A2B3C4D`. In the attributes a selector is built from (`id`,
+ * `name`, `class`, `for`), on any element, a word stays readable only when
+ * it is one of `staticWords` (the words of the selectors in the caller's
+ * code); every other word becomes a placeholder, since a page can build an
+ * id or class from a record's data (`class="visit-outpatient"` on another
+ * record's row or on a control rendered for it). Common form words ("email",
+ * "tab") stay readable only in `type` and `role`, whose values HTML and ARIA
+ * enumerate. Text a page
  * shows can be data even where it names a control (a row header or a
  * heading that holds another record's visit type), so the text of a label,
  * button, legend, heading or table header, and `aria-label` and
@@ -27,8 +28,8 @@ import { createHmac, randomBytes } from 'node:crypto'
  * common form word. Script and style elements and comments are dropped.
  *
  * Each tag is parsed (quotes and all) and written again from its parts.
- * Standard HTML tag and attribute names are kept; any other name (a custom
- * element, `data-patient-17`) is masked word by word like text, so an
+ * Standard HTML tag, attribute and ARIA attribute names are kept; any other name (a custom
+ * element, `data-patient-17`) is masked word by word like a selector, so an
  * identifier in a name doesn't leak either. Input the parser doesn't handle
  * (an unclosed tag, quote, comment or script, a processing instruction)
  * throws instead of passing anything through, and then no repair is asked
@@ -47,7 +48,7 @@ export interface MaskedPage {
     html: string
     /** Replace placeholders in `text` with the words they stand for. */
     unmask(text: string): string
-    /** Mask more text (a selector, an error message) with the same placeholders. */
+    /** Mask a selector with the same placeholders: only `staticWords` stay readable. */
     mask(text: string): string
 }
 
@@ -90,6 +91,17 @@ const HTML_ATTRS: ReadonlySet<string> = new Set(
     ).split(' '),
 )
 
+// Standard ARIA attribute names (after `aria-`): kept, like HTML attribute names.
+const ARIA_ATTRS: ReadonlySet<string> = new Set(
+    (
+        'activedescendant atomic autocomplete busy checked colcount colindex colspan controls current ' +
+        'describedby description details disabled errormessage expanded flowto haspopup hidden invalid ' +
+        'keyshortcuts label labelledby level live modal multiline multiselectable orientation owns ' +
+        'placeholder posinset pressed readonly relevant required roledescription rowcount rowindex rowspan ' +
+        'selected setsize sort valuemax valuemin valuenow valuetext'
+    ).split(' '),
+)
+
 const PLACEHOLDER = /SYM_[0-9A-F]{8}/g
 const WORD = /SYM_[0-9A-F]{8}|[\p{L}\p{M}\p{N}_]+/gu
 const NAME_START = /[A-Za-z]/
@@ -100,13 +112,11 @@ const BARE_VALUE = /[^\s>]+/y
 const RAW_TEXT = new Set(['script', 'style'])
 // Elements whose own text names a control: readable only when it is a declared static label.
 const LABEL_TAGS = new Set(['label', 'button', 'legend', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'th', 'caption', 'summary'])
-// Attributes a selector is built from: masked word by word, UI words kept, on a form control only.
-const SELECTOR_ATTRS = new Set(['id', 'name', 'class', 'for', 'type', 'role'])
+// Attributes a selector is built from: masked word by word, only declared static words kept. A page
+// can build an id or class from a record's data (`class="visit-outpatient"`), on a row or on a control.
+const SELECTOR_ATTRS = new Set(['id', 'name', 'class', 'for'])
 // Values HTML and ARIA enumerate (`type="email"`, `role="tab"`): UI words kept on any element.
 const ENUM_ATTRS = new Set(['type', 'role'])
-// The elements a repaired fill can target. On any other element (a row, a list item) an id or class
-// can be built from a record's data (`class="visit-outpatient"`), so every word of it is replaced.
-const FORM_TAGS = new Set(['form', 'fieldset', 'label', 'input', 'select', 'option', 'textarea', 'button'])
 // Attributes that hold shown text: like LABEL_TAGS text.
 const LABEL_ATTRS = new Set(['aria-label', 'placeholder'])
 const VOID_TAGS = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr'])
@@ -128,6 +138,12 @@ function sticky(re: RegExp, text: string, at: number): string {
 export interface MaskOptions {
     /** Label texts from the caller's code that may stay readable where a page shows control names. */
     staticLabels?: readonly string[]
+    /**
+     * Words from the selectors in the caller's code (`email` from `#email`)
+     * that may stay readable in an `id`, `name`, `class` or `for`, and in a
+     * selector passed to `mask`. A word of `values` is replaced even so.
+     */
+    staticWords?: readonly string[]
 }
 
 const collapse = (text: string): string => text.replace(/\s+/g, ' ').trim()
@@ -137,6 +153,7 @@ export function maskHtmlForRepair(html: string, values: readonly string[] = [], 
     const secret = new Set<string>()
     for (const v of values) for (const w of String(v).match(WORD) ?? []) secret.add(w.toLowerCase())
     const statics = new Set((options.staticLabels ?? []).map((l) => collapse(String(l))).filter(Boolean))
+    const staticWords = new Set((options.staticWords ?? []).flatMap((w) => String(w).match(WORD) ?? []).map((w) => w.toLowerCase()))
     const toSym = new Map<string, string>()
     const toRaw = new Map<string, string>()
 
@@ -171,13 +188,21 @@ export function maskHtmlForRepair(html: string, values: readonly string[] = [], 
         const m = /^(\s*)([\s\S]*?)(\s*)$/.exec(text) as RegExpExecArray
         return m[2] ? `${m[1]}${symbol(m[2], true)}${m[3]}` : text
     }
+    /** Only declared static words stay; whole when anything but plain ASCII would be left. */
+    const maskSelector = (text: string): string => {
+        const words = maskValues(text).replace(WORD, (w) => {
+            const low = w.toLowerCase()
+            return staticWords.has(low) && !secret.has(low) ? w : symbol(w, true)
+        })
+        return PLAIN_REST.test(words.replace(PLACEHOLDER, '')) ? words : maskWhole(text)
+    }
     const stack: string[] = []
-    const tagName = (name: string): string => (HTML_TAGS.has(name.toLowerCase()) ? name : maskText(name))
+    const tagName = (name: string): string => (HTML_TAGS.has(name.toLowerCase()) ? name : maskSelector(name))
     const attrName = (name: string): string => {
         const low = name.toLowerCase()
-        if (HTML_ATTRS.has(low)) return name
+        if (HTML_ATTRS.has(low) || (low.startsWith('aria-') && ARIA_ATTRS.has(low.slice(5)))) return name
         const prefix = /^(aria|data)-/i.exec(name)?.[0] ?? ''
-        return prefix + maskText(name.slice(prefix.length))
+        return prefix + maskSelector(name.slice(prefix.length))
     }
 
     /** A declared static label stays as it is, unless a value's word is in it; anything else goes whole. */
@@ -190,14 +215,10 @@ export function maskHtmlForRepair(html: string, values: readonly string[] = [], 
         return ok ? text : maskWhole(text)
     }
     const maskBody = (text: string): string => (LABEL_TAGS.has(stack[stack.length - 1] ?? '') ? maskShown(text) : maskWhole(text))
-    /** Every word replaced, UI words too; whole when anything but plain ASCII would be left. */
-    const maskWords = (text: string): string => {
-        const words = maskValues(text).replace(WORD, (w) => symbol(w, true))
-        return PLAIN_REST.test(words.replace(PLACEHOLDER, '')) ? words : maskWhole(text)
-    }
-    const maskAttr = (tag: string, name: string, value: string): string => {
+    const maskAttr = (name: string, value: string): string => {
         const low = name.toLowerCase()
-        if (SELECTOR_ATTRS.has(low)) return ENUM_ATTRS.has(low) || FORM_TAGS.has(tag) ? maskLabel(value) : maskWords(value)
+        if (ENUM_ATTRS.has(low)) return maskLabel(value)
+        if (SELECTOR_ATTRS.has(low)) return maskSelector(value)
         return LABEL_ATTRS.has(low) ? maskShown(value) : maskWhole(value)
     }
 
@@ -281,7 +302,7 @@ export function maskHtmlForRepair(html: string, values: readonly string[] = [], 
                 if (!value || /["'<=`]/.test(value)) throw new UnsupportedHtml(`a bad unquoted value in <${name}>`)
                 j += value.length
             }
-            tag += `${before}=${after}${quote}${maskAttr(name.toLowerCase(), attr, value)}${quote}`
+            tag += `${before}=${after}${quote}${maskAttr(attr, value)}${quote}`
         }
         const low = name.toLowerCase()
         if (!closing && RAW_TEXT.has(low) && !tag.endsWith('/>')) {
@@ -306,7 +327,7 @@ export function maskHtmlForRepair(html: string, values: readonly string[] = [], 
 
     return {
         html: out,
-        mask: maskText,
+        mask: maskSelector,
         unmask: (text: string) => String(text).replace(PLACEHOLDER, (sym) => toRaw.get(sym) ?? sym),
     }
 }

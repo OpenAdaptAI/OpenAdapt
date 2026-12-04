@@ -642,18 +642,23 @@ export function wireTtlS(ttlMs: number): number {
  *   (404 for an unknown item) with `{"ok": false, reason, record}`.
  * - `GET status?app=&item_key=` answers `{record}` (`null` when unknown).
  *
- * `reserve` is `uncertain` that the server refuses (409) when the row is
- * already uncertain, done in one transaction. A server without the verb
- * answers 404, which reads as a refused reservation, so no save is sent.
+ * `reserve` is `uncertain` that the server refuses (409, reason
+ * `already_uncertain` or `expired`) when the row is already uncertain or the
+ * claim has run out, done in one transaction. openadapt-cloud serves it from
+ * openadapt-cloud#631 (`src/lib/workLeaseRoutes.ts`, `handleReserve`). A
+ * server without the route answers 404 with no lease answer: `reserve`
+ * throws `LeaseUnavailable` saying so, and no save is sent.
  *
  * What is sent is what the server accepts, and no more: `item_key` is
  * `leaseItemDigest(hmacKey, itemKey)` (64 lowercase hex), `app` is trimmed
  * and lower-cased, `note` is a short code (`wireNote`), and `ttl_s` is kept
  * inside 1..3600. Times come back as ISO-8601 strings. The server makes
  * every decision with the rules above. A network error or an unreadable
- * answer on `claim` or `status` throws `LeaseUnavailable`, so a dropped
- * connection never reads as a free item; on the fenced calls it returns
- * false, which callers already treat as a lost claim.
+ * answer on `claim`, `status`, `reserve` or `commit` throws
+ * `LeaseUnavailable`: a dropped connection never reads as a free item, and a
+ * lost commit answer is checked against the row (settleOnce reads it), since
+ * the commit may have landed. On `heartbeat`, `uncertain` and `release` it
+ * returns false, which callers already treat as a lost claim.
  */
 export class RemoteWorkLease implements WorkLease {
     readonly baseUrl: string
@@ -754,28 +759,47 @@ export class RemoteWorkLease implements WorkLease {
         }
     }
 
-    private async held(claim: LeaseClaim, verb: HeldVerb, extra: Record<string, unknown>): Promise<boolean> {
+    /**
+     * A fenced call. `true` on `{"ok": true}`; `false` on the server's
+     * refusal (a 409 or 404 with `{"ok": false}`). Anything else (no answer,
+     * a dropped connection, a 5xx, an answer in another shape) is not an
+     * answer: `strict` calls throw `LeaseUnavailable`, since the server may
+     * have done it; the others return false.
+     */
+    private async held(claim: LeaseClaim, verb: HeldVerb, extra: Record<string, unknown>, strict = false): Promise<boolean> {
         if (!isGranted(claim)) return false
+        const where = `POST ${this.baseUrl}/api/v1/leases/${verb}`
+        let status: number
+        let payload: unknown
         try {
-            const { status, payload } = await this.request('POST', verb, {
+            ;({ status, payload } = await this.request('POST', verb, {
                 ...this.wireKey(claim.app, claim.itemKey),
                 holder: claim.holder,
                 fence: claim.fence,
                 ...extra,
-            })
-            return status === 200 && !!payload && typeof payload === 'object' && (payload as { ok?: unknown }).ok === true
+            }))
         } catch (err) {
-            if (err instanceof LeaseUnavailable) return false
+            if (err instanceof LeaseUnavailable && !strict) return false
             throw err
         }
+        const ok = !!payload && typeof payload === 'object' ? (payload as { ok?: unknown }).ok : undefined
+        if (status === 200 && ok === true) return true
+        if ((status === 409 || status === 404) && ok === false) return false
+        if (!strict) return false
+        if (status === 404) {
+            const since = verb === 'reserve' ? ' (openadapt-cloud serves it from openadapt-cloud#631)' : ''
+            throw new LeaseUnavailable(`${where}: 404 without a lease answer; this server has no ${verb} route${since}`)
+        }
+        throw new LeaseUnavailable(`${where}: answered ${status} without a lease answer (${JSON.stringify(payload)})`)
     }
 
     heartbeat(claim: LeaseClaim, options: { ttlMs?: number } = {}): Promise<boolean> {
         return this.held(claim, 'heartbeat', { ttl_s: wireTtlS(options.ttlMs ?? this.ttlMs) })
     }
 
+    /** Throws `LeaseUnavailable` when the server's answer was lost: the commit may have landed, so read the row. */
     commit(claim: LeaseClaim, note = ''): Promise<boolean> {
-        return this.held(claim, 'commit', { note: wireNote(note) })
+        return this.held(claim, 'commit', { note: wireNote(note) }, true)
     }
 
     release(claim: LeaseClaim, options: ReleaseOptions = {}): Promise<boolean> {
@@ -786,8 +810,13 @@ export class RemoteWorkLease implements WorkLease {
         return this.held(claim, 'uncertain', { note: wireNote(note) })
     }
 
+    /**
+     * `POST /api/v1/leases/reserve`, served by openadapt-cloud from
+     * openadapt-cloud#631. Throws `LeaseUnavailable` on a server without the
+     * route, or when the answer was lost; settleOnce then sends nothing.
+     */
     reserve(claim: LeaseClaim, note = ''): Promise<boolean> {
-        return this.held(claim, 'reserve', { note: wireNote(note) })
+        return this.held(claim, 'reserve', { note: wireNote(note) }, true)
     }
 
     async status(app: string, itemKey: string): Promise<LeaseRecord | null> {

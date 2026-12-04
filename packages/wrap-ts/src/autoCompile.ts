@@ -68,10 +68,14 @@ import { settleOnce, type ReadBack, type SettleOptions, type SettleResult } from
  *
  * `VERIFIED` needs the reopened record as fields keyed by the parameter each
  * value came from or by the selector the program fills: each value, an
- * emptied field included, must equal its own field. A field whose selector a
- * repair replaced is looked up by its parameter only, never by a selector. Page text can't tie a value to its field or to the record (a "No
- * contact C-1042" page shows the id and the word "contact"), so a text
- * answer from `reopenText` never confirms a save.
+ * emptied field included, must equal its own field, and one stored field
+ * confirms one filled field only, so one parameter typed into two fields is
+ * refused before Save. A field whose selector a repair chose is looked up by
+ * its parameter only, never by a selector, on every later replay too; with
+ * `requireReopen: false` no field is repaired. An emptied field is bound to
+ * a parameter only through `fieldParams`. Page text can't tie a value to its
+ * field or to the record (a "No contact C-1042" page shows the id and the
+ * word "contact"), so a text answer from `reopenText` never confirms a save.
  *
  * The program file has the same format and digest as the one Python's
  * `openadapt.auto_compile` writes.
@@ -202,6 +206,13 @@ export interface ProgramStep {
     value: string | null
     param: string | null
     check: boolean
+    /**
+     * Set when `onDriftRepair` chose this step's selector. The reopened
+     * record must then show the field under its parameter, on this replay and
+     * every later one. Written only when true, so a program with no repair
+     * has the same bytes and digest as Python's.
+     */
+    repaired?: boolean
 }
 
 /** A program compiled from one verified Run 1, as stored on disk. */
@@ -301,6 +312,15 @@ export interface AutoCompileOptions {
      */
     reusableTargets?: readonly string[]
     /**
+     * Selector to the parameter its field holds (`{ '#email': 'email' }`),
+     * for a field Run 1 may fill with an empty value. A typed value is bound
+     * to the one parameter with that value, but an empty one says nothing
+     * about which parameter it was, so without this it is bound to none and
+     * the reopened record must give it by selector. A listed field must hold
+     * that parameter's value, or Run 1's save is refused.
+     */
+    fieldParams?: Readonly<Record<string, string>>
+    /**
      * Default true: `VERIFIED` needs the reopened record, so a driver without
      * `reopenText` stops before anything is typed. With false, the check reads
      * only the post-save screen and the receipt says `same_screen`.
@@ -314,7 +334,12 @@ export interface AutoCompileOptions {
      * Clicks are never repaired: a new click target could be the save control.
      * The new selector must be one of `reusableTargets`. One run repairs at
      * most one field: when a second fill fails the run stops before the save,
-     * since two repaired fields could trade places.
+     * since two repaired fields could trade places. A repaired field is
+     * checked under its parameter in the reopened record, on that run and on
+     * every later replay, so with `requireReopen: false` a failed fill stops
+     * the run before the save instead. In an `id`, `name`, `class` or `for`
+     * on the masked page, only words of `reusableTargets`, `commitTargets`
+     * and `safeClickTargets` stay readable.
      */
     onDriftRepair?: (request: DriftRepairRequest) => MaybePromise<string | null | undefined>
     /**
@@ -411,7 +436,14 @@ function programBody(p: Omit<CompiledProgram, 'sha256'>): Omit<CompiledProgram, 
         schema: p.schema,
         workflow_id: p.workflow_id,
         app: p.app,
-        steps: p.steps.map((s) => ({ op: s.op, target: s.target, value: s.value, param: s.param, check: s.check })),
+        steps: p.steps.map((s) => ({
+            op: s.op,
+            target: s.target,
+            value: s.value,
+            param: s.param,
+            check: s.check,
+            ...(s.repaired === true ? { repaired: true } : {}),
+        })),
         commit_target: p.commit_target,
         params: [...p.params],
         item_key_fields: [...p.item_key_fields],
@@ -436,6 +468,7 @@ export function parseProgram(raw: unknown): CompiledProgram {
             value: step.value === null || step.value === undefined ? null : String(step.value),
             param: step.param === null || step.param === undefined ? null : String(step.param),
             check: Boolean(step.check),
+            ...(step.repaired === true ? { repaired: true } : {}),
         }
     })
     const body = programBody({
@@ -473,10 +506,10 @@ interface ExpectedField {
 /**
  * The names a reopened record may give a filled field: the parameter its
  * value came from, then the program's selector. A repaired field has only
- * its parameter. The selector a repair proposed is the repair's guess, so it
- * never counts; and the old selector would stop matching once the repaired
- * program is cached, so a repair is confirmed only under the one name every
- * later replay checks too.
+ * its parameter, in the run that repaired it and in every replay of the
+ * program it was saved to (the step keeps `repaired: true`). The selector a
+ * repair chose is the repair's guess, so a record read by that selector
+ * agrees with it whatever field it lands in; it never counts.
  */
 function fieldKeys(param: string | null, programTarget: string, repaired: boolean): string[] {
     if (repaired) return param ? [param] : []
@@ -552,13 +585,20 @@ class ScreenCheck {
             } else if (value !== undefined && typeof value === 'object' && !Array.isArray(value)) {
                 const record = value as Record<string, unknown>
                 held += 1 // a record came back, so it exists
+                // One stored field is evidence for one filled field: two fields read from one key
+                // would pass when the store kept only one of them.
+                const used = new Map<string, string>()
                 for (const f of this.expected) {
                     const key = f.keys.find((k) => Object.hasOwn(record, k))
                     const got = key === undefined ? undefined : record[key]
+                    const other = key === undefined ? undefined : used.get(key)
+                    if (key !== undefined) used.set(key, f.name)
                     const same =
                         (typeof got === 'string' || typeof got === 'number') &&
                         normalizeText(String(got)) === normalizeText(f.value)
-                    if (same) held += 1
+                    if (other !== undefined) {
+                        problems.push(`reopened:${f.name} and ${other} are both read from ${key}, so one stored field can't confirm both`)
+                    } else if (same) held += 1
                     else {
                         refuted = true
                         problems.push(
@@ -932,10 +972,24 @@ export class AutoCompiler {
                 }
                 staged[s.target] = s.value ?? ''
             }
-            const expected = Object.entries(staged).map(([target, value]): ExpectedField => {
-                const sources = normalizeText(value) ? Object.keys(params).filter((k) => String(params[k]) === value) : []
-                return { name: target, value, keys: fieldKeys(sources.length === 1 ? (sources[0] as string) : null, target, false) }
-            })
+            const bindings = new Map<string, string | null>()
+            for (const [target, value] of Object.entries(staged)) {
+                const bound = this.boundParam(target, value, params)
+                if (typeof bound === 'object' && bound !== null) {
+                    rejected = true
+                    throw new CommitRejected(`${bound.refused}; the save was not sent`)
+                }
+                const twice = [...bindings].find(([, p]) => bound !== null && p === bound)
+                if (twice) {
+                    // One stored value can then confirm both fields, and a replay can't tell them apart.
+                    rejected = true
+                    throw new CommitRejected(`${twice[0]} and ${target} both hold ${bound}; the save was not sent`)
+                }
+                bindings.set(target, bound)
+            }
+            const expected = Object.entries(staged).map(
+                ([target, value]): ExpectedField => ({ name: target, value, keys: fieldKeys(bindings.get(target) ?? null, target, false) }),
+            )
             const card: StagedCard = {
                 workflowId: this.workflowId,
                 app: this.app,
@@ -1145,6 +1199,25 @@ export class AutoCompiler {
     }
 
     /**
+     * The parameter a filled field holds: the one `fieldParams` names, else
+     * the one parameter whose value was typed, else null (an empty value, or
+     * one that matches no single parameter). `{ refused }` when `fieldParams`
+     * names a parameter the field doesn't hold.
+     */
+    private boundParam(target: string, value: string, params: Params): string | null | { refused: string } {
+        const declared = this.options.fieldParams
+        if (declared && Object.hasOwn(declared, target)) {
+            const p = declared[target] as string
+            if (!Object.hasOwn(params, p)) return { refused: `fieldParams binds ${target} to ${p}, which is not a parameter` }
+            if (String(params[p]) !== value) return { refused: `fieldParams binds ${target} to ${p}, but it was filled with another value` }
+            return p
+        }
+        if (!normalizeText(value)) return null
+        const sources = Object.keys(params).filter((k) => String(params[k]) === value)
+        return sources.length === 1 ? (sources[0] as string) : null
+    }
+
+    /**
      * The program for a verified Run 1, or why it can't be one. A program must
      * replay to the next record, so a trace is not compiled when Run 2 would
      * repeat anything of Run 1's record: a typed value no single parameter
@@ -1177,19 +1250,20 @@ export class AutoCompiler {
                 continue
             }
             const value = step.value ?? ''
-            if (normalizeText(value) === '') {
+            const source = this.boundParam(step.target, value, params)
+            if (typeof source === 'object' && source !== null) return source.refused
+            if (source === null && normalizeText(value) === '') {
                 // An empty fill clears the field; it says nothing about which parameter it was, so it binds none.
                 out.push({ op: 'fill', target: step.target, value, param: null, check: false })
                 continue
             }
-            const sources = Object.keys(params).filter((k) => String(params[k]) === value)
-            if (sources.length > 1) {
-                return `the value typed into ${step.target} matches several parameters (${sources.sort().join(', ')})`
+            if (source === null) {
+                const sources = Object.keys(params).filter((k) => String(params[k]) === value)
+                return sources.length > 1
+                    ? `the value typed into ${step.target} matches several parameters (${sources.sort().join(', ')})`
+                    : `the value typed into ${step.target} is not one parameter's value, so a replay would type Run 1's value; pass it as a parameter`
             }
-            const source = sources[0]
-            if (source === undefined) {
-                return `the value typed into ${step.target} is not one parameter's value, so a replay would type Run 1's value; pass it as a parameter`
-            }
+            if (bound.has(source)) return `${source} is typed into two fields, so one stored value could confirm both`
             bound.add(source)
             out.push({ op: 'fill', target: step.target, value: null, param: source, check: true })
         }
@@ -1221,6 +1295,7 @@ export class AutoCompiler {
             return `the Save control ${JSON.stringify(commitTarget)} is not in reusableTargets, so a replay could save another record's row`
         }
         const filled = new Set<string>()
+        const typed = new Set<string>()
         for (const step of steps) {
             if (step.op === 'fill') {
                 if (!this.isReusableTarget(step.target)) {
@@ -1230,6 +1305,10 @@ export class AutoCompiler {
                     return `the field ${JSON.stringify(step.target)} is filled twice, so one value would overwrite the other`
                 }
                 filled.add(step.target)
+                if (step.param !== null && typed.has(step.param)) {
+                    return `${step.param} is typed into two fields, so one stored value could confirm both`
+                }
+                if (step.param !== null) typed.add(step.param)
             }
             if (step.op === 'click' && step.target === commitTarget) return `the steps click the save control ${commitTarget} before the save`
             if (step.op === 'click' && !this.isSafeClick(step.target)) {
@@ -1317,6 +1396,15 @@ export class AutoCompiler {
                                 'ambiguous_repair',
                             )
                         }
+                        if (!(useReopen && reopen) && step.op === 'fill' && this.options.onDriftRepair) {
+                            // The post-save screen shows a value wherever it landed, so it can't tell a repair
+                            // that filled the right field from one that filled another.
+                            return await stopBeforeSave(
+                                `step ${index} (${step.op} ${step.target}) failed, and a repaired field can only be ` +
+                                    'checked in the reopened record (requireReopen is false)',
+                                'repair_unverifiable',
+                            )
+                        }
                         const fixedTarget = await this.repairTarget(driver, params, program, index, step, err)
                         if (fixedTarget === null) throw err
                         await doStep(step, fixedTarget)
@@ -1334,12 +1422,13 @@ export class AutoCompiler {
                         return await stopBeforeSave(`step ${index} wrote ${target}, which an earlier step already wrote`, 'conflicting_targets')
                     }
                     written.add(target)
-                    // Checked under the parameter it binds, or the program's selector: never under the
-                    // selector a repair proposed, which would make the check agree with the guess.
+                    // Checked under the parameter it binds, or the program's selector: never under a
+                    // selector a repair chose, in this run or an earlier one, which would make the check
+                    // agree with the guess.
                     expected.push({
                         name: step.target,
                         value: step.param ? String(params[step.param]) : (step.value ?? ''),
-                        keys: fieldKeys(step.param, step.target, target !== step.target),
+                        keys: fieldKeys(step.param, step.target, step.repaired === true || target !== step.target),
                     })
                 }
             }
@@ -1366,7 +1455,10 @@ export class AutoCompiler {
         let note = ''
         let code = 'verified_replayed'
         if (repaired.length) {
-            const steps = program.steps.map((s, i) => ({ ...s, target: repaired.find((r) => r.stepIndex === i)?.to ?? s.target }))
+            const steps = program.steps.map((s, i) => {
+                const to = repaired.find((r) => r.stepIndex === i)?.to
+                return to === undefined ? { ...s } : { ...s, target: to, repaired: true }
+            })
             const body = programBody({ ...program, steps })
             saved = { ...body, sha256: sha256Hex(canonicalJson(body)) }
             const which = repaired.map((r) => `step ${r.stepIndex}`).join(', ')
@@ -1395,8 +1487,8 @@ export class AutoCompiler {
 
     /**
      * Ask `onDriftRepair` for a new selector. It sees the page with every
-     * parameter value and typed value masked, the failing selector masked the
-     * same way, the parameter as a generated slot (`param_<n>`, n counting
+     * parameter value and typed value masked, every selector word not in the
+     * declared targets masked, the failing selector masked the same way, the parameter as a generated slot (`param_<n>`, n counting
      * the program's sorted parameter names) unless `repairParamNames` lists
      * it, and a fixed error code instead of the driver's message. Any failure
      * here, including a page the masker can't parse, means no repair.
@@ -1417,7 +1509,13 @@ export class AutoCompiler {
             const html = await driver.html()
             if (typeof html !== 'string') return null
             const values = [...Object.values(params).map(String), ...program.steps.map((s) => s.value ?? '')]
-            const masked = maskHtmlForRepair(html, values, { staticLabels: this.options.repairLabels ?? [] })
+            // Only the words of selectors written in the caller's code stay readable in an id or class.
+            const declared = [
+                ...(this.options.reusableTargets ?? []),
+                ...(this.options.commitTargets ?? []),
+                ...(this.options.safeClickTargets ?? []),
+            ]
+            const masked = maskHtmlForRepair(html, values, { staticLabels: this.options.repairLabels ?? [], staticWords: declared })
             let param: string | null = null
             if (step.param !== null) {
                 // A runtime parameter name can itself be a record code, so it goes as a slot unless declared.

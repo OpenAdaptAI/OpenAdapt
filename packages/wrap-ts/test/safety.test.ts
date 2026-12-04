@@ -1,7 +1,8 @@
 // One test or more for each blocking issue in the adversarial reviews of PR #2906
 // (the first review, the re-review of 2a528d9c, marked "re-review", the third
-// review of f4cbe2c5, marked "third review", and the fourth review of
-// 96300fe4, marked "fourth review").
+// review of f4cbe2c5, marked "third review", the fourth review of 96300fe4,
+// marked "fourth review", and the fifth review of ec472bc7, marked "fifth
+// review").
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { chmodSync, mkdirSync, utimesSync, writeFileSync } from 'node:fs'
@@ -20,11 +21,13 @@ import {
     canonicalItemKey,
     canonicalJson,
     cloudPrepareGate,
+    sha256Hex,
     generateSigningKey,
     maskHtmlForRepair,
     settleOnce,
     zeroPhiPrepareCard,
     type AutoCompileOptions,
+    type CompiledProgram,
     type DriftRepairRequest,
     type FunctionAgent,
     type LeaseClaim,
@@ -545,7 +548,7 @@ test('#6 a ">" inside a quoted attribute, custom names and ids never reach the r
     const html =
         '<form><input value="x>Rowan Vale" data-rowan-vale="C-1001"><x-patient-c1001 title=\'a > Rowan\'>Sasha</x-patient-c1001>' +
         '<label>Email<input id="email"></label></form>'
-    const masked = maskHtmlForRepair(html, [ROWAN.name], { staticLabels: ['Email'] })
+    const masked = maskHtmlForRepair(html, [ROWAN.name], { staticLabels: ['Email'], staticWords: ['#email'] })
     for (const raw of ['Rowan', 'rowan', 'Vale', 'vale', 'C-1001', '1001', 'Sasha', 'patient', 'c1001']) {
         assert.ok(!masked.html.replace(/SYM_[0-9A-F]{8}/g, 'SYM').includes(raw), `${raw} in ${masked.html}`)
     }
@@ -576,7 +579,7 @@ test('#6 re-review: a typed check mark and another record\'s "outpatient" never 
         '<form><label>Status<input id="status" value="✓"></label>' +
         '<label>Visit<input name="visit" value="Outpatient" title="Outpatient"></label></form>' +
         '<ul><li data-row="r-77">Outpatient</li><li>Email</li></ul>'
-    const masked = maskHtmlForRepair(html, ['✓'], { staticLabels: ['Status'] })
+    const masked = maskHtmlForRepair(html, ['✓'], { staticLabels: ['Status'], staticWords: ['#status'] })
     const visible = masked.html.replace(/SYM_[0-9A-F]{8}/g, 'SYM')
     for (const raw of ['✓', 'Outpatient', 'outpatient', 'r-77', '<li>Email']) assert.ok(!visible.includes(raw), `${raw} in ${masked.html}`)
     // Declared labels and selector attributes stay readable for the repair agent.
@@ -1416,8 +1419,8 @@ test('fourth review #5: the repair hook gets a parameter slot, a fixed error cod
     assert.equal(req.param, 'param_2')
     assert.equal(req.error, 'selector_not_found')
     assert.ok(!/outpatient/i.test(JSON.stringify(req).replace(/SYM_[0-9A-F]{8}/g, 'SYM')), JSON.stringify(req))
-    // Form controls keep their common words, so the agent can still find the field.
-    assert.match(req.maskedHtml, /<input id="email-SYM_[0-9A-F]{8}" class="email-field">/)
+    // Words of declared selectors stay readable, so the agent can still find the field; "field" is not declared.
+    assert.match(req.maskedHtml, /<input id="email-address" class="email-SYM_[0-9A-F]{8}">/)
 
     // A name the caller declares is sent as it is.
     const dir2 = tempDir(t)
@@ -1478,6 +1481,296 @@ test('fourth review: the shipped Playwright example replays Run 2 with 0 agent c
     assert.match(lines[1] ?? '', /^C-1002: VERIFIED \(warm\), agent calls 0, saves 1, receipt confirmed \(reopened\), signature verifies$/)
     assert.match(lines[2] ?? '', /^C-1002: DUPLICATE_SKIPPED \(warm\), agent calls 0, saves 0, receipt blocked \(unchecked\), signature verifies$/)
     assert.equal(lines[3], 'the app saved 2 contacts')
+})
+
+// -- fifth review (of ec472bc7) ------------------------------------------------
+
+/**
+ * A form whose controls can move between records: `controls` maps each
+ * selector to the stored field it writes. `reopenText` answers like the
+ * review's read-back: a parameter key for each stored field named like a
+ * parameter, and a key for each current selector.
+ */
+function movableForm() {
+    const form = {
+        controls: { '#name': 'name', '#email': 'email', '#contact-id': 'contact_id' } as Record<string, string>,
+        saves: [] as Record<string, string>[],
+        /** A stored field the store drops on save. */
+        drop: null as string | null,
+        saveClicks: 0,
+        repairAsks: 0,
+        driver() {
+            let fields: Record<string, string> = {}
+            let page = 'blank'
+            return {
+                goto: () => {
+                    page = 'form'
+                    fields = {}
+                },
+                fill: (target: string, value: string) => {
+                    const field = form.controls[target]
+                    if (page !== 'form' || field === undefined) throw new TimeoutError(`waiting for locator('${target}')`)
+                    fields[field] = value
+                },
+                click: (target: string) => {
+                    if (page !== 'form' || target !== '#save') throw new TimeoutError(`waiting for locator('${target}')`)
+                    form.saveClicks += 1
+                    const stored = { ...fields }
+                    if (form.drop) delete stored[form.drop]
+                    form.saves.push(stored)
+                    page = 'saved'
+                },
+                screenText: () => (page === 'saved' ? `Saved. ${Object.values(form.saves.at(-1) ?? {}).join(' ')}` : 'New contact'),
+                html: () => {
+                    form.repairAsks += 1
+                    return `<form>${Object.keys(form.controls)
+                        .map((s) => `<input id="${s.slice(1)}">`)
+                        .join('')}<button id="save">Save</button></form>`
+                },
+                reopenText: (p: Record<string, string | number | boolean>) => {
+                    const r = form.saves.filter((x) => x.contact_id === String(p.contact_id)).pop()
+                    if (!r) return null
+                    const out: Record<string, string> = {}
+                    for (const k of ['name', 'email', 'contact_id']) if (k in r) out[k] = r[k] as string
+                    for (const [sel, field] of Object.entries(form.controls)) out[sel] = r[field] ?? ''
+                    return out
+                },
+            }
+        },
+    }
+    return form
+}
+
+test('fifth review #1: a cached repair is checked under its parameter on every later replay', async (t) => {
+    const dir = tempDir(t)
+    const form = movableForm()
+    const targets = [...FORM_TARGETS, '#email-address']
+    const compiler = autoCompile(formAgent(), options(dir, { onDriftRepair: () => '#email-address', reusableTargets: targets }))
+    assert.equal((await compiler.run(form.driver(), ROWAN)).outcome, 'VERIFIED')
+    // The email field moves; the repair is right, and the record shows it under `email`.
+    delete form.controls['#email']
+    form.controls['#email-address'] = 'email'
+    const repaired = await compiler.run(form.driver(), SASHA)
+    assert.equal(repaired.outcome, 'VERIFIED', repaired.reason)
+    const cached = await compiler.loadProgram()
+    assert.equal(cached?.steps[2]?.target, '#email-address')
+    assert.equal(cached?.steps[2]?.repaired, true, 'the program remembers the selector came from a repair')
+    assert.equal(cached?.steps[1]?.repaired, undefined, 'and writes nothing for the other steps')
+    // On the next record the same selector writes the display name: the email lands in a name field,
+    // and the record has no `email`. The selector key shows the email, so it would agree with the guess.
+    form.controls['#email-address'] = 'display_name'
+    const jordan = { name: 'Jordan Pike', email: 'jordan@example.com', contact_id: 'C-1003' }
+    const run = await compiler.run(form.driver(), jordan)
+    assert.equal(form.saves.at(-1)?.display_name, jordan.email)
+    assert.equal(run.outcome, 'STOPPED', run.reason)
+    assert.match(run.reason, /reopened:#email-address is not in the record \(looked for email\)/)
+    assert.notEqual(run.receipt.outcome, 'confirmed')
+    assert.equal((await lease(dir).status('crm', 'c-1003'))?.state, 'PENDING', 'the lease is not committed')
+})
+
+test('fifth review #1: one parameter typed into two fields is refused before Save, and a cached one stops on load', async (t) => {
+    const dir = tempDir(t)
+    const form = movableForm()
+    form.controls['#display-name'] = 'display_name'
+    form.drop = 'display_name' // the store keeps one of the two
+    const targets = [...FORM_TARGETS, '#display-name']
+    const agent = agentWith(async (d, p) => {
+        await d.goto('http://app.test/contacts/new')
+        await d.fill('#name', String(p.name))
+        await d.fill('#display-name', String(p.name))
+        await d.fill('#email', String(p.email))
+        await d.fill('#contact-id', String(p.contact_id))
+        await d.submit('#save')
+    })
+    const cold = await autoCompile(agent, options(dir, { reusableTargets: targets })).run(form.driver(), ROWAN)
+    assert.equal(cold.outcome, 'STOPPED', cold.reason)
+    assert.match(cold.reason, /#name and #display-name both hold name/)
+    assert.equal(cold.submits, 0)
+    assert.equal(cold.receipt.outcome, 'blocked')
+    assert.equal(form.saveClicks, 0)
+
+    // A program written elsewhere with the same binding stops before anything is done.
+    const dir2 = tempDir(t)
+    const plain = autoCompile(formAgent(), options(dir2, { reusableTargets: targets }))
+    assert.equal((await plain.run(movableForm().driver(), ROWAN)).outcome, 'VERIFIED')
+    const program = (await plain.loadProgram()) as CompiledProgram
+    const steps = [...program.steps]
+    steps.splice(2, 0, { op: 'fill', target: '#display-name', value: null, param: 'name', check: true })
+    const { sha256: _old, ...body } = { ...program, steps }
+    writeFileSync(plain.programPath, JSON.stringify({ ...body, sha256: sha256Hex(canonicalJson(body)) }))
+    const warmForm = movableForm()
+    warmForm.controls['#display-name'] = 'display_name'
+    const warm = await plain.run(warmForm.driver(), SASHA)
+    assert.equal(warm.outcome, 'STOPPED', warm.reason)
+    assert.equal(warm.reasonCode, 'step_not_replayable')
+    assert.match(warm.reason, /name is typed into two fields/)
+    assert.equal(warmForm.saveClicks, 0)
+})
+
+test('fifth review #1: with requireReopen: false a drifted field is never repaired; the run stops before Save', async (t) => {
+    const dir = tempDir(t)
+    const form = movableForm()
+    const asked: DriftRepairRequest[] = []
+    const compiler = autoCompile(
+        formAgent(),
+        options(dir, {
+            requireReopen: false,
+            onDriftRepair: (r) => (asked.push(r), '#other-name'),
+            reusableTargets: [...FORM_TARGETS, '#other-name'],
+        }),
+    )
+    const screenOnly = () => {
+        const d: Partial<ReturnType<typeof form.driver>> = form.driver()
+        delete d.reopenText
+        return d as Parameters<typeof compiler.run>[0]
+    }
+    assert.equal((await compiler.run(screenOnly(), ROWAN)).outcome, 'VERIFIED')
+    const before = await compiler.loadProgram()
+    // The replacement control stores into the name field; the success screen would still show the email.
+    delete form.controls['#email']
+    form.controls['#other-name'] = 'name'
+    const run = await compiler.run(screenOnly(), SASHA)
+    assert.equal(run.outcome, 'STOPPED', run.reason)
+    assert.equal(run.reasonCode, 'repair_unverifiable')
+    assert.equal(asked.length, 0, 'the hook is not asked')
+    assert.equal(run.submits, 0)
+    assert.equal(run.receipt.outcome, 'blocked')
+    assert.equal(form.saveClicks, 1, 'only Run 1 saved')
+    assert.equal((await compiler.loadProgram())?.sha256, before?.sha256)
+})
+
+test("fifth review #4: RemoteWorkLease.reserve sends openadapt-cloud#631's body; a server without the route is reported as such", async (t) => {
+    const { server, seen } = leaseServer()
+    const url = await listen(server)
+    t.after(() => close(server))
+    const make = (fetchImpl?: typeof fetch) => new RemoteWorkLease(url, { hmacKey: 'test-lease-hmac-key-0123456789', fetch: fetchImpl })
+    const r = make()
+    const c = await r.claim('crm', 'c-1001')
+    assert.equal(await r.reserve(c, 'submit_in_flight'), true)
+    // handleReserve in openadapt-cloud's workLeaseRoutes.ts reads parseHandle (app, item_key, holder, fence) and note.
+    const body = seen.find((q) => q.verb === 'reserve')?.body as Record<string, unknown>
+    assert.deepEqual(Object.keys(body).sort(), ['app', 'fence', 'holder', 'item_key', 'note'])
+    assert.equal(body.fence, c.fence)
+    assert.equal(body.note, 'submit_in_flight')
+    // The second reservation is refused with the cloud's reason, and reads as false.
+    assert.equal(await r.reserve(c, 'submit_in_flight'), false)
+
+    // A server without the route: Next.js answers 404 with a page, not a lease answer.
+    const old = make(async (input, init) =>
+        String(input).endsWith('/reserve') ? new Response('<!doctype html><h1>404</h1>', { status: 404 }) : fetch(input, init),
+    )
+    const c2 = await old.claim('crm', 'c-1002')
+    await assert.rejects(old.reserve(c2), (err: Error) => err instanceof LeaseUnavailable && /404/.test(err.message))
+    const jsonOld = make(async (input, init) =>
+        String(input).endsWith('/reserve') ? new Response(JSON.stringify({ error: 'not found' }), { status: 404 }) : fetch(input, init),
+    )
+    const c3 = await jsonOld.claim('crm', 'c-1003')
+    await assert.rejects(jsonOld.reserve(c3), /this server has no reserve route/)
+    let sent = 0
+    const result = await settleOnce({
+        submit: async () => {
+            sent += 1
+        },
+        readBack: async () => 'PRESENT',
+        lease: jsonOld,
+        claim: c3,
+        options: FAST,
+    })
+    assert.equal(sent, 0)
+    assert.equal(result.outcome, 'WAIT')
+    assert.match(result.reason, /this server has no reserve route \(openadapt-cloud serves it from openadapt-cloud#631\)\); nothing was sent/)
+})
+
+test('fifth review #5: a form control\'s class, id or data name built from another record never reaches the hook', async (t) => {
+    const html =
+        '<form><input class="visit-outpatient" id="visit-outpatient-17" name="outpatient" data-outpatient="1">' +
+        '<label for="outpatient-17">Email<input id="email" class="field"></label></form>'
+    const masked = maskHtmlForRepair(html, [], { staticLabels: ['Email'], staticWords: ['#email', '#save'] })
+    assert.ok(!/outpatient|visit|17/i.test(masked.html.replace(/SYM_[0-9A-F]{8}/g, 'SYM')), masked.html)
+    assert.match(masked.html, /<input id="email" class="SYM_[0-9A-F]{8}">/, 'only declared selector words stay readable')
+    assert.equal(masked.unmask(masked.html), html)
+    assert.equal(maskHtmlForRepair('<input id="email">', ['email']).html.includes('email'), false, 'a value word is masked even if declared')
+
+    // End to end: the run sends no word of a control rendered for another record.
+    const dir = tempDir(t)
+    const app = new FakeFormApp()
+    app.reopenKeys = 'params'
+    const seen: DriftRepairRequest[] = []
+    const compiler = autoCompile(
+        formAgent(),
+        options(dir, { onDriftRepair: (r) => (seen.push(r), '#email-address'), reusableTargets: [...FORM_TARGETS, '#email-address'] }),
+    )
+    assert.equal((await compiler.run(app.driver(), ROWAN)).outcome, 'VERIFIED')
+    app.selectors.email = '#email-address'
+    const driver = app.driver()
+    driver.html = () => '<form><select class="visit-outpatient" id="visit-outpatient"></select><input id="email-address"></form>'
+    assert.equal((await compiler.run(driver, SASHA)).outcome, 'VERIFIED')
+    const req = seen[0] as DriftRepairRequest
+    assert.ok(!/outpatient|visit/i.test(JSON.stringify(req).replace(/SYM_[0-9A-F]{8}/g, 'SYM')), JSON.stringify(req))
+    assert.match(req.maskedHtml, /<input id="email-address">/)
+})
+
+test('fifth review: an emptied field bound by fieldParams is checked under its parameter and compiled with it', async (t) => {
+    const dir = tempDir(t)
+    const app = new FakeFormApp()
+    app.reopenKeys = 'params'
+    const blank = { ...ROWAN, email: '' }
+    // Without a binding the empty fill is looked up by selector only, which a parameter-keyed record lacks.
+    const unbound = await autoCompile(formAgent(), options(tempDir(t))).run(app.driver(), blank)
+    assert.equal(unbound.outcome, 'STOPPED')
+    assert.match(unbound.reason, /#email is not in the record \(looked for #email\)/)
+
+    const compiler = autoCompile(formAgent(), options(dir, { fieldParams: { '#email': 'email' } }))
+    const run = await compiler.run(app.driver(), { ...blank, contact_id: 'C-1005' })
+    assert.equal(run.outcome, 'VERIFIED', run.reason)
+    assert.equal(run.receipt.outcome, 'confirmed')
+    assert.equal(run.compiled, true, run.reason)
+    assert.deepEqual((await compiler.loadProgram())?.steps[2], { op: 'fill', target: '#email', value: null, param: 'email', check: true })
+    // The next record has an email: the program types it.
+    const next = await compiler.run(app.driver(), SASHA)
+    assert.equal(next.outcome, 'VERIFIED', next.reason)
+    assert.equal(app.saves.at(-1)?.email, SASHA.email)
+
+    // A binding the run contradicts is refused before Save.
+    const wrong = await autoCompile(formAgent(), options(tempDir(t), { fieldParams: { '#email': 'name' } })).run(app.driver(), {
+        ...ROWAN,
+        contact_id: 'C-1006',
+    })
+    assert.equal(wrong.outcome, 'STOPPED')
+    assert.match(wrong.reason, /fieldParams binds #email to name, but it was filled with another value/)
+    assert.equal(wrong.submits, 0)
+})
+
+test('fifth review: a lost commit answer is checked against the fenced row, so a landed commit is confirmed', async (t) => {
+    const { server, rows } = leaseServer()
+    const url = await listen(server)
+    t.after(() => close(server))
+    // The server commits, then the answer is lost on the way back.
+    const dropCommitAnswer: typeof fetch = async (input, init) => {
+        const resp = await fetch(input, init)
+        if (String(input).endsWith('/commit')) {
+            await resp.text()
+            throw new TypeError('fetch failed: socket hang up')
+        }
+        return resp
+    }
+    const remote = new RemoteWorkLease(url, { hmacKey: 'test-lease-hmac-key-0123456789', fetch: dropCommitAnswer })
+    const c = await remote.claim('crm', 'c-0')
+    await assert.rejects(remote.commit(c), LeaseUnavailable, 'a lost answer is not a refusal')
+    const fivexx = new RemoteWorkLease(url, {
+        hmacKey: 'test-lease-hmac-key-0123456789',
+        fetch: async (input, init) => (String(input).endsWith('/commit') ? new Response('bad gateway', { status: 502 }) : fetch(input, init)),
+    })
+    await assert.rejects(fivexx.commit(await fivexx.claim('crm', 'c-00')), LeaseUnavailable)
+
+    const dir = tempDir(t)
+    const app = new FakeFormApp()
+    const run = await autoCompile(formAgent(), options(dir, { lease: remote })).run(app.driver(), ROWAN)
+    assert.equal(run.outcome, 'VERIFIED', run.reason)
+    assert.equal(run.settle?.outcome, 'COMMITTED')
+    assert.equal(run.settle?.leaseCommitted, true)
+    assert.equal(run.receipt.outcome, 'confirmed')
+    assert.ok([...rows.values()].some((r) => r.state === 'COMMITTED' && r.holder === remote.workerId))
 })
 
 // -- receipts and keys across languages ---------------------------------------

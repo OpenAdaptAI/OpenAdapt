@@ -264,7 +264,13 @@ export function leaseServer(options: { apiKey?: string } = {}) {
             note: String(b.note ?? ''),
             evenIfUncertain: b.even_if_uncertain === true,
         })
-        if (next === null) return sendJson(res, before ? 409 : 404, { ok: false, error: 'lease_refused', record: wire(before) })
+        if (next === null) {
+            // The reasons openadapt-cloud's workLeaseRoutes.ts gives.
+            let reason = !before ? 'not_found' : before.state !== 'PENDING' ? 'not_pending' : before.holder !== b.holder || before.fence !== b.fence ? 'stale_fence' : before.uncertain ? 'uncertain' : 'refused'
+            if (verb === 'reserve' && reason === 'uncertain') reason = 'already_uncertain'
+            else if (verb === 'reserve' && reason === 'refused' && before && before.expiresAt <= now) reason = 'expired'
+            return sendJson(res, before ? 409 : 404, { ok: false, error: 'lease_refused', reason, record: wire(before) })
+        }
         rows.set(key, next)
         return sendJson(res, 200, { ok: true, record: wire(next) })
     })

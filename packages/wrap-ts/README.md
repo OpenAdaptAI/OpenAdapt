@@ -196,12 +196,20 @@ read, best in a new tab) and returns its fields, or `null` when the record
 isn't there. Key each field by the parameter its value came from (`name`,
 `email`) or by the selector the program fills (`#name`); a parameter key is
 looked up first. Selector keys work only while no field is repaired: a
-repaired field is looked up by its parameter alone (see below). `wrapPlaywrightPage(page, { reopenText })` passes it
+repaired field is looked up by its parameter alone, then and on every later
+replay (see below). `wrapPlaywrightPage(page, { reopenText })` passes it
 through.
 
 Every filled field must be in the record and equal what was typed into it,
 an emptied field included: a replay that clears the email is refuted when the
-record still holds the old one. `null`, a missing field or a different value
+record still holds the old one. One stored field confirms one filled field
+only, so a Run 1 that types one parameter into two fields is refused before
+Save, and a cached program that does is refused when loaded. A typed value
+is bound to the one parameter that holds it; an empty one is bound to none
+and is looked up by selector, unless `fieldParams` binds it
+(`fieldParams: { '#email': 'email' }`), so a record keyed by parameter can
+confirm a cleared field. A listed field that holds another value than its
+parameter's refuses the save. `null`, a missing field or a different value
 refutes the save; the run stops, nothing is compiled, and the record stays
 held as uncertain. Page text is not accepted: it can't tie a value to its
 field or to the record (a "No contact C-1042" page shows the id, and the
@@ -224,7 +232,9 @@ result.receipt.checked_how // 'same_screen'
 A program compiled from a reopened check keeps asking for `reopenText` in
 later runs, whatever `requireReopen` says, and a program compiled with
 `requireReopen: false` is checked against the reopened record when the
-compiler now requires it.
+compiler now requires it. With `requireReopen: false` no field is repaired:
+the post-save screen shows a value wherever it landed, so a failed fill
+stops the run before the save.
 
 ### Saves outside `submit`
 
@@ -260,14 +270,15 @@ not seen.
 fails, for example because a field's id changed. The request carries the page
 from `driver.html()` (`page.content()` under `wrapPlaywrightPage`) after
 `maskHtmlForRepair`: each tag is parsed and written again from its parts;
-standard HTML tag and attribute names stay and any other name is masked.
-Common form words ("email", "save", "name") stay readable only in the
-selector attributes the app's code writes (`id`, `name`, `class`, `for`,
-`type`, `role`) of a form control (`input`, `select`, `textarea`, `button`,
-`label`, `option`, `form`, `fieldset`), and in `type` and `role` anywhere;
-every other word there becomes a placeholder like `SYM_1A2B3C4D`. On a row
-or a list item an id or class can be built from a record's data
-(`class="visit-outpatient"`), so every word of it is replaced. Text a page shows can be another record's data even where it
+standard HTML tag, attribute and ARIA attribute names stay and any other
+name is masked. In `id`, `name`, `class` and `for`, on any element, a word
+stays readable only when it is a word of a selector in your code
+(`reusableTargets`, `commitTargets`, `safeClickTargets`: `email` and
+`address` for `#email-address`); every other word becomes a placeholder like
+`SYM_1A2B3C4D`. A page can build an id or class from a record's data
+(`class="visit-outpatient"`, on another record's row or on a control rendered
+for it), so a common form word gets no pass there. Common form words stay
+readable only in `type` and `role`, whose values HTML and ARIA enumerate. Text a page shows can be another record's data even where it
 names a control (a row header that holds a visit type), so the text of a
 label, button, legend, heading or table header, and `aria-label` and
 `placeholder`, stays readable only when it is exactly one of `repairLabels`
@@ -293,8 +304,10 @@ steps that would write one selector stop the run before the save too, and so
 does a second failed fill once one field was repaired: two repaired fields
 could trade places. The repaired field is checked in the reopened record
 under its parameter only, never under a selector: a read that follows the
-page's selectors agrees with any guess, and the old selector stops matching
-once the repaired program is cached. So a repair that sent a value to the
+page's selectors agrees with any guess. The cached program marks the step
+`"repaired": true`, so every later replay checks it under its parameter
+too (the key is written only on a repaired step, so a program with no repair
+keeps Python's bytes and digest). So a repair that sent a value to the
 wrong field is refuted, and a repair is confirmed only when `reopenText`
 keys fields by parameter. A field filled with no parameter (a cleared one)
 is never repaired. The repaired selector is written to the
@@ -373,13 +386,24 @@ Each call is JSON to `<baseUrl>/api/v1/leases/<verb>`:
 | `POST claim` | `{app, item_key, holder, ttl_s}` | `{decision, granted, fence, expires_at, previous_holder, record}` |
 | `POST heartbeat` | `{app, item_key, holder, fence, ttl_s}` | `{ok: true, record}`, or 409 when the claim is lost |
 | `POST commit`, `POST uncertain` | `{app, item_key, holder, fence, note}` | same |
+| `POST reserve` | `{app, item_key, holder, fence, note}` | same; 409 with `reason: already_uncertain` or `expired` when refused |
 | `POST release` | `{..., note, even_if_uncertain}` | same |
 | `GET status?app=&item_key=` | | `{record}` |
+
+`POST reserve` marks a held claim uncertain at most once, in one
+transaction: it is how `settleOnce` reserves the one save. openadapt-cloud
+serves it from [openadapt-cloud#631](https://github.com/OpenAdaptAI/openadapt-cloud/pull/631);
+a server without the route answers 404 with no lease answer, and `reserve`
+throws `LeaseUnavailable` saying the server has no reserve route, so the run
+sends no save and its reason says why.
 
 Times on the wire are ISO-8601 strings; epoch seconds are read too. `decideClaim`, `applyHeld` and
 `applyResolve` are the rules as pure functions, for a server to reuse. A
 network error on `claim` or `status` throws `LeaseUnavailable` and the run
-stops; it is never read as a free record.
+stops; it is never read as a free record. On `reserve` and `commit` a lost
+or unreadable answer (a dropped connection, a 5xx) throws too, since the
+server may have done it: `settleOnce` then reads the row, so a commit that
+landed before its answer was lost still ends `COMMITTED`.
 
 ## Sign-off before the save
 

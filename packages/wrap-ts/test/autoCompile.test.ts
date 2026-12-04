@@ -557,7 +557,7 @@ test('maskHtmlForRepair keeps structure and form words, hides every value, and u
     const html =
         '<!-- Rowan --><style>.x{content:"Rowan"}</style><form class="patient Rowan"><label>Name<input id="name" value="Rowan Vale"></label>' +
         "<p data-x='Sasha Kerr'>Sasha Kerr, C-1002</p><button type=submit>Save</button><button>Save Note</button></form>"
-    const masked = maskHtmlForRepair(html, ['Rowan Vale', 'save note'], { staticLabels: ['Name', 'Save'] })
+    const masked = maskHtmlForRepair(html, ['Rowan Vale', 'save note'], { staticLabels: ['Name', 'Save'], staticWords: ['#name'] })
     assertNoRawValues(masked.html)
     assert.match(masked.html, /^<form class="SYM_[0-9A-F]{8} SYM_[0-9A-F]{8}"><label>Name<input id="name" value="SYM_/)
     assert.match(masked.html, /<button type=submit>SYM_[0-9A-F]{8}<\/button>/, 'a form word inside a value is hidden too')
@@ -611,7 +611,8 @@ test('onDriftRepair sees a masked page, and its selector is saved only after a V
     // Rowan is in the page's list of saved contacts and Sasha's name is typed in the form: neither leaves.
     assertNoRawValues(JSON.stringify(req))
     assert.ok(!req.maskedHtml.includes('<script'))
-    assert.match(req.maskedHtml, /<label>Email<input id="email-SYM_[0-9A-F]{8}"/)
+    // #email-address is declared in reusableTargets, so its words stay readable.
+    assert.match(req.maskedHtml, /<label>Email<input id="email-address"/)
 
     const after = await compiler.loadProgram()
     assert.notEqual(after?.sha256, before?.sha256)
