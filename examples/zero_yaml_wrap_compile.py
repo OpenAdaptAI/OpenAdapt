@@ -8,7 +8,9 @@ new values in 0 agent calls. Run 3 repeats Run 2's record and is skipped.
 The in-memory form below stands in for a page so this runs anywhere. With a
 real browser pass ``openadapt.PlaywrightDriver(page, reopen_url=...,
 reopen_fields=...)`` instead; ``reopen_url`` is where a person would reopen
-the saved record and ``reopen_fields`` where each field shows on it.
+the saved record and ``reopen_fields`` where each field shows on it. Make
+the page with ``browser.new_context().new_page()``: the record is reopened
+in a second tab, which a page from ``browser.new_page()`` can't open.
 """
 
 import tempfile
