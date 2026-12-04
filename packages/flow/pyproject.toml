@@ -46,11 +46,12 @@ license = { text = "MIT" }
 # rapidocr-onnxruntime 1.4.4 is the validated identity/OCR engine and declares
 # Requires-Python <3.13. Python 3.13 and 3.14 install rapidocr 3.8.4 instead,
 # which ships byte-identical PP-OCRv4 models (openadapt_flow/vision/
-# rapidocr_engine.py checks their SHA-256). The identity and dense-surface
-# measurements were made with rapidocr-onnxruntime on 3.11/3.12; rerun them
-# before claiming the same numbers for 3.13+. The upper bound stays one minor
-# past the newest Python onnxruntime publishes wheels for, so pip on a newer
-# Python resolves the launcher without the engine instead of failing.
+# rapidocr_engine.py checks their SHA-256). Its code around the models differs,
+# so the dense-surface study was rerun with it and gave the same verdict on all
+# 480 trials (benchmark/dense_surface/RAPIDOCR3_PY313.md). Other OCR-based
+# measurements were made with rapidocr-onnxruntime only. The upper bound stays
+# one minor past the newest Python onnxruntime publishes wheels for, so pip on
+# a newer Python resolves the launcher without the engine instead of failing.
 requires-python = ">=3.11,<3.15"
 authors = [{ name = "OpenAdapt.AI" }]
 # The Python classifiers feed the PyPI "python versions" badge; keep them in
