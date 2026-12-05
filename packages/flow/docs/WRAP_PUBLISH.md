@@ -63,6 +63,23 @@ Save this as `task.json`, with your app's address:
 `expect` names the fields that every record this task saves shares (here,
 the demo list). `verifier` is the read that checks the save independently.
 
+`canary_params` are the values of the test save (the canary) that runs
+before the program is admitted. The canary is a real save, so choose values
+that are safe to write to the app.
+
+The checks want exactly one record that matches the canary's values. If the
+app already has one, from an earlier wrap of the same task or an earlier
+attempt, `wrap` adds a short random suffix to one text input of that canary,
+for example `canary note 1 oa3f9c2e`. Otherwise the values are saved as
+written. The suffix goes on the longest input that the checks compare as plain
+text and whose value has a letter. It never goes on a sign-in input, an email
+address, a URL, or an input the checks declare as a code (`map`) or a typed
+value (`kind`). A field that accepts only certain text, such as a list of
+options stored as their labels or a date written in words, can still get it,
+and then the canary fails without saving anything wrong. To keep the values
+exactly as written, add `"unique_canaries": false` and remove the earlier
+canary's record before you wrap the task again.
+
 ## 4. Wrap the task
 
 ```bash
@@ -105,6 +122,35 @@ result) to a file. To admit without a person at the terminal, pass
 
 If the model key for `--provider` is not set, `wrap` stops before the agent
 starts with `[MISSING_MODEL_KEY]` and the variable to set. Nothing is recorded.
+
+`wrap` prints one JSON result. `verified` says whether this call's own save
+was read back `VERIFIED`: run 1's save on a first run, the program's save on
+a later run. The exit status follows from it:
+
+| Exit status | When |
+|---|---|
+| 0 | `verified` is `true`, or `status` is `admitted`. |
+| 1 | Anything else that ran, such as a run that halted or an attempt to check in the app (`RECONCILIATION_REQUIRED`). |
+| 2 | Nothing ran: a setup problem, a missing model key, or `wrap run` with no admitted program. |
+| 130 | Interrupted (Ctrl-C); the wrapped command was stopped. |
+
+Run 1 can save and be read back while the program is not admitted yet (a
+`draft`, or a failed canary), so check `status` as well as the exit status.
+
+A program is admitted only after its canary ended `VERIFIED`, so admission
+exits 0 even when `verified` is `false`. That happens when you run `wrap`
+again after a failed canary: the earlier attempt's run 1 already saved your
+values, so this attempt only runs the canary and admits the program. `wrap`
+says on stderr that this attempt saved nothing with your inputs. Check the
+app before you save the same values again. When you wrap your own agent
+command (`-- COMMAND`) and it exits with an error, `wrap` exits with that
+command's status instead.
+
+The first run writes a JIT draft (its recording, bundle and run folders) in
+plaintext. `wrap` prints one warning about it per run, and every plaintext
+write still gets a line in the plaintext ledger
+(`~/.openadapt/plaintext-at-rest.jsonl` by default). With
+`OPENADAPT_FLOW_AT_REST=strict`, Flow refuses to write the plaintext draft.
 
 ## 5. Publish
 
