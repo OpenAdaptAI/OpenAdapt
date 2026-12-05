@@ -159,3 +159,15 @@ Python 3.13 and 3.14 to this launcher and openadapt-capture 1.2.2, with no
 openadapt-flow or openadapt-agent. Each of the other 36 resolved packages has
 a wheel on PyPI for Linux x86_64 under both Python versions, so the job
 shouldn't need to build anything from source.
+
+## Update, 2026-12-03: the engine on 3.13 and 3.14
+
+openadapt-flow now declares `Requires-Python >=3.11,<3.15`. On Python 3.13
+and newer its vision extra installs rapidocr 3.8.4 in place of
+rapidocr-onnxruntime 1.4.4; both ship the same PP-OCRv4 model files, and Flow
+checks their SHA-256 before loading them. The launcher's engine markers moved
+from `<3.13` to `<3.15`, `_SUPPORTED_PYTHON` is 3.11 to 3.14, and the CI guard
+now runs on 3.15, the first Python the engine does not support. On one Mac
+(macOS arm64), `openadapt quickstart` completed all three acts on 3.13.7 and
+3.14.9, and `openadapt-flow tutorial --break-it` halted with
+`RECONCILIATION_REQUIRED` as it does on 3.12.
