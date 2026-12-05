@@ -66,7 +66,7 @@ dependencies = [
     # PYSEC-2026-3552 and the other known advisories on the former Intel macOS
     # pin. PyPI has no Intel wheel, so frozen builds compile it from the locked
     # source archive against the static Homebrew OpenSSL libraries.
-    "cryptography>=50,<51",
+    "cryptography>=50,<52",
     "loguru",
     "psutil",
     # Pure-Python, dependency-free, BSD-licensed QR encoder. The mobile
