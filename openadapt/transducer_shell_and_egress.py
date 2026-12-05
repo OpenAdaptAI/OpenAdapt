@@ -489,6 +489,15 @@ def _shell_syntax_check(words: list[str]) -> bool:
     )
 
 
+_INTERPRETER_WRITE = re.compile(
+    r"open\([^)]*['\"][wa]\+?b?['\"]|write_text|write_bytes|\.write\(|shutil\.(move|copy|rmtree)|os\.(remove|unlink|rename)|writeFile"
+)
+# Commands that change a file's metadata, not its content.
+_METADATA_ONLY = frozenset({"chmod", "chown", "chgrp", "touch", "mkdir"})
+# Commands that write files the classifier cannot name.
+_OPAQUE_GIT = frozenset({"apply", "am"})
+
+
 def _write_targets(
     cmd: str, words: list[str], redirects: list[str], raw: str
 ) -> list[str]:
@@ -497,7 +506,12 @@ def _write_targets(
     args = _args(words)
     if cmd == "tee":
         targets += args
-    elif cmd == "sed" and re.search(r"(^|\s)-\w*i", " ".join(words[1:])):
+    elif cmd == "sed" and re.search(r"(^|\s)(-\w*i|--in-place)", " ".join(words[1:])):
+        targets += args[1:] if len(args) > 1 else []
+    elif cmd in ("perl", "ruby") and re.search(
+        r"(^|\s)(-\w*i|--in-place)", " ".join(words[1:])
+    ):
+        # ``perl -pi -e CODE FILE`` edits FILE in place.
         targets += args[1:] if len(args) > 1 else []
     elif cmd in ("mv", "cp", "ln", "install", "rsync"):
         targets += args
@@ -518,10 +532,7 @@ def _write_targets(
     elif cmd in ("python", "python3", "perl", "ruby", "node") or cmd.startswith(
         "python"
     ):
-        if re.search(
-            r"open\([^)]*['\"][wa]\+?b?['\"]|write_text|write_bytes|\.write\(|shutil\.(move|copy|rmtree)|os\.(remove|unlink|rename)|writeFile",
-            raw,
-        ):
+        if _INTERPRETER_WRITE.search(raw):
             targets += re.findall(
                 r"""['"]([\w./~$-][^'"\s]*\.[\w]+|/[^'"\s]+)['"]""", raw
             )
@@ -960,28 +971,44 @@ def _classify_impl(
 
     aliases: dict[str, str] = {}
     written: set[str] = set()
+    # Files whose content an earlier stage of this command changed. The file
+    # on disk is what the classifier reads, so it is not what will run.
+    rewritten: set[str] = set()
+    opaque_write = ""
+    stale_reads: list[str] = []
+    read_stale = False
 
     def locate(ref: str, *, exact: bool = False) -> tuple[Path | None, bool]:
         """Find the workspace file ``ref`` names.
 
         The flag is True when this command writes the file by means that
-        cannot be followed, so its content is unknown.
+        cannot be followed, or edits it in place earlier in the same
+        command, so its content is unknown.
         """
         exact = exact or not ref.endswith(_SCRIPT_SUFFIXES)
+        stale = bool(opaque_write)
         for _ in range(_MAX_SCRIPT_DEPTH):
             key = _normalize(ref, workspace_root)
+            stale = stale or key in rewritten
             if key not in aliases:
                 break
             ref, exact = aliases[key], True
         script = (
             _find_script(ref, workspace_root, exact=exact) if workspace_root else None
         )
-        return script, script is None and _normalize(ref, workspace_root) in written
+        if script is not None and os.path.realpath(script) in rewritten:
+            stale = True
+        if script is None:
+            stale = stale or _normalize(ref, workspace_root) in written
+        return script, stale
 
     Output = tuple[str | None, list[str]]
 
     def read(ref: str) -> Output:
-        script, _ = locate(ref, exact=True)
+        script, stale = locate(ref, exact=True)
+        if stale and not read_stale:
+            stale_reads.append(ref)
+            return None, []
         part = _script_body(script) if script is not None else None
         return (part, [str(script)]) if part is not None else (None, [])
 
@@ -1052,6 +1079,55 @@ def _classify_impl(
                 else prefix + inner.reason,
             )
 
+    def note_rewrites(
+        stage: str,
+        cmd: str,
+        words: list[str],
+        redirects: list[str],
+        targets: list[str],
+        copy_args: list[str],
+    ) -> None:
+        """Record the files whose content this stage changes."""
+        nonlocal opaque_write
+        if cmd == "patch" or (cmd == "git" and _OPAQUE_GIT & set(copy_args[:2])):
+            opaque_write = cmd
+        elif (
+            not targets
+            and (cmd in ("perl", "ruby", "node") or cmd.startswith("python"))
+            and _INTERPRETER_WRITE.search(stage)
+        ):
+            opaque_write = cmd
+        if cmd in _METADATA_ONLY:
+            changed = list(redirects)
+        elif cmd in ("cp", "mv", "ln", "install", "rsync"):
+            # The source keeps its content; only the destination changes.
+            changed = list(redirects) + copy_args[-1:]
+        else:
+            changed = targets
+        for target in changed:
+            key = _normalize(target, workspace_root)
+            # A copy, ``cat a > b`` or ``dd if=a of=b`` is followed by alias.
+            if aliases.get(key) and stage_sets_alias(
+                cmd, words, copy_args, redirects, key
+            ):
+                rewritten.discard(key)
+                rewritten.discard(os.path.realpath(key))
+                continue
+            aliases.pop(key, None)
+            rewritten.update((key, os.path.realpath(key)))
+
+    def stage_sets_alias(
+        cmd: str, words: list[str], copy_args: list[str], redirects: list[str], key: str
+    ) -> bool:
+        if cmd in ("cp", "mv", "ln", "install") and len(copy_args) == 2:
+            return _normalize(copy_args[1], workspace_root) == key
+        if cmd == "cat" and len(copy_args) == 1 and len(redirects) == 1:
+            return _normalize(redirects[0], workspace_root) == key
+        if cmd == "dd":
+            ends = {w[:3]: w[3:] for w in words[1:] if w[:3] in ("if=", "of=")}
+            return len(ends) == 2 and _normalize(ends["of="], workspace_root) == key
+        return False
+
     def refuse(what: str) -> None:
         raise_to(
             ShellEffectKind.DESTRUCTIVE_PRIVILEGED,
@@ -1066,6 +1142,7 @@ def _classify_impl(
             )
         upstream: str | None = None
         upstream_out: Output = (None, [])
+        chunk_stale = len(stale_reads)
         for piped in _split_quoted(chunk, ["|"]):
             dynamic = _dynamic_command(piped)
             if dynamic is not None:
@@ -1073,7 +1150,7 @@ def _classify_impl(
                 body, paths = stage_output(inner or None, (None, []), piped=True)
                 if body is None:
                     # ``$(which python3) -m pytest`` only names the program.
-                    if whole:
+                    if whole or len(stale_reads) > chunk_stale:
                         refuse("a command built from command output")
                 elif not paths or not set(paths) <= seen:
                     inspect(body, "", seen | set(paths))
@@ -1141,6 +1218,12 @@ def _classify_impl(
                 if destinations:
                     # Inspect a script as it is written, as a file write is.
                     content, _ = stage_output(stage, stdin, piped=False)
+                    if content is None and len(stale_reads) > chunk_stale:
+                        # Still check the copy as it is on disk now. Running
+                        # it later in this command is refused by ``locate``.
+                        read_stale = True
+                        content, _ = stage_output(stage, stdin, piped=False)
+                        read_stale = False
                     for dest in destinations if content is not None else ():
                         wrote = classify_file_write(
                             dest,
@@ -1168,6 +1251,8 @@ def _classify_impl(
                         # ``-0`` passes the whole input as one word.
                         for xargs_words in (tail + items.split(), tail + [items]):
                             inspect(shlex.join(xargs_words), "", seen)
+                    elif len(stale_reads) > chunk_stale:
+                        refuse("the input xargs reads")
                     elif os.path.basename(tail[0]) in _SHELL_NAMES:
                         script_ref, script_text, _ = _script_invocation(
                             shlex.join(tail)
@@ -1185,6 +1270,7 @@ def _classify_impl(
                     if len(ends) == 2:
                         aliases[_normalize(ends["of="], workspace_root)] = ends["if="]
                 written.update(_normalize(t, workspace_root) for t in targets)
+                note_rewrites(stage, cmd, words, redirects, targets, copy_args)
                 for path in checkable:
                     explicit = _is_protected(
                         path, protected_oracle_paths, workspace_root
