@@ -176,11 +176,11 @@ def observe(digest: str, result: Any) -> str:
                 "tier": str(getattr(result, "tier", "")),
             },
         )
-    except (OSError, TypeError, ValueError):  # the log never changes a verdict
+    except Exception:  # the log never changes a verdict, whatever it raises
         pass
     try:
         return status(digest).mode
-    except (OSError, TypeError, ValueError):
+    except Exception:
         forced = os.environ.get("OPENADAPT_ENFORCEMENT", "").strip().lower()
         return forced if forced in MODES else "shadow"
 
