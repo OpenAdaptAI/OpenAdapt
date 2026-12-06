@@ -186,6 +186,17 @@ def _whole_token(value: str, text: str) -> bool:
     return re.search(rf"(?<![\w.-]){re.escape(value)}(?![\w-]|\.\w)", text) is not None
 
 
+def _current_confirmed(writes: Sequence[SavedWrite]) -> list[str]:
+    """Confirmed values of the latest write to each field: a value a later
+    commit overwrote (``5`` saved, then ``50``) is no longer on the record."""
+    latest: dict[str, SavedWrite] = {}
+    for w in writes:
+        prev = latest.get(w.field_key)
+        if prev is None or w.commit_index >= prev.commit_index:
+            latest[w.field_key] = w
+    return [w.value for w in latest.values() if w.confirmed and not w.superseded]
+
+
 #: A saved value shorter than this is too easy to find by chance on a page,
 #: so it confirms a write only in its own reopened field.
 _MIN_VERBATIM_CHARS = 6
@@ -207,6 +218,8 @@ class SavedWrite:
     # The screen at commit time showed every pinned identity value: the save
     # belongs to the pinned record.
     on_record: bool = False
+    # A later commit wrote the same field: this value is no longer the saved one.
+    superseded: bool = False
 
 
 @dataclass
@@ -603,6 +616,9 @@ class TransducerV3Hooks:
         """Count a routed commit as a workspace write or a GUI/remote commit."""
         ep = self.ep(state)
         form = self._form_of(ep, action)
+        for w in ep.writes:
+            if w.field_key in ep.drafts:
+                w.superseded, w.confirmed = True, False
         for key, value in ep.drafts.items():
             ep.writes.append(
                 SavedWrite(
@@ -1297,7 +1313,7 @@ class TransducerV3Hooks:
             ep.screen_on_record = False
             return
         saved = _norm_text(back.get("readback_text") or "")
-        ep.screen_on_record = bool(saved) and all(p in saved for p in pins)
+        ep.screen_on_record = bool(saved) and all(_whole_token(p, saved) for p in pins)
         if not ep.screen_on_record or not ep.writes:
             return
         ep.identity_seen = True
@@ -1311,7 +1327,7 @@ class TransducerV3Hooks:
                     key = f"{str(el.get('tag') or '').lower()}|{label}"
                     reopened[key] = _norm_text(el.get("value") or "")
         for w in ep.writes:
-            if w.confirmed or not w.value.strip():
+            if w.confirmed or w.superseded or not w.value.strip():
                 continue
             value = _norm_text(w.value)
             shown = reopened.get(w.field_key)
@@ -1345,7 +1361,7 @@ class TransducerV3Hooks:
         verdict = evaluate_reopened_record(
             ep.obligations,
             str(back.get("readback_text") or ""),
-            [w.value for w in ep.writes if w.confirmed],
+            _current_confirmed(ep.writes),
             [str(v) for v in owner.pinned.values()],
         )
         if verdict.ok:
@@ -1372,7 +1388,7 @@ class TransducerV3Hooks:
             return ""
         saved = _norm_text((back or {}).get("readback_text") or "")
         on_screen = bool(saved) and all(_norm_text(p) in saved for p in pins)
-        seen = sorted({w.value for w in ep.writes if w.confirmed and w.value.strip()})
+        seen = sorted({v for v in _current_confirmed(ep.writes) if v.strip()})
         where = (
             "the current screen, which shows this record"
             if on_screen
@@ -1402,7 +1418,7 @@ class TransducerV3Hooks:
         write: ``units 1`` is not met by ``units 12``."""
         return value_in_confirmed_writes(
             ob.expected_value,
-            [w.value for w in writes if w.confirmed],
+            _current_confirmed(writes),
             [str(v) for v in self.owner.pinned.values()],
         )
 

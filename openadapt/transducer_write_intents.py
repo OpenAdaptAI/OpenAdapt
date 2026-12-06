@@ -54,6 +54,12 @@ __all__ = ["compile_write_obligations"]
 _WRITE_VERBS = r"(?:set|change|update|make|switch|move|correct|amend)"
 _ENTER_VERBS = r"(?:enter|type|put|write|input|fill\s+in|add)"
 _SELECT_VERBS = r"(?:select|choose|pick)"
+# "and the balance exceeds 500" compares a value; it is not a field to write.
+_PREDICATE = re.compile(
+    r"\b(?:is|are|was|were|equals?|exceeds?|matches|contains|includes|reaches"
+    r"|remains|stays|than|over|under|above|below|at\s+(?:least|most))\b",
+    re.I,
+)
 _LIST_CUE = re.compile(
     r"\b(?:create|fill|set|enter|update|add|record|register|use|new|following|values?|fields?)\b",
     re.I,
@@ -302,7 +308,7 @@ def compile_write_obligations(
                         break
             if not hit and writing:
                 m = continued_rx.search(clause)
-                if m:
+                if m and not _PREDICATE.search(m.group("label")):
                     label = _clean_label(m.group("label"), values)
                     if label:
                         add("write", label, _value(m, values))

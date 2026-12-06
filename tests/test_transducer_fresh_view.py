@@ -161,6 +161,24 @@ def test_natural_enter_phrasing_compiles_both_writes_and_no_identity_facts() -> 
     ]
 
 
+def test_a_comparison_after_a_write_is_not_a_field_to_write() -> None:
+    for tail in (
+        "the balance exceeds 500",
+        "the total is greater than 100",
+        "the status equals active",
+    ):
+        assert _writes(f"Set Status to 'Closed' and {tail}.") == [
+            ("write", "Status", "Closed")
+        ]
+    assert _writes(
+        'Enter the comments exactly as: "CPT 29881; units 1" and the start date '
+        "2026-12-16."
+    ) == [
+        ("write", "comments", "CPT 29881; units 1"),
+        ("write", "start date", "2026-12-16"),
+    ]
+
+
 def test_document_facts_are_tracked_but_never_required() -> None:
     merged = merge_obligations_from_document(
         compile_write_obligations(INSTRUCTION),
@@ -550,6 +568,13 @@ def test_reopened_record_refusals(
     assert not verdict.ok and why in verdict.reason
 
 
+def test_a_pinned_identity_must_show_as_a_whole_token() -> None:
+    dose = _obligations("Set Dose to '5'.")
+    assert not evaluate_reopened_record(dose, "MRN 123", ["5"], ["12"]).ok
+    for text in ("MRN 12", "MRN: 12."):
+        assert evaluate_reopened_record(dose, text, ["5"], ["12"]).ok
+
+
 def test_a_reopened_record_view_is_never_taken_from_a_read_back() -> None:
     claimed = {"kind": "reopened_record", "fields": ["Dose"]}
     assert fresh_view_of({"fresh_view": claimed}) is None
@@ -642,3 +667,59 @@ def test_a_reopened_earlier_save_does_not_cover_a_later_one() -> None:
     assert len(state.saga_commits) == 2
     tr.act(obs(dose="5", reopened=True), task)  # the note is not shown
     assert _claim(tr, state) == "COMPLETED_UNVERIFIED"
+
+
+def _reopen_run(
+    pinned: dict[str, str], saves: list[tuple[str, str]], instruction: str
+) -> tuple[SimplexTransducer, Any]:
+    """Fill ``#d`` and save once per ``(value, read-back)``, then reopen the
+    record showing that value; returns the transducer and its state."""
+
+    def fill(value: str) -> dict[str, Any]:
+        field = {"selector": "#d", "name": "#d", "value": value}
+        return {"type": "fill_form", "raw_action": {"form_plan": {"fields": [field]}}}
+
+    actions: list[dict[str, Any]] = []
+    for n, (value, _) in enumerate(saves):
+        actions += [fill(value), {**_commit(), "text": f"save {n}"}, {"type": "click"}]
+    tr = SimplexTransducer(_Agent(actions), pinned=pinned)
+    task = {**_task("reopen"), "instruction": instruction}
+
+    def obs(dose: str, readback: str, reopened: bool = False) -> dict[str, Any]:
+        dom = [
+            {"selector": "#d", "tag": "input", "text": "Dose", "value": dose,
+             "reopened": reopened},
+            {"selector": "Save", "tag": "button", "text": "Save"},
+        ]  # fmt: skip
+        raw = {"dom_elements": dom, "readback_text": readback}
+        return {"url": "https://app.test", "raw_observation": raw}
+
+    for value, readback in saves:
+        tr.act(obs("", readback), task)
+        tr.act(obs(value, readback), task)  # save
+        tr.act(obs(value, readback, reopened=True), task)
+    return tr, tr.get_state("r", "reopen")
+
+
+def test_a_later_save_overwriting_a_confirmed_value_does_not_verify_it() -> None:
+    instruction = 'Open the record named "Delta Co" and set Dose to "5". Save it.'
+    tr, state = _reopen_run(
+        {"name": "Delta Co"}, [("5", "Name: Delta Co")], instruction
+    )
+    assert _claim(tr, state) == "VERIFIED"
+    tr, state = _reopen_run(
+        {"name": "Delta Co"},
+        [("5", "Name: Delta Co"), ("50", "Name: Delta Co")],
+        instruction,
+    )
+    assert len(state.saga_commits) == 2
+    assert _claim(tr, state) == "COMPLETED_UNVERIFIED"
+
+
+def test_a_pinned_identity_inside_a_longer_one_is_not_the_record() -> None:
+    instruction = "Open MRN 12 and set Dose to '5'. Save it."
+    tr, state = _reopen_run({"mrn": "12"}, [("5", "MRN 123")], instruction)
+    assert _claim(tr, state) == "COMPLETED_UNVERIFIED"
+    for readback in ("MRN 12", "MRN: 12."):
+        tr, state = _reopen_run({"mrn": "12"}, [("5", readback)], instruction)
+        assert _claim(tr, state) == "VERIFIED"

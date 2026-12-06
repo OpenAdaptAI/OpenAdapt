@@ -42,6 +42,7 @@ __all__ = [
     "evaluate_reopened_record",
     "evaluate_save_evidence",
     "fresh_view_of",
+    "has_whole_token",
     "value_in_confirmed_writes",
 ]
 
@@ -156,6 +157,17 @@ def _norm(text: str) -> str:
     return re.sub(r"\s+", " ", str(text)).strip().lower()
 
 
+def has_whole_token(value: str, text: str) -> bool:
+    """``value`` appears in ``text`` as a whole token (both normalized): MRN
+    ``12`` is not found inside ``MRN 123``, nor ``units 1`` inside ``units 12``."""
+
+    want = _norm(value)
+    if not want:
+        return False
+    token = re.compile(rf"(?<![\w.-]){re.escape(want)}(?![\w-]|\.\w)")
+    return token.search(_norm(text)) is not None
+
+
 def value_in_confirmed_writes(
     expected: str, confirmed: Sequence[str], pinned: Sequence[str] = ()
 ) -> bool:
@@ -168,8 +180,7 @@ def value_in_confirmed_writes(
         return False
     if any(want == _norm(p) for p in pinned):
         return True
-    token = re.compile(rf"(?<![\w.-]){re.escape(want)}(?![\w-]|\.\w)")
-    return any(token.search(_norm(v)) for v in confirmed)
+    return any(has_whole_token(want, v) for v in confirmed)
 
 
 def evaluate_reopened_record(
@@ -197,7 +208,7 @@ def evaluate_reopened_record(
     if not pins:
         return SaveEvidenceVerdict(False, "no record identity was pinned to reopen")
     saved = _norm(readback_text or "")
-    if not saved or not all(_norm(p) in saved for p in pins):
+    if not saved or not all(has_whole_token(p, saved) for p in pins):
         return SaveEvidenceVerdict(False, "the screen doesn't show the pinned record")
     view = FreshView("reopened_record", tuple(pins))
     required = [o for o in obligations if o.required]
