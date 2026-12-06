@@ -1573,6 +1573,9 @@ def _group_alive(pgid: int) -> bool:
     return True
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="uses POSIX signals and process groups"
+)
 def test_gate5_sigkill_mid_row_then_resume(
     env: Env, synth: Synth, batch_run: BatchRun
 ) -> None:
