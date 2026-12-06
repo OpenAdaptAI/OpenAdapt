@@ -128,10 +128,11 @@ def _val_rx(name: str = "v") -> str:
 
 def _clean_label(raw: str, values: list[str] | None = None) -> str | None:
     label = raw.strip().strip(",:;.-").strip()
-    from_tail = re.search(r"\bfrom\s+(?:the\s+)?⟦\d+⟧\s+(?P<l>.+)$", label, re.I)
+    old_value = r"(?:⟦\d+⟧|\d[\d/.,-]*)"
+    from_tail = re.search(rf"\bfrom\s+(?:the\s+)?{old_value}\s+(?P<l>.+)$", label, re.I)
     if from_tail:
         label = from_tail.group("l")
-    label = re.sub(r"\s+from\s+(?:the\s+)?⟦\d+⟧.*$", "", label, flags=re.I)
+    label = re.sub(rf"\s+from\s+(?:the\s+)?{old_value}.*$", "", label, flags=re.I)
     label = _OWNER.sub("", label)
     label = _OF_RECORD.sub("", label)
     label = _LEADING.sub("", label)
@@ -233,8 +234,11 @@ def compile_write_obligations(
         re.I,
     )
     # "... and the start date 2026-12-16" right after a write in the sentence.
+    # The label must open with "the"/"its"/...: "and call extension 4421" is
+    # another step, not a field.
     continued_rx = re.compile(
-        rf"^(?P<label>[^\W\d_][\w /&.-]{{0,60}}?)\s+(?:as\s*:?\s+|of\s+)?{_val_rx()}$",
+        rf"^(?:the|its|their|his|her|a|an)\s+(?P<label>[^\W\d_][\w /&.-]{{0,60}}?)"
+        rf"\s+(?:as\s*:?\s+|of\s+)?{_val_rx()}$",
         re.I,
     )
     select_rx = re.compile(

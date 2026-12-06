@@ -149,6 +149,16 @@ def test_natural_enter_phrasing_compiles_both_writes_and_no_identity_facts() -> 
         "Add two entries, each with the comments exactly as: 'A-1 note'. "
         "First entry: 'A-1 note'. Invoice dated 2026-04-02 is open."
     ) == [("write", "comments", "A-1 note")]
+    # A later step with a number is not a field to write.
+    assert _writes("Set Priority to 'High' and assign ticket 4421.") == [
+        ("write", "Priority", "High")
+    ]
+    assert _writes("Set Status to 'Closed' and call extension 4421.") == [
+        ("write", "Status", "Closed")
+    ]
+    assert _writes("Change the date from 2026-01-01 to 2026-12-16.") == [
+        ("write", "date", "2026-12-16")
+    ]
 
 
 def test_document_facts_are_tracked_but_never_required() -> None:
@@ -596,3 +606,39 @@ def test_a_form_still_holding_the_typed_value_does_not_verify() -> None:
 def test_without_a_pinned_record_a_screen_read_still_needs_a_fresh_view() -> None:
     reopened = {"value": "5", "readback": MATCH, "reopened": True}
     assert "VERIFIED" not in _pinned_run(reopened, pinned=False)
+
+
+def test_a_reopened_earlier_save_does_not_cover_a_later_one() -> None:
+    def fill(selector: str, value: str) -> dict[str, Any]:
+        field = {"selector": selector, "name": selector, "value": value}
+        return {"type": "fill_form", "raw_action": {"form_plan": {"fields": [field]}}}
+
+    tr = SimplexTransducer(
+        _Agent(
+            [fill("#d", "5"), _commit(), {"type": "click"}]
+            + [fill("#n", "Ships Monday"), {**_commit(), "text": "second"}]
+        ),
+        pinned={"name": "Delta Co"},
+    )
+    task = _task("pinned-two")
+
+    def obs(dose: str = "", note: str = "", reopened: bool = False) -> dict[str, Any]:
+        dom = [
+            {"selector": "#d", "tag": "input", "text": "Dose", "value": dose,
+             "reopened": reopened},
+            {"selector": "#n", "tag": "input", "text": "Notes", "value": note},
+            {"selector": "Save", "tag": "button", "text": "Save"},
+        ]  # fmt: skip
+        raw = {"dom_elements": dom, "readback_text": "Name: Delta Co"}
+        return {"url": "https://app.test", "raw_observation": raw}
+
+    state = tr.get_state("r", "pinned-two")
+    tr.act(obs(), task)
+    tr.act(obs(dose="5"), task)  # save 1
+    tr.act(obs(dose="5", reopened=True), task)
+    assert state.save_evidence_commit == 1 and _claim(tr, state) == "VERIFIED"
+    tr.act(obs(), task)
+    tr.act(obs(note="Ships Monday"), task)  # save 2
+    assert len(state.saga_commits) == 2
+    tr.act(obs(dose="5", reopened=True), task)  # the note is not shown
+    assert _claim(tr, state) == "COMPLETED_UNVERIFIED"

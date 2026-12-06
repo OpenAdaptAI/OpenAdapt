@@ -1335,6 +1335,13 @@ class TransducerV3Hooks:
         owner = self.owner
         if not owner._save_gate_applies(state) or owner._save_evidence_covers(state):
             return
+        latest = max(1, state.next_commit_index - 1)
+        if any(
+            not w.confirmed
+            for w in ep.writes
+            if w.commit_index == latest and w.in_form and w.value.strip()
+        ):
+            return  # values an earlier save showed don't cover the latest one
         verdict = evaluate_reopened_record(
             ep.obligations,
             str(back.get("readback_text") or ""),
