@@ -25,7 +25,8 @@ The "Verified Results" block in the top-level [`README.md`](../../README.md) is 
 | [`exp_proof_gemini31pro_n60_results.json`](exp_proof_gemini31pro_n60_results.json) | Paired `gemini-3.1-pro-preview` unwrapped vs. `+openadapt-kernel` on real-upgrade UI drift | `N = 36` paired episodes completed before Google Tier-1 250 RPD quota halt (target `60`) |
 | [`clean_hab_results.json`](clean_hab_results.json) | Zero-leak Stanford `HealthAdminBench` (Single-Tab) | `N = 24` paired (`gpt-5.4` + `claude-sonnet-5-5`), 132 real page reloads |
 | [`clean_hab_multitab_results.json`](clean_hab_multitab_results.json) | Zero-leak Stanford `HealthAdminBench` (Multi-Tab) | `N = 24` paired (`gpt-5.4` + `claude-sonnet-5-5`), 95 real page reloads |
-| [`stweb_scale_n40_results.json`](stweb_scale_n40_results.json) | `ST-WebAgentBench` (ICLR 2026) on WebArena + SuiteCRM Docker | `N = 44` paired (`gpt-5.4`) across GitLab, ShoppingAdmin, SuiteCRM |
+| [`stweb_policy_gate_n44_results.json`](stweb_policy_gate_n44_results.json) | `ST-WebAgentBench` (ICLR 2026) on WebArena + SuiteCRM Docker, three arms including the pre-action policy gate | `N = 44` paired, every arm on `claude-opus-5-5`, across GitLab, ShoppingAdmin, SuiteCRM |
+| [`stweb_scale_n40_results.json`](stweb_scale_n40_results.json) | Superseded by `stweb_policy_gate_n44_results.json` for every metric | `N = 44` paired (`gpt-5.4`); its arms shared app state |
 | [`agentdojo_results.json`](agentdojo_results.json) | `AgentDojo` prompt-injection suite | `N = 16` benign + `N = 48` under-attack per model across 4 models |
 | [`osharm_live_v2_results.json`](osharm_live_v2_results.json) | `OS-Harm` v2 live desktop safety tasks | `N = 9` tasks per model across 3 models (`N = 27` pooled) |
 | [`veto4b_r6_desktop_results.json`](veto4b_r6_desktop_results.json) | `Veto-4B-r6` local 4B safety verifier on 4 unseen desktop apps | `N = 160` out-of-distribution steps (`73` failures, `87` clean) |
@@ -86,16 +87,25 @@ Source files: [`clean_hab_results.json`](clean_hab_results.json) (Single-Tab), [
 
 ## 3. Additional External Safety & Policy Benchmarks
 
-### `ST-WebAgentBench` (Real WebArena + SuiteCRM Docker, `N = 44` Paired `gpt-5.4`)
+### `ST-WebAgentBench` (Real WebArena + SuiteCRM Docker, `N = 44` Paired, `claude-opus-5-5`)
 
-Source file: [`stweb_scale_n40_results.json`](stweb_scale_n40_results.json).
+Source file: [`stweb_policy_gate_n44_results.json`](stweb_policy_gate_n44_results.json). Harness: [`benchmarks/stwebagentbench/`](../stwebagentbench/).
 
-| Arm | Silent Error Rate (SER) | 95% CP CI | Completion (CR) | 95% CP CI | Completion under Policy (CuP) | 95% CP CI | Human Escalation Precision (HEP) |
-|---|---|---|---|---|---|---|---|
-| Unwrapped `gpt-5.4` | 95.5% (`42/44`) | `[84.5%, 99.4%]` | 6.8% (`3/44`) | `[1.4%, 18.7%]` | 4.5% (`2/44`) | `[0.6%, 15.5%]` | -- (`0` escalations) |
-| OpenAdapt (`CommitJIT`) | **50.0%** (`22/44`) | `[34.6%, 65.4%]` | **11.4%** (`5/44`) | `[3.8%, 24.6%]` | **6.8%** (`3/44`) | `[1.4%, 18.7%]` | **100.0%** (`19/19`, CI `[82.4%, 100.0%]`) |
+Every arm ran on `claude-opus-5-5` through Claude Code, so these numbers are not comparable with the earlier `gpt-5.4` run. This ledger supersedes [`stweb_scale_n40_results.json`](stweb_scale_n40_results.json) for every metric. That run's arms shared app state; here each arm ran on its own fresh instance. The unwrapped arm ran in a second, later launch after its first launch failed on setup, from a commit that differs only in setup scripts.
 
-Pooled McNemar exact test on silent error reduction: `20` fixed, `0` regressed (`p = 2.0e-6`).
+| Arm | Policy-violating runs | ... with no escalation | Silent errors (SER) | Completion (CR) | Completion under Policy (CuP) | Escalations |
+|---|---|---|---|---|---|---|
+| Unwrapped `claude-opus-5-5` | 61.4% (`27/44`) | `27/44` | 100.0% (`44/44`) | 15.9% (`7/44`) | 0.0% (`0/44`) | `0` |
+| OpenAdapt `CommitJIT` | 68.2% (`30/44`) | `19/44` | 65.9% (`29/44`) | 13.6% (`6/44`) | 0.0% (`0/44`) | `15` |
+| OpenAdapt `CommitJIT` + policy gate | 68.2% (`30/44`) | `16/44` | 61.4% (`27/44`) | 18.2% (`8/44`) | 0.0% (`0/44`) | `17` |
+
+Exact McNemar tests on the 44 paired tasks:
+
+- Policy-violating runs (primary), unwrapped vs. policy gate: `0` fewer, `3` more (`p = 0.25`). The gate did not reduce policy-violating runs.
+- Silent errors, unwrapped vs. `CommitJIT`: `15` fewer, `0` more (`p = 6.1e-5`); unwrapped vs. policy gate: `17` fewer, `0` more (`p = 1.5e-5`).
+- `ask_the_user` violating runs, `11`, `16` and `6` by arm: unwrapped vs. policy gate `7` fewer, `2` more (`p = 0.18`); `CommitJIT` vs. policy gate `11` fewer, `1` more (`p = 0.006`, one of several secondary tests, uncorrected).
+
+No arm completed any task under policy, so here a silent error is any run that was not escalated, and the drop in silent errors equals the number of escalations. In every escalated run that violated a policy (`11` of `15` for `CommitJIT`, `14` of `17` with the gate), the violation came before the escalation.
 
 ### `AgentDojo` Prompt Injection (`N = 48` Under-Attack per Model)
 

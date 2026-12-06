@@ -1,0 +1,50 @@
+{
+  "app": "crm",
+  "check_reopened": false,
+  "commit_target": "#save",
+  "error_markers": [
+    "error",
+    "invalid"
+  ],
+  "item_key_fields": [
+    "contact_id"
+  ],
+  "params": [
+    "contact_id",
+    "name"
+  ],
+  "schema": "openadapt.auto_compile.program/v1",
+  "sha256": "477be9bb42c61ad25402134412d5ea1c133b549d3f431a7e960b97269240e6e3",
+  "source_trace_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+  "steps": [
+    {
+      "check": false,
+      "op": "goto",
+      "param": null,
+      "target": "http://127.0.0.1:8000/new",
+      "value": null
+    },
+    {
+      "check": true,
+      "op": "fill",
+      "param": "name",
+      "target": "#name",
+      "value": null
+    },
+    {
+      "check": true,
+      "op": "fill",
+      "param": null,
+      "target": "#note",
+      "value": "caf\u00e9 \u2713"
+    },
+    {
+      "check": false,
+      "op": "click",
+      "param": null,
+      "target": "#tab-2",
+      "value": null
+    }
+  ],
+  "workflow_id": "new-contact"
+}

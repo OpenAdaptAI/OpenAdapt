@@ -343,11 +343,8 @@ def _run(entry: str, evidence: dict[str, Any], tmp_path: Path) -> list[str]:
         )
         options["cartridge_store"] = store
         options["reopen_executor"] = lambda _steps, _o, _s: _frame(evidence)
-    elif entry in ("step_cap_rung2", "step_cap_frame"):
-        if entry == "step_cap_rung2":
-            options["rung2_verifier"] = late
-        else:
-            obs_done["verification_frame"] = _frame(evidence)
+    elif entry == "step_cap_rung2":
+        options["rung2_verifier"] = late
     tr = SimplexTransducer(
         _Agent([_commit(), {"type": "done"}, {"type": "done"}]), **options
     )
@@ -369,7 +366,8 @@ ENTRIES = (
     "verification_frame",
     "reopen_executor",
     "step_cap_rung2",
-    "step_cap_frame",
+    # No "step_cap_frame": since #2900 a verification frame never verifies at
+    # the step cap; only an attached Rung 2 or Rung 3 verifier can.
 )
 
 

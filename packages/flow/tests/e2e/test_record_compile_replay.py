@@ -186,12 +186,14 @@ class TestParamSubstitution:
         after_png = (run_dir / report.results[-1].after_png).read_bytes()
         expected = f"Encounter saved — {new_note[:40]}"
         lines = ocr(after_png)
+        # OCR may read the banner as two lines ("Encounter saved -" and the
+        # note), so each line and each pair of adjacent lines is scored.
+        texts = [line.text for line in lines]
+        candidates = texts + [a + " " + b for a, b in zip(texts, texts[1:])]
         best = max(
             (
-                difflib.SequenceMatcher(
-                    None, squash(line.text), squash(expected)
-                ).ratio()
-                for line in lines
+                difflib.SequenceMatcher(None, squash(text), squash(expected)).ratio()
+                for text in candidates
             ),
             default=0.0,
         )

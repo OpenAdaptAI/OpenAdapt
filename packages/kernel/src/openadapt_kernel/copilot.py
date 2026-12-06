@@ -280,6 +280,12 @@ def mint_receipt(
 
     obligations_payload: Dict[str, Any] = {}
     for oid, ob in ledger.obligations.items():
+        if ob.state in ("COMMITTED", "EXEMPT") and (
+            ob.readback_proof is None or not ob.readback_proof.is_valid()
+        ):
+            # The proof changed or went missing after it was accepted: never
+            # sign a result it no longer supports.
+            raise ValueError(f"read-back proof for {oid!r} is missing or no longer valid")
         if ob.readback_proof is None:
             proof_obj: Optional[Dict[str, Any]] = None
         elif include_plaintext_values:
@@ -294,6 +300,12 @@ def mint_receipt(
                 ),
                 "observed_at_utc": ob.readback_proof.observed_at_utc,
             }
+            if ob.readback_proof.screen_check is not None:
+                # Only the validated counts and flags, never other keys: a
+                # redacted receipt carries no field value.
+                from openadapt_kernel.receipt_bridge import _screen_check_summary
+
+                proof_obj["screen_check"] = _screen_check_summary(ob.readback_proof.screen_check)
         target_sys = ob.target_system if include_plaintext_values else _origin_host_only(ob.target_system)
         obligations_payload[oid] = {
             "state": ob.state,

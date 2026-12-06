@@ -188,9 +188,9 @@ _ocr_engine: Any = None
 def _ocr_read(png: bytes) -> str:
     global _ocr_engine
     if _ocr_engine is None:
-        from rapidocr_onnxruntime import RapidOCR
+        from openadapt_flow.vision.rapidocr_engine import create_engine
 
-        _ocr_engine = RapidOCR()
+        _ocr_engine = create_engine()
     img = np.asarray(Image.open(io.BytesIO(png)).convert("RGB"))
     result, _ = _ocr_engine(img)
     return "".join(line[1] for line in result) if result else ""

@@ -425,15 +425,18 @@ needs_words = pytest.mark.skipif(
 @pytest.mark.parametrize(
     ("start", "basis", "word"),
     [
-        ("same_screen", None, "SHOWN"),
-        ("fresh_navigation", None, "SHOWN"),
+        # A screen reading earns no basis here (no per-save screen check
+        # record), so it claims no check; SHOWN is never written.
+        ("same_screen", None, "RECORDED"),
+        ("fresh_navigation", None, "RECORDED"),
+        ("same_screen", "post_save_screen", "RECORDED"),
         ("new_session", None, "VERIFIED"),
         ("other_channel", None, "RECORDED"),
         ("other_channel", "db_frame", "VERIFIED"),
         ("other_channel", "separate_session", "RECORDED"),
-        ("same_screen", "db_frame", "SHOWN"),
-        ("fresh_navigation", "db_frame", "SHOWN"),
-        ("same_screen", "fresh_reload", "SHOWN"),
+        ("same_screen", "db_frame", "RECORDED"),
+        ("fresh_navigation", "db_frame", "RECORDED"),
+        ("same_screen", "fresh_reload", "RECORDED"),
         ("other_channel", "fresh_reload", "RECORDED"),
     ],
 )
@@ -543,7 +546,7 @@ def test_a_fresh_navigation_without_proof_stays_reopened() -> None:
     assert plain.level is CheckLevel.REOPENED
     assert plain.basis is None
     if _compat.has_ladder_words():
-        assert plain.word == "SHOWN"
+        assert plain.word == "RECORDED"
 
 
 def test_a_reload_claim_never_meets_a_new_session_requirement() -> None:

@@ -148,6 +148,7 @@ before deleting it.
 | ci.yml | `smoke` (with the file-size ratchet against the base and the generated-page check), `ci` | yes | yes | no |
 | packages.yml | `flow-unit` | 3 shards packed by measured time, fast lane (without `nightly_only.txt`) | no | 2 shards, without the `live ` entries (nightly runs them) |
 | packages.yml | `flow-native-census` | no | no | Windows and macOS |
+| packages.yml | `flow-new-python` (OCR, vision and identity tests, browser tutorial) | no | no | Python 3.13 and 3.14 |
 | packages.yml | `capture-linux` | Python 3.12 | Python 3.12 | Python 3.11 (ubuntu-22.04), 3.12 |
 | packages.yml | `capture-macos`, `capture-windows` | no | no | yes |
 | packages.yml | `capture-contract`, `capture-core-record` | yes | yes | yes |

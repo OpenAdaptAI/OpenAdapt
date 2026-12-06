@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import pytest
 
+from tests._ocr_support import require_ocr_engine
+
 pytest.importorskip("playwright")
-pytest.importorskip("rapidocr_onnxruntime")
+require_ocr_engine()
 
 from datetime import datetime, timedelta, timezone  # noqa: E402
 

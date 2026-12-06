@@ -1140,6 +1140,13 @@ this computer's device key and, in organization mode, the organization's key
 files at rest, not a running session: anyone who can run commands as the
 signed-in person can read them, as Flow does.
 
+A network capture keeps only declared fields by default. What reads a
+capture (undo proposals, record checks, API steps, readiness import) works
+from the kept fields or refuses, naming the withheld field. It never treats
+a withheld body as empty. API steps and record checks from the app's reads
+need `--capture-network-bodies raw`
+([`NETWORK_CAPTURE.md`](NETWORK_CAPTURE.md#bodies-minimized-by-default)).
+
 See [`SANITIZED_ARTIFACTS.md`](SANITIZED_ARTIFACTS.md) for the review and
 exact-hash workflow, [`PRIVACY.md`](PRIVACY.md) for the field-level data map,
 and [`ENTERPRISE_ARCHITECTURE.md`](ENTERPRISE_ARCHITECTURE.md) for component

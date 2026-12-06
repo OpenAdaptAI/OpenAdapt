@@ -32,6 +32,7 @@ from openadapt_flow.runtime.effects.adapter import (
     verifier_identity as effect_verifier_identity,
 )
 from openadapt_flow.runtime.effects.pipeline_safety import _pipeline_safe_verifier
+from openadapt_flow.runtime.post_save_screen import NOT_CHECKED
 from openadapt_flow.runtime.replay._shared import (
     _MAX_SERVER_RESPONSES,
     effect_endpoint_scope,
@@ -123,6 +124,8 @@ class EffectChecks(_Base):
             reason = "idempotency-ledger runs verify inline"
         elif getattr(self, "_pipelined_readback", None) is not None:
             reason = "an earlier read-back in this item is still pending"
+        elif getattr(self, "_post_save_halt", None):
+            reason = "the reopened record doesn't show this save's values"
         else:
             target = verifier if verifier is not None else self.effect_verifier
             if not _pipeline_safe_verifier(target):
@@ -639,8 +642,12 @@ class EffectChecks(_Base):
 
     def _server_response_mark(self) -> Optional[int]:
         """Where the backend's server-answer log stands, or None when the
-        backend doesn't see server answers (every non-browser backend)."""
+        backend doesn't see server answers (every non-browser backend).
 
+        Called just before a save acts; the page as it stands is also kept
+        for the post-save screen check (:meth:`_post_save_capture`)."""
+
+        self._post_save_capture()
         mark = getattr(self.backend, "server_response_mark", None)
         if not callable(mark):
             return None
@@ -650,6 +657,15 @@ class EffectChecks(_Base):
             return None
 
     def _collect_server_responses(self, result: StepResult, mark: int) -> None:
+        """Keep the server's answers to the save, then run the post-save
+        screen check (:meth:`_post_save_check`) on the settled page."""
+
+        try:
+            self._keep_server_responses(result, mark)
+        finally:
+            self._post_save_check(result)
+
+    def _keep_server_responses(self, result: StepResult, mark: int) -> None:
         since = getattr(self.backend, "server_responses_since", None)
         if not callable(since):
             return
@@ -658,6 +674,87 @@ class EffectChecks(_Base):
         except Exception:  # noqa: BLE001 - evidence only, never a failure
             return
         result.server_responses = responses[:_MAX_SERVER_RESPONSES]
+
+    # -- the post-save screen check (runtime/post_save_screen.py) --------------
+
+    def _post_save_page(self) -> Any:
+        """The Playwright page the backend drives, or None (desktop, Citrix,
+        RDP and test backends have none, and get no post-save check)."""
+
+        page = getattr(self.backend, "page", None)
+        if (
+            page is None
+            or not hasattr(page, "main_frame")
+            or not hasattr(page, "frames")
+        ):
+            return NOT_CHECKED
+        return page
+
+    def _post_save_capture(self) -> None:
+        """Keep the page just before a save: what it shows and which document."""
+
+        from openadapt_flow.backends import page_view
+
+        self._post_save_halt: Optional[str] = None
+        page = self._post_save_page()
+        self._post_save_before = (
+            (page_view.post_save_view(page), page_view.document_marker(page))
+            if page is not None
+            else (NOT_CHECKED, NOT_CHECKED)
+        )
+
+    def _post_save_check(self, result: StepResult) -> None:
+        """Record the post-save screen check on ``result``; when it is complete
+        and reloading is safe, reopen the record and read it again. A reopen
+        that doesn't show every value sets ``_post_save_halt``, which stops the
+        save in :meth:`_verify_effects`. Evidence only otherwise."""
+
+        from openadapt_flow.backends import page_view
+        from openadapt_flow.runtime.post_save_screen import (
+            check_after_save,
+            reopen_halt,
+        )
+
+        before, document_before = getattr(self, "_post_save_before", (None, None))
+        page = self._post_save_page()
+        state = getattr(self, "_post_save_state", None)
+        intended = (
+            list(state["edits"] or ())
+            if isinstance(state, dict)
+            and state.get("run") == getattr(self, "_run_id", None)
+            else []
+        )
+        if page is None or before is None:
+            return
+        check = check_after_save(
+            before,
+            page_view.post_save_view(page),
+            intended,
+            document_before,
+            page_view.document_marker(page),
+            lambda: page_view.reopen_view(page),
+        )
+        result.post_save_screen = (
+            check.model_dump(mode="json") if check is not None else NOT_CHECKED
+        )
+        self._post_save_halt = reopen_halt(check, result.step_id)
+
+    def _track_post_save_edit(
+        self, step: Step, result: StepResult, kwargs: Mapping[str, Any]
+    ) -> None:
+        """Keep the edits this run delivered since its last executed save
+        (:func:`openadapt_flow.runtime.post_save_screen.track_edit`)."""
+
+        from openadapt_flow.runtime.post_save_screen import track_edit
+
+        self._post_save_state = track_edit(
+            getattr(self, "_post_save_state", None),
+            getattr(self, "_run_id", None),
+            step,
+            result,
+            kwargs.get("params") or {},
+            kwargs.get("step_index"),
+        )
 
     @timed_span("readback")
     def _verify_effects(
@@ -696,6 +793,12 @@ class EffectChecks(_Base):
         # ``verifier`` is the configured one by default, but the caller may pass
         # the auto-wired backend-bound read-back verifier (the no-connector
         # default path) for a step whose effects are different-path read-backs.
+        halt = getattr(self, "_post_save_halt", None)
+        if halt and not read_only:
+            # The record, reopened, doesn't show every value this save typed.
+            self._post_save_halt = None
+            result.failure_category = "safety_halt"
+            return halt
         if verifier is None:
             verifier = self.effect_verifier
         assert verifier is not None  # guaranteed by the caller

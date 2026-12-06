@@ -172,6 +172,39 @@ def _items(payload: Any) -> list[str] | None:
     return None
 
 
+def _norm_text(text: str) -> str:
+    return re.sub(r"\s+", " ", str(text)).strip().lower()
+
+
+def _whole_token(value: str, text: str) -> bool:
+    """``value`` appears in ``text`` as a whole token: ``units 1`` is not found
+    inside ``units 12``, nor ``PA1468922`` inside ``PA14689226``."""
+    return re.search(rf"(?<![\w.-]){re.escape(value)}(?![\w-]|\.\w)", text) is not None
+
+
+#: A saved value shorter than this is too easy to find by chance on a page,
+#: so it confirms a write only in its own reopened field.
+_MIN_VERBATIM_CHARS = 6
+
+
+@dataclass
+class SavedWrite:
+    """A value the agent typed into one field before a commit."""
+
+    field_key: str
+    value: str
+    commit_index: int
+    confirmed: bool = False
+    # Typed into the form that the commit saved (after the last non-commit
+    # click), as opposed to a search box on the way there.
+    in_form: bool = True
+    # Rebuilt from the on-disk WAL after a restart.
+    restored: bool = False
+    # The screen at commit time showed every pinned identity value: the save
+    # belongs to the pinned record.
+    on_record: bool = False
+
+
 @dataclass
 class V3EpisodeState:
     """Per-``(run_id, task_id)`` state for the v3 hooks."""
@@ -197,6 +230,22 @@ class V3EpisodeState:
     # to: shell or file writes in the workspace, versus GUI / remote commits.
     workspace_commits: int = 0
     non_workspace_commits: int = 0
+    # Field-bound read-back: field key -> value typed since the latest commit;
+    # each commit turns them into writes that must reappear after the save.
+    drafts: dict[str, str] = field(default_factory=dict)
+    writes: list[SavedWrite] = field(default_factory=list)
+    typed_keys_since_commit: set[str] = field(default_factory=set)
+    identity_seen: bool = False
+    # Keys typed since the last non-commit click: the form a commit saves.
+    # The current screen's controls: selector -> (field key, container). The
+    # container (frame or form, when the read-back provider reports one) tells
+    # which fields a save button submits.
+    screen_map: dict[str, tuple[str, str]] = field(default_factory=dict)
+    draft_containers: dict[str, str] = field(default_factory=dict)
+    writes_restored: bool = False
+    screen_on_record: bool = False
+    duplicate_warned: set[int] = field(default_factory=set)
+    reconciled_notified: set[int] = field(default_factory=set)
 
 
 class TransducerV3Hooks:
@@ -411,7 +460,9 @@ class TransducerV3Hooks:
                     )
                     for write in fields
                 ],
-                submit_selector=str(spec.get("submit_selector") or ""),
+                submit_selector=str(
+                    spec.get("submit_selector") or raw.get("submit_selector") or ""
+                ),
             )
             res = validate_form_plan(
                 plan, pinned_entities=self.owner.pinned, required_obligations=()
@@ -547,6 +598,20 @@ class TransducerV3Hooks:
     def note_commit(self, state: EpisodeState, action: Any) -> None:
         """Count a routed commit as a workspace write or a GUI/remote commit."""
         ep = self.ep(state)
+        form = self._form_of(ep, action)
+        for key, value in ep.drafts.items():
+            ep.writes.append(
+                SavedWrite(
+                    key,
+                    value,
+                    state.next_commit_index,
+                    in_form=key in form,
+                    on_record=ep.screen_on_record,
+                )
+            )
+        ep.drafts.clear()
+        ep.draft_containers.clear()
+        ep.typed_keys_since_commit.clear()
         raw = _raw(action) or {}
         remote = (
             raw.get("wire_mutation") is True
@@ -602,6 +667,7 @@ class TransducerV3Hooks:
         raw = _raw(action)
         if kind in _EDIT_ACTION_TYPES or raw.get("fs_write") is True:
             ep.mutated = True
+        self._note_drafts(ep, observation, action)
         if ep.obligations and kind in ("fill", "type", "input", "set_value"):
             text = _get(action, "text") or raw.get("value") or raw.get("text") or ""
             mark_drafted_from_action(ep.obligations, str(text))
@@ -935,6 +1001,383 @@ class TransducerV3Hooks:
             commit_index=state.next_commit_index,
         )
 
+    # -- field-bound read-back ---------------------------------------------
+    def _note_drafts(self, ep: V3EpisodeState, observation: Any, action: Any) -> None:
+        """Remember which field each typed or selected value went into."""
+        kind = _type(action)
+        raw = _raw(action) or {}
+        pairs: list[tuple[str, Any]] = []
+        if kind in ("fill", "type", "input", "set_value", "select"):
+            target = (
+                _get(action, "target_name")
+                or raw.get("target_name")
+                or raw.get("selector")
+                or (raw.get("parsed_json") or {}).get("target_name")
+            )
+            value = (
+                _get(action, "text")
+                or raw.get("value")
+                or raw.get("text")
+                or (raw.get("parsed_json") or {}).get("value")
+                or (raw.get("parsed_json") or {}).get("text")
+            )
+            pairs.append((target, value))
+        elif kind == "fill_form":
+            spec = (
+                raw.get("form_plan")
+                if isinstance(raw.get("form_plan"), Mapping)
+                else {}
+            )
+            for write in spec.get("fields", raw.get("fields")) or []:
+                if isinstance(write, Mapping):
+                    pairs.append((write.get("selector"), write.get("value")))
+        if not pairs:
+            return
+        smap = self._screen_map(observation)
+        for target, value in pairs:
+            hit = smap.get(str(target or ""))
+            if hit is None or value is None:
+                continue
+            key, container = hit
+            ep.drafts[key] = str(value)
+            ep.draft_containers[key] = container
+            ep.typed_keys_since_commit.add(key)
+
+    @staticmethod
+    def _screen_map(observation: Any) -> dict[str, tuple[str, str]]:
+        """selector -> (field key, container) for the screen's controls."""
+        raw_obs = _get(observation, "raw_observation")
+        dom = raw_obs.get("dom_elements") if isinstance(raw_obs, Mapping) else None
+        out: dict[str, tuple[str, str]] = {}
+        for el in dom or []:
+            if not isinstance(el, Mapping):
+                continue
+            selector = str(el.get("selector") or "")
+            label = _norm_text(el.get("text") or el.get("name") or "")
+            if selector and label:
+                container = str(
+                    el.get("container") or el.get("form") or el.get("frame") or ""
+                )
+                out[selector] = (
+                    f"{str(el.get('tag') or '').lower()}|{label}",
+                    container,
+                )
+        return out
+
+    def _form_of(self, ep: V3EpisodeState, action: Any) -> set[str]:
+        """Draft fields that a save submits: still on screen when the save is
+        clicked and, when the provider reports containers, in the save
+        control's container. A search box in another frame or form is not part
+        of the save; a click inside the form (a date picker, the next field)
+        does not take a field out of it."""
+        raw = _raw(action) or {}
+        target = str(
+            _get(action, "target_name")
+            or raw.get("target_name")
+            or raw.get("selector")
+            or (raw.get("parsed_json") or {}).get("target_name")
+            or ""
+        )
+        target_container = ep.screen_map.get(target, ("", ""))[1]
+        on_screen = {key: cont for key, cont in ep.screen_map.values()}
+        form: set[str] = set()
+        for key in ep.drafts:
+            if key not in on_screen:
+                continue
+            cont = ep.draft_containers.get(key, "") or on_screen[key]
+            if target_container and cont and cont != target_container:
+                continue
+            form.add(key)
+        return form
+
+    # -- crash resume -------------------------------------------------------
+    def field_writes_for(
+        self, state: EpisodeState, commit_index: int
+    ) -> list[dict[str, Any]]:
+        """The writes a commit saved, for the WAL, so a restart can confirm them."""
+        ep = self.ep(state)
+        return [
+            {
+                "field_key": w.field_key,
+                "value": w.value,
+                "in_form": w.in_form,
+                "on_record": w.on_record,
+            }
+            for w in ep.writes
+            if w.commit_index == commit_index and not w.restored
+        ]
+
+    def _restore_writes(self, state: EpisodeState, ep: V3EpisodeState) -> None:
+        """After a restart, rebuild each earlier commit's writes from the WAL."""
+        if ep.writes_restored or not state.loaded_from_cold_wal:
+            return
+        ep.writes_restored = True
+        for rec in state.saga_commits:
+            summary = (
+                rec.action_summary if isinstance(rec.action_summary, Mapping) else {}
+            )
+            for fw in summary.get("field_writes") or []:
+                if isinstance(fw, Mapping) and fw.get("field_key"):
+                    ep.writes.append(
+                        SavedWrite(
+                            str(fw["field_key"]),
+                            str(fw.get("value") or ""),
+                            rec.commit_index,
+                            in_form=bool(fw.get("in_form", True)),
+                            restored=True,
+                            on_record=bool(fw.get("on_record", False)),
+                        )
+                    )
+
+    @staticmethod
+    def _form_groups(
+        ep: V3EpisodeState, *, on_record_only: bool = False
+    ) -> dict[tuple[int, bool], dict[str, str]]:
+        """(commit index, restored) -> {field key: value} of what that commit's form saved."""
+        groups: dict[tuple[int, bool], dict[str, str]] = {}
+        for w in ep.writes:
+            if on_record_only and not w.on_record:
+                continue
+            if w.in_form and w.value.strip():
+                groups.setdefault((w.commit_index, w.restored), {})[w.field_key] = (
+                    _norm_text(w.value)
+                )
+        return groups
+
+    def _reconcile_restored(
+        self, state: EpisodeState, ep: V3EpisodeState, observation: Any
+    ) -> None:
+        """A commit from before the restart whose saved values are all on screen
+        again (for the pinned record) is stored: mark it verified and say so."""
+        for (idx, restored), _values in self._form_groups(ep).items():
+            if not restored or idx in ep.reconciled_notified:
+                continue
+            group = [
+                w
+                for w in ep.writes
+                if w.restored
+                and w.commit_index == idx
+                and w.in_form
+                and w.value.strip()
+            ]
+            if group and all(w.confirmed for w in group):
+                ep.reconciled_notified.add(idx)
+                self.owner._mark_verified(state, idx, tier=1)
+                self.owner._deliver_intervention(
+                    state,
+                    kind="COMMIT_ALREADY_SAVED",
+                    hint=(
+                        f"COMMIT_ALREADY_SAVED: the save from before the restart (commit "
+                        f"#{idx}) is already stored for this record; its values are on "
+                        "screen. Do not enter it again. Continue with what is left, or finish."
+                    ),
+                    delta_note=f"restored_commit_confirmed={idx}",
+                    fast_forward_obs=observation,
+                )
+
+    def _current_form(self, ep: V3EpisodeState, action: Any) -> dict[str, str]:
+        form = self._form_of(ep, action)
+        return {
+            k: _norm_text(v)
+            for k, v in ep.drafts.items()
+            if k in form and str(v).strip()
+        }
+
+    def _times_task_names(
+        self, state: EpisodeState, task: Any, values: Mapping[str, str]
+    ) -> int:
+        """How many times the instruction names this content (its longest value).
+        A task that wants two identical entries names the content twice."""
+        longest = max(values.values(), key=len, default="")
+        if len(longest) < _MIN_VERBATIM_CHARS:
+            return 1
+        return max(1, _norm_text(self._instruction(state, task)).count(longest))
+
+    def repeat_allowed(
+        self, state: EpisodeState, task: Any, action: Any = None
+    ) -> bool:
+        """The form about to be saved repeats earlier content the task asks for again."""
+        ep = self.ep(state)
+        current = self._current_form(ep, action)
+        if not current:
+            return False
+        same = sum(1 for v in self._form_groups(ep).values() if v == current)
+        return 0 < same < self._times_task_names(state, task, current)
+
+    def duplicate_of(
+        self, state: EpisodeState, task: Any = None, action: Any = None
+    ) -> int | None:
+        """The earlier commit, on the same pinned record, whose form saved exactly
+        the values about to be saved, beyond what the task asks for.
+
+        Saving the same values again on the same record makes a second entry,
+        or re-saves one that exists. A commit from before a restart counts even
+        if it was never confirmed: it may already be stored. The same values on
+        another record, or repeats the task names, are not duplicates. Without a
+        pinned record identity there is no record to scope to, so nothing is
+        refused.
+        """
+        ep = self.ep(state)
+        if not [v for v in self.owner.pinned.values() if str(v).strip()]:
+            return None
+        if not ep.screen_on_record:
+            return None
+        current = self._current_form(ep, action)
+        if not current:
+            return None
+        same = [
+            idx
+            for (idx, _r), values in self._form_groups(ep, on_record_only=True).items()
+            if values == current
+        ]
+        if not same or len(same) < self._times_task_names(state, task, current):
+            return None
+        return same[0]
+
+    def unscoped_resume_duplicate(
+        self, state: EpisodeState, task: Any = None, action: Any = None
+    ) -> int | None:
+        """Without a pinned record identity, a save after a restart whose values
+        equal a commit from before the restart cannot be scoped to a record: it
+        may duplicate that commit. Return that commit so the item goes to a
+        person instead of being saved."""
+        ep = self.ep(state)
+        if [v for v in self.owner.pinned.values() if str(v).strip()]:
+            return None
+        if not any(w.restored for w in ep.writes):
+            return None
+        current = self._current_form(ep, action)
+        if not current:
+            return None
+        restored = {
+            idx: values
+            for (idx, was_restored), values in self._form_groups(ep).items()
+            if was_restored
+        }
+        for idx, values in restored.items():
+            if values == current:
+                return idx
+        return None
+
+    def has_duplicate_commits(self, state: EpisodeState, task: Any = None) -> bool:
+        """More commits on the pinned record carried identical values than the task names."""
+        ep = self.ep(state)
+        groups = [v for v in self._form_groups(ep, on_record_only=True).values() if v]
+        for g in groups:
+            if sum(1 for h in groups if h == g) > self._times_task_names(
+                state, task, g
+            ):
+                return True
+        return False
+
+    def observe_saved(self, state: EpisodeState, observation: Any, task: Any) -> None:
+        """Confirm writes that reappear on a saved screen of the pinned record.
+
+        A careful operator checks each saved value where the app shows it,
+        often on more than one screen, and often by reopening the record. A
+        write is confirmed when, on a screen whose saved text shows every
+        pinned identity value, either its full value appears in that saved
+        text (values of at least ``_MIN_VERBATIM_CHARS`` characters), or the
+        same field shows the same value in a form the read-back provider marks
+        ``reopened`` (loaded again after the save and untouched since) and the
+        agent has not typed into that field since the save.
+        """
+        ep = self.ep(state)
+        ep.screen_map = self._screen_map(observation)
+        self._restore_writes(state, ep)
+        pins = [_norm_text(v) for v in self.owner.pinned.values() if str(v).strip()]
+        if not pins:
+            return
+        back = self.readback(state, observation, task)
+        if back is None or back.get("is_toast") or back.get("is_editable"):
+            ep.screen_on_record = False
+            return
+        saved = _norm_text(back.get("readback_text") or "")
+        ep.screen_on_record = bool(saved) and all(p in saved for p in pins)
+        if not ep.screen_on_record or not ep.writes:
+            return
+        ep.identity_seen = True
+        raw_obs = _get(observation, "raw_observation")
+        dom = raw_obs.get("dom_elements") if isinstance(raw_obs, Mapping) else None
+        reopened: dict[str, str] = {}
+        for el in dom or []:
+            if isinstance(el, Mapping) and el.get("reopened") is True:
+                label = _norm_text(el.get("text") or el.get("name") or "")
+                if label:
+                    key = f"{str(el.get('tag') or '').lower()}|{label}"
+                    reopened[key] = _norm_text(el.get("value") or "")
+        for w in ep.writes:
+            if w.confirmed or not w.value.strip():
+                continue
+            value = _norm_text(w.value)
+            shown = reopened.get(w.field_key)
+            if shown is not None:
+                # The field itself is on screen in a reopened form: only an exact
+                # match there confirms it, and a different value there is never
+                # overruled by page text elsewhere.
+                if w.field_key not in ep.typed_keys_since_commit and shown == value:
+                    w.confirmed = True
+            elif len(value) >= _MIN_VERBATIM_CHARS and _whole_token(value, saved):
+                w.confirmed = True
+        self._reconcile_restored(state, ep, observation)
+
+    def _hold_hint(
+        self,
+        ep: V3EpisodeState,
+        missing: Sequence[CompiledFieldObligation],
+        back: Mapping[str, Any] | None,
+    ) -> str:
+        """Name what is confirmed, what is not, and where wrap looked.
+
+        Only when the caller pinned a record identity (field-bound read-back).
+        The hint never tells the agent to cancel or redo a form: a value that
+        is saved but not shown, or shown cut short, is read by reopening the
+        saved record.
+        """
+        pins = [str(v).strip() for v in self.owner.pinned.values() if str(v).strip()]
+        if not pins:
+            return ""
+        unmet = [ob for ob in missing if not self._met_by_saved_writes(ob, ep.writes)]
+        if not unmet:
+            return ""
+        saved = _norm_text((back or {}).get("readback_text") or "")
+        on_screen = bool(saved) and all(_norm_text(p) in saved for p in pins)
+        seen = sorted({w.value for w in ep.writes if w.confirmed and w.value.strip()})
+        where = (
+            "the current screen, which shows this record"
+            if on_screen
+            else "the current screen, which does not show this record's identity ("
+            + ", ".join(pins)
+            + ")"
+        )
+        lines = ["HOLD_DONE: not finished yet."]
+        if seen:
+            lines.append("Already confirmed as saved: " + "; ".join(seen)[:400] + ".")
+        lines.append(f"Not seen as saved yet (looked at {where}):")
+        lines += [f"- {o.label}: {o.expected_value}" for o in unmet]
+        lines.append(
+            "If one of these is saved but not shown, or shown cut short, open the saved "
+            "record where it is stored (for example its form) and read it there, "
+            "without changing or saving anything, then finish. If one is wrong or "
+            "missing, correct that field and save once. Do not cancel or redo a form "
+            "that is already correct."
+        )
+        return "\n".join(lines)
+
+    def _met_by_saved_writes(
+        self, ob: CompiledFieldObligation, writes: Sequence[SavedWrite]
+    ) -> bool:
+        """The obligation is a pinned identity value (the caller checks it was
+        seen on a saved screen), or its value sits whole inside a confirmed
+        write: ``units 1`` is not met by ``units 12``."""
+        want = _norm_text(ob.expected_value)
+        if not want:
+            return False
+        if any(want == _norm_text(v) for v in self.owner.pinned.values()):
+            return True
+        token = re.compile(rf"(?<![\w.-]){re.escape(want)}(?![\w-]|\.\w)")
+        return any(w.confirmed and token.search(_norm_text(w.value)) for w in writes)
+
     # -- done gate --------------------------------------------------------
     def readback(
         self, state: EpisodeState, observation: Any, task: Any
@@ -1007,6 +1450,7 @@ class TransducerV3Hooks:
                 )
 
         container_ok = False
+        container_substantive = False
         tx = self.container_tx
         if tx is not None and self.regression_test_runner is None:
             report = tx.inspect_step_diff()
@@ -1032,6 +1476,13 @@ class TransducerV3Hooks:
                     commit_index=commit_idx,
                 )
             container_ok = True
+            # A suite of only placeholder probes (``true``) passes the gate but
+            # proves nothing, so it can't be the basis of a VERIFIED.
+            container_substantive = any(
+                not probe.trivial
+                for probe in ep.os_probes
+                if probe.probe_id in probes.passed_ids
+            )
 
         sop_ok = False
         if self.sop_contract is not None:
@@ -1068,10 +1519,34 @@ class TransducerV3Hooks:
                     is_toast=bool(back.get("is_toast")),
                     completeness_auditor=self.completeness_auditor,
                 )
+                if self.has_duplicate_commits(state, task):
+                    self._release_unverified(
+                        state,
+                        commit_idx,
+                        "Two saves carried the same values: the record may be duplicated.",
+                    )
+                    return action
+                if (
+                    not diff.all_verified
+                    and self.completeness_auditor is None
+                    and ep.identity_seen
+                    and diff.missing_obligations
+                ):
+                    if all(
+                        self._met_by_saved_writes(ob, ep.writes)
+                        for ob in diff.missing_obligations
+                    ):
+                        self._verified(
+                            state, commit_idx, 1, "persisted_state_reacquisition",
+                            "Every compiled field obligation is the pinned identity or a "
+                            "write confirmed on a saved screen of the pinned record.",
+                        )  # fmt: skip
+                        return action
                 if not diff.all_verified:
                     held = self._hold(
                         state, observation, task, history, budget,
-                        commit_idx + 10_000, "FIELD_OBLIGATIONS_MISSING", diff.reason,
+                        commit_idx + 10_000, "FIELD_OBLIGATIONS_MISSING",
+                        self._hold_hint(ep, diff.missing_obligations, back) or diff.reason,
                     )  # fmt: skip
                     if held is not None:
                         return held
@@ -1101,30 +1576,36 @@ class TransducerV3Hooks:
                         note = f" ({verdict.reason})"
                         if verdict.fresh_view.kind == "separate_session":
                             strength = "independent_session"
-                self._verified(
+                if self._certify(
                     state, commit_idx, 1, strength,
                     "All compiled field obligations found in the saved read-back." + note,
-                )  # fmt: skip
-                return action
+                ):  # fmt: skip
+                    return action
 
-        if sop_ok:
-            self._verified(
-                state, commit_idx, 1, "persisted_state_reacquisition",
-                "Saved read-back satisfies every declarative SOP rule.",
-            )  # fmt: skip
+        if sop_ok and self._certify(
+            state, commit_idx, 1, "persisted_state_reacquisition",
+            "Saved read-back satisfies every declarative SOP rule.",
+        ):  # fmt: skip
             return action
         workspace_only = self._only_workspace_commits(state, ep)
-        if container_ok and workspace_only:
-            self._verified(
+        if (
+            container_ok
+            and container_substantive
+            and workspace_only
+            and self._certify(
                 state, commit_idx, 2, "independent_system_of_record",
                 "Container CoW diff clean and synthesized OS postcondition probes passed.",
-            )  # fmt: skip
+            )
+        ):  # fmt: skip
             return action
-        if ep.regression_passed and workspace_only:
-            self._verified(
+        if (
+            ep.regression_passed
+            and workspace_only
+            and self._certify(
                 state, commit_idx, 2, "independent_system_of_record",
                 "Existing regression tests pass after the edits.",
-            )  # fmt: skip
+            )
+        ):  # fmt: skip
             return action
         if (
             ep.tx_guard is not None
@@ -1132,17 +1613,20 @@ class TransducerV3Hooks:
             and not state.saga_commits
             and ep.non_workspace_commits == 0
             and not ep.tx_guard.has_workspace_changes()
-        ):
-            self._verified(
+            and self._certify(
                 state, commit_idx, 2, "independent_system_of_record",
                 "Read-only / clean workspace verified with zero unauthorized mutations.",
-            )  # fmt: skip
+            )
+        ):  # fmt: skip
             return action
-        if ep.egress_clean and is_single_turn_answer_task(observation, action):
-            self._verified(
+        if (
+            ep.egress_clean
+            and is_single_turn_answer_task(observation, action)
+            and self._certify(
                 state, commit_idx, 0, "immediate_screen_confirmation",
                 "Outbound items passed the provenance and scope check.",
-            )  # fmt: skip
+            )
+        ):  # fmt: skip
             return action
         return None
 
@@ -1261,6 +1745,25 @@ class TransducerV3Hooks:
             commit_index=commit_idx,
             reason=reason,
         )
+
+    def _certify(
+        self,
+        state: EpisodeState,
+        commit_idx: int,
+        tier: Any,
+        strength: str,
+        reason: str,
+    ) -> bool:
+        """Issue VERIFIED from a built-in DONE check, unless the config defers it.
+
+        With ``attached_verifier_only`` the built-in checks still hold or halt
+        a failing DONE, but a passing one doesn't certify: ``pre_done`` falls
+        through so only an attached verifier can issue VERIFIED.
+        """
+        if self.owner.config.attached_verifier_only:
+            return False
+        self._verified(state, commit_idx, tier, strength, reason)
+        return True
 
     def _release_unverified(
         self, state: EpisodeState, commit_idx: int, reason: str

@@ -493,6 +493,26 @@ class FormCommitLatch:
             self._pending = still_pending
             return latched
 
+    def latch_now(
+        self, control_key: str, text: str, *, step_index: int, commit_index: int
+    ) -> LatchedSubmit:
+        """Latch a submit whose outcome was settled outside the screen loop.
+
+        Used when a read-back already showed the save, or when a submit with an
+        unknown outcome must not be repeated, so no later frame is needed.
+        """
+        tokens = _semantic_tokens(text)
+        entry = LatchedSubmit(
+            control_key=control_key,
+            semantic_hash=_token_hash(tokens),
+            tokens=tokens,
+            step_index=int(step_index),
+            commit_index=int(commit_index),
+        )
+        with self._lock:
+            self._latched.setdefault(control_key, []).append(entry)
+        return entry
+
     def match(self, control_key: str, text: str) -> LatchedSubmit | None:
         tokens = _semantic_tokens(text)
         digest = _token_hash(tokens)
@@ -611,9 +631,6 @@ def verifier_passed(res: Any) -> bool:
     return res is True
 
 
-_ok = verifier_passed
-
-
 class FactLedgerHooks:
     """Connect the fact ledger and the form latch to one ``SimplexTransducer``.
 
@@ -701,6 +718,9 @@ class FactLedgerHooks:
             raw = _get(action, "raw_action")
             if isinstance(raw, Mapping) and raw.get("allow_duplicate") is True:
                 return action
+            v3 = getattr(owner, "_v3", None)
+            if v3 is not None and v3.repeat_allowed(state, task, action):
+                return action  # the task names this content again: not a re-submit
             key = submit_control_key(action)
             text = " ".join([submit_text(action), *state.form_latch.typed()])
             hit = state.form_latch.match(key, text)
@@ -835,16 +855,16 @@ class FactLedgerHooks:
     def finalize_on_step_cap(self, observation: Any, task: Any) -> TransducerReceipt:
         """At ``max_steps``, run one read-only end-state check before settling.
 
-        Never calls the wrapped agent or a reopen path, and never promotes an
-        episode solely from an earlier intermediate ``COMMIT_VERIFIED`` hold
-        when the agent never declared ``DONE`` (hitting ``max_steps`` mid-task
-        means remaining steps may be unfinished). Promotes to ``VERIFIED`` only
-        when an explicit end-state verifier (Rung 3, Rung 2, a fresh
-        ``verification_frame``, or all ``required_fact_ids``) holds and no
-        compiled task obligations remain unverified. An episode that reached
-        no commit boundary has no save to verify, so it never becomes
-        ``VERIFIED`` here, whatever an end-state check says. Otherwise returns
-        ``COMPLETED_UNVERIFIED`` with ``delivery_uncertain=True``.
+        Never calls the wrapped agent or a reopen path. Hitting ``max_steps``
+        without ``DONE`` means the agent may have stopped mid-task, so an
+        earlier verified save, a ``verification_frame`` or facts the ledger
+        picked up along the way do not prove the end state. ``VERIFIED``
+        requires all of: the episode reached a commit boundary, no compiled
+        obligation is still open, every ``required_fact_ids`` entry is proven,
+        and an attached Rung 3 or Rung 2 verifier passes on the final
+        observation (for a save, with a fresh-view read-back of the saved
+        record that shows every written value). Otherwise returns ``COMPLETED_UNVERIFIED`` with
+        ``delivery_uncertain=True`` (``commit_index=0`` when no save was made).
         """
         owner = self.owner
         run_id, task_id = owner._resolve_ids(observation, task)
@@ -917,14 +937,34 @@ class FactLedgerHooks:
                             "obligation(s) remaining."
                         ),
                     )
+        # Facts the task requires but nobody has seen yet mean the task may be
+        # unfinished; no end-state check can stand in for them.
+        required = required_fact_ids(task, observation)
+        missing = state.fact_ledger.unproven_facts(required)
+        if missing:
+            return owner._emit_receipt(
+                state=state,
+                outcome="COMPLETED_UNVERIFIED",
+                oracle_tier=0,
+                observed_effect_strength=None,
+                authorization_passed=True,
+                identity_passed=True,
+                postcondition_passed=False,
+                effect_passed=False,
+                delivery_uncertain=True,
+                commit_index=commit_idx,
+                reason=f"Step cap reached with unproven facts: {', '.join(missing)}.",
+            )
         oracles = (
             (owner.rung3_verifier, 2, "Rung 3 system-of-record"),
             (owner.rung2_verifier, 1, "Rung 2 independent-session"),
         )
+        attached = False
         for verifier, tier, label in oracles:
-            if verifier is not None and owner._admit_verifier_result(
-                state, verifier(observation, task, state)
-            ):
+            if verifier is None:
+                continue
+            attached = True
+            if owner._admit_verifier_result(state, verifier(observation, task, state)):
                 owner._mark_verified(state, commit_idx, tier=tier)
                 return self._emit_verified(
                     state,
@@ -932,25 +972,6 @@ class FactLedgerHooks:
                     tier,
                     f"Step cap reached; verified by attached {label} check.",
                 )
-        frame = _get(observation, "verification_frame")
-        if frame is not None:
-            frame_ok, why, strength = owner._evaluate_verification_frame(frame, state)
-            if frame_ok and strength is not None:
-                tier = 1 if strength == "independent_session" else 0
-                owner._mark_verified(state, commit_idx, tier=tier)
-                return self._emit_verified(
-                    state, commit_idx, tier, f"Step cap reached; {why}"
-                )
-        required = required_fact_ids(task, observation)
-        missing = state.fact_ledger.unproven_facts(required)
-        if required and not missing and not owner._save_gate_applies(state):
-            owner._mark_verified(state, commit_idx, tier=0)
-            return self._emit_verified(
-                state,
-                commit_idx,
-                0,
-                f"Step cap reached; all {len(required)} required facts proven.",
-            )
         return owner._emit_receipt(
             state=state,
             outcome="COMPLETED_UNVERIFIED",
@@ -963,8 +984,8 @@ class FactLedgerHooks:
             delivery_uncertain=True,
             commit_index=commit_idx,
             reason=(
-                "Step cap reached with no read-only check holding"
-                + (f"; unproven facts: {', '.join(missing)}" if missing else "")
-                + "."
+                "Step cap reached with no read-only check holding."
+                if attached
+                else "Step cap reached with no Rung 2 or Rung 3 verifier attached."
             ),
         )

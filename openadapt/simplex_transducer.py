@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 
+from openadapt.transducer_concurrency import SharedWorkLease, WorkLeaseHooks
 from openadapt.transducer_fact_ledger import (
     FactLedgerHooks,
     FormCommitLatch,
@@ -894,6 +895,12 @@ class SupervisorConfig:
     #: every value the instruction asked to be written. See
     #: ``openadapt.transducer_fresh_view``.
     require_fresh_view_for_saves: bool = True
+    # When True, built-in DONE checks (container probes, regression tests, a
+    # clean workspace, read-back obligations, SOP rules, egress) can still hold
+    # or halt DONE, but only an attached verifier (rung3_verifier,
+    # rung2_verifier, reopen_executor) or a verification frame from the
+    # environment can issue VERIFIED.
+    attached_verifier_only: bool = False
 
     def __post_init__(self) -> None:
         if self.isolation_mode not in ("iid_ephemeral", "continual_persistent"):
@@ -926,6 +933,9 @@ class SupervisorConfig:
             "minimum_effect_strength": self.minimum_effect_strength,
             "require_fresh_view_for_saves": self.require_fresh_view_for_saves,
         }
+        if self.attached_verifier_only:
+            # Only when set, so existing configuration digests stay the same.
+            payload["attached_verifier_only"] = True
         return _sha256_hex(payload)
 
 
@@ -1769,6 +1779,7 @@ class SimplexTransducer:
         sop_contract: Any = None,
         dual_egress: Any = None,
         compounding_handoff: Any = None,
+        work_lease: SharedWorkLease | None = None,
     ) -> None:
         if not callable(getattr(agent, "act", None)):
             raise TypeError(
@@ -1820,6 +1831,8 @@ class SimplexTransducer:
         self.finalize_episode = self._v3.finalize_episode
         self._facts = FactLedgerHooks(self)
         self.finalize_on_step_cap = self._facts.finalize_on_step_cap
+        self.work_lease = work_lease
+        self._lease = WorkLeaseHooks(self, work_lease)
 
     @property
     def last_receipt(self) -> TransducerReceipt | None:
@@ -1863,6 +1876,7 @@ class SimplexTransducer:
         **kwargs: Any,
     ) -> None:
         """Reset episode state and respect ``isolation_mode`` on cartridge store."""
+        self._lease.forget(run_id, task_id)
         with self._states_lock:
             if run_id is not None and task_id is not None:
                 self._states.pop((run_id, task_id), None)
@@ -3417,6 +3431,7 @@ class SimplexTransducer:
                 state.next_commit_index = self.wal.resume_point(
                     state.run_id, state.task_id
                 )
+        self._lease.on_verified(state)
 
     def _check_stream_disconnect(
         self, state: EpisodeState, observation: Any
@@ -3450,9 +3465,14 @@ class SimplexTransducer:
         return None
 
     def _build_wait_action(
-        self, state: EpisodeState, observation: Any, reason: str
+        self,
+        state: EpisodeState,
+        observation: Any,
+        reason: str,
+        *,
+        guard: str = "STREAM_DISCONNECTED",
     ) -> Any:
-        meta = {"guard": "STREAM_DISCONNECTED", "reason": reason}
+        meta = {"guard": guard, "reason": reason}
         with state._lock:
             action_cls = state.action_cls
         if action_cls is not None:
@@ -3747,7 +3767,9 @@ class SimplexTransducer:
             state.step_count += 1
         self._ingest_context(state, observation, task)
         self._v3.on_context(state, observation, task)
+        self._v3.observe_saved(state, observation, task)
         self._facts.on_observation(state, observation)
+        self._lease.on_step(state)
 
         # Native BenchmarkObservation surface guard: stream/VDI disconnect.
         # Hold commits and return a wait action directly without burning an LLM call.
@@ -3940,11 +3962,57 @@ class SimplexTransducer:
             action = self._v3.egress_gate(state, action, observation, task, history)
 
             if self._is_commit_boundary(action):
+                unscoped = self._v3.unscoped_resume_duplicate(state, task, action)
+                if unscoped is not None:
+                    return self._abstain_action(
+                        state,
+                        trap_code="RESUME_DUPLICATE_UNCERTAIN",
+                        reason=(
+                            f"These values were saved before the restart (commit "
+                            f"#{unscoped}) and no record identity is pinned, so it "
+                            "cannot be told whether saving again would duplicate the "
+                            "record. Handing the item to a person instead of saving."
+                        ),
+                        commit_index=unscoped,
+                    )
+                dup = self._v3.duplicate_of(state, task, action)
+                if dup is not None:
+                    ep = self._v3.ep(state)
+                    if dup in ep.duplicate_warned:
+                        return self._abstain_action(
+                            state,
+                            trap_code="DUPLICATE_SAVE",
+                            reason=(
+                                f"The same values were saved before (commit #{dup}); "
+                                "saving them again could duplicate the record."
+                            ),
+                            commit_index=dup,
+                        )
+                    ep.duplicate_warned.add(dup)
+                    self._deliver_intervention(
+                        state,
+                        kind="DUPLICATE_SAVE",
+                        hint=(
+                            f"DUPLICATE_SAVE: these exact values were already sent in "
+                            f"commit #{dup} and may already be stored. Do not save them "
+                            "again. Open the record and check whether it is there; if it "
+                            "is, finish or continue with what is left."
+                        ),
+                        delta_note=f"duplicate_of={dup}",
+                        fast_forward_obs=observation,
+                    )
+                    return self._reenter(state, observation, task, history)
+                leased = self._lease.gate(state, action, observation, task)
+                if leased is not action:
+                    return leased
                 self._v3.note_commit(state, action)
                 fp = _commit_fingerprint(action, observation=observation)
                 safe_summary = {
                     "type": _action_type_str(action),
                     "raw_action": self.vault.redact(_action_raw_dict(action)),
+                    "field_writes": self.vault.redact(
+                        self._v3.field_writes_for(state, commit_index)
+                    ),
                 }
                 existing_rec = self.wal.get(run_id, task_id, commit_index)
                 if existing_rec is None:

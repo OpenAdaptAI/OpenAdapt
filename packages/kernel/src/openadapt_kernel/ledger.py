@@ -59,14 +59,43 @@ def _normalize_literal(value: str) -> str:
 
 @dataclass
 class ReadBackProof:
-    channel: Literal["fresh_reload", "cross_tab", "api_read", "sql_read", "pdf_stream", "artifact_file"]
+    channel: Literal[
+        "fresh_reload",
+        "cross_tab",
+        "api_read",
+        "sql_read",
+        "pdf_stream",
+        "artifact_file",
+        "post_save_screen",
+    ]
     url_or_locator: str
     cited_substrings: List[str]
     external_ref: Optional[str] = None
     observed_at_utc: str = field(default_factory=_utc_now)
+    #: For ``post_save_screen`` only: what the check saw after the save, as
+    #: counts and booleans (``fields_intended``, ``fields_read``,
+    #: ``fields_matched``, ``left_edit_mode``, ``error_shown``,
+    #: ``banner_only``, ``reopened``). The receipt bridge earns a level from
+    #: it only when every intended value was read and matched, the form left
+    #: edit mode and no error is shown.
+    screen_check: Optional[Dict[str, Any]] = None
 
     def is_valid(self) -> bool:
-        return bool(self.url_or_locator and any(len(s.strip()) >= 2 for s in self.cited_substrings))
+        if not (self.url_or_locator and any(len(s.strip()) >= 2 for s in self.cited_substrings)):
+            return False
+        from openadapt_kernel.receipt_bridge import (
+            KNOWN_CHANNELS,
+            _screen_check_summary,
+            _screen_level_and_basis,
+        )
+
+        if self.channel not in KNOWN_CHANNELS:
+            # A channel the receipt bridge does not grade proves nothing.
+            return False
+        if self.channel == "post_save_screen":
+            # A screen check proves the save only when it is complete.
+            return _screen_level_and_basis(_screen_check_summary(self.screen_check)) is not None
+        return True
 
 
 @dataclass
