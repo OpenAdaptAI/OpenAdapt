@@ -223,7 +223,7 @@ export function DecisionPortal() {
                 <p className="page-sub">
                   A device ({scan.device_label ?? "phone"}) scanned this code.
                   Type the code it is showing you. If the phone in your hand is
-                  not showing a code, do not approve — cancel instead.
+                  not showing a code, cancel instead of approving.
                 </p>
                 <input
                   className="pairing-input"

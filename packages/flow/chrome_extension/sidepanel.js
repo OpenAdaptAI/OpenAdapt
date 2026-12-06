@@ -662,7 +662,7 @@
     resumeBtn.id = 'auth-resume-btn';
     resumeBtn.className = 'action-btn btn-primary';
     resumeBtn.setAttribute('data-action', 'auth_resume');
-    resumeBtn.textContent = hostAcked ? 'I Signed In, Resume' : 'Dismiss Notice';
+    resumeBtn.textContent = hostAcked ? 'I Signed In. Resume' : 'Dismiss Notice';
     resumeBtn.addEventListener('click', async () => {
       resumeBtn.disabled = true;
       const resp = await sendRuntimeMessage({

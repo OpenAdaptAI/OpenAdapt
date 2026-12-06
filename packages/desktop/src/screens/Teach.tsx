@@ -236,7 +236,7 @@ export function Teach({
           ) : (
             <Field
               label="What should this step do?"
-              hint="No PHI — describe the target (e.g. 'the Save button in the toolbar')."
+              hint="Describe the target, not the record's data (e.g. 'the Save button in the toolbar')."
             >
               <textarea
                 className="input"
