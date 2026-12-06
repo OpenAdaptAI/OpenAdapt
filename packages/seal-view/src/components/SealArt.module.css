@@ -44,14 +44,8 @@
     background: radial-gradient(circle at 50% 50%, var(--glow) 0%, transparent 62%);
     opacity: 0.55;
     transition: opacity 900ms ease, background 900ms ease;
-    pointer-events: none;
-}
-/* The halo breathes only while something is happening: the build, the
-   check's sweep, a replay. A settled Seal holds still. */
-.wrap[data-phase='build'] .halo,
-.wrap[data-phase='verify'] .halo,
-.wrap[data-phase='replay'] .halo {
     animation: breathe 7s ease-in-out infinite alternate;
+    pointer-events: none;
 }
 .wrap[data-phase='valid'] .halo {
     opacity: 0.85;
@@ -671,18 +665,6 @@
     overflow: visible;
     will-change: transform;
     animation: irisSpin var(--spin) linear infinite;
-}
-/* The iris turns and breathes while the Seal builds, is checked or replays.
-   Once the verdict settles it pauses where it is (no snap back to the start). */
-.wrap[data-phase='valid'] .iris,
-.wrap[data-phase='valid'] .irisLayer,
-.wrap[data-phase='broken'] .iris,
-.wrap[data-phase='broken'] .irisLayer,
-.wrap[data-phase='rest'] .iris,
-.wrap[data-phase='rest'] .irisLayer,
-.mini .iris,
-.mini .irisLayer {
-    animation-play-state: paused;
 }
 .irisGlow {
     position: absolute;

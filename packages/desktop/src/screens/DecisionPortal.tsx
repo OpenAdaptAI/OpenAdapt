@@ -131,7 +131,7 @@ export function DecisionPortal() {
 
       <Card>
         <CardHead
-          title="Portal"
+          title={status.running ? "Portal running" : "Portal stopped"}
           sub={
             status.running
               ? `Listening on ${ingress.bind_host}:${status.port}`
