@@ -33,6 +33,10 @@ from openadapt.transducer_form_batch import (
     evaluate_readback_against_sop,
     validate_form_plan,
 )
+from openadapt.transducer_fresh_view import (
+    evaluate_reopened_record,
+    value_in_confirmed_writes,
+)
 from openadapt.transducer_macros import (
     CompiledCommitMacro,
     MacroStore,
@@ -1319,7 +1323,26 @@ class TransducerV3Hooks:
                     w.confirmed = True
             elif len(value) >= _MIN_VERBATIM_CHARS and _whole_token(value, saved):
                 w.confirmed = True
+        self._admit_reopened_record(state, ep, back)
         self._reconcile_restored(state, ep, observation)
+
+    def _admit_reopened_record(
+        self, state: EpisodeState, ep: V3EpisodeState, back: Mapping[str, Any]
+    ) -> None:
+        """This screen of the pinned record, after the save, is a fresh view
+        of it when every required value is a confirmed write (or the pinned
+        identity): record that, so the save may verify on it."""
+        owner = self.owner
+        if not owner._save_gate_applies(state) or owner._save_evidence_covers(state):
+            return
+        verdict = evaluate_reopened_record(
+            ep.obligations,
+            str(back.get("readback_text") or ""),
+            [w.value for w in ep.writes if w.confirmed],
+            [str(v) for v in owner.pinned.values()],
+        )
+        if verdict.ok:
+            owner._record_save_evidence(state, verdict)
 
     def _hold_hint(
         self,
@@ -1370,13 +1393,11 @@ class TransducerV3Hooks:
         """The obligation is a pinned identity value (the caller checks it was
         seen on a saved screen), or its value sits whole inside a confirmed
         write: ``units 1`` is not met by ``units 12``."""
-        want = _norm_text(ob.expected_value)
-        if not want:
-            return False
-        if any(want == _norm_text(v) for v in self.owner.pinned.values()):
-            return True
-        token = re.compile(rf"(?<![\w.-]){re.escape(want)}(?![\w-]|\.\w)")
-        return any(w.confirmed and token.search(_norm_text(w.value)) for w in writes)
+        return value_in_confirmed_writes(
+            ob.expected_value,
+            [w.value for w in writes if w.confirmed],
+            [str(v) for v in self.owner.pinned.values()],
+        )
 
     # -- done gate --------------------------------------------------------
     def readback(
@@ -1566,7 +1587,13 @@ class TransducerV3Hooks:
                 strength = "persisted_state_reacquisition"
                 note = ""
                 if owner._save_gate_applies(state):
-                    verdict = owner._admit_save_evidence(state, back)
+                    # The reopened record, seen since the latest save, already
+                    # covers it; otherwise this read-back must be a fresh view.
+                    verdict = (
+                        state.save_evidence
+                        if owner._save_evidence_covers(state)
+                        else owner._admit_save_evidence(state, back)
+                    )
                     if not verdict.ok:
                         self._release_unverified(
                             state, commit_idx, f"Not verified: {verdict.reason}."

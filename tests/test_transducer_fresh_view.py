@@ -23,7 +23,11 @@ from openadapt.simplex_transducer import (
     SimplexTransducer,
     SupervisorConfig,
 )
-from openadapt.transducer_fresh_view import evaluate_save_evidence, fresh_view_of
+from openadapt.transducer_fresh_view import (
+    evaluate_reopened_record,
+    evaluate_save_evidence,
+    fresh_view_of,
+)
 from openadapt.transducer_obligations import (
     CompiledFieldObligation,
     diff_readback_against_obligations,
@@ -119,10 +123,32 @@ def test_apostrophe_does_not_open_a_quote() -> None:
         ("Set Discount Percent to 12.", ("write", "Discount Percent", "12")),
         ("Tick the 'Priority' checkbox.", ("write", "Priority", "1")),
         ("Uncheck 'Active'.", ("write", "Active", "0")),
+        (
+            'Enter the comments exactly as: "CPT 29881; units 1" and the start '
+            "date 2026-12-16.",
+            ("write", "start date", "2026-12-16"),
+        ),
+        ("Enter the remarks as 'Call first'.", ("write", "remarks", "Call first")),
+        ("Set the due date to 2026-12-01.", ("write", "due date", "2026-12-01")),
     ],
 )
 def test_write_phrasings(text: str, expected: tuple[str, str, str]) -> None:
     assert expected in _writes(text)
+
+
+def test_natural_enter_phrasing_compiles_both_writes_and_no_identity_facts() -> None:
+    assert _writes(
+        "For Ada Quill, date of birth 1959-08-03, enter the comments exactly as: "
+        '"CPT 29881; units 1" and the start date 2026-12-16. Save it.'
+    ) == [
+        ("write", "comments", "CPT 29881; units 1"),
+        ("write", "start date", "2026-12-16"),
+    ]
+    # A label after "First entry:" is not a write; a date only mentioned is not.
+    assert _writes(
+        "Add two entries, each with the comments exactly as: 'A-1 note'. "
+        "First entry: 'A-1 note'. Invoice dated 2026-04-02 is open."
+    ) == [("write", "comments", "A-1 note")]
 
 
 def test_document_facts_are_tracked_but_never_required() -> None:
@@ -484,3 +510,89 @@ def test_an_imperative_request_inside_a_document_compiles_and_can_only_block() -
     assert not evaluate_save_evidence(
         obligations, {"readback_text": MATCH, "fresh_view": FRESH}
     ).ok
+
+
+# -- the pinned record reopened on screen is a fresh view ----------------------
+
+PINS = ["Delta Co"]
+
+
+def test_reopened_record_verifies_on_confirmed_writes_of_the_pinned_record() -> None:
+    verdict = evaluate_reopened_record(_obligations(), "Name: Delta Co", ["5"], PINS)
+    assert verdict.ok and verdict.fresh_view is not None
+    assert verdict.fresh_view.kind == "reopened_record"
+
+
+@pytest.mark.parametrize(
+    "text, confirmed, pins, why",
+    [
+        ("Name: Delta Co", ["5"], [], "no record identity"),
+        ("Name: Echo Co", ["5"], PINS, "doesn't show the pinned record"),
+        # A value only on the screen, never saved by the agent, is not proof.
+        ("Name: Delta Co\nDose: 5", [], PINS, "doesn't show Dose: 5"),
+        ("Name: Delta Co", ["50 mg"], PINS, "doesn't show Dose: 5"),
+    ],
+)
+def test_reopened_record_refusals(
+    text: str, confirmed: list[str], pins: list[str], why: str
+) -> None:
+    verdict = evaluate_reopened_record(_obligations(), text, confirmed, pins)
+    assert not verdict.ok and why in verdict.reason
+
+
+def test_a_reopened_record_view_is_never_taken_from_a_read_back() -> None:
+    claimed = {"kind": "reopened_record", "fields": ["Dose"]}
+    assert fresh_view_of({"fresh_view": claimed}) is None
+    assert not evaluate_save_evidence(
+        _obligations(), {"readback_text": MATCH, "fresh_view": claimed}
+    ).ok
+
+
+def test_document_facts_alone_never_verify_a_reopened_record() -> None:
+    facts = merge_obligations_from_document([], "Authorization AUTH-48213.")
+    verdict = evaluate_reopened_record(facts, "Name: Delta Co", ["AUTH-48213"], PINS)
+    assert not verdict.ok and "names no value to write" in verdict.reason
+
+
+def _pinned_run(final: dict[str, Any], *, pinned: bool = True) -> list[str]:
+    fill = {
+        "type": "fill_form",
+        "raw_action": {
+            "form_plan": {"fields": [{"selector": "#d", "name": "Dose", "value": "5"}]}
+        },
+    }
+    tr = SimplexTransducer(
+        _Agent([fill, _commit(), {"type": "click"}, {"type": "done"}]),
+        pinned={"name": "Delta Co"} if pinned else None,
+    )
+    task = _task("pinned")
+
+    def obs(value: str, readback: str, **extra: Any) -> dict[str, Any]:
+        dom = [
+            {"selector": "#d", "tag": "input", "text": "Dose", "value": value, **extra}
+        ]
+        return {"url": "https://app.test", "raw_observation": {
+            "dom_elements": dom + [{"selector": "Save", "tag": "button", "text": "Save"}],
+            "readback_text": readback,
+        }}  # fmt: skip
+
+    tr.act(obs("", "Name: Delta Co"), task)
+    tr.act(obs("5", "Name: Delta Co"), task)
+    tr.act(obs("", "Name: Delta Co"), task)
+    for _ in range(3):
+        tr.act(obs(**final), task)
+    return [str(r.outcome) for r in tr.get_state("r", "pinned").receipts]
+
+
+def test_reopening_the_pinned_record_verifies_by_default() -> None:
+    reopened = {"value": "5", "readback": "Name: Delta Co", "reopened": True}
+    assert "VERIFIED" in _pinned_run(reopened)
+
+
+def test_a_form_still_holding_the_typed_value_does_not_verify() -> None:
+    assert "VERIFIED" not in _pinned_run({"value": "5", "readback": "Name: Delta Co"})
+
+
+def test_without_a_pinned_record_a_screen_read_still_needs_a_fresh_view() -> None:
+    reopened = {"value": "5", "readback": MATCH, "reopened": True}
+    assert "VERIFIED" not in _pinned_run(reopened, pinned=False)

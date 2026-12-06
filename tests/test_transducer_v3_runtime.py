@@ -290,19 +290,11 @@ def test_stall_detector_receives_only_supported_optional_inputs(signature, expec
 
 _FB_TASK = {
     "instruction": (
-        "For Ada Quill, date of birth 1959-08-03, set Comments to "
-        '"CPT 29881; units 1" and From to "2026-12-16". Save it.'
+        "For Ada Quill, date of birth 1959-08-03, enter the comments exactly as: "
+        '"CPT 29881; units 1" and the start date 2026-12-16. Save it.'
     )
 }
 _FB_PINNED = {"patient": "Ada Quill", "date_of_birth": "1959-08-03"}
-
-
-#: The saved-screen confirmation tests below read the record back from the
-#: screen, which the default fresh-view rule refuses on its own (see
-#: test_transducer_fresh_view.py), so they cover the matcher without it.
-_SAVED_SCREEN_RULE = SupervisorConfig(
-    enable_obligation_compiler=True, require_fresh_view_for_saves=False
-)
 
 
 def _fb_dom(comments="", start="", *, reopened=False):
@@ -348,7 +340,7 @@ def _fb_run(after_save_dom, after_save_readback, *before_reopen):
         *actions,
         *([{"type": "done"}] * 4),
         pinned=_FB_PINNED,
-        config=_SAVED_SCREEN_RULE,
+        config=SupervisorConfig(enable_obligation_compiler=True),
     )
     wrapped.act(_fb_obs(_fb_dom(), _HEADER), _FB_TASK)
     wrapped.act(_fb_obs(_fb_dom("CPT 29881; units 1", "2026-12-16"), _HEADER), _FB_TASK)
@@ -406,7 +398,7 @@ def _crash_wrap(tmp_path, *actions):
         agent,
         wal=WriteAheadSagaLog(tmp_path / "wal.jsonl"),
         pinned=_FB_PINNED,
-        config=_SAVED_SCREEN_RULE,
+        config=SupervisorConfig(enable_obligation_compiler=True),
     )
     return wrapped, agent
 
@@ -489,7 +481,7 @@ def test_hold_hint_names_confirmed_missing_and_where_it_looked():
         _FB_EDIT,
         *([{"type": "done"}] * 4),
         pinned=_FB_PINNED,
-        config=_SAVED_SCREEN_RULE,
+        config=SupervisorConfig(enable_obligation_compiler=True),
     )
     wrapped.act(_fb_obs(_fb_dom(), _HEADER), _FB_TASK)
     wrapped.act(_fb_obs(_fb_dom("CPT 29881; units 1", "2026-12-16"), _HEADER), _FB_TASK)
@@ -514,7 +506,7 @@ def _item_run(tmp_path, pinned, header, task):
         agent,
         wal=WriteAheadSagaLog(tmp_path / "wal.jsonl"),  # one WAL for the whole batch
         pinned=pinned,
-        config=_SAVED_SCREEN_RULE,
+        config=SupervisorConfig(enable_obligation_compiler=True),
     )
     filled = _fb_dom("CPT 29881; units 1", "2026-12-16")
     reopened = _fb_dom("CPT 29881; units 1", "2026-12-16", reopened=True)
@@ -552,8 +544,8 @@ def test_task_that_names_two_identical_entries_verifies(tmp_path):
 
     task = {
         "instruction": (
-            "For Ada Quill, date of birth 1959-08-03, add two entries; in each, set "
-            'Comments to "CPT 29881; units 1" and From to "2026-12-16". '
+            "For Ada Quill, date of birth 1959-08-03, add two entries, each with the "
+            'comments exactly as: "CPT 29881; units 1" and the start date 2026-12-16. '
             'First entry: "CPT 29881; units 1". Second entry: "CPT 29881; units 1".'
         )
     }
@@ -565,7 +557,7 @@ def test_task_that_names_two_identical_entries_verifies(tmp_path):
         agent,
         wal=WriteAheadSagaLog(tmp_path / "wal.jsonl"),
         pinned=_FB_PINNED,
-        config=_SAVED_SCREEN_RULE,
+        config=SupervisorConfig(enable_obligation_compiler=True),
     )
     filled = _fb_dom("CPT 29881; units 1", "2026-12-16")
     reopened = _fb_dom("CPT 29881; units 1", "2026-12-16", reopened=True)

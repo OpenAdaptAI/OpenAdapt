@@ -3136,6 +3136,15 @@ class SimplexTransducer:
         commit has fresh-view evidence."""
 
         verdict = evaluate_save_evidence(self._v3.ep(state).obligations, result)
+        self._record_save_evidence(state, verdict)
+        return verdict
+
+    def _record_save_evidence(
+        self, state: EpisodeState, verdict: SaveEvidenceVerdict
+    ) -> None:
+        """Record a fresh-view verdict: a passing one covers the latest commit
+        (:meth:`_save_evidence_covers`); a refusal is kept as the reason."""
+
         with state._lock:
             if verdict.ok:
                 state.save_evidence_commit = max(1, state.next_commit_index - 1)
@@ -3143,7 +3152,6 @@ class SimplexTransducer:
                 state.save_evidence_refusal = ""
             else:
                 state.save_evidence_refusal = verdict.reason
-        return verdict
 
     def _admit_verifier_result(self, state: EpisodeState, result: Any) -> bool:
         """A Rung 2 / Rung 3 verifier result counts: the verifier passed and,
