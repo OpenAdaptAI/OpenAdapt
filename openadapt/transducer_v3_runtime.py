@@ -35,6 +35,7 @@ from openadapt.transducer_form_batch import (
 )
 from openadapt.transducer_fresh_view import (
     evaluate_reopened_record,
+    readback_refusal,
     value_in_confirmed_writes,
 )
 from openadapt.transducer_macros import (
@@ -190,11 +191,23 @@ def _current_confirmed(writes: Sequence[SavedWrite]) -> list[str]:
     """Confirmed values of the latest write to each field: a value a later
     commit overwrote (``5`` saved, then ``50``) is no longer on the record."""
     latest: dict[str, SavedWrite] = {}
-    for w in writes:
-        prev = latest.get(w.field_key)
+    for n, w in enumerate(writes):
+        key = w.field_key or f"\0{n}"  # writes with no field key never collapse
+        prev = latest.get(key)
         if prev is None or w.commit_index >= prev.commit_index:
-            latest[w.field_key] = w
+            latest[key] = w
     return [w.value for w in latest.values() if w.confirmed and not w.superseded]
+
+
+def _field_key(el: Mapping[str, Any]) -> str:
+    """One control's key: its tag and label, plus its DOM ``id`` when the
+    provider reports one, so two controls labelled alike stay apart."""
+    label = _norm_text(el.get("text") or el.get("name") or "")
+    if not label:
+        return ""
+    key = f"{str(el.get('tag') or '').lower()}|{label}"
+    dom_id = str(el.get("id") or "").strip()
+    return f"{key}#{dom_id}" if dom_id else key
 
 
 #: A saved value shorter than this is too easy to find by chance on a page,
@@ -1073,15 +1086,12 @@ class TransducerV3Hooks:
             if not isinstance(el, Mapping):
                 continue
             selector = str(el.get("selector") or "")
-            label = _norm_text(el.get("text") or el.get("name") or "")
-            if selector and label:
+            key = _field_key(el)
+            if selector and key:
                 container = str(
                     el.get("container") or el.get("form") or el.get("frame") or ""
                 )
-                out[selector] = (
-                    f"{str(el.get('tag') or '').lower()}|{label}",
-                    container,
-                )
+                out[selector] = (key, container)
         return out
 
     def _form_of(self, ep: V3EpisodeState, action: Any) -> set[str]:
@@ -1309,7 +1319,7 @@ class TransducerV3Hooks:
         if not pins:
             return
         back = self.readback(state, observation, task)
-        if back is None or back.get("is_toast") or back.get("is_editable"):
+        if back is None or readback_refusal(back) is not None:
             ep.screen_on_record = False
             return
         saved = _norm_text(back.get("readback_text") or "")
@@ -1322,22 +1332,26 @@ class TransducerV3Hooks:
         reopened: dict[str, str] = {}
         for el in dom or []:
             if isinstance(el, Mapping) and el.get("reopened") is True:
-                label = _norm_text(el.get("text") or el.get("name") or "")
-                if label:
-                    key = f"{str(el.get('tag') or '').lower()}|{label}"
+                key = _field_key(el)
+                if key:
                     reopened[key] = _norm_text(el.get("value") or "")
         for w in ep.writes:
             if w.confirmed or w.superseded or not w.value.strip():
                 continue
+            if w.field_key in ep.typed_keys_since_commit:
+                continue  # typed again since the save: the screen may echo it
             value = _norm_text(w.value)
             shown = reopened.get(w.field_key)
             if shown is not None:
                 # The field itself is on screen in a reopened form: only an exact
                 # match there confirms it, and a different value there is never
                 # overruled by page text elsewhere.
-                if w.field_key not in ep.typed_keys_since_commit and shown == value:
-                    w.confirmed = True
+                w.confirmed = shown == value
             elif len(value) >= _MIN_VERBATIM_CHARS and _whole_token(value, saved):
+                # The read-back is not an editable form and shows the pinned
+                # record. A value that was already on that record before the
+                # save (a no-op re-save) still reads as saved here; repeats are
+                # the duplicate checks' job, not this one's.
                 w.confirmed = True
         self._admit_reopened_record(state, ep, back)
         self._reconcile_restored(state, ep, observation)
@@ -1346,18 +1360,33 @@ class TransducerV3Hooks:
         self, state: EpisodeState, ep: V3EpisodeState, back: Mapping[str, Any]
     ) -> None:
         """This screen of the pinned record, after the save, is a fresh view
-        of it when every required value is a confirmed write (or the pinned
-        identity): record that, so the save may verify on it."""
+        of it when the latest commit saved a form value, every form value of
+        each commit not yet verified is confirmed, and every required value
+        is a confirmed write (an identity may also be the pinned one): record
+        that, so the save may verify on it."""
         owner = self.owner
         if not owner._save_gate_applies(state) or owner._save_evidence_covers(state):
             return
-        latest = max(1, state.next_commit_index - 1)
-        if any(
-            not w.confirmed
+        from openadapt.simplex_transducer import SagaState
+
+        latest = owner._latest_commit_index(state)
+        verified = {
+            c.commit_index
+            for c in state.saga_commits
+            if c.state is SagaState.VERIFIED and c.commit_index != latest
+        }
+        open_writes = [
+            w
             for w in ep.writes
-            if w.commit_index == latest and w.in_form and w.value.strip()
-        ):
-            return  # values an earlier save showed don't cover the latest one
+            if w.commit_index not in verified
+            and w.in_form
+            and not w.superseded
+            and w.value.strip()
+        ]
+        if not any(w.commit_index == latest for w in open_writes):
+            return  # the latest save wrote nothing seen: earlier values don't cover it
+        if not all(w.confirmed for w in open_writes):
+            return  # a save not yet verified has a value this screen doesn't show
         verdict = evaluate_reopened_record(
             ep.obligations,
             str(back.get("readback_text") or ""),
@@ -1415,11 +1444,13 @@ class TransducerV3Hooks:
     ) -> bool:
         """The obligation is a pinned identity value (the caller checks it was
         seen on a saved screen), or its value sits whole inside a confirmed
-        write: ``units 1`` is not met by ``units 12``."""
+        write: ``units 1`` is not met by ``units 12``. A value to write is met
+        only by a confirmed write, never by a pinned identity value."""
+        pins = [str(v) for v in self.owner.pinned.values()]
         return value_in_confirmed_writes(
             ob.expected_value,
             _current_confirmed(writes),
-            [str(v) for v in self.owner.pinned.values()],
+            pins if ob.kind != "write" else (),
         )
 
     # -- done gate --------------------------------------------------------
@@ -1436,9 +1467,11 @@ class TransducerV3Hooks:
             return None
         out = {
             "readback_text": text,
-            "is_editable": bool(raw_obs.get("is_editable")),
-            "is_toast": bool(raw_obs.get("is_toast")),
+            "is_editable": bool(raw_obs.get("is_editable") or raw_obs.get("editable")),
+            "is_toast": bool(raw_obs.get("is_toast") or raw_obs.get("toast")),
         }
+        if raw_obs.get("verified") is False:
+            out["verified"] = False
         if raw_obs.get("fresh_view") is not None:
             out["fresh_view"] = raw_obs.get("fresh_view")
         return out

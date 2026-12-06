@@ -54,10 +54,13 @@ __all__ = ["compile_write_obligations"]
 _WRITE_VERBS = r"(?:set|change|update|make|switch|move|correct|amend)"
 _ENTER_VERBS = r"(?:enter|type|put|write|input|fill\s+in|add)"
 _SELECT_VERBS = r"(?:select|choose|pick)"
-# "and the balance exceeds 500" compares a value; it is not a field to write.
+# "and the balance exceeds 500" or "and the balance over 500" compares a value;
+# it is not a field to write. A comparison word right before the value counts
+# ("over 500"), but not one that starts a label ("the Over Limit Fee 25").
 _PREDICATE = re.compile(
-    r"\b(?:is|are|was|were|equals?|exceeds?|matches|contains|includes|reaches"
-    r"|remains|stays|than|over|under|above|below|at\s+(?:least|most))\b",
+    r"\b(?:is|are|was|were|equals?|exceeds?|totals?|matches|contains|includes"
+    r"|reaches|remains|stays|than|at\s+(?:least|most))\b"
+    r"|\b(?:over|under|above|below)\s*$",
     re.I,
 )
 _LIST_CUE = re.compile(

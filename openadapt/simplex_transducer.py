@@ -3147,7 +3147,7 @@ class SimplexTransducer:
 
         with state._lock:
             if verdict.ok:
-                state.save_evidence_commit = max(1, state.next_commit_index - 1)
+                state.save_evidence_commit = self._latest_commit_index(state)
                 state.save_evidence = verdict
                 state.save_evidence_refusal = ""
             else:
@@ -3164,7 +3164,17 @@ class SimplexTransducer:
     def _save_evidence_covers(self, state: EpisodeState) -> bool:
         """Fresh-view evidence was admitted after the latest commit."""
 
-        return state.save_evidence_commit >= max(1, state.next_commit_index - 1)
+        return state.save_evidence_commit >= self._latest_commit_index(state)
+
+    @staticmethod
+    def _latest_commit_index(state: EpisodeState) -> int:
+        """The latest commit, from the WAL as well as the counter: after a
+        restart ``next_commit_index`` is the first unverified commit, so a
+        verified commit 1 and a pending commit 2 resume at 2, yet the latest
+        save is commit 2."""
+
+        logged = [c.commit_index for c in state.saga_commits]
+        return max([max(1, state.next_commit_index - 1), *logged])
 
     def _fresh_view_note(self, state: EpisodeState) -> str:
         verdict = state.save_evidence
@@ -3219,7 +3229,7 @@ class SimplexTransducer:
             else:
                 remaining_steps = self.config.min_budget_for_ui_reopen
 
-        commit_idx = max(1, state.next_commit_index - 1)
+        commit_idx = self._latest_commit_index(state)
         has_unverified_work = bool(state.unverified_obligations()) or (
             state.pending_verification
         )

@@ -43,6 +43,7 @@ __all__ = [
     "evaluate_save_evidence",
     "fresh_view_of",
     "has_whole_token",
+    "readback_refusal",
     "value_in_confirmed_writes",
 ]
 
@@ -98,25 +99,31 @@ def fresh_view_of(result: Any) -> FreshView | None:
     return None
 
 
+def readback_refusal(result: Any) -> str | None:
+    """Why ``result`` can't stand for the saved record at all (no read-back,
+    the check refused, a toast, an editable form), or ``None``."""
+
+    if not isinstance(result, Mapping):
+        return "the check returned no read-back of the saved record"
+    if result.get("verified") is False:
+        why = str(result.get("reason") or "").strip()
+        return "the check refused" + (f": {why[:300]}" if why else "")
+    if result.get("is_toast") is True or result.get("toast") is True:
+        return "the read-back is a toast, not the record"
+    if result.get("is_editable") is True or result.get("editable") is True:
+        return "the read-back is an editable form"
+    return None
+
+
 def evaluate_save_evidence(
     obligations: Sequence[CompiledFieldObligation], result: Any
 ) -> SaveEvidenceVerdict:
     """Whether ``result`` (a verifier's answer or a verification frame) may
     verify a save against ``obligations``."""
 
-    if not isinstance(result, Mapping):
-        return SaveEvidenceVerdict(
-            False, "the check returned no read-back of the saved record"
-        )
-    if result.get("verified") is False:
-        why = str(result.get("reason") or "").strip()
-        return SaveEvidenceVerdict(
-            False, "the check refused" + (f": {why[:300]}" if why else "")
-        )
-    if result.get("is_toast") is True:
-        return SaveEvidenceVerdict(False, "the read-back is a toast, not the record")
-    if result.get("is_editable") is True or result.get("editable") is True:
-        return SaveEvidenceVerdict(False, "the read-back is an editable form")
+    refusal = readback_refusal(result)
+    if refusal is not None:
+        return SaveEvidenceVerdict(False, refusal)
     view = fresh_view_of(result)
     if view is None:
         return SaveEvidenceVerdict(
@@ -197,8 +204,9 @@ def evaluate_reopened_record(
     seen there again. ``confirmed`` are the values the agent typed into the
     saved form and later saw on such a screen, either whole in its saved
     text or in the same field of a form the read-back provider marks
-    ``reopened`` (loaded again after the save and untouched since). The
-    caller passes only a non-editable, non-toast read-back; a form still
+    ``reopened`` (loaded again after the save and untouched since); a pinned
+    identity value never stands for a written one. The caller passes only a
+    read-back that :func:`readback_refusal` accepts; a form still
     holding typed values, a value typed after the save, or a fact only
     mentioned in a document never counts. Without a pinned identity there is
     no record to reopen, so this never verifies.
@@ -222,7 +230,9 @@ def evaluate_reopened_record(
     missing: list[str] = []
     for ob in required:
         if ob.kind == "write":
-            ok = value_in_confirmed_writes(ob.expected_value, confirmed, pins)
+            # A written value is proven only by a confirmed write: a pinned
+            # MRN ``5`` never stands for ``Dose = 5``.
+            ok = value_in_confirmed_writes(ob.expected_value, confirmed)
         else:
             ok = (
                 value_in_confirmed_writes(ob.expected_value, (), pins)
