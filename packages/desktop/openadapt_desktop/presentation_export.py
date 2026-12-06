@@ -214,7 +214,8 @@ def _plain_status(phase: str) -> str:
     }[phase]
 
 
-def _safety_label(phase: str) -> str:
+def _safety_label(phase: str) -> str | None:
+    """Badge text for a non-default state; None while working normally."""
     return {
         "verified": "VERIFIED",
         "completed_unverified": "UNVERIFIED",
@@ -224,7 +225,7 @@ def _safety_label(phase: str) -> str:
         "paused": "PAUSED",
         "recording": "LOCAL CAPTURE",
         "observing": "LOCAL CAPTURE",
-    }.get(phase, "CHECKS ACTIVE")
+    }.get(phase)
 
 
 def _expanded_phase(phase: str) -> bool:
@@ -494,23 +495,17 @@ def render_presentation_frame(
         step = f"Step {frame.step.current}"
     elif frame.step.total is not None:
         step = f"{frame.step.total} steps"
+    safety = _safety_label(frame.phase.value)
     draw.text(
         (left + 22, top + 42),
-        f"{step}  ·  {_safety_label(frame.phase.value)}",
+        f"{step}  ·  {safety}" if safety else step,
         fill=(205, 211, 221, 255),
         font=font,
     )
-    if frame.phase.value not in {"idle", "observing", "recording"} and bottom - top >= 70:
-        draw.text(
-            (left + 22, top + 66),
-            "Resolve  —  Act  —  Verify",
-            fill=(139, 148, 163, 255),
-            font=font,
-        )
-    if _expanded_phase(frame.phase.value) and bottom - top >= 98:
+    if _expanded_phase(frame.phase.value) and bottom - top >= 76:
         profile = f" · {frame.profile.value} profile" if frame.profile is not None else ""
         draw.text(
-            (left + 22, top + 88),
+            (left + 22, top + 66),
             f"{frame.workflow_label.value}{profile}",
             fill=(177, 185, 198, 255),
             font=font,

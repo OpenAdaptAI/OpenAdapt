@@ -131,8 +131,7 @@ export function DecisionPortal() {
 
       <Card>
         <CardHead
-          eyebrow="Portal"
-          title={status.running ? "Running" : "Stopped"}
+          title="Portal"
           sub={
             status.running
               ? `Listening on ${ingress.bind_host}:${status.port}`
@@ -186,8 +185,7 @@ export function DecisionPortal() {
 
       <Card>
         <CardHead
-          eyebrow="Pair a phone"
-          title="One code, one phone, five minutes"
+          title="Pair a phone"
           sub="Scan, then finish by typing the code the phone shows you."
         />
         {!status.running && <p className="page-sub">Start the portal first.</p>}
@@ -291,8 +289,7 @@ export function DecisionPortal() {
 
       <Card>
         <CardHead
-          eyebrow="Paired phones"
-          title="Devices"
+          title="Paired phones"
           sub={
             "Pairing authenticates this device. It does not authenticate the " +
             "operator identity that your policy can require."

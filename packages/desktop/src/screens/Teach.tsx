@@ -167,7 +167,6 @@ export function Teach({
     <div className="content">
       <div className="page-head">
         <div className="titles">
-          <p className="eyebrow">Correct · runs on this computer</p>
           <h1>Teach the fix</h1>
         </div>
       </div>
@@ -182,7 +181,6 @@ export function Teach({
       {report?.persistence && report.persistence.state !== "persisted" && (
         <Card>
           <CardHead
-            eyebrow="Local history"
             title="Save this run before teaching"
             sub={report.persistence.message}
           />
@@ -199,7 +197,6 @@ export function Teach({
 
       <Card>
         <CardHead
-          eyebrow="Your correction"
           title="Show OpenAdapt the right action"
           sub="Re-demonstrate the halted step, or describe the correct target."
         />
@@ -277,7 +274,6 @@ export function Teach({
       {branchOffer && (
         <Card>
           <CardHead
-            eyebrow="Make it permanent"
             title={`You resolved this step ${branchOffer.examples} times`}
             sub="OpenAdapt can learn one branch that applies when the screen shows what these halts had in common. It uses no model at run time, and it stays inactive until its tests pass and you approve it."
           />
