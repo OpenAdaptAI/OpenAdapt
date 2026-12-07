@@ -108,9 +108,9 @@ def readback_refusal(result: Any) -> str | None:
     if result.get("verified") is False:
         why = str(result.get("reason") or "").strip()
         return "the check refused" + (f": {why[:300]}" if why else "")
-    if result.get("is_toast") is True or result.get("toast") is True:
+    if result.get("is_toast") or result.get("toast"):
         return "the read-back is a toast, not the record"
-    if result.get("is_editable") is True or result.get("editable") is True:
+    if result.get("is_editable") or result.get("editable"):
         return "the read-back is an editable form"
     return None
 

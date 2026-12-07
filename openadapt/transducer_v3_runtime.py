@@ -35,6 +35,7 @@ from openadapt.transducer_form_batch import (
 )
 from openadapt.transducer_fresh_view import (
     evaluate_reopened_record,
+    fresh_view_of,
     readback_refusal,
     value_in_confirmed_writes,
 )
@@ -200,15 +201,16 @@ def _current_confirmed(writes: Sequence[SavedWrite]) -> list[str]:
 
 
 def _field_key(el: Mapping[str, Any]) -> str:
-    """One control's key: its tag and label, plus its DOM ``id`` when the
-    provider reports one, so two controls labelled alike stay apart."""
+    """One control's key: its tag and label. The WAL stores writes under this
+    key, so it must not change shape: a restart matches saved writes by it."""
     label = _norm_text(el.get("text") or el.get("name") or "")
     if not label:
         return ""
-    key = f"{str(el.get('tag') or '').lower()}|{label}"
-    dom_id = str(el.get("id") or "").strip()
-    return f"{key}#{dom_id}" if dom_id else key
+    return f"{str(el.get('tag') or '').lower()}|{label}"
 
+
+#: Raw-observation flags that say the current screen is not a saved record.
+_SCREEN_FLAGS = ("is_editable", "editable", "is_toast", "toast")
 
 #: A saved value shorter than this is too easy to find by chance on a page,
 #: so it confirms a write only in its own reopened field.
@@ -1142,12 +1144,18 @@ class TransducerV3Hooks:
         if ep.writes_restored or not state.loaded_from_cold_wal:
             return
         ep.writes_restored = True
-        for rec in state.saga_commits:
+        for rec in sorted(state.saga_commits, key=lambda c: c.commit_index):
             summary = (
                 rec.action_summary if isinstance(rec.action_summary, Mapping) else {}
             )
             for fw in summary.get("field_writes") or []:
                 if isinstance(fw, Mapping) and fw.get("field_key"):
+                    for w in ep.writes:  # a later commit overwrote it (note_commit)
+                        if (
+                            w.field_key == fw["field_key"]
+                            and w.commit_index < rec.commit_index
+                        ):
+                            w.superseded, w.confirmed = True, False
                     ep.writes.append(
                         SavedWrite(
                             str(fw["field_key"]),
@@ -1319,6 +1327,14 @@ class TransducerV3Hooks:
         if not pins:
             return
         back = self.readback(state, observation, task)
+        raw_obs = _get(observation, "raw_observation")
+        if back is not None and isinstance(raw_obs, Mapping):
+            view = fresh_view_of(back)
+            if view is None or view.kind != "separate_session":
+                # This screen's own fields are read below, so its own flags
+                # count even when a verifier supplied the text.
+                flags = {k: raw_obs.get(k) for k in _SCREEN_FLAGS}
+                back = {**back, **{k: v for k, v in flags.items() if v}}
         if back is None or readback_refusal(back) is not None:
             ep.screen_on_record = False
             return
@@ -1327,7 +1343,6 @@ class TransducerV3Hooks:
         if not ep.screen_on_record or not ep.writes:
             return
         ep.identity_seen = True
-        raw_obs = _get(observation, "raw_observation")
         dom = raw_obs.get("dom_elements") if isinstance(raw_obs, Mapping) else None
         reopened: dict[str, str] = {}
         for el in dom or []:

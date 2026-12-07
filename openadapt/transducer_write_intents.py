@@ -58,7 +58,7 @@ _SELECT_VERBS = r"(?:select|choose|pick)"
 # it is not a field to write. A comparison word right before the value counts
 # ("over 500"), but not one that starts a label ("the Over Limit Fee 25").
 _PREDICATE = re.compile(
-    r"\b(?:is|are|was|were|equals?|exceeds?|totals?|matches|contains|includes"
+    r"\b(?:is|are|was|were|equals|exceeds?|totals|matches|contains|includes"
     r"|reaches|remains|stays|than|at\s+(?:least|most))\b"
     r"|\b(?:over|under|above|below)\s*$",
     re.I,

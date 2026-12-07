@@ -3132,22 +3132,41 @@ class SimplexTransducer:
         self, state: EpisodeState, result: Any
     ) -> SaveEvidenceVerdict:
         """Judge ``result`` with :func:`evaluate_save_evidence` against the
-        episode's required obligations; on success, record that the latest
-        commit has fresh-view evidence."""
+        episode's required obligations; on success, record which commit has
+        fresh-view evidence: the highest of the result's
+        ``verified_commit_indices`` when it names them, else the latest."""
 
         verdict = evaluate_save_evidence(self._v3.ep(state).obligations, result)
-        self._record_save_evidence(state, verdict)
+        named = (
+            result.get("verified_commit_indices")
+            if isinstance(result, Mapping)
+            else None
+        )
+        indices = (
+            [i for i in named if isinstance(i, int) and not isinstance(i, bool)]
+            if isinstance(named, Sequence) and not isinstance(named, (str, bytes))
+            else []
+        )
+        self._record_save_evidence(state, verdict, max(indices) if indices else None)
         return verdict
 
     def _record_save_evidence(
-        self, state: EpisodeState, verdict: SaveEvidenceVerdict
+        self,
+        state: EpisodeState,
+        verdict: SaveEvidenceVerdict,
+        commit_index: int | None = None,
     ) -> None:
-        """Record a fresh-view verdict: a passing one covers the latest commit
-        (:meth:`_save_evidence_covers`); a refusal is kept as the reason."""
+        """Record a fresh-view verdict: a passing one covers ``commit_index``,
+        or the latest commit when none is given (:meth:`_save_evidence_covers`);
+        a refusal is kept as the reason."""
 
         with state._lock:
             if verdict.ok:
-                state.save_evidence_commit = self._latest_commit_index(state)
+                state.save_evidence_commit = (
+                    self._latest_commit_index(state)
+                    if commit_index is None
+                    else commit_index
+                )
                 state.save_evidence = verdict
                 state.save_evidence_refusal = ""
             else:
