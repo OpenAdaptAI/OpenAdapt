@@ -3142,12 +3142,17 @@ class SimplexTransducer:
             if isinstance(result, Mapping)
             else None
         )
+        known = {c.commit_index for c in state.saga_commits}
         indices = (
-            [i for i in named if isinstance(i, int) and not isinstance(i, bool)]
+            [i for i in named if not isinstance(i, bool) and i in known]
             if isinstance(named, Sequence) and not isinstance(named, (str, bytes))
             else []
         )
-        self._record_save_evidence(state, verdict, max(indices) if indices else None)
+        if isinstance(named, Sequence) and not isinstance(named, (str, bytes)):
+            # Named commits only, never one the log doesn't have.
+            self._record_save_evidence(state, verdict, max(indices, default=0))
+        else:
+            self._record_save_evidence(state, verdict)
         return verdict
 
     def _record_save_evidence(
@@ -3165,7 +3170,7 @@ class SimplexTransducer:
                 state.save_evidence_commit = (
                     self._latest_commit_index(state)
                     if commit_index is None
-                    else commit_index
+                    else max(state.save_evidence_commit, commit_index)
                 )
                 state.save_evidence = verdict
                 state.save_evidence_refusal = ""

@@ -999,8 +999,9 @@ def test_a_pending_legacy_write_blocks_a_retried_save_on_a_control_with_an_id(
     assert len(second.wal.commits_for("r", "legacy-key")) == 1
 
 
+@pytest.mark.parametrize("named", [[1], [1, 7]])
 def test_evidence_naming_commit_1_does_not_cover_pending_commit_2(
-    tmp_path: Path,
+    tmp_path: Path, named: list[int]
 ) -> None:
     from openadapt.simplex_transducer import SagaState, WriteAheadSagaLog
 
@@ -1024,7 +1025,7 @@ def test_evidence_naming_commit_1_does_not_cover_pending_commit_2(
     ]
 
     answer = {
-        "verified_commit_indices": [1],
+        "verified_commit_indices": named,
         "readback_text": MATCH,
         "fresh_view": FRESH,
     }
