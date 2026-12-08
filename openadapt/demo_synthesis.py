@@ -3928,6 +3928,8 @@ ctx methods (anchor ids must be string literals from anchor_catalog):
                                     are skipped and status fields are dropped.
 Call collect_paginated and collect_list_and_detail with the same keyword
 arguments the demonstrations show, and pass their result through unchanged.
+Both return an empty list only when empty_anchor names the list's empty
+marker and it is on screen; a list with no rows and no marker escalates.
 
 Rules (a static checker rejects the program otherwise):
 - Only the one function. No imports, classes, nested functions, lambdas,
