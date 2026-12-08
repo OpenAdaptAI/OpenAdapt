@@ -505,6 +505,12 @@ class FakeKernel:
     def screenshot(self) -> bytes:
         return b"png"
 
+    def is_visible(self, anchor_id: str) -> bool:
+        return True
+
+    def wait(self, seconds: float) -> None:
+        return None
+
     def click(self, anchor_id: str) -> None:
         self.clicks.append(anchor_id)
         if self.catalog.spec(anchor_id).commits:

@@ -1037,3 +1037,38 @@ def test_one_ocr_box_over_two_buttons_is_cut_at_their_borders() -> None:
     assert not inside_control(
         png, OcrWord(text="Save the changes?", x=40, y=20, width=110, height=14)
     )
+
+
+def test_error_message_read_from_pixels_stops_the_step() -> None:
+    import dataclasses
+    import io
+
+    from openadapt_flow.pixel_prepare_card import OcrWord
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (400, 200), "white").save(buf, format="PNG")
+    png = buf.getvalue()
+
+    class StillScreen:
+        def screenshot(self) -> bytes:
+            return png
+
+        def wait(self, seconds: float) -> None:
+            pass
+
+    words = [
+        OcrWord(text="Patient Lookup", x=20, y=16, width=140, height=22),
+        OcrWord(text="Error: the save failed", x=20, y=120, width=200, height=22),
+    ]
+    catalog = dataclasses.replace(pixel_catalog(), error_selector="region:0,100,400,60")
+    kernel = PixelAnchorKernel(
+        StillScreen(),  # type: ignore[arg-type]
+        catalog,
+        InterruptState(table=LivingBranchTable(), portal_origin=PORTAL),
+        ocr_fn=lambda _png: words,
+    )
+    with pytest.raises(Escalation) as exc:
+        kernel.is_visible("lookup_title")
+    assert exc.value.code == "ERROR_BANNER"
+    assert kernel.rejections == 1

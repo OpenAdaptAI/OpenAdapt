@@ -35,7 +35,8 @@ bottom row, as the PrepareCard extractor reads them. Dialogs that do not dim
 the page are not detected by this rule.
 
 OCR line text often drops the spaces between words, so labels are compared on
-letters and digits alone.
+letters and digits alone, and identity headers get a space back wherever
+letters run into digits.
 """
 
 from __future__ import annotations
@@ -84,6 +85,15 @@ class PixelScreen(Protocol):
 
 def _compact(text: str) -> str:
     return re.sub(r"[\W_]+", "", str(text).casefold())
+
+
+def ocr_word_breaks(text: str) -> str:
+    """Put back the space OCR drops where letters run into digits.
+
+    "MRN4471029" becomes "MRN 4471029", so an identity check that needs whole
+    words still finds the MRN. Digits are never split from digits.
+    """
+    return re.sub(r"(?<=[^\W\d_])(?=\d)|(?<=\d)(?=[^\W\d_])", " ", text)
 
 
 def local_ocr(png: bytes) -> list[Any]:
@@ -308,6 +318,10 @@ class PixelAnchorKernel:
         self.settle_s = settle_s
         self.disabled_contrast = disabled_contrast
         self._ocr_cache: dict[str, list[Any]] = {}
+        #: Same counters as the Playwright kernel: clicks on controls the
+        #: catalog marks ``commits``, and error messages seen on screen.
+        self.commits_sent = 0
+        self.rejections = 0
         kind, _, luma = catalog.modal_selector.partition(":")
         if kind != "dim":
             raise ValueError("a pixel catalog needs modal_selector 'dim:<luma>'")
@@ -440,8 +454,37 @@ class PixelAnchorKernel:
             state=self.interrupts,
         )
 
-    def _step(self, action: Callable[[], Any], *, settle: bool = False) -> Any:
+    def error_banner_visible(self) -> bool:
+        """True when the catalog's error selector is a pixel selector on screen.
+
+        A pixel catalog names its error message as ``text:`` or ``region:``;
+        any other value (such as the CSS default) is not checked here.
+        """
+        sel = self.catalog.error_selector
+        if not sel.startswith(("text:", "region:")):
+            return False
+        parsed = _parse_selector(sel)
+        png = self.screen.screenshot()
+        words = [w for w in self._words(png) if _inside(w, parsed.region)]
+        if parsed.kind == "text":
+            want = _compact(parsed.label)
+            return any(_compact(w.text) == want for w in words)
+        return bool(words)
+
+    def _step(
+        self,
+        action: Callable[[], Any],
+        *,
+        settle: bool = False,
+        anchor_id: str | None = None,
+    ) -> Any:
         def run() -> Any:
+            # Act only on a screen that shows no error message.
+            if self.error_banner_visible():
+                self.rejections += 1
+                raise Escalation("ERROR_BANNER", "an error message is on screen")
+            if anchor_id is not None and self.catalog.spec(anchor_id).commits:
+                self.commits_sent += 1
             result = action()
             if settle:
                 self.settle()
@@ -483,7 +526,9 @@ class PixelAnchorKernel:
         self._step(run, settle=True)
 
     def click(self, anchor_id: str) -> None:
-        self._step(lambda: self._click_anchor(anchor_id), settle=True)
+        self._step(
+            lambda: self._click_anchor(anchor_id), settle=True, anchor_id=anchor_id
+        )
 
     def click_row(self, anchor_id: str, index: int) -> None:
         self._step(lambda: self._click_anchor(anchor_id, int(index)), settle=True)
@@ -610,7 +655,7 @@ class _PixelPager:
         self.a = anchors
 
     def identity_text(self) -> str:
-        return self.k._anchor_text(self.a["identity_anchor"])
+        return ocr_word_breaks(self.k._anchor_text(self.a["identity_anchor"]))
 
     def is_empty(self) -> bool:
         empty = self.a.get("empty_anchor")
@@ -649,7 +694,7 @@ class _PixelPager:
 
 class _PixelListDetailPager(_PixelPager):
     def detail_identity_text(self) -> str:
-        return self.k._anchor_text(self.a["detail_identity_anchor"])
+        return ocr_word_breaks(self.k._anchor_text(self.a["detail_identity_anchor"]))
 
     def item_count(self) -> int:
         return len(_rows(self.k._find(self.a["item_anchor"])))
