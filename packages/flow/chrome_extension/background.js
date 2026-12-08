@@ -34,6 +34,10 @@ let activeRunTabId = null;
 let boundRunId = null;
 let boundRunTabId = null;
 let revokedRunId = null;
+// The revoked run whose revocation is known to be in session storage. Until it
+// matches revokedRunId, every poll for that run retries the write, so a worker
+// restarted later never reads the run back as bound but not revoked.
+let persistedRevokedRunId = null;
 // Bindings whose write is still in flight. A tab closed during the write
 // revokes its run at once, so the write landing later never activates it.
 const pendingBinds = new Set(); // { runId, tabId, closed, generation }
@@ -294,11 +298,21 @@ function revokeRun(runId) {
   if (boundRunId === runId) boundRunTabId = null;
   if (Number.isInteger(activeRunTabId)) setActiveRunTab(null);
   pruneOrphanedPopups();
-  persistSessionValues({
+  void persistRevocation();
+}
+
+// Write the revocation, the bound run with no tab and the popups together.
+// Resolves true once stored; on failure the next poll for the run retries it.
+async function persistRevocation() {
+  const runId = revokedRunId;
+  if (!runId) return true;
+  const ok = await persistSessionValues({
     [SESSION_BOUND_RUN_KEY]: boundRunId ? { runId: boundRunId, tabId: boundRunTabId } : null,
-    [SESSION_REVOKED_RUN_KEY]: revokedRunId,
+    [SESSION_REVOKED_RUN_KEY]: runId,
     [SESSION_POPUPS_KEY]: serializePopups(),
   });
+  if (ok && revokedRunId === runId) persistedRevokedRunId = runId;
+  return ok;
 }
 
 // Bind the Co-Pilot run to a tab: the explicit tab, the tab already bound, or
@@ -386,6 +400,9 @@ async function resolveAndSetActiveRunTab(explicitTabId, windowId, runId) {
   if (typeof runId === 'string' && runId && runId === revokedRunId) {
     if (Number.isInteger(activeRunTabId)) setActiveRunTab(null);
     pruneOrphanedPopups();
+    // A revocation whose write failed is written again: the run stays revoked
+    // here either way, but a restarted worker knows only what was stored.
+    if (persistedRevokedRunId !== revokedRunId) await persistRevocation();
     return null;
   }
   if (boundRunId !== runId) {
@@ -551,6 +568,7 @@ function hydrateSessionState() {
             revokedRunId === null
           ) {
             revokedRunId = data[SESSION_REVOKED_RUN_KEY];
+            persistedRevokedRunId = revokedRunId;
           }
           const bound = data && data[SESSION_BOUND_RUN_KEY];
           if (
@@ -1951,6 +1969,7 @@ if (typeof globalThis !== 'undefined') {
       boundRunId = null;
       boundRunTabId = null;
       revokedRunId = null;
+      persistedRevokedRunId = null;
       pendingBinds.clear();
       runChangeGeneration += 1;
       recordingTabId = null;

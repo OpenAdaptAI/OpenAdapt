@@ -35,6 +35,7 @@ const sessionStore = Object.assign({}, scenario.sessionStore || {});
 let storageGetFailures = scenario.storageGetFailures || 0;
 // A write whose value for `key` names `tabId` rejects and stores nothing; a
 // rule with no `tabId` rejects every write that includes `key`.
+// A rejected write fails as late as a landing write would.
 let storageSetRejects = scenario.storageSetRejects || [];
 // Writes resolve (and land) this many ms late, so steps can run mid-write.
 let storageSetDelayMs = scenario.storageSetDelayMs || 0;
@@ -98,7 +99,9 @@ const chromeMock = {
           'tabId' in r ? obj[r.key] && obj[r.key].tabId === r.tabId : r.key in obj
         );
         if (rejected) {
-          return Promise.reject(new Error('session write failed'));
+          const err = new Error('session write failed');
+          if (!storageSetDelayMs) return Promise.reject(err);
+          return new Promise((_, j) => setTimeout(() => j(err), storageSetDelayMs));
         }
         const step = stepIndex;
         const copy = JSON.parse(JSON.stringify(obj));
@@ -1937,3 +1940,53 @@ def test_a_recording_started_before_the_first_poll_keeps_the_run_popup() -> None
         "tabMessages"
     ]
     assert [p["childTabId"] for p in out["sessionStore"][_POPUPS_KEY]] == [11]
+
+
+def test_a_revocation_whose_write_failed_is_stored_once_storage_recovers() -> None:
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "tabs": [_EMR_TAB],
+            "steps": [
+                # Run 1 is stored with no tab yet.
+                _sync(),
+                {"op": "storageSetDelay", "ms": 60},
+                # Every binding write fails: binding tab 10, and the revocation
+                # written when tab 10 closes during that bind.
+                {"op": "storageSetRejects", "rejects": [{"key": _BOUND_KEY}]},
+                _begin_sync("bind-10", windowId=1, tabId=10),
+                {"op": "sleep", "ms": 15},
+                {"op": "close", "tabId": 10},
+                {"op": "await", "id": "bind-10"},
+                {"op": "sleep", "ms": 150},
+                {"op": "storageSetDelay", "ms": 0},
+                # Storage recovers; the next poll for the revoked run stores it.
+                {"op": "storageSetRejects", "rejects": []},
+                _sync(windowId=1),
+            ],
+        }
+    )
+    store = out["sessionStore"]
+    assert out["results"][10]["activeRunTabId"] is None
+    assert store["openadapt_copilot_revoked_run"] == "run-1"
+    assert store[_BOUND_KEY] == {"runId": "run-1", "tabId": None}
+    # A restarted worker reads run 1 as revoked: a poll from window 2 never
+    # binds tab 20, while a recording runs on tab 30.
+    r = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "sessionStore": store,
+            "storageGetDelayMs": 40,
+            "tabs": [_OTHER_WINDOW_EMR, _BILLING_TAB],
+            "steps": [
+                _start(window_id=4),
+                _sync(windowId=2),
+                {"op": "evidence", "tabId": 20},
+            ],
+        }
+    )["results"]
+    assert r[0]["recordingTabId"] == 30
+    assert r[1]["activeRunTabId"] is None
+    assert r[2]["captured"] is False
