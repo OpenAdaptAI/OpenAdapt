@@ -1770,6 +1770,11 @@ def _phrase_pattern(value: str) -> str | None:
     return r"(?<![^\W_])" + r"[\W_]+".join(map(re.escape, parts)) + r"(?![^\W_])"
 
 
+def _cells(line: str) -> list[str]:
+    """``line`` split into table cells on tabs and runs of two or more spaces."""
+    return re.split(r"\t| {2,}", line)
+
+
 def _phrase_shown(text: str, value: str) -> bool:
     """True when ``value``'s words appear in ``text`` in order, side by side.
 
@@ -2148,9 +2153,20 @@ class PlaywrightAnchorKernel:
             self.page.evaluate("() => document.body ? document.body.innerText : ''")
         )
 
+    def _note_pre_commit_screen(self, raw: str) -> None:
+        self._pre_commit_screen = " ".join(raw.split()).casefold()
+        self._pre_commit_lines = {
+            " ".join(cell.split()).casefold()
+            for line in raw.splitlines()
+            for cell in _cells(line)
+        }
+        self._pre_commit_reads = dict(self._last_reads)
+
     def _note_read(self, value: Any, anchor_id: str) -> Any:
         if isinstance(value, str):
-            raw_lines = value.splitlines()
+            # Text tables are judged cell by cell too: columns are split on
+            # tabs and runs of spaces.
+            raw_lines = [cell for line in value.splitlines() for cell in _cells(line)]
         elif isinstance(value, list):
             # A table read cell by cell: an unchanged row ID cell beside a
             # changed status cell is no new evidence that names the row.
@@ -2402,12 +2418,7 @@ class PlaywrightAnchorKernel:
             if commits:
                 # What the screen showed before the write, so a confirmation
                 # must be something new.
-                raw = self._screen_raw()
-                self._pre_commit_screen = " ".join(raw.split()).casefold()
-                self._pre_commit_lines = {
-                    " ".join(line.split()).casefold() for line in raw.splitlines()
-                }
-                self._pre_commit_reads = dict(self._last_reads)
+                self._note_pre_commit_screen(self._screen_raw())
                 if self.before_commit is not None:
                     self.before_commit()
                 self.commits_sent += 1
@@ -2590,7 +2601,20 @@ class PlaywrightAnchorKernel:
         self.require_origin()
         navigations = self._main_navigations
         left = self._left_origin
-        shot = self.page.screenshot()
+        try:
+            shot = self.page.screenshot()
+        except Exception:
+            # A capture cut short by the page leaving is a cross-origin halt,
+            # not a browser error.
+            if (
+                self._main_navigations != navigations
+                or self._left_origin != left
+                or _origin_of(self.page.url) != self.bound_origin
+            ):
+                raise Escalation(
+                    "CROSS_ORIGIN", "the page navigated during capture"
+                ) from None
+            raise
         if self._main_navigations != navigations or self._left_origin != left:
             raise Escalation("CROSS_ORIGIN", "the page navigated during capture")
         self.require_origin()
@@ -3113,8 +3137,15 @@ class BatchQueueRunner:
             output = self.program(record, self.kernel)
             if not isinstance(output, Mapping):
                 raise Escalation("BAD_OUTPUT", "program must return a dict")
+            key = getattr(record, self.key_field)
+            if self.key_field in output and str(output[self.key_field]) != str(key):
+                # The stored key must be this row's: a result naming another
+                # row beside this row's key could be read back as either.
+                raise Escalation(
+                    "CONFLICTING_OUTPUT_KEY", "the program returned another row's key"
+                )
             holder["output"] = {
-                self.key_field: getattr(record, self.key_field),
+                self.key_field: key,
                 **dict(output),
             }
             # The receipt and wrap's ledger see only this zero-PHI summary.
@@ -3688,8 +3719,9 @@ class _UnaliasKeywords(ast.NodeTransformer):
     """Put real names in place of aliased keyword names (``dict(field_1=x)``).
 
     A real name that is no identifier ("May Day") cannot be a keyword: a
-    ``dict(...)`` call of keywords only becomes a dict literal; any other
-    call gets it as ``**{"May Day": x}``.
+    ``dict(...)`` call becomes a dict literal (``dict(base, field_1=x)``
+    becomes ``{**base, "May Day": x}``); any other call gets it as
+    ``**{"May Day": x}``, which :func:`verify_record_program_ast` refuses.
     """
 
     def __init__(self, back: Mapping[str, str]) -> None:
@@ -3711,13 +3743,14 @@ class _UnaliasKeywords(ast.NodeTransformer):
         if (
             isinstance(node.func, ast.Name)
             and node.func.id == "dict"
-            and not node.args
+            and len(node.args) <= 1
             and all(r is not None for r in reals)
         ):
+            # ``{**base, ...}`` keeps the base's items first, as dict() does.
             return ast.copy_location(
                 ast.Dict(
-                    keys=[ast.Constant(r) for r in reals],
-                    values=[kw.value for kw in node.keywords],
+                    keys=[None] * len(node.args) + [ast.Constant(r) for r in reals],
+                    values=[*node.args, *(kw.value for kw in node.keywords)],
                 ),
                 node,
             )

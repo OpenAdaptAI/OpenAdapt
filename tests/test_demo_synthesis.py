@@ -2372,3 +2372,111 @@ def test_without_key_field_only_the_recorded_key_counts(tmp_path: Path) -> None:
     runner, _ = _runner(tmp_path, kernel, lambda record, ctx: {"status": "OK"})
     runner.run([{"row_id": "r7"}])
     assert json.loads(assemble_output(out, ["r7"])) == {"row_id": "r7", "status": "OK"}
+
+
+# ---------------------------------------------------------------------------
+# Round 6 regressions
+# ---------------------------------------------------------------------------
+
+
+def test_a_returned_key_for_another_row_is_refused(tmp_path: Path) -> None:
+    kernel = FakeKernel(_catalog_home_only())
+
+    def program(record: Any, ctx: Any) -> dict[str, Any]:
+        return {"row_id": "r2", "status": "OK"}
+
+    runner, _ = _runner(tmp_path, kernel, program)
+    report = runner.run([{"row_id": "r1"}])
+    assert report.outcomes[0].status != "OK"
+    assert report.outcomes[0].escalation.startswith("CONFLICTING_OUTPUT_KEY")
+    assert not list((tmp_path / "out" / "results").glob("*.json"))
+    # Returning this row's own key is fine.
+    runner, _ = _runner(
+        tmp_path, kernel, lambda record, ctx: {"row_id": record.row_id, "status": "OK"}
+    )
+    runner.run([{"row_id": "r3"}])
+    assert json.loads(assemble_output(tmp_path / "out", ["r3"]))["row_id"] == "r3"
+
+
+def _evidence_kernel() -> Any:
+    kernel = object.__new__(PlaywrightAnchorKernel)
+    kernel.reads_since_commit = []
+    kernel.fresh_reads_since_commit = []
+    kernel._last_reads = {}
+    kernel._pre_commit_reads = {}
+    kernel._pre_commit_lines = set()
+    kernel._pre_commit_screen = ""
+    kernel.writes_confirmed = 1
+    return kernel
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "acknowledged"),
+    [
+        ("r1\tPending", "r1\tError", False),  # only the status cell changed
+        ("r1  Pending", "r1  Error", False),
+        ("r1\tPending", "r1\tPending\nSaved r1", True),
+        ("r1  Pending", "Confirmation for r1", True),
+    ],
+)
+def test_text_table_evidence_is_judged_cell_by_cell(
+    before: str, after: str, acknowledged: bool
+) -> None:
+    kernel = _evidence_kernel()
+    kernel._note_read(before, "status")
+    kernel._note_pre_commit_screen(before)  # what the click sees first
+    kernel.fresh_reads_since_commit.clear()
+    kernel._note_read(after, "status")
+    assert kernel.row_acknowledged(["r1"]) is acknowledged
+
+
+class _ScreenshotPage:
+    def __init__(self, kernel: Any, leave: bool) -> None:
+        self.kernel = kernel
+        self.leave = leave
+        self.url = "https://records.example/chart"
+
+    def screenshot(self) -> bytes:
+        if self.leave:
+            self.url = "https://other.example/"
+            self.kernel._main_navigations += 1
+            self.kernel._left_origin += 1
+        raise RuntimeError("Target page, context or browser has been closed")
+
+
+@pytest.mark.parametrize("leave", [True, False])
+def test_a_screenshot_cut_short_by_leaving_is_a_cross_origin_halt(leave: bool) -> None:
+    kernel = object.__new__(PlaywrightAnchorKernel)
+    kernel.bound_origin = "https://records.example"
+    kernel._main_navigations = 0
+    kernel._left_origin = 0
+    kernel.page = _ScreenshotPage(kernel, leave)
+    if leave:
+        with pytest.raises(Escalation) as exc:
+            kernel.screenshot()
+        assert exc.value.code == "CROSS_ORIGIN"
+    else:
+        with pytest.raises(RuntimeError):  # an unrelated error is not hidden
+            kernel.screenshot()
+
+
+def test_aliased_keywords_beside_a_base_dict_pass_the_firewall() -> None:
+    from openadapt.demo_synthesis import _unalias_code
+
+    code = (
+        "def process_record(record, ctx):\n"
+        "    base = dict(status=ctx.read_text('status_text'))\n"
+        "    return dict(base, field_1=record.row_id)\n"
+    )
+    out = _unalias_code(code, {"field_1": "May Day"})
+    assert verify_record_program_ast(out, catalog=_catalog(), input_fields=SCHEMA).ok, (
+        out
+    )
+    program = compile_record_program(out, catalog=_catalog(), input_fields=SCHEMA)
+
+    class Ctx:
+        def read_text(self, anchor: str) -> str:
+            return "OK"
+
+    record = parse_record({"row_id": "r1", "name": "LONG, JANE"}, SCHEMA)
+    assert program(record, Ctx()) == {"status": "OK", "May Day": "r1"}
