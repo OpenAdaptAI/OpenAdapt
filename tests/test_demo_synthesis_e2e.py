@@ -96,6 +96,7 @@ from openadapt.demo_synthesis import (  # noqa: E402
     read_worklist,
     record_to_json,
     recover_home_state,
+    save_program,
     verify_record_program_ast,
 )
 from openadapt.transducer_concurrency import SharedWorkLease  # noqa: E402
@@ -1753,7 +1754,9 @@ def test_gate5_sigkill_mid_row_then_resume(
     work = env.tmp / "crash"
     work.mkdir()
     write_worklist(work / "worklist.csv", rows)
-    (work / "program.py").write_text(synth.code)
+    # The program goes with the anchors and taint set it was synthesized
+    # under; the batch command refuses a program without them.
+    save_program(synth.result, work / "program.py")
     (work / "branch_table.json").write_text(batch_run.table.model_dump_json())
     (work / "catalog.json").write_text(json.dumps(env.catalog.to_json()))
     key = Ed25519PrivateKey.generate()
@@ -1797,7 +1800,9 @@ def test_gate5_sigkill_mid_row_then_resume(
     try:
         assert app.kill_triggered.wait(timeout=600), "runner never reached row 15"
         results_dir = work / "out" / "results"
-        committed_before_kill = sorted(p.stem for p in results_dir.glob("*.json"))
+        committed_before_kill = sorted(
+            p.stem.rsplit("_", 1)[0] for p in results_dir.glob("*.json")
+        )
         dirty = app.state()
         os.kill(proc.pid, signal.SIGKILL)
         proc.wait(timeout=30)

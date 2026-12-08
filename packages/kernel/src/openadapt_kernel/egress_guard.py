@@ -163,6 +163,9 @@ class EgressPolicy:
     extra_allowed_tokens: FrozenSet[str] = field(default_factory=frozenset)
     allowed_var_keys: FrozenSet[str] = field(default_factory=frozenset)
     allow_bijective_symbols: bool = True
+    #: Also inspect int and float leaves, so a numeric identifier such as
+    #: ``{"mrn": 731942}`` cannot pass unchecked.
+    inspect_numeric_leaves: bool = False
 
     def effective_tokens(self) -> FrozenSet[str]:
         base = set(self.allowed_tokens)
@@ -232,16 +235,18 @@ def _strip_safe_html_numeric_syntax(text: str, include_html: bool) -> str:
     return _SAFE_STYLE_ATTR_RE.sub(_scrub_style, cleaned)
 
 
-def _iter_strings(obj: Any) -> Iterator[str]:
+def _iter_strings(obj: Any, numeric: bool = False) -> Iterator[str]:
     if isinstance(obj, str):
         yield obj
     elif isinstance(obj, dict):
         for k, v in obj.items():
             yield str(k)
-            yield from _iter_strings(v)
+            yield from _iter_strings(v, numeric)
     elif isinstance(obj, (list, tuple)):
         for item in obj:
-            yield from _iter_strings(item)
+            yield from _iter_strings(item, numeric)
+    elif numeric and isinstance(obj, (int, float)) and not isinstance(obj, bool):
+        yield str(obj)
 
 
 def inspect_outbound_payload(
@@ -277,7 +282,7 @@ def inspect_outbound_payload(
     effective = pol.effective_tokens()
     rejected: List[str] = []
     seen_rejected: set[str] = set()
-    for segment in _iter_strings(payload):
+    for segment in _iter_strings(payload, pol.inspect_numeric_leaves):
         scrubbed = _strip_safe_html_numeric_syntax(segment, pol.include_html_aria_vocab)
         for tok in _TOKEN_RE.findall(scrubbed):
             if not pol.is_token_allowed(tok, effective):

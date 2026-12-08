@@ -47,6 +47,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -261,7 +262,21 @@ _SURROGATE_FIRST = (
     "Ignatius Juniper Lysander Melisande Niamh Orsino Philippa Ramsay Seraphina"
 ).split()
 
-_NAME_PART_RE = re.compile(r"[A-Za-z][A-Za-z']*")
+#: One word of a name, in any script: letters, with apostrophes inside.
+_NAME_PART_RE = re.compile(r"[^\W\d_](?:[^\W\d_]|')*")
+_NOT_LETTER_BEFORE = r"(?<![^\W\d_])"
+_NOT_LETTER_AFTER = r"(?![^\W\d_])"
+
+#: Dates in shapes other than MM/DD/YYYY: ISO and year-first forms, and
+#: dashed or dotted day-month-year. Never sent and never hardcoded.
+OTHER_DATE_RE = re.compile(
+    r"(?<![\w/.-])(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-.]\d{1,2}[-.]\d{2,4})"
+    r"(?![\w/.-])"
+)
+_URL_RE = re.compile(r"(?:\b[a-z][a-z0-9+.-]*://|\bwww\.)\S+|\S+@\S+\.\w+", re.I)
+_VET_TOKEN_RE = re.compile(r"<OPAQUE_\d+>|\w+")
+#: A screen label longer than this many words is a note, not a label.
+MAX_LABEL_WORDS = 16
 
 
 def _hmac_int(secret: bytes, *parts: str) -> int:
@@ -286,7 +301,15 @@ class FormatPreservingPhiShifter:
     still holds on shifted data. Names keep their shape: a hyphenated last name
     maps to a hyphenated surrogate, a two-word first name to two words, and
     upper case stays upper case. Identifiers map to digit strings of the same
-    length. Free text becomes ``<OPAQUE_n>``.
+    length (letters to letters, digits to digits). Free text becomes
+    ``<OPAQUE_n>``.
+
+    Text that is not a typed value (narration, descriptions, screen labels)
+    goes through :meth:`vet_text` once ``vocabulary`` is set: after names,
+    identifiers and dates are replaced, every remaining word that is not in
+    that fixed vocabulary or among this shifter's own surrogates becomes
+    ``<OPAQUE_n>``. Nothing read from the screen or typed by a person ever
+    enters the allowed vocabulary.
     """
 
     def __init__(
@@ -304,6 +327,8 @@ class FormatPreservingPhiShifter:
         self._opaque: dict[str, str] = {}
         self._known_names: list[NameParam] = []
         self._out_tokens: set[str] = set()
+        #: Fixed words free text may keep; None leaves text unvetted.
+        self.vocabulary: frozenset[str] | None = None
 
     # -- primitives -------------------------------------------------------
     @property
@@ -351,16 +376,35 @@ class FormatPreservingPhiShifter:
             self._known_names.append(name)
 
     def shift_identifier(self, text: str) -> str:
+        """Replace every digit with a digit and every letter with a letter."""
         raw = str(text).strip()
         if not raw:
             return raw
         if raw not in self._ident_map:
-            n = _hmac_int(self._secret, "ident", raw)
-            digits = "".join(str((n >> (4 * i)) % 10) for i in range(len(raw)))
-            out = "".join(d if c.isdigit() else c for c, d in zip(raw, digits))
+            stream = b""
+            block = 0
+            while len(stream) < len(raw):
+                stream += hmac.new(
+                    self._secret, f"ident|{block}|{raw}".encode(), hashlib.sha256
+                ).digest()
+                block += 1
+            chars = []
+            for c, b in zip(raw, stream):
+                if c.isdigit():
+                    chars.append(str(b % 10))
+                elif c.isalpha():
+                    letter = chr(ord("a") + b % 26)
+                    chars.append(letter.upper() if c.isupper() else letter)
+                else:
+                    chars.append(c)
+            out = "".join(chars)
             self._ident_map[raw] = out
             self._out_tokens.update(re.findall(r"\w+", out))
         return self._ident_map[raw]
+
+    def shift_number(self, value: int | float) -> str:
+        """A number found where no type says what it is, shifted as an identifier."""
+        return self.shift_identifier(str(value))
 
     def opaque(self, text: str) -> str:
         key = hashlib.sha256(str(text).encode("utf-8")).hexdigest()
@@ -376,25 +420,86 @@ class FormatPreservingPhiShifter:
         for raw, sub in sorted(self._ident_map.items(), key=lambda kv: -len(kv[0])):
             out = out.replace(raw, sub)
         for name in sorted(self._known_names, key=lambda n: -len(str(n))):
-            surrogate = self.shift_name(name)
-            # Full-name forms are always replaced.
-            for real, fake in (
-                (f"{name.last}, {name.first}", f"{surrogate.last}, {surrogate.first}"),
-                (f"{name.first} {name.last}", f"{surrogate.first} {surrogate.last}"),
-            ):
-                out = re.sub(re.escape(real), lambda _m, f=fake: f, out, flags=re.I)
-            # A lone token is replaced only when it is not an ordinary word.
+            # A value that is exactly a name part is a name field, even when
+            # the part is an ordinary word such as "May".
             for role, part in (("last", name.last), ("first", name.first)):
-                for token in _NAME_PART_RE.findall(part):
+                if out.strip().casefold() == part.casefold():
+                    return self._shift_name_part(role, out)
+            # Both parts joined in either order are always replaced: "WARD,
+            # MAY", "May Ward", "WARD-MAY", "may_ward", "WARD/MAY". A join is a
+            # comma, spaces, or one run of a single joining mark, so a sentence
+            # break ("in May. Ward round") is not a join.
+            last = _NAME_PART_RE.findall(name.last)
+            first = _NAME_PART_RE.findall(name.first)
+            last_set = {t.casefold() for t in last}
+            sep = r"(?:\s*,\s*|\s+|-+|_+|/+|\.+|\|+)"
+
+            def joined(m: re.Match[str], last_set: set[str] = last_set) -> str:
+                return _NAME_PART_RE.sub(
+                    lambda t: self._surrogate_part(
+                        "last" if t.group(0).casefold() in last_set else "first",
+                        t.group(0),
+                    ),
+                    m.group(0),
+                )
+
+            if last and first:
+                a = sep.join(map(re.escape, last))
+                b = sep.join(map(re.escape, first))
+                for pattern in (f"{a}{sep}{b}", f"{b}{sep}{a}"):
+                    out = re.sub(
+                        _NOT_LETTER_BEFORE + pattern + _NOT_LETTER_AFTER,
+                        joined,
+                        out,
+                        flags=re.I,
+                    )
+            # A lone token is replaced only when it is not an ordinary word.
+            for role, tokens in (("last", last), ("first", first)):
+                for token in tokens:
                     if token.casefold() in COLLISION_WORDS:
                         continue
                     out = re.sub(
-                        rf"(?<![A-Za-z]){re.escape(token)}(?![A-Za-z])",
+                        _NOT_LETTER_BEFORE + re.escape(token) + _NOT_LETTER_AFTER,
                         lambda m, r=role: self._surrogate_part(r, m.group(0)),
                         out,
                         flags=re.I,
                     )
         return out
+
+    def vet_text(self, text: str, *, max_words: int | None = None) -> str:
+        """Shift ``text``, then keep only vetted words; everything else is opaque.
+
+        URLs, e-mail addresses and dates in shapes the shifter does not move
+        are replaced whole. Text longer than ``max_words`` words is a note and
+        is replaced whole.
+        """
+        out = self.shift_text(str(text))
+        if self.vocabulary is None:
+            return out
+        if max_words is not None and len(re.findall(r"\w+", out)) > max_words:
+            return self.opaque(text)
+        out = _URL_RE.sub(lambda m: self.opaque(m.group(0)), out)
+        out = OTHER_DATE_RE.sub(lambda m: self.opaque(m.group(0)), out)
+        vocab = self.vocabulary
+        produced = {t.casefold() for t in self._out_tokens}
+
+        def keep(m: re.Match[str]) -> str:
+            token = m.group(0)
+            low = token.casefold()
+            if token.isdigit() and len(token) <= 2:
+                # "minus 7 days": a small count, too short to identify anyone.
+                self._out_tokens.add(token)
+                return token
+            if (
+                token.startswith("<")
+                or low in vocab
+                or low in produced
+                or ("_" in low and all(p in vocab for p in low.split("_") if p))
+            ):
+                return token
+            return self.opaque(token)
+
+        return _VET_TOKEN_RE.sub(keep, out)
 
     # -- typed values -----------------------------------------------------
     def register(self, value: Any, kind: str) -> None:
@@ -421,11 +526,15 @@ class FormatPreservingPhiShifter:
             return self.shift_identifier(str(value))
         if kind == "free_text":
             return self.opaque(str(value))
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return self.shift_number(value)
         if kind == "label":
-            text = self.shift_text(str(value))
-            self._out_tokens.update(re.findall(r"\w+", text))
-            return text
-        return self.shift_text(str(value))
+            return self.vet_text(str(value), max_words=MAX_LABEL_WORDS)
+        return self.vet_text(str(value))
+
+    def note_structural_number(self, value: int) -> None:
+        """Allow a small layout number, such as the row index a person clicked."""
+        self._out_tokens.add(str(int(value)))
 
     def output_vocabulary(self) -> frozenset[str]:
         """Tokens this shifter produced. Real values never enter this set."""
@@ -449,6 +558,17 @@ class AnchorSpec:
     columns: Mapping[str, str] = field(default_factory=dict)
     #: Value type of text read from this anchor.
     value_type: str = "label"
+    #: Clicking this control sends a write (Save, Submit, Sign). After it, a
+    #: row is never re-run from the start.
+    commits: bool = False
+
+
+#: Messages an app shows when it refuses an action. A visible one that is not
+#: a catalog anchor and not inside a dialog halts the row.
+DEFAULT_ERROR_SELECTOR = (
+    "[role='alert'], .alert-danger, .alert-error, .error, .error-message, "
+    ".errors, .validation-error, .invalid-feedback"
+)
 
 
 @dataclass
@@ -462,6 +582,7 @@ class AnchorCatalog:
     modal_option_selector: str
     home_anchor: str
     close_anchors: tuple[str, ...] = ()
+    error_selector: str = DEFAULT_ERROR_SELECTOR
 
     def __contains__(self, anchor_id: object) -> bool:
         return anchor_id in self.anchors
@@ -492,6 +613,7 @@ class AnchorCatalog:
             "modal_option_selector": self.modal_option_selector,
             "home_anchor": self.home_anchor,
             "close_anchors": list(self.close_anchors),
+            "error_selector": self.error_selector,
             "anchors": [
                 {
                     "anchor_id": s.anchor_id,
@@ -500,6 +622,7 @@ class AnchorCatalog:
                     "description": s.description,
                     "columns": dict(s.columns),
                     "value_type": s.value_type,
+                    "commits": s.commits,
                 }
                 for s in self.anchors.values()
             ],
@@ -515,6 +638,7 @@ class AnchorCatalog:
                 description=a.get("description", ""),
                 columns=dict(a.get("columns", {})),
                 value_type=a.get("value_type", "label"),
+                commits=bool(a.get("commits", False)),
             )
             for a in data["anchors"]
         }
@@ -526,11 +650,17 @@ class AnchorCatalog:
             modal_option_selector=data["modal_option_selector"],
             home_anchor=data["home_anchor"],
             close_anchors=tuple(data.get("close_anchors", ())),
+            error_selector=data.get("error_selector", DEFAULT_ERROR_SELECTOR),
         )
 
     def restricted_to(self, used: Iterable[str]) -> AnchorCatalog:
-        """The catalog a program is checked against: anchors seen in demos."""
-        keep = set(used) | {self.home_anchor, *self.close_anchors}
+        """The catalog a program is checked against: anchors seen in demos.
+
+        Only demonstrated anchors stay. The home and close anchors are kept as
+        names for recovery, which runs against the full catalog, but a program
+        may not call them unless a demonstration did.
+        """
+        keep = set(used)
         return AnchorCatalog(
             portal_origin=self.portal_origin,
             anchors={k: v for k, v in self.anchors.items() if k in keep},
@@ -539,7 +669,12 @@ class AnchorCatalog:
             modal_option_selector=self.modal_option_selector,
             home_anchor=self.home_anchor,
             close_anchors=self.close_anchors,
+            error_selector=self.error_selector,
         )
+
+    @property
+    def has_commits(self) -> bool:
+        return any(s.commits for s in self.anchors.values())
 
 
 @dataclass
@@ -590,10 +725,28 @@ def shift_trace(
         return fn(value, schema)
 
     def table_rows(rows: Any, spec: AnchorSpec, fn: Callable[[Any, str], Any]) -> Any:
+        # Declared column headers are catalog layout; any other header is
+        # screen text like the cells under it.
         return [
-            {col: fn(val, spec.columns.get(col, "text")) for col, val in row.items()}
+            {
+                (col if col in spec.columns else fn(col, "text")): fn(
+                    val, spec.columns.get(col, "text")
+                )
+                for col, val in row.items()
+            }
             for row in rows or []
         ]
+
+    def any_value(value: Any, fn: Callable[[Any, str], Any]) -> Any:
+        # A result no op handler knows: every key, string and number in it
+        # is treated as screen text, at any depth.
+        if isinstance(value, Mapping):
+            return {fn(k, "text"): any_value(v, fn) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [any_value(v, fn) for v in value]
+        if value is None or isinstance(value, bool):
+            return value
+        return fn(value, "text")
 
     def paged_items(ev: Mapping[str, Any], fn: Callable[[Any, str], Any]) -> Any:
         fields = (ev.get("args") or {}).get("fields") or {}
@@ -607,7 +760,7 @@ def shift_trace(
                     kind = catalog.spec(fields[key]).value_type
                 else:
                     kind = "text"
-                shifted[key] = fn(val, kind)
+                shifted[fn(key, "text")] = fn(val, kind)
             out.append(shifted)
         return out
 
@@ -615,16 +768,34 @@ def shift_trace(
         record = {k: fn(v, input_schema[k]) for k, v in trace.record.items()}
         events = []
         for ev in trace.events:
-            out = {k: v for k, v in ev.items() if k not in ("value", "result", "args")}
+            out = {}
+            for k, v in ev.items():
+                if (k == "anchor" and isinstance(v, str)) or (
+                    k == "op" and v in CTX_METHODS
+                ):
+                    out[k] = v
+                elif k == "index" and isinstance(v, int) and 0 <= v < MAX_LOOP_BOUND:
+                    out[k] = fn(v, "row_index")
+                elif k not in ("value", "result", "args"):
+                    out[fn(k, "text")] = any_value(v, fn)
             op = ev.get("op")
             if "value" in ev:
-                out["value"] = fn(ev["value"], "text")
+                out["value"] = any_value(ev["value"], fn)
             if "args" in ev:
                 args = dict(ev["args"])
                 if "identity" in args:
                     args["identity"] = {
                         k: fn(v, "text") for k, v in args["identity"].items()
                     }
+                for k, v in args.items():
+                    if k == "identity" or (
+                        k.endswith("_anchor") and isinstance(v, str)
+                    ):
+                        continue
+                    if k == "fields" and isinstance(v, Mapping):
+                        args[k] = {fn(f, "text"): a for f, a in v.items()}
+                    else:
+                        args[k] = any_value(v, fn)
                 out["args"] = args
             if "result" in ev:
                 if op == "read_table":
@@ -638,7 +809,7 @@ def shift_trace(
                         ev["result"], catalog.spec(ev["anchor"]).value_type
                     )
                 else:
-                    out["result"] = ev["result"]
+                    out["result"] = any_value(ev["result"], fn)
             events.append(out)
         output = walk_output(trace.output, output_schema, fn)
         return {"record": record, "events": events, "output": output}
@@ -646,13 +817,25 @@ def shift_trace(
     def register(value: Any, kind: str) -> Any:
         if kind in ("name", "identifier"):
             shifter.register(value, kind)
+        elif isinstance(value, int) and not isinstance(value, bool) and kind == "text":
+            # A bare number of three or more digits may be an identifier
+            # that also appears inside text elsewhere in the trace.
+            if len(str(abs(value))) >= 3:
+                shifter.register(str(value), "identifier")
         return value
 
     visit(register)
 
     def shift(value: Any, kind: str) -> Any:
+        if kind == "row_index":
+            shifter.note_structural_number(value)
+            return value
         if kind == "text":
-            return shifter.shift_text(str(value)) if isinstance(value, str) else value
+            if isinstance(value, str):
+                return shifter.vet_text(value)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                return shifter.shift_number(value)
+            return value
         return shifter.shift_value(value, kind)
 
     return visit(shift)
@@ -740,11 +923,17 @@ _FORBIDDEN_NODES: tuple[type[ast.AST], ...] = (
     ast.Assert,
     ast.GeneratorExp,
 )
-if hasattr(ast, "TryStar"):
-    _FORBIDDEN_NODES = (*_FORBIDDEN_NODES, ast.TryStar)
+# ``match`` reads attributes implicitly (``case C(attr=x)``), which the
+# attribute checks below never see.
+for _name in ("TryStar", "Match"):
+    if hasattr(ast, _name):
+        _FORBIDDEN_NODES = (*_FORBIDDEN_NODES, getattr(ast, _name))
 
-#: Most iterations a constant loop bound may ask for.
+#: Most iterations a constant loop bound may ask for, and most items any one
+#: loop or comprehension may take at run time.
 MAX_LOOP_BOUND = 1000
+#: Most loop and comprehension steps one call of a program may take in total.
+MAX_RUNTIME_STEPS = 10_000
 
 
 @dataclass(frozen=True)
@@ -754,7 +943,62 @@ class FirewallResult:
 
 
 def _date_shaped(text: str) -> bool:
-    return DATE_RE.search(text) is not None
+    return DATE_RE.search(text) is not None or OTHER_DATE_RE.search(text) is not None
+
+
+def _folded_str(node: ast.AST) -> str | None:
+    """The value of a string literal or a ``+`` of string literals, else None."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = _folded_str(node.left), _folded_str(node.right)
+        if left is not None and right is not None:
+            return left + right
+    return None
+
+
+class TaintSet:
+    """Demonstration values a program may not hardcode, kept as salted digests.
+
+    A value matches after ``strip().casefold()``; values shorter than three
+    characters are ignored. Only digests are stored, so the set can be saved
+    next to a program without writing names or note text to disk.
+    """
+
+    def __init__(self, digests: Iterable[str], salt: bytes) -> None:
+        self.salt = salt
+        self.digests = frozenset(digests)
+
+    @staticmethod
+    def _norm(text: str) -> str | None:
+        norm = str(text).strip().casefold()
+        return norm if len(norm) >= 3 else None
+
+    def _digest(self, norm: str) -> str:
+        return hashlib.sha256(self.salt + norm.encode("utf-8")).hexdigest()
+
+    @classmethod
+    def from_literals(
+        cls, literals: Iterable[str], salt: bytes | None = None
+    ) -> TaintSet:
+        out = cls((), salt if salt is not None else os.urandom(16))
+        norms = {n for n in map(cls._norm, literals) if n is not None}
+        out.digests = frozenset(out._digest(n) for n in norms)
+        return out
+
+    def __contains__(self, text: object) -> bool:
+        norm = self._norm(str(text))
+        return norm is not None and self._digest(norm) in self.digests
+
+    def __len__(self) -> int:
+        return len(self.digests)
+
+    def to_json(self) -> dict[str, Any]:
+        return {"salt": self.salt.hex(), "sha256": sorted(self.digests)}
+
+    @classmethod
+    def from_json(cls, data: Mapping[str, Any]) -> TaintSet:
+        return cls(data["sha256"], bytes.fromhex(data["salt"]))
 
 
 def verify_record_program_ast(
@@ -762,7 +1006,7 @@ def verify_record_program_ast(
     *,
     catalog: AnchorCatalog,
     input_fields: Iterable[str],
-    tainted_literals: Iterable[str] = (),
+    tainted_literals: Iterable[str] | TaintSet = (),
 ) -> FirewallResult:
     """Check a synthesized ``process_record(record, ctx)`` before it may run.
 
@@ -771,8 +1015,9 @@ def verify_record_program_ast(
     ``_``-prefixed name, build strings with ``.format()`` or f-strings, loop
     with ``while`` (``for i in loop_guard(max_iters=N)`` is the bounded
     form), name an anchor that is not in ``catalog``, or contain a value seen
-    in a demonstration (``tainted_literals``) or any date literal. Violation
-    strings never echo a literal value.
+    in a demonstration (``tainted_literals``) or any date literal, also when
+    split into literals joined with ``+``. It may not use ``match`` or bind a
+    builtin's name. Violation strings never echo a literal value.
     """
     try:
         tree = ast.parse(code, mode="exec")
@@ -781,9 +1026,11 @@ def verify_record_program_ast(
 
     violations: list[str] = []
     fields = frozenset(input_fields)
-    tainted = {
-        t.strip().casefold() for t in tainted_literals if len(str(t).strip()) >= 3
-    }
+    tainted = (
+        tainted_literals
+        if isinstance(tainted_literals, TaintSet)
+        else TaintSet.from_literals(tainted_literals)
+    )
 
     funcs = [n for n in tree.body if isinstance(n, ast.FunctionDef)]
     if len(tree.body) != 1 or len(funcs) != 1:
@@ -807,10 +1054,44 @@ def verify_record_program_ast(
     call_funcs = {id(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
     local_names: set[str] = {"record", "ctx"}
     for node in ast.walk(tree):
+        bound = None
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
-            local_names.add(node.id)
+            bound = node.id
         elif isinstance(node, ast.arg):
-            local_names.add(node.arg)
+            bound = node.arg
+        if bound is None:
+            continue
+        if bound in _ALLOWED_NAMES:
+            violations.append("builtin_rebinding")
+        else:
+            local_names.add(bound)
+
+    def literal_ok(text: str) -> None:
+        if _date_shaped(text):
+            violations.append("hardcoded_date_literal")
+        elif text in tainted:
+            violations.append("tainted_demo_literal")
+
+    def iter_ok(it: ast.AST) -> None:
+        if isinstance(it, ast.Call) and isinstance(it.func, ast.Name):
+            if it.func.id == "loop_guard":
+                bound = [k.value for k in it.keywords if k.arg == "max_iters"]
+                if (
+                    it.args
+                    or len(bound) != 1
+                    or not isinstance(bound[0], ast.Constant)
+                    or not isinstance(bound[0].value, int)
+                    or not 1 <= bound[0].value <= MAX_LOOP_BOUND
+                ):
+                    violations.append("loop_guard_needs_constant_max_iters")
+            elif it.func.id == "range":
+                for a in it.args:
+                    if (
+                        isinstance(a, ast.Constant)
+                        and isinstance(a.value, int)
+                        and a.value > MAX_LOOP_BOUND
+                    ):
+                        violations.append("range_bound_too_large")
 
     def anchor_ok(arg: ast.AST, where: str) -> None:
         if not (isinstance(arg, ast.Constant) and isinstance(arg.value, str)):
@@ -845,34 +1126,16 @@ def verify_record_program_ast(
             if isinstance(node.value, bytes):
                 violations.append("bytes_literal")
             elif isinstance(node.value, str):
-                if _date_shaped(node.value):
-                    violations.append("hardcoded_date_literal")
-                elif node.value.strip().casefold() in tainted:
-                    violations.append("tainted_demo_literal")
+                literal_ok(node.value)
             elif isinstance(node.value, int) and not isinstance(node.value, bool):
                 if str(node.value) in tainted:
                     violations.append("tainted_demo_literal")
-        elif isinstance(node, ast.For):
-            it = node.iter
-            if isinstance(it, ast.Call) and isinstance(it.func, ast.Name):
-                if it.func.id == "loop_guard":
-                    bound = [k.value for k in it.keywords if k.arg == "max_iters"]
-                    if (
-                        it.args
-                        or len(bound) != 1
-                        or not isinstance(bound[0], ast.Constant)
-                        or not isinstance(bound[0].value, int)
-                        or not 1 <= bound[0].value <= MAX_LOOP_BOUND
-                    ):
-                        violations.append("loop_guard_needs_constant_max_iters")
-                elif it.func.id == "range":
-                    for a in it.args:
-                        if (
-                            isinstance(a, ast.Constant)
-                            and isinstance(a.value, int)
-                            and a.value > MAX_LOOP_BOUND
-                        ):
-                            violations.append("range_bound_too_large")
+        elif isinstance(node, ast.BinOp):
+            folded = _folded_str(node)
+            if folded is not None:
+                literal_ok(folded)
+        elif isinstance(node, (ast.For, ast.comprehension)):
+            iter_ok(node.iter)
         elif isinstance(node, ast.Call):
             func = node.func
             if isinstance(func, ast.Attribute):
@@ -924,14 +1187,64 @@ def verify_record_program_ast(
     return FirewallResult(not violations, tuple(dict.fromkeys(violations)))
 
 
+class _WorkBudget:
+    """Counts loop and comprehension steps during one call of a program."""
+
+    def __init__(self, max_steps: int = MAX_RUNTIME_STEPS) -> None:
+        self.max_steps = max_steps
+        self.steps = 0
+
+    def iterate(self, iterable: Iterable[Any]) -> Iterator[Any]:
+        taken = 0
+        for item in iterable:
+            taken += 1
+            self.steps += 1
+            if taken > MAX_LOOP_BOUND:
+                raise Escalation("WORK_BUDGET_EXCEEDED", f"loop_items>{MAX_LOOP_BOUND}")
+            if self.steps > self.max_steps:
+                raise Escalation("WORK_BUDGET_EXCEEDED", f"steps>{self.max_steps}")
+            yield item
+
+
+def _bounded_range(*args: int) -> range:
+    out = range(*args)
+    if len(out) > MAX_LOOP_BOUND:
+        raise Escalation("WORK_BUDGET_EXCEEDED", f"range>{MAX_LOOP_BOUND}")
+    return out
+
+
+class _MeterLoops(ast.NodeTransformer):
+    """Route every ``for`` and comprehension iterable through the work budget."""
+
+    def _meter(self, it: ast.expr) -> ast.expr:
+        return ast.Call(
+            func=ast.Name(id="__oa_iter__", ctx=ast.Load()), args=[it], keywords=[]
+        )
+
+    def visit_For(self, node: ast.For) -> ast.AST:
+        self.generic_visit(node)
+        node.iter = self._meter(node.iter)
+        return node
+
+    def visit_comprehension(self, node: ast.comprehension) -> ast.AST:
+        self.generic_visit(node)
+        node.iter = self._meter(node.iter)
+        return node
+
+
 def compile_record_program(
     code: str,
     *,
     catalog: AnchorCatalog,
     input_fields: Iterable[str],
-    tainted_literals: Iterable[str] = (),
+    tainted_literals: Iterable[str] | TaintSet = (),
 ) -> Callable[[RecordView, Any], dict[str, Any]]:
-    """Firewall-check ``code`` and return its ``process_record``."""
+    """Firewall-check ``code`` and return its ``process_record``.
+
+    Each call may take at most :data:`MAX_LOOP_BOUND` items from any one loop
+    or comprehension and :data:`MAX_RUNTIME_STEPS` steps in total; more
+    escalates ``WORK_BUDGET_EXCEEDED``.
+    """
     result = verify_record_program_ast(
         code,
         catalog=catalog,
@@ -940,12 +1253,21 @@ def compile_record_program(
     )
     if not result.ok:
         raise Escalation("PROGRAM_REJECTED", ",".join(result.violations))
+    budget = _WorkBudget()
+    tree = ast.fix_missing_locations(_MeterLoops().visit(ast.parse(code)))
     namespace: dict[str, Any] = {
-        "__builtins__": dict(SAFE_BUILTINS),
+        "__builtins__": {**SAFE_BUILTINS, "range": _bounded_range},
         "loop_guard": loop_guard,
+        "__oa_iter__": budget.iterate,
     }
-    exec(compile(code, "<process_record>", "exec"), namespace)  # noqa: S102
-    return namespace["process_record"]
+    exec(compile(tree, "<process_record>", "exec"), namespace)  # noqa: S102
+    fn = namespace["process_record"]
+
+    def process_record(record: RecordView, ctx: Any) -> dict[str, Any]:
+        budget.steps = 0
+        return fn(record, ctx)
+
+    return process_record
 
 
 # ---------------------------------------------------------------------------
@@ -960,6 +1282,8 @@ class ModalSnapshot:
     words: list[Any]
     options: list[str]
     screenshot_png: bytes = b""
+    #: Origin the dialog's branch must belong to. Empty means the runner's.
+    origin: str = ""
 
     def text(self) -> str:
         return " ".join(str(getattr(w, "text", w)) for w in self.words)
@@ -972,6 +1296,7 @@ class InterruptRecord:
     words: list[Any]
     options: list[str]
     chosen: str
+    origin: str = ""
 
 
 @dataclass
@@ -1011,7 +1336,7 @@ def clear_interrupts(
         branch = state.table.match(
             modal_ocr_words=snap.words,
             observed_options=snap.options,
-            portal_origin=state.portal_origin,
+            portal_origin=snap.origin or state.portal_origin,
         )
         if branch is None:
             raise Escalation("UNSEEN_MODAL", "no approved branch", snapshot=snap)
@@ -1021,7 +1346,9 @@ def clear_interrupts(
             raise Escalation("INTERRUPT_LOOP", branch.branch_id, snapshot=snap)
         choose(branch.chosen_option)
         state.history.append(
-            InterruptRecord(list(snap.words), list(snap.options), branch.chosen_option)
+            InterruptRecord(
+                list(snap.words), list(snap.options), branch.chosen_option, snap.origin
+            )
         )
         answered += 1
     raise Escalation("INTERRUPT_LOOP", "dialogs kept appearing")
@@ -1076,6 +1403,10 @@ class Pager(Protocol):
 
 
 def _identity_matches(identity_text: str, expected: Mapping[str, str]) -> bool:
+    """True when every expected value shows as whole words in the header.
+
+    "Long" does not match "Longer" and "123" does not match "91234".
+    """
     tokens = set(re.findall(r"[\w'-]+", identity_text.casefold()))
     joined = " ".join(identity_text.casefold().split())
     for value in expected.values():
@@ -1083,7 +1414,8 @@ def _identity_matches(identity_text: str, expected: Mapping[str, str]) -> bool:
         parts = re.findall(r"[\w'-]+", val)
         if not parts:
             return False
-        if not (all(p in tokens for p in parts) or val in joined):
+        phrase = re.search(rf"(?<![\w'-]){re.escape(val)}(?![\w'-])", joined)
+        if not (all(p in tokens for p in parts) or phrase):
             return False
     return True
 
@@ -1184,8 +1516,36 @@ async ([quietMs, maxMs]) => {
 """
 
 
+#: True when a visible, non-empty error message is on screen outside any
+#: dialog and is not itself a catalog anchor the program reads.
+_ERROR_BANNER_JS = """
+([errorSel, modalSel, anchorSels]) => [...document.querySelectorAll(errorSel)].some(el => {
+  if (!el.getClientRects().length) return false;
+  const st = getComputedStyle(el);
+  if (st.visibility === 'hidden' || st.display === 'none') return false;
+  if (!(el.innerText || '').trim()) return false;
+  if (modalSel && el.closest(modalSel)) return false;
+  return !anchorSels.some(s => { try { return el.matches(s); } catch (e) { return false; } });
+})
+"""
+
+#: HTTP methods that may change data on the server.
+_WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
+def _origin_of(url: str) -> str:
+    parts = urllib.parse.urlsplit(str(url))
+    return f"{parts.scheme}://{parts.netloc}" if parts.netloc else ""
+
+
 class PlaywrightAnchorKernel:
-    """The ``ctx`` a program runs against: anchor calls on a Playwright page."""
+    """The ``ctx`` a program runs against: anchor calls on a Playwright page.
+
+    Two counters let the runner decide whether a row may be retried or
+    committed: ``commits_sent`` counts clicks on controls the catalog marks
+    ``commits``; ``rejections`` counts error messages seen on screen and
+    write requests the server answered with an HTTP error. Both only grow.
+    """
 
     def __init__(
         self,
@@ -1203,15 +1563,45 @@ class PlaywrightAnchorKernel:
         self.interrupts = interrupts
         self.today = today or DateParam(dt.date.today())
         self.timeout_ms = timeout_ms
+        self.commits_sent = 0
+        self.rejections = 0
+        #: The page origin the catalog's portal_origin stands for; bound at
+        #: the first navigation.
+        self.bound_origin: str | None = None
+        page.on("response", self._on_response)
+
+    def _on_response(self, response: Any) -> None:
+        if response.status >= 400 and response.request.method in _WRITE_METHODS:
+            self.rejections += 1
 
     # -- dialogs ------------------------------------------------------------
+    def current_origin(self) -> str:
+        """The branch-table origin for the page as it is now.
+
+        The configured ``portal_origin`` only while the page is still on the
+        origin it was first opened on; after a navigation elsewhere, the
+        page's real origin, which no taught branch carries.
+        """
+        actual = _origin_of(self.page.url)
+        if self.bound_origin is None and actual:
+            self.bound_origin = actual
+        if actual and actual == self.bound_origin:
+            return self.interrupts.portal_origin
+        return actual or "about:blank"
+
+    def _visible_modal(self) -> Any:
+        modals = self.page.locator(self.catalog.modal_selector)
+        for i in range(modals.count()):
+            if modals.nth(i).is_visible():
+                return modals.nth(i)
+        return None
+
     def probe_modal(self) -> ModalSnapshot | None:
         from openadapt_flow.pixel_prepare_card import OcrWord
 
-        modal = self.page.locator(self.catalog.modal_selector)
-        if modal.count() == 0 or not modal.first.is_visible():
+        root = self._visible_modal()
+        if root is None:
             return None
-        root = modal.first
         words = []
         nodes = root.locator(
             f"{self.catalog.modal_text_selector}, {self.catalog.modal_option_selector}"
@@ -1236,10 +1626,16 @@ class PlaywrightAnchorKernel:
             " ".join(buttons.nth(i).inner_text().split())
             for i in range(buttons.count())
         ]
-        return ModalSnapshot(words=words, options=[o for o in options if o])
+        return ModalSnapshot(
+            words=words,
+            options=[o for o in options if o],
+            origin=self.current_origin(),
+        )
 
     def choose_modal_option(self, option: str) -> None:
-        root = self.page.locator(self.catalog.modal_selector).first
+        root = self._visible_modal()
+        if root is None:
+            raise Escalation("OPTION_MISSING", "the dialog closed")
         buttons = root.locator(self.catalog.modal_option_selector)
         for i in range(buttons.count()):
             if " ".join(buttons.nth(i).inner_text().split()) == option:
@@ -1275,19 +1671,48 @@ class PlaywrightAnchorKernel:
             state=self.interrupts,
         )
 
-    def _step(self, action: Callable[[], Any], *, settle: bool = False) -> Any:
+    def error_banner_visible(self) -> bool:
+        anchors = [s.selector for s in self.catalog.anchors.values()]
+        return bool(
+            self.page.evaluate(
+                _ERROR_BANNER_JS,
+                [self.catalog.error_selector, self.catalog.modal_selector, anchors],
+            )
+        )
+
+    def _halt_if_refused(self, rejections_before: int) -> None:
+        if self.error_banner_visible():
+            self.rejections += 1
+            raise Escalation("ERROR_BANNER", "an error message is on screen")
+        if self.rejections > rejections_before:
+            raise Escalation("WRITE_REJECTED", "the server refused a write")
+
+    def _step(
+        self,
+        action: Callable[[], Any],
+        *,
+        settle: bool = False,
+        anchor_id: str | None = None,
+    ) -> Any:
         def run() -> Any:
+            # Act only on a screen that shows no error message.
+            self._halt_if_refused(self.rejections)
+            if anchor_id is not None and self.catalog.spec(anchor_id).commits:
+                self.commits_sent += 1
             result = action()
             if settle:
                 self.settle()
             return result
 
-        return step_with_interrupts(
+        before = self.rejections
+        result = step_with_interrupts(
             run,
             probe=self.probe_modal,
             choose=self.choose_modal_option,
             state=self.interrupts,
         )
+        self._halt_if_refused(before)
+        return result
 
     def _loc(self, anchor_id: str) -> Any:
         return self.page.locator(self.catalog.spec(anchor_id).selector)
@@ -1302,12 +1727,15 @@ class PlaywrightAnchorKernel:
         self._step(
             lambda: self._loc(anchor_id).first.click(timeout=self.timeout_ms),
             settle=True,
+            anchor_id=anchor_id,
         )
 
     def click_row(self, anchor_id: str, index: int) -> None:
         rows = self._loc(anchor_id).first.locator("tbody tr")
         self._step(
-            lambda: rows.nth(int(index)).click(timeout=self.timeout_ms), settle=True
+            lambda: rows.nth(int(index)).click(timeout=self.timeout_ms),
+            settle=True,
+            anchor_id=anchor_id,
         )
 
     def read_text(self, anchor_id: str) -> str:
@@ -1384,6 +1812,8 @@ class PlaywrightAnchorKernel:
     def goto(self, url: str) -> None:
         self.page.goto(url)
         self.page.wait_for_load_state()
+        if self.bound_origin is None:
+            self.bound_origin = _origin_of(self.page.url) or None
         self.settle()
 
     def screenshot(self) -> bytes:
@@ -1620,7 +2050,7 @@ class CrystallizationLoop:
         card = extract_pixel_prepare_card(
             before_png=None,
             after_png=snapshot.screenshot_png,
-            portal_origin=self.state.portal_origin,
+            portal_origin=snapshot.origin or self.state.portal_origin,
             field_label=self.field_label,
             ocr_fn=lambda _png: snapshot.words,
             known_phi_values=tuple(known_phi_values),
@@ -1636,7 +2066,10 @@ class CrystallizationLoop:
         )
         failures = self.regression_failures(
             extra=InterruptRecord(
-                snapshot.words, snapshot.options, resolution.chosen_option
+                snapshot.words,
+                snapshot.options,
+                resolution.chosen_option,
+                snapshot.origin,
             )
         )
         if failures:
@@ -1653,7 +2086,7 @@ class CrystallizationLoop:
             branch = self.state.table.match(
                 modal_ocr_words=rec.words,
                 observed_options=rec.options,
-                portal_origin=self.state.portal_origin,
+                portal_origin=rec.origin or self.state.portal_origin,
             )
             if branch is None or branch.chosen_option != rec.chosen:
                 failures += 1
@@ -1686,6 +2119,17 @@ class BatchReport:
 def read_worklist(path: str | Path) -> list[dict[str, str]]:
     with open(path, newline="", encoding="utf-8") as fh:
         return [dict(row) for row in csv.DictReader(fh)]
+
+
+def item_file_name(key: str) -> str:
+    """Result and receipt file name for an item key.
+
+    The readable slug alone is not unique ("A/B" and "A_B" both become
+    "A_B"), so a short digest of the exact key follows it.
+    """
+    slug = re.sub(r"[^\w.-]", "_", key)
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+    return f"{slug}_{digest}.json"
 
 
 def _atomic_write(path: Path, text: str) -> None:
@@ -1758,14 +2202,23 @@ class BatchQueueRunner:
                 ).hexdigest(),
             }
 
+        rejections_before = self.kernel.rejections
+
         def check(summary: Mapping[str, Any]) -> bool:
             # Same-screen check a careful operator would make: the program
-            # finished on a screen with no open dialog and returned a status.
-            return bool(summary.get("status")) and self.kernel.probe_modal() is None
+            # finished on a screen with no open dialog and no error message,
+            # returned a status, and nothing it did was refused on the way. A
+            # refused save stays refused whatever came after it.
+            return (
+                bool(summary.get("status"))
+                and self.kernel.rejections == rejections_before
+                and self.kernel.probe_modal() is None
+                and not self.kernel.error_banner_visible()
+            )
 
-        # The program only reads, so repeating it after an interrupted attempt
-        # cannot duplicate anything; uncertain-retry blocking is off for that
-        # reason alone.
+        # A program over a catalog with no committing control only reads, so
+        # repeating it after an interrupted attempt cannot duplicate anything.
+        # Once a control can write, an uncertain attempt blocks retries.
         return wrap(
             extract,
             check=check,
@@ -1773,7 +2226,7 @@ class BatchQueueRunner:
             identity_keys=("item_key",),
             signing_key=self.signing_key,
             ledger=self.output_dir / "wrap-ledger.json",
-            block_uncertain_retries=False,
+            block_uncertain_retries=self.kernel.catalog.has_commits,
             return_receipt=True,
             name="demo_synthesis.process_record",
         )
@@ -1821,6 +2274,7 @@ class BatchQueueRunner:
         self, record: RecordView, key: str, claim: Any, report: BatchReport
     ) -> ItemOutcome:
         attempts = 0
+        commits_before = self.kernel.commits_sent
         with self.lease.keep_alive(claim) as lost:
             while attempts < self.max_attempts:
                 attempts += 1
@@ -1836,6 +2290,16 @@ class BatchQueueRunner:
                     report.halts.append(
                         {"item_key": key, "code": esc.code, "attempt": attempts}
                     )
+                    if self.kernel.commits_sent > commits_before:
+                        # A write already went out for this row. Running the
+                        # row again could send it twice, so the lease stays
+                        # uncertain until a person reconciles it.
+                        self.lease.mark_uncertain(
+                            claim, note=f"halted_after_write:{esc.code}"
+                        )
+                        return ItemOutcome(
+                            key, "UNCERTAIN", esc.code, attempts=attempts
+                        )
                     if esc.code == "UNSEEN_MODAL" and self.crystallizer is not None:
                         try:
                             snap: ModalSnapshot = esc.snapshot
@@ -1854,17 +2318,20 @@ class BatchQueueRunner:
                     return ItemOutcome(key, "LEASE_LOST", attempts=attempts)
                 receipt = result.receipt.to_dict()
                 if not result.ok or "output" not in holder:
+                    if self.kernel.commits_sent > commits_before:
+                        self.lease.mark_uncertain(
+                            claim, note="check_failed_after_write"
+                        )
+                        return ItemOutcome(
+                            key, "UNCERTAIN", "CHECK_FAILED", receipt, attempts
+                        )
                     self.lease.release(claim, note="check_failed")
                     return ItemOutcome(
                         key, "CHECK_FAILED", receipt=receipt, attempts=attempts
                     )
-                safe = re.sub(r"[^\w.-]", "_", key)
-                _atomic_write(
-                    self.results_dir / f"{safe}.json", canonical_json(holder["output"])
-                )
-                _atomic_write(
-                    self.receipts_dir / f"{safe}.json", canonical_json(receipt)
-                )
+                name = item_file_name(key)
+                _atomic_write(self.results_dir / name, canonical_json(holder["output"]))
+                _atomic_write(self.receipts_dir / name, canonical_json(receipt))
                 if not self.lease.commit(claim, note="done"):
                     return ItemOutcome(
                         key, "LEASE_LOST", receipt=receipt, attempts=attempts
@@ -1884,8 +2351,7 @@ def assemble_output(output_dir: str | Path, keys: Sequence[str]) -> str:
     lines = []
     results = Path(output_dir) / "results"
     for key in keys:
-        safe = re.sub(r"[^\w.-]", "_", canonical_item_key(key))
-        path = results / f"{safe}.json"
+        path = results / item_file_name(canonical_item_key(key))
         if path.exists():
             lines.append(path.read_text(encoding="utf-8"))
     return "\n".join(lines) + ("\n" if lines else "")
@@ -2049,6 +2515,62 @@ class SynthesisResult:
     held_out_index: int
     egress_entries: int
     feedback: list[str] = field(default_factory=list)
+    #: Anchors the demonstrations used: the only ones the program may call.
+    allowed_anchors: tuple[str, ...] = ()
+    #: Demonstration values the program may not hardcode.
+    taint: TaintSet | None = None
+
+
+#: Plain instruction words narration and descriptions may keep. Any other word
+#: a person wrote, or the screen showed, leaves the machine only as a shifted
+#: surrogate or as ``<OPAQUE_n>``.
+_INSTRUCTION_VOCAB = frozenset(
+    "a about above after again against all also an and any are as at be because "
+    "been before being below between both but by can cannot could did do does "
+    "doing down during each either else ending even ever every except few for "
+    "from further had has have having here how however if into is it its itself "
+    "just least less many might minus more most must neither never nor not now "
+    "of off once only onto or otherwise our over own per plus rather same shall "
+    "should since so some such than that the their them then there these they "
+    "this those though through thus till too under unless until upon us very "
+    "via was we were what whatever when whenever where whether which while who "
+    "whose why will with within without would you your "
+    "add added adds apply applied applies ask asks begin check checked checking "
+    "checks choose chosen click clicked clicks collect collected compare "
+    "compared contain contains copied copies copy copying count counted find "
+    "finds found get gets give given go goes going keep keeps leave left look "
+    "looks make makes mark marked matches match matching move moved need needs "
+    "nothing open opened opens pick picked picks put read reads remember "
+    "returned returns run runs say says see seen set sets show showed shown "
+    "shows skip skipped skips take takes tell type typed types use used uses "
+    "fit fits want wants write writes "
+    "earliest latest earlier later first last next previous empty full new old "
+    "same different exact exactly each every one two three four five six seven "
+    "eight nine ten once twice person people patients chart charts row rows "
+    "worklist banner banners page pages entry entries field fields mm dd yy yyyy".split()
+)
+
+_SCHEMA_KEY_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*\Z")
+_SCHEMA_TYPES = frozenset({*INPUT_TYPES, *OUTPUT_ITEM_TYPES, "name", "text"})
+
+
+def _schema_tokens(schema: Any) -> set[str]:
+    """Words of an input or output schema; refuses anything but identifiers."""
+    out: set[str] = set()
+    if isinstance(schema, Mapping):
+        for key, value in schema.items():
+            if not _SCHEMA_KEY_RE.match(str(key)):
+                raise ValueError("schema keys must be plain identifiers")
+            out.add(str(key).lower())
+            out |= _schema_tokens(value)
+    elif isinstance(schema, (list, tuple)):
+        for value in schema:
+            out |= _schema_tokens(value)
+    elif schema in _SCHEMA_TYPES:
+        out.add(str(schema))
+    else:
+        raise ValueError("unknown schema type")
+    return out
 
 
 class TraceSynthesizer:
@@ -2057,9 +2579,12 @@ class TraceSynthesizer:
     Only zero-PHI material goes out: shifted traces, narration, schemas, the
     anchor catalog description and the kernel API text. The payload is
     inspected by ``LocalEgressGuard`` and the exact bytes approved are the
-    bytes sent. The allowlist is the guard's default vocabulary plus the
-    fixed instructions, narration, catalog and schema text, plus the tokens
-    the shifter itself produced. Real values are never added to it.
+    bytes sent. The allowlist is the guard's default vocabulary, a fixed list
+    of instruction words, the fixed kernel API text, developer configuration
+    (schema keys, anchor ids, declared column headers, ``allowed_literals``)
+    and the surrogates the shifter itself produced. Narration, descriptions
+    and screen text are shifted and vetted against that list; they never add
+    words to it. Numeric leaves are inspected too.
     """
 
     def __init__(
@@ -2080,6 +2605,9 @@ class TraceSynthesizer:
         self.catalog = catalog
         self.input_schema = dict(input_schema)
         self.output_schema = dict(output_schema)
+        self._schema_vocab = _schema_tokens(self.input_schema) | _schema_tokens(
+            self.output_schema
+        )
         self.narration = narration
         self.max_attempts = max_attempts
         self.llm_calls = 0
@@ -2089,15 +2617,16 @@ class TraceSynthesizer:
         self,
         today_ref: str,
         shifted: list[dict[str, Any]],
-        catalog: AnchorCatalog,
+        narration: str,
+        catalog_desc: list[dict[str, Any]],
         feedback: list[str],
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "instructions": KERNEL_API_DOC,
-            "narration": self.narration,
+            "narration": narration,
             "input_schema": self.input_schema,
             "output_schema": self.output_schema,
-            "anchor_catalog": catalog.describe(),
+            "anchor_catalog": catalog_desc,
             "today_ref": today_ref,
             "demonstrations": shifted,
         }
@@ -2105,7 +2634,10 @@ class TraceSynthesizer:
             payload["checker_feedback"] = feedback
         return payload
 
-    def _policy(self, static_parts: Any) -> Any:
+    def _vocabulary(
+        self, static_parts: Any, catalog: AnchorCatalog, allowed: Iterable[str]
+    ) -> frozenset[str]:
+        """Fixed words and developer configuration; never data or narration."""
         from openadapt_kernel.egress_guard import EgressPolicy
 
         declared: set[str] = set()
@@ -2122,10 +2654,25 @@ class TraceSynthesizer:
                     collect(v)
 
         collect(static_parts)
+        collect(list(allowed))
+        for spec in catalog.anchors.values():
+            collect(spec.anchor_id)
+            collect(list(spec.columns))
+        return frozenset(
+            EgressPolicy().effective_tokens()
+            | _INSTRUCTION_VOCAB
+            | self._schema_vocab
+            | declared
+        )
+
+    def _policy(self, vocabulary: frozenset[str]) -> Any:
+        from openadapt_kernel.egress_guard import EgressPolicy
+
         return EgressPolicy(
             extra_allowed_tokens=frozenset(
-                declared | {t.lower() for t in self.shifter.output_vocabulary()}
-            )
+                vocabulary | {t.lower() for t in self.shifter.output_vocabulary()}
+            ),
+            inspect_numeric_leaves=True,
         )
 
     def synthesize(
@@ -2147,37 +2694,16 @@ class TraceSynthesizer:
 
         if len(traces) < 3:
             raise ValueError("need at least three demonstrations")
+        allowed_literals = tuple(allowed_literals)
         held = held_out_index % len(traces)
         train = [t for i, t in enumerate(traces) if i != held]
         used: set[str] = set()
         for t in traces:
             used |= t.anchors_used()
         catalog = self.catalog.restricted_to(used)
-        shifted = [
-            shift_trace(
-                t,
-                self.shifter,
-                input_schema=self.input_schema,
-                output_schema=self.output_schema,
-                catalog=catalog,
-            )
-            for t in train
-        ]
-        allowed = {a.strip().casefold() for a in allowed_literals}
-        tainted = {
-            t
-            for t in set(tainted_extra)
-            | _trace_literals(traces)
-            | _trace_literals_json(shifted)
-            if t.strip().casefold() not in allowed
-        }
-        today_ref = str(self.shifter.shifted_today)
         static_parts = (
             {
                 "i": KERNEL_API_DOC,
-                "n": self.narration,
-                "s": [self.input_schema, self.output_schema],
-                "c": catalog.describe(),
                 "keys": [
                     "instructions",
                     "narration",
@@ -2196,17 +2722,51 @@ class TraceSynthesizer:
                     "result",
                     "args",
                     "index",
+                    "kind",
+                    "description",
+                    "columns",
                     "OPAQUE",
                 ],
                 "fb": list(_FEEDBACK_VOCAB),
             },
         )
-        guard = LocalEgressGuard(self.egress_ledger, policy=self._policy(static_parts))
+        vocabulary = self._vocabulary(static_parts, catalog, allowed_literals)
+        self.shifter.vocabulary = vocabulary
+        shifted = [
+            shift_trace(
+                t,
+                self.shifter,
+                input_schema=self.input_schema,
+                output_schema=self.output_schema,
+                catalog=catalog,
+            )
+            for t in train
+        ]
+        allowed = {a.strip().casefold() for a in allowed_literals}
+        taint = TaintSet.from_literals(
+            t
+            for t in set(tainted_extra)
+            | _trace_literals(traces)
+            | _trace_literals_json(shifted)
+            if t.strip().casefold() not in allowed
+        )
+        today_ref = str(self.shifter.shifted_today)
+        narration = self.shifter.vet_text(self.narration)
+        catalog_desc = [
+            {**item, "description": self.shifter.vet_text(item["description"])}
+            if "description" in item
+            else item
+            for item in catalog.describe()
+        ]
+        guard = LocalEgressGuard(self.egress_ledger, policy=self._policy(vocabulary))
+        allowed_anchors = tuple(sorted(catalog.anchors))
         feedback: list[str] = []
         firewall = FirewallResult(False, ("not_run",))
         code = ""
         for attempt in range(1, self.max_attempts + 1):
-            payload = self._payload(today_ref, shifted, catalog, feedback)
+            payload = self._payload(
+                today_ref, shifted, narration, catalog_desc, feedback
+            )
             wire = canonical_json(payload)
             verdict = guard.check_and_record(payload, destination="synthesizer")
             if not verdict.allowed:
@@ -2218,7 +2778,7 @@ class TraceSynthesizer:
                 code,
                 catalog=catalog,
                 input_fields=self.input_schema,
-                tainted_literals=tainted,
+                tainted_literals=taint,
             )
             if not firewall.ok:
                 feedback = [f"firewall:{v.split(':')[0]}" for v in firewall.violations]
@@ -2234,6 +2794,8 @@ class TraceSynthesizer:
                     held_out_index=held,
                     egress_entries=len(guard.read_ledger()),
                     feedback=feedback,
+                    allowed_anchors=allowed_anchors,
+                    taint=taint,
                 )
             feedback = mismatches
         return SynthesisResult(
@@ -2245,6 +2807,8 @@ class TraceSynthesizer:
             held_out_index=held,
             egress_entries=len(guard.read_ledger()),
             feedback=feedback,
+            allowed_anchors=allowed_anchors,
+            taint=taint,
         )
 
     def _replay_all(
@@ -2278,7 +2842,8 @@ _FEEDBACK_VOCAB = (
     "tainted demo literal hardcoded date bytes needs constant range bound too large format call "
     "indirect nested function fields dict takes keywords double star kwargs field "
     "PROGRAM REJECTED UNSEEN MODAL INTERRUPT LOOP WRONG RECORD STALE PAGE CLIPBOARD WEAK "
-    "IDENTITY BAD DATE OUTPUT GUARD EXCEEDED UNKNOWN ANCHOR OPTION"
+    "IDENTITY BAD DATE OUTPUT GUARD EXCEEDED UNKNOWN ANCHOR OPTION "
+    "builtin rebinding WORK BUDGET ERROR BANNER WRITE REJECTED"
 ).split()
 
 
@@ -2320,6 +2885,72 @@ def _trace_literals_json(value: Any) -> set[str]:
 # ---------------------------------------------------------------------------
 
 
+PROGRAM_META_SCHEMA = "demo_synthesis_program_meta_v1"
+
+
+def _meta_path(program_path: Path) -> Path:
+    return program_path.with_name(program_path.name + ".meta.json")
+
+
+def save_program(result: SynthesisResult, program_path: str | Path) -> Path:
+    """Write a synthesized program and the restrictions it was checked under.
+
+    The metadata names the demonstrated anchors and holds the taint set as
+    salted digests, bound to the program by its SHA-256. Returns its path.
+    """
+    if result.taint is None or not result.allowed_anchors:
+        raise ValueError("result carries no synthesis restrictions")
+    path = Path(program_path)
+    _atomic_write(path, result.code)
+    meta = {
+        "schema": PROGRAM_META_SCHEMA,
+        "program_sha256": hashlib.sha256(result.code.encode("utf-8")).hexdigest(),
+        "allowed_anchors": list(result.allowed_anchors),
+        "taint": result.taint.to_json(),
+    }
+    meta_path = _meta_path(path)
+    _atomic_write(meta_path, canonical_json(meta))
+    return meta_path
+
+
+def load_synthesized_program(
+    program_path: str | Path,
+    *,
+    catalog: AnchorCatalog,
+    input_fields: Iterable[str],
+    meta_path: str | Path | None = None,
+) -> Callable[[RecordView, Any], dict[str, Any]]:
+    """Compile a saved program under the same checks synthesis used.
+
+    Only the demonstrated anchors are allowed and the demonstration taint set
+    applies. Missing or mismatched metadata refuses the program.
+    """
+    path = Path(program_path)
+    code = path.read_text(encoding="utf-8")
+    mpath = Path(meta_path) if meta_path else _meta_path(path)
+    try:
+        meta = json.loads(mpath.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise Escalation("PROGRAM_META_MISSING", "no synthesis metadata") from None
+    if (
+        not isinstance(meta, Mapping)
+        or meta.get("schema") != PROGRAM_META_SCHEMA
+        or meta.get("program_sha256")
+        != hashlib.sha256(code.encode("utf-8")).hexdigest()
+    ):
+        raise Escalation("PROGRAM_META_MISMATCH", "metadata is for another program")
+    allowed = [str(a) for a in meta["allowed_anchors"]]
+    unknown = [a for a in allowed if a not in catalog]
+    if unknown or not allowed:
+        raise Escalation("PROGRAM_META_MISMATCH", "anchors not in the catalog")
+    return compile_record_program(
+        code,
+        catalog=catalog.restricted_to(allowed),
+        input_fields=input_fields,
+        tainted_literals=TaintSet.from_json(meta["taint"]),
+    )
+
+
 def _load_signing_key(path: str) -> Any:
     from cryptography.hazmat.primitives import serialization
 
@@ -2336,10 +2967,13 @@ def run_batch_from_config(config: Mapping[str, Any]) -> BatchReport:
         Path(config["branch_table"]).read_text()
     )
     input_schema = config["input_schema"]
-    program = compile_record_program(
-        Path(config["program"]).read_text(),
+    # The program is checked against the anchors and taint set it was
+    # synthesized under; the kernel still gets the full catalog for recovery.
+    program = load_synthesized_program(
+        config["program"],
         catalog=catalog,
         input_fields=input_schema,
+        meta_path=config.get("program_meta"),
     )
     state = InterruptState(table=table, portal_origin=catalog.portal_origin)
     lease = SharedWorkLease(
