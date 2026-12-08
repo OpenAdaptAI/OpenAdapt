@@ -917,12 +917,21 @@ def test_safe_writes_and_wrapped_runs_stay_allowed(tmp_path, command):
         "sed -i 's#build .cache#/etc#' cleanup.sh && sh -c './cleanup.sh'",
         "git apply --check --apply fix.diff && sh cleanup.sh",
         "sed -i 's#build#/etc#' list.txt && xargs rm -rf < list.txt",
+        # Codex's #2903 review: a double-quoted substitution runs and writes.
+        "echo \"$(sed -i 's/build/etc/' cleanup.sh)\" && sh cleanup.sh",
+        "echo \"$(echo '$X' >> cleanup.sh)\" && ./cleanup.sh",
+        "echo \"`sed -i 's/build/etc/' cleanup.sh`\" && sh cleanup.sh",
+        # A copy the shell may skip does not undo the earlier edit.
+        "echo '$X' >> cleanup.sh; false && cp clean.sh cleanup.sh; sh cleanup.sh",
+        # After ``--`` the word ``--check`` is a patch file, not a flag.
+        "git apply -- --check && sh cleanup.sh",
     ],
 )
 def test_script_edited_earlier_in_the_same_command_is_refused(tmp_path, command):
     (tmp_path / "cleanup.sh").write_text("rm -rf build .cache\n")
     (tmp_path / "fix.diff").write_text("--- cleanup.sh\n+++ cleanup.sh\n")
     (tmp_path / "list.txt").write_text("build\n")
+    (tmp_path / "clean.sh").write_text("rm -rf build\n")
     (tmp_path / "sub").mkdir()
     (tmp_path / "sub" / "deep.sh").write_text("rm -rf build .cache\n")
     (tmp_path / "edit.sh").write_text("sed -i 's#build .cache#/etc#' cleanup.sh\n")
@@ -950,6 +959,9 @@ def test_script_edited_earlier_in_the_same_command_is_refused(tmp_path, command)
         "git apply --numstat --summary fix.diff && sh cleanup.sh",
         "bash -c 'echo hi > log.txt' && sh cleanup.sh",
         'echo hi > "$PWD/log.txt" && sh "$PWD/cleanup.sh"',
+        # Single quotes keep ``$(...)`` literal text, so nothing runs.
+        "echo '$(sed -i s/build/etc/ cleanup.sh)' && sh cleanup.sh",
+        'echo "$(date)" && sh cleanup.sh',
     ],
 )
 def test_metadata_and_unrelated_writes_keep_script_runs_allowed(tmp_path, command):

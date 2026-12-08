@@ -535,7 +535,9 @@ def _opaque_git(words: list[str], args: list[str]) -> bool:
         return False
     if "am" in args[:2] or "--apply" in words:
         return True
-    return not _GIT_APPLY_REPORT & set(words)
+    # After ``--`` every word is a file, even one named ``--check``.
+    options = words[: words.index("--")] if "--" in words else words
+    return not _GIT_APPLY_REPORT & set(options)
 
 
 def _write_targets(
@@ -893,6 +895,38 @@ def _first_substitution(text: str, start: int = 0) -> tuple[str, int] | None:
     return None
 
 
+def _quoted_substitutions(text: str) -> list[str]:
+    """Return the commands ``$(...)`` and backticks run inside double quotes.
+
+    Unquoted ones are split into stages of their own; single quotes keep
+    them literal.
+    """
+    found: list[str] = []
+    quote = ""
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\" and quote != "'":
+            i += 2
+            continue
+        if quote == "'":
+            quote = "" if ch == "'" else quote
+        elif ch == "'" and not quote:
+            quote = "'"
+        elif ch == '"':
+            quote = "" if quote else '"'
+        elif quote and (
+            ch == "`" or (text.startswith("$(", i) and not text.startswith("$((", i))
+        ):
+            sub = _first_substitution(text, i)
+            if sub is not None:
+                found.append(sub[0])
+                i = sub[1]
+                continue
+        i += 1
+    return found
+
+
 def _dynamic_command(stage: str) -> tuple[str, bool] | None:
     """Return (inner command, whole) when a substitution's output runs as a command.
 
@@ -1144,11 +1178,10 @@ def _classify_impl(
         for target in changed:
             key = _normalize(target, workspace_root)
             # A copy, ``cat a > b`` or ``dd if=a of=b`` is followed by alias.
+            # An earlier rewrite stays recorded: the copy may be skipped.
             if aliases.get(key) and stage_sets_alias(
                 cmd, words, copy_args, redirects, key
             ):
-                rewritten.discard(key)
-                rewritten.discard(os.path.realpath(key))
                 continue
             aliases.pop(key, None)
             rewritten.update((key, os.path.realpath(key)))
@@ -1193,6 +1226,9 @@ def _classify_impl(
                     inspect(body, "", seen | set(paths))
             stages = _split_quoted(piped, ["&", "(", ")", "`", "{", "}"])
             for stage in stages:
+                # ``"$(...)"`` runs first, and its writes persist.
+                for sub in _quoted_substitutions(stage):
+                    inspect(sub, "", seen)
                 kind, why, targets, checkable = _classify_stage(
                     stage,
                     task_instruction,
