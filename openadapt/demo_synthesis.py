@@ -1603,15 +1603,17 @@ class PlaywrightAnchorKernel:
         if root is None:
             return None
         words = []
-        nodes = root.locator(
-            f"{self.catalog.modal_text_selector}, {self.catalog.modal_option_selector}"
-        )
+        option_selector = self.catalog.modal_option_selector
+        nodes = root.locator(f"{self.catalog.modal_text_selector}, {option_selector}")
         for i in range(nodes.count()):
             node = nodes.nth(i)
             text = " ".join(node.inner_text().split())
             box = node.bounding_box()
             if not text or box is None:
                 continue
+            # A button's box includes its padding, so two buttons 10 px apart
+            # would read as one label; mark each as its own control.
+            is_option = bool(node.evaluate("(el, s) => el.matches(s)", option_selector))
             words.append(
                 OcrWord(
                     text=text,
@@ -1619,6 +1621,7 @@ class PlaywrightAnchorKernel:
                     y=int(box["y"]),
                     width=max(1, int(box["width"])),
                     height=max(1, int(box["height"])),
+                    interactive=is_option,
                 )
             )
         buttons = root.locator(self.catalog.modal_option_selector)

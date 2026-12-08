@@ -60,7 +60,12 @@ _PROMPT_CUE_WORDS = frozenset(
 
 @dataclass(frozen=True)
 class OcrWord:
-    """One OCR word or phrase with bounding box in crop pixel coordinates."""
+    """One OCR word or phrase with bounding box in crop pixel coordinates.
+
+    ``interactive`` marks the box of one clickable control, such as a dialog
+    button read from an accessibility tree. Such a box is kept as its own
+    option however close its neighbor is.
+    """
 
     text: str
     x: int = 0
@@ -68,6 +73,7 @@ class OcrWord:
     width: int = 0
     height: int = 0
     confidence: float = 1.0
+    interactive: bool = False
 
 
 def _utc_now_iso() -> str:
@@ -269,6 +275,7 @@ def _normalize_ocr_word(item: Any) -> OcrWord | None:
             width=int(item.width),
             height=int(item.height),
             confidence=float(item.confidence),
+            interactive=bool(item.interactive),
         )
     if isinstance(item, Mapping):
         text = " ".join(str(item.get("text") or "").split())
@@ -281,6 +288,7 @@ def _normalize_ocr_word(item: Any) -> OcrWord | None:
             width=int(item.get("width", 0)),
             height=int(item.get("height", 0)),
             confidence=float(item.get("confidence", 1.0)),
+            interactive=bool(item.get("interactive", False)),
         )
     if hasattr(item, "text") and hasattr(item, "region"):
         text = " ".join(str(item.text).split())
@@ -295,12 +303,19 @@ def _normalize_ocr_word(item: Any) -> OcrWord | None:
             width=int(rw),
             height=int(rh),
             confidence=conf,
+            interactive=bool(getattr(item, "interactive", False)),
         )
     raise TypeError(f"Unsupported OCR item type: {type(item).__name__}")
 
 
 def _group_ocr_rows(words: Sequence[OcrWord]) -> list[list[str]]:
-    """Group OCR words into visual rows, preserving wide horizontal gaps as distinct segments."""
+    """Group OCR words into visual rows, preserving wide horizontal gaps as distinct segments.
+
+    A word marked ``interactive`` is one control's box and never joins a
+    neighbor. A control box includes its padding, so two buttons 10 px apart
+    can sit closer than the gap between two words of one label; the gap rule
+    alone would merge them into one option.
+    """
     if not words:
         return []
 
@@ -342,7 +357,8 @@ def _group_ocr_rows(words: Sequence[OcrWord]) -> list[list[str]]:
             prev = segments[-1][-1]
             prev_right = prev.x + prev.width
             gap = word.x - prev_right
-            if prev.width > 0 and gap > gap_threshold:
+            separate = word.interactive or prev.interactive
+            if separate or (prev.width > 0 and gap > gap_threshold):
                 segments.append([word])
             else:
                 segments[-1].append(word)
