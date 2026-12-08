@@ -1858,6 +1858,18 @@ def _identity_tokens(value: Any) -> tuple[str, ...]:
     return tuple(re.findall(r"[^\W_]+", str(value).casefold()))
 
 
+def _identity_words(value: Any) -> tuple[str, ...]:
+    """Words of ``value`` under the case rule of :func:`_identity_matches`.
+
+    A plain word is case-folded; a word with a digit in it, an identifier,
+    keeps its case, so "aB12" and "Ab12" stay two values.
+    """
+    return tuple(
+        w if any(c.isdigit() for c in w) else w.casefold()
+        for w in re.findall(r"[^\W_]+", str(value))
+    )
+
+
 def _phrase_pattern(value: str) -> str | None:
     parts = _identity_tokens(value)
     if not parts:
@@ -1891,11 +1903,12 @@ def _distinct_identity(identity: Mapping[str, Any]) -> list[str]:
 
     The same value under two keys is one field, not two, and so is a value
     whose words run inside another's: "Long" adds nothing to "Jane Long".
-    Words are split exactly as :func:`_phrase_shown` splits them.
+    Words are compared under the same case rule as :func:`_identity_matches`
+    (:func:`_identity_words`): "aB12" and "Ab12" are two values, not one.
     """
     seen: dict[tuple[str, ...], str] = {}
     for value in identity.values():
-        tokens = _identity_tokens(value)
+        tokens = _identity_words(value)
         if tokens and tokens not in seen:
             seen[tokens] = str(value)
     return [
@@ -2033,8 +2046,12 @@ def collect_paginated(
     On every page: the identity header must show all of ``identity`` (at
     least two fields, for example last name plus first name or MRN), or the
     run escalates ``WRONG_RECORD``. The page content digest must differ from
-    every page already read (``STALE_PAGE``). Items whose status is in
-    ``skip_statuses`` are skipped. The body is copied through the clipboard
+    every page already read (``STALE_PAGE``). Once the fields and the
+    visible body are read, the header and digest are checked again, and the
+    header once more after the copy, so a page that changed meanwhile halts
+    ``WRONG_RECORD`` or ``STALE_PAGE`` instead of filing its content under
+    the record checked before. Items whose status is in ``skip_statuses``
+    are skipped. The body is copied through the clipboard
     with a sentinel written first; a copy that leaves the sentinel or differs
     from the visible body in anything but spacing is retried, then escalates
     ``STALE_CLIPBOARD``. ``copy_retries=0`` (a copy control that commits)
@@ -2082,8 +2099,17 @@ def collect_paginated(
         status = fields.pop(status_field, "")
         # At least one unit per item, even with no statuses to compare.
         _charge_work(max(1, len(skip)))
-        if _compact(status) not in skip:
-            body = pager.visible_body()
+        wanted = _compact(status) not in skip
+        body = pager.visible_body() if wanted else ""
+        # The fields and the body must come from the page whose header and
+        # digest were checked: a record or page that changed while they were
+        # read is refused, even on the last page. Checked before the copy,
+        # whose hover may show controls that change the page digest.
+        if not _identity_matches(pager.identity_text(), expected):
+            raise Escalation("WRONG_RECORD", "identity header changed during the read")
+        if pager.page_digest() != digest:
+            raise Escalation("STALE_PAGE", "page changed during the read")
+        if wanted:
             text = None
             for _attempt in range(copy_retries + 1):
                 copied = pager.copy_body(CLIPBOARD_SENTINEL)
@@ -2095,6 +2121,12 @@ def collect_paginated(
                 pager.wait(settle_s)
             if text is None:
                 raise Escalation("STALE_CLIPBOARD", "copy did not match the page")
+            # The copy matches the checked body; the record must still be
+            # the one checked once it is taken.
+            if not _identity_matches(pager.identity_text(), expected):
+                raise Escalation(
+                    "WRONG_RECORD", "identity header changed during the copy"
+                )
             items.append({**fields, "text": text})
         state = pager.next_state()
         if state is False:
@@ -2147,9 +2179,15 @@ class ListDetailPager(Protocol):
         """True once a detail page is on screen."""
         ...
 
-    def detail_digest(self) -> str: ...
+    def detail_digest(self) -> str:
+        """Digest of the detail on screen: ``detail_digest_of(read_detail())``."""
+        ...
 
     def read_detail(self) -> dict[str, str]: ...
+
+    def detail_digest_of(self, fields: Mapping[str, str]) -> str:
+        """The digest :meth:`detail_digest` gives for a detail showing ``fields``."""
+        ...
 
     def back(self) -> None:
         """Return from a detail page to the list page it was opened from."""
@@ -2193,7 +2231,8 @@ def collect_list_and_detail(
     item: record the detail on screen, if any, open the item, wait for a
     detail page whose digest differs from both that one and the previous
     item's (``STALE_DETAIL``), check the detail page's identity header the
-    same way, read its fields, check the header and digest again so the
+    same way, read its fields, check the header and digest again and check
+    that the digest of the fields read is the one that passed, so the
     fields belong to the checked detail, go back, and wait until the list page digest
     equals the one recorded before the item was opened (``LOST_PLACE``).
     An item is skipped when any of
@@ -2307,6 +2346,13 @@ def collect_list_and_detail(
                 )
             if pager.detail_digest() != prev_detail:
                 raise Escalation("STALE_DETAIL", "detail changed during the read")
+            # The fields themselves must be the detail that passed: a read
+            # that saw another item while both looks saw this one (A, B, A)
+            # is refused.
+            if pager.detail_digest_of(fields) != prev_detail:
+                raise Escalation(
+                    "STALE_DETAIL", "fields read are not the detail that loaded"
+                )
             if not skipped(fields):
                 items.append(fields)
             pager.back()
@@ -3209,9 +3255,12 @@ class _PlaywrightListDetailPager(_PlaywrightPager):
     def detail_ready(self) -> bool:
         return self._shown(self.a["detail_ready_anchor"])
 
-    def detail_digest(self) -> str:
-        text = "\n".join(self._text(a) for a in self.a["fields"].values())
+    def detail_digest_of(self, fields: Mapping[str, str]) -> str:
+        text = "\n".join(fields.get(name, "") for name in self.a["fields"])
         return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    def detail_digest(self) -> str:
+        return self.detail_digest_of(self.read_detail())
 
     def read_detail(self) -> dict[str, str]:
         return self.read_fields()

@@ -138,7 +138,10 @@ class PixelScreen(Protocol):
 #: whose document cannot be reached (a cross-origin one) gives false, as do
 #: shadow roots or frames nested deeper than it walks, and a point inside a
 #: frame that is scaled, rotated or zoomed, whose own coordinates cannot be
-#: told from the page's. Reads origins and styles only, never any text.
+#: told from the page's, or on a frame's border or padding. Reads origins
+#: and styles only, never any text. A closed shadow root shows only its
+#: host here: :meth:`PlaywrightPixelScreen._require_input_origin` also
+#: checks every frame of another origin through Playwright.
 INPUT_ORIGIN_JS = """
 (point) => {
   let doc = document;
@@ -182,14 +185,27 @@ INPUT_ORIGIN_JS = """
           || Math.abs(r.height - el.offsetHeight) > 1) {
         return false;
       }
-      x -= r.left + el.clientLeft;
-      y -= r.top + el.clientTop;
+      // The frame's document starts inside its border and its padding.
+      const st = el.ownerDocument.defaultView.getComputedStyle(el);
+      const pad = ['paddingLeft', 'paddingTop', 'paddingRight', 'paddingBottom']
+        .map(p => parseFloat(st[p]));
+      if (!pad.every(Number.isFinite)) return false;
+      x -= r.left + el.clientLeft + pad[0];
+      y -= r.top + el.clientTop + pad[1];
+      // On the border or the padding: no document of the frame is there.
+      if (x < 0 || y < 0 || x >= el.clientWidth - pad[0] - pad[2]
+          || y >= el.clientHeight - pad[1] - pad[3]) {
+        return false;
+      }
     }
     doc = inner;
   }
   return false;
 }
 """
+
+#: True when keyboard focus is in the frame it runs in (or a frame in it).
+FRAME_FOCUS_JS = "() => document.hasFocus()"
 
 
 class PlaywrightPixelScreen:
@@ -200,9 +216,10 @@ class PlaywrightPixelScreen:
     as a new document: a frame that changes during OCR changes the screen
     the capture showed. Before
     a click, a key press and each typed key, it reads the origin of the frame that would
-    receive the input (:data:`INPUT_ORIGIN_JS`, origins only): a frame from
-    another origin under the point or holding focus halts ``CROSS_ORIGIN``
-    before any input is sent.
+    receive the input (:data:`INPUT_ORIGIN_JS`, origins only), and checks
+    every frame Playwright lists from another origin, so one inside a closed
+    shadow root is seen too: a frame from another origin under the point or
+    holding focus halts ``CROSS_ORIGIN`` before any input is sent.
     """
 
     def __init__(self, page: Any, base: str = "") -> None:
@@ -219,11 +236,48 @@ class PlaywrightPixelScreen:
         # of 2 a device-pixel capture would put every OCR box twice as far.
         return self.page.screenshot(scale="css")
 
+    def _frame_origin(self, frame: Any) -> str:
+        # about:blank and about:srcdoc documents take their parent's origin.
+        parent = frame.parent_frame
+        if str(frame.url).startswith("about:") and parent is not None:
+            return self._frame_origin(parent)
+        return _origin_of(frame.url)
+
     def _require_input_origin(self, point: tuple[int, int] | None) -> None:
-        """Halt unless the frame that would receive input is the page's own."""
+        """Halt unless the frame that would receive input is the page's own.
+
+        The DOM walk (:data:`INPUT_ORIGIN_JS`) cannot see into a closed
+        shadow root, so every attached frame of another origin is checked
+        too: with a point, one whose box holds the point (or whose box cannot
+        be read) halts; with none, one that holds keyboard focus (or cannot
+        say) halts. A frame Playwright fails to check halts too.
+        """
         point_arg = list(point) if point else None
         if self.page.evaluate(INPUT_ORIGIN_JS, point_arg) is not True:
             raise Escalation("CROSS_ORIGIN", "input would reach another origin")
+        own = _origin_of(self.page.url)
+        for frame in list(self.page.frames):
+            if frame.parent_frame is None or frame.is_detached():
+                continue
+            if self._frame_origin(frame) == own:
+                continue
+            try:
+                if point is None:
+                    hit = frame.evaluate(FRAME_FOCUS_JS) is not False
+                else:
+                    box = frame.frame_element().bounding_box()
+                    x, y = point
+                    hit = box is None or (
+                        box["x"] - 1 <= x <= box["x"] + box["width"] + 1
+                        and box["y"] - 1 <= y <= box["y"] + box["height"] + 1
+                    )
+            except Exception as exc:
+                # A frame that cannot be checked could take the input.
+                raise Escalation(
+                    "CROSS_ORIGIN", "a frame of another origin could not be checked"
+                ) from exc
+            if hit:
+                raise Escalation("CROSS_ORIGIN", "input would reach another origin")
 
     def click(self, x: int, y: int, expected_generation: int | None = None) -> None:
         """Click ``[x, y]`` if the screen still shows the expected document.
@@ -243,18 +297,32 @@ class PlaywrightPixelScreen:
             raise Escalation("NAVIGATED", "the page changed before the click")
         self.page.mouse.click(x, y)
 
-    def type_text(self, text: str) -> None:
-        # One key at a time, so a page that navigates mid-typing gets no
-        # further keys, and a focus moved into a foreign frame gets none.
-        start = self._generation
+    def type_text(self, text: str, expected_generation: int | None = None) -> None:
+        """Type ``text`` one key at a time into the expected document.
+
+        A page that navigates mid-typing gets no further keys, and a focus
+        moved into a foreign frame gets none. As for :meth:`click`, the
+        generation is checked again after the origin check yields, right
+        before each key is sent.
+        """
+        start = self._generation if expected_generation is None else expected_generation
         for char in text:
             if self._generation != start:
                 raise Escalation("NAVIGATED", "the page changed while typing")
             self._require_input_origin(None)
+            if self._generation != start:
+                raise Escalation("NAVIGATED", "the page changed while typing")
             self.page.keyboard.type(char)
 
-    def press(self, key: str) -> None:
+    def press(self, key: str, expected_generation: int | None = None) -> None:
+        """Press ``key`` if the screen still shows the expected document."""
+        if expected_generation is None:
+            expected_generation = self._generation
+        if self._generation != expected_generation:
+            raise Escalation("NAVIGATED", "the page changed before the key press")
         self._require_input_origin(None)
+        if self._generation != expected_generation:
+            raise Escalation("NAVIGATED", "the page changed before the key press")
         self.page.keyboard.press(key)
 
     def clipboard_write(self, text: str) -> None:
@@ -274,6 +342,15 @@ class PlaywrightPixelScreen:
 
     def generation(self) -> int:
         return self._generation
+
+
+def _takes_generation(screen: Any, name: str) -> bool:
+    """True when ``screen.<name>`` accepts ``expected_generation``."""
+    try:
+        params = inspect.signature(getattr(screen, name, None)).parameters
+    except (TypeError, ValueError):
+        return False
+    return "expected_generation" in params
 
 
 def _compact(text: str) -> str:
@@ -614,11 +691,10 @@ class PixelAnchorKernel:
         self.bound_origin = origin or None
         if not callable(getattr(screen, "generation", None)):
             raise ValueError("a pixel screen must report generation()")
-        try:
-            click_params = inspect.signature(getattr(screen, "click", None)).parameters
-        except (TypeError, ValueError):
-            click_params = {}
-        self._click_takes_generation = "expected_generation" in click_params
+        self._click_takes_generation = _takes_generation(screen, "click")
+        self._keys_take_generation = _takes_generation(
+            screen, "type_text"
+        ) and _takes_generation(screen, "press")
         #: The dialog :meth:`probe_modal` read last; an answer is clicked only
         #: on that same dialog. ``_probed_key`` is its raw prompt and control
         #: labels (:func:`_dialog_key`), kept in memory only, never exported.
@@ -700,9 +776,23 @@ class PixelAnchorKernel:
             ]
         return found
 
-    def _anchor_text(self, anchor_id: str) -> str:
-        words = self._find(anchor_id)
+    def _anchor_text(self, anchor_id: str, png: bytes | None = None) -> str:
+        words = self._find(anchor_id, png)
         return " ".join(" ".join(w.text for w in row) for row in _rows(words))
+
+    def _send_press(self, key: str, doc: tuple[str, int]) -> None:
+        """Press ``key`` on document ``doc``; see :meth:`_send_click`."""
+        if self._keys_take_generation:
+            self.screen.press(key, expected_generation=doc[1])  # type: ignore[call-arg]
+        else:
+            self.screen.press(key)
+
+    def _send_text(self, text: str, doc: tuple[str, int]) -> None:
+        """Type ``text`` into document ``doc``; see :meth:`_send_click`."""
+        if self._keys_take_generation:
+            self.screen.type_text(text, expected_generation=doc[1])  # type: ignore[call-arg]
+        else:
+            self.screen.type_text(text)
 
     def _send_click(self, point: tuple[int, int], doc: tuple[str, int]) -> None:
         """Click ``point`` on document ``doc``, already checked by the caller.
@@ -942,9 +1032,9 @@ class PixelAnchorKernel:
             self._click_anchor(anchor_id)
             self.settle()
             self.require_same_document(doc, "the focus click opened another page")
-            self.screen.press("ControlOrMeta+A")
+            self._send_press("ControlOrMeta+A", doc)
             self.require_same_document(doc, "the page changed before typing")
-            self.screen.type_text(str(text))
+            self._send_text(str(text), doc)
             self.require_same_document(doc, "the page changed while typing")
 
         self._step(run, settle=True)
@@ -1145,7 +1235,11 @@ class _PixelPager:
         return _ordered_digest([" ".join(w.text for w in row) for row in rows])
 
     def read_fields(self) -> dict[str, str]:
-        return {name: self.k._anchor_text(a) for name, a in self.a["fields"].items()}
+        # Every field from one capture, so all of them show the same moment.
+        png = self.k.screenshot()
+        return {
+            name: self.k._anchor_text(a, png) for name, a in self.a["fields"].items()
+        }
 
     def visible_body(self) -> str:
         return self.k._anchor_text(self.a["body_anchor"])
@@ -1183,10 +1277,11 @@ class _PixelListDetailPager(_PixelPager):
     def detail_ready(self) -> bool:
         return bool(self.k._find(self.a["detail_ready_anchor"]))
 
+    def detail_digest_of(self, fields: Mapping[str, str]) -> str:
+        return _ordered_digest([fields.get(name, "") for name in self.a["fields"]])
+
     def detail_digest(self) -> str:
-        return _ordered_digest(
-            [self.k._anchor_text(a) for a in self.a["fields"].values()]
-        )
+        return self.detail_digest_of(self.read_detail())
 
     def read_detail(self) -> dict[str, str]:
         return self.read_fields()

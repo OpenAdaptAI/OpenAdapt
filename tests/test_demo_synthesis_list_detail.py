@@ -12,6 +12,7 @@ import hashlib
 import html
 import threading
 import urllib.parse
+from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -81,7 +82,10 @@ class ScriptedPager:
         return self.open is not None
 
     def detail_digest(self) -> str:
-        return hashlib.sha256(repr(self.read_detail()).encode()).hexdigest()
+        return self.detail_digest_of(self.read_detail())
+
+    def detail_digest_of(self, fields: Mapping[str, str]) -> str:
+        return hashlib.sha256(repr(dict(fields)).encode()).hexdigest()
 
     def read_detail(self) -> dict[str, str]:
         assert self.open is not None
@@ -874,6 +878,25 @@ class FlickerPager(ScriptedPager):
 def test_a_detail_that_reverts_after_the_freshness_check_is_stale() -> None:
     pager = FlickerPager([[_item(1), _item(2)]])
     # Without keeping the digest that passed, this reads Item 1 twice.
+    with pytest.raises(Escalation) as exc:
+        _collect(pager)
+    assert exc.value.code == "STALE_DETAIL"
+
+
+class ReadSeesAnotherItemPager(ScriptedPager):
+    """Both looks at the detail show item A; the read between them sees B."""
+
+    def detail_digest(self) -> str:
+        return self.detail_digest_of(ScriptedPager.read_detail(self))
+
+    def read_detail(self) -> dict[str, str]:
+        return _item(2)
+
+
+def test_fields_read_from_another_item_than_both_looks_saw_are_stale() -> None:
+    pager = ReadSeesAnotherItemPager([[_item(1)]])
+    # Without the field digest check, this returns Item 2 as the detail of
+    # the one item, whose header and digest both checked out.
     with pytest.raises(Escalation) as exc:
         _collect(pager)
     assert exc.value.code == "STALE_DETAIL"

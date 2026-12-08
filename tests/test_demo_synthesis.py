@@ -481,6 +481,24 @@ def test_identifiers_with_digits_match_with_their_case() -> None:
     assert _identity_matches("synth aB12", {"l": "SYNTH", "id": "aB12"})
 
 
+def test_identifiers_differing_only_in_case_stay_two_identity_values() -> None:
+    from openadapt.demo_synthesis import _distinct_identity
+
+    identity = {"l": "SYNTH", "a": "aB12", "b": "Ab12"}
+    # Deduplicated under the same case rule as the match: two identifiers.
+    assert _distinct_identity(identity) == ["SYNTH", "aB12", "Ab12"]
+    # Plain words still fold: "long" adds nothing to "Jane Long".
+    assert _distinct_identity({"a": "Jane Long", "b": "long"}) == ["Jane Long"]
+
+    class Pager(_CopyPager):
+        def identity_text(self) -> str:
+            return "SYNTH aB12"
+
+    # Without the fix, Ab12 folds into aB12 and this header passes.
+    with pytest.raises(Escalation, match="WRONG_RECORD"):
+        collect_paginated(Pager("", ""), identity=identity, settle_s=0)  # type: ignore[arg-type]
+
+
 class _OnePagePager:
     def identity_text(self) -> str:
         return "Longer 91234"
@@ -2177,6 +2195,66 @@ class _CopyPager:
 
     def wait(self, seconds: float) -> None:
         return None
+
+
+class _SwitchDuringReadPager(_CopyPager):
+    """Record A12's last page turns into record B34's while it is read."""
+
+    def __init__(self, when: str, change: str) -> None:
+        super().__init__("note of A12", "note of A12")
+        self.when, self.change = when, change
+        self.header, self.digest = "SYNTH A12", "page of A12"
+
+    def _switch(self) -> None:
+        if self.change == "record":
+            self.header = "SYNTH B34"
+        self.digest = "page of B34"
+        self.visible = self.copied = "note of B34"
+
+    def identity_text(self) -> str:
+        return self.header
+
+    def page_digest(self) -> str:
+        return self.digest
+
+    def read_fields(self) -> dict[str, str]:
+        fields = {"title": "note of A12"}
+        if self.when == "read":
+            self._switch()
+        return fields
+
+    def copy_body(self, sentinel: str) -> str:
+        copied = self.copied
+        if self.when == "copy":
+            self._switch()
+            # A record switch lands just after the copy; a page switch lands
+            # before the clipboard is filled.
+            if self.change == "page":
+                copied = self.copied
+        return copied
+
+
+@pytest.mark.parametrize(
+    ("when", "change", "code"),
+    [
+        ("read", "record", "WRONG_RECORD"),
+        ("read", "page", "STALE_PAGE"),
+        ("copy", "record", "WRONG_RECORD"),
+        # The clipboard holds B34's note, which is not the body checked.
+        ("copy", "page", "STALE_CLIPBOARD"),
+    ],
+)
+def test_a_page_that_changes_during_its_read_or_copy_is_refused(
+    when: str, change: str, code: str
+) -> None:
+    # Next is disabled: no later page check could catch the switch instead.
+    with pytest.raises(Escalation) as exc:
+        collect_paginated(
+            _SwitchDuringReadPager(when, change),  # type: ignore[arg-type]
+            identity={"l": "SYNTH", "id": "A12"},
+            settle_s=0,
+        )
+    assert exc.value.code == code
 
 
 def _copy(visible: str, copied: str, *, ocr_spacing: bool) -> list[dict[str, str]]:

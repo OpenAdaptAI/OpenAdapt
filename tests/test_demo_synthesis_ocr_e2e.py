@@ -473,6 +473,8 @@ class NoDomPage:
             "url",
             "on",
             "main_frame",
+            # Frames are listed only to read their origins, boxes and focus.
+            "frames",
         }
     )
 
@@ -1314,12 +1316,16 @@ class _FakePage:
 
     def __init__(self, png: bytes) -> None:
         self.main_frame = object()
+        #: No child frames: the frame checks find nothing to refuse.
+        self.frames: list[Any] = []
         self.url = "about:blank"
         self.png = png
         self.visited: list[str] = []
         self.keys: list[str] = []
         #: Navigate the main frame after this many keys (0: never).
         self.navigate_after_keys = 0
+        #: Navigate the main frame while the input-origin check runs.
+        self.navigate_on_check = False
         self._handlers: list[Any] = []
         self.keyboard = self
         self.mouse = self
@@ -1346,13 +1352,17 @@ class _FakePage:
     def evaluate(self, script: str, *args: Any) -> Any:
         # Only the input-origin check: no frames here, input stays on the page.
         assert script == pixel.INPUT_ORIGIN_JS
+        if self.navigate_on_check:
+            # Delivered only now, while Python waits on Playwright.
+            self.navigate_on_check = False
+            self._navigated()
         return True
 
     def click(self, x: int, y: int) -> None:
         pass
 
     def press(self, key: str) -> None:
-        pass
+        self.keys.append(key)
 
     def type(self, text: str) -> None:
         self.keys.append(text)
@@ -1473,6 +1483,47 @@ def test_a_page_that_navigates_while_typing_halts() -> None:
         pw_screen.type_text("4471029")
     assert exc.value.code == "NAVIGATED"
     assert page.keys == ["4", "4", "7"]
+
+
+@pytest.mark.parametrize("pass_generation", [False, True])
+@pytest.mark.parametrize("send", ["type", "press"])
+def test_a_navigation_delivered_during_the_key_origin_check_sends_no_key(
+    send: str, pass_generation: bool
+) -> None:
+    page = _FakePage(_FakeScreen().png)
+    pw_screen = pixel.PlaywrightPixelScreen(page, base="http://127.0.0.1:1")
+    gen = pw_screen.generation() if pass_generation else None
+    # The navigation reaches Python only while the origin check yields.
+    page.navigate_on_check = True
+    with pytest.raises(Escalation) as exc:
+        if send == "type":
+            pw_screen.type_text("abc", expected_generation=gen)
+        else:
+            pw_screen.press("x", expected_generation=gen)
+    assert exc.value.code == "NAVIGATED"
+    assert page.keys == []
+
+
+def test_fill_types_only_into_the_document_it_checked() -> None:
+    class Screen(_FakeScreen):
+        def __init__(self) -> None:
+            super().__init__()
+            self.key_gens: list[int | None] = []
+
+        def press(self, key: str, expected_generation: int | None = None) -> None:
+            self.key_gens.append(expected_generation)
+            super().press(key)
+
+        def type_text(self, text: str, expected_generation: int | None = None) -> None:
+            self.key_gens.append(expected_generation)
+            super().type_text(text)
+
+    screen = Screen()
+    kernel = _fake_kernel(screen, pixel_catalog())
+    kernel.fill("mrn_field", "4471029")
+    # The select-all and the typing both carry the document fill checked.
+    assert screen.key_gens == [screen.gen, screen.gen]
+    assert screen.typed == ["4471029"]
 
 
 # --- identity headers keep whole identifiers ---------------------------------------
@@ -2040,6 +2091,8 @@ def test_input_over_a_cross_origin_frame_in_a_shadow_root_is_never_sent(
         # The shadow root's own button is the page's and takes the click.
         screen.click(365, 75)
         assert hits(page.main_frame) == 1
+        screen.press("Shift")
+        screen.type_text("a")
         # Focus in the shadowed cross-origin frame: no key is sent.
         foreign.focus("#field")
         for send in (lambda: screen.type_text("abc"), lambda: screen.press("x")):
@@ -2047,6 +2100,114 @@ def test_input_over_a_cross_origin_frame_in_a_shadow_root_is_never_sent(
                 send()
             assert exc.value.code == "CROSS_ORIGIN"
         assert foreign.evaluate("() => document.getElementById('field').value") == ""
+    finally:
+        context.close()
+
+
+_CLOSED_SHADOW_PAGE = _SHADOW_PAGE.replace("mode: 'open'", "mode: 'closed'")
+assert _CLOSED_SHADOW_PAGE != _SHADOW_PAGE
+
+
+def test_input_over_a_cross_origin_frame_in_a_closed_shadow_root_is_never_sent(
+    env: Env,
+) -> None:
+    pages = {
+        "http://frames-a.example/": _CLOSED_SHADOW_PAGE,
+        "http://frames-b.example/frame": _FOREIGN_FRAME,
+    }
+    context = env.browser.new_context(viewport=VIEWPORT)
+    try:
+        context.route(
+            re.compile(r"http://frames-[ab]\.example/.*"),
+            lambda route: route.fulfill(
+                content_type="text/html", body=pages[route.request.url]
+            ),
+        )
+        page = context.new_page()
+        screen = pixel.PlaywrightPixelScreen(page)
+        page.goto("http://frames-a.example/")
+        foreign = next(f for f in page.frames if "frames-b" in f.url)
+        foreign.wait_for_load_state()
+
+        def hits(frame: Any) -> int:
+            return int(frame.evaluate("() => window.hits || 0"))
+
+        # The DOM walk sees only the host of a closed shadow root.
+        assert page.evaluate(pixel.INPUT_ORIGIN_JS, [365, 125]) is True
+        # The frame's Apply button, inside the closed shadow root.
+        with pytest.raises(Escalation) as exc:
+            screen.click(365, 125)
+        assert exc.value.code == "CROSS_ORIGIN"
+        assert hits(foreign) == 0
+        # The shadow root's own button is the page's and takes the click.
+        screen.click(365, 75)
+        assert hits(page.main_frame) == 1
+        # Focus on the page's own button: an unfocused foreign frame on the
+        # page does not stop keys.
+        screen.press("Shift")
+        screen.type_text("a")
+        # Focus in the closed-shadow cross-origin frame: no key is sent.
+        foreign.focus("#field")
+        assert page.evaluate(pixel.INPUT_ORIGIN_JS, None) is True
+        for send in (lambda: screen.type_text("abc"), lambda: screen.press("x")):
+            with pytest.raises(Escalation) as exc:
+                send()
+            assert exc.value.code == "CROSS_ORIGIN"
+        assert foreign.evaluate("() => document.getElementById('field').value") == ""
+    finally:
+        context.close()
+
+
+_PADDED_PAGE = (
+    '<body style="margin:0;background:#fff">'
+    + _FRAME_BUTTON.format("Main")
+    + '<iframe src="http://frames-a.example/padded" style="position:absolute;'
+    'left:40px;top:250px;width:400px;height:240px;border:0;padding:40px">'
+    "</iframe></body>"
+)
+_PADDED_SAME_FRAME = (
+    '<body style="margin:0;background:#fff">'
+    + _FRAME_BUTTON.format("Inner")
+    + '<iframe src="http://frames-b.example/frame" style="position:absolute;'
+    'left:200px;top:0;width:60px;height:100px;border:0"></iframe></body>'
+)
+
+
+def test_input_into_a_padded_frame_maps_inside_its_padding(env: Env) -> None:
+    pages = {
+        "http://frames-a.example/": _PADDED_PAGE,
+        "http://frames-a.example/padded": _PADDED_SAME_FRAME,
+        "http://frames-b.example/frame": _FOREIGN_FRAME,
+    }
+    context = env.browser.new_context(viewport=VIEWPORT)
+    try:
+        context.route(
+            re.compile(r"http://frames-[ab]\.example/.*"),
+            lambda route: route.fulfill(
+                content_type="text/html", body=pages[route.request.url]
+            ),
+        )
+        page = context.new_page()
+        screen = pixel.PlaywrightPixelScreen(page)
+        page.goto("http://frames-a.example/")
+        foreign = next(f for f in page.frames if "frames-b" in f.url)
+        padded = next(f for f in page.frames if f.url.endswith("/padded"))
+        foreign.wait_for_load_state()
+        padded.wait_for_load_state()
+        # The foreign Apply button shows at (40 + 40 + 200 + 30, 250 + 40 + 35).
+        # Mapped without the padding, the point lands 40px right and down,
+        # off the foreign frame, on the same-origin page.
+        assert page.evaluate(pixel.INPUT_ORIGIN_JS, [310, 325]) is False
+        with pytest.raises(Escalation) as exc:
+            screen.click(310, 325)
+        assert exc.value.code == "CROSS_ORIGIN"
+        assert int(foreign.evaluate("() => window.hits || 0")) == 0
+        # On the frame's padding no document of the frame is there: refused.
+        assert page.evaluate(pixel.INPUT_ORIGIN_JS, [60, 270]) is False
+        # The padded frame's own button, mapped through the padding.
+        assert page.evaluate(pixel.INPUT_ORIGIN_JS, [145, 325]) is True
+        screen.click(145, 325)
+        assert int(padded.evaluate("() => window.hits || 0")) == 1
     finally:
         context.close()
 
