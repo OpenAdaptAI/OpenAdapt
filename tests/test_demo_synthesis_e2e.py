@@ -2110,6 +2110,193 @@ def test_a_note_that_changes_as_the_pointer_reaches_next_is_never_skipped(
         context.close()
 
 
+# --- Codex R10: rendered text, shadow selectors, aria-disabled overrides -----------
+
+#: A12's unit is in B34's header, but at opacity 0: no one sees it.
+_FADED_A12 = (
+    '<h1 class="{0}">Rivera, Ana Unit B34 '
+    '<span style="opacity:0"><b>Unit A12</b></span></h1>'
+)
+
+
+@pytest.mark.parametrize("where", ["list", "detail"])
+def test_identity_text_at_opacity_zero_is_never_read(env: Env, where: str) -> None:
+    shown_a12 = '<h1 class="{0}">Rivera, Ana Unit A12</h1>'
+    list_headers = (_FADED_A12 if where == "list" else shown_a12).format("hdr")
+    detail_headers = (_FADED_A12 if where == "detail" else shown_a12).format("dhdr")
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(
+            context,
+            _list_detail_site(list_headers, detail_headers),
+            ("item", "next", "next_off", "header", "dheader", "title", "back"),
+            {
+                "item": "#list .item",
+                "next": "#next:not([disabled])",
+                "next_off": "#next[disabled]",
+                "dheader": ".dhdr",
+                "header": ".hdr",
+            },
+        )
+        # innerText keeps the faded "Unit A12": B34's detail would be filed
+        # under A12.
+        with pytest.raises(Escalation) as exc:
+            kernel.collect_list_and_detail(
+                item_anchor="item",
+                next_anchor="next",
+                next_disabled_anchor="next_off",
+                identity_anchor="header",
+                detail_identity_anchor="dheader",
+                detail_ready_anchor="title",
+                back_anchor="back",
+                fields={"title": "title"},
+                identity={"last": "Rivera", "unit": "A12"},
+            )
+        assert exc.value.code == "WRONG_RECORD"
+    finally:
+        context.close()
+
+
+def _collect_with_status(kernel: PlaywrightAnchorKernel) -> list[dict[str, str]]:
+    return kernel.collect_paginated(
+        item_anchor="item",
+        next_anchor="next",
+        copy_anchor="copy",
+        body_anchor="body",
+        identity_anchor="header",
+        fields={"status": "status"},
+        identity={"last": "Rivera", "first": "Ana"},
+    )
+
+
+_SHADOW_STATUS_SITE = _SHADOW_TITLE_SITE.replace("Title A", "In Error")
+
+
+def test_an_is_selector_reaches_a_status_in_an_open_shadow_root(env: Env) -> None:
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        kernel = _site_kernel(
+            context,
+            _SHADOW_STATUS_SITE,
+            ("item", "next", "copy", "body", "header", "status"),
+            {"status": ":is(#item #title)"},
+        )
+        # Playwright finds "In Error" for this selector: the note is skipped,
+        # never copied as a note with no status.
+        assert _collect_with_status(kernel) == []
+    finally:
+        context.close()
+
+
+def test_a_selector_the_one_look_cannot_match_halts(env: Env) -> None:
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        kernel = _site_kernel(
+            context,
+            _SHADOW_STATUS_SITE,
+            ("item", "next", "copy", "body", "header", "status"),
+            {"status": "#item:has(#title)"},
+        )
+        # :has() looks into descendants the browser's own match never takes
+        # across a shadow root: the status would read empty and Body A be
+        # copied as a note with no status.
+        with pytest.raises(Escalation) as exc:
+            _collect_with_status(kernel)
+        assert exc.value.code == "STALE_PAGE"
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    ("site", "set_position"),
+    [
+        (
+            _TWIN_NOTES_SITE.replace(
+                '<span id="pos"></span>', '<input id="pos" readonly>'
+            ),
+            "document.getElementById('pos').value = `Item ${n} of 2`;",
+        ),
+        (
+            _TWIN_NOTES_SITE.replace(
+                "<style>", "<style>#pos::before{content:attr(data-position)}"
+            ),
+            "document.getElementById('pos').dataset.position = `Item ${n} of 2`;",
+        ),
+    ],
+    ids=["readonly-input", "before-content"],
+)
+def test_a_twin_notes_position_label_in_an_input_or_pseudo_element_is_read(
+    env: Env, site: str, set_position: str
+) -> None:
+    site = site.replace(
+        "document.getElementById('pos').innerText = `Item ${n} of 2`;", set_position
+    )
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        kernel = _site_kernel(
+            context, site, ("item", "next", "copy", "body", "header", "title"), {}
+        )
+        # Only the rendered "Item 1 of 2" -> "Item 2 of 2" shows the copy
+        # brought up the other note.
+        with pytest.raises(Escalation) as exc:
+            _collect_notes(kernel)
+        assert exc.value.code == "STALE_PAGE"
+    finally:
+        context.close()
+
+
+def test_next_enabled_inside_an_aria_disabled_parent_is_pressed(env: Env) -> None:
+    site = _THREE_NOTES_SITE.replace(
+        '<button id="next">Next</button>',
+        '<div aria-disabled="true"><button id="next" aria-disabled="false">'
+        "Next</button></div>",
+    )
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        kernel = _site_kernel(
+            context, site, ("item", "next", "copy", "body", "header", "title"), {}
+        )
+        assert _collect_notes(kernel) == [
+            {"title": f"Title {n}", "text": f"Body {n}"} for n in (1, 2, 3)
+        ]
+    finally:
+        context.close()
+
+
+#: Two notes whose only difference is the title in the item's shadow root.
+_SHADOW_PAGES_SITE = (
+    '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+    '<div id="item"><div class="wrap"><pre id="body">Body A</pre>'
+    '<button id="copy">Copy</button></div></div>'
+    '<button id="next">Next</button><script>'
+    "const root = document.getElementById('item').attachShadow({mode: 'open'});"
+    "root.innerHTML = '<span id=\"title\">Title A</span><slot></slot>';"
+    "document.getElementById('copy').onclick = () => navigator.clipboard"
+    ".writeText(document.getElementById('body').innerText);"
+    "document.getElementById('next').onclick = () => {"
+    " root.getElementById('title').textContent = 'Title B';"
+    " document.getElementById('next').disabled = true; };"
+    "</script></body></html>"
+)
+
+
+def test_a_page_change_inside_an_open_shadow_root_turns_the_page(env: Env) -> None:
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        kernel = _site_kernel(
+            context,
+            _SHADOW_PAGES_SITE,
+            ("item", "next", "copy", "body", "header", "title"),
+            {"title": "#item #title"},
+        )
+        assert _collect_notes(kernel) == [
+            {"title": "Title A", "text": "Body A"},
+            {"title": "Title B", "text": "Body A"},
+        ]
+    finally:
+        context.close()
+
+
 # ---------------------------------------------------------------------------
 # Gate 4: 30-row batch with crystallization
 # ---------------------------------------------------------------------------

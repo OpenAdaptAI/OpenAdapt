@@ -2091,15 +2091,28 @@ def _point_at_next(
     (on ``pointerenter``, before the press) would have the next item's Next
     pressed and that item skipped: it halts ``WRONG_RECORD`` or
     ``STALE_PAGE`` (``require_same``) before anything is pressed.
+
+    A pager with no snapshot has its page digest compared across the hover
+    as well: two items alike in fields and body differ only there. A
+    snapshot's item text already tells them apart, while its page digest
+    may count a hover-only copy control the pointer just left.
     """
     point = getattr(pager, "point_at_next", None)
     if state is not True or not callable(point):
         return
+    page_digest = getattr(pager, "page_digest", None)
+    if callable(getattr(pager, "read_page_snapshot", None)) or not callable(
+        page_digest
+    ):
+        page_digest = None
+    before = page_digest() if page_digest else None
     point()
     if not _identity_matches(pager.identity_text(), expected):
         raise Escalation(
             "WRONG_RECORD", "identity header changed as the pointer reached Next"
         )
+    if page_digest and page_digest() != before:
+        raise Escalation("STALE_PAGE", "page changed as the pointer reached Next")
     require_same("page changed as the pointer reached Next")
 
 
@@ -3295,11 +3308,29 @@ class PlaywrightAnchorKernel:
 #: What the page shows, found the way a person sees it, for the scripts
 #: below. ``shown`` is an element on screen (``display: contents`` included:
 #: it has no box of its own but its children may); ``textShown`` a text node
-#: that renders. ``matching`` finds a CSS selector (a ``css=`` prefix is
-#: allowed) through open shadow roots: ``#item #title`` matches a title in
-#: the item's shadow root. It throws on a selector CSS cannot parse.
-_LOOK_JS = """
+#: that renders. Neither counts under an ancestor at opacity 0 (through the
+#: slot it renders in and across shadow hosts). ``renderedText`` is the text
+#: an element shows: its rendered text nodes through open shadow roots and
+#: ``display: contents`` elements, the values of fields shown (a password's
+#: never), and ``::before``/``::after`` content. ``enabled`` takes the
+#: nearest ``aria-disabled`` up the tree, so ``aria-disabled="false"`` on a
+#: button overrides a ``"true"`` above it. ``matching`` finds a CSS selector
+#: (a ``css=`` prefix is allowed) through open shadow roots: ``#item #title``
+#: and ``:is(#item #title)`` match a title in the item's shadow root. It
+#: throws on a selector CSS cannot parse, and on ``:has()`` or a ``:not()``
+#: with a combinator, which the browser's own match would never take across
+#: a shadow root: the caller halts rather than read nothing.
+_LOOK_JS = (
+    """
   const parentOf = n => n.parentElement || (n.parentNode && n.parentNode.host) || null;
+  const flatParent = n => n.assignedSlot || parentOf(n);
+  const faded = n => {
+    for (let e = n.nodeType === 1 ? n : flatParent(n); e; e = flatParent(e)) {
+      const s = getComputedStyle(e);
+      if (s.display !== 'contents' && parseFloat(s.opacity) <= 0) return true;
+    }
+    return false;
+  };
   const boxed = el => {
     let e = el;
     while (e && getComputedStyle(e).display === 'contents') e = parentOf(e);
@@ -3311,19 +3342,88 @@ _LOOK_JS = """
     const el = parentOf(n);
     if (!el || getComputedStyle(el).visibility !== 'visible') return false;
     const box = boxed(el);
-    if (!box || !visibleBox(box)) return false;
+    if (!box || !visibleBox(box) || faded(n)) return false;
     const range = document.createRange();
     range.selectNodeContents(n);
     return range.getClientRects().length > 0;
   };
   const shown = el => {
-    if (!el.isConnected) return false;
+    if (!el.isConnected || faded(el)) return false;
     if (getComputedStyle(el).display === 'contents') {
       const kids = [...el.childNodes, ...(el.shadowRoot ? el.shadowRoot.childNodes : [])];
       return kids.some(c => c.nodeType === 1 ? shown(c) : c.nodeType === 3 && textShown(c));
     }
     return el.getClientRects().length > 0
       && getComputedStyle(el).visibility !== 'hidden' && visibleBox(el);
+  };
+  const enabled = el => {
+    if (el.matches(':disabled')) return false;
+    for (let e = el; e; e = parentOf(e)) {
+      if (e.hasAttribute('aria-disabled')) {
+        return e.getAttribute('aria-disabled').trim().toLowerCase() !== 'true';
+      }
+    }
+    return true;
+  };
+"""
+    + r"""
+  const unescapeCss = s => s.replace(/\\([0-9a-fA-F]{1,6})\s?|\\([\s\S])/g,
+    (m, hex, ch) => hex ? String.fromCodePoint(parseInt(hex, 16)) : ch);
+  const pseudoText = (el, which) => {
+    const s = getComputedStyle(el, which);
+    const c = s.content;
+    if (!c || c === 'none' || c === 'normal' || s.display === 'none'
+        || s.visibility !== 'visible' || parseFloat(s.opacity) <= 0) return '';
+    let out = '';
+    const re = /"((?:[^"\\]|\\[\s\S])*)"|'((?:[^'\\]|\\[\s\S])*)'|attr\(\s*([-\w]+)\s*\)/g;
+    for (const m of c.matchAll(re)) {
+      if (m[3] !== undefined) out += el.getAttribute(m[3]) || '';
+      else out += unescapeCss(m[1] !== undefined ? m[1] : m[2]);
+    }
+    return out;
+  };
+  const NO_VALUE = new Set(['password', 'hidden', 'checkbox', 'radio', 'file',
+    'image', 'range', 'color']);
+  const fieldText = el => {
+    const tag = el.localName;
+    if (tag === 'select') return [...el.selectedOptions].map(o => o.text).join(' ');
+    if (tag === 'textarea') return el.value;
+    if (tag === 'input') return NO_VALUE.has(el.type) ? '' : el.value;
+    return null;
+  };
+  const renderedText = (root, skip) => {
+    const out = [];
+    const kids = node => {
+      for (const c of node.childNodes) {
+        if (c.nodeType === 3) {
+          if (textShown(c)) out.push(c.data);
+        } else if (c.nodeType === 1) {
+          visit(c);
+        }
+      }
+      if (node.shadowRoot) kids(node.shadowRoot);
+    };
+    const visit = el => {
+      if (skip && skip.has(el)) return;
+      const s = getComputedStyle(el);
+      if (s.display === 'none') return;
+      const on = shown(el);
+      const block = !s.display.startsWith('inline') && s.display !== 'contents';
+      if (block) out.push(' ');
+      if (on) out.push(pseudoText(el, '::before'));
+      const value = fieldText(el);
+      if (value !== null) {
+        if (on) out.push(' ', value, ' ');
+      } else if (el.localName === 'br') {
+        out.push(' ');
+      } else {
+        kids(el);
+      }
+      if (on) out.push(pseudoText(el, '::after'));
+      if (block) out.push(' ');
+    };
+    visit(root);
+    return out.join('');
   };
   const everything = (root, out) => {
     root.querySelectorAll('*').forEach(e => {
@@ -3333,21 +3433,67 @@ _LOOK_JS = """
     return out;
   };
   const probe = document.createDocumentFragment();
-  // Selector groups, each a list of [combinator before, compound selector].
-  const parse = raw => {
-    const sel = raw.startsWith('css=') ? raw.slice(4) : raw;
+  const PSEUDO = /^:(is|where|matches|-webkit-any|not|has)\(/i;
+  // A compound selector as [selector the browser matches, :is()/:where()
+  // selector lists each matched here, through shadow roots].
+  const compound = text => {
+    let native = '', subs = [], quote = null, depth = 0;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (ch === '\\') { native += ch + (text[++i] || ''); continue; }
+      if (quote) { native += ch; if (ch === quote) quote = null; continue; }
+      if (ch === '"' || ch === "'") { quote = ch; native += ch; continue; }
+      if (ch === '[') depth++;
+      if (ch === ']') depth--;
+      const m = depth === 0 && ch === ':' && text[i - 1] !== ':'
+        && PSEUDO.exec(text.slice(i));
+      if (!m) { native += ch; continue; }
+      let j = i + m[0].length, level = 1, q = null;
+      for (; j < text.length && level; j++) {
+        const c = text[j];
+        if (c === '\\') { j++; continue; }
+        if (q) { if (c === q) q = null; continue; }
+        if (c === '"' || c === "'") q = c;
+        else if (c === '(') level++;
+        else if (c === ')') level--;
+      }
+      if (level) throw new SyntaxError(text);
+      const name = m[1].toLowerCase();
+      const groups = parse(text.slice(i + m[0].length, j - 1), true);
+      if (name === 'has') throw new SyntaxError('openadapt: :has() is not matched here');
+      if (name === 'not') {
+        if (groups.some(g => g.length > 1 || g[0][2].length)) {
+          throw new SyntaxError('openadapt: a :not() with a combinator is not matched here');
+        }
+        native += text.slice(i, j);
+      } else {
+        subs.push(groups);
+      }
+      i = j - 1;
+    }
+    return [native || '*', subs];
+  };
+  const parsed = new Map();
+  // Selector groups, each a list of [combinator before, selector the
+  // browser matches, :is()/:where() lists].
+  const parse = (raw, inner) => {
+    const key = (inner ? 'i:' : 'o:') + raw;
+    if (parsed.has(key)) return parsed.get(key);
+    const sel = !inner && raw.startsWith('css=') ? raw.slice(4) : raw;
     probe.querySelector(sel);  // throws unless the whole selector is CSS
     const groups = [];
     let parts = [], cur = '', pending = null, depth = 0, quote = null;
-    const flush = () => { if (cur) { parts.push([pending, cur]); cur = ''; pending = null; } };
+    const flush = () => {
+      if (cur) { parts.push([pending, ...compound(cur)]); cur = ''; pending = null; }
+    };
     for (let i = 0; i < sel.length; i++) {
       const ch = sel[i];
-      if (ch === '\\\\') { cur += ch + (sel[++i] || ''); continue; }
+      if (ch === '\\') { cur += ch + (sel[++i] || ''); continue; }
       if (quote) { cur += ch; if (ch === quote) quote = null; continue; }
       if (ch === '"' || ch === "'") { quote = ch; cur += ch; continue; }
       if (ch === '(' || ch === '[') depth++;
       if (ch === ')' || ch === ']') depth--;
-      if (depth === 0 && /\\s/.test(ch)) { if (cur) { flush(); pending = ' '; } continue; }
+      if (depth === 0 && /\s/.test(ch)) { if (cur) { flush(); pending = ' '; } continue; }
       if (depth === 0 && '>+~'.includes(ch)) {
         flush();
         if (!parts.length) throw new SyntaxError(raw);
@@ -3367,11 +3513,14 @@ _LOOK_JS = """
     flush();
     if (!parts.length || (pending && pending !== ' ')) throw new SyntaxError(raw);
     groups.push(parts);
+    parsed.set(key, groups);
     return groups;
   };
+  const one = (el, part) => el.matches(part[1])
+    && part[2].every(groups => groups.some(g => fits(el, g, g.length - 1)));
   // Right to left, each ancestor step crossing a shadow root to its host.
   const fits = (el, parts, i) => {
-    if (!el.matches(parts[i][1])) return false;
+    if (!one(el, parts[i])) return false;
     if (i === 0) return true;
     const c = parts[i][0];
     if (c === '>') { const p = parentOf(el); return !!p && fits(p, parts, i - 1); }
@@ -3385,20 +3534,22 @@ _LOOK_JS = """
   };
   let pool = null;
   const matching = raw => {
-    const groups = parse(raw);
+    const groups = parse(raw, false);
     pool = pool || everything(document, []);
     return pool.filter(el => groups.some(parts => fits(el, parts, parts.length - 1)));
   };
 """
+)
 
 #: What :data:`_SHOWN_JS` returns for a selector only Playwright can parse.
 _NOT_CSS = "openadapt:not-css"
 
-#: The shown elements of one anchor, each as ``[innerText, enabled]``, or
-#: with ``pick`` the first shown one itself (null for none). The selector is
-#: matched in the same task (:data:`_LOOK_JS`); one CSS cannot parse takes
-#: the elements Playwright found for it (``null`` when it has none: then
-#: :data:`_NOT_CSS` comes back and the caller passes them).
+#: The shown elements of one anchor, each as ``[rendered text, enabled,
+#: innerText]``, or with ``pick`` the first shown one itself (null for
+#: none). The selector is matched in the same task (:data:`_LOOK_JS`); one
+#: :data:`_LOOK_JS` cannot match takes the elements Playwright found for it
+#: (``null`` when it has none: then :data:`_NOT_CSS` comes back and the
+#: caller passes them).
 _SHOWN_JS = (
     "([sel, found, pick]) => {"
     + _LOOK_JS
@@ -3411,47 +3562,41 @@ _SHOWN_JS = (
   }
   els = els.filter(shown);
   if (pick) return els[0] || null;
-  return els.map(el => [el.innerText,
-    !el.matches(':disabled') && !el.closest('[aria-disabled="true"]')]);
+  return els.map(el => [renderedText(el), enabled(el), el.innerText]);
 }
 """
 )
 
-#: In one task: the text of every shown match of the identity anchor, the
-#: text of the first shown match of each other anchor ('' for none), and
-#: the text of the item anchor that renders, outside its copy control:
-#: through open shadow roots and ``display: contents`` elements, so an
-#: "Item 1 of 2" label there counts. Every selector is matched in the same
-#: task (:data:`_LOOK_JS`); one CSS cannot parse returns ``null``: elements
-#: found by Playwright in another call could be another item's by now.
+#: The rendered text (:data:`_LOOK_JS`) of one element.
+_RENDERED_JS = "el => {" + _LOOK_JS + "return renderedText(el);\n}"
+
+#: In one task: the rendered text of every shown match of the identity
+#: anchor, that of the first shown match of each field anchor ('' for none),
+#: the body's ``innerText`` (what a copy of it holds), and the rendered text
+#: of the item anchor outside its copy control, so an "Item 1 of 2" label
+#: in a shadow root, a read-only field or ``::before`` content counts. Every
+#: selector is matched in the same task (:data:`_LOOK_JS`); one it cannot
+#: match returns ``null``: elements found by Playwright in another call
+#: could be another item's by now.
 _SNAPSHOT_JS = (
-    "([identity, anchors, item, copy]) => {"
+    "([identity, anchors, body, item, copy]) => {"
     + _LOOK_JS
     + """
-  let ids, texts, host, skip;
+  let ids, texts, bodyText, host, skip;
   try {
-    ids = matching(identity).filter(shown).map(el => el.innerText);
-    texts = anchors.map(a => { const el = matching(a).find(shown); return el ? el.innerText : ''; });
+    ids = matching(identity).filter(shown).map(el => renderedText(el));
+    texts = anchors.map(a => {
+      const el = matching(a).find(shown);
+      return el ? renderedText(el) : '';
+    });
+    const b = matching(body).find(shown);
+    bodyText = b ? b.innerText : '';
     host = matching(item).find(shown) || null;
     skip = new Set(host ? matching(copy) : []);
   } catch (e) {
     return null;
   }
-  if (!host) return [ids, texts, ''];
-  const words = [];
-  const walk = node => {
-    for (const c of node.childNodes) {
-      if (c.nodeType === 3) {
-        if (textShown(c)) words.push(c.data);
-      } else if (c.nodeType === 1 && !skip.has(c)) {
-        walk(c);
-        if (c.shadowRoot) walk(c.shadowRoot);
-      }
-    }
-  };
-  walk(host);
-  if (host.shadowRoot) walk(host.shadowRoot);
-  return [ids, texts, words.join(' ')];
+  return [ids, texts, bodyText, host ? renderedText(host, skip) : ''];
 }
 """
 )
@@ -3487,11 +3632,13 @@ class _PlaywrightPager:
     def _visible(self, anchor_id: str) -> list[tuple[str, bool]]:
         """``(text, enabled)`` of each shown element of the anchor.
 
-        An element kept attached but hidden is never one of them.
+        An element kept attached but hidden is never one of them. The text
+        is what the element renders (:data:`_LOOK_JS`), so text at opacity
+        0 is never part of it.
         """
         return [
             (" ".join(str(text).split()), bool(enabled))
-            for text, enabled in self._look(anchor_id, pick=False)
+            for text, enabled, _inner in self._look(anchor_id, pick=False)
         ]
 
     def _shown_element(self, anchor_id: str) -> Any:
@@ -3542,7 +3689,9 @@ class _PlaywrightPager:
         return {name: self._text(anchor) for name, anchor in self.a["fields"].items()}
 
     def visible_body(self) -> str:
-        return self._text(self.a["body_anchor"])
+        # The body as a copy of it holds it: its innerText.
+        shown = self._look(self.a["body_anchor"], pick=False)
+        return " ".join(str(shown[0][2]).split()) if shown else ""
 
     def read_page_snapshot(self) -> tuple[str, dict[str, str], str, str, str]:
         """Identity, fields, body and item text, all found and read in one
@@ -3559,7 +3708,6 @@ class _PlaywrightPager:
             return k.catalog.spec(anchor_id).selector
 
         anchors = [selector(a) for a in self.a["fields"].values()]
-        anchors.append(selector(self.a["body_anchor"]))
         k.require_origin()
         left = k._left_origin
         read = k.page.evaluate(
@@ -3567,6 +3715,7 @@ class _PlaywrightPager:
             [
                 selector(self.a["identity_anchor"]),
                 anchors,
+                selector(self.a["body_anchor"]),
                 selector(self.a["item_anchor"]),
                 selector(self.a["copy_anchor"]),
             ],
@@ -3574,12 +3723,12 @@ class _PlaywrightPager:
         k._still_home(left)
         if read is None:
             raise Escalation("STALE_PAGE", "the page could not be read in one look")
-        identities, texts, item_text = read
+        identities, texts, body, item_text = read
         identity = self._one_identity(identities)
         texts = [" ".join(str(t).split()) for t in texts]
+        body = " ".join(str(body).split())
         item_text = " ".join(str(item_text).split())
-        fields = dict(zip(names, texts[:-1], strict=True))
-        body = texts[-1]
+        fields = dict(zip(names, texts, strict=True))
         digest = item_digest_of(fields, body, item_text)
         return identity, fields, body, digest, item_text
 
@@ -3660,7 +3809,7 @@ class _PlaywrightListDetailPager(_PlaywrightPager):
         return len(self._items())
 
     def page_digest(self) -> str:
-        texts = [" ".join(h.inner_text().split()) for h in self._items()]
+        texts = [" ".join(str(h.evaluate(_RENDERED_JS)).split()) for h in self._items()]
         return hashlib.sha256("\n".join(texts).encode("utf-8")).hexdigest()
 
     def open_item(self, index: int) -> None:

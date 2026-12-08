@@ -2355,6 +2355,54 @@ def test_a_page_change_during_the_next_lookup_halts_without_a_snapshot() -> None
     assert exc.value.code == "STALE_PAGE"
 
 
+class _DigestMovesOnHoverPager(_CopyPager):
+    """Three items; items 1 and 2 share fields and body, and only the page
+    digest tells them apart. Item 2 takes the screen as the pointer reaches
+    Next, before it is pressed."""
+
+    def __init__(self) -> None:
+        super().__init__("Same note.", "Same note.")
+        self.at = 1
+        self.pointed = False
+
+    def empty_shown(self) -> bool:
+        return False
+
+    def page_digest(self) -> str:
+        return f"page {self.at}"
+
+    def visible_body(self) -> str:
+        return "Same note." if self.at < 3 else "Last note."
+
+    def copy_body(self, sentinel: str) -> str:
+        return self.visible_body()
+
+    def next_state(self) -> bool:
+        return self.at < 3
+
+    def point_at_next(self) -> None:
+        if not self.pointed:
+            self.pointed = True
+            self.at = 2
+
+    def advance(self) -> None:
+        self.at += 1
+
+
+def test_a_page_change_as_the_pointer_reaches_next_halts_without_a_snapshot() -> None:
+    # Fields, body and header read again after the hover are item 1's: only
+    # the page digest shows item 2. Pressing Next would skip it.
+    pager = _DigestMovesOnHoverPager()
+    with pytest.raises(Escalation) as exc:
+        collect_paginated(
+            pager,  # type: ignore[arg-type]
+            identity={"last": "Long", "mrn": "123"},
+            settle_s=0,
+        )
+    assert exc.value.code == "STALE_PAGE"
+    assert pager.at == 2
+
+
 def _copy(visible: str, copied: str, *, ocr_spacing: bool) -> list[dict[str, str]]:
     return collect_paginated(
         _CopyPager(visible, copied),  # type: ignore[arg-type]

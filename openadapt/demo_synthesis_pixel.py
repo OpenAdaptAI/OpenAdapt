@@ -420,14 +420,18 @@ class PlaywrightPixelScreen:
             self._frame_sessions[frame] = session
         return self._frame_sessions[frame]
 
-    def _frame_is_foreign(self, frame: Any, own: str) -> bool:
-        """True unless ``frame``'s address shows it is on the page's own origin.
+    def _frame_is_foreign(self, frame: Any, own: str, *, browser_checked: bool) -> bool:
+        """True unless ``frame`` is shown to be on the page's own origin.
 
-        An address that names no origin (about:srcdoc, about:blank, data:,
-        blob:) counts as foreign: the origin its script reports
-        (``window.origin``) is the page's to redefine, so it proves nothing.
-        Only used where the browser cannot report the origin itself.
+        Without ``browser_checked`` (no DevTools read its origin in an
+        isolated world) every frame counts as foreign: a sandboxed frame at
+        the page's own address runs with an opaque origin, and the origin
+        its script reports is its to make up. With it, an address that names
+        no origin (about:srcdoc, about:blank, data:, blob:) or another one
+        counts as foreign too.
         """
+        if not browser_checked:
+            return True
         url = str(frame.url)
         return url.startswith(_ORIGINLESS_SCHEMES) or _origin_of(url) != own
 
@@ -439,9 +443,11 @@ class PlaywrightPixelScreen:
         the browser's frame trees (:meth:`_check_devtools_frames`). With a
         point, every frame Playwright lists is checked by its address as
         well: a foreign one whose box holds the point (or whose box cannot
-        be read) halts. Without DevTools, a foreign frame halts any key: its
-        own script's word on focus is never taken. A frame whose origin, box
-        or focus cannot be read halts too.
+        be read) halts. Without DevTools no frame's origin can be proven,
+        so every frame counts as foreign, whatever its address: one whose
+        box holds the point halts it, and any frame halts a key (its own
+        script's word on focus is never taken). A frame whose origin, box or
+        focus cannot be read halts too.
         """
         point_arg = list(point) if point else None
         if self.page.evaluate(INPUT_ORIGIN_JS, point_arg) is not True:
@@ -466,7 +472,9 @@ class PlaywrightPixelScreen:
             ):
                 continue  # its real origin and focus were read from the browser
             try:
-                if not self._frame_is_foreign(frame, own):
+                if not self._frame_is_foreign(
+                    frame, own, browser_checked=cdp is not None
+                ):
                     continue
                 if point is None:
                     # No browser to ask: the frame's own script could deny
@@ -504,6 +512,18 @@ class PlaywrightPixelScreen:
         if self._generation != expected_generation:
             raise Escalation("NAVIGATED", "the page changed before the click")
         self.page.mouse.click(x, y)
+
+    def move(self, x: int, y: int, expected_generation: int | None = None) -> None:
+        """Move the pointer to ``[x, y]``, pressing nothing; checked as
+        :meth:`click` is, since the pointer's arrival is input too."""
+        if expected_generation is None:
+            expected_generation = self._generation
+        if self._generation != expected_generation:
+            raise Escalation("NAVIGATED", "the page changed before the pointer moved")
+        self._require_input_origin((x, y))
+        if self._generation != expected_generation:
+            raise Escalation("NAVIGATED", "the page changed before the pointer moved")
+        self.page.mouse.move(x, y)
 
     def type_text(self, text: str, expected_generation: int | None = None) -> None:
         """Type ``text`` one key at a time into the expected document.
@@ -900,6 +920,7 @@ class PixelAnchorKernel:
         if not callable(getattr(screen, "generation", None)):
             raise ValueError("a pixel screen must report generation()")
         self._click_takes_generation = _takes_generation(screen, "click")
+        self._move_takes_generation = _takes_generation(screen, "move")
         self._keys_take_generation = _takes_generation(
             screen, "type_text"
         ) and _takes_generation(screen, "press")
@@ -1014,6 +1035,13 @@ class PixelAnchorKernel:
             self.screen.click(*point, expected_generation=doc[1])  # type: ignore[call-arg]
         else:
             self.screen.click(*point)
+
+    def _send_move(self, point: tuple[int, int], doc: tuple[str, int]) -> None:
+        """Move the pointer to ``point`` on document ``doc``; see :meth:`_send_click`."""
+        if self._move_takes_generation:
+            self.screen.move(*point, expected_generation=doc[1])  # type: ignore[attr-defined]
+        else:
+            self.screen.move(*point)  # type: ignore[attr-defined]
 
     def settle(self) -> None:
         """Wait until two screenshots in a row are the same, of one document.
@@ -1205,6 +1233,21 @@ class PixelAnchorKernel:
         (``CROSS_ORIGIN`` off the bound origin) before any click. A text
         label on more than one control halts ``ANCHOR_AMBIGUOUS``.
         """
+        point, doc = self._anchor_point(anchor_id, index)
+        self.require_same_document(doc, "the screen changed page during OCR")
+        self._send_click(point, doc)
+
+    def _point_at_anchor(self, anchor_id: str) -> None:
+        """Move the pointer onto an anchor, found as :meth:`_click_anchor`
+        finds it, pressing nothing."""
+        point, doc = self._anchor_point(anchor_id, 0)
+        self.require_same_document(doc, "the screen changed page during OCR")
+        self._send_move(point, doc)
+
+    def _anchor_point(
+        self, anchor_id: str, index: int
+    ) -> tuple[tuple[int, int], tuple[str, int]]:
+        """Where an anchor shows, and the document the capture showed."""
         sel = _parse_selector(self.catalog.spec(anchor_id).selector)
         doc = self.require_document()
         if sel.kind == "region" and sel.region is not None:
@@ -1225,8 +1268,7 @@ class PixelAnchorKernel:
                 raise Escalation("ANCHOR_AMBIGUOUS", "the label is on several controls")
             else:
                 point = _center(found[0])
-        self.require_same_document(doc, "the screen changed page during OCR")
-        self._send_click(point, doc)
+        return point, doc
 
     # -- kernel API ---------------------------------------------------------
     def fill(self, anchor_id: str, text: str) -> None:
@@ -1490,6 +1532,19 @@ class _PixelPager:
         if not found:
             return None
         return ink_contrast(png, found[0]) >= self.k.disabled_contrast
+
+    def point_at_next(self) -> None:
+        """Move the pointer onto Next, without pressing it.
+
+        The caller checks the item again before :meth:`advance` presses it,
+        so a page that changes the item as the pointer arrives is caught. A
+        screen that cannot move the pointer alone has nothing to do here.
+        """
+        if not callable(getattr(self.k.screen, "move", None)):
+            return
+        self.k._step(
+            lambda: self.k._point_at_anchor(self.a["next_anchor"]), settle=True
+        )
 
     def advance(self) -> None:
         self.k._step(lambda: self.k._click_anchor(self.a["next_anchor"]), settle=True)

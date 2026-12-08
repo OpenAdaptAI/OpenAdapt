@@ -1447,6 +1447,27 @@ def test_without_devtools_a_frame_with_no_origin_of_its_own_is_foreign() -> None
     screen.click(200, 200)
 
 
+class _SameAddressFrame(_SpoofingSrcdocFrame):
+    """A frame at the page's own address, which a sandbox can still make
+    an opaque origin: its address proves nothing about its origin."""
+
+    url = "https://127.0.0.1:1/form"
+
+
+def test_without_devtools_a_frame_at_the_pages_address_is_unverifiable() -> None:
+    page = _FakePage(_FakeScreen().png)
+    page.url = "https://127.0.0.1:1/"
+    page.frames = [_SameAddressFrame()]
+    screen = pixel.PlaywrightPixelScreen(page)
+    for send in (lambda: screen.click(10, 10), lambda: screen.press("x")):
+        with pytest.raises(Escalation) as exc:
+            send()
+        assert exc.value.code == "CROSS_ORIGIN"
+    assert page.keys == []
+    # Outside the frame's box, a click is the page's own.
+    screen.click(200, 200)
+
+
 def test_a_relative_target_is_resolved_once_against_the_bound_origin() -> None:
     # The screen's own base is another origin: the relative target must
     # reach page.goto already resolved against the bound origin.
@@ -2098,6 +2119,75 @@ def test_a_twin_notes_position_label_is_part_of_its_ocr_digest(
         collect_paginated(pager, identity=identity, settle_s=0)
     assert exc.value.code == "STALE_PAGE"
     assert screen.note == 2
+
+
+#: Three notes on one page, laid out as the chart app's notes page. Next's
+#: first pointerenter shows note 2; a press shows the note after the one
+#: shown; note 3's Next is drawn disabled.
+_HOVER_NOTES_PAGE = (
+    f"<!doctype html><html><head><style>{_CSS}</style></head><body>"
+    '<div class="a" style="left:20px;top:16px">Hartwell, Maren'
+    "&nbsp;&nbsp;&nbsp;&nbsp;MRN 123</div>"
+    '<div class="a" id="date" style="left:20px;top:70px"></div>'
+    '<div class="a" style="left:340px;top:70px">Final</div>'
+    '<div class="a" id="body" style="left:20px;top:120px"></div>'
+    '<button class="btn" style="left:20px;top:250px" onclick="navigator.'
+    "clipboard.writeText(document.getElementById('body').innerText)\">"
+    "Copy</button>"
+    '<button class="btn" id="next" style="left:130px;top:250px">Next</button>'
+    '<span class="off" id="off" style="left:130px;top:250px" hidden>Next</span>'
+    "<script>let at = 1, entered = false;"
+    "const bodies = ['', 'Pressure ulcer reviewed.', 'Wound dressing changed.',"
+    " 'Discharge plan agreed.'];"
+    "window.show = n => { at = n;"
+    " document.getElementById('date').innerText = `03/0${n}/2024`;"
+    " document.getElementById('body').innerText = bodies[n];"
+    " document.getElementById('next').hidden = n === 3;"
+    " document.getElementById('off').hidden = n !== 3; };"
+    "document.getElementById('next').onpointerenter = () => {"
+    " if (!entered) { entered = true; show(2); } };"
+    "document.getElementById('next').onclick = () => show(at + 1);"
+    "show(1);</script></body></html>"
+)
+
+
+def test_an_ocr_note_that_changes_as_the_pointer_reaches_next_is_never_skipped(
+    env: Env,
+) -> None:
+    context = env.browser.new_context(
+        viewport=VIEWPORT, permissions=["clipboard-read", "clipboard-write"]
+    )
+    try:
+        context.route(
+            "https://pixel-notes.example/",
+            lambda route: route.fulfill(
+                content_type="text/html", body=_HOVER_NOTES_PAGE
+            ),
+        )
+        page = context.new_page()
+        kernel = PixelAnchorKernel(
+            pixel.PlaywrightPixelScreen(page),
+            pixel_catalog(),
+            InterruptState(table=LivingBranchTable(), portal_origin=PORTAL),
+        )
+        kernel.goto("https://pixel-notes.example/")
+        identity = {"last": "Hartwell", "mrn": "123"}
+        # Pressing Next once the pointer is on it turns note 2 into note 3
+        # unread: notes 1 and 3 come back, note 2 skipped.
+        with pytest.raises(Escalation) as exc:
+            kernel.collect_paginated(
+                item_anchor="note_item",
+                next_anchor="note_next",
+                copy_anchor="note_copy",
+                body_anchor="note_body",
+                identity_anchor="chart_header",
+                fields={"date": "note_date", "status": "note_status"},
+                identity=identity,
+            )
+        assert exc.value.code == "STALE_PAGE"
+        assert page.inner_text("#body") == "Wound dressing changed."
+    finally:
+        context.close()
 
 
 # --- a click goes only to the document its capture showed --------------------------
