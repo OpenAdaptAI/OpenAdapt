@@ -1136,7 +1136,7 @@ def test_generality_and_import_boundary_gates(tmp_path: Path) -> None:
     script = textwrap.dedent(
         """
         import json, sys
-        REFUSED = {"numpy", "cv2", "PIL", "rapidocr_onnxruntime", "playwright", "torch"}
+        REFUSED = {"numpy", "cv2", "PIL", "rapidocr", "rapidocr_onnxruntime", "playwright", "torch"}
         attempts = []
 
         class RefuseVision:

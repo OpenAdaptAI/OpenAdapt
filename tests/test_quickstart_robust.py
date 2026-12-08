@@ -19,7 +19,6 @@ import pytest
 from click.testing import CliRunner
 from test_quickstart import (
     FakeEngine,
-    _broken,
     _clock,
     _plain,
     _rich,
@@ -125,23 +124,6 @@ def test_a_stop_for_another_reason_is_not_retried(root):
     assert folders == ["run-1"] and finished == [stopped]
 
 
-def test_the_break_run_gets_one_more_try(root, monkeypatch):
-    engine = FlowEngine(root, visible=False)
-    unready = _broken(root, not_ready=True, stop_attributed=False, seconds=10.0)
-    caught = _broken(root, run_dir=root / "run-broken-retry", seconds=7.0)
-    tries = iter([unready, caught])
-    seen: list[Path] = []
-
-    def once(run_dir):
-        seen.append(run_dir)
-        return next(tries)
-
-    monkeypatch.setattr(engine, "_break_once", once)
-    result = engine.break_it()
-    assert seen == [root / "run-broken", root / "run-broken-retry"]
-    assert result is caught and result.seconds == 17.0
-
-
 # ---------------------------------------------------------------------------
 # What the views say
 # ---------------------------------------------------------------------------
@@ -155,7 +137,7 @@ def test_no_ready_screen_explains_and_skips_the_break(root):
     assert explanation in text
     assert "Skipped the last part" in text
     assert "Stopped before its first click" in text
-    assert outcome.broken is None
+    assert outcome.broken is None and outcome.restart is None
     assert "not at the check" not in text
 
 
@@ -163,6 +145,7 @@ def test_an_unready_break_run_says_why_in_plain_words(root):
     explanation = not_ready_explanation(False)
     engine = FakeEngine(
         root,
+        act3="break",
         broken={
             "not_ready": True,
             "stop_attributed": False,
@@ -181,6 +164,7 @@ def test_an_unready_break_run_says_why_in_plain_words(root):
             _rich(
                 root,
                 terminal,
+                act3="break",
                 broken={
                     "not_ready": True,
                     "stop_attributed": False,
@@ -218,7 +202,7 @@ def test_a_wide_terminal_draws_at_most_max_width(root, monkeypatch, columns):
     # Only an unbroken file:// address may run past the cap.
     assert all("file://" in line for line in long), long
     # Each step's timing sits right after its text, not at the right edge.
-    for title in ("Show it once", "Turn it into a program"):
+    for title in ("Record the task", "Compile a program"):
         line = next(line for line in lines if title in line)
         assert line.rstrip().endswith("s") and len(line.rstrip()) < 80, line
 

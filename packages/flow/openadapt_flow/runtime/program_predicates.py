@@ -126,6 +126,7 @@ def _evaluator_contract_for_implementation(vision_type: Hashable) -> str:
         "opencv-python",
         "pillow",
         "rapidocr-onnxruntime",
+        "rapidocr",
     ):
         try:
             versions[distribution] = importlib.metadata.version(distribution)
@@ -138,6 +139,7 @@ def _evaluator_contract_for_implementation(vision_type: Hashable) -> str:
         "opencv-python",
         "pillow",
         "rapidocr-onnxruntime",
+        "rapidocr",
     ):
         files: dict[str, str] = {}
         try:

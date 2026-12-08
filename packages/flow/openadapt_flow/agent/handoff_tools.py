@@ -13,7 +13,7 @@ operator's pinned registry, never a key inside the handoff.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 _READ_ONLY = {
     "readOnlyHint": True,
@@ -24,6 +24,25 @@ _READ_ONLY = {
 _RUN_ID_PATTERN = r"^run-[A-Za-z0-9._-]{1,124}$"
 
 HANDOFF_TOOLS = ("get_handoff", "verify_handoff")
+
+#: Why a sandbox run never carries a receipt. A ``record/run/v1`` receipt has
+#: no field that marks a run as synthetic, and the receiver's key registry,
+#: not the signed statement, decides a key's role. So a receipt for a sandbox
+#: run, signed with this computer's key, would read like proof about a real
+#: system. Sandbox results say ``mode: "sandbox"`` instead.
+SANDBOX_NO_RECEIPT = (
+    "sandbox runs carry no receipt: they run on a synthetic app, and a signed "
+    "receipt has no field that marks a run as synthetic, so it could pass for "
+    "proof about a real system. The result's mode says sandbox."
+)
+
+#: The modes whose runs may carry a receipt, read from the run's stored
+#: record (the mode it ran under), never from this server's current mode.
+RECEIPT_MODES = ("attended", "production")
+NO_PROVENANCE = (
+    "the run's stored record doesn't show a finished run in attended or "
+    "production mode, so its receipt isn't attached"
+)
 
 
 class HandoffTools:
@@ -131,13 +150,36 @@ class HandoffTools:
         public: bool,
         result_for: Callable[[str], dict[str, Any]],
         run_dir_for: Callable[[str], Path],
+        record_for: Callable[[str], Optional[Mapping[str, Any]]],
     ) -> dict[str, Any]:
+        """The run's result with its receipt attached, or a refusal.
+
+        ``record_for`` returns the run's stored record. Whether a receipt may
+        travel is decided from that record's own mode, after ``result_for``
+        has settled the run: a sandbox, unfinished or unlabelled record never
+        gets one, whatever mode this server runs in now.
+        """
         from openadapt_flow.agent.bridge import BridgeError
         from openadapt_flow.handoff import HandoffError, make_handoff, receipt_for_run
 
         result = result_for(run_id)
+        if result.get("mode") == "sandbox" or result.get("sandbox"):
+            # Checked before any run folder is read, so a sandbox run that
+            # somehow has a receipt file still never travels with one.
+            raise BridgeError(f"no handoff for this run: {SANDBOX_NO_RECEIPT}")
         if result.get("outcome") == "running":
             raise BridgeError("the run is still running; it has no receipt yet")
+        record = record_for(run_id)
+        if not isinstance(record, Mapping):
+            raise BridgeError(f"no handoff for this run: {NO_PROVENANCE}")
+        if record.get("mode") == "sandbox":
+            raise BridgeError(f"no handoff for this run: {SANDBOX_NO_RECEIPT}")
+        if (
+            record.get("state") != "finished"
+            or record.get("mode") not in RECEIPT_MODES
+            or record.get("mode") != result.get("mode")
+        ):
+            raise BridgeError(f"no handoff for this run: {NO_PROVENANCE}")
         try:
             receipt = receipt_for_run(run_dir_for(run_id), public=public)
             return make_handoff(

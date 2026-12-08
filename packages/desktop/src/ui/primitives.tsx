@@ -105,16 +105,13 @@ export function EmptyState({
   title,
   body,
   action,
-  motif = "▚▖",
 }: {
   title: string;
   body: string;
   action?: ReactNode;
-  motif?: string;
 }) {
   return (
     <div className="empty">
-      <div className="motif">{motif}</div>
       <h3>{title}</h3>
       <p>{body}</p>
       {action}

@@ -903,6 +903,95 @@ class OnScreenReadbackVerifier(VerifierAdapterBase):
             expected_value=expected,
         )
 
+    def _read_labelled(self, field: Any, expected: str, label: str) -> EffectVerdict:
+        from openadapt_flow.runtime.post_save_screen import NOT_CHECKED
+
+        """Read a labelled field: only the value bound to ``label`` counts.
+
+        The marked element (page structure) or region (OCR) is read whole,
+        and the shared strict matcher
+        (:func:`openadapt_types.evidence.evaluate_field`) must find the value
+        bound to the label. The label missing, a value inside longer text, or
+        two values under the label is INDETERMINATE; another value under the
+        label is REFUTED.
+        """
+
+        try:
+            from openadapt_types.evidence import Verdict as Seen
+            from openadapt_types.evidence import evaluate_field
+        except ImportError:  # pragma: no cover - openadapt-types before 0.25
+            return EffectVerdict(
+                verdict=Verdict.INDETERMINATE,
+                kind=EffectKind.FIELD_EQUALS,
+                substrate=self.substrate,
+                reason="the strict field matcher is not installed",
+                expected_value=expected,
+            )
+        x, y, w, h = tuple(field.region)
+        text: Optional[str] = None
+        if getattr(field, "source", "ocr") == "structure":
+            reader = getattr(self._backend, "displayed_text_at", None)
+            if callable(reader):
+                try:
+                    text = reader(x + w // 2, y + h // 2)
+                except Exception:  # noqa: BLE001 - an unreadable field is uncertain
+                    text = NOT_CHECKED
+        else:
+            try:
+                text, conf = self._read_region((x, y, w, h))
+            except Exception:  # noqa: BLE001 - an unreadable field is uncertain
+                text, conf = NOT_CHECKED, 0.0
+            if conf < READABLE_CONF:
+                text = None
+        if not text or not text.strip():
+            return EffectVerdict(
+                verdict=Verdict.INDETERMINATE,
+                kind=EffectKind.FIELD_EQUALS,
+                substrate=self.substrate,
+                reason="no readable text at the marked field",
+                expected_value=expected,
+            )
+        kind = str(getattr(field, "value_kind", "text") or "text")
+        seen = evaluate_field(expected, text, label=label, kind=kind)  # type: ignore[arg-type]
+        bound = list(getattr(seen, "bound_values", ()) or ())
+        if (
+            seen.basis == "label"
+            and kind == "date"
+            and len(bound) == 1
+            and seen.verdict in (Seen.MATCH, Seen.MISMATCH)
+        ):
+            # A date compares with the field's declared day/month order.
+            comparison = compare_value(
+                bound[0],
+                expected,
+                kind="date",
+                source="structure",
+                date_order=getattr(field, "date_order", None),
+                exact=True,
+            )
+            seen_verdict = {"match": Seen.MATCH, "mismatch": Seen.MISMATCH}.get(
+                comparison, Seen.AMBIGUOUS
+            )
+        else:
+            seen_verdict = seen.verdict
+        if seen.basis == "label" and seen_verdict is Seen.MATCH:
+            verdict, reason = Verdict.CONFIRMED, "the value is shown under its label"
+        elif seen.basis == "label" and seen_verdict is Seen.MISMATCH:
+            verdict, reason = Verdict.REFUTED, "another value is shown under the label"
+        else:
+            verdict, reason = (
+                Verdict.INDETERMINATE,
+                "the value is not shown bound to its label",
+            )
+        return EffectVerdict(
+            verdict=verdict,
+            kind=EffectKind.FIELD_EQUALS,
+            substrate=self.substrate,
+            reason=reason,
+            observed_value=_normalize(text),
+            expected_value=expected,
+        )
+
     def _read_fields(self, fields: list, params: dict) -> EffectVerdict:
         """Read every marked field; all must read back.
 
@@ -924,7 +1013,10 @@ class OnScreenReadbackVerifier(VerifierAdapterBase):
                 )
             kind = getattr(field, "value_kind", "text")
             order = getattr(field, "date_order", None)
-            if getattr(field, "source", "ocr") == "structure":
+            label = getattr(field, "label", None)
+            if label:
+                one = self._read_labelled(field, want, label)
+            elif getattr(field, "source", "ocr") == "structure":
                 one = self._read_structure(
                     want, tuple(field.region), value_kind=kind, date_order=order
                 )

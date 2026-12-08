@@ -31,14 +31,17 @@ openadapt flow visualize <out>/bundle --out graph.html
 openadapt flow lint <out>/bundle
 ```
 
-Run the same certified bundle against a fault-injecting backend:
+See what a crash does to a batch:
 
 ```bash
-openadapt quickstart --break-it --out openadapt-quickstart-broken
+openadapt quickstart --out openadapt-quickstart-restart
 ```
 
-The application displays success, but the backend does not save the record.
-The independent effect verifier detects the mismatch and returns `HALTED`.
+After the tutorial run, the quickstart starts a batch of two notes in a
+separate worker process and stops that process with SIGKILL after note 1 is
+saved and checked. It restarts the batch with the same write ledger on disk.
+The restart finds note 1 in the ledger and sends no save for it, then saves
+note 2. Reopening each chart shows each note once.
 
 ## Run the manual demo lifecycle
 
@@ -58,7 +61,7 @@ an unarmed irreversible click. The permissive certification is only a smoke
 gate. The Demo replay returns `COMPLETED_UNVERIFIED`, not `VERIFIED`.
 
 Use `openadapt flow tutorial` for the effect-verified first run.
-`openadapt quickstart --break-it` is the halt demo. For a real workflow, add
+`openadapt quickstart` shows the crash and restart. For a real workflow, add
 the application boundary, action risks, identity requirements, effect verifier,
 fault cases, and deployment policy before production use.
 

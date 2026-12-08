@@ -1,11 +1,11 @@
-# OpenAdapt Guard (Chrome Extension — Manifest V3)
+# OpenAdapt Guard (Chrome Extension, Manifest V3)
 
-Verify web form saves with local read-back checks and offline-verifiable Ed25519 signed receipts. Zero telemetry, zero remote code, zero data egress.
+Verify web form saves with local read-back checks and offline-verifiable Ed25519 signed receipts. It sends no telemetry, loads no remote code, and sends no data off the machine.
 
 ## What It Does
 
 1. **Arm on demand (`activeTab`)**: Click the OpenAdapt Guard toolbar icon and click **Arm Guard on This Tab**. No broad `<all_urls>` host permissions are requested.
-2. **Fail-closed privacy capture**: On form submit, captures intended values for visible non-sensitive fields only — automatically excluding `input[type="password"]`, `input[type="hidden"]`, `input[type="file"]`, credit-card `autocomplete="cc-*"` fields, and sensitive token/secret/CSRF field names.
+2. **Fail-closed privacy capture**: On form submit, captures intended values for visible non-sensitive fields only, automatically excluding `input[type="password"]`, `input[type="hidden"]`, `input[type="file"]`, credit-card `autocomplete="cc-*"` fields, and sensitive token/secret/CSRF field names.
 3. **Deterministic read-back check**: Waits for the page DOM to settle, reads back visible persisted values and visible error banners (`[role="alert"]`, `.error`, `.alert-danger`, etc.), and computes a deterministic `PASS`, `MISMATCH`, or `ERROR_BANNER` verdict.
 4. **Local Ed25519 signed receipts**: Signs the verification payload locally using WebCrypto Ed25519 (keypair persisted only in `chrome.storage.local`). Verify the signature in one click or export the receipt JSON for offline auditing.
 

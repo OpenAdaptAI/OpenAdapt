@@ -87,13 +87,37 @@ openadapt wrap --task task.json --request-id first-run \
   --param note="hello from the agent" --max-cost-usd 2 --person "Your Name"
 ```
 
-The agent does the task once. Confirm the proposed read-back checks, review
-the steps and attend the canary when the terminal asks. The program is then
-admitted, and later calls run it with no model calls.
+`wrap` asks you two questions.
 
-`--person` needs an interactive terminal: the person's typed confirmations are
-the admission evidence, so `wrap` refuses `--person` when input is piped or
-the run is a script. To admit without a person at the terminal, pass
+1. **Before the agent starts:** it shows what the agent may do on this run
+   and asks `Allow it? [y/N]`. That covers the app's origins, the values you
+   passed, the text the task declares and the one record it may save. On
+   `y`, `wrap` records your permission as a signed teach authorization. Every agent-taught program
+   needs one, or admission refuses it with `teach_auth_not_recorded`. The
+   first time, it also creates your approver key in the key directory. The
+   key is encrypted under `OPENADAPT_JIT_KEY_PASSPHRASE` if you set it, else
+   under a passphrase derived from this computer's local key, so you aren't
+   asked for one. Input values are stored as digests, never as text. The
+   agent then does the task once, and its one save goes ahead after the
+   right-record check; a second save is refused.
+2. **After the run:** it shows the record checks that decide VERIFIED from
+   now on and the program's steps, and asks `Admit this program if its test
+   save verifies? [y/N]`. On `y` it runs a test save (the canary) with your
+   `canary_params` and admits the program only if that save ends VERIFIED.
+
+If a first run fails and you run `wrap` again with the same values, it
+reuses the permission you gave and asks only the second question.
+
+Without `--approver-root` or `OPENADAPT_APPROVER_ROOT`, `wrap` trusts only an
+approver list rooted in your own key. For a team list, pin its root and set
+the passphrase. If you aren't on the list, `wrap` stops and prints the
+command an approver on it runs to add you. To use a statement signed
+elsewhere, pass `--teach-authorization` and `--approver-root` instead.
+
+`--person` needs an interactive terminal: the person's answers are the
+admission evidence, so `wrap` refuses `--person` when input is piped or the
+run is a script. The questions go to stderr, so you can send stdout (the JSON
+result) to a file. To admit without a person at the terminal, pass
 `--admit-key` with the encrypted key of a registered admitter instead.
 
 If the model key for `--provider` is not set, `wrap` stops before the agent
