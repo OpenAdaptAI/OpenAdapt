@@ -1286,3 +1286,170 @@ def test_start_in_a_window_without_a_web_tab_fails_while_another_records() -> No
     assert reply["active"] is True
     assert second["recording"] is True and second["recordingTabId"] == 10
     assert probe["captured"] is True
+
+
+# --- Captions and capture follow the run ID (Codex P1s on #2805) ------------
+
+_RUN_A_TAB = {
+    "id": 30,
+    "windowId": 1,
+    "active": True,
+    "url": "https://emr.example.com/",
+}
+_OTHER_WINDOW_TAB = {
+    "id": 40,
+    "windowId": 2,
+    "active": True,
+    "url": "https://crm.example.org/",
+}
+_RECORDED_TAB = {
+    "id": 50,
+    "windowId": 3,
+    "active": True,
+    "url": "https://ehr.example.net/",
+}
+
+
+@pytest.mark.parametrize("panel_window", (2, 5))
+def test_a_new_run_never_inherits_the_previous_runs_tab(panel_window: int) -> None:
+    # Run A runs on tab 30. The panel misses A's end and first sees run B from
+    # window 2 (a web tab) or window 5 (no web tab). B must not use tab 30 for
+    # captions or capture; A's captions there are cleared.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _highlight_state("run-a", None, "A"),
+            "tabs": [_RUN_A_TAB, _OTHER_WINDOW_TAB, _RECORDED_TAB],
+            "steps": [
+                _start(window_id=3),
+                _sync(windowId=1),
+                {"op": "host", "state": _highlight_state("run-b", None, "B")},
+                _sync(windowId=panel_window),
+                _ready(30),
+                {"op": "evidence", "tabId": 30},
+                {"op": "evidence", "tabId": 40},
+                {"op": "evidence", "tabId": 50},
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[1]["activeRunTabId"] == 30 and r[1]["highlightedTabs"] == [30]
+    b = r[3]
+    assert 30 in b["clearedTabs"] and 30 not in b["highlightedTabs"]
+    assert r[4]["highlightedTabs"] == []  # a reload of tab 30 gets nothing back
+    assert r[5]["captured"] is False
+    assert r[7]["captured"] is True  # the recording's own tab
+    if panel_window == 2:
+        assert b["activeRunTabId"] == 40 and b["highlightedTabs"] == [40]
+        assert r[6]["captured"] is True
+    else:
+        assert b["activeRunTabId"] is None and b["highlightedTabs"] == []
+        assert r[6]["captured"] is False
+    run_off = [
+        m["tabId"]
+        for m in out["tabMessages"]
+        if m["type"] == "SET_RUN_ACTIVE" and m["active"] is False
+    ]
+    assert 30 in run_off
+
+
+def test_a_closed_run_tab_moves_neither_captions_nor_capture() -> None:
+    # Run A's tab closes and Chrome activates an unrelated tab in the same
+    # window. Neither A's live nor its final captions, nor capture, may move
+    # there. A later run B binds that tab normally.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _highlight_state("run-a", None, "A"),
+            "tabs": [_RUN_A_TAB, _RECORDED_TAB],
+            "steps": [
+                _start(window_id=3),
+                _sync(windowId=1),
+                {"op": "close", "tabId": 30},
+                {
+                    "op": "open",
+                    "tab": {
+                        "id": 41,
+                        "windowId": 1,
+                        "url": "https://mail.example.org/",
+                    },
+                },
+                _sync(windowId=1),
+                _ready(41),
+                {"op": "evidence", "tabId": 41},
+                {
+                    "op": "host",
+                    "state": _highlight_state("run-a", "verified_done", "A"),
+                },
+                _sync(windowId=1),
+                _ready(41),
+                {"op": "host", "state": _highlight_state("run-b", None, "B")},
+                _sync(windowId=1),
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[1]["activeRunTabId"] == 30 and r[1]["highlightedTabs"] == [30]
+    live = r[4]
+    assert live["activeRunTabId"] is None
+    assert live["highlightedTabs"] == [] and 41 in live["clearedTabs"]
+    assert r[5]["highlightedTabs"] == []
+    assert r[6]["captured"] is False
+    final = r[8]
+    assert final["activeRunTabId"] is None and final["highlightedTabs"] == []
+    assert r[9]["highlightedTabs"] == []
+    assert r[11]["activeRunTabId"] == 41 and r[11]["highlightedTabs"] == [41]
+
+
+@pytest.mark.parametrize("outcome", TERMINAL_OUTCOMES)
+def test_a_terminal_run_revokes_capture_and_captions_beyond_its_own_tab(
+    outcome: str,
+) -> None:
+    # Run on tab 30 with popup 31, recording on tab 50. On every terminal
+    # outcome the run tab and popup leave capture, the popup and every other
+    # tab lose the captions, and only tab 30 keeps that run's final captions.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _highlight_state("run-a", None, "A"),
+            "tabs": [_RUN_A_TAB, _RECORDED_TAB],
+            "steps": [
+                _start(window_id=3),
+                _sync(windowId=1),
+                {
+                    "op": "open",
+                    "tab": {
+                        "id": 31,
+                        "windowId": 1,
+                        "openerTabId": 30,
+                        "url": "https://sso.example.com/login",
+                    },
+                },
+                _ready(31),
+                {"op": "host", "state": _highlight_state("run-a", outcome, "A")},
+                _sync(windowId=1),
+                _ready(31),
+                _ready(50),
+                _ready(30),
+                {"op": "evidence", "tabId": 30},
+                {"op": "evidence", "tabId": 31},
+                {"op": "evidence", "tabId": 50},
+                {"op": "host", "state": _highlight_state("run-b", None, "B")},
+                _sync(windowId=3),
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[2]["popups"] == [31] and r[3]["highlightedTabs"] == [31]
+    ended = r[5]
+    assert ended["activeRunTabId"] is None and ended["popups"] == []
+    assert ended["highlightedTabs"] == [30]
+    assert {31, 50} <= set(ended["clearedTabs"])
+    assert r[6]["highlightedTabs"] == [] and r[7]["highlightedTabs"] == []
+    assert r[8]["highlightedTabs"] == [30]
+    assert r[9]["captured"] is False and r[10]["captured"] is False
+    assert r[11]["captured"] is True
+    # The next run takes another tab: run A's final captions leave tab 30.
+    nxt = r[13]
+    assert nxt["activeRunTabId"] == 50 and nxt["highlightedTabs"] == [50]
+    assert 30 in nxt["clearedTabs"]
