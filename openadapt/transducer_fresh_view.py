@@ -31,6 +31,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, runtime_checkable
+from urllib.parse import urlsplit
 
 from openadapt.transducer_obligations import (
     CompiledFieldObligation,
@@ -99,13 +100,39 @@ def _status_ok(status: Any) -> bool:
         return False
 
 
+# Background loads of page assets, never a read of a record.
+_STATIC_ASSET_SUFFIXES = (
+    ".js",
+    ".css",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".svg",
+    ".ico",
+    ".webp",
+    ".woff",
+    ".woff2",
+    ".ttf",
+)
+
+
+def _is_static_asset(url: str) -> bool:
+    try:
+        path = urlsplit(url.strip()).path
+    except ValueError:
+        return False
+    return path.lower().endswith(_STATIC_ASSET_SUFFIXES)
+
+
 def fresh_view_from_observed(
     fetches: Sequence[ObservedFetch] | None, *, agent_session: str = ""
 ) -> FreshView | None:
     """A fresh view from fetches the runtime observed, or ``None``.
 
-    Only reads (``GET``) answered 2xx and not from a cache count. Any of them
-    from a session other than ``agent_session`` makes it a separate session.
+    Only reads (``GET``) answered 2xx, not from a cache and not of a static
+    asset (a script, stylesheet, image or font) count. Any of them from a
+    session other than ``agent_session`` makes it a separate session.
     """
 
     good = [
@@ -116,6 +143,7 @@ def fresh_view_from_observed(
         and _status_ok(f.status)
         and not f.from_cache
         and f.url.strip()
+        and not _is_static_asset(f.url)
     ]
     if not good:
         return None

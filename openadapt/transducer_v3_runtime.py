@@ -1435,20 +1435,21 @@ class TransducerV3Hooks:
         pins = [_norm_text(v) for v in self.owner.pinned.values() if str(v).strip()]
         if not pins:
             return
-        back = self.readback(state, observation, task)
+        # Only this screen's own text: a verifier's answer is judged at DONE
+        # on its observed fetches, never here as a reopened record.
+        back = self.screen_readback(observation)
         raw_obs = _get(observation, "raw_observation")
         if isinstance(raw_obs, Mapping) and any(raw_obs.get(k) for k in _SCREEN_FLAGS):
             # This screen's own fields are read below, so an editable form or
-            # a toast here never confirms a write, whoever supplied the text.
-            # A separate session verifies at DONE on its own read-back alone.
+            # a toast here never confirms a write.
             ep.screen_on_record = False
             return
         if back is None or readback_refusal(back) is not None:
             ep.screen_on_record = False
             return
-        if _declares_separate_session(back) or self.seen_separate_session(state, back):
+        if _declares_separate_session(back):
             # Another session's text never vouches for this screen's fields,
-            # whether it says so (even with no session id) or the observer saw it.
+            # even when it says so with no session id.
             ep.screen_on_record = False
             return
         saved = _norm_text(back.get("readback_text") or "")
@@ -1594,12 +1595,18 @@ class TransducerV3Hooks:
     def readback(
         self, state: EpisodeState, observation: Any, task: Any
     ) -> dict[str, Any] | None:
-        raw_obs = _get(observation, "raw_observation")
-        text = raw_obs.get("readback_text") if isinstance(raw_obs, Mapping) else None
-        if text is None and self.owner.rung2_verifier is not None:
+        back = self.screen_readback(observation)
+        if back is None and self.owner.rung2_verifier is not None:
             res = self.owner.rung2_verifier(observation, task, state)
             if isinstance(res, Mapping) and res.get("readback_text") is not None:
                 return self.flag_check(state, res, observation)  # type: ignore[no-any-return]
+        return back
+
+    @staticmethod
+    def screen_readback(observation: Any) -> dict[str, Any] | None:
+        """The read-back this screen itself shows, with its flags, or ``None``."""
+        raw_obs = _get(observation, "raw_observation")
+        text = raw_obs.get("readback_text") if isinstance(raw_obs, Mapping) else None
         if text is None:
             return None
         out = {

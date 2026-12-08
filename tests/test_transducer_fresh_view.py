@@ -902,18 +902,62 @@ def test_a_refused_or_editable_read_back_never_reopens_the_record(
     assert _claim(tr, state) == "COMPLETED_UNVERIFIED"
 
 
-def test_an_accepted_verifier_read_back_does_reopen_the_record() -> None:
+def test_a_verifier_read_back_never_reopens_the_record() -> None:
+    """Only this screen's own text can reopen the record. A verifier's answer
+    with no observed fetch never does, whatever the reopened fields show."""
     tr = SimplexTransducer(
-        _Agent([_fill("#d", "5"), _commit(), {"type": "click"}]),
+        _Agent([_fill("#d", "5"), _commit()] + [{"type": "done"}] * 4),
         pinned={"name": "Delta Co"},
         rung2_verifier=lambda _o, _t, _s: {"readback_text": "Name: Delta Co"},
     )
-    task = _task("accepted")
+    task = _task("verifier-text")
     tr.act(_rec_obs(), task)
     tr.act(_rec_obs(dose="5"), task)
-    tr.act(_rec_obs(dose="5", reopened=True), task)
-    state = tr.get_state("r", "accepted")
-    assert state.save_evidence_commit == 1 and _claim(tr, state) == "VERIFIED"
+    for _ in range(3):
+        tr.act(_rec_obs(dose="5", reopened=True), task)
+    state = tr.get_state("r", "verifier-text")
+    assert state.save_evidence_commit == 0
+    assert not any(w.confirmed for w in tr._v3.ep(state).writes)
+    assert "VERIFIED" not in _outcomes(state)
+    assert _claim(tr, state) == "COMPLETED_UNVERIFIED"
+
+
+def test_this_screen_showing_the_pinned_record_does_reopen_it() -> None:
+    tr = SimplexTransducer(
+        _Agent([_fill("#d", "5"), _commit(), {"type": "click"}]),
+        pinned={"name": "Delta Co"},
+    )
+    task = _task("screen-text")
+    tr.act(_rec_obs(), task)
+    tr.act(_rec_obs(dose="5"), task)
+    tr.act(_rec_obs("Name: Delta Co", dose="5", reopened=True), task)
+    state = tr.get_state("r", "screen-text")
+    assert state.save_evidence_commit == 1
+    assert state.save_evidence.fresh_view.kind == "reopened_record"
+    assert _claim(tr, state) == "VERIFIED"
+
+
+@pytest.mark.parametrize(
+    "session, kind", [("", "server_reload"), ("s2", "separate_session")]
+)
+def test_a_verifier_read_back_with_an_observed_fetch_verifies(
+    session: str, kind: str
+) -> None:
+    observer = _Observer()
+    tr = SimplexTransducer(
+        _Agent([_fill("#d", "5"), _commit()] + [{"type": "done"}] * 4),
+        pinned={"name": "Delta Co"},
+        rung2_verifier=_observed({"readback_text": MATCH}, observer, session),
+        fetch_observer=observer,
+    )
+    task = _task("observed-" + kind)
+    tr.act(_rec_obs(), task)
+    tr.act(_rec_obs(dose="5"), task)
+    for _ in range(3):
+        tr.act(_rec_obs(dose="5"), task)
+    state = tr.get_state("r", "observed-" + kind)
+    assert "VERIFIED" in _outcomes(state)
+    assert state.save_evidence.fresh_view.kind == kind
 
 
 def test_a_pinned_identity_never_stands_for_a_written_value() -> None:
@@ -1698,3 +1742,77 @@ def test_a_value_entered_twice_in_one_form_does_not_authorize_a_second_save(
     assert any("DUPLICATE_SAVE" in str(iv) for iv in state.intervention_log)
     assert not (isinstance(out, dict) and out.get("is_commit"))
     assert len(second.wal.commits_for("r", "violet-twice")) == 1
+
+
+class _CountingObserver(_Observer):
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls = 0
+
+    def fetches_between(self, start: float, end: float) -> list[ObservedFetch]:
+        self.calls += 1
+        return super().fetches_between(start, end)
+
+
+def _step_cap(final: dict[str, Any]) -> tuple[SimplexTransducer, Any, Any]:
+    """Save, then hit the step cap with a Rung 2 check the observer sees
+    reload the record in the agent's own session; the check refuses until
+    the step cap so only that call can verify."""
+    observer = _CountingObserver()
+    armed = {"on": False}
+
+    def check(*_args: Any) -> Any:
+        if not armed["on"]:
+            return {"verified": False}
+        observer.see()
+        return {"readback_text": MATCH}
+
+    tr = SimplexTransducer(
+        _Agent([_fill("#d", "5"), _commit()]),
+        rung2_verifier=check,
+        fetch_observer=observer,
+    )
+    task = _task("cap")
+    tr.act(_rec_obs(), task)
+    tr.act(_rec_obs(dose="5"), task)
+    armed["on"] = True
+    before = observer.calls
+    receipt = tr.finalize_on_step_cap(final, task)
+    assert observer.calls - before == 1  # one observer query per timed check
+    return tr, tr.get_state("r", "cap"), receipt
+
+
+@pytest.mark.parametrize("flag", ["is_editable", "is_toast"])
+def test_step_cap_same_session_reload_keeps_this_screens_flags(flag: str) -> None:
+    _tr, state, receipt = _step_cap(_rec_obs(dose="5", **{flag: True}))
+    assert str(receipt.outcome) == "COMPLETED_UNVERIFIED"
+    assert "VERIFIED" not in _outcomes(state)
+
+
+def test_step_cap_same_session_reload_on_a_plain_screen_verifies() -> None:
+    _tr, state, receipt = _step_cap(_rec_obs(dose="5"))
+    assert str(receipt.outcome) == "VERIFIED"
+    assert state.save_evidence.fresh_view.kind == "server_reload"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://app.test/static/logo.png",
+        "https://app.test/assets/app.js?v=3#main",
+        "https://app.test/fonts/Inter.WOFF2",
+        "/styles/site.CSS?x=1",
+    ],
+)
+def test_a_static_asset_load_is_not_a_fresh_view(url: str) -> None:
+    now = time.time()
+    assert fresh_view_from_observed([ObservedFetch("GET", url, 200, now)]) is None
+    assert (
+        fresh_view_from_observed([ObservedFetch("GET", url, 200, now, session="s2")])
+        is None
+    )
+    # A record read among the asset loads still counts.
+    view = fresh_view_from_observed(
+        [ObservedFetch("GET", url, 200, now), ObservedFetch("GET", URL, 200, now)]
+    )
+    assert view is not None and view.kind == "server_reload"

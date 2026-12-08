@@ -3154,10 +3154,10 @@ class SimplexTransducer:
         ep = self._v3.ep(state)
         return not self._v3._only_workspace_commits(state, ep)
 
-    @staticmethod
-    def _timed_check(fn: Any) -> Any:
-        """Wrap a check so the runtime records when it ran and what it
-        returned; the fetch observer is asked about that window only."""
+    def _timed_check(self, fn: Any) -> Any:
+        """Wrap a check so the runtime records when it ran, what it returned
+        and the fetches the observer saw in that window, asked once as the
+        check finishes so every judge of this check sees the same reads."""
 
         if fn is None:
             return None
@@ -3168,8 +3168,15 @@ class SimplexTransducer:
             end = time.time()
             state = args[-1] if args else None
             if isinstance(state, EpisodeState):
+                observer = self.fetch_observer
+                # An observer that raises stops the step: nothing is admitted.
+                fetches = (
+                    tuple(observer.fetches_between(start, end))
+                    if observer is not None
+                    else ()
+                )
                 with state._lock:
-                    state.last_check = (start, end, result)
+                    state.last_check = (start, end, result, fetches)
             return result
 
         timed.__wrapped__ = fn  # type: ignore[attr-defined]
@@ -3183,8 +3190,7 @@ class SimplexTransducer:
         last = state.last_check
         if self.fetch_observer is None or last is None or last[2] is not result:
             return []
-        # An observer that raises stops the step: nothing is admitted.
-        return list(self.fetch_observer.fetches_between(last[0], last[1]))
+        return list(last[3])
 
     def _relink_check(self, state: EpisodeState, result: Any, copy: Any) -> None:
         """``copy`` (``result`` reshaped) now stands for the timed check that
@@ -3193,7 +3199,7 @@ class SimplexTransducer:
         last = state.last_check
         if last is not None and last[2] is result:
             with state._lock:
-                state.last_check = (last[0], last[1], copy)
+                state.last_check = (last[0], last[1], copy, last[3])
 
     def _agent_session(self) -> str:
         return str(getattr(self.fetch_observer, "agent_session", "") or "")
