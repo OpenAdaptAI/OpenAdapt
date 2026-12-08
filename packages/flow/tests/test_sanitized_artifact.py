@@ -106,7 +106,7 @@ class SyntaxHostileScrubber:
         (("qualification", "project_id"), "f6d239d0-0b5e-440f-b794-bbe69cc01115"),
         (
             ("qualification", "environment", "environment_observer_id"),
-            "backend:PlaywrightBackend",
+            "backend:openadapt_flow.backends.playwright_backend.PlaywrightBackend",
         ),
         (("steps", 0, "anchor", "landmarks", 0, "relation"), "left_of"),
         (
@@ -1416,7 +1416,7 @@ def _wrap_files(
     identity = IdentityTemplate(
         salt="646cd87caf2a01a84eda161c4aa63a40",
         punctuation_policy="strict-lexeme-punctuation-v2",
-        structured="cde5be965c7069e69e1bd3306c35f998ad39af9df99c6fbdd7e14bf51c012fff",
+        structured="cde5be965c7069e6",
         signal_hashes={
             signal_hash_key("structured", "exact"): "a" * 64,
             signal_hash_key(
@@ -4413,3 +4413,222 @@ def test_archive_extraction_never_names_an_unsafe_member(tmp_path, name, symlink
         assert "symlink" in str(exc.value)
     assert "Jane_Doe" not in str(exc.value)
     assert "999" not in str(exc.value)
+
+
+@pytest.mark.parametrize("value", ["1234567890123456789", "STEP_007", "S::STEP_007"])
+@pytest.mark.parametrize(
+    "path",
+    [
+        ("steps", 0, "id"),
+        ("program", "states", "s", "id"),
+        ("qualification", "identity_policies", "step_000", "step_id"),
+    ],
+)
+def test_step_ids_are_exempt_only_in_their_generated_form(path, value):
+    assert not _bundle_string_is_structural(path, value)
+
+
+def test_a_decimal_or_uppercase_step_id_reaches_the_scrubber(tmp_path):
+    privacy.set_text_scrubber(
+        _RedactingScrubber({"1234567890123456789": "[ID]", "STEP_007": "[ID]"})
+    )
+    bundle = _template_bundle(tmp_path)
+    (bundle / "workflow.json").write_text(
+        json.dumps(
+            {
+                "steps": [
+                    {"id": "step_000"},
+                    {"id": "1234567890123456789"},
+                    {"id": "STEP_007"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    destination = tmp_path / "sanitized"
+    sanitize_artifact(bundle, destination, kind="bundle")
+    steps = json.loads((destination / "workflow.json").read_text())["steps"]
+    assert [step["id"] for step in steps] == ["step_000", "[ID]", "[ID]"]
+
+
+@pytest.mark.parametrize(
+    ("value", "kept"),
+    [
+        ("c770c8bdbb6c4864a5e29eec19f4bafd", True),
+        ("f6d239d0-0b5e-440f-b794-bbe69cc01115", True),
+        ("a" * 64, True),
+        ("1234567890123456789", False),
+        ("9" * 16, False),
+        ("C770C8BDBB6C4864A5E29EEC19F4BAFD", False),
+        ("F6D239D0-0B5E-440F-B794-BBE69CC01115", False),
+    ],
+)
+def test_recording_ids_are_exempt_only_as_a_uuid_or_digest(value, kept):
+    assert _bundle_string_is_structural(("recording_id",), value) is kept
+
+
+@pytest.mark.parametrize(
+    ("path", "kept"),
+    [
+        (("steps", 0, "anchor", "identity_template", "structured"), "a1" * 8),
+        (("steps", 0, "anchor", "identity_template", "salt"), "a1" * 16),
+        (("steps", 0, "expect", 0, "phash"), "a1" * 8),
+    ],
+)
+def test_writer_hex_fields_are_exempt_only_at_their_exact_width(path, kept):
+    assert _bundle_string_is_structural(path, kept)
+    assert not _bundle_string_is_structural(path, "9" * 19)
+    assert not _bundle_string_is_structural(path, kept + "a1")
+    assert not _bundle_string_is_structural(path, kept.upper())
+
+
+def test_a_decimal_number_in_a_writer_hex_field_reaches_the_scrubber(tmp_path):
+    privacy.set_text_scrubber(_RedactingScrubber({"9" * 19: "[NUM]"}))
+    bundle = _template_bundle(tmp_path)
+    (bundle / "workflow.json").write_text(
+        json.dumps(
+            {
+                "steps": [
+                    {
+                        "id": "step_000",
+                        "anchor": {
+                            "identity_template": {
+                                "structured": "9" * 19,
+                                "salt": "9" * 19,
+                            }
+                        },
+                        "expect": [{"phash": "9" * 19}],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    destination = tmp_path / "sanitized"
+    sanitize_artifact(bundle, destination, kind="bundle")
+    (step,) = json.loads((destination / "workflow.json").read_text())["steps"]
+    assert step["anchor"]["identity_template"] == {
+        "structured": "[NUM]",
+        "salt": "[NUM]",
+    }
+    assert step["expect"] == [{"phash": "[NUM]"}]
+    approve_derivative(destination, source=bundle, reviewer="privacy-reviewer")
+
+
+_OBSERVER = ("qualification", "environment", "environment_observer_id")
+
+
+def test_builtin_observer_ids_match_their_owners():
+    from openadapt_flow.qualification_web_session import (
+        SIGNED_IN_WEB_SESSION_OBSERVER_ID,
+    )
+    from openadapt_flow.qualify.environment import WEB_OBSERVER_ID
+    from openadapt_flow.qualify.windows import WINDOWS_OBSERVER_ID
+    from openadapt_flow.sanitized_artifact import _BUILTIN_ENVIRONMENT_OBSERVER_IDS
+
+    assert _BUILTIN_ENVIRONMENT_OBSERVER_IDS == {
+        WEB_OBSERVER_ID,
+        WINDOWS_OBSERVER_ID,
+        SIGNED_IN_WEB_SESSION_OBSERVER_ID,
+    }
+
+
+def test_a_backend_observer_id_stays_exempt():
+    from openadapt_flow.qualification_environment import (
+        BackendQualificationEnvironmentObserver,
+    )
+
+    observed = BackendQualificationEnvironmentObserver(object()).observer_id
+    assert _bundle_string_is_structural(_OBSERVER, observed)
+
+
+@pytest.mark.parametrize(
+    "value", ["MRN-123", "backend:MRN-123", "backend:Jane_Doe", "fixture-observer"]
+)
+def test_a_custom_observer_id_is_not_exempt(value):
+    assert not _bundle_string_is_structural(_OBSERVER, value)
+
+
+def test_a_custom_observer_id_reaches_the_scrubber(tmp_path):
+    privacy.set_text_scrubber(_RedactingScrubber({"MRN-123": "[MRN]"}))
+    bundle = _template_bundle(tmp_path)
+    (bundle / "workflow.json").write_text(
+        json.dumps(
+            {
+                "steps": [{"id": "step_000"}],
+                "qualification": {
+                    "environment": {"environment_observer_id": "MRN-123"}
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    destination = tmp_path / "sanitized"
+    sanitize_artifact(bundle, destination, kind="bundle")
+    workflow = json.loads((destination / "workflow.json").read_text())
+    assert workflow["qualification"]["environment"] == {
+        "environment_observer_id": "[MRN]"
+    }
+
+
+_SIGNAL_KEY = "structured|exact|"
+
+
+def test_a_signal_hash_key_inside_a_request_body_is_not_exempt():
+    from openadapt_flow.sanitized_artifact import _json_key_is_structural
+
+    declared = ("steps", 0, "anchor", "identity_template", "signal_hashes")
+    assert _json_key_is_structural("bundle", _SIGNAL_KEY, declared)
+    body = ("steps", 0, "api_binding", "body_template", "signal_hashes")
+    assert not _json_key_is_structural("bundle", _SIGNAL_KEY, body)
+
+
+def test_a_program_state_named_signal_hashes_keeps_its_declared_fields():
+    from openadapt_flow.sanitized_artifact import _json_key_is_structural
+
+    state = ("program", "states", "signal_hashes")
+    assert _json_key_is_structural("bundle", "step", state)
+    assert not _json_key_is_structural("bundle", _SIGNAL_KEY, state)
+
+
+def test_signal_hash_keys_in_a_request_body_reach_the_scrubber(tmp_path):
+    privacy.set_text_scrubber(_RedactingScrubber({"structured": "<KEY>"}))
+    bundle = _template_bundle(tmp_path)
+    (bundle / "workflow.json").write_text(
+        json.dumps(
+            {
+                "steps": [
+                    {
+                        "id": "step_000",
+                        "api_binding": {
+                            "body_template": {"signal_hashes": {_SIGNAL_KEY: "x"}}
+                        },
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    destination = tmp_path / "sanitized"
+    sanitize_artifact(bundle, destination, kind="bundle")
+    (step,) = json.loads((destination / "workflow.json").read_text())["steps"]
+    assert step["api_binding"]["body_template"]["signal_hashes"] == {
+        "<KEY>|exact|": "x"
+    }
+
+
+def test_keys_of_an_undeclared_json_file_reach_the_scrubber(tmp_path):
+    from openadapt_flow.sanitized_artifact import _json_key_is_structural
+
+    assert not _json_key_is_structural("bundle", "steps", ("custom",), rel="extra.json")
+    assert not _json_key_is_structural("bundle", "steps", (), rel="extra.json")
+    privacy.set_text_scrubber(_RedactingScrubber({"steps": "<KEY>"}))
+    bundle = _template_bundle(tmp_path)
+    (bundle / "extra.json").write_text(
+        json.dumps({"custom": {"steps": "val"}}), encoding="utf-8"
+    )
+    destination = tmp_path / "sanitized"
+    sanitize_artifact(bundle, destination, kind="bundle")
+    assert json.loads((destination / "extra.json").read_text()) == {
+        "custom": {"<KEY>": "val"}
+    }

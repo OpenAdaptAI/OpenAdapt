@@ -520,14 +520,41 @@ def _apply_text_redactions(
     return text, applied
 
 
-#: Only the forms Flow generates: a hex digest or UUID, a compiler step id
-#: (``step_007``) and its lifted program state (``s::step_007``). Never free
-#: text after a prefix: ``step:MRN-123`` is scrubbed.
-_OPAQUE_MACHINE_ID = re.compile(
-    r"(?:[0-9a-f]{16,}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|"
-    r"(?:s::)?step_[0-9]+)",
-    re.IGNORECASE,
+#: A compiler step id (``step_007``, compile.py) and its lifted program state
+#: (``s::step_007``, ir.py), exactly as written. Never free text after a
+#: prefix (``step:MRN-123``), another case (``STEP_007``) or a bare number.
+_GENERATED_STEP_ID = re.compile(r"(?:s::)?step_[0-9]+")
+#: A lowercase UUID, as ``str(uuid.uuid4())`` writes it.
+_UUID_VALUE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+#: A recording id: ``uuid.uuid4().hex`` (recorder.py, authoring.py), a UUID
+#: or a SHA-256 digest. Never a digit run of another width.
+_RECORDING_ID = re.compile(
+    r"[0-9a-f]{32}|[0-9a-f]{64}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 )
+#: The observers Flow ships (qualify/environment.py, qualify/windows.py,
+#: qualification_web_session.py; tests/test_sanitized_artifact.py checks
+#: them against their owners) and the id
+#: ``BackendQualificationEnvironmentObserver`` derives from a backend's class
+#: path. Any other observer id is scrubbed.
+_BUILTIN_ENVIRONMENT_OBSERVER_IDS = frozenset(
+    {
+        "openadapt.qualify.web-environment",
+        "openadapt.qualify.windows-environment",
+        "web-signed-in-session",
+    }
+)
+_BACKEND_OBSERVER_ID = re.compile(
+    r"backend:[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+"
+)
+#: The exact widths the writers emit: a perceptual hash of 64 bits
+#: (image_hash.perceptual_hash), a salted structured-identity hash
+#: (identity_template._DIGEST_HEX) and a 16-byte salt
+#: (identity_template.new_salt_hex).
+_WRITER_HEX_FIELDS = {
+    "phash": re.compile(r"[0-9a-f]{16}"),
+    "structured": re.compile(r"[0-9a-f]{16}"),
+    "salt": re.compile(r"[0-9a-f]{32}"),
+}
 #: A salted identity token hash: exactly ``identity_template._DIGEST_HEX``
 #: lowercase hex characters, so a longer decimal identifier is scrubbed.
 _TOKEN_HASH = re.compile(r"[0-9a-f]{16}")
@@ -575,29 +602,6 @@ _RECORDING_STRUCTURAL_JSON_KEYS = frozenset(
 )
 
 
-@lru_cache(maxsize=1)
-def _bundle_structural_json_keys() -> frozenset[str]:
-    """Collect syntax keys declared by the executable bundle schema."""
-
-    from openadapt_flow.ir import Workflow
-
-    found: set[str] = set()
-
-    def visit(node: Any) -> None:
-        if isinstance(node, dict):
-            properties = node.get("properties")
-            if isinstance(properties, dict):
-                found.update(str(key) for key in properties)
-            for child in node.values():
-                visit(child)
-        elif isinstance(node, list):
-            for child in node:
-                visit(child)
-
-    visit(Workflow.model_json_schema())
-    return frozenset(found)
-
-
 def _json_key_is_structural(
     kind: str,
     key: str,
@@ -608,24 +612,22 @@ def _json_key_is_structural(
     if kind == "recording":
         return key in _RECORDING_STRUCTURAL_JSON_KEYS
     if kind == "bundle":
-        if parent and parent[-1] == "signal_hashes":
-            # Identity signal slots are named by identity_signals.signal_hash_key
-            # from a fixed grammar; the captured text is only ever hashed.
-            return bool(_signal_hash_key_shape().fullmatch(key))
-        if _bundle_json_schema(rel) is not None:
-            # Only a field the object at ``parent`` declares: a key under
-            # ``params`` or another data container is application data even
-            # when it shares a schema field's name.
-            return any(
-                isinstance(branch.get("properties"), dict)
-                and key in branch["properties"]
-                for branch, _ in _declared_bundle_leaves(rel, parent)
-            )
-        if any(
-            isinstance(step, str) and step in _DATA_CONTAINER_KEYS for step in parent
-        ):
-            return False
-        return key in _bundle_structural_json_keys()
+        # Only a field the object at ``parent`` declares: a key under
+        # ``params`` or another data container, or in a file without a
+        # declared layout, is application data even when it shares a schema
+        # field's name.
+        for branch, how in _declared_bundle_leaves(rel, parent):
+            if how == "property" and parent[-1] == "signal_hashes":
+                # The declared identity signal map: its slots are named by
+                # identity_signals.signal_hash_key from a fixed grammar; the
+                # captured text is only ever hashed.
+                if _signal_hash_key_shape().fullmatch(key):
+                    return True
+            elif isinstance(branch.get("properties"), dict) and (
+                key in branch["properties"]
+            ):
+                return True
+        return False
     return False
 
 
@@ -888,15 +890,15 @@ def _bundle_string_is_structural(
         return True
     if key.endswith("_at"):
         return bool(_TIMESTAMP_VALUE.fullmatch(value))
-    if key in {"recording_id", "id", "step_id"} and _OPAQUE_MACHINE_ID.fullmatch(value):
-        return True
-    if key.endswith("_id") and re.fullmatch(
-        r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", value, re.IGNORECASE
-    ):
-        return True
-    if key == "environment_observer_id" and re.fullmatch(
-        r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", value
-    ):
+    if key in {"id", "step_id"}:
+        return bool(_GENERATED_STEP_ID.fullmatch(value))
+    if key == "recording_id":
+        return bool(_RECORDING_ID.fullmatch(value))
+    if key == "environment_observer_id":
+        return value in _BUILTIN_ENVIRONMENT_OBSERVER_IDS or bool(
+            _BACKEND_OBSERVER_ID.fullmatch(value)
+        )
+    if key.endswith("_id") and _UUID_VALUE.fullmatch(value):
         return True
     if key == "relation" and value in {"left_of", "right_of", "above", "below"}:
         return True
@@ -912,8 +914,8 @@ def _bundle_string_is_structural(
         return True
     if key in {"c", "r"}:
         return bool(_TOKEN_HASH.fullmatch(value))
-    if key in {"phash", "salt", "structured"} and re.fullmatch(r"[0-9a-f]{16,}", value):
-        return True
+    if key in _WRITER_HEX_FIELDS:
+        return bool(_WRITER_HEX_FIELDS[key].fullmatch(value))
     return False
 
 
