@@ -1758,3 +1758,182 @@ def test_a_popup_opened_by_a_run_popup_while_recording_elsewhere_is_captured() -
     # Both belong to run 1, so run 2 drops them although recording continues.
     assert r[6]["popups"] == []
     assert r[7]["captured"] is False
+
+
+_RUN_B = {"run_id": "run-b", "outcome": None, "halts": []}
+_OTHER_WINDOW_EMR = {
+    "id": 20,
+    "windowId": 2,
+    "active": True,
+    "url": "https://emr.example.com/b",
+}
+
+
+def _begin_sync(bind_id: str, **extra: object) -> dict:
+    return {
+        "op": "begin",
+        "id": bind_id,
+        "msg": {"type": "COPILOT_SYNC_STATE", **extra},
+        "sender": SIDE_PANEL,
+    }
+
+
+def test_a_new_run_never_inherits_a_bind_the_previous_run_finished_late() -> None:
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "tabs": [_EMR_TAB, _OTHER_WINDOW_EMR, _BILLING_TAB],
+            "steps": [
+                # Recording elsewhere, so capture follows the run tab alone.
+                _start(window_id=4),
+                # Run 1 is stored with no tab yet.
+                _sync(),
+                {"op": "storageSetDelay", "ms": 60},
+                # Run 1 starts binding tab 10 in window 1.
+                _begin_sync("bind-a", windowId=1),
+                {"op": "sleep", "ms": 15},
+                # Run B polls from window 2 while that write is in flight; run
+                # 1's bind lands during run B's cleanup write.
+                {"op": "host", "state": _RUN_B},
+                _begin_sync("change-b", windowId=2),
+                {"op": "await", "id": "bind-a"},
+                {"op": "await", "id": "change-b"},
+                {"op": "sleep", "ms": 150},
+                {"op": "storageSetDelay", "ms": 0},
+                {"op": "evidence", "tabId": 10},
+                {"op": "evidence", "tabId": 20},
+            ],
+        }
+    )
+    r = out["results"]
+    # Run 1's superseded bind never activated tab 10.
+    assert not any(
+        m["tabId"] == 10 and m["type"] == "SET_RUN_ACTIVE" and m["active"]
+        for m in out["tabMessages"]
+    )
+    # Run B bound its own window's tab, never run 1's.
+    assert r[8]["activeRunTabId"] == 20
+    assert r[11]["captured"] is False
+    assert r[12]["captured"] is True
+    assert out["sessionStore"][_BOUND_KEY] == {"runId": "run-b", "tabId": 20}
+    assert not any(
+        s["values"].get(_BOUND_KEY) == {"runId": "run-b", "tabId": 10}
+        for s in out["sessionSets"]
+    )
+
+
+def test_closing_a_pending_bind_never_leaves_its_revoked_run_capturing() -> None:
+    # Two windows poll the same unbound run: tab 10's bind lands first, and
+    # tab 20 closes while its own bind is still being written.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "tabs": [_EMR_TAB, _OTHER_WINDOW_EMR, _BILLING_TAB],
+            "steps": [
+                # Recording elsewhere, so capture follows the run tab alone.
+                _start(window_id=4),
+                _sync(),
+                {"op": "storageSetDelay", "ms": 60},
+                _begin_sync("bind-10", windowId=1, tabId=10),
+                {"op": "sleep", "ms": 15},
+                _begin_sync("bind-20", windowId=2, tabId=20),
+                {"op": "await", "id": "bind-10"},
+                {"op": "close", "tabId": 20},
+                {"op": "await", "id": "bind-20"},
+                {"op": "sleep", "ms": 150},
+                {"op": "storageSetDelay", "ms": 0},
+                {"op": "evidence", "tabId": 10},
+            ],
+        }
+    )
+    r = out["results"]
+    store = out["sessionStore"]
+    # The second bind for a run already binding a tab never starts, so tab 20
+    # was never the run's and closing it leaves run 1 on tab 10.
+    assert not any(
+        s["values"].get(_BOUND_KEY) == {"runId": "run-1", "tabId": 20}
+        for s in out["sessionSets"]
+    )
+    assert "openadapt_copilot_revoked_run" not in store
+    assert r[11]["activeRunTabId"] == 10
+    assert store[_BOUND_KEY] == {"runId": "run-1", "tabId": 10}
+    assert r[11]["captured"] is True
+
+    # Run 1 is on tab 10 and its popup is open; a poll rebinding it to tab 20
+    # is in flight when tab 20 closes. That revokes the whole run.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "tabs": [_EMR_TAB, _OTHER_WINDOW_EMR, _BILLING_TAB],
+            "steps": [
+                # Recording elsewhere, so capture follows the run tab alone.
+                _start(window_id=4),
+                _sync(windowId=1),
+                {"op": "open", "tab": _POPUP_TAB},
+                {"op": "storageSetDelay", "ms": 60},
+                _begin_sync("bind-20", windowId=2, tabId=20),
+                {"op": "sleep", "ms": 15},
+                {"op": "close", "tabId": 20},
+                {"op": "await", "id": "bind-20"},
+                {"op": "sleep", "ms": 150},
+                {"op": "storageSetDelay", "ms": 0},
+                {"op": "evidence", "tabId": 10},
+                {"op": "evidence", "tabId": 11},
+                _sync(windowId=1),
+            ],
+        }
+    )
+    r = out["results"]
+    store = out["sessionStore"]
+    assert r[2]["popups"] == [11]
+    assert r[6]["activeRunTabId"] is None and r[6]["popups"] == []
+    assert r[10]["captured"] is False
+    assert r[11]["captured"] is False
+    assert r[12]["activeRunTabId"] is None
+    assert {"step": 6, "tabId": 10, "type": "SET_RUN_ACTIVE", "active": False} in out[
+        "tabMessages"
+    ]
+    assert store["openadapt_copilot_revoked_run"] == "run-1"
+    assert store[_BOUND_KEY] == {"runId": "run-1", "tabId": None}
+    assert store[_POPUPS_KEY] == []
+
+
+def test_a_recording_started_before_the_first_poll_keeps_the_run_popup() -> None:
+    first = _session_after([_sync(windowId=1), {"op": "open", "tab": _POPUP_TAB}])
+    assert first[_BOUND_KEY] == {"runId": "run-1", "tabId": 10}
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "sessionStore": first,
+            "storageGetDelayMs": 40,
+            "tabs": [_EMR_TAB, _POPUP_TAB],
+            "steps": [
+                _start(window_id=1),
+                {"op": "evidence", "tabId": 11},
+                _sync(windowId=1),
+                {"op": "evidence", "tabId": 11},
+            ],
+        }
+    )
+    start, before, sync, after = out["results"]
+    assert start["recordingTabId"] == 10
+    # Unconfirmed until the poll: kept, but never captured.
+    assert start["popups"] == [11]
+    assert before["captured"] is False
+    assert not any(
+        m["tabId"] == 11 and m["type"] == "SET_RECORDING" and m["active"]
+        for m in out["tabMessages"]
+        if m["step"] < 2
+    )
+    # The poll confirms run 1 on tab 10: the popup is live and recording.
+    assert sync["activeRunTabId"] == 10
+    assert sync["popups"] == [11]
+    assert after["captured"] is True
+    assert {"step": 2, "tabId": 11, "type": "SET_RECORDING", "active": True} in out[
+        "tabMessages"
+    ]
+    assert [p["childTabId"] for p in out["sessionStore"][_POPUPS_KEY]] == [11]
