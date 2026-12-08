@@ -204,7 +204,7 @@ def _repo(tmp_path: Path) -> tuple[callable, dict[str, str]]:
     }
     # A side branch off the subject that main never merged.
     git("checkout", "-qb", "side", shas["subject"])
-    shas["side"] = commit("side", "README.md", "side")
+    shas["side"] = commit("side", "notes.md", "side")
     git("checkout", "-q", "main")
     return git, shas
 
@@ -315,6 +315,20 @@ def test_a_package_tree_change_after_the_subject_is_refused(
     assert "differs from" in capsys.readouterr().err
 
 
+def test_a_stale_subject_with_its_own_green_run_is_refused(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    # A wrong subject with a green run of its own compares to itself; the
+    # check against the build tip's tree must still refuse it.
+    _, shas = _repo(tmp_path)
+    monkeypatch.setattr(NG, "subject", lambda tip, paths: shas["base"])
+    code, out, _ = _main(
+        monkeypatch, tmp_path, [_green(shas["base"], 24)], {24: FLOW_JOBS}
+    )
+    assert code == 1 and out == ""
+    assert "the build tip" in capsys.readouterr().err
+
+
 def test_the_subject_own_run_still_releases(tmp_path: Path, monkeypatch) -> None:
     _, shas = _repo(tmp_path)
     code, out, _ = _main(
@@ -351,3 +365,86 @@ def test_later_run_lookups_are_bounded_but_the_subject_is_always_checked(
     assert code == 0
     assert out == f"sha={shas['subject']}\nrun_id=23\n"
     assert not any("/runs/22/" in call for call in calls)
+
+
+def test_five_skipped_later_runs_do_not_hide_the_qualifying_one(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # The subject has no run; five newer runs skipped flow before the batch
+    # run that tested it.
+    git, shas = _repo(tmp_path)
+    newer = []
+    for n in range(5):
+        (tmp_path / "docs.md").write_text(str(n))
+        git("add", "-A")
+        git("commit", "-qm", f"docs {n}")
+        newer.append(git("rev-parse", "HEAD"))
+    runs = [_green(sha, 30 + n) for n, sha in enumerate(newer)]
+    runs.append(_green(shas["later"], 40))
+    jobs = {30 + n: SKIPPED_JOBS for n in range(5)} | {40: FLOW_JOBS}
+    code, out, _ = _main(monkeypatch, tmp_path, runs, jobs)
+    assert code == 0
+    assert out == f"sha={shas['later']}\nrun_id=40\n"
+
+
+def test_a_truncated_search_says_so(tmp_path: Path, monkeypatch, capsys) -> None:
+    _, shas = _repo(tmp_path)
+    monkeypatch.setattr(NG, "MAX_LATER_RUNS", 1)
+    runs = [_green(shas["tip"], 41), _green(shas["later"], 42)]
+    code, out, calls = _main(
+        monkeypatch, tmp_path, runs, {41: SKIPPED_JOBS, 42: FLOW_JOBS}
+    )
+    assert code == 1 and out == ""
+    assert not any("/runs/42/" in call for call in calls)
+    assert "1 older later green run(s) were not inspected" in capsys.readouterr().err
+
+
+def test_a_merged_second_parent_commit_with_the_same_tree_is_refused(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # The side commit is on main's history (merged), descends from the
+    # subject and has flow's tree, but it is not on the first-parent path.
+    git, shas = _repo(tmp_path)
+    git("merge", "-q", "--no-ff", "-m", "merge side", "side")
+    monkeypatch.chdir(tmp_path)
+    assert NG.is_ancestor(shas["side"], "HEAD")
+    assert NG.is_ancestor(shas["subject"], shas["side"])
+    assert NG.tree_equal(shas["side"], "HEAD", ["packages/flow"])
+    code, out, calls = _main(
+        monkeypatch, tmp_path, [_green(shas["side"], 43)], {43: FLOW_JOBS}
+    )
+    assert code == 1 and out == ""
+    assert not any("/runs/43/" in call for call in calls)
+
+
+def test_a_readme_only_change_invalidates_the_launcher_green_run(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    # README.md is the launcher wheel's description, so a later README.md
+    # commit becomes the launcher's subject and needs a run of its own.
+    git, _ = _repo(tmp_path)
+    old = git("rev-parse", "HEAD~1")  # "later", which changed openadapt/
+    (tmp_path / "README.md").write_text("new description")
+    git("add", "-A")
+    git("commit", "-qm", "readme")
+    readme = git("rev-parse", "HEAD")
+    monkeypatch.chdir(tmp_path)
+    assert NG.subject("HEAD", NG.PACKAGES["launcher"][0]) == readme
+    assert not NG.tree_equal(old, readme, NG.PACKAGES["launcher"][0])
+    for shipped in ("README.md", "LICENSE", "CHANGELOG.md"):
+        assert shipped in NG.PACKAGES["launcher"][0]
+
+    monkeypatch.setenv("GITHUB_REPOSITORY", REPO)
+    runs = [_run(id=44, head_sha=old, html_url="https://example/44")]
+
+    def fake_gh(path: str, key: str, paginate: bool = True) -> list[dict]:
+        if key == "jobs":
+            return [{"name": "run-ci (ubuntu-latest, 3.12)", "conclusion": "success"}]
+        if "head_sha=" in path:
+            sha = path.split("head_sha=")[1].split("&")[0]
+            return [run for run in runs if run["head_sha"] == sha]
+        return runs
+
+    monkeypatch.setattr(NG, "_gh", fake_gh)
+    assert NG.main(["launcher", "--tip", "HEAD"]) == 1
+    assert "Refusing to release launcher" in capsys.readouterr().err

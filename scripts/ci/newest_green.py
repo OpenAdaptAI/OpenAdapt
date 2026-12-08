@@ -9,8 +9,8 @@ the package after S, so the package's tree is the one that run tested.
 
 The run may be S's own, or (proposal A in scripts/ci/post_merge_batching.md)
 the push run of a later first-parent commit C on the way from S to the tip
-whose package tree is identical to S's (checked with `git diff --quiet`, so a
-wrong S fails closed). This covers the merge queue pushing several merges at
+whose package tree is identical to S's and to the tip's (checked with
+`git diff --quiet` against both, so a wrong S fails closed). This covers the merge queue pushing several merges at
 once: only the last commit of the push gets a run, and its scope diff (against
 the previous tip) still selects the package. The newest qualifying C wins.
 S's own runs are always looked up; later commits are found among the recent
@@ -63,8 +63,19 @@ PACKAGES: dict[str, tuple[list[str], str, list[str]]] = {
         "packages.yml",
         ["desktop test / ", "desktop build / "],
     ),
+    # Everything the wheel and sdist ship: README.md also supplies the wheel's
+    # description (hatch_build.py), and the sdist includes LICENSE and
+    # CHANGELOG.md (pyproject.toml).
     "launcher": (
-        ["openadapt", "pyproject.toml", "uv.lock", "hatch_build.py"],
+        [
+            "openadapt",
+            "pyproject.toml",
+            "uv.lock",
+            "hatch_build.py",
+            "README.md",
+            "LICENSE",
+            "CHANGELOG.md",
+        ],
         "main.yml",
         ["run-ci ("],
     ),
@@ -72,8 +83,10 @@ PACKAGES: dict[str, tuple[list[str], str, list[str]]] = {
 FAILED = {"failure", "cancelled", "timed_out", "startup_failure"}
 # How many recent successful push runs on main to search for a later commit.
 RECENT_RUNS = 100
-# How many later commits' green runs to inspect for the package's jobs.
-MAX_LATER_RUNS = 5
+# How many later commits' green runs to inspect for the package's jobs. Most
+# skip an unchanged package's jobs; past this many, the refusal says how many
+# were not inspected rather than claiming none qualified.
+MAX_LATER_RUNS = 20
 
 
 def subject(tip: str, paths: list[str]) -> str | None:
@@ -189,25 +202,32 @@ def main(argv: list[str] | None = None) -> int:
         else []
     )
     runs = own + recent
-    run, problems_seen, looked_up = None, [], 0
+    run, problems_seen, looked_up, unchecked = None, [], 0, 0
     for later in shas:  # newest first; the subject is last
         green = select_run(runs, later, repo)
         if green is None:
             continue
         if later != sha and not is_ancestor(sha, later):
             continue
-        if not tree_equal(sha, later, paths):
-            print(
-                f"Refusing to release {args.package}: its tree at {later[:12]} "
-                f"differs from {sha[:12]}, the newest commit that changed it.",
-                file=sys.stderr,
-            )
-            return 1
+        # The release builds the tip, so the tested tree must be the tip's,
+        # whatever S is (S's own run included).
+        for other, what in (
+            (sha, "the newest commit that changed it"),
+            (args.tip, "the build tip"),
+        ):
+            if not tree_equal(later, other, paths):
+                print(
+                    f"Refusing to release {args.package}: its tree at {later[:12]} "
+                    f"differs from {other[:12]}, {what}.",
+                    file=sys.stderr,
+                )
+                return 1
         if later != sha:
             # Bound the API calls: a package unchanged for weeks has many
             # later green runs that skipped its jobs. The subject is always
             # checked, as before.
             if looked_up >= MAX_LATER_RUNS:
+                unchecked += 1
                 continue
             looked_up += 1
         problems = job_problems(
@@ -225,6 +245,11 @@ def main(argv: list[str] | None = None) -> int:
             "none"
         ]
         detail = f" ({'; '.join(problems_seen)})" if problems_seen else ""
+        if unchecked:
+            detail += (
+                f". {unchecked} older later green run(s) were not inspected "
+                f"(limit {MAX_LATER_RUNS}), so one of them may qualify"
+            )
         print(
             f"Refusing to release {args.package}: {sha[:12]}, the newest commit that "
             f"changed it, has no successful {workflow} push run on main with its "

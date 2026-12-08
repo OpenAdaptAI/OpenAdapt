@@ -10,8 +10,9 @@ at once starts one push run, for its last commit, and that run's `scope`
 diffs against the previous tip, so it already runs the jobs of every package
 the batch changed. That is the case that stranded openadapt-flow 4.1.0 on
 2026-12-01. A later run that skipped a package's jobs is still refused.
-The script inspects at most five later commits' green runs, then the
-subject's own runs, as before.
+The script inspects at most twenty later commits' green runs, then the
+subject's own runs, as before; a refusal says how many it did not inspect.
+The tested commit's package tree must match both the subject's and the tip's.
 
 ## Problem
 
