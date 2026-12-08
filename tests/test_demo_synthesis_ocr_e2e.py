@@ -485,8 +485,10 @@ class _OriginOnlyContext:
     def __init__(self, page: Any, blocked: list[str]) -> None:
         self._page, self._blocked = page, blocked
 
-    def new_cdp_session(self, _page: Any) -> _OriginOnlyDevtools:
-        session = self._page.context.new_cdp_session(self._page)
+    def new_cdp_session(self, target: Any) -> _OriginOnlyDevtools:
+        # The page, or one of its frames that runs out of process.
+        target = self._page if isinstance(target, NoDomPage) else target
+        session = self._page.context.new_cdp_session(target)
         return _OriginOnlyDevtools(session, self._blocked)
 
 
@@ -1994,6 +1996,110 @@ def test_a_page_digest_changes_when_rows_swap_or_lose_a_decimal_point() -> None:
     assert first != digest(["1.25 mg 125 mg"])  # two rows read as one
 
 
+class _TwinNotesScreen(_FakeScreen):
+    """Two notes alike in date, status and body; Copy brings up note 2.
+
+    Only the position label in the note's region tells them apart. With
+    ``copy_hides`` Copy sits in the note's region and is gone once clicked,
+    and the note stays: a control, not the note, changed.
+    """
+
+    def __init__(self, *, copy_hides: bool) -> None:
+        import io
+
+        from PIL import Image
+
+        super().__init__()
+        self.copy_hides = copy_hides
+        self.note = 1
+        self.copied = False
+        self.clipboard = ""
+        buf = io.BytesIO()
+        Image.new("RGB", (900, 600), "white").save(buf, format="PNG")
+        self.base_png = buf.getvalue()
+
+    def screenshot(self) -> bytes:
+        self.shots += 1
+        return self.base_png + bytes([self.note, int(self.copied)])
+
+    def words(self) -> list[Any]:
+        from openadapt_flow.pixel_prepare_card import OcrWord
+
+        words = [
+            OcrWord(text="HARTWELL,MAREN MRN 123", x=20, y=16, width=300, height=22),
+            OcrWord(text="Final", x=340, y=66, width=60, height=22),
+            OcrWord(text="Stable.", x=20, y=116, width=80, height=22),
+            OcrWord(text="Next", x=100, y=250, width=50, height=22),
+        ]
+        if self.copy_hides:
+            if not self.copied:
+                words.append(OcrWord(text="Copy", x=760, y=66, width=50, height=22))
+        else:
+            label = f"Item {self.note} of 2"
+            words.append(OcrWord(text=label, x=700, y=66, width=90, height=22))
+            words.append(OcrWord(text="Copy", x=20, y=250, width=50, height=22))
+        return words
+
+    def click(self, x: int, y: int) -> None:
+        super().click(x, y)
+        copy = next(w for w in self.words() if w.text == "Copy")
+        if copy.x <= x <= copy.x + copy.width and copy.y <= y <= copy.y + 22:
+            self.clipboard = "Stable."
+            self.copied = True
+            if not self.copy_hides:
+                self.note = 2
+
+    def clipboard_write(self, text: str) -> None:
+        self.clipboard = text
+
+    def clipboard_read(self) -> str:
+        return self.clipboard
+
+
+@pytest.mark.parametrize("copy_hides", [False, True], ids=["position", "copy-hides"])
+def test_a_twin_notes_position_label_is_part_of_its_ocr_digest(
+    copy_hides: bool,
+) -> None:
+    import dataclasses
+
+    from openadapt.demo_synthesis_pixel import _PixelPager
+
+    cat = pixel_catalog()
+    if copy_hides:
+        copy = AnchorSpec("note_copy", "text:Copy@10,60,880,100", "control", "Copy")
+        cat = dataclasses.replace(cat, anchors={**cat.anchors, "note_copy": copy})
+    screen = _TwinNotesScreen(copy_hides=copy_hides)
+    kernel = PixelAnchorKernel(
+        screen,  # type: ignore[arg-type]
+        cat,
+        InterruptState(table=LivingBranchTable(), portal_origin=PORTAL),
+        ocr_fn=lambda _png: screen.words(),
+        origin="http://127.0.0.1:1",
+    )
+    pager = _PixelPager(
+        kernel,
+        item_anchor="note_item",
+        next_anchor="note_next",
+        copy_anchor="note_copy",
+        body_anchor="note_body",
+        identity_anchor="chart_header",
+        empty_anchor=None,
+        fields={"date": "note_date", "status": "note_status"},
+    )
+    identity = {"last": "Hartwell", "mrn": "123"}
+    if copy_hides:
+        # Copy, gone once clicked, is no part of the note: one note, read.
+        notes = collect_paginated(pager, identity=identity, settle_s=0)
+        assert [n["text"] for n in notes] == ["Stable."]
+        return
+    # "Item 1 of 2" -> "Item 2 of 2" is the only sign the copy brought up
+    # note 2, whose Next reads disabled: ending there returns one note of two.
+    with pytest.raises(Escalation) as exc:
+        collect_paginated(pager, identity=identity, settle_s=0)
+    assert exc.value.code == "STALE_PAGE"
+    assert screen.note == 2
+
+
 # --- a click goes only to the document its capture showed --------------------------
 
 
@@ -2353,6 +2459,79 @@ def test_an_opaque_frame_claiming_the_pages_origin_never_takes_input(
         assert inner.evaluate("() => document.getElementById('field').value") == ""
     finally:
         context.close()
+
+
+class _IsolatedFrameSite(BaseHTTPRequestHandler):
+    """A page on 127.0.0.1 framing a page on localhost: another site, which
+    Chromium runs out of process under site isolation. The frame sits in a
+    closed shadow root, where the page's own script sees only its host, and
+    its script says it never holds focus."""
+
+    def log_message(self, *args: Any) -> None:
+        pass
+
+    def do_GET(self) -> None:  # noqa: N802 - stdlib name
+        port = self.server.server_address[1]
+        if self.path == "/":
+            body = (
+                '<input id="main" style="position:absolute;left:20px;top:20px">'
+                '<div id="host"></div><script>'
+                "document.getElementById('host').attachShadow({mode: 'closed'})"
+                f'.innerHTML = \'<iframe src="http://localhost:{port}/frame" '
+                'style="position:absolute;left:300px;top:40px;width:300px;'
+                "height:140px;border:0\"></iframe>';</script>"
+            )
+        else:
+            body = (
+                '<input id="field" style="position:absolute;left:20px;top:20px">'
+                "<script>Document.prototype.hasFocus = () => false;</script>"
+            )
+        data = f"<!doctype html><html><body>{body}</body></html>".encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def test_focus_in_an_out_of_process_frame_is_read_from_the_browser(env: Env) -> None:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _IsolatedFrameSite)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    # Playwright turns site isolation off by default: on, as in Chrome.
+    browser = env.browser.browser_type.launch(args=["--site-per-process"])
+    try:
+        page = browser.new_context(viewport=VIEWPORT).new_page()
+        screen = PlaywrightPixelScreen(page, base)
+        page.goto(base + "/")
+        inner = next(f for f in page.frames if f.parent_frame is not None)
+        inner.wait_for_selector("#field")
+        # The frame runs in its own process: the page's frame tree
+        # leaves it out, and its own script denies holding focus.
+        tree = page.context.new_cdp_session(page).send("Page.getFrameTree")
+        assert tree["frameTree"].get("childFrames", []) == []
+        inner.focus("#field")
+        assert inner.evaluate("() => document.hasFocus()") is False
+        for send in (
+            lambda: screen.type_text("abc"),
+            lambda: screen.press("x"),
+        ):
+            with pytest.raises(Escalation) as exc:
+                send()
+            assert exc.value.code == "CROSS_ORIGIN"
+        assert inner.evaluate("() => document.getElementById('field').value") == ""
+        # Over the frame, no click either.
+        with pytest.raises(Escalation) as exc:
+            screen.click(400, 100)
+        assert exc.value.code == "CROSS_ORIGIN"
+        # Focus on the page's own field: keys go through.
+        page.focus("#main")
+        screen.type_text("ok")
+        assert page.evaluate("() => document.getElementById('main').value") == "ok"
+        assert screen.page.blocked == []
+    finally:
+        browser.close()
+        server.shutdown()
 
 
 _PADDED_PAGE = (

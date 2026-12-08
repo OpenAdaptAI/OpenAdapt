@@ -1851,6 +1851,9 @@ class Pager(Protocol):
     # ``digest == item_digest_of(fields, body, item_text)``. A pager without
     # it is read field by field and its content read again to check it held
     # still.
+    #
+    # Optional: ``point_at_next()`` moves the pointer onto Next without
+    # pressing it, so the item can be checked again before :meth:`advance`.
 
     def next_state(self) -> bool | None:
         """True: Next enabled. False: Next disabled. None: no Next control (scroll)."""
@@ -2075,6 +2078,31 @@ def _read_item(
     return None, fields, pager.visible_body() if wanted(fields) else "", ""
 
 
+def _point_at_next(
+    pager: Any,
+    state: bool | None,
+    expected: Mapping[str, str],
+    require_same: Callable[[str], None],
+) -> None:
+    """Bring the pointer onto Next, then check the page is still the one read.
+
+    Only for a pager with ``point_at_next`` and a Next control shown
+    (``state`` True). A page that switches items as the pointer arrives
+    (on ``pointerenter``, before the press) would have the next item's Next
+    pressed and that item skipped: it halts ``WRONG_RECORD`` or
+    ``STALE_PAGE`` (``require_same``) before anything is pressed.
+    """
+    point = getattr(pager, "point_at_next", None)
+    if state is not True or not callable(point):
+        return
+    point()
+    if not _identity_matches(pager.identity_text(), expected):
+        raise Escalation(
+            "WRONG_RECORD", "identity header changed as the pointer reached Next"
+        )
+    require_same("page changed as the pointer reached Next")
+
+
 def collect_paginated(
     pager: Pager,
     *,
@@ -2102,6 +2130,10 @@ def collect_paginated(
     meanwhile halts ``WRONG_RECORD`` or ``STALE_PAGE`` instead of filing its
     content under the record checked before, ending the list on the next
     item's disabled Next, or clicking the next item's Next and skipping it.
+    The page digest must also hold across the Next lookup (``STALE_PAGE``).
+    A pager with ``point_at_next`` has the pointer brought onto Next first,
+    and the header and item checked again, before Next is pressed: a page
+    that switches items as the pointer arrives is caught.
     Items whose status is in ``skip_statuses`` are skipped. The body is copied through the clipboard
     with a sentinel written first; a copy that leaves the sentinel or differs
     from the visible body in anything but spacing is retried, then escalates
@@ -2205,6 +2237,9 @@ def collect_paginated(
         # A copy that brought up the next item must not have its Next state
         # end the list: the item on screen must still be the one read.
         require_same_item("item changed during the copy")
+        # Taken here, not before the copy: a hover-only copy control is in
+        # the page digest, and the Next lookup moves no pointer.
+        before_next = pager.page_digest()
         state = pager.next_state()
         # The Next state must be the read item's, on this record: an item
         # that changed while Next was looked at would end the list on its
@@ -2213,9 +2248,12 @@ def collect_paginated(
             raise Escalation(
                 "WRONG_RECORD", "identity header changed during the Next lookup"
             )
+        if pager.page_digest() != before_next:
+            raise Escalation("STALE_PAGE", "page changed during the Next lookup")
         require_same_item("item changed during the Next lookup")
         if state is False:
             break
+        _point_at_next(pager, state, expected, require_same_item)
         pager.advance()
         if not _poll(
             pager, lambda: _next_page_loaded(pager, digest), settle_polls, settle_s
@@ -2466,6 +2504,12 @@ def collect_list_and_detail(
             if page_no == 0:
                 break
             raise Escalation("NEXT_UNKNOWN", "Next control is gone")
+
+        def same_page(why: str) -> None:
+            if pager.page_digest() != digest:
+                raise Escalation("STALE_PAGE", why)
+
+        _point_at_next(pager, state, expected, same_page)
         pager.advance()
         if not poll(lambda: _next_page_loaded(pager, digest)):
             raise Escalation("STALE_PAGE", "Next did not load a new page")
@@ -3248,52 +3292,169 @@ class PlaywrightAnchorKernel:
         self.page.wait_for_timeout(int(seconds * 1000))
 
 
-#: In one task: the text of the first visible match of each anchor ('' for
-#: none), and the visible text of the item anchor outside its copy control.
-#: Each anchor is a CSS selector, searched through open shadow roots, with
-#: the elements Playwright found for it as the fallback for a selector CSS
-#: cannot parse (``null`` when it has none: the caller passes them then).
-#: Nothing found in an earlier call is trusted to still be shown: an
-#: element kept attached but hidden is skipped.
-_SNAPSHOT_JS = """
-([anchors, item, copy]) => {
-  const shown = el => el.isConnected && el.getClientRects().length > 0
-    && getComputedStyle(el).visibility !== 'hidden'
-    && (!el.checkVisibility || el.checkVisibility({visibilityProperty: true}));
-  const deep = (root, sel, out) => {
-    root.querySelectorAll(sel).forEach(e => out.push(e));
+#: What the page shows, found the way a person sees it, for the scripts
+#: below. ``shown`` is an element on screen (``display: contents`` included:
+#: it has no box of its own but its children may); ``textShown`` a text node
+#: that renders. ``matching`` finds a CSS selector (a ``css=`` prefix is
+#: allowed) through open shadow roots: ``#item #title`` matches a title in
+#: the item's shadow root. It throws on a selector CSS cannot parse.
+_LOOK_JS = """
+  const parentOf = n => n.parentElement || (n.parentNode && n.parentNode.host) || null;
+  const boxed = el => {
+    let e = el;
+    while (e && getComputedStyle(e).display === 'contents') e = parentOf(e);
+    return e;
+  };
+  const visibleBox = el => !el || !el.checkVisibility
+    || el.checkVisibility({visibilityProperty: true});
+  const textShown = n => {
+    const el = parentOf(n);
+    if (!el || getComputedStyle(el).visibility !== 'visible') return false;
+    const box = boxed(el);
+    if (!box || !visibleBox(box)) return false;
+    const range = document.createRange();
+    range.selectNodeContents(n);
+    return range.getClientRects().length > 0;
+  };
+  const shown = el => {
+    if (!el.isConnected) return false;
+    if (getComputedStyle(el).display === 'contents') {
+      const kids = [...el.childNodes, ...(el.shadowRoot ? el.shadowRoot.childNodes : [])];
+      return kids.some(c => c.nodeType === 1 ? shown(c) : c.nodeType === 3 && textShown(c));
+    }
+    return el.getClientRects().length > 0
+      && getComputedStyle(el).visibility !== 'hidden' && visibleBox(el);
+  };
+  const everything = (root, out) => {
     root.querySelectorAll('*').forEach(e => {
-      if (e.shadowRoot) deep(e.shadowRoot, sel, out);
+      out.push(e);
+      if (e.shadowRoot) everything(e.shadowRoot, out);
     });
     return out;
   };
-  const all = ([sel, found]) => {
-    try { return deep(document, sel, []); } catch (e) {
-      if (found === null) throw new Error('openadapt:need-elements');
-      return found;
+  const probe = document.createDocumentFragment();
+  // Selector groups, each a list of [combinator before, compound selector].
+  const parse = raw => {
+    const sel = raw.startsWith('css=') ? raw.slice(4) : raw;
+    probe.querySelector(sel);  // throws unless the whole selector is CSS
+    const groups = [];
+    let parts = [], cur = '', pending = null, depth = 0, quote = null;
+    const flush = () => { if (cur) { parts.push([pending, cur]); cur = ''; pending = null; } };
+    for (let i = 0; i < sel.length; i++) {
+      const ch = sel[i];
+      if (ch === '\\\\') { cur += ch + (sel[++i] || ''); continue; }
+      if (quote) { cur += ch; if (ch === quote) quote = null; continue; }
+      if (ch === '"' || ch === "'") { quote = ch; cur += ch; continue; }
+      if (ch === '(' || ch === '[') depth++;
+      if (ch === ')' || ch === ']') depth--;
+      if (depth === 0 && /\\s/.test(ch)) { if (cur) { flush(); pending = ' '; } continue; }
+      if (depth === 0 && '>+~'.includes(ch)) {
+        flush();
+        if (!parts.length) throw new SyntaxError(raw);
+        pending = ch;
+        continue;
+      }
+      if (depth === 0 && ch === ',') {
+        flush();
+        if (!parts.length) throw new SyntaxError(raw);
+        groups.push(parts);
+        parts = [];
+        pending = null;
+        continue;
+      }
+      cur += ch;
     }
+    flush();
+    if (!parts.length || (pending && pending !== ' ')) throw new SyntaxError(raw);
+    groups.push(parts);
+    return groups;
   };
-  const first = a => all(a).find(shown) || null;
-  let texts, host, skip;
-  try {
-    texts = anchors.map(a => { const el = first(a); return el ? el.innerText : ''; });
-    host = first(item);
-    skip = host ? all(copy) : [];
-  } catch (e) {
-    if (String(e.message).includes('openadapt:need-elements')) return null;
-    throw e;
+  // Right to left, each ancestor step crossing a shadow root to its host.
+  const fits = (el, parts, i) => {
+    if (!el.matches(parts[i][1])) return false;
+    if (i === 0) return true;
+    const c = parts[i][0];
+    if (c === '>') { const p = parentOf(el); return !!p && fits(p, parts, i - 1); }
+    if (c === '+') {
+      const p = el.previousElementSibling;
+      return !!p && fits(p, parts, i - 1);
+    }
+    const step = c === '~' ? e => e.previousElementSibling : parentOf;
+    for (let p = step(el); p; p = step(p)) if (fits(p, parts, i - 1)) return true;
+    return false;
+  };
+  let pool = null;
+  const matching = raw => {
+    const groups = parse(raw);
+    pool = pool || everything(document, []);
+    return pool.filter(el => groups.some(parts => fits(el, parts, parts.length - 1)));
+  };
+"""
+
+#: What :data:`_SHOWN_JS` returns for a selector only Playwright can parse.
+_NOT_CSS = "openadapt:not-css"
+
+#: The shown elements of one anchor, each as ``[innerText, enabled]``, or
+#: with ``pick`` the first shown one itself (null for none). The selector is
+#: matched in the same task (:data:`_LOOK_JS`); one CSS cannot parse takes
+#: the elements Playwright found for it (``null`` when it has none: then
+#: :data:`_NOT_CSS` comes back and the caller passes them).
+_SHOWN_JS = (
+    "([sel, found, pick]) => {"
+    + _LOOK_JS
+    + """
+  let els;
+  if (found === null) {
+    try { els = matching(sel); } catch (e) { return 'openadapt:not-css'; }
+  } else {
+    els = found;
   }
-  if (!host) return [texts, ''];
-  const walker = document.createTreeWalker(host, NodeFilter.SHOW_TEXT);
-  const words = [];
-  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
-    const el = n.parentElement;
-    if (!el || !shown(el) || skip.some(c => c.contains(el))) continue;
-    words.push(n.data);
-  }
-  return [texts, words.join(' ')];
+  els = els.filter(shown);
+  if (pick) return els[0] || null;
+  return els.map(el => [el.innerText,
+    !el.matches(':disabled') && !el.closest('[aria-disabled="true"]')]);
 }
 """
+)
+
+#: In one task: the text of every shown match of the identity anchor, the
+#: text of the first shown match of each other anchor ('' for none), and
+#: the text of the item anchor that renders, outside its copy control:
+#: through open shadow roots and ``display: contents`` elements, so an
+#: "Item 1 of 2" label there counts. Every selector is matched in the same
+#: task (:data:`_LOOK_JS`); one CSS cannot parse returns ``null``: elements
+#: found by Playwright in another call could be another item's by now.
+_SNAPSHOT_JS = (
+    "([identity, anchors, item, copy]) => {"
+    + _LOOK_JS
+    + """
+  let ids, texts, host, skip;
+  try {
+    ids = matching(identity).filter(shown).map(el => el.innerText);
+    texts = anchors.map(a => { const el = matching(a).find(shown); return el ? el.innerText : ''; });
+    host = matching(item).find(shown) || null;
+    skip = new Set(host ? matching(copy) : []);
+  } catch (e) {
+    return null;
+  }
+  if (!host) return [ids, texts, ''];
+  const words = [];
+  const walk = node => {
+    for (const c of node.childNodes) {
+      if (c.nodeType === 3) {
+        if (textShown(c)) words.push(c.data);
+      } else if (c.nodeType === 1 && !skip.has(c)) {
+        walk(c);
+        if (c.shadowRoot) walk(c.shadowRoot);
+      }
+    }
+  };
+  walk(host);
+  if (host.shadowRoot) walk(host.shadowRoot);
+  return [ids, texts, words.join(' ')];
+}
+"""
+)
 
 
 class _PlaywrightPager:
@@ -3301,18 +3462,69 @@ class _PlaywrightPager:
         self.k = kernel
         self.a = anchors
 
+    def _look(self, anchor_id: str, *, pick: bool) -> Any:
+        """:data:`_SHOWN_JS` for an anchor, on the authorized origin."""
+        k = self.k
+        selector = k.catalog.spec(anchor_id).selector
+        k.require_origin()
+        left = k._left_origin
+        run = k.page.evaluate_handle if pick else k.page.evaluate
+
+        def not_css(got: Any) -> bool:
+            if pick:
+                return got.as_element() is None and got.json_value() == _NOT_CSS
+            return bool(got == _NOT_CSS)
+
+        got = run(_SHOWN_JS, [selector, None, pick])
+        if not_css(got):
+            # A selector only Playwright parses: the elements it finds now,
+            # each still checked for being shown in the task that reads it.
+            found = [k._bind(h, left) for h in k.page.query_selector_all(selector)]
+            got = run(_SHOWN_JS, [selector, found, pick])
+        k._still_home(left)
+        return got
+
+    def _visible(self, anchor_id: str) -> list[tuple[str, bool]]:
+        """``(text, enabled)`` of each shown element of the anchor.
+
+        An element kept attached but hidden is never one of them.
+        """
+        return [
+            (" ".join(str(text).split()), bool(enabled))
+            for text, enabled in self._look(anchor_id, pick=False)
+        ]
+
+    def _shown_element(self, anchor_id: str) -> Any:
+        """The anchor's first shown element, origin-checked, or None."""
+        element = self._look(anchor_id, pick=True).as_element()
+        if element is None:
+            return None
+        return self.k._bind(element, self.k._left_origin)
+
     def _text(self, anchor_id: str) -> str:
-        handle = self.k._handle(anchor_id, wait=False)
-        if handle is None:
-            return ""
-        return " ".join(handle.inner_text().split())
+        shown = self._visible(anchor_id)
+        return shown[0][0] if shown else ""
 
     def _shown(self, anchor_id: str) -> bool:
-        handle = self.k._handle(anchor_id, wait=False)
-        return handle is not None and handle.is_visible()
+        return bool(self._visible(anchor_id))
+
+    @staticmethod
+    def _one_identity(texts: Sequence[str]) -> str:
+        """The identity header shown, '' for none.
+
+        Two headers shown with different text are two records: neither is
+        taken (``WRONG_RECORD``).
+        """
+        shown = {" ".join(str(t).split()) for t in texts}
+        if len(shown) > 1:
+            raise Escalation("WRONG_RECORD", "two identity headers are shown")
+        return shown.pop() if shown else ""
+
+    def _identity_of(self, anchor_id: str) -> str:
+        return self._one_identity([text for text, _on in self._visible(anchor_id)])
 
     def identity_text(self) -> str:
-        return self._text(self.a["identity_anchor"])
+        return self._identity_of(self.a["identity_anchor"])
 
     def empty_shown(self) -> bool:
         empty = self.a.get("empty_anchor")
@@ -3332,48 +3544,44 @@ class _PlaywrightPager:
     def visible_body(self) -> str:
         return self._text(self.a["body_anchor"])
 
-    def _snapshot_anchor(self, anchor_id: str, *, elements: bool) -> list[Any]:
-        """``[selector, elements]`` of an anchor for :data:`_SNAPSHOT_JS`.
-
-        The elements (origin-checked) only when ``elements``; else None.
-        """
-        k = self.k
-        selector = k.catalog.spec(anchor_id).selector
-        if not elements:
-            return [selector, None]
-        left = k._left_origin
-        found = [k._bind(h, left) for h in k.page.query_selector_all(selector)]
-        return [selector, found]
-
     def read_page_snapshot(self) -> tuple[str, dict[str, str], str, str, str]:
         """Identity, fields, body and item text, all found and read in one
-        ``evaluate``: one moment, of what is shown at that moment."""
-        names = list(self.a["fields"])
-        anchor_ids = [self.a["identity_anchor"], *self.a["fields"].values()]
-        anchor_ids.append(self.a["body_anchor"])
+        ``evaluate``: one moment, of what is shown at that moment.
+
+        Every selector is matched in that one task. A selector CSS cannot
+        parse halts ``STALE_PAGE``: elements Playwright found in other calls
+        could belong to two items.
+        """
         k = self.k
+        names = list(self.a["fields"])
+
+        def selector(anchor_id: str) -> str:
+            return k.catalog.spec(anchor_id).selector
+
+        anchors = [selector(a) for a in self.a["fields"].values()]
+        anchors.append(selector(self.a["body_anchor"]))
         k.require_origin()
         left = k._left_origin
-        anchor_ids += [self.a["item_anchor"], self.a["copy_anchor"]]
-        read = None
-        # CSS selectors first; a selector only Playwright can parse takes
-        # the elements it finds now, still checked for being shown in the
-        # same task as their text is read.
-        for elements in (False, True):
-            specs = [self._snapshot_anchor(a, elements=elements) for a in anchor_ids]
-            read = k.page.evaluate(_SNAPSHOT_JS, [specs[:-2], specs[-2], specs[-1]])
-            k._still_home(left)
-            if read is not None:
-                break
+        read = k.page.evaluate(
+            _SNAPSHOT_JS,
+            [
+                selector(self.a["identity_anchor"]),
+                anchors,
+                selector(self.a["item_anchor"]),
+                selector(self.a["copy_anchor"]),
+            ],
+        )
+        k._still_home(left)
         if read is None:
             raise Escalation("STALE_PAGE", "the page could not be read in one look")
-        texts, item_text = read
+        identities, texts, item_text = read
+        identity = self._one_identity(identities)
         texts = [" ".join(str(t).split()) for t in texts]
         item_text = " ".join(str(item_text).split())
-        fields = dict(zip(names, texts[1:-1], strict=True))
+        fields = dict(zip(names, texts[:-1], strict=True))
         body = texts[-1]
         digest = item_digest_of(fields, body, item_text)
-        return texts[0], fields, body, digest, item_text
+        return identity, fields, body, digest, item_text
 
     def copy_body(self, sentinel: str) -> str:
         page = self.k.page
@@ -3392,23 +3600,45 @@ class _PlaywrightPager:
         return str(page.evaluate("() => navigator.clipboard.readText()"))
 
     def next_state(self) -> bool | None:
-        handle = self.k._handle(self.a["next_anchor"], wait=False)
-        if handle is None:
+        # Only a Next control on screen counts: a hidden one, disabled or
+        # not, says nothing about the item shown.
+        states = {on for _text, on in self._visible(self.a["next_anchor"])}
+        if not states:
             return None
-        return bool(handle.is_enabled())
+        if len(states) > 1:
+            raise Escalation("NEXT_UNKNOWN", "Next is shown enabled and disabled")
+        return states.pop()
+
+    def point_at_next(self) -> None:
+        """Move the pointer onto the shown Next control, without pressing it.
+
+        The caller checks the item again before :meth:`advance` presses it:
+        a page that changes the item as the pointer arrives is caught.
+        """
+        k = self.k
+
+        def hover() -> None:
+            handle = self._shown_element(self.a["next_anchor"])
+            if handle is None:
+                raise Escalation("STALE_PAGE", "Next is not on screen")
+            handle.hover(timeout=k.timeout_ms)
+
+        k._step(hover, settle=True)
 
     def advance(self) -> None:
         anchor = self.a["next_anchor"]
-        if self.k._handle(anchor, wait=False) is None:
-            self.k.page.mouse.wheel(0, 600)
-        else:
-            self.k._step(
-                lambda: self.k._act(
-                    anchor, lambda h: h.click(timeout=self.k.timeout_ms)
-                ),
-                settle=True,
-                anchor_id=anchor,
-            )
+        k = self.k
+        if not self._visible(anchor):
+            k.page.mouse.wheel(0, 600)
+            return
+
+        def click() -> Any:
+            handle = self._shown_element(anchor)
+            if handle is None:
+                raise Escalation("STALE_PAGE", "Next is not on screen")
+            return k._click_now(handle, anchor)
+
+        k._step(click, settle=True, anchor_id=anchor)
 
     def wait(self, seconds: float) -> None:
         self.k.wait(seconds)
@@ -3424,7 +3654,7 @@ class _PlaywrightListDetailPager(_PlaywrightPager):
         return [k._bind(h, left) for h in k.page.query_selector_all(selector)]
 
     def detail_identity_text(self) -> str:
-        return self._text(self.a["detail_identity_anchor"])
+        return self._identity_of(self.a["detail_identity_anchor"])
 
     def item_count(self) -> int:
         return len(self._items())

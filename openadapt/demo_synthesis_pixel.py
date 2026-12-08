@@ -73,6 +73,7 @@ so OCR box centers land on the controls on a high-density display too.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import inspect
 import io
@@ -205,9 +206,6 @@ INPUT_ORIGIN_JS = """
 }
 """
 
-#: True when keyboard focus is in the frame it runs in (or a frame in it).
-FRAME_FOCUS_JS = "() => document.hasFocus()"
-
 #: The frame's real origin and whether it holds focus. Run in an isolated
 #: world, where page script that redefines ``window.origin`` or
 #: ``document.hasFocus`` changes nothing.
@@ -231,8 +229,9 @@ class PlaywrightPixelScreen:
     a frame from another origin (an opaque one, a sandboxed srcdoc frame,
     included) under the point or holding focus halts ``CROSS_ORIGIN`` before
     any input is sent. On Chromium each frame's origin and focus come from
-    the browser (DevTools), never from the frame's own script; without
-    DevTools, a frame whose address names no origin counts as foreign.
+    the browser (DevTools), never from the frame's own script, frames run
+    out of process included; without DevTools, a frame whose address names
+    no origin counts as foreign, and a foreign frame as holding focus.
     """
 
     def __init__(self, page: Any, base: str = "") -> None:
@@ -240,9 +239,14 @@ class PlaywrightPixelScreen:
         self.base = base
         self._generation = 0
         self._cdp: Any = None
-        #: Isolated-world context per frame, for the generation it was made in.
-        self._worlds: dict[str, int] = {}
+        #: Isolated-world context per (session, frame), for the generation
+        #: it was made in.
+        self._worlds: dict[tuple[int, str], int] = {}
         self._worlds_generation = -1
+        #: A DevTools session per frame running out of process (None for a
+        #: frame in its parent's process), for the generation it was made in.
+        self._frame_sessions: dict[Any, Any] = {}
+        self._frame_sessions_generation = -1
         page.on("framenavigated", self._on_navigated)
 
     def _on_navigated(self, frame: Any) -> None:
@@ -278,15 +282,16 @@ class PlaywrightPixelScreen:
         if self._worlds_generation != self._generation:
             self._worlds = {}
             self._worlds_generation = self._generation
+        key = (id(cdp), frame_id)
         for attempt in range(2):
-            context = self._worlds.get(frame_id)
+            context = self._worlds.get(key)
             if context is None:
                 world = cdp.send(
                     "Page.createIsolatedWorld",
                     {"frameId": frame_id, "worldName": "openadapt-origin"},
                 )
                 context = int(world["executionContextId"])
-                self._worlds[frame_id] = context
+                self._worlds[key] = context
             try:
                 answer = cdp.send(
                     "Runtime.evaluate",
@@ -298,7 +303,7 @@ class PlaywrightPixelScreen:
                 )
             except PlaywrightError:
                 # The world went with a document the frame since replaced.
-                self._worlds.pop(frame_id, None)
+                self._worlds.pop(key, None)
                 if attempt:
                     raise
                 continue
@@ -314,37 +319,106 @@ class PlaywrightPixelScreen:
         """Halt when a frame of another origin would take the input.
 
         Every frame in the browser's own frame tree, closed shadow roots and
-        nested frames included. A frame is foreign when the browser's
-        ``securityOrigin`` names another origin, or its document's origin
-        read in an isolated world is not ``own`` (a sandboxed srcdoc frame
-        reports ``"null"`` there whatever its script defines). Its box comes
-        from its owner element as the browser lays it out, its focus from the
-        isolated world. Anything that cannot be read halts.
+        nested frames included, then every frame running out of process
+        (another site, under site isolation), which that tree leaves out:
+        each through a DevTools session of its own. A frame is foreign when
+        the browser's ``securityOrigin`` names another origin, or its
+        document's origin read in an isolated world is not ``own`` (a
+        sandboxed srcdoc frame reports ``"null"`` there whatever its script
+        defines). Its focus comes from the isolated world, never from the
+        frame's own script. Every frame Playwright lists must have been
+        checked this way. Anything that cannot be read halts.
         """
         tree = cdp.send("Page.getFrameTree")["frameTree"]
-        pending = list(tree.get("childFrames", []))
+        checked = self._check_frame_tree(
+            cdp, tree.get("childFrames", []), own, point, None
+        )
+        listed = 0
+        for frame in list(self.page.frames):
+            if frame.parent_frame is None or frame.is_detached():
+                continue
+            listed += 1
+            session = self._frame_session(frame)
+            if session is None:
+                continue  # in its parent's process: in the tree above
+            inside = None
+            if point is not None:
+                # The owner element lives in the parent's document, so
+                # Playwright can lay it out wherever that runs.
+                box = frame.frame_element().bounding_box()
+                x, y = point
+                inside = box is None or (
+                    box["x"] - 1 <= x <= box["x"] + box["width"] + 1
+                    and box["y"] - 1 <= y <= box["y"] + box["height"] + 1
+                )
+            root = session.send("Page.getFrameTree")["frameTree"]
+            checked += self._check_frame_tree(session, [root], own, point, inside)
+        if listed > checked:
+            raise Escalation("CROSS_ORIGIN", "a frame was not checked by the browser")
+
+    def _check_frame_tree(
+        self,
+        cdp: Any,
+        nodes: list[Any],
+        own: str,
+        point: tuple[int, int] | None,
+        inside: bool | None,
+    ) -> int:
+        """Check ``nodes`` and every frame under them; return how many.
+
+        A frame's box comes from its owner element as the browser lays it
+        out, unless ``inside`` already says whether the point falls in the
+        out-of-process frame these all sit in.
+        """
+        pending = list(nodes)
+        count = 0
         while pending:
             node = pending.pop()
             pending.extend(node.get("childFrames", []))
+            count += 1
             frame = node["frame"]
             claimed = str(frame.get("securityOrigin", ""))
             origin, focused = self._frame_truth(cdp, str(frame["id"]))
-            if claimed not in ("://", own) or origin != own:
-                if point is None:
-                    hit = focused is not False
-                else:
-                    owner = cdp.send("DOM.getFrameOwner", {"frameId": frame["id"]})
-                    quad = cdp.send(
-                        "DOM.getBoxModel", {"backendNodeId": owner["backendNodeId"]}
-                    )["model"]["border"]
-                    xs, ys = quad[0::2], quad[1::2]
-                    x, y = point
-                    hit = (
-                        min(xs) - 1 <= x <= max(xs) + 1
-                        and min(ys) - 1 <= y <= max(ys) + 1
-                    )
-                if hit:
-                    raise Escalation("CROSS_ORIGIN", "input would reach another origin")
+            if claimed in ("://", own) and origin == own:
+                continue
+            if point is None:
+                hit = focused is not False
+            elif inside is not None:
+                hit = inside
+            else:
+                owner = cdp.send("DOM.getFrameOwner", {"frameId": frame["id"]})
+                quad = cdp.send(
+                    "DOM.getBoxModel", {"backendNodeId": owner["backendNodeId"]}
+                )["model"]["border"]
+                xs, ys = quad[0::2], quad[1::2]
+                x, y = point
+                hit = (
+                    min(xs) - 1 <= x <= max(xs) + 1 and min(ys) - 1 <= y <= max(ys) + 1
+                )
+            if hit:
+                raise Escalation("CROSS_ORIGIN", "input would reach another origin")
+        return count
+
+    def _frame_session(self, frame: Any) -> Any:
+        """A DevTools session on ``frame`` if it runs out of process, else None."""
+        from playwright.sync_api import Error as PlaywrightError
+
+        if self._frame_sessions_generation != self._generation:
+            for session in self._frame_sessions.values():
+                if session is not None:
+                    with contextlib.suppress(Exception):
+                        session.detach()
+            self._frame_sessions = {}
+            self._frame_sessions_generation = self._generation
+        if frame not in self._frame_sessions:
+            try:
+                session = self.page.context.new_cdp_session(frame)
+            except PlaywrightError as exc:
+                if "does not have a separate CDP session" not in str(exc):
+                    raise
+                session = None
+            self._frame_sessions[frame] = session
+        return self._frame_sessions[frame]
 
     def _frame_is_foreign(self, frame: Any, own: str) -> bool:
         """True unless ``frame``'s address shows it is on the page's own origin.
@@ -362,11 +436,12 @@ class PlaywrightPixelScreen:
 
         The DOM walk (:data:`INPUT_ORIGIN_JS`) cannot see into a closed
         shadow root, so every frame is checked too: with DevTools, through
-        the browser's frame tree (:meth:`_check_devtools_frames`). Every
-        frame Playwright lists is checked by its address as well: with a
-        point, one whose box holds the point (or whose box cannot be read)
-        halts; with none, one that holds keyboard focus (or cannot say)
-        halts. A frame whose origin, box or focus cannot be read halts too.
+        the browser's frame trees (:meth:`_check_devtools_frames`). With a
+        point, every frame Playwright lists is checked by its address as
+        well: a foreign one whose box holds the point (or whose box cannot
+        be read) halts. Without DevTools, a foreign frame halts any key: its
+        own script's word on focus is never taken. A frame whose origin, box
+        or focus cannot be read halts too.
         """
         point_arg = list(point) if point else None
         if self.page.evaluate(INPUT_ORIGIN_JS, point_arg) is not True:
@@ -386,17 +461,17 @@ class PlaywrightPixelScreen:
             if frame.parent_frame is None or frame.is_detached():
                 continue
             url = str(frame.url)
-            if cdp is not None and url.startswith(_ORIGINLESS_SCHEMES):
-                continue  # its real origin was read from the browser above
+            if cdp is not None and (
+                point is None or url.startswith(_ORIGINLESS_SCHEMES)
+            ):
+                continue  # its real origin and focus were read from the browser
             try:
                 if not self._frame_is_foreign(frame, own):
                     continue
                 if point is None:
-                    # No browser to ask: a frame with no origin of its own
-                    # could be holding focus whatever its script says.
-                    hit = url.startswith(_ORIGINLESS_SCHEMES) or (
-                        frame.evaluate(FRAME_FOCUS_JS) is not False
-                    )
+                    # No browser to ask: the frame's own script could deny
+                    # holding focus, so a foreign frame counts as holding it.
+                    hit = True
                 else:
                     box = frame.frame_element().bounding_box()
                     x, y = point
@@ -1377,8 +1452,14 @@ class _PixelPager:
     def visible_body(self) -> str:
         return self.k._anchor_text(self.a["body_anchor"])
 
-    def read_page_snapshot(self) -> tuple[str, dict[str, str], str, str]:
-        """Identity, fields and body OCR'd from one capture: one moment."""
+    def read_page_snapshot(self) -> tuple[str, dict[str, str], str, str, str]:
+        """Identity, fields, body and item text OCR'd from one capture.
+
+        The item text is every word in the item's region but the copy
+        control's, so an "Item 1 of 2" label there tells two notes alike in
+        fields and body apart, while a copy control that comes and goes
+        changes nothing.
+        """
         png = self.k.screenshot()
         identity_id = self.a["identity_anchor"]
         labels = self.k.catalog.spec(identity_id).identity_labels
@@ -1387,7 +1468,16 @@ class _PixelPager:
             name: self.k._anchor_text(a, png) for name, a in self.a["fields"].items()
         }
         body = self.k._anchor_text(self.a["body_anchor"], png)
-        return identity, fields, body, item_digest_of(fields, body)
+        copy_id = self.a.get("copy_anchor")
+        copy = self.k._find(copy_id, png) if copy_id else []
+        words = [
+            w
+            for w in self.k._find(self.a["item_anchor"], png)
+            if not any(w is c for c in copy)
+        ]
+        item_text = " ".join(" ".join(w.text for w in row) for row in _rows(words))
+        digest = item_digest_of(fields, body, item_text)
+        return identity, fields, body, digest, item_text
 
     def copy_body(self, sentinel: str) -> str:
         self.k.screen.clipboard_write(sentinel)

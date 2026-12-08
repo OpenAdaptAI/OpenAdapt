@@ -2327,6 +2327,34 @@ def test_a_record_switch_during_the_next_lookup_halts_without_a_snapshot() -> No
     assert exc.value.code == "WRONG_RECORD"
 
 
+class _PositionMovesOnNextLookupPager(_CopyPager):
+    """A pager with no snapshot whose two notes differ only in their position
+    label: the second shows, with Next disabled, as Next is looked at."""
+
+    def __init__(self) -> None:
+        super().__init__("Same note.", "Same note.")
+        self.position = "Item 1 of 2"
+
+    def page_digest(self) -> str:
+        return self.position
+
+    def next_state(self) -> bool:
+        self.position = "Item 2 of 2"
+        return False
+
+
+def test_a_page_change_during_the_next_lookup_halts_without_a_snapshot() -> None:
+    # Fields, body and header read again are the same: only the page digest
+    # shows the other note. Ending there returns one note of two.
+    with pytest.raises(Escalation) as exc:
+        collect_paginated(
+            _PositionMovesOnNextLookupPager(),  # type: ignore[arg-type]
+            identity={"last": "Long", "mrn": "123"},
+            settle_s=0,
+        )
+    assert exc.value.code == "STALE_PAGE"
+
+
 def _copy(visible: str, copied: str, *, ocr_spacing: bool) -> list[dict[str, str]]:
     return collect_paginated(
         _CopyPager(visible, copied),  # type: ignore[arg-type]

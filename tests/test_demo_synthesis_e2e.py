@@ -1839,8 +1839,10 @@ _THREE_NOTES_SITE = (
 
 
 def test_next_is_never_clicked_for_an_item_other_than_the_one_read(
-    env: Env,
+    env: Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from openadapt.demo_synthesis import _PlaywrightPager
+
     context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
     try:
         kernel = _site_kernel(
@@ -1851,20 +1853,258 @@ def test_next_is_never_clicked_for_an_item_other_than_the_one_read(
         )
         # Note 2 takes the screen as Next is first looked at; its Next is
         # enabled too. Clicking it would skip note 2 and return notes 1, 3.
-        look_up = kernel._handle
+        look_up = _PlaywrightPager._visible
         switched: list[str] = []
 
-        def switching(anchor_id: str, *, wait: bool = True) -> Any:
+        def switching(pager: Any, anchor_id: str) -> list[tuple[str, bool]]:
             if anchor_id == "next" and not switched:
                 switched.append(anchor_id)
                 kernel.page.evaluate("show(2)")
-            return look_up(anchor_id, wait=wait)
+            return look_up(pager, anchor_id)
 
-        kernel._handle = switching  # type: ignore[method-assign]
+        monkeypatch.setattr(_PlaywrightPager, "_visible", switching)
         with pytest.raises(Escalation) as exc:
             _collect_notes(kernel)
         assert exc.value.code == "STALE_PAGE"
         assert switched
+        assert kernel.page.inner_text("#title") == "Title 2"
+    finally:
+        context.close()
+
+
+# --- what is read is what is shown, found in one look ------------------------------
+
+
+def _list_detail_site(list_headers: str, detail_headers: str) -> str:
+    """One note in a master-detail list; Back hides the detail again."""
+    return (
+        f"<!doctype html><html><body>{list_headers}"
+        '<div id="list"><a class="item" href="#" onclick="'
+        "document.getElementById('detail').hidden = false; return false"
+        '">Note 1</a></div><div id="detail" hidden>'
+        f'{detail_headers}<span id="title">Detail of Unit B34</span>'
+        '<button id="back" onclick="'
+        "document.getElementById('detail').hidden = true\">Back</button></div>"
+        '<button id="next" disabled>Next</button></body></html>'
+    )
+
+
+_HIDDEN_THEN_SHOWN = (
+    '<h1 class="{0}" hidden>Rivera, Ana Unit A12</h1>'
+    '<h1 class="{0}">Rivera, Ana Unit B34</h1>'
+)
+
+
+@pytest.mark.parametrize("where", ["list", "detail"])
+def test_an_identity_header_kept_attached_but_hidden_is_never_read(
+    env: Env, where: str
+) -> None:
+    # A12's header, hidden, comes before B34's, shown: reading the hidden
+    # one files B34's detail under A12.
+    shown_a12 = '<h1 class="{0}">Rivera, Ana Unit A12</h1>'
+    list_headers = (_HIDDEN_THEN_SHOWN if where == "list" else shown_a12).format("hdr")
+    detail_headers = (_HIDDEN_THEN_SHOWN if where == "detail" else shown_a12).format(
+        "dhdr"
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(
+            context,
+            _list_detail_site(list_headers, detail_headers),
+            ("item", "next", "next_off", "header", "dheader", "title", "back"),
+            {
+                "item": "#list .item",
+                "next": "#next:not([disabled])",
+                "next_off": "#next[disabled]",
+                "dheader": ".dhdr",
+                "header": ".hdr",
+            },
+        )
+        with pytest.raises(Escalation) as exc:
+            kernel.collect_list_and_detail(
+                item_anchor="item",
+                next_anchor="next",
+                next_disabled_anchor="next_off",
+                identity_anchor="header",
+                detail_identity_anchor="dheader",
+                detail_ready_anchor="title",
+                back_anchor="back",
+                fields={"title": "title"},
+                identity={"last": "Rivera", "unit": "A12"},
+            )
+        assert exc.value.code == "WRONG_RECORD"
+    finally:
+        context.close()
+
+
+#: Two notes, both panes shown; ``show(n)`` moves ``active`` to note ``n``.
+_ACTIVE_PANES_SITE = (
+    '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+    '<div id="item">'
+    '<div class="note active" data-n="1"><span class="title">Title A</span>'
+    '<pre class="body">Body A</pre></div>'
+    '<div class="note" data-n="2"><span class="title">Title B</span>'
+    '<pre class="body">Body B</pre></div>'
+    '<button id="copy">Copy</button></div>'
+    '<button id="next" disabled>Next</button><script>'
+    "window.show = n => document.querySelectorAll('.note').forEach("
+    " el => el.classList.toggle('active', el.dataset.n === String(n)));"
+    "document.getElementById('copy').onclick = () => navigator.clipboard"
+    ".writeText(document.querySelector('.note.active .body').innerText);"
+    "</script></body></html>"
+)
+
+
+def test_a_css_prefixed_selector_is_matched_in_the_one_look(env: Env) -> None:
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        kernel = _site_kernel(
+            context,
+            _ACTIVE_PANES_SITE,
+            ("item", "next", "copy", "body", "header", "title"),
+            {
+                "title": "css=.note.active .title",
+                "body": "css=.note.active .body",
+            },
+        )
+        # Note 2 becomes the active pane as the title is looked up, note 1
+        # as the body is: both stay shown, so only matching each selector in
+        # the same look keeps Title B from Body A.
+        page = kernel.page
+        query_all = page.query_selector_all
+
+        def switching_all(selector: str) -> Any:
+            if "title" in selector:
+                page.evaluate("show(2)")
+            elif "body" in selector:
+                page.evaluate("show(1)")
+            return query_all(selector)
+
+        page.query_selector_all = switching_all  # type: ignore[method-assign]
+        notes = _collect_notes(kernel)
+        assert notes in (
+            [{"title": "Title A", "text": "Body A"}],
+            [{"title": "Title B", "text": "Body B"}],
+        )
+    finally:
+        context.close()
+
+
+#: The note's title lives in the item's open shadow root; the body is slotted.
+_SHADOW_TITLE_SITE = (
+    '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+    '<div id="item"><div class="wrap"><pre id="body">Body A</pre>'
+    '<button id="copy">Copy</button></div></div>'
+    '<button id="next" disabled>Next</button><script>'
+    "document.getElementById('item').attachShadow({mode: 'open'}).innerHTML ="
+    " '<span id=\"title\">Title A</span><slot></slot>';"
+    "document.getElementById('copy').onclick = () => navigator.clipboard"
+    ".writeText(document.getElementById('body').innerText);"
+    "</script></body></html>"
+)
+
+
+def test_a_selector_reaches_across_an_open_shadow_boundary(env: Env) -> None:
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        kernel = _site_kernel(
+            context,
+            _SHADOW_TITLE_SITE,
+            ("item", "next", "copy", "body", "header", "title"),
+            {"title": "#item #title"},
+        )
+        assert _collect_notes(kernel) == [{"title": "Title A", "text": "Body A"}]
+    finally:
+        context.close()
+
+
+def _twin_notes_site(position: str, set_position: str) -> str:
+    """:data:`_TWIN_NOTES_SITE` with the position label in another element."""
+    return _TWIN_NOTES_SITE.replace('<span id="pos"></span>', position).replace(
+        "document.getElementById('pos').innerText = `Item ${n} of 2`;", set_position
+    )
+
+
+@pytest.mark.parametrize(
+    ("position", "set_position"),
+    [
+        (
+            '<span id="pos"></span>',
+            "document.getElementById('pos').shadowRoot.innerHTML ="
+            " `<span>Item ${n} of 2</span>`;",
+        ),
+        (
+            '<span id="pos" style="display:contents"></span>',
+            "document.getElementById('pos').textContent = `Item ${n} of 2`;",
+        ),
+    ],
+    ids=["open-shadow-root", "display-contents"],
+)
+def test_a_twin_notes_position_label_is_read_wherever_it_renders(
+    env: Env, position: str, set_position: str
+) -> None:
+    site = _twin_notes_site(position, set_position)
+    if "shadowRoot" in set_position:
+        site = site.replace(
+            "window.show = n",
+            "document.getElementById('pos').attachShadow({mode: 'open'});"
+            "window.show = n",
+        )
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        kernel = _site_kernel(
+            context, site, ("item", "next", "copy", "body", "header", "title"), {}
+        )
+        # Only "Item 1 of 2" -> "Item 2 of 2" shows the copy brought up the
+        # other note: ending the list there returns one note of two.
+        with pytest.raises(Escalation) as exc:
+            _collect_notes(kernel)
+        assert exc.value.code == "STALE_PAGE"
+    finally:
+        context.close()
+
+
+def test_a_hidden_disabled_next_never_ends_the_list(env: Env) -> None:
+    site = _THREE_NOTES_SITE.replace(
+        '<button id="next">Next</button>',
+        '<button class="next" disabled hidden>Next</button>'
+        '<button class="next" id="next">Next</button>',
+    )
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        kernel = _site_kernel(
+            context,
+            site,
+            ("item", "next", "copy", "body", "header", "title"),
+            {"next": ".next"},
+        )
+        assert _collect_notes(kernel) == [
+            {"title": f"Title {n}", "text": f"Body {n}"} for n in (1, 2, 3)
+        ]
+    finally:
+        context.close()
+
+
+def test_a_note_that_changes_as_the_pointer_reaches_next_is_never_skipped(
+    env: Env,
+) -> None:
+    # Note 2 takes the screen on Next's first pointerenter, before the
+    # button is pressed: clicking on would turn note 2 into note 3 unread.
+    site = _THREE_NOTES_SITE.replace(
+        "show(1);</script>",
+        "let entered = false;"
+        "document.getElementById('next').onpointerenter = () => {"
+        " if (!entered) { entered = true; show(2); } };"
+        "show(1);</script>",
+    )
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        kernel = _site_kernel(
+            context, site, ("item", "next", "copy", "body", "header", "title"), {}
+        )
+        with pytest.raises(Escalation) as exc:
+            _collect_notes(kernel)
+        assert exc.value.code == "STALE_PAGE"
         assert kernel.page.inner_text("#title") == "Title 2"
     finally:
         context.close()
