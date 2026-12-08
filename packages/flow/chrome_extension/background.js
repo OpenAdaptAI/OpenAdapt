@@ -560,7 +560,28 @@ function hydrateSessionState() {
                   ),
                 ])
             );
+            // A restored popup that loaded a browser page while the stored
+            // state was unknown is the user's own, and so is every popup it
+            // opened.
+            const dropped = new Set(
+              Array.from(tabsEvictedBeforeHydration).filter((id) => trackedPopups.has(id))
+            );
+            for (let grew = dropped.size > 0; grew; ) {
+              grew = false;
+              for (const entry of trackedPopups.values()) {
+                if (!dropped.has(entry.childTabId) && dropped.has(entry.parentTabId)) {
+                  dropped.add(entry.childTabId);
+                  grew = true;
+                }
+              }
+            }
+            if (dropped.size) {
+              for (const id of dropped) trackedPopups.delete(id);
+              persistSession(SESSION_POPUPS_KEY, serializePopups());
+              for (const id of dropped) revokeCaptureInTab(id);
+            }
           }
+          tabsEvictedBeforeHydration.clear();
           if (
             data &&
             typeof data[SESSION_REVOKED_RUN_KEY] === 'string' &&
@@ -613,6 +634,7 @@ function hydrateSessionState() {
 let sessionHydrated = false;
 let hydrationPromise = null;
 const tabsClosedBeforeHydration = new Set();
+const tabsEvictedBeforeHydration = new Set();
 
 // A failed read is not cached: the next caller reads again, and until a read
 // succeeds no run tab is bound.
@@ -762,10 +784,14 @@ function admitPendingPopup(tabId, ready) {
     let entry = null;
     try {
       if (await isOpenedByPage(pending.tab.openerTabId, ready)) {
-        entry = await trackOpenedChildTab(pending.tab, pending.scope);
+        entry = await trackOpenedChildTab(
+          pending.tab,
+          pending.scope,
+          () => !pending.invalidated && pendingPopups.get(tabId) === pending
+        );
       }
     } catch (e) {}
-    if (pendingPopups.get(tabId) !== pending) {
+    if (pending.invalidated || pendingPopups.get(tabId) !== pending) {
       // Closed, or gone to a browser page, during the lookup.
       if (entry) evictTrackedPopup(tabId);
       return null;
@@ -786,15 +812,35 @@ function handleTabUpdated(tabId, changeInfo, tab) {
   // A browser page (new tab, settings, another extension) is the user's own
   // tab, even if it began as a popup.
   if (url && !isPageOpenedTabUrl(url)) {
-    pendingPopups.delete(tabId);
-    evictTrackedPopup(tabId);
+    dropPendingPopup(tabId);
+    evictPopupOnUpdate(tabId);
     return;
   }
   // With host access to every web page, Chrome names every page but a browser
   // page or about:blank. A popup that loads one has left the page it was
   // opened on, and whatever is typed into it next is the user's own. (A held
-  // tab may show about:blank first; its first web page decides.)
-  if (!url && changeInfo && changeInfo.status) evictTrackedPopup(tabId);
+  // tab may show about:blank first; its first web page decides. Once that
+  // page has reported in and is being admitted, it has left it too.)
+  if (!url && changeInfo && changeInfo.status) {
+    const pending = pendingPopups.get(tabId);
+    if (pending && pending.admission) dropPendingPopup(tabId);
+    evictPopupOnUpdate(tabId);
+  }
+}
+
+// A held tab dropped while its admission may be in flight is never admitted.
+function dropPendingPopup(tabId) {
+  const pending = pendingPopups.get(tabId);
+  if (!pending) return;
+  pending.invalidated = true;
+  pending.heldSaves = [];
+  pendingPopups.delete(tabId);
+}
+
+// Before the stored popups load, the tab is remembered so it is not restored.
+function evictPopupOnUpdate(tabId) {
+  if (!sessionHydrated && Number.isInteger(tabId)) tabsEvictedBeforeHydration.add(tabId);
+  evictTrackedPopup(tabId);
 }
 
 function handleContentReady(sender, sendResponse) {
@@ -839,8 +885,9 @@ function evictTrackedPopup(tabId) {
 }
 
 // `createdScope`, for a tab admitted after it opened, is the scope it opened
-// in: it joins only while that scope still holds.
-async function trackOpenedChildTab(tab, createdScope) {
+// in: it joins only while that scope still holds, and while `isCurrent` (its
+// held entry) still says it may.
+async function trackOpenedChildTab(tab, createdScope, isCurrent) {
   // Never track popups or steal focus outside an active OpenAdapt run or recording.
   if (!hasActiveRun()) return null;
   if (!tab || !Number.isInteger(tab.id) || !Number.isInteger(tab.openerTabId)) return null;
@@ -872,6 +919,7 @@ async function trackOpenedChildTab(tab, createdScope) {
   if (!sameOpenerScope(scope, openerScope(opener))) {
     return null;
   }
+  if (isCurrent && !isCurrent()) return null;
   let childOrigin = null;
   const rawUrl = typeof tab.url === 'string' && tab.url ? tab.url : tab.pendingUrl;
   if (typeof rawUrl === 'string' && rawUrl) {
@@ -2114,6 +2162,7 @@ if (typeof globalThis !== 'undefined') {
       lastCopilotHighlights = [];
       trackedPopups = new Map();
       pendingPopups.clear();
+      tabsEvictedBeforeHydration.clear();
       authPauseByTab = new Map();
       persistSession(SESSION_POPUPS_KEY, []);
       persistSession(SESSION_AUTH_KEY, []);

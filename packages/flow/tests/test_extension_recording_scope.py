@@ -2499,3 +2499,83 @@ def test_a_restarted_worker_never_binds_a_run_stored_with_no_tab() -> None:
     )
     # The poll stores run 1 as revoked, so later restarts know it too.
     assert out["sessionStore"]["openadapt_copilot_revoked_run"] == "run-1"
+
+
+@pytest.mark.parametrize("hidden", (True, False))
+def test_a_popup_that_leaves_its_page_while_being_admitted_is_never_tracked(
+    hidden: bool,
+) -> None:
+    # Its first page reports in and the opener lookup that admits it is still
+    # running when it navigates to its new-tab page.
+    if hidden:
+        leave = _update(77, hidden=True, status="loading")
+    else:
+        leave = _update(77, status="loading", url="chrome://new-tab-page/")
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "tabsGetDelayMs": 40,
+            "tabs": [_EMR_TAB],
+            "steps": [
+                _start(window_id=1),
+                {
+                    "op": "open",
+                    "wait": False,
+                    "tab": {
+                        "id": 77,
+                        "windowId": 3,
+                        "openerTabId": 10,
+                        "pendingUrl": "https://sso.example.com/login",
+                    },
+                },
+                {"op": "tick"},
+                leave,
+                {"op": "sleep", "ms": 80},
+                {"op": "evidence", "tabId": 77},
+            ],
+        }
+    )
+    _assert_never_captured(out, 77)
+    assert out["sessionStore"].get(_POPUPS_KEY, []) == []
+
+
+def test_a_restored_popup_that_leaves_its_page_before_load_is_dropped() -> None:
+    first = _session_after([_sync(windowId=1), {"op": "open", "tab": _POPUP_TAB}])
+    assert [p["childTabId"] for p in first[_POPUPS_KEY]] == [11]
+    # A popup 11 opened while recording belongs to the run through 11.
+    nested = {
+        "id": 12,
+        "windowId": 2,
+        "openerTabId": 11,
+        "url": "https://idp.example.com/mfa",
+    }
+    first[_POPUPS_KEY].append(
+        {
+            **first[_POPUPS_KEY][0],
+            "childTabId": 12,
+            "parentTabId": 11,
+            "childWindowId": 2,
+        }
+    )
+    # On the new worker popup 11 goes to its new-tab page before storage
+    # loads; it and the popup it opened are not restored.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "sessionStore": first,
+            "storageGetDelayMs": 40,
+            "tabs": [_EMR_TAB, _POPUP_TAB, nested],
+            "steps": [
+                _update(11, hidden=True, status="loading"),
+                {"op": "sleep", "ms": 60},
+                _sync(windowId=1),
+                {"op": "evidence", "tabId": 11},
+                {"op": "evidence", "tabId": 12},
+            ],
+        }
+    )
+    _, _, sync, popup, child = out["results"]
+    assert sync["activeRunTabId"] == 10 and sync["popups"] == []
+    assert popup["captured"] is False and child["captured"] is False
+    assert out["sessionStore"][_POPUPS_KEY] == []
