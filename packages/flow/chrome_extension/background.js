@@ -114,6 +114,12 @@ const SESSION_AUTH_KEY = 'openadapt_copilot_auth_pause';
 const SESSION_REVOKED_RUN_KEY = 'openadapt_copilot_revoked_run';
 const SESSION_BOUND_RUN_KEY = 'openadapt_copilot_bound_run';
 const SESSION_LAST_RUN_KEY = 'openadapt_copilot_last_run';
+// The binding still in force while the stored bound run is one memory has not
+// taken yet (a run change or rebind away from a run's tab, written first);
+// null once the stored bound run is the one in force. A worker restarted after
+// such a write was superseded, and its corrective write failed, restores this
+// binding, never the one that was only proposed.
+const SESSION_COMMITTED_RUN_KEY = 'openadapt_copilot_committed_run';
 const VALID_AUTH_KINDS = new Set(['mfa', 'signin', 'sso']);
 // Outcomes after which the run no longer drives the page (FormTxOutcome).
 // Paused outcomes (halted_needs_human, auth_required, validation_blocked)
@@ -264,9 +270,20 @@ function runSessionSnapshot() {
     [SESSION_BOUND_RUN_KEY]: boundRunId ? { runId: boundRunId, tabId: boundRunTabId } : null,
     [SESSION_LAST_RUN_KEY]: serializeLastRun(),
     [SESSION_POPUPS_KEY]: serializePopups(),
+    [SESSION_COMMITTED_RUN_KEY]: null,
   };
   if (revokedRunId) values[SESSION_REVOKED_RUN_KEY] = revokedRunId;
   return values;
+}
+
+// The binding in force, stored with a run change or rebind written before
+// memory takes it, when that write replaces a run's tab. Writes that replace
+// no tab store none: a restarted worker treats their bound run as it always
+// has.
+function committedRunOverride() {
+  return boundRunId && Number.isInteger(boundRunTabId)
+    ? { [SESSION_COMMITTED_RUN_KEY]: { runId: boundRunId, tabId: boundRunTabId } }
+    : {};
 }
 
 // Write the current run state. `override` replaces some of its values: a
@@ -526,10 +543,7 @@ function setBoundRun(runId, tabId) {
 async function bindRunTab(runId, tabId, generation, syncSeq) {
   const currentTabId = () => (Number.isInteger(activeRunTabId) ? activeRunTabId : null);
   const pending = { runId, tabId, closed: false, generation, syncSeq };
-  const superseded = () =>
-    generation !== runChangeGeneration ||
-    isOlderRunTabPoll(pending.syncSeq) ||
-    (pending.syncSeq !== undefined && pending.syncSeq !== copilotSyncSeq);
+  const superseded = () => !pendingBindCanLand(pending);
   const decided = () => {
     if (pending.syncSeq !== undefined) {
       runTabDecisionSeq = Math.max(runTabDecisionSeq, pending.syncSeq);
@@ -563,13 +577,20 @@ async function bindRunTab(runId, tabId, generation, syncSeq) {
   const prevTabId = activeRunTabId;
   pendingBinds.add(pending);
   const seqBefore = sessionWriteSeq;
+  // A rebind away from the run's tab stores that tab as the binding in force.
+  const committed = committedRunOverride();
   let stored;
   try {
     // The tab is stored as the run's last-run tab in the same write.
-    stored = await persistRunSnapshot({
-      [SESSION_BOUND_RUN_KEY]: { runId, tabId },
-      [SESSION_LAST_RUN_KEY]: { runId, tabId, confirmedTerminal: false },
-    });
+    stored = await persistRunSnapshot(
+      Object.assign(
+        {
+          [SESSION_BOUND_RUN_KEY]: { runId, tabId },
+          [SESSION_LAST_RUN_KEY]: { runId, tabId, confirmedTerminal: false },
+        },
+        committed
+      )
+    );
   } finally {
     pendingBinds.delete(pending);
   }
@@ -596,8 +617,21 @@ async function bindRunTab(runId, tabId, generation, syncSeq) {
     boundRunTabId = tabId;
     setActiveRunTab(tabId);
   });
-  if (interleaved) void persistRunSnapshot();
+  // Storage marks the rebind as taken only once a write without the binding
+  // in force lands.
+  if (interleaved || SESSION_COMMITTED_RUN_KEY in committed) void persistRunSnapshot();
   return tabId;
+}
+
+// Whether a binding in flight can still land: no newer run change started,
+// and no newer poll took over the run tab (a poll that left it to this
+// binding moved its syncSeq forward).
+function pendingBindCanLand(pending) {
+  return !(
+    pending.generation !== runChangeGeneration ||
+    isOlderRunTabPoll(pending.syncSeq) ||
+    (pending.syncSeq !== undefined && pending.syncSeq !== copilotSyncSeq)
+  );
 }
 
 // Whether a run state write besides the caller's own was issued since
@@ -631,9 +665,15 @@ async function resolveAndSetActiveRunTab(explicitTabId, windowId, runId, syncSeq
     const nextRunId = typeof runId === 'string' && runId ? runId : null;
     const generation = ++runChangeGeneration;
     const seqBefore = sessionWriteSeq;
-    const stored = await persistRunSnapshot({
-      [SESSION_BOUND_RUN_KEY]: nextRunId ? { runId: nextRunId, tabId: null } : null,
-    });
+    // The previous run's binding stays the one in force in storage until
+    // memory takes the new run.
+    const committed = committedRunOverride();
+    const stored = await persistRunSnapshot(
+      Object.assign(
+        { [SESSION_BOUND_RUN_KEY]: nextRunId ? { runId: nextRunId, tabId: null } : null },
+        committed
+      )
+    );
     // Until the new run and the revoked popups are stored, the previous run
     // stays bound (with no active tab), so every later poll retries the
     // cleanup and the combined write. A newer change or poll supersedes this
@@ -656,7 +696,7 @@ async function resolveAndSetActiveRunTab(explicitTabId, windowId, runId, syncSeq
       boundRunTabId = null;
       pruneOrphanedPopups();
     }
-    if (interleaved) void persistRunSnapshot();
+    if (interleaved || SESSION_COMMITTED_RUN_KEY in committed) void persistRunSnapshot();
     if (boundRunId !== runId) return null;
   }
   const generation = runChangeGeneration;
@@ -798,6 +838,7 @@ function hydrateSessionState() {
         SESSION_REVOKED_RUN_KEY,
         SESSION_BOUND_RUN_KEY,
         SESSION_LAST_RUN_KEY,
+        SESSION_COMMITTED_RUN_KEY,
       ]);
       if (p && typeof p.then === 'function') {
         return p.then((data) => {
@@ -828,7 +869,14 @@ function hydrateSessionState() {
 // Merge the stored state into memory: the state a previous worker left, unless
 // this worker has already changed it.
 function mergeStoredSession(data) {
-  const storedBound = data && data[SESSION_BOUND_RUN_KEY];
+  // A bound run stored with the binding in force was only proposed: its write
+  // was superseded, or the worker stopped before memory took it. The binding
+  // in force is the one restored.
+  const committed = data && data[SESSION_COMMITTED_RUN_KEY];
+  const storedBound =
+    committed && typeof committed.runId === 'string' && committed.runId
+      ? committed
+      : data && data[SESSION_BOUND_RUN_KEY];
   const storedRunId =
     storedBound && typeof storedBound.runId === 'string' && storedBound.runId
       ? storedBound.runId
@@ -901,7 +949,7 @@ function mergeStoredSession(data) {
     revokedRunId = data[SESSION_REVOKED_RUN_KEY];
     persistedRevokedRunId = revokedRunId;
   }
-  const bound = data && data[SESSION_BOUND_RUN_KEY];
+  const bound = storedBound;
   let restoredBound = false;
   if (
     bound &&
@@ -1337,10 +1385,12 @@ function closeTabState(tabId) {
   // A tab closed while its binding was being written: the run never binds
   // it, nor any other tab.
   let closedPendingBind = false;
+  // A binding a newer run change or poll superseded lands nowhere, so its tab
+  // closing never revokes the run's newer tab.
   for (const pending of pendingBinds) {
     if (pending.tabId !== tabId) continue;
     pending.closed = true;
-    if (pending.runId === boundRunId) closedPendingBind = true;
+    if (pending.runId === boundRunId && pendingBindCanLand(pending)) closedPendingBind = true;
   }
   // The run's own tab closed, even while sync is down or the worker restarted,
   // or a tab it was being bound to closed: the whole run is revoked, including
@@ -2601,6 +2651,7 @@ if (typeof globalThis !== 'undefined') {
       persistSession(SESSION_REVOKED_RUN_KEY, null);
       persistSession(SESSION_BOUND_RUN_KEY, null);
       persistSession(SESSION_LAST_RUN_KEY, null);
+      persistSession(SESSION_COMMITTED_RUN_KEY, null);
       if (copilotPort) {
         try {
           copilotPort.disconnect();

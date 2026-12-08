@@ -2000,6 +2000,7 @@ def test_a_run_binds_no_tab_until_its_binding_is_stored(explicit: bool) -> None:
 
 
 _POPUPS_KEY = "openadapt_copilot_popups"
+_COMMITTED_KEY = "openadapt_copilot_committed_run"
 _POPUP_TAB = {
     "id": 11,
     "windowId": 2,
@@ -2047,11 +2048,14 @@ def test_a_new_run_never_inherits_a_popup_restored_after_a_worker_restart() -> N
         for s in out["sessionSets"]
         if (s["values"].get(_BOUND_KEY) or {}).get("runId") == "run-2"
     ]
+    # Run 1 stays the binding in force in storage until run 2 is taken.
     assert run_2_sets[0] == {
         _BOUND_KEY: {"runId": "run-2", "tabId": None},
         _LAST_RUN_KEY: None,
         _POPUPS_KEY: [],
+        _COMMITTED_KEY: {"runId": "run-1", "tabId": 10},
     }
+    assert out["sessionStore"][_COMMITTED_KEY] is None
     assert all(v[_POPUPS_KEY] == [] for v in run_2_sets)
 
 
@@ -2197,7 +2201,9 @@ def test_a_failed_run_change_write_is_retried_with_its_popup_cleanup() -> None:
         _BOUND_KEY: {"runId": "run-2", "tabId": None},
         _LAST_RUN_KEY: None,
         _POPUPS_KEY: [],
+        _COMMITTED_KEY: {"runId": "run-1", "tabId": 10},
     }
+    assert store[_COMMITTED_KEY] is None
     # After a worker restart, run 1's popup is not restored for run 2.
     restarted = _run(
         {
@@ -4087,6 +4093,195 @@ def test_a_late_run_change_never_erases_a_binding_a_newer_poll_confirmed() -> No
         for m in out["tabMessages"]
     )
     assert out["sessionStore"][_BOUND_KEY] == {"runId": "run-a", "tabId": 30}
+
+
+def test_a_restart_after_a_superseded_run_change_keeps_the_committed_binding() -> None:
+    # Run A is on tab 30. A poll from window 2 sees run B, and B's write is
+    # slow. Meanwhile storage starts rejecting every run state write, and a
+    # newer poll from window 3 keeps A on 30. B's write lands, B's poll is
+    # superseded and its corrective write fails: storage still holds B.
+    window3 = {
+        "id": 32,
+        "windowId": 3,
+        "active": True,
+        "url": "https://emr.example.com/",
+    }
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-a", None, 1),
+            "tabs": [_RUN_TAB, window3],
+            "steps": [
+                _sync(tabId=30),
+                {"op": "storageSetDelay", "ms": 160},
+                {"op": "host", "state": _captions("run-b", None, 1)},
+                _begin_poll("old", windowId=2),
+                {"op": "sleep", "ms": 20},
+                {"op": "storageSetDelay", "ms": 0},
+                {"op": "storageSetRejects", "rejects": [{"key": _BOUND_KEY}]},
+                {"op": "host", "state": _captions("run-a", None, 1)},
+                _sync(windowId=3),
+                {"op": "await", "id": "old"},
+                {"op": "sleep", "ms": 200},
+            ],
+        }
+    )
+    r = out["results"]
+    store = out["sessionStore"]
+    assert r[8]["activeRunTabId"] == 30
+    assert r[9]["reply"]["superseded"] is True
+    assert store[_BOUND_KEY] == {"runId": "run-b", "tabId": None}
+    # A restarted worker knows B was never taken: A is still on tab 30, so a
+    # poll for A from window 3 never binds, highlights or records tab 32.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-a", None, 1),
+            "sessionStore": store,
+            "storageGetDelayMs": 40,
+            "tabs": [_RUN_TAB, window3],
+            "steps": [
+                _start(window_id=1),
+                _sync(windowId=3),
+                {"op": "evidence", "tabId": 32},
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[1]["activeRunTabId"] == 30
+    assert 30 in r[1]["highlightedTabs"] and 32 not in r[1]["highlightedTabs"]
+    assert r[2]["captured"] is False
+    assert not any(
+        m["tabId"] == 32 and m["type"] == "SET_RUN_ACTIVE" and m["active"]
+        for m in out["tabMessages"]
+    )
+    assert out["sessionStore"][_BOUND_KEY] == {"runId": "run-a", "tabId": 30}
+    assert out["sessionStore"][_LAST_RUN_KEY]["tabId"] == 30
+    assert out["sessionStore"].get(_COMMITTED_KEY) is None
+
+    # Its tab closed while the worker was stopped: A is revoked, never bound to
+    # tab 32.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-a", None, 1),
+            "sessionStore": store,
+            "storageGetDelayMs": 40,
+            "tabs": [_RUN_TAB, window3],
+            "steps": [
+                {"op": "close", "tabId": 30},
+                _start(window_id=3),
+                _sync(windowId=3),
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[2]["activeRunTabId"] is None
+    assert not any(
+        m["tabId"] == 32 and m["type"] == "SET_RUN_ACTIVE" and m["active"]
+        for m in out["tabMessages"]
+    )
+    assert out["sessionStore"]["openadapt_copilot_revoked_run"] == "run-a"
+
+
+def test_a_restart_after_a_superseded_rebind_keeps_the_committed_tab() -> None:
+    # Run A on tab 30: poll 1's rebind to 31 is slow to write, then storage
+    # starts rejecting every run state write and poll 2 keeps A on 30. Poll 1's
+    # write lands, and its corrective write fails: storage still names 31.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-a", None, 1),
+            "tabs": [_RUN_TAB, _OTHER_RUN_TAB],
+            "steps": [
+                _sync(tabId=30),
+                {"op": "storageSetDelay", "ms": 80},
+                _begin_poll("p1", tabId=31),
+                {"op": "tick"},
+                {"op": "storageSetDelay", "ms": 0},
+                {"op": "storageSetRejects", "rejects": [{"key": _BOUND_KEY}]},
+                {"op": "hostDelay", "ms": 160},
+                _begin_poll("p2", tabId=30),
+                {"op": "await", "id": "p1"},
+                {"op": "await", "id": "p2"},
+                {"op": "sleep", "ms": 100},
+            ],
+        }
+    )
+    r = out["results"]
+    store = out["sessionStore"]
+    assert r[8]["reply"]["superseded"] is True
+    assert r[9]["activeRunTabId"] == 30
+    assert store[_BOUND_KEY] == {"runId": "run-a", "tabId": 31}
+    # A restarted worker keeps A on tab 30, never on the superseded 31.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-a", None, 1),
+            "sessionStore": store,
+            "storageGetDelayMs": 40,
+            "tabs": [_RUN_TAB, _OTHER_RUN_TAB],
+            "steps": [
+                _start(window_id=1),
+                _sync(windowId=1),
+                {"op": "evidence", "tabId": 31},
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[1]["activeRunTabId"] == 30
+    assert 31 not in r[1]["highlightedTabs"]
+    assert r[2]["captured"] is False
+    assert not any(
+        m["tabId"] == 31 and m["type"] == "SET_RUN_ACTIVE" and m["active"]
+        for m in out["tabMessages"]
+    )
+    assert out["sessionStore"][_BOUND_KEY] == {"runId": "run-a", "tabId": 30}
+    assert out["sessionStore"].get(_COMMITTED_KEY) is None
+
+
+def test_closing_a_superseded_rebinds_tab_never_revokes_the_newer_binding() -> None:
+    # Run A on tab 30: poll 1's rebind to 31 is slow to write. Poll 2 binds A
+    # to tab 32 first, then tab 31 closes before poll 1's write settles. Poll
+    # 1's bind could never land, so its tab closing leaves A on 32.
+    third = {
+        "id": 32,
+        "windowId": 1,
+        "active": False,
+        "url": "https://emr.example.com/",
+    }
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-a", None, 1),
+            "tabs": [_RUN_TAB, _OTHER_RUN_TAB, third],
+            "steps": [
+                _start(window_id=1),
+                _sync(tabId=30),
+                {"op": "storageSetDelay", "ms": 80},
+                _begin_poll("p1", tabId=31),
+                {"op": "tick"},
+                {"op": "storageSetDelay", "ms": 0},
+                _begin_poll("p2", tabId=32),
+                {"op": "await", "id": "p2"},
+                {"op": "close", "tabId": 31},
+                {"op": "await", "id": "p1"},
+                {"op": "sleep", "ms": 100},
+                _sync(tabId=32),
+                {"op": "evidence", "tabId": 32},
+            ],
+        }
+    )
+    r = out["results"]
+    store = out["sessionStore"]
+    assert r[7]["activeRunTabId"] == 32
+    assert r[9]["reply"]["superseded"] is True
+    assert r[9]["activeRunTabId"] == 32
+    assert r[11]["activeRunTabId"] == 32
+    assert r[12]["captured"] is True
+    assert "openadapt_copilot_revoked_run" not in store
+    assert store[_BOUND_KEY] == {"runId": "run-a", "tabId": 32}
+    assert store.get(_COMMITTED_KEY) is None
 
 
 def test_a_run_popup_that_loads_a_browser_page_clears_its_recorded_childs_captions() -> (
