@@ -57,6 +57,7 @@ import json
 import os
 import re
 import secrets
+import sqlite3
 import stat
 import tempfile
 import threading
@@ -1923,6 +1924,19 @@ def _kinds(value: Any) -> set[str]:
     return found
 
 
+# What a wait may hit and still end quietly (a locked store raises
+# sqlite3.Error); anything else is a bug and propagates.
+_WAIT_ERRORS = (
+    OSError,
+    RuntimeError,
+    ValueError,
+    TypeError,
+    KeyError,
+    AttributeError,
+    sqlite3.Error,
+)
+
+
 def await_effects(
     contract: Contract,
     params: Mapping[str, Any],
@@ -1954,7 +1968,7 @@ def await_effects(
         if not wanted:
             return 0
         verifier = _build_verifier(cfg, params)
-    except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError):
+    except _WAIT_ERRORS:  # only a wait: a failure ends it; the judge re-reads
         return 0
     pause = sleep or _time.sleep
     waited, delay, reads = 0.0, RETRY_FIRST_S, 0
@@ -1980,7 +1994,7 @@ def await_effects(
                 ):
                     visible = False
                     break
-        except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError):
+        except _WAIT_ERRORS:
             return reads
         if visible or waited + delay > budget:
             return reads
