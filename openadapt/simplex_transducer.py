@@ -19,6 +19,7 @@ import struct
 import sys
 import tempfile
 import threading
+import time
 import uuid
 import zlib
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -35,7 +36,11 @@ from openadapt.transducer_fact_ledger import (
     is_non_gui_modality,
     verifier_passed,
 )
-from openadapt.transducer_fresh_view import SaveEvidenceVerdict, evaluate_save_evidence
+from openadapt.transducer_fresh_view import (
+    FetchObserver,
+    SaveEvidenceVerdict,
+    evaluate_save_evidence,
+)
 from openadapt.transducer_macros import MacroStore, StallRecoveryPlan
 from openadapt.transducer_obligations import (
     MicroHandoffResolution,
@@ -1697,6 +1702,8 @@ class EpisodeState:
     form_latch: FormCommitLatch = field(default_factory=FormCommitLatch)
     # Nesting depth of _route_action within one turn; bounds re-prompt loops.
     route_depth: int = 0
+    # (start, end, result) of the latest check the runtime timed itself.
+    last_check: Any = field(default=None, repr=False)
     # Latest commit index a fresh-view read-back verified (0: none), the
     # verdict that did, and why the last read-back was refused.
     save_evidence_commit: int = 0
@@ -1781,6 +1788,7 @@ class SimplexTransducer:
         dual_egress: Any = None,
         compounding_handoff: Any = None,
         work_lease: SharedWorkLease | None = None,
+        fetch_observer: FetchObserver | None = None,
     ) -> None:
         if not callable(getattr(agent, "act", None)):
             raise TypeError(
@@ -1800,9 +1808,13 @@ class SimplexTransducer:
         )
         if cartridge is not None:
             self.cartridge_store.merge_cartridge(cartridge)
-        self.rung3_verifier = rung3_verifier
-        self.rung2_verifier = rung2_verifier
-        self.reopen_executor = reopen_executor
+        #: The runtime's own record of server reads (see
+        #: ``openadapt.transducer_fresh_view``). A save verifies only on a
+        #: fresh view this observer saw while the check ran.
+        self.fetch_observer = fetch_observer
+        self.rung3_verifier = self._timed_check(rung3_verifier)
+        self.rung2_verifier = self._timed_check(rung2_verifier)
+        self.reopen_executor = self._timed_check(reopen_executor)
         self.pinned: dict[str, Any] = dict(pinned or {})
         self._states_lock = threading.RLock()
         self._states: dict[tuple[str, str], EpisodeState] = {}
@@ -3061,8 +3073,9 @@ class SimplexTransducer:
                 "reopened": _extract_attr_or_key(frame, "reopened", False),
             }
         if observation is not None:
-            fresh_view = _extract_attr_or_key(original, "fresh_view", None)
-            frame = with_screen_flags({**frame, "fresh_view": fresh_view}, observation)
+            # Carried in the observation, not returned by a timed check: no
+            # observed separate session, so the screen's flags always apply.
+            frame = with_screen_flags(frame, observation)
         is_toast = bool(frame.get("is_toast", False))
         if is_toast:
             return (
@@ -3115,6 +3128,7 @@ class SimplexTransducer:
                     value = _extract_attr_or_key(original, key, None)
                     if value is not None:
                         evidence[key] = value
+            self._relink_check(state, original, evidence)
             verdict = self._admit_save_evidence(state, evidence)
             if not verdict.ok:
                 return False, f"Not verified: {verdict.reason}.", None
@@ -3140,15 +3154,71 @@ class SimplexTransducer:
         ep = self._v3.ep(state)
         return not self._v3._only_workspace_commits(state, ep)
 
+    def _timed_check(self, fn: Any) -> Any:
+        """Wrap a check so the runtime records when it ran, what it returned
+        and the fetches the observer saw in that window, asked once as the
+        check finishes so every judge of this check sees the same reads."""
+
+        if fn is None:
+            return None
+
+        def timed(*args: Any, **kwargs: Any) -> Any:
+            start = time.time()
+            result = fn(*args, **kwargs)
+            end = time.time()
+            state = args[-1] if args else None
+            if isinstance(state, EpisodeState):
+                observer = self.fetch_observer
+                # An observer that raises stops the step: nothing is admitted.
+                fetches = (
+                    tuple(observer.fetches_between(start, end))
+                    if observer is not None
+                    else ()
+                )
+                with state._lock:
+                    state.last_check = (start, end, result, fetches)
+            return result
+
+        timed.__wrapped__ = fn  # type: ignore[attr-defined]
+        return timed
+
+    def _observed_fetches(self, state: EpisodeState, result: Any) -> list[Any]:
+        """Fetches the observer saw while the check that returned ``result``
+        ran. Empty when there is no observer, or ``result`` did not come from
+        a check the runtime timed (a read-back carried in an observation)."""
+
+        last = state.last_check
+        if self.fetch_observer is None or last is None or last[2] is not result:
+            return []
+        return list(last[3])
+
+    def _relink_check(self, state: EpisodeState, result: Any, copy: Any) -> None:
+        """``copy`` (``result`` reshaped) now stands for the timed check that
+        returned ``result``."""
+
+        last = state.last_check
+        if last is not None and last[2] is result:
+            with state._lock:
+                state.last_check = (last[0], last[1], copy, last[3])
+
+    def _agent_session(self) -> str:
+        return str(getattr(self.fetch_observer, "agent_session", "") or "")
+
     def _admit_save_evidence(
         self, state: EpisodeState, result: Any
     ) -> SaveEvidenceVerdict:
         """Judge ``result`` with :func:`evaluate_save_evidence` against the
-        episode's required obligations; on success, record which commit has
-        fresh-view evidence: the highest of the result's
-        ``verified_commit_indices`` when it names them, else the latest."""
+        episode's required obligations and the fetches the runtime observed
+        while it was produced; on success, record which commit has fresh-view
+        evidence: the highest of the result's ``verified_commit_indices`` when
+        it names them, else the latest."""
 
-        verdict = evaluate_save_evidence(self._v3.ep(state).obligations, result)
+        verdict = evaluate_save_evidence(
+            self._v3.ep(state).obligations,
+            result,
+            self._observed_fetches(state, result),
+            agent_session=self._agent_session(),
+        )
         named = (
             result.get("verified_commit_indices")
             if isinstance(result, Mapping)
@@ -3279,8 +3349,8 @@ class SimplexTransducer:
 
         # 1. Check Rung 3 / Rung 2 attached verifiers first
         if self.rung3_verifier is not None:
-            res = with_screen_flags(
-                self.rung3_verifier(observation, task, state), observation
+            res = self._v3.flag_check(
+                state, self.rung3_verifier(observation, task, state), observation
             )
             ok = self._admit_verifier_result(state, res)
             if ok:
@@ -3302,8 +3372,8 @@ class SimplexTransducer:
                 return action
 
         if self.rung2_verifier is not None:
-            res = with_screen_flags(
-                self.rung2_verifier(observation, task, state), observation
+            res = self._v3.flag_check(
+                state, self.rung2_verifier(observation, task, state), observation
             )
             ok = self._admit_verifier_result(state, res)
             if ok:
@@ -3605,8 +3675,8 @@ class SimplexTransducer:
         verified_indices: list[int] = []
 
         if self.rung3_verifier is not None:
-            res = with_screen_flags(
-                self.rung3_verifier(observation, task, state), observation
+            res = self._v3.flag_check(
+                state, self.rung3_verifier(observation, task, state), observation
             )
             matched = self._extract_verified_indices(res, pending)
             if matched and self._save_gate_applies(state):
@@ -3618,8 +3688,8 @@ class SimplexTransducer:
             pending = self.wal.pending_reconcile(state.run_id, state.task_id)
 
         if pending and self.rung2_verifier is not None:
-            res = with_screen_flags(
-                self.rung2_verifier(observation, task, state), observation
+            res = self._v3.flag_check(
+                state, self.rung2_verifier(observation, task, state), observation
             )
             matched = self._extract_verified_indices(res, pending)
             if matched and self._save_gate_applies(state):

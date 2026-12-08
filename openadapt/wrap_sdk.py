@@ -2548,6 +2548,7 @@ def wrap(
     compounding_handoff: Any = None,
     work_lease: Any = None,
     auto_compile: Mapping[str, Any] | str | None = None,
+    fetch_observer: Any = None,
 ) -> Any:
     """Wrap a Python function, coroutine, tool, or agent with commit-boundary checks.
 
@@ -2677,6 +2678,7 @@ def wrap(
                 rung3_verifier=rung3_verifier,
                 rung2_verifier=rung2_verifier,
                 reopen_executor=reopen_executor,
+                fetch_observer=fetch_observer,
                 pinned=resolved_pinned,
                 macro_store=macro_store,
                 regression_test_runner=regression_test_runner,

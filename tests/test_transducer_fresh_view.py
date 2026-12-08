@@ -12,6 +12,7 @@ Two rules, tested together because each one alone lets a wrong VERIFIED out:
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Any
 
@@ -24,9 +25,10 @@ from openadapt.simplex_transducer import (
     SupervisorConfig,
 )
 from openadapt.transducer_fresh_view import (
+    ObservedFetch,
     evaluate_reopened_record,
     evaluate_save_evidence,
-    fresh_view_of,
+    fresh_view_from_observed,
     readback_refusal,
 )
 from openadapt.transducer_obligations import (
@@ -246,62 +248,62 @@ def _obligations(text: str = INSTRUCTION) -> list[CompiledFieldObligation]:
     return compile_write_obligations(text)
 
 
+URL = "https://app.test/api/record/Delta%20Co"
+
+
+def _seen(
+    *, session: str = "", method: str = "GET", status: int = 200, cached: bool = False
+) -> list[ObservedFetch]:
+    return [ObservedFetch(method, URL, status, time.time(), cached, session)]
+
+
 @pytest.mark.parametrize(
-    "result, why",
+    "result, observed, why",
     [
-        (True, "no read-back"),
-        ({"verified": True, "readback_text": MATCH}, "not a fresh view"),
-        ({"verified": False, "readback_text": MATCH, "fresh_view": FRESH}, "refused"),
+        (True, _seen(), "no read-back"),
+        ({"verified": True, "readback_text": MATCH}, None, "not a fresh view"),
+        # A caller-supplied fresh view, however well formed, is ignored.
         (
-            {"readback_text": MATCH, "fresh_view": FRESH, "is_editable": True},
-            "editable",
-        ),
-        ({"readback_text": MATCH, "fresh_view": FRESH, "is_toast": True}, "toast"),
-        ({"readback_text": MISMATCH, "fresh_view": FRESH}, "doesn't show"),
-        ({"readback_text": WRONG_RECORD, "fresh_view": FRESH}, "doesn't show"),
-        (
-            {
-                "readback_text": MATCH,
-                "fresh_view": {
-                    "kind": "server_reload",
-                    "fetches": [{"url": "u", "status": 304}],
-                },
-            },
+            {"verified": True, "readback_text": MATCH, "fresh_view": FRESH},
+            None,
             "not a fresh view",
         ),
         (
             {
                 "readback_text": MATCH,
-                "fresh_view": {"kind": "server_reload", "fetches": []},
+                "fresh_view": {"kind": "separate_session", "session": "s"},
             },
+            [],
             "not a fresh view",
         ),
-        (
-            {"readback_text": MATCH, "fresh_view": {"kind": "separate_session"}},
-            "not a fresh view",
-        ),
-        (
-            {"readback_text": MATCH, "fresh_view": {"kind": "same_screen"}},
-            "not a fresh view",
-        ),
+        ({"readback_text": MATCH}, _seen(status=304), "not a fresh view"),
+        ({"readback_text": MATCH}, _seen(method="POST"), "not a fresh view"),
+        ({"readback_text": MATCH}, _seen(cached=True), "not a fresh view"),
+        ({"verified": False, "readback_text": MATCH}, _seen(), "refused"),
+        ({"readback_text": MATCH, "is_editable": True}, _seen(), "editable"),
+        ({"readback_text": MATCH, "is_toast": True}, _seen(), "toast"),
+        ({"readback_text": MISMATCH}, _seen(), "doesn't show"),
+        ({"readback_text": WRONG_RECORD}, _seen(), "doesn't show"),
     ],
 )
-def test_save_evidence_refusals(result: Any, why: str) -> None:
-    verdict = evaluate_save_evidence(_obligations(), result)
+def test_save_evidence_refusals(result: Any, observed: Any, why: str) -> None:
+    verdict = evaluate_save_evidence(_obligations(), result, observed)
     assert not verdict.ok and why in verdict.reason
 
 
-def test_save_evidence_accepts_a_fresh_reload_and_a_separate_session() -> None:
-    assert evaluate_save_evidence(
-        _obligations(), {"readback_text": MATCH, "fresh_view": FRESH}
-    ).ok
-    session = {"kind": "separate_session", "session": "audit-7"}
+def test_save_evidence_accepts_an_observed_reload_and_a_separate_session() -> None:
+    verdict = evaluate_save_evidence(_obligations(), {"readback_text": MATCH}, _seen())
+    assert verdict.ok and verdict.fresh_view.kind == "server_reload"
     verdict = evaluate_save_evidence(
-        _obligations(), {"readback_text": MATCH, "fresh_view": session}
+        _obligations(),
+        {"readback_text": MATCH},
+        _seen(session="audit-7"),
+        agent_session="agent",
     )
-    assert (
-        verdict.ok and fresh_view_of({"fresh_view": session}).kind == "separate_session"
-    )
+    assert verdict.ok and verdict.fresh_view.kind == "separate_session"
+    assert fresh_view_from_observed(
+        _seen(session="agent"), agent_session="agent"
+    ).kind == ("server_reload")
 
 
 def test_document_facts_alone_never_grant_verified() -> None:
@@ -309,9 +311,7 @@ def test_document_facts_alone_never_grant_verified() -> None:
         [], "Authorization AUTH-48213 approved 2026-05-01."
     )
     readback = "Authorization: AUTH-48213\nDate: 2026-05-01"
-    verdict = evaluate_save_evidence(
-        facts, {"readback_text": readback, "fresh_view": FRESH}
-    )
+    verdict = evaluate_save_evidence(facts, {"readback_text": readback}, _seen())
     assert not verdict.ok and "names no value to write" in verdict.reason
 
 
@@ -321,27 +321,51 @@ def test_unsaved_document_fact_never_blocks() -> None:
         'our motto is "quality first".'
     )
     verdict = evaluate_save_evidence(
-        _obligations(text), {"readback_text": MATCH, "fresh_view": FRESH}
+        _obligations(text), {"readback_text": MATCH}, _seen()
     )
     assert verdict.ok
 
 
 # -- every entry point that can verify a save -------------------------------------
 
+#: (verifier result, whether the runtime's observer sees a server read while
+#: the check runs).
 EVIDENCE = {
-    "no_fresh_view": {"verified": True, "readback_text": MATCH},
-    "fresh_mismatch": {
-        "verified": True,
-        "readback_text": MISMATCH,
-        "fresh_view": FRESH,
-    },
-    "fresh_wrong_record": {
-        "verified": True,
-        "readback_text": WRONG_RECORD,
-        "fresh_view": FRESH,
-    },
-    "fresh_match": {"verified": True, "readback_text": MATCH, "fresh_view": FRESH},
+    "no_fresh_view": ({"verified": True, "readback_text": MATCH}, False),
+    "fabricated_fresh_view": (
+        {"verified": True, "readback_text": MATCH, "fresh_view": FRESH},
+        False,
+    ),
+    "fresh_mismatch": ({"verified": True, "readback_text": MISMATCH}, True),
+    "fresh_wrong_record": ({"verified": True, "readback_text": WRONG_RECORD}, True),
+    "fresh_match": ({"verified": True, "readback_text": MATCH}, True),
 }
+
+
+class _Observer:
+    """Stands in for the runtime's network observer."""
+
+    agent_session = "agent"
+
+    def __init__(self) -> None:
+        self.fetches: list[ObservedFetch] = []
+
+    def see(self, session: str = "") -> None:
+        self.fetches.append(ObservedFetch("GET", URL, 200, time.time(), False, session))
+
+    def fetches_between(self, start: float, end: float) -> list[ObservedFetch]:
+        return [f for f in self.fetches if start <= f.at <= end]
+
+
+def _observed(answer: Any, observer: _Observer, session: str = "") -> Any:
+    """A check that the observer sees reload the record (in ``session``, or
+    the agent's own when empty) and that answers ``answer``."""
+
+    def check(*_args: Any) -> Any:
+        observer.see(session)
+        return dict(answer) if isinstance(answer, dict) else answer
+
+    return check
 
 
 class _Agent:
@@ -370,18 +394,25 @@ def _frame(evidence: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _run(entry: str, evidence: dict[str, Any], tmp_path: Path) -> list[str]:
+def _run(entry: str, variant: str, tmp_path: Path) -> list[str]:
+    result, observe = EVIDENCE[variant]
+    observer = _Observer()
     calls = {"n": 0}
+
+    def answer() -> Any:
+        if observe:
+            observer.see()
+        return result
 
     def late(_o: Any, _t: Any, _s: Any) -> Any:
         # Refuses at the first (mid-episode) call, answers at DONE.
         calls["n"] += 1
-        return evidence if calls["n"] > 1 else {"verified": False}
+        return answer() if calls["n"] > 1 else {"verified": False}
 
     def always(_o: Any, _t: Any, _s: Any) -> Any:
-        return evidence
+        return answer()
 
-    options: dict[str, Any] = {}
+    options: dict[str, Any] = {"fetch_observer": observer}
     obs_done: dict[str, Any] = {"url": "https://app.test/record"}
     if entry == "rung2_done":
         options["rung2_verifier"] = late
@@ -390,14 +421,16 @@ def _run(entry: str, evidence: dict[str, Any], tmp_path: Path) -> list[str]:
     elif entry == "rung3_done":
         options["rung3_verifier"] = late
     elif entry == "verification_frame":
-        obs_done["verification_frame"] = _frame(evidence)
+        if observe:
+            observer.see()  # seen, but not during a check the runtime ran
+        obs_done["verification_frame"] = _frame(result)
     elif entry == "reopen_executor":
         store = AtomicCartridgeStore(tmp_path / "cart.json")
         store.merge_cartridge(
             AppCartridge("default", reopen_paths={"rec": [{"op": "open"}]})
         )
         options["cartridge_store"] = store
-        options["reopen_executor"] = lambda _steps, _o, _s: _frame(evidence)
+        options["reopen_executor"] = lambda _steps, _o, _s: _frame(answer())
     elif entry == "step_cap_rung2":
         options["rung2_verifier"] = late
     tr = SimplexTransducer(
@@ -414,6 +447,7 @@ def _run(entry: str, evidence: dict[str, Any], tmp_path: Path) -> list[str]:
     return [str(r.outcome) for r in tr.get_state("r", entry).receipts]
 
 
+CARRIED_FRAMES = ("verification_frame",)
 ENTRIES = (
     "rung2_done",
     "rung2_reconcile",
@@ -431,8 +465,11 @@ ENTRIES = (
 def test_every_entry_point_verifies_only_on_a_fresh_matching_read(
     entry: str, variant: str, tmp_path: Path
 ) -> None:
-    outcomes = _run(entry, EVIDENCE[variant], tmp_path)
-    assert ("VERIFIED" in outcomes) is (variant == "fresh_match"), (
+    outcomes = _run(entry, variant, tmp_path)
+    # A frame carried in an observation was not produced by a check the
+    # runtime ran, so no fetch can be tied to it: it never verifies a save.
+    expected = variant == "fresh_match" and entry not in CARRIED_FRAMES
+    assert ("VERIFIED" in outcomes) is expected, (
         entry,
         variant,
         outcomes,
@@ -490,7 +527,15 @@ def _claim(tr: SimplexTransducer, state: Any) -> str:
 
 
 def test_evidence_for_an_earlier_commit_does_not_cover_a_later_one() -> None:
-    answers = [EVIDENCE["fresh_match"]]
+    observer = _Observer()
+    answers = [EVIDENCE["fresh_match"][0]]
+
+    def rung2(_o: Any, _t: Any, _s: Any) -> Any:
+        if answers:
+            observer.see()
+            return answers.pop(0)
+        return {"verified": False}
+
     tr = SimplexTransducer(
         _Agent(
             [
@@ -504,9 +549,8 @@ def test_evidence_for_an_earlier_commit_does_not_cover_a_later_one() -> None:
                 },
             ]
         ),
-        rung2_verifier=lambda _o, _t, _s: (
-            answers.pop(0) if answers else {"verified": False}
-        ),
+        rung2_verifier=rung2,
+        fetch_observer=observer,
     )
     task = _task("two-commits")
     tr.act({"url": "https://app.test/record"}, task)
@@ -536,9 +580,45 @@ def test_an_imperative_request_inside_a_document_compiles_and_can_only_block() -
     assert ("write", "Delivery Address", "9 Quay St") in [
         (o.kind, o.label, o.expected_value) for o in obligations
     ]
-    assert not evaluate_save_evidence(
-        obligations, {"readback_text": MATCH, "fresh_view": FRESH}
-    ).ok
+    assert not evaluate_save_evidence(obligations, {"readback_text": MATCH}, _seen()).ok
+
+
+def test_a_fabricated_fresh_view_is_refused_end_to_end() -> None:
+    """A verifier that invents a well-formed fresh view, with a matching
+    read-back, gets no VERIFIED: the runtime saw no server read."""
+
+    fabricated = {
+        "verified": True,
+        "readback_text": MATCH,
+        "fresh_view": {"kind": "separate_session", "session": "audit-1"},
+    }
+    for observer in (None, _Observer()):
+        tr = SimplexTransducer(
+            _Agent([_commit(), {"type": "done"}, {"type": "done"}]),
+            rung2_verifier=lambda _o, _t, _s: fabricated,
+            fetch_observer=observer,
+        )
+        task = _task("fabricated")
+        for _ in range(3):
+            tr.act({"url": "https://app.test/record"}, task)
+        state = tr.get_state("r", "fabricated")
+        assert "VERIFIED" not in [str(r.outcome) for r in state.receipts]
+        assert "observed no server read" in state.save_evidence_refusal
+
+
+def test_a_read_outside_the_check_window_does_not_count() -> None:
+    observer = _Observer()
+    observer.fetches.append(ObservedFetch("GET", URL, 200, time.time() - 60))
+    tr = SimplexTransducer(
+        _Agent([_commit(), {"type": "done"}, {"type": "done"}]),
+        rung2_verifier=lambda _o, _t, _s: {"verified": True, "readback_text": MATCH},
+        fetch_observer=observer,
+    )
+    task = _task("stale-read")
+    for _ in range(3):
+        tr.act({"url": "https://app.test/record"}, task)
+    outcomes = [str(r.outcome) for r in tr.get_state("r", "stale-read").receipts]
+    assert "VERIFIED" not in outcomes
 
 
 # -- the pinned record reopened on screen is a fresh view ----------------------
@@ -578,10 +658,14 @@ def test_a_pinned_identity_must_show_as_a_whole_token() -> None:
 
 def test_a_reopened_record_view_is_never_taken_from_a_read_back() -> None:
     claimed = {"kind": "reopened_record", "fields": ["Dose"]}
-    assert fresh_view_of({"fresh_view": claimed}) is None
     assert not evaluate_save_evidence(
         _obligations(), {"readback_text": MATCH, "fresh_view": claimed}
     ).ok
+    verdict = evaluate_save_evidence(
+        _obligations(), {"readback_text": MATCH, "fresh_view": claimed}, _seen()
+    )
+    assert verdict.fresh_view is not None
+    assert verdict.fresh_view.kind == "server_reload"
 
 
 def test_document_facts_alone_never_verify_a_reopened_record() -> None:
@@ -818,18 +902,62 @@ def test_a_refused_or_editable_read_back_never_reopens_the_record(
     assert _claim(tr, state) == "COMPLETED_UNVERIFIED"
 
 
-def test_an_accepted_verifier_read_back_does_reopen_the_record() -> None:
+def test_a_verifier_read_back_never_reopens_the_record() -> None:
+    """Only this screen's own text can reopen the record. A verifier's answer
+    with no observed fetch never does, whatever the reopened fields show."""
     tr = SimplexTransducer(
-        _Agent([_fill("#d", "5"), _commit(), {"type": "click"}]),
+        _Agent([_fill("#d", "5"), _commit()] + [{"type": "done"}] * 4),
         pinned={"name": "Delta Co"},
         rung2_verifier=lambda _o, _t, _s: {"readback_text": "Name: Delta Co"},
     )
-    task = _task("accepted")
+    task = _task("verifier-text")
     tr.act(_rec_obs(), task)
     tr.act(_rec_obs(dose="5"), task)
-    tr.act(_rec_obs(dose="5", reopened=True), task)
-    state = tr.get_state("r", "accepted")
-    assert state.save_evidence_commit == 1 and _claim(tr, state) == "VERIFIED"
+    for _ in range(3):
+        tr.act(_rec_obs(dose="5", reopened=True), task)
+    state = tr.get_state("r", "verifier-text")
+    assert state.save_evidence_commit == 0
+    assert not any(w.confirmed for w in tr._v3.ep(state).writes)
+    assert "VERIFIED" not in _outcomes(state)
+    assert _claim(tr, state) == "COMPLETED_UNVERIFIED"
+
+
+def test_this_screen_showing_the_pinned_record_does_reopen_it() -> None:
+    tr = SimplexTransducer(
+        _Agent([_fill("#d", "5"), _commit(), {"type": "click"}]),
+        pinned={"name": "Delta Co"},
+    )
+    task = _task("screen-text")
+    tr.act(_rec_obs(), task)
+    tr.act(_rec_obs(dose="5"), task)
+    tr.act(_rec_obs("Name: Delta Co", dose="5", reopened=True), task)
+    state = tr.get_state("r", "screen-text")
+    assert state.save_evidence_commit == 1
+    assert state.save_evidence.fresh_view.kind == "reopened_record"
+    assert _claim(tr, state) == "VERIFIED"
+
+
+@pytest.mark.parametrize(
+    "session, kind", [("", "server_reload"), ("s2", "separate_session")]
+)
+def test_a_verifier_read_back_with_an_observed_fetch_verifies(
+    session: str, kind: str
+) -> None:
+    observer = _Observer()
+    tr = SimplexTransducer(
+        _Agent([_fill("#d", "5"), _commit()] + [{"type": "done"}] * 4),
+        pinned={"name": "Delta Co"},
+        rung2_verifier=_observed({"readback_text": MATCH}, observer, session),
+        fetch_observer=observer,
+    )
+    task = _task("observed-" + kind)
+    tr.act(_rec_obs(), task)
+    tr.act(_rec_obs(dose="5"), task)
+    for _ in range(3):
+        tr.act(_rec_obs(dose="5"), task)
+    state = tr.get_state("r", "observed-" + kind)
+    assert "VERIFIED" in _outcomes(state)
+    assert state.save_evidence.fresh_view.kind == kind
 
 
 def test_a_pinned_identity_never_stands_for_a_written_value() -> None:
@@ -1024,15 +1152,13 @@ def test_evidence_naming_commit_1_does_not_cover_pending_commit_2(
         SagaState.PENDING_EFFECT,
     ]
 
-    answer = {
-        "verified_commit_indices": named,
-        "readback_text": MATCH,
-        "fresh_view": FRESH,
-    }
+    answer = {"verified_commit_indices": named, "readback_text": MATCH}
+    observer = _Observer()
     second = SimplexTransducer(
         _Agent([{"type": "done"}] * 4),
         wal=WriteAheadSagaLog(wal),
-        rung2_verifier=lambda _o, _t, _s: dict(answer),
+        rung2_verifier=_observed(answer, observer),
+        fetch_observer=observer,
     )
     for _ in range(3):  # DONE on the same screen, which shows the dose only
         second.act(_rec_obs(MATCH, dose="5"), task)
@@ -1046,10 +1172,12 @@ def test_evidence_naming_commit_1_does_not_cover_pending_commit_2(
 
 def test_raw_screen_flags_count_when_a_verifier_supplies_the_text() -> None:
     def run(answer: dict[str, Any]) -> Any:
+        observer = _Observer()
         tr = SimplexTransducer(
             _Agent([_fill("#d", "5"), _commit(), {"type": "click"}]),
             pinned={"name": "Delta Co"},
-            rung2_verifier=lambda _o, _t, _s: dict(answer),
+            rung2_verifier=_observed(answer, observer),
+            fetch_observer=observer,
         )
         task = _task("raw-flags")
         tr.act(_rec_obs(), task)
@@ -1071,14 +1199,12 @@ def test_separate_session_verifies_on_its_own_text_not_local_fields(
 ) -> None:
     """A separate session's read-back is judged alone at DONE: the editable
     form on this screen showing the dose neither blocks it nor fills it in."""
-    session = {"kind": "separate_session", "session": "s2"}
+    observer = _Observer()
     tr = SimplexTransducer(
         _Agent([_fill("#d", "5"), _commit()] + [{"type": "done"}] * 4),
         pinned={"name": "Delta Co"},
-        rung2_verifier=lambda _o, _t, _s: {
-            "readback_text": text,
-            "fresh_view": session,
-        },
+        rung2_verifier=_observed({"readback_text": text}, observer, "s2"),
+        fetch_observer=observer,
     )
     task = _task("separate")
     tr.act(_rec_obs(), task)
@@ -1094,11 +1220,22 @@ def test_separate_session_verifies_on_its_own_text_not_local_fields(
         assert _claim(tr, state) == "COMPLETED_UNVERIFIED"
 
 
+@pytest.mark.parametrize(
+    "claimed", [FRESH, {"kind": "separate_session", "session": "s2"}]
+)
 @pytest.mark.parametrize("flag", ["is_editable", "is_toast"])
-def test_same_session_reload_at_done_keeps_this_screens_flags(flag: str) -> None:
+def test_same_session_reload_at_done_keeps_this_screens_flags(
+    flag: str, claimed: dict[str, Any]
+) -> None:
+    # The observer saw the agent's own session reload the record: a separate
+    # session the result only claims never drops this screen's flags.
+    observer = _Observer()
     tr = SimplexTransducer(
         _Agent([_fill("#d", "5"), _commit()] + [{"type": "done"}] * 4),
-        rung2_verifier=lambda _o, _t, _s: {"readback_text": MATCH, "fresh_view": FRESH},
+        rung2_verifier=_observed(
+            {"readback_text": MATCH, "fresh_view": claimed}, observer
+        ),
+        fetch_observer=observer,
     )
     task = _task("reload-flags")
     tr.act(_rec_obs(), task)
@@ -1108,6 +1245,24 @@ def test_same_session_reload_at_done_keeps_this_screens_flags(flag: str) -> None
     state = tr.get_state("r", "reload-flags")
     assert "VERIFIED" not in _outcomes(state)
     assert _claim(tr, state) == "COMPLETED_UNVERIFIED"
+
+
+def _reopening(frame: Any, tmp_path: Path, wal: Any) -> SimplexTransducer:
+    """A resumed run whose reopen executor returns ``frame`` (an object, not
+    a mapping) while the observer sees the record reloaded."""
+
+    store = AtomicCartridgeStore(tmp_path / "cart.json")
+    store.merge_cartridge(
+        AppCartridge("default", reopen_paths={"rec": [{"op": "open"}]})
+    )
+    observer = _Observer()
+    return SimplexTransducer(
+        _Agent([{"type": "done"}] * 4),
+        wal=wal,
+        cartridge_store=store,
+        reopen_executor=_observed(frame, observer),
+        fetch_observer=observer,
+    )
 
 
 def test_object_frame_naming_commit_1_does_not_cover_pending_commit_2(
@@ -1134,15 +1289,11 @@ def test_object_frame_naming_commit_1_does_not_cover_pending_commit_2(
 
     frame = SimpleNamespace(
         is_editable=False, is_toast=False, has_delta=True, record_status="Saved",
-        readback_text=MATCH, fresh_view=FRESH, verified_commit_indices=[1],
+        readback_text=MATCH, verified_commit_indices=[1],
     )  # fmt: skip
-    second = SimplexTransducer(
-        _Agent([{"type": "done"}] * 4), wal=WriteAheadSagaLog(wal)
-    )
+    second = _reopening(frame, tmp_path, WriteAheadSagaLog(wal))
     for _ in range(3):
-        obs = _rec_obs(MATCH, dose="5")
-        obs["verification_frame"] = frame
-        second.act(obs, task)
+        second.act(_rec_obs(MATCH, dose="5"), task)
     resumed = second.get_state("r", "named-obj")
     assert resumed.save_evidence_commit == 1
     assert second.wal.commits_for("r", "named-obj")[1].state is not SagaState.VERIFIED
@@ -1258,14 +1409,10 @@ def test_object_frame_naming_commit_2_does_not_verify_pending_commit_1(
 
     frame = SimpleNamespace(
         is_editable=False, is_toast=False, has_delta=True, record_status="Saved",
-        readback_text=MATCH, fresh_view=FRESH, verified_commit_indices=[2],
+        readback_text=MATCH, verified_commit_indices=[2],
     )  # fmt: skip
-    second = SimplexTransducer(
-        _Agent([{"type": "done"}] * 4), wal=WriteAheadSagaLog(wal)
-    )
-    obs = _rec_obs(MATCH, dose="5")
-    obs["verification_frame"] = frame
-    second.act(obs, task)
+    second = _reopening(frame, tmp_path, WriteAheadSagaLog(wal))
+    second.act(_rec_obs(MATCH, dose="5"), task)
     one, two = second.wal.commits_for("r", "named-2")
     assert one.state is SagaState.PENDING_EFFECT
     assert two.state is SagaState.VERIFIED
@@ -1285,14 +1432,12 @@ def test_pending_commit_reconciliation_keeps_this_screens_flags(
     first.act(_rec_obs(), task)
     first.act(_rec_obs(dose="5"), task)  # save, then the crash
 
+    observer = _Observer()
     second = SimplexTransducer(
         _Agent([{"type": "done"}] * 4),
         wal=WriteAheadSagaLog(wal),
-        rung2_verifier=lambda _o, _t, _s: {
-            "verified": True,
-            "readback_text": MATCH,
-            "fresh_view": FRESH,
-        },
+        rung2_verifier=_observed({"verified": True, "readback_text": MATCH}, observer),
+        fetch_observer=observer,
     )
     second.act(_rec_obs(dose="5", **{flag: True}), task)
     (commit,) = second.wal.commits_for("r", "reconcile-flags")
@@ -1301,17 +1446,20 @@ def test_pending_commit_reconciliation_keeps_this_screens_flags(
     assert _claim(second, state) == "COMPLETED_UNVERIFIED"
 
 
-def test_separate_session_text_never_confirms_local_reopened_fields() -> None:
+@pytest.mark.parametrize("how", ["declared", "observed"])
+def test_separate_session_text_never_confirms_local_reopened_fields(how: str) -> None:
     """No flag on this screen, a reopened Dose=5 here, and another session
-    that shows only the name: the two are never combined into VERIFIED."""
-    session = {"kind": "separate_session", "session": "s2"}
+    that shows only the name: the two are never combined into VERIFIED,
+    whether the result says another session read it or the observer saw it."""
+    observer = _Observer()
+    answer: dict[str, Any] = {"readback_text": "Name: Delta Co"}
+    if how == "declared":
+        answer["fresh_view"] = {"kind": "separate_session", "session": "s2"}
     tr = SimplexTransducer(
         _Agent([_fill("#d", "5"), _commit()] + [{"type": "done"}] * 4),
         pinned={"name": "Delta Co"},
-        rung2_verifier=lambda _o, _t, _s: {
-            "readback_text": "Name: Delta Co",
-            "fresh_view": session,
-        },
+        rung2_verifier=_observed(answer, observer, "" if how == "declared" else "s2"),
+        fetch_observer=observer,
     )
     task = _task("separate-local")
     tr.act(_rec_obs(), task)
@@ -1389,11 +1537,19 @@ def test_malformed_separate_session_never_confirms_local_reopened_fields() -> No
 
 @pytest.mark.parametrize("flag", ["is_editable", "is_toast"])
 def test_malformed_separate_session_keeps_this_screens_flags(flag: str) -> None:
-    result = {"readback_text": MATCH, "fresh_view": {"kind": "separate_session"}}
     obs = _rec_obs(**{flag: True})
     from openadapt.transducer_v3_runtime import with_screen_flags
 
-    assert with_screen_flags(result, obs)[flag] is True
+    # A separate session a result declares, well formed or not, keeps them.
+    for view in (
+        {"kind": "separate_session"},
+        {"kind": "separate_session", "session": "s2"},
+    ):
+        result = {"readback_text": MATCH, "fresh_view": view}
+        assert with_screen_flags(result, obs)[flag] is True
+    assert flag not in with_screen_flags(
+        {"readback_text": MATCH}, obs, separate_session=True
+    )
 
 
 @pytest.mark.parametrize("flag", ["is_editable", "is_toast"])
@@ -1427,13 +1583,11 @@ def test_attached_frame_in_reconciliation_keeps_this_screens_flags(
 
 @pytest.mark.parametrize("flag", ["is_editable", "is_toast"])
 def test_rung3_at_done_keeps_this_screens_flags(flag: str) -> None:
+    observer = _Observer()
     tr = SimplexTransducer(
         _Agent([_fill("#d", "5"), _commit()] + [{"type": "done"}] * 4),
-        rung3_verifier=lambda _o, _t, _s: {
-            "verified": True,
-            "readback_text": MATCH,
-            "fresh_view": FRESH,
-        },
+        rung3_verifier=_observed({"verified": True, "readback_text": MATCH}, observer),
+        fetch_observer=observer,
     )
     task = _task("rung3-flags")
     tr.act(_rec_obs(), task)
@@ -1588,3 +1742,115 @@ def test_a_value_entered_twice_in_one_form_does_not_authorize_a_second_save(
     assert any("DUPLICATE_SAVE" in str(iv) for iv in state.intervention_log)
     assert not (isinstance(out, dict) and out.get("is_commit"))
     assert len(second.wal.commits_for("r", "violet-twice")) == 1
+
+
+class _CountingObserver(_Observer):
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls = 0
+
+    def fetches_between(self, start: float, end: float) -> list[ObservedFetch]:
+        self.calls += 1
+        return super().fetches_between(start, end)
+
+
+def _step_cap(final: dict[str, Any]) -> tuple[SimplexTransducer, Any, Any]:
+    """Save, then hit the step cap with a Rung 2 check the observer sees
+    reload the record in the agent's own session; the check refuses until
+    the step cap so only that call can verify."""
+    observer = _CountingObserver()
+    armed = {"on": False}
+
+    def check(*_args: Any) -> Any:
+        if not armed["on"]:
+            return {"verified": False}
+        observer.see()
+        return {"readback_text": MATCH}
+
+    tr = SimplexTransducer(
+        _Agent([_fill("#d", "5"), _commit()]),
+        rung2_verifier=check,
+        fetch_observer=observer,
+    )
+    task = _task("cap")
+    tr.act(_rec_obs(), task)
+    tr.act(_rec_obs(dose="5"), task)
+    armed["on"] = True
+    before = observer.calls
+    receipt = tr.finalize_on_step_cap(final, task)
+    assert observer.calls - before == 1  # one observer query per timed check
+    return tr, tr.get_state("r", "cap"), receipt
+
+
+@pytest.mark.parametrize("flag", ["is_editable", "is_toast"])
+def test_step_cap_same_session_reload_keeps_this_screens_flags(flag: str) -> None:
+    _tr, state, receipt = _step_cap(_rec_obs(dose="5", **{flag: True}))
+    assert str(receipt.outcome) == "COMPLETED_UNVERIFIED"
+    assert "VERIFIED" not in _outcomes(state)
+
+
+def test_step_cap_same_session_reload_on_a_plain_screen_verifies() -> None:
+    _tr, state, receipt = _step_cap(_rec_obs(dose="5"))
+    assert str(receipt.outcome) == "VERIFIED"
+    assert state.save_evidence.fresh_view.kind == "server_reload"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://app.test/static/logo.png",
+        "https://app.test/assets/app.js?v=3#main",
+        "https://app.test/assets/site.mjs",
+        "https://app.test/assets/hero.avif",
+        "https://app.test/fonts/Inter.WOFF2",
+        "https://app.test/fonts/Inter.otf",
+        "https://app.test/assets/app.js.map",
+        "/styles/site.CSS?x=1",
+    ],
+)
+def test_a_static_asset_load_is_not_a_fresh_view(url: str) -> None:
+    now = time.time()
+    assert fresh_view_from_observed([ObservedFetch("GET", url, 200, now)]) is None
+    assert (
+        fresh_view_from_observed([ObservedFetch("GET", url, 200, now, session="s2")])
+        is None
+    )
+    # A record read among the asset loads still counts.
+    view = fresh_view_from_observed(
+        [ObservedFetch("GET", url, 200, now), ObservedFetch("GET", URL, 200, now)]
+    )
+    assert view is not None and view.kind == "server_reload"
+
+
+@pytest.mark.parametrize(
+    "asset_url",
+    [
+        "https://app.test/assets/site.mjs",
+        "https://app.test/assets/site.avif",
+        "https://app.test/assets/site.otf",
+        "https://app.test/assets/site.js.map",
+        "https://app.test/assets/site.wasm",
+    ],
+)
+def test_step_cap_rejects_static_asset_only_fetch(asset_url: str) -> None:
+    observer = _CountingObserver()
+    armed = {"on": False}
+
+    def check(*_args: Any) -> Any:
+        if not armed["on"]:
+            return {"verified": False}
+        observer.fetches.append(ObservedFetch("GET", asset_url, 200, time.time()))
+        return {"readback_text": MATCH}
+
+    tr = SimplexTransducer(
+        _Agent([_fill("#d", "5"), _commit()]),
+        rung2_verifier=check,
+        fetch_observer=observer,
+    )
+    task = _task("cap-asset")
+    tr.act(_rec_obs(), task)
+    tr.act(_rec_obs(dose="5"), task)
+    armed["on"] = True
+    receipt = tr.finalize_on_step_cap(_rec_obs(dose="5"), task)
+    assert str(receipt.outcome) == "COMPLETED_UNVERIFIED"
+    assert "VERIFIED" not in _outcomes(tr.get_state("r", "cap-asset"))

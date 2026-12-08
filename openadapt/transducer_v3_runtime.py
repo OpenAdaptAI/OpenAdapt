@@ -35,7 +35,7 @@ from openadapt.transducer_form_batch import (
 )
 from openadapt.transducer_fresh_view import (
     evaluate_reopened_record,
-    fresh_view_of,
+    fresh_view_from_observed,
     readback_refusal,
     value_in_confirmed_writes,
 )
@@ -243,16 +243,18 @@ def _field_key(el: Mapping[str, Any]) -> str:
 _SCREEN_FLAGS = ("is_editable", "editable", "is_toast", "toast")
 
 
-def with_screen_flags(result: Any, observation: Any) -> Any:
-    """``result`` with this screen's editable and toast flags added, unless a
-    separate session read it: a verifier that read this screen inherits its
-    flags even when its own result doesn't repeat them."""
+def with_screen_flags(
+    result: Any, observation: Any, *, separate_session: bool = False
+) -> Any:
+    """``result`` with this screen's editable and toast flags added, unless
+    the runtime observed a separate session read it (``separate_session``): a
+    verifier that read this screen inherits its flags even when its own
+    result doesn't repeat them, or declares a separate session itself."""
     raw_obs = _get(observation, "raw_observation")
     if not isinstance(result, Mapping) or not isinstance(raw_obs, Mapping):
         return result
-    view = fresh_view_of(result)
-    if view is not None and view.kind == "separate_session":
-        return result  # a malformed one (no session id) keeps the flags
+    if separate_session:
+        return result
     out = dict(result)
     if raw_obs.get("is_editable") or raw_obs.get("editable"):
         out["is_editable"] = True
@@ -388,6 +390,30 @@ class TransducerV3Hooks:
             if state.v3_ep is None:
                 state.v3_ep = V3EpisodeState()
             return state.v3_ep  # type: ignore[no-any-return]
+
+    def seen_separate_session(self, state: EpisodeState, result: Any) -> bool:
+        """The runtime's observer saw another session read the record while
+        the timed check that returned ``result`` ran."""
+        owner = self.owner
+        view = fresh_view_from_observed(
+            owner._observed_fetches(state, result),
+            agent_session=owner._agent_session(),
+        )
+        return view is not None and view.kind == "separate_session"
+
+    def flag_check(self, state: EpisodeState, result: Any, observation: Any) -> Any:
+        """``result`` of a timed check with this screen's flags
+        (:func:`with_screen_flags`), still tied to that check. Only a separate
+        session the runtime's observer saw while it ran skips the flags."""
+        out = with_screen_flags(
+            result,
+            observation,
+            separate_session=self.seen_separate_session(state, result),
+        )
+        if isinstance(out, Mapping):
+            out = dict(out)
+        self.owner._relink_check(state, result, out)
+        return out
 
     def _instruction(self, state: EpisodeState, task: Any) -> str:
         raw_cfg = _get(task, "raw_config")
@@ -1409,12 +1435,13 @@ class TransducerV3Hooks:
         pins = [_norm_text(v) for v in self.owner.pinned.values() if str(v).strip()]
         if not pins:
             return
-        back = self.readback(state, observation, task)
+        # Only this screen's own text: a verifier's answer is judged at DONE
+        # on its observed fetches, never here as a reopened record.
+        back = self.screen_readback(observation)
         raw_obs = _get(observation, "raw_observation")
         if isinstance(raw_obs, Mapping) and any(raw_obs.get(k) for k in _SCREEN_FLAGS):
             # This screen's own fields are read below, so an editable form or
-            # a toast here never confirms a write, whoever supplied the text.
-            # A separate session verifies at DONE on its own read-back alone.
+            # a toast here never confirms a write.
             ep.screen_on_record = False
             return
         if back is None or readback_refusal(back) is not None:
@@ -1422,7 +1449,7 @@ class TransducerV3Hooks:
             return
         if _declares_separate_session(back):
             # Another session's text never vouches for this screen's fields,
-            # even when its evidence is malformed (no session id).
+            # even when it says so with no session id.
             ep.screen_on_record = False
             return
         saved = _norm_text(back.get("readback_text") or "")
@@ -1568,12 +1595,18 @@ class TransducerV3Hooks:
     def readback(
         self, state: EpisodeState, observation: Any, task: Any
     ) -> dict[str, Any] | None:
-        raw_obs = _get(observation, "raw_observation")
-        text = raw_obs.get("readback_text") if isinstance(raw_obs, Mapping) else None
-        if text is None and self.owner.rung2_verifier is not None:
+        back = self.screen_readback(observation)
+        if back is None and self.owner.rung2_verifier is not None:
             res = self.owner.rung2_verifier(observation, task, state)
             if isinstance(res, Mapping) and res.get("readback_text") is not None:
-                return dict(with_screen_flags(res, observation))
+                return self.flag_check(state, res, observation)  # type: ignore[no-any-return]
+        return back
+
+    @staticmethod
+    def screen_readback(observation: Any) -> dict[str, Any] | None:
+        """The read-back this screen itself shows, with its flags, or ``None``."""
+        raw_obs = _get(observation, "raw_observation")
+        text = raw_obs.get("readback_text") if isinstance(raw_obs, Mapping) else None
         if text is None:
             return None
         out = {
