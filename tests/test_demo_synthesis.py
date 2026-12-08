@@ -43,8 +43,11 @@ from openadapt.demo_synthesis import (  # noqa: E402
     canonical_json,
     collect_paginated,
     compile_record_program,
+    load_synthesized_program,
     parse_record,
+    program_bundle_sha256,
     record_to_json,
+    save_program,
     shift_trace,
     verify_record_program_ast,
 )
@@ -269,13 +272,31 @@ def test_numeric_leaves_in_unhandled_results_are_shifted() -> None:
     assert out["events"][0]["result"]["rows"][0]["ok"] is True
 
 
-def test_egress_guard_checks_numeric_leaves_when_asked() -> None:
-    payload = {"result": {"mrn": 731942}}
-    assert inspect_outbound_payload(payload, EgressPolicy()).allowed  # default kept
-    verdict = inspect_outbound_payload(
-        payload, EgressPolicy(inspect_numeric_leaves=True)
-    )
-    assert not verdict.allowed and "731942" in verdict.rejected_tokens
+def test_default_egress_guard_blocks_nested_integer_mrns() -> None:
+    for payload in (
+        {"result": {"mrn": 731942}},
+        {"rows": [{"acct": 5551234}]},
+        {"result": {"mrn": 731942.0}},
+        [123],
+    ):
+        verdict = inspect_outbound_payload(payload, EgressPolicy())
+        assert not verdict.allowed, payload
+    # Layout, counts, scores and HTTP status still pass by default.
+    structural = {
+        "bbox": {"x": 640, "y": 1200, "width": 320, "height": 48},
+        "count": 3,
+        "status_code": 422,
+        "confidence": 0.93,
+        "turn": 7,
+        "ok": True,
+    }
+    keys = frozenset({"bbox", "x", "y", "count", "confidence"})
+    policy = EgressPolicy(extra_allowed_tokens=keys)  # numbers still inspected
+    assert policy.inspect_numeric_leaves
+    assert inspect_outbound_payload(structural, policy).allowed
+    # Opting out keeps the old string-only behaviour.
+    off = EgressPolicy(inspect_numeric_leaves=False)
+    assert inspect_outbound_payload({"result": {"mrn": 731942}}, off).allowed
 
 
 def test_synthesizer_never_sends_an_integer_mrn(tmp_path: Path) -> None:
@@ -393,8 +414,6 @@ def test_restricted_catalog_does_not_inject_unused_close_anchors() -> None:
 def test_batch_loads_the_synthesis_anchor_and_taint_restrictions(
     tmp_path: Path,
 ) -> None:
-    from openadapt.demo_synthesis import load_synthesized_program, save_program
-
     _, result = _synthesize(tmp_path)
     assert set(result.allowed_anchors) == {"search", "go"}
     program_path = tmp_path / "program.py"
@@ -418,6 +437,7 @@ def test_batch_loads_the_synthesis_anchor_and_taint_restrictions(
     import hashlib
 
     meta["program_sha256"] = hashlib.sha256(tainted.encode()).hexdigest()
+    meta["bundle_sha256"] = program_bundle_sha256(tainted, meta)
     meta_path.write_text(json.dumps(meta))
     with pytest.raises(Escalation, match="tainted_demo_literal"):
         load_synthesized_program(program_path, catalog=full, input_fields=SCHEMA)
@@ -492,9 +512,22 @@ class FakeKernel:
         self.commits_sent = 0
         self.clicks: list[str] = []
         self.on_click: Any = None
+        self.before_commit: Any = None
+        self.reads_since_commit: list[str] = []
+        self.screen_text = ""
 
     def clear_interrupts(self) -> int:
         return 0
+
+    def settle_writes(self) -> bool:
+        return True
+
+    def row_acknowledged(self, values: Any) -> bool:
+        return any(v in t for t in self.reads_since_commit for v in values)
+
+    def read_text(self, anchor_id: str) -> str:
+        self.reads_since_commit.append(self.screen_text)
+        return self.screen_text
 
     def probe_modal(self) -> ModalSnapshot | None:
         return None
@@ -506,9 +539,12 @@ class FakeKernel:
         return b"png"
 
     def click(self, anchor_id: str) -> None:
-        self.clicks.append(anchor_id)
         if self.catalog.spec(anchor_id).commits:
+            if self.before_commit is not None:
+                self.before_commit()
             self.commits_sent += 1
+            self.reads_since_commit.clear()
+        self.clicks.append(anchor_id)
         if self.on_click is not None:
             self.on_click(anchor_id)
 
@@ -517,6 +553,7 @@ def _write_catalog() -> AnchorCatalog:
     specs = [
         AnchorSpec("home", "#home"),
         AnchorSpec("save", "#save", "button", commits=True),
+        AnchorSpec("status", "#status", "text"),
     ]
     return AnchorCatalog(
         portal_origin="records.example",
@@ -647,11 +684,43 @@ _PAGES = {
         '<button class="option" onclick="this.closest(\'.modal\').remove()">Yes'
         '</button></div><button id="go">Go</button>'
     ),
+    "/status-alert": (
+        '<div id="status" role="alert">Save failed: the form is invalid</div>'
+        '<button id="go">Go</button>'
+    ),
+    "/status-ok": (
+        '<div id="status" class="invalid-feedback">Looks good</div>'
+        '<button id="go">Go</button>'
+    ),
+    "/modal-error": (
+        '<div class="modal"><div class="title">Confirm discharge?</div>'
+        '<div class="error">Could not save the record</div>'
+        '<button class="option" onclick="this.closest(\'.modal\').remove()">Yes'
+        '</button></div><button id="go">Go</button>'
+    ),
+    "/modal-behind-error": (
+        '<div class="alert-danger">Session refused the last save</div>'
+        '<div class="modal"><div class="title">Confirm discharge?</div>'
+        '<button class="option" onclick="this.closest(\'.modal\').remove()">Yes'
+        '</button></div><button id="go">Go</button>'
+    ),
+    "/write": (
+        "<button id=\"go\" onclick=\"fetch('/save', {method: 'POST', body: 'x'})"
+        '.catch(() => 0)">Save</button>'
+    ),
 }
 
 
 class _Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802 - stdlib name
+        if self.path.startswith("/redirect"):
+            # Sends the browser to another origin (localhost, not 127.0.0.1).
+            port = self.server.server_address[1]
+            self.send_response(302)
+            self.send_header("Location", f"http://localhost:{port}/banner")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         body = _PAGES.get(self.path.split("?")[0], "<p>home</p>").encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -707,18 +776,24 @@ class _RecordingTable:
         return Branch()
 
 
-def _kernel(browser: Any, port: int, path: str, table: Any = None) -> Any:
+def _kernel(
+    browser: Any, port: int, path: str, table: Any = None, **kernel_kw: Any
+) -> Any:
     page = browser.new_context().new_page()
+    specs = [
+        AnchorSpec("go", "#go", "button"),
+        AnchorSpec("status", "#status", "text"),
+    ]
     catalog = AnchorCatalog(
         portal_origin="records.example",
-        anchors={"go": AnchorSpec("go", "#go", "button")},
+        anchors={s.anchor_id: s for s in specs},
         modal_selector=".modal",
         modal_text_selector=".title",
         modal_option_selector=".option",
         home_anchor="go",
     )
     state = InterruptState(table=table, portal_origin="records.example")
-    kernel = PlaywrightAnchorKernel(page, catalog, state, timeout_ms=3000)
+    kernel = PlaywrightAnchorKernel(page, catalog, state, timeout_ms=3000, **kernel_kw)
     kernel.goto(f"http://127.0.0.1:{port}{path}")
     return kernel
 
@@ -776,5 +851,475 @@ def test_write_the_server_refuses_is_counted_and_stays_counted(
         kernel.page.wait_for_timeout(300)
         # A later clean screen does not undo the refusal the runner checks.
         assert kernel.rejections == 1
+    finally:
+        kernel.page.context.close()
+
+
+# ---------------------------------------------------------------------------
+# Round 2 regressions
+# ---------------------------------------------------------------------------
+
+
+def _vetting_shifter() -> FormatPreservingPhiShifter:
+    from openadapt.demo_synthesis import _structural_vocab
+
+    shifter = FormatPreservingPhiShifter(SECRET, today_ref=TODAY)
+    shifter.vocabulary = _structural_vocab()
+    shifter.allowed_labels = frozenset({"ok"})
+    return shifter
+
+
+def test_nonstructural_schema_keys_and_headers_are_aliased_on_the_wire(
+    tmp_path: Path,
+) -> None:
+    schema = {"row_id": "label", "name": "name", "chart48291": "label"}
+    specs = [
+        AnchorSpec("search", "#search", "input"),
+        AnchorSpec("go", "#go", "button"),
+        AnchorSpec("okonkwo_grid", "#grid", "table", columns={"Okonkwo": "label"}),
+    ]
+    catalog = AnchorCatalog(
+        portal_origin="records.example",
+        anchors={a.anchor_id: a for a in specs},
+        modal_selector=".modal",
+        modal_text_selector=".title",
+        modal_option_selector=".option",
+        home_anchor="search",
+    )
+    traces = []
+    for i, (last, first) in enumerate(PEOPLE, start=1):
+        row = {"row_id": f"D{i}", "name": f"{last}, {first}", "chart48291": "x"}
+        record = parse_record(row, schema)
+        events = [
+            {"op": "fill", "anchor": "search", "value": last},
+            {"op": "click", "anchor": "go"},
+            {
+                "op": "read_table",
+                "anchor": "okonkwo_grid",
+                "result": [{"Okonkwo": "OK"}],
+            },
+        ]
+        traces.append(
+            DemoTrace(record_to_json(record, schema), events, {"status": "OK"})
+        )
+    reply = (
+        HEAD
+        + "    ctx.fill('search', record.field_1)\n"
+        + "    rows = ctx.read_table('anchor_1')\n"
+        + "    return {'status': rows[0]['col_1']}\n"
+    )
+    transport = StubTransport(reply)
+    synth = TraceSynthesizer(
+        transport=transport,
+        egress_ledger=tmp_path / "ledger.jsonl",
+        shifter=FormatPreservingPhiShifter(SECRET, today_ref=TODAY),
+        catalog=catalog,
+        input_schema=schema,
+        output_schema=OUT_SCHEMA,
+        narration="Search, read the Okonkwo column of the grid, click go.",
+    )
+    result = synth.synthesize(
+        traces,
+        replay=lambda code, trace: trace.output,
+        held_out_index=2,
+        allowed_literals=("OK",),
+    )
+    wire = transport.sent[0].casefold()
+    for raw in ("chart48291", "48291", "okonkwo"):
+        assert raw not in wire, raw
+    assert "field_1" in wire and "col_1" in wire and "anchor_1" in wire
+    # The program the model wrote with aliases runs on the real names.
+    assert "record.chart48291" in result.code
+    assert "'okonkwo_grid'" in result.code and "'Okonkwo'" in result.code
+    assert result.firewall.ok, result.firewall.violations
+
+
+def test_screen_labels_survive_only_when_known_whole() -> None:
+    shifter = _vetting_shifter()
+    for label in ("12-34-56", "patient denied care", "Seen 7 days ago", "12 34 56"):
+        out = shifter.vet_screen_text(label)
+        assert out.startswith("<OPAQUE_") and out.endswith(">"), (label, out)
+    assert shifter.vet_screen_text("OK") == "OK"
+    assert shifter.vet_screen_text("Draft") == "Draft"
+    # A shifted date read from the screen stays a date.
+    shifted = shifter.vet_screen_text("03/15/2026")
+    assert shifted != "03/15/2026" and "/" in shifted
+    # Narration keeps small counts but not a grouped number.
+    narration = shifter.vet_text("subtract 7 days then type 12-34-56")
+    assert " 7 " in narration and "12" not in narration and "56" not in narration
+
+
+def test_digits_in_structured_names_are_shifted() -> None:
+    shifter = FormatPreservingPhiShifter(SECRET, today_ref=TODAY)
+    for name in (NameParam("Smith 48291", "Ann"), NameParam("Smith48291", "Ann")):
+        fake = shifter.shift_name(name)
+        assert "48291" not in str(fake) and "Smith" not in str(fake), fake
+        assert any(c.isdigit() for c in fake.last)
+    assert "48291" not in shifter.output_vocabulary()
+    assert "48291" not in shifter.shift_text("chart 48291 reviewed")
+
+
+def test_nested_containers_never_pass_through_untouched() -> None:
+    shifter = FormatPreservingPhiShifter(SECRET, today_ref=TODAY)
+    trace = DemoTrace(
+        {"row_id": "D1", "name": {"last": "Tanaka", "first": "Tomas"}},
+        [
+            {"op": "read_text", "anchor": "status_text", "result": {"m": [731942]}},
+            {
+                "op": "custom",
+                "anchor": "go",
+                "result": {"rows": [{"cell": {"deep": ["Tanaka", 5551234]}}]},
+            },
+        ],
+        {"status": "OK"},
+    )
+    out = shift_trace(
+        trace,
+        shifter,
+        input_schema=SCHEMA,
+        output_schema=OUT_SCHEMA,
+        catalog=_catalog(),
+    )
+    wire = canonical_json(out)
+    for real in ("731942", "5551234", "Tanaka"):
+        assert real not in wire, real
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "    ctx.today = record.name\n    return {}\n",
+        "    record.name.last = 'x'\n    return {}\n",
+        "    ctx.today += 1\n    return {}\n",
+    ],
+)
+def test_attribute_stores_are_rejected(body: str) -> None:
+    assert "attribute_store" in _violations(HEAD + body)
+
+
+class _RowsCtx:
+    def __init__(self, n: int) -> None:
+        self.n = n
+
+    def read_table(self, anchor: str) -> list[str]:
+        return [str(i) for i in range(self.n)]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "    x = sorted(rows)\n",
+        "    x = ','.join(rows)\n",
+        "    x = list(rows)\n",
+        "    x = max(rows)\n",
+        "    x = sum([1 for r in rows if r])\n",
+    ],
+)
+def test_eager_builtins_are_metered(line: str) -> None:
+    code = (
+        HEAD + "    rows = ctx.read_table('status_text')\n" + line + "    return {}\n"
+    )
+    program = compile_record_program(code, catalog=_catalog(), input_fields=SCHEMA)
+    record = parse_record({"row_id": "r", "name": "A, B"}, SCHEMA)
+    program(record, _RowsCtx(10))
+    with pytest.raises(Escalation, match="WORK_BUDGET_EXCEEDED"):
+        program(record, _RowsCtx(1001))
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "    x = 'a' * 100000\n",
+        "    x = [0] * 5000\n",
+        "    x = 'a'\n    x *= 100000\n",
+        "    s = 'ab'\n    for i in range(60):\n        s = s + s\n",
+        "    x = 10 ** 100000\n",
+    ],
+)
+def test_sequence_growth_is_bounded(body: str) -> None:
+    program = compile_record_program(
+        HEAD + body + "    return {}\n", catalog=_catalog(), input_fields=SCHEMA
+    )
+    record = parse_record({"row_id": "r", "name": "A, B"}, SCHEMA)
+    with pytest.raises(Escalation, match="WORK_BUDGET_EXCEEDED"):
+        program(record, object())
+
+
+@pytest.mark.parametrize(
+    "literal", ["2025-04-12T10:30:00", "2025-04-12.", "12.04.2025."]
+)
+def test_timestamps_and_sentence_end_dates_are_rejected(literal: str) -> None:
+    code = HEAD + f"    ctx.fill('search', '{literal}')\n    return {{}}\n"
+    assert "hardcoded_date_literal" in _violations(code)
+
+
+def test_numeric_demo_identifiers_are_tainted() -> None:
+    from openadapt.demo_synthesis import TaintSet, _trace_literals_json
+
+    trace = {"events": [{"op": "custom", "result": {"mrn": 731942}, "index": 123}]}
+    taint = TaintSet.from_literals(_trace_literals_json(trace))
+    code = HEAD + "    ctx.fill('search', str(731942))\n    return {}\n"
+    assert "tainted_demo_literal" in _violations_with(code, taint)
+    ok = HEAD + "    ctx.fill('search', str(123))\n    return {}\n"
+    assert "tainted_demo_literal" not in _violations_with(ok, taint)
+
+
+def _violations_with(code: str, taint: Any) -> tuple[str, ...]:
+    return verify_record_program_ast(
+        code, catalog=_catalog(), input_fields=SCHEMA, tainted_literals=taint
+    ).violations
+
+
+def test_unverified_program_cannot_be_saved(tmp_path: Path) -> None:
+    import dataclasses
+
+    _, result = _synthesize(tmp_path)
+    failed = dataclasses.replace(result, lodo_passed=False)
+    with pytest.raises(ValueError, match="leave-one-out"):
+        save_program(failed, tmp_path / "p.py")
+    assert not (tmp_path / "p.py").exists()
+
+
+def test_load_checks_the_bundle_digest_and_exact_anchor_definitions(
+    tmp_path: Path,
+) -> None:
+    _, result = _synthesize(tmp_path)
+    program_path = tmp_path / "program.py"
+    meta_path = save_program(result, program_path)
+    load_synthesized_program(program_path, catalog=_catalog(), input_fields=SCHEMA)
+
+    # The batch catalog moved the "go" anchor or made it write: refused.
+    for changed in (
+        AnchorSpec("go", "#elsewhere", "button"),
+        AnchorSpec("go", "#go", "button", commits=True),
+    ):
+        catalog = _catalog()
+        catalog.anchors["go"] = changed
+        with pytest.raises(Escalation, match="ANCHOR_CHANGED"):
+            load_synthesized_program(program_path, catalog=catalog, input_fields=SCHEMA)
+
+    # Editing the recorded verdict or anchors breaks the bundle digest.
+    meta = json.loads(meta_path.read_text())
+    meta["verification"]["lodo_passed"] = False
+    meta_path.write_text(json.dumps(meta))
+    with pytest.raises(Escalation, match="PROGRAM_META_MISMATCH"):
+        load_synthesized_program(program_path, catalog=_catalog(), input_fields=SCHEMA)
+    meta["verification"]["lodo_passed"] = True
+    meta["anchors"][0]["commits"] = True
+    meta_path.write_text(json.dumps(meta))
+    with pytest.raises(Escalation, match="PROGRAM_META_MISMATCH"):
+        load_synthesized_program(program_path, catalog=_catalog(), input_fields=SCHEMA)
+
+
+def test_identity_needs_contiguous_phrases_and_distinct_values() -> None:
+    assert not _identity_matches("Mary Smith Ann", {"f": "Mary Ann", "l": "Smith"})
+    assert _identity_matches("SMITH, MARY-ANN 123", {"f": "Mary Ann", "m": "123"})
+    with pytest.raises(Escalation, match="WEAK_IDENTITY"):
+        collect_paginated(_OnePagePager(), identity={"last": "Long", "dup": " LONG "})
+
+
+class _Crash(BaseException):
+    """Stands in for SIGKILL: nothing after it runs."""
+
+
+def test_write_intent_is_durable_before_the_click(tmp_path: Path) -> None:
+    kernel = FakeKernel(_write_catalog())
+    seen: list[bool] = []
+
+    def crash(anchor: str) -> None:
+        rec = lease.status("records.example", "r1")
+        seen.append(bool(rec and rec.uncertain))
+        raise _Crash()
+
+    kernel.on_click = crash
+    runner, lease = _runner(tmp_path, kernel, _save_program)
+    with pytest.raises(_Crash):
+        runner.run([{"row_id": "r1"}])
+    assert seen == [True], "the marker must be on disk before Save is clicked"
+
+    # A new process after the TTL: the row is held, and Save is not sent again.
+    kernel2 = FakeKernel(_write_catalog())
+    runner2, lease2 = _runner(tmp_path, kernel2, _save_program)
+    lease2.clock = lambda: 10**10
+    report = runner2.run([{"row_id": "r1"}])
+    assert kernel2.clicks == []
+    assert report.outcomes[0].status == "NOT_CLAIMED"
+    assert report.outcomes[0].escalation == "HELD_UNCERTAIN"
+
+
+def test_unseen_dialog_before_any_write_is_taught_and_retried(tmp_path: Path) -> None:
+    kernel = FakeKernel(_write_catalog())
+    kernel.screen_text = "Saved r1"
+    calls = {"n": 0}
+
+    def program(record: Any, ctx: Any) -> dict[str, Any]:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise Escalation(
+                "UNSEEN_MODAL", "no approved branch", ModalSnapshot([], [])
+            )
+        ctx.click("save")
+        ctx.read_text("status")
+        return {"status": "OK"}
+
+    crystallizer = _Crystallizer()
+    runner, lease = _runner(tmp_path, kernel, program, crystallizer=crystallizer)
+    report = runner.run([{"row_id": "r1"}])
+    assert crystallizer.calls == 1
+    assert report.outcomes[0].status == "OK", report.outcomes[0]
+    assert kernel.clicks == ["save"]
+    rec = lease.status("records.example", "r1")
+    assert rec is not None and rec.state.value == "COMMITTED" and not rec.uncertain
+
+
+@pytest.mark.parametrize("screen", ["", "Saved", "Saved r2"])
+def test_write_needs_a_row_specific_readback(tmp_path: Path, screen: str) -> None:
+    kernel = FakeKernel(_write_catalog())
+    kernel.screen_text = screen
+
+    def program(record: Any, ctx: Any) -> dict[str, Any]:
+        ctx.click("save")
+        if screen:
+            ctx.read_text("status")
+        return {"status": "OK"}
+
+    runner, lease = _runner(tmp_path, kernel, program)
+    report = runner.run([{"row_id": "r1"}])
+    assert report.outcomes[0].status == "UNCERTAIN", report.outcomes[0]
+    rec = lease.status("records.example", "r1")
+    assert rec is not None and rec.state.value != "COMMITTED"
+
+
+def _result_file(out: Path, name: str, data: dict[str, Any]) -> None:
+    (out / "results").mkdir(parents=True, exist_ok=True)
+    (out / "results" / name).write_text(canonical_json(data))
+
+
+def test_legacy_slug_only_results_are_adopted_only_for_the_same_key(
+    tmp_path: Path,
+) -> None:
+    out = tmp_path / "out"
+    _result_file(out, "A_B.json", {"row_id": "A/B", "status": "OK"})
+    _result_file(out, "r9.json", {"row_id": "other", "status": "OK"})
+    text = assemble_output(out, ["A/B", "r9"], key_field="row_id")
+    assert [json.loads(line)["row_id"] for line in text.splitlines()] == ["A/B"]
+    assert not (out / "results" / "A_B.json").exists()  # migrated
+    # Two keys with the same legacy slug: neither is adopted.
+    _result_file(out, "X_Y.json", {"row_id": "X/Y", "status": "OK"})
+    assert assemble_output(out, ["X/Y", "X_Y"], key_field="row_id") == ""
+    # A committed row with no result file is an error, not a silent gap.
+    with pytest.raises(Escalation, match="RESULT_MISSING"):
+        assemble_output(out, ["A/B", "r9"], key_field="row_id", committed=["r9"])
+
+
+def test_resume_reports_a_committed_row_without_a_result(tmp_path: Path) -> None:
+    kernel = FakeKernel(_catalog_home_only())
+
+    def program(record: Any, ctx: Any) -> dict[str, Any]:
+        return {"status": "OK"}
+
+    runner, lease = _runner(tmp_path, kernel, program)
+    runner.run([{"row_id": "r1"}, {"row_id": "r2"}])
+    for p in (tmp_path / "out" / "results").glob("r2_*.json"):
+        p.unlink()
+    # r1 was written by an older version under its slug-only name.
+    for p in (tmp_path / "out" / "results").glob("r1_*.json"):
+        p.rename(p.with_name("r1.json"))
+    report = runner.run([{"row_id": "r1"}, {"row_id": "r2"}])
+    assert report.skipped_committed == ["r1", "r2"]
+    assert report.missing_results == ["r2"]
+    assert [(o.item_key, o.status) for o in report.outcomes] == [
+        ("r2", "RESULT_MISSING")
+    ]
+
+
+def test_redirect_to_another_origin_is_not_pinned(browser_site: Any) -> None:
+    browser, port = browser_site
+    page = browser.new_context().new_page()
+    catalog = AnchorCatalog(
+        portal_origin="records.example",
+        anchors={"go": AnchorSpec("go", "#go", "button")},
+        modal_selector=".modal",
+        modal_text_selector=".title",
+        modal_option_selector=".option",
+        home_anchor="go",
+    )
+    kernel = PlaywrightAnchorKernel(
+        page, catalog, InterruptState(table=None, portal_origin="records.example")
+    )
+    try:
+        with pytest.raises(Escalation, match="CROSS_ORIGIN"):
+            kernel.goto(f"http://127.0.0.1:{port}/redirect")
+        assert kernel.bound_origin == f"http://127.0.0.1:{port}"
+        with pytest.raises(Escalation, match="CROSS_ORIGIN"):
+            kernel.click("go")  # the page is on localhost: nothing is clicked
+    finally:
+        page.context.close()
+
+
+def test_every_action_checks_the_origin_without_a_dialog(browser_site: Any) -> None:
+    browser, port = browser_site
+    kernel = _kernel(browser, port, "/status-ok")
+    try:
+        assert kernel.is_visible("go")
+        kernel.page.goto(f"http://localhost:{port}/status-ok")
+        for action in (
+            lambda: kernel.click("go"),
+            lambda: kernel.read_text("status"),
+            lambda: kernel.is_visible("go"),
+            lambda: kernel.fill("status", "x"),
+        ):
+            with pytest.raises(Escalation, match="CROSS_ORIGIN"):
+                action()
+    finally:
+        kernel.page.context.close()
+
+
+def test_cataloged_status_that_reports_an_error_halts(browser_site: Any) -> None:
+    browser, port = browser_site
+    kernel = _kernel(browser, port, "/status-alert")
+    try:
+        with pytest.raises(Escalation, match="ERROR_BANNER"):
+            kernel.click("go")
+    finally:
+        kernel.page.context.close()
+    # A cataloged status line the error selector also matches, with no error
+    # role, class or wording, is still read rather than treated as a refusal.
+    kernel = _kernel(browser, port, "/status-ok")
+    try:
+        kernel.click("go")
+        assert kernel.read_text("status") == "Looks good"
+    finally:
+        kernel.page.context.close()
+
+
+@pytest.mark.parametrize("path", ["/modal-error", "/modal-behind-error"])
+def test_no_approved_dialog_choice_is_clicked_next_to_an_error(
+    browser_site: Any, path: str
+) -> None:
+    browser, port = browser_site
+    kernel = _kernel(browser, port, path, _RecordingTable())
+    try:
+        with pytest.raises(Escalation, match="ERROR_BANNER"):
+            kernel.clear_interrupts()
+        assert kernel.page.locator(".modal").count() == 1  # Yes was not clicked
+    finally:
+        kernel.page.context.close()
+
+
+def test_failed_and_unanswered_writes_are_rejections(browser_site: Any) -> None:
+    browser, port = browser_site
+    kernel = _kernel(browser, port, "/write", write_settle_ms=300)
+    try:
+        kernel.page.route("**/save", lambda route: route.abort())
+        kernel.page.click("#go")
+        kernel.page.wait_for_timeout(300)
+        assert kernel.rejections == 1  # aborted in transit
+        kernel.page.unroute("**/save")
+        kernel.page.route("**/save", lambda route: None)  # never answered
+        kernel.page.click("#go")
+        kernel.page.wait_for_timeout(100)
+        assert kernel.settle_writes() is False
+        assert kernel.rejections == 2
     finally:
         kernel.page.context.close()

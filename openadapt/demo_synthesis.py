@@ -271,8 +271,13 @@ _NOT_LETTER_AFTER = r"(?![^\W\d_])"
 #: dashed or dotted day-month-year. Never sent and never hardcoded.
 OTHER_DATE_RE = re.compile(
     r"(?<![\w/.-])(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-.]\d{1,2}[-.]\d{2,4})"
-    r"(?![\w/.-])"
+    # A time may follow straight after the day ("2025-04-12T10:30") and a
+    # sentence may end on the date ("2025-04-12.").
+    r"(?!\d)(?![/.-]\d)(?:(?=T\d)|(?![^\W\d_]))"
 )
+#: Digit groups joined by separators ("12-34-56", "12 34 56"): an identifier
+#: written in parts, never a count.
+_DIGIT_GROUPS_RE = re.compile(r"(?<![\w])\d+(?:[\s./:,-]+\d+)+(?![\w])")
 _URL_RE = re.compile(r"(?:\b[a-z][a-z0-9+.-]*://|\bwww\.)\S+|\S+@\S+\.\w+", re.I)
 _VET_TOKEN_RE = re.compile(r"<OPAQUE_\d+>|\w+")
 #: A screen label longer than this many words is a note, not a label.
@@ -327,6 +332,12 @@ class FormatPreservingPhiShifter:
         self._opaque: dict[str, str] = {}
         self._known_names: list[NameParam] = []
         self._out_tokens: set[str] = set()
+        #: Whole values this shifter produced: shifted dates and identifiers.
+        self._out_values: set[str] = set()
+        #: Surrogate name words this shifter produced.
+        self._surrogate_tokens: set[str] = set()
+        #: Developer-declared values a screen label may equal exactly.
+        self.allowed_labels: frozenset[str] = frozenset()
         #: Fixed words free text may keep; None leaves text unvetted.
         self.vocabulary: frozenset[str] | None = None
 
@@ -338,6 +349,7 @@ class FormatPreservingPhiShifter:
     def shift_date(self, date: DateParam) -> DateParam:
         shifted = date.shift_days(self.offset_days)
         self._out_tokens.update(re.findall(r"\w+", str(shifted)))
+        self._out_values.add(str(shifted))
         return shifted
 
     def _surrogate_part(self, role: str, part: str) -> str:
@@ -355,14 +367,19 @@ class FormatPreservingPhiShifter:
             self._name_map[key] = cand
         out = _match_case(part, self._name_map[key])
         self._out_tokens.add(out)
+        self._surrogate_tokens.add(out.casefold())
         return out
 
     def _shift_name_part(self, role: str, text: str) -> str:
+        """Replace every letter run with a surrogate and every digit run too.
+
+        A chart number typed next to a surname ("Smith 48291") is shifted as
+        an identifier; it never survives or becomes approved output.
+        """
         shifted = _NAME_PART_RE.sub(
             lambda m: self._surrogate_part(role, m.group(0)), text
         )
-        self._out_tokens.update(re.findall(r"\w+", shifted))
-        return shifted
+        return re.sub(r"\d+", lambda m: self.shift_identifier(m.group(0)), shifted)
 
     def shift_name(self, name: NameParam) -> NameParam:
         self.register_name(name)
@@ -374,6 +391,9 @@ class FormatPreservingPhiShifter:
     def register_name(self, name: NameParam) -> None:
         if name not in self._known_names:
             self._known_names.append(name)
+        # Digits inside a name are an identifier wherever else they appear.
+        for run in re.findall(r"\d+", f"{name.last} {name.first}"):
+            self.shift_identifier(run)
 
     def shift_identifier(self, text: str) -> str:
         """Replace every digit with a digit and every letter with a letter."""
@@ -400,6 +420,7 @@ class FormatPreservingPhiShifter:
             out = "".join(chars)
             self._ident_map[raw] = out
             self._out_tokens.update(re.findall(r"\w+", out))
+            self._out_values.add(out)
         return self._ident_map[raw]
 
     def shift_number(self, value: int | float) -> str:
@@ -469,9 +490,10 @@ class FormatPreservingPhiShifter:
     def vet_text(self, text: str, *, max_words: int | None = None) -> str:
         """Shift ``text``, then keep only vetted words; everything else is opaque.
 
-        URLs, e-mail addresses and dates in shapes the shifter does not move
-        are replaced whole. Text longer than ``max_words`` words is a note and
-        is replaced whole.
+        For text a person wrote (narration, descriptions). URLs, e-mail
+        addresses, dates in shapes the shifter does not move and digit groups
+        joined by separators are replaced whole. Text longer than
+        ``max_words`` words is a note and is replaced whole.
         """
         out = self.shift_text(str(text))
         if self.vocabulary is None:
@@ -480,6 +502,14 @@ class FormatPreservingPhiShifter:
             return self.opaque(text)
         out = _URL_RE.sub(lambda m: self.opaque(m.group(0)), out)
         out = OTHER_DATE_RE.sub(lambda m: self.opaque(m.group(0)), out)
+        out = _DIGIT_GROUPS_RE.sub(
+            lambda m: (
+                m.group(0)
+                if m.group(0) in self._out_values
+                else self.opaque(m.group(0))
+            ),
+            out,
+        )
         vocab = self.vocabulary
         produced = {t.casefold() for t in self._out_tokens}
 
@@ -487,7 +517,7 @@ class FormatPreservingPhiShifter:
             token = m.group(0)
             low = token.casefold()
             if token.isdigit() and len(token) <= 2:
-                # "minus 7 days": a small count, too short to identify anyone.
+                # "minus 7 days": a lone small count, too short to identify.
                 self._out_tokens.add(token)
                 return token
             if (
@@ -500,6 +530,39 @@ class FormatPreservingPhiShifter:
             return self.opaque(token)
 
         return _VET_TOKEN_RE.sub(keep, out)
+
+    def vet_screen_text(self, text: str) -> str:
+        """Shift text read from the screen; keep it only if it is known whole.
+
+        A screen label survives only as: a developer-declared value
+        (``allowed_labels``), one structural word with no digits, a whole
+        value this shifter produced (a shifted date or identifier), or
+        surrogate name words. Anything else, such as a short note made of
+        ordinary words or a grouped number like ``12-34-56``, becomes one
+        ``<OPAQUE_n>``.
+        """
+        out = self.shift_text(str(text))
+        if self.vocabulary is None:
+            return out
+        norm = " ".join(out.split())
+        if not norm:
+            return out
+        if norm.casefold() in self.allowed_labels or norm in self._out_values:
+            return out
+        tokens = re.findall(r"\w+", norm)
+        if (
+            len(tokens) == 1
+            and re.fullmatch(r"\w+", norm)
+            and not any(c.isdigit() for c in norm)
+            and norm.casefold() in self.vocabulary
+        ):
+            return out
+        if tokens and all(
+            t.casefold() in self._surrogate_tokens and not any(c.isdigit() for c in t)
+            for t in tokens
+        ):
+            return out
+        return self.opaque(text)
 
     # -- typed values -----------------------------------------------------
     def register(self, value: Any, kind: str) -> None:
@@ -528,9 +591,8 @@ class FormatPreservingPhiShifter:
             return self.opaque(str(value))
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             return self.shift_number(value)
-        if kind == "label":
-            return self.vet_text(str(value), max_words=MAX_LABEL_WORDS)
-        return self.vet_text(str(value))
+        # Labels and any other untyped value come from the screen.
+        return self.vet_screen_text(str(value))
 
     def note_structural_number(self, value: int) -> None:
         """Allow a small layout number, such as the row index a person clicked."""
@@ -814,13 +876,29 @@ def shift_trace(
         output = walk_output(trace.output, output_schema, fn)
         return {"record": record, "events": events, "output": output}
 
+    def nested(value: Any, kind: str) -> bool:
+        # A container where a scalar belongs: walked, never passed through.
+        if kind == "name" and isinstance(value, Mapping):
+            return False
+        if kind == "date_list" and isinstance(value, (list, tuple)):
+            return False
+        return isinstance(value, (Mapping, list, tuple))
+
     def register(value: Any, kind: str) -> Any:
-        if kind in ("name", "identifier"):
+        if nested(value, kind):
+            if isinstance(value, Mapping):
+                for k, v in value.items():
+                    register(k, "text")
+                    register(v, kind)
+            else:
+                for v in value:
+                    register(v, kind)
+        elif kind in ("name", "identifier"):
             shifter.register(value, kind)
-        elif isinstance(value, int) and not isinstance(value, bool) and kind == "text":
+        elif isinstance(value, int) and not isinstance(value, bool):
             # A bare number of three or more digits may be an identifier
             # that also appears inside text elsewhere in the trace.
-            if len(str(abs(value))) >= 3:
+            if kind != "row_index" and len(str(abs(value))) >= 3:
                 shifter.register(str(value), "identifier")
         return value
 
@@ -830,12 +908,16 @@ def shift_trace(
         if kind == "row_index":
             shifter.note_structural_number(value)
             return value
-        if kind == "text":
-            if isinstance(value, str):
-                return shifter.vet_text(value)
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
-                return shifter.shift_number(value)
+        if nested(value, kind):
+            if isinstance(value, Mapping):
+                return {shift(k, "text"): shift(v, kind) for k, v in value.items()}
+            return [shift(v, kind) for v in value]
+        if value is None or isinstance(value, bool):
             return value
+        if kind == "text":
+            if isinstance(value, (int, float)):
+                return shifter.shift_number(value)
+            return shifter.vet_screen_text(str(value))
         return shifter.shift_value(value, kind)
 
     return visit(shift)
@@ -1120,6 +1202,10 @@ def verify_record_program_ast(
         elif isinstance(node, ast.Attribute):
             if node.attr.startswith("_"):
                 violations.append("underscore_attribute")
+            if isinstance(node.ctx, (ast.Store, ast.Del)):
+                # ``ctx.today = ...`` or ``record.x += 1`` would change the
+                # runtime objects the program is handed.
+                violations.append("attribute_store")
         elif isinstance(node, ast.keyword) and node.arg is None:
             violations.append("forbidden_syntax:double_star_kwargs")
         elif isinstance(node, ast.Constant):
@@ -1134,6 +1220,11 @@ def verify_record_program_ast(
             folded = _folded_str(node)
             if folded is not None:
                 literal_ok(folded)
+        elif isinstance(node, ast.AugAssign):
+            if isinstance(node.op, (ast.Mult, ast.Pow, ast.LShift)) and not isinstance(
+                node.target, ast.Name
+            ):
+                violations.append("augmented_multiply_needs_a_name")
         elif isinstance(node, (ast.For, ast.comprehension)):
             iter_ok(node.iter)
         elif isinstance(node, ast.Call):
@@ -1213,8 +1304,102 @@ def _bounded_range(*args: int) -> range:
     return out
 
 
+#: Longest string, list or tuple ``*`` may build.
+MAX_SEQUENCE_REPEAT = 1000
+#: Longest string, list or tuple any one operation may build.
+MAX_SEQUENCE_LEN = 1_000_000
+#: Largest exponent ``**`` and ``<<`` may use.
+MAX_EXPONENT = 64
+
+_SEQUENCES = (str, list, tuple)
+
+
+def _sized(value: Any, cap: int = MAX_SEQUENCE_LEN) -> Any:
+    if isinstance(value, _SEQUENCES) and len(value) > cap:
+        raise Escalation("WORK_BUDGET_EXCEEDED", f"sequence>{cap}")
+    return value
+
+
+def _metered_builtins(budget: _WorkBudget) -> dict[str, Any]:
+    """Builtins that consume a whole iterable, each counted by ``budget``."""
+    it = budget.iterate
+
+    def one_or_many(fn: Callable[..., Any]) -> Callable[..., Any]:
+        # min(a, b) compares values; min(xs) walks xs.
+        def call(*args: Any, **kwargs: Any) -> Any:
+            if len(args) == 1:
+                return fn(it(args[0]), **kwargs)
+            return fn(*args, **kwargs)
+
+        return call
+
+    def single(fn: Callable[..., Any]) -> Callable[..., Any]:
+        def call(*args: Any, **kwargs: Any) -> Any:
+            if args:
+                return fn(it(args[0]), *args[1:], **kwargs)
+            return fn(**kwargs)
+
+        return call
+
+    def metered_dict(*args: Any, **kwargs: Any) -> dict[Any, Any]:
+        if args:
+            src = args[0]
+            pairs = src.items() if isinstance(src, Mapping) else src
+            return dict(it(pairs), **kwargs)
+        return dict(**kwargs)
+
+    return {
+        "list": single(list),
+        "tuple": single(tuple),
+        "sorted": single(sorted),
+        "sum": single(sum),
+        "any": single(any),
+        "all": single(all),
+        "enumerate": single(enumerate),
+        "min": one_or_many(min),
+        "max": one_or_many(max),
+        "zip": lambda *args: zip(*(it(a) for a in args)),
+        "reversed": lambda seq: reversed(list(it(seq))),
+        "dict": metered_dict,
+    }
+
+
+def _oa_binop(op: str, left: Any, right: Any) -> Any:
+    """``*``, ``+``, ``**`` and ``<<`` with bounded results."""
+    if op == "mul":
+        for seq, n in ((left, right), (right, left)):
+            if isinstance(seq, _SEQUENCES) and isinstance(n, int):
+                if len(seq) * max(n, 0) > MAX_SEQUENCE_REPEAT:
+                    raise Escalation(
+                        "WORK_BUDGET_EXCEEDED", f"repeat>{MAX_SEQUENCE_REPEAT}"
+                    )
+        return left * right
+    if op == "add":
+        if isinstance(left, _SEQUENCES) and isinstance(right, _SEQUENCES):
+            if len(left) + len(right) > MAX_SEQUENCE_LEN:
+                raise Escalation("WORK_BUDGET_EXCEEDED", f"sequence>{MAX_SEQUENCE_LEN}")
+        return left + right
+    if isinstance(right, (int, float)) and abs(right) > MAX_EXPONENT:
+        raise Escalation("WORK_BUDGET_EXCEEDED", f"exponent>{MAX_EXPONENT}")
+    return left**right if op == "pow" else left << right
+
+
+def _metered_method(budget: _WorkBudget) -> Callable[..., Any]:
+    """``.join`` walks its argument through ``budget``; results are bounded."""
+
+    def call(recv: Any, name: str, *args: Any) -> Any:
+        if name == "join" and len(args) == 1:
+            return _sized(recv.join(budget.iterate(args[0])))
+        return _sized(getattr(recv, name)(*args))
+
+    return call
+
+
+_BINOPS = {ast.Mult: "mul", ast.Add: "add", ast.Pow: "pow", ast.LShift: "lshift"}
+
+
 class _MeterLoops(ast.NodeTransformer):
-    """Route every ``for`` and comprehension iterable through the work budget."""
+    """Route loops, sequence-building operators and ``join`` through the budget."""
 
     def _meter(self, it: ast.expr) -> ast.expr:
         return ast.Call(
@@ -1229,6 +1414,44 @@ class _MeterLoops(ast.NodeTransformer):
     def visit_comprehension(self, node: ast.comprehension) -> ast.AST:
         self.generic_visit(node)
         node.iter = self._meter(node.iter)
+        return node
+
+    def _binop(self, op: ast.operator, left: ast.expr, right: ast.expr) -> ast.expr:
+        return ast.Call(
+            func=ast.Name(id="__oa_binop__", ctx=ast.Load()),
+            args=[ast.Constant(_BINOPS[type(op)]), left, right],
+            keywords=[],
+        )
+
+    def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
+        self.generic_visit(node)
+        if type(node.op) in _BINOPS:
+            return self._binop(node.op, node.left, node.right)
+        return node
+
+    def visit_AugAssign(self, node: ast.AugAssign) -> ast.AST:
+        self.generic_visit(node)
+        if type(node.op) in _BINOPS and isinstance(node.target, ast.Name):
+            load = ast.Name(id=node.target.id, ctx=ast.Load())
+            return ast.Assign(
+                targets=[node.target], value=self._binop(node.op, load, node.value)
+            )
+        return node
+
+    def visit_Call(self, node: ast.Call) -> ast.AST:
+        self.generic_visit(node)
+        func = node.func
+        if (
+            isinstance(func, ast.Attribute)
+            and func.attr in ("join", "replace")
+            and not node.keywords
+            and not (isinstance(func.value, ast.Name) and func.value.id == "ctx")
+        ):
+            return ast.Call(
+                func=ast.Name(id="__oa_method__", ctx=ast.Load()),
+                args=[func.value, ast.Constant(func.attr), *node.args],
+                keywords=[],
+            )
         return node
 
 
@@ -1256,9 +1479,15 @@ def compile_record_program(
     budget = _WorkBudget()
     tree = ast.fix_missing_locations(_MeterLoops().visit(ast.parse(code)))
     namespace: dict[str, Any] = {
-        "__builtins__": {**SAFE_BUILTINS, "range": _bounded_range},
+        "__builtins__": {
+            **SAFE_BUILTINS,
+            **_metered_builtins(budget),
+            "range": _bounded_range,
+        },
         "loop_guard": loop_guard,
         "__oa_iter__": budget.iterate,
+        "__oa_binop__": _oa_binop,
+        "__oa_method__": _metered_method(budget),
     }
     exec(compile(tree, "<process_record>", "exec"), namespace)  # noqa: S102
     fn = namespace["process_record"]
@@ -1402,22 +1631,36 @@ class Pager(Protocol):
     def wait(self, seconds: float) -> None: ...
 
 
-def _identity_matches(identity_text: str, expected: Mapping[str, str]) -> bool:
-    """True when every expected value shows as whole words in the header.
+def _phrase_shown(text: str, value: str) -> bool:
+    """True when ``value``'s words appear in ``text`` in order, side by side.
 
+    Only punctuation and spaces may sit between them, so "Garcia-Lopez"
+    matches "GARCIA LOPEZ" but "Mary Ann" does not match "Mary Smith Ann".
     "Long" does not match "Longer" and "123" does not match "91234".
     """
-    tokens = set(re.findall(r"[\w'-]+", identity_text.casefold()))
-    joined = " ".join(identity_text.casefold().split())
-    for value in expected.values():
-        val = " ".join(str(value).casefold().split())
-        parts = re.findall(r"[\w'-]+", val)
-        if not parts:
-            return False
-        phrase = re.search(rf"(?<![\w'-]){re.escape(val)}(?![\w'-])", joined)
-        if not (all(p in tokens for p in parts) or phrase):
-            return False
-    return True
+    parts = re.findall(r"\w+", str(value).casefold())
+    if not parts:
+        return False
+    pattern = r"(?<!\w)" + r"[\W_]+".join(map(re.escape, parts)) + r"(?!\w)"
+    return re.search(pattern, text.casefold()) is not None
+
+
+def _distinct_identity(identity: Mapping[str, Any]) -> list[str]:
+    """Identity values with blanks and repeats removed.
+
+    The same value under two keys is one field, not two.
+    """
+    out: dict[str, str] = {}
+    for value in identity.values():
+        norm = " ".join(re.findall(r"\w+", str(value).casefold()))
+        if norm and norm not in out:
+            out[norm] = str(value)
+    return list(out.values())
+
+
+def _identity_matches(identity_text: str, expected: Mapping[str, str]) -> bool:
+    """True when every expected value shows as one contiguous phrase."""
+    return all(_phrase_shown(identity_text, v) for v in expected.values())
 
 
 def collect_paginated(
@@ -1443,7 +1686,7 @@ def collect_paginated(
     The list ends when Next is disabled, or, with no Next control, when
     scrolling no longer changes the page.
     """
-    expected = {k: str(v) for k, v in identity.items() if str(v).strip()}
+    expected = {str(i): v for i, v in enumerate(_distinct_identity(identity))}
     if len(expected) < 2:
         raise Escalation("WEAK_IDENTITY", "need at least two identity fields")
     skip = {s.casefold() for s in skip_statuses}
@@ -1516,17 +1759,27 @@ async ([quietMs, maxMs]) => {
 """
 
 
-#: True when a visible, non-empty error message is on screen outside any
-#: dialog and is not itself a catalog anchor the program reads.
+#: True when a visible, non-empty error message is on screen. Messages inside
+#: a dialog count only when ``inModal`` is set. A catalog anchor the program
+#: reads (a status line) is exempt unless it says it is an error: an alert
+#: role, ``aria-invalid``, an error class, or failure wording.
 _ERROR_BANNER_JS = """
-([errorSel, modalSel, anchorSels]) => [...document.querySelectorAll(errorSel)].some(el => {
-  if (!el.getClientRects().length) return false;
-  const st = getComputedStyle(el);
-  if (st.visibility === 'hidden' || st.display === 'none') return false;
-  if (!(el.innerText || '').trim()) return false;
-  if (modalSel && el.closest(modalSel)) return false;
-  return !anchorSels.some(s => { try { return el.matches(s); } catch (e) { return false; } });
-})
+([errorSel, modalSel, anchorSels, inModal]) => {
+  const failure = /\\b(error|errors|failed|failure|invalid|denied|refused|rejected|unable|cannot|could not|not saved|not allowed)\\b/i;
+  const explicit = el => el.getAttribute('role') === 'alert'
+    || el.getAttribute('aria-invalid') === 'true'
+    || el.matches('.error, .alert-danger, .alert-error, .error-message, .validation-error')
+    || failure.test(el.innerText || '');
+  return [...document.querySelectorAll(errorSel)].some(el => {
+    if (!el.getClientRects().length) return false;
+    const st = getComputedStyle(el);
+    if (st.visibility === 'hidden' || st.display === 'none') return false;
+    if (!(el.innerText || '').trim()) return false;
+    if (modalSel && el.closest(modalSel) && !inModal) return false;
+    const anchored = anchorSels.some(s => { try { return el.matches(s); } catch (e) { return false; } });
+    return !anchored || explicit(el);
+  });
+}
 """
 
 #: HTTP methods that may change data on the server.
@@ -1543,8 +1796,16 @@ class PlaywrightAnchorKernel:
 
     Two counters let the runner decide whether a row may be retried or
     committed: ``commits_sent`` counts clicks on controls the catalog marks
-    ``commits``; ``rejections`` counts error messages seen on screen and
-    write requests the server answered with an HTTP error. Both only grow.
+    ``commits``; ``rejections`` counts error messages seen on screen, write
+    requests the server answered with an HTTP error, write requests that
+    failed in transit and writes still unanswered when the screen settled.
+    Both only grow.
+
+    The page may hold record data only while it is on the authorized origin:
+    ``authorized_origin``, or else the origin of the first URL passed to
+    :meth:`goto`, pinned before the browser navigates. Every anchor action
+    checks it first, so a redirect or navigation to another site halts with
+    ``CROSS_ORIGIN`` before anything is typed, clicked or read there.
     """
 
     def __init__(
@@ -1556,6 +1817,8 @@ class PlaywrightAnchorKernel:
         today: DateParam | None = None,
         timeout_ms: int = 5000,
         quiet_ms: int = 40,
+        authorized_origin: str | None = None,
+        write_settle_ms: int = 3000,
     ) -> None:
         self.quiet_ms = quiet_ms
         self.page = page
@@ -1563,28 +1826,87 @@ class PlaywrightAnchorKernel:
         self.interrupts = interrupts
         self.today = today or DateParam(dt.date.today())
         self.timeout_ms = timeout_ms
+        self.write_settle_ms = write_settle_ms
         self.commits_sent = 0
         self.rejections = 0
-        #: The page origin the catalog's portal_origin stands for; bound at
-        #: the first navigation.
-        self.bound_origin: str | None = None
+        #: The page origin the catalog's portal_origin stands for.
+        self.bound_origin: str | None = (
+            _origin_of(authorized_origin) if authorized_origin else None
+        )
+        #: Called just before a committing click is dispatched; the runner
+        #: uses it to write a durable write-intent marker first.
+        self.before_commit: Callable[[], None] | None = None
+        #: Text read since the last committing click, for the row check.
+        self.reads_since_commit: list[str] = []
+        self._pending_writes: set[int] = set()
+        page.on("request", self._on_request)
+        page.on("requestfailed", self._on_request_failed)
         page.on("response", self._on_response)
 
+    def _on_request(self, request: Any) -> None:
+        if request.method in _WRITE_METHODS:
+            self._pending_writes.add(id(request))
+
+    def _on_request_failed(self, request: Any) -> None:
+        if request.method in _WRITE_METHODS:
+            self._pending_writes.discard(id(request))
+            self.rejections += 1
+
     def _on_response(self, response: Any) -> None:
+        # The server answered: the write is no longer in flight. (A fetch
+        # whose body is never read gets no ``requestfinished``.)
+        self._pending_writes.discard(id(response.request))
         if response.status >= 400 and response.request.method in _WRITE_METHODS:
             self.rejections += 1
+
+    def settle_writes(self) -> bool:
+        """Wait for write requests in flight; True when none is left.
+
+        A write still unanswered after ``write_settle_ms`` has an unknown
+        outcome and counts as a rejection.
+        """
+        waited = 0
+        while self._pending_writes and waited < self.write_settle_ms:
+            self.page.wait_for_timeout(20)
+            waited += 20
+        if self._pending_writes:
+            self._pending_writes.clear()
+            self.rejections += 1
+            return False
+        return True
+
+    def row_acknowledged(self, values: Sequence[str]) -> bool:
+        """True when text read after the last committing click names this row."""
+        return any(
+            _phrase_shown(text, v)
+            for text in self.reads_since_commit
+            for v in values
+            if len(re.findall(r"\w", str(v))) >= 2
+        )
+
+    def _note_read(self, value: Any) -> Any:
+        self.reads_since_commit.append(
+            value if isinstance(value, str) else canonical_json(value)
+        )
+        return value
+
+    # -- origin ---------------------------------------------------------------
+    def require_origin(self) -> None:
+        """Halt unless the page is on the pinned authorized origin."""
+        if self.bound_origin is None:
+            raise Escalation("ORIGIN_NOT_PINNED", "open the app with goto first")
+        if _origin_of(self.page.url) != self.bound_origin:
+            raise Escalation("CROSS_ORIGIN", "the page left the authorized origin")
 
     # -- dialogs ------------------------------------------------------------
     def current_origin(self) -> str:
         """The branch-table origin for the page as it is now.
 
-        The configured ``portal_origin`` only while the page is still on the
-        origin it was first opened on; after a navigation elsewhere, the
-        page's real origin, which no taught branch carries.
+        The configured ``portal_origin`` only while the page is on the pinned
+        authorized origin; anywhere else, the page's real origin, which no
+        taught branch carries.
         """
         actual = _origin_of(self.page.url)
-        if self.bound_origin is None and actual:
-            self.bound_origin = actual
         if actual and actual == self.bound_origin:
             return self.interrupts.portal_origin
         return actual or "about:blank"
@@ -1633,9 +1955,15 @@ class PlaywrightAnchorKernel:
         )
 
     def choose_modal_option(self, option: str) -> None:
+        self.require_origin()
         root = self._visible_modal()
         if root is None:
             raise Escalation("OPTION_MISSING", "the dialog closed")
+        # An approved answer is for the dialog as taught: not for one that
+        # now carries an error, nor while an error shows behind it.
+        if self.error_banner_visible(in_modal=True):
+            self.rejections += 1
+            raise Escalation("ERROR_BANNER", "an error message is on screen")
         buttons = root.locator(self.catalog.modal_option_selector)
         for i in range(buttons.count()):
             if " ".join(buttons.nth(i).inner_text().split()) == option:
@@ -1671,12 +1999,17 @@ class PlaywrightAnchorKernel:
             state=self.interrupts,
         )
 
-    def error_banner_visible(self) -> bool:
+    def error_banner_visible(self, *, in_modal: bool = False) -> bool:
         anchors = [s.selector for s in self.catalog.anchors.values()]
         return bool(
             self.page.evaluate(
                 _ERROR_BANNER_JS,
-                [self.catalog.error_selector, self.catalog.modal_selector, anchors],
+                [
+                    self.catalog.error_selector,
+                    self.catalog.modal_selector,
+                    anchors,
+                    in_modal,
+                ],
             )
         )
 
@@ -1695,13 +2028,20 @@ class PlaywrightAnchorKernel:
         anchor_id: str | None = None,
     ) -> Any:
         def run() -> Any:
-            # Act only on a screen that shows no error message.
+            # Act only on the authorized origin, on a screen with no error.
+            self.require_origin()
             self._halt_if_refused(self.rejections)
-            if anchor_id is not None and self.catalog.spec(anchor_id).commits:
+            commits = anchor_id is not None and self.catalog.spec(anchor_id).commits
+            if commits:
+                if self.before_commit is not None:
+                    self.before_commit()
                 self.commits_sent += 1
+                self.reads_since_commit.clear()
             result = action()
             if settle:
                 self.settle()
+            if commits:
+                self.settle_writes()
             return result
 
         before = self.rejections
@@ -1715,6 +2055,7 @@ class PlaywrightAnchorKernel:
         return result
 
     def _loc(self, anchor_id: str) -> Any:
+        self.require_origin()
         return self.page.locator(self.catalog.spec(anchor_id).selector)
 
     # -- kernel API -------------------------------------------------------------
@@ -1739,8 +2080,10 @@ class PlaywrightAnchorKernel:
         )
 
     def read_text(self, anchor_id: str) -> str:
-        return self._step(
-            lambda: " ".join(self._loc(anchor_id).first.inner_text().split())
+        return self._note_read(
+            self._step(
+                lambda: " ".join(self._loc(anchor_id).first.inner_text().split())
+            )
         )
 
     def is_visible(self, anchor_id: str) -> bool:
@@ -1771,7 +2114,7 @@ class PlaywrightAnchorKernel:
                 }"""
             )
 
-        return self._step(read)
+        return self._note_read(self._step(read))
 
     def date(self, text: str) -> DateParam:
         try:
@@ -1810,10 +2153,21 @@ class PlaywrightAnchorKernel:
 
     # -- session helpers (not exposed to programs) -------------------------------
     def goto(self, url: str) -> None:
+        """Open ``url`` on the authorized origin.
+
+        The first call pins the origin from ``url`` itself, before the
+        browser moves, so a redirect elsewhere cannot become the origin.
+        """
+        target = _origin_of(url)
+        if self.bound_origin is None:
+            if not target:
+                raise Escalation("ORIGIN_NOT_PINNED", "the URL has no origin")
+            self.bound_origin = target
+        if target != self.bound_origin:
+            raise Escalation("CROSS_ORIGIN", "the URL is on another origin")
         self.page.goto(url)
         self.page.wait_for_load_state()
-        if self.bound_origin is None:
-            self.bound_origin = _origin_of(self.page.url) or None
+        self.require_origin()
         self.settle()
 
     def screenshot(self) -> bytes:
@@ -2111,6 +2465,8 @@ class ItemOutcome:
 class BatchReport:
     outcomes: list[ItemOutcome] = field(default_factory=list)
     skipped_committed: list[str] = field(default_factory=list)
+    #: Rows the lease says are committed but whose result file is gone.
+    missing_results: list[str] = field(default_factory=list)
     crystallizations: int = 0
     llm_calls: int = 0
     halts: list[dict[str, Any]] = field(default_factory=list)
@@ -2121,15 +2477,61 @@ def read_worklist(path: str | Path) -> list[dict[str, str]]:
         return [dict(row) for row in csv.DictReader(fh)]
 
 
+def _slug(key: str) -> str:
+    return re.sub(r"[^\w.-]", "_", key)
+
+
 def item_file_name(key: str) -> str:
     """Result and receipt file name for an item key.
 
     The readable slug alone is not unique ("A/B" and "A_B" both become
     "A_B"), so a short digest of the exact key follows it.
     """
-    slug = re.sub(r"[^\w.-]", "_", key)
     digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
-    return f"{slug}_{digest}.json"
+    return f"{_slug(key)}_{digest}.json"
+
+
+def find_result_file(
+    output_dir: str | Path,
+    key: str,
+    *,
+    key_field: str | None = None,
+    others: Iterable[str] = (),
+) -> Path | None:
+    """The result file of ``key``, adopting a legacy slug-only file.
+
+    Earlier runs named a result ``{slug}.json``. Such a file is adopted (and
+    moved to the current name, with its receipt) only when ``key_field`` is
+    given, the file's stored ``key_field`` value is exactly this key, and no
+    other key in ``others`` has the same slug. Otherwise None.
+    """
+    results = Path(output_dir) / "results"
+    path = results / item_file_name(key)
+    if path.exists():
+        return path
+    legacy = results / f"{_slug(key)}.json"
+    if key_field is None or not legacy.exists():
+        return None
+    if any(o != key and _slug(o) == _slug(key) for o in others):
+        return None  # ambiguous: two keys share the legacy name
+    try:
+        stored = json.loads(legacy.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(stored, Mapping) or key_field not in stored:
+        return None
+    if canonical_item_key(stored[key_field]) != key:
+        return None
+    _atomic_write(path, legacy.read_text(encoding="utf-8"))
+    legacy_receipt = Path(output_dir) / "receipts" / legacy.name
+    if legacy_receipt.exists():
+        _atomic_write(
+            Path(output_dir) / "receipts" / path.name,
+            legacy_receipt.read_text(encoding="utf-8"),
+        )
+        legacy_receipt.unlink()
+    legacy.unlink()
+    return path
 
 
 def _atomic_write(path: Path, text: str) -> None:
@@ -2180,12 +2582,26 @@ class BatchQueueRunner:
         self.results_dir = self.output_dir / "results"
         self.receipts_dir = self.output_dir / "receipts"
 
+    def _row_values(self, record: RecordView) -> list[str]:
+        """Values on a confirmation screen that would show it is this row."""
+        out = [str(getattr(record, self.key_field))]
+        for key, kind in self.input_schema.items():
+            value = getattr(record, key)
+            if kind == "name":
+                out += [value.last, str(value)]
+            elif kind in ("label", "date"):
+                out.append(str(value))
+        return [v for v in out if v.strip()]
+
     def _wrapped(
         self, record: RecordView, holder: dict[str, Any]
-    ) -> Callable[[str], Any]:
+    ) -> Callable[..., Any]:
         from openadapt.wrap_sdk import wrap
 
-        def extract(item_key: str) -> dict[str, Any]:
+        def extract(item_key: str, fence: int, attempt: int) -> dict[str, Any]:
+            # ``fence`` and ``attempt`` make each try its own wrap request: a
+            # halt before any write may be taught and retried. After a write,
+            # the runner never retries and the lease marker blocks takeover.
             output = self.program(record, self.kernel)
             if not isinstance(output, Mapping):
                 raise Escalation("BAD_OUTPUT", "program must return a dict")
@@ -2203,18 +2619,26 @@ class BatchQueueRunner:
             }
 
         rejections_before = self.kernel.rejections
+        commits_before = self.kernel.commits_sent
 
         def check(summary: Mapping[str, Any]) -> bool:
             # Same-screen check a careful operator would make: the program
             # finished on a screen with no open dialog and no error message,
-            # returned a status, and nothing it did was refused on the way. A
-            # refused save stays refused whatever came after it.
-            return (
-                bool(summary.get("status"))
+            # returned a status, every write it sent was answered, and nothing
+            # was refused on the way. A refused save stays refused whatever
+            # came after it. After a write, the screen must also have been
+            # read back showing this row, not just any status.
+            settled = self.kernel.settle_writes()
+            ok = (
+                settled
+                and bool(summary.get("status"))
                 and self.kernel.rejections == rejections_before
                 and self.kernel.probe_modal() is None
                 and not self.kernel.error_banner_visible()
             )
+            if ok and self.kernel.commits_sent > commits_before:
+                ok = self.kernel.row_acknowledged(self._row_values(record))
+            return ok
 
         # A program over a catalog with no committing control only reads, so
         # repeating it after an interrupted attempt cannot duplicate anything.
@@ -2250,6 +2674,9 @@ class BatchQueueRunner:
     ) -> BatchReport:
         report = BatchReport()
         llm_before = self.llm_call_counter()
+        keys = [
+            canonical_item_key(str(row.get(self.key_field, "")).strip()) for row in rows
+        ]
         for row in rows:
             record = parse_record(row, self.input_schema)
             key = canonical_item_key(getattr(record, self.key_field))
@@ -2257,6 +2684,16 @@ class BatchQueueRunner:
             claim = self._claim(key)
             if claim.decision is ClaimDecision.SKIP_COMMITTED:
                 report.skipped_committed.append(key)
+                if (
+                    find_result_file(
+                        self.output_dir, key, key_field=self.key_field, others=keys
+                    )
+                    is None
+                ):
+                    report.missing_results.append(key)
+                    report.outcomes.append(
+                        ItemOutcome(key, "RESULT_MISSING", "COMMITTED_WITHOUT_RESULT")
+                    )
                 continue
             if not claim.granted:
                 report.outcomes.append(
@@ -2270,7 +2707,26 @@ class BatchQueueRunner:
         report.llm_calls = self.llm_call_counter() - llm_before
         return report
 
+    def _write_intent(self, claim: Any) -> Callable[[], None]:
+        def mark() -> None:
+            # Durable and fenced, before the click goes out: a crash right
+            # after Save leaves the row HELD_UNCERTAIN, so no takeover can
+            # send the write again.
+            if not self.lease.mark_uncertain(claim, note="write_intent"):
+                raise Escalation("LEASE_LOST", "write intent not recorded")
+
+        return mark
+
     def _run_item(
+        self, record: RecordView, key: str, claim: Any, report: BatchReport
+    ) -> ItemOutcome:
+        self.kernel.before_commit = self._write_intent(claim)
+        try:
+            return self._attempt_item(record, key, claim, report)
+        finally:
+            self.kernel.before_commit = None
+
+    def _attempt_item(
         self, record: RecordView, key: str, claim: Any, report: BatchReport
     ) -> ItemOutcome:
         attempts = 0
@@ -2285,7 +2741,7 @@ class BatchQueueRunner:
                         # After a dialog was taught, start the row again from
                         # home. A dialog met on the way is this row's own.
                         recover_home_state(self.kernel, home_url=self.home_url)
-                    result = self._wrapped(record, holder)(key)
+                    result = self._wrapped(record, holder)(key, claim.fence, attempts)
                 except Escalation as esc:
                     report.halts.append(
                         {"item_key": key, "code": esc.code, "attempt": attempts}
@@ -2346,14 +2802,32 @@ class BatchQueueRunner:
         return ItemOutcome(key, "ESCALATED", "MAX_ATTEMPTS", attempts=attempts)
 
 
-def assemble_output(output_dir: str | Path, keys: Sequence[str]) -> str:
-    """Join per-item results into JSONL in worklist order."""
+def assemble_output(
+    output_dir: str | Path,
+    keys: Sequence[str],
+    *,
+    key_field: str | None = None,
+    committed: Iterable[str] = (),
+) -> str:
+    """Join per-item results into JSONL in worklist order.
+
+    A legacy slug-only result file is adopted when ``key_field`` proves it
+    belongs to the key (see :func:`find_result_file`). A key in
+    ``committed`` with no result file raises ``RESULT_MISSING`` instead of
+    being left out silently.
+    """
+    canon = [canonical_item_key(k) for k in keys]
+    must = {canonical_item_key(k) for k in committed}
     lines = []
-    results = Path(output_dir) / "results"
-    for key in keys:
-        path = results / item_file_name(canonical_item_key(key))
-        if path.exists():
+    missing = []
+    for key in canon:
+        path = find_result_file(output_dir, key, key_field=key_field, others=canon)
+        if path is not None:
             lines.append(path.read_text(encoding="utf-8"))
+        elif key in must:
+            missing.append(key)
+    if missing:
+        raise Escalation("RESULT_MISSING", f"{len(missing)} committed rows")
     return "\n".join(lines) + ("\n" if lines else "")
 
 
@@ -2519,6 +2993,9 @@ class SynthesisResult:
     allowed_anchors: tuple[str, ...] = ()
     #: Demonstration values the program may not hardcode.
     taint: TaintSet | None = None
+    #: The demonstrated anchors as checked: exact selector, kind, value type,
+    #: columns and whether the control writes.
+    anchor_specs: tuple[dict[str, Any], ...] = ()
 
 
 #: Plain instruction words narration and descriptions may keep. Any other word
@@ -2573,6 +3050,168 @@ def _schema_tokens(schema: Any) -> set[str]:
     return out
 
 
+def _structural_vocab() -> frozenset[str]:
+    """Fixed words a key, header or anchor id may use and still leave as is."""
+    from openadapt_kernel.egress_guard import EgressPolicy
+
+    return frozenset(EgressPolicy().effective_tokens() | _INSTRUCTION_VOCAB)
+
+
+def _is_structural(name: str, vocab: frozenset[str]) -> bool:
+    """True when every word of ``name`` is a fixed structural word.
+
+    Words split on ``_``, spaces and camelCase; a plain plural ("dates") of
+    a structural word counts. Any digit makes a name non-structural.
+    """
+    parts = [p for p in re.split(r"[_\s]+|(?<=[a-z])(?=[A-Z])", name.strip()) if p]
+    if not parts:
+        return False
+    for part in parts:
+        if not re.fullmatch(r"[^\W\d_]+", part):
+            return False
+        low = part.casefold()
+        if low not in vocab and not (low.endswith("s") and low[:-1] in vocab):
+            return False
+    return True
+
+
+class _WireAliases:
+    """Local aliases for developer names that are not structural words.
+
+    Schema keys, declared column headers and anchor ids leave the machine as
+    they are only when :func:`_is_structural` holds; any other name, such as
+    a header that is a person's name or a key with a chart number in it,
+    leaves as ``field_n``, ``col_n`` or ``anchor_n``. The returned program is
+    translated back with :func:`_unalias_code`. Raw names never enter the
+    egress allowlist.
+    """
+
+    def __init__(self, vocab: frozenset[str], reserved: Iterable[str]) -> None:
+        self.vocab = vocab
+        self.reserved = set(reserved)
+        self.to_alias: dict[str, str] = {}
+        self._counts: dict[str, int] = {}
+        self._issued: set[str] = set()
+
+    def name(self, real: str, prefix: str) -> str:
+        if real in self.to_alias:
+            return self.to_alias[real]
+        if _is_structural(real, self.vocab):
+            self._issued.add(real)
+            return real
+        n = self._counts.get(prefix, 0)
+        while True:
+            n += 1
+            alias = f"{prefix}_{n}"
+            if alias not in self.reserved:
+                break
+        self._counts[prefix] = n
+        self.to_alias[real] = alias
+        self._issued.add(alias)
+        return alias
+
+    def back(self) -> dict[str, str]:
+        return {a: r for r, a in self.to_alias.items()}
+
+    def schema(self, schema: Any) -> Any:
+        if isinstance(schema, Mapping):
+            return {
+                self.name(str(k), "field"): self.schema(v) for k, v in schema.items()
+            }
+        if isinstance(schema, (list, tuple)):
+            return [self.schema(v) for v in schema]
+        return schema
+
+    def text(self, text: str) -> str:
+        """Put aliases in place of aliased names in narration or descriptions."""
+        for real in sorted(self.to_alias, key=len, reverse=True):
+            words = re.findall(r"[^\W_]+", real)
+            if not words:
+                continue
+            pattern = (
+                r"(?<![^\W_])" + r"[\W_]+".join(map(re.escape, words)) + r"(?![^\W_])"
+            )
+            text = re.sub(pattern, self.to_alias[real], text, flags=re.I)
+        return text
+
+    def wire_names(self) -> set[str]:
+        """Every name given out: aliases and structural names kept as is."""
+        return set(self._issued)
+
+
+def _unalias_code(code: str, back: Mapping[str, str]) -> str:
+    """Translate aliases in a returned program back to the real names."""
+    if not back:
+        return code
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return code
+    changed = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if node.value in back:
+                node.value = back[node.value]
+                changed = True
+        elif isinstance(node, ast.Attribute) and node.attr in back:
+            node.attr = back[node.attr]
+            changed = True
+    return ast.unparse(tree) + "\n" if changed else code
+
+
+def _alias_trace(
+    trace: dict[str, Any],
+    aliases: _WireAliases,
+    catalog: AnchorCatalog,
+    output_schema: Mapping[str, Any],
+) -> dict[str, Any]:
+    """A shifted trace with schema keys, declared headers and anchor ids aliased."""
+
+    def anchor(a: Any) -> Any:
+        return aliases.name(a, "anchor") if isinstance(a, str) and a in catalog else a
+
+    def output(value: Any, schema: Any) -> Any:
+        if isinstance(schema, list) and isinstance(value, list):
+            return [output(v, schema[0]) for v in value]
+        if isinstance(schema, Mapping) and isinstance(value, Mapping):
+            return {
+                aliases.name(k, "field") if k in schema else k: output(v, schema.get(k))
+                for k, v in value.items()
+            }
+        return value
+
+    events = []
+    for ev in trace["events"]:
+        out = dict(ev)
+        if "anchor" in out:
+            out["anchor"] = anchor(out["anchor"])
+        if isinstance(out.get("args"), Mapping):
+            args = dict(out["args"])
+            for k, v in args.items():
+                if k.endswith("_anchor"):
+                    args[k] = anchor(v)
+                elif k == "fields" and isinstance(v, Mapping):
+                    args[k] = {f: anchor(a) for f, a in v.items()}
+            out["args"] = args
+        if ev.get("op") == "read_table" and isinstance(out.get("result"), list):
+            columns = catalog.spec(ev["anchor"]).columns
+            out["result"] = [
+                {
+                    aliases.name(c, "col") if c in columns else c: v
+                    for c, v in row.items()
+                }
+                if isinstance(row, Mapping)
+                else row
+                for row in out["result"]
+            ]
+        events.append(out)
+    return {
+        "record": {aliases.name(k, "field"): v for k, v in trace["record"].items()},
+        "events": events,
+        "output": output(trace["output"], output_schema),
+    }
+
+
 class TraceSynthesizer:
     """Write ``process_record`` from shifted demonstrations and check it.
 
@@ -2580,11 +3219,12 @@ class TraceSynthesizer:
     anchor catalog description and the kernel API text. The payload is
     inspected by ``LocalEgressGuard`` and the exact bytes approved are the
     bytes sent. The allowlist is the guard's default vocabulary, a fixed list
-    of instruction words, the fixed kernel API text, developer configuration
-    (schema keys, anchor ids, declared column headers, ``allowed_literals``)
-    and the surrogates the shifter itself produced. Narration, descriptions
-    and screen text are shifted and vetted against that list; they never add
-    words to it. Numeric leaves are inspected too.
+    of instruction words, the fixed kernel API text, ``allowed_literals``,
+    the wire names of schema keys, anchor ids and declared column headers
+    (structural words, or local aliases for anything else; see
+    :class:`_WireAliases`) and the surrogates the shifter itself produced.
+    Narration, descriptions and screen text are shifted and vetted against
+    that list; they never add words to it. Numeric leaves are inspected too.
     """
 
     def __init__(
@@ -2605,9 +3245,10 @@ class TraceSynthesizer:
         self.catalog = catalog
         self.input_schema = dict(input_schema)
         self.output_schema = dict(output_schema)
-        self._schema_vocab = _schema_tokens(self.input_schema) | _schema_tokens(
-            self.output_schema
-        )
+        # Refuses anything but plain identifier keys and known types.
+        _schema_tokens(self.input_schema)
+        _schema_tokens(self.output_schema)
+        self._aliases: _WireAliases | None = None
         self.narration = narration
         self.max_attempts = max_attempts
         self.llm_calls = 0
@@ -2621,11 +3262,12 @@ class TraceSynthesizer:
         catalog_desc: list[dict[str, Any]],
         feedback: list[str],
     ) -> dict[str, Any]:
+        assert self._aliases is not None
         payload: dict[str, Any] = {
             "instructions": KERNEL_API_DOC,
             "narration": narration,
-            "input_schema": self.input_schema,
-            "output_schema": self.output_schema,
+            "input_schema": self._aliases.schema(self.input_schema),
+            "output_schema": self._aliases.schema(self.output_schema),
             "anchor_catalog": catalog_desc,
             "today_ref": today_ref,
             "demonstrations": shifted,
@@ -2634,10 +3276,54 @@ class TraceSynthesizer:
             payload["checker_feedback"] = feedback
         return payload
 
+    def _wire_aliases(self, catalog: AnchorCatalog) -> _WireAliases:
+        """Wire names for every schema key, anchor id and declared header."""
+        reserved = set(catalog.anchors)
+        for spec in catalog.anchors.values():
+            reserved |= set(spec.columns)
+
+        def keys(schema: Any) -> None:
+            if isinstance(schema, Mapping):
+                for k, v in schema.items():
+                    reserved.add(str(k))
+                    keys(v)
+            elif isinstance(schema, (list, tuple)):
+                for v in schema:
+                    keys(v)
+
+        keys(self.input_schema)
+        keys(self.output_schema)
+        aliases = _WireAliases(_structural_vocab(), reserved)
+        aliases.schema(self.input_schema)
+        aliases.schema(self.output_schema)
+        for spec in catalog.anchors.values():
+            aliases.name(spec.anchor_id, "anchor")
+            for col in spec.columns:
+                aliases.name(col, "col")
+        return aliases
+
+    def _wire_catalog(
+        self, catalog: AnchorCatalog, aliases: _WireAliases
+    ) -> list[dict[str, Any]]:
+        out = []
+        for item in catalog.describe():
+            item = dict(item)
+            item["anchor"] = aliases.name(item["anchor"], "anchor")
+            if "description" in item:
+                item["description"] = self.shifter.vet_text(
+                    aliases.text(item["description"])
+                )
+            if "columns" in item:
+                item["columns"] = {
+                    aliases.name(c, "col"): t for c, t in item["columns"].items()
+                }
+            out.append(item)
+        return out
+
     def _vocabulary(
-        self, static_parts: Any, catalog: AnchorCatalog, allowed: Iterable[str]
+        self, static_parts: Any, allowed: Iterable[str], aliases: _WireAliases
     ) -> frozenset[str]:
-        """Fixed words and developer configuration; never data or narration."""
+        """Fixed words, allowed literals and wire names; never data or narration."""
         from openadapt_kernel.egress_guard import EgressPolicy
 
         declared: set[str] = set()
@@ -2655,14 +3341,13 @@ class TraceSynthesizer:
 
         collect(static_parts)
         collect(list(allowed))
-        for spec in catalog.anchors.values():
-            collect(spec.anchor_id)
-            collect(list(spec.columns))
+        collect(list(_SCHEMA_TYPES))
+        for name in aliases.wire_names():
+            # The alias or structural name itself and each of its words.
+            declared.add(name.lower())
+            declared.update(p.lower() for p in re.split(r"[_\W]+", name) if p)
         return frozenset(
-            EgressPolicy().effective_tokens()
-            | _INSTRUCTION_VOCAB
-            | self._schema_vocab
-            | declared
+            EgressPolicy().effective_tokens() | _INSTRUCTION_VOCAB | declared
         )
 
     def _policy(self, vocabulary: frozenset[str]) -> Any:
@@ -2730,9 +3415,14 @@ class TraceSynthesizer:
                 "fb": list(_FEEDBACK_VOCAB),
             },
         )
-        vocabulary = self._vocabulary(static_parts, catalog, allowed_literals)
+        aliases = self._wire_aliases(catalog)
+        self._aliases = aliases
+        vocabulary = self._vocabulary(static_parts, allowed_literals, aliases)
         self.shifter.vocabulary = vocabulary
-        shifted = [
+        self.shifter.allowed_labels = frozenset(
+            " ".join(a.split()).casefold() for a in allowed_literals
+        )
+        shifted_real = [
             shift_trace(
                 t,
                 self.shifter,
@@ -2742,24 +3432,25 @@ class TraceSynthesizer:
             )
             for t in train
         ]
+        shifted = [
+            _alias_trace(t, aliases, catalog, self.output_schema) for t in shifted_real
+        ]
         allowed = {a.strip().casefold() for a in allowed_literals}
         taint = TaintSet.from_literals(
             t
             for t in set(tainted_extra)
             | _trace_literals(traces)
-            | _trace_literals_json(shifted)
+            | _trace_literals_json(shifted_real)
             if t.strip().casefold() not in allowed
         )
         today_ref = str(self.shifter.shifted_today)
-        narration = self.shifter.vet_text(self.narration)
-        catalog_desc = [
-            {**item, "description": self.shifter.vet_text(item["description"])}
-            if "description" in item
-            else item
-            for item in catalog.describe()
-        ]
+        narration = self.shifter.vet_text(aliases.text(self.narration))
+        catalog_desc = self._wire_catalog(catalog, aliases)
         guard = LocalEgressGuard(self.egress_ledger, policy=self._policy(vocabulary))
         allowed_anchors = tuple(sorted(catalog.anchors))
+        anchor_specs = tuple(
+            _anchor_spec_json(catalog.anchors[a]) for a in allowed_anchors
+        )
         feedback: list[str] = []
         firewall = FirewallResult(False, ("not_run",))
         code = ""
@@ -2773,7 +3464,7 @@ class TraceSynthesizer:
                 raise EgressBlockedError(verdict)
             self.sent_payloads.append(wire)
             self.llm_calls += 1
-            code = extract_code(self.transport(wire))
+            code = _unalias_code(extract_code(self.transport(wire)), aliases.back())
             firewall = verify_record_program_ast(
                 code,
                 catalog=catalog,
@@ -2796,6 +3487,7 @@ class TraceSynthesizer:
                     feedback=feedback,
                     allowed_anchors=allowed_anchors,
                     taint=taint,
+                    anchor_specs=anchor_specs,
                 )
             feedback = mismatches
         return SynthesisResult(
@@ -2809,6 +3501,7 @@ class TraceSynthesizer:
             feedback=feedback,
             allowed_anchors=allowed_anchors,
             taint=taint,
+            anchor_specs=anchor_specs,
         )
 
     def _replay_all(
@@ -2831,7 +3524,10 @@ class TraceSynthesizer:
                 continue
             for key in self.output_schema:
                 if got.get(key) != traces[i].output.get(key):
-                    out.append(f"replay_{role}:mismatch:{key}")
+                    wire_key = (
+                        self._aliases.name(key, "field") if self._aliases else key
+                    )
+                    out.append(f"replay_{role}:mismatch:{wire_key}")
         return out
 
 
@@ -2855,7 +3551,8 @@ def _trace_literals(traces: Sequence[DemoTrace]) -> set[str]:
 
 
 def _trace_literals_json(value: Any) -> set[str]:
-    """Values a program must not hardcode: every string leaf of a trace."""
+    """Values a program must not hardcode: every string leaf of a trace and
+    every number of three or more digits."""
     out: set[str] = set()
 
     def walk(v: Any, key: str = "") -> None:
@@ -2875,6 +3572,14 @@ def _trace_literals_json(value: Any) -> set[str]:
             if text:
                 out.add(text)
                 out.update(p.strip() for p in text.split(",") if len(p.strip()) >= 3)
+        elif (
+            isinstance(v, int)
+            and not isinstance(v, bool)
+            and key != "index"
+            and len(str(abs(v))) >= 3
+        ):
+            # A numeric identifier, such as an MRN read as a number.
+            out.add(str(v))
 
     walk(value)
     return out
@@ -2885,29 +3590,63 @@ def _trace_literals_json(value: Any) -> set[str]:
 # ---------------------------------------------------------------------------
 
 
-PROGRAM_META_SCHEMA = "demo_synthesis_program_meta_v1"
+PROGRAM_META_SCHEMA = "demo_synthesis_program_meta_v2"
+
+
+def _anchor_spec_json(spec: AnchorSpec) -> dict[str, Any]:
+    """What a program was checked against for one anchor, exactly."""
+    return {
+        "anchor_id": spec.anchor_id,
+        "selector": spec.selector,
+        "kind": spec.kind,
+        "value_type": spec.value_type,
+        "columns": dict(spec.columns),
+        "commits": bool(spec.commits),
+    }
 
 
 def _meta_path(program_path: Path) -> Path:
     return program_path.with_name(program_path.name + ".meta.json")
 
 
-def save_program(result: SynthesisResult, program_path: str | Path) -> Path:
-    """Write a synthesized program and the restrictions it was checked under.
+def program_bundle_sha256(code: str, meta: Mapping[str, Any]) -> str:
+    """One digest over the code, anchors, taint digests and replay verdict."""
+    bundle = {
+        "program_sha256": hashlib.sha256(code.encode("utf-8")).hexdigest(),
+        "anchors": meta.get("anchors"),
+        "taint": meta.get("taint"),
+        "verification": meta.get("verification"),
+    }
+    return hashlib.sha256(canonical_json(bundle).encode("utf-8")).hexdigest()
 
-    The metadata names the demonstrated anchors and holds the taint set as
-    salted digests, bound to the program by its SHA-256. Returns its path.
+
+def save_program(result: SynthesisResult, program_path: str | Path) -> Path:
+    """Write a verified synthesized program and what it was checked under.
+
+    Only a program that passed the firewall and the leave-one-out replay may
+    be saved. The metadata names the demonstrated anchors with their exact
+    selectors and write classification, holds the taint set as salted
+    digests and the replay verdict, and binds all of it and the code with
+    one SHA-256 (:func:`program_bundle_sha256`). Returns its path.
     """
-    if result.taint is None or not result.allowed_anchors:
+    if not (result.firewall.ok and result.lodo_passed):
+        raise ValueError("program did not pass the firewall and leave-one-out replay")
+    if result.taint is None or not result.allowed_anchors or not result.anchor_specs:
         raise ValueError("result carries no synthesis restrictions")
     path = Path(program_path)
-    _atomic_write(path, result.code)
-    meta = {
+    meta: dict[str, Any] = {
         "schema": PROGRAM_META_SCHEMA,
         "program_sha256": hashlib.sha256(result.code.encode("utf-8")).hexdigest(),
-        "allowed_anchors": list(result.allowed_anchors),
+        "anchors": [dict(a) for a in result.anchor_specs],
         "taint": result.taint.to_json(),
+        "verification": {
+            "firewall_ok": True,
+            "lodo_passed": True,
+            "held_out_index": result.held_out_index,
+        },
     }
+    meta["bundle_sha256"] = program_bundle_sha256(result.code, meta)
+    _atomic_write(path, result.code)
     meta_path = _meta_path(path)
     _atomic_write(meta_path, canonical_json(meta))
     return meta_path
@@ -2922,8 +3661,11 @@ def load_synthesized_program(
 ) -> Callable[[RecordView, Any], dict[str, Any]]:
     """Compile a saved program under the same checks synthesis used.
 
-    Only the demonstrated anchors are allowed and the demonstration taint set
-    applies. Missing or mismatched metadata refuses the program.
+    The bundle digest must match, the recorded replay verdict must be a
+    pass, and every recorded anchor must be in ``catalog`` with the same
+    selector, kind, value type, columns and write classification. Only those
+    anchors are allowed and the demonstration taint set applies. Anything
+    missing or different refuses the program.
     """
     path = Path(program_path)
     code = path.read_text(encoding="utf-8")
@@ -2937,12 +3679,22 @@ def load_synthesized_program(
         or meta.get("schema") != PROGRAM_META_SCHEMA
         or meta.get("program_sha256")
         != hashlib.sha256(code.encode("utf-8")).hexdigest()
+        or meta.get("bundle_sha256") != program_bundle_sha256(code, meta)
     ):
         raise Escalation("PROGRAM_META_MISMATCH", "metadata is for another program")
-    allowed = [str(a) for a in meta["allowed_anchors"]]
-    unknown = [a for a in allowed if a not in catalog]
-    if unknown or not allowed:
-        raise Escalation("PROGRAM_META_MISMATCH", "anchors not in the catalog")
+    verification = meta.get("verification") or {}
+    if not (verification.get("firewall_ok") and verification.get("lodo_passed")):
+        raise Escalation("PROGRAM_UNVERIFIED", "no passing replay verdict")
+    recorded = meta.get("anchors") or []
+    if not recorded:
+        raise Escalation("PROGRAM_META_MISMATCH", "no anchors recorded")
+    for anchor in recorded:
+        anchor_id = str(anchor.get("anchor_id", ""))
+        if anchor_id not in catalog:
+            raise Escalation("PROGRAM_META_MISMATCH", "anchors not in the catalog")
+        if _anchor_spec_json(catalog.spec(anchor_id)) != anchor:
+            raise Escalation("ANCHOR_CHANGED", "selector or write class differs")
+    allowed = [str(a["anchor_id"]) for a in recorded]
     return compile_record_program(
         code,
         catalog=catalog.restricted_to(allowed),
@@ -3006,6 +3758,7 @@ def run_batch_from_config(config: Mapping[str, Any]) -> BatchReport:
     summary = {
         "outcomes": [[o.item_key, o.status, o.escalation] for o in report.outcomes],
         "skipped_committed": report.skipped_committed,
+        "missing_results": report.missing_results,
     }
     print("BATCH_DONE " + canonical_json(summary), flush=True)
     return report
