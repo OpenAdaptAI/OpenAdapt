@@ -2579,3 +2579,97 @@ def test_a_restored_popup_that_leaves_its_page_before_load_is_dropped() -> None:
     assert sync["activeRunTabId"] == 10 and sync["popups"] == []
     assert popup["captured"] is False and child["captured"] is False
     assert out["sessionStore"][_POPUPS_KEY] == []
+
+
+def test_a_failed_hydration_cleanup_write_is_retried_before_a_restart() -> None:
+    first = _session_after([_sync(windowId=1), {"op": "open", "tab": _POPUP_TAB}])
+    assert [p["childTabId"] for p in first[_POPUPS_KEY]] == [11]
+    # Popup 11 goes to its new-tab page before storage loads, and the write
+    # that forgets it fails.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "sessionStore": first,
+            "storageGetDelayMs": 40,
+            "storageSetRejects": [{"key": _POPUPS_KEY}],
+            "tabs": [_EMR_TAB, _POPUP_TAB],
+            "steps": [
+                _update(11, hidden=True, status="loading"),
+                {"op": "sleep", "ms": 60},
+                _sync(windowId=1),
+                # Storage recovers; the next poll of the same run stores it.
+                {"op": "storageSetRejects", "rejects": []},
+                _sync(windowId=1),
+            ],
+        }
+    )
+    failed, retried = out["results"][2], out["results"][4]
+    assert failed["popups"] == [] and retried["popups"] == []
+    assert retried["activeRunTabId"] == 10
+    store = out["sessionStore"]
+    assert store[_POPUPS_KEY] == []
+    # A second restart neither restores nor reactivates popup 11.
+    second = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "sessionStore": store,
+            "storageGetDelayMs": 40,
+            "tabs": [_EMR_TAB, _POPUP_TAB],
+            "steps": [
+                _sync(windowId=1),
+                {"op": "evidence", "tabId": 11},
+            ],
+        }
+    )
+    sync, popup = second["results"]
+    assert sync["activeRunTabId"] == 10 and sync["popups"] == []
+    assert popup["captured"] is False
+    assert not any(m["tabId"] == 11 and m.get("active") for m in second["tabMessages"])
+
+
+def test_a_run_tab_that_navigates_before_load_keeps_its_own_popup() -> None:
+    # Recording tab 10 opened popup 11; the run is then bound to 11, and 11
+    # opened popup 12 for the run.
+    first = _session_after([_sync(windowId=1), {"op": "open", "tab": _POPUP_TAB}])
+    first[_BOUND_KEY] = {"runId": "run-1", "tabId": 11}
+    nested = {
+        "id": 12,
+        "windowId": 2,
+        "openerTabId": 11,
+        "url": "https://idp.example.com/mfa",
+    }
+    first[_POPUPS_KEY].append(
+        {
+            **first[_POPUPS_KEY][0],
+            "childTabId": 12,
+            "parentTabId": 11,
+            "childWindowId": 2,
+        }
+    )
+    # On the new worker the run tab 11 loads a hidden page before storage
+    # loads: its stale popup entry goes, but its own popup 12 stays.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "sessionStore": first,
+            "storageGetDelayMs": 40,
+            "tabs": [_EMR_TAB, _POPUP_TAB, nested],
+            "steps": [
+                _update(11, hidden=True, status="loading"),
+                {"op": "sleep", "ms": 60},
+                _sync(windowId=1),
+                _ready(12, "https://idp.example.com/mfa", has_opener=True),
+            ],
+        }
+    )
+    _, _, sync, child = out["results"]
+    assert sync["activeRunTabId"] == 11 and sync["popups"] == [12]
+    assert child["reply"]["runActive"] is True
+    assert any(m["tabId"] == 12 and m.get("active") is True for m in out["tabMessages"])
+    assert not any(
+        m["tabId"] == 12 and m.get("active") is False for m in out["tabMessages"]
+    )
+    assert [p["childTabId"] for p in out["sessionStore"][_POPUPS_KEY]] == [12]

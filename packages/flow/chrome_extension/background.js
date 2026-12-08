@@ -70,6 +70,11 @@ let recordingToken = null;
 // memory only).
 let trackedPopups = new Map(); // childTabId -> { childTabId, childWindowId, parentTabId, parentWindowId, focused, openedAt, openedByRun, runId, recordingToken }
 let authPauseByTab = new Map(); // tabId -> { paused: true, kind, tabId, origin, signals, detectedAt, hostAcked, mode }
+// True while the stored popups may differ from trackedPopups because a write
+// of them failed: every poll writes them again until one is stored, so a
+// popup forgotten here is never restored by a restarted worker.
+let trackedPopupsPersistDirty = false;
+let popupsWriteSeq = 0;
 
 const SESSION_POPUPS_KEY = 'openadapt_copilot_popups';
 const SESSION_AUTH_KEY = 'openadapt_copilot_auth_pause';
@@ -497,6 +502,18 @@ function persistSession(key, value) {
 // the rest. Resolves true once stored (or with no session storage at all),
 // false if the write failed.
 function persistSessionValues(values) {
+  const result = writeSessionValues(values);
+  if (!(SESSION_POPUPS_KEY in values)) return result;
+  // Only the latest popup write can leave the stored popups current.
+  const seq = ++popupsWriteSeq;
+  return result.then((ok) => {
+    if (!ok) trackedPopupsPersistDirty = true;
+    else if (seq === popupsWriteSeq) trackedPopupsPersistDirty = false;
+    return ok;
+  });
+}
+
+function writeSessionValues(values) {
   try {
     if (chrome && chrome.storage && chrome.storage.session && typeof chrome.storage.session.set === 'function') {
       const p = chrome.storage.session.set(values);
@@ -506,6 +523,12 @@ function persistSessionValues(values) {
     return Promise.resolve(false);
   }
   return Promise.resolve(true);
+}
+
+// Write the popups again after a failed write. Resolves true once stored.
+async function retryPopupsPersist() {
+  if (!trackedPopupsPersistDirty) return true;
+  return persistSessionValues({ [SESSION_POPUPS_KEY]: serializePopups() });
 }
 
 function hasSessionStorage() {
@@ -562,20 +585,38 @@ function hydrateSessionState() {
             );
             // A restored popup that loaded a browser page while the stored
             // state was unknown is the user's own, and so is every popup it
-            // opened.
+            // opened. The run's own tab is never one: a stale popup entry for
+            // it is forgotten, but the popups it opened for the run stay.
+            const runRootTabId =
+              boundRunId !== null
+                ? boundRunTabId
+                : storedRunId && Number.isInteger(storedBound.tabId)
+                  ? storedBound.tabId
+                  : null;
+            const staleRoot =
+              Number.isInteger(runRootTabId) &&
+              trackedPopups.has(runRootTabId) &&
+              tabsEvictedBeforeHydration.has(runRootTabId);
             const dropped = new Set(
-              Array.from(tabsEvictedBeforeHydration).filter((id) => trackedPopups.has(id))
+              Array.from(tabsEvictedBeforeHydration).filter(
+                (id) => trackedPopups.has(id) && id !== runRootTabId
+              )
             );
             for (let grew = dropped.size > 0; grew; ) {
               grew = false;
               for (const entry of trackedPopups.values()) {
-                if (!dropped.has(entry.childTabId) && dropped.has(entry.parentTabId)) {
+                if (
+                  !dropped.has(entry.childTabId) &&
+                  entry.childTabId !== runRootTabId &&
+                  dropped.has(entry.parentTabId)
+                ) {
                   dropped.add(entry.childTabId);
                   grew = true;
                 }
               }
             }
-            if (dropped.size) {
+            if (staleRoot) trackedPopups.delete(runRootTabId);
+            if (dropped.size || staleRoot) {
               for (const id of dropped) trackedPopups.delete(id);
               persistSession(SESSION_POPUPS_KEY, serializePopups());
               for (const id of dropped) revokeCaptureInTab(id);
@@ -1941,6 +1982,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === 'COPILOT_SYNC_STATE') {
     (async () => {
       const hydrated = await ensureSessionHydrated();
+      // Popups forgotten after a failed write are stored again first.
+      if (hydrated) await retryPopupsPersist();
       const reply = await sendCopilotNative({ type: 'COPILOT_GET_STATE' });
       if (!reply || !reply.ok) {
         copilotRunActive = false;
@@ -2163,6 +2206,8 @@ if (typeof globalThis !== 'undefined') {
       trackedPopups = new Map();
       pendingPopups.clear();
       tabsEvictedBeforeHydration.clear();
+      trackedPopupsPersistDirty = false;
+      popupsWriteSeq = 0;
       authPauseByTab = new Map();
       persistSession(SESSION_POPUPS_KEY, []);
       persistSession(SESSION_AUTH_KEY, []);
