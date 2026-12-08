@@ -75,6 +75,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import math
 import re
 import urllib.parse
@@ -124,13 +125,15 @@ class PixelScreen(Protocol):
 
     def generation(self) -> int:
         """Count of documents shown so far; it grows on every navigation,
-        including a redirect away and back to the same origin."""
+        of the page or of a frame in it, including a redirect away and back
+        to the same origin."""
         ...
 
 
 #: True when the document that would receive input has the page's own
 #: origin: the one under the point ``[x, y]``, or with no point the one
-#: holding keyboard focus. Walks into nested same-origin frames; a frame
+#: holding keyboard focus. Walks into open shadow roots and nested
+#: same-origin frames; a frame
 #: whose document cannot be reached (a cross-origin one) gives false. Reads
 #: origins only, never any text.
 INPUT_ORIGIN_JS = """
@@ -138,7 +141,15 @@ INPUT_ORIGIN_JS = """
   let doc = document;
   let x = point ? point[0] : 0, y = point ? point[1] : 0;
   for (let depth = 0; depth < 32; depth++) {
-    const el = point ? doc.elementFromPoint(x, y) : doc.activeElement;
+    let el = point ? doc.elementFromPoint(x, y) : doc.activeElement;
+    // An open shadow root shows its host here: look inside it, so a frame
+    // in a web component is checked like one in the page.
+    for (let s = 0; s < 32 && el && el.shadowRoot; s++) {
+      const root = el.shadowRoot;
+      const inner = point ? root.elementFromPoint(x, y) : root.activeElement;
+      if (!inner || inner === el) break;
+      el = inner;
+    }
     if (!el || !['IFRAME', 'FRAME'].includes(el.tagName)) {
       return doc.location.origin === document.location.origin;
     }
@@ -161,7 +172,9 @@ class PlaywrightPixelScreen:
     """A :class:`PixelScreen` on a Playwright page, with no DOM text reads.
 
     Screenshots, mouse, keyboard and the clipboard, plus the address bar for
-    the origin. Every main-frame navigation counts as a new document. Before
+    the origin. Every navigation, of the page or of any frame in it, counts
+    as a new document: a frame that changes during OCR changes the screen
+    the capture showed. Before
     a click, a key press and each typed key, it reads the origin of the frame that would
     receive the input (:data:`INPUT_ORIGIN_JS`, origins only): a frame from
     another origin under the point or holding focus halts ``CROSS_ORIGIN``
@@ -175,8 +188,7 @@ class PlaywrightPixelScreen:
         page.on("framenavigated", self._on_navigated)
 
     def _on_navigated(self, frame: Any) -> None:
-        if frame == self.page.main_frame:
-            self._generation += 1
+        self._generation += 1
 
     def screenshot(self) -> bytes:
         # CSS pixels, the units mouse.click takes: at a device scale factor
@@ -239,14 +251,19 @@ def ocr_word_breaks(text: str, labels: Sequence[str] = ()) -> str:
     split out of a word only when it is followed by a letter or digit, is
     not preceded by a digit, and does not already show as a word of its own
     in ``text``: "A12MRN345" is one identifier, so neither it nor
-    "SYNTH MRN A12MRN345" ever shows "345". Nothing else is split: "A123"
-    and "123A" each stay one identifier, so neither matches "123".
+    "SYNTH MRN A12MRN345" ever shows "345". A label that occurs more than
+    once anywhere in ``text`` is never split, since which one is the label
+    cannot be told: "SYNTH MRNA12XMRN345" stays as it is. Nothing else is
+    split: "A123" and "123A" each stay one identifier, so neither matches
+    "123".
     """
     for label in labels:
         label = label.strip()
         if not label:
             continue
         escaped = re.escape(label)
+        if len(re.findall(escaped, text, flags=re.I)) > 1:
+            continue
         standalone = r"(?<![^\W_])" + escaped + r"(?![^\W_])"
         if re.search(standalone, text, flags=re.I):
             continue
@@ -332,6 +349,21 @@ def _spaced(text: str) -> str:
     return " ".join(str(text).casefold().split())
 
 
+def _spacing(text: str) -> str:
+    """``text`` with each run of spacing made one space; nothing else changes."""
+    return " ".join(str(text).split())
+
+
+def _ordered_digest(texts: Sequence[str]) -> str:
+    """A digest of ``texts`` in order, each with only its spacing normalized.
+
+    Punctuation, case and the boundaries between the texts are kept: rows
+    "1.25 mg" and "125 mg" swapped give another digest.
+    """
+    data = json.dumps([_spacing(t) for t in texts], ensure_ascii=False)
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()
+
+
 def _label_matches(text: str, label: str) -> bool:
     """True when OCR ``text`` reads as the control label ``label``.
 
@@ -348,12 +380,13 @@ def _dialog_key(snap: ModalSnapshot) -> tuple[str, tuple[str, ...]]:
     The prompt is the text of the words that are not controls; the labels
     are every control in reading order. Only spacing is normalized, so two
     different email addresses never compare equal here, unlike the
-    redacted options of the PrepareCard.
+    redacted options of the PrepareCard, and case is kept: "aB12" and
+    "Ab12" are two different records.
     """
     rows = [w for row in _rows(snap.words) for w in row]
     prompt = [w.text for w in rows if not getattr(w, "interactive", False)]
     labels = [w.text for w in rows if getattr(w, "interactive", False)]
-    return _spaced(" ".join(prompt)), tuple(_spaced(t) for t in labels)
+    return _spacing(" ".join(prompt)), tuple(_spacing(t) for t in labels)
 
 
 def _center(word: Any) -> tuple[int, int]:
@@ -1053,8 +1086,8 @@ class _PixelPager:
         return self.empty_shown() or not self.k._find(self.a["item_anchor"])
 
     def page_digest(self) -> str:
-        text = _compact(self.k._anchor_text(self.a["item_anchor"]))
-        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+        rows = _rows(self.k._find(self.a["item_anchor"]))
+        return _ordered_digest([" ".join(w.text for w in row) for row in rows])
 
     def read_fields(self) -> dict[str, str]:
         return {name: self.k._anchor_text(a) for name, a in self.a["fields"].items()}
@@ -1096,8 +1129,9 @@ class _PixelListDetailPager(_PixelPager):
         return bool(self.k._find(self.a["detail_ready_anchor"]))
 
     def detail_digest(self) -> str:
-        text = "\n".join(self.k._anchor_text(a) for a in self.a["fields"].values())
-        return hashlib.sha256(_compact(text).encode("utf-8")).hexdigest()
+        return _ordered_digest(
+            [self.k._anchor_text(a) for a in self.a["fields"].values()]
+        )
 
     def read_detail(self) -> dict[str, str]:
         return self.read_fields()

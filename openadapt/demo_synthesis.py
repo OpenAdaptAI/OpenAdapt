@@ -2178,7 +2178,8 @@ def collect_list_and_detail(
     item: record the detail on screen, if any, open the item, wait for a
     detail page whose digest differs from both that one and the previous
     item's (``STALE_DETAIL``), check the detail page's identity header the
-    same way, read its fields, go back, and wait until the list page digest
+    same way, read its fields, check the header and digest again so the
+    fields belong to the checked detail, go back, and wait until the list page digest
     equals the one recorded before the item was opened (``LOST_PLACE``).
     An item is skipped when any of
     ``status_fields`` contains one of ``skip_statuses`` as a whole phrase;
@@ -2188,7 +2189,8 @@ def collect_list_and_detail(
     page only on the first page; a Next control that vanishes later
     escalates ``NEXT_UNKNOWN``. On the first page and after Next, the run
     waits for rows or the catalog's empty-list marker; a page with neither
-    escalates ``STALE_PAGE`` instead of ending the list early. The identity
+    escalates ``STALE_PAGE`` instead of ending the list early, as does a
+    page whose rows are gone by the time they are counted. The identity
     header is checked again once the first page has loaded.
     """
     expected = {str(i): v for i, v in enumerate(_distinct_identity(identity))}
@@ -2214,6 +2216,9 @@ def collect_list_and_detail(
 
     items: list[dict[str, str]] = []
     seen_digests: set[str] = set()
+    # The detail read last, kept across pages: page 2 restoring page 1's
+    # last detail after a dead click is as stale as any other.
+    prev_detail: str | None = None
     for page_no in loop_guard(max_iters=max_pages + 1):
         if not _identity_matches(pager.identity_text(), expected):
             raise Escalation("WRONG_RECORD", "list identity header does not match")
@@ -2234,7 +2239,14 @@ def collect_list_and_detail(
         count = pager.item_count()
         if count > max_items_per_page:
             raise Escalation("LOOP_GUARD_EXCEEDED", "too many items on one page")
-        prev_detail: str | None = None
+        if count == 0:
+            # Rows were seen a moment ago: no rows now is an end of the list
+            # only with the empty marker shown, for the same record.
+            if not pager.empty_shown():
+                raise Escalation("STALE_PAGE", "the page shows no rows")
+            if not _identity_matches(pager.identity_text(), expected):
+                raise Escalation("WRONG_RECORD", "list identity header does not match")
+            break
         for index in range(count):
             # At least one unit per item, even with no status fields.
             _charge_work()
@@ -2256,6 +2268,14 @@ def collect_list_and_detail(
                 )
             prev_detail = pager.detail_digest()
             fields = pager.read_detail()
+            # The fields must come from the detail whose header was checked:
+            # a record or item that changed during the read is refused.
+            if not _identity_matches(pager.detail_identity_text(), expected):
+                raise Escalation(
+                    "WRONG_RECORD", "detail identity header changed during the read"
+                )
+            if pager.detail_digest() != prev_detail:
+                raise Escalation("STALE_DETAIL", "detail changed during the read")
             if not skipped(fields):
                 items.append(fields)
             pager.back()

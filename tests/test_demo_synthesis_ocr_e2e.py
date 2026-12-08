@@ -1573,6 +1573,9 @@ def test_identity_splits_only_after_a_declared_label(
         ("SYNTH MRN A12MRN345", {"last": "SYNTH", "mrn": "345"}, False),
         ("SYNTH A12MRN345", {"last": "SYNTH", "mrn": "345"}, False),
         ("SYNTH MRN A12MRN345", {"last": "SYNTH", "mrn": "A12MRN345"}, True),
+        # The label twice, both run in: which one is the label cannot be told.
+        ("SYNTH MRNA12XMRN345", {"last": "SYNTH", "mrn": "345"}, False),
+        ("SYNTH MRNA12XMRN345", {"last": "SYNTH", "mrn": "A12X"}, False),
         # The label run into the name before it and the value after it.
         (
             "HARTWELL,MARENMRN4471029",
@@ -1591,6 +1594,8 @@ def test_a_declared_label_inside_an_identifier_is_never_split(
     assert ocr_word_breaks("A12MRN345", labels) == "A12MRN345"
     assert ocr_word_breaks("SYNTH MRN A12MRN345", labels) == "SYNTH MRN A12MRN345"
     assert ocr_word_breaks("MARENMRN4471029", labels) == "MAREN MRN 4471029"
+    assert ocr_word_breaks("SYNTH MRNA12XMRN345", labels) == "SYNTH MRNA12XMRN345"
+    assert ocr_word_breaks("SYNTH mrnA12XMRN345", labels) == "SYNTH mrnA12XMRN345"
     text = ocr_word_breaks(header, labels)
     assert _identity_matches(text, identity) is matches
 
@@ -1715,6 +1720,21 @@ def test_a_dialog_prompt_keeps_its_decimal_point_and_digits() -> None:
     assert screen.clicks == [(352, 338)]
 
 
+def test_a_dialog_prompt_keeps_its_case() -> None:
+    screen = _FakeScreen()
+    screen.png = _dialog_png(TWO_BUTTONS, "Confirm record aB12?")
+    words = _dialog_words("Confirm record aB12?", TWO_BUTTONS)
+    kernel = _fake_kernel(screen, pixel_catalog(), words=words)
+    assert kernel.probe_modal() is not None
+    # Another record whose identifier differs only in case.
+    screen.png = _dialog_png(TWO_BUTTONS, "Confirm record Ab12?")
+    words[:] = _dialog_words("Confirm record Ab12?", TWO_BUTTONS)
+    with pytest.raises(Escalation) as exc:
+        kernel.choose_modal_option("Continue")
+    assert exc.value.code == "DIALOG_CHANGED"
+    assert screen.clicks == []
+
+
 def test_an_unselected_option_changed_after_approval_is_not_answered() -> None:
     # Both addresses redact to the same PrepareCard option, so only the raw
     # labels, kept in memory, tell the two dialogs apart.
@@ -1817,6 +1837,35 @@ def test_a_text_anchor_on_two_controls_is_never_clicked() -> None:
         kernel.click("dose")
     assert exc.value.code == "ANCHOR_AMBIGUOUS"
     assert screen.clicks == []
+
+
+# --- a list page digest keeps row order and punctuation ---------------------------
+
+
+def test_a_page_digest_changes_when_rows_swap_or_lose_a_decimal_point() -> None:
+    import dataclasses
+
+    from openadapt_flow.pixel_prepare_card import OcrWord
+
+    from openadapt.demo_synthesis_pixel import _PixelListDetailPager
+
+    cat = pixel_catalog()
+    rows = AnchorSpec("doses", "rows:0,0,400,200", "control", "Dose rows")
+    cat = dataclasses.replace(cat, anchors={**cat.anchors, "doses": rows})
+
+    def digest(texts: list[str]) -> str:
+        words = [
+            OcrWord(text=t, x=40, y=40 + 40 * i, width=80, height=20)
+            for i, t in enumerate(texts)
+        ]
+        kernel = _fake_kernel(_FakeScreen(), cat, words=words)
+        return _PixelListDetailPager(kernel, item_anchor="doses").page_digest()
+
+    first = digest(["1.25 mg", "125 mg"])
+    assert first == digest(["1.25  mg", "125 mg"])  # only spacing is normalized
+    assert first != digest(["125 mg", "1.25 mg"])  # rows swapped
+    assert first != digest(["125 mg", "125 mg"])  # a decimal point lost
+    assert first != digest(["1.25 mg 125 mg"])  # two rows read as one
 
 
 # --- a click goes only to the document its capture showed --------------------------
@@ -1937,6 +1986,128 @@ def test_input_over_a_cross_origin_frame_is_never_sent(env: Env) -> None:
                 send()
             assert exc.value.code == "CROSS_ORIGIN"
         assert foreign.evaluate("() => document.getElementById('field').value") == ""
+    finally:
+        context.close()
+
+
+_SHADOW_PAGE = (
+    '<body style="margin:0;background:#fff">'
+    '<div id="host" style="position:absolute;left:300px;top:40px;'
+    'width:300px;height:200px"></div><script>'
+    "document.getElementById('host').attachShadow({mode: 'open'}).innerHTML = "
+    + json.dumps(
+        _FRAME_BUTTON.format("Inner")
+        + '<iframe src="http://frames-b.example/frame" style="position:absolute;'
+        'left:0;top:50px;width:300px;height:140px;border:0"></iframe>'
+    )
+    + ";</script></body>"
+)
+
+
+def test_input_over_a_cross_origin_frame_in_a_shadow_root_is_never_sent(
+    env: Env,
+) -> None:
+    pages = {
+        "http://frames-a.example/": _SHADOW_PAGE,
+        "http://frames-b.example/frame": _FOREIGN_FRAME,
+    }
+    context = env.browser.new_context(viewport=VIEWPORT)
+    try:
+        context.route(
+            re.compile(r"http://frames-[ab]\.example/.*"),
+            lambda route: route.fulfill(
+                content_type="text/html", body=pages[route.request.url]
+            ),
+        )
+        page = context.new_page()
+        screen = pixel.PlaywrightPixelScreen(page)
+        kernel = PixelAnchorKernel(
+            screen,
+            pixel_catalog(),
+            InterruptState(table=LivingBranchTable(), portal_origin=PORTAL),
+        )
+        kernel.goto("http://frames-a.example/")
+        foreign = next(f for f in page.frames if "frames-b" in f.url)
+
+        def hits(frame: Any) -> int:
+            return int(frame.evaluate("() => window.hits || 0"))
+
+        # The frame's Apply button, inside the open shadow root.
+        with pytest.raises(Escalation) as exc:
+            screen.click(365, 125)
+        assert exc.value.code == "CROSS_ORIGIN"
+        assert hits(foreign) == 0
+        # The shadow root's own button is the page's and takes the click.
+        screen.click(365, 75)
+        assert hits(page.main_frame) == 1
+        # Focus in the shadowed cross-origin frame: no key is sent.
+        foreign.focus("#field")
+        for send in (lambda: screen.type_text("abc"), lambda: screen.press("x")):
+            with pytest.raises(Escalation) as exc:
+                send()
+            assert exc.value.code == "CROSS_ORIGIN"
+        assert foreign.evaluate("() => document.getElementById('field').value") == ""
+    finally:
+        context.close()
+
+
+_NAV_PAGE = (
+    '<body style="margin:0;background:#fff">'
+    '<button style="position:absolute;left:40px;top:40px;width:100px;height:20px"'
+    ' onclick="window.hits=(window.hits||0)+1">Open</button>'
+    '<iframe src="http://frames-a.example/one" style="position:absolute;'
+    'left:40px;top:250px;width:300px;height:140px;border:0"></iframe></body>'
+)
+
+
+@pytest.mark.parametrize("navigate", [False, True])
+def test_a_same_origin_frame_navigating_during_ocr_sends_no_click(
+    env: Env, navigate: bool
+) -> None:
+    from openadapt_flow.pixel_prepare_card import OcrWord
+
+    pages = {
+        "http://frames-a.example/": _NAV_PAGE,
+        "http://frames-a.example/one": "<body>one</body>",
+        "http://frames-a.example/two": "<body>two</body>",
+    }
+    context = env.browser.new_context(viewport=VIEWPORT)
+    try:
+        context.route(
+            re.compile(r"http://frames-a\.example/.*"),
+            lambda route: route.fulfill(
+                content_type="text/html", body=pages[route.request.url]
+            ),
+        )
+        page = context.new_page()
+        screen = pixel.PlaywrightPixelScreen(page)
+        words = [OcrWord(text="Open Chart", x=40, y=40, width=100, height=20)]
+        armed: list[bool] = []
+
+        def ocr_then_navigate(_png: bytes) -> list[Any]:
+            # The same-origin frame changes page while OCR reads the capture.
+            if armed and navigate:
+                armed.clear()
+                child = next(f for f in page.frames if f.url.endswith("/one"))
+                child.goto("http://frames-a.example/two")
+            return list(words)
+
+        kernel = PixelAnchorKernel(
+            screen,
+            pixel_catalog(),
+            InterruptState(table=LivingBranchTable(), portal_origin=PORTAL),
+            ocr_fn=ocr_then_navigate,
+        )
+        kernel.goto("http://frames-a.example/")
+        armed.append(True)
+        if navigate:
+            with pytest.raises(Escalation) as exc:
+                kernel._click_anchor("open_chart")
+            assert exc.value.code == "NAVIGATED"
+            assert page.evaluate("() => window.hits || 0") == 0
+        else:
+            kernel._click_anchor("open_chart")
+            assert page.evaluate("() => window.hits || 0") == 1
     finally:
         context.close()
 

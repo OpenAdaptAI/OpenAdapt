@@ -348,6 +348,111 @@ def test_a_dead_click_after_back_never_rereads_the_pane_back_restored() -> None:
     assert exc.value.code == "STALE_DETAIL"
 
 
+class SwitchDuringReadPager(ScriptedPager):
+    """The header or the detail changes while the detail fields are read."""
+
+    def __init__(self, pages: list[list[dict[str, str]]], change: str) -> None:
+        super().__init__(pages)
+        self.change = change
+        self.swapped = False
+
+    def detail_digest(self) -> str:
+        # Not through read_detail, which is what switches the screen.
+        assert self.open is not None
+        shown = b"another item" if self.swapped else repr(self.open).encode()
+        return hashlib.sha256(shown).hexdigest()
+
+    def read_detail(self) -> dict[str, str]:
+        fields = super().read_detail()
+        if self.change == "record":
+            self.detail_header = "acme / gadgets"
+        else:
+            self.swapped = True
+        return fields
+
+
+@pytest.mark.parametrize(
+    ("change", "code"), [("record", "WRONG_RECORD"), ("detail", "STALE_DETAIL")]
+)
+def test_fields_read_while_the_detail_changes_are_refused(
+    change: str, code: str
+) -> None:
+    # One item, so no later check could catch the switch instead.
+    pager = SwitchDuringReadPager([[_item(1)]], change)
+    with pytest.raises(Escalation) as exc:
+        _collect(pager)
+    assert exc.value.code == code
+
+
+class CachedPanePager(ScriptedPager):
+    """A detail pane that hides on Next and comes back showing its cache.
+
+    On page 2 the pane is hidden before the first click, and that click does
+    nothing but bring back the pane as it was: page 1's last detail.
+    """
+
+    def __init__(self, pages: list[list[dict[str, str]]]) -> None:
+        super().__init__(pages)
+        self.pane: dict[str, str] | None = None
+        self.hidden = False
+
+    def page_digest(self) -> str:
+        return hashlib.sha256(repr(self._rows()).encode()).hexdigest()
+
+    def open_item(self, index: int) -> None:
+        self.hidden = False
+        if self.page == 1 and index == 0:
+            return  # a dead click: the cached pane shows again
+        self.pane = dict(self.pages[self.page][index])
+
+    def detail_ready(self) -> bool:
+        return self.pane is not None and not self.hidden
+
+    def detail_digest(self) -> str:
+        return hashlib.sha256(repr(self.pane).encode()).hexdigest()
+
+    def read_detail(self) -> dict[str, str]:
+        assert self.pane is not None
+        return dict(self.pane)
+
+    def back(self) -> None:
+        pass
+
+    def advance(self) -> None:
+        super().advance()
+        self.hidden = True
+
+
+def test_a_pane_restoring_the_previous_pages_last_detail_is_stale() -> None:
+    pager = CachedPanePager([[_item(1), _item(2)], [_item(3), _item(4)]])
+    # Without the check, page 2's first item reads as Item 2 again.
+    with pytest.raises(Escalation) as exc:
+        _collect(pager)
+    assert exc.value.code == "STALE_DETAIL"
+
+
+class RowsVanishPager(ScriptedPager):
+    """Rows show when the page is checked, then are gone when counted."""
+
+    def item_count(self) -> int:
+        return 0
+
+
+@pytest.mark.parametrize("marker", [False, True])
+def test_rows_gone_when_counted_end_the_list_only_on_the_empty_marker(
+    marker: bool,
+) -> None:
+    pager = RowsVanishPager([[_item(1)]])
+    if marker:
+        # The marker shows once the rows are gone: the list really is empty.
+        pager.empty_shown = lambda: True  # type: ignore[method-assign]
+        assert _collect(pager) == []
+        return
+    with pytest.raises(Escalation) as exc:
+        _collect(pager)
+    assert exc.value.code == "STALE_PAGE"
+
+
 def test_every_item_is_charged_even_with_no_status_fields() -> None:
     from openadapt.demo_synthesis import _ACTIVE_BUDGET, _WorkBudget
 
