@@ -279,8 +279,11 @@ A package publishes only when all of these hold:
 
 - The newest commit on main's first-parent history that changed the package
   has a successful push run on main, with the package's own jobs run and
-  passed (`scripts/ci/newest_green.py`). A cancelled or failed run blocks the
-  release until a re-run passes.
+  passed (`scripts/ci/newest_green.py`). A push run on a later first-parent
+  commit counts too when the package's tree there is identical and its jobs
+  ran and passed, as when the merge queue pushes several merges at once
+  (proposal A in `scripts/ci/post_merge_batching.md`). Otherwise a cancelled
+  or failed run blocks the release until a re-run passes.
 - Its version is not on PyPI, is higher than every version there, and has no
   tag yet.
 - Its CHANGELOG.md starts with an entry for exactly that version.
