@@ -15,6 +15,45 @@
 
 <!-- version list -->
 
+## v4.2.0 (2026-12-08)
+
+### Python 3.13 and 3.14
+
+- Flow installs and runs on Python 3.13 and 3.14 (`requires-python` is now
+  `>=3.11,<3.15`). rapidocr-onnxruntime 1.4.4 stops at Python 3.12, so on
+  3.13 and newer the vision extra installs rapidocr 3.8.4, a later release
+  of the same project. Flow checks each PP-OCRv4 model's SHA-256 against
+  the 1.4.4 files and loads them by explicit path, with no download step.
+  The OCR engine contract binds the engine's type, version and model
+  digests, so a guard proven under one engine never passes under the other.
+  Python 3.11 and 3.12 resolve exactly as before. The identity and
+  dense-surface measurements were rerun on rapidocr 3.8.4 (#2907).
+
+### Capture readers
+
+- A default capture keeps only declared fields. The undo proposal, record
+  check synthesis and proof, API step proposal and network-to-HAR bridge
+  read only the full body, so they saw an empty one. They now rebuild the
+  kept JSON and form fields, or refuse an opaque body or a withheld field
+  they need and name the recording flag that fixes it. Read discovery
+  refuses a write with withheld fields or with no recorded parameter value
+  sent (#2819).
+
+### Tutorial
+
+- the break-it tutorial now shows a partial save: the backend stores the
+  encounter but drops the typed note, the app still shows its saved
+  message, and the read-back finds a blank note. The run halts with
+  `RECONCILIATION_REQUIRED` on the note's `field_equals` contract (#2905).
+- The quickstart tutorial bundle digests for Flow 4.1.0 are registered as a
+  public artifact (#2899).
+
+### Tests
+
+- The legacy whole-table contract's concurrent-diff test plants an
+  unrelated-row change after the first snapshot instead of racing
+  background traffic, so it no longer fails under load (#2919).
+
 ## v4.1.0 (2026-11-30)
 
 ### Self-serve wrap
@@ -1557,7 +1596,7 @@ First release from the [OpenAdapt monorepo](https://github.com/OpenAdaptAI/OpenA
   ([#434](https://github.com/OpenAdaptAI/openadapt-flow/pull/434),
   [`a43e005`](https://github.com/OpenAdaptAI/openadapt-flow/commit/a43e005c5e7f2a19e4910b908f80bad7a0cb84d4))
 
-- **qualify**: Execute --break-it oracle gate before accept
+- **qualify**: Execute break-it oracle gate before accept
   ([`5a2ebc8`](https://github.com/OpenAdaptAI/openadapt-flow/commit/5a2ebc8b8d7530ae33f69f0e94212d37125643f0))
 
 - **qualify**: Propose production-shaped pins from a demo
@@ -2597,7 +2636,7 @@ First release from the [OpenAdapt monorepo](https://github.com/OpenAdaptAI/OpenA
 
 ### Features
 
-- **tutorial**: Add --break-it, the caught-fault demonstration
+- **tutorial**: Add break-it, the caught-fault demonstration
   ([#331](https://github.com/OpenAdaptAI/openadapt-flow/pull/331),
   [`902b987`](https://github.com/OpenAdaptAI/openadapt-flow/commit/902b9871ae0964744d6a9e0ae8a87973d654f838))
 
