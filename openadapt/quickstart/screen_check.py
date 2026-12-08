@@ -290,6 +290,7 @@ def chart_copies(base_url: str, note: str, patient: str = "p1") -> Optional[int]
     """
 
     from openadapt_flow.backends.playwright_backend import PlaywrightBackend
+    from playwright.sync_api import Error as PlaywrightError
 
     url = f"{base_url.rstrip('/')}/?fault=ok#patient/{patient}"
     try:
@@ -302,8 +303,8 @@ def chart_copies(base_url: str, note: str, patient: str = "p1") -> Optional[int]
             items = page.locator("#encounter-list li").all_inner_texts()
         finally:
             close()
-    except Exception:  # noqa: BLE001 - an unread chart is reported as unread
-        return None
+    except (PlaywrightError, OSError, RuntimeError):
+        return None  # an unread chart is reported as unread
     wanted = f"Note: {note}"
     return sum(1 for text in items if wanted in " ".join(text.split()))
 

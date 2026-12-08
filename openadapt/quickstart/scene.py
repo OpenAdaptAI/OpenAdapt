@@ -29,7 +29,7 @@ class Scene:
     act1_where: str
     #: Act 2's inputs, plural ("notes": "the program on 5 new notes").
     inputs_noun: str
-    #: A checked run's status ("VERIFIED").
+    #: A checked run's status; empty for the engine's own word ("VERIFIED").
     checked_in: str
     #: Act 3's step line.
     act3_title: str
@@ -63,9 +63,11 @@ class Scene:
     #: True to show a checked run as rows (Typed, After the save, Reopened
     #: the record, Verdict), the same rows as the run against a faulty server.
     verdict_rows: bool = False
-    #: How Act 2's total names checked runs ("4 of 5 saved and checked").
+    #: How Act 2's total names checked runs ("4 of 5 saved and checked");
+    #: empty for the engine's own word.
     checked_total: str = "saved and checked"
-    #: The Act 2 card's title when every run checked out.
+    #: The Act 2 card's title when every run checked out; empty for the
+    #: engine's own word.
     clean_title: str = "Saved and checked"
     #: The heading over the fields the card reads back; empty for the default.
     readback_title: str = ""
@@ -204,9 +206,10 @@ MOCKMED = Scene(
     starting="Starting the synthetic clinic app",
     act1_where="in the demo clinic app",
     inputs_noun="notes",
-    checked_in="VERIFIED",
-    checked_total="VERIFIED",
-    clean_title="VERIFIED",
+    # A checked run shows the engine's own word (see view.checked_phrase).
+    checked_in="",
+    checked_total="",
+    clean_title="",
     readback_title="Reopened the record",
     verdict_rows=True,
     looks_fine_title="Run it against a faulty server",

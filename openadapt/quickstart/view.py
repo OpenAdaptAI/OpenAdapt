@@ -23,7 +23,13 @@ from pathlib import Path
 from typing import IO, Any, Iterator, Mapping, Optional, Sequence
 
 from openadapt.quickstart import restart_view
-from openadapt.quickstart.engine import BreakFacts, CatchFacts, DemoStep, RunFacts
+from openadapt.quickstart.engine import (
+    BreakFacts,
+    CatchFacts,
+    DemoStep,
+    RunFacts,
+    checked_word,
+)
 from openadapt.quickstart.notices import (
     Notices,
     collect_notices,
@@ -122,10 +128,16 @@ def compiled_line(outcome: Outcome, scene: Scene = MOCKMED) -> str:
 NOT_READY_STATUS = "Stopped before its first click"
 
 
+def checked_phrase(phrase: str) -> str:
+    """A scene's phrase for checked runs, or the engine's word when it has none."""
+
+    return phrase or checked_word()
+
+
 def run_status(run: RunFacts, marks: Marks, scene: Scene = MOCKMED) -> str:
     if run.checked:
         again = " (on a second try)" if run.repeated else ""
-        return f"{marks.ok} {scene.checked_in}{again}"
+        return f"{marks.ok} {checked_phrase(scene.checked_in)}{again}"
     if run.not_ready:
         return f"{marks.stop} {NOT_READY_STATUS}"
     return f"{marks.stop} {run.plain_label or run.execution_outcome}"
@@ -141,7 +153,8 @@ def runs_total_line(outcome: Outcome, marks: Marks, scene: Scene = MOCKMED) -> s
     dot = f" {marks.dot} "
     return dot.join(
         [
-            f"{outcome.checked} of {len(outcome.runs)} {scene.checked_total}",
+            f"{outcome.checked} of {len(outcome.runs)} "
+            f"{checked_phrase(scene.checked_total)}",
             f"{outcome.model_calls} model calls",
             f"${outcome.cost_usd:.2f}",
             seconds(outcome.act2_seconds),
@@ -334,28 +347,25 @@ def tally_line(outcome: Outcome, marks: Marks) -> Optional[str]:
 
     if outcome.catch is None and outcome.restart is None:
         return None
-    verdicts: list[str] = []
+    # One entry per save: None for a checked save, else its stop word.
+    verdicts: list[Optional[str]] = []
     for run in outcome.runs:
         if run.not_ready:
             continue
-        verdicts.append(
-            "VERIFIED" if run.checked else _stop_word(run.execution_outcome)
-        )
+        verdicts.append(None if run.checked else _stop_word(run.execution_outcome))
     if outcome.catch is not None:
         catch = outcome.catch
-        verdicts.append(
-            "VERIFIED" if catch.verified else _stop_word(catch.execution_outcome)
-        )
+        verdicts.append(None if catch.verified else _stop_word(catch.execution_outcome))
     restart = outcome.restart
     if restart is not None and not restart.error:
         for note in restart.before + restart.after:
             if note.skipped:
                 continue
             verdicts.append(
-                "VERIFIED" if note.checked else _stop_word(note.execution_outcome)
+                None if note.checked else _stop_word(note.execution_outcome)
             )
     dot = f" {marks.dot} "
-    parts = [f"{marks.ok} {verdicts.count('VERIFIED')} VERIFIED"]
+    parts = [f"{marks.ok} {verdicts.count(None)} VERIFIED"]
     if verdicts.count("STOPPED"):
         parts.append(f"{marks.stop} {verdicts.count('STOPPED')} STOPPED")
     if verdicts.count("other"):
@@ -437,8 +447,9 @@ def all_clear(outcome: Outcome) -> bool:
 
 def clean_title(outcome: Outcome, scene: Scene = MOCKMED) -> str:
     if all_clear_runs(outcome):
-        return scene.clean_title
-    return f"{outcome.checked} of {len(outcome.runs)} {scene.checked_total}"
+        return checked_phrase(scene.clean_title)
+    total = checked_phrase(scene.checked_total)
+    return f"{outcome.checked} of {len(outcome.runs)} {total}"
 
 
 def readback_run(outcome: Outcome) -> Optional[RunFacts]:
@@ -507,7 +518,7 @@ def seal_card(outcome: Outcome) -> Optional[SealCard]:
 def card_outcome(card: Optional[SealCard]) -> str:
     if card is None:
         return "Signed"
-    return "VERIFIED" if card.outcome == "VERIFIED" else card.outcome.upper()
+    return card.outcome.upper()
 
 
 def seal_rows(outcome: Outcome, card: Optional[SealCard], marks: Marks) -> list[str]:
@@ -1234,7 +1245,7 @@ class RichView(_Base):
     def _run_text(self, run: RunFacts) -> str:
         if run.checked:
             mark = f"[green]{self.marks.ok}[/]"
-            status = self.scene.checked_in + (
+            status = checked_phrase(self.scene.checked_in) + (
                 " on a second try" if run.repeated else ""
             )
         else:
@@ -1309,7 +1320,8 @@ class RichView(_Base):
 
     def runs_total(self, outcome: Outcome) -> None:
         clean = all_clear_runs(outcome)
-        checked = f"{outcome.checked} of {len(outcome.runs)} {self.scene.checked_in}"
+        checked_in = checked_phrase(self.scene.checked_in)
+        checked = f"{outcome.checked} of {len(outcome.runs)} {checked_in}"
         detail = (
             f"{self._run_detail} {self.marks.dot} {checked}"
             if self._run_detail

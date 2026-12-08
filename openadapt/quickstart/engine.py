@@ -104,6 +104,24 @@ class RunFacts:
 _NOT_READY_MARK = "starting state not ready"
 
 
+def says_verified(value: object) -> bool:
+    """True when an outcome the engine already settled reads ``VERIFIED``.
+
+    The act only reads verdicts the replayer, the record check and the ledger
+    settled; it never decides one. One comparison, used everywhere.
+    """
+
+    return str(value) == "VERIFIED"
+
+
+def checked_word() -> str:
+    """The engine's own word for a checked run, from its vocabulary."""
+
+    from openadapt_flow.execution_profiles import ExecutionOutcome
+
+    return ExecutionOutcome.VERIFIED.value
+
+
 def starting_state_not_ready(
     execution_outcome: object, transaction_outcome: object, halt_reason: object
 ) -> bool:
@@ -224,7 +242,7 @@ class CatchFacts:
 
     @property
     def verified(self) -> bool:
-        return self.execution_outcome == "VERIFIED"
+        return says_verified(self.execution_outcome)
 
     @property
     def report_md(self) -> Path:
@@ -396,13 +414,13 @@ def run_program(
     except (ImportError, OSError, ValueError, KeyError, TypeError, RuntimeError):
         pass  # REPORT.md is a convenience; report.json is the record
     required, confirmed = _effect_counts(report)
-    if report.execution_outcome == "VERIFIED":
+    if says_verified(report.execution_outcome):
         _write_run_summary(report, run_dir)
     data = read_report(run_dir)
     check = screen_check(data)
     checked = (
-        report.execution_outcome == "VERIFIED"
-        and report.transaction_outcome == "VERIFIED"
+        says_verified(report.execution_outcome)
+        and says_verified(report.transaction_outcome)
         and required > 0
         and confirmed == required
         and all_saves_reopened(data)
@@ -451,8 +469,8 @@ def _write_run_summary(report: Any, run_dir: Path) -> None:
     if enabled:
         try:
             write_receipt(_build_tutorial_receipt(report), run_dir)
-        except Exception:  # noqa: BLE001 - the card is a convenience; report.json stands
-            pass
+        except (ImportError, OSError, ValueError, KeyError, TypeError, RuntimeError):
+            pass  # the card is a convenience; report.json stands
 
 
 def _squash(text: str) -> str:

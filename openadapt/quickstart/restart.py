@@ -33,7 +33,7 @@ from multiprocessing.connection import Connection
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 
-from openadapt.quickstart.engine import RUN_NOTES
+from openadapt.quickstart.engine import RUN_NOTES, says_verified
 
 #: The batch: two new notes, not ones Act 2 used.
 RESTART_NOTES = RUN_NOTES[2:4]
@@ -47,16 +47,6 @@ RESTART_DIR = "restart"
 
 
 _log = logging.getLogger(__name__)
-
-
-def says_verified(value: object) -> bool:
-    """True when an outcome the engine already settled reads ``VERIFIED``.
-
-    The act only reads verdicts the replayer, the record check and the ledger
-    settled; it never decides one. One comparison, used everywhere.
-    """
-
-    return str(value) == "VERIFIED"
 
 
 @dataclass
