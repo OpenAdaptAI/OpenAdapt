@@ -1061,10 +1061,119 @@ def test_raw_screen_flags_count_when_a_verifier_supplies_the_text() -> None:
     tr, state = run({"readback_text": "Name: Delta Co"})
     assert state.save_evidence_commit == 0
     assert _claim(tr, state) == "COMPLETED_UNVERIFIED"
-    # A read-back from a separate session is not this screen: its flags stand.
+
+
+@pytest.mark.parametrize(
+    "text, verified", [("Name: Delta Co\nDose: 5", True), ("Name: Delta Co", False)]
+)
+def test_separate_session_verifies_on_its_own_text_not_local_fields(
+    text: str, verified: bool
+) -> None:
+    """A separate session's read-back is judged alone at DONE: the editable
+    form on this screen showing the dose neither blocks it nor fills it in."""
     session = {"kind": "separate_session", "session": "s2"}
-    tr, state = run({"readback_text": "Name: Delta Co", "fresh_view": session})
-    assert state.save_evidence_commit == 1 and _claim(tr, state) == "VERIFIED"
+    tr = SimplexTransducer(
+        _Agent([_fill("#d", "5"), _commit()] + [{"type": "done"}] * 4),
+        pinned={"name": "Delta Co"},
+        rung2_verifier=lambda _o, _t, _s: {
+            "readback_text": text,
+            "fresh_view": session,
+        },
+    )
+    task = _task("separate")
+    tr.act(_rec_obs(), task)
+    tr.act(_rec_obs(dose="5"), task)
+    for _ in range(3):
+        tr.act(_rec_obs(dose="5", reopened=True, is_editable=True), task)
+    state = tr.get_state("r", "separate")
+    assert not any(w.confirmed for w in tr._v3.ep(state).writes)
+    assert ("VERIFIED" in _outcomes(state)) is verified
+    if verified:
+        assert state.save_evidence.fresh_view.kind == "separate_session"
+    else:
+        assert _claim(tr, state) == "COMPLETED_UNVERIFIED"
+
+
+@pytest.mark.parametrize("flag", ["is_editable", "is_toast"])
+def test_same_session_reload_at_done_keeps_this_screens_flags(flag: str) -> None:
+    tr = SimplexTransducer(
+        _Agent([_fill("#d", "5"), _commit()] + [{"type": "done"}] * 4),
+        rung2_verifier=lambda _o, _t, _s: {"readback_text": MATCH, "fresh_view": FRESH},
+    )
+    task = _task("reload-flags")
+    tr.act(_rec_obs(), task)
+    tr.act(_rec_obs(dose="5"), task)
+    for _ in range(3):
+        tr.act(_rec_obs(dose="5", **{flag: True}), task)
+    state = tr.get_state("r", "reload-flags")
+    assert "VERIFIED" not in _outcomes(state)
+    assert _claim(tr, state) == "COMPLETED_UNVERIFIED"
+
+
+def test_object_frame_naming_commit_1_does_not_cover_pending_commit_2(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    from openadapt.simplex_transducer import SagaState, WriteAheadSagaLog
+
+    wal = tmp_path / "wal.jsonl"
+    task = _task("named-obj")
+    first = SimplexTransducer(
+        _Agent(
+            [_fill("#d", "5"), _commit(), {"type": "click"}]
+            + [_fill("#n", "Ships Monday"), {**_commit(), "text": "second"}]
+        ),
+        wal=WriteAheadSagaLog(wal),
+    )
+    first.act(_rec_obs(), task)
+    first.act(_rec_obs(dose="5"), task)  # save 1
+    first.act(_rec_obs(), task)
+    first.act(_rec_obs(), task)
+    first.act(_rec_obs(note="Ships Monday"), task)  # save 2, then the crash
+
+    frame = SimpleNamespace(
+        is_editable=False, is_toast=False, has_delta=True, record_status="Saved",
+        readback_text=MATCH, fresh_view=FRESH, verified_commit_indices=[1],
+    )  # fmt: skip
+    second = SimplexTransducer(
+        _Agent([{"type": "done"}] * 4), wal=WriteAheadSagaLog(wal)
+    )
+    for _ in range(3):
+        obs = _rec_obs(MATCH, dose="5")
+        obs["verification_frame"] = frame
+        second.act(obs, task)
+    resumed = second.get_state("r", "named-obj")
+    assert resumed.save_evidence_commit == 1
+    assert second.wal.commits_for("r", "named-obj")[1].state is not SagaState.VERIFIED
+    assert _claim(second, resumed) == "COMPLETED_UNVERIFIED"
+
+
+def test_same_label_controls_are_matched_by_dom_id_on_reopen() -> None:
+    def obs(a: str, b: str, *, reopened: bool = False) -> dict[str, Any]:
+        dom = [
+            {"selector": "#a", "id": "a", "tag": "input", "text": "Dose",
+             "value": a, "reopened": reopened},
+            {"selector": "#b", "id": "b", "tag": "input", "text": "Dose",
+             "value": b, "reopened": reopened},
+            {"selector": "Save", "tag": "button", "text": "Save"},
+        ]  # fmt: skip
+        raw = {"dom_elements": dom, "readback_text": "Name: Delta Co"}
+        return {"url": "https://app.test", "raw_observation": raw}
+
+    tr = SimplexTransducer(
+        _Agent([_fill("#a", "5"), _commit()] + [{"type": "click"}] * 2),
+        pinned={"name": "Delta Co"},
+    )
+    task = _task("same-label")
+    tr.act(obs("50", "5"), task)
+    tr.act(obs("5", "5"), task)  # save
+    tr.act(obs("50", "5", reopened=True), task)  # id=a kept 50; id=b shows 5
+    state = tr.get_state("r", "same-label")
+    (write,) = tr._v3.ep(state).writes
+    assert write.dom_id == "a" and not write.confirmed
+    assert state.save_evidence_commit == 0
+    assert _claim(tr, state) == "COMPLETED_UNVERIFIED"
 
 
 def test_restored_overwrite_history_lets_the_latest_value_verify(

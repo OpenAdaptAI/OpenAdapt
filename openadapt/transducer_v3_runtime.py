@@ -235,6 +235,10 @@ class SavedWrite:
     on_record: bool = False
     # A later commit wrote the same field: this value is no longer the saved one.
     superseded: bool = False
+    # The control's DOM id, when it has one: two controls may share a field key
+    # (same tag and label), so a reopened form is matched by key and id. Empty
+    # for writes restored from the WAL, which keys by field key only.
+    dom_id: str = ""
 
 
 @dataclass
@@ -274,6 +278,7 @@ class V3EpisodeState:
     # which fields a save button submits.
     screen_map: dict[str, tuple[str, str]] = field(default_factory=dict)
     draft_containers: dict[str, str] = field(default_factory=dict)
+    draft_dom_ids: dict[str, str] = field(default_factory=dict)
     writes_restored: bool = False
     screen_on_record: bool = False
     duplicate_warned: set[int] = field(default_factory=set)
@@ -642,10 +647,12 @@ class TransducerV3Hooks:
                     state.next_commit_index,
                     in_form=key in form,
                     on_record=ep.screen_on_record,
+                    dom_id=ep.draft_dom_ids.get(key, ""),
                 )
             )
         ep.drafts.clear()
         ep.draft_containers.clear()
+        ep.draft_dom_ids.clear()
         ep.typed_keys_since_commit.clear()
         raw = _raw(action) or {}
         remote = (
@@ -1069,6 +1076,13 @@ class TransducerV3Hooks:
         if not pairs:
             return
         smap = self._screen_map(observation)
+        raw_obs = _get(observation, "raw_observation")
+        dom = raw_obs.get("dom_elements") if isinstance(raw_obs, Mapping) else None
+        ids = {
+            str(el.get("selector") or ""): str(el.get("id") or "")
+            for el in dom or []
+            if isinstance(el, Mapping)
+        }
         for target, value in pairs:
             hit = smap.get(str(target or ""))
             if hit is None or value is None:
@@ -1076,6 +1090,7 @@ class TransducerV3Hooks:
             key, container = hit
             ep.drafts[key] = str(value)
             ep.draft_containers[key] = container
+            ep.draft_dom_ids[key] = ids.get(str(target or ""), "")
             ep.typed_keys_since_commit.add(key)
 
     @staticmethod
@@ -1134,6 +1149,7 @@ class TransducerV3Hooks:
                 "value": w.value,
                 "in_form": w.in_form,
                 "on_record": w.on_record,
+                "dom_id": w.dom_id,
             }
             for w in ep.writes
             if w.commit_index == commit_index and not w.restored
@@ -1164,6 +1180,7 @@ class TransducerV3Hooks:
                             in_form=bool(fw.get("in_form", True)),
                             restored=True,
                             on_record=bool(fw.get("on_record", False)),
+                            dom_id=str(fw.get("dom_id") or ""),
                         )
                     )
 
@@ -1328,13 +1345,12 @@ class TransducerV3Hooks:
             return
         back = self.readback(state, observation, task)
         raw_obs = _get(observation, "raw_observation")
-        if back is not None and isinstance(raw_obs, Mapping):
-            view = fresh_view_of(back)
-            if view is None or view.kind != "separate_session":
-                # This screen's own fields are read below, so its own flags
-                # count even when a verifier supplied the text.
-                flags = {k: raw_obs.get(k) for k in _SCREEN_FLAGS}
-                back = {**back, **{k: v for k, v in flags.items() if v}}
+        if isinstance(raw_obs, Mapping) and any(raw_obs.get(k) for k in _SCREEN_FLAGS):
+            # This screen's own fields are read below, so an editable form or
+            # a toast here never confirms a write, whoever supplied the text.
+            # A separate session verifies at DONE on its own read-back alone.
+            ep.screen_on_record = False
+            return
         if back is None or readback_refusal(back) is not None:
             ep.screen_on_record = False
             return
@@ -1344,24 +1360,33 @@ class TransducerV3Hooks:
             return
         ep.identity_seen = True
         dom = raw_obs.get("dom_elements") if isinstance(raw_obs, Mapping) else None
-        reopened: dict[str, str] = {}
+        # field key -> [(DOM id, value)]: controls may share a field key.
+        reopened: dict[str, list[tuple[str, str]]] = {}
         for el in dom or []:
             if isinstance(el, Mapping) and el.get("reopened") is True:
                 key = _field_key(el)
                 if key:
-                    reopened[key] = _norm_text(el.get("value") or "")
+                    reopened.setdefault(key, []).append(
+                        (str(el.get("id") or ""), _norm_text(el.get("value") or ""))
+                    )
         for w in ep.writes:
             if w.confirmed or w.superseded or not w.value.strip():
                 continue
             if w.field_key in ep.typed_keys_since_commit:
                 continue  # typed again since the save: the screen may echo it
             value = _norm_text(w.value)
-            shown = reopened.get(w.field_key)
-            if shown is not None:
+            controls = reopened.get(w.field_key)
+            if controls:
                 # The field itself is on screen in a reopened form: only an exact
                 # match there confirms it, and a different value there is never
-                # overruled by page text elsewhere.
-                w.confirmed = shown == value
+                # overruled by page text elsewhere. A write with a DOM id reads
+                # only its own control; one without reads a field key whose
+                # controls all agree, never an ambiguous one.
+                if w.dom_id:
+                    shown = {v for i, v in controls if i == w.dom_id}
+                else:
+                    shown = {v for _i, v in controls}
+                w.confirmed = shown == {value}
             elif len(value) >= _MIN_VERBATIM_CHARS and _whole_token(value, saved):
                 # The read-back is not an editable form and shows the pinned
                 # record. A value that was already on that record before the
@@ -1477,7 +1502,18 @@ class TransducerV3Hooks:
         if text is None and self.owner.rung2_verifier is not None:
             res = self.owner.rung2_verifier(observation, task, state)
             if isinstance(res, Mapping) and res.get("readback_text") is not None:
-                return dict(res)
+                out = dict(res)
+                view = fresh_view_of(res)
+                if isinstance(raw_obs, Mapping) and (
+                    view is None or view.kind != "separate_session"
+                ):
+                    # Read on this screen: its own flags count even when the
+                    # verifier's text doesn't repeat them.
+                    if raw_obs.get("is_editable") or raw_obs.get("editable"):
+                        out["is_editable"] = True
+                    if raw_obs.get("is_toast") or raw_obs.get("toast"):
+                        out["is_toast"] = True
+                return out
         if text is None:
             return None
         out = {

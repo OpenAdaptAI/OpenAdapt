@@ -3098,7 +3098,13 @@ class SimplexTransducer:
         )
         if state is not None and self._save_gate_applies(state):
             evidence = dict(original) if isinstance(original, Mapping) else dict(frame)
-            for key in ("readback_text", "fresh_view", "verified", "reason"):
+            for key in (
+                "readback_text",
+                "fresh_view",
+                "verified",
+                "reason",
+                "verified_commit_indices",
+            ):
                 if key not in evidence:
                     value = _extract_attr_or_key(original, key, None)
                     if value is not None:
