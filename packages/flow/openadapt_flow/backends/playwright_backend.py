@@ -6364,6 +6364,7 @@ class PlaywrightBackend:
         *,
         record_video_dir: Optional[str] = None,
         before_goto: Optional[Callable[[Any], None]] = None,
+        context_options: Optional[dict[str, Any]] = None,
     ) -> tuple["PlaywrightBackend", Callable[[], None]]:
         """Start Playwright + chromium, open ``url``, and return a backend.
 
@@ -6380,6 +6381,10 @@ class PlaywrightBackend:
             before_goto: Called with the new page before it opens ``url``, so
                 a request filter (a teach scope's egress guard) sees the first
                 load too.
+            context_options: Extra options for the new browser context, such
+                as ``accept_downloads=False`` under a teach scope that forbids
+                downloads. They never replace the viewport, scale or the
+                blocked service workers.
         Returns:
             ``(backend, close)`` where ``close()`` shuts down the browser and
             the Playwright driver (flushing the video first, when recording).
@@ -6424,6 +6429,7 @@ class PlaywrightBackend:
                 options.update(
                     record_video_dir=record_video_dir, record_video_size=viewport
                 )
+            options = {**(context_options or {}), **options}
             # Acquire the context explicitly, so page-acquisition failures
             # can close this invocation without closing a shared browser.
             context = browser.new_context(**options)

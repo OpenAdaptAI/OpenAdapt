@@ -459,6 +459,54 @@ def test_approval_rescan_rejects_manual_replacement_that_breaks_json(tmp_path):
         approve_derivative(dest, source=source, reviewer="alice")
 
 
+_DUPLICATE_KEY_JSON = '{"x": "SENSITIVE_VALUE", "x": 1}'
+
+
+@pytest.mark.parametrize("suffix", [".json", ".jsonl"])
+def test_a_repeated_json_key_is_refused_before_scrubbing(tmp_path, suffix):
+    """``json.loads`` keeps only the last value of a repeated key, so the
+    hidden string was never scrubbed and the unchanged original bytes were
+    published with it."""
+    from openadapt_flow.sanitized_artifact import _scrub_structured_text
+
+    with pytest.raises(SanitizationError, match="repeats the key 'x'"):
+        _scrub_structured_text(
+            _DUPLICATE_KEY_JSON + "\n",
+            suffix=suffix,
+            scrubber=FakeScrubber(),
+            redactions=[],
+            rel=f"meta{suffix}",
+            kind="recording",
+            path_map={},
+            known_paths=set(),
+        )
+    source = _recording(tmp_path)
+    (source / f"extra{suffix}").write_text(_DUPLICATE_KEY_JSON + "\n", encoding="utf-8")
+    destination = tmp_path / "sanitized"
+    with pytest.raises(SanitizationError, match="repeats the key 'x'"):
+        sanitize_artifact(source, destination, kind="recording")
+    if destination.exists():
+        assert all(
+            b"SENSITIVE_VALUE" not in data for data in _tree(destination).values()
+        )
+
+
+def test_approval_rescan_refuses_a_repeated_json_key(tmp_path):
+    source = _recording(tmp_path)
+    dest = tmp_path / "sanitized"
+    sanitize_artifact(source, dest, kind="recording")
+    # The parsed object ({"patient": 1, "note": "ok"}) scrubs to itself, so
+    # only the repeated key shows the hidden value.
+    add_manual_text_redaction(
+        dest, "meta.json", "[PERSON]", 'SENSITIVE_VALUE","patient":1,"note":"ok'
+    )
+    assert '"SENSITIVE_VALUE","patient":1' in (dest / "meta.json").read_text(
+        encoding="utf-8"
+    )
+    with pytest.raises(SanitizationError, match="repeats the key 'patient'"):
+        approve_derivative(dest, source=source, reviewer="alice")
+
+
 def test_approval_rejects_source_changed_after_sanitization(tmp_path):
     source = _recording(tmp_path)
     dest = tmp_path / "sanitized"
@@ -2525,6 +2573,54 @@ def test_every_layout_fingerprint_number_is_declared_as_a_number():
     assert shapes[("steps", "*", "viewport", "*")] == "number"
 
 
+@pytest.mark.parametrize(
+    "viewport",
+    [
+        "OPAQUE_CLINIC_TOKEN",
+        {"OPAQUE_CLINIC_TOKEN": 1},
+        ["OPAQUE_CLINIC_TOKEN"],
+        [1280, 800, "OPAQUE_CLINIC_TOKEN"],
+        [True, 800],
+        None,
+    ],
+)
+def test_a_viewport_that_is_not_two_numbers_is_replaced_whole(tmp_path, viewport):
+    """Only the viewport's elements were declared numbers, so a viewport that
+    was itself a string went to the scrubber, which keeps an identifier it
+    does not recognize."""
+    from openadapt_flow.report_redaction import REDACTED
+
+    privacy.set_text_scrubber(PresidioLikeScrubber())
+    bundle, keys = tmp_path / "bundle", tmp_path / "keys"
+    _wrap_files(bundle, keys=keys)
+    layout_path = bundle / "templates" / "layout_fingerprint.json"
+    layout = json.loads(layout_path.read_text())
+    layout["steps"]["step_002"]["viewport"] = viewport
+    layout_path.write_text(json.dumps(layout), encoding="utf-8")
+
+    destination = tmp_path / "sanitized"
+    sanitize_artifact(bundle, destination, kind="bundle")
+
+    for rel, data in _tree(destination).items():
+        assert b"OPAQUE_CLINIC_TOKEN" not in data, rel
+    out_layout = json.loads(
+        (destination / "templates" / "layout_fingerprint.json").read_text()
+    )
+    assert out_layout["steps"]["step_002"]["viewport"] == REDACTED
+    assert out_layout["steps"]["step_002"]["char_width"] == 8.4
+
+
+def test_a_two_number_viewport_is_kept():
+    from openadapt_flow.sanitized_artifact import _is_number_pair
+
+    assert _is_number_pair([1280, 800])
+    assert _is_number_pair([1280.5, 0])
+    assert not _is_number_pair([1280])
+    assert not _is_number_pair([1280, True])
+    assert not _is_number_pair((1280, 800))
+    assert not _is_number_pair("1280x800")
+
+
 def test_a_string_in_a_number_field_is_replaced_even_if_unrecognized(tmp_path):
     from openadapt_flow.report_redaction import REDACTED
 
@@ -2567,5 +2663,6 @@ def test_a_string_in_a_number_field_is_replaced_even_if_unrecognized(tmp_path):
         (destination / "templates" / "layout_fingerprint.json").read_text()
     )
     assert out_layout["steps"]["step_002"]["lines"] == REDACTED
-    assert out_layout["steps"]["step_002"]["viewport"] == [1280, REDACTED]
+    # A malformed viewport is replaced as a whole.
+    assert out_layout["steps"]["step_002"]["viewport"] == REDACTED
     assert out_layout["steps"]["step_002"]["char_width"] == 8.4

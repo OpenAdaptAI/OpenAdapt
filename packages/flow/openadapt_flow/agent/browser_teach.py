@@ -893,10 +893,13 @@ class _Browser:
             raise
 
     def _configure_context(self, downloads_dir: Path, scope: Any) -> None:
-        # No service workers: their requests would skip the wire check.
-        self.context = self._browser.new_context(
-            accept_downloads=True, service_workers="block"
-        )
+        # No service workers: their requests would skip the wire check. A
+        # scope that forbids downloads has the browser refuse them, so no
+        # file is written before the violation below is recorded.
+        options: dict[str, Any] = {"accept_downloads": True}
+        if scope is not None:
+            options.update(scope.context_options())
+        self.context = self._browser.new_context(**options, service_workers="block")
         self._resources.callback(self.context.close)
         self.context.route("**/*", self._guard)
         self.page = self.context.new_page()

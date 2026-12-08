@@ -1019,12 +1019,47 @@ def test_a_plaintext_draft_block_stays_on_its_own_thread(
 
     worker = threading.Thread(target=other)
     worker.start()
-    with at_rest.plaintext_draft("a JIT draft"):
+    with at_rest.plaintext_draft("a JIT draft", root=tmp_path / "draft"):
         assert not at_rest.seal_new("a compiled bundle", tmp_path / "draft")
         inside.set()
         done.wait(5)
     worker.join(5)
     assert seen == [True]
+
+
+def test_a_plaintext_draft_covers_only_its_own_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The exception is bound to the draft's directory, not to the context:
+    an unrelated bundle written inside the block (or by an asyncio task that
+    inherits the context) still seals."""
+
+    import asyncio
+
+    from openadapt_flow import at_rest
+
+    for name in (at_rest.OPT_OUT_ENV, at_rest.ENCRYPT_ENV, at_rest.MODE_ENV):
+        monkeypatch.delenv(name, raising=False)
+    draft_dir, other_dir = tmp_path / "draft", tmp_path / "other"
+
+    async def from_a_task() -> list[bool]:
+        async def write(path: Path) -> bool:
+            return at_rest.seal_new("a compiled bundle", path)
+
+        return [
+            await asyncio.create_task(write(draft_dir / "bundle")),
+            await asyncio.create_task(write(other_dir / "bundle")),
+        ]
+
+    with at_rest.plaintext_draft("a JIT draft", root=draft_dir):
+        assert not at_rest.seal_new("a compiled bundle", draft_dir)
+        assert not at_rest.seal_new("a compiled bundle", draft_dir / "bundle")
+        assert at_rest.seal_new("a compiled bundle", other_dir)
+        # A sibling whose name starts with the root's is not inside it.
+        assert at_rest.seal_new("a compiled bundle", tmp_path / "draft-other")
+        # A path that climbs out of the root is not inside it.
+        assert at_rest.seal_new("a compiled bundle", draft_dir / ".." / "other")
+        assert asyncio.run(from_a_task()) == [False, True]
 
 
 def _bare_recordings(
@@ -1080,7 +1115,9 @@ def test_a_capture_writes_plaintext_without_touching_the_environment(
     worker.start()
     with rec:
         assert dict(os.environ) == before
-        assert not at_rest.seal_new("a compiled bundle", tmp_path / "draft")
+        assert not at_rest.seal_new("a compiled bundle", tmp_path / "program0")
+        # A write outside the program directory keeps sealing.
+        assert at_rest.seal_new("a compiled bundle", tmp_path / "draft")
         inside.set()
         done.wait(5)
     worker.join(5)
@@ -1111,7 +1148,9 @@ def test_overlapping_captures_leave_plaintext_off_whatever_order_they_end(
             with second:
                 started.set()
                 first_ended.wait(5)
-                assert not at_rest.seal_new("a compiled bundle", tmp_path / "s")
+                assert not at_rest.seal_new(
+                    "a compiled bundle", tmp_path / "program1" / "bundle"
+                )
         except BaseException as exc:  # noqa: BLE001 - reported below
             errors.append(exc)
 

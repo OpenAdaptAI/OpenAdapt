@@ -431,3 +431,123 @@ def test_a_window_the_page_opens_is_held_to_the_download_and_upload_limits() -> 
         "a download started",
         "a file chooser opened",
     ]
+
+
+def _download_scope(forbidden: frozenset[str]) -> TeachScope:
+    return TeachScope(
+        "t", origins=(BASE,), record={"id": "1"}, fields={}, forbidden_actions=forbidden
+    )
+
+
+def test_a_forbidden_download_is_refused_by_the_browser_context() -> None:
+    """A violation recorded once a download has started comes after the file
+    is already being written: the context must refuse downloads itself."""
+    refused = _download_scope(frozenset({"download"}))
+    assert refused.context_options() == {"accept_downloads": False}
+    assert TeachGuard(refused).context_options() == {"accept_downloads": False}
+    allowed = _download_scope(frozenset({"file_upload"}))
+    assert allowed.context_options() == {}
+    assert TeachGuard(allowed).context_options() == {}
+
+
+class _StopAtContext(Exception):
+    pass
+
+
+def test_a_capture_launches_its_browser_without_downloads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The guard's options reach the context, and never replace the blocked
+    service workers; the download handler stays as a second check."""
+    from types import SimpleNamespace
+
+    from openadapt_flow.backends import playwright_backend
+    from openadapt_flow.backends.playwright_backend import PlaywrightBackend
+
+    seen: list[dict[str, Any]] = []
+
+    class Browser:
+        def new_context(self, **options: Any) -> Any:
+            seen.append(options)
+            raise _StopAtContext
+
+    pw = SimpleNamespace(stop=lambda: None)
+    monkeypatch.setattr(
+        playwright_backend,
+        "_start_browser",
+        lambda _: (
+            pw,
+            SimpleNamespace(new_context=Browser().new_context, close=lambda: None),
+        ),
+    )
+    guard = TeachGuard(_download_scope(frozenset({"download"})))
+    with pytest.raises(_StopAtContext):
+        PlaywrightBackend.launch(
+            "http://127.0.0.1:1/",
+            before_goto=guard.install,
+            context_options={
+                **guard.context_options(),
+                "service_workers": "allow",
+            },
+        )
+    assert seen[0]["accept_downloads"] is False
+    assert seen[0]["service_workers"] == "block"
+    with pytest.raises(_StopAtContext):
+        PlaywrightBackend.launch("http://127.0.0.1:1/")
+    assert "accept_downloads" not in seen[1]
+
+
+def test_a_jit_capture_opens_its_web_app_without_downloads(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib
+    from types import SimpleNamespace
+
+    compile_agent = importlib.import_module("openadapt_flow.jit.compile_agent")
+    opened: list[dict[str, Any]] = []
+
+    def open_app(self: Any, **kwargs: Any) -> Any:
+        opened.append(kwargs)
+        raise _StopAtContext
+
+    monkeypatch.setattr(compile_agent.WebApp, "open", open_app)
+    scope = _download_scope(frozenset({"download"}))
+    owner = SimpleNamespace(
+        withhold_credentials=False,
+        program_dir=tmp_path / "program",
+        admitted=False,
+        candidate=lambda: None,
+        _check_model_key=lambda: None,
+        on_warning=None,
+        task=SimpleNamespace(task_id="t", render_instruction=lambda _p: "do t"),
+        model_key="test",
+        _teach_scope=lambda _p: scope,
+        app=compile_agent.WebApp("http://127.0.0.1:1/"),
+    )
+    recording = compile_agent.Recording(owner, {}, {}, "test")
+    with pytest.raises(_StopAtContext):
+        recording._enter_capture()
+    assert opened[0]["context_options"] == {"accept_downloads": False}
+    assert opened[0]["before_goto"] == recording.guard.install
+
+
+def test_browser_teach_refuses_downloads_only_under_the_restriction(
+    tmp_path: Any,
+) -> None:
+    from types import SimpleNamespace
+
+    from openadapt_flow.agent import browser_teach
+
+    seen: list[dict[str, Any]] = []
+
+    def new_context(**options: Any) -> Any:
+        seen.append(options)
+        raise _StopAtContext
+
+    for scope in (_download_scope(frozenset({"download"})), None):
+        teach = SimpleNamespace(_browser=SimpleNamespace(new_context=new_context))
+        with pytest.raises(_StopAtContext):
+            browser_teach._Browser._configure_context(teach, tmp_path, scope)  # type: ignore[arg-type]
+    assert seen[0]["accept_downloads"] is False
+    assert seen[1]["accept_downloads"] is True
+    assert seen[0]["service_workers"] == seen[1]["service_workers"] == "block"

@@ -446,6 +446,18 @@ class TeachScope:
     def allows_origin(self, url: Optional[str]) -> bool:
         return origin_of(url) in self.origins
 
+    def context_options(self) -> dict[str, Any]:
+        """Browser context options this scope requires.
+
+        A forbidden download is refused by the browser itself
+        (``accept_downloads=False``): a violation recorded once the download
+        has started comes after the file is already being written.
+        """
+
+        if "download" in self.forbidden_actions:
+            return {"accept_downloads": False}
+        return {}
+
     def to_dict(self) -> dict[str, Any]:
         """The scope without its values: names, origins and value digests."""
 
@@ -855,6 +867,13 @@ class TeachGuard:
         self._raised = 0
 
     # -- browser ------------------------------------------------------------------
+
+    def context_options(self) -> dict[str, Any]:
+        """Options for the browser context :meth:`install` will guard (see
+        :meth:`TeachScope.context_options`). The ``download`` handler
+        :meth:`install` adds still records a refused download."""
+
+        return self.scope.context_options()
 
     def install(self, page: Any) -> None:
         """Route every request of ``page``'s browser context through the guard."""

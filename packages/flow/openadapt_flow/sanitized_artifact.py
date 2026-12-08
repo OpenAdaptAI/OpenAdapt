@@ -639,6 +639,9 @@ _SHAPES: dict[str, re.Pattern[str]] = {
         # A number or a boolean. It matches no string: JSON numbers, booleans
         # and nulls are kept as they are, and any string there is replaced.
         "number": r"(?!)",
+        # Exactly two numbers, such as a frame's width and height. It matches
+        # no string: anything but a two-number list is replaced as a whole.
+        "number_pair": r"(?!)",
         # A principal that may leave the machine: a namespaced machine handle
         # (``ci:release``, ``agent:generic``, ``service:intake``), a key
         # fingerprint, a repair's policy or probe approver, or the keyed HMAC
@@ -1059,6 +1062,7 @@ def _declared_bundle_files() -> dict[str, _DeclaredFields]:
             "steps.*.lines": "number",
             "steps.*.text_height": "number",
             "steps.*.profile_sha256": "hex",
+            "steps.*.viewport": "number_pair",
             "steps.*.viewport.*": "number",
         },
         keys={"scale_landmarks.steps": "step_id", "steps": "step_id"},
@@ -1132,6 +1136,38 @@ def _merge_applied_redactions(
         current["matches"] += item["matches"]
 
 
+def _is_number_pair(value: Any) -> bool:
+    """Whether ``value`` is a list of exactly two numbers (no booleans)."""
+    return (
+        isinstance(value, list)
+        and len(value) == 2
+        and all(
+            isinstance(item, (int, float)) and not isinstance(item, bool)
+            for item in value
+        )
+    )
+
+
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """An ``object_pairs_hook`` that refuses a repeated key.
+
+    ``json.loads`` keeps only the last value of a repeated key, so a
+    discarded value (``{"x": "SENSITIVE", "x": 1}``) would never be scrubbed
+    while the original bytes are kept when nothing else changes.
+    """
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise SanitizationError(f"JSON object repeats the key {key!r}")
+        result[key] = value
+    return result
+
+
+def _load_json(text: str) -> Any:
+    """Parse JSON, refusing any object that repeats a key."""
+    return json.loads(text, object_pairs_hook=_unique_json_object)
+
+
 def _scrub_json_value(
     value: Any,
     *,
@@ -1153,6 +1189,16 @@ def _scrub_json_value(
     """
 
     if fields is not None and fields.invalid_reference_record(path, value):
+        from openadapt_flow.report_redaction import REDACTED
+
+        return REDACTED, []
+    if (
+        fields is not None
+        and fields.shape_at(path) == "number_pair"
+        and not _is_number_pair(value)
+    ):
+        # A string, an object, a null or a list of another length or type
+        # there is replaced whole, whether or not the scrubber recognizes it.
         from openadapt_flow.report_redaction import REDACTED
 
         return REDACTED, []
@@ -1281,7 +1327,7 @@ def _scrub_json_text(
     """Parse, transform, and re-serialize JSON/JSONL without type corruption."""
 
     if suffix == ".json":
-        parsed = json.loads(raw)
+        parsed = _load_json(raw)
         transformed, applied = _scrub_json_value(
             parsed,
             scrubber=scrubber,
@@ -1305,7 +1351,7 @@ def _scrub_json_text(
         if not content.strip():
             output.append(raw_line)
             continue
-        parsed = json.loads(content)
+        parsed = _load_json(content)
         transformed, applied = _scrub_json_value(
             parsed,
             scrubber=scrubber,
@@ -1578,11 +1624,11 @@ def _validate_structured_text(suffix: str, text: str, rel: str) -> None:
     """Ensure scrubbing did not corrupt a structured artifact's syntax."""
     try:
         if suffix == ".json":
-            json.loads(text)
+            _load_json(text)
         elif suffix == ".jsonl":
             for line in text.splitlines():
                 if line.strip():
-                    json.loads(line)
+                    _load_json(line)
         elif suffix == ".toml":
             tomllib.loads(text)
         elif suffix in {".yaml", ".yml"}:
@@ -1595,6 +1641,9 @@ def _validate_structured_text(suffix: str, text: str, rel: str) -> None:
             import xml.etree.ElementTree as ET
 
             ET.fromstring(text)
+    except SanitizationError:
+        # A repeated JSON key keeps its own message.
+        raise
     except Exception as exc:  # noqa: BLE001 - normalize parser-specific failures
         raise SanitizationError(
             f"Scrubbing made structured artifact invalid: {rel} ({exc})"
@@ -2112,7 +2161,7 @@ def _rescan_derivative_impl(destination: Path) -> dict[str, Any]:
                         )
                 else:
                     expected_manifest = bundle_workflow.manifest.model_dump(mode="json")
-                    if json.loads(current_text) != expected_manifest:
+                    if _load_json(current_text) != expected_manifest:
                         raise SanitizationError(
                             "Approval rescan found manifest.json does not match "
                             "the sealed workflow manifest"
