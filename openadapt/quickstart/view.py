@@ -29,6 +29,7 @@ from openadapt.quickstart.engine import (
     DemoStep,
     RunFacts,
     checked_word,
+    says_verified,
 )
 from openadapt.quickstart.notices import (
     Notices,
@@ -128,6 +129,26 @@ def compiled_line(outcome: Outcome, scene: Scene = MOCKMED) -> str:
 NOT_READY_STATUS = "Stopped before its first click"
 
 
+#: A run the engine settled as saved whose reopened record this act could not
+#: read back: never shown as done.
+UNCONFIRMED_STATUS = "Check the record: the reopened record could not be confirmed"
+
+
+def stopped_status(run: RunFacts) -> str:
+    """An unchecked run's status, never the engine's "done" label.
+
+    The engine may settle a run as saved while this act still can't confirm
+    it (say its saved report can't be read), so a run that isn't checked
+    here never borrows the engine's label for a checked one.
+    """
+
+    if run.not_ready:
+        return NOT_READY_STATUS
+    if says_verified(run.transaction_outcome) or says_verified(run.execution_outcome):
+        return UNCONFIRMED_STATUS
+    return run.plain_label or run.execution_outcome
+
+
 def checked_phrase(phrase: str) -> str:
     """A scene's phrase for checked runs, or the engine's word when it has none."""
 
@@ -138,9 +159,7 @@ def run_status(run: RunFacts, marks: Marks, scene: Scene = MOCKMED) -> str:
     if run.checked:
         again = " (on a second try)" if run.repeated else ""
         return f"{marks.ok} {checked_phrase(scene.checked_in)}{again}"
-    if run.not_ready:
-        return f"{marks.stop} {NOT_READY_STATUS}"
-    return f"{marks.stop} {run.plain_label or run.execution_outcome}"
+    return f"{marks.stop} {stopped_status(run)}"
 
 
 def skipped_break_line(scene: Scene = MOCKMED) -> str:
@@ -1250,11 +1269,7 @@ class RichView(_Base):
             )
         else:
             mark = f"[red]{self.marks.stop}[/]"
-            status = (
-                NOT_READY_STATUS
-                if run.not_ready
-                else run.plain_label or run.execution_outcome
-            )
+            status = stopped_status(run)
         return (
             f"   {mark} {_escape(run.note):<{_LABEL_WIDTH - 6}} "
             f"[dim]{_escape(status)} {seconds(run.seconds)}[/]"

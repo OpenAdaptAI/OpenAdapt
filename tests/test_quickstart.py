@@ -41,6 +41,7 @@ from openadapt.quickstart.engine import (
     SealFacts,
     SealPages,
     StepTicker,
+    checked_word,
     demo_step_label,
 )
 from openadapt.quickstart.images import (
@@ -54,7 +55,14 @@ from openadapt.quickstart.restart import NoteRun, RestartFacts
 from openadapt.quickstart.scene import MOCKMED, OPENEMR
 from openadapt.quickstart.screen_check import ScreenCheck
 from openadapt.quickstart.story import NextSteps, Outcome, run_story
-from openadapt.quickstart.view import Marks, PlainView, RichView, make_view, more_lines
+from openadapt.quickstart.view import (
+    Marks,
+    PlainView,
+    RichView,
+    make_view,
+    more_lines,
+    run_status,
+)
 
 SNAPSHOT = Path(__file__).parent / "snapshots" / "quickstart_plain.snapshot"
 
@@ -899,6 +907,47 @@ def _visible(text: str) -> str:
     return re.sub(r"\x1b\[[0-9;]*m", "", text)
 
 
+def test_an_unreadable_saved_report_is_never_done_and_checked(tmp_path, monkeypatch):
+    """The engine settles the run VERIFIED, but its saved report can't be read."""
+
+    from types import SimpleNamespace
+
+    import openadapt_flow.report
+
+    from openadapt.quickstart import engine as engine_module
+    from openadapt.quickstart import screen_check
+
+    counts = SimpleNamespace(effect=1)
+    report = SimpleNamespace(
+        execution_outcome="VERIFIED",
+        transaction_outcome="VERIFIED",
+        model_calls=0,
+        outcome_envelope=SimpleNamespace(
+            required_contracts=counts, passed_contracts=counts
+        ),
+    )
+    monkeypatch.setattr(screen_check, "run_checked", lambda **_kw: report)
+    monkeypatch.setattr(screen_check, "read_report", lambda _run_dir: {})
+    monkeypatch.setattr(openadapt_flow.report, "render_run_report", lambda _d: None)
+    monkeypatch.setattr(engine_module, "_write_run_summary", lambda *_a: None)
+    run = engine_module.run_program(
+        base_url="http://127.0.0.1:1",
+        workflow=SimpleNamespace(params={}),
+        bundle_dir=tmp_path / "bundle",
+        run_dir=tmp_path / "run-1",
+        index=1,
+        note="a note",
+        visible=False,
+    )
+    assert run.checked is False
+    assert run.plain_label == "Done and checked"  # the engine's own label
+    plain = run_status(run, Marks("utf-8"))
+    assert plain.startswith("■ ") and "Done and checked" not in plain
+    assert "could not be confirmed" in plain
+    rich = _visible(RichView(_Terminal(), environ={}, animate=False)._run_text(run))
+    assert "Done and checked" not in rich and "could not be confirmed" in rich
+
+
 def test_terminal_finale_is_short_with_every_optional_line(root, monkeypatch):
     stream = _Terminal()
     outcome = Outcome(root=root, seal=SealFacts("seal-ed25519-0", 5))
@@ -1380,7 +1429,7 @@ def test_real_quickstart(tmp_path, monkeypatch, capfd):
     assert restart.killed and restart.copies == [1, 1]
     assert restart.after[0].skipped and restart.after[0].actions == 0
     assert restart.after[0].ledger_outcome == "VERIFIED"
-    assert f"{runs} of {runs} saved and checked" in output
+    assert f"{runs} of {runs} {checked_word()}" in output
     from openadapt_flow import sealed_set
 
     notes = []
