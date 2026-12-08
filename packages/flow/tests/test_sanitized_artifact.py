@@ -2907,3 +2907,372 @@ def test_a_landmark_row_requires_a_digest_and_four_finite_numbers():
     assert not _is_landmark_row(["35009404e49e6eb9", float("inf"), 122.0, 40, 24])
     assert not _is_landmark_row(["35009404e49e6eb9", 52.0, float("nan"), 40, 24])
     assert not _is_landmark_row(("35009404e49e6eb9", 52.0, 122.0, 40, 24))
+
+
+# --- R3: strict outbound manifest, read-once archive, exact widths ---
+
+
+def test_a_seventeen_digit_value_is_not_a_landmark_digest(tmp_path):
+    """render_scale writes exactly 16 hex characters (an HMAC truncated by
+    ``runtime.identity_template``); the digest slot accepted 16..128, so a
+    17-digit record number passed as a digest."""
+    from openadapt_flow.report_redaction import REDACTED
+    from openadapt_flow.runtime import identity_template
+    from openadapt_flow.sanitized_artifact import _is_landmark_row
+
+    assert identity_template._DIGEST_HEX == 16
+    assert len(identity_template._hash(b"salt", "label")) == 16
+    assert _is_landmark_row(["35009404e49e6eb9", 52.0, 122.0, 40, 24])
+    for digest in ("12345678901234567", "35009404e49e6eb90", "35009404e49e6eb"):
+        assert not _is_landmark_row([digest, 52.0, 122.0, 40, 24])
+    # The producer writes lowercase hex.
+    assert not _is_landmark_row(["35009404E49E6EB9", 52.0, 122.0, 40, 24])
+
+    privacy.set_text_scrubber(PresidioLikeScrubber())
+    bundle, keys = tmp_path / "bundle", tmp_path / "keys"
+    _wrap_files(bundle, keys=keys)
+    layout_path = bundle / "templates" / "layout_fingerprint.json"
+    layout = json.loads(layout_path.read_text())
+    layout["scale_landmarks"]["steps"]["step_002"] = [
+        ["35009404e49e6eb9", 52.0, 122.0, 40, 24],
+        ["12345678901234567", 52.0, 122.0, 40, 24],
+    ]
+    layout_path.write_text(json.dumps(layout), encoding="utf-8")
+
+    destination = tmp_path / "sanitized"
+    sanitize_artifact(bundle, destination, kind="bundle")
+
+    for rel, data in _tree(destination).items():
+        assert b"12345678901234567" not in data, rel
+    out_layout = json.loads(
+        (destination / "templates" / "layout_fingerprint.json").read_text()
+    )
+    assert out_layout["scale_landmarks"]["steps"]["step_002"] == [
+        ["35009404e49e6eb9", 52.0, 122.0, 40, 24],
+        REDACTED,
+    ]
+
+
+@pytest.mark.parametrize(
+    "document",
+    ["1e400", "-1e400", '{"viewport": [1e400, 800]}', '{"x": [1, 2.5e999]}'],
+)
+def test_an_overflowing_json_float_is_refused(document):
+    """``1e400`` is valid JSON syntax that ``float`` turns into infinity, and
+    ``parse_constant`` never sees it."""
+    from openadapt_flow.sanitized_artifact import _load_json
+
+    with pytest.raises(SanitizationError, match="non-finite JSON number"):
+        _load_json(document)
+    assert _load_json('{"viewport": [1280.5, 800]}') == {"viewport": [1280.5, 800]}
+    assert _load_json("1e308") == 1e308
+
+
+def test_an_overflowing_viewport_float_stops_sanitization(tmp_path):
+    bundle, keys = tmp_path / "bundle", tmp_path / "keys"
+    _wrap_files(bundle, keys=keys)
+    layout_path = bundle / "templates" / "layout_fingerprint.json"
+    text = json.dumps(json.loads(layout_path.read_text(encoding="utf-8")))
+    assert '"viewport": [1280, 800]' in text
+    layout_path.write_text(
+        text.replace('"viewport": [1280, 800]', '"viewport": [1e400, 800]'),
+        encoding="utf-8",
+    )
+    with pytest.raises(SanitizationError, match="non-finite JSON number"):
+        sanitize_artifact(bundle, tmp_path / "sanitized", kind="bundle")
+    assert not (tmp_path / "sanitized").exists()
+
+
+def test_json_equality_tells_booleans_from_numbers():
+    from openadapt_flow.sanitized_artifact import _json_equal
+
+    assert _json_equal(
+        {"a": [1, 2.5, True, None, "x"]}, {"a": [1, 2.5, True, None, "x"]}
+    )
+    assert not _json_equal({"encrypted": 0}, {"encrypted": False})
+    assert not _json_equal({"encrypted": 1}, {"encrypted": True})
+    assert not _json_equal([1], [1.0])
+    assert not _json_equal({"a": 1}, {"a": 1, "b": 2})
+    assert not _json_equal([1, 2], [1])
+
+
+def test_a_sidecar_manifest_boolean_written_as_a_number_is_refused(tmp_path):
+    """``0 == False`` in Python, so ``"encrypted": 0`` in ``manifest.json``
+    matched the sealed ``"encrypted": false`` and its bytes were copied."""
+    bundle = _phi_free_canonical_bundle(tmp_path)
+    sidecar = bundle / "manifest.json"
+    data = json.loads(sidecar.read_text(encoding="utf-8"))
+    assert data["encrypted"] is False
+    data["encrypted"] = 0
+    sidecar.write_text(json.dumps(data), encoding="utf-8")
+    destination = tmp_path / "sanitized"
+    with pytest.raises(SanitizationError, match="does not match the sealed"):
+        sanitize_artifact(bundle, destination, kind="bundle")
+    assert not destination.exists()
+
+
+def test_approval_rescan_refuses_a_sidecar_boolean_written_as_a_number(tmp_path):
+    bundle = _phi_free_canonical_bundle(tmp_path)
+    destination = tmp_path / "sanitized"
+    sanitize_artifact(bundle, destination, kind="bundle")
+    sidecar = destination / "manifest.json"
+    data = json.loads(sidecar.read_text(encoding="utf-8"))
+    data["encrypted"] = 0
+    sidecar.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    _reinventory(destination, "manifest.json")
+    with pytest.raises(SanitizationError, match="does not match the sealed"):
+        approve_derivative(destination, source=bundle, reviewer="privacy-reviewer")
+    assert not approved_archive_path(destination).exists()
+
+
+def _reinventory(dest: Path, rel: str) -> None:
+    """Re-hash one derivative file into its manifest, as an attacker who can
+    write the whole derivative directory would."""
+    from openadapt_flow.sanitized_artifact import _canonical_hash, _tree_rows
+
+    path = dest / MANIFEST_NAME
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    for entry in manifest["files"]:
+        if entry["path"] == rel:
+            entry["derivative_sha256"] = hashlib.sha256(
+                (dest / rel).read_bytes()
+            ).hexdigest()
+    manifest["derivative_tree_sha256"] = _canonical_hash(_tree_rows(dest))
+    path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+
+
+def _edit_manifest(dest: Path, edit) -> None:
+    path = dest / MANIFEST_NAME
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    edit(manifest)
+    path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        pytest.param(
+            lambda m: m.__setitem__("note", "PATIENT Jane Roe MRN 999111"),
+            id="extra-top-level-field",
+        ),
+        pytest.param(
+            lambda m: m["limitations"].append("PATIENT Jane Roe MRN 999111"),
+            id="extra-limitation",
+        ),
+        pytest.param(
+            lambda m: m["limitations"].__setitem__(
+                0, "Reviewed for PATIENT Jane Roe MRN 999111."
+            ),
+            id="modified-limitation",
+        ),
+        pytest.param(lambda m: m.__setitem__("limitations", []), id="no-limitations"),
+        pytest.param(
+            lambda m: m["files"][0].__setitem__("note", "PATIENT Jane Roe MRN 999111"),
+            id="extra-entry-field",
+        ),
+        pytest.param(
+            lambda m: m["files"][0]["manual_redactions"].append(
+                {"type": "text-literal", "note": "PATIENT Jane Roe MRN 999111"}
+            ),
+            id="free-text-redaction",
+        ),
+        pytest.param(
+            lambda m: m.__setitem__("residual_findings", ["PATIENT Jane Roe"]),
+            id="residual-finding-text",
+        ),
+        pytest.param(
+            lambda m: m.__setitem__("created_at", "PATIENT Jane Roe MRN 999111"),
+            id="free-text-timestamp",
+        ),
+        pytest.param(
+            lambda m: m.__setitem__("updated_at", "PATIENT Jane Roe MRN 999111"),
+            id="free-text-updated-at",
+        ),
+        pytest.param(
+            lambda m: m.__setitem__(
+                "approval_verification",
+                {
+                    "verified_at": "2026-01-01T00:00:00+00:00",
+                    "method": "full-stable-rescan",
+                    "file_count": 3,
+                    "unresolved": 0,
+                    "note": "PATIENT Jane Roe MRN 999111",
+                },
+            ),
+            id="extra-approval-verification-field",
+        ),
+        pytest.param(
+            lambda m: m["files"][0].__setitem__("index", True), id="boolean-index"
+        ),
+        pytest.param(
+            lambda m: m.__setitem__("source_file_count", 3.0), id="float-count"
+        ),
+    ],
+)
+def test_the_outbound_sanitization_manifest_holds_only_sanitizer_fields(tmp_path, edit):
+    """The root manifest leaves the machine in the approved archive. Unknown
+    keys and arbitrary ``limitations`` text were accepted and the raw bytes
+    archived, so a note holding PHI left in the approved ZIP."""
+    source = _recording(tmp_path)
+    dest = tmp_path / "sanitized"
+    sanitize_artifact(source, dest, kind="recording")
+    _edit_manifest(dest, edit)
+    for action in (
+        load_and_verify_derivative,
+        lambda d: approve_derivative(d, source=source, reviewer="alice"),
+    ):
+        with pytest.raises(
+            SanitizationError, match="Invalid sanitization manifest"
+        ) as exc:
+            action(dest)
+        assert "Jane Roe" not in str(exc.value)
+    assert not approved_archive_path(dest).exists()
+
+
+def test_the_archived_manifest_is_regenerated_from_validated_fields(tmp_path):
+    """The archive never copies the manifest's bytes from disk: a manifest
+    reformatted on disk (whitespace, key order) still archives the one
+    canonical serialization of its validated fields."""
+    from openadapt_flow.sanitized_artifact import _LIMITATIONS
+
+    source = _recording(tmp_path)
+    dest = tmp_path / "sanitized"
+    manifest = sanitize_artifact(source, dest, kind="recording")
+    assert manifest["limitations"] == list(_LIMITATIONS)
+    approve_derivative(dest, source=source, reviewer="alice")
+    path = dest / MANIFEST_NAME
+    canonical = path.read_bytes()
+    compact = json.dumps(json.loads(canonical), separators=(",", ":")).encode()
+    assert compact != canonical
+    path.write_bytes(compact)
+    # The parsed manifest (and the prior approval's hash of it) is unchanged,
+    # so approval keeps the disk bytes and rebuilds only the archive.
+    approve_derivative(dest, source=source, reviewer="alice")
+    assert path.read_bytes() == compact
+    with zipfile.ZipFile(approved_archive_path(dest)) as zf:
+        archived = zf.read(MANIFEST_NAME)
+    assert archived == canonical
+    assert json.loads(archived)["limitations"] == list(_LIMITATIONS)
+    load_valid_approval(dest)
+
+
+def test_the_archive_holds_the_exact_bytes_the_rescan_read(tmp_path, monkeypatch):
+    """The rescan reopened each file after verification and the archive
+    reopened it again, so content swapped in between the reads reached the
+    ZIP unscanned. Each file is now read once and that buffer is both
+    scanned and archived."""
+    from openadapt_flow import sanitized_artifact as sa
+
+    source = _recording(tmp_path)
+    dest = tmp_path / "sanitized"
+    manifest = sanitize_artifact(source, dest, kind="recording")
+    expected = {
+        entry["path"]: entry["derivative_sha256"] for entry in manifest["files"]
+    }
+    clean = (dest / "meta.json").read_bytes()
+    reads: list[str] = []
+    real_read = sa._read
+    real_scan = sa._scrub_structured_text
+
+    def counting_read(path):
+        reads.append(Path(path).relative_to(dest).as_posix())
+        return real_read(path)
+
+    def swap_after_scan(text, **kwargs):
+        # The scan has its buffer; swap PHI onto disk for every later read.
+        (dest / "meta.json").write_text('{"patient":"Jane Doe"}', encoding="utf-8")
+        return real_scan(text, **kwargs)
+
+    monkeypatch.setattr(sa, "_read", counting_read)
+    monkeypatch.setattr(sa, "_scrub_structured_text", swap_after_scan)
+    approve_derivative(dest, source=source, reviewer="alice")
+
+    assert sorted(reads) == sorted(expected), "each inventoried file is read once"
+    with zipfile.ZipFile(approved_archive_path(dest)) as zf:
+        assert zf.read("meta.json") == clean
+        for rel, digest in expected.items():
+            assert hashlib.sha256(zf.read(rel)).hexdigest() == digest
+    assert b"Jane Doe" in (dest / "meta.json").read_bytes()
+    # The swapped file no longer matches the inventory the approval bound.
+    with pytest.raises(SanitizationError, match="changed or are not fully"):
+        load_valid_approval(dest)
+
+
+def test_a_read_that_does_not_match_the_inventory_hash_is_refused(
+    tmp_path, monkeypatch
+):
+    from openadapt_flow import sanitized_artifact as sa
+
+    source = _recording(tmp_path)
+    dest = tmp_path / "sanitized"
+    sanitize_artifact(source, dest, kind="recording")
+    real_read = sa._read
+
+    def swapped_read(path):
+        data = real_read(path)
+        if Path(path).name == "meta.json":
+            return b'{"patient":"Jane Doe"}'
+        return data
+
+    monkeypatch.setattr(sa, "_read", swapped_read)
+    with pytest.raises(SanitizationError, match="changed after verification"):
+        approve_derivative(dest, source=source, reviewer="alice")
+    assert not approved_archive_path(dest).exists()
+
+
+def test_archive_members_must_be_the_verified_buffers():
+    from openadapt_flow import sanitized_artifact as sa
+
+    manifest = {"files": [{"path": "a.json", "derivative_sha256": "0" * 64}]}
+    with pytest.raises(SanitizationError, match="changed after verification"):
+        sa._approved_members(manifest, [("a.json", b"{}")])
+    with pytest.raises(SanitizationError, match="do not match the inventory"):
+        sa._approved_members(manifest, [])
+
+
+def test_approval_rescan_binds_workflow_py_to_the_scanned_workflow_json(
+    tmp_path, monkeypatch
+):
+    """``workflow.py`` is checked against a rendering of the workflow loaded
+    from disk; that load must be the ``workflow.json`` the rescan read."""
+    from openadapt_flow import sanitized_artifact as sa
+
+    bundle = _phi_free_canonical_bundle(tmp_path)
+    destination = tmp_path / "sanitized"
+    sanitize_artifact(bundle, destination, kind="bundle")
+    real_load = Workflow.load
+
+    def load_another(cls_or_path, *args, **kwargs):
+        workflow = real_load(destination)
+        workflow.steps[0].intent = "open the form for Jane Doe"
+        return workflow
+
+    monkeypatch.setattr(Workflow, "load", staticmethod(load_another))
+    with pytest.raises(SanitizationError, match="workflow.json changed"):
+        sa._rescan_derivative(destination)
+
+
+def test_a_nested_approval_name_round_trips_as_content(tmp_path):
+    """Only the root ``.openadapt-approval.json`` is the approval. The
+    inventory archives a nested file of that name as content, so extraction
+    must accept it there, or an approved archive could not be materialized."""
+    source = _recording(tmp_path)
+    (source / "frames" / APPROVAL_NAME).write_text(
+        '{"note": "synthetic"}', encoding="utf-8"
+    )
+    dest = tmp_path / "sanitized"
+    sanitize_artifact(source, dest, kind="recording")
+    approval = approve_derivative(dest, source=source, reviewer="alice")
+    archive = approved_archive_path(dest)
+    with zipfile.ZipFile(archive) as zf:
+        assert f"frames/{APPROVAL_NAME}" in zf.namelist()
+        assert APPROVAL_NAME not in zf.namelist()
+    record = tmp_path / "approval.json"
+    record.write_text(json.dumps(approval), encoding="utf-8")
+    out = tmp_path / "elsewhere" / "recording"
+    assert (
+        materialize_approved_derivative(archive, approval=record, destination=out)
+        == approval
+    )
+    assert (out / "frames" / APPROVAL_NAME).is_file()
+    assert load_valid_approval(out) == approval

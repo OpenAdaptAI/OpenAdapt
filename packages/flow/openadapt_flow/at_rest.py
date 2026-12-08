@@ -52,7 +52,7 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final, Iterator, Optional
 
@@ -768,11 +768,15 @@ DEFAULT_SEALS_ARTIFACTS: Final[bool] = True
 @dataclass
 class _PlaintextDraft:
     """One :func:`plaintext_draft` block: the source to record, the resolved
-    directory the exception covers, and whether the block is still open."""
+    directory the exception covers, whether the block is still open, and the
+    process that opened it. ``fork()`` copies ``active`` into the child, where
+    the parent closing the block can never clear it, so the exception holds
+    only in the opening process."""
 
     source: str
     root: Path
     active: bool = True
+    pid: int = field(default_factory=os.getpid)
 
 
 #: Set by :func:`plaintext_draft` for one block on one thread (or task). A
@@ -809,7 +813,7 @@ def _inside_plaintext_draft(path: Path | str) -> Optional[str]:
     """The :func:`plaintext_draft` source when ``path`` is inside the root of
     a block that is still open."""
     draft = _PLAINTEXT_DRAFT.get()
-    if draft is None or not draft.active:
+    if draft is None or not draft.active or draft.pid != os.getpid():
         return None
     return draft.source if Path(path).resolve().is_relative_to(draft.root) else None
 

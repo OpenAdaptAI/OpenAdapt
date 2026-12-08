@@ -1160,14 +1160,20 @@ def _is_number_pair(value: Any) -> bool:
     )
 
 
+#: A scale landmark's label digest: exactly the 16 lowercase hex characters
+#: ``runtime.identity_template`` truncates its HMAC to. A wider hex-shaped
+#: value (a 17-digit record number) is not a digest Flow wrote.
+_LANDMARK_DIGEST = re.compile(r"[0-9a-f]{16}")
+
+
 def _is_landmark_row(value: Any) -> bool:
-    """Whether ``value`` is ``[digest, x, y, w, h]``: a hex label digest and
-    four finite numbers, as render_scale writes a scale landmark."""
+    """Whether ``value`` is ``[digest, x, y, w, h]``: a 16-hex label digest
+    and four finite numbers, as render_scale writes a scale landmark."""
     return (
         isinstance(value, list)
         and len(value) == 5
         and isinstance(value[0], str)
-        and bool(_SHAPES["hex"].fullmatch(value[0]))
+        and bool(_LANDMARK_DIGEST.fullmatch(value[0]))
         and all(_is_finite_number(item) for item in value[1:])
     )
 
@@ -1195,13 +1201,40 @@ def _reject_json_constant(name: str) -> Any:
     raise SanitizationError("non-finite JSON number")
 
 
+def _parse_finite_float(text: str) -> float:
+    """A ``parse_float`` hook: ``1e400`` is valid JSON syntax but parses to
+    infinity, which ``parse_constant`` never sees."""
+    value = float(text)
+    if not math.isfinite(value):
+        raise SanitizationError("non-finite JSON number")
+    return value
+
+
 def _load_json(text: str) -> Any:
     """Parse JSON, refusing a repeated key or a non-finite number."""
     return json.loads(
         text,
         object_pairs_hook=_unique_json_object,
         parse_constant=_reject_json_constant,
+        parse_float=_parse_finite_float,
     )
+
+
+def _json_equal(left: Any, right: Any) -> bool:
+    """JSON equality that tells types apart: Python's ``==`` holds
+    ``0 == False`` and ``1 == 1.0``, so ``"encrypted": 0`` would equal
+    ``"encrypted": false``."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(
+            _json_equal(left[key], right[key]) for key in left
+        )
+    if isinstance(left, list):
+        return len(left) == len(right) and all(
+            _json_equal(a, b) for a, b in zip(left, right)
+        )
+    return bool(left == right)
 
 
 def _scrub_json_value(
@@ -1777,11 +1810,14 @@ def _image_metadata_free(data: bytes) -> bool:
         raise SanitizationError(f"Cannot inspect image metadata: {exc}") from exc
 
 
+def _manifest_bytes(manifest: dict[str, Any]) -> bytes:
+    """The one serialization of a sanitization manifest: on disk and in the
+    approved archive."""
+    return (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
 def _write_manifest(dest: Path, manifest: dict[str, Any]) -> None:
-    _write(
-        dest / MANIFEST_NAME,
-        (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8"),
-    )
+    _write(dest / MANIFEST_NAME, _manifest_bytes(manifest))
 
 
 def _derivative_files(dest: Path) -> list[Path]:
@@ -1806,8 +1842,8 @@ def _tree_rows(dest: Path) -> list[tuple[str, str]]:
 def _require_sidecar_manifest(text: str, workflow: Any, context: str) -> None:
     """Refuse a bundle's ``manifest.json`` unless it parses strictly (no
     repeated key, no non-finite number) to the workflow's sealed manifest."""
-    if workflow.manifest is None or _load_json(text) != workflow.manifest.model_dump(
-        mode="json"
+    if workflow.manifest is None or not _json_equal(
+        _load_json(text), workflow.manifest.model_dump(mode="json")
     ):
         raise SanitizationError(
             f"{context} found manifest.json does not match the sealed workflow manifest"
@@ -2121,11 +2157,7 @@ def _sanitize_artifact(
             "review_required": True,
             "residual_findings": [],
             "files": entries,
-            "limitations": [
-                "Automated OCR/NER scrubbing can miss contextual or non-textual PHI.",
-                "Runtime observations can reintroduce PHI and remain subject to the execution boundary.",
-                "Database, video, audio, archive, encrypted, executable, and unknown artifacts are unsupported.",
-            ],
+            "limitations": list(_LIMITATIONS),
         }
         _write_manifest(staging, manifest)
         if writer is not None:
@@ -2142,6 +2174,185 @@ def _sanitize_artifact(
         if writer is not None:
             sealed_set.unregister_writer(writer)
         shutil.rmtree(staging_root, ignore_errors=True)
+
+
+#: The fixed explanatory text of every sanitization manifest. Verification
+#: requires exactly this list, so no other text rides along in it.
+_LIMITATIONS: tuple[str, ...] = (
+    "Automated OCR/NER scrubbing can miss contextual or non-textual PHI.",
+    "Runtime observations can reintroduce PHI and remain subject to the execution boundary.",
+    "Database, video, audio, archive, encrypted, executable, and unknown artifacts are unsupported.",
+)
+_MANIFEST_KEYS = frozenset(
+    {
+        "schema_version",
+        "policy_version",
+        "scrubber_version",
+        "transformation",
+        "transformation_sha256",
+        "created_at",
+        "source_name_sha256",
+        "kind",
+        "source_file_count",
+        "processed_file_count",
+        "coverage_complete",
+        "source_tree_sha256",
+        "derivative_tree_sha256",
+        "execution_semantics",
+        "runtime_semantics_validated",
+        "trusted_boundary_required_at_runtime",
+        "review_required",
+        "residual_findings",
+        "files",
+        "limitations",
+    }
+)
+#: Written by review (``updated_at``) and approval (``approval_verification``).
+_OPTIONAL_MANIFEST_KEYS = frozenset({"updated_at", "approval_verification"})
+_ENTRY_KEYS = frozenset(
+    {
+        "index",
+        "source_path_sha256",
+        "path",
+        "handler",
+        "source_sha256",
+        "derivative_sha256",
+        "changed",
+        "renamed",
+        "manual_redactions",
+        "verification",
+    }
+)
+_REDACTION_KEYS = {
+    "text-literal": frozenset(
+        {"type", "literal_sha256", "replacement_sha256", "matches"}
+    ),
+    "image-rectangle": frozenset({"type", "x", "y", "width", "height"}),
+}
+_APPROVAL_VERIFICATION_KEYS = frozenset(
+    {"verified_at", "method", "file_count", "unresolved"}
+)
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+_UTC_TIMESTAMP = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?\+00:00"
+)
+
+
+def _is_count(value: Any) -> bool:
+    """A non-negative JSON integer; ``true`` is not ``1``."""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _is_sha256(value: Any) -> bool:
+    return isinstance(value, str) and bool(_SHA256_HEX.fullmatch(value))
+
+
+def _is_utc_timestamp(value: Any) -> bool:
+    return isinstance(value, str) and bool(_UTC_TIMESTAMP.fullmatch(value))
+
+
+def _valid_redaction(item: Any) -> bool:
+    if not isinstance(item, dict):
+        return False
+    keys = _REDACTION_KEYS.get(item.get("type"))  # type: ignore[arg-type]
+    if keys is None:
+        return False
+    extra = set(item) - keys
+    if extra - {"reviewer_added"} or not keys <= set(item):
+        return False
+    if "reviewer_added" in item and item["reviewer_added"] is not True:
+        return False
+    if item["type"] == "text-literal":
+        return (
+            _is_sha256(item["literal_sha256"])
+            and _is_sha256(item["replacement_sha256"])
+            and _is_count(item["matches"])
+        )
+    return all(_is_count(item[key]) for key in ("x", "y", "width", "height"))
+
+
+def _valid_entry(entry: Any) -> bool:
+    return (
+        isinstance(entry, dict)
+        and set(entry) == _ENTRY_KEYS
+        and _is_count(entry["index"])
+        and isinstance(entry["path"], str)
+        and entry["handler"] in {"utf8-text", "image-ocr-redaction"}
+        and all(
+            _is_sha256(entry[key])
+            for key in ("source_path_sha256", "source_sha256", "derivative_sha256")
+        )
+        and isinstance(entry["changed"], bool)
+        and isinstance(entry["renamed"], bool)
+        and isinstance(entry["manual_redactions"], list)
+        and all(_valid_redaction(item) for item in entry["manual_redactions"])
+        and entry["verification"] == "stable-second-pass"
+    )
+
+
+def _require_manifest_schema(manifest: dict[str, Any]) -> None:
+    """Refuse a sanitization manifest unless every field is one the sanitizer
+    writes, with the type and form it writes.
+
+    The manifest leaves the machine in the approved archive. An unknown key,
+    a free-text field or edited ``limitations`` could carry PHI past every
+    scrubber, so nothing here is free text: values are hashes, counts,
+    booleans, timestamps, fixed enumerations or the fixed ``_LIMITATIONS``.
+    The ``transformation`` identity is pinned exactly by
+    ``_require_current_transformation``. Errors never quote a value.
+    """
+    keys = set(manifest)
+    if not _MANIFEST_KEYS <= keys or keys - _MANIFEST_KEYS - _OPTIONAL_MANIFEST_KEYS:
+        raise SanitizationError(
+            "Invalid sanitization manifest: unexpected or missing fields"
+        )
+    files = manifest["files"]
+    verification = manifest.get("approval_verification", {})
+    valid = (
+        type(manifest["schema_version"]) is int
+        and manifest["schema_version"] == SCHEMA_VERSION
+        and manifest["policy_version"] == POLICY_VERSION
+        and isinstance(manifest["scrubber_version"], str)
+        and _is_sha256(manifest["transformation_sha256"])
+        and _is_utc_timestamp(manifest["created_at"])
+        and ("updated_at" not in manifest or _is_utc_timestamp(manifest["updated_at"]))
+        and _is_sha256(manifest["source_name_sha256"])
+        and manifest["kind"] in {"recording", "bundle"}
+        and _is_count(manifest["source_file_count"])
+        and _is_count(manifest["processed_file_count"])
+        and isinstance(files, list)
+        and manifest["processed_file_count"] == len(files)
+        and manifest["coverage_complete"] is True
+        and manifest["source_file_count"] == manifest["processed_file_count"]
+        and _is_sha256(manifest["source_tree_sha256"])
+        and _is_sha256(manifest["derivative_tree_sha256"])
+        and manifest["execution_semantics"]
+        in {"preserved", "requires-parameterization-validation", "not-preserved"}
+        and manifest["runtime_semantics_validated"] is False
+        and manifest["trusted_boundary_required_at_runtime"] is True
+        and manifest["review_required"] is True
+        and type(manifest["residual_findings"]) is list
+        and manifest["residual_findings"] == []
+        and type(manifest["limitations"]) is list
+        and manifest["limitations"] == list(_LIMITATIONS)
+        and all(_valid_entry(entry) for entry in files)
+        and (
+            "approval_verification" not in manifest
+            or (
+                isinstance(verification, dict)
+                and set(verification) == _APPROVAL_VERIFICATION_KEYS
+                and _is_utc_timestamp(verification["verified_at"])
+                and verification["method"] == "full-stable-rescan"
+                and _is_count(verification["file_count"])
+                and type(verification["unresolved"]) is int
+                and verification["unresolved"] == 0
+            )
+        )
+    )
+    if not valid:
+        raise SanitizationError(
+            "Invalid sanitization manifest: a field is not in the sanitizer's form"
+        )
 
 
 def load_and_verify_derivative(destination: Path) -> dict[str, Any]:
@@ -2173,6 +2384,7 @@ def load_and_verify_derivative(destination: Path) -> dict[str, Any]:
         raise SanitizationError("Derivative files changed or are not fully inventoried")
     if _canonical_hash(list(actual)) != manifest.get("derivative_tree_sha256"):
         raise SanitizationError("Derivative tree hash does not match its manifest")
+    _require_manifest_schema(manifest)
     _require_current_transformation(manifest)
     return manifest
 
@@ -2182,15 +2394,85 @@ def approval_path(destination: Path) -> Path:
 
 
 def _rescan_derivative(destination: Path) -> dict[str, Any]:
+    return _rescan_derivative_members(destination)[0]
+
+
+def _rescan_derivative_members(
+    destination: Path,
+) -> tuple[dict[str, Any], list[tuple[str, bytes]]]:
     with _sanitization_operation():
         return _rescan_derivative_impl(destination)
 
 
-def _rescan_derivative_impl(destination: Path) -> dict[str, Any]:
+def _verified_members(
+    destination: Path, manifest: dict[str, Any]
+) -> list[tuple[str, bytes]]:
+    """Each inventoried file's bytes, read exactly once and checked against
+    its verified hash. The rescan inspects these buffers and the archive
+    writes these same buffers, so no later read can swap content in."""
+    members: list[tuple[str, bytes]] = []
+    for entry in manifest["files"]:
+        raw = _read(destination / entry["path"])
+        if _sha256_bytes(raw) != entry["derivative_sha256"]:
+            raise SanitizationError(
+                "Derivative files changed after verification; approve again"
+            )
+        members.append((entry["path"], raw))
+    return members
+
+
+def _member_text(raw: bytes, rel: str) -> str:
+    """A buffer's text with the newline translation of ``_read_text``."""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise SanitizationError(f"{rel} is not UTF-8 text") from exc
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _require_workflow_is_buffer(workflow: Any, raw: Optional[bytes]) -> None:
+    """Refuse unless ``workflow`` (loaded from disk, to verify its seal) is
+    the workflow the rescanned ``workflow.json`` buffer holds.
+
+    ``workflow.py`` and ``manifest.json`` are checked against renderings of
+    the loaded workflow, so a ``workflow.json`` swapped in only for the load
+    would otherwise vouch for archived bytes the scrubber never read."""
+    from openadapt_flow import bundle_validation as _bv
+    from openadapt_flow.ir import BundleManifest, Workflow
+
+    if raw is None:
+        raise SanitizationError("Approval rescan found no inventoried workflow.json")
+    embedded: Any = None
+    try:
+        document = _bv.parse_bundle_json(raw)
+        buffered = Workflow.model_validate(_bv.migrate_bundle_dict(document))
+        embedded = document.get("manifest")
+        if embedded is not None:
+            buffered.manifest = BundleManifest.model_validate(embedded)
+    except SanitizationError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - never echo bundle content
+        raise SanitizationError(
+            "Approval rescan cannot read the inventoried workflow.json"
+        ) from exc
+    exclude = None if embedded is not None else {"manifest"}
+    if not _json_equal(
+        buffered.model_dump(mode="json", exclude=exclude),
+        workflow.model_dump(mode="json", exclude=exclude),
+    ):
+        raise SanitizationError(
+            "Approval rescan found workflow.json changed during verification"
+        )
+
+
+def _rescan_derivative_impl(
+    destination: Path,
+) -> tuple[dict[str, Any], list[tuple[str, bytes]]]:
     """Re-run every handler immediately before approval.
 
     This catches identifiers introduced through a reviewer-supplied replacement
     and proves that manual edits did not skip the automatic second-pass gate.
+    It returns the verified manifest and the exact buffers it rescanned.
     """
     manifest = load_and_verify_derivative(destination)
     scrubber = privacy.get_scrubber()
@@ -2198,12 +2480,15 @@ def _rescan_derivative_impl(destination: Path) -> dict[str, Any]:
         raise SanitizationError(
             "Cannot approve without the manifest's scrubbing capability"
         )
+    members = _verified_members(destination, manifest)
+    buffers = dict(members)
     known_paths = {entry["path"] for entry in manifest["files"]}
     bundle_workflow: Any = None
     for entry in manifest["files"]:
         path = destination / entry["path"]
+        raw = buffers[entry["path"]]
         if entry["handler"] == "utf8-text":
-            current_text = _read_text(path)
+            current_text = _member_text(raw, entry["path"])
             if manifest["kind"] == "bundle" and entry["path"] in {
                 "workflow.py",
                 "manifest.json",
@@ -2213,6 +2498,9 @@ def _rescan_derivative_impl(destination: Path) -> dict[str, Any]:
 
                 if bundle_workflow is None:
                     bundle_workflow = Workflow.load(destination)
+                    _require_workflow_is_buffer(
+                        bundle_workflow, buffers.get("workflow.json")
+                    )
                 if entry["path"] == "workflow.py":
                     expected = render_workflow_py(bundle_workflow)
                     if current_text != expected:
@@ -2246,9 +2534,8 @@ def _rescan_derivative_impl(destination: Path) -> dict[str, Any]:
                     f"Approval rescan found a remaining identifier in {entry['path']}"
                 )
         elif entry["handler"] == "image-ocr-redaction":
-            current_bytes = _read(path)
-            rescanned_bytes = privacy.scrub_image_bytes(current_bytes, force=True)
-            if not _image_pixels_equal(rescanned_bytes, current_bytes):
+            rescanned_bytes = privacy.scrub_image_bytes(raw, force=True)
+            if not _image_pixels_equal(rescanned_bytes, raw):
                 raise SanitizationError(
                     f"Approval rescan found remaining image text in {entry['path']}"
                 )
@@ -2257,7 +2544,7 @@ def _rescan_derivative_impl(destination: Path) -> dict[str, Any]:
                 f"Approval has no verification handler for {entry['path']}"
             )
     _require_current_transformation(manifest)
-    return manifest
+    return manifest, members
 
 
 def approved_archive_path(destination: Path) -> Path:
@@ -2283,45 +2570,40 @@ def read_approved_archive(destination: Path) -> bytes:
 
 
 def _approved_members(
-    destination: Path, manifest: dict[str, Any]
+    manifest: dict[str, Any], members: list[tuple[str, bytes]]
 ) -> list[tuple[str, bytes]]:
-    """The archive's members: each inventoried file, read once and checked
-    against its verified hash, and the root manifest, checked to parse
-    strictly to the verified ``manifest``. Nothing else in the directory
-    reaches the archive."""
-    members: list[tuple[str, bytes]] = []
-    for entry in manifest["files"]:
-        data = _read(destination / entry["path"])
+    """The archive's members: the exact rescanned buffers of the inventory,
+    and the root manifest regenerated from its validated fields (never its
+    bytes on disk). Nothing else in the directory reaches the archive."""
+    if [rel for rel, _ in members] != [entry["path"] for entry in manifest["files"]]:
+        raise SanitizationError("Archive members do not match the inventory")
+    for (_, data), entry in zip(members, manifest["files"]):
         if _sha256_bytes(data) != entry["derivative_sha256"]:
             raise SanitizationError(
                 "Derivative files changed after verification; approve again"
             )
-        members.append((entry["path"], data))
-    raw = _read(destination / MANIFEST_NAME)
-    try:
-        parsed = _load_json(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise SanitizationError(f"Invalid sanitization manifest: {exc}") from exc
-    if parsed != manifest:
-        raise SanitizationError(
-            "The sanitization manifest changed after verification; approve again"
-        )
-    members.append((MANIFEST_NAME, raw))
-    return sorted(members, key=lambda member: Path(member[0]))
+    _require_manifest_schema(manifest)
+    outbound = [*members, (MANIFEST_NAME, _manifest_bytes(manifest))]
+    return sorted(outbound, key=lambda member: Path(member[0]))
 
 
-def _write_deterministic_archive(destination: Path, manifest: dict[str, Any]) -> bytes:
+def _write_deterministic_archive(
+    destination: Path,
+    manifest: dict[str, Any],
+    members: list[tuple[str, bytes]],
+) -> bytes:
     """Freeze the reviewed bytes with stable names, order, metadata, and time.
 
-    Only the verified inventory and the verified root manifest are archived.
-    The zip is built in memory. A sealed derivative's archive is encrypted
-    before it is written; the approval hashes the zip bytes either way."""
+    Only the rescanned inventory buffers and the regenerated root manifest
+    are archived; nothing is read from disk here. The zip is built in
+    memory. A sealed derivative's archive is encrypted before it is written;
+    the approval hashes the zip bytes either way."""
     archive = approved_archive_path(destination)
     buffer = BytesIO()
     with zipfile.ZipFile(
         buffer, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9
     ) as zf:
-        for rel, data in _approved_members(destination, manifest):
+        for rel, data in _approved_members(manifest, members):
             info = zipfile.ZipInfo(rel, date_time=(1980, 1, 1, 0, 0, 0))
             info.compress_type = zipfile.ZIP_DEFLATED
             info.external_attr = 0o100600 << 16
@@ -2355,7 +2637,7 @@ def approve_derivative(
     if not reviewer.strip():
         raise SanitizationError("Reviewer identity must not be empty")
     destination = Path(destination)
-    manifest = _rescan_derivative(destination)
+    manifest, members = _rescan_derivative_members(destination)
     _verify_original_source(Path(source), manifest)
     if automatic and not manifest.get("coverage_complete"):
         raise SanitizationError("Automatic approval requires complete type coverage")
@@ -2381,7 +2663,7 @@ def approve_derivative(
         }
         manifest["approval_verification"] = existing_verification
         _write_manifest(destination, manifest)
-    archive_bytes = _write_deterministic_archive(destination, manifest)
+    archive_bytes = _write_deterministic_archive(destination, manifest, members)
     archive_hash = _sha256_bytes(archive_bytes)
     approval = {
         "schema_version": SCHEMA_VERSION,
@@ -2502,7 +2784,9 @@ def _extract_approved_archive(archive: Path, destination: Path) -> None:
                 )
             if (info.external_attr >> 16) & 0o170000 == 0o120000:
                 raise SanitizationError(f"Approved archive holds a symlink: {name!r}")
-            if rel.name == APPROVAL_NAME:
+            # Only the root approval is metadata; a nested file of that name
+            # is inventoried content, archived like any other (_tree_rows).
+            if rel == PurePosixPath(APPROVAL_NAME):
                 raise SanitizationError(
                     "Approved archive must not carry its own approval"
                 )

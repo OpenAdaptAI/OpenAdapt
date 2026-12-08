@@ -1099,6 +1099,30 @@ def test_a_task_that_outlives_its_plaintext_draft_block_seals(
     assert after is True
 
 
+def test_a_forked_child_of_a_plaintext_draft_block_seals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``fork()`` copies the open handle (``active=True``) into the child,
+    where the parent closing the block can never clear it, so a forked worker
+    wrote plaintext for as long as it lived. The exception holds only in the
+    process that opened the block."""
+
+    import os
+
+    from openadapt_flow import at_rest
+
+    for name in (at_rest.OPT_OUT_ENV, at_rest.ENCRYPT_ENV, at_rest.MODE_ENV):
+        monkeypatch.delenv(name, raising=False)
+    draft_dir = tmp_path / "draft"
+    parent = os.getpid()
+    with at_rest.plaintext_draft("a JIT draft", root=draft_dir):
+        assert not at_rest.seal_new("a compiled bundle", draft_dir / "bundle")
+        monkeypatch.setattr(os, "getpid", lambda: parent + 1)
+        assert at_rest.seal_new("a compiled bundle", draft_dir / "bundle")
+        monkeypatch.setattr(os, "getpid", lambda: parent)
+        assert not at_rest.seal_new("a compiled bundle", draft_dir / "bundle")
+
+
 def _bare_recordings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, count: int
 ) -> list[Any]:
