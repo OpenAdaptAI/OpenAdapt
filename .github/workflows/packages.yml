@@ -226,7 +226,9 @@ jobs:
           # The optional eligibility connector is tested against the in-tree core.
           eligibility="$(hit "^packages/(connectors/eligibility|flow|types)/|$wf")"
           verify="$(hit "^packages/(verify|flow|types)/|$wf")"
-          kernel="$(hit "^packages/kernel/|$wf")"
+          # The kernel job also runs demo synthesis, which sends through the
+          # kernel's egress guard, against the modules it imports.
+          kernel="$(hit "^packages/kernel/|^openadapt/(demo_synthesis|wrap_sdk|transducer_concurrency)\.py$|^tests/test_demo_synthesis(_e2e)?\.py$|^packages/flow/openadapt_flow/(compiler/living_program|pixel_prepare_card|cloud_prepare_bridge)\.py$|$wf")"
           capture="$(hit "^packages/capture/|$wf")"
           privacy="$(hit "^packages/privacy/|$wf")"
           # Desktop bundles the program map from packages/program-graph.
@@ -1900,6 +1902,28 @@ jobs:
         run: uv run --no-sync mypy --ignore-missing-imports src
       - name: Test (unit, boundary, CLI and headless Chromium)
         run: uv run --no-sync pytest tests -q
+      - name: Demo synthesis (egress guard, sandbox, batch runner, headless Chromium)
+        # openadapt.demo_synthesis sends every payload through this package's
+        # egress guard. Its tests import the launcher, Flow and Types from the
+        # tree; pydantic (Flow's living program) comes from the Types lock.
+        # Runs last: the Types lock pins typing-extensions differently.
+        env:
+          PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/packages/flow:${{ github.workspace }}/packages/types:${{ github.workspace }}/packages/privacy:${{ github.workspace }}/packages/kernel/src
+        run: |
+          uv run --no-sync python ../../scripts/ci/locked_install.py --lock packages/types
+          set +e
+          uv run --no-sync pytest ../../tests/test_demo_synthesis.py ../../tests/test_demo_synthesis_e2e.py -v -rs 2>&1 | tee "$RUNNER_TEMP/demo-synthesis.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          if [ "$status" -ne 0 ]; then
+            echo "::error::demo synthesis tests failed (pytest exit $status; 5 means none ran)"
+            exit "$status"
+          fi
+          if grep -Eq '(^SKIPPED|[0-9]+ skipped)' "$RUNNER_TEMP/demo-synthesis.log"; then
+            echo "::error::demo synthesis tests were skipped; every test must run"
+            exit 1
+          fi
+          grep -Eq '[1-9][0-9]* passed' "$RUNNER_TEMP/demo-synthesis.log"
 
   desktop-test:
     name: desktop test
