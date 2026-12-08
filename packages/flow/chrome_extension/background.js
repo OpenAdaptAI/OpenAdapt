@@ -632,13 +632,15 @@ async function bindRunTab(runId, tabId, generation, syncSeq) {
 // lands unless the run is revoked, changes or loses the new tab. The run
 // takes the tab only once this write is stored; if it fails, the run stays
 // on its tab (or unbound), as a restarted worker would read it.
-// The run's old tab closing meanwhile defers to this write (closeTabState):
-// once it is stored, the run is on its new tab, as a restarted worker would
-// read it; if it fails, storage still holds the closed tab, and the run is
-// revoked here as a restarted worker would revoke it.
+// The run's old tab closing once this write has started defers to it
+// (closeTabState): once it is stored, the run is on its new tab, as a
+// restarted worker would read it; if it fails, storage still holds the closed
+// tab, and the run is revoked here as a restarted worker would revoke it. The
+// old tab closing while the write still waits behind others revokes the run
+// at once, and the write is dropped.
 function commitBinding(pending, binding, prevTabId) {
   const { runId, tabId } = pending;
-  pending.committing = true;
+  pending.commitQueued = true;
   const holds = () =>
     pendingBindCanLand(pending) &&
     !pending.closed &&
@@ -646,9 +648,11 @@ function commitBinding(pending, binding, prevTabId) {
     runId !== revokedRunId;
   const currentTabId = () => (Number.isInteger(activeRunTabId) ? activeRunTabId : null);
   return holdingRunCommit(async () => {
-    const committed = await persistRunSnapshot(() =>
-      holds() ? Object.assign({}, binding, { [SESSION_COMMITTED_RUN_KEY]: null }) : null
-    );
+    const committed = await persistRunSnapshot(() => {
+      if (!holds()) return null;
+      pending.committing = true;
+      return Object.assign({}, binding, { [SESSION_COMMITTED_RUN_KEY]: null });
+    });
     if (!committed || !holds()) {
       if (pending.oldTabClosed && boundRunId === runId && runId !== revokedRunId) {
         revokeRun(runId, prevTabId);
@@ -683,7 +687,7 @@ function commitBinding(pending, binding, prevTabId) {
 // binding moved its syncSeq forward), unless its commit is in flight.
 function pendingBindCanLand(pending) {
   // A committed binding lands whatever polls started since: they wait for it.
-  if (pending.committing) return pending.generation === runChangeGeneration;
+  if (pending.commitQueued) return pending.generation === runChangeGeneration;
   return !(
     pending.generation !== runChangeGeneration ||
     isOlderRunTabPoll(pending.syncSeq) ||
@@ -932,9 +936,11 @@ function hydrateSessionState() {
           // this worker started sent it no close event: it counts as closed
           // while the stored state was unknown, so its run is revoked and its
           // popups, and every popup they opened, stay out of scope.
-          for (const id of await closedTabsAmong(storedTabIds(data))) {
-            tabsClosedBeforeHydration.add(id);
-          }
+          // A stored popup on a browser page left scope as it would have
+          // live (handleTabUpdated), with every popup it opened.
+          const { closed, browserPage } = await storedTabsState(storedTabIds(data));
+          for (const id of closed) tabsClosedBeforeHydration.add(id);
+          for (const id of browserPage) tabsEvictedBeforeHydration.add(id);
           sessionHydrating = true;
           hydrationWriteWaiters = [];
           try {
@@ -971,12 +977,26 @@ function storedBinding(data) {
   return bound && typeof bound === 'object' ? bound : {};
 }
 
-// The tabs the stored state names: the bound run's tab, and each restored
-// popup and its opener.
+// The tab an unresolved rebind of the stored run proposed: storage holds it
+// beside the binding in force, and the worker that wrote it revoked the run if
+// it closed. Null when there is none.
+function storedProposedTabId(data) {
+  const committed = data && data[SESSION_COMMITTED_RUN_KEY];
+  const proposed = data && data[SESSION_BOUND_RUN_KEY];
+  if (!committed || typeof committed.runId !== 'string' || !committed.runId) return null;
+  if (!proposed || proposed.runId !== committed.runId) return null;
+  if (!Number.isInteger(proposed.tabId) || proposed.tabId === committed.tabId) return null;
+  return proposed.tabId;
+}
+
+// The tabs the stored state names: the bound run's tab, the tab a rebind of
+// it proposed, and each restored popup and its opener.
 function storedTabIds(data) {
   const ids = new Set();
   const tabId = storedBinding(data).tabId;
   if (Number.isInteger(tabId)) ids.add(tabId);
+  const proposedTabId = storedProposedTabId(data);
+  if (Number.isInteger(proposedTabId)) ids.add(proposedTabId);
   if (data && Array.isArray(data[SESSION_POPUPS_KEY])) {
     for (const e of data[SESSION_POPUPS_KEY]) {
       if (!e) continue;
@@ -987,10 +1007,13 @@ function storedTabIds(data) {
   return Array.from(ids);
 }
 
-// The given tabs that are no longer open: one query for every open tab, or,
-// if that query fails, each tab looked up in turn.
-async function closedTabsAmong(ids) {
-  if (!ids.length) return [];
+// Which of the given tabs are no longer open, and which are open on a browser
+// page: one query for every open tab, or, if that query fails, each tab
+// looked up in turn.
+async function storedTabsState(ids) {
+  const closed = [];
+  const browserPage = [];
+  if (!ids.length) return { closed, browserPage };
   const open = await new Promise((resolve) => {
     try {
       if (!(chrome && chrome.tabs && typeof chrome.tabs.query === 'function')) {
@@ -999,26 +1022,32 @@ async function closedTabsAmong(ids) {
       }
       chrome.tabs.query({}, (tabs) => {
         const failed = chrome.runtime && chrome.runtime.lastError;
-        resolve(!failed && Array.isArray(tabs) ? new Set(tabs.map((t) => t && t.id)) : null);
+        resolve(
+          !failed && Array.isArray(tabs)
+            ? new Map(tabs.filter(Boolean).map((t) => [t.id, t]))
+            : null
+        );
       });
     } catch (e) {
       resolve(null);
     }
   });
-  if (open) return ids.filter((id) => !open.has(id));
-  const closed = [];
-  for (const id of ids) if (!(await tabExists(id))) closed.push(id);
-  return closed;
+  for (const id of ids) {
+    const tab = open ? open.get(id) : await openTab(id);
+    if (!tab) closed.push(id);
+    else if (isBrowserPageUrl(tab.url, tab.pendingUrl)) browserPage.push(id);
+  }
+  return { closed, browserPage };
 }
 
-// Whether the tab is still open. Chrome rejects (or reports no tab) for one
-// that closed; with no way to ask, the tab is assumed open.
-async function tabExists(tabId) {
+// The tab, if still open. Chrome rejects (or reports no tab) for one that
+// closed; with no way to ask, the tab is assumed open, on no known page.
+async function openTab(tabId) {
   try {
-    if (!(chrome && chrome.tabs && typeof chrome.tabs.get === 'function')) return true;
-    return Boolean(await chrome.tabs.get(tabId));
+    if (!(chrome && chrome.tabs && typeof chrome.tabs.get === 'function')) return {};
+    return (await chrome.tabs.get(tabId)) || null;
   } catch (e) {
-    return false;
+    return null;
   }
 }
 
@@ -1127,8 +1156,12 @@ function mergeStoredSession(data) {
       // unbound when the worker stopped binds no tab until a new run
       // ID starts.
       revokeRun(boundRunId);
-    } else if (tabsClosedBeforeHydration.has(boundRunTabId)) {
-      // Its tab closed while the stored state was unknown.
+    } else if (
+      tabsClosedBeforeHydration.has(boundRunTabId) ||
+      tabsClosedBeforeHydration.has(storedProposedTabId(data))
+    ) {
+      // Its tab, or the tab a rebind of it proposed, closed while the stored
+      // state was unknown.
       revokeRun(boundRunId);
     }
     restoredBound =
@@ -1346,13 +1379,19 @@ function admitPendingPopup(tabId, ready) {
   return pending.admission;
 }
 
+// Whether the first URL Chrome names is a browser page (new tab, settings,
+// another extension): a tab on one is the user's own, even if it began as a
+// popup.
+function isBrowserPageUrl(...urls) {
+  const url = urls.find((u) => typeof u === 'string' && u);
+  return Boolean(url) && !isPageOpenedTabUrl(url);
+}
+
 function handleTabUpdated(tabId, changeInfo, tab) {
   const url = [changeInfo && changeInfo.url, tab && tab.url, tab && tab.pendingUrl].find(
     (u) => typeof u === 'string' && u
   );
-  // A browser page (new tab, settings, another extension) is the user's own
-  // tab, even if it began as a popup.
-  if (url && !isPageOpenedTabUrl(url)) {
+  if (isBrowserPageUrl(url)) {
     dropPendingPopup(tabId);
     evictPopupOnUpdate(tabId);
     return;

@@ -4531,10 +4531,11 @@ def test_a_run_popup_that_loads_a_browser_page_clears_its_recorded_childs_captio
     assert r[6]["captured"] is True
 
 
-def _rebind_closing_the_old_tab(commit_fails: bool) -> dict:
+def _rebind_closing_the_old_tab(commit_fails: bool, closed_tab: int = 30) -> dict:
     # Run A on tab 30 is rebound to 31. The proposal (30 still in force)
-    # lands; tab 30 closes while the commit (31 in force) is being written,
-    # and the commit lands or fails as asked. Every later write fails.
+    # lands; tab 30 (or `closed_tab`) closes while the commit (31 in force)
+    # is being written, and the commit lands or fails as asked. Every later
+    # write fails.
     steps = [
         _sync(tabId=30),
         {"op": "storageSetDelay", "ms": 80},
@@ -4548,7 +4549,7 @@ def _rebind_closing_the_old_tab(commit_fails: bool) -> dict:
     steps += [
         # The proposal has landed; the commit is in flight.
         {"op": "sleep", "ms": 110},
-        {"op": "close", "tabId": 30},
+        {"op": "close", "tabId": closed_tab},
         {"op": "storageSetRejects", "rejects": [{"key": _BOUND_KEY}]},
         {"op": "await", "id": "p1"},
         {"op": "sleep", "ms": 200},
@@ -4563,15 +4564,18 @@ def _rebind_closing_the_old_tab(commit_fails: bool) -> dict:
     )
 
 
-def _restarted_run_tab(store: dict) -> tuple[int | None, list[dict]]:
-    # A worker restarted with tab 30 gone and tab 31 open polls run A.
+def _restarted_run_tab(
+    store: dict, tabs: list[dict] | None = None
+) -> tuple[int | None, list[dict]]:
+    # A worker restarted with tab 30 gone and tab 31 open (or `tabs`) polls
+    # run A.
     out = _run(
         {
             "lastFocusedWindowId": 1,
             "hostState": _captions("run-a", None, 1),
             "sessionStore": store,
             "storageGetDelayMs": 40,
-            "tabs": [_OTHER_RUN_TAB],
+            "tabs": [_OTHER_RUN_TAB] if tabs is None else tabs,
             "steps": [_sync(windowId=1)],
         }
     )
@@ -4608,6 +4612,88 @@ def test_closing_the_old_tab_during_a_rebind_commit_agrees_with_a_restart() -> N
     assert store[_COMMITTED_KEY] == {"runId": "run-a", "tabId": 30}
     assert store[_BOUND_KEY] == {"runId": "run-a", "tabId": 31}
     assert r[8]["activeRunTabId"] is None and r[9]["activeRunTabId"] is None
+    assert not any(
+        m["tabId"] == 31 and m["type"] == "SET_RUN_ACTIVE" and m["active"]
+        for m in out["tabMessages"]
+    )
+    tab, messages = _restarted_run_tab(store)
+    assert tab is None
+    assert not any(
+        m["tabId"] == 31 and m["type"] == "SET_RUN_ACTIVE" and m["active"]
+        for m in messages
+    )
+
+
+def test_closing_the_proposed_tab_during_a_rebind_commit_agrees_with_a_restart() -> (
+    None
+):
+    # Run A on tab 30 is being rebound to 31: the proposal (31 proposed, 30
+    # in force) is stored, and 31 closes while the commit is being written.
+    # The commit and the revocation both fail, so storage still names 30 as
+    # the tab in force. A worker restarted with 30 open revokes A, as the
+    # live worker did, and never revives it on 30.
+    out = _rebind_closing_the_old_tab(commit_fails=True, closed_tab=31)
+    r = out["results"]
+    store = out["sessionStore"]
+    assert store[_COMMITTED_KEY] == {"runId": "run-a", "tabId": 30}
+    assert store[_BOUND_KEY] == {"runId": "run-a", "tabId": 31}
+    assert "openadapt_copilot_revoked_run" not in store
+    assert r[8]["activeRunTabId"] is None and r[9]["activeRunTabId"] is None
+    tab, messages = _restarted_run_tab(store, tabs=[_RUN_TAB])
+    assert tab is None
+    assert not any(
+        m["tabId"] == 30 and m["type"] == "SET_RUN_ACTIVE" and m["active"]
+        for m in messages
+    )
+
+
+def test_closing_the_old_tab_while_the_commit_waits_behind_another_write() -> None:
+    # Run A on tab 30 is rebound to 31. While the proposal is being written,
+    # tab 30 opens a popup, whose write queues ahead of the commit. Tab 30
+    # closes while the popup's write is in flight: the commit has not
+    # started, so A is revoked at once and the commit is never written.
+    popup = {
+        "id": 41,
+        "windowId": 3,
+        "active": True,
+        "openerTabId": 30,
+        "url": "https://sso.example.com/login",
+    }
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-a", None, 1),
+            "tabs": [_RUN_TAB, _OTHER_RUN_TAB],
+            "steps": [
+                _sync(tabId=30),
+                {"op": "storageSetDelay", "ms": 80},
+                _begin_poll("p1", tabId=31),
+                {"op": "tick"},
+                {"op": "open", "tab": popup, "wait": False},
+                # The proposal lands; the popup's write is in flight, and the
+                # commit waits behind it.
+                {"op": "sleep", "ms": 100},
+                {"op": "close", "tabId": 30},
+                {"op": "await", "id": "p1"},
+                {"op": "sleep", "ms": 300},
+            ],
+        }
+    )
+    r = out["results"]
+    store = out["sessionStore"]
+    assert any(
+        s["values"].get(_COMMITTED_KEY) == {"runId": "run-a", "tabId": 30}
+        and s["values"][_BOUND_KEY] == {"runId": "run-a", "tabId": 31}
+        for s in out["sessionSets"]
+    )
+    # The commit (31 in force) is never written.
+    assert not any(
+        s["values"].get(_BOUND_KEY) == {"runId": "run-a", "tabId": 31}
+        and s["values"].get(_COMMITTED_KEY) is None
+        for s in out["sessionSets"]
+    )
+    assert store["openadapt_copilot_revoked_run"] == "run-a"
+    assert r[6]["activeRunTabId"] is None and r[7]["activeRunTabId"] is None
     assert not any(
         m["tabId"] == 31 and m["type"] == "SET_RUN_ACTIVE" and m["active"]
         for m in out["tabMessages"]
@@ -4726,6 +4812,77 @@ def test_a_restart_drops_a_popup_whose_opener_closed() -> None:
         m["tabId"] == 42 and m["type"] == "SET_RUN_ACTIVE" and m["active"]
         for m in out["tabMessages"]
     )
+    assert out["sessionStore"][_POPUPS_KEY] == []
+
+
+def test_a_restart_drops_a_popup_that_loaded_a_browser_page() -> None:
+    # Run tab 30, while recording, opens popup 41, which opens popup 42. 41 loads the new tab
+    # page, which takes both out of scope, but the write fails, so storage
+    # still holds both. The worker restarts with all three tabs open and 41
+    # still on the new tab page: neither popup comes back into run scope.
+    popup = {
+        "id": 41,
+        "windowId": 3,
+        "active": True,
+        "openerTabId": 30,
+        "url": "https://sso.example.com/login",
+    }
+    child = {
+        "id": 42,
+        "windowId": 4,
+        "active": True,
+        "openerTabId": 41,
+        "url": "https://sso.example.com/mfa",
+    }
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-a", None, 1),
+            "tabs": [_RUN_TAB],
+            "steps": [
+                _sync(tabId=30),
+                _start(window_id=1),
+                {"op": "open", "tab": popup},
+                {"op": "open", "tab": child},
+                {"op": "storageSetRejects", "rejects": [{"key": _POPUPS_KEY}]},
+                {"op": "update", "tabId": 41, "change": {"url": "chrome://newtab/"}},
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[3]["popups"] == [41, 42]
+    assert r[5]["popups"] == []
+    store = out["sessionStore"]
+    assert [p["childTabId"] for p in store[_POPUPS_KEY]] == [41, 42]
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-a", None, 1),
+            "sessionStore": store,
+            "storageGetDelayMs": 40,
+            "tabs": [
+                _RUN_TAB,
+                {**popup, "active": False, "url": "chrome://newtab/"},
+                {**child, "active": False},
+            ],
+            "steps": [
+                _sync(windowId=1),
+                _caption_ready(42),
+                {"op": "evidence", "tabId": 42},
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[0]["activeRunTabId"] == 30
+    assert 30 in r[0]["highlightedTabs"]
+    for tab_id in (41, 42):
+        assert all(tab_id not in step["highlightedTabs"] for step in r)
+        assert all(tab_id not in step["popups"] for step in r)
+        assert not any(
+            m["tabId"] == tab_id and m["type"] == "SET_RUN_ACTIVE" and m["active"]
+            for m in out["tabMessages"]
+        )
+    assert r[2]["captured"] is False
     assert out["sessionStore"][_POPUPS_KEY] == []
 
 
