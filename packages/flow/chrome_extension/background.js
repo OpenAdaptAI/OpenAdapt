@@ -715,13 +715,16 @@ function isWebUrl(url) {
 }
 
 // Tabs opened from a capture tab with no web URL yet: tabId -> { tab, scope,
-// sawHiddenPage }. Without the tabs permission Chrome hides every URL but a
+// sawHiddenPage, heldSaves }. Without the tabs permission Chrome hides every URL but a
 // web page's, so a tab the user opens with + or Ctrl+T (which Chrome also
 // gives the active tab as opener) looks just like a blank window.open() popup.
 // Neither is captured until it shows it is page-opened: its first page is a
 // web page (window.open(url), target=_blank), or its web page still has the
-// window.opener that a typed URL in a new tab never has.
+// window.opener that a typed URL in a new tab never has. Saves a held tab
+// makes first (a form posted into a blank named popup) wait in memory: they
+// are sent if it is admitted and dropped if it is the user's own.
 const blankOpenedTabs = new Map();
+const MAX_HELD_SAVES = 20;
 
 function handleOpenedTab(tab) {
   if (!hasActiveRun()) return;
@@ -733,7 +736,7 @@ function handleOpenedTab(tab) {
   }
   const scope = openerScope(tab.openerTabId);
   if (!scope) return;
-  blankOpenedTabs.set(tab.id, { tab, scope, sawHiddenPage: false });
+  blankOpenedTabs.set(tab.id, { tab, scope, sawHiddenPage: false, heldSaves: [] });
   // A target=_blank link's tab names its web page here before it loads.
   try {
     if (chrome && chrome.tabs && typeof chrome.tabs.get === 'function') {
@@ -758,7 +761,12 @@ function admitBlankOpenedTab(tabId) {
   const pending = blankOpenedTabs.get(tabId);
   if (!pending) return Promise.resolve(null);
   blankOpenedTabs.delete(tabId);
-  return trackOpenedChildTab(pending.tab, pending.scope);
+  return trackOpenedChildTab(pending.tab, pending.scope).then((entry) => {
+    if (entry && isCaptureTab(tabId)) {
+      for (const record of pending.heldSaves) deliver(record);
+    }
+    return entry;
+  });
 }
 
 function handleTabUpdated(tabId, changeInfo, tab) {
@@ -1771,7 +1779,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const blank = blankOpenedTabs.get(readyTabId);
     if (blank && !(sender && sender.frameId)) {
       if (msg.hasOpener === true) {
-        void admitBlankOpenedTab(readyTabId).then(() => handleContentReady(sender, sendResponse));
+        const reply = () => handleContentReady(sender, sendResponse);
+        void admitBlankOpenedTab(readyTabId).then(reply, reply);
         return true;
       }
       // A web page with no opener after a page Chrome does not name: a URL
@@ -1976,7 +1985,7 @@ function isTrackedSave(details) {
   if (!SAVE_METHODS.has(String(details.method || '').toUpperCase())) return false;
   // tabId -1: the extension's own or browser-internal traffic.
   if (!Number.isInteger(details.tabId) || details.tabId < 0) return false;
-  if (!isCaptureTab(details.tabId)) return false;
+  if (!isCaptureTab(details.tabId) && !blankOpenedTabs.has(details.tabId)) return false;
   if (isTabAuthPaused(details.tabId)) return false;
   return true;
 }
@@ -2005,7 +2014,9 @@ function onSaveCompleted(details) {
   if (!pending) return;
   pendingSaves.delete(details.requestId);
   const redactor = networkRedactor();
-  if (!recording || !sessionHydrated || !redactor || !isCaptureTab(pending.tabId)) return;
+  if (!recording || !sessionHydrated || !redactor) return;
+  const held = blankOpenedTabs.get(pending.tabId);
+  if (!held && !isCaptureTab(pending.tabId)) return;
   if (isTabAuthPaused(pending.tabId)) return;
   const record = redactor.redactNetworkSave(
     Object.assign({}, pending, {
@@ -2013,7 +2024,9 @@ function onSaveCompleted(details) {
       responseHeaders: details.responseHeaders || [],
     })
   );
-  if (record) deliver(record);
+  if (!record) return;
+  if (!held) deliver(record);
+  else if (held.heldSaves.length < MAX_HELD_SAVES) held.heldSaves.push(record);
 }
 
 function onSaveFailed(details) {

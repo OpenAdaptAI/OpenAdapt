@@ -337,3 +337,39 @@ def test_real_chrome_page_opened_popup_is_still_captured(extension, server, blan
         popup.wait_for_timeout(100)
     assert len(_popup_ids(worker)) == 1
     assert "network_save" in _kinds(worker)
+
+
+def test_real_chrome_form_posted_into_a_blank_popup_is_captured(extension, server):
+    """A form posted into a blank named popup: the post is the popup's first
+    request, made before its page can show it has an opener."""
+    context, worker = extension
+    recorded = _record(context, worker, server)
+    recorded.bring_to_front()
+    with context.expect_page() as opened:
+        recorded.evaluate("() => { window.open('', 'pay'); }")
+    popup = opened.value
+    recorded.wait_for_timeout(300)
+    recorded.evaluate(
+        """(url) => {
+          const form = document.createElement('form');
+          form.method = 'POST';
+          form.action = url;
+          form.target = 'pay';
+          form.innerHTML = '<input name=amount value=7>';
+          document.body.appendChild(form);
+          form.submit();
+        }""",
+        server + "/api/pay",
+    )
+    popup.wait_for_url("**/api/pay")
+    for _ in range(50):
+        if "network_save" in _kinds(worker):
+            break
+        popup.wait_for_timeout(100)
+    saves = [
+        m["evidence"]
+        for m in worker.evaluate("() => globalThis.__posted")
+        if m["evidence"].get("kind") == "network_save"
+    ]
+    assert [s["url"] for s in saves] == [server + "/api/pay"]
+    assert len(_popup_ids(worker)) == 1
