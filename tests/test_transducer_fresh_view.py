@@ -2062,3 +2062,304 @@ def test_a_short_value_reads_back_only_next_to_its_own_label() -> None:
     note = SavedWrite("textarea|comments", "Ships Monday", 1)
     assert _read_back_in(note, "Remarks: ships monday")
     assert not _read_back_in(note, "Remarks: Ships Mondays")
+
+
+# -- every path to VERIFIED reads back every typed value, on the pinned record --
+
+ONLY_DOSE = "Name: Delta Co\nDose: 5"
+DOSE_AND_NOTE = "Name: Delta Co\nDose: 5\nNotes: PA-77"
+_DOSE_AND_NOTE_STEPS = [_fill("#d", "5"), _fill("#n", "PA-77"), _commit()]
+
+
+def _save_dose_and_note(tr: SimplexTransducer, task: dict[str, Any]) -> None:
+    tr.act(_rec_obs(), task)
+    tr.act(_rec_obs(dose="5"), task)
+    tr.act(_rec_obs(dose="5", note="PA-77"), task)  # save
+
+
+@pytest.mark.parametrize("text, verified", [(ONLY_DOSE, False), (DOSE_AND_NOTE, True)])
+def test_step_cap_must_read_back_every_typed_value(text: str, verified: bool) -> None:
+    from openadapt.simplex_transducer import SagaState
+
+    observer = _Observer()
+    armed = {"on": False}
+
+    def check(*_args: Any) -> Any:
+        if not armed["on"]:
+            return {"verified": False}
+        observer.see()
+        return {"readback_text": text, "verified": True}
+
+    tr = SimplexTransducer(
+        _Agent(list(_DOSE_AND_NOTE_STEPS)),
+        pinned={"name": "Delta Co"},
+        rung3_verifier=check,
+        fetch_observer=observer,
+    )
+    task = _task("cap-typed")
+    _save_dose_and_note(tr, task)
+    armed["on"] = True
+    receipt = tr.finalize_on_step_cap(_rec_obs(dose="5", note="PA-77"), task)
+    [commit] = tr.wal.commits_for("r", "cap-typed")
+    assert (str(receipt.outcome) == "VERIFIED") is verified
+    assert (commit.state is SagaState.VERIFIED) is verified
+
+
+@pytest.mark.parametrize("text, verified", [(ONLY_DOSE, False), (DOSE_AND_NOTE, True)])
+def test_reopen_reconciliation_must_read_back_every_typed_value(
+    text: str, verified: bool, tmp_path: Path
+) -> None:
+    from openadapt.simplex_transducer import SagaState, WriteAheadSagaLog
+
+    wal = tmp_path / "wal.jsonl"
+    pinned = {"name": "Delta Co"}
+    task = _task("reopen-typed")
+    first = SimplexTransducer(
+        _Agent(list(_DOSE_AND_NOTE_STEPS)), pinned=pinned, wal=WriteAheadSagaLog(wal)
+    )
+    _save_dose_and_note(first, task)  # then the crash
+    store = AtomicCartridgeStore(tmp_path / "cart.json")
+    store.merge_cartridge(
+        AppCartridge("default", reopen_paths={"rec": [{"op": "open"}]})
+    )
+    observer = _Observer()
+    second = SimplexTransducer(
+        _Agent([{"type": "done"}] * 4),
+        pinned=pinned,
+        wal=WriteAheadSagaLog(wal),
+        cartridge_store=store,
+        reopen_executor=_observed(_frame({"readback_text": text}), observer),
+        fetch_observer=observer,
+    )
+    for _ in range(3):
+        second.act(_rec_obs(), task)
+    [commit] = second.wal.commits_for("r", "reopen-typed")
+    state = second.get_state("r", "reopen-typed")
+    assert (commit.state is SagaState.VERIFIED) is verified
+    assert ("VERIFIED" in _outcomes(state)) is verified
+
+
+def test_a_verified_later_commit_does_not_release_an_unread_earlier_value() -> None:
+    from openadapt.simplex_transducer import SagaState
+
+    observer = _Observer()
+    tr = SimplexTransducer(
+        _Agent(_UNRELATED_SAVE + [{"type": "done"}] * 6),
+        pinned={"name": "Delta Co"},
+        rung3_verifier=_observed(
+            {"readback_text": ONLY_DOSE, "verified": True}, observer
+        ),
+        fetch_observer=observer,
+    )
+    task = {**_task("two-commits"), "instruction": NOTE_TASK}
+    _unrelated_save_steps(tr, task)
+    for _ in range(6):
+        tr.act(_two_forms(dose="5"), task)
+    state = tr.get_state("r", "two-commits")
+    first, _second = tr.wal.commits_for("r", "two-commits")
+    assert first.state is not SagaState.VERIFIED
+    assert "VERIFIED" not in _outcomes(state)
+    assert _claim(tr, state) == "COMPLETED_UNVERIFIED"
+
+
+@pytest.mark.parametrize("name, verified", [("Echo Co", False), ("Delta Co", True)])
+def test_a_read_back_of_another_record_does_not_verify(
+    name: str, verified: bool
+) -> None:
+    observer = _Observer()
+    text = f"Name: {name}\nDose: 5\nNotes: PA-77"
+    tr = SimplexTransducer(
+        _Agent(_DOSE_AND_NOTE_STEPS + [{"type": "done"}] * 6),
+        pinned={"name": "Delta Co"},
+        rung2_verifier=_observed({"readback_text": text, "verified": True}, observer),
+        fetch_observer=observer,
+    )
+    task = {**_task("other-record"), "instruction": "Set Dose to '5'. Save it."}
+    _save_dose_and_note(tr, task)
+    for _ in range(6):
+        tr.act(_rec_obs(dose="5", note="PA-77"), task)
+    state = tr.get_state("r", "other-record")
+    assert ("VERIFIED" in _outcomes(state)) is verified
+
+
+def test_a_short_value_reads_back_only_under_its_own_label() -> None:
+    from openadapt.transducer_v3_runtime import SavedWrite, _read_back_in
+
+    note = SavedWrite("input|notes", "PA-77", 1)
+    assert not _read_back_in(note, "Notes: (empty)\nPrevious Notes: PA-77")
+    assert not _read_back_in(note, "Name: Delta Co Previous Notes: PA-77")
+    assert _read_back_in(note, "Name: Delta Co\nNotes: PA-77")
+    assert _read_back_in(note, "Name: Delta Co | Notes: PA-77")
+    assert _read_back_in(note, "Name: Delta Co;  notes = PA-77")
+
+
+def test_a_commit_verified_on_a_fresh_read_back_is_not_undone_by_the_screen() -> None:
+    observer = _Observer()
+    tr = SimplexTransducer(
+        _Agent(_DOSE_AND_NOTE_STEPS + [{"type": "click"}] + [{"type": "done"}] * 6),
+        pinned={"name": "Delta Co"},
+        rung2_verifier=_observed(
+            {"readback_text": DOSE_AND_NOTE, "verified": True}, observer
+        ),
+        fetch_observer=observer,
+    )
+    task = _task("verified-then-screen")
+    _save_dose_and_note(tr, task)
+    for _ in range(6):  # the local summary shows the name and the dose only
+        tr.act(_rec_obs(ONLY_DOSE, dose="5", note="PA-77"), task)
+    state = tr.get_state("r", "verified-then-screen")
+    assert tr.wal.is_commit_verified("r", "verified-then-screen", 1)
+    assert not any(w.confirmed for w in tr._v3.ep(state).writes if w.value == "PA-77")
+    assert "VERIFIED" in _outcomes(state)
+    assert "COMPLETED_UNVERIFIED" not in _outcomes(state)
+
+
+# -- control identity, drafts across forms, fill-and-submit ---------------------
+
+
+def _forms_without_ids(note1: str = "", note2: str = "") -> dict[str, Any]:
+    """Two forms, each with a Notes input and no DOM id."""
+    dom = [
+        {"selector": "#n1", "tag": "input", "text": "Notes", "value": note1,
+         "container": "f1"},
+        {"selector": "S1", "tag": "button", "text": "Save", "container": "f1"},
+        {"selector": "#n2", "tag": "input", "text": "Notes", "value": note2,
+         "container": "f2"},
+        {"selector": "S2", "tag": "button", "text": "Save", "container": "f2"},
+    ]  # fmt: skip
+    raw = {"dom_elements": dom, "readback_text": "Name: Delta Co"}
+    return {"url": "https://app.test", "raw_observation": raw}
+
+
+_CROSS_FORM = [
+    _fill("#n1", "PA-77"),
+    {"type": "click", "target_name": "S1", "is_commit": True},
+    _fill("#n2", "PA-88"),
+    {"type": "click", "target_name": "S2", "is_commit": True},
+]
+
+
+def _cross_form_steps(tr: SimplexTransducer, task: dict[str, Any]) -> None:
+    tr.act(_forms_without_ids(), task)
+    tr.act(_forms_without_ids("PA-77"), task)  # save form 1
+    tr.act(_forms_without_ids("PA-77"), task)
+    tr.act(_forms_without_ids("PA-77", "PA-88"), task)  # save form 2
+
+
+def test_a_save_in_another_form_does_not_supersede_a_same_label_value(
+    tmp_path: Path,
+) -> None:
+    from openadapt.simplex_transducer import WriteAheadSagaLog
+
+    wal = tmp_path / "wal.jsonl"
+    pinned = {"name": "Delta Co"}
+    task = _task("cross-form")
+    first = SimplexTransducer(
+        _Agent(list(_CROSS_FORM)), pinned=pinned, wal=WriteAheadSagaLog(wal)
+    )
+    _cross_form_steps(first, task)
+    writes = {
+        w.value: w for w in first._v3.ep(first.get_state("r", "cross-form")).writes
+    }
+    assert not writes["PA-77"].superseded and writes["PA-88"].in_form
+    second = SimplexTransducer(
+        _Agent([{"type": "done"}]), pinned=pinned, wal=WriteAheadSagaLog(wal)
+    )
+    second.act(_forms_without_ids("PA-77", "PA-88"), task)
+    restored = {
+        w.value: w for w in second._v3.ep(second.get_state("r", "cross-form")).writes
+    }
+    assert restored["PA-77"].restored and not restored["PA-77"].superseded
+
+
+def test_a_save_keeps_the_drafts_of_another_unsubmitted_form() -> None:
+    tr = SimplexTransducer(
+        _Agent(
+            [_fill("#n", "PA-77"), _fill("#d", "5")]
+            + [{"type": "click", "target_name": "SaveD", "is_commit": True}]
+            + [{"type": "click", "target_name": "SaveN", "is_commit": True}]
+        ),
+        pinned={"name": "Delta Co"},
+    )
+    task = {**_task("keep-drafts"), "instruction": NOTE_TASK}
+    tr.act(_two_forms("Name: Delta Co"), task)
+    tr.act(_two_forms("Name: Delta Co", note="PA-77"), task)
+    tr.act(_two_forms("Name: Delta Co", note="PA-77", dose="5"), task)  # save dose
+    tr.act(_two_forms("Name: Delta Co", note="PA-77", dose="5"), task)  # save notes
+    state = tr.get_state("r", "keep-drafts")
+    [note] = [w for w in tr._v3.ep(state).writes if w.value == "PA-77" and w.in_form]
+    assert note.commit_index == 2
+    [_dose, notes] = tr.wal.commits_for("r", "keep-drafts")
+    assert [fw["value"] for fw in notes.action_summary["field_writes"]] == ["PA-77"]
+
+
+def test_a_fill_and_submit_records_an_unlabelled_control_by_its_plan_name() -> None:
+    submit = {
+        "type": "fill_form",
+        "is_commit": True,
+        "raw_action": {
+            "form_plan": {
+                "fields": [{"selector": "#n", "name": "Notes", "value": "PA-77"}],
+                "submit_selector": "Save",
+            }
+        },
+    }
+    tr = SimplexTransducer(_Agent([submit]), pinned={"name": "Delta Co"})
+    task = _task("unlabelled")
+    dom = [
+        {"selector": "#n", "tag": "input", "value": ""},
+        {"selector": "Save", "tag": "button", "text": "Save"},
+    ]
+    tr.act({"url": "https://app.test", "raw_observation": {"dom_elements": dom}}, task)
+    [commit] = tr.wal.commits_for("r", "unlabelled")
+    writes = commit.action_summary["field_writes"]
+    assert [(fw["field_key"], fw["value"], fw["in_form"]) for fw in writes] == [
+        ("input|notes", "PA-77", True)
+    ]
+
+
+def test_a_fill_and_submit_judges_its_form_by_the_submit_control() -> None:
+    submit = {
+        "type": "fill_form",
+        "is_commit": True,
+        "target_name": "#d",
+        "raw_action": {
+            "form_plan": {
+                "fields": [{"selector": "#n", "value": "PA-77"}],
+                "submit_selector": "SaveN",
+            }
+        },
+    }
+    tr = SimplexTransducer(_Agent([submit]), pinned={"name": "Delta Co"})
+    task = _task("submit-target")
+    tr.act(_two_forms("Name: Delta Co"), task)
+    [commit] = tr.wal.commits_for("r", "submit-target")
+    [write] = commit.action_summary["field_writes"]
+    assert write["value"] == "PA-77" and write["in_form"]
+
+
+def test_a_repeated_fill_and_submit_on_a_pending_save_is_a_duplicate() -> None:
+    submit = {
+        "type": "fill_form",
+        "is_commit": True,
+        "raw_action": {
+            "form_plan": {
+                "fields": [
+                    {"selector": "#d", "value": "5"},
+                    {"selector": "#n", "value": "PA-77"},
+                ],
+                "submit_selector": "Save",
+            }
+        },
+    }
+    tr = SimplexTransducer(
+        _Agent([submit, dict(submit), {"type": "click"}]),
+        pinned={"name": "Delta Co"},
+    )
+    task = _task("dup-submit")
+    tr.act(_rec_obs("Name: Delta Co"), task)  # fill and save
+    tr.act(_rec_obs("Name: Delta Co"), task)  # the same submit again
+    state = tr.get_state("r", "dup-submit")
+    assert len(tr.wal.commits_for("r", "dup-submit")) == 1
+    assert any(iv.kind == "DUPLICATE_SAVE" for iv in state.intervention_log)
+    assert tr._v3.ep(state).drafts == {}

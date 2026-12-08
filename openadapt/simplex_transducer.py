@@ -352,10 +352,10 @@ def _extract_attr_or_key(obj: Any, name: str, default: Any = None) -> Any:
 
 
 def _readback_text(result: Any) -> str:
-    """A verifier result's read-back text, or ``""``."""
-    if isinstance(result, Mapping):
-        return str(result.get("readback_text") or "")
-    return ""
+    """A verifier result's or frame's read-back text, or ``""``."""
+    if result is None or isinstance(result, (bool, str)):
+        return ""
+    return str(_extract_attr_or_key(result, "readback_text", "") or "")
 
 
 def _action_type_str(action: Any) -> str:
@@ -2949,6 +2949,19 @@ class SimplexTransducer:
         commit_index: int,
         reason: str,
     ) -> TransducerReceipt:
+        unseen = self._v3.unseen_writes(state)
+        if outcome == ReceiptOutcome.VERIFIED.value and unseen:
+            # Every path that claims VERIFIED ends here: a value typed into a
+            # saved form and never read back as saved on the pinned record
+            # withholds it, whichever commit saved it.
+            outcome, oracle_tier = "COMPLETED_UNVERIFIED", 0
+            observed_effect_strength = None
+            effect_passed = postcondition_passed = False
+            delivery_uncertain = True
+            reason = (
+                f"VERIFIED withheld: {len(unseen)} value(s) typed into a saved form "
+                f"were not read back as saved. Withheld claim: {reason}"
+            )
         if (
             outcome == ReceiptOutcome.VERIFIED.value
             and self._save_gate_applies(state)
@@ -3270,9 +3283,15 @@ class SimplexTransducer:
         """A Rung 2 / Rung 3 verifier result counts: the verifier passed and,
         for a save, its read-back passes the fresh-view save check."""
 
+        if self._v3.names_another_record(result):
+            return False  # its text does not show the pinned record
         if not self._save_gate_applies(state):
-            return verifier_passed(result)
-        return self._admit_save_evidence(state, result).ok
+            ok = verifier_passed(result)
+        else:
+            ok = self._admit_save_evidence(state, result).ok
+        if ok:
+            self._v3.mark_read_back(state, _readback_text(result))
+        return ok
 
     def _save_evidence_covers(self, state: EpisodeState) -> bool:
         """Fresh-view evidence was admitted after the latest commit."""
@@ -3352,8 +3371,16 @@ class SimplexTransducer:
         )
         if gated is not None:
             return gated
-        if self._facts.verified_commit_hold(state, commit_idx) is not None:
-            return action
+        if self._facts.holds_verified_commit(state, commit_idx):
+            # Every value typed into a saved form, by any commit, must be read
+            # back before the earlier verification is released again.
+            typed = self._v3._typed_values_gate(
+                state, observation, task, history, budget, commit_idx, action
+            )
+            if typed is not None:
+                return typed
+            if self._facts.verified_commit_hold(state, commit_idx) is not None:
+                return action
 
         # 1. Check Rung 3 / Rung 2 attached verifiers first
         if self.rung3_verifier is not None:
@@ -3424,6 +3451,12 @@ class SimplexTransducer:
                             frame, state
                         )
                         if ok and strength is not None:
+                            typed = self._frame_typed_gate(
+                                state, frame, observation, task, history, budget,
+                                commit_idx, action,
+                            )  # fmt: skip
+                            if typed is not None:
+                                return typed
                             tier: Literal[0, 1, 2, 3] = (
                                 1 if strength == "independent_session" else 0
                             )
@@ -3450,6 +3483,12 @@ class SimplexTransducer:
                 verif_frame, state, observation
             )
             if ok and strength is not None:
+                typed = self._frame_typed_gate(
+                    state, verif_frame, observation, task, history, budget,
+                    commit_idx, action,
+                )  # fmt: skip
+                if typed is not None:
+                    return typed
                 tier = 1 if strength == "independent_session" else 0
                 self._mark_verified(state, commit_idx, tier=tier)
                 reopen_steps = _extract_attr_or_key(observation, "reopen_steps", None)
@@ -3548,6 +3587,28 @@ class SimplexTransducer:
         )
         return action
 
+    def _frame_typed_gate(
+        self,
+        state: EpisodeState,
+        frame: Any,
+        observation: Any,
+        task: Any,
+        history: Sequence[Any] | None,
+        budget: bool,
+        commit_idx: int,
+        action: Any,
+    ) -> Any | None:
+        """The typed-values gate for an admitted verification frame: its own
+        read-back of the pinned record counts, another record's never does."""
+        if self._v3.names_another_record(frame):
+            text = ""
+        else:
+            text = _readback_text(frame)
+            self._v3.mark_read_back(state, text)
+        return self._v3._typed_values_gate(
+            state, observation, task, history, budget, commit_idx, action, text
+        )
+
     def _mark_verified(
         self, state: EpisodeState, commit_index: int, *, tier: int
     ) -> None:
@@ -3556,6 +3617,8 @@ class SimplexTransducer:
             # fresh-view read-back admitted since the latest commit, nothing
             # is marked verified.
             return
+        if any(w.commit_index == commit_index for w in self._v3.unseen_writes(state)):
+            return  # a value this commit saved was never read back as saved
         with state._lock:
             state.pending_verification = False
             for ob in state.accrued_obligations:
@@ -3683,11 +3746,13 @@ class SimplexTransducer:
     def _typed_values_read_back(
         self, state: EpisodeState, res: Any, matched: list[int]
     ) -> list[int]:
-        """The commits in ``matched`` whose saved form values are all read
-        back, on a saved screen or in the verifier's own read-back ``res``."""
-        unseen = {
-            w.commit_index for w in self._v3.unseen_writes(state, _readback_text(res))
-        }
+        """The commits in ``matched`` (admitted on ``res``) whose saved form
+        values are all read back, on a saved screen or in ``res``'s own
+        read-back of the pinned record; none when ``res`` reads another one."""
+        if not matched or self._v3.names_another_record(res):
+            return []
+        self._v3.mark_read_back(state, _readback_text(res))
+        unseen = {w.commit_index for w in self._v3.unseen_writes(state)}
         return [idx for idx in matched if idx not in unseen]
 
     def _reconcile_pending_commits(
@@ -3744,7 +3809,9 @@ class SimplexTransducer:
                         )
                         if ok and strength is not None:
                             tier = 1 if strength == "independent_session" else 0
-                            for idx in self._frame_indices(frame, pending):
+                            for idx in self._typed_values_read_back(
+                                state, frame, self._frame_indices(frame, pending)
+                            ):
                                 self._mark_verified(state, idx, tier=tier)
                                 verified_indices.append(idx)
                             pending = self.wal.pending_reconcile(
@@ -3769,7 +3836,9 @@ class SimplexTransducer:
                         self._compile_reopen_path(
                             state, observation, state.last_reopen_steps
                         )
-                    for idx in self._frame_indices(verif_frame, pending):
+                    for idx in self._typed_values_read_back(
+                        state, verif_frame, self._frame_indices(verif_frame, pending)
+                    ):
                         self._mark_verified(state, idx, tier=tier)
                         verified_indices.append(idx)
 
@@ -4138,7 +4207,11 @@ class SimplexTransducer:
             action = self._v3.egress_gate(state, action, observation, task, history)
 
             if self._is_commit_boundary(action):
-                unscoped = self._v3.unscoped_resume_duplicate(state, task, action)
+                # A fill-and-submit's own fields are part of the form it saves:
+                # the duplicate checks judge them before the save is released.
+                unscoped = self._v3.unscoped_resume_duplicate(
+                    state, task, action, observation
+                )
                 if unscoped is not None:
                     return self._abstain_action(
                         state,
@@ -4151,7 +4224,7 @@ class SimplexTransducer:
                         ),
                         commit_index=unscoped,
                     )
-                dup = self._v3.duplicate_of(state, task, action)
+                dup = self._v3.duplicate_of(state, task, action, observation)
                 if dup is not None:
                     ep = self._v3.ep(state)
                     if dup in ep.duplicate_warned:

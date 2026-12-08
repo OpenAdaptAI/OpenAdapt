@@ -719,7 +719,7 @@ class FactLedgerHooks:
             if isinstance(raw, Mapping) and raw.get("allow_duplicate") is True:
                 return action
             v3 = getattr(owner, "_v3", None)
-            if v3 is not None and v3.repeat_allowed(state, task, action):
+            if v3 is not None and v3.repeat_allowed(state, task, action, observation):
                 return action  # the task names this content again: not a re-submit
             key = submit_control_key(action)
             text = " ".join([submit_text(action), *state.form_latch.typed()])
@@ -762,16 +762,12 @@ class FactLedgerHooks:
     def verified_commit_hold(
         self, state: EpisodeState, commit_idx: int
     ) -> TransducerReceipt | None:
-        """Re-issue VERIFIED for a commit already verified with no change since."""
-        owner = self.owner
-        ledger = state.fact_ledger
-        prior = ledger.verified_commit()
-        if (
-            prior is None
-            or not ledger.has_verified_commit_without_subsequent_mutation()
-            or prior.commit_index != commit_idx
-            or not owner.wal.is_commit_verified(state.run_id, state.task_id, commit_idx)
-        ):
+        """Re-issue VERIFIED for a commit already verified with no change since,
+        unless a value typed into a saved form, by any commit, is unseen."""
+        prior = state.fact_ledger.verified_commit()
+        if prior is None or not self.holds_verified_commit(state, commit_idx):
+            return None
+        if self.owner._v3.unseen_writes(state):
             return None
         return self._emit_verified(
             state,
@@ -781,6 +777,19 @@ class FactLedgerHooks:
                 f"Commit {commit_idx} was verified at step {prior.verified_step} "
                 "and no state-changing action ran since."
             ),
+        )
+
+    def holds_verified_commit(self, state: EpisodeState, commit_idx: int) -> bool:
+        """``commit_idx`` was verified and nothing state-changing ran since."""
+        ledger = state.fact_ledger
+        prior = ledger.verified_commit()
+        return (
+            prior is not None
+            and ledger.has_verified_commit_without_subsequent_mutation()
+            and prior.commit_index == commit_idx
+            and self.owner.wal.is_commit_verified(
+                state.run_id, state.task_id, commit_idx
+            )
         )
 
     def facts_gate(
@@ -970,6 +979,26 @@ class FactLedgerHooks:
             if v3 is not None:
                 result = v3.flag_check(state, result, observation)
             if owner._admit_verifier_result(state, result):
+                unseen = v3.unseen_writes(state) if v3 is not None else []
+                if unseen:
+                    # No budget left to read them: release unverified.
+                    return owner._emit_receipt(
+                        state=state,
+                        outcome="COMPLETED_UNVERIFIED",
+                        oracle_tier=0,
+                        observed_effect_strength=None,
+                        authorization_passed=True,
+                        identity_passed=True,
+                        postcondition_passed=False,
+                        effect_passed=False,
+                        delivery_uncertain=True,
+                        commit_index=commit_idx,
+                        reason=(
+                            f"Step cap reached; {len(unseen)} value(s) typed into a "
+                            f"saved form were not read back as saved by the {label} "
+                            "check."
+                        ),
+                    )
                 owner._mark_verified(state, commit_idx, tier=tier)
                 return self._emit_verified(
                     state,
