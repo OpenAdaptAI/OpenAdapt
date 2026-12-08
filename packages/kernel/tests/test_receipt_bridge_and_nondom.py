@@ -1013,3 +1013,28 @@ def test_an_unknown_proof_channel_is_never_promoted_to_a_reload() -> None:
     assert ok, reason
     assert stmt["predicate"]["outcome"] != "VERIFIED"
     assert stmt["predicate"]["lines"][0]["check"] == "not_checked"
+
+
+def test_a_generator_reload_raising_on_close_still_signs_escalation_receipt() -> None:
+    priv_pem, pub_pem = generate_ephemeral_ed25519_keypair()
+    backend = MockCanvasBrowserBackend(commit_persists=False)
+
+    def refresh():
+        def _gen():
+            try:
+                yield None
+            finally:
+                raise RuntimeError("cleanup boom")
+
+        gen = _gen()
+        next(gen)
+        return gen
+
+    res = _commit(_commit_executor(backend, priv_pem), post_commit_refresh=refresh)
+    assert res.outcome == "ESCALATED"
+    assert res.reason == "readback_without_reload"
+    assert res.dsse_receipt is not None
+    ok, stmt, _ = verify_unified_dsse_receipt(res.dsse_receipt, pub_pem)
+    assert ok is True
+    assert stmt["predicate"]["outcome"] != "VERIFIED"
+    assert stmt["predicate"]["evidence_scope"]["word"] == "RECORDED"

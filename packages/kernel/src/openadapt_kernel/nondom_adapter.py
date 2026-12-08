@@ -689,7 +689,10 @@ class NonDomKernelExecutor:
             if inspect.isawaitable(refreshed) or inspect.isgenerator(refreshed):
                 close = getattr(refreshed, "close", None)
                 if callable(close):
-                    close()
+                    try:
+                        close()
+                    except BaseException:
+                        pass
             return _halt(
                 "ESCALATED",
                 "readback_without_reload",
