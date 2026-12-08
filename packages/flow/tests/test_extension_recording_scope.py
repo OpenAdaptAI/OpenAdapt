@@ -78,7 +78,11 @@ const chromeMock = {
       if (q.lastFocusedWindow) out = out.filter((t) => t.windowId === lastFocusedWindowId);
       cb(out);
     },
-    get: (id) => Promise.resolve(tabs.find((t) => t.id === id) || null),
+    get: (id) => {
+      const found = tabs.find((t) => t.id === id) || null;
+      if (!scenario.tabsGetDelayMs) return Promise.resolve(found);
+      return new Promise((r) => setTimeout(() => r(found), scenario.tabsGetDelayMs));
+    },
     update: () => Promise.resolve(),
     sendMessage: (tabId, msg, cb) => { tabMessages.push({ tabId, type: msg.type, active: msg.active }); if (cb) cb(); },
   },
@@ -126,13 +130,14 @@ async function evidence(tabId, frameId) {
       const tab = Object.assign({ active: true }, step.tab);
       tabs.push(tab);
       listeners.tabsCreated.forEach((fn) => fn(tab));
-      await tick();
+      if (step.wait !== false) await tick();
     } else if (step.op === 'close') {
       tabs = tabs.filter((t) => t.id !== step.tabId);
       listeners.tabsRemoved.forEach((fn) => fn(step.tabId, {}));
       await tick();
     } else if (step.op === 'host') hostState = step.state;
     else if (step.op === 'tick') await tick();
+    else if (step.op === 'sleep') await new Promise((r) => setTimeout(r, step.ms));
     r.recording = api.recording;
     r.recordingTabId = api.recordingTabId;
     r.activeRunTabId = api.activeRunTabId;
@@ -787,3 +792,251 @@ def test_a_revoked_run_popup_stops_its_observer(bridge) -> None:
     )
     page.wait_for_timeout(500)
     assert page.evaluate("window.__emitted") == []
+
+
+# --- Terminal runs, closed run tabs, popup lookups, Start in another window --
+
+TERMINAL_OUTCOMES = (
+    "verified_done",
+    "escalated_to_owner",
+    "readback_refuted",
+    "readback_incomplete",
+    "delivery_uncertain",
+    "aborted_by_human",
+)
+
+_EMR_TAB = {"id": 10, "windowId": 1, "active": True, "url": "https://emr.example.com/"}
+_BILLING_TAB = {
+    "id": 30,
+    "windowId": 4,
+    "active": True,
+    "url": "https://billing.example.com/",
+}
+
+
+def _stop() -> dict:
+    return {
+        "op": "send",
+        "msg": {"type": "SET_RECORDING", "active": False},
+        "sender": SIDE_PANEL,
+    }
+
+
+@pytest.mark.parametrize("outcome", TERMINAL_OUTCOMES)
+def test_a_terminal_run_overlapping_a_recording_revokes_its_tab_and_popups(
+    outcome: str,
+) -> None:
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "tabs": [_EMR_TAB, _BILLING_TAB],
+            "steps": [
+                _start(window_id=1),
+                _sync(tabId=30),
+                {
+                    "op": "open",
+                    "tab": {
+                        "id": 31,
+                        "windowId": 4,
+                        "openerTabId": 30,
+                        "url": "https://billing.example.com/popup",
+                    },
+                },
+                {"op": "host", "state": {**RUNNING, "outcome": outcome}},
+                _sync(windowId=4),
+                {"op": "evidence", "tabId": 30},
+                {"op": "evidence", "tabId": 31},
+                {"op": "evidence", "tabId": 10},
+                # A later popup from the former run tab is not tracked either.
+                {
+                    "op": "open",
+                    "tab": {
+                        "id": 32,
+                        "windowId": 4,
+                        "openerTabId": 30,
+                        "url": "https://billing.example.com/popup2",
+                    },
+                },
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[1]["activeRunTabId"] == 30 and r[2]["popups"] == [31]
+    ended = r[4]
+    assert ended["activeRunTabId"] is None and ended["popups"] == []
+    assert ended["recording"] is True and ended["recordingTabId"] == 10
+    assert r[5]["captured"] is False and r[6]["captured"] is False
+    assert r[7]["captured"] is True
+    assert r[8]["popups"] == []
+    stops = {
+        (m["tabId"], m["type"]) for m in out["tabMessages"] if m.get("active") is False
+    }
+    for tab_id in (30, 31):
+        assert {(tab_id, "SET_RECORDING"), (tab_id, "SET_RUN_ACTIVE")} <= stops
+
+
+@pytest.mark.parametrize(
+    "outcome", (None, "halted_needs_human", "auth_required", "validation_blocked")
+)
+def test_a_paused_run_keeps_its_tab(outcome: str | None) -> None:
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": {**RUNNING, "outcome": outcome},
+            "tabs": [_EMR_TAB, _BILLING_TAB],
+            "steps": [_start(window_id=1), _sync(tabId=30), _sync(windowId=4)],
+        }
+    )
+    assert out["results"][2]["activeRunTabId"] == 30
+
+
+def test_a_closed_run_tab_never_rebinds_to_another_tab() -> None:
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "tabs": [_EMR_TAB],
+            "steps": [
+                _sync(windowId=1),
+                {"op": "close", "tabId": 10},
+                # Chrome activates an unrelated signed-in tab in the same window.
+                {
+                    "op": "open",
+                    "tab": {
+                        "id": 40,
+                        "windowId": 1,
+                        "url": "https://mail.example.org/",
+                    },
+                },
+                _sync(windowId=1),
+                _sync(windowId=1, tabId=40),
+                _start(window_id=1),
+                {"op": "evidence", "tabId": 40},
+                _stop(),
+                # A new run ID may bind the window's tab again.
+                {"op": "host", "state": {**RUNNING, "run_id": "run-2"}},
+                _sync(windowId=1),
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[0]["activeRunTabId"] == 10
+    assert r[1]["activeRunTabId"] is None
+    assert r[3]["activeRunTabId"] is None
+    assert r[4]["activeRunTabId"] is None
+    # Recording tab 40 is captured as the recording's own tab, not as a run tab.
+    assert r[5]["recordingTabId"] == 40 and r[5]["activeRunTabId"] is None
+    assert r[9]["activeRunTabId"] == 40
+    run_active = [
+        m["tabId"]
+        for m in out["tabMessages"]
+        if m["type"] == "SET_RUN_ACTIVE" and m["active"]
+    ]
+    # Tab 40 was told it is a run tab once: when run-2 bound it.
+    assert run_active.count(40) == 1
+
+
+_SLOW_POPUP = {
+    "op": "open",
+    "wait": False,
+    "tab": {
+        "id": 11,
+        "windowId": 3,
+        "openerTabId": 10,
+        "url": "https://sso.example.com/login",
+    },
+}
+
+
+def test_a_popup_lookup_that_settles_unchanged_still_tracks_the_popup() -> None:
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "tabsGetDelayMs": 30,
+            "tabs": [_EMR_TAB],
+            "steps": [
+                _start(window_id=1),
+                _SLOW_POPUP,
+                {"op": "sleep", "ms": 60},
+                {"op": "evidence", "tabId": 11},
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[2]["popups"] == [11] and r[3]["captured"] is True
+
+
+@pytest.mark.parametrize("restart", (False, True))
+def test_a_recording_stopped_during_the_popup_lookup_never_adds_the_popup(
+    restart: bool,
+) -> None:
+    steps = [_start(window_id=1), _SLOW_POPUP, _stop()]
+    if restart:
+        # Same tab, so the opener is in scope again, but on a new recording.
+        steps.append(_start(window_id=1))
+    steps += [{"op": "sleep", "ms": 60}, {"op": "evidence", "tabId": 11}]
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "tabsGetDelayMs": 30,
+            "tabs": [_EMR_TAB],
+            "steps": steps,
+        }
+    )
+    r = out["results"]
+    assert r[-2]["popups"] == []
+    assert r[-1]["captured"] is False
+    assert r[-1]["recording"] is restart
+
+
+def test_a_run_rebound_during_the_popup_lookup_never_adds_the_popup() -> None:
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "tabsGetDelayMs": 40,
+            "hostState": RUNNING,
+            "tabs": [_EMR_TAB],
+            "steps": [
+                _sync(tabId=10),
+                _SLOW_POPUP,
+                # run-1 ends and run-2 binds the same tab during the lookup.
+                {"op": "host", "state": {**RUNNING, "outcome": "aborted_by_human"}},
+                _sync(windowId=1),
+                {"op": "host", "state": {**RUNNING, "run_id": "run-2"}},
+                _sync(tabId=10),
+                {"op": "sleep", "ms": 80},
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[3]["activeRunTabId"] is None
+    assert r[5]["activeRunTabId"] == 10
+    assert r[-1]["popups"] == []
+
+
+def test_start_in_a_window_without_a_web_tab_fails_while_another_records() -> None:
+    out = _run(
+        {
+            "lastFocusedWindowId": 2,
+            "tabs": [
+                _EMR_TAB,
+                {"id": 20, "windowId": 2, "active": True, "url": "chrome://newtab/"},
+            ],
+            "steps": [
+                _start(window_id=1),
+                _start(window_id=2),
+                {"op": "evidence", "tabId": 10},
+            ],
+        }
+    )
+    first, second, probe = out["results"]
+    assert first["reply"]["ok"] is True and first["reply"]["tabId"] == 10
+    reply = second["reply"]
+    assert reply["ok"] is False
+    assert reply["error"] == "recording_needs_web_page"
+    assert reply["tabId"] is None
+    # Window 1's recording is untouched and still reported as running.
+    assert reply["active"] is True
+    assert second["recording"] is True and second["recordingTabId"] == 10
+    assert probe["captured"] is True
