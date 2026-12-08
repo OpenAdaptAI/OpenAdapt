@@ -54,10 +54,16 @@ from one that never moved. A screenshot is used only when the screen shows
 the same origin and document before and after it (``NAVIGATED`` otherwise),
 and text is typed only into the document the field was clicked in.
 
-OCR line text often drops the spaces between words, so labels are compared on
-letters and digits alone, and identity headers get a space back where letters
-run into digits ("MRN4471029"). Digits running into letters are never split:
-"123A" stays one identifier and never matches "123".
+OCR line text often drops the spaces between words, so control labels are
+compared on letters and digits alone. Identifiers are never split: "A123" and
+"123A" each stay one identifier and never match "123". The one exception is a
+field label the catalog declares on the identity anchor (``identity_labels``):
+a header read as "MRN4471029" gets its space back after the declared "MRN".
+Dialog prompts and option labels are compared with only their spacing
+normalized, so "Confirm 1.25 mg?" never passes for "Confirm 125 mg?".
+
+Scale: screenshots are taken in CSS pixels, the units the mouse clicks in,
+so OCR box centers land on the controls on a high-density display too.
 """
 
 from __future__ import annotations
@@ -134,13 +140,21 @@ class PlaywrightPixelScreen:
             self._generation += 1
 
     def screenshot(self) -> bytes:
-        return self.page.screenshot()
+        # CSS pixels, the units mouse.click takes: at a device scale factor
+        # of 2 a device-pixel capture would put every OCR box twice as far.
+        return self.page.screenshot(scale="css")
 
     def click(self, x: int, y: int) -> None:
         self.page.mouse.click(x, y)
 
     def type_text(self, text: str) -> None:
-        self.page.keyboard.type(text)
+        # One key at a time, so a page that navigates mid-typing gets no
+        # further keys.
+        start = self._generation
+        for char in text:
+            if self._generation != start:
+                raise Escalation("NAVIGATED", "the page changed while typing")
+            self.page.keyboard.type(char)
 
     def press(self, key: str) -> None:
         self.page.keyboard.press(key)
@@ -168,15 +182,19 @@ def _compact(text: str) -> str:
     return re.sub(r"[\W_]+", "", str(text).casefold())
 
 
-def ocr_word_breaks(text: str) -> str:
-    """Put back the space OCR drops where a label's letters run into digits.
+def ocr_word_breaks(text: str, labels: Sequence[str] = ()) -> str:
+    """Put back the space OCR drops after a declared field label.
 
-    "MRN4471029" becomes "MRN 4471029", so an identity check that needs whole
-    words still finds the MRN. Digits are never split from digits, nor from
-    letters after them: "123A" stays one identifier, so it never matches
-    "123".
+    With ``labels=("MRN",)``, "MAREN MRN4471029" and "MARENMRN4471029" both
+    get "MRN 4471029", so an identity check that needs whole words still
+    finds the MRN. Nothing else is split: "A123" and "123A" each stay one
+    identifier, so neither matches "123".
     """
-    return re.sub(r"(?<=[^\W\d_])(?=\d)", " ", text)
+    for label in labels:
+        if label.strip():
+            pattern = re.escape(label.strip()) + r"(?=[^\W_])"
+            text = re.sub(pattern, lambda m: m.group(0) + " ", text, flags=re.I)
+    return text
 
 
 def local_ocr(png: bytes) -> list[Any]:
@@ -243,10 +261,18 @@ def _parse_selector(selector: str) -> _Selector:
     return _Selector(kind, label, region, ink)
 
 
+def _spaced(text: str) -> str:
+    """``text`` case-folded with each run of spacing made one space.
+
+    Punctuation and digits are kept as they are: "1.25" never equals "125".
+    """
+    return " ".join(str(text).casefold().split())
+
+
 def _prompt_key(snap: ModalSnapshot) -> str:
     """A dialog's prompt: the text of its words that are not controls."""
     words = [w for w in snap.words if not getattr(w, "interactive", False)]
-    return _compact(" ".join(w.text for row in _rows(words) for w in row))
+    return _spaced(" ".join(w.text for row in _rows(words) for w in row))
 
 
 def _center(word: Any) -> tuple[int, int]:
@@ -529,10 +555,14 @@ class PixelAnchorKernel:
         """
 
         def look() -> tuple[str, tuple[str, int], bool]:
-            # A screen settles only when its document stays the same too.
-            doc = self._document()
+            # Off the bound origin, before or after a capture, halts
+            # CROSS_ORIGIN: no foreign screen is captured twice and called
+            # settled. A page change during a capture or between two (a
+            # click that navigates) is not settled yet: keep waiting.
+            doc = self.require_document()
             digest = hashlib.sha256(self.screen.screenshot()).hexdigest()
-            return digest, doc, self._document() == doc
+            after = self.require_document()
+            return digest, doc, after == doc
 
         last = look()
         for _ in range(self.settle_polls):
@@ -645,7 +675,7 @@ class PixelAnchorKernel:
         controls = [
             w
             for w in now.words
-            if getattr(w, "interactive", False) and _compact(w.text) == _compact(option)
+            if getattr(w, "interactive", False) and _spaced(w.text) == _spaced(option)
         ]
         if len(controls) != 1:
             code = "OPTION_AMBIGUOUS" if controls else "OPTION_MISSING"
@@ -719,16 +749,19 @@ class PixelAnchorKernel:
     # -- kernel API ---------------------------------------------------------
     def fill(self, anchor_id: str, text: str) -> None:
         def run() -> None:
-            # Type only into the document the field was clicked in: a focus
-            # click that navigates halts before a key is sent.
-            self.settle()
+            # Type only into the document the field was clicked in: a page
+            # change before the focus click, from it, or before typing halts
+            # before a key is sent, and one during typing halts after.
             doc = self.require_document()
+            self.settle()
+            self.require_same_document(doc, "the page changed before the focus click")
             self._click_anchor(anchor_id)
             self.settle()
             self.require_same_document(doc, "the focus click opened another page")
             self.screen.press("ControlOrMeta+A")
             self.require_same_document(doc, "the page changed before typing")
             self.screen.type_text(str(text))
+            self.require_same_document(doc, "the page changed while typing")
 
         self._step(run, settle=True)
 
@@ -877,7 +910,13 @@ class PixelAnchorKernel:
             self.bound_origin = intended
         elif intended != self.bound_origin:
             raise Escalation("CROSS_ORIGIN", "target is off the authorized origin")
-        self.screen.open(target)
+        # Resolve once, against the bound origin, and open exactly that URL:
+        # a relative target is never left for the screen to resolve against
+        # some other base.
+        resolved = urllib.parse.urljoin(self.bound_origin + "/", target)
+        if _origin_of(resolved) != self.bound_origin:
+            raise Escalation("CROSS_ORIGIN", "target is off the authorized origin")
+        self.screen.open(resolved)
         self.require_origin()
         self.settle()
         self.require_origin()
@@ -903,8 +942,15 @@ class _PixelPager:
         self.k = kernel
         self.a = anchors
 
+    def _identity(self, anchor_id: str) -> str:
+        labels = self.k.catalog.spec(anchor_id).identity_labels
+        return ocr_word_breaks(self.k._anchor_text(anchor_id), labels)
+
     def identity_text(self) -> str:
-        return ocr_word_breaks(self.k._anchor_text(self.a["identity_anchor"]))
+        return self._identity(self.a["identity_anchor"])
+
+    def has_empty_marker(self) -> bool:
+        return bool(self.a.get("empty_anchor"))
 
     def empty_shown(self) -> bool:
         empty = self.a.get("empty_anchor")
@@ -944,7 +990,7 @@ class _PixelPager:
 
 class _PixelListDetailPager(_PixelPager):
     def detail_identity_text(self) -> str:
-        return ocr_word_breaks(self.k._anchor_text(self.a["detail_identity_anchor"]))
+        return self._identity(self.a["detail_identity_anchor"])
 
     def item_count(self) -> int:
         return len(_rows(self.k._find(self.a["item_anchor"])))

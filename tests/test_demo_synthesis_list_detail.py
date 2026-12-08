@@ -65,6 +65,9 @@ class ScriptedPager:
     def empty_shown(self) -> bool:
         return self.empty_marker and not self.loading and not self.pages[self.page]
 
+    def has_empty_marker(self) -> bool:
+        return self.empty_marker
+
     def page_digest(self) -> str:
         items = self._rows() if self.open is None else [{"x": "detail"}]
         return hashlib.sha256(repr(items).encode()).hexdigest()
@@ -232,6 +235,85 @@ def test_the_catalog_empty_marker_ends_the_list_after_next() -> None:
     pager.empty_marker = True
     pager.next_states = [True, False]
     assert [o["title"] for o in _collect(pager)] == ["Item 1"]
+
+
+def test_a_first_page_still_loading_waits_for_rows_or_the_empty_marker() -> None:
+    # The catalog declares an empty marker: a first page with neither rows
+    # nor the marker is still loading, never an empty list.
+    pager = ScriptedPager([[_item(1)]])
+    pager.empty_marker = True
+    pager.loading = 2  # within the 3 polls _collect allows
+    assert [o["title"] for o in _collect(pager)] == ["Item 1"]
+    pager = ScriptedPager([[_item(1)]])
+    pager.empty_marker = True
+    pager.loading = 50
+    with pytest.raises(Escalation) as exc:
+        _collect(pager)
+    assert exc.value.code == "STALE_PAGE"
+    # The marker itself on the first page is a truly empty list.
+    pager = ScriptedPager([[]])
+    pager.empty_marker = True
+    assert _collect(pager) == []
+    # With no marker declared, an empty first page is still taken as empty.
+    assert _collect(ScriptedPager([[]])) == []
+
+
+class MasterDetailPager(ScriptedPager):
+    """A list with a detail pane beside it: the pane stays open on back()."""
+
+    def __init__(self, pages: list[list[dict[str, str]]], shown: int) -> None:
+        super().__init__(pages)
+        #: The pane already shows this item before any row is clicked.
+        self.open = shown
+        self.dead_first_click = False
+
+    def page_digest(self) -> str:
+        return hashlib.sha256(repr(self._rows()).encode()).hexdigest()
+
+    def open_item(self, index: int) -> None:
+        if self.dead_first_click and index == 0:
+            return
+        self.open = index
+
+    def back(self) -> None:
+        pass
+
+
+def test_a_detail_pane_already_open_never_passes_for_the_first_item() -> None:
+    pages = [[_item(1), _item(2), _item(3)]]
+    pager = MasterDetailPager(pages, shown=2)
+    titles = [o["title"] for o in _collect(pager)]
+    assert titles == ["Item 1", "Item 2", "Item 3"]
+    # The first click does nothing: the pane still shows Item 3, which must
+    # never be read as Item 1.
+    pager = MasterDetailPager(pages, shown=2)
+    pager.dead_first_click = True
+    with pytest.raises(Escalation) as exc:
+        _collect(pager)
+    assert exc.value.code == "STALE_DETAIL"
+
+
+def test_every_item_is_charged_even_with_no_status_fields() -> None:
+    from openadapt.demo_synthesis import _ACTIVE_BUDGET, _WorkBudget
+
+    def run(items: int, max_steps: int) -> list[dict[str, str]]:
+        token = _ACTIVE_BUDGET.set(_WorkBudget(max_steps))
+        try:
+            return collect_list_and_detail(
+                ScriptedPager([[_item(n) for n in range(items)]]),
+                identity=IDENTITY,
+                skip_statuses=[],
+                status_fields=[],
+                settle_polls=3,
+                settle_s=0,
+            )
+        finally:
+            _ACTIVE_BUDGET.reset(token)
+
+    assert len(run(5, 5)) == 5
+    with pytest.raises(Escalation) as exc:
+        run(6, 5)
+    assert exc.value.code == "WORK_BUDGET_EXCEEDED"
 
 
 def test_status_arguments_are_bounded_and_typed_at_run_time() -> None:

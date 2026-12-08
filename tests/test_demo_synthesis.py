@@ -2202,6 +2202,101 @@ def test_paging_waits_for_the_next_page_and_never_ends_on_a_blank_one() -> None:
     assert run(["note one", ""], marker=True) == ["note one"]
 
 
+def test_paging_waits_for_a_first_page_still_loading() -> None:
+    class Pager(_CopyPager):
+        def __init__(self, body: str, loading: int, marker: bool) -> None:
+            super().__init__("", "")
+            self.body, self.loading, self.marker = body, loading, marker
+
+        def _body(self) -> str:
+            return "" if self.loading else self.body
+
+        def is_empty(self) -> bool:
+            return not self._body()
+
+        def empty_shown(self) -> bool:
+            return self.marker and not self.loading and not self.body
+
+        def has_empty_marker(self) -> bool:
+            return self.marker
+
+        def page_digest(self) -> str:
+            return self._body()
+
+        def visible_body(self) -> str:
+            return self._body()
+
+        def copy_body(self, sentinel: str) -> str:
+            return self._body()
+
+        def wait(self, seconds: float) -> None:
+            self.loading = max(0, self.loading - 1)
+
+    def run(body: str, loading: int, marker: bool) -> list[str]:
+        out = collect_paginated(
+            Pager(body, loading, marker),  # type: ignore[arg-type]
+            identity={"last": "Long", "mrn": "123"},
+            settle_polls=3,
+            settle_s=0,
+        )
+        return [o["text"] for o in out]
+
+    # A marker is declared: the first page's rows are waited for.
+    assert run("note one", loading=2, marker=True) == ["note one"]
+    # Neither rows nor the marker before the wait runs out: halt.
+    with pytest.raises(Escalation, match="STALE_PAGE"):
+        run("note one", loading=50, marker=True)
+    # The marker on the first page is a truly empty list.
+    assert run("", loading=0, marker=True) == []
+    # No marker declared: an empty first page is still taken as empty.
+    assert run("note one", loading=2, marker=False) == []
+
+
+def test_every_paged_item_is_charged_even_with_no_skip_statuses() -> None:
+    from openadapt.demo_synthesis import _ACTIVE_BUDGET, _WorkBudget
+
+    class Pager(_CopyPager):
+        def __init__(self, pages: int) -> None:
+            super().__init__("", "")
+            self.pages, self.at = pages, 0
+
+        def page_digest(self) -> str:
+            return f"page {self.at}"
+
+        def visible_body(self) -> str:
+            return f"note {self.at}"
+
+        def copy_body(self, sentinel: str) -> str:
+            return f"note {self.at}"
+
+        def empty_shown(self) -> bool:
+            return False
+
+        def next_state(self) -> bool:
+            return self.at < self.pages - 1
+
+        def advance(self) -> None:
+            self.at += 1
+
+    def run(pages: int, max_steps: int) -> int:
+        token = _ACTIVE_BUDGET.set(_WorkBudget(max_steps))
+        try:
+            return len(
+                collect_paginated(
+                    Pager(pages),  # type: ignore[arg-type]
+                    identity={"last": "Long", "mrn": "123"},
+                    skip_statuses=[],
+                    settle_s=0,
+                )
+            )
+        finally:
+            _ACTIVE_BUDGET.reset(token)
+
+    assert run(5, 5) == 5
+    with pytest.raises(Escalation, match="WORK_BUDGET_EXCEEDED"):
+        run(6, 5)
+
+
 @pytest.mark.parametrize("ocr_spacing", [False, True])
 def test_a_copy_that_splits_a_number_never_matches(ocr_spacing: bool) -> None:
     # "1 25 mg" is not "125 mg", whether the screen was read from the DOM

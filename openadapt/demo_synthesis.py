@@ -646,6 +646,10 @@ class AnchorSpec:
     #: Clicking this control sends a write (Save, Submit, Sign). After it, a
     #: row is never re-run from the start.
     commits: bool = False
+    #: Field labels the app prints inside this identity header ("MRN"). OCR
+    #: may run a label into its value ("MRN4471029"); only a declared label
+    #: is split from what follows it.
+    identity_labels: tuple[str, ...] = ()
 
 
 #: Messages an app shows when it refuses an action. A visible one that is not
@@ -654,6 +658,13 @@ DEFAULT_ERROR_SELECTOR = (
     "[role='alert'], .alert-danger, .alert-error, .error, .error-message, "
     ".errors, .validation-error, .invalid-feedback, [aria-invalid='true']"
 )
+
+
+def _label_tuple(value: Any) -> tuple[str, ...]:
+    """``identity_labels`` from JSON: one label or a list of them."""
+    if isinstance(value, str):
+        return (value,)
+    return tuple(str(label) for label in value)
 
 
 @dataclass
@@ -708,6 +719,12 @@ class AnchorCatalog:
                     "columns": dict(s.columns),
                     "value_type": s.value_type,
                     "commits": s.commits,
+                    # Only when declared, so existing catalogs keep their JSON.
+                    **(
+                        {"identity_labels": list(s.identity_labels)}
+                        if s.identity_labels
+                        else {}
+                    ),
                 }
                 for s in self.anchors.values()
             ],
@@ -724,6 +741,7 @@ class AnchorCatalog:
                 columns=dict(a.get("columns", {})),
                 value_type=a.get("value_type", "label"),
                 commits=bool(a.get("commits", False)),
+                identity_labels=_label_tuple(a.get("identity_labels", ())),
             )
             for a in data["anchors"]
         }
@@ -1967,6 +1985,28 @@ def _next_page_loaded(pager: Any, digest: str) -> bool:
     return not pager.is_empty() and pager.page_digest() != digest
 
 
+def _first_page_loaded(pager: Any, settle_polls: int, settle_s: float) -> None:
+    """Wait on the first page for rows or the catalog's empty-list marker.
+
+    A pager whose catalog declares an empty-list marker (``has_empty_marker``)
+    must show one or the other; a first page with neither is still loading
+    and escalates ``STALE_PAGE`` rather than reading as an empty list. With
+    no marker declared, a page with no rows is taken as empty.
+    """
+    declared = getattr(pager, "has_empty_marker", None)
+    if not (callable(declared) and declared()):
+        return
+    if not _poll(
+        pager,
+        lambda: pager.empty_shown() or not pager.is_empty(),
+        settle_polls,
+        settle_s,
+    ):
+        raise Escalation(
+            "STALE_PAGE", "the first page shows neither rows nor the empty marker"
+        )
+
+
 def collect_paginated(
     pager: Pager,
     *,
@@ -1994,8 +2034,11 @@ def collect_paginated(
     The list ends when Next is disabled, or, with no Next control, when
     scrolling no longer changes the page. After Next, the run waits for new
     rows or the catalog's empty-list marker; a page with neither escalates
-    ``STALE_PAGE`` instead of ending the list early.
-    Each status comparison is charged to the running program's work budget.
+    ``STALE_PAGE`` instead of ending the list early. On the first page, a
+    pager that declares an empty-list marker waits for rows or the marker
+    the same way (see :func:`_first_page_loaded`).
+    Each item, and each status comparison, is charged to the running
+    program's work budget.
     """
     expected = {str(i): v for i, v in enumerate(_distinct_identity(identity))}
     if len(expected) < 2:
@@ -2008,6 +2051,8 @@ def collect_paginated(
     for page_no in loop_guard(max_iters=max_pages + 1):
         if not _identity_matches(pager.identity_text(), expected):
             raise Escalation("WRONG_RECORD", "identity header does not match")
+        if page_no == 0:
+            _first_page_loaded(pager, settle_polls, settle_s)
         if pager.is_empty():
             if page_no and not pager.empty_shown():
                 raise Escalation("STALE_PAGE", "the page after Next shows no rows")
@@ -2019,6 +2064,7 @@ def collect_paginated(
         seen_digests.add(digest)
         fields = pager.read_fields()
         status = fields.pop(status_field, "")
+        # At least one unit per item, even with no statuses to compare.
         _charge_work(max(1, len(skip)))
         if _compact(status) not in skip:
             body = pager.visible_body()
@@ -2132,15 +2178,17 @@ def collect_list_and_detail(
     previous item's (``STALE_DETAIL``), check the detail page's identity
     header the same way, read its fields, go back, and wait until the list
     page digest equals the one recorded before the item was opened
-    (``LOST_PLACE``). An item is skipped when any of ``status_fields``
-    contains one of ``skip_statuses`` as a whole phrase; status fields are
-    dropped from the output. Each field read and status comparison is
-    charged to the running program's work budget. The list ends only when
+    (``LOST_PLACE``). The first item's detail must differ from any detail
+    already shown before it was opened. An item is skipped when any of
+    ``status_fields`` contains one of ``skip_statuses`` as a whole phrase;
+    status fields are dropped from the output. Each item, field read and
+    status comparison is charged to the running program's work budget. The list ends only when
     Next is shown disabled. A list with no Next control at all counts as one
     page only on the first page; a Next control that vanishes later
     escalates ``NEXT_UNKNOWN``. After Next, the run waits for new rows or the
     catalog's empty-list marker; a page with neither escalates
-    ``STALE_PAGE`` instead of ending the list early.
+    ``STALE_PAGE`` instead of ending the list early; so does a first page
+    with neither when the pager declares an empty-list marker.
     """
     expected = {str(i): v for i, v in enumerate(_distinct_identity(identity))}
     if len(expected) < 2:
@@ -2168,6 +2216,8 @@ def collect_list_and_detail(
     for page_no in loop_guard(max_iters=max_pages + 1):
         if not _identity_matches(pager.identity_text(), expected):
             raise Escalation("WRONG_RECORD", "list identity header does not match")
+        if page_no == 0:
+            _first_page_loaded(pager, settle_polls, settle_s)
         if pager.is_empty():
             if page_no and not pager.empty_shown():
                 raise Escalation("STALE_PAGE", "the page after Next shows no rows")
@@ -2180,8 +2230,15 @@ def collect_list_and_detail(
         count = pager.item_count()
         if count > max_items_per_page:
             raise Escalation("LOOP_GUARD_EXCEEDED", "too many items on one page")
-        prev_detail: str | None = None
+        # A detail already on screen before the first item is opened (a
+        # master-detail page still showing another item) is the one the
+        # first item's detail must differ from, so a click that did nothing
+        # never passes for a fresh detail. A first item already shown
+        # unchanged halts STALE_DETAIL: its freshness cannot be seen.
+        prev_detail = pager.detail_digest() if pager.detail_ready() else None
         for index in range(count):
+            # At least one unit per item, even with no status fields.
+            _charge_work()
             pager.open_item(index)
             if not poll(
                 lambda: pager.detail_ready() and pager.detail_digest() != prev_detail
@@ -3008,6 +3065,9 @@ class _PlaywrightPager:
     def empty_shown(self) -> bool:
         empty = self.a.get("empty_anchor")
         return bool(empty) and self._shown(empty)
+
+    def has_empty_marker(self) -> bool:
+        return bool(self.a.get("empty_anchor"))
 
     def is_empty(self) -> bool:
         return self.empty_shown() or not self._shown(self.a["item_anchor"])

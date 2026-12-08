@@ -505,7 +505,7 @@ class PlaywrightPixelScreen(pixel.PlaywrightPixelScreen):
         # Chromium; the next one returns at once.
         for attempt in range(5):
             try:
-                return self.page.screenshot(timeout=2000)
+                return self.page.screenshot(scale="css", timeout=2000)
             except sync_api.TimeoutError:
                 if attempt == 4:
                     raise
@@ -541,6 +541,7 @@ def pixel_catalog() -> AnchorCatalog:
             "region:10,8,880,40",
             "Name and MRN of the open chart",
             value_type="free_text",
+            identity_labels=("MRN",),
         ),
         a(
             "encounters",
@@ -899,6 +900,45 @@ def test_the_playwright_screen_counts_every_page_load(env: Env) -> None:
     assert kernel.screen.generation() > second
 
 
+def test_a_click_lands_on_its_control_at_device_scale_factor_two(env: Env) -> None:
+    import dataclasses
+    import io
+
+    from PIL import Image
+
+    context = env.browser.new_context(viewport=VIEWPORT, device_scale_factor=2)
+    try:
+        page = context.new_page()
+        doc = (
+            '<body style="margin:0;background:#fff">'
+            '<button style="position:absolute;left:600px;top:400px;width:72px;'
+            'height:28px;font:16px sans-serif" '
+            'onclick="window.hits=(window.hits||0)+1">Apply</button></body>'
+        )
+        page.route(
+            "http://dpr.example/**",
+            lambda route: route.fulfill(content_type="text/html", body=doc),
+        )
+        # The kernel's own screen, not the test's DOM-free subclass.
+        screen = pixel.PlaywrightPixelScreen(page)
+        cat = pixel_catalog()
+        anchors = dict(cat.anchors)
+        anchors["apply"] = AnchorSpec("apply", "text:Apply", "control", "Apply")
+        kernel = PixelAnchorKernel(
+            screen,
+            dataclasses.replace(cat, anchors=anchors),
+            InterruptState(table=LivingBranchTable(), portal_origin=PORTAL),
+        )
+        kernel.goto("http://dpr.example/")
+        # Captured in CSS pixels, the units the mouse clicks in.
+        with Image.open(io.BytesIO(screen.screenshot())) as img:
+            assert img.size == (VIEWPORT["width"], VIEWPORT["height"])
+        kernel.click("apply")
+        assert page.evaluate("() => window.hits || 0") == 1
+    finally:
+        context.close()
+
+
 def test_encounter_dates_read_as_letter_o_are_recovered(demos: Demos) -> None:
     reads = [
         ev["result"]
@@ -1237,7 +1277,7 @@ def test_a_relative_first_target_needs_an_explicit_origin() -> None:
     assert screen.opened == []
     kernel.goto("/", origin="http://127.0.0.1:1")
     assert kernel.bound_origin == "http://127.0.0.1:1"
-    assert screen.opened == ["/"]
+    assert screen.opened == ["http://127.0.0.1:1/"]
 
 
 def test_the_origin_is_pinned_from_the_target_not_from_where_the_screen_lands() -> None:
@@ -1265,7 +1305,68 @@ def test_a_bound_kernel_never_opens_a_foreign_target() -> None:
     assert screen.opened == []
     # A relative target (recovering home) stays on the bound origin.
     kernel.goto("/")
-    assert screen.opened == ["/"]
+    assert screen.opened == ["http://127.0.0.1:1/"]
+
+
+class _FakePage:
+    """The few Playwright page calls PlaywrightPixelScreen makes, recorded."""
+
+    def __init__(self, png: bytes) -> None:
+        self.main_frame = object()
+        self.url = "about:blank"
+        self.png = png
+        self.visited: list[str] = []
+        self.keys: list[str] = []
+        #: Navigate the main frame after this many keys (0: never).
+        self.navigate_after_keys = 0
+        self._handlers: list[Any] = []
+        self.keyboard = self
+        self.mouse = self
+
+    def on(self, event: str, handler: Any) -> None:
+        assert event == "framenavigated"
+        self._handlers.append(handler)
+
+    def _navigated(self) -> None:
+        for handler in self._handlers:
+            handler(self.main_frame)
+
+    def goto(self, url: str) -> None:
+        self.visited.append(url)
+        self.url = url
+        self._navigated()
+
+    def screenshot(self, **kw: Any) -> bytes:
+        return self.png
+
+    def wait_for_timeout(self, ms: int) -> None:
+        pass
+
+    def click(self, x: int, y: int) -> None:
+        pass
+
+    def press(self, key: str) -> None:
+        pass
+
+    def type(self, text: str) -> None:
+        self.keys.append(text)
+        if len(self.keys) == self.navigate_after_keys:
+            self._navigated()
+
+
+def test_a_relative_target_is_resolved_once_against_the_bound_origin() -> None:
+    # The screen's own base is another origin: the relative target must
+    # reach page.goto already resolved against the bound origin.
+    page = _FakePage(_FakeScreen().png)
+    screen = pixel.PlaywrightPixelScreen(page, base="http://foreign.example")
+    kernel = _fake_kernel(screen, pixel_catalog())  # type: ignore[arg-type]
+    kernel.goto("/home")
+    kernel.goto("chart?mrn=1")
+    assert page.visited == [
+        "http://127.0.0.1:1/home",
+        "http://127.0.0.1:1/chart?mrn=1",
+    ]
+    assert all(url.startswith("http://127.0.0.1:1/") for url in page.visited)
 
 
 # --- one document per capture and per typed value ----------------------------------
@@ -1281,6 +1382,32 @@ def test_a_capture_across_a_redirect_away_and_back_is_refused() -> None:
         with pytest.raises(Escalation) as exc:
             act()
         assert exc.value.code == "NAVIGATED"
+
+
+def test_a_screen_off_the_bound_origin_never_settles() -> None:
+    # Two identical captures of a foreign screen are not a settled screen.
+    screen = _FakeScreen()
+    kernel = _fake_kernel(screen, pixel_catalog())
+    screen.at = "http://elsewhere.example"
+    with pytest.raises(Escalation) as exc:
+        kernel.settle()
+    assert exc.value.code == "CROSS_ORIGIN"
+    assert screen.shots == 0
+    # Nor one that leaves the origin during a capture.
+    screen = _FakeScreen()
+    kernel = _fake_kernel(screen, pixel_catalog())
+    real_shot = screen.screenshot
+
+    def shot_then_leave() -> bytes:
+        png = real_shot()
+        screen.at = "http://elsewhere.example"
+        return png
+
+    screen.screenshot = shot_then_leave  # type: ignore[method-assign]
+    with pytest.raises(Escalation) as exc:
+        kernel.settle()
+    assert exc.value.code == "CROSS_ORIGIN"
+    assert screen.shots == 1
 
 
 def test_a_screen_that_keeps_navigating_never_settles() -> None:
@@ -1316,6 +1443,30 @@ def test_text_is_typed_only_into_the_document_the_field_was_clicked_in() -> None
         kernel.fill("mrn_field", "5820316")
     assert exc.value.code == "CROSS_ORIGIN"
     assert screen.typed == ["4471029"]
+
+
+def test_a_page_that_navigates_while_typing_halts() -> None:
+    screen = _FakeScreen()
+    kernel = _fake_kernel(screen, pixel_catalog())
+    real_type = screen.type_text
+
+    def type_then_navigate(text: str) -> None:
+        real_type(text)
+        screen.gen += 1
+
+    screen.type_text = type_then_navigate  # type: ignore[method-assign]
+    with pytest.raises(Escalation) as exc:
+        kernel.fill("mrn_field", "4471029")
+    assert exc.value.code == "NAVIGATED"
+    # The Playwright screen types one key at a time and sends no key after
+    # the page changes under it.
+    page = _FakePage(_FakeScreen().png)
+    page.navigate_after_keys = 3
+    pw_screen = pixel.PlaywrightPixelScreen(page, base="http://127.0.0.1:1")
+    with pytest.raises(Escalation) as exc:
+        pw_screen.type_text("4471029")
+    assert exc.value.code == "NAVIGATED"
+    assert page.keys == ["4", "4", "7"]
 
 
 # --- identity headers keep whole identifiers ---------------------------------------
@@ -1360,6 +1511,55 @@ def test_ocr_identity_never_splits_digits_from_the_letters_after_them(
         assert exc.value.code == "WRONG_RECORD"
     detail = _PixelListDetailPager(kernel, **anchors)
     assert _identity_matches(detail.detail_identity_text(), identity) is matches
+
+
+@pytest.mark.parametrize(
+    ("header", "mrn", "labels", "matches"),
+    [
+        ("HARTWELL,MAREN A123", "123", ("MRN",), False),  # A123 is not 123
+        ("HARTWELL,MAREN A123", "A123", ("MRN",), True),
+        ("HARTWELL,MAREN 123A", "123", ("MRN",), False),
+        ("HARTWELL,MARENMRNA123", "123", ("MRN",), False),
+        ("HARTWELL,MARENMRN4471029", "4471029", ("MRN",), True),
+        # Without the declared label nothing is split.
+        ("HARTWELL,MARENMRN4471029", "4471029", (), False),
+    ],
+)
+def test_identity_splits_only_after_a_declared_label(
+    header: str, mrn: str, labels: tuple[str, ...], matches: bool
+) -> None:
+    import dataclasses
+
+    from openadapt_flow.pixel_prepare_card import OcrWord
+
+    from openadapt.demo_synthesis_pixel import _PixelPager, ocr_word_breaks
+
+    assert ocr_word_breaks("A123", ("MRN",)) == "A123"
+    assert ocr_word_breaks("123A", ("MRN",)) == "123A"
+    cat = pixel_catalog()
+    anchors = dict(cat.anchors)
+    anchors["chart_header"] = dataclasses.replace(
+        anchors["chart_header"], identity_labels=labels
+    )
+    cat = dataclasses.replace(cat, anchors=anchors)
+    words = [OcrWord(text=header, x=20, y=16, width=400, height=22)]
+    kernel = _fake_kernel(_FakeScreen(), cat, words=words)
+    pager = _PixelPager(kernel, identity_anchor="chart_header")
+    identity = {"last": "Hartwell", "mrn": mrn}
+    assert _identity_matches(pager.identity_text(), identity) is matches
+
+
+def test_identity_labels_round_trip_through_catalog_json() -> None:
+    cat = pixel_catalog()
+    data = cat.to_json()
+    header = next(a for a in data["anchors"] if a["anchor_id"] == "chart_header")
+    assert header["identity_labels"] == ["MRN"]
+    # Anchors with no labels keep their JSON exactly as before.
+    title = next(a for a in data["anchors"] if a["anchor_id"] == "lookup_title")
+    assert "identity_labels" not in title
+    back = AnchorCatalog.from_json(data)
+    assert back.spec("chart_header").identity_labels == ("MRN",)
+    assert back.spec("lookup_title").identity_labels == ()
 
 
 # --- a dialog answer is clicked only on the approved dialog ------------------------
@@ -1444,6 +1644,29 @@ def test_a_dialog_replaced_after_approval_is_not_answered(
         kernel.choose_modal_option("Continue")
     assert exc.value.code == code
     assert screen.clicks == []
+
+
+def test_a_dialog_prompt_keeps_its_decimal_point_and_digits() -> None:
+    def kernel_for(prompt: str) -> tuple[PixelAnchorKernel, _FakeScreen, list[Any]]:
+        screen = _FakeScreen()
+        screen.png = _dialog_png(TWO_BUTTONS, prompt)
+        words = _dialog_words(prompt, TWO_BUTTONS)
+        return _fake_kernel(screen, pixel_catalog(), words=words), screen, words
+
+    kernel, screen, words = kernel_for("Confirm 1.25 mg?")
+    assert kernel.probe_modal() is not None
+    screen.png = _dialog_png(TWO_BUTTONS, "Confirm 125 mg?")
+    words[:] = _dialog_words("Confirm 125 mg?", TWO_BUTTONS)
+    with pytest.raises(Escalation) as exc:
+        kernel.choose_modal_option("Continue")
+    assert exc.value.code == "DIALOG_CHANGED"
+    assert screen.clicks == []
+    # Only spacing may differ between the approved and the current prompt.
+    kernel, screen, words = kernel_for("Confirm 1.25 mg?")
+    assert kernel.probe_modal() is not None
+    words[:] = _dialog_words("Confirm  1.25   mg?", TWO_BUTTONS)
+    kernel.choose_modal_option("Continue")
+    assert screen.clicks == [(352, 338)]
 
 
 def test_a_label_on_two_controls_is_never_clicked() -> None:
