@@ -2715,6 +2715,277 @@ def test_a_zero_height_row_counts_only_when_its_label_overflows_into_view(
         context.close()
 
 
+# --- Codex R13: per-axis clipping, slot visibility, copy labels, CSS text --------
+
+
+def test_identity_text_clipped_away_by_a_zero_size_ancestor_is_never_read(
+    env: Env,
+) -> None:
+    # The header's light text renders through a slot inside a box of no
+    # size that clips it: the screen shows "Other Record" only.
+    site = _status_site(
+        '<span id="status">Final</span>',
+        "document.getElementById('header').attachShadow({mode: 'open'})"
+        ".innerHTML = 'Other Record <span style=\"display:inline-block;width:0;"
+        "height:0;overflow:hidden\"><slot></slot></span>';",
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        with pytest.raises(Escalation) as exc:
+            _collect_with_status(kernel)
+        assert exc.value.code == "WRONG_RECORD"
+    finally:
+        context.close()
+
+
+def _zero_height_rows_site(row_style: str) -> str:
+    """Two notes as list rows; the second row is ``row_style`` (no height),
+    its label shown below it, clear of the controls after the list. Opening
+    a row shows its note."""
+    return (
+        '<!doctype html><html><body><h1 class="hdr">Rivera, Ana Unit A12</h1>'
+        '<div id="list" style="padding-bottom:40px"><a class="item" href="#"'
+        ' style="display:block" onclick="show(1); return false">Note 1</a>'
+        f'<a class="item" href="#" style="display:block;{row_style}"'
+        ' onclick="show(2); return false"><span style="display:block">Note 2'
+        '</span></a></div><div id="detail" hidden>'
+        '<h1 class="dhdr">Rivera, Ana Unit A12</h1><span id="title"></span>'
+        '<button id="back" onclick="'
+        "document.getElementById('detail').hidden = true\">Back</button></div>"
+        '<button id="next" disabled>Next</button><script>'
+        "window.show = n => { document.getElementById('title').textContent ="
+        " `Body ${n}`; document.getElementById('detail').hidden = false; };"
+        "</script></body></html>"
+    )
+
+
+def _zero_height_rows_kernel(context: Any, row_style: str) -> PlaywrightAnchorKernel:
+    kernel = _site_kernel(
+        context,
+        _zero_height_rows_site(row_style),
+        ("item", "next", "next_off", "header", "dheader", "title", "back"),
+        {
+            "item": "#list .item",
+            "next": "#next:not([disabled])",
+            "next_off": "#next[disabled]",
+            "dheader": ".dhdr",
+            "header": ".hdr",
+        },
+    )
+    kernel.timeout_ms = 2000
+    return kernel
+
+
+@pytest.mark.parametrize(
+    "row_style",
+    ["width:200px;height:0;overflow-x:clip;overflow-y:visible", "height:0"],
+    ids=["clip-x-only", "overflow-visible"],
+)
+def test_a_zero_height_row_showing_its_label_is_counted_and_opened(
+    env: Env, row_style: str
+) -> None:
+    from openadapt.demo_synthesis import _PlaywrightListDetailPager
+
+    context = env.browser.new_context()
+    try:
+        kernel = _zero_height_rows_kernel(context, row_style)
+        # Clipping only across, the row still shows "Note 2" below it.
+        pager = _PlaywrightListDetailPager(kernel, item_anchor="item")
+        assert pager.item_count() == 2
+        # The row has no box to click: its label is what a person clicks.
+        items = kernel.collect_list_and_detail(
+            item_anchor="item",
+            next_anchor="next",
+            next_disabled_anchor="next_off",
+            identity_anchor="header",
+            detail_identity_anchor="dheader",
+            detail_ready_anchor="title",
+            back_anchor="back",
+            fields={"title": "title"},
+            identity={"last": "Rivera", "unit": "A12"},
+        )
+        assert items == [{"title": "Body 1"}, {"title": "Body 2"}]
+    finally:
+        context.close()
+
+
+def test_a_slot_set_back_to_visible_inside_a_hidden_wrapper_shows_its_status(
+    env: Env,
+) -> None:
+    # The wrapper is hidden but the slot sets visibility back: the screen
+    # shows "In Error", so the note is skipped, never copied.
+    site = _status_site(
+        '<span id="status">In Error</span>',
+        "document.getElementById('status').attachShadow({mode: 'open'})"
+        '.innerHTML = \'<span style="visibility:hidden">'
+        '<slot style="visibility:visible"></slot></span>\';',
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        assert _collect_with_status(kernel) == []
+    finally:
+        context.close()
+
+
+#: Two notes alike in title and body, each with a copy control that copies
+#: and shows note 2, whose Next is disabled. ``COPY`` is the copy control(s),
+#: ``SHOW`` the script that brings note 2's copy control up.
+_COPY_CONTROL_NOTES = (
+    '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+    '<div id="item"><span id="title">Follow-up</span><div class="wrap">'
+    '<pre id="body">Stable.</pre>COPY</div></div>'
+    '<button id="next">Next</button><script>'
+    "for (const c of document.querySelectorAll('.copy')) c.onclick = () => {"
+    " navigator.clipboard.writeText(document.getElementById('body').innerText);"
+    " SHOW; document.getElementById('next').disabled = true; };"
+    "</script></body></html>"
+)
+
+
+@pytest.mark.parametrize(
+    ("copy", "show"),
+    [
+        (
+            '<input type="button" class="copy" value="Copy note 1">',
+            "document.querySelector('.copy').value = 'Copy note 2'",
+        ),
+        (
+            '<button class="copy">Copy note 1</button>'
+            '<button class="copy" hidden>Copy note 2</button>',
+            "for (const b of document.querySelectorAll('.copy')) b.hidden = !b.hidden",
+        ),
+        (
+            '<button class="copy" aria-label="Copy note 1">Copy</button>',
+            "document.querySelector('.copy').setAttribute('aria-label', 'Copy note 2')",
+        ),
+    ],
+    ids=["input-value", "swapped-buttons", "aria-label"],
+)
+def test_a_copy_control_that_changes_to_another_notes_halts(
+    env: Env, copy: str, show: str
+) -> None:
+    site = _COPY_CONTROL_NOTES.replace("COPY", copy).replace("SHOW", show)
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        kernel = _site_kernel(
+            context,
+            site,
+            ("item", "next", "copy", "body", "header", "title"),
+            {"copy": ".copy"},
+        )
+        # Only the copy control tells note 2 from note 1: ending on its
+        # disabled Next would return one note of two.
+        with pytest.raises(Escalation) as exc:
+            _collect_notes(kernel)
+        assert exc.value.code == "STALE_PAGE"
+    finally:
+        context.close()
+
+
+def _shadow_and_light_status_site(shadow: str, light: str) -> str:
+    """A shadow host first, holding ``shadow``; ``light`` after it."""
+    return _status_site(
+        f'<span id="shost"></span>{light}',
+        "document.getElementById('shost').attachShadow({mode: 'open'})"
+        f".innerHTML = '{shadow}';",
+    )
+
+
+@pytest.mark.parametrize(
+    ("selector", "playwright_reads", "outcome"),
+    [
+        (".shadow, .light", ["Final", "In Error"], "STALE_PAGE"),
+        (":is(.shadow, .light)", ["Final", "In Error"], "STALE_PAGE"),
+        (".status", ["In Error", "Final"], "skipped"),
+    ],
+)
+def test_a_selector_list_across_shadow_roots_never_reads_another_order(
+    env: Env, selector: str, playwright_reads: list[str], outcome: str
+) -> None:
+    site = _shadow_and_light_status_site(
+        '<span class="shadow status">Final</span>',
+        '<span class="light status">In Error</span>',
+    )
+    context, kernel = _status_kernel(env, site, selector)
+    try:
+        # A selector list Playwright sorts in its own document order, the
+        # shadow root in place; a single selector it reads light DOM first.
+        assert kernel.page.locator(selector).all_inner_texts() == playwright_reads
+        if outcome == "skipped":
+            assert _collect_with_status(kernel) == []
+        else:
+            with pytest.raises(Escalation) as exc:
+                _collect_with_status(kernel)
+            assert exc.value.code == outcome
+    finally:
+        context.close()
+
+
+def test_a_scope_after_an_escaped_colon_is_refused(env: Env) -> None:
+    sel = r":is(.with\::scope > .status, #actual)"
+    site = _status_site(
+        '<div class="with:"><span class="status">Final</span></div>'
+        '<span id="actual">In Error</span>'
+    )
+    context, kernel = _status_kernel(env, site, sel)
+    try:
+        # Playwright reads "In Error"; :scope as each element itself would
+        # read "Final" and copy the note.
+        assert kernel.page.inner_text(sel) == "In Error"
+        with pytest.raises(Escalation) as exc:
+            _collect_with_status(kernel)
+        assert exc.value.code == "STALE_PAGE"
+    finally:
+        context.close()
+
+
+def test_a_body_with_a_css_counter_is_never_verified_without_it(env: Env) -> None:
+    # The screen shows "10 mg"; the copy holds "mg". Leaving the counter
+    # out would verify "mg".
+    site = _status_site(
+        '<span id="status">Final</span>',
+        body="<style>.dose{counter-reset:dose 10}.dose::before{content:counter(dose)"
+        ' " "}</style><span class="dose">mg</span>',
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        assert (
+            kernel.page.evaluate(
+                "navigator.clipboard.writeText(document.getElementById('body')"
+                ".innerText).then(() => navigator.clipboard.readText())"
+            ).strip()
+            == "mg"
+        )
+        with pytest.raises(Escalation) as exc:
+            _collect_with_status(kernel)
+        assert exc.value.code == "STALE_PAGE"
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    ("body", "shown"),
+    [
+        ('<span lang="tr" style="text-transform:uppercase">iki</span>', "İKİ"),
+        (
+            '<span style="text-transform:capitalize">micro<span>gram</span></span>',
+            "Microgram",
+        ),
+    ],
+    ids=["turkish-uppercase", "capitalize-across-span"],
+)
+def test_a_body_is_read_in_its_language_and_across_inline_boxes(
+    env: Env, body: str, shown: str
+) -> None:
+    site = _status_site('<span id="status">Final</span>', body=body)
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        assert kernel.page.inner_text("#body") == shown
+        assert _collect_with_status(kernel) == [{"text": shown}]
+    finally:
+        context.close()
+
+
 # ---------------------------------------------------------------------------
 # Gate 4: 30-row batch with crystallization
 # ---------------------------------------------------------------------------

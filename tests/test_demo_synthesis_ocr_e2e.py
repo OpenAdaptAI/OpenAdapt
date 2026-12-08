@@ -2124,6 +2124,71 @@ def test_a_twin_notes_position_label_is_part_of_its_ocr_digest(
     assert screen.note == 2
 
 
+class _NumberedCopyScreen(_TwinNotesScreen):
+    """Two notes alike in date, status and body; a Copy control shown
+    throughout in the note's region reads "Copy note 1", and pressing it
+    brings up note 2 ("Copy note 2")."""
+
+    def __init__(self) -> None:
+        super().__init__(copy_hides=False)
+
+    def words(self) -> list[Any]:
+        from openadapt_flow.pixel_prepare_card import OcrWord
+
+        label = f"Copy note {self.note}"
+        return [
+            OcrWord(text="HARTWELL,MAREN MRN 123", x=20, y=16, width=300, height=22),
+            OcrWord(text="Final", x=340, y=66, width=60, height=22),
+            OcrWord(text="Stable.", x=20, y=116, width=80, height=22),
+            OcrWord(text="Next", x=100, y=250, width=50, height=22),
+            OcrWord(text=label, x=700, y=66, width=120, height=22),
+        ]
+
+    def click(self, x: int, y: int) -> None:
+        _FakeScreen.click(self, x, y)
+        if 690 <= x <= 890 and 60 <= y <= 94:
+            self.clipboard = "Stable."
+            self.copied = True
+            self.note = 2
+
+
+def test_an_always_shown_copy_label_that_changes_is_part_of_the_ocr_digest() -> None:
+    import dataclasses
+
+    from openadapt.demo_synthesis_pixel import _PixelPager
+
+    cat = pixel_catalog()
+    copy = AnchorSpec("note_copy", "region:690,60,200,34", "control", "Copy note")
+    cat = dataclasses.replace(cat, anchors={**cat.anchors, "note_copy": copy})
+    screen = _NumberedCopyScreen()
+    kernel = PixelAnchorKernel(
+        screen,  # type: ignore[arg-type]
+        cat,
+        InterruptState(table=LivingBranchTable(), portal_origin=PORTAL),
+        ocr_fn=lambda _png: screen.words(),
+        origin="http://127.0.0.1:1",
+    )
+    pager = _PixelPager(
+        kernel,
+        item_anchor="note_item",
+        next_anchor="note_next",
+        copy_anchor="note_copy",
+        body_anchor="note_body",
+        identity_anchor="chart_header",
+        empty_anchor=None,
+        fields={"date": "note_date", "status": "note_status"},
+    )
+    # "Copy note 1" -> "Copy note 2", shown in both reads, is the only sign
+    # the copy brought up note 2, whose Next reads disabled: ending there
+    # returns one note of two.
+    with pytest.raises(Escalation) as exc:
+        collect_paginated(
+            pager, identity={"last": "Hartwell", "mrn": "123"}, settle_s=0
+        )
+    assert exc.value.code == "STALE_PAGE"
+    assert screen.note == 2
+
+
 #: Three notes on one page, laid out as the chart app's notes page. Next's
 #: first pointerenter shows note 2; a press shows the note after the one
 #: shown; note 3's Next is drawn disabled.

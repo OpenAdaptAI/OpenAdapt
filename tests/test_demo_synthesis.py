@@ -2462,6 +2462,39 @@ def test_a_copy_that_brings_up_a_twin_item_halts_without_item_text() -> None:
     assert pager.at == 2
 
 
+class _TwinDuringSecondSnapshotPager(_CopyBringsUpTwinPager):
+    """Twin items told apart only by the page digest; item 2 takes the screen
+    during the second snapshot, the one that checks the item read."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.snapshots = 0
+
+    def read_page_snapshot(self) -> tuple[str, dict[str, str], str, str, str]:
+        self.snapshots += 1
+        if self.snapshots == 2:
+            self.at = 2
+        body = self.visible
+        return self.identity_text(), {}, body, item_digest_of({}, body), ""
+
+    def copy_body(self, sentinel: str) -> str:
+        return self.copied
+
+
+def test_a_page_switch_during_the_second_snapshot_never_resets_the_baseline() -> None:
+    # Item 2's digest, taken after the switch, would pass every later check
+    # and its disabled Next would end the list on one item of two.
+    pager = _TwinDuringSecondSnapshotPager()
+    with pytest.raises(Escalation) as exc:
+        collect_paginated(
+            pager,  # type: ignore[arg-type]
+            identity={"last": "Long", "mrn": "123"},
+            settle_s=0,
+        )
+    assert exc.value.code == "STALE_PAGE"
+    assert pager.at == 2
+
+
 def _copy(visible: str, copied: str, *, ocr_spacing: bool) -> list[dict[str, str]]:
     return collect_paginated(
         _CopyPager(visible, copied),  # type: ignore[arg-type]

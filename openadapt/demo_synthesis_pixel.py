@@ -97,6 +97,7 @@ from openadapt.demo_synthesis import (
     collect_list_and_detail,
     collect_paginated,
     item_digest_of,
+    page_digest_of,
     step_with_interrupts,
 )
 
@@ -1485,21 +1486,35 @@ class _PixelPager:
         return self.empty_shown() or not self.k._find(self.a["item_anchor"])
 
     def page_digest(self) -> str:
-        """Digest of the words in the item's region but the copy control's.
+        """Digest of the item's region, its copy control's words apart.
 
-        A copy control that comes and goes (shown on hover, or gone once
-        clicked) changes nothing; one only ever shown is no part of the
-        digest either, as no capture can tell its label while it hides.
+        The words in the item's region but the copy control's make the
+        stable part; the copy control's words, when it shows, the part
+        compared only between two reads that both show it
+        (:func:`~openadapt.demo_synthesis.page_digest_of`). A copy control
+        that comes and goes (shown on hover, or gone once clicked) changes
+        nothing, while one shown throughout whose label changes ("Copy note
+        1" to "Copy note 2") is another item.
         """
         png = self.k.screenshot()
-        return _ordered_digest(
+        copy = self._copy_words(png)
+        stable = _ordered_digest(
             [" ".join(w.text for w in row) for row in _rows(self._item_words(png))]
         )
+        shown = (
+            _ordered_digest([" ".join(w.text for w in row) for row in _rows(copy)])
+            if copy
+            else ""
+        )
+        return page_digest_of(stable, shown)
+
+    def _copy_words(self, png: bytes) -> list[Any]:
+        copy_id = self.a.get("copy_anchor")
+        return self.k._find(copy_id, png) if copy_id else []
 
     def _item_words(self, png: bytes) -> list[Any]:
         """The OCR words in the item's region, but the copy control's."""
-        copy_id = self.a.get("copy_anchor")
-        copy = self.k._find(copy_id, png) if copy_id else []
+        copy = self._copy_words(png)
         return [
             w
             for w in self.k._find(self.a["item_anchor"], png)

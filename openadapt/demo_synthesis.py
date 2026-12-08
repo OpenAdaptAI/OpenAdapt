@@ -2014,6 +2014,35 @@ def _poll(
     return check()
 
 
+#: Between a page digest's stable part and the digest of the copy controls
+#: shown when it was taken (see :func:`page_digest_of`).
+_SHOWN_COPY = "+shown-copy:"
+
+
+def page_digest_of(stable: str, shown_copy: str = "") -> str:
+    """A page digest: ``stable``, and ``shown_copy`` when a copy control shows.
+
+    ``stable`` digests what reads the same whether the pointer is over the
+    item or not; ``shown_copy`` digests the copy controls on screen, '' for
+    none. See :func:`_same_page`.
+    """
+    return f"{stable}{_SHOWN_COPY}{shown_copy}" if shown_copy else stable
+
+
+def _same_page(a: str, b: str) -> bool:
+    """Whether two page digests show the same item.
+
+    Their stable parts must agree. The copy controls shown count only when
+    some show in both reads: one shown only on hover comes and goes with
+    the pointer, while one shown throughout that changes its label ("Copy
+    note 1" to "Copy note 2"), or another one taking its place, is another
+    item.
+    """
+    a_stable, _sep, a_copy = a.partition(_SHOWN_COPY)
+    b_stable, _sep, b_copy = b.partition(_SHOWN_COPY)
+    return a_stable == b_stable and (not a_copy or not b_copy or a_copy == b_copy)
+
+
 def _next_page_loaded(pager: Any, digest: str) -> bool:
     """True once the page after Next is on screen.
 
@@ -2023,7 +2052,7 @@ def _next_page_loaded(pager: Any, digest: str) -> bool:
     """
     if pager.empty_shown():
         return True
-    return not pager.is_empty() and pager.page_digest() != digest
+    return not pager.is_empty() and not _same_page(pager.page_digest(), digest)
 
 
 def _first_page_loaded(pager: Any, settle_polls: int, settle_s: float) -> None:
@@ -2088,6 +2117,7 @@ def _point_at_next(
     state: bool | None,
     expected: Mapping[str, str],
     require_same: Callable[[str], None],
+    digest: str | None = None,
 ) -> None:
     """Bring the pointer onto Next, then check the page is still the one read.
 
@@ -2101,7 +2131,9 @@ def _point_at_next(
     not: two items alike in fields, body and item text may differ only
     there (in their copy control's label). A pager's page digest leaves out
     whether a hover-only copy control is shown, so the pointer leaving it
-    changes nothing.
+    changes nothing. It is compared with ``digest``, the one taken when the
+    item was first read, when given: a baseline taken now could already be
+    another item's.
     """
     point = getattr(pager, "point_at_next", None)
     if state is not True or not callable(point):
@@ -2109,13 +2141,13 @@ def _point_at_next(
     page_digest = getattr(pager, "page_digest", None)
     if not callable(page_digest):
         page_digest = None
-    before = page_digest() if page_digest else None
+    before = digest if digest is not None else (page_digest() if page_digest else None)
     point()
     if not _identity_matches(pager.identity_text(), expected):
         raise Escalation(
             "WRONG_RECORD", "identity header changed as the pointer reached Next"
         )
-    if page_digest and page_digest() != before:
+    if page_digest and before is not None and not _same_page(page_digest(), before):
         raise Escalation("STALE_PAGE", "page changed as the pointer reached Next")
     require_same("page changed as the pointer reached Next")
 
@@ -2190,8 +2222,11 @@ def collect_paginated(
             if not _identity_matches(pager.identity_text(), expected):
                 raise Escalation("WRONG_RECORD", "identity header does not match")
             break
+        # Taken once, as the item is first read: every later check compares
+        # with it, so a page that changed during a later read is never
+        # taken as the baseline.
         digest = pager.page_digest()
-        if digest in seen_digests:
+        if any(_same_page(digest, seen) for seen in seen_digests):
             # The same page again (A -> B -> A included): never copy it twice.
             raise Escalation("STALE_PAGE", "page was already read")
         seen_digests.add(digest)
@@ -2229,7 +2264,7 @@ def collect_paginated(
         # whose hover may show controls that change the page digest.
         if not _identity_matches(pager.identity_text(), expected):
             raise Escalation("WRONG_RECORD", "identity header changed during the read")
-        if pager.page_digest() != digest:
+        if not _same_page(pager.page_digest(), digest):
             raise Escalation("STALE_PAGE", "page changed during the read")
         require_same_item("item changed during the read")
         if wanted:
@@ -2237,7 +2272,6 @@ def collect_paginated(
             # in the page digest (their copy control's label): a copy that
             # brought up the next one shows only there. The page digest
             # leaves out a hover-only copy control coming and going.
-            before_copy = pager.page_digest()
             text = None
             for _attempt in range(copy_retries + 1):
                 copied = pager.copy_body(CLIPBOARD_SENTINEL)
@@ -2255,15 +2289,12 @@ def collect_paginated(
                 raise Escalation(
                     "WRONG_RECORD", "identity header changed during the copy"
                 )
-            if pager.page_digest() != before_copy:
+            if not _same_page(pager.page_digest(), digest):
                 raise Escalation("STALE_PAGE", "page changed during the copy")
             items.append({**fields, "text": text})
         # A copy that brought up the next item must not have its Next state
         # end the list: the item on screen must still be the one read.
         require_same_item("item changed during the copy")
-        # Taken again here: the Next lookup moves no pointer, so nothing
-        # may change across it.
-        before_next = pager.page_digest()
         state = pager.next_state()
         # The Next state must be the read item's, on this record: an item
         # that changed while Next was looked at would end the list on its
@@ -2272,12 +2303,12 @@ def collect_paginated(
             raise Escalation(
                 "WRONG_RECORD", "identity header changed during the Next lookup"
             )
-        if pager.page_digest() != before_next:
+        if not _same_page(pager.page_digest(), digest):
             raise Escalation("STALE_PAGE", "page changed during the Next lookup")
         require_same_item("item changed during the Next lookup")
         if state is False:
             break
-        _point_at_next(pager, state, expected, require_same_item)
+        _point_at_next(pager, state, expected, require_same_item, digest)
         pager.advance()
         if not _poll(
             pager, lambda: _next_page_loaded(pager, digest), settle_polls, settle_s
@@ -2285,7 +2316,7 @@ def collect_paginated(
             if (
                 state is None
                 and not pager.is_empty()
-                and (pager.page_digest() == digest)
+                and _same_page(pager.page_digest(), digest)
             ):
                 break  # scroll mode: the page stopped moving, so the list ended
             raise Escalation("STALE_PAGE", "Next did not load a new page")
@@ -3348,8 +3379,10 @@ _LOOK_JS = (
     while (e && getComputedStyle(e).display === 'contents') e = flatParent(e);
     return e;
   };
-  const visibleBox = el => !el || !el.checkVisibility
-    || el.checkVisibility({visibilityProperty: true});
+  // Laid out at all: no display:none above it, no content-visibility:hidden.
+  // Its visibility is read apart, on the element a text renders in: a
+  // descendant (a slot) may set it back to visible.
+  const visibleBox = el => !el || !el.checkVisibility || el.checkVisibility();
   const undisplayed = n => {
     for (let e = flatParent(n); e; e = flatParent(e)) {
       if (getComputedStyle(e).display === 'none') return true;
@@ -3366,10 +3399,47 @@ _LOOK_JS = (
     }
     return [...node.childNodes];
   };
+  const CLIPS = new Set(['hidden', 'clip', 'scroll', 'auto']);
+  // Whether some of rect, a box of node (a text node or an element), is
+  // left once every flat-tree ancestor that clips it has cut it to its
+  // padding box: overflow-x cuts left and right, overflow-y top and bottom,
+  // each alone, so a row of no height whose overflow-y is visible still
+  // shows a label below it. Only an ancestor holding the node's box clips
+  // it: a positioned box escapes static ancestors (a fixed one all but a
+  // transformed or contained one), and an inline box clips nothing. The
+  // root and body clip only as the viewport, which counts as shown.
+  const unclipped = (node, rect) => {
+    let [l, t, r, b] = [rect.left, rect.top, rect.right, rect.bottom];
+    let pos = node.nodeType === 1 ? getComputedStyle(node).position : 'static';
+    for (let a = flatParent(node); a && a !== document.body
+         && a !== document.documentElement; a = flatParent(a)) {
+      const s = getComputedStyle(a);
+      if (s.display === 'contents') continue;
+      const holdsFixed = s.transform !== 'none' || s.perspective !== 'none'
+        || s.filter !== 'none' || /paint|layout|strict|content/.test(s.contain);
+      if (pos === 'fixed' && !holdsFixed) continue;
+      if (pos === 'absolute' && s.position === 'static' && !holdsFixed) continue;
+      pos = s.position;
+      if (s.display === 'inline') continue;
+      const box = a.getBoundingClientRect();
+      const left = box.left + a.clientLeft, top = box.top + a.clientTop;
+      if (CLIPS.has(s.overflowX)) {
+        l = Math.max(l, left);
+        r = Math.min(r, left + a.clientWidth);
+      }
+      if (CLIPS.has(s.overflowY)) {
+        t = Math.max(t, top);
+        b = Math.min(b, top + a.clientHeight);
+      }
+      if (r <= l || b <= t) return false;
+    }
+    return r > l && b > t;
+  };
+  const showsBox = (node, rects) => [...rects].some(r => unclipped(node, r));
   // A text node takes its style from the element it renders in: the slot
   // it is assigned to, else its parent. Visibility is inherited down that
   // flat tree (and a child may set it back to visible), so the computed
-  // value there is the one that counts.
+  // value there is the one that counts, never an ancestor's.
   const textShown = n => {
     const el = flatParent(n);
     if (!el || getComputedStyle(el).visibility !== 'visible') return false;
@@ -3377,34 +3447,36 @@ _LOOK_JS = (
     if (!box || !visibleBox(box) || faded(n) || undisplayed(n)) return false;
     const range = document.createRange();
     range.selectNodeContents(n);
-    return range.getClientRects().length > 0;
+    return showsBox(n, range.getClientRects());
   };
+  // An element's own box shows: visible, of a size, not clipped away.
+  const ownBoxShown = el => {
+    const s = getComputedStyle(el);
+    return s.display !== 'contents' && s.visibility === 'visible'
+      && visibleBox(el) && showsBox(el, el.getClientRects());
+  };
+  // An element paints something on screen: its own box, or, when that is
+  // of no size, clipped away, hidden or absent (display: contents), a
+  // descendant overflowing it or set back to visible.
   const shown = el => {
     if (!el.isConnected || faded(el)) return false;
-    if (getComputedStyle(el).display === 'contents') {
-      return flatKids(el).some(c => c.nodeType === 1 ? shown(c)
-        : c.nodeType === 3 && textShown(c));
-    }
-    return el.getClientRects().length > 0
-      && getComputedStyle(el).visibility === 'visible' && visibleBox(el);
+    if (getComputedStyle(el).display !== 'contents' && !visibleBox(el)) return false;
+    if (ownBoxShown(el)) return true;
+    return flatKids(el).some(c => c.nodeType === 1 ? shown(c)
+      : c.nodeType === 3 && textShown(c));
   };
-  const sized = rects => [...rects].some(r => r.width > 0 && r.height > 0);
-  // Whether a shown element paints something of a size: its own box, or,
-  // when it has none and does not clip, a descendant that overflows it.
-  const paints = el => {
-    if (!shown(el)) return false;
-    const s = getComputedStyle(el);
-    if (s.display !== 'contents' && sized(el.getClientRects())) return true;
-    const clips = s.display !== 'contents'
-      && [s.overflowX, s.overflowY].some(o => o !== 'visible');
-    if (clips) return false;
-    return flatKids(el).some(c => {
-      if (c.nodeType === 1) return paints(c);
-      if (c.nodeType !== 3 || !textShown(c)) return false;
-      const range = document.createRange();
-      range.selectNodeContents(c);
-      return sized(range.getClientRects());
-    });
+  // Where a person clicks a shown element: its own box, else the first
+  // descendant whose own box shows (a row of no height whose label
+  // overflows it). Null for none.
+  const clickTarget = el => {
+    if (!shown(el)) return null;
+    if (ownBoxShown(el)) return el;
+    for (const c of flatKids(el)) {
+      if (c.nodeType !== 1) continue;
+      const found = clickTarget(c);
+      if (found) return found;
+    }
+    return null;
   };
   const enabled = el => {
     if (el.matches(':disabled')) return false;
@@ -3419,19 +3491,44 @@ _LOOK_JS = (
     + r"""
   const unescapeCss = s => s.replace(/\\([0-9a-fA-F]{1,6})\s?|\\([\s\S])/g,
     (m, hex, ch) => hex ? String.fromCodePoint(parseInt(hex, 16)) : ch);
-  // Text as CSS text-transform shows it.
-  const transformed = (text, how, wordStart) => {
-    if (how.includes('uppercase')) return text.toUpperCase();
-    if (how.includes('lowercase')) return text.toLowerCase();
+  // Text shown that cannot be read here (a CSS counter's value): whoever
+  // reads it halts rather than take the rest as all the screen shows.
+  class Unreadable extends Error {}
+  // The language text renders in: the nearest lang attribute up the flat
+  // tree, '' for none.
+  const langOf = el => {
+    for (let e = el; e; e = flatParent(e)) {
+      if (e.nodeType === 1 && e.hasAttribute('lang')) return e.getAttribute('lang');
+    }
+    return '';
+  };
+  const cased = (text, upper, lang) => {
+    try {
+      return upper ? text.toLocaleUpperCase(lang || undefined)
+        : text.toLocaleLowerCase(lang || undefined);
+    } catch (e) {
+      return upper ? text.toUpperCase() : text.toLowerCase();
+    }
+  };
+  // A character after which a capitalized word starts.
+  const WORD_BREAK = /[\s(\[{"'\u201c\u2018\u00ab]/u;
+  // Text as CSS text-transform shows it, in its language (Turkish "iki"
+  // shows "İKİ"). ``wordStart`` says the text rendered just before it
+  // (inline boxes included) ends a word.
+  const transformed = (text, how, wordStart, lang) => {
+    if (how.includes('uppercase')) return cased(text, true, lang);
+    if (how.includes('lowercase')) return cased(text, false, lang);
     if (how.includes('capitalize')) {
       return text.replace(/(^|[\s(\[{"'\u201c\u2018\u00ab])(\p{L})/gu,
-        (m, pre, ch, at) => at === 0 && !pre && !wordStart ? m : pre + ch.toUpperCase());
+        (m, pre, ch, at) => at === 0 && !pre && !wordStart ? m
+          : pre + cased(ch, true, lang));
     }
     return text;
   };
   // The text shown by a CSS ``content`` value: its strings and attr()
-  // values. Images and other functions (url(), counter(), gradients) show
-  // no text, and an unquoted "/" starts the alternative text, not shown.
+  // values. Images and other functions (url(), gradients) show no text,
+  // and an unquoted "/" starts the alternative text, not shown. A
+  // counter's value is not read here: Unreadable, never left out.
   const contentText = (el, c) => {
     let out = '';
     for (let i = 0; i < c.length;) {
@@ -3455,6 +3552,7 @@ _LOOK_JS = (
         else if (d === '(') level++;
         else if (d === ')') level--;
       }
+      if (/^counters?$/i.test(fn[1])) throw new Unreadable('counter() text');
       if (fn[1].toLowerCase() === 'attr') {
         const name = /^\s*([-\w]+)/.exec(c.slice(i + fn[0].length, j - 1));
         if (name) out += el.getAttribute(name[1]) || '';
@@ -3463,12 +3561,12 @@ _LOOK_JS = (
     }
     return out;
   };
-  const pseudoText = (el, which) => {
+  const pseudoText = (el, which, wordStart) => {
     const s = getComputedStyle(el, which);
     const c = s.content;
     if (!c || c === 'none' || c === 'normal' || s.display === 'none'
         || s.visibility !== 'visible' || parseFloat(s.opacity) <= 0) return '';
-    return transformed(contentText(el, c), s.textTransform, true);
+    return transformed(contentText(el, c), s.textTransform, wordStart, langOf(el));
   };
   const NO_VALUE = new Set(['password', 'hidden', 'checkbox', 'radio', 'file',
     'image', 'range', 'color']);
@@ -3481,6 +3579,14 @@ _LOOK_JS = (
   };
   const renderedText = (root, skip) => {
     const out = [];
+    // Whether the text rendered so far ends a word: an inline box
+    // ("micro<span>gram</span>") does not, a block's edge does.
+    const wordStart = () => {
+      for (let k = out.length - 1; k >= 0; k--) {
+        if (out[k]) return WORD_BREAK.test(out[k][out[k].length - 1]);
+      }
+      return true;
+    };
     // In the order shown: a shadow host renders its shadow root, never its
     // own children, which show only where a slot takes them (a slot with
     // none assigned shows its own children).
@@ -3488,10 +3594,9 @@ _LOOK_JS = (
       for (const c of flatKids(node)) {
         if (c.nodeType === 3) {
           if (textShown(c)) {
-            const last = out.length ? out[out.length - 1] : '';
-            const wordStart = !last || /\s$/.test(last);
-            out.push(transformed(c.data, getComputedStyle(flatParent(c)).textTransform,
-              wordStart));
+            const el = flatParent(c);
+            out.push(transformed(c.data, getComputedStyle(el).textTransform,
+              wordStart(), langOf(el)));
           }
         } else if (c.nodeType === 1) {
           visit(c);
@@ -3505,7 +3610,7 @@ _LOOK_JS = (
       const on = shown(el);
       const block = !s.display.startsWith('inline') && s.display !== 'contents';
       if (block) out.push(' ');
-      if (on) out.push(pseudoText(el, '::before'));
+      if (on) out.push(pseudoText(el, '::before', wordStart()));
       const value = fieldText(el);
       if (value !== null) {
         if (on) out.push(' ', value, ' ');
@@ -3514,7 +3619,7 @@ _LOOK_JS = (
       } else {
         kids(el);
       }
-      if (on) out.push(pseudoText(el, '::after'));
+      if (on) out.push(pseudoText(el, '::after', wordStart()));
       if (block) out.push(' ');
     };
     visit(root);
@@ -3555,8 +3660,10 @@ _LOOK_JS = (
   const PSEUDO = new Set(['is', 'where', 'matches', '-webkit-any', 'not', 'has']);
   // A compound selector as [selector the browser matches, :is()/:where()
   // selector lists each matched here, through shadow roots].
+  // A colon starts a pseudo-class unless it follows another (a pseudo-
+  // element): an escaped colon (".with\:") is a character, never that.
   const compound = text => {
-    let native = '', subs = [], quote = null, depth = 0;
+    let native = '', subs = [], quote = null, depth = 0, colon = -2;
     for (let i = 0; i < text.length; i++) {
       const ch = text[i];
       if (ch === '\\') {
@@ -3569,8 +3676,9 @@ _LOOK_JS = (
       if (ch === '"' || ch === "'") { quote = ch; native += ch; continue; }
       if (ch === '[') depth++;
       if (ch === ']') depth--;
-      const [pseudo, after] = depth === 0 && ch === ':' && text[i - 1] !== ':'
+      const [pseudo, after] = depth === 0 && ch === ':' && colon !== i - 1
         ? pseudoAt(text, i) : ['', i];
+      if (ch === ':') colon = i;
       if (!PSEUDO.has(pseudo) || text[after] !== '(') { native += ch; continue; }
       let j = after + 1, level = 1, q = null;
       for (; j < text.length && level; j++) {
@@ -3606,7 +3714,7 @@ _LOOK_JS = (
     const sel = !inner && raw.startsWith('css=') ? raw.slice(4) : raw;
     probe.querySelector(sel);  // throws unless the whole selector is CSS
     const groups = [];
-    let parts = [], cur = '', pending = null, depth = 0, quote = null;
+    let parts = [], cur = '', pending = null, depth = 0, quote = null, colon = -2;
     const flush = () => {
       if (cur) { parts.push([pending, ...compound(cur)]); cur = ''; pending = null; }
     };
@@ -3622,12 +3730,13 @@ _LOOK_JS = (
       if (ch === '"' || ch === "'") { quote = ch; cur += ch; continue; }
       // :scope is the element a match starts from, which differs here from
       // Playwright's own match: refused, never read as another element.
-      if (ch === ':' && sel[i - 1] !== ':') {
+      if (ch === ':' && colon !== i - 1) {
         const [pseudo, after] = pseudoAt(sel, i);
         if (pseudo === 'scope' && sel[after] !== '(') {
           throw new SyntaxError('openadapt: :scope is not matched here');
         }
       }
+      if (ch === ':') colon = i;
       if (ch === '(' || ch === '[') depth++;
       if (ch === ')' || ch === ']') depth--;
       if (depth === 0 && /\s/.test(ch)) { if (cur) { flush(); pending = ' '; } continue; }
@@ -3675,62 +3784,116 @@ _LOOK_JS = (
     pool = pool || everything(document, []);
     return pool.filter(el => groups.some(parts => fits(el, parts, parts.length - 1)));
   };
+  // Whether parsed groups hold a selector list: at the top (".a, .b") or in
+  // an :is()/:where() (":is(.a, .b)").
+  const branches = groups => groups.length > 1
+    || groups.some(parts => parts.some(p => p[2].some(branches)));
+  // The shown matches of raw, in order. Playwright orders a selector list's
+  // matches across shadow roots otherwise than a single selector's (each
+  // shadow root's in place, not after the light DOM), so a list whose shown
+  // matches lie in two trees and read differently is refused: the first
+  // here might not be the one Playwright reads.
+  const shownMatching = raw => {
+    const els = matching(raw).filter(shown);
+    if (els.length > 1 && branches(parse(raw, false))
+        && new Set(els.map(e => e.getRootNode())).size > 1
+        && new Set(els.map(e => renderedText(e).split(/\s+/).join(' ').trim())).size > 1) {
+      throw new SyntaxError('openadapt: a selector list reads differently across trees');
+    }
+    return els;
+  };
 """
 )
 
 #: What :data:`_SHOWN_JS` returns for a selector only Playwright can parse.
 _NOT_CSS = "openadapt:not-css"
 
+#: What a look returns for text shown that :data:`_LOOK_JS` cannot read (a
+#: CSS counter's value).
+_UNREADABLE = "openadapt:unreadable"
+
 #: The shown elements of one anchor, each as ``[rendered text, enabled]``, or with ``pick`` the first shown one itself (null for
 #: none). The selector is matched in the same task (:data:`_LOOK_JS`); one
-#: :data:`_LOOK_JS` cannot match takes the elements Playwright found for it
-#: (``null`` when it has none: then :data:`_NOT_CSS` comes back and the
-#: caller passes them).
+#: :data:`_LOOK_JS` cannot match, or cannot be sure to order as Playwright
+#: does, takes the elements Playwright found for it, in its order (``null``
+#: when it has none: then :data:`_NOT_CSS` comes back and the caller passes
+#: them). Text it cannot read returns :data:`_UNREADABLE`.
 _SHOWN_JS = (
     "([sel, found, pick]) => {"
     + _LOOK_JS
     + """
-  let els;
-  if (found === null) {
-    try { els = matching(sel); } catch (e) { return 'openadapt:not-css'; }
-  } else {
-    els = found;
+  try {
+    let els;
+    if (found === null) {
+      try {
+        els = shownMatching(sel);
+      } catch (e) {
+        if (e instanceof Unreadable) throw e;
+        return 'openadapt:not-css';
+      }
+    } else {
+      els = found.filter(shown);
+    }
+    if (pick) return els[0] || null;
+    return els.map(el => [renderedText(el), enabled(el)]);
+  } catch (e) {
+    if (e instanceof Unreadable) return 'openadapt:unreadable';
+    throw e;
   }
-  els = els.filter(shown);
-  if (pick) return els[0] || null;
-  return els.map(el => [renderedText(el), enabled(el)]);
 }
 """
 )
 
-#: The rendered text (:data:`_LOOK_JS`) of one element.
-_RENDERED_JS = "el => {" + _LOOK_JS + "return renderedText(el);\n}"
+#: The rendered text (:data:`_LOOK_JS`) of one element, or
+#: :data:`_UNREADABLE`.
+_RENDERED_JS = (
+    "el => {"
+    + _LOOK_JS
+    + """
+  try {
+    return renderedText(el);
+  } catch (e) {
+    if (e instanceof Unreadable) return 'openadapt:unreadable';
+    throw e;
+  }
+}
+"""
+)
 
-#: Whether one list row is on screen (:data:`_LOOK_JS`) and paints
-#: something of a size: its own box, or, for a row with none (``display:
-#: contents``, or zero height) that does not clip, a descendant overflowing
-#: it.
-_ROW_SHOWN_JS = "el => {" + _LOOK_JS + "return paints(el);\n}"
+#: Whether one list row is on screen (:data:`_LOOK_JS`): its own box, or,
+#: for a row with none (``display: contents``, or no height) or one clipped
+#: away, a descendant that shows.
+_ROW_SHOWN_JS = "el => {" + _LOOK_JS + "return shown(el);\n}"
+
+#: Where to click one list row (:data:`_LOOK_JS`): the row, or, when its own
+#: box does not show (no height), the first descendant whose box does.
+_CLICK_TARGET_JS = "el => {" + _LOOK_JS + "return clickTarget(el);\n}"
 
 #: The item's page digest material, in one task: the rendered text of its
-#: first shown match outside the copy control, and the copy control's
-#: labels whether shown or not. A copy control shown only on hover changes
-#: nothing here, while one whose label changes ("Copy note 1" to "Copy note
-#: 2") does. ``null`` for a selector :data:`_LOOK_JS` cannot match.
+#: first shown match outside the copy controls, every copy control's labels
+#: whether shown or not (its text, an input's value, its aria-label), and
+#: which of them show. A copy control shown only on hover changes only the
+#: last, while one whose label changes ("Copy note 1" to "Copy note 2"), or
+#: another taking its place, changes the rest. ``null`` for a selector
+#: :data:`_LOOK_JS` cannot match or order, or text it cannot read.
 _PAGE_JS = (
     "([item, copy]) => {"
     + _LOOK_JS
     + """
-  let host, copies;
   try {
-    host = matching(item).find(shown) || null;
-    copies = copy ? matching(copy) : [];
+    const host = shownMatching(item)[0] || null;
+    const copies = copy ? matching(copy) : [];
+    const text = host ? renderedText(host, new Set(copies)) : '';
+    const labels = copies.map(el => [
+      (el.textContent || '').split(/\\s+/).join(' ').trim(),
+      el.localName === 'input' ? el.value : '',
+      el.getAttribute('aria-label') || '',
+    ]);
+    const showing = copies.map((el, i) => shown(el) ? i : -1).filter(i => i >= 0);
+    return [text, labels, showing];
   } catch (e) {
     return null;
   }
-  const labels = copies.map(el => (el.textContent || '').trim()
-    || el.getAttribute('aria-label') || '');
-  return [host ? renderedText(host, new Set(copies)) : '', labels];
 }
 """
 )
@@ -3742,27 +3905,26 @@ _PAGE_JS = (
 #: outside its copy control, so an "Item 1 of 2" label in a shadow root, a
 #: read-only field or ``::before`` content counts. Every
 #: selector is matched in the same task (:data:`_LOOK_JS`); one it cannot
-#: match returns ``null``: elements found by Playwright in another call
-#: could be another item's by now.
+#: match or order as Playwright does, or text it cannot read, returns
+#: ``null``: elements found by Playwright in another call could be another
+#: item's by now.
 _SNAPSHOT_JS = (
     "([identity, anchors, body, item, copy]) => {"
     + _LOOK_JS
     + """
-  let ids, texts, bodyText, host, skip;
   try {
-    ids = matching(identity).filter(shown).map(el => renderedText(el));
-    texts = anchors.map(a => {
-      const el = matching(a).find(shown);
+    const ids = matching(identity).filter(shown).map(el => renderedText(el));
+    const texts = anchors.map(a => {
+      const el = shownMatching(a)[0];
       return el ? renderedText(el) : '';
     });
-    const b = matching(body).find(shown);
-    bodyText = b ? renderedText(b) : '';
-    host = matching(item).find(shown) || null;
-    skip = new Set(host ? matching(copy) : []);
+    const b = shownMatching(body)[0];
+    const host = shownMatching(item)[0] || null;
+    const skip = new Set(host ? matching(copy) : []);
+    return [ids, texts, b ? renderedText(b) : '', host ? renderedText(host, skip) : ''];
   } catch (e) {
     return null;
   }
-  return [ids, texts, bodyText, host ? renderedText(host, skip) : ''];
 }
 """
 )
@@ -3781,18 +3943,21 @@ class _PlaywrightPager:
         left = k._left_origin
         run = k.page.evaluate_handle if pick else k.page.evaluate
 
-        def not_css(got: Any) -> bool:
+        def marked(got: Any, marker: str) -> bool:
             if pick:
-                return got.as_element() is None and got.json_value() == _NOT_CSS
-            return bool(got == _NOT_CSS)
+                return got.as_element() is None and got.json_value() == marker
+            return bool(got == marker)
 
         got = run(_SHOWN_JS, [selector, None, pick])
-        if not_css(got):
-            # A selector only Playwright parses: the elements it finds now,
-            # each still checked for being shown in the task that reads it.
+        if marked(got, _NOT_CSS):
+            # A selector only Playwright parses, or orders its own way: the
+            # elements it finds now, in its order, each still checked for
+            # being shown in the task that reads it.
             found = [k._bind(h, left) for h in k.page.query_selector_all(selector)]
             got = run(_SHOWN_JS, [selector, found, pick])
         k._still_home(left)
+        if marked(got, _UNREADABLE):
+            raise Escalation("STALE_PAGE", "the page shows text that cannot be read")
         return got
 
     def _visible(self, anchor_id: str) -> list[tuple[str, bool]]:
@@ -3847,12 +4012,14 @@ class _PlaywrightPager:
         return self.empty_shown() or not self._shown(self.a["item_anchor"])
 
     def page_digest(self) -> str:
-        """Digest of the item as shown, its copy control's labels included.
+        """Digest of the item as shown, its copy controls' labels included.
 
         From :data:`_PAGE_JS`, so the pointer showing or hiding a hover-only
-        copy control leaves it unchanged, while another item taking the
-        screen (its copy label included) does not. A selector only
-        Playwright parses takes the item's whole shown text instead.
+        copy control leaves it unchanged (:func:`_same_page`), while another
+        item taking the screen (its copy label, an input's value or
+        aria-label, or another copy control shown in its place) does not. A
+        selector only Playwright parses takes the item's whole shown text
+        instead.
         """
         k = self.k
         copy = self.a.get("copy_anchor")
@@ -3867,13 +4034,19 @@ class _PlaywrightPager:
         )
         k._still_home(left)
         if got is None:
-            material = self._text(self.a["item_anchor"])
+            material, showing = self._text(self.a["item_anchor"]), []
         else:
-            text, labels = got
+            text, labels, showing = got
             material = canonical_json(
                 {"item": " ".join(str(text).split()), "copy": list(labels)}
             )
-        return hashlib.sha256(material.encode("utf-8")).hexdigest()
+        stable = hashlib.sha256(material.encode("utf-8")).hexdigest()
+        shown = (
+            hashlib.sha256(canonical_json(list(showing)).encode("utf-8")).hexdigest()
+            if showing
+            else ""
+        )
+        return page_digest_of(stable, shown)
 
     def read_fields(self) -> dict[str, str]:
         return {name: self._text(anchor) for name, anchor in self.a["fields"].items()}
@@ -4010,17 +4183,26 @@ class _PlaywrightListDetailPager(_PlaywrightPager):
         return len(self._items())
 
     def page_digest(self) -> str:
-        texts = [" ".join(str(h.evaluate(_RENDERED_JS)).split()) for h in self._items()]
+        texts = [str(h.evaluate(_RENDERED_JS)) for h in self._items()]
+        if _UNREADABLE in texts:
+            raise Escalation("STALE_PAGE", "the list shows text that cannot be read")
+        texts = [" ".join(t.split()) for t in texts]
         return hashlib.sha256("\n".join(texts).encode("utf-8")).hexdigest()
 
     def open_item(self, index: int) -> None:
         anchor = self.a["item_anchor"]
 
         def click() -> Any:
+            left = self.k._left_origin
             items = self._items()
             if not 0 <= int(index) < len(items):
                 raise Escalation("STALE_PAGE", "the list item is not on screen")
-            return self.k._click_now(items[int(index)], anchor)
+            # A row of no height shows only what overflows it: that is
+            # what a person clicks, and the click reaches the row.
+            target = items[int(index)].evaluate_handle(_CLICK_TARGET_JS).as_element()
+            if target is None:
+                raise Escalation("STALE_PAGE", "the list item shows nothing to click")
+            return self.k._click_now(self.k._bind(target, left), anchor)
 
         self.k._step(click, settle=True, anchor_id=anchor)
 
