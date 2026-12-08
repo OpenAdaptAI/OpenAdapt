@@ -3314,6 +3314,14 @@ class SimplexTransducer:
             self._record_save_evidence(state, verdict)
         return verdict
 
+    @classmethod
+    def _scope_names(cls, state: EpisodeState, result: Any, commit_idx: int) -> bool:
+        """``result`` speaks for ``commit_idx``: it names no scope, or its
+        scope names that commit. An explicit scope that names none (``[]``,
+        ``null``) verifies nothing, never the latest commit by default."""
+        named = cls._named_commit_ids(state, result)
+        return named is None or commit_idx in named
+
     @staticmethod
     def _named_commit_ids(state: EpisodeState, result: Any) -> list[int] | None:
         """The logged commits ``result`` names, by index or idempotency key,
@@ -3453,7 +3461,7 @@ class SimplexTransducer:
                 state, self.rung3_verifier(observation, task, state), observation
             )
             ok = self._admit_verifier_result(state, res)
-            if ok:
+            if ok and self._scope_names(state, res, commit_idx):
                 typed = self._v3._typed_values_gate(
                     state, observation, task, history, budget, commit_idx, action,
                     _readback_text(res), self._named_commit_ids(state, res),
@@ -3482,7 +3490,7 @@ class SimplexTransducer:
                 state, self.rung2_verifier(observation, task, state), observation
             )
             ok = self._admit_verifier_result(state, res)
-            if ok:
+            if ok and self._scope_names(state, res, commit_idx):
                 typed = self._v3._typed_values_gate(
                     state, observation, task, history, budget, commit_idx, action,
                     _readback_text(res), self._named_commit_ids(state, res),
@@ -3515,7 +3523,11 @@ class SimplexTransducer:
                         ok, reason, strength = self._evaluate_verification_frame(
                             frame, state
                         )
-                        if ok and strength is not None:
+                        if (
+                            ok
+                            and strength is not None
+                            and self._scope_names(state, frame, commit_idx)
+                        ):
                             typed = self._frame_typed_gate(
                                 state, frame, observation, task, history, budget,
                                 commit_idx, action,
@@ -3547,7 +3559,11 @@ class SimplexTransducer:
             ok, reason, strength = self._evaluate_verification_frame(
                 verif_frame, state, observation
             )
-            if ok and strength is not None:
+            if (
+                ok
+                and strength is not None
+                and self._scope_names(state, verif_frame, commit_idx)
+            ):
                 typed = self._frame_typed_gate(
                     state, verif_frame, observation, task, history, budget,
                     commit_idx, action,
@@ -4364,7 +4380,11 @@ class SimplexTransducer:
                     state.dirty_fields.clear()
                     state.pending_verification = True
                     state.verification_subgoal_issued = False
-                    state.next_commit_index = commit_index + 1
+                    # Past any later commit already verified (before a
+                    # restart), so the next distinct save is not refused as it.
+                    state.next_commit_index = self.wal.resume_point(
+                        run_id, task_id, start=commit_index + 1
+                    )
             return action
 
         # Non-commit action (navigation / typing / reopen step)

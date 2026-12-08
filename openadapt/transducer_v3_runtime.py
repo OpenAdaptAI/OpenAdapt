@@ -193,20 +193,30 @@ def _whole_token(value: str, text: str) -> bool:
 Control = tuple[str, str, str, str]
 
 
+def _label_of(control: Control) -> str:
+    """A control's own label, or ``""`` when it has none: an unlabelled
+    control is keyed by its selector (``input|#n``), which is no label."""
+    key, _id, selector, _cont = control
+    label = key.split("|", 1)[-1]
+    return "" if label == _norm_text(selector) else label
+
+
 def _same_control(a: Control, b: Control) -> bool:
     """The saved control ``a`` and the control ``b`` are the same control of
-    the same form: same field key; the same DOM id when both have one, else
-    the same selector when both have one; and the same container (form or
-    frame) when both report one. Two forms may each hold a ``Notes`` input
-    with no id. A write restored from a legacy WAL (``a``) has no id, selector
-    or container, so it matches the key alone; a saved control with any of
-    them needs an id or a selector both share, so a control on screen with
-    none never matches it."""
+    the same form: the same field key when both have a label of their own
+    (a ``Count`` control is never the ``Dose`` one, whatever its locator),
+    else either side may be unlabelled (``#n`` that now reads ``Notes``); the
+    same DOM id when both have one, else the same selector when both have
+    one; and the same container (form or frame) when both report one. Two
+    forms may each hold a ``Notes`` input with no id. A write restored from a
+    legacy WAL (``a``) has no id, selector or container, so it matches the key
+    alone; a saved control with any of them needs an id or a selector both
+    share, so a control on screen with none never matches it."""
     (key_a, id_a, sel_a, cont_a), (key_b, id_b, sel_b, cont_b) = a, b
-    if key_a != key_b:
-        return False
     if not (id_a or sel_a or cont_a):
-        return True
+        return key_a == key_b
+    if _label_of(a) and _label_of(b) and key_a != key_b:
+        return False
     if id_a and id_b:
         if id_a != id_b:
             return False
@@ -219,28 +229,58 @@ def _control_of(w: SavedWrite) -> Control:
     return (w.field_key, w.dom_id, w.selector, w.container)
 
 
+def _same_either(a: Control, b: Control) -> bool:
+    """``a`` and ``b`` are the same control of the same form; either may be
+    a legacy write's."""
+    return _same_control(a, b) or _same_control(b, a)
+
+
 def _same_write(a: SavedWrite, b: SavedWrite) -> bool:
-    """``a`` and ``b`` were written to the same control of the same form;
-    either may be a legacy write."""
-    ca, cb = _control_of(a), _control_of(b)
-    return _same_control(ca, cb) or _same_control(cb, ca)
+    """``a`` and ``b`` were written to the same control of the same form."""
+    return _same_either(_control_of(a), _control_of(b))
 
 
 def _container_of(el: Mapping[str, Any]) -> str:
     return str(el.get("container") or el.get("form") or el.get("frame") or "")
 
 
-#: The start of a line or field, where a label counts, after any list
-#: bullet (``• Name: Echo Co``).
-_FIELD_START = r"(?:^|[\n\r|;,])[^\S\n]*(?:[-*•·–—][^\S\n]+)?"
+#: A list bullet or number before a field (``• Name:``, ``1. Name:``, ``2) Name:``).
+_LIST_MARK = r"(?:(?:[-*•·–—]|\d{1,3}[.)])[^\S\n]+)?"
+
+#: The start of a line or field, where a label counts, after any list mark.
+_FIELD_START = rf"(?:^|[\n\r|;,])[^\S\n]*{_LIST_MARK}"
 
 #: A comma that starts another field: a ``Label:`` beginning with a letter
-#: and followed by a space (``, Dose: 5``), not a time (``, 24:7 Services``).
-_NEXT_FIELD = r",(?=[^\S\n]*[a-z][a-z0-9 _-]{0,30}[:=](?:\s|$))"
+#: and followed by a space (``, Dose: 5``, ``, 2. Dose: 5``), not a time
+#: (``, 24:7 Services``).
+_NEXT_FIELD = rf",(?=[^\S\n]*{_LIST_MARK}[a-z][a-z0-9 _-]{{0,30}}[:=](?:\s|$))"
 
 
 def _label_pattern(label: str) -> str:
     return r"\s+".join(re.escape(part) for part in label.split(" "))
+
+
+def _field_values(text: str, label: str) -> list[str]:
+    """Every value ``text`` shows under ``label`` at the start of a line or
+    field (``Name: Delta Co``), normalized. The value ends at the end of the
+    line or field; a comma ends it only before another ``Label:`` (``Name:
+    Delta Co, Dose: 5``), so ``Name: Delta Co, West`` and ``Name: Delta Co,
+    24:7 Services`` are one value each. A longer label that ends in this one
+    (``Previous Notes:``) is not it."""
+    lines = re.sub(r"[^\S\n]+", " ", str(text)).lower()
+    return [
+        _norm_text(v)
+        for v in re.findall(
+            rf"{_FIELD_START}{_label_pattern(label)}[^\S\n]*[:=][^\S\n]*"
+            rf"((?:[^\n\r|;,]|(?!{_NEXT_FIELD}),)*)",
+            lines,
+        )
+    ]
+
+
+def _is_value(shown: str, value: str) -> bool:
+    """``shown`` is the whole ``value``, perhaps ending a sentence (``MRN: 12.``)."""
+    return re.fullmatch(rf"{re.escape(value)}\.?", shown) is not None
 
 
 def _shows_pins(text: str, pins: Mapping[str, str]) -> bool:
@@ -253,27 +293,14 @@ def _shows_pins(text: str, pins: Mapping[str, str]) -> bool:
     saved = _norm_text(text)
     if not saved:
         return False
-    lines = re.sub(r"[^\S\n]+", " ", str(text)).lower()
     for key, value in pins.items():
         pin = _norm_text(value)
         if not _whole_token(pin, saved):
             return False
         label = _norm_text(str(key).replace("_", " "))
-        if not label:
-            continue
-        # The value ends at the end of the line or field; a comma ends it only
-        # before another ``Label:`` (``Name: Delta Co, Dose: 5``), so
-        # ``Name: Delta Co, West`` and ``Name: Delta Co, 24:7 Services`` are
-        # one value each, and every occurrence of the label is read
-        # (``Name: Delta Co, Name: Echo Co``).
-        shown = re.findall(
-            rf"{_FIELD_START}{_label_pattern(label)}[^\S\n]*[:=][^\S\n]*"
-            rf"((?:[^\n\r|;,]|(?!{_NEXT_FIELD}),)*)",
-            lines,
-        )
-        # The whole value, ending a sentence (``MRN: 12.``); a pin with a
-        # comma still matches whole.
-        if any(not re.fullmatch(rf"{re.escape(pin)}\.?", _norm_text(v)) for v in shown):
+        # Every occurrence of the label is read (``Name: Delta Co, Name: Echo
+        # Co``); a pin with a comma still matches whole.
+        if label and any(not _is_value(v, pin) for v in _field_values(text, label)):
             return False
     return True
 
@@ -283,13 +310,19 @@ def _read_back_in(w: SavedWrite, text: str) -> bool:
     long enough to stand alone, else right after its own field label at the
     start of a line or field (``Dose: 5``, ``| Dose: 5``), so a short value is
     not found by chance elsewhere, nor under a longer label that ends in its
-    own (``Previous Notes: PA-77`` is not ``Notes: PA-77``)."""
+    own (``Previous Notes: PA-77`` is not ``Notes: PA-77``). Where the text
+    shows the write's own field with a value, one such value must be it: a
+    long value found elsewhere (``Previous Notes: Ships Monday``) never
+    stands against its own field reading another (``Notes: Rejected``)."""
     value = _norm_text(w.value)
     if not value or not _norm_text(text):
         return False
-    if len(value) >= _MIN_VERBATIM_CHARS:
-        return _whole_token(value, _norm_text(text))
     label = _norm_text(w.field_key.split("|", 1)[-1].rstrip(" :"))
+    if len(value) >= _MIN_VERBATIM_CHARS:
+        own = [v for v in _field_values(text, label) if v] if label else []
+        if own and not any(_is_value(v, value) for v in own):
+            return False
+        return _whole_token(value, _norm_text(text))
     if not label:
         return False
     # Lines are kept: a label counts only where a line or field begins. A
@@ -461,8 +494,8 @@ class V3EpisodeState:
     # container (frame or form, when the read-back provider reports one) tells
     # which fields a save button submits.
     screen_map: dict[str, tuple[str, str]] = field(default_factory=dict)
-    # The current screen's controls by DOM id: id -> container.
-    screen_ids: dict[str, str] = field(default_factory=dict)
+    # The current screen's controls by DOM id: id -> (selector, container).
+    screen_ids: dict[str, tuple[str, str]] = field(default_factory=dict)
     # selector -> field label a fill-and-submit plan named, for a control the
     # screen shows with no label of its own.
     plan_labels: dict[str, str] = field(default_factory=dict)
@@ -864,13 +897,14 @@ class TransducerV3Hooks:
                 key,
                 value,
                 state.next_commit_index,
-                in_form=(key, dom_id, selector, container) in form,
+                in_form=draft in form,
                 on_record=ep.screen_on_record,
                 dom_id=dom_id,
                 selector=selector,
                 container=container,
             )
-            for (key, dom_id, selector, container), value in ep.drafts.items()
+            for draft, value in ep.drafts.items()
+            for key, dom_id, selector, container in [self._saved_control(ep, draft)]
         ]
         for w in ep.writes:
             # Only a control this save submitted, in the form it submitted,
@@ -1347,11 +1381,8 @@ class TransducerV3Hooks:
             draft = (key, dom_id, str(target or ""), container)
             # Reinsert, so the drafts iterate in most-recent-write order. A
             # control with a DOM id is one control whatever selector reached it.
-            ep.drafts.pop(draft, None)
-            if dom_id:
-                for old in [d for d in ep.drafts if d[:2] == draft[:2]]:
-                    if old[3] == container:
-                        del ep.drafts[old]
+            for old in [d for d in ep.drafts if _same_either(d, draft)]:
+                del ep.drafts[old]
             ep.drafts[draft] = str(value)
             ep.typed_keys_since_commit.add(key)
 
@@ -1379,12 +1410,12 @@ class TransducerV3Hooks:
         return out
 
     @staticmethod
-    def _screen_ids(observation: Any) -> dict[str, str]:
-        """DOM id -> container for the screen's controls that have an id."""
+    def _screen_ids(observation: Any) -> dict[str, tuple[str, str]]:
+        """DOM id -> (selector, container) for the screen's controls with an id."""
         raw_obs = _get(observation, "raw_observation")
         dom = raw_obs.get("dom_elements") if isinstance(raw_obs, Mapping) else None
         return {
-            str(el["id"]): _container_of(el)
+            str(el["id"]): (str(el.get("selector") or ""), _container_of(el))
             for el in dom or []
             if isinstance(el, Mapping) and el.get("id")
         }
@@ -1411,17 +1442,32 @@ class TransducerV3Hooks:
     def _draft_on_screen(ep: V3EpisodeState, draft: Control) -> str | None:
         """The container of the screen control a draft was typed into, ``""``
         when it reports none, or ``None`` when that control is not on screen.
-        A draft with a DOM id or selector is found by it, so a control whose
-        label appeared after the typing (an unlabelled ``#n`` now ``Notes``)
-        is still the same control; one whose locator the screen no longer
-        shows (a selector that shifted) or that has none is found by field key."""
+        Its stable DOM id finds it first, wherever it moved (an unrelated
+        toolbar box may reuse its old selector); then its selector, so a
+        control whose label appeared after the typing (an unlabelled ``#n``
+        now ``Notes``) is still the same control; one whose locator the screen
+        no longer shows or that has none is found by field key."""
         key, dom_id, selector, _cont = draft
+        if dom_id and dom_id in ep.screen_ids:
+            return ep.screen_ids[dom_id][1]
         if selector and selector in ep.screen_map:
             return ep.screen_map[selector][1]
-        if dom_id and dom_id in ep.screen_ids:
-            return ep.screen_ids[dom_id]
         on_screen = {k: cont for k, cont in ep.screen_map.values()}
         return on_screen.get(key)
+
+    @staticmethod
+    def _saved_control(ep: V3EpisodeState, draft: Control) -> Control:
+        """(field key, DOM id, selector, container) a save records for a draft:
+        the selector the save screen shows its DOM id at, so a selector it
+        moved off (and another control took) never stands for it later. An
+        unlabelled control's key names its selector, so it moves with it."""
+        key, dom_id, selector, container = draft
+        at = ep.screen_ids.get(dom_id, ("", ""))[0] if dom_id else ""
+        if not at or at == selector:
+            return draft
+        if key and not _label_of(draft):
+            key = f"{key.split('|', 1)[0]}|{_norm_text(at)}"
+        return key, dom_id, at, container
 
     @staticmethod
     def _submit_container(ep: V3EpisodeState, action: Any) -> str:
@@ -1724,8 +1770,8 @@ class TransducerV3Hooks:
             # even when it says so with no session id.
             ep.screen_on_record = False
             return
-        saved = _norm_text(back.get("readback_text") or "")
-        ep.screen_on_record = _shows_pins(str(back.get("readback_text") or ""), pins)
+        raw_text = str(back.get("readback_text") or "")
+        ep.screen_on_record = _shows_pins(raw_text, pins)
         if not ep.screen_on_record or not ep.writes:
             return
         ep.identity_seen = True
@@ -1751,13 +1797,15 @@ class TransducerV3Hooks:
                 if control[1] or control[2]:
                     located.append((control, shown_value))
         for w in ep.writes:
-            if w.confirmed or w.superseded or not w.value.strip():
+            if w.superseded or not w.value.strip():
                 continue
-            if w.field_key in ep.typed_keys_since_commit:
+            if w.field_key in ep.typed_keys_since_commit or any(
+                _same_either(_control_of(w), d) for d in ep.drafts
+            ):
                 continue  # typed again since the save: the screen may echo it
             value = _norm_text(w.value)
             controls = reopened.get(w.field_key, []) + [
-                ((w.field_key, c[1], c[2], c[3]), v)
+                (c, v)
                 for c, v in located
                 if c[0] != w.field_key
                 and (
@@ -1765,16 +1813,23 @@ class TransducerV3Hooks:
                     or (w.selector and c[2] == w.selector)
                 )
             ]
-            if controls:
+            # The write's own control (DOM id, else selector, in its own form,
+            # never one with another label); one with neither reads a field
+            # key whose controls all agree, never an ambiguous one.
+            shown = {v for c, v in controls if _same_control(_control_of(w), c)}
+            if shown and shown != {value}:
+                # Its own control, reopened, shows another value: whatever an
+                # earlier view or read-back showed is no longer what is saved.
+                w.confirmed = w.read_back = False
+            elif w.confirmed:
+                continue  # a screen that omits it does not unconfirm it
+            elif controls:
                 # The field itself is on screen in a reopened form: only an exact
                 # match there confirms it, and a different value there is never
-                # overruled by page text elsewhere. A write reads only its own
-                # control (DOM id, else selector, in its own form); one with
-                # neither reads a field key whose controls all agree, never an
-                # ambiguous one. Another form's control never confirms it.
-                shown = {v for c, v in controls if _same_control(_control_of(w), c)}
-                w.confirmed = shown == {value}
-            elif len(value) >= _MIN_VERBATIM_CHARS and _whole_token(value, saved):
+                # overruled by page text elsewhere. Another form's or another
+                # field's control never confirms it.
+                w.confirmed = bool(shown)
+            elif len(value) >= _MIN_VERBATIM_CHARS and _read_back_in(w, raw_text):
                 # The read-back is not an editable form and shows the pinned
                 # record. A value that was already on that record before the
                 # save (a no-op re-save) still reads as saved here; repeats are
