@@ -920,6 +920,10 @@ def test_sidepanel_idle_running_text_input_badge_and_scroll(chrome_copilot):
     panel_page.locator('#status-pill[data-status="action_needed"]').wait_for(
         timeout=10000
     )
+    # The read-back outcome above ended the binding. The halted run is live
+    # again, so bind it to the form tab and sync once more to send the captions.
+    _bind_run_to(worker, RUN_FORM_URL)
+    panel_page.locator("#refresh-btn").click()
 
     # Verify Chrome action badge shows HALT while not recording, REC takes
     # precedence when recording, and clearing any password-field auth pause

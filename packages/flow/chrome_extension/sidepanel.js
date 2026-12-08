@@ -1182,7 +1182,7 @@
         updateRecordingUi(Boolean(resp.active));
         setErrorBanner('Could not identify this window. Close and reopen the side panel, then click Start.');
       } else if (resp && resp.error === 'recording_needs_web_page') {
-        updateRecordingUi(false);
+        updateRecordingUi(Boolean(resp.active));
         setErrorBanner('Open an http or https page in this window, then click Start.');
       } else {
         setErrorBanner((resp && resp.error) || 'recording_toggle_failed');
