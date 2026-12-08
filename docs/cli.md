@@ -66,7 +66,8 @@ ledger on disk. The restart finds note 1 in the ledger, sends no save for it,
 and saves note 2. The quickstart then reads each note's database and shows the
 note there once.
 
-The engine runs on Python 3.11 and 3.12. On Python 3.13 or newer, pip
+The engine runs on Python 3.11 to 3.14, and on an Intel Mac on 3.11 to 3.13
+(onnxruntime has no Intel Mac build for 3.14). On any other Python, pip
 installs only the launcher and every engine command prints the fix:
 `uv tool install --python 3.12 openadapt`. The `uvx --python 3.12` form above
 needs no install step.

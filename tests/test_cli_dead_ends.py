@@ -202,7 +202,7 @@ def test_root_aliases_and_help_do_not_need_the_engine_parser(
 
 @pytest.mark.parametrize("verb", ["record", "compile", "run"])
 def test_root_alias_keeps_the_supported_python_guard(monkeypatch, verb):
-    monkeypatch.setattr(cli, "_python_minor", lambda: (3, 13))
+    monkeypatch.setattr(cli, "_python_minor", lambda: (3, 15))
     result = CliRunner().invoke(cli_main, [verb, "--help"])
     assert result.exit_code == 1
     assert "uv tool install --python 3.12 openadapt" in result.output

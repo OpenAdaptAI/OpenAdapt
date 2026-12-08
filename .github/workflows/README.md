@@ -141,7 +141,7 @@ before deleting it.
 | Workflow | Job | PR tier | Queue tier | Post-merge tier |
 |---|---|---|---|---|
 | main.yml | `run-ci` | ubuntu-latest, Python 3.12 | ubuntu-latest, Python 3.12 | ubuntu-latest, Python 3.11 and 3.12, and macos-latest, Python 3.12; nightly and dispatch add macOS 3.11 |
-| main.yml | `unsupported-python-guard` | no | no | Python 3.13 and 3.14 |
+| main.yml | `unsupported-python-guard` | no | no | Python 3.15 (prerelease) |
 | packages.yml | `types` | Python 3.12 | Python 3.12 | Python 3.11 and 3.12 |
 | packages.yml | `agent` | Python 3.12 | Python 3.12 | Python 3.11 to 3.14 |
 | packages.yml | `verify-clean-install` | Python 3.12 | Python 3.12 | Python 3.11 and 3.12 |
