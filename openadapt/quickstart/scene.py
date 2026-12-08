@@ -1,9 +1,11 @@
 """The words that differ between the quickstart's apps.
 
-MockMed (the default) breaks a save silently: the screen says saved and the
-database has nothing. OpenEMR's Act 3 is a referral that matches an existing
-chart: the program stops before saving. Everything else in the story and the
-views is shared; a :class:`Scene` holds what is not.
+MockMed (the default) checks each save on screen and in the reopened record,
+catches a save that only looks fine, and ends with a crash and a restart: the
+runner is stopped partway through a batch of two notes and started again, and
+it saves neither note twice. OpenEMR's Act 3 is a referral that matches an existing chart: the
+program stops before saving. Everything else in the story and the views is
+shared; a :class:`Scene` holds what is not.
 """
 
 from __future__ import annotations
@@ -12,7 +14,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
-    from openadapt.quickstart.engine import BreakFacts
+    from openadapt.quickstart.engine import BreakFacts, RunFacts
 
 
 @dataclass(frozen=True)
@@ -27,74 +29,93 @@ class Scene:
     act1_where: str
     #: Act 2's inputs, plural ("notes": "the program on 5 new notes").
     inputs_noun: str
-    #: Where each run is checked ("checked in the database").
+    #: A checked run's status; empty for the engine's own word ("VERIFIED").
     checked_in: str
+    #: Act 3's step line.
+    act3_title: str
     #: Act 3's subtitle.
     act3_subtitle: str
     #: The line before Act 3 runs.
-    break_setup: str
+    act3_setup: str
     #: The prompt before Act 3 runs, on a terminal.
     confirm_prompt: str
     #: What the spinner says while Act 3 runs.
-    breaking: str
-    #: The record's label in Act 3 ("What the database showed").
-    record_label: str
+    act3_running: str
+    #: One run's engine detail for ``--verbose``; formatted with the run's
+    #: fields (see :meth:`run_detail`).
+    run_detail_template: str = (
+        "run {index}: execution {execution}, transaction {transaction}, profile "
+        "standard, policy screen-write, checks {confirmed}/{required} confirmed "
+        "on screen and in the reopened record; report {report}"
+    )
     #: What one record is called ("record": "0 new records").
-    record_noun: str
-    #: OpenAdapt's verdict when Act 3 stopped.
-    stopped: str
-    #: The record check's subject in the receipt ("in the database").
-    receipt_where: str
-    #: What Act 3's screen showed when its text couldn't be read, said only
-    #: when the run observed it (see :meth:`screen_line`).
-    screen_default: str = "a saved message"
-    #: What the screen row says when the run observed neither the text nor
-    #: the screen this act expects.
-    screen_unread: str = "not read (see the screenshot in the report)"
-    #: The part of the 1280x800 screenshot Act 3 shows (left, top, right,
-    #: bottom).
-    screen_crop: tuple[int, int, int, int] = (0, 0, 640, 320)
-    #: True when Act 3's screen claims success (MockMed's silent failure), so
-    #: a screen-trusting bot's "Done" and the one-line summary apply.
-    screen_claims_success: bool = True
+    record_noun: str = "record"
     #: True when Act 1 demonstrates in a browser now; False when it shows the
     #: recorded demonstration a certified program was compiled from.
     act1_live: bool = True
     #: How Act 1 ends, given the program's step count.
     compiled_template: str = "Compiled into a program: {steps} steps."
-    #: Why OpenAdapt stopped, when the run shows it stopped at this act's
-    #: check and nothing was saved.
-    why_stopped: str = (
-        "OpenAdapt reads the record back from the database after each save. "
-        "It found nothing, so it stopped."
-    )
-    #: Why, when it stopped at this act's check but a record was saved.
-    why_saved_anyway: str = (
-        "OpenAdapt read the record back, and it didn't match, so it stopped."
-    )
-    #: The one-line summary for a screen that doesn't claim success.
-    aha_stopped: str = ""
     #: The first step's line once the app is up, and its dim detail.
     ready: str = "Clinic app ready"
-    ready_detail: str = "synthetic data, on this computer"
-    #: Act 3's step line.
-    break_title: str = "Break the next save"
-    #: The record's side in Act 3's side-by-side ("The database").
-    record_title: str = "The database"
+    ready_detail: str = "on this computer"
+    #: The record's name in the read-back card ("The reopened record").
+    record_title: str = "The reopened record"
+    #: True to show a checked run as rows (Typed, After the save, Reopened
+    #: the record, Verdict), the same rows as the run against a faulty server.
+    verdict_rows: bool = False
+    #: How Act 2's total names checked runs ("4 of 5 saved and checked");
+    #: empty for the engine's own word.
+    checked_total: str = "saved and checked"
+    #: The Act 2 card's title when every run checked out; empty for the
+    #: engine's own word.
+    clean_title: str = "Saved and checked"
+    #: The heading over the fields the card reads back; empty for the default.
+    readback_title: str = ""
+    #: The act with a save that only looks fine; empty when the app has none.
+    looks_fine_title: str = ""
+    #: What is different about that save, said before it runs.
+    looks_fine_setup: str = ""
+    #: What the spinner says while it runs.
+    looks_fine_running: str = ""
+
+    # The rest is for an Act 3 that stops before a save (OpenEMR's).
+
+    #: OpenAdapt's verdict when Act 3 stopped at the check it sets off.
+    stopped: str = "Stopped"
+    #: What Act 3's screen showed when its text couldn't be read, said only
+    #: when the run observed it (see :meth:`screen_line`).
+    screen_default: str = ""
+    #: What the screen row says when the run didn't observe what this act
+    #: expects.
+    screen_unread: str = "not read (see the screenshot in the report)"
+    #: The part of the 1280x800 screenshot Act 3 shows (left, top, right,
+    #: bottom).
+    screen_crop: tuple[int, int, int, int] = (0, 0, 640, 320)
+    #: Why OpenAdapt stopped, when the run shows it stopped at this act's
+    #: check and nothing was saved.
+    why_stopped: str = ""
+    #: Why, when it stopped at this act's check but a record was saved.
+    why_saved_anyway: str = ""
+    #: The one-line summary when the run showed all of it.
+    aha_stopped: str = ""
 
     def compiled_line(self, steps: int) -> str:
         return self.compiled_template.format(steps=steps)
 
+    def run_detail(self, run: "RunFacts") -> str:
+        return self.run_detail_template.format(
+            index=run.index,
+            execution=run.execution_outcome,
+            transaction=run.transaction_outcome,
+            confirmed=run.effects_confirmed,
+            required=run.effects_required,
+            records=run.records,
+            report=run.report_md,
+        )
+
     def database_line(self, broken: "BreakFacts") -> str:
         count = broken.new_records
         return f"{count} new {self.record_noun}" + ("" if count == 1 else "s")
-
-    def screen_observed(self, broken: "BreakFacts") -> bool:
-        """True when the run observed the screen this act describes."""
-
-        if self.screen_claims_success:
-            return broken.screen_showed_success
-        return broken.stop_attributed
 
     def screen_words(self, broken: "BreakFacts") -> str:
         """What the screen showed: the text read off it, else only what the
@@ -102,7 +123,7 @@ class Scene:
 
         if broken.screen_text:
             return broken.screen_text
-        if self.screen_observed(broken):
+        if broken.stop_attributed and self.screen_default:
             return self.screen_default
         if getattr(broken, "not_ready", False):
             return "never reached: the run stopped before its first click"
@@ -118,9 +139,7 @@ class Scene:
     def verdict(self, broken: "BreakFacts") -> str:
         """OpenAdapt's verdict when it stopped (``stopped`` only if attributed)."""
 
-        if broken.stop_attributed and (
-            self.screen_claims_success or broken.new_records == 0
-        ):
+        if broken.stop_attributed and broken.new_records == 0:
             return self.stopped
         return "Stopped"
 
@@ -154,73 +173,53 @@ class Scene:
 
         if not (broken.stopped and broken.stop_attributed and broken.new_records == 0):
             return None
-        if not self.screen_claims_success:
-            return self.aha_stopped or None
-        if not broken.screen_showed_success:
-            return None
-        text = broken.screen_text
-        end = text.lower().find("saved") if text else -1
-        if text and end >= 0:
-            screen = f'The screen said "{text[: end + len("saved")]}".'
-        else:
-            screen = "The screen showed its saved message."
-        return (
-            f"{screen} The database had nothing. A bot that trusts the screen "
-            "reports Done. OpenAdapt stopped."
-        )
+        return self.aha_stopped or None
 
     def break_detail(self, broken: "BreakFacts") -> list[str]:
         """Act 3's engine detail, for ``--verbose``."""
 
-        if not self.screen_claims_success:
-            first = (
-                f"case {broken.fault!r}: OpenEMR already has a chart with this name"
-                + (
-                    ", and its duplicate check listed a match"
-                    if broken.stop_attributed
-                    else "; the halt doesn't show the duplicate check listing it"
-                )
-            )
-            ran = (
-                " (the save step never ran)"
-                if broken.transaction_outcome == "HALTED_BEFORE_EFFECT"
-                else ""
-            )
-            checks = f"record checks {broken.effects_required} declared{ran}"
-        else:
-            first = (
-                f"fault mode {broken.fault!r}: the server rejects the write after "
-                "the app shows its saved message"
-            )
-            checks = (
-                f"record checks refuted "
-                f"{broken.effects_refuted}/{broken.effects_required}"
-            )
+        first = f"case {broken.fault!r}: OpenEMR already has a chart with this name" + (
+            ", and its duplicate check listed a match"
+            if broken.stop_attributed
+            else "; the halt doesn't show the duplicate check listing it"
+        )
+        ran = (
+            " (the save step never ran)"
+            if broken.transaction_outcome == "HALTED_BEFORE_EFFECT"
+            else ""
+        )
         return [
             first,
             f"execution {broken.execution_outcome}, transaction "
-            f"{broken.transaction_outcome}, {checks}",
+            f"{broken.transaction_outcome}, record checks "
+            f"{broken.effects_required} declared{ran}",
             f"engine: {broken.halt_reason}",
             f"report {broken.report_md}",
         ]
 
 
 MOCKMED = Scene(
-    intro=("show a task once, run it, then watch it catch a save that didn't happen."),
-    starting="Starting the synthetic clinic app",
-    act1_where="a demonstration in a synthetic clinic app",
-    inputs_noun="notes",
-    checked_in="checked in the database",
-    act3_subtitle="the next save fails silently",
-    break_setup=(
-        "The app will show its saved message. The database will reject the save."
+    intro=(
+        "OpenAdapt turns a task shown once into a program and checks every "
+        "save it makes. Here a script stands in for you, in a demo clinic app."
     ),
-    confirm_prompt="Press Enter to make the next save fail silently",
-    breaking="Running the program once more, checking the database",
-    record_label="What the database showed",
-    record_noun="record",
-    stopped="Stopped. Not marked done.",
-    receipt_where="in the database",
+    starting="Starting the synthetic clinic app",
+    act1_where="in the demo clinic app",
+    inputs_noun="notes",
+    # A checked run shows the engine's own word (see view.checked_phrase).
+    checked_in="",
+    checked_total="",
+    clean_title="",
+    readback_title="Reopened the record",
+    verdict_rows=True,
+    looks_fine_title="Run it against a faulty server",
+    looks_fine_setup=("The demo server drops the note but still reports success."),
+    looks_fine_running="Saving, then reopening the record",
+    act3_title="Kill the runner mid-batch, then restart it",
+    act3_subtitle="the runner is killed after note 1 of 2 and restarted",
+    act3_setup=("A batch of 2 notes. The runner is killed after note 1 is saved."),
+    confirm_prompt="Press Enter to start the batch",
+    act3_running="Running the batch, stopping the runner, restarting it",
 )
 
 OPENEMR = Scene(
@@ -232,18 +231,21 @@ OPENEMR = Scene(
     act1_where="a referral as it was demonstrated once in OpenEMR 8.0.0.3",
     inputs_noun="referrals",
     checked_in="checked in OpenEMR's record",
+    act3_title="Try a referral that matches a chart",
     act3_subtitle="a referral that matches an existing chart",
-    break_setup=(
+    act3_setup=(
         "OpenEMR already has a chart for Rosa Delgado. The next referral is a "
         "Rosa Delgado with another birth date."
     ),
     confirm_prompt="Press Enter to run the program on that referral",
-    breaking="Running the program on the referral, then reading OpenEMR's charts",
-    record_label="What OpenEMR's record showed",
+    act3_running="Running the program on the referral, then reading OpenEMR's charts",
+    run_detail_template=(
+        "run {index}: execution {execution}, transaction {transaction}, record "
+        "checks {confirmed}/{required} confirmed through OpenEMR's REST API, "
+        "{records} chart(s) for this referral in OpenEMR's database; report {report}"
+    ),
     record_noun="chart",
     stopped="Stopped before saving: possible duplicate",
-    receipt_where="in OpenEMR's record",
-    screen_claims_success=False,
     act1_live=False,
     compiled_template=(
         "The program compiled from it: {steps} steps, certified under clinical-write."
@@ -261,7 +263,6 @@ OPENEMR = Scene(
     screen_crop=(204, 30, 1078, 262),
     ready="OpenEMR ready",
     ready_detail="OpenEMR 8.0.0.3 in Docker, synthetic data",
-    break_title="Try a referral that matches a chart",
     record_title="OpenEMR's record",
 )
 

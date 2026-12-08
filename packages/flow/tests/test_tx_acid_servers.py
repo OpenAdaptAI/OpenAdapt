@@ -17,6 +17,7 @@ _FLOW_BM_DIR = str(_FLOW_ROOT / "benchmark")
 if hasattr(_bm_pkg, "__path__") and _FLOW_BM_DIR not in _bm_pkg.__path__:
     _bm_pkg.__path__.insert(0, _FLOW_BM_DIR)
 
+import benchmark.tx_acid.baselines as tx_baselines  # noqa: E402
 from benchmark.tx_acid import (  # noqa: E402
     ALL_BENCHMARK_FAULTS,
     ALL_WRITE_FAULTS,
@@ -361,7 +362,9 @@ def test_fault_injecting_proxy_all_6_write_faults_plus_occ_race() -> None:
         tx_arm.close()
 
 
-def test_legacy_whole_table_contract_arm_honest_modes() -> None:
+def test_legacy_whole_table_contract_arm_honest_modes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Verify LegacyWholeTableContractArm passes clean <200-row unnormalized, and halts on real triggers."""
     legacy = LegacyWholeTableContractArm()
 
@@ -420,29 +423,56 @@ def test_legacy_whole_table_contract_arm_honest_modes() -> None:
         assert res_norm_fail.accepted is False
         assert res_norm_fail.outcome_label == "LITERAL_MISMATCH"
 
-        # 4. <200 rows WITH active background concurrency -> INDETERMINATE_CONCURRENT_DIFF
-        with BackgroundTrafficGenerator(srv_small, num_workers=8, interval_s=0.0) as bg:
-            deadline = time.perf_counter() + 0.5
-            saw_concurrent_diff = False
-            i = 0
-            while time.perf_counter() < deadline and not saw_concurrent_diff:
-                i += 1
-                res_conc = legacy.execute(
-                    srv_small,
-                    TxTask(
-                        task_id=f"legacy-conc-{i}",
-                        operation="update",
-                        entity_id="PT-000008",
-                        intended_delta={"street": f"{100 + i} BROADWAY"},
-                    ),
-                )
-                if res_conc.outcome_label in (
-                    "INDETERMINATE_CONCURRENT_DIFF",
-                    "INDETERMINATE_PAGINATION_CAP",
-                ):
-                    saw_concurrent_diff = True
-            assert bg.ops_completed > 0
-            assert saw_concurrent_diff is True
+        # 4. <200 rows with a concurrent write in the pre/post snapshot
+        # window. A 0.5s poll around BackgroundTrafficGenerator can miss
+        # that window when the three HTTP calls run back-to-back under
+        # xdist load; Packages 47715039606 on main failed with
+        # saw_concurrent_diff is False even though bg.ops_completed > 0.
+        # Plant one unrelated-row mutation after the pre-snapshot so the
+        # isolation check is always exercised.
+        planted_after_pre = {"done": False}
+        real_http = tx_baselines._http_json_request
+
+        def _plant_unrelated_row_after_pre(
+            base_url: str,
+            method: str,
+            path_and_query: str,
+            *,
+            body=None,
+            headers=None,
+        ):
+            status, resp_headers, payload = real_http(
+                base_url,
+                method,
+                path_and_query,
+                body=body,
+                headers=headers,
+            )
+            if (
+                not planted_after_pre["done"]
+                and method == "GET"
+                and path_and_query.startswith(f"{srv_small.collection_path}?")
+                and status == 200
+            ):
+                srv_small.apply_concurrent_race_mutation("PT-000009")
+                planted_after_pre["done"] = True
+            return status, resp_headers, payload
+
+        monkeypatch.setattr(
+            tx_baselines, "_http_json_request", _plant_unrelated_row_after_pre
+        )
+        res_conc = legacy.execute(
+            srv_small,
+            TxTask(
+                task_id="legacy-conc-planted",
+                operation="update",
+                entity_id="PT-000008",
+                intended_delta={"street": "100 BROADWAY"},
+            ),
+        )
+        assert res_conc.accepted is False
+        assert res_conc.outcome_label == "INDETERMINATE_CONCURRENT_DIFF"
+        assert res_conc.reason == "unrelated_row_modified:PT-000009"
 
 
 def test_runner_metrics_pluggable_factory_and_report_generation() -> None:

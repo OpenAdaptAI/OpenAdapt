@@ -292,7 +292,7 @@ class ActionHistorySync:
 
 ### Reference Design
 
-For detailed telemetry implementation, see the comprehensive telemetry design at [docs/design/telemetry-design.md](./telemetry-design.md).
+For detailed telemetry implementation, see the telemetry design at [docs/design/telemetry-design.md](./telemetry-design.md).
 
 ### GlitchTip/Sentry Integration
 
@@ -796,6 +796,6 @@ This document defines the logging and storage architecture for the OpenAdapt tra
 3. **Telemetry**: Integration with shared telemetry module for crash reporting and opt-in analytics
 4. **Privacy**: Local-first approach with no PII collection and clear opt-in/opt-out controls
 5. **Storage**: Organized directory structure following OS conventions
-6. **Integration**: Seamless coordination with capture, ML, and telemetry packages
+6. **Integration**: Works with the capture, ML, and telemetry packages
 
-For telemetry implementation details, refer to the comprehensive [telemetry design document](./telemetry-design.md).
+For telemetry implementation details, refer to the [telemetry design document](./telemetry-design.md).

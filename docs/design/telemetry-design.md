@@ -4,7 +4,7 @@
 
 This document outlines the design for adding optional telemetry to all OpenAdapt packages. The system is designed to be:
 
-- **Opt-in by default** (or easily disabled)
+- **Opt-in by default** (or disabled with one setting)
 - **Privacy-respecting** (no PII, no screenshots, minimal data)
 - **Developer-aware** (internal usage tagged for filtering)
 - **Unified** (shared module across all packages)
@@ -101,7 +101,7 @@ After evaluating both options, we recommend **continuing with GlitchTip** (alrea
 1. **Existing Integration**: The legacy OpenAdapt codebase already uses GlitchTip (DSN: `app.glitchtip.com`)
 2. **Privacy-First**: Self-hosting ensures complete control over sensitive automation data
 3. **Cost-Effective**: Free for self-hosted or very affordable cloud option
-4. **SDK Compatibility**: Uses the battle-tested Sentry Python SDK
+4. **SDK Compatibility**: Uses the Sentry Python SDK
 5. **Simplicity**: Easier to deploy and maintain than self-hosted Sentry
 6. **Open Source Alignment**: Matches OpenAdapt's open-source philosophy
 
@@ -320,7 +320,7 @@ def sanitize_path(path: str) -> str:
 
 ### GDPR Compliance
 
-1. **Consent**: Telemetry is opt-in or easily disabled
+1. **Consent**: Telemetry is opt-in or disabled with one setting
 2. **Data Minimization**: Collect only necessary data
 3. **Purpose Limitation**: Use only for stated purposes
 4. **Transparency**: Document what is collected
@@ -806,7 +806,7 @@ For more info: https://docs.openadapt.ai/telemetry
 1. Create `openadapt-telemetry` package
 2. Implement core client with GlitchTip/Sentry SDK
 3. Add privacy filtering and scrubbing
-4. Write comprehensive tests
+4. Write tests
 5. Publish to PyPI
 
 ### Phase 2: Update Meta-Package

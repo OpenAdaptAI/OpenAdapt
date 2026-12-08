@@ -269,26 +269,7 @@ def _from_network(
         return None
     rows = network_capture.load(recording)
     line = _save_line(rows, raw, app_origin)
-    body = line.get("body")
-    form_pairs = line.get("form")
-    secrets_withheld = 0
-    body_minimized = line.get("body_minimized")
-    form_minimized = line.get("form_minimized")
-    if body is None and form_pairs is None:
-        # A minimized capture (the default since captures keep only declared
-        # fields): rebuild the save from what it kept, or refuse.
-        from openadapt_flow.capture_privacy import restore_kept_json
-
-        if isinstance(form_minimized, Mapping):
-            form_pairs, secrets_withheld = _kept_fields(form_minimized, raw)
-        elif isinstance(body_minimized, Mapping):
-            _kept, secrets_withheld = _kept_fields(body_minimized, raw)
-            restored = restore_kept_json(body_minimized)
-            if not restored:
-                raise ReferenceRefused(
-                    "save_unreadable", "the capture did not keep the save's body"
-                )
-            body = restored.decode("utf-8")
+    body, form_pairs, secrets_withheld = _save_body(line, raw)
     fields, withheld = parse_body_fields(
         method=str(line.get("method")),
         url=str(line.get("url")),
@@ -356,10 +337,10 @@ def _from_network(
     }
 
 
-def _kept_fields(
-    minimized: Mapping[str, Any], raw: Mapping[str, Any]
-) -> tuple[list[list[Any]], int]:
-    """The kept ``[path, value]`` pairs of a minimized save, checked for use.
+def _save_body(
+    line: Mapping[str, Any], raw: Mapping[str, Any]
+) -> tuple[Optional[str], Optional[list[list[Any]]], int]:
+    """``(body, form_pairs, secrets_withheld)`` of the save, checked for use.
 
     Since captures keep only declared fields by default, a save recorded
     without declaring its fields has every value withheld (hashed). The
@@ -371,43 +352,28 @@ def _kept_fields(
     that keeps it, instead of comparing part of the save. Session tokens and
     secrets are never compared, so their being withheld is expected; they are
     counted, as for a raw body. An opaque or truncated body kept nothing to
-    read and refuses as unreadable.
+    read and refuses as unreadable (:mod:`openadapt_flow.capture_bodies`).
     """
-    from openadapt_flow.agent_guard.shadow_hold import is_withheld_name
+    from openadapt_flow.capture_bodies import (
+        ALL,
+        BodyUnreadable,
+        CaptureBodyRefused,
+        request_body,
+    )
 
-    if minimized.get("format") == "opaque" or (
-        "kept" not in minimized and "withheld" not in minimized
-    ):
-        raise ReferenceRefused(
-            "save_unreadable", "the capture did not keep the save's body"
-        )
-    kept = [
-        [str(item[0]), item[1]]
-        for item in minimized.get("kept") or []
-        if isinstance(item, list) and len(item) == 2
-    ]
-    kept_paths = {path for path, _ in kept}
-    withheld_paths = [
-        str(item[0])
-        for item in minimized.get("withheld") or []
-        if isinstance(item, list) and item
-    ]
-    secrets = [w for w in withheld_paths if is_withheld_name(w)]
-    withheld = [w for w in withheld_paths if not is_withheld_name(w)]
     wanted = raw.get("fields")
-    if isinstance(wanted, list) and wanted:
-        missing = sorted(str(name) for name in wanted if str(name) not in kept_paths)
-    else:
-        missing = sorted(set(withheld))
-    if missing or not kept:
-        names = ", ".join(missing) or "every field"
-        raise ReferenceRefused(
-            "save_fields_withheld",
-            f"the capture withheld the save's {names}; record with each field "
-            "declared (--param or --identifier), or with "
-            "--capture-network-bodies raw on a sealed recording",
-        )
-    return kept, len(secrets)
+    need = [str(n) for n in wanted] if isinstance(wanted, list) and wanted else ALL
+    try:
+        seen = request_body(line, need=need, what="save")
+    except BodyUnreadable as exc:
+        raise ReferenceRefused("save_unreadable", exc.why) from exc
+    except CaptureBodyRefused as exc:
+        raise ReferenceRefused("save_fields_withheld", exc.why) from exc
+    if seen.kind == "json":
+        return seen.text, None, len(seen.secrets)
+    if seen.kind == "form":
+        return None, seen.form, len(seen.secrets)
+    return seen.text, None, 0
 
 
 def network_capture_path(url: str) -> str:

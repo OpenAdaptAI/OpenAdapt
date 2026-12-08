@@ -103,7 +103,6 @@ body:has(.control-overlay),
 }
 
 .overlay-step,
-.overlay-profile,
 .overlay-safety,
 .overlay-turn {
   font-family: var(--font-mono);
@@ -112,14 +111,6 @@ body:has(.control-overlay),
 
 .overlay-step {
   color: var(--fog-2);
-}
-
-.overlay-profile {
-  border: 1px solid var(--line-strong);
-  border-radius: var(--radius-pill);
-  color: var(--fog-2);
-  padding: 2px 7px;
-  text-transform: uppercase;
 }
 
 .overlay-safety {
@@ -178,23 +169,6 @@ body:has(.control-overlay),
   min-width: 0;
   overflow: hidden;
   white-space: nowrap;
-}
-
-.overlay-rail {
-  align-items: center;
-  color: var(--fog-3);
-  display: flex;
-  font-family: var(--font-mono);
-  font-size: 9px;
-  gap: var(--space-2);
-  margin-top: var(--space-1);
-  text-transform: uppercase;
-}
-
-.overlay-rail i {
-  background: var(--line-strong);
-  flex: 1;
-  height: 1px;
 }
 
 .overlay-secondary span,
@@ -317,5 +291,8 @@ body:has(.control-overlay),
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .phase-recording .overlay-pulse { animation: none; }
+  .phase-recording .overlay-pulse,
+  .phase-pausing .overlay-pulse,
+  .phase-resuming .overlay-pulse,
+  .phase-stopping .overlay-pulse { animation: none; }
 }

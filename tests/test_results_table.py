@@ -108,8 +108,8 @@ def test_rows_agree_with_ledger_summaries() -> None:
     st = table.load(table.STWEB)["arms"]
     st_row = rows[table.STWEB]
     for arm, key in (
-        (st_row.wrapped, "arm2_commitjit"),
-        (st_row.strongest_baseline, "arm0_unwrapped_gpt54"),
+        (st_row.wrapped, "arm5_commitjit_policy_gate"),
+        (st_row.strongest_baseline, "arm0_unwrapped"),
     ):
         agg = st[key]["aggregate"]
         assert arm.verified == agg["avc_count"]

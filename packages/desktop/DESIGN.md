@@ -1,4 +1,4 @@
-# OpenAdapt Desktop: Comprehensive Design Document
+# OpenAdapt Desktop: Design Document
 
 > **Superseded historical design (2026-03-03).** This document describes the
 > abandoned recording-for-model-training direction and is retained only as
@@ -39,7 +39,7 @@
 
 ## 1. Executive Summary
 
-OpenAdapt Desktop is a cross-platform desktop application (macOS, Windows, Linux) that continuously captures user desktop activity -- screen recordings, mouse events, keyboard events, window metadata, and optionally audio -- for the purpose of training AI agents via demonstration. The application runs as a system tray app, stores raw recordings locally, and provides a human-in-the-loop scrub-then-review pipeline before any data leaves the machine. It supports multiple upload backends (S3, HuggingFace Hub, Cloudflare R2, MinIO, IPFS, Magic Wormhole) with build-time feature flags for verifiable enterprise trust, and a federated learning mode that improves models without sharing raw data. It auto-updates itself and is distributed as native installers (DMG, MSI/EXE, AppImage/deb).
+OpenAdapt Desktop is a cross-platform desktop application (macOS, Windows, Linux) that continuously captures user desktop activity -- screen recordings, mouse events, keyboard events, window metadata, and optionally audio -- for the purpose of training AI agents via demonstration. The application runs as a system tray app, stores raw recordings locally, and provides a human-in-the-loop scrub-then-review pipeline before any data leaves the machine. It supports multiple upload backends (S3, HuggingFace Hub, Cloudflare R2, MinIO, IPFS, Magic Wormhole) with build-time feature flags that let enterprises verify which backends are compiled in, and a federated learning mode that improves models without sharing raw data. It auto-updates itself and is distributed as native installers (DMG, MSI/EXE, AppImage/deb).
 
 ### Existing Components Being Integrated
 
@@ -326,18 +326,18 @@ The privacy module (`/Users/abrichr/oa/src/openadapt-privacy`) provides:
 
 ### Design Philosophy: Raw-Then-Review
 
-**The recording pipeline saves raw, unscrubbed data to local disk. Every recording has a review state that gates ALL outbound data transmission — not just storage uploads, but also VLM API calls (OpenAI, Anthropic, Google), annotation pipelines, federated learning, sharing, and any future feature that sends data off-machine.**
+**The recording pipeline saves raw, unscrubbed data to local disk. Every recording has a review state that gates all outbound data transmission: storage uploads, VLM API calls (OpenAI, Anthropic, Google), annotation pipelines, federated learning, sharing, and any future feature that sends data off-machine.**
 
 | Aspect | Scrub-before-write (rejected) | Raw-then-review (chosen) |
 |--------|-------------------------------|--------------------------|
-| Data fidelity | Lossy — can't undo over-scrubbing | Lossless — raw always available locally |
-| Privacy risk (local) | Lower — PII never hits disk | Higher — but it's the user's own machine, their own data |
+| Data fidelity | Lossy: can't undo over-scrubbing | Lossless: raw always available locally |
+| Privacy risk (local) | Lower: PII never hits disk | Higher, but it's the user's own machine and their own data |
 | Egress safety | Implicit (automated) | Explicit (human-in-the-loop) |
 | User trust | "Trust us, we scrubbed it" | "Here's exactly what we're sending" |
 | Training data quality | Scrubbing artifacts may hurt model | Clean separation: raw for local use, scrubbed for egress |
 | Debuggability | Can't review what was scrubbed | Full audit trail of before/after |
 
-**Rationale**: For an open-source project collecting user screen recordings, trust is paramount. Users should see EXACTLY what data leaves their machine. Automated scrubbing that the user can't review is a black box — and a black box that captures everything on your screen is a hard sell.
+**Rationale**: For an open-source project collecting user screen recordings, users need to trust it. Users should see exactly what data leaves their machine. Automated scrubbing that the user can't review is a black box, and few people will run a black box that captures everything on their screen.
 
 ### Recording Review State Machine
 
@@ -377,21 +377,21 @@ Every recording has a **review status** that persists in the index database. Thi
 
 | State | Meaning | Data can leave machine? |
 |-------|---------|------------------------|
-| `captured` | Raw recording just created. Pending review. | **No** — blocked from all egress |
-| `scrubbed` | Scrub pass completed, awaiting user review | **No** — still pending human approval |
-| `reviewed` | User reviewed scrubbed copy and approved | **Yes** — scrubbed copy only |
-| `dismissed` | User skipped scrubbing and kept the raw capture local | **No** — dismissal never grants egress |
+| `captured` | Raw recording just created. Pending review. | **No**: blocked from all egress |
+| `scrubbed` | Scrub pass completed, awaiting user review | **No**: still pending human approval |
+| `reviewed` | User reviewed scrubbed copy and approved | **Yes**: scrubbed copy only |
+| `dismissed` | User skipped scrubbing and kept the raw capture local | **No**: dismissal never grants egress |
 | `deleted` | User deleted the recording | N/A |
 
 #### Where data can leave the machine (ALL gated by review state)
 
 | Egress Path | What is sent | Gated? |
 |-------------|-------------|--------|
-| OpenAdapt hosted ingest | Flow-approved immutable sanitized archive plus its exact manifest | Yes — Flow review, approval, and hash verification |
-| S3 / R2 / MinIO upload | Reviewed sanitized derivative archive | Yes — must be `reviewed` |
-| Model or annotation service | Reviewed sanitized derivative content | Yes — must be `reviewed` |
-| Peer-to-peer sharing | Reviewed sanitized derivative archive | Yes — must be `reviewed` |
-| Error reporting / telemetry | Could contain screenshot fragments | Yes — stripped of all capture data |
+| OpenAdapt hosted ingest | Flow-approved immutable sanitized archive plus its exact manifest | Yes: Flow review, approval, and hash verification |
+| S3 / R2 / MinIO upload | Reviewed sanitized derivative archive | Yes: must be `reviewed` |
+| Model or annotation service | Reviewed sanitized derivative content | Yes: must be `reviewed` |
+| Peer-to-peer sharing | Reviewed sanitized derivative archive | Yes: must be `reviewed` |
+| Error reporting / telemetry | Could contain screenshot fragments | Yes: stripped of all capture data |
 
 **Implementation**: A single `check_egress_allowed(capture_id) -> bool` function that every outbound code path calls. If the recording is in `captured` or `scrubbed` state, the function raises `EgressBlockedError` with a user-facing message: "This recording hasn't been reviewed yet. Open the review panel to approve it for sharing."
 
@@ -429,7 +429,7 @@ This means:
 - Scrubbing can be re-run with different settings without re-recording
 - False positives (over-scrubbing) are caught before any data leaves
 - VLM annotation can't accidentally send unreviewed screenshots to OpenAI/Anthropic/Google
-- The pending state is visible and persistent — it doesn't go away until the user handles it
+- The pending state is visible and persistent: it stays until the user handles it
 
 #### 5.2 Scrubbing Levels
 
@@ -575,9 +575,9 @@ Settings > Storage
 
 ### 7.1 Design Principles
 
-1. **Storage backends are plugins** — a `StorageBackend` protocol with multiple implementations
+1. **Storage backends are plugins**: a `StorageBackend` protocol with multiple implementations
 2. **Multiple backends can be active simultaneously** (e.g., local + S3 + HF Hub)
-3. **Build-time feature flags** physically exclude code for unused backends — verifiable, not just configurable
+3. **Build-time feature flags** physically exclude code for unused backends, so the exclusion can be verified in the binary
 4. **Runtime config** controls which built-in backends are active
 5. **User reviews and consents** before every upload (see Section 8)
 
@@ -692,7 +692,7 @@ OPENADAPT_NETWORK_AUDIT_LOG=true openadapt-desktop &
 grep -v "s3.us-east-1.amazonaws.com" ~/.openadapt/audit.jsonl     # → only local entries
 ```
 
-This is **provable** — not "we promise it's off" but "the code literally isn't there."
+The excluded backend code is not in the binary, so anyone can check this with the commands above.
 
 ### 7.6 Runtime Configuration
 
@@ -812,7 +812,7 @@ The review UI is the gate between local recordings and any outbound data path. I
 | **B. Tauri-native review panel** | Build review UI in JS/HTML from scratch in Tauri | Full control, no bridge | Duplicates viewer, more code |
 | **C. Standalone HTML + local server** | Python serves review page on localhost | Simple, no Tauri coupling | Extra HTTP server, less integrated |
 
-**Recommendation**: Option A — extend the existing viewer.
+**Recommendation**: Option A, extend the existing viewer.
 
 ### 8.2 Review Mode Features
 
@@ -881,7 +881,7 @@ By clicking "Clear for Sharing", you confirm:
 ```
 
 Key design choices:
-- **Shows ALL configured egress paths**: Not just storage, but VLM APIs (OpenAI, Anthropic, Google), federated servers — everything
+- **Shows every configured egress path**: storage, VLM APIs (OpenAI, Anthropic, Google), and federated servers
 - **Dynamic per-configuration**: Only shows destinations that are actually enabled in the current build + runtime config
 - **Public vs. private distinction**: HF Hub says "public dataset" explicitly; BYO S3 says "your organization's control"; VLM APIs are listed with their company name
 - **No dark patterns**: No pre-checked boxes, no "accept all" shortcut, cancel is equally prominent
@@ -955,7 +955,7 @@ Federated learning solves the fundamental tension between privacy and model impr
 With differential privacy (ε-DP), even the gradients are provably safe:
 
 - An adversary with full access to the aggregation server cannot reconstruct any individual user's recording
-- Formal mathematical guarantee, not just "we promise"
+- The guarantee is a formal mathematical bound
 - Flower has a built-in DP plugin (`flwr` with `DPFedAvgFixed` or `DPFedAvgAdaptive`)
 - Trade-off: stronger privacy (lower ε) = noisier gradients = slower convergence
 
@@ -985,12 +985,10 @@ OPENADAPT_FL_MAX_UPLOAD_MB=50            # Cap gradient upload size
 
 Enterprise's ideal setup:
 1. Build with `--features enterprise` (no HF/R2 code in binary)
-2. Set `OPENADAPT_FL_ENABLED=true` — only model gradients leave the machine
-3. Set `OPENADAPT_FL_DIFFERENTIAL_PRIVACY=true` — formal privacy guarantee
+2. Set `OPENADAPT_FL_ENABLED=true`: only model gradients leave the machine
+3. Set `OPENADAPT_FL_DIFFERENTIAL_PRIVACY=true`: formal privacy guarantee
 4. Their data stays in their S3 bucket. Their model gets better from community contributions.
 5. Community model gets better from Enterprise's gradient contributions (without seeing Enterprise's data).
-
-This is the best of both worlds: **privacy AND collective intelligence.**
 
 ### 9.8 Phasing
 
@@ -999,7 +997,7 @@ This is the best of both worlds: **privacy AND collective intelligence.**
 | v0.1-v0.5 | No federated (data collection focus) | Months 1-6 |
 | v1.0 | Custom gradient API: manual model update sharing | Month 8 |
 | v2.0 | Flower integration: automated federated rounds | Month 12+ |
-| v3.0 | Secure aggregation + DP: enterprise-grade privacy | Month 18+ |
+| v3.0 | Secure aggregation + DP | Month 18+ |
 
 ---
 
@@ -1629,7 +1627,7 @@ If users upload recordings to the OpenAdapt cloud:
 - [ ] Local storage with automatic cleanup (max disk usage setting)
 - [ ] Simple settings UI (recording quality, storage limit, start on login)
 - [ ] Basic scrub-then-review flow (regex scrubbing + viewer-based review)
-- [ ] S3 upload backend (BYO bucket — enterprise use case)
+- [ ] S3 upload backend (BYO bucket, enterprise use case)
 - [ ] HuggingFace Hub upload backend (public dataset contribution)
 - [ ] Build profiles: `enterprise` (S3 only) and `community` (HF + R2)
 - [ ] Consent dialog with backend-specific language
@@ -1670,7 +1668,7 @@ If users upload recordings to the OpenAdapt cloud:
 - [ ] Client-side encryption for cloud uploads
 - [ ] Enhanced PII scrubbing (transformer model, downloadable)
 - [ ] Enterprise mode (admin controls, central config, enhanced audit)
-- [ ] Custom gradient API (manual federated model sharing — MVP of federated)
+- [ ] Custom gradient API (manual federated model sharing, MVP of federated)
 - [ ] Homebrew Cask + winget distribution
 - [ ] Performance benchmarks in CI (regression detection)
 - [ ] Wayland support (Linux, via PipeWire)

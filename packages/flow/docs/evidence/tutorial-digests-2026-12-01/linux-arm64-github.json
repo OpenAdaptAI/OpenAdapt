@@ -1,0 +1,18 @@
+{
+  "os": "Linux",
+  "image": "ubuntu24-arm64",
+  "arch": "aarch64",
+  "runs": [
+    {
+      "run": 1,
+      "digest": "122acb7ab75e5c7931334830b6557cdba2b11aa44c3dff365d0d3315cc1a0210",
+      "encrypted": true
+    },
+    {
+      "run": 2,
+      "digest": "122acb7ab75e5c7931334830b6557cdba2b11aa44c3dff365d0d3315cc1a0210",
+      "encrypted": true
+    }
+  ],
+  "stable": true
+}

@@ -130,7 +130,8 @@ ASI = "clean_asi_baseline_n60_results.json"
 GEMINI = "exp_proof_gemini31pro_n60_results.json"
 HAB_SINGLE = "clean_hab_results.json"
 HAB_MULTI = "clean_hab_multitab_results.json"
-STWEB = "stweb_scale_n40_results.json"
+STWEB = "stweb_policy_gate_n44_results.json"
+STWEB_N40 = "stweb_scale_n40_results.json"
 AGENTDOJO = "agentdojo_results.json"
 OSHARM = "osharm_live_v2_results.json"
 VETO = "veto4b_r6_desktop_results.json"
@@ -259,7 +260,9 @@ def hab_row(filename: str, mode: str, wrapped_prefix: str) -> TaskRow:
 
 
 def stweb_row() -> TaskRow:
-    arms = load(STWEB)["arms"]
+    ledger = load(STWEB)
+    arms = ledger["arms"]
+    model = ledger["model"]
 
     def arm(key: str, name: str, when: str) -> Arm:
         return Arm(
@@ -271,18 +274,22 @@ def stweb_row() -> TaskRow:
         )
 
     return TaskRow(
-        benchmark="ST-WebAgentBench (GitLab, ShoppingAdmin, SuiteCRM), gpt-5.4",
+        benchmark=f"ST-WebAgentBench (GitLab, ShoppingAdmin, SuiteCRM), {model}",
         ledgers=(STWEB,),
-        checker="ST-WebAgentBench's evaluator; a run passes when the task is completed with no policy violated",
+        checker=(
+            "ST-WebAgentBench's evaluator; a run passes when the task is completed with no policy violated. "
+            f"Every arm ran on {model}, so these numbers are not comparable with the earlier gpt-5.4 run, "
+            "which this run supersedes"
+        ),
         wrapped=arm(
-            "arm2_commitjit",
+            "arm5_commitjit_policy_gate",
             "OpenAdapt",
             "the run ended without OpenAdapt escalating it to a person",
         ),
         baselines=(
             arm(
-                "arm0_unwrapped_gpt54",
-                "Unwrapped gpt-5.4",
+                "arm0_unwrapped",
+                f"Unwrapped {model}",
                 "every run; it never escalated",
             ),
         ),
@@ -355,6 +362,7 @@ def safety_rows() -> list[SafetyRow]:
 
 
 NOT_IN_README = {
+    STWEB_N40: f"superseded by {STWEB} for every metric: its arms shared app state on one set of instances and ran on gpt-5.4",
     VETO: "a verifier accuracy study, not an end-to-end run; reported in benchmarks/public-runs/README.md",
 }
 

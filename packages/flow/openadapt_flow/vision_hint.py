@@ -12,7 +12,7 @@ from functools import wraps
 from typing import Any, Callable
 
 #: Top-level modules of the ``vision`` extra.
-VISION_MODULES = frozenset({"cv2", "numpy", "PIL", "rapidocr_onnxruntime"})
+VISION_MODULES = frozenset({"cv2", "numpy", "PIL", "rapidocr_onnxruntime", "rapidocr"})
 
 
 def vision_hint(main: Callable[..., int]) -> Callable[..., int]:

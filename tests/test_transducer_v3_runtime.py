@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -42,7 +42,9 @@ def test_intermediate_form_drafts_each_field_and_done_checks_missing_obligations
         repair,
         config=SupervisorConfig(enable_obligation_compiler=True),
     )
-    task = {"instruction": "Record CLM-17, REF-20 and ORD-42."}
+    task = {
+        "instruction": "Set Claim to 'CLM-17', Reference to 'REF-20' and Order to 'ORD-42'."
+    }
 
     assert wrapped.act(_observation(), task) is form
     state = wrapped.get_state("default-run", "default-task")
@@ -81,7 +83,10 @@ def test_invalid_form_repairs_are_validated_and_do_not_draft(field, problem):
             field,
         ]
     )
-    form = {"type": "fill_form", "raw_action": {"fields": fields}}
+    form = {
+        "type": "fill_form",
+        "raw_action": {"fields": fields, "submit_selector": "#save"},
+    }
     wrapped, agent = _wrap(
         form,
         form,
@@ -89,12 +94,39 @@ def test_invalid_form_repairs_are_validated_and_do_not_draft(field, problem):
         config=SupervisorConfig(enable_obligation_compiler=True),
     )
 
-    action = wrapped.act(_observation(), {"instruction": "Record REF-20."})
+    action = wrapped.act(_observation(), {"instruction": "Set Reference to 'REF-20'."})
     assert action.is_abstained and action.raw_action["trap_code"] == "FORM_PLAN_INVALID"
     assert problem in action.raw_action["reason"]
     assert agent.act.call_count == 2
     state = wrapped.get_state("default-run", "default-task")
     assert state.v3_ep.obligations[0].status is ObligationStatus.PENDING
+
+
+def test_fill_that_clears_a_field_without_saving_is_released():
+    # Clearing a search box and typing a date of birth in one fill saves nothing,
+    # so a blank value there must not halt the run.
+    form = {
+        "type": "fill_form",
+        "raw_action": {
+            "form_plan": {
+                "fields": [
+                    {"selector": "#name", "name": "Search by name", "value": ""},
+                    {
+                        "selector": "#dob",
+                        "name": "Search by DOB",
+                        "value": "1959-08-03",
+                    },
+                ]
+            }
+        },
+    }
+    wrapped, agent = _wrap(
+        form, config=SupervisorConfig(enable_obligation_compiler=True)
+    )
+
+    assert wrapped.act(_observation(), {"instruction": "Find the chart."}) is form
+    assert agent.act.call_count == 1
+    agent.on_supervisor_intervention.assert_not_called()
 
 
 def test_done_audits_entity_documents_and_uses_task_prompt_to_scope_worklists():
@@ -122,7 +154,11 @@ def test_done_audits_entity_documents_and_uses_task_prompt_to_scope_worklists():
     assert state.v3_ep.intake_docs == [document]
     assert [ob.expected_value for ob in state.v3_ep.obligations] == ["CLM-3", "REF-20"]
     auditor.assert_called_once_with(f"{instruction}\n\n{document}", readback)
-    assert wrapped.last_receipt.outcome == ReceiptOutcome.VERIFIED
+    # Both values come from documents, not from the instruction, so neither is
+    # required: a document fact can't verify a run, even when it is on screen.
+    assert not any(ob.required for ob in state.v3_ep.obligations)
+    assert wrapped.last_receipt.outcome != ReceiptOutcome.VERIFIED
+    assert "names no value to write" in wrapped.last_receipt.reason
 
 
 def test_sentence_readback_of_a_save_does_not_verify():
@@ -232,7 +268,10 @@ def test_stall_detector_receives_only_supported_optional_inputs(signature, expec
         "extended": extended,
         "kwargs": kwargs,
     }[signature]
-    wrapped, _ = _wrap({"type": "click", "target_name": "Open"})
+    wrapped, _ = _wrap(
+        {"type": "click", "target_name": "Open"},
+        {"type": "click", "target_name": "Next"},
+    )
     state = wrapped.get_state("default-run", "default-task")
     wrapped._v3.ep(state).detector = SimpleNamespace(observe_step=observe_step)
     dom = [{"tag": "button", "selector": "#open"}]
@@ -240,8 +279,14 @@ def test_stall_detector_receives_only_supported_optional_inputs(signature, expec
     observation.update(screenshot=b"frame", text_digest="page-a")
 
     wrapped.act(observation, {"instruction": "Open the record."})
+    wrapped.act(observation, {"instruction": "Open the record."})
 
-    captured.assert_called_once_with(
+    # Each screen is credited to the action that produced it: none for the
+    # first screen, the "Open" click for the second. The action chosen on a
+    # screen has not run yet when that screen is observed.
+    first, second = captured.call_args_list
+    assert first == call(observation["url"], dom, b"frame", None, **expected)
+    assert second == call(
         observation["url"],
         dom,
         b"frame",
