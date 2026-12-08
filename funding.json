@@ -1,0 +1,83 @@
+{
+  "$schema": "https://fundingjson.org/schema/v1.1.0.json",
+  "version": "v1.1.0",
+  "entity": {
+    "type": "organisation",
+    "role": "owner",
+    "name": "MLDSAI Inc. (OpenAdapt.AI)",
+    "email": "richard@openadapt.ai",
+    "description": "MLDSAI Inc. is a small software company in Toronto, Canada, that maintains OpenAdapt, an MIT-licensed open-source project. OpenAdapt turns a task a person or an AI agent does once in a web, desktop or remote-desktop application into a program that repeats it, and checks each save by reading it back from the application. The project is maintained by its founder, Richard Abrich, with part-time contributors.",
+    "webpageUrl": {
+      "url": "https://github.com/OpenAdaptAI"
+    }
+  },
+  "projects": [
+    {
+      "guid": "openadapt",
+      "name": "OpenAdapt",
+      "description": "Open-source tools for automating and checking work in applications that have no usable API. OpenAdapt compiles a demonstrated task into a program that confirms the right record before each write, reads the save back afterwards, and stops instead of guessing. It also tests AI agents on real open-source applications with planted faults and reports what they actually changed. Funding goes to maintenance, security fixes, documentation and keeping the packages working across operating systems and application updates.",
+      "webpageUrl": {
+        "url": "https://github.com/OpenAdaptAI/OpenAdapt"
+      },
+      "repositoryUrl": {
+        "url": "https://github.com/OpenAdaptAI/OpenAdapt"
+      },
+      "licenses": [
+        "spdx:MIT"
+      ],
+      "tags": [
+        "automation",
+        "ai-agents",
+        "testing",
+        "rpa",
+        "python",
+        "desktop",
+        "healthcare"
+      ]
+    }
+  ],
+  "funding": {
+    "channels": [
+      {
+        "guid": "github-sponsors",
+        "type": "payment-provider",
+        "address": "https://github.com/sponsors/OpenAdaptAI",
+        "description": "GitHub Sponsors for the OpenAdaptAI organisation."
+      },
+      {
+        "guid": "bank-transfer",
+        "type": "bank",
+        "address": "",
+        "description": "Direct bank transfer to MLDSAI Inc. in Canada. Email richard@openadapt.ai for details."
+      }
+    ],
+    "plans": [
+      {
+        "guid": "maintenance-yearly",
+        "status": "active",
+        "name": "Maintenance and security",
+        "description": "One year of maintenance: security and dependency updates, bug fixes, cross-platform testing, release work and documentation.",
+        "amount": 50000,
+        "currency": "USD",
+        "frequency": "yearly",
+        "channels": [
+          "bank-transfer",
+          "github-sponsors"
+        ]
+      },
+      {
+        "guid": "any-amount",
+        "status": "active",
+        "name": "Support in any amount",
+        "description": "One-time support of any size.",
+        "amount": 0,
+        "currency": "USD",
+        "frequency": "one-time",
+        "channels": [
+          "github-sponsors",
+          "bank-transfer"
+        ]
+      }
+    ]
+  }
+}

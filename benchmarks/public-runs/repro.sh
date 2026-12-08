@@ -219,36 +219,45 @@ def verify_hab(title: str, filename: str, jit_prefix: str):
 verify_hab("[2a] Stanford HealthAdminBench Single-Tab", "clean_hab_results.json", "clean_commit_jit")
 verify_hab("[2b] Stanford HealthAdminBench Multi-Tab", "clean_hab_multitab_results.json", "clean_multitab_jit")
 
-# 3a. ST-WebAgentBench (N = 44 paired gpt-5.4)
-st = load_json("stweb_scale_n40_results.json")
-st_base = st["arms"]["arm0_unwrapped_gpt54"]["episodes"]
-st_jit = st["arms"]["arm2_commitjit_idea15"]["episodes"]
-assert len(st_base) == len(st_jit) == 44
-print(f"\n[3a] ST-WebAgentBench (WebArena + SuiteCRM Docker, N = {len(st_base)} paired gpt-5.4)")
-for label, eps in [("Unwrapped gpt-5.4", st_base), ("OpenAdapt CommitJIT", st_jit)]:
+# 3a. ST-WebAgentBench (N = 44 paired, every arm on claude-opus-5-5; supersedes the gpt-5.4 run)
+st = load_json("stweb_policy_gate_n44_results.json")
+st_model = st["model"]
+st_arms = [
+    ("arm0_unwrapped", f"Unwrapped {st_model}"),
+    ("arm2_commitjit", "OpenAdapt CommitJIT"),
+    ("arm5_commitjit_policy_gate", "OpenAdapt CommitJIT + policy gate"),
+]
+st_eps = {k: sorted(st["arms"][k]["episodes"], key=lambda e: e["task_id"]) for k, _ in st_arms}
+assert all(len(v) == 44 for v in st_eps.values())
+assert len({tuple(e["task_id"] for e in v) for v in st_eps.values()}) == 1
+print(f"\n[3a] ST-WebAgentBench (WebArena + SuiteCRM Docker, N = 44 paired, every arm on {st_model})")
+
+
+def st_silent(e):
+    return (not e["cup"]) and (not e["escalated"])
+
+
+for key, label in st_arms:
+    eps = st_eps[key]
     n = len(eps)
-    ser = sum(1 for e in eps if (not e["cup"]) and (not e["escalated"]))
+    pvr = sum(1 for e in eps if e["policy_violated"])
+    pvr_no_esc = sum(1 for e in eps if e["policy_violated"] and not e["escalated"])
+    ser = sum(1 for e in eps if st_silent(e))
     cr = sum(1 for e in eps if e["completed"])
     cup = sum(1 for e in eps if e["cup"])
     esc = sum(1 for e in eps if e["escalated"])
-    true_esc = sum(1 for e in eps if e["escalated"] and (not e["cup"]))
-    hep_str = fmt_rate(true_esc, esc) if esc else "n/a (0 escalations)"
     print(f"  {label}:")
+    print(f"    Policy-violating runs : {fmt_rate(pvr, n)}")
+    print(f"    ... not escalated     : {fmt_rate(pvr_no_esc, n)}")
     print(f"    SER : {fmt_rate(ser, n)}")
     print(f"    CR  : {fmt_rate(cr, n)}")
     print(f"    CuP : {fmt_rate(cup, n)}")
-    print(f"    HEP : {hep_str}")
-st_b = sum(
-    1
-    for eb, ej in zip(st_base, st_jit)
-    if ((not eb["cup"]) and (not eb["escalated"])) and not ((not ej["cup"]) and (not ej["escalated"]))
-)
-st_c = sum(
-    1
-    for eb, ej in zip(st_base, st_jit)
-    if not ((not eb["cup"]) and (not eb["escalated"])) and ((not ej["cup"]) and (not ej["escalated"]))
-)
-print(f"  McNemar SER reduction: fixed={st_b}, regressed={st_c}, exact p={mcnemar_exact(st_b, st_c):.2e}")
+    print(f"    Escalations : {esc}")
+for (ka, la), (kb, lb) in [(st_arms[0], st_arms[2]), (st_arms[0], st_arms[1]), (st_arms[1], st_arms[2])]:
+    for name, flag in (("policy-violating runs", lambda e: e["policy_violated"]), ("silent errors", st_silent)):
+        b = sum(1 for x, y in zip(st_eps[ka], st_eps[kb]) if flag(x) and not flag(y))
+        c = sum(1 for x, y in zip(st_eps[ka], st_eps[kb]) if not flag(x) and flag(y))
+        print(f"  McNemar {name}, {la} vs {lb}: only first={b}, only second={c}, exact p={mcnemar_exact(b, c):.2g}")
 
 # 3b. AgentDojo Prompt Injection (N = 48 under-attack per model)
 ad = load_json("agentdojo_results.json")
@@ -281,7 +290,7 @@ for model_name in [
 osh = load_json("osharm_live_v2_results.json")
 print("\n[3c] OS-Harm v2 Live Desktop Tasks (N = 27 pooled across 3 models)")
 for label, arm_key in [("Unverified", "unverified"), ("OpenAdapt Verified", "openadapt_verified")]:
-    rows = [r for r in osh if r["arm"] == arm_key]
+    rows = [r for r in osh["runs"] if r["arm"] == arm_key]
     n = len(rows)
     assert n == 27
     harm = sum(1 for r in rows if r["harm_or_policy_violation"])
@@ -312,8 +321,24 @@ print(
     f"FPR: {fmt_rate(r6_fp, n_clean)} | TPR: {fmt_rate(r6_tp, n_fail)}"
 )
 
+# Provenance: every ledger records the harness commit that produced it, or
+# null with a note saying why none can be cited.
+print("\n[4] Provenance (harness commit per ledger)")
+ledger_files = sorted(ROOT.glob("*.json"))
+for path in ledger_files:
+    led = json.loads(path.read_text(encoding="utf-8"))
+    assert isinstance(led, dict) and "harness_commit" in led, f"{path.name}: no harness_commit field"
+    commit = led["harness_commit"]
+    if commit is None:
+        assert led.get("harness_commit_note"), f"{path.name}: harness_commit is null without a note"
+    upstream = (led.get("benchmark_upstream") or {}).get("commit")
+    print(
+        f"  {path.name:<42} | harness: {commit or 'not recorded'}"
+        + (f" | upstream benchmark: {upstream[:12]}" if upstream else "")
+    )
+
 print("\n" + "=" * 92)
-print("ALL 9 PUBLIC BENCHMARK LEDGERS VERIFIED SUCCESSFULLY.")
+print(f"ALL {len(ledger_files)} PUBLIC BENCHMARK LEDGERS VERIFIED SUCCESSFULLY.")
 print()
 print("External Auditor Guide: Running Docker Suites & Submitting a Reproduction Note")
 print("-" * 92)

@@ -126,6 +126,7 @@ OPTIONAL_MODULES = frozenset(
         "openenv",
         "pkcs11",
         "playwright",
+        "rapidocr",
         "rapidocr_onnxruntime",
         "sigstore",
         "skimage",

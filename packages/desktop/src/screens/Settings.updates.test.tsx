@@ -65,3 +65,11 @@ it("keeps the update check when the build has an update feed, without raw errors
   expect(screen.queryByText(/ipc:\/\/internal|plugin updater not found/)).toBeNull();
   expect(updater.check).toHaveBeenCalledTimes(1);
 });
+
+it("does not offer the retired PHI mode switch, which nothing read", async () => {
+  renderSettings();
+
+  expect(await screen.findByText("Data location")).toBeTruthy();
+  expect(screen.queryByText("PHI mode")).toBeNull();
+  expect(screen.queryByText("Sensitive data")).toBeNull();
+});

@@ -52,6 +52,17 @@ holds no scrubbed content.
 left out on purpose. For other workflows, `ScrubbingProvider.evidence()`
 returns the same fields except `omitted_modalities`.
 
+When screenshots were scrubbed, the entry also has
+`screenshots_needing_review`: the positions (indexes into
+`Recording.screenshots`) of screenshots the provider could not vouch for. It
+records positions, not ids, because an imported id can carry a description. The Presidio provider lists a screenshot when its OCR read no
+words, because an unchanged image with zero redacted regions could mean
+either "nothing sensitive" or "the text was not read". A provider that
+returns pixels only lists every screenshot. If the list is not empty,
+`status` is `"needs_review"` instead of `"completed"`, and a person must check
+those screenshots before the recording is treated as scrubbed.
+`ScrubbingProvider.scrub_image_report` gives the same answer for one image.
+
 ## What the tests show
 
 - `tests/test_phi_recall.py` has 27 synthetic identifiers: names, email
@@ -60,6 +71,9 @@ returns the same fields except `omitted_modalities`.
   member ID, and a provider license. The test requires all 27 to be redacted and
   pins the entity type each one must produce. Nine ordinary UI strings, such as
   `Click Save to continue.`, must come back unchanged.
+- `tests/test_image_review.py` checks that an image whose OCR read no words is
+  reported as needing review, using a stand-in for Tesseract. It does not run
+  real OCR.
 - The data is synthetic, not clinical. No clinical validation is claimed.
 - CI runs the suite on Python 3.11 and 3.12 without Presidio, and the
   full suite with Presidio on Python 3.12.

@@ -469,15 +469,12 @@ export function RecordReview({
         <div className="row">
           {recording ? (
             <>
-              <span className="rec-dot" />
+              {!status.paused && <span className="rec-dot" />}
               <strong>Recording</strong>
-              <Pill tone={status.paused ? "warn" : "run"}>
-                {status.paused ? "paused" : "live"}
-              </Pill>
+              {status.paused && <Pill tone="warn">paused</Pill>}
             </>
           ) : (
             <>
-              <Pill tone="neutral">idle</Pill>
               <span className="page-sub">Not recording</span>
             </>
           )}

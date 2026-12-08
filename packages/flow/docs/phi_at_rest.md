@@ -663,6 +663,17 @@ can be brute-forced by anyone holding the bundle and the salt. Set
 `OPENADAPT_FLOW_IDENTITY_SALT` at both compile and replay to keep the salt out
 of the bundle. In a sealed bundle the template is encrypted as well.
 
+Each compile draws fresh random salts for the identity template and the layout
+fingerprint's scale landmarks, so salted hashes of the same screen text can't
+be linked across bundles. `compile_recording(..., reproducible_seed=b"...")`
+is an opt-in for synthetic recordings only: it derives both salts from the
+seed (HMAC-SHA256, the same 16-byte format), fixes `created_at`, and derives
+`recording_id` from the seed, so recompiling the same recording gives the same
+content digest. Anyone who knows the seed can test guesses against the hashes,
+so never use it with real data. `OPENADAPT_FLOW_IDENTITY_SALT` still takes
+precedence. Only `openadapt quickstart` passes a seed, for its bundled
+synthetic tutorial.
+
 ## Governance
 
 - `.gitignore` excludes bundle output directories; the committed

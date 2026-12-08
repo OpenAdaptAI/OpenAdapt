@@ -27,11 +27,12 @@ from pydantic_settings import BaseSettings, PydanticBaseSettingsSource
 # via ``openadapt_desktop.auth.store``. Overridable for tests via OPENADAPT_CONFIG_TOML.
 DEFAULT_CONFIG_TOML = Path.home() / ".openadapt" / "config.toml"
 
-# Maps ``[hosted]`` TOML keys onto EngineConfig field names.
+# Maps ``[hosted]`` TOML keys onto EngineConfig field names. Keys not listed
+# here are ignored, so a file that still carries the retired ``phi_mode`` key
+# (a Settings switch nothing ever read, removed in 0.35.3) keeps loading.
 _HOSTED_KEY_MAP = {
     "host": "hosted_host",
     "deployment_lane": "deployment_lane",
-    "phi_mode": "phi_mode",
     "poll_interval_s": "poll_interval_s",
     "runner_enabled": "runner_enabled",
     "allow_local_pairing": "allow_local_pairing",
@@ -193,10 +194,6 @@ class EngineConfig(BaseSettings):
             "the server to compile) or 'byoc' (regulated -- recordings + teach "
             "stay local; only PHI-free descriptors sync up)."
         ),
-    )
-    phi_mode: str = Field(
-        default="off",
-        description="PHI mode: 'off' or 'on'. When 'on', outbound egress is PHI-fenced.",
     )
     poll_interval_s: int = Field(
         default=60,

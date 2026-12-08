@@ -146,7 +146,7 @@ def _line(
         not_checked.append("approved_unverified")
     if not declared and not ledger_effects:
         not_checked.append("effect_not_declared")
-    if not result.get("effect_field_checks"):
+    if not result.get("effect_field_checks") and not _screen_read_every_field(result):
         not_checked.append("field_values")
     if result.get("postconditions_ok") is None:
         not_checked.append("postconditions")
@@ -422,7 +422,7 @@ def build_statement(
         outcome, reason = "UNKNOWN", "unverified_write"
     from openadapt_flow.check_level import VERIFIED_WORD
 
-    scope = _evidence_scope(report, outcome)
+    scope = _evidence_scope(report, outcome, lines)
     if (
         scope is None
         and outcome == VERIFIED_WORD
@@ -430,7 +430,7 @@ def build_statement(
     ):
         # Receipts say VERIFIED only on a level 3 or 4 read (check_level).
         outcome, reason = "UNKNOWN", "below_verified_level"
-        scope = _evidence_scope(report, outcome)
+        scope = _evidence_scope(report, outcome, lines)
     bundle = report.get("bundle_content_digest")
     bundle = bundle if isinstance(bundle, str) and _SHA256.fullmatch(bundle) else None
     version = bundle or report_sha256
@@ -505,8 +505,60 @@ def build_statement(
     return statement, openings
 
 
+def _saves_from_results(report: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """One ``{step_id, checked_how}`` per write result, from its own effect
+    evidence and post-save screen check, by the same rule the run report's
+    ``readback`` block uses (:func:`openadapt_flow.readback_ladder.summarize_report`)."""
+
+    from types import SimpleNamespace
+
+    from openadapt_flow.readback_ladder import summarize_report
+    from openadapt_flow.verification import VerificationTier
+
+    results = []
+    for result in report.get("results") or ():
+        if not isinstance(result, Mapping):
+            continue
+        evidence = [
+            SimpleNamespace(
+                verification_tier=e.get("verification_tier"),
+                final_verdict=e.get("final_verdict"),
+                observed_effect=e.get("observed_effect"),
+            )
+            for e in result.get("effect_evidence") or ()
+            if isinstance(e, Mapping)
+        ]
+        results.append(
+            SimpleNamespace(
+                step_id=result.get("step_id"),
+                effect_evidence=evidence,
+                effect_contract_hashes=list(result.get("effect_contract_hashes") or ()),
+                post_save_screen=result.get("post_save_screen"),
+            )
+        )
+    summary = summarize_report(
+        SimpleNamespace(results=results), VerificationTier.IMMEDIATE_SCREEN
+    )
+    return [
+        {"step_id": save["step_id"], "checked_how": save["checked_how"]}
+        for save in (summary or {}).get("saves") or ()
+    ]
+
+
+def _screen_read_every_field(result: Mapping[str, Any]) -> bool:
+    """Whether the save's post-save screen check read every intended value
+    field by field and found it, with the form closed and no error."""
+
+    try:
+        from openadapt_types.check_level import ScreenCheck
+    except ImportError:  # pragma: no cover - openadapt-types before 0.25
+        return False
+    check = ScreenCheck.from_mapping(result.get("post_save_screen"))
+    return check is not None and check.complete
+
+
 def _evidence_scope(
-    report: Mapping[str, Any], outcome: str
+    report: Mapping[str, Any], outcome: str, lines: Sequence[Mapping[str, Any]] = ()
 ) -> Optional[dict[str, Any]]:
     """The run's evidence-scope block, or None when it can't be stated.
 
@@ -527,11 +579,41 @@ def _evidence_scope(
     readback = readback if isinstance(readback, Mapping) else None
     if readback is None and outcome == VERIFIED_WORD:
         return None
+    # Each save's post-save screen check, from the write's own result (never
+    # the summary), keyed by its step. A step that ran more than once (a
+    # loop) earns nothing: its key is left out, so its save has no check.
+    screen_checks: dict[str, Any] = {}
+    repeated: set[str] = set()
+    for result in report.get("results") or ():
+        if not isinstance(result, Mapping) or not result.get("effect_contract_hashes"):
+            continue
+        step = str(result.get("step_id"))
+        if step in screen_checks or step in repeated:
+            repeated.add(step)
+            screen_checks.pop(step, None)
+            continue
+        if isinstance(result.get("post_save_screen"), Mapping):
+            screen_checks[step] = result["post_save_screen"]
+    if readback is not None:
+        # Which saves need a screen check comes from the writes themselves,
+        # never from the summary: a summary that leaves a write out, or
+        # states a stronger level for it, can't excuse its missing check.
+        saves = _saves_from_results(report)
+        readback = dict(readback, saves=saves)
+        if saves:
+            # The run's level is its weakest write's, from the writes too.
+            from openadapt_flow.check_level import CheckLevel
+
+            readback["checked_how"] = min(
+                CheckLevel.from_label(s["checked_how"]) for s in saves
+            ).label
     try:
-        scope = evidence_scope_for_run(readback, outcome)
+        scope = evidence_scope_for_run(readback, outcome, screen_checks=screen_checks)
     except ValueError:
         return None
-    if predicate_evidence_scope_problem({"outcome": outcome, "evidence_scope": scope}):
+    if predicate_evidence_scope_problem(
+        {"outcome": outcome, "lines": list(lines), "evidence_scope": scope}
+    ):
         return None
     return scope
 
@@ -772,7 +854,11 @@ def public_reveal(run_dir: Path) -> list[str]:
     summary = read_run_summary(run_dir) or {}
     reveal = ["flow_version"]
     try:
-        report = loads_strict((Path(run_dir) / "report.json").read_text("utf-8"))
+        # Through the sealed set, so an encrypted run's card opens the same
+        # fields as a plaintext run's.
+        from openadapt_flow import sealed_set
+
+        report = loads_strict(sealed_set.read_text(Path(run_dir) / "report.json"))
     except (OSError, ValueError):
         report = {}
     if (

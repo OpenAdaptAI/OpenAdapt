@@ -747,7 +747,6 @@ export function Qualification({
           </Callout>
           <Card id="qualification-actions-section">
             <CardHead
-              eyebrow="Action review"
               title="What can each action change?"
               sub="Mark every action as read-only before you start the supervised run."
             />
@@ -810,9 +809,8 @@ export function Qualification({
           {(project.migration_required || project.draft_environment) && (
             <Card id="qualification-environment-section">
               <CardHead
-                eyebrow="Environment boundary"
                 title="Qualify this recording"
-                sub="Demo once, get a checked program. Flow fills application, environment, identity, and effect pins from the recording. You confirm them here. If a pin isn't there, Flow HALTs."
+                sub="OpenAdapt fills the application, environment, identity, and effect pins from the recording. Confirm them here. If a pin is missing, the run halts."
               />
               <Button
                 variant="primary"
@@ -945,7 +943,6 @@ export function Qualification({
 
           <Card id="qualification-summary-section">
             <CardHead
-              eyebrow={project.qualification_schema}
               title="Qualification contract"
               sub={
                 digest
@@ -1058,7 +1055,6 @@ export function Qualification({
           {uncoveredConsequentialActions.length > 0 && (
             <Card>
               <CardHead
-                eyebrow="Consequential coverage"
                 title="Actions still missing identity or effect coverage"
                 sub="Open the exact action below to complete its retained identity and independent effect-verification contract."
               />
@@ -1093,7 +1089,6 @@ export function Qualification({
 
           <Card id="qualification-graph-section">
             <CardHead
-              eyebrow="Program workbench"
               title="Compiled structure and evidence contract"
               sub="Inspect the exact topology, recorded target evidence, identity gates, independent checks, and stop rules before you qualify this version."
             />
@@ -1146,7 +1141,6 @@ export function Qualification({
               {project.controls.judgment_cases.contexts.length === 0 && (
                 <Card id="qualification-judgment-cases-section">
                   <CardHead
-                    eyebrow="Judgment cases"
                     title="Add a reviewed fact schema before you capture cases"
                     sub="The decision branch is ready. Flow needs a closed local fact vocabulary before it can bind examples or counterfactuals."
                   />
@@ -1157,7 +1151,6 @@ export function Qualification({
 
           <Card id="qualification-actions-section">
             <CardHead
-              eyebrow="Contract review"
               title="Actions, identity, and effects"
               sub="Risk corrections reseal the bundle and require certification again."
             />
@@ -1247,7 +1240,6 @@ export function Qualification({
 
           <Card id="qualification-contract-section">
             <CardHead
-              eyebrow="Contract authoring"
               title="Arm identity and bind the business effect"
               sub="These controls edit Flow's sealed workflow contract directly. Every change invalidates prior certification and reseals the bundle."
             />
@@ -2032,7 +2024,6 @@ export function Qualification({
             project.lint.findings.length > 0) && (
             <Card>
               <CardHead
-                eyebrow="Refusals"
                 title="What must be resolved"
                 sub="Every item names the exact action and contract that prevented certification."
               />

@@ -49,6 +49,7 @@ REASONS = {
     "bad_signature": "The signature does not match the receipt.",
     "no_pinned_keys": "No Seal keys are pinned. Run 'openadapt-agent seal keys pin' first.",
     "no_receipt": "No Execute receipt found in this document.",
+    "malformed_marker": "The receipt's synthetic_target value is not one Cloud issues.",
 }
 
 
@@ -294,6 +295,12 @@ def cmd_verify(
         if verdict["verified"] and not verdict.get("verified_outcome", False):
             print(
                 "The signature is genuine, but the outcome is not verified.", file=out
+            )
+        if verdict.get("synthetic_target"):
+            print(
+                "Synthetic test app: this run wrote to OpenAdapt Cloud's own test "
+                "target with generated data. It proves nothing about a real system.",
+                file=out,
             )
         for key in ("execution_id", "outcome", "key_id", "issued_at", "receipt_sha256"):
             if verdict.get(key):

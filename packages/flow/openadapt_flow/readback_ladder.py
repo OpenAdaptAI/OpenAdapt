@@ -181,15 +181,25 @@ def summarize_report(report: Any, floor: VerificationTier) -> Optional[dict[str,
         if len(evidence) < len(declared) or not evidence:
             levels.append(CheckLevel.UNCHECKED)
             all_confirmed = False
-        saves.append(
-            {
-                "step_id": str(result.step_id),
-                "checked_how": weakest(levels).label,
-                "flow_tier": max(tiers)
-                if tiers and len(tiers) == len(evidence)
-                else None,
-            }
-        )
+        from openadapt_flow.post_save_level import with_screen_check
+
+        save: dict[str, Any] = {
+            "step_id": str(result.step_id),
+            "checked_how": with_screen_check(
+                weakest(levels), getattr(result, "post_save_screen", None)
+            ).label,
+            "flow_tier": max(tiers) if tiers and len(tiers) == len(evidence) else None,
+        }
+        screen = getattr(result, "post_save_screen", None)
+        if screen is not None:
+            # The post-save screen check (runtime/post_save_screen.py): counts
+            # and flags only. The receipt earns post_save_screen from it.
+            save["screen_check"] = (
+                screen.model_dump(mode="json")
+                if hasattr(screen, "model_dump")
+                else dict(screen)
+            )
+        saves.append(save)
     if not saves:
         return None
     reached = weakest(CheckLevel.from_label(save["checked_how"]) for save in saves)

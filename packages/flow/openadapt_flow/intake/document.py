@@ -129,10 +129,11 @@ def _default_ocr(data: bytes) -> list[str]:
 
     import numpy as np
     from PIL import Image
-    from rapidocr_onnxruntime import RapidOCR  # type: ignore[import-untyped]
+
+    from openadapt_flow.vision.rapidocr_engine import create_engine
 
     image = np.array(Image.open(io.BytesIO(data)).convert("RGB"))
-    result, _ = RapidOCR()(image)
+    result, _ = create_engine()(image)
     boxes = []
     for box, text, _score in result or []:
         ys = [p[1] for p in box]

@@ -520,3 +520,23 @@ class PresidioScrubbingProvider(ScrubbingProvider, TextScrubbingMixin):
         )
 
         return redacted_image
+
+    def scrub_image_report(self, image: Image.Image, fill_color: int | None = None):
+        """Scrub an image and report whether its text detection read anything.
+
+        The redaction matches :meth:`scrub_image`. When OCR reads no words, the
+        report says the image needs review instead of implying it was clean.
+
+        Returns:
+            :class:`openadapt_privacy.image_review.ImageScrubReport`.
+        """
+        from openadapt_privacy.providers.presidio_image import redact_with_report
+
+        if fill_color is None:
+            fill_color = effective_config().SCRUB_FILL_COLOR
+        return redact_with_report(
+            image,
+            analyzer=_get_analyzer_engine(),
+            entities=_get_scrubbing_entities(),
+            fill=fill_color,
+        )

@@ -92,9 +92,9 @@ _OCR = None
 def ocr(png: bytes) -> list[OcrLine]:
     global _OCR
     if _OCR is None:
-        from rapidocr_onnxruntime import RapidOCR
+        from openadapt_flow.vision.rapidocr_engine import create_engine
 
-        _OCR = RapidOCR()
+        _OCR = create_engine()
     result, _ = _OCR(png)
     lines = []
     for box, text, conf in result or []:

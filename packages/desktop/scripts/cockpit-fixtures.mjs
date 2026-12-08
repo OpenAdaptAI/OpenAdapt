@@ -871,7 +871,6 @@ export function ipcTable({ authenticated, workflows, permissions, operator = fal
     get_presentation_export_status: { ready: false, reason: 'Nothing is recorded yet.' },
     get_config: {
       deployment_lane: 'byoc',
-      phi_mode: 'on',
       host: 'app.openadapt.ai',
       grounding: 'managed',
       overlay: true,

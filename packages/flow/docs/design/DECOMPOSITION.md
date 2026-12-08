@@ -606,11 +606,13 @@ PR #2295 raised `replayer.py`, `ir.py`, `interactive_recorder.py` and `playwrigh
 
 The encryption-at-rest default lowered `__main__.py`: the `at-rest` command, `--no-encrypt`, the desktop recording key, the version 3 key precheck and their command-table entries live in `cli_at_rest.py`.
 
+The `build_parser` split lowered `__main__.py`: each top-level command's registration moved to `openadapt_flow/cli/<group>.py`, one module per `docs/commands/<group>/` directory, and `cli.REGISTRATION_ORDER` keeps today's order.
+
 <!-- size-ratchet:begin -->
 | File | Line budget |
 |---|---:|
 | `packages/flow/openadapt_flow/runtime/replayer.py` | 15119 |
-| `packages/flow/openadapt_flow/__main__.py` | 14237 |
+| `packages/flow/openadapt_flow/__main__.py` | 10346 |
 | `packages/flow/openadapt_flow/qualification/__init__.py` | 4891 |
 | `packages/flow/openadapt_flow/ir.py` | 6829 |
 | `packages/desktop/openadapt_desktop/dispatch.py` | 6501 |

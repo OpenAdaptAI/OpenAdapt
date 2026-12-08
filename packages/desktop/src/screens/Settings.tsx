@@ -1,5 +1,5 @@
-// Settings — deployment lane, PHI mode, hosted host, auth, usage stats, and updates.
-// Lane and PHI mode are the PHI-boundary routing controls (spec §1.3/§3e).
+// Settings — deployment lane, hosted host, auth, usage stats, and updates.
+// The lane is the PHI-boundary routing control (spec §1.3/§3e).
 import { useEffect, useState } from "react";
 import {
   CMD,
@@ -14,7 +14,6 @@ import type {
   AuthStatus,
   DeploymentLane,
   EffectivePolicy,
-  PhiMode,
   PrivacySettings,
   UpdateStatus,
 } from "../lib/types";
@@ -41,7 +40,6 @@ const RELEASES_URL = "https://github.com/OpenAdaptAI/OpenAdapt/releases";
 interface Cfg {
   host: string;
   deployment_lane: DeploymentLane;
-  phi_mode: PhiMode;
 }
 
 export function Settings({
@@ -56,7 +54,6 @@ export function Settings({
   const [cfg, setCfg] = useState<Cfg>({
     host: "https://app.openadapt.ai",
     deployment_lane: "cloud",
-    phi_mode: "off",
   });
   const [updateMsg, setUpdateMsg] = useState<string | null>(null);
   // Null until the shell says whether this build can update itself.
@@ -280,23 +277,6 @@ export function Settings({
         )}
       </Card>
 
-      <Card>
-        <CardHead title="Sensitive data" />
-        <Field
-          label="PHI mode"
-          hint="When on, OpenAdapt removes sensitive data before any upload and blocks the upload if it can't. Raw recordings never go to Cloud."
-        >
-          <SegControl<PhiMode>
-            value={cfg.phi_mode}
-            onChange={(v) => save("phi_mode", v)}
-            options={[
-              { value: "off", label: "Off" },
-              { value: "on", label: "On" },
-            ]}
-          />
-        </Field>
-      </Card>
-
       <GroundingModelCard
         policy={policy}
         host={cfg.host}
@@ -501,7 +481,7 @@ function GroundingModelCard({
         </p>
       ) : noOrgPolicy ? (
         <>
-          <Field label="Grounding-model rung">
+          <Field label="AI model">
             <Pill tone="ok">Off (local only)</Pill>
           </Field>
           <p className="page-sub">
@@ -517,7 +497,7 @@ function GroundingModelCard({
         </p>
       ) : (
         <>
-          <Field label="Grounding-model rung">
+          <Field label="AI model">
             <Pill tone={enabled ? "warn" : "ok"}>{enabled ? "On" : "Off (local only)"}</Pill>
           </Field>
           {enabled && (
@@ -554,7 +534,7 @@ function GroundingModelCard({
           <Pill tone="neutral">read-only</Pill>
           <span className="page-sub">
             {isAdmin
-              ? "Admins change this in the cloud dashboard (the single canonical write path)."
+              ? "Admins change this in the OpenAdapt Cloud dashboard."
               : "Only an organization admin can change this."}
           </span>
           <span className="spacer" />
