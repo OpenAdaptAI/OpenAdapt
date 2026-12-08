@@ -50,11 +50,16 @@ def _is_skill_markdown(name: str) -> bool:
     )
 
 
+_PYPI_INDEX = "https://pypi.org/simple"
+
+
 def local_lock_sources(lock: dict) -> list[str]:
-    """Name every locked package, other than this project, not taken from an index.
+    """Name every locked package, other than this project, not taken from PyPI.
 
     A bundle ships only this directory, so a `../flow` path or editable source
-    points at nothing once installed and the server cannot start.
+    points at nothing once installed and the server cannot start. A
+    `file:///build/wheels` or private index registry is no better: the client
+    installs from PyPI, so anything locked elsewhere is missing or different.
     """
     local: list[str] = []
     for package in lock.get("package", []):
@@ -65,7 +70,11 @@ def local_lock_sources(lock: dict) -> list[str]:
             local.append(str(package.get("name")))
         elif package.get("name") == "openadapt-agent" and source == {"editable": "."}:
             continue
-        elif set(source) - {"registry"}:
+        elif (
+            set(source) != {"registry"}
+            or not isinstance(source["registry"], str)
+            or source["registry"].rstrip("/") != _PYPI_INDEX
+        ):
             local.append(str(package.get("name")))
     return sorted(local)
 
@@ -106,8 +115,8 @@ def check(path: Path) -> None:
     local_sources = local_lock_sources(lock)
     if local_sources:
         raise ValueError(
-            f"{path}: uv.lock resolves {', '.join(local_sources)} from a local path; "
-            "the bundle has no sibling checkout, so lock them from PyPI"
+            f"{path}: uv.lock resolves {', '.join(local_sources)} from a local path "
+            "or non-PyPI index; the bundle installs from PyPI, so lock them there"
         )
     opencv_providers = package_names & {"opencv-python", "opencv-python-headless"}
     if len(opencv_providers) != 1:
