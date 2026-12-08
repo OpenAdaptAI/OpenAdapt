@@ -43,6 +43,7 @@ from openadapt.demo_synthesis import (  # noqa: E402
     canonical_json,
     collect_paginated,
     compile_record_program,
+    item_file_name,
     load_synthesized_program,
     parse_record,
     program_bundle_sha256,
@@ -708,7 +709,50 @@ _PAGES = {
         "<button id=\"go\" onclick=\"fetch('/save', {method: 'POST', body: 'x'})"
         '.catch(() => 0)">Save</button>'
     ),
+    # No #go yet; 300 ms later the page goes to another origin that has one.
+    "/late-go": (
+        "<p>loading</p><script>setTimeout(() => { location.href = "
+        "'http://localhost:' + location.port + '/has-go'; }, 300);</script>"
+    ),
+    "/has-go": (
+        "<button id=\"go\" onclick=\"fetch('/clicked', {method: 'POST', "
+        'body: \'x\'})">Go</button><input id="status" '
+        "oninput=\"fetch('/clicked', {method: 'POST', body: 'x'})\">"
+    ),
+    "/aria-invalid": (
+        '<label>Email <input id="email" aria-invalid="true"></label>'
+        '<button id="go">Go</button>'
+    ),
+    "/pager": (
+        '<div id="ident">LONG, JANE MRN 123</div><div id="item">Note 1</div>'
+        '<div id="body">First note body</div>'
+        '<button id="copy" onclick="navigator.clipboard.writeText('
+        "document.getElementById('body').innerText)\">Copy</button>"
+        '<button id="next" disabled>Next</button>'
+    ),
 }
+
+#: Chart pages whose Save posts to ``/save-<answer>``; on ``{"ok": true}``
+#: the status line says the note was saved, unless ``quiet``.
+for _name, _answer, _shows in (
+    ("/chart-ok", "ok", True),
+    ("/chart-refused", "refused", True),
+    ("/chart-quiet", "ok", False),
+):
+    _PAGES[_name] = (
+        '<div id="header">Patient: LONG, JANE</div><div id="status"></div>'
+        f"<button id=\"save\" onclick=\"fetch('/save-{_answer}', {{method: 'POST', "
+        "body: 'x'}).then(r => r.json()).then(d => { if (d.ok && "
+        f"{'true' if _shows else 'false'}) document.getElementById('status')"
+        ".innerText = 'Saved note for LONG, JANE'; })\">Save</button>"
+    )
+_PAGES["/chart-silent"] = (
+    '<div id="header">Patient: LONG, JANE</div><div id="status"></div>'
+    '<button id="save">Save</button>'
+)
+
+#: POST paths the test server has seen, in order.
+_POSTS: list[str] = []
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -730,8 +774,13 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802 - stdlib name
         self.rfile.read(int(self.headers.get("Content-Length", "0")))
-        body = b'{"status": "error"}'
-        self.send_response(422)
+        _POSTS.append(self.path)
+        code, body = {
+            "/clicked": (200, b"{}"),
+            "/save-ok": (200, b'{"ok": true}'),
+            "/save-refused": (200, b'{"ok": false, "error": "rejected"}'),
+        }.get(self.path, (422, b'{"status": "error"}'))
+        self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -1199,13 +1248,17 @@ def test_legacy_slug_only_results_are_adopted_only_for_the_same_key(
     tmp_path: Path,
 ) -> None:
     out = tmp_path / "out"
-    _result_file(out, "A_B.json", {"row_id": "A/B", "status": "OK"})
+    # Keys are case-folded before they are slugged, so the legacy name of
+    # "A/B" is "a_b.json" (on case-sensitive file systems too).
+    _result_file(out, "a_b.json", {"row_id": "A/B", "status": "OK"})
     _result_file(out, "r9.json", {"row_id": "other", "status": "OK"})
     text = assemble_output(out, ["A/B", "r9"], key_field="row_id")
     assert [json.loads(line)["row_id"] for line in text.splitlines()] == ["A/B"]
-    assert not (out / "results" / "A_B.json").exists()  # migrated
+    names = sorted(p.name for p in (out / "results").iterdir())
+    assert "a_b.json" not in names and "A_B.json" not in names  # migrated
+    assert [n for n in names if n.startswith("a_b_")] == [item_file_name("a/b")]
     # Two keys with the same legacy slug: neither is adopted.
-    _result_file(out, "X_Y.json", {"row_id": "X/Y", "status": "OK"})
+    _result_file(out, "x_y.json", {"row_id": "X/Y", "status": "OK"})
     assert assemble_output(out, ["X/Y", "X_Y"], key_field="row_id") == ""
     # A committed row with no result file is an error, not a silent gap.
     with pytest.raises(Escalation, match="RESULT_MISSING"):
@@ -1383,3 +1436,366 @@ def test_recovery_goes_home_when_the_page_left_the_origin(browser_site: Any) -> 
         assert kernel.page.url.startswith(f"http://127.0.0.1:{port}/")
     finally:
         kernel.page.context.close()
+
+
+# ---------------------------------------------------------------------------
+# Round 3 regressions
+# ---------------------------------------------------------------------------
+
+
+def test_structural_names_are_whole_fixed_strings() -> None:
+    from openadapt.demo_synthesis import _WireAliases
+
+    aliases = _WireAliases(reserved=())
+    # Each word is ordinary, but together they can be a person's name.
+    assert aliases.name("May Day", "col") == "col_1"
+    assert aliases.name("may_day", "field") == "field_1"
+    assert aliases.name("Grace Hope", "anchor") == "anchor_1"
+    for kept in ("status", "MRN", "DOB", "Name", "notes", "result", "row_id"):
+        assert aliases.name(kept, "field") == kept
+
+
+def test_multiword_header_of_common_words_never_leaves(tmp_path: Path) -> None:
+    catalog = _catalog()
+    catalog.anchors["grid"] = AnchorSpec(
+        "grid", "#grid", "table", columns={"May Day": "label"}
+    )
+    event = {"op": "read_table", "anchor": "grid", "result": [{"May Day": "OK"}]}
+    wire, _ = _synthesize(tmp_path, catalog=catalog, traces=_traces([event]))
+    assert "may day" not in wire.casefold()
+    assert "col_1" in wire
+
+
+def test_replay_feedback_never_carries_runtime_text(tmp_path: Path) -> None:
+    transport = StubTransport(PROGRAM)
+    synth = TraceSynthesizer(
+        transport=transport,
+        egress_ledger=tmp_path / "ledger.jsonl",
+        shifter=FormatPreservingPhiShifter(SECRET, today_ref=TODAY),
+        catalog=_catalog(),
+        input_schema=SCHEMA,
+        output_schema=OUT_SCHEMA,
+        narration="Search for the person and click go.",
+    )
+    calls = {"n": 0}
+
+    def replay(code: str, trace: DemoTrace) -> dict[str, Any]:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # A program may escalate with text it read off the screen.
+            raise Escalation("Okonkwo 48291 refused")
+        if calls["n"] == 2:
+            raise KeyError("Okonkwo")
+        return trace.output
+
+    result = synth.synthesize(
+        _traces(), replay=replay, held_out_index=2, allowed_literals=("OK",)
+    )
+    assert result.lodo_passed
+    second = transport.sent[1]
+    assert "okonkwo" not in second.casefold() and "48291" not in second
+    feedback = json.loads(second)["checker_feedback"]
+    assert feedback == [
+        "replay_held_out:escalated:REPLAY_ESCALATED",
+        "replay_train:REPLAY_ERROR",
+    ]
+
+
+def test_shifted_identifier_never_equals_its_input() -> None:
+    shifter = FormatPreservingPhiShifter(SECRET, today_ref=TODAY)
+    again = FormatPreservingPhiShifter(SECRET, today_ref=TODAY)
+    runs = [str(i) for i in range(100)] + [f"{i:02d}" for i in range(10)]
+    runs += ["A", "z", "Q7", "a1"]
+    for run in runs:
+        out = shifter.shift_identifier(run)
+        assert out != run, run
+        assert len(out) == len(run) and out == again.shift_identifier(run)
+    for i in range(100):
+        name = NameParam(f"Smith {i}", "Ann")
+        assert f" {i}" not in str(shifter.shift_name(name)).split(",")[0][-3:]
+
+
+def test_numbers_in_lists_are_never_structural() -> None:
+    for payload in (
+        {"result": {"parts": [12, 34, 56]}},
+        {"status_code": [12, 34]},
+        {"bbox": {"x": [640, 1200]}},
+        [12, 34],
+        {"parts": [12.0, 34.0]},
+        {"result": {"parts": [[12], [34]]}},
+    ):
+        assert not inspect_outbound_payload(payload, EgressPolicy()).allowed, payload
+    # One keyed scalar, a fraction, and structural scalars still pass.
+    keys = frozenset({"bbox", "x", "count", "confidence", "scores"})
+    policy = EgressPolicy(extra_allowed_tokens=keys)
+    ok = {"bbox": {"x": 640}, "count": 3, "confidence": 0.93, "scores": [0.5, 0.25]}
+    assert inspect_outbound_payload(ok, policy).allowed
+
+
+def test_kernel_arguments_that_are_not_anchors_are_screen_text(
+    tmp_path: Path,
+) -> None:
+    event = {
+        "op": "collect_paginated",
+        "args": {
+            "item_anchor": "Okonkwo 48291",
+            "next_anchor": {"real": "Okonkwo"},
+            "fields": {"note_status": "Okonkwo", "visit_date": ["Okonkwo", 731942]},
+            "Okonkwo": {"nested": ["Okonkwo", 731942]},
+            "identity": {},
+        },
+        "result": [],
+    }
+    wire, _ = _synthesize(tmp_path, traces=_traces([event]))
+    assert "okonkwo" not in wire.casefold() and "731942" not in wire
+    sent = json.loads(wire)["demonstrations"][0]["events"][-1]["args"]
+    assert set(sent["fields"]) == {"note_status", "visit_date"}
+
+
+def test_navigation_while_waiting_never_acts_on_the_new_origin(
+    browser_site: Any,
+) -> None:
+    browser, port = browser_site
+    for action in (
+        lambda k: k.click("go"),
+        lambda k: k.fill("status", "typed"),
+        lambda k: k.read_text("go"),
+    ):
+        kernel = _kernel(browser, port, "/late-go")
+        try:
+            del _POSTS[:]
+            with pytest.raises(Escalation, match="CROSS_ORIGIN"):
+                action(kernel)
+            kernel.page.wait_for_timeout(200)
+            assert kernel.page.url.startswith(f"http://localhost:{port}/")
+            assert _POSTS == [], "nothing may be clicked or typed on the new origin"
+        finally:
+            kernel.page.context.close()
+
+
+def test_aria_invalid_input_with_no_text_halts(browser_site: Any) -> None:
+    from openadapt.demo_synthesis import DEFAULT_ERROR_SELECTOR
+
+    assert "[aria-invalid='true']" in DEFAULT_ERROR_SELECTOR
+    browser, port = browser_site
+    kernel = _kernel(browser, port, "/aria-invalid")
+    try:
+        with pytest.raises(Escalation, match="ERROR_BANNER"):
+            kernel.click("go")
+    finally:
+        kernel.page.context.close()
+
+
+def test_identity_fields_need_distinct_spans() -> None:
+    from openadapt.demo_synthesis import _distinct_identity
+
+    review = {"full_name": "Jane Long", "last_name": "Long"}
+    assert _distinct_identity(review) == ["Jane Long"]
+    with pytest.raises(Escalation, match="WEAK_IDENTITY"):
+        collect_paginated(_OnePagePager(), identity=review)
+    # Same words, other separators: one value.
+    assert len(_distinct_identity({"a": "long_jane", "b": "Long, Jane"})) == 1
+    # Overlapping phrases cannot both claim the shared word.
+    assert not _identity_matches("MARY ANN SMITH", {"a": "Mary Ann", "b": "Ann Smith"})
+    assert _identity_matches("MARY ANN, ANN SMITH", {"a": "Mary Ann", "b": "Ann Smith"})
+    assert _identity_matches("LONG, JANE MRN 123", {"a": "Jane", "b": "123"})
+
+
+def test_join_and_replace_are_refused_before_building(monkeypatch: Any) -> None:
+    from openadapt import demo_synthesis as ds
+
+    for body in (
+        "    x = 'a' * 1000\n    y = x.replace('', x)\n",
+        "    x = 'a' * 1000\n    y = x.join([x for i in range(1000)])\n",
+    ):
+        program = compile_record_program(
+            HEAD + body + "    return {}\n", catalog=_catalog(), input_fields=SCHEMA
+        )
+        record = parse_record({"row_id": "r", "name": "A, B"}, SCHEMA)
+        with pytest.raises(Escalation, match="WORK_BUDGET_EXCEEDED"):
+            program(record, object())
+    # The size check runs first: no oversize string is ever built.
+    big = "a" * 1000
+    calls: list[int] = []
+    monkeypatch.setattr(ds, "_sized", lambda v, cap=0: calls.append(1) or v)
+    with pytest.raises(Escalation, match="WORK_BUDGET_EXCEEDED"):
+        ds._bounded_replace(big, "", big)
+    with pytest.raises(Escalation, match="WORK_BUDGET_EXCEEDED"):
+        ds._bounded_join(big, [big] * 1000, ds._WorkBudget())
+    assert calls == []
+
+
+def test_subscript_augmented_assignment_is_rejected() -> None:
+    code = HEAD + "    d = {'k': 'a'}\n    d['k'] += 'b'\n    return d\n"
+    result = verify_record_program_ast(code, catalog=_catalog(), input_fields=SCHEMA)
+    assert "augmented_assign_needs_a_name" in result.violations
+
+
+def test_float_literals_are_tainted_and_checked() -> None:
+    from openadapt.demo_synthesis import _trace_literals_json
+
+    literals = _trace_literals_json({"result": {"mrn": 731942.0, "ratio": 12.5}})
+    assert {"731942", "731942.0", "12.5"} <= literals
+    for literal in ("731942.0", "731942"):
+        code = HEAD + f"    return {{'status': {literal}}}\n"
+        result = verify_record_program_ast(
+            code, catalog=_catalog(), input_fields=SCHEMA, tainted_literals=literals
+        )
+        assert "tainted_demo_literal" in result.violations, literal
+
+
+def test_a_result_changed_after_replay_cannot_be_saved(tmp_path: Path) -> None:
+    import dataclasses
+
+    _, result = _synthesize(tmp_path)
+    assert len(result.verified_bundle_sha256) == 64
+    changed_anchor = dict(result.anchor_specs[0], selector="#elsewhere")
+    for changed in (
+        dataclasses.replace(result, code=result.code + "\n# edited\n"),
+        dataclasses.replace(
+            result, anchor_specs=(changed_anchor, *result.anchor_specs[1:])
+        ),
+        dataclasses.replace(result, held_out_index=0),
+        dataclasses.replace(result, verified_bundle_sha256=""),
+    ):
+        with pytest.raises(ValueError, match="changed after"):
+            save_program(changed, tmp_path / "p.py")
+    assert not (tmp_path / "p.py").exists()
+    program_path = tmp_path / "program.py"
+    save_program(result, program_path)
+    load_synthesized_program(
+        program_path,
+        catalog=_catalog(),
+        input_fields=SCHEMA,
+        expected_bundle_sha256=result.verified_bundle_sha256,
+    )
+    with pytest.raises(Escalation, match="PROGRAM_META_MISMATCH"):
+        load_synthesized_program(
+            program_path,
+            catalog=_catalog(),
+            input_fields=SCHEMA,
+            expected_bundle_sha256="0" * 64,
+        )
+
+
+def _pager_kernel(browser: Any, port: int) -> Any:
+    context = browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    page = context.new_page()
+    specs = [
+        AnchorSpec("ident", "#ident", "text"),
+        AnchorSpec("item", "#item", "text"),
+        AnchorSpec("body", "#body", "text"),
+        AnchorSpec("copy", "#copy", "button", commits=True),
+        AnchorSpec("next", "#next", "button", commits=True),
+    ]
+    catalog = AnchorCatalog(
+        portal_origin="records.example",
+        anchors={s.anchor_id: s for s in specs},
+        modal_selector=".modal",
+        modal_text_selector=".title",
+        modal_option_selector=".option",
+        home_anchor="ident",
+    )
+    state = InterruptState(table=None, portal_origin="records.example")
+    kernel = PlaywrightAnchorKernel(page, catalog, state, timeout_ms=3000)
+    kernel.goto(f"http://127.0.0.1:{port}/pager")
+    return kernel
+
+
+def test_pager_controls_marked_committing_pass_the_write_fence(
+    browser_site: Any,
+) -> None:
+    browser, port = browser_site
+    kernel = _pager_kernel(browser, port)
+    fenced: list[int] = []
+    kernel.before_commit = lambda: fenced.append(kernel.commits_sent)
+    try:
+        items = kernel.collect_paginated(
+            item_anchor="item",
+            next_anchor="next",
+            copy_anchor="copy",
+            body_anchor="body",
+            identity_anchor="ident",
+            fields={},
+            identity={"last": "Long", "mrn": "123"},
+        )
+        assert [i["text"] for i in items] == ["First note body"]
+        assert fenced == [0] and kernel.commits_sent == 1
+    finally:
+        kernel.page.context.close()
+
+
+def _chart_kernel(browser: Any, port: int, path: str) -> Any:
+    page = browser.new_context().new_page()
+    specs = [
+        AnchorSpec("header", "#header", "text"),
+        AnchorSpec("status", "#status", "text"),
+        AnchorSpec("save", "#save", "button", commits=True),
+    ]
+    catalog = AnchorCatalog(
+        portal_origin="records.example",
+        anchors={s.anchor_id: s for s in specs},
+        modal_selector=".modal",
+        modal_text_selector=".title",
+        modal_option_selector=".option",
+        home_anchor="header",
+    )
+    state = InterruptState(table=None, portal_origin="records.example")
+    kernel = PlaywrightAnchorKernel(page, catalog, state, timeout_ms=3000)
+    kernel.goto(f"http://127.0.0.1:{port}{path}")
+    return kernel
+
+
+@pytest.mark.parametrize(
+    ("path", "read", "acknowledged"),
+    [
+        ("/chart-ok", "status", True),  # 2xx, then a new saved line
+        ("/chart-ok", "header", False),  # the old header proves nothing
+        ("/chart-quiet", "header", False),  # 2xx but nothing new on screen
+        ("/chart-silent", "header", False),  # no write went out at all
+    ],
+)
+def test_write_confirmation_needs_new_evidence(
+    browser_site: Any, path: str, read: str, acknowledged: bool
+) -> None:
+    browser, port = browser_site
+    kernel = _chart_kernel(browser, port, path)
+    try:
+        kernel.read_text("header")  # the operator looked at the chart first
+        kernel.click("save")
+        kernel.page.wait_for_timeout(100)
+        kernel.read_text(read)
+        assert kernel.settle_writes()
+        assert kernel.row_acknowledged(["Long", "LONG, JANE"]) is acknowledged
+    finally:
+        kernel.page.context.close()
+
+
+def test_a_2xx_answer_that_reports_an_error_is_a_rejection(browser_site: Any) -> None:
+    browser, port = browser_site
+    kernel = _chart_kernel(browser, port, "/chart-refused")
+    try:
+        with pytest.raises(Escalation, match="WRITE_REJECTED"):
+            kernel.click("save")
+        assert kernel.rejections == 1
+        kernel.read_text("header")
+        assert not kernel.row_acknowledged(["Long"])
+    finally:
+        kernel.page.context.close()
+
+
+def test_result_files_must_store_this_rows_key(tmp_path: Path) -> None:
+    from openadapt.demo_synthesis import find_result_file
+
+    out = tmp_path / "out"
+    # A current-format file whose stored key is another row's.
+    _result_file(out, item_file_name("r1"), {"row_id": "r2", "status": "OK"})
+    assert find_result_file(out, "r1", key_field="row_id") is None
+    assert assemble_output(out, ["r1"], key_field="row_id") == ""
+    # A legacy file is moved with exactly the bytes that were checked.
+    raw = '{"row_id": "r3",   "status": "OK"}\n'
+    (out / "results" / "r3.json").write_text(raw)
+    path = find_result_file(out, "r3", key_field="row_id")
+    assert path is not None and path.name == item_file_name("r3")
+    assert path.read_text() == raw
+    assert not (out / "results" / "r3.json").exists()
