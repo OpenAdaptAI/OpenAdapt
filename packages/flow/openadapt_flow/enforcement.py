@@ -27,6 +27,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sqlite3
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -160,9 +161,14 @@ def status(digest: str) -> GateStatus:
     )
 
 
+# A locked or corrupt log database raises sqlite3.Error; a log failure of any
+# of these kinds leaves the verdict alone.
+_LOG_ERRORS = (OSError, TypeError, ValueError, sqlite3.Error)
+
+
 def observe(digest: str, result: Any) -> str:
-    """Record one check and return the contract's mode for it. Never raises:
-    a log that can't be read or written leaves the contract where it was
+    """Record one check and return the contract's mode for it. A log failure
+    (unreadable, unwritable or locked) leaves the contract where it was
     (``shadow`` unless gating was on, or forced by the environment)."""
 
     try:
@@ -176,11 +182,11 @@ def observe(digest: str, result: Any) -> str:
                 "tier": str(getattr(result, "tier", "")),
             },
         )
-    except Exception:  # the log never changes a verdict, whatever it raises
+    except _LOG_ERRORS:  # the log never changes a verdict
         pass
     try:
         return status(digest).mode
-    except Exception:
+    except _LOG_ERRORS:
         forced = os.environ.get("OPENADAPT_ENFORCEMENT", "").strip().lower()
         return forced if forced in MODES else "shadow"
 
