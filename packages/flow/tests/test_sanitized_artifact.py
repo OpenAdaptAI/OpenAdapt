@@ -3276,3 +3276,234 @@ def test_a_nested_approval_name_round_trips_as_content(tmp_path):
     )
     assert (out / "frames" / APPROVAL_NAME).is_file()
     assert load_valid_approval(out) == approval
+
+
+def _solid_png(color: str, size: tuple[int, int] = (8, 8)) -> bytes:
+    out = io.BytesIO()
+    Image.new("RGB", size, color).save(out, format="PNG")
+    return out.getvalue()
+
+
+def _png_chunk(kind: bytes, body: bytes) -> bytes:
+    import zlib
+
+    return (
+        len(body).to_bytes(4, "big")
+        + kind
+        + body
+        + zlib.crc32(kind + body).to_bytes(4, "big")
+    )
+
+
+def _with_text_chunk(png: bytes, text: bytes) -> bytes:
+    """Insert a ``tEXt`` chunk just before ``IEND``."""
+    iend = png.rindex(b"IEND") - 4
+    return png[:iend] + _png_chunk(b"tEXt", b"Comment\x00" + text) + png[iend:]
+
+
+class CornerRedactingScrubber(FakeScrubber):
+    """Black out the top-left corner, as a detector would over found text."""
+
+    def scrub_image(self, image, fill_color=None):
+        image = image.copy()
+        ImageDraw.Draw(image).rectangle((0, 0, 3, 3), fill="black")
+        return image
+
+
+def test_opaque_images_with_different_pixels_are_not_equal():
+    """Pillow's ``difference`` of two opaque images has alpha 0, which
+    ``getbbox`` reads as empty: solid black compared equal to solid white."""
+    from openadapt_flow.sanitized_artifact import _image_pixels_equal
+
+    assert not _image_pixels_equal(_solid_png("black"), _solid_png("white"))
+    assert not _image_pixels_equal(_solid_png("white"), _solid_png("white", (8, 9)))
+    assert _image_pixels_equal(_solid_png("white"), _solid_png("white"))
+
+
+def test_a_redacted_bundle_template_ships_its_redacted_pixels(tmp_path):
+    """Exact-byte preservation compared pixels with the broken check, so the
+    original template replaced the redacted one in the approved archive."""
+    privacy.set_text_scrubber(CornerRedactingScrubber())
+    bundle = _phi_free_canonical_bundle(tmp_path)
+    original = (bundle / "templates" / "step_000.png").read_bytes()
+    destination = tmp_path / "sanitized"
+    manifest = sanitize_artifact(bundle, destination, kind="bundle")
+    assert manifest["execution_semantics"] == "not-preserved"
+    approve_derivative(destination, source=bundle, reviewer="privacy-reviewer")
+    with zipfile.ZipFile(approved_archive_path(destination)) as zf:
+        shipped = zf.read("templates/step_000.png")
+    assert shipped != original
+    with Image.open(io.BytesIO(shipped)) as image:
+        assert image.convert("RGB").getpixel((1, 1)) == (0, 0, 0)
+        assert image.convert("RGB").getpixel((6, 6)) == (255, 255, 255)
+
+
+def _sidecar_only_bundle(tmp_path: Path, reason: Optional[str]) -> Path:
+    bundle = _phi_free_canonical_bundle(tmp_path)
+    workflow_path = bundle / "workflow.json"
+    document = json.loads(workflow_path.read_text(encoding="utf-8"))
+    document.pop("manifest")
+    workflow_path.write_text(json.dumps(document, indent=2), encoding="utf-8")
+    sidecar = bundle / "manifest.json"
+    data = json.loads(sidecar.read_text(encoding="utf-8"))
+    data["provenance"]["certification_invalidation_reason"] = reason
+    sidecar.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    loaded = Workflow.load(bundle)  # the sidecar is the manifest it verifies
+    assert loaded.manifest.provenance.certification_invalidation_reason == reason
+    return bundle
+
+
+def test_a_sidecar_only_bundle_manifest_is_scrubbed(tmp_path):
+    """Without an embedded manifest, ``manifest.json`` is original content:
+    it was copied unscrubbed and the rescan compared it only to itself."""
+    bundle = _sidecar_only_bundle(tmp_path, "Re-recorded for Jane Doe MRN-123")
+    destination = tmp_path / "sanitized"
+    sanitize_artifact(bundle, destination, kind="bundle")
+    approve_derivative(destination, source=bundle, reviewer="privacy-reviewer")
+    with zipfile.ZipFile(approved_archive_path(destination)) as zf:
+        for name in zf.namelist():
+            data = zf.read(name)
+            assert b"Jane Doe" not in data, name
+            assert b"MRN-123" not in data, name
+    reason = json.loads((destination / "manifest.json").read_text())["provenance"][
+        "certification_invalidation_reason"
+    ]
+    assert reason == "Re-recorded for [PERSON] [MRN]"
+
+
+def test_approval_rescan_scrubs_a_sidecar_only_bundle_manifest(tmp_path):
+    bundle = _sidecar_only_bundle(tmp_path, None)
+    destination = tmp_path / "sanitized"
+    sanitize_artifact(bundle, destination, kind="bundle")
+    assert "manifest" not in json.loads((destination / "workflow.json").read_text())
+    sidecar = destination / "manifest.json"
+    data = json.loads(sidecar.read_text(encoding="utf-8"))
+    data["provenance"]["certification_invalidation_reason"] = "Jane Doe"
+    sidecar.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    _reinventory(destination, "manifest.json")
+    with pytest.raises(SanitizationError, match="remaining identifier in manifest"):
+        approve_derivative(destination, source=bundle, reviewer="privacy-reviewer")
+    assert not approved_archive_path(destination).exists()
+
+
+def _rename_derivative(dest: Path, old: str, new: str) -> None:
+    """Rename a derivative file and re-inventory it, as an attacker who can
+    write the whole derivative directory would."""
+    from openadapt_flow.sanitized_artifact import _canonical_hash, _tree_rows
+
+    (dest / new).parent.mkdir(parents=True, exist_ok=True)
+    (dest / old).rename(dest / new)
+    _edit_manifest(
+        dest,
+        lambda m: [e.__setitem__("path", new) for e in m["files"] if e["path"] == old],
+    )
+    _edit_manifest(
+        dest,
+        lambda m: m.__setitem__(
+            "derivative_tree_sha256", _canonical_hash(_tree_rows(dest))
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "message"),
+    [
+        ("Jane Doe MRN-123.json", "filename sanitization"),
+        ("frames/Jane Doe/notes.json", "filename sanitization"),
+        ("api_key.json", "key-shaped"),
+    ],
+)
+def test_approval_refuses_a_derivative_path_sanitization_would_rename(
+    tmp_path, name, message
+):
+    source = _recording(tmp_path)
+    (source / "notes.json").write_text('{"note": "synthetic"}', encoding="utf-8")
+    dest = tmp_path / "sanitized"
+    sanitize_artifact(source, dest, kind="recording")
+    _rename_derivative(dest, "notes.json", name)
+    load_and_verify_derivative(dest)  # hashes and inventory are consistent
+    with pytest.raises(SanitizationError, match=message) as exc:
+        approve_derivative(dest, source=source, reviewer="alice")
+    assert "Jane" not in str(exc.value)
+    assert not approved_archive_path(dest).exists()
+
+
+def test_approval_refuses_a_text_handler_path_with_an_image_name(tmp_path):
+    source = _recording(tmp_path)
+    (source / "notes.json").write_text('{"note": "synthetic"}', encoding="utf-8")
+    dest = tmp_path / "sanitized"
+    sanitize_artifact(source, dest, kind="recording")
+    _rename_derivative(dest, "notes.json", "notes.png")
+    with pytest.raises(SanitizationError, match="verification handler"):
+        approve_derivative(dest, source=source, reviewer="alice")
+
+
+def test_png_container_check_accepts_only_pixel_chunks():
+    from openadapt_flow.sanitized_artifact import _png_container_is_clean
+
+    clean = _solid_png("white")
+    assert _png_container_is_clean(clean)
+    assert not _png_container_is_clean(clean + b"PATIENT_MRN_999111")
+    assert not _png_container_is_clean(_with_text_chunk(clean, b"PATIENT_MRN_999111"))
+    for kind in (b"iTXt", b"zTXt", b"eXIf", b"prVt"):
+        iend = clean.rindex(b"IEND") - 4
+        chunk = _png_chunk(kind, b"PATIENT_MRN_999111")
+        assert not _png_container_is_clean(clean[:iend] + chunk + clean[iend:])
+    corrupt = bytearray(clean)
+    corrupt[-1] ^= 0xFF  # IEND's CRC
+    assert not _png_container_is_clean(bytes(corrupt))
+    jpeg = io.BytesIO()
+    Image.new("RGB", (8, 8), "white").save(jpeg, format="JPEG")
+    assert not _png_container_is_clean(jpeg.getvalue())
+
+
+@pytest.mark.parametrize(
+    "dirty",
+    [
+        pytest.param(lambda png: png + b"PATIENT_MRN_999111", id="after-IEND"),
+        pytest.param(
+            lambda png: _with_text_chunk(png, b"PATIENT_MRN_999111"), id="tEXt"
+        ),
+    ],
+)
+def test_sanitization_never_preserves_image_bytes_outside_the_pixels(tmp_path, dirty):
+    """Exact-byte preservation trusted Pillow's ``info``, which never sees
+    bytes after ``IEND``."""
+    bundle = tmp_path / "bundle"
+    (bundle / "templates").mkdir(parents=True)
+    (bundle / "templates" / "step_000.png").write_bytes(dirty(_solid_png("white")))
+    destination = tmp_path / "sanitized"
+    sanitize_artifact(bundle, destination, kind="bundle")
+    shipped = (destination / "templates" / "step_000.png").read_bytes()
+    assert b"PATIENT_MRN_999111" not in shipped
+    assert _image_pixels_are(shipped, "white")
+    approve_derivative(destination, source=bundle, reviewer="privacy-reviewer")
+    with zipfile.ZipFile(approved_archive_path(destination)) as zf:
+        assert b"PATIENT_MRN_999111" not in zf.read("templates/step_000.png")
+
+
+def _image_pixels_are(data: bytes, color: str) -> bool:
+    with Image.open(io.BytesIO(data)) as image:
+        expected = Image.new("RGB", image.size, color)
+        return image.convert("RGB").tobytes() == expected.tobytes()
+
+
+@pytest.mark.parametrize(
+    "dirty",
+    [
+        pytest.param(lambda png: png + b"PATIENT_MRN_999111", id="after-IEND"),
+        pytest.param(
+            lambda png: _with_text_chunk(png, b"PATIENT_MRN_999111"), id="tEXt"
+        ),
+    ],
+)
+def test_approval_rescan_refuses_image_bytes_outside_the_pixels(tmp_path, dirty):
+    source = _recording(tmp_path)
+    dest = tmp_path / "sanitized"
+    sanitize_artifact(source, dest, kind="recording")
+    frame = dest / "frames" / "before.png"
+    frame.write_bytes(dirty(frame.read_bytes()))
+    _reinventory(dest, "frames/before.png")
+    with pytest.raises(SanitizationError, match="outside its pixels"):
+        approve_derivative(dest, source=source, reviewer="alice")
+    assert not approved_archive_path(dest).exists()

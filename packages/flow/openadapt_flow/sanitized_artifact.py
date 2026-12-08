@@ -350,6 +350,42 @@ def _sanitized_relpath(rel: Path, scrubber: Any) -> tuple[Path, bool]:
     return Path(*parts), changed
 
 
+def _is_plain_relative_path(rel: Any) -> bool:
+    """A non-empty POSIX relative path with no ``.``/``..`` part, backslash
+    or NUL, that is not a root sanitization system file."""
+    if not isinstance(rel, str) or not rel or "\\" in rel or "\x00" in rel:
+        return False
+    pure = PurePosixPath(rel)
+    return (
+        not pure.is_absolute()
+        and pure.as_posix() == rel
+        and all(part not in {"", ".", ".."} for part in rel.split("/"))
+        and rel not in _SYSTEM_FILES
+    )
+
+
+def _require_outbound_path(rel: str, kind: str, scrubber: Any) -> None:
+    """Refuse a derivative path unless it is one sanitization could write.
+
+    A path leaves the machine as an archive member name, so it must be a
+    plain relative path, never a key-shaped or unclassified-container name,
+    and a fixed point of filename scrubbing. Errors never quote the path."""
+    from openadapt_flow.evidence_files import is_publication_input_path_excluded
+
+    if not _is_plain_relative_path(rel):
+        raise SanitizationError("A derivative path is not a plain relative path")
+    if is_publication_input_path_excluded(rel):
+        raise SanitizationError(
+            "A derivative path is key-shaped or an unclassified container name"
+        )
+    if _is_generated_artifact_path(kind, Path(rel)):
+        return
+    if _sanitized_relpath(Path(rel), scrubber) != (Path(rel), False):
+        raise SanitizationError(
+            "A derivative path still changes under filename sanitization"
+        )
+
+
 def _load_redactions(path: Optional[Path]) -> dict[str, list[dict[str, Any]]]:
     if path is None:
         return {"text": [], "images": []}
@@ -1764,6 +1800,7 @@ def _scrub_image_file(
         )
     if (
         preserve_stable_bytes
+        and _png_container_is_clean(original)
         and _image_pixels_equal(original, first)
         and _image_metadata_free(original)
     ):
@@ -1778,19 +1815,22 @@ def _image_pixels_equal(left: bytes, right: bytes) -> bool:
     """Compare decoded pixels, ignoring harmless encoder byte differences."""
     from io import BytesIO
 
-    from PIL import Image, ImageChops
+    from PIL import Image
 
     try:
         with (
             Image.open(BytesIO(left)) as left_image,
             Image.open(BytesIO(right)) as right_image,
         ):
-            if left_image.size != right_image.size:
-                return False
-            difference = ImageChops.difference(
-                left_image.convert("RGBA"), right_image.convert("RGBA")
+            left_rgba = left_image.convert("RGBA")
+            right_rgba = right_image.convert("RGBA")
+            # Compare every channel's bytes. ``ImageChops.difference`` of two
+            # opaque images has alpha 0 everywhere, and ``getbbox`` treats
+            # alpha 0 as empty, so black and white compared equal.
+            return (
+                left_rgba.size == right_rgba.size
+                and left_rgba.tobytes() == right_rgba.tobytes()
             )
-            return difference.getbbox() is None
     except Exception as exc:  # noqa: BLE001 - normalize decoder-specific failures
         raise SanitizationError(
             f"Cannot compare sanitized image pixels: {exc}"
@@ -1808,6 +1848,106 @@ def _image_metadata_free(data: bytes) -> bool:
             return not image.info and not image.getexif()
     except Exception as exc:  # noqa: BLE001 - normalize decoder-specific failures
         raise SanitizationError(f"Cannot inspect image metadata: {exc}") from exc
+
+
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+#: Pixel and rendering chunks, with their fixed or maximum data length. Text,
+#: EXIF, private and unknown chunks can carry free text, so they are refused.
+_PNG_CHUNK_LIMITS = {
+    b"IHDR": (13, 13),
+    b"PLTE": (3, 768),
+    b"IDAT": (0, 1 << 31),
+    b"IEND": (0, 0),
+    b"tRNS": (1, 256),
+    b"sRGB": (1, 1),
+    b"gAMA": (4, 4),
+    b"cHRM": (32, 32),
+    b"pHYs": (9, 9),
+}
+#: Samples per pixel for each PNG color type.
+_PNG_CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+
+
+def _png_container_is_clean(data: bytes) -> bool:
+    """Whether ``data`` is a PNG holding nothing but pixels.
+
+    Decoded pixels and Pillow's ``info`` miss bytes after ``IEND``, unknown
+    ancillary chunks and data after the end of the compressed stream. Raw
+    bytes leave unchanged only when every chunk is a pixel or rendering
+    chunk with a valid CRC, the stream ends exactly at ``IEND``, and the
+    image data inflates to exactly the size its header declares."""
+    import zlib
+
+    if not data.startswith(_PNG_SIGNATURE):
+        return False
+    offset = len(_PNG_SIGNATURE)
+    types: list[bytes] = []
+    image_data = bytearray()
+    header = b""
+    while offset < len(data):
+        if len(data) - offset < 12:
+            return False
+        length = int.from_bytes(data[offset : offset + 4], "big")
+        kind = data[offset + 4 : offset + 8]
+        end = offset + 12 + length
+        if end > len(data):
+            return False
+        body = data[offset + 8 : end - 4]
+        crc = int.from_bytes(data[end - 4 : end], "big")
+        limits = _PNG_CHUNK_LIMITS.get(kind)
+        if (
+            limits is None
+            or not limits[0] <= length <= limits[1]
+            or zlib.crc32(kind + body) != crc
+        ):
+            return False
+        types.append(kind)
+        if kind == b"IHDR":
+            header = body
+        elif kind == b"IDAT":
+            image_data += body
+        offset = end
+        if kind == b"IEND":
+            break
+    if (
+        offset != len(data)
+        or not types
+        or types[0] != b"IHDR"
+        or types[-1] != b"IEND"
+        or types.count(b"IHDR") != 1
+        or types.count(b"IEND") != 1
+        or b"IDAT" not in types
+    ):
+        return False
+    first_idat = types.index(b"IDAT")
+    if any(kind != b"IDAT" for kind in types[first_idat : len(types) - 1]):
+        return False
+    width = int.from_bytes(header[0:4], "big")
+    height = int.from_bytes(header[4:8], "big")
+    depth, color, compression, filtering, interlace = header[8:13]
+    channels = _PNG_CHANNELS.get(color)
+    if (
+        channels is None
+        or depth not in {1, 2, 4, 8, 16}
+        or compression != 0
+        or filtering != 0
+        or interlace != 0
+        or width == 0
+        or height == 0
+    ):
+        return False
+    expected = height * (1 + (width * channels * depth + 7) // 8)
+    inflater = zlib.decompressobj()
+    try:
+        pixels = inflater.decompress(bytes(image_data), expected + 1)
+    except zlib.error:
+        return False
+    return (
+        len(pixels) == expected
+        and inflater.eof
+        and not inflater.unused_data
+        and not inflater.unconsumed_tail
+    )
 
 
 def _manifest_bytes(manifest: dict[str, Any]) -> bytes:
@@ -1962,6 +2102,7 @@ def _sanitize_artifact(
         for name in ("workflow.json", "workflow.py", "manifest.json")
     )
     verified_source = None
+    embedded_manifest = False
     if canonical_bundle:
         from openadapt_flow.bundle_validation import BundleIntegrityError
         from openadapt_flow.ir import Workflow
@@ -1972,6 +2113,7 @@ def _sanitize_artifact(
             raise SanitizationError(
                 f"Cannot verify source bundle before sanitizing: {exc}"
             ) from exc
+        embedded_manifest = _embeds_manifest(_read(source / "workflow.json"))
     scrubber = privacy.get_scrubber()
     if scrubber is None:
         raise SanitizationError(
@@ -2032,6 +2174,7 @@ def _sanitize_artifact(
                 safe_rel = safe_rel.with_suffix(".png")
                 renamed = True
             safe_rel_str = safe_rel.as_posix()
+            _require_outbound_path(safe_rel_str, kind, scrubber)
             if safe_rel_str in seen_paths:
                 raise SanitizationError(f"Sanitized filename collision: {safe_rel_str}")
             seen_paths.add(safe_rel_str)
@@ -2048,10 +2191,16 @@ def _sanitize_artifact(
                 raise SanitizationError(
                     f"Unsupported {forbidden} content in {rel}; extension cannot bypass policy"
                 )
-            if canonical_bundle and rel.as_posix() in {"workflow.py", "manifest.json"}:
+            if canonical_bundle and (
+                rel.as_posix() == "workflow.py"
+                or (rel.as_posix() == "manifest.json" and embedded_manifest)
+            ):
                 # Both files are deterministic derivatives of workflow.json.
                 # Preserve them byte-for-byte when workflow data is unchanged;
                 # a load-bearing transform reseals/regenerates them below.
+                # A sidecar is only a derivative when workflow.json embeds the
+                # manifest it repeats: otherwise the sidecar IS the manifest
+                # and is scrubbed as text like any other file.
                 output, manual = _read(path), []
                 if rel.as_posix() == "manifest.json":
                     # The workflow loaded its embedded manifest and never read
@@ -2276,7 +2425,7 @@ def _valid_entry(entry: Any) -> bool:
         isinstance(entry, dict)
         and set(entry) == _ENTRY_KEYS
         and _is_count(entry["index"])
-        and isinstance(entry["path"], str)
+        and _is_plain_relative_path(entry["path"])
         and entry["handler"] in {"utf8-text", "image-ocr-redaction"}
         and all(
             _is_sha256(entry[key])
@@ -2430,6 +2579,21 @@ def _member_text(raw: bytes, rel: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
+def _embeds_manifest(raw: Optional[bytes]) -> bool:
+    """Whether a ``workflow.json`` buffer carries its own manifest. Without
+    one, ``Workflow.load`` reads ``manifest.json``, so that sidecar is
+    original content, not a rendering of scrubbed workflow data."""
+    from openadapt_flow import bundle_validation as _bv
+
+    if raw is None:
+        return False
+    try:
+        document = _bv.parse_bundle_json(raw)
+    except Exception as exc:  # noqa: BLE001 - never echo bundle content
+        raise SanitizationError("Cannot read the bundle's workflow.json") from exc
+    return isinstance(document, dict) and document.get("manifest") is not None
+
+
 def _require_workflow_is_buffer(workflow: Any, raw: Optional[bytes]) -> None:
     """Refuse unless ``workflow`` (loaded from disk, to verify its seal) is
     the workflow the rescanned ``workflow.json`` buffer holds.
@@ -2480,6 +2644,15 @@ def _rescan_derivative_impl(
         raise SanitizationError(
             "Cannot approve without the manifest's scrubbing capability"
         )
+    for entry in manifest["files"]:
+        _require_outbound_path(entry["path"], manifest["kind"], scrubber)
+        suffix = PurePosixPath(entry["path"]).suffix.lower()
+        if (entry["handler"] == "utf8-text" and suffix not in _TEXT_SUFFIXES) or (
+            entry["handler"] == "image-ocr-redaction" and suffix != ".png"
+        ):
+            raise SanitizationError(
+                "A derivative path's type does not match its verification handler"
+            )
     members = _verified_members(destination, manifest)
     buffers = dict(members)
     known_paths = {entry["path"] for entry in manifest["files"]}
@@ -2489,10 +2662,13 @@ def _rescan_derivative_impl(
         raw = buffers[entry["path"]]
         if entry["handler"] == "utf8-text":
             current_text = _member_text(raw, entry["path"])
-            if manifest["kind"] == "bundle" and entry["path"] in {
-                "workflow.py",
-                "manifest.json",
-            }:
+            if manifest["kind"] == "bundle" and (
+                entry["path"] == "workflow.py"
+                or (
+                    entry["path"] == "manifest.json"
+                    and _embeds_manifest(buffers.get("workflow.json"))
+                )
+            ):
                 from openadapt_flow.compiler.codegen import render_workflow_py
                 from openadapt_flow.ir import Workflow
 
@@ -2534,6 +2710,11 @@ def _rescan_derivative_impl(
                     f"Approval rescan found a remaining identifier in {entry['path']}"
                 )
         elif entry["handler"] == "image-ocr-redaction":
+            if not _png_container_is_clean(raw):
+                raise SanitizationError(
+                    f"Approval rescan found {entry['path']} carries bytes "
+                    "outside its pixels (metadata, unknown chunks or trailing data)"
+                )
             rescanned_bytes = privacy.scrub_image_bytes(raw, force=True)
             if not _image_pixels_equal(rescanned_bytes, raw):
                 raise SanitizationError(
