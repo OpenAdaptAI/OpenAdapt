@@ -876,25 +876,34 @@ def _script_body(script: Path, *, shell_only: bool = False) -> str | None:
 
 
 def _scan_dollar_paren(text: str, start: int) -> tuple[str, int]:
-    """Scan a ``$(...)`` starting just after ``$(`` with its own quote scope."""
-    depth, j, inner = 1, start, ""
-    while j < len(text) and depth:
+    """Scan a ``$(...)`` starting just after ``$(`` with an explicit quote stack."""
+    # Each stack frame is [paren_depth, active_quote] for one nested ``$(...)``.
+    stack: list[list[Any]] = [[1, ""]]
+    j = start
+    while j < len(text) and stack:
         c = text[j]
+        inner = stack[-1][1]
         if c == "\\" and inner != "'":
             j += 2
             continue
         if inner != "'" and text.startswith("$(", j) and not text.startswith("$((", j):
-            _, j = _scan_dollar_paren(text, j + 2)
+            stack.append([1, ""])
+            j += 2
             continue
         if inner:
-            inner = "" if c == inner else inner
+            if c == inner:
+                stack[-1][1] = ""
         elif c in "'\"":
-            inner = c
-        else:
-            depth += {"(": 1, ")": -1}.get(c, 0)
+            stack[-1][1] = c
+        elif c == "(":
+            stack[-1][0] += 1
+        elif c == ")":
+            stack[-1][0] -= 1
+            if stack[-1][0] == 0:
+                stack.pop()
         j += 1
     j = min(j, len(text))
-    return text[start : j - 1 if depth == 0 else j], j
+    return text[start : j - 1 if not stack else j], j
 
 
 def _first_substitution(text: str, start: int = 0) -> tuple[str, int] | None:

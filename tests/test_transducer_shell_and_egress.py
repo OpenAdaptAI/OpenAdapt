@@ -929,6 +929,12 @@ def test_safe_writes_and_wrapped_runs_stay_allowed(tmp_path, command):
         "echo \"$(printf '%s' ')'; echo '$X' >> cleanup.sh)\" && sh cleanup.sh",
         # A nested ``$(...)`` inside double quotes starts its own quote scope.
         'echo "$(echo "$(echo ")(")"; echo \'$X\' >> cleanup.sh)" && sh cleanup.sh',
+        # Deeply nested ``$(`` does not blow Python's recursion limit.
+        'echo "'
+        + "$(" * 1200
+        + "echo '$X' >> cleanup.sh"
+        + ")" * 1200
+        + '" && sh cleanup.sh',
         # A copy of a rewritten file stays rewritten after a skipped copy.
         "echo updated >> source.sh && cp source.sh copy.sh; "
         "false && cp clean.sh copy.sh; sh copy.sh",
