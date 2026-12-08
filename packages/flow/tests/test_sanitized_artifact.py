@@ -97,7 +97,10 @@ class SyntaxHostileScrubber:
 @pytest.mark.parametrize(
     ("path", "value"),
     [
-        (("qualification", "cases", 0, "evidence", 0, "sha256"), "a" * 64),
+        (
+            ("qualification", "cases", 0, "results", 0, "evidence", 0, "sha256"),
+            "a" * 64,
+        ),
         (("steps", 0, "id"), "step_000"),
         (("qualification", "identity_policies", "step_000", "step_id"), "step_000"),
         (("qualification", "project_id"), "f6d239d0-0b5e-440f-b794-bbe69cc01115"),
@@ -107,7 +110,7 @@ class SyntaxHostileScrubber:
         ),
         (("steps", 0, "anchor", "landmarks", 0, "relation"), "left_of"),
         (
-            ("steps", 4, "identity_template", "punctuation_body_keys", "2"),
+            ("steps", 4, "anchor", "identity_template", "punctuation_body_keys", "2"),
             "c8f8346efd9dd8de",
         ),
     ],
@@ -120,14 +123,27 @@ def test_bundle_machine_contract_strings_are_not_sent_to_phi_ner(path, value):
     ("path", "value"),
     [
         # Free text in the salted-hash slot is still scrubbed.
-        (("steps", 4, "identity_template", "punctuation_body_keys", "2"), "Jane Doe"),
+        (
+            ("steps", 4, "anchor", "identity_template", "punctuation_body_keys", "2"),
+            "Jane Doe",
+        ),
         # Only token-index keys hold hashes.
         (
-            ("steps", 4, "identity_template", "punctuation_body_keys", "name"),
+            (
+                "steps",
+                4,
+                "anchor",
+                "identity_template",
+                "punctuation_body_keys",
+                "name",
+            ),
             "c8f8346efd9dd8de",
         ),
         # A short hex string is not the hash shape.
-        (("steps", 4, "identity_template", "punctuation_body_keys", "2"), "c8f8"),
+        (
+            ("steps", 4, "anchor", "identity_template", "punctuation_body_keys", "2"),
+            "c8f8",
+        ),
     ],
 )
 def test_punctuation_body_keys_allow_only_the_hash_shape(path, value):
@@ -3609,18 +3625,10 @@ def test_png_container_check_refuses_non_8bit_palette_and_repeated_chunks(image)
     assert not _png_container_is_clean(image())
 
 
-def test_png_container_check_allows_one_of_each_rendering_chunk():
+def test_png_container_check_allows_8bit_gray_rgb_and_rgba():
     from openadapt_flow.sanitized_artifact import _png_container_is_clean
 
-    chunks = (
-        _png_chunk(b"sRGB", b"\x00"),
-        _png_chunk(b"gAMA", (45455).to_bytes(4, "big")),
-        _png_chunk(b"cHRM", bytes(32)),
-        _png_chunk(b"pHYs", bytes(9)),
-    )
-    assert _png_container_is_clean(
-        _with_chunks_after_ihdr(_solid_png("white"), *chunks)
-    )
+    assert _png_container_is_clean(_solid_png("white"))
     rgba = io.BytesIO()
     Image.new("RGBA", (4, 4), (1, 2, 3, 4)).save(rgba, format="PNG")
     gray = io.BytesIO()
@@ -3704,7 +3712,7 @@ def test_structural_key_suffixes_do_not_exempt_free_text_values(path, value):
         (("manifest", "provenance", "created_at"), "2026-12-08T19:00:00.123+00:00"),
         (("manifest", "provenance", "certified_at"), "2026-12-08"),
         (("manifest", "content_digest"), "a" * 64),
-        (("steps", 0, "spec_digest"), "sha256:" + "b" * 64),
+        (("steps", 0, "api_binding", "admission", "spec_digest"), "sha256:" + "b" * 64),
     ],
 )
 def test_structural_key_suffixes_keep_values_of_their_declared_form(path, value):
@@ -3879,3 +3887,334 @@ def test_a_derivative_symlink_error_never_names_the_link(tmp_path):
     assert "Jane_Doe" not in str(exc.value)
     assert "999" not in str(exc.value)
     assert not approved_archive_path(dest).exists()
+
+
+# -- Codex R6: schema-bound exemptions, decoded NULs, semantics, pixel-only PNG --
+
+
+class _TextCapturingScrubber(FakeScrubber):
+    def __init__(self):
+        self.texts: list[str] = []
+
+    def scrub_text(self, text: str, is_separated: bool = False) -> str:
+        self.texts.append(text)
+        return super().scrub_text(text, is_separated)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        ("params", "scheduled_at"),
+        ("steps", 0, "params", "scheduled_at"),
+        ("steps", 0, "api_binding", "body_template", "scheduled_at"),
+        ("steps", 0, "api_binding", "query", "created_at"),
+    ],
+)
+def test_a_date_inside_application_data_is_not_exempted_by_its_key(path):
+    assert not _bundle_string_is_structural(path, "2030-01-02")
+
+
+def test_a_date_inside_workflow_params_reaches_the_scrubber(tmp_path):
+    bundle = _template_bundle(tmp_path)
+    (bundle / "workflow.json").write_text(
+        json.dumps(
+            {
+                "steps": [{"id": "step_000"}],
+                "params": {"scheduled_at": "2030-01-02"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    capturing = _TextCapturingScrubber()
+    privacy.set_text_scrubber(capturing)
+    sanitize_artifact(bundle, tmp_path / "sanitized", kind="bundle")
+    assert "2030-01-02" in capturing.texts
+
+
+@pytest.mark.parametrize("width", [16, 17, 63, 65])
+def test_a_provenance_digest_of_the_wrong_width_is_not_exempted(width):
+    path = ("manifest", "provenance", "source_recording_sha256")
+    assert not _bundle_string_is_structural(path, "a" * width)
+    assert _bundle_string_is_structural(path, "a" * 64)
+
+
+@pytest.mark.parametrize("width", [16, 63, 65])
+def test_a_sidecar_digest_of_the_wrong_width_is_not_exempted(width):
+    path = ("provenance", "source_recording_sha256")
+    assert not _bundle_string_is_structural(path, "a" * width, rel="manifest.json")
+    assert _bundle_string_is_structural(path, "a" * 64, rel="manifest.json")
+
+
+def test_step_ids_inside_application_data_do_not_authorize_template_names():
+    from openadapt_flow.sanitized_artifact import _verified_generated_paths
+
+    workflow = {
+        "steps": [
+            {
+                "id": "step_000",
+                "request_body": {
+                    "step": {"id": "step_999111"},
+                    "extra_steps": [{"id": "step_999222"}],
+                },
+                "api_binding": {
+                    "body_template": {
+                        "step": {"id": "step_999333"},
+                        "steps": [{"id": "step_999444"}],
+                    }
+                },
+            }
+        ],
+        "program": {"entry": "s", "states": {"s": {"step": {"id": "step_007"}}}},
+    }
+    raw = json.dumps(workflow).encode("utf-8")
+    generated = _verified_generated_paths(
+        "bundle", lambda name: raw if name == "workflow.json" else None
+    )
+    assert generated is not None
+    assert "templates/step_000.png" in generated
+    assert "templates/step_007.png" in generated
+    for step_id in ("step_999111", "step_999222", "step_999333", "step_999444"):
+        assert f"templates/{step_id}.png" not in generated
+
+
+def test_a_template_named_by_a_request_body_step_is_not_approved(tmp_path):
+    bundle = _template_bundle(tmp_path)
+    (bundle / "templates" / "step_999111.png").write_bytes(_png())
+    (bundle / "workflow.json").write_text(
+        json.dumps(
+            {
+                "steps": [
+                    {
+                        "id": "step_000",
+                        "request_body": {"step": {"id": "step_999111"}},
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    destination = tmp_path / "sanitized"
+    with pytest.raises(SanitizationError) as exc:
+        sanitize_artifact(bundle, destination, kind="bundle")
+        approve_derivative(destination, source=bundle, reviewer="privacy-reviewer")
+    assert "999111" not in str(exc.value)
+
+
+_NUL_DOCUMENTS = [
+    pytest.param('{"patient": "Ja\\u0000ne Doe"}', id="value"),
+    pytest.param('{"Ja\\u0000ne Doe": 1}', id="key"),
+    pytest.param('["Ja\\u0000ne Doe"]', id="list-item"),
+    pytest.param('"Ja\\u0000ne Doe"', id="top-level"),
+]
+
+
+@pytest.mark.parametrize("document", _NUL_DOCUMENTS)
+def test_sanitization_refuses_a_decoded_nul_in_json(tmp_path, document):
+    assert "\x00" not in document
+    source = _recording(tmp_path)
+    (source / "meta.json").write_text(document, encoding="utf-8")
+    with pytest.raises(SanitizationError, match="NUL") as exc:
+        sanitize_artifact(source, tmp_path / "sanitized", kind="recording")
+    assert "Ja" not in str(exc.value)
+
+
+@pytest.mark.parametrize("document", _NUL_DOCUMENTS)
+def test_sanitization_refuses_a_decoded_nul_in_jsonl(tmp_path, document):
+    source = _recording(tmp_path)
+    (source / "events.jsonl").write_text(document + "\n", encoding="utf-8")
+    with pytest.raises(SanitizationError, match="NUL"):
+        sanitize_artifact(source, tmp_path / "sanitized", kind="recording")
+
+
+@pytest.mark.parametrize("document", _NUL_DOCUMENTS)
+def test_approval_refuses_a_decoded_nul_in_json(tmp_path, document):
+    source = _recording(tmp_path)
+    dest = tmp_path / "sanitized"
+    sanitize_artifact(source, dest, kind="recording")
+    (dest / "meta.json").write_text(document, encoding="utf-8")
+    _reinventory(dest, "meta.json")
+    with pytest.raises(SanitizationError, match="NUL"):
+        approve_derivative(dest, source=source, reviewer="alice")
+    assert not approved_archive_path(dest).exists()
+
+
+@pytest.mark.parametrize("document", _NUL_DOCUMENTS)
+def test_approval_refuses_a_decoded_nul_in_jsonl(tmp_path, document):
+    source = _recording(tmp_path)
+    dest = tmp_path / "sanitized"
+    sanitize_artifact(source, dest, kind="recording")
+    (dest / "events.jsonl").write_text(document + "\n", encoding="utf-8")
+    _reinventory(dest, "events.jsonl")
+    with pytest.raises(SanitizationError, match="NUL"):
+        approve_derivative(dest, source=source, reviewer="alice")
+    assert not approved_archive_path(dest).exists()
+
+
+def test_approval_refuses_preserved_semantics_over_a_changed_member(tmp_path):
+    bundle = _template_bundle(tmp_path)
+    dest = tmp_path / "sanitized"
+    manifest = sanitize_artifact(bundle, dest, kind="bundle")
+    assert manifest["execution_semantics"] == "preserved"
+    (dest / "workflow.json").write_text(
+        json.dumps({"steps": [{"id": "step_000"}], "timeout_s": 1}),
+        encoding="utf-8",
+    )
+    _reinventory(dest, "workflow.json")
+    tampered = json.loads((dest / MANIFEST_NAME).read_text(encoding="utf-8"))
+    assert tampered["execution_semantics"] == "preserved"
+    with pytest.raises(SanitizationError, match="execution semantics"):
+        approve_derivative(dest, source=bundle, reviewer="alice")
+    assert not approved_archive_path(dest).exists()
+
+
+def test_approval_refuses_preserved_semantics_even_with_changed_flags(tmp_path):
+    bundle = _template_bundle(tmp_path)
+    dest = tmp_path / "sanitized"
+    sanitize_artifact(bundle, dest, kind="bundle")
+    (dest / "workflow.json").write_text(
+        json.dumps({"steps": [{"id": "step_000"}], "timeout_s": 1}),
+        encoding="utf-8",
+    )
+    _reinventory(dest, "workflow.json")
+
+    def mark_changed(manifest):
+        for entry in manifest["files"]:
+            if entry["path"] == "workflow.json":
+                entry["changed"] = True
+
+    _edit_manifest(dest, mark_changed)
+    with pytest.raises(SanitizationError, match="execution semantics"):
+        approve_derivative(dest, source=bundle, reviewer="alice")
+
+
+def test_approval_accepts_recomputed_semantics_of_honest_derivatives(tmp_path):
+    bundle = _template_bundle(tmp_path)
+    dest = tmp_path / "bundle-sanitized"
+    assert sanitize_artifact(bundle, dest, kind="bundle")["execution_semantics"] == (
+        "preserved"
+    )
+    approve_derivative(dest, source=bundle, reviewer="alice")
+    recording = _recording(tmp_path)
+    rec_dest = tmp_path / "recording-sanitized"
+    rec_manifest = sanitize_artifact(recording, rec_dest, kind="recording")
+    assert rec_manifest["execution_semantics"] == (
+        "requires-parameterization-validation"
+    )
+    approve_derivative(rec_dest, source=recording, reviewer="alice")
+
+
+def _chrm_png() -> bytes:
+    return _with_chunks_after_ihdr(
+        _solid_png("white"), _png_chunk(b"cHRM", b"PATIENT_MRN_999111_Jane_Doe_0000")
+    )
+
+
+@pytest.mark.parametrize(
+    "chunk",
+    [
+        pytest.param(_png_chunk(b"cHRM", bytes(32)), id="cHRM"),
+        pytest.param(_png_chunk(b"sRGB", b"\x00"), id="sRGB"),
+        pytest.param(_png_chunk(b"gAMA", (45455).to_bytes(4, "big")), id="gAMA"),
+        pytest.param(_png_chunk(b"pHYs", bytes(9)), id="pHYs"),
+        pytest.param(_png_chunk(b"tRNS", bytes(6)), id="tRNS"),
+    ],
+)
+def test_png_container_check_allows_only_pixel_chunks(chunk):
+    from openadapt_flow.sanitized_artifact import _png_container_is_clean
+
+    assert not _png_container_is_clean(
+        _with_chunks_after_ihdr(_solid_png("white"), chunk)
+    )
+    assert _png_container_is_clean(_solid_png("white"))
+
+
+def test_a_template_with_a_chrm_chunk_is_re_encoded_pixel_only(tmp_path):
+    from openadapt_flow.sanitized_artifact import _png_container_is_clean
+
+    bundle = _template_bundle(tmp_path)
+    (bundle / "templates" / "step_000.png").write_bytes(_chrm_png())
+    dest = tmp_path / "sanitized"
+    sanitize_artifact(bundle, dest, kind="bundle")
+    out = (dest / "templates" / "step_000.png").read_bytes()
+    assert b"cHRM" not in out
+    assert b"PATIENT_MRN" not in out
+    assert _png_container_is_clean(out)
+    approve_derivative(dest, source=bundle, reviewer="alice")
+
+
+def test_approval_refuses_a_template_carrying_a_chrm_chunk(tmp_path):
+    bundle = _template_bundle(tmp_path)
+    dest = tmp_path / "sanitized"
+    sanitize_artifact(bundle, dest, kind="bundle")
+    (dest / "templates" / "step_000.png").write_bytes(_chrm_png())
+    _reinventory(dest, "templates/step_000.png")
+    with pytest.raises(SanitizationError, match="outside its pixels"):
+        approve_derivative(dest, source=bundle, reviewer="alice")
+    assert not approved_archive_path(dest).exists()
+
+
+def _color_key_png() -> bytes:
+    out = io.BytesIO()
+    image = Image.new("RGB", (2, 2), (255, 255, 255))
+    image.putpixel((0, 0), (10, 20, 30))
+    image.save(out, format="PNG", transparency=(255, 255, 255))
+    data = out.getvalue()
+    assert b"tRNS" in data
+    return data
+
+
+def test_privacy_re_encoding_drops_color_key_transparency():
+    from openadapt_flow.sanitized_artifact import _png_container_is_clean
+
+    scrubbed = privacy.scrub_image_bytes(_color_key_png(), force=True)
+    assert b"tRNS" not in scrubbed
+    assert _png_container_is_clean(scrubbed)
+    outbound = privacy.scrub_outbound_image(_color_key_png(), FakeScrubber())
+    assert b"tRNS" not in outbound
+    assert _png_container_is_clean(outbound)
+
+
+@pytest.mark.parametrize("kind", ["recording", "bundle"])
+def test_a_color_key_swatch_sanitizes_to_an_approvable_png(tmp_path, kind):
+    from openadapt_flow.sanitized_artifact import _png_container_is_clean
+
+    if kind == "recording":
+        source = _recording(tmp_path)
+        rel = "frames/before.png"
+    else:
+        source = _template_bundle(tmp_path)
+        rel = "templates/step_000.png"
+    (source / rel).write_bytes(_color_key_png())
+    dest = tmp_path / "sanitized"
+    sanitize_artifact(source, dest, kind=kind)
+    out = (dest / rel).read_bytes()
+    assert b"tRNS" not in out
+    assert _png_container_is_clean(out)
+    approve_derivative(dest, source=source, reviewer="alice")
+
+
+def test_a_phi_named_symlink_in_the_source_is_refused_without_its_name(tmp_path):
+    source = _recording(tmp_path)
+    (source / "Jane_Doe_MRN_999.zip").symlink_to(source / "meta.json")
+    with pytest.raises(SanitizationError, match="symlink") as exc:
+        sanitize_artifact(source, tmp_path / "sanitized", kind="recording")
+    assert "Jane_Doe" not in str(exc.value)
+    assert "999" not in str(exc.value)
+
+
+def test_a_phi_named_symlink_in_an_approved_archive_is_refused_without_its_name(
+    tmp_path,
+):
+    from openadapt_flow.sanitized_artifact import _extract_approved_archive
+
+    archive = tmp_path / "approved.zip"
+    info = zipfile.ZipInfo("Jane_Doe_MRN_999.txt")
+    info.external_attr = 0o120777 << 16
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr(info, "meta.json")
+    target = tmp_path / "out"
+    target.mkdir()
+    with pytest.raises(SanitizationError, match="symlink") as exc:
+        _extract_approved_archive(archive, target)
+    assert "Jane_Doe" not in str(exc.value)
+    assert "999" not in str(exc.value)

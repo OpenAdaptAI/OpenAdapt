@@ -37,7 +37,7 @@ import tempfile
 import tomllib
 import webbrowser
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -237,14 +237,16 @@ def _source_files(src: Path) -> list[Path]:
         return sealed_files
     files: list[Path] = []
     for path in sorted(src.rglob("*")):
+        # Before any check that names the path: a link's name is unvalidated
+        # and may itself be an identifier.
+        if path.is_symlink():
+            raise SanitizationError(
+                "Artifact contains a symlink, which is not reviewable"
+            )
         if is_publication_input_path_excluded(path.relative_to(src)):
             raise SanitizationError(
                 "Artifact contains local key material or unclassified containers: "
                 f"{path.relative_to(src)}"
-            )
-        if path.is_symlink():
-            raise SanitizationError(
-                "Artifact contains a symlink, which is not reviewable"
             )
         if path.is_file():
             files.append(path)
@@ -318,6 +320,70 @@ def _verify_original_source(source: Path, manifest: dict[str, Any]) -> None:
         )
     if _sha256_bytes(source.name.encode("utf-8")) != manifest.get("source_name_sha256"):
         raise SanitizationError("Original source name changed after sanitization")
+
+
+def _execution_semantics(kind: str, changed: bool) -> str:
+    """The execution semantics sanitization records for a derivative.
+
+    A bundle is executable input, so any byte or path change invalidates its
+    semantics; a changed recording needs its parameterization validated."""
+    if changed:
+        return (
+            "not-preserved"
+            if kind == "bundle"
+            else "requires-parameterization-validation"
+        )
+    return "preserved"
+
+
+def _require_recorded_semantics(source: Path, manifest: dict[str, Any]) -> None:
+    """Refuse unless the manifest's per-file ``changed``/``renamed`` flags and
+    ``execution_semantics`` are what the verified original inventory and the
+    verified derivative hashes say they are.
+
+    The manifest's own claims are never trusted: a derivative whose member
+    was edited and re-hashed, with ``execution_semantics`` left
+    ``preserved``, would otherwise be approved as running exactly like the
+    original. Call only after ``_verify_original_source`` and with a manifest
+    whose derivative hashes were checked against the files."""
+    source = Path(source)
+    originals = {
+        _sha256_bytes(path.relative_to(source).as_posix().encode("utf-8")): (
+            path.relative_to(source).as_posix(),
+            _sha256_file(path),
+        )
+        for path in _source_files(source)
+    }
+    entries = manifest["files"]
+    if len(originals) != len(entries) or {
+        entry["source_path_sha256"] for entry in entries
+    } != set(originals):
+        raise SanitizationError(
+            "Derivative inventory does not account for the original source; "
+            "execution semantics cannot be verified"
+        )
+    any_changed = False
+    for entry in entries:
+        original_rel, original_sha = originals[entry["source_path_sha256"]]
+        renamed = entry["path"] != original_rel
+        changed = renamed or original_sha != entry["derivative_sha256"]
+        if (
+            entry["source_sha256"] != original_sha
+            or entry["renamed"] is not renamed
+            or entry["changed"] is not changed
+        ):
+            raise SanitizationError(
+                "Derivative file records do not match the original source; "
+                "execution semantics cannot be verified"
+            )
+        any_changed = any_changed or changed
+    if manifest["execution_semantics"] != _execution_semantics(
+        manifest["kind"], any_changed
+    ):
+        raise SanitizationError(
+            "Recorded execution semantics do not match the derivative's changes "
+            "to the original source"
+        )
 
 
 def _safe_component(
@@ -561,8 +627,166 @@ def _identifier_crop_missing_reasons() -> frozenset[str]:
     )
 
 
-#: The value forms behind the generated key suffixes of bundle metadata.
-_DIGEST_VALUE = re.compile(r"(?:sha256:)?[0-9a-f]{16,128}")
+#: The bundle files whose JSON layout a Pydantic model declares, by
+#: bundle-relative path. A sidecar ``manifest.json`` is a ``BundleManifest``.
+_BUNDLE_SCHEMA_ROOTS = {"workflow.json": "Workflow", "manifest.json": "BundleManifest"}
+#: Containers of application or person data. Nothing under one is exempt
+#: from scrubbing, whatever its key is called or its schema says.
+_DATA_CONTAINER_KEYS = frozenset(
+    {
+        "args",
+        "arguments",
+        "body",
+        "body_template",
+        "headers",
+        "inputs",
+        "metadata",
+        "params",
+        "payload",
+        "query",
+        "request_body",
+        "values",
+    }
+)
+#: Declared string maps whose values are generated digests; their keys are
+#: checked separately (``_json_key_is_structural``).
+_DIGEST_MAPS = frozenset({"signal_hashes", "file_hashes", "punctuation_body_keys"})
+
+
+@lru_cache(maxsize=None)
+def _bundle_json_schema(rel: str) -> Optional[dict[str, Any]]:
+    from openadapt_flow import ir
+
+    root = _BUNDLE_SCHEMA_ROOTS.get(rel)
+    return None if root is None else getattr(ir, root).model_json_schema()
+
+
+def _schema_branches(
+    node: Any, defs: dict[str, Any], seen: tuple[str, ...] = ()
+) -> list[tuple[Optional[str], dict[str, Any]]]:
+    """The concrete alternatives of a schema node, each with the ``$defs``
+    name it was reached through (``$ref``, ``anyOf``, ``oneOf``, ``allOf``)."""
+    if not isinstance(node, dict):
+        return []
+    ref = node.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#/$defs/"):
+        name = ref[len("#/$defs/") :]
+        if name in seen or name not in defs:
+            return []
+        return [
+            (name if inner is None else inner, branch)
+            for inner, branch in _schema_branches(defs[name], defs, (*seen, name))
+        ]
+    for combinator in ("anyOf", "oneOf", "allOf"):
+        if isinstance(node.get(combinator), list):
+            return [
+                branch
+                for child in node[combinator]
+                for branch in _schema_branches(child, defs, seen)
+            ]
+    return [(None, node)]
+
+
+def _typed_map_values(branch: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """A ``dict[str, Model]``'s value schema; None for an untyped mapping."""
+    values = branch.get("additionalProperties")
+    if isinstance(values, dict) and values and "properties" not in branch:
+        return values
+    return None
+
+
+def _schema_child(
+    branch: dict[str, Any], step: str | int
+) -> Optional[tuple[dict[str, Any], str]]:
+    """The schema of ``branch``'s child at ``step`` and how it was declared:
+    ``"property"`` (a named field), ``"map"`` (a typed mapping's value) or
+    ``"item"`` (a list element). None where the schema declares no child."""
+    if isinstance(step, str):
+        properties = branch.get("properties")
+        if isinstance(properties, dict):
+            child = properties.get(step)
+            return None if child is None else (child, "property")
+        values = _typed_map_values(branch)
+        return None if values is None else (values, "map")
+    prefix = branch.get("prefixItems")
+    if isinstance(prefix, list) and 0 <= step < len(prefix):
+        return prefix[step], "item"
+    items = branch.get("items")
+    if isinstance(items, dict) and items:
+        return items, "item"
+    return None
+
+
+def _declared_bundle_leaves(
+    rel: str, path: tuple[str | int, ...]
+) -> list[tuple[dict[str, Any], str]]:
+    """Every schema alternative ``path`` (keys and indices from the document
+    root) names in the declared layout of bundle file ``rel``, with how its
+    last step was declared. Empty when ``rel`` has no declared layout, the
+    path leaves the declared fields, or it passes through a data container."""
+    schema = _bundle_json_schema(rel)
+    if schema is None or not path:
+        return []
+    if any(isinstance(step, str) and step in _DATA_CONTAINER_KEYS for step in path):
+        return []
+    defs = schema.get("$defs", {})
+    current: list[tuple[dict[str, Any], str]] = [(schema, "root")]
+    for step in path:
+        following: list[tuple[dict[str, Any], str]] = []
+        for node, _ in current:
+            for _, branch in _schema_branches(node, defs):
+                child = _schema_child(branch, step)
+                if child is not None:
+                    following.append(child)
+        if not following:
+            return []
+        current = following
+    return [
+        (branch, how)
+        for node, how in current
+        for _, branch in _schema_branches(node, defs)
+    ]
+
+
+def _iter_schema_instances(
+    value: Any, rel: str, definition: str
+) -> Iterator[dict[str, Any]]:
+    """Every object in a bundle file that its declared layout types as
+    ``definition``. Only declared fields are followed, never an untyped
+    mapping (a request body, parameters, metadata), so an object shaped like
+    a step inside application data is never mistaken for one."""
+    schema = _bundle_json_schema(rel)
+    if schema is None:
+        return
+    defs = schema.get("$defs", {})
+    pending: list[tuple[Any, Any]] = [(value, schema)]
+    while pending:
+        node, node_schema = pending.pop()
+        branches = _schema_branches(node_schema, defs)
+        if isinstance(node, dict):
+            if any(name == definition for name, _ in branches):
+                yield node
+            for key, child in node.items():
+                if key in _DATA_CONTAINER_KEYS:
+                    continue
+                for _, branch in branches:
+                    declared = _schema_child(branch, key)
+                    if declared is not None:
+                        pending.append((child, declared[0]))
+        elif isinstance(node, list):
+            for index, child in enumerate(node):
+                for _, branch in branches:
+                    declared = _schema_child(branch, index)
+                    if declared is not None:
+                        pending.append((child, declared[0]))
+
+
+#: The value forms behind the generated key suffixes of bundle metadata. A
+#: ``*_sha256`` field holds exactly one SHA-256 digest; ``*_digest`` and
+#: ``*_hash`` may carry the ``sha256:`` prefix. A declared field's own
+#: ``pattern`` is enforced on top of these.
+_SHA256_FIELD_VALUE = re.compile(r"[0-9a-f]{64}")
+_DIGEST_VALUE = re.compile(r"(?:sha256:)?[0-9a-f]{64}")
 #: A PEP 440 version (``4.2.0``, ``2.8.0.dev12+gabc1234``, ``v1.2.3rc1``).
 _VERSION_VALUE = re.compile(
     r"v?[0-9]+(?:\.[0-9]+){1,3}"
@@ -576,19 +800,42 @@ _TIMESTAMP_VALUE = re.compile(
 )
 
 
-def _bundle_string_is_structural(path: tuple[str | int, ...], value: str) -> bool:
+def _bundle_string_is_structural(
+    path: tuple[str | int, ...], value: str, *, rel: str = "workflow.json"
+) -> bool:
     """Return whether a bundle string is generated operational metadata.
 
     Unknown fields default to scrubbing. The allowlist covers values whose
     mutation would corrupt the executable schema without removing user data;
     user-derived fields such as names, intents, labels, parameter examples,
     postcondition text, effect values, and identity text are deliberately absent.
+
+    ``path`` runs from the root of bundle file ``rel``. A value is only ever
+    exempt at a field the file's model declares (``Workflow`` or
+    ``BundleManifest``), never inside application data such as ``params`` or
+    a request body, and only in the form that field declares: a key named
+    ``scheduled_at`` there is not a timestamp field.
     """
 
-    key = path[-1] if path and isinstance(path[-1], str) else ""
+    leaves = _declared_bundle_leaves(rel, path)
+    strings = [branch for branch, _ in leaves if branch.get("type") == "string"]
+    patterns = [branch["pattern"] for branch in strings if "pattern" in branch]
+    if not strings or (
+        patterns and not any(re.fullmatch(pattern, value) for pattern in patterns)
+    ):
+        return False
+    declared = any(how == "property" for branch, how in leaves if branch in strings)
+    mapped = any(how == "map" for branch, how in leaves if branch in strings)
+    if mapped and len(path) >= 2 and path[-2] in _DIGEST_MAPS:
+        return _digest_map_value_is_structural(path, value)
+    if not declared:
+        return False
+    key = path[-1] if isinstance(path[-1], str) else ""
     # A key's suffix names the form its value must have; it never exempts a
     # value on its own, so free text in ``created_at`` is still scrubbed.
-    if key.endswith(("_sha256", "_digest", "_hash")):
+    if key.endswith("_sha256"):
+        return bool(_SHA256_FIELD_VALUE.fullmatch(value))
+    if key.endswith(("_digest", "_hash")):
         return bool(_DIGEST_VALUE.fullmatch(value))
     if key.endswith("_version"):
         return bool(_VERSION_VALUE.fullmatch(value))
@@ -613,12 +860,6 @@ def _bundle_string_is_structural(path: tuple[str | int, ...], value: str) -> boo
     ):
         return True
     if (
-        len(path) >= 2
-        and path[-2] == "signal_hashes"
-        and re.fullmatch(r"[0-9a-f]{64}", value)
-    ):
-        return True
-    if (
         key == "identifier_crop_missing_reason"
         and value in _identifier_crop_missing_reasons()
     ):
@@ -628,22 +869,21 @@ def _bundle_string_is_structural(path: tuple[str | int, ...], value: str) -> boo
         r"[0-9a-f]{16,}", value
     ):
         return True
-    if (
-        len(path) >= 2
-        and path[-2] == "punctuation_body_keys"
-        and re.fullmatch(r"[0-9]+", key)
-        and re.fullmatch(r"[0-9a-f]{16,}", value)
-    ):
-        # The identity template's salted token hashes, keyed by token index:
-        # the same generated shape as "c" and "r" above, never app text.
-        return True
-    if (
-        len(path) >= 2
-        and path[-2] == "file_hashes"
-        and re.fullmatch(r"[0-9a-f]{64}", value)
-    ):
-        return True
     return False
+
+
+def _digest_map_value_is_structural(path: tuple[str | int, ...], value: str) -> bool:
+    """A value of a declared digest map (``_DIGEST_MAPS``) in its form."""
+    owner, key = path[-2], path[-1]
+    if owner in {"signal_hashes", "file_hashes"}:
+        return bool(re.fullmatch(r"[0-9a-f]{64}", value))
+    # The identity template's salted token hashes, keyed by token index: the
+    # same generated shape as "c" and "r", never app text.
+    return (
+        isinstance(key, str)
+        and bool(re.fullmatch(r"[0-9]+", key))
+        and bool(re.fullmatch(r"[0-9a-f]{16,}", value))
+    )
 
 
 # -- declared fields of the generated files a wrap program carries -------------
@@ -1276,13 +1516,36 @@ def _parse_finite_float(text: str) -> float:
 
 
 def _load_json(text: str) -> Any:
-    """Parse JSON, refusing a repeated key or a non-finite number."""
-    return json.loads(
+    """Parse JSON, refusing a repeated key, a non-finite number or a NUL."""
+    value = json.loads(
         text,
         object_pairs_hook=_unique_json_object,
         parse_constant=_reject_json_constant,
         parse_float=_parse_finite_float,
     )
+    _reject_decoded_nul(value)
+    return value
+
+
+def _reject_decoded_nul(value: Any) -> None:
+    """Refuse a NUL decoded from a ``\\u0000`` escape in any key or string.
+
+    The raw text holds no ``0x00`` byte, so ``_member_text`` passes it, but
+    the decoded NUL splits a word (``Ja\\u0000ne``) apart for every text
+    detector. Sanitization and the approval rescan both parse through
+    ``_load_json``, so neither ever exempts or scrubs such a string."""
+    pending = [value]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, str):
+            if "\x00" in node:
+                # Never quote the string: it may hold the identifier it splits.
+                raise SanitizationError("JSON text decodes to a NUL character")
+        elif isinstance(node, dict):
+            pending.extend(node.keys())
+            pending.extend(node.values())
+        elif isinstance(node, list):
+            pending.extend(node)
 
 
 def _json_equal(left: Any, right: Any) -> bool:
@@ -1409,7 +1672,7 @@ def _scrub_json_value(
         keep = fields.keeps_value(path, mapped)
     else:
         keep = mapped in known_paths or (
-            kind == "bundle" and _bundle_string_is_structural(path, mapped)
+            kind == "bundle" and _bundle_string_is_structural(path, mapped, rel=rel)
         )
     shape = fields.shape_at(path) if fields is not None and not keep else None
     if keep:
@@ -1690,9 +1953,7 @@ def _redact_image_rectangles(
                 "height": height,
             }
         )
-    out = BytesIO()
-    image.save(out, format="PNG")
-    return out.getvalue(), applied
+    return privacy.encode_pixel_only_png(image), applied
 
 
 def _scrub_text_file(
@@ -1881,110 +2142,8 @@ def _image_metadata_free(data: bytes) -> bool:
         raise SanitizationError(f"Cannot inspect image metadata: {exc}") from exc
 
 
-_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-#: Pixel and rendering chunks, with their fixed or maximum data length. Text,
-#: EXIF, private and unknown chunks can carry free text, so they are refused.
-#: A palette (``PLTE``) can hold entries no pixel uses and ``tRNS`` a color
-#: no pixel has, so neither is allowed.
-_PNG_CHUNK_LIMITS = {
-    b"IHDR": (13, 13),
-    b"IDAT": (0, 1 << 31),
-    b"IEND": (0, 0),
-    b"sRGB": (1, 1),
-    b"gAMA": (4, 4),
-    b"cHRM": (32, 32),
-    b"pHYs": (9, 9),
-}
-#: Rendering chunks: each at most once, and only before the image data.
-_PNG_RENDERING_CHUNKS = (b"sRGB", b"gAMA", b"cHRM", b"pHYs")
-#: Samples per pixel of each allowed color type: 8-bit gray, RGB and RGBA.
-#: Other depths decode differently in Pillow (16-bit gray clamps to white)
-#: and indexed images carry a palette, so their raw bytes are never kept.
-_PNG_CHANNELS = {0: 1, 2: 3, 6: 4}
-
-
-def _png_container_is_clean(data: bytes) -> bool:
-    """Whether ``data`` is a PNG holding nothing but pixels.
-
-    Decoded pixels and Pillow's ``info`` miss bytes after ``IEND``, unknown
-    ancillary chunks and data after the end of the compressed stream. Raw
-    bytes leave unchanged only when the image is 8-bit gray, RGB or RGBA,
-    every chunk is a pixel chunk or one rendering chunk with a valid CRC,
-    the stream ends exactly at ``IEND``, and the image data inflates to
-    exactly the size its header declares."""
-    import zlib
-
-    if not data.startswith(_PNG_SIGNATURE):
-        return False
-    offset = len(_PNG_SIGNATURE)
-    types: list[bytes] = []
-    image_data = bytearray()
-    header = b""
-    while offset < len(data):
-        if len(data) - offset < 12:
-            return False
-        length = int.from_bytes(data[offset : offset + 4], "big")
-        kind = data[offset + 4 : offset + 8]
-        end = offset + 12 + length
-        if end > len(data):
-            return False
-        body = data[offset + 8 : end - 4]
-        crc = int.from_bytes(data[end - 4 : end], "big")
-        limits = _PNG_CHUNK_LIMITS.get(kind)
-        if (
-            limits is None
-            or not limits[0] <= length <= limits[1]
-            or zlib.crc32(kind + body) != crc
-        ):
-            return False
-        types.append(kind)
-        if kind == b"IHDR":
-            header = body
-        elif kind == b"IDAT":
-            image_data += body
-        offset = end
-        if kind == b"IEND":
-            break
-    if (
-        offset != len(data)
-        or not types
-        or types[0] != b"IHDR"
-        or types[-1] != b"IEND"
-        or types.count(b"IHDR") != 1
-        or types.count(b"IEND") != 1
-        or b"IDAT" not in types
-        or any(types.count(kind) > 1 for kind in _PNG_RENDERING_CHUNKS)
-    ):
-        return False
-    first_idat = types.index(b"IDAT")
-    if any(kind != b"IDAT" for kind in types[first_idat : len(types) - 1]):
-        return False
-    width = int.from_bytes(header[0:4], "big")
-    height = int.from_bytes(header[4:8], "big")
-    depth, color, compression, filtering, interlace = header[8:13]
-    channels = _PNG_CHANNELS.get(color)
-    if (
-        channels is None
-        or depth != 8
-        or compression != 0
-        or filtering != 0
-        or interlace != 0
-        or width == 0
-        or height == 0
-    ):
-        return False
-    expected = height * (1 + (width * channels * depth + 7) // 8)
-    inflater = zlib.decompressobj()
-    try:
-        pixels = inflater.decompress(bytes(image_data), expected + 1)
-    except zlib.error:
-        return False
-    return (
-        len(pixels) == expected
-        and inflater.eof
-        and not inflater.unused_data
-        and not inflater.unconsumed_tail
-    )
+#: The pixel-only PNG check lives with the encoder that must satisfy it.
+_png_container_is_clean = privacy.png_is_pixel_only
 
 
 def _manifest_bytes(manifest: dict[str, Any]) -> bytes:
@@ -2106,32 +2265,18 @@ def _verified_generated_paths(
                         f"frames/{index:04d}_{when}.png" for when in ("before", "after")
                     )
         else:
-
-            def add_step(step: Any) -> None:
-                step_id = step.get("id") if isinstance(step, dict) else None
+            # Only the step locations ``Workflow`` declares (``steps``, a
+            # program state's ``step``, an undo's or halt cleanup's
+            # ``steps``) name templates; a step-shaped object inside a
+            # request body or parameters is application data.
+            for step in _iter_schema_instances(_load_json(text), name, "Step"):
+                step_id = step.get("id")
                 if isinstance(step_id, str) and _STEP_ID.fullmatch(step_id):
                     found.update(
                         f"templates/{step_id}{tail}{sealed}"
                         for tail in ("", "_expect")
                         for sealed in (".png", ".png.enc")
                     )
-
-            def visit(node: Any) -> None:
-                if isinstance(node, dict):
-                    # Steps sit in lists (``steps``, a dismissal's or undo's
-                    # ``steps``) or alone (a program graph state's ``step``).
-                    for key, child in node.items():
-                        if key == "step":
-                            add_step(child)
-                        elif key.endswith("steps") and isinstance(child, list):
-                            for step in child:
-                                add_step(step)
-                        visit(child)
-                elif isinstance(node, list):
-                    for child in node:
-                        visit(child)
-
-            visit(_load_json(text))
     except (SanitizationError, UnicodeDecodeError, ValueError, RecursionError):
         return None
     return frozenset(found)
@@ -2361,10 +2506,10 @@ def _sanitize_artifact(
             # A bundle is executable input. Unless a future versioned bundle
             # schema explicitly classifies non-runtime metadata, every file is
             # load-bearing and any byte/path change invalidates semantics.
-            if kind == "bundle" and changed:
-                semantics = "not-preserved"
-            elif kind == "recording" and changed and semantics == "preserved":
-                semantics = "requires-parameterization-validation"
+            # Approval recomputes this from the files
+            # (``_require_recorded_semantics``).
+            if changed:
+                semantics = _execution_semantics(kind, True)
             entries.append(
                 {
                     "index": index,
@@ -2944,6 +3089,7 @@ def approve_derivative(
     destination = Path(destination)
     manifest, members = _rescan_derivative_members(destination)
     _verify_original_source(Path(source), manifest)
+    _require_recorded_semantics(Path(source), manifest)
     if automatic and not manifest.get("coverage_complete"):
         raise SanitizationError("Automatic approval requires complete type coverage")
     existing_verification = manifest.get("approval_verification")
@@ -3088,7 +3234,8 @@ def _extract_approved_archive(archive: Path, destination: Path) -> None:
                     f"Approved archive holds an unsafe path: {name!r}"
                 )
             if (info.external_attr >> 16) & 0o170000 == 0o120000:
-                raise SanitizationError(f"Approved archive holds a symlink: {name!r}")
+                # Never name the member: its name may itself be an identifier.
+                raise SanitizationError("Approved archive holds a symlink")
             # Only the root approval is metadata; a nested file of that name
             # is inventoried content, archived like any other (_tree_rows).
             if rel == PurePosixPath(APPROVAL_NAME):
@@ -3397,15 +3544,17 @@ def _update_entry(destination: Path, rel: str, redaction: dict[str, Any]) -> Non
         raise SanitizationError(f"File is not in the derivative manifest: {rel}")
     path = destination / rel
     entry["derivative_sha256"] = _sha256_file(path)
-    entry["changed"] = True
+    entry["changed"] = entry["renamed"] or (
+        entry["source_sha256"] != entry["derivative_sha256"]
+    )
     entry.setdefault("manual_redactions", []).append(redaction)
     manifest["derivative_tree_sha256"] = _canonical_hash(_tree_rows(destination))
     manifest["review_required"] = True
     manifest["updated_at"] = _utc_now()
-    if manifest["kind"] == "bundle":
-        manifest["execution_semantics"] = "not-preserved"
-    elif manifest["kind"] == "recording":
-        manifest["execution_semantics"] = "requires-parameterization-validation"
+    # The rule sanitization applies, so approval's recomputation agrees.
+    manifest["execution_semantics"] = _execution_semantics(
+        manifest["kind"], any(item["changed"] for item in manifest["files"])
+    )
     manifest["runtime_semantics_validated"] = False
     manifest["trusted_boundary_required_at_runtime"] = True
     manifest.pop("approval_verification", None)

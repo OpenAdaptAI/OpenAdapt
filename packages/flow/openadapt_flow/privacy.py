@@ -60,6 +60,8 @@ __all__ = [
     "scrub_params",
     "scrub_image_bytes",
     "to_8bit",
+    "encode_pixel_only_png",
+    "png_is_pixel_only",
     "get_text_scrubber",
     "get_scrubber",
     "scrubbing_available",
@@ -341,6 +343,134 @@ def to_8bit(image: "Image.Image") -> "Image.Image":
     return image
 
 
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+#: The only chunks a pixel-only PNG holds, with their data length bounds.
+#: Every ancillary chunk carries bytes the pixel comparison never inspects:
+#: text, EXIF, private and unknown chunks free text, and even rendering
+#: chunks (``cHRM`` alone is 32 arbitrary bytes, ``pHYs`` nine). A palette
+#: (``PLTE``) can hold entries no pixel uses and ``tRNS`` a color no pixel
+#: has. So none of them is allowed.
+_PNG_CHUNK_LIMITS = {
+    b"IHDR": (13, 13),
+    b"IDAT": (0, 1 << 31),
+    b"IEND": (0, 0),
+}
+#: Samples per pixel of each allowed color type: 8-bit gray, RGB and RGBA.
+#: Other depths decode differently in Pillow (16-bit gray clamps to white)
+#: and indexed images carry a palette, so their raw bytes are never kept.
+_PNG_CHANNELS = {0: 1, 2: 3, 6: 4}
+
+
+def png_is_pixel_only(data: bytes) -> bool:
+    """Whether ``data`` is a PNG holding nothing but pixels.
+
+    Decoded pixels and Pillow's ``info`` miss bytes after ``IEND``, unknown
+    ancillary chunks and data after the end of the compressed stream. Raw
+    bytes leave unchanged only when the image is 8-bit gray, RGB or RGBA,
+    every chunk is ``IHDR``, ``IDAT`` or ``IEND`` with a valid CRC,
+    the stream ends exactly at ``IEND``, and the image data inflates to
+    exactly the size its header declares."""
+    import zlib
+
+    if not data.startswith(_PNG_SIGNATURE):
+        return False
+    offset = len(_PNG_SIGNATURE)
+    types: list[bytes] = []
+    image_data = bytearray()
+    header = b""
+    while offset < len(data):
+        if len(data) - offset < 12:
+            return False
+        length = int.from_bytes(data[offset : offset + 4], "big")
+        kind = data[offset + 4 : offset + 8]
+        end = offset + 12 + length
+        if end > len(data):
+            return False
+        body = data[offset + 8 : end - 4]
+        crc = int.from_bytes(data[end - 4 : end], "big")
+        limits = _PNG_CHUNK_LIMITS.get(kind)
+        if (
+            limits is None
+            or not limits[0] <= length <= limits[1]
+            or zlib.crc32(kind + body) != crc
+        ):
+            return False
+        types.append(kind)
+        if kind == b"IHDR":
+            header = body
+        elif kind == b"IDAT":
+            image_data += body
+        offset = end
+        if kind == b"IEND":
+            break
+    if (
+        offset != len(data)
+        or not types
+        or types[0] != b"IHDR"
+        or types[-1] != b"IEND"
+        or types.count(b"IHDR") != 1
+        or types.count(b"IEND") != 1
+        or b"IDAT" not in types
+    ):
+        return False
+    first_idat = types.index(b"IDAT")
+    if any(kind != b"IDAT" for kind in types[first_idat : len(types) - 1]):
+        return False
+    width = int.from_bytes(header[0:4], "big")
+    height = int.from_bytes(header[4:8], "big")
+    depth, color, compression, filtering, interlace = header[8:13]
+    channels = _PNG_CHANNELS.get(color)
+    if (
+        channels is None
+        or depth != 8
+        or compression != 0
+        or filtering != 0
+        or interlace != 0
+        or width == 0
+        or height == 0
+    ):
+        return False
+    expected = height * (1 + (width * channels * depth + 7) // 8)
+    inflater = zlib.decompressobj()
+    try:
+        pixels = inflater.decompress(bytes(image_data), expected + 1)
+    except zlib.error:
+        return False
+    return (
+        len(pixels) == expected
+        and inflater.eof
+        and not inflater.unused_data
+        and not inflater.unconsumed_tail
+    )
+
+
+#: Pillow modes a pixel-only PNG is written in: 8-bit gray, RGB and RGBA.
+_PIXEL_ONLY_MODES = frozenset({"L", "RGB", "RGBA"})
+
+
+def encode_pixel_only_png(image: "Image.Image") -> bytes:
+    """``image``'s pixels as a PNG holding nothing else.
+
+    Pillow carries ``image.info`` into the file: a color-key
+    ``transparency`` becomes a ``tRNS`` chunk, and ICC profiles, gamma or
+    text chunks ride along the same way. A fresh image built from the raw
+    pixel bytes has no ``info`` at all, so the PNG holds only ``IHDR``,
+    ``IDAT`` and ``IEND``, which :func:`png_is_pixel_only` checks before the
+    bytes are returned. A color key is not kept: the pixels are written
+    opaque, as the scrubber saw them."""
+    from PIL import Image
+
+    if image.mode not in _PIXEL_ONLY_MODES:
+        image = to_8bit(image).convert("RGBA")
+    clean = Image.frombytes(image.mode, image.size, image.tobytes())
+    out = io.BytesIO()
+    clean.save(out, format="PNG")
+    data = out.getvalue()
+    if not png_is_pixel_only(data):
+        raise ValueError("re-encoded PNG carries bytes outside its pixels")
+    return data
+
+
 def scrub_image_bytes(png: bytes, *, force: bool = False) -> bytes:
     """Redact PII/PHI regions from a PNG, or return it unchanged when redaction is off.
 
@@ -372,10 +502,7 @@ def scrub_image_bytes(png: bytes, *, force: bool = False) -> bytes:
         from PIL import Image
 
         image = to_8bit(Image.open(io.BytesIO(png))).convert("RGB")
-        redacted = scrubber.scrub_image(image)
-        out = io.BytesIO()
-        redacted.save(out, format="PNG")
-        return out.getvalue()
+        return encode_pixel_only_png(scrubber.scrub_image(image))
     except Exception:  # noqa: BLE001 — never let redaction crash a run
         if force:
             raise
@@ -492,10 +619,7 @@ def scrub_outbound_image(png: bytes, scrubber: Scrubber) -> bytes:
     from PIL import Image
 
     image = to_8bit(Image.open(io.BytesIO(png))).convert("RGB")
-    redacted = scrubber.scrub_image(image)
-    out = io.BytesIO()
-    redacted.save(out, format="PNG")
-    return out.getvalue()
+    return encode_pixel_only_png(scrubber.scrub_image(image))
 
 
 def prepare_outbound(value: object, purpose: str) -> object:
@@ -700,9 +824,7 @@ def label_regions(
             fill=white,
             font=font,
         )
-    out = io.BytesIO()
-    image.save(out, format="PNG")
-    return out.getvalue()
+    return encode_pixel_only_png(image)
 
 
 # -- test / embedding hooks --------------------------------------------------
