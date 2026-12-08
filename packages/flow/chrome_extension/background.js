@@ -64,6 +64,10 @@ let runChangeGeneration = 0;
 // it changed after an await is superseded: it neither caches, confirms nor
 // sends captions, so an older poll never overwrites a newer poll's result.
 let copilotSyncSeq = 0;
+// The newest poll that set or kept the run tab. A binding asked for by an
+// older poll never lands over it. A newer poll that only waited for that
+// binding (one already in flight for the run) leaves it free to land.
+let runTabDecisionSeq = 0;
 // Whether a poll has reported the host's run since this worker started. Until
 // then, popups restored for the stored run wait for it (see
 // isUnconfirmedRunPopup).
@@ -89,14 +93,21 @@ let recordingToken = null;
 // memory only).
 let trackedPopups = new Map(); // childTabId -> { childTabId, childWindowId, parentTabId, parentWindowId, focused, openedAt, openedByRun, runId, recordingToken }
 let authPauseByTab = new Map(); // tabId -> { paused: true, kind, tabId, origin, signals, detectedAt, hostAcked, mode }
-// True while the stored popups may differ from trackedPopups because a write
-// of them failed: every poll writes them again until one is stored, so a
-// popup forgotten here is never restored by a restarted worker.
-let trackedPopupsPersistDirty = false;
-let popupsWriteSeq = 0;
-// The same for the stored last-run tab.
-let lastRunPersistDirty = false;
-let lastRunWriteSeq = 0;
+// The bound run, the last-run tab, the popups and the revoked run are always
+// written together, as one snapshot of this worker's state. True while that
+// stored snapshot may differ from memory: a write failed, or one that was
+// superseded landed last. Every poll writes the whole snapshot again until one
+// is stored, so a restarted worker never reads a binding to one tab and a
+// last-run tab of another, or a run's binding a newer run already replaced.
+let sessionPersistDirty = false;
+// Writes issued, and writes not yet settled. Chrome lands writes in the order
+// they settle, so the last write to settle is the one storage holds.
+let sessionWriteSeq = 0;
+let sessionWritesInFlight = 0;
+// While hydration merges the stored state, writes wait for it to finish: a
+// snapshot of half-restored memory would overwrite what is still being read.
+let sessionHydrating = false;
+let hydrationWriteWaiters = null;
 
 const SESSION_POPUPS_KEY = 'openadapt_copilot_popups';
 const SESSION_AUTH_KEY = 'openadapt_copilot_auth_pause';
@@ -237,7 +248,7 @@ function setLastRun(runId, tabId, confirmedTerminal) {
   lastRunId = nextRunId;
   lastRunTabId = nextTabId;
   lastRunConfirmedTerminal = nextConfirmed;
-  persistSession(SESSION_LAST_RUN_KEY, serializeLastRun());
+  void persistRunSnapshot();
 }
 
 function serializeLastRun() {
@@ -246,13 +257,34 @@ function serializeLastRun() {
     : null;
 }
 
-// The bound run and the last-run tab, always written in one write: a restarted
-// worker never reads a binding to one tab and a last-run tab of another.
-function boundAndLastRunValues() {
-  return {
+// The whole run state as stored: the bound run, the last-run tab, the popups
+// and, once a run was revoked, the revoked run.
+function runSessionSnapshot() {
+  const values = {
     [SESSION_BOUND_RUN_KEY]: boundRunId ? { runId: boundRunId, tabId: boundRunTabId } : null,
     [SESSION_LAST_RUN_KEY]: serializeLastRun(),
+    [SESSION_POPUPS_KEY]: serializePopups(),
   };
+  if (revokedRunId) values[SESSION_REVOKED_RUN_KEY] = revokedRunId;
+  return values;
+}
+
+// Write the current run state. `override` replaces some of its values: a
+// binding or run change is written before memory takes it, and its caller
+// writes the snapshot again if it is then not taken.
+function persistRunSnapshot(override) {
+  if (sessionHydrating) {
+    // Written once hydration has merged everything it read.
+    return new Promise((resolve) => {
+      hydrationWriteWaiters.push({ override, resolve });
+    });
+  }
+  if (!sessionHydrated && hasSessionStorage()) {
+    // Memory does not hold the stored state yet; writing it would erase that.
+    sessionPersistDirty = true;
+    return Promise.resolve(false);
+  }
+  return persistSessionValues(Object.assign(runSessionSnapshot(), override || {}));
 }
 
 // A popup restored after a worker restart for the stored run, on that run's
@@ -283,7 +315,7 @@ function pruneOrphanedPopups() {
     }
   }
   if (!revoked.length) return false;
-  persistSession(SESSION_POPUPS_KEY, serializePopups());
+  void persistRunSnapshot();
   // The worker already drops their evidence; also tell each popup to stop, so
   // its input listeners and run observer detach in the page itself.
   for (const [childTabId, entry] of revoked) revokeLeftPopup(childTabId, entry);
@@ -314,6 +346,26 @@ function clearRunInTab(tabId) {
   ]);
 }
 
+// Run popups a recording keeps in tracking after the run leaves them: each
+// still shows the run's captions, and no poll may follow to clear them. The
+// outermost change of the run tab collects them before it and clears them
+// after it, once.
+let runLossBefore = null;
+
+function withRunOwnershipChange(fn) {
+  if (runLossBefore) return fn();
+  runLossBefore = Array.from(trackedPopups.keys()).filter((id) => isRunTab(id));
+  try {
+    return fn();
+  } finally {
+    const before = runLossBefore;
+    runLossBefore = null;
+    for (const id of before) {
+      if (trackedPopups.has(id) && !isRunTab(id)) clearRunInTab(id);
+    }
+  }
+}
+
 function sendTabMessages(tabId, msgs) {
   for (const msg of msgs) {
     try {
@@ -342,6 +394,10 @@ function notifyTabAuthPaused(tabId, paused) {
 }
 
 function setActiveRunTab(tabId) {
+  withRunOwnershipChange(() => applyActiveRunTab(tabId));
+}
+
+function applyActiveRunTab(tabId) {
   const prevTabId = activeRunTabId;
   const nextTabId = Number.isInteger(tabId) ? tabId : null;
   activeRunTabId = nextTabId;
@@ -404,8 +460,15 @@ function setActiveRunTab(tabId) {
 // Revoke a run whose tab, or a tab it was being bound to, closed: it keeps no
 // tab, no popups and no binding in flight until a new run ID starts. The
 // revocation, the cleared tab and the pruned popups are written together.
-function revokeRun(runId) {
+// `closedTabId` is the tab whose closing revoked it, if any.
+function revokeRun(runId, closedTabId) {
   if (!runId) return;
+  // The run's tabs that stay open lose its captions as well as its observer.
+  const roots = new Set();
+  if (Number.isInteger(activeRunTabId)) roots.add(activeRunTabId);
+  if (boundRunId === runId && Number.isInteger(boundRunTabId)) roots.add(boundRunTabId);
+  if (lastRunId === runId && Number.isInteger(lastRunTabId)) roots.add(lastRunTabId);
+  const activeBefore = activeRunTabId;
   revokedRunId = runId;
   // A poll in flight for it is superseded. The revocation a worker restores
   // while loading session state comes before any poll reads the host.
@@ -423,6 +486,12 @@ function revokeRun(runId) {
   if (boundRunId === runId) boundRunTabId = null;
   if (Number.isInteger(activeRunTabId)) setActiveRunTab(null);
   pruneOrphanedPopups();
+  for (const tabId of roots) {
+    if (tabId === closedTabId || tabsClosedBeforeHydration.has(tabId)) continue;
+    // setActiveRunTab already stopped the active tab's run observer.
+    if (tabId === activeBefore) sendTabMessages(tabId, [{ type: 'COPILOT_CLEAR_HIGHLIGHTS' }]);
+    else clearRunInTab(tabId);
+  }
   void persistRevocation();
 }
 
@@ -430,15 +499,8 @@ function revokeRun(runId) {
 // and the popups together. Resolves true once stored; on failure the next
 // poll for the run retries it.
 async function persistRevocation() {
-  const runId = revokedRunId;
-  if (!runId) return true;
-  const ok = await persistSessionValues({
-    ...boundAndLastRunValues(),
-    [SESSION_REVOKED_RUN_KEY]: runId,
-    [SESSION_POPUPS_KEY]: serializePopups(),
-  });
-  if (ok && revokedRunId === runId) persistedRevokedRunId = runId;
-  return ok;
+  if (!revokedRunId) return true;
+  return persistRunSnapshot();
 }
 
 // Bind the Co-Pilot run to a tab: the explicit tab, the tab already bound, or
@@ -451,17 +513,23 @@ function setBoundRun(runId, tabId) {
   if (nextRunId === boundRunId && nextTabId === boundRunTabId) return;
   boundRunId = nextRunId;
   boundRunTabId = nextTabId;
-  void persistSessionValues(boundAndLastRunValues());
+  void persistRunSnapshot();
 }
 
 // The run captures a tab only once that binding is stored: a worker restarted
 // after a failed write would otherwise not know the run already has a tab, and
 // could bind it to another. Resolves to the run tab, or null when unbound.
-// `generation` is the run change the caller's run was current for.
-async function bindRunTab(runId, tabId, generation) {
+// `generation` is the run change the caller's run was current for, and
+// `syncSeq` (if given) the poll that asked for this binding.
+async function bindRunTab(runId, tabId, generation, syncSeq) {
   const currentTabId = () => (Number.isInteger(activeRunTabId) ? activeRunTabId : null);
-  if (generation !== runChangeGeneration) return currentTabId();
+  const superseded = () => generation !== runChangeGeneration || isOlderRunTabPoll(syncSeq);
+  const decided = () => {
+    if (syncSeq !== undefined) runTabDecisionSeq = Math.max(runTabDecisionSeq, syncSeq);
+  };
+  if (superseded()) return currentTabId();
   if (boundRunId === runId && boundRunTabId === tabId) {
+    decided();
     setActiveRunTab(tabId);
     return tabId;
   }
@@ -483,20 +551,18 @@ async function bindRunTab(runId, tabId, generation) {
   let stored;
   try {
     // The tab is stored as the run's last-run tab in the same write.
-    stored = await persistSessionValues({
+    stored = await persistRunSnapshot({
       [SESSION_BOUND_RUN_KEY]: { runId, tabId },
       [SESSION_LAST_RUN_KEY]: { runId, tabId, confirmedTerminal: false },
     });
   } finally {
     pendingBinds.delete(pending);
   }
-  // A run change started during the write: the newer run's own write, issued
-  // after this one, holds the stored binding, so this bind neither activates a
-  // tab nor writes anything over it.
-  if (generation !== runChangeGeneration) return currentTabId();
-  // The run ended, changed, was revoked, bound elsewhere or lost this tab
-  // during the write.
+  // A newer run change or poll started during the write, or the run ended,
+  // changed, was revoked, bound elsewhere or lost this tab: this bind
+  // activates nothing.
   if (
+    superseded() ||
     !stored ||
     pending.closed ||
     !copilotRunActive ||
@@ -505,20 +571,23 @@ async function bindRunTab(runId, tabId, generation) {
     activeRunTabId !== prevTabId
   ) {
     // A write that landed after the run moved on is overwritten with the
-    // binding and revocation still in force.
-    if (stored) {
-      const values = boundAndLastRunValues();
-      if (revokedRunId) values[SESSION_REVOKED_RUN_KEY] = revokedRunId;
-      persistSessionValues(values);
-    }
+    // whole state still in force, whichever write landed in between.
+    if (stored) void persistRunSnapshot();
     return currentTabId();
   }
-  boundRunTabId = tabId;
-  setActiveRunTab(tabId);
+  decided();
+  withRunOwnershipChange(() => {
+    boundRunTabId = tabId;
+    setActiveRunTab(tabId);
+  });
   return tabId;
 }
 
-async function resolveAndSetActiveRunTab(explicitTabId, windowId, runId) {
+function isOlderRunTabPoll(syncSeq) {
+  return syncSeq !== undefined && syncSeq < runTabDecisionSeq;
+}
+
+async function resolveAndSetActiveRunTab(explicitTabId, windowId, runId, syncSeq) {
   // A run whose tab closed is never rebound, not even to an explicit tab.
   if (typeof runId === 'string' && runId && runId === revokedRunId) {
     if (Number.isInteger(activeRunTabId)) setActiveRunTab(null);
@@ -536,15 +605,17 @@ async function resolveAndSetActiveRunTab(explicitTabId, windowId, runId) {
     pruneOrphanedPopups();
     const nextRunId = typeof runId === 'string' && runId ? runId : null;
     const generation = ++runChangeGeneration;
-    const stored = await persistSessionValues({
+    const stored = await persistRunSnapshot({
       [SESSION_BOUND_RUN_KEY]: nextRunId ? { runId: nextRunId, tabId: null } : null,
-      [SESSION_LAST_RUN_KEY]: serializeLastRun(),
-      [SESSION_POPUPS_KEY]: serializePopups(),
     });
     // Until the new run and the revoked popups are stored, the previous run
     // stays bound (with no active tab), so every later poll retries the
-    // cleanup and the combined write. A newer change supersedes this one.
-    if (!stored || generation !== runChangeGeneration || !copilotRunActive) return null;
+    // cleanup and the combined write. A newer change supersedes this one, and
+    // a write it no longer holds is overwritten with the state in force.
+    if (!stored || generation !== runChangeGeneration || !copilotRunActive) {
+      if (stored) void persistRunSnapshot();
+      return null;
+    }
     // Whatever tab the previous run activated meanwhile is not the new run's.
     if (Number.isInteger(activeRunTabId)) setActiveRunTab(null);
     if (boundRunId !== nextRunId) {
@@ -556,14 +627,14 @@ async function resolveAndSetActiveRunTab(explicitTabId, windowId, runId) {
   }
   const generation = runChangeGeneration;
   if (Number.isInteger(explicitTabId)) {
-    return bindRunTab(runId, explicitTabId, generation);
+    return bindRunTab(runId, explicitTabId, generation, syncSeq);
   }
   // Re-assert SET_RUN_ACTIVE in case the tab was already open before run start.
   // After a failed sync or a worker restart, the run returns to the tab it was
   // bound to, never to whatever tab is active now.
   const keptTabId = Number.isInteger(activeRunTabId) ? activeRunTabId : boundRunTabId;
   if (Number.isInteger(keptTabId)) {
-    return bindRunTab(runId, keptTabId, generation);
+    return bindRunTab(runId, keptTabId, generation, syncSeq);
   }
   if (!Number.isInteger(windowId)) return null;
   const matchId = await new Promise((resolve) => {
@@ -587,6 +658,7 @@ async function resolveAndSetActiveRunTab(explicitTabId, windowId, runId) {
   if (
     !Number.isInteger(matchId) ||
     generation !== runChangeGeneration ||
+    isOlderRunTabPoll(syncSeq) ||
     !copilotRunActive ||
     boundRunId !== runId ||
     (runId && runId === revokedRunId) ||
@@ -595,7 +667,7 @@ async function resolveAndSetActiveRunTab(explicitTabId, windowId, runId) {
   ) {
     return Number.isInteger(activeRunTabId) ? activeRunTabId : null;
   }
-  return bindRunTab(runId, matchId, generation);
+  return bindRunTab(runId, matchId, generation, syncSeq);
 }
 
 function serializeAuthPauses() {
@@ -621,20 +693,27 @@ function persistSession(key, value) {
 // the rest. Resolves true once stored (or with no session storage at all),
 // false if the write failed.
 function persistSessionValues(values) {
-  const result = writeSessionValues(values);
-  // Only the latest write of the popups (or the last-run tab) can leave the
-  // stored value current.
-  const popupsSeq = SESSION_POPUPS_KEY in values ? ++popupsWriteSeq : null;
-  const lastRunSeq = SESSION_LAST_RUN_KEY in values ? ++lastRunWriteSeq : null;
-  if (popupsSeq === null && lastRunSeq === null) return result;
-  return result.then((ok) => {
-    if (popupsSeq !== null) {
-      if (!ok) trackedPopupsPersistDirty = true;
-      else if (popupsSeq === popupsWriteSeq) trackedPopupsPersistDirty = false;
+  const runState = SESSION_BOUND_RUN_KEY in values;
+  if (!runState) return writeSessionValues(values);
+  const seq = ++sessionWriteSeq;
+  sessionWritesInFlight += 1;
+  return writeSessionValues(values).then((ok) => {
+    sessionWritesInFlight -= 1;
+    if (ok && revokedRunId && values[SESSION_REVOKED_RUN_KEY] === revokedRunId) {
+      persistedRevokedRunId = revokedRunId;
     }
-    if (lastRunSeq !== null) {
-      if (!ok) lastRunPersistDirty = true;
-      else if (lastRunSeq === lastRunWriteSeq) lastRunPersistDirty = false;
+    // Writes still in flight settle later and land over this one: the last
+    // to settle decides what storage holds.
+    if (sessionWritesInFlight === 0) {
+      if (ok && seq === sessionWriteSeq) {
+        sessionPersistDirty = false;
+      } else {
+        sessionPersistDirty = true;
+        // An older write landed over a newer one: storage is put back to
+        // memory now, not at the next poll. A failed write is retried by the
+        // next poll instead, so a storage outage never loops here.
+        if (ok && sessionHydrated) void persistRunSnapshot();
+      }
     }
     return ok;
   });
@@ -652,18 +731,11 @@ function writeSessionValues(values) {
   return Promise.resolve(true);
 }
 
-// Write the popups again after a failed write. Resolves true once stored.
-async function retryPopupsPersist() {
-  if (!trackedPopupsPersistDirty) return true;
-  return persistSessionValues({ [SESSION_POPUPS_KEY]: serializePopups() });
-}
-
-// The same for the last-run tab. Only that key: a binding still being written
-// is never overwritten with the tab it replaces, and a restarted worker takes
-// the last-run tab of a run still bound to a tab from that binding.
-async function retryLastRunPersist() {
-  if (!lastRunPersistDirty) return true;
-  return persistSessionValues({ [SESSION_LAST_RUN_KEY]: serializeLastRun() });
+// Write the whole run state again after a failed or overwritten write.
+// Resolves true once stored.
+async function retrySessionPersist() {
+  if (!sessionPersistDirty) return true;
+  return persistRunSnapshot();
 }
 
 function hasSessionStorage() {
@@ -695,138 +767,19 @@ function hydrateSessionState() {
       ]);
       if (p && typeof p.then === 'function') {
         return p.then((data) => {
-          const storedBound = data && data[SESSION_BOUND_RUN_KEY];
-          const storedRunId =
-            storedBound && typeof storedBound.runId === 'string' && storedBound.runId
-              ? storedBound.runId
-              : null;
-          if (data && Array.isArray(data[SESSION_POPUPS_KEY])) {
-            // A restored popup belongs only to the run it was opened for (a
-            // legacy entry with no owner, to the stored run), never to a
-            // recording: no recording survives a worker restart.
-            trackedPopups = new Map(
-              data[SESSION_POPUPS_KEY]
-                .filter((e) => e && Number.isInteger(e.childTabId))
-                .map((e) => [
-                  e.childTabId,
-                  Object.assign(
-                    {},
-                    e,
-                    'openedByRun' in e
-                      ? { openedByRun: e.openedByRun === true }
-                      : { openedByRun: true, runId: storedRunId },
-                    { recordingToken: null }
-                  ),
-                ])
-            );
-            // A restored popup that loaded a browser page while the stored
-            // state was unknown is the user's own, and so is every popup it
-            // opened. The run's own tab is never one: a stale popup entry for
-            // it is forgotten, but the popups it opened for the run stay.
-            const runRootTabId =
-              boundRunId !== null
-                ? boundRunTabId
-                : storedRunId && Number.isInteger(storedBound.tabId)
-                  ? storedBound.tabId
-                  : null;
-            const staleRoot =
-              Number.isInteger(runRootTabId) &&
-              trackedPopups.has(runRootTabId) &&
-              tabsEvictedBeforeHydration.has(runRootTabId);
-            const dropped = new Set(
-              Array.from(tabsEvictedBeforeHydration).filter(
-                (id) => trackedPopups.has(id) && id !== runRootTabId
-              )
-            );
-            for (let grew = dropped.size > 0; grew; ) {
-              grew = false;
-              for (const entry of trackedPopups.values()) {
-                if (
-                  !dropped.has(entry.childTabId) &&
-                  entry.childTabId !== runRootTabId &&
-                  dropped.has(entry.parentTabId)
-                ) {
-                  dropped.add(entry.childTabId);
-                  grew = true;
-                }
-              }
+          sessionHydrating = true;
+          hydrationWriteWaiters = [];
+          try {
+            mergeStoredSession(data);
+          } finally {
+            sessionHydrating = false;
+            const waiters = hydrationWriteWaiters;
+            hydrationWriteWaiters = null;
+            // One write of the merged state for every write asked for meanwhile.
+            if (waiters.length) {
+              const written = persistSessionValues(runSessionSnapshot());
+              for (const w of waiters) w.resolve(written);
             }
-            if (staleRoot) trackedPopups.delete(runRootTabId);
-            if (dropped.size || staleRoot) {
-              for (const id of dropped) trackedPopups.delete(id);
-              persistSession(SESSION_POPUPS_KEY, serializePopups());
-              for (const id of dropped) revokeCaptureInTab(id);
-            }
-          }
-          tabsEvictedBeforeHydration.clear();
-          if (
-            data &&
-            typeof data[SESSION_REVOKED_RUN_KEY] === 'string' &&
-            data[SESSION_REVOKED_RUN_KEY] &&
-            revokedRunId === null
-          ) {
-            revokedRunId = data[SESSION_REVOKED_RUN_KEY];
-            persistedRevokedRunId = revokedRunId;
-          }
-          const bound = data && data[SESSION_BOUND_RUN_KEY];
-          let restoredBound = false;
-          if (
-            bound &&
-            typeof bound.runId === 'string' &&
-            bound.runId &&
-            boundRunId === null
-          ) {
-            boundRunId = bound.runId;
-            boundRunTabId = Number.isInteger(bound.tabId) ? bound.tabId : null;
-            if (!Number.isInteger(boundRunTabId)) {
-              // A run stored with no tab may have lost a tab whose binding and
-              // revocation writes both failed, which storage cannot tell from
-              // a run not yet bound. It is revoked: a run that was still
-              // unbound when the worker stopped binds no tab until a new run
-              // ID starts.
-              revokeRun(boundRunId);
-            } else if (tabsClosedBeforeHydration.has(boundRunTabId)) {
-              // Its tab closed while the stored state was unknown.
-              revokeRun(boundRunId);
-            }
-            restoredBound =
-              Number.isInteger(boundRunTabId) && boundRunId !== revokedRunId;
-          }
-          // The finished run's tab, unless a run was bound since this worker
-          // started or that tab closed while the stored state was unknown.
-          const last = data && data[SESSION_LAST_RUN_KEY];
-          if (
-            last &&
-            typeof last.runId === 'string' &&
-            last.runId &&
-            Number.isInteger(last.tabId) &&
-            lastRunId === null &&
-            lastRunTabId === null
-          ) {
-            if (tabsClosedBeforeHydration.has(last.tabId) || last.runId === revokedRunId) {
-              persistSession(SESSION_LAST_RUN_KEY, null);
-            } else {
-              lastRunId = last.runId;
-              lastRunTabId = last.tabId;
-              lastRunConfirmedTerminal = last.confirmedTerminal === true;
-            }
-          }
-          // A run still bound to a tab last ran on that tab, whatever an older
-          // last-run write left behind.
-          if (
-            restoredBound &&
-            (lastRunId !== boundRunId || lastRunTabId !== boundRunTabId)
-          ) {
-            setLastRun(boundRunId, boundRunTabId, false);
-          }
-          tabsClosedBeforeHydration.clear();
-          if (data && Array.isArray(data[SESSION_AUTH_KEY])) {
-            authPauseByTab = new Map(
-              data[SESSION_AUTH_KEY]
-                .filter((e) => e && e.paused && Number.isInteger(e.tabId))
-                .map((e) => [e.tabId, e])
-            );
-            setBadge(recording);
           }
           return true;
         }).catch(() => false);
@@ -836,6 +789,144 @@ function hydrateSessionState() {
     return Promise.resolve(false);
   }
   return Promise.resolve(true);
+}
+
+// Merge the stored state into memory: the state a previous worker left, unless
+// this worker has already changed it.
+function mergeStoredSession(data) {
+  const storedBound = data && data[SESSION_BOUND_RUN_KEY];
+  const storedRunId =
+    storedBound && typeof storedBound.runId === 'string' && storedBound.runId
+      ? storedBound.runId
+      : null;
+  if (data && Array.isArray(data[SESSION_POPUPS_KEY])) {
+    // A restored popup belongs only to the run it was opened for (a
+    // legacy entry with no owner, to the stored run), never to a
+    // recording: no recording survives a worker restart.
+    trackedPopups = new Map(
+      data[SESSION_POPUPS_KEY]
+        .filter((e) => e && Number.isInteger(e.childTabId))
+        .map((e) => [
+          e.childTabId,
+          Object.assign(
+            {},
+            e,
+            'openedByRun' in e
+              ? { openedByRun: e.openedByRun === true }
+              : { openedByRun: true, runId: storedRunId },
+            { recordingToken: null }
+          ),
+        ])
+    );
+    // A restored popup that loaded a browser page while the stored
+    // state was unknown is the user's own, and so is every popup it
+    // opened. The run's own tab is never one: a stale popup entry for
+    // it is forgotten, but the popups it opened for the run stay.
+    const runRootTabId =
+      boundRunId !== null
+        ? boundRunTabId
+        : storedRunId && Number.isInteger(storedBound.tabId)
+          ? storedBound.tabId
+          : null;
+    const staleRoot =
+      Number.isInteger(runRootTabId) &&
+      trackedPopups.has(runRootTabId) &&
+      tabsEvictedBeforeHydration.has(runRootTabId);
+    const dropped = new Set(
+      Array.from(tabsEvictedBeforeHydration).filter(
+        (id) => trackedPopups.has(id) && id !== runRootTabId
+      )
+    );
+    for (let grew = dropped.size > 0; grew; ) {
+      grew = false;
+      for (const entry of trackedPopups.values()) {
+        if (
+          !dropped.has(entry.childTabId) &&
+          entry.childTabId !== runRootTabId &&
+          dropped.has(entry.parentTabId)
+        ) {
+          dropped.add(entry.childTabId);
+          grew = true;
+        }
+      }
+    }
+    if (staleRoot) trackedPopups.delete(runRootTabId);
+    if (dropped.size || staleRoot) {
+      for (const id of dropped) trackedPopups.delete(id);
+      void persistRunSnapshot();
+      for (const id of dropped) revokeCaptureInTab(id);
+    }
+  }
+  tabsEvictedBeforeHydration.clear();
+  if (
+    data &&
+    typeof data[SESSION_REVOKED_RUN_KEY] === 'string' &&
+    data[SESSION_REVOKED_RUN_KEY] &&
+    revokedRunId === null
+  ) {
+    revokedRunId = data[SESSION_REVOKED_RUN_KEY];
+    persistedRevokedRunId = revokedRunId;
+  }
+  const bound = data && data[SESSION_BOUND_RUN_KEY];
+  let restoredBound = false;
+  if (
+    bound &&
+    typeof bound.runId === 'string' &&
+    bound.runId &&
+    boundRunId === null
+  ) {
+    boundRunId = bound.runId;
+    boundRunTabId = Number.isInteger(bound.tabId) ? bound.tabId : null;
+    if (!Number.isInteger(boundRunTabId)) {
+      // A run stored with no tab may have lost a tab whose binding and
+      // revocation writes both failed, which storage cannot tell from
+      // a run not yet bound. It is revoked: a run that was still
+      // unbound when the worker stopped binds no tab until a new run
+      // ID starts.
+      revokeRun(boundRunId);
+    } else if (tabsClosedBeforeHydration.has(boundRunTabId)) {
+      // Its tab closed while the stored state was unknown.
+      revokeRun(boundRunId);
+    }
+    restoredBound =
+      Number.isInteger(boundRunTabId) && boundRunId !== revokedRunId;
+  }
+  // The finished run's tab, unless a run was bound since this worker
+  // started or that tab closed while the stored state was unknown.
+  const last = data && data[SESSION_LAST_RUN_KEY];
+  if (
+    last &&
+    typeof last.runId === 'string' &&
+    last.runId &&
+    Number.isInteger(last.tabId) &&
+    lastRunId === null &&
+    lastRunTabId === null
+  ) {
+    if (tabsClosedBeforeHydration.has(last.tabId) || last.runId === revokedRunId) {
+      void persistRunSnapshot();
+    } else {
+      lastRunId = last.runId;
+      lastRunTabId = last.tabId;
+      lastRunConfirmedTerminal = last.confirmedTerminal === true;
+    }
+  }
+  // A run still bound to a tab last ran on that tab, whatever an older
+  // last-run write left behind.
+  if (
+    restoredBound &&
+    (lastRunId !== boundRunId || lastRunTabId !== boundRunTabId)
+  ) {
+    setLastRun(boundRunId, boundRunTabId, false);
+  }
+  tabsClosedBeforeHydration.clear();
+  if (data && Array.isArray(data[SESSION_AUTH_KEY])) {
+    authPauseByTab = new Map(
+      data[SESSION_AUTH_KEY]
+        .filter((e) => e && e.paused && Number.isInteger(e.tabId))
+        .map((e) => [e.tabId, e])
+    );
+    setBadge(recording);
+  }
 }
 
 let sessionHydrated = false;
@@ -1083,7 +1174,7 @@ function handleContentReady(sender, sendResponse) {
 function evictTrackedPopup(tabId) {
   const entry = trackedPopups.get(tabId);
   if (!trackedPopups.delete(tabId)) return false;
-  persistSession(SESSION_POPUPS_KEY, serializePopups());
+  void persistRunSnapshot();
   pruneOrphanedPopups();
   revokeLeftPopup(tabId, entry);
   return true;
@@ -1154,7 +1245,7 @@ async function trackOpenedChildTab(tab, createdScope, isCurrent) {
     recordingToken: scope.viaRecording ? scope.recordingToken : null,
   };
   trackedPopups.set(tab.id, entry);
-  persistSession(SESSION_POPUPS_KEY, serializePopups());
+  void persistRunSnapshot();
   try {
     chrome.tabs.sendMessage(
       tab.id,
@@ -1192,6 +1283,14 @@ async function handleClosedChildTab(tabId) {
     tabsClosedBeforeHydration.add(tabId);
   }
   clearAuthStateForTab(tabId);
+  // Run popups a recording keeps once the run loses this tab clear their
+  // captions too.
+  const entry = withRunOwnershipChange(() => closeTabState(tabId));
+  if (!entry) return false;
+  return await focusParentTab(entry);
+}
+
+function closeTabState(tabId) {
   if (activeRunTabId === tabId) {
     activeRunTabId = null;
     runEpoch += 1;
@@ -1209,10 +1308,10 @@ async function handleClosedChildTab(tabId) {
   // any other tab it already has, and keeps no tab until a new run ID starts.
   if (Number.isInteger(tabId) && (boundRunTabId === tabId || closedPendingBind)) {
     if (boundRunId) {
-      revokeRun(boundRunId);
+      revokeRun(boundRunId, tabId);
     } else {
       boundRunTabId = null;
-      persistSessionValues(boundAndLastRunValues());
+      void persistRunSnapshot();
     }
   }
   if (lastRunTabId === tabId) setLastRun(lastRunId, null, false);
@@ -1222,10 +1321,9 @@ async function handleClosedChildTab(tabId) {
   }
   const entry = trackedPopups.get(tabId);
   trackedPopups.delete(tabId);
-  persistSession(SESSION_POPUPS_KEY, serializePopups());
+  void persistRunSnapshot();
   pruneOrphanedPopups();
-  if (!entry) return false;
-  return await focusParentTab(entry);
+  return entry;
 }
 
 async function handleClosedChildWindow(windowId) {
@@ -1237,7 +1335,7 @@ async function handleClosedChildWindow(windowId) {
       if (await focusParentTab(entry)) returned = true;
     }
   }
-  persistSession(SESSION_POPUPS_KEY, serializePopups());
+  void persistRunSnapshot();
   pruneOrphanedPopups();
   return returned;
 }
@@ -1252,7 +1350,7 @@ function handleWindowFocusChanged(windowId) {
       changed = true;
     }
   }
-  if (changed) persistSession(SESSION_POPUPS_KEY, serializePopups());
+  if (changed) persistRunSnapshot();
 }
 
 const authPauseAckPromises = new WeakMap();
@@ -1870,7 +1968,7 @@ function clearTrackedPopupsIfIdle() {
     trackedPopups.delete(childTabId);
     cleared = true;
   }
-  if (cleared) persistSession(SESSION_POPUPS_KEY, serializePopups());
+  if (cleared) persistRunSnapshot();
 }
 
 function bindRecordingTab(tabId) {
@@ -2164,11 +2262,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         });
       const hydrated = await ensureSessionHydrated();
       if (mySeq !== copilotSyncSeq) return superseded(null);
-      // Popups and a last-run tab forgotten after a failed write are stored
-      // again first.
+      // Run state left unstored by a failed or overwritten write is stored
+      // again first, whole.
       if (hydrated) {
-        await retryPopupsPersist();
-        await retryLastRunPersist();
+        await retrySessionPersist();
         if (mySeq !== copilotSyncSeq) return superseded(null);
       }
       const reply = await sendCopilotNative({ type: 'COPILOT_GET_STATE' });
@@ -2211,7 +2308,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (hydrated) {
           // The run change, if any, starts synchronously; a later one (a newer
           // poll binding another run) supersedes this poll.
-          const binding = resolveAndSetActiveRunTab(explicitTabId, windowId, state.run_id);
+          const binding = resolveAndSetActiveRunTab(
+            explicitTabId,
+            windowId,
+            state.run_id,
+            mySeq
+          );
           const syncGen = runChangeGeneration;
           await binding;
           if (
@@ -2253,6 +2355,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const highlights =
         copilotRunId && copilotRunId === revokedRunId ? [] : collectCopilotHighlights(state);
       await broadcastCopilotHighlights(highlights, Boolean(msg.forceScroll), copilotRunId);
+      // A newer poll finished while the tabs acknowledged these captions: its
+      // state, not this one, is the current one.
+      if (mySeq !== copilotSyncSeq) return superseded(state);
       sendResponse({
         ok: true,
         type: 'COPILOT_STATE',
@@ -2444,10 +2549,7 @@ if (typeof globalThis !== 'undefined') {
       trackedPopups = new Map();
       pendingPopups.clear();
       tabsEvictedBeforeHydration.clear();
-      trackedPopupsPersistDirty = false;
-      popupsWriteSeq = 0;
-      lastRunPersistDirty = false;
-      lastRunWriteSeq = 0;
+      sessionPersistDirty = false;
       authPauseByTab = new Map();
       persistSession(SESSION_POPUPS_KEY, []);
       persistSession(SESSION_AUTH_KEY, []);

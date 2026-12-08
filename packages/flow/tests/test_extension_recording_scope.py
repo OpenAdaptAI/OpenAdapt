@@ -40,6 +40,8 @@ let storageGetFailures = scenario.storageGetFailures || 0;
 let storageSetRejects = scenario.storageSetRejects || [];
 // Writes resolve (and land) this many ms late, so steps can run mid-write.
 let storageSetDelayMs = scenario.storageSetDelayMs || 0;
+// Tabs acknowledge messages this many ms late, so steps can run mid-broadcast.
+let tabSendDelayMs = 0;
 const inFlight = {};
 const sessionSets = [];
 let stepIndex = -1;
@@ -140,7 +142,8 @@ const chromeMock = {
       const m = { step: stepIndex, tabId, type: msg.type, active: msg.active };
       if (Array.isArray(msg.highlights)) m.highlights = msg.highlights.length;
       tabMessages.push(m);
-      if (cb) cb();
+      if (cb && tabSendDelayMs) setTimeout(cb, tabSendDelayMs);
+      else if (cb) cb();
     },
   },
   windows: {
@@ -196,6 +199,7 @@ async function evidence(tabId, frameId) {
     }
     else if (step.op === 'await') r.reply = await inFlight[step.id];
     else if (step.op === 'storageSetDelay') storageSetDelayMs = step.ms;
+    else if (step.op === 'tabSendDelay') tabSendDelayMs = step.ms;
     else if (step.op === 'evidence') Object.assign(r, await evidence(step.tabId, step.frameId));
     else if (step.op === 'open') {
       const tab = Object.assign({ active: true }, step.tab);
@@ -1944,11 +1948,14 @@ def test_closing_the_run_tab_writes_revocation_and_cleared_tab_in_one_set() -> N
         for s in out["sessionSets"]
         if s["step"] == 1 and (revoked_key in s["keys"] or bound_key in s["keys"])
     ]
-    assert len(on_close) == 1, on_close
-    values = on_close[0]["values"]
-    run_id = values[revoked_key]
-    assert run_id
-    assert values[bound_key] == {"runId": run_id, "tabId": None}
+    # Every write is the whole run state: none stores the cleared tab without
+    # the revocation, or the revocation with the tab still bound.
+    assert on_close
+    for write in on_close:
+        values = write["values"]
+        assert values[revoked_key] == "run-1"
+        assert values[bound_key] == {"runId": "run-1", "tabId": None}
+        assert values["openadapt_copilot_last_run"] is None
 
 
 _BOUND_KEY = "openadapt_copilot_bound_run"
@@ -2030,13 +2037,19 @@ def test_a_new_run_never_inherits_a_popup_restored_after_a_worker_restart() -> N
         m["tabId"] == 11 and m["type"] == "SET_RUN_ACTIVE" and m["active"] is False
         for m in out["tabMessages"]
     )
-    # The cleared popups are stored before run 2 binds its tab.
-    bound_sets = [s for s in out["sessionSets"] if _BOUND_KEY in s["keys"]]
-    assert bound_sets[0]["values"] == {
+    # The cleared popups are stored with run 2, before it binds its tab, and
+    # run 2 is never stored with run 1's popup.
+    run_2_sets = [
+        s["values"]
+        for s in out["sessionSets"]
+        if (s["values"].get(_BOUND_KEY) or {}).get("runId") == "run-2"
+    ]
+    assert run_2_sets[0] == {
         _BOUND_KEY: {"runId": "run-2", "tabId": None},
         _LAST_RUN_KEY: None,
         _POPUPS_KEY: [],
     }
+    assert all(v[_POPUPS_KEY] == [] for v in run_2_sets)
 
 
 _PAUSED_STORE = {
@@ -2174,7 +2187,8 @@ def test_a_failed_run_change_write_is_retried_with_its_popup_cleanup() -> None:
     retry = [
         s
         for s in out["sessionSets"]
-        if s["step"] == 6 and {_BOUND_KEY, _POPUPS_KEY} <= set(s["keys"])
+        if s["step"] == 6
+        and (s["values"].get(_BOUND_KEY) or {}).get("runId") == "run-2"
     ]
     assert retry[0]["values"] == {
         _BOUND_KEY: {"runId": "run-2", "tabId": None},
@@ -3670,6 +3684,240 @@ def test_a_failed_poll_keeps_a_confirmed_finish_on_its_tab() -> None:
     assert r[4]["lastRunTabId"] == 30 and r[4]["lastRunConfirmedTerminal"] is True
     assert r[5]["highlightedTabs"] == [30]
     assert out["sessionStore"][_LAST_RUN_KEY]["confirmedTerminal"] is True
+
+
+def _begin_poll(poll_id: str, **extra: object) -> dict:
+    return {
+        "op": "begin",
+        "id": poll_id,
+        "msg": {"type": "COPILOT_SYNC_STATE", **extra},
+        "sender": SIDE_PANEL,
+    }
+
+
+def _final_caption_tabs(store: dict, run_id: str) -> list[int]:
+    # A restarted worker polls the finished run: which tabs get its captions.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions(run_id, "verified_done", 1),
+            "sessionStore": store,
+            "tabs": [_RUN_TAB, _OTHER_RUN_TAB],
+            "steps": [_sync(windowId=1)],
+        }
+    )
+    return out["results"][0]["highlightedTabs"]
+
+
+def test_a_failed_corrective_write_is_retried_with_the_whole_run_state() -> None:
+    # Run A on tab 30 is being rebound to 31 (a slow write) when a poll
+    # fails, so A stays on 30. The rebind's write lands anyway and the write
+    # putting 30 back fails. The next poll stores the binding and the last-run
+    # tab together, both 30, never a binding to 31 beside a last-run tab of 30.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-a", None, 1),
+            "tabs": [_RUN_TAB, _OTHER_RUN_TAB],
+            "steps": [
+                _sync(tabId=30),
+                {"op": "storageSetDelay", "ms": 80},
+                _begin_poll("rebind", tabId=31),
+                {"op": "tick"},
+                {"op": "storageSetDelay", "ms": 0},
+                {"op": "hostFails", "fails": True},
+                _sync(windowId=1),
+                {
+                    "op": "storageSetRejects",
+                    "rejects": [{"key": _BOUND_KEY, "tabId": 30}],
+                },
+                {"op": "await", "id": "rebind"},
+                {"op": "sleep", "ms": 100},
+                {"op": "storageSetRejects", "rejects": []},
+                {"op": "hostFails", "fails": False},
+                _sync(windowId=1),
+            ],
+        }
+    )
+    store = out["sessionStore"]
+    assert out["results"][12]["activeRunTabId"] == 30
+    assert store[_BOUND_KEY] == {"runId": "run-a", "tabId": 30}
+    assert store[_LAST_RUN_KEY]["tabId"] == 30
+    assert _final_caption_tabs(store, "run-a") == [30]
+
+
+def test_a_superseded_runs_late_write_never_replaces_the_next_runs_binding() -> None:
+    # Run A's first write is slow; run B starts and binds tab 31 meanwhile.
+    # A's write lands last, but storage ends with B on 31, so a restarted
+    # worker shows B's final captions there.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-a", None, 2),
+            "tabs": [_RUN_TAB, _OTHER_RUN_TAB],
+            "steps": [
+                {"op": "storageSetDelay", "ms": 80},
+                _begin_poll("a", windowId=1),
+                {"op": "tick"},
+                {"op": "storageSetDelay", "ms": 0},
+                {"op": "host", "state": _captions("run-b", None, 1)},
+                _sync(tabId=31),
+                {"op": "await", "id": "a"},
+                {"op": "sleep", "ms": 100},
+            ],
+        }
+    )
+    r = out["results"]
+    store = out["sessionStore"]
+    assert r[5]["activeRunTabId"] == 31
+    assert r[6]["reply"]["superseded"] is True
+    assert store[_BOUND_KEY] == {"runId": "run-b", "tabId": 31}
+    assert store[_LAST_RUN_KEY] == {
+        "runId": "run-b",
+        "tabId": 31,
+        "confirmedTerminal": False,
+    }
+    assert _final_caption_tabs(store, "run-b") == [31]
+
+
+def test_an_older_polls_rebind_never_lands_over_a_newer_polls_tab() -> None:
+    # Run A on tab 30: an older poll's rebind to 31 is still being written
+    # when a newer poll keeps A on 30. The older write never makes 31 the run
+    # tab, and storage is put back to 30.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-a", None, 1),
+            "tabs": [_RUN_TAB, _OTHER_RUN_TAB],
+            "steps": [
+                _sync(tabId=30),
+                {"op": "storageSetDelay", "ms": 80},
+                _begin_poll("older", tabId=31),
+                {"op": "tick"},
+                {"op": "storageSetDelay", "ms": 0},
+                _sync(tabId=30),
+                {"op": "await", "id": "older"},
+                {"op": "sleep", "ms": 100},
+                _caption_ready(31),
+                _caption_ready(30),
+            ],
+        }
+    )
+    r = out["results"]
+    store = out["sessionStore"]
+    assert r[6]["reply"]["superseded"] is True
+    assert r[6]["activeRunTabId"] == 30 and r[7]["activeRunTabId"] == 30
+    assert not any(
+        m["tabId"] == 31 and m["type"] == "SET_RUN_ACTIVE" and m["active"]
+        for m in out["tabMessages"]
+    )
+    assert r[8]["highlightedTabs"] == [] and r[9]["highlightedTabs"] == [30]
+    assert store[_BOUND_KEY] == {"runId": "run-a", "tabId": 30}
+    assert store[_LAST_RUN_KEY]["tabId"] == 30
+
+
+def test_closing_the_run_tab_clears_every_run_popup_a_recording_keeps() -> None:
+    # Popup 31, opened for the run on tab 30, starts a recording and opens
+    # popup 32. Both show the run's two captions. Tab 30 closes: both lose
+    # them, and both keep recording.
+    popup = {
+        "id": 31,
+        "windowId": 3,
+        "active": True,
+        "openerTabId": 30,
+        "url": "https://sso.example.com/login",
+    }
+    child = {
+        "id": 32,
+        "windowId": 4,
+        "active": True,
+        "openerTabId": 31,
+        "url": "https://sso.example.com/mfa",
+    }
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-1", None, 2),
+            "tabs": [_RUN_TAB],
+            "steps": [
+                _sync(tabId=30),
+                {"op": "open", "tab": popup},
+                _start(window_id=3),
+                {"op": "open", "tab": child},
+                _sync(windowId=1),
+                {"op": "close", "tabId": 30},
+                {"op": "evidence", "tabId": 31},
+                {"op": "evidence", "tabId": 32},
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[2]["recordingTabId"] == 31
+    assert _highlight_counts(out, 4, 31) == [2]
+    assert _highlight_counts(out, 4, 32) == [2]
+    assert _clears(out, 31) == [5]
+    assert _clears(out, 32) == [5]
+    assert r[5]["recording"] is True and r[5]["recordingTabId"] == 31
+    assert r[6]["captured"] is True
+    assert r[7]["captured"] is True
+
+
+def test_a_revoked_runs_surviving_tab_clears_its_captions() -> None:
+    # Tab 30 shows run A's two captions while A is being rebound to 31; 31
+    # closes mid-write, revoking A. Tab 30 stays open and loses its captions,
+    # not only the run.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-a", None, 2),
+            "tabs": [_RUN_TAB, _OTHER_RUN_TAB],
+            "steps": [
+                _sync(tabId=30),
+                {"op": "storageSetDelay", "ms": 80},
+                _begin_poll("rebind", tabId=31),
+                {"op": "tick"},
+                {"op": "close", "tabId": 31},
+                {"op": "storageSetDelay", "ms": 0},
+                {"op": "await", "id": "rebind"},
+            ],
+        }
+    )
+    assert _highlight_counts(out, 0, 30) == [2]
+    assert out["results"][4]["activeRunTabId"] is None
+    assert {"step": 4, "tabId": 30, "type": "SET_RUN_ACTIVE", "active": False} in out[
+        "tabMessages"
+    ]
+    assert _clears(out, 30) == [4]
+    assert _clears(out, 31) == []
+
+
+def test_a_poll_overtaken_while_tabs_acknowledge_its_captions_is_superseded() -> None:
+    # Poll 1's live captions are still being acknowledged when poll 2 reports
+    # the run finished. Poll 1 then reports nothing as current.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-a", None, 2),
+            "tabs": [_RUN_TAB],
+            "steps": [
+                _sync(tabId=30),
+                {"op": "tabSendDelay", "ms": 100},
+                _begin_poll("p1", windowId=1),
+                {"op": "sleep", "ms": 20},
+                {"op": "tabSendDelay", "ms": 0},
+                {"op": "host", "state": _captions("run-a", "verified_done", 1)},
+                _sync(windowId=1),
+                {"op": "await", "id": "p1"},
+            ],
+        }
+    )
+    r = out["results"]
+    # Poll 1 broadcast its two captions during the sleep.
+    assert _highlight_counts(out, 3, 30) == [2]
+    assert r[6]["reply"]["ok"] is True and "superseded" not in r[6]["reply"]
+    assert r[6]["reply"]["state"]["outcome"] == "verified_done"
+    assert r[7]["reply"]["superseded"] is True
+    assert r[7]["lastRunConfirmedTerminal"] is True
 
 
 CONTENT_HARNESS = r"""
