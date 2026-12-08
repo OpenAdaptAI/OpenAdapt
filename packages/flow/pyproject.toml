@@ -43,11 +43,16 @@ keywords = [
     "dsse",
 ]
 license = { text = "MIT" }
-# rapidocr-onnxruntime is part of the validated identity/OCR path and does not
-# publish Python 3.13-compatible releases. Keep the package boundary aligned
-# with the runtime we actually qualify; migrating OCR engines requires rerunning
-# the identity and dense-surface safety evidence first.
-requires-python = ">=3.11,<3.13"
+# rapidocr-onnxruntime 1.4.4 is the validated identity/OCR engine and declares
+# Requires-Python <3.13. Python 3.13 and 3.14 install rapidocr 3.8.4 instead,
+# which ships byte-identical PP-OCRv4 models (openadapt_flow/vision/
+# rapidocr_engine.py checks their SHA-256). Its code around the models differs,
+# so the OCR-based identity studies were rerun with each engine and gave the
+# same results (benchmark/dense_surface/RAPIDOCR3_PY313.md); rerun them again
+# before moving either engine to a new release. The upper bound stays
+# one minor past the newest Python onnxruntime publishes wheels for, so pip on
+# a newer Python resolves the launcher without the engine instead of failing.
+requires-python = ">=3.11,<3.15"
 authors = [{ name = "OpenAdapt.AI" }]
 # The Python classifiers feed the PyPI "python versions" badge; keep them in
 # step with requires-python above.
@@ -65,6 +70,8 @@ classifiers = [
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Office/Business",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: Security :: Cryptography",
@@ -121,7 +128,11 @@ vision = [
     # wheel lifecycle on every supported OS.
     "opencv-python>=4.9,<5.1",
     "pillow>=10.0",
-    "rapidocr-onnxruntime>=1.3",
+    "rapidocr-onnxruntime>=1.3; python_version < '3.13'",
+    # rapidocr 3.9 replaced the PP-OCRv4 models with PP-OCRv6; 3.8.4 is the
+    # last release with the models above. It needs onnxruntime by name.
+    "rapidocr>=3.8.4,<3.9; python_version >= '3.13'",
+    "onnxruntime>=1.20; python_version >= '3.13'",
 ]
 native-ocr = [
     "openadapt-flow[vision]",
@@ -161,7 +172,9 @@ dev = [
     "numpy>=1.26",
     "opencv-python>=4.9,<5.1",
     "pillow>=10.0",
-    "rapidocr-onnxruntime>=1.3",
+    "rapidocr-onnxruntime>=1.3; python_version < '3.13'",
+    "rapidocr>=3.8.4,<3.9; python_version >= '3.13'",
+    "onnxruntime>=1.20; python_version >= '3.13'",
     "pytest>=8",
     "pytest-timeout>=2.2",
     # CI runs the unit shards with `pytest -n auto --dist loadfile`.
@@ -216,8 +229,8 @@ grounder = ["anthropic>=0.40"]
 # so the core stays installable and the ladder safe-halts without it.
 grounding = ["openadapt-grounding>=0.1.0"]
 # Local grounding model for pixel surfaces (runtime.local_grounder,
-# `--local-grounding`): DINOv2-small int8 on onnxruntime, which the base
-# install already carries through rapidocr-onnxruntime, so the extra adds no
+# `--local-grounding`): DINOv2-small int8 on onnxruntime, which the vision
+# extra already carries through RapidOCR, so the extra adds no
 # distribution and the install-weight budget is unchanged. The 24 MB weights
 # are not in the wheel; they are fetched once from a pinned revision and
 # SHA-256 checked (or placed under OPENADAPT_FLOW_MODEL_DIR for offline sites).
@@ -581,9 +594,8 @@ version_toml = ["pyproject.toml:project.version"]
 # released pyproject version).
 version_variables = ["openadapt_flow/__init__.py:__version__"]
 commit_message = "chore: release {version}"
-# Semantic Release runs its build inside a Python 3.14 container, while Flow's
-# validated runtime is Python 3.11-3.12. Stamp only the editable root lock entry
-# instead of asking uv to resolve the project under an unsupported interpreter.
+# Semantic Release runs its build inside a Python 3.14 container. Stamp only the
+# editable root lock entry instead of re-resolving the lock there.
 build_command = "python -m ensurepip --upgrade && python -m pip install --disable-pip-version-check uv==0.11.29 && python scripts/check_release_consistency.py --sync && git add uv.lock && uv build --wheel --sdist && python scripts/check_release_consistency.py --require-dist"
 
 [tool.semantic_release.changelog]
@@ -627,6 +639,19 @@ required-environments = [
     "python_version == '3.11' and sys_platform == 'linux'",
     "python_version == '3.11' and sys_platform == 'darwin'",
     "python_version == '3.11' and sys_platform == 'win32'",
+]
+# A required environment is satisfied by an sdist, so the lock kept NumPy
+# 2.2.6, SciPy 1.15.3, scikit-image 0.25.2 and contourpy 1.3.2 for Python 3.14
+# too. None has a cp314 wheel and a locked 3.14 install failed building them.
+# These floors apply to the lock only; 3.11 to 3.13 keep their versions.
+# presidio-analyzer 2.2.363 needs NumPy below 2.5; without the floor the lock
+# chose 2.2.362 for 3.14, which declares Requires-Python <3.14.
+constraint-dependencies = [
+    "numpy>=2.3.3,<2.5; python_version >= '3.14'",
+    "scipy>=1.16.2; python_version >= '3.14'",
+    "scikit-image>=0.26; python_version >= '3.14'",
+    "contourpy>=1.3.3; python_version >= '3.14'",
+    "presidio-analyzer>=2.2.363; python_version >= '3.14'",
 ]
 
 [tool.ruff]

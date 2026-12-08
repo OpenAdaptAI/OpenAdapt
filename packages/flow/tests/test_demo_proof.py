@@ -95,7 +95,7 @@ def _write_run(
             HaltObservation(
                 state_id="step_005",
                 intent="click 'Save Encounter'",
-                reason="record_written refuted <against> the system of record",
+                reason="field_equals refuted <against> the system of record",
             )
             if halted
             else None
@@ -109,7 +109,7 @@ def _tutorial_result(
     root: Path,
     *,
     broken_transaction: Optional[str] = "RECONCILIATION_REQUIRED",
-    broken_records: int = 0,
+    broken_notes_as_typed: int = 0,
     identical_frames: bool = True,
     pending: bool = True,
 ) -> TutorialResult:
@@ -142,7 +142,7 @@ def _tutorial_result(
     broken = BreakItResult(
         run_dir=root / "run-broken",
         report_path=root / "run-broken" / "REPORT.md",
-        fault="optimistic",
+        fault="partial",
         execution_outcome="HALTED",
         transaction_outcome=broken_transaction,
         transaction_billable=False,
@@ -150,8 +150,9 @@ def _tutorial_result(
         screen_claim_text="Encountersaved-",
         effects_required=2,
         effects_refuted=1,
-        halt_reason="record_written refuted <against> the system of record",
-        system_of_record_records=broken_records,
+        halt_reason="field_equals refuted <against> the system of record",
+        system_of_record_records=1,
+        notes_as_typed=broken_notes_as_typed,
     )
     return TutorialResult(
         recording_dir=root / "recording",
@@ -196,7 +197,7 @@ class TestProofPage:
         visible = _visible_text(page)
         assert "Both runs ended on the same saved screen." in visible
         assert "Done and checked" in visible
-        assert "Stopped: the note never reached the record" in visible
+        assert "Stopped: the record is missing the typed note" in visible
         assert "Check the record" in visible
         assert "identical, pixel for pixel" in visible
         # Both final frames are embedded, and each links to the full frame.
@@ -232,6 +233,9 @@ class TestProofPage:
         assert "the record check found only one note." in visible
         assert "only one note was saved" not in visible
         assert "a person checks the record before anything is retried" in visible
+        # The partial save left the encounter; the page says so.
+        assert "found the saved encounter, but not the note that was typed" in visible
+        assert "0 typed notes found" in re.sub(r"\s+", " ", visible)
 
     def test_halted_before_effect_may_say_nothing_was_written(
         self, tmp_path: Path
@@ -262,7 +266,7 @@ class TestProofPage:
     def test_a_pair_that_did_not_show_the_difference_says_so(
         self, tmp_path: Path
     ) -> None:
-        result = _tutorial_result(tmp_path, broken_records=1)
+        result = _tutorial_result(tmp_path, broken_notes_as_typed=1)
         evidence = demo_proof.collect_evidence(result, tmp_path)
         assert not evidence.showed_the_difference
         visible = _visible_text(demo_proof.render_demo_page(evidence))
@@ -331,7 +335,7 @@ class TestSummaryAndHelpers:
         assert len(lines) <= 7
         text = "\n".join(lines)
         assert "Run 1  Done and checked." in text
-        assert "Run 2  Stopped: the note never reached the record." in text
+        assert "Run 2  Stopped: the record is missing the typed note." in text
         assert "Check the record before anyone runs this again." in text
         assert "(open it in a browser)" in text
         assert lines[-1].startswith("Next: openadapt-flow record ")
@@ -472,7 +476,9 @@ class TestDemoCommand:
         monkeypatch.setattr(
             tutorial_module,
             "run_tutorial",
-            lambda work_dir, **kw: _tutorial_result(Path(work_dir), broken_records=1),
+            lambda work_dir, **kw: _tutorial_result(
+                Path(work_dir), broken_notes_as_typed=1
+            ),
         )
         assert main(["demo", "--out", str(tmp_path / "p"), "--no-open"]) == 1
 

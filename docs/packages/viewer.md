@@ -14,14 +14,14 @@ pip install openadapt-viewer
 
 ## Overview
 
-The viewer package provides a comprehensive visualization system with:
+The viewer package provides:
 
 - **Reusable Components**: Modular UI building blocks (screenshots, playback controls, timelines, metrics)
 - **Page Builder**: High-level API for building complete viewer pages
 - **Ready-to-Use Viewers**: Benchmark, capture, segmentation, and retrieval viewers
 - **Episode Segmentation**: Interactive library of automatically detected task episodes
 - **Recording Catalog**: Automatic discovery and selection of recordings
-- **Advanced Search**: Token-based search with flexible matching (case-insensitive, partial, order-independent)
+- **Search**: Token-based search with flexible matching (case-insensitive, partial, order-independent)
 
 ## CLI Commands
 
@@ -133,7 +133,7 @@ builder = PageBuilder(
 
 ## Episode Segmentation Viewer
 
-**NEW (January 2026)**: Interactive viewer for automatically segmented task episodes.
+Interactive viewer for automatically segmented task episodes.
 
 ### Features
 
@@ -141,7 +141,7 @@ builder = PageBuilder(
 - **Visual Library**: Thumbnail grid showing all detected episodes
 - **Key Frame Gallery**: Important frames from each episode
 - **Recording Filtering**: Filter episodes by source recording
-- **Advanced Search**: Find episodes by name, description, or steps
+- **Search**: Find episodes by name, description, or steps
 - **Auto-Discovery**: Automatically finds and loads the latest episode data
 
 ### Usage
@@ -191,7 +191,7 @@ Episodes are stored in JSON files with this structure:
 
 ## Recording Catalog System
 
-**NEW (January 2026)**: Automatic discovery and indexing of recordings and segmentation results.
+Automatic discovery and indexing of recordings and segmentation results.
 
 ### Features
 
@@ -235,7 +235,7 @@ seg_results = catalog.get_segmentation_results("turn-off-nightshift")
 
 ## Advanced Search
 
-**NEW (January 2026)**: Intelligent token-based search algorithm.
+Token-based search.
 
 ### Features
 
@@ -300,12 +300,12 @@ html = metrics_grid([
 
 ## Screenshot Automation
 
-**NEW (January 2026)**: Automated screenshot generation for documentation.
+Automated screenshot generation for documentation.
 
 ### Features
 
 - **Automated Capture**: Single command generates all screenshots
-- **Comprehensive Coverage**: All major UI states
+- **Coverage**: All major UI states
 - **Consistent Quality**: Same test data and viewports
 - **Fast**: Desktop screenshots in ~30 seconds
 - **Metadata**: Optional JSON with screenshot details

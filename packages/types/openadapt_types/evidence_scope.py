@@ -172,7 +172,7 @@ class EvidenceScopeV1(_Closed):
         if self.word == "SHOWN" and not (
             CheckLevel.SAME_SCREEN <= level <= CheckLevel.REOPENED
         ):
-            # The older word, kept so receipts written before 0.25 verify.
+            # The older word, kept so receipts written before 0.24.3 verify.
             raise ValueError("SHOWN is a level 1 or 2 re-read of the acting screen")
         if self.word == "SHOWN" and self.basis is not None:
             raise ValueError("an older SHOWN block names no basis")
