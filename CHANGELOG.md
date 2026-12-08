@@ -2,6 +2,53 @@
 
 <!-- version list -->
 
+## v1.27.0 (2026-12-01)
+
+### Features
+
+- `openadapt quickstart` compiles the MockMed tutorial bundle reproducibly:
+  the same Flow version on the same platform gives the same bundle digest on
+  every run. A tutorial receipt can therefore be recognised as the sample, and
+  OpenAdapt Cloud lists it in the receipt gallery as a sample card (#2881).
+- A save checked field by field on the screen after it was made now earns
+  `VERIFIED`, with the basis `post_save_screen`; reopening the record earns
+  `reopened_record`. A check that misses a field stays `RECORDED` and names
+  the field in `fields_not_read` (#2849).
+
+### Bug fixes
+
+- `openadapt.wrap` confirms a saved value where it reappears, including a
+  record spread over several screens or reopened in its own form, bound to
+  the pinned record (#2867).
+- After a crash, `openadapt.wrap` resumes from the write-ahead log without
+  losing or repeating a save made before the restart (#2871).
+- A placeholder probe no longer earns `VERIFIED`, and
+  `attached_verifier_only` lets only the integrator's own verifier certify
+  (#2876).
+- A run that reaches its step cap while compiled obligations are still open
+  is no longer marked `VERIFIED` (#2852).
+- The hold hint lists which values are confirmed, which are not, and the
+  screen wrap looked at, and never suggests redoing a correct form (#2872).
+- A form fill that does not save may clear a field (#2853).
+
+### Dependencies
+
+- Requires openadapt-flow 4.1.0 or later.
+
+## v1.26.0 (2026-11-30)
+
+### Features
+
+- `openadapt quickstart` act 3 now stops the runner partway through a batch
+  of notes and starts it again. The restarted run reads the write-ahead log,
+  skips the note that was already saved, and finishes the rest, so the note is
+  saved once (#2840).
+
+### Bug fixes
+
+- A wrapped run that reaches its step cap without having made a save is no
+  longer marked VERIFIED (#2836).
+
 ## v1.25.0 (2026-11-30)
 
 ### Features

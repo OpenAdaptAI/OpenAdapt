@@ -105,12 +105,16 @@ const EVIDENCE_SCOPE_SCHEMA = 'openadapt.evidence-scope/v1'
 const CHECK_LEVELS = ['unchecked', 'same_screen', 'reopened', 'separate_session', 'system_of_record', 'counterparty_confirmed']
 const OUTCOME_WORDS = ['VERIFIED', 'SHOWN', 'CONFIRMED', 'ATTESTED', 'RECORDED']
 const BASIS_LEVEL = {
+    post_save_screen: 'same_screen',
+    reopened_record: 'reopened',
     separate_session: 'separate_session',
+    fresh_reload: 'separate_session',
     system_api: 'system_of_record',
     activity_log: 'system_of_record',
     db_frame: 'system_of_record',
     owned_connection: 'system_of_record',
 }
+const SCREEN_BASES = ['post_save_screen', 'reopened_record']
 const WIRE_CHANNELS = ['none', 'browser_network', 'http_proxy', 'api_client', 'db_connection']
 const WIRE_PROTOCOLS = ['http', 'graphql', 'fhir', 'sql', 'websocket', 'grpc', 'smtp']
 const NOT_COVERED = ['server_side_async_effects', 'outbound_effects', 'changes_after_read_back', 'fields_not_read', 'other_records', 'other_actors', 'read_back_time']
@@ -277,10 +281,13 @@ function validateStatement(s) {
         if (!ALWAYS_NOT_COVERED.every((k) => es.not_covered.includes(k))) throw new Refusal('malformed', 'not_covered must list server_side_async_effects and outbound_effects')
         if (es.basis != null && BASIS_LEVEL[es.basis] !== es.check_level) throw new Refusal('malformed', `basis ${es.basis} does not reach ${es.check_level}`)
         if (es.word === 'VERIFIED') {
-            if (!['separate_session', 'system_of_record'].includes(es.check_level) || es.basis == null) throw new Refusal('malformed', 'VERIFIED needs level 3 or 4 and a basis')
+            if (!['same_screen', 'reopened', 'separate_session', 'system_of_record'].includes(es.check_level) || es.basis == null) throw new Refusal('malformed', 'VERIFIED needs level 1 to 4 and a basis')
             if (es.read_back_at == null && !es.not_covered.includes('read_back_time')) throw new Refusal('malformed', 'VERIFIED needs read_back_at, or says it has none')
         }
+        if (SCREEN_BASES.includes(es.basis) && es.not_covered.includes('fields_not_read')) throw new Refusal('malformed', 'a screen check that did not read every field earns no basis')
         if (es.word === 'SHOWN' && !['same_screen', 'reopened'].includes(es.check_level)) throw new Refusal('malformed', 'SHOWN is a level 1 or 2 re-read of the acting screen')
+        // SHOWN is the older word; receipts that carry it still verify.
+        if (es.word === 'SHOWN' && es.basis != null) throw new Refusal('malformed', 'an older SHOWN block names no basis')
         if (es.word === 'CONFIRMED' && es.check_level !== 'counterparty_confirmed') throw new Refusal('malformed', 'CONFIRMED is level 5, the counterparty acknowledgment')
         if (es.read_back_at != null && es.not_covered.includes('read_back_time')) throw new Refusal('malformed', 'a block with read_back_at covers the read-back time')
         if (es.recheck_window_s != null && es.read_back_at == null) throw new Refusal('malformed', 'a recheck window needs read_back_at')
@@ -314,6 +321,7 @@ function inconsistency(s) {
     if (p.checks.lines_confirmed !== tally.confirmed || p.checks.lines_refuted !== tally.refuted || p.checks.lines_not_checked !== tally.not_checked) return 'check counts disagree with the lines'
     if (p.outcome === 'VERIFIED' && tally.refuted) return 'a VERIFIED receipt has a refuted line'
     if (p.evidence_scope && !EVIDENCE_SCOPE_OUTCOMES[p.evidence_scope.word].includes(p.outcome)) return "the evidence scope's word disagrees with the outcome"
+    if (p.evidence_scope && SCREEN_BASES.includes(p.evidence_scope.basis) && p.lines.some((l) => l.check !== 'confirmed' || l.not_checked.includes('field_values'))) return 'a screen check says every field was read, a line says not'
     const steps = p.lines.map((l) => l.step)
     for (let i = 1; i < steps.length; i += 1) if (steps[i] <= steps[i - 1]) return 'lines are not in step order, or repeat a step'
     for (const c of p.confirmations || []) {

@@ -1,0 +1,30 @@
+{
+  "outcome": "VERIFIED",
+  "reason_code": "verified",
+  "word": "VERIFIED",
+  "basis": "reopened_record",
+  "check_level": "reopened",
+  "readback": {
+    "minimum": "same_screen",
+    "checked_how": "reopened",
+    "label": "Reopened in the same session",
+    "below_minimum": false,
+    "saves": [
+      {
+        "step_id": "step_005",
+        "checked_how": "reopened",
+        "flow_tier": 4,
+        "screen_check": {
+          "fields_intended": 1,
+          "fields_read": 1,
+          "fields_matched": 1,
+          "left_edit_mode": true,
+          "error_shown": false,
+          "banner_only": false,
+          "reopened": true
+        }
+      }
+    ]
+  },
+  "execution_outcome": "VERIFIED"
+}

@@ -142,3 +142,42 @@ def test_seal_signed_by_cloud_typescript_signer_verifies():
     assert verify_document(fixture["receipt"], registry)["reason"] == "verified"
     changed = dict(fixture["receipt"], note="changed")
     assert verify_document(changed, registry)["reason"] == "receipt_mismatch"
+
+
+def _sealed_receipt(private, entry, receipt):
+    sig = {
+        "schema": "openadapt.seal-signature/v1", "issuer": "openadapt-cloud", "algorithm": "ed25519",
+        "key_id": entry["key_id"], "receipt_sha256": receipt_sha256(receipt), "run_id": EXEC,
+        "issued_at": "2026-10-14T12:00:00Z",
+    }
+    sig["signature"] = base64.b64encode(private.sign(b"openadapt.seal-signature/v1\0" + _canonical(sig).encode())).decode()
+    return {**receipt, "seal_signature": sig}
+
+
+def test_a_synthetic_target_receipt_says_so(tmp_path):
+    private, entry = _key()
+    keys = tmp_path / "keys.json"
+    keys.write_text(json.dumps({"keys": [entry]}))
+    base = {"schema_version": "openadapt.execute-evidence-receipt/v1", "execution_id": EXEC, "outcome": "verified"}
+
+    def verify(receipt, as_json=True):
+        path = tmp_path / "r.json"
+        path.write_text(json.dumps(receipt))
+        out = io.StringIO()
+        code = cmd_verify(argparse.Namespace(target=str(path), keys=str(keys), json=as_json), out=out)
+        return code, out.getvalue()
+
+    marked = _sealed_receipt(private, entry, {**base, "synthetic_target": "execute-synthetic-target-v1"})
+    code, text = verify(marked)
+    verdict = json.loads(text)
+    assert code == 0 and verdict["verified"] and verdict["synthetic_target"] is True
+    assert "Synthetic test app" in verify(marked, as_json=False)[1]
+    # The marker is signed: removing it breaks the signature.
+    stripped = {k: v for k, v in marked.items() if k != "synthetic_target"}
+    assert json.loads(verify(stripped)[1])["reason"] == "receipt_mismatch"
+    # An ordinary receipt has no marker in its verdict.
+    assert "synthetic_target" not in json.loads(verify(_sealed_receipt(private, entry, base))[1])
+    # A value Cloud doesn't issue is refused even with a genuine signature.
+    odd = _sealed_receipt(private, entry, {**base, "synthetic_target": "production"})
+    code, text = verify(odd)
+    assert code == 1 and json.loads(text)["reason"] == "malformed_marker"

@@ -497,7 +497,11 @@ TypeScript verifier and this one agree on every input; the golden vectors in
 say yes: at a y/N prompt
 that defaults to No, or with `--yes` when there is no terminal. Under CI it
 also needs `--allow-ci`. `--yes` skips the question, not the printed card. `--dry-run` writes the file and sends nothing. The
-link is unguessable and unlisted. The delete token is saved to
+link is unguessable and unlisted, with one exception: a run on the sample app
+(the tutorial) may also be listed in OpenAdapt Cloud's public receipt gallery.
+Its question says so and takes a third answer, `p`, to publish without listing
+it; `--no-gallery` does the same without a prompt, and the quickstart's
+question offers `p` too. The delete token is saved to
 `RUN_DIR/seal.publish.json` (mode 0600), and `openadapt seal unpublish
 RUN_DIR` takes the Seal down. `openadapt seal verify <link>` fetches a hosted
 Seal and checks its card digest, key ID and signature on your computer.
