@@ -80,6 +80,11 @@ _KEYCHAIN_TIMEOUT_S: Final[float] = 30.0
 _KEY_BYTES: Final[int] = 32
 _lock = threading.Lock()
 _warned: set[str] = set()
+#: Open :func:`one_warning_line` blocks, and whether one of them already
+#: printed its line. Process-wide (not per thread): a wrapped run writes from
+#: its MCP endpoint's threads too, and the run gets one line in all.
+_one_line_depth = 0
+_one_line_printed = False
 
 
 class LocalKeyError(RuntimeError):
@@ -135,6 +140,29 @@ def opted_out(source: str) -> Iterator[None]:
                 os.environ.pop(name, None)
             else:
                 os.environ[name] = value
+
+
+@contextmanager
+def one_warning_line() -> Iterator[None]:
+    """Print at most one plaintext-at-rest warning while the block runs.
+
+    For one run of a command that writes several plaintext artifacts (a JIT
+    draft's recording, bundle and run directories): the first write prints
+    one line that names it and the ledger, and every later write in the block
+    gets its ledger line only. Nothing else changes: strict mode still
+    refuses before anything is written, and a write the ledger can't record
+    is still refused.
+    """
+    global _one_line_depth, _one_line_printed
+    with _lock:
+        _one_line_depth += 1
+    try:
+        yield
+    finally:
+        with _lock:
+            _one_line_depth -= 1
+            if _one_line_depth == 0:
+                _one_line_printed = False
 
 
 def explicit_key() -> bool:
@@ -288,12 +316,22 @@ def record_plaintext(purpose: str, reason: str) -> None:
 def _record(
     purpose: str, reason: str, *, warning: str, path: Optional[str] = None
 ) -> None:
+    global _one_line_printed
     strict()  # an unknown mode stops here too, not only at the CLI
     with _lock:
         if purpose in _warned:
             return
         _warned.add(purpose)
-    print(warning, file=sys.stderr)
+        quiet = _one_line_depth > 0 and _one_line_printed
+        if _one_line_depth > 0 and not quiet:
+            _one_line_printed = True
+            warning = (
+                "WARNING: this run writes files in plaintext that can hold "
+                f"patient data, starting with {purpose}. Each one is listed in "
+                f"{ledger_path()}. Set {MODE_ENV}=strict to refuse instead."
+            )
+    if not quiet:
+        print(warning, file=sys.stderr)
     try:
         ledger = ledger_path()
         ledger.parent.mkdir(parents=True, exist_ok=True)
@@ -905,5 +943,8 @@ def default_key() -> Optional[str]:
 
 
 def _reset_for_tests() -> None:
+    global _one_line_depth, _one_line_printed
     with _lock:
         _warned.clear()
+        _one_line_depth = 0
+        _one_line_printed = False

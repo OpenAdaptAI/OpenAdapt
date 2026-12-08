@@ -81,8 +81,16 @@ class PersonPrompts:
                 self.out("Running a test save before admitting it...")
             return bool(self.agreed)
         for canary in shown["canaries"]:
+            stamp = canary.get("stamp") or {}
+            # The suffix tells the person which record the test save made.
+            suffix = (
+                f" ({stamp['param']} ends in {stamp['suffix']})"
+                if stamp.get("param") and stamp.get("suffix")
+                else ""
+            )
             self.out(
-                f"Test save: {canary['status']}, receipt {canary['receipt_outcome']}"
+                f"Test save: {canary['status']}, receipt "
+                f"{canary['receipt_outcome']}{suffix}"
             )
         if self.agreed:
             self.out("Admitting it.")
