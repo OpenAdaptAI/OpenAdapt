@@ -225,7 +225,9 @@ def unsupported_python(monkeypatch):
 @pytest.fixture()
 def supported_python(monkeypatch):
     # Lets the tests below run unchanged in the CI guard on an unsupported Python.
-    monkeypatch.setattr("openadapt.cli._python_minor", lambda: NEWEST)
+    # The newest Python this host supports: 3.14 is unsupported on an Intel Mac.
+    newest = cli._supported_python()[1]
+    monkeypatch.setattr("openadapt.cli._python_minor", lambda: newest)
 
 
 def test_python_minor_reads_the_running_interpreter():
@@ -247,7 +249,7 @@ def no_engine_import(monkeypatch):
 
 
 def _assert_remedy(output: str) -> None:
-    assert f"OpenAdapt needs Python {cli._SUPPORTED_RANGE}" in output
+    assert f"OpenAdapt needs Python {cli._supported_range()}" in output
     assert f"This is Python {_dotted(FIRST_UNSUPPORTED)}" in output
     assert "uv tool install --python 3.12 openadapt" in output
 
