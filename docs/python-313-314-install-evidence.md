@@ -175,3 +175,35 @@ now runs on 3.15, the first Python the engine does not support. On one Mac
 The first releases with this support are openadapt-flow 4.2.0 and
 openadapt-agent 2.3.0, both published 2026-12-08. Launcher 1.28.0 requires
 them on every supported Python.
+
+## Update, 2026-12-08: Intel Macs stay on 3.11 to 3.13
+
+Flow's vision stack needs onnxruntime on Python 3.13 and newer. onnxruntime
+1.24 and later publish no macOS x86_64 wheels, and 1.23.2, the last release
+with them, has no cp314 wheel. So nothing installs Flow 4.2.0 on an Intel Mac
+with Python 3.14. With launcher 1.28.0's first markers (`python_version <
+'3.15'` alone), `uv pip compile --python-version 3.14 --python-platform
+x86_64-apple-darwin` on `openadapt<=1.28.0` rejected 1.28.0 and chose
+openadapt 1.27.0, which has no engine on 3.14.
+
+Every openadapt-flow and openadapt-agent requirement now also carries
+`(sys_platform != 'darwin' or platform_machine != 'x86_64' or python_version
+< '3.14')`. PEP 508 has no `not`, so the Intel Mac exclusion is written out.
+On an Intel Mac with Python 3.14, pip installs launcher 1.28.0 without the
+engine, and every engine command says the Intel Mac range is 3.11 to 3.13
+and prints `uvx --python 3.12 openadapt@latest quickstart`. Arm Macs, Linux
+and Windows keep the engine on 3.11 to 3.14.
+
+
+Checked 2026-12-08 with uv, the branch wheel (1.28.0) in `--find-links`,
+PyPI as the only index, and `MACOSX_DEPLOYMENT_TARGET=14.0`:
+
+| `--python-version` / `--python-platform` | `openadapt<=1.28.0` resolved |
+|---|---|
+| 3.14 / `x86_64-apple-darwin` | openadapt 1.28.0, openadapt-types 0.24.3, no openadapt-flow or openadapt-agent |
+| 3.14 / `aarch64-apple-darwin` | openadapt 1.28.0, openadapt-flow 4.2.0, openadapt-agent 2.3.0 |
+| 3.14 / `x86_64-unknown-linux-gnu` | openadapt 1.28.0, openadapt-flow 4.2.0, openadapt-agent 2.3.0 |
+| 3.13 / `x86_64-apple-darwin` | openadapt 1.28.0, openadapt-flow 4.2.0, openadapt-agent 2.3.0, onnxruntime 1.23.2 |
+
+On an Intel Mac with 3.14, `openadapt[browser]`, `openadapt[capture]`,
+`openadapt[macos]` and `openadapt[agent,flow,wrap,a2a]` also resolve to 1.28.0.

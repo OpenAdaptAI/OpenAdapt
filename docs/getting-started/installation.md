@@ -20,7 +20,8 @@ uv tool install --python 3.12 openadapt
 ```
 
 Or, on Python 3.11 to 3.14, install it with pip in a virtual
-environment:
+environment. On an Intel Mac, use Python 3.11 to 3.13: onnxruntime, which
+the engine needs, has no Intel Mac build for Python 3.14.
 
 ```bash
 python -m pip install --upgrade openadapt

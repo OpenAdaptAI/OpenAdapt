@@ -382,16 +382,19 @@ def test_launcher_flow_and_substrate_extras_metadata():
 
     Every engine requirement also carries the supported-Python marker, so pip
     on Python 3.15+ installs this launcher (which prints the remedy) instead
-    of backtracking to an unrelated old release."""
+    of backtracking to an unrelated old release. Intel Macs stop at 3.13:
+    onnxruntime has no macOS x86_64 wheel for 3.14."""
     metadata = tomllib.loads(
         (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text()
     )["project"]
     extras = metadata["optional-dependencies"]
     supported = "python_version < '3.15'"
+    intel_mac = "platform_machine != 'x86_64' or python_version < '3.14'"
+    engine = f"{supported} and (sys_platform != 'darwin' or {intel_mac})"
 
     assert (
         metadata["dependencies"].count(
-            f"openadapt-flow[browser,hosted]>=4.2.0,<5.0.0; {supported}"
+            f"openadapt-flow[browser,hosted]>=4.2.0,<5.0.0; {engine}"
         )
         == 1
     )
@@ -399,25 +402,24 @@ def test_launcher_flow_and_substrate_extras_metadata():
         metadata["dependencies"].count(f"openadapt-types>=0.24.2,<0.25.0; {supported}")
         == 1
     )
-    assert (
-        metadata["dependencies"].count(f"openadapt-agent>=2.3.0,<3; {supported}") == 1
-    )
-    assert extras["flow"] == [f"openadapt-flow[vision]>=4.2.0,<5.0.0; {supported}"]
-    assert extras["agent"] == [f"openadapt-agent>=2.3.0,<3; {supported}"]
-    assert extras["browser"] == [f"openadapt-flow[browser]>=4.2.0,<5.0.0; {supported}"]
-    assert extras["privacy"] == [f"openadapt-flow[privacy]>=4.2.0,<5.0.0; {supported}"]
+    assert metadata["dependencies"].count(f"openadapt-agent>=2.3.0,<3; {engine}") == 1
+    assert extras["flow"] == [f"openadapt-flow[vision]>=4.2.0,<5.0.0; {engine}"]
+    assert extras["agent"] == [f"openadapt-agent>=2.3.0,<3; {engine}"]
+    assert extras["browser"] == [f"openadapt-flow[browser]>=4.2.0,<5.0.0; {engine}"]
+    assert extras["privacy"] == [f"openadapt-flow[privacy]>=4.2.0,<5.0.0; {engine}"]
     assert extras["capture"] == [
         "openadapt-capture>=1.2.0,<2.0.0",
-        f"openadapt-flow[capture]>=4.2.0,<5.0.0; {supported}",
+        f"openadapt-flow[capture]>=4.2.0,<5.0.0; {engine}",
     ]
-    assert extras["windows"] == [f"openadapt-flow[windows]>=4.2.0,<5.0.0; {supported}"]
+    assert extras["windows"] == [f"openadapt-flow[windows]>=4.2.0,<5.0.0; {engine}"]
     assert extras["macos"] == [
-        f"openadapt-flow[macos]>=4.2.0,<5.0.0; sys_platform == 'darwin' and {supported}"
+        "openadapt-flow[macos]>=4.2.0,<5.0.0; "
+        f"sys_platform == 'darwin' and {supported} and ({intel_mac})"
     ]
     assert extras["linux"] == [
         f"openadapt-flow[linux]>=4.2.0,<5.0.0; sys_platform == 'linux' and {supported}"
     ]
-    assert extras["rdp"] == [f"openadapt-flow[rdp]>=4.2.0,<5.0.0; {supported}"]
+    assert extras["rdp"] == [f"openadapt-flow[rdp]>=4.2.0,<5.0.0; {engine}"]
     assert extras["all"] == [
         "openadapt[browser,core,grounding,retrieval,privacy,flow,windows,rdp,agent]",
         "openadapt[macos]; sys_platform == 'darwin'",

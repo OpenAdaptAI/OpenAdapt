@@ -11,7 +11,15 @@
   `python_version < '3.15'`, the classifiers list 3.13 and 3.14, and
   `openadapt doctor`, `deploy` and the quickstart run on all four. On
   Python 3.15 or newer the launcher installs alone and prints how to
-  install with Python 3.12 (#2908).
+  install with Python 3.12 (#2908). Intel Macs keep the engine on 3.11 to
+  3.13: onnxruntime has no Intel Mac build for Python 3.14, so there pip
+  installs the launcher alone and the CLI prints the Python 3.12 command
+  instead of pip falling back to launcher 1.27.0.
+- `openadapt.demo_synthesis` writes a single-record program from a few
+  demonstrations and a plain-words narration, then runs it over a CSV
+  worklist with no model calls: every row gets a lease, a fresh home state
+  and a receipt, and a row that meets an unseen dialog asks a person once
+  and the batch continues (#2916).
 - `SharedWorkLease` lets several local workers share one queue of work
   without doing an item twice: a claim is fenced, renewed by heartbeat and
   taken over only after its holder stops renewing.

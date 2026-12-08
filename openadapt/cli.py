@@ -218,7 +218,7 @@ def main():
     \b
     Quick Start (uv fetches Python 3.12 if needed):
         uvx --python 3.12 openadapt@latest quickstart
-    Or, on Python 3.11-3.14:
+    Or, on Python 3.11-3.14 (3.11-3.13 on an Intel Mac):
         python -m pip install --upgrade openadapt
         openadapt quickstart
 
@@ -467,6 +467,12 @@ _SUPPORTED_RANGE = "{}.{}\u2013{}.{}".format(
     *_SUPPORTED_PYTHON[0], *_SUPPORTED_PYTHON[1]
 )
 
+# Newest interpreter the engine supports on an Intel Mac. Flow's vision stack
+# needs onnxruntime, which publishes no macOS x86_64 wheel for Python 3.14, so
+# pyproject.toml leaves the engine out there and pip installs the launcher
+# alone (without that clause pip rejected 1.28.0 and fell back to 1.27.0).
+_INTEL_MAC_NEWEST_PYTHON = (3, 13)
+
 #: The documented first command: the newest launcher, on a Python the engine
 #: supports, with nothing installed first. tests/test_quickstart_command.py
 #: keeps README.md, llms.txt and the docs on exactly this spelling.
@@ -479,6 +485,28 @@ _PYTHON_RERUN_ENV = "OPENADAPT_PYTHON_RERUN"
 
 def _host_platform() -> str:
     return sys.platform
+
+
+def _host_machine() -> str:
+    return platform.machine()
+
+
+def _intel_mac() -> bool:
+    return _host_platform() == "darwin" and _host_machine() == "x86_64"
+
+
+def _supported_python() -> tuple[tuple[int, int], tuple[int, int]]:
+    """Return the oldest and newest interpreter the engine supports here."""
+    oldest, newest = _SUPPORTED_PYTHON
+    if _intel_mac():
+        newest = min(newest, _INTEL_MAC_NEWEST_PYTHON)
+    return oldest, newest
+
+
+def _supported_range() -> str:
+    """Return this host's supported range as printed, for example "3.11\u20133.13"."""
+    oldest, newest = _supported_python()
+    return "{}.{}\u2013{}.{}".format(*oldest, *newest)
 
 
 def _python_fix() -> str:
@@ -531,23 +559,31 @@ def _python_minor() -> tuple[int, int]:
 
 def _python_supported() -> bool:
     """Return whether this interpreter is in the engine's supported range."""
-    oldest, newest = _SUPPORTED_PYTHON
+    oldest, newest = _supported_python()
     return oldest <= _python_minor() <= newest
 
 
 def _python_remedy() -> str:
     """Return the plain-language fix for this interpreter."""
     current = "{}.{}".format(*_python_minor())
+    supported = _supported_range()
     if _python_supported():
         # A supported interpreter can still refuse installs (PEP 668).
         reason = (
-            f"OpenAdapt needs Python {_SUPPORTED_RANGE} in its own environment. "
+            f"OpenAdapt needs Python {supported} in its own environment. "
             f"This Python {current} is managed by your operating system, so "
             "pip can't add packages to it."
         )
+    elif _intel_mac() and _python_minor() <= _SUPPORTED_PYTHON[1]:
+        reason = (
+            f"OpenAdapt on an Intel Mac needs Python {supported}. This is "
+            f"Python {current}, and onnxruntime, which the engine needs, has no "
+            f"Intel Mac build for Python {current}, so only the launcher is "
+            "installed."
+        )
     else:
         reason = (
-            f"OpenAdapt needs Python {_SUPPORTED_RANGE}. This is Python "
+            f"OpenAdapt needs Python {supported}. This is Python "
             f"{current}, which the OpenAdapt engine doesn't support yet, so "
             "only the launcher is installed."
         )
@@ -611,7 +647,7 @@ def _rerun_with_supported_python() -> None:
     current = "{}.{}".format(*_python_minor())
     click.echo(
         f"Python {current} can't run the OpenAdapt engine (it needs "
-        f"{_SUPPORTED_RANGE}), so this runs it with Python 3.12:\n  {shown}",
+        f"{_supported_range()}), so this runs it with Python 3.12:\n  {shown}",
         err=True,
     )
     try:
@@ -1647,14 +1683,14 @@ def deploy(backend: str, secret_ref: tuple[str, ...]) -> None:
     if not _python_supported():
         click.echo(
             f"  [UNSUPPORTED] Python {platform.python_version()}; the OpenAdapt "
-            f"engine supports Python {_SUPPORTED_RANGE}"
+            f"engine supports Python {_supported_range()}"
         )
         for line in _python_fix().splitlines():
             click.echo(f"     {line}")
         # The engine and Playwright can't install on this interpreter, so the
         # later checks would only suggest a reinstall that can't help here.
         raise click.ClickException(
-            f"Preflight failed. Reinstall OpenAdapt with Python {_SUPPORTED_RANGE} "
+            f"Preflight failed. Reinstall OpenAdapt with Python {_supported_range()} "
             "as shown above, and then run this command again."
         )
     flow_importable = find_spec("openadapt_flow") is not None
@@ -4764,11 +4800,11 @@ def doctor(backend: str | None, install_browser: bool, recording: bool):
         # Every later check would report the engine as missing and suggest a
         # reinstall that can't help on this interpreter. Say what will.
         click.echo(
-            f"  [UNSUPPORTED] The OpenAdapt engine supports Python {_SUPPORTED_RANGE}."
+            f"  [UNSUPPORTED] The OpenAdapt engine supports Python {_supported_range()}."
         )
         click.echo(_python_remedy())
         raise click.ClickException(
-            f"System check failed. Reinstall OpenAdapt with Python {_SUPPORTED_RANGE} "
+            f"System check failed. Reinstall OpenAdapt with Python {_supported_range()} "
             "as shown above, and then run this command again."
         )
 
