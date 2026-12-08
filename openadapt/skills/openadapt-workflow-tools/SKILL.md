@@ -5,7 +5,7 @@ description: "Turn a task the person repeats in an app (a report export, a looku
 
 # Turn an app task into a tool
 
-OpenAdapt's MCP server (`openadapt`) records a task you do once in an app and turns it into a tool named `taught_<name>`. Calling the tool repeats the task with new values and no model calls, then returns a checked result: a downloaded file, or a save verified in the app's system of record.
+OpenAdapt's MCP server (`openadapt`) records a task you do in an app and turns it into a tool named `taught_<name>`. Calling the tool repeats the task with new values and no model calls, then returns a checked result: a downloaded file, or a save verified in the app's system of record.
 
 ## Which tasks this server teaches
 

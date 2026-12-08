@@ -242,6 +242,13 @@ def _upload_wrap_receipt(
         return False
 
 
+def _stderr_input(prompt: str) -> str:
+    """Ask on stderr, so stdout stays the run's JSON result."""
+
+    print(prompt, end="", file=sys.stderr, flush=True)
+    return sys.stdin.readline().rstrip("\n")
+
+
 def _params(rows: Sequence[str]) -> dict[str, str]:
     values: dict[str, str] = {}
     for row in rows:
@@ -297,6 +304,48 @@ def _prices(rows: Sequence[str]) -> dict[str, float] | None:
     return prices
 
 
+def _person_teach_authority(
+    args: argparse.Namespace, parser: argparse.ArgumentParser, setup: Any, names: Any
+) -> None:
+    """Have the ``--person`` at this terminal sign run 1's teach authorization.
+
+    Every agent-taught draft needs one, or admission refuses it
+    (``teach_auth_not_recorded``). This runs after every other check and
+    before the agent starts, so a refusal costs no model spend.
+    """
+
+    from pathlib import Path
+
+    from openadapt_flow.wrap.person_authorization import (
+        PersonAuthorizationError,
+        person_teach_authority,
+    )
+
+    common = getattr(setup.cache, "common", None)
+    if not isinstance(common, dict) or common.get("teach_authorization") is not None:
+        return
+    kept_dir = None
+    compiler_for = getattr(setup.cache, "_compiler", None)
+    if callable(compiler_for):
+        from openadapt_flow.jit.lifecycle import TEACH_AUTHORIZATION_DIR
+
+        compiler, _key = compiler_for(setup.instruction, names)
+        kept_dir = compiler._jit().program_dir / TEACH_AUTHORIZATION_DIR
+    try:
+        common["teach_authorization"] = person_teach_authority(
+            setup,
+            _with_secret_env(_params(args.param or []), setup.parameters),
+            person=args.person,
+            key_dir=Path(args.key_dir) if args.key_dir else None,
+            approver_root=args.approver_root,
+            kept_dir=kept_dir,
+            input_fn=_stderr_input,
+            out=lambda line: print(line, file=sys.stderr),
+        )
+    except PersonAuthorizationError as exc:
+        parser.exit(2, f"openadapt wrap: {exc}\n")
+
+
 def _task(
     args: argparse.Namespace,
     parser: argparse.ArgumentParser,
@@ -327,17 +376,16 @@ def _task(
                 "--person requires an interactive terminal (a person types the "
                 "confirmations); for an unattended run use --admit-key"
             )
-        from openadapt_flow.compile_agent.cli import (
-            _terminal_confirm,
-            _terminal_hold,
-            _terminal_review,
-        )
+        from openadapt_flow.wrap.person_prompts import PersonPrompts
 
+        # One consent before the run (person_authorization) and one admit
+        # question after it.
+        prompts = PersonPrompts(person=args.person, ask=_stderr_input)
         options.update(
             person=args.person,
-            offer=_terminal_confirm(input),
-            review=_terminal_review(input),
-            hold=_terminal_hold(input),
+            offer=prompts.offer,
+            review=prompts.review,
+            hold=prompts.hold,
         )
     setup = load_task(args.task, **options)
     # The cache key depends on parameter names, not their current values.
@@ -403,6 +451,8 @@ def _task(
             if provider != expected:
                 parser.error("provider adapter has no matching model-key provenance")
             setup.cache.model_key = load_customer_model_key(provider)
+    if args.person and agent is not None:
+        _person_teach_authority(args, parser, setup, names)
     return WrappedTask(
         cache=setup.cache,
         agent=agent,
@@ -648,7 +698,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             serve(task)
             return 0
-        with _commands_stopped_on_signal(agent is not None), _with_cdp_env(cdp_url):
+        from openadapt_flow import at_rest
+
+        # One plaintext-at-rest line for the whole run, not one per artifact
+        # of the JIT draft; the ledger still lists every write.
+        with (
+            _commands_stopped_on_signal(agent is not None),
+            _with_cdp_env(cdp_url),
+            at_rest.one_warning_line(),
+        ):
             result = task.call(
                 args.request_id, _with_secret_env(values, task.parameters)
             )
@@ -726,7 +784,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     if isinstance(exit_code, int) and exit_code != 0:
         # The wrapped command's own failure is its exit status.
         return exit_code if 0 < exit_code < 256 else 1
-    return 0 if result.get("verified") is True else 1
+    return _exit_status(result)
+
+
+def _exit_status(result: Mapping[str, Any]) -> int:
+    """0 when this call's save was read back VERIFIED or the program was admitted.
+
+    ``verified`` is this call's own save: run 1's record check on a first
+    run, the program's receipt and record check on a later run. A program
+    is admitted only after its canary (a test save in this call) ended
+    VERIFIED, so ``admitted`` is a success even when ``verified`` is false.
+    That is a retry that only admitted the kept draft (the earlier
+    attempt's run 1 made the save with these inputs), or a program that was
+    already admitted; either way this call made no save of its own. Say so,
+    so nobody saves the same values twice. Everything else is 1.
+    """
+
+    if result.get("verified") is True:
+        return 0
+    if result.get("status") == "admitted":
+        print(
+            "openadapt wrap: the program is admitted. This attempt saved "
+            "nothing with your inputs; an earlier run may have saved them, "
+            "so check the app before you save these values again",
+            file=sys.stderr,
+        )
+        return 0
+    return 1
 
 
 if __name__ == "__main__":

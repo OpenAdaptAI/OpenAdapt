@@ -545,7 +545,7 @@
     header.className = 'receipt-header';
     const title = document.createElement('h2');
     title.className = 'receipt-title';
-    title.textContent = 'Verified Receipt';
+    title.textContent = 'Receipt';
     const badge = document.createElement('span');
     badge.className = 'receipt-badge';
     badge.textContent = state.receipt_verified
@@ -639,7 +639,7 @@
       ? authPause.kind === 'mfa'
         ? '2FA Capture Paused'
         : 'Sign-In Capture Paused'
-      : 'Sign-In Protected (Local)';
+      : 'Sign-In Paused';
     header.appendChild(badge);
     card.appendChild(header);
 
@@ -662,7 +662,7 @@
     resumeBtn.id = 'auth-resume-btn';
     resumeBtn.className = 'action-btn btn-primary';
     resumeBtn.setAttribute('data-action', 'auth_resume');
-    resumeBtn.textContent = hostAcked ? 'I Signed In — Resume' : 'Dismiss Notice';
+    resumeBtn.textContent = hostAcked ? 'I Signed In. Resume' : 'Dismiss Notice';
     resumeBtn.addEventListener('click', async () => {
       resumeBtn.disabled = true;
       const resp = await sendRuntimeMessage({
@@ -821,7 +821,7 @@
         ? 'Capture paused on sign-in screen. Sign in in Chrome, then click Resume.'
         : currentState
           ? String(currentState.status_line || '')
-          : 'Ready for a local form session. Everything stays staged before Submit.';
+          : 'Ready. Open a form to begin.';
 
     // Hide progress bar when in pure standalone mode (no local host yet)
     if (progressPanelEl) {
@@ -865,6 +865,16 @@
 
     const showEmpty = hostConnected && !hasActiveWorkflow;
     emptyStateEl.hidden = !showEmpty;
+  }
+
+  async function currentWindowId() {
+    try {
+      if (chrome.windows && typeof chrome.windows.getCurrent === 'function') {
+        const win = await chrome.windows.getCurrent();
+        if (win && Number.isInteger(win.id)) return win.id;
+      }
+    } catch (e) {}
+    return undefined;
   }
 
   function setErrorBanner(errorMsg) {
@@ -980,9 +990,12 @@
     syncInFlight = true;
     const forceScroll = Boolean(options && options.forceScroll);
     try {
+      // The run binds only to a web tab in this side panel's own window.
+      const windowId = await currentWindowId();
       const resp = await sendRuntimeMessage({
         type: 'COPILOT_SYNC_STATE',
         forceScroll,
+        windowId,
       });
       const extras = {
         authPause: resp && resp.authPause ? resp.authPause : null,
@@ -1160,9 +1173,20 @@
   if (recordBtnEl) {
     recordBtnEl.addEventListener('click', async () => {
       const next = !isRecording;
-      const resp = await sendRuntimeMessage({ type: 'SET_RECORDING', active: next });
+      // Start records the active web tab of this side panel's own window.
+      const windowId = next ? await currentWindowId() : undefined;
+      const resp = await sendRuntimeMessage({ type: 'SET_RECORDING', active: next, windowId });
       if (resp && resp.ok) {
         updateRecordingUi(Boolean(resp.active));
+      } else if (resp && resp.error === 'superseded') {
+        // A later click replaced this one; its own reply sets the UI.
+        updateRecordingUi(Boolean(resp.active));
+      } else if (resp && resp.error === 'recording_needs_window') {
+        updateRecordingUi(Boolean(resp.active));
+        setErrorBanner('Could not identify this window. Close and reopen the side panel, then click Start.');
+      } else if (resp && resp.error === 'recording_needs_web_page') {
+        updateRecordingUi(Boolean(resp.active));
+        setErrorBanner('Open an http or https page in this window, then click Start.');
       } else {
         setErrorBanner((resp && resp.error) || 'recording_toggle_failed');
       }

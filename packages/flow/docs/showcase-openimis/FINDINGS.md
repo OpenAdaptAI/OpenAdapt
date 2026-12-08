@@ -1,6 +1,6 @@
 # openIMIS eligibility check — effect-verified showcase
 
-Can an insurance **coverage / eligibility check** be demonstrated once,
+Can an insurance **coverage / eligibility check** be demonstrated,
 compiled, replayed deterministically for other policyholders, and — the part
 screen-scraping automation cannot do — **verified against the insurer's own
 database** instead of the screen? This showcase runs the full loop on the

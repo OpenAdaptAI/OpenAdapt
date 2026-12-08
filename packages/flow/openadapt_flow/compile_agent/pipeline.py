@@ -34,6 +34,7 @@ import functools
 import hashlib
 import json
 import re
+import secrets
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -59,6 +60,7 @@ from openadapt_flow.jit.compile_agent import (
 from openadapt_flow.jit.keys import CustomerModelKey
 from openadapt_flow.jit.signature import TaskSignature
 from openadapt_flow.privacy import task_bindings
+from openadapt_flow.runtime.effects.effect import number_matches
 
 __all__ = [
     "BACKENDS",
@@ -1178,6 +1180,7 @@ class FirstRunCompiler:
         person: Optional[str] = None,
         review: Optional[Callable[[str, dict[str, Any]], bool]] = None,
         canary_params: Optional[Sequence[Mapping[str, Any]]] = None,
+        unique_canaries: bool = False,
     ) -> CompileResult:
         """Canary the draft, then admit it.
 
@@ -1194,6 +1197,14 @@ class FirstRunCompiler:
 
         Each canary also gets a verify-run receipt against the confirmed
         checks; a canary passes only when both end VERIFIED.
+
+        ``unique_canaries``: when a record already in the system of record
+        matches what a canary would save (an earlier attempt's or an earlier
+        wrap's canary), a short random suffix goes on one text input of that
+        canary (see :func:`_canary_stamp_param`), so the record check doesn't
+        find two matching records. The check still wants exactly one. With
+        no such record the values are saved as given. The values given are
+        checked against run 1's before any suffix is added.
         """
 
         jit = self._jit()
@@ -1248,6 +1259,19 @@ class FirstRunCompiler:
                 if getattr(self.task, "params", None)
                 else rows[min(i, len(rows) - 1)]
             )
+            stamp: Optional[dict[str, str]] = None
+            if unique_canaries and _canary_would_collide(
+                self.out_dir / CONFIRMED_FILE,
+                self.observer.system_of_record,
+                params,
+            ):
+                name = _canary_stamp_param(
+                    self.out_dir / CONFIRMED_FILE, self._public_params(), params
+                )
+                if name is not None:
+                    suffix = "oa" + secrets.token_hex(3)
+                    params = {**params, name: f"{params[name]} {suffix}"}
+                    stamp = {"param": name, "suffix": suffix}
             values = self.task.validate(params)
             try:
                 result, receipt, path = self._governed(
@@ -1265,15 +1289,18 @@ class FirstRunCompiler:
                     "needs_person", str(exc), admission={"canaries": canaries}
                 )
             outcome = _receipt_outcome(receipt)
-            canaries.append(
-                {
-                    "status": result.status,
-                    "model_calls": result.model_calls,
-                    "receipt_outcome": outcome,
-                    "receipt": str(path) if path else None,
-                    "halt_reason": result.halt_reason,
-                }
-            )
+            entry: dict[str, Any] = {
+                "status": result.status,
+                "model_calls": result.model_calls,
+                "receipt_outcome": outcome,
+                "receipt": str(path) if path else None,
+                "halt_reason": result.halt_reason,
+            }
+            if stamp is not None:
+                # Which input got the suffix, so the person can find the
+                # canary's record in the app. Never a value.
+                entry["stamp"] = stamp
+            canaries.append(entry)
             if result.status != "VERIFIED" or outcome != "VERIFIED":
                 return self._result(
                     "canary_failed",
@@ -1520,6 +1547,128 @@ def _duplicate_canary_rows(
     return None
 
 
+def _canary_would_collide(
+    confirmed: Path,
+    records: Optional[Sequence[Mapping[str, Any]]],
+    row: Mapping[str, Any],
+) -> bool:
+    """Whether a record already there could match what this canary saves.
+
+    Compares each new-record claim's match with every record: a literal with
+    the record's field, an input with the canary's value, ignoring case and
+    repeated spaces, and a stored number with decimal text by value as the
+    SQL record check does. Anything it can't judge counts as a possible match
+    (no read, a claim routed to another read, an input the checks read as a
+    code or a typed value), so the canary then gets its suffix.
+    """
+
+    import yaml
+
+    if records is None:
+        return True
+    try:
+        doc = yaml.safe_load(confirmed.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError):
+        return True
+    claims = [
+        effect
+        for effect in doc.get("effects") or []
+        if isinstance(effect, dict) and _claims_new_record(effect, count_new_only=False)
+    ]
+    if not claims:
+        return True
+
+    def text(value: Any) -> str:
+        return " ".join(str(value).split()).casefold()
+
+    def same(stored: Any, wanted: Any) -> bool:
+        if isinstance(wanted, dict):
+            if isinstance(wanted.get("param"), str):
+                keys = {k for k, v in wanted.items() if v is not None}
+                value = row.get(wanted["param"])
+                if not keys <= _STAMPABLE_BINDING_KEYS or value is None:
+                    return True
+                wanted = value
+            elif "literal" in wanted:
+                wanted = wanted["literal"]
+            else:
+                return True
+        if stored is None or wanted is None:
+            return stored is None and wanted is None
+        # A SQL read compares a stored number with decimal text by value
+        # (the verifier's text_numbers), so a stored 2 matches "2.00".
+        if number_matches(stored, str(wanted), text_numbers=True):
+            return True
+        return text(stored) == text(wanted)
+
+    for claim in claims:
+        if str(claim.get("probe") or "").startswith(_SURFACE_ROUTE):
+            return True
+        match = claim.get("match") or {}
+        if not isinstance(match, dict) or not match:
+            return True
+        for record in records:
+            if all(same(record.get(field), want) for field, want in match.items()):
+                return True
+    return False
+
+
+#: Binding keys a stamped input may carry. ``map`` (a select's codes),
+#: ``kind`` (a typed value such as a date) and ``null`` mean the app or the
+#: check would not take arbitrary text, so such an input is never stamped.
+_STAMPABLE_BINDING_KEYS = frozenset({"param", "stored"})
+
+
+def _canary_stamp_param(
+    confirmed: Path, public: Sequence[str], row: Mapping[str, Any]
+) -> Optional[str]:
+    """The one input a canary suffix goes on, or None when none can take it.
+
+    A candidate is a public (never a secret) input that every claim of the
+    new record in the confirmed checks binds plainly, whose canary value is
+    free text: it has a letter and isn't an email address or a URL. The
+    longest value wins (a note rather than a short label), then the name.
+    The suffix keeps the record's match unique, so one input is enough.
+    """
+
+    import yaml
+
+    try:
+        doc = yaml.safe_load(confirmed.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError):
+        return None
+    plain: set[str] = set()
+    typed: set[str] = set()
+    for effect in doc.get("effects") or []:
+        if not isinstance(effect, dict) or not _claims_new_record(
+            effect, count_new_only=False
+        ):
+            continue
+        for binding in (effect.get("match") or {}).values():
+            if not isinstance(binding, dict) or not isinstance(
+                binding.get("param"), str
+            ):
+                continue
+            keys = {k for k, v in binding.items() if v is not None}
+            if keys <= _STAMPABLE_BINDING_KEYS:
+                plain.add(binding["param"])
+            else:
+                typed.add(binding["param"])
+    candidates = []
+    for name in sorted((plain - typed) & set(public)):
+        value = row.get(name)
+        if (
+            isinstance(value, str)
+            and any(c.isalpha() for c in value)
+            and "@" not in value
+            and "://" not in value
+        ):
+            candidates.append(name)
+    if not candidates:
+        return None
+    return max(candidates, key=lambda name: (len(row[name]), name))
+
+
 def compile_first_run(
     prompt: str,
     *,
@@ -1538,6 +1687,7 @@ def compile_first_run(
     review: Optional[Callable[[str, dict[str, Any]], bool]] = None,
     hold: Optional[Callable[[GateRequest], bool]] = None,
     canary_params: Optional[Sequence[Mapping[str, Any]]] = None,
+    unique_canaries: bool = False,
     task_id: Optional[str] = None,
     policy: str = "clinical-write",
     cache_dir: Union[str, Path] = ".openadapt-compile-agent",
@@ -1587,6 +1737,9 @@ def compile_first_run(
         canary_params: The values each canary saves, one mapping per canary
             (the last is reused). A canary is a real save on the record the
             task names, so choose values that are safe there. Required.
+        unique_canaries: When a record already matches a canary's values
+            (an earlier attempt's canary), add a short random suffix to one
+            text input of that canary (see :meth:`FirstRunCompiler.admit`).
         model_key: The customer's own model key, for a model-driven agent.
         reset: Called before every run to reset a test app. Tests only.
         before_capture: Trusted Python preparation/preflight on the exact
@@ -1649,6 +1802,7 @@ def compile_first_run(
             person=person,
             review=review,
             canary_params=canary_params,
+            unique_canaries=unique_canaries,
         )
         if first is not None:
             admitted.run1 = first.run1

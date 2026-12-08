@@ -1,5 +1,9 @@
 """`openadapt quickstart`: three acts, plain and live output, honest numbers.
 
+Act 3 on MockMed stops the runner mid-batch and restarts it; the fake engine
+returns the restart's facts. ``act3="break"`` gives the fake OpenEMR's Act 3
+(a referral that matches a chart) instead.
+
 The story runs against a fake engine here, so these tests take milliseconds.
 The fake returns whatever facts a test gives it, and the output must follow:
 nothing the quickstart prints may be a constant standing in for a run. The
@@ -31,11 +35,13 @@ from openadapt.quickstart import next_steps, run_quickstart
 from openadapt.quickstart.engine import (
     RUN_NOTES,
     BreakFacts,
+    CatchFacts,
     DemoStep,
     RunFacts,
     SealFacts,
     SealPages,
     StepTicker,
+    checked_word,
     demo_step_label,
 )
 from openadapt.quickstart.images import (
@@ -45,12 +51,22 @@ from openadapt.quickstart.images import (
     detect_image_protocol,
     image_sequence,
 )
+from openadapt.quickstart.restart import NoteRun, RestartFacts
+from openadapt.quickstart.scene import MOCKMED, OPENEMR
+from openadapt.quickstart.screen_check import ScreenCheck
 from openadapt.quickstart.story import NextSteps, Outcome, run_story
-from openadapt.quickstart.view import Marks, PlainView, RichView, make_view, more_lines
+from openadapt.quickstart.view import (
+    Marks,
+    PlainView,
+    RichView,
+    make_view,
+    more_lines,
+    run_status,
+)
 
 SNAPSHOT = Path(__file__).parent / "snapshots" / "quickstart_plain.snapshot"
 
-SCREEN_TEXT = "Encounter saved — Synthetic follow-up in two weeks"
+SCREEN_TEXT = "Possible duplicate: Rosa Delgado"
 
 DEMO = [
     ("Click Open", 0.4),
@@ -93,6 +109,41 @@ def _run(root: Path, index: int, **overrides) -> RunFacts:
         effects_confirmed=2,
         seconds=2.5 + index / 10,
         plain_label="Done and checked",
+        check=_check(),
+    )
+    return replace(facts, **overrides)
+
+
+def _check(**overrides) -> ScreenCheck:
+    """A save checked on screen and in the reopened record, unless overridden."""
+
+    check = ScreenCheck(
+        checked_how="reopened",
+        fields_intended=1,
+        fields_read=1,
+        fields_matched=1,
+        left_edit_mode=True,
+        error_shown=False,
+        banner_only=False,
+        reopened=True,
+    )
+    return replace(check, **overrides)
+
+
+def _catch(root: Path, **overrides) -> CatchFacts:
+    """The save that only looks fine, caught at the reopened record."""
+
+    facts = CatchFacts(
+        run_dir=root / "run-looks-fine",
+        note=RUN_NOTES[1],
+        execution_outcome="HALTED",
+        transaction_outcome="RECONCILIATION_REQUIRED",
+        check=_check(checked_how="unchecked", fields_read=0, fields_matched=0),
+        escalated=True,
+        model_calls=0,
+        seconds=2.9,
+        screen_showed_note=True,
+        screen_said_saved=True,
     )
     return replace(facts, **overrides)
 
@@ -100,19 +151,65 @@ def _run(root: Path, index: int, **overrides) -> RunFacts:
 def _broken(root: Path, **overrides) -> BreakFacts:
     facts = BreakFacts(
         run_dir=root / "run-broken",
-        fault="optimistic",
+        fault="possible duplicate",
         execution_outcome="HALTED",
         transaction_outcome="RECONCILIATION_REQUIRED",
-        screen_showed_success=True,
+        screen_showed_success=False,
         screen_text=SCREEN_TEXT,
         screenshot=None,
         new_records=0,
         effects_required=2,
-        effects_refuted=1,
-        halt_reason="record_written refuted",
+        effects_refuted=0,
+        halt_reason="duplicate check listed a match",
         model_calls=0,
         seconds=7.7,
         stop_attributed=True,
+    )
+    return replace(facts, **overrides)
+
+
+def _note(root: Path, index: int, folder: str, **overrides) -> NoteRun:
+    run = NoteRun(
+        index=index,
+        note=RUN_NOTES[index + 1],
+        run_dir=root / "restart" / folder,
+        execution_outcome="VERIFIED",
+        transaction_outcome="VERIFIED",
+        checked=True,
+        skipped=False,
+        ledger_outcome="VERIFIED",
+        actions=6,
+        model_calls=0,
+        seconds=3.0 + index / 10,
+    )
+    return replace(run, **overrides)
+
+
+def _restart(root: Path, **overrides) -> RestartFacts:
+    """A restart that went as planned, unless ``overrides`` say otherwise."""
+
+    facts = RestartFacts(
+        notes=list(RUN_NOTES[2:4]),
+        ledger=root / "restart" / "ledger" / "writes.sqlite",
+        before=[_note(root, 1, "note-1")],
+        killed=True,
+        signal="SIGKILL",
+        after=[
+            _note(
+                root,
+                1,
+                "note-1-restart",
+                execution_outcome="HALTED",
+                transaction_outcome="REJECTED_POLICY",
+                checked=False,
+                skipped=True,
+                actions=0,
+                seconds=0.4,
+            ),
+            _note(root, 2, "note-2-restart"),
+        ],
+        copies=[1, 1],
+        seconds=9.0,
     )
     return replace(facts, **overrides)
 
@@ -127,6 +224,9 @@ class FakeEngine:
         visible: bool = False,
         runs: Optional[dict[int, dict]] = None,
         broken: Optional[dict] = None,
+        restart: Optional[dict] = None,
+        catch: Optional[dict] = None,
+        act3: str = "restart",
         program_steps: int = 6,
         seal: Optional[SealFacts] = SealFacts("seal-ed25519-0123456789abcdef", 5),
         page: bool = True,
@@ -141,6 +241,16 @@ class FakeEngine:
         self.visible = visible
         self._runs = runs or {}
         self._broken = broken or {}
+        self._restart = restart or {}
+        self._catch = catch or {}
+        if act3 == "break":
+            # OpenEMR's Act 3: the story finds no restart and runs break_it.
+            self.scene = OPENEMR
+            self.crash_restart = None
+            self.prepare_restart = None
+            self.looks_fine = None
+        else:
+            self.scene = MOCKMED
         self._program_steps = program_steps
         self._seal = seal
         self._page = page
@@ -170,11 +280,11 @@ class FakeEngine:
         return "local-quickstart"
 
     def readback_fields(self):
-        return [
-            ("patient_id", "p1", None),
-            ("type", "Triage", None),
-            ("note", None, "note"),
-        ]
+        return [("Note", None, "note")]
+
+    def looks_fine(self):
+        self.calls.append("looks fine")
+        return _catch(self.root, **self._catch)
 
     def note_param(self):
         return self._note_param
@@ -194,6 +304,13 @@ class FakeEngine:
     def before_prompt(self):
         self.calls.append("before prompt")
 
+    def prepare_restart(self):
+        self.calls.append("prepare restart")
+
+    def crash_restart(self):
+        self.calls.append("restart")
+        return _restart(self.root, **self._restart)
+
     def break_it(self):
         self.calls.append("break")
         broken = dict(self._broken)
@@ -209,18 +326,11 @@ class FakeEngine:
             return None
         return SealFacts(self._seal.key_id, sum(1 for run in runs if run.checked))
 
-    def seal_broken(self, broken):
-        self.calls.append("seal broken")
-        return True
-
-    def seal_pages(self, runs, broken, command=None):
+    def seal_pages(self, runs, command=None):
         self.calls.append("seal pages")
         self.seal_command = command(self.root / "run-1") if command else None
         first = next((run for run in runs if run.checked), None)
-        return SealPages(
-            verified=first.run_dir / "seal.html" if first else None,
-            broken=broken.run_dir / "seal.html" if broken else None,
-        )
+        return SealPages(verified=first.run_dir / "seal.html" if first else None)
 
     def write_page(self, first, broken):
         self.calls.append("page")
@@ -245,7 +355,7 @@ def _plain(engine, **kwargs) -> tuple[str, Outcome]:
     stream = io.StringIO()
     outcome = run_story(
         engine,
-        PlainView(stream),
+        PlainView(stream, scene=engine.scene),
         next_steps=_steps,
         clock=_clock(),
         **kwargs,
@@ -280,17 +390,17 @@ def test_plain_output_runs_the_three_acts_in_order(root):
     assert [call for call in engine.calls if call != "seal"] == [
         "enter",
         "start workers",
+        "prepare restart",
         "record",
         "compile",
         *(f"run {index}" for index in range(1, 6)),
-        "break",
-        "page",
+        "looks fine",
+        "restart",
         "exit",
-        "seal broken",
         "seal pages",
     ]
     assert engine.calls.index("seal") > engine.calls.index("run 5")
-    steps = [output.index(f"\n[{n}/5] ") for n in (1, 2, 3, 4, 5)]
+    steps = [output.index(f"\n[{n}/6] ") for n in (1, 2, 3, 4, 5, 6)]
     assert steps == sorted(steps)
     assert "\x1b[" not in output
 
@@ -305,8 +415,11 @@ def test_plain_output_has_no_internal_vocabulary(root):
         "billable",
         "success rail",
         "RECONCILIATION_REQUIRED",
+        "REJECTED_POLICY",
         "HALTED",
-        "VERIFIED",
+        # VERIFIED, STOPPED and SKIPPED are the verdict words a receipt shows;
+        # the quickstart uses them on purpose. The database is not the check.
+        "database",
         "system of record",
         "tier",
         "fixture",
@@ -316,9 +429,19 @@ def test_plain_output_has_no_internal_vocabulary(root):
 
 def test_verbose_adds_the_engine_detail(root):
     output, _ = _plain(FakeEngine(root), verbose=True)
-    assert "transaction RECONCILIATION_REQUIRED" in output
-    assert "engine: record_written refuted" in output
+    assert f"ledger {root / 'restart' / 'ledger' / 'writes.sqlite'}" in output
+    assert (
+        "restart, note 1: execution HALTED, transaction REJECTED_POLICY, "
+        "idempotent replay True, ledger outcome VERIFIED, 0 actions" in output
+    )
     assert str(root / "run-1" / "REPORT.md") in output
+    assert str(root / "restart" / "note-2-restart" / "REPORT.md") in output
+
+
+def test_verbose_adds_openemrs_stop_detail(root):
+    output, _ = _plain(FakeEngine(root, act3="break"), verbose=True)
+    assert "transaction RECONCILIATION_REQUIRED" in output
+    assert "engine: duplicate check listed a match" in output
 
 
 def test_finale_has_one_next_step_and_the_rest_behind_more(root):
@@ -374,13 +497,12 @@ def test_quickstart_more_prints_and_runs_nothing(tmp_path, monkeypatch):
     assert "openadapt-quickstart/run-1/seal.html" in result.output
 
 
-def test_no_break_skips_act_three(root):
+def test_no_restart_skips_act_three(root):
     engine = FakeEngine(root)
-    output, outcome = _plain(engine, break_it=False)
-    assert "Break it" not in output
-    assert "break" not in engine.calls
-    assert "page" not in engine.calls
-    assert outcome.broken is None
+    output, outcome = _plain(engine, last_act=False)
+    assert "restart" not in engine.calls
+    assert "prepare restart" not in engine.calls
+    assert outcome.restart is None and outcome.broken is None
     assert "[5/5]" not in output
     assert "Your receipt: " in output
 
@@ -407,16 +529,16 @@ def test_numbers_follow_the_runs(root):
     )
     output, outcome = _plain(engine)
 
-    assert "Turn it into a program · 9 steps, local-quickstart" in output
+    assert "Compile a program · 9 steps, in openadapt-quickstart/bundle" in output
     assert "Click Go" in output and "3.8s" in output
     assert "11.2s" in output  # run 2's own time
     assert "■ Stopped before saving" in output
-    assert "4 of 5 saved and checked · 3 AI calls · $0.04" in output
+    assert "4 of 5 VERIFIED · 3 model calls · $0.04" in output
     assert "5 of 5" not in output
     assert "0 AI calls" not in output
-    # Four checked runs and the stopped one.
-    assert "key seal-ed25519-0123456789abcdef · 5 reports signed" in output
-    assert "■ 4 of 5 saved and checked" in output
+    # The four checked runs.
+    assert "key seal-ed25519-0123456789abcdef · 4 reports signed" in output
+    assert "■ 4 of 5 VERIFIED" in output
     assert "4 of 5 runs · 3 model calls · $0.04 · " in output
     # A run that didn't check out replaces the next step with its report.
     assert "Next: A run didn't check out. Read its report" in output
@@ -427,58 +549,134 @@ def test_numbers_follow_the_runs(root):
 
 def test_a_repeated_run_says_so(root):
     output, _ = _plain(FakeEngine(root, runs={3: {"repeated": True}}))
-    assert "✓ checked in the database (on a second try)" in output
+    assert "✓ VERIFIED (on a second try)" in output
     assert output.count("second try") == 1
 
 
-def test_the_aha_line_appears_only_when_the_run_showed_it(root):
-    shown, _ = _plain(FakeEngine(root))
-    assert (
-        'The screen said "Encounter saved". The database had nothing. A bot that '
-        "trusts the screen reports Done. OpenAdapt stopped." in shown
+def test_act_three_shows_the_stop_the_skip_and_one_save_per_note(root):
+    output, outcome = _plain(FakeEngine(root))
+    act = output[output.index("[6/6] ") :]
+    assert act.startswith("[6/6] Kill the runner mid-batch, then restart it\n")
+    lines = [line.strip() for line in act.splitlines()]
+    at = lines.index("■ Runner killed with SIGKILL after note 1, before note 2")
+    assert lines[at - 1].startswith("1/2  Refer to physical therapy")
+    assert lines[at - 1].endswith("✓ VERIFIED  3.1s")
+    assert lines[at + 1] == "After restart:"
+    assert "· SKIPPED: logged as saved before the kill  0.4s" in lines[at + 2]
+    assert lines[at + 3].startswith("2/2  Repeat labs before next visit")
+    assert lines[at + 4] == ("Reopened the records: each note appears once")
+    assert "Reopened the records: each note appears once" in output
+    assert outcome.restart is not None and outcome.restart.held
+    assert "Next: Give your agent this task as a tool" in output
+
+
+@pytest.mark.parametrize(
+    ("overrides", "shown"),
+    [
+        ({"copies": [2, 1]}, "note 1: 2 encounters, note 2: 1 encounter"),
+        ({"copies": [None, 1]}, "Reopened the records: the chart couldn't be read"),
+        ({"killed": False}, "✗ The runner was still running; it was not stopped"),
+        ({"before": []}, "killed with SIGKILL before any note, before note 1"),
+    ],
+)
+def test_a_restart_that_went_another_way_says_what_happened(root, overrides, shown):
+    output, outcome = _plain(FakeEngine(root, restart=overrides))
+    assert shown in output
+    assert "sent no save for note 1 and saved note 2" not in output
+    assert "didn't go as expected" in output
+    assert "Next: The restart didn't go as expected. Read its reports" in output
+    assert "claude mcp add" not in output
+    assert outcome.restart is not None and not outcome.restart.held
+
+
+def test_an_error_after_the_stop_is_shown_and_fails_the_act(root):
+    output, outcome = _plain(
+        FakeEngine(
+            root,
+            restart={"after": [], "restart_error": "RuntimeError: gate refused"},
+        )
     )
+    assert "The restart stopped with an error (RuntimeError: gate refused)" in output
+    assert "Next: The restart didn't go as expected. Read its reports" in output
+    assert outcome.restart is not None and not outcome.restart.held
 
-    landed, _ = _plain(FakeEngine(root, broken={"new_records": 1}))
-    assert "The database had nothing" not in landed
-    assert "1 new record" in landed
 
-    quiet, _ = _plain(FakeEngine(root, broken={"screen_showed_success": False}))
-    assert "A screen-trusting bot" not in quiet
-    assert "reports Done" not in quiet
+def test_a_restart_that_did_not_hold_fails_the_command(monkeypatch, tmp_path):
+    def fake(root, **kwargs):
+        outcome = Outcome(root=root)
+        outcome.runs = [_run(root, 1)]
+        outcome.restart = _restart(root, copies=[2, 1])
+        return outcome
 
-    missed, _ = _plain(FakeEngine(root, broken={"execution_outcome": "VERIFIED"}))
-    assert "Not marked done" not in missed
+    monkeypatch.setattr("openadapt.quickstart.run_quickstart", fake)
+    monkeypatch.setattr("openadapt.cli._flow_runs_quickstart", lambda: True)
+    with CliRunner().isolated_filesystem(temp_dir=tmp_path):
+        result = CliRunner().invoke(cli.main, ["quickstart", "--out", "qs"])
+    assert result.exit_code == 1
+
+
+def test_a_note_two_the_restart_skipped_is_not_a_success(root):
+    facts = _restart(root)
+    second = replace(facts.after[1], skipped=True, checked=False, actions=0)
+    output, _ = _plain(
+        FakeEngine(root, restart={"after": [facts.after[0], second], "copies": [1, 0]})
+    )
+    assert "note 2: 0 encounters" in output
+    assert "sent no save for note 1 and saved note 2" not in output
+
+
+def test_a_restart_that_could_not_start_is_skipped_not_failed(root):
+    output, _ = _plain(
+        FakeEngine(root, restart={"error": "the second runner process didn't start"})
+    )
+    assert "Skipped this part: the second runner process didn't start." in output
+    assert "Restarted with the same ledger" not in output
+    assert "Next: Give your agent this task as a tool" in output
+
+
+def test_openemrs_summary_line_appears_only_when_the_run_showed_it(root):
+    shown, _ = _plain(FakeEngine(root, act3="break"))
+    assert "Replaying those clicks would have saved a possible duplicate." in shown
+    assert "■ Stopped before saving: possible duplicate" in shown
+
+    landed, _ = _plain(FakeEngine(root, act3="break", broken={"new_records": 1}))
+    assert "would have saved a possible duplicate" not in landed
+    assert "1 new chart" in landed
+
+    missed, _ = _plain(
+        FakeEngine(root, act3="break", broken={"execution_outcome": "VERIFIED"})
+    )
+    assert "Stopped before saving" not in missed
     assert "did not stop" in missed
 
 
-def test_a_stop_the_record_check_did_not_cause_is_not_the_demonstration(root):
+def test_a_stop_the_check_did_not_cause_is_not_the_demonstration(root):
     # Codex review on #1431: a halt for another reason (here a readiness halt
-    # before the save, nothing refuted, nothing read off the screen) must not
-    # read as the record check catching the silent failure.
+    # before the save, nothing read off the screen) must not read as this
+    # act's check stopping it.
     output, _ = _plain(
         FakeEngine(
             root,
+            act3="break",
             broken={
                 "screen_text": None,
-                "screen_showed_success": False,
-                "effects_refuted": 0,
                 "stop_attributed": False,
                 "transaction_outcome": "HALTED_BEFORE_EFFECT",
                 "halt_reason": "readiness: the page never settled before step_000",
             },
         )
     )
-    assert "It found nothing" not in output
-    assert "reports Done" not in output
-    assert "a saved message" not in output, "the screen was never observed"
-    assert "Not marked done" not in output
+    assert "duplicate check found an existing chart" not in output
+    assert "listing a matching chart" not in output, "the screen was never observed"
+    assert "Stopped before saving" not in output
     assert "not at the check this act sets off" in output
 
 
 def test_an_engine_without_run_inputs_does_not_claim_new_notes(root):
     output, _ = _plain(FakeEngine(root, note_param=False))
-    assert "new notes" not in output
-    assert "[4/5] Run it 5 times · all at once" in output
+    # Act 3's batch always gives each run its note; Act 2 is what this checks.
+    assert "new notes" not in output[: output.index("[5/6]")]
+    assert "[4/6] Run it 5 times · all at once" in output
 
 
 @pytest.mark.parametrize(
@@ -510,39 +708,26 @@ def test_the_finale_names_the_persons_own_seal_then_the_real_ones(root):
     )
     assert (
         finale[at + 2]
-        == "  Real receipts from OpenEMR runs: https://openadapt.ai/seals"
+        == "  Example receipts from OpenEMR runs: https://openadapt.ai/seals"
     )
     # The person's own Seal opens; the side-by-side page does not.
     assert opened == [root / "run-1" / "seal.html"]
     assert outcome.seal_page_opened
-    assert outcome.seal_pages.broken == root / "run-broken" / "seal.html"
-    assert "side by side: openadapt-quickstart/index.html\n" in output
+    assert "side by side" not in output
     # The page's own command checks that run folder.
     assert engine.seal_command == "openadapt verify openadapt-quickstart/run-1"
 
 
 def test_a_seal_page_that_fails_leaves_the_seal_and_no_page_line(root):
     class NoPages(FakeEngine):
-        def seal_pages(self, runs, broken, command=None):
+        def seal_pages(self, runs, command=None):
             raise RuntimeError("no viewer")
 
     output, outcome = _plain(NoPages(root), open_page=lambda page: True)
     assert "Open it" not in output
-    # The stopped run's Seal was written, so it counts without its page.
-    assert "key seal-ed25519-0123456789abcdef · 6 reports signed" in output
-    assert not outcome.seal_page_opened
-
-
-def test_the_stopped_run_counts_only_when_its_seal_was_written(root):
-    class NoBrokenSeal(FakeEngine):
-        def seal_broken(self, broken):
-            raise RuntimeError("key_unavailable")
-
-    output, outcome = _plain(NoBrokenSeal(root), open_page=lambda page: True)
+    # The runs' Seals were written, so they count without a page.
     assert "key seal-ed25519-0123456789abcdef · 5 reports signed" in output
-    # The person's own Seal page is still written and opened.
-    assert "  Open it: openadapt-quickstart/run-1/seal.html" in output
-    assert outcome.seal_page_opened
+    assert not outcome.seal_page_opened
 
 
 def test_quickstart_exit_code_follows_the_runs(monkeypatch, tmp_path):
@@ -571,10 +756,10 @@ def test_no_prompt_without_a_terminal(root, monkeypatch):
     monkeypatch.setattr("openadapt.quickstart.engine.display_available", lambda: False)
     stream = io.StringIO()
     run_quickstart(
-        root, visible=False, break_it=True, verbose=False, steps=_steps, stream=stream
+        root, visible=False, last_act=True, verbose=False, steps=_steps, stream=stream
     )
     assert "Press Enter" not in stream.getvalue()
-    assert "[5/5] Break the next save" in stream.getvalue()
+    assert "[6/6] Kill the runner mid-batch, then restart it" in stream.getvalue()
 
 
 def test_a_terminal_gets_the_prompt_and_waiting_is_not_counted(root, monkeypatch):
@@ -596,7 +781,7 @@ def test_a_terminal_gets_the_prompt_and_waiting_is_not_counted(root, monkeypatch
         clock=lambda: next(clock_values),
     )
     assert asked == [True]
-    assert "Press Enter to make the next save fail silently" in stream.getvalue()
+    assert "Press Enter to start the batch" in stream.getvalue()
     # 106 s elapsed, 100 s of it waiting at the prompt.
     assert outcome.total_seconds == pytest.approx(6.0)
 
@@ -656,7 +841,7 @@ def test_end_of_input_at_the_prompt_continues(root, monkeypatch):
     outcome = run_story(
         FakeEngine(root), PlainView(output), next_steps=_steps, interactive=True
     )
-    assert outcome.broken is not None
+    assert outcome.restart is not None
 
 
 # ---------------------------------------------------------------------------
@@ -700,9 +885,12 @@ def test_terminals_without_unicode_get_ascii_marks(root):
 
 def _rich(root, environ, width: int = 110, **engine_kwargs) -> str:
     stream = _Terminal()
-    view = RichView(stream, environ=environ, width=width, animate=False)
+    engine = FakeEngine(root, **engine_kwargs)
+    view = RichView(
+        stream, environ=environ, width=width, animate=False, scene=engine.scene
+    )
     run_story(
-        FakeEngine(root, **engine_kwargs),
+        engine,
         view,
         next_steps=_steps,
         clock=_clock(),
@@ -717,6 +905,47 @@ def _visible(text: str) -> str:
 
     text = re.sub(r"\x1b\]8;[^\x1b]*\x1b\\", "", text)
     return re.sub(r"\x1b\[[0-9;]*m", "", text)
+
+
+def test_an_unreadable_saved_report_is_never_done_and_checked(tmp_path, monkeypatch):
+    """The engine settles the run VERIFIED, but its saved report can't be read."""
+
+    from types import SimpleNamespace
+
+    import openadapt_flow.report
+
+    from openadapt.quickstart import engine as engine_module
+    from openadapt.quickstart import screen_check
+
+    counts = SimpleNamespace(effect=1)
+    report = SimpleNamespace(
+        execution_outcome="VERIFIED",
+        transaction_outcome="VERIFIED",
+        model_calls=0,
+        outcome_envelope=SimpleNamespace(
+            required_contracts=counts, passed_contracts=counts
+        ),
+    )
+    monkeypatch.setattr(screen_check, "run_checked", lambda **_kw: report)
+    monkeypatch.setattr(screen_check, "read_report", lambda _run_dir: {})
+    monkeypatch.setattr(openadapt_flow.report, "render_run_report", lambda _d: None)
+    monkeypatch.setattr(engine_module, "_write_run_summary", lambda *_a: None)
+    run = engine_module.run_program(
+        base_url="http://127.0.0.1:1",
+        workflow=SimpleNamespace(params={}),
+        bundle_dir=tmp_path / "bundle",
+        run_dir=tmp_path / "run-1",
+        index=1,
+        note="a note",
+        visible=False,
+    )
+    assert run.checked is False
+    assert run.plain_label == "Done and checked"  # the engine's own label
+    plain = run_status(run, Marks("utf-8"))
+    assert plain.startswith("■ ") and "Done and checked" not in plain
+    assert "could not be confirmed" in plain
+    rich = _visible(RichView(_Terminal(), environ={}, animate=False)._run_text(run))
+    assert "Done and checked" not in rich and "could not be confirmed" in rich
 
 
 def test_terminal_finale_is_short_with_every_optional_line(root, monkeypatch):
@@ -743,14 +972,20 @@ def test_terminal_view_tells_the_story_with_boxes_and_one_next_step(root):
     assert "\x1b[" in output
     assert "✓  Clinic app ready" in text
     assert "Open › New Encounter › Triage › Note" in text
-    assert "─  Saved and checked  ─" in text
-    assert '✓ note        "Follow-up in two weeks"' in text
-    assert "╭─ The screen" in text and "╭─ The database" in text
-    assert "Encounter saved — Synthetic" in text
-    assert "✗ 0 new records" in text
-    assert "A screen-trusting bot  ✓ Done" in text
-    assert "■ Stopped. Not marked done." in text
-    assert "a person checks the record before anything is retried" in text
+    assert "─  VERIFIED  ─" not in text  # rows, not a card
+    assert "✓ VERIFIED" in text
+    assert "form closed · no error shown" in text
+    assert "Reopened the record" in text
+    assert '✓ Note "Follow-up in two weeks"' in text
+    assert "Run it against a faulty server" in text
+    assert "✗ Note: typed value not found" in text
+    assert "■ STOPPED: a person needs to check the record" in text
+    assert "Kill the runner mid-batch, then restart it" in text
+    assert "■ Runner killed with SIGKILL after note 1, before note 2" in text
+    assert "SKIPPED: logged as saved before the kill" in text
+    assert "Reopened the records: each note appears once" in text
+    assert "database" not in text
+    assert "─ The screen" not in text
     assert "◆ Your receipt" in text and "●─●─●─●─●─◆" in text
     assert "claude mcp add openadapt -- openadapt agent serve --allow-run" in text
     assert text.count("Next  ") == 1
@@ -789,8 +1024,6 @@ def test_narrow_terminal_stacks_and_never_boxes_a_wrapped_command(root):
         f"Open it  {seal}",
         "› claude mcp add openadapt -- openadapt agent serve --allow-run",
     ]
-    # The screen and the record stack: no line holds both boxes.
-    assert not any("The screen" in line and "The database" in line for line in lines)
     assert "› claude mcp add openadapt -- openadapt agent serve --allow-run" in output
 
 
@@ -805,12 +1038,11 @@ def test_the_seal_card_reads_the_runs_receipt(root):
     (run / "receipt.json").write_text(json.dumps(RECEIPT))
     (run / "seal.json").write_text(json.dumps(SEAL))
     plain, _ = _plain(FakeEngine(root))
-    assert "Your receipt: Saved and checked" in plain
-    assert "6 of 6 steps · 2 of 2 record checks · 0 model calls" in plain
+    assert "Your receipt: VERIFIED" in plain
+    assert "6 of 6 steps · 2 of 2 save checks · 0 model calls" in plain
     assert "ed25519 over report sha256 6dd4a7f2d1ea" in plain
-    assert "VERIFIED" not in plain
     text = _visible(_rich(root, {}))
-    assert "6 of 6 steps · 2 of 2 record checks · 0 model calls" in text
+    assert "6 of 6 steps · 2 of 2 save checks · 0 model calls" in text
 
 
 RECEIPT = {
@@ -853,11 +1085,11 @@ def test_terminal_view_draws_the_screenshot_where_supported(root, protocol, mark
     root.mkdir()
     shot = _png(root / "shot.png", 1280, 800)
     environ = {"OPENADAPT_INLINE_IMAGES": protocol}
-    output = _rich(root, environ, broken={"screenshot": shot})
+    output = _rich(root, environ, act3="break", broken={"screenshot": shot})
     assert marker in output
     # The text boxes come first in every terminal; the screenshot is extra.
     visible = _visible(output)
-    assert "╭─ The screen" in visible and "The database" in visible
+    assert "╭─ The screen" in visible and "OpenEMR's record" in visible
     assert visible.index("╭─ The screen") < visible.index("The screen's screenshot")
 
 
@@ -878,15 +1110,17 @@ def test_terminal_view_shows_the_screen_as_text_without_a_confirmed_protocol(
 
     root.mkdir()
     shot = _png(root / "shot.png", 1280, 800)
-    output = _rich(root, environ, broken={"screenshot": shot})
+    output = _rich(root, environ, act3="break", broken={"screenshot": shot})
     assert "\x1b]1337;" not in output and "\x1b_G" not in output
     visible = _visible(output)
-    assert "╭─ The screen" in visible and "The database" in visible
+    assert "╭─ The screen" in visible and "OpenEMR's record" in visible
     assert "The screen's screenshot" not in visible
 
 
 def test_terminal_view_falls_back_when_the_screenshot_is_missing(root):
-    output = _rich(root, {"TERM_PROGRAM": "iTerm.app"}, broken={"screenshot": None})
+    output = _rich(
+        root, {"TERM_PROGRAM": "iTerm.app"}, act3="break", broken={"screenshot": None}
+    )
     assert "\x1b]1337;" not in output
     assert "╭─ The screen" in _visible(output)
 
@@ -1179,7 +1413,7 @@ def test_real_quickstart(tmp_path, monkeypatch, capfd):
     outcome = run_quickstart(
         root,
         visible=False,
-        break_it=True,
+        last_act=True,
         verbose=False,
         steps=_steps,
         stream=stream,
@@ -1190,10 +1424,12 @@ def test_real_quickstart(tmp_path, monkeypatch, capfd):
     runs = len(FlowEngine.inputs)
     assert outcome.checked == runs, output
     assert outcome.model_calls == 0
-    assert outcome.broken is not None and outcome.broken.stopped
-    assert outcome.broken.new_records == 0
-    assert outcome.broken.transaction_outcome == "RECONCILIATION_REQUIRED"
-    assert f"{runs} of {runs} saved and checked" in output
+    restart = outcome.restart
+    assert restart is not None and restart.held, output
+    assert restart.killed and restart.copies == [1, 1]
+    assert restart.after[0].skipped and restart.after[0].actions == 0
+    assert restart.after[0].ledger_outcome == "VERIFIED"
+    assert f"{runs} of {runs} {checked_word()}" in output
     from openadapt_flow import sealed_set
 
     notes = []
@@ -1223,7 +1459,7 @@ def test_real_quickstart(tmp_path, monkeypatch, capfd):
         if path.name != "seal.html":
             for note in notes:
                 assert note not in data, path
-    for folder in ("recording", "bundle", "run-1", "run-broken"):
+    for folder in ("recording", "bundle", "run-1", "restart/note-1"):
         assert sealed_set.is_sealed(root / folder), folder
         # Every file on disk is in the folder's index: a plaintext file
         # outside it makes the next read of the folder refuse.
@@ -1240,7 +1476,7 @@ def test_real_quickstart(tmp_path, monkeypatch, capfd):
     assert "in plaintext at" not in err
 
 
-def test_the_seal_pages_are_run_ones_and_the_stopped_runs(tmp_path, monkeypatch):
+def test_the_seal_page_is_run_ones(tmp_path, monkeypatch):
     """Runs finish in any order; the page the finale opens is the first run's."""
 
     from openadapt import seal_view
@@ -1257,46 +1493,12 @@ def test_the_seal_pages_are_run_ones_and_the_stopped_runs(tmp_path, monkeypatch)
         ),
     )
     runs = [_run(tmp_path, index) for index in (3, 2, 1, 5, 4)]
-    broken = _broken(tmp_path)
-    for run_dir in [run.run_dir for run in runs] + [broken.run_dir]:
-        run_dir.mkdir(parents=True)
-        (run_dir / "seal.json").write_text("{}")
-    engine = FlowEngine(tmp_path, visible=False)
-    pages = engine.seal_pages(runs, broken)
+    for run in runs:
+        run.run_dir.mkdir(parents=True)
+        (run.run_dir / "seal.json").write_text("{}")
+    pages = FlowEngine(tmp_path, visible=False).seal_pages(runs)
     assert pages.verified == tmp_path / "run-1" / "seal.html"
-    assert pages.broken == tmp_path / "run-broken" / "seal.html"
-    assert written == [
-        ("run-1", "Run 1 of 5"),
-        ("run-broken", "The run with the failed save"),
-    ]
-
-
-def test_an_unsealed_stopped_run_gets_no_page(tmp_path, monkeypatch):
-    from openadapt import seal_view
-    from openadapt.quickstart.engine import FlowEngine
-
-    monkeypatch.setattr(seal_view, "bundle_graph", lambda bundle: {"nodes": []})
-    monkeypatch.setattr(
-        seal_view, "write_seal_page", lambda run_dir, **kw: run_dir / "seal.html"
-    )
-    pages = FlowEngine(tmp_path, visible=False).seal_pages([], _broken(tmp_path))
-    assert pages.broken is None and pages.verified is None
-
-
-def test_sealing_the_stopped_run_signs_its_report(tmp_path, monkeypatch):
-    from openadapt.quickstart.engine import FlowEngine
-
-    sealed = []
-
-    def seal_run(run_dir, **kw):
-        sealed.append(run_dir.name)
-        (run_dir / "seal.json").write_text("{}")
-
-    monkeypatch.setattr("openadapt_flow.offline_seal.seal_run", seal_run)
-    broken = _broken(tmp_path)
-    broken.run_dir.mkdir(parents=True)
-    assert FlowEngine(tmp_path, visible=False).seal_broken(broken) is True
-    assert sealed == ["run-broken"]
+    assert written == [("run-1", "Run 1 of 5")]
 
 
 # ---------------------------------------------------------------------------
@@ -1489,9 +1691,102 @@ def test_quickstart_defaults_non_interactive_under_ci_even_with_tty(
     quickstart_mod.run_quickstart(
         tmp_path / "qs",
         visible=False,
-        break_it=True,
+        last_act=True,
         verbose=False,
         steps=lambda o: NextSteps(verify=None, record="r", agent="a"),
         stream=_Terminal(),
     )
     assert seen["interactive"] is False
+
+
+# ---------------------------------------------------------------------------
+# The save that only looks fine
+# ---------------------------------------------------------------------------
+
+
+def test_the_save_that_only_looks_fine_is_stopped_at_the_reopened_record(root):
+    output, outcome = _plain(FakeEngine(root))
+    act = output[output.index("[5/6] ") : output.index("[6/6] ")]
+    assert act.startswith("[5/6] Run it against a faulty server\n")
+    assert "drops the note but still reports success" in act
+    assert '"Recheck blood pressure next month"' in act
+    assert 'form closed · no error shown · "saved" message · note shown' in act
+    assert "✗ Note: typed value not found" in act
+    assert "■ STOPPED: a person needs to check the record" in act
+    assert "A person checks the record before anything is retried." not in act
+    assert "Only the reopened record" not in act
+    assert outcome.catch is not None and outcome.catch.caught
+    assert "Total: 8 saves · ✓ 7 VERIFIED · ■ 1 STOPPED" in output
+
+
+def test_a_screen_flag_the_run_did_not_observe_is_not_claimed(root):
+    check = _check(
+        checked_how="unchecked",
+        fields_read=0,
+        fields_matched=0,
+        error_shown=None,
+    )
+    output, outcome = _plain(
+        FakeEngine(root, catch={"check": check, "screen_showed_note": False})
+    )
+    act = output[output.index("[5/6] ") : output.index("[6/6] ")]
+    assert "· errors not observed" in act
+    assert "no error shown" not in act
+    assert "note shown" not in act
+    # Without the error flag the save's screen wasn't seen to look right, so
+    # the stop isn't attributed to the reopened record.
+    assert outcome.catch is not None and not outcome.catch.caught
+    assert "Only the reopened record" not in act
+    assert "Next: The save that only looked fine wasn't caught" in output
+
+
+def test_a_save_that_only_looks_fine_but_verified_fails_the_quickstart(root):
+    output, outcome = _plain(
+        FakeEngine(
+            root,
+            catch={
+                "execution_outcome": "VERIFIED",
+                "transaction_outcome": "VERIFIED",
+                "check": _check(),
+                "escalated": False,
+            },
+        )
+    )
+    assert "VERIFIED (expected a stop; treat this build as broken)" in output
+    assert "Next: The save that only looked fine wasn't caught" in output
+    assert "claude mcp add" not in output
+
+
+def test_openemr_has_no_looks_fine_act(root):
+    engine = FakeEngine(root, act3="break")
+    output, outcome = _plain(engine)
+    assert "looks fine" not in engine.calls
+    assert outcome.catch is None
+    assert "[5/5] " in output
+
+
+def test_flagged_for_review_only_when_the_run_left_it_to_a_person(root):
+    from openadapt.quickstart.view import catch_verdict
+
+    assert catch_verdict(_catch(root)) == "STOPPED: a person needs to check the record"
+    unflagged = _catch(root, transaction_outcome="HALTED", escalated=False)
+    assert unflagged.caught
+    assert catch_verdict(unflagged) == "STOPPED, not marked done"
+
+
+def test_the_total_counts_only_saves_and_names_every_verdict(root):
+    from openadapt.quickstart.view import tally_line
+
+    marks = Marks("utf-8")
+    outcome = Outcome(root=root)
+    outcome.runs = [
+        _run(root, 1),
+        _run(root, 2, checked=False, execution_outcome="HALTED"),
+        _run(root, 3, checked=False, execution_outcome="FAILED"),
+        # Stopped before its first click: it never reached a save.
+        _run(root, 4, checked=False, execution_outcome="HALTED", not_ready=True),
+    ]
+    outcome.catch = _catch(root)
+    line = tally_line(outcome, marks)
+    assert line is not None
+    assert line.startswith("4 saves · ✓ 1 VERIFIED · ■ 2 STOPPED · ✗ 1 not VERIFIED")

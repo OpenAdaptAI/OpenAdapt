@@ -1,6 +1,6 @@
 # Publish a wrapped task as an API
 
-`openadapt wrap` runs an agent task once, compiles it into a checked program
+`openadapt wrap` runs an agent task, compiles it into a checked program
 and reuses that program. `openadapt wrap publish` uploads the program to
 OpenAdapt Cloud, which runs it for you behind an HTTPS endpoint. Each call
 returns a receipt that says whether the write was read back from the system
@@ -63,6 +63,23 @@ Save this as `task.json`, with your app's address:
 `expect` names the fields that every record this task saves shares (here,
 the demo list). `verifier` is the read that checks the save independently.
 
+`canary_params` are the values of the test save (the canary) that runs
+before the program is admitted. The canary is a real save, so choose values
+that are safe to write to the app.
+
+The checks want exactly one record that matches the canary's values. If the
+app already has one, from an earlier wrap of the same task or an earlier
+attempt, `wrap` adds a short random suffix to one text input of that canary,
+for example `canary note 1 oa3f9c2e`. Otherwise the values are saved as
+written. The suffix goes on the longest input that the checks compare as plain
+text and whose value has a letter. It never goes on a sign-in input, an email
+address, a URL, or an input the checks declare as a code (`map`) or a typed
+value (`kind`). A field that accepts only certain text, such as a list of
+options stored as their labels or a date written in words, can still get it,
+and then the canary fails without saving anything wrong. To keep the values
+exactly as written, add `"unique_canaries": false` and remove the earlier
+canary's record before you wrap the task again.
+
 ## 4. Wrap the task
 
 ```bash
@@ -70,17 +87,70 @@ openadapt wrap --task task.json --request-id first-run \
   --param note="hello from the agent" --max-cost-usd 2 --person "Your Name"
 ```
 
-The agent does the task once. Confirm the proposed read-back checks, review
-the steps and attend the canary when the terminal asks. The program is then
-admitted, and later calls run it with no model calls.
+`wrap` asks you two questions.
 
-`--person` needs an interactive terminal: the person's typed confirmations are
-the admission evidence, so `wrap` refuses `--person` when input is piped or
-the run is a script. To admit without a person at the terminal, pass
+1. **Before the agent starts:** it shows what the agent may do on this run
+   and asks `Allow it? [y/N]`. That covers the app's origins, the values you
+   passed, the text the task declares and the one record it may save. On
+   `y`, `wrap` records your permission as a signed teach authorization. Every agent-taught program
+   needs one, or admission refuses it with `teach_auth_not_recorded`. The
+   first time, it also creates your approver key in the key directory. The
+   key is encrypted under `OPENADAPT_JIT_KEY_PASSPHRASE` if you set it, else
+   under a passphrase derived from this computer's local key, so you aren't
+   asked for one. Input values are stored as digests, never as text. The
+   agent then does the task, and its one save goes ahead after the
+   right-record check; a second save is refused.
+2. **After the run:** it shows the record checks that decide VERIFIED from
+   now on and the program's steps, and asks `Admit this program if its test
+   save verifies? [y/N]`. On `y` it runs a test save (the canary) with your
+   `canary_params` and admits the program only if that save ends VERIFIED.
+
+If a first run fails and you run `wrap` again with the same values, it
+reuses the permission you gave and asks only the second question.
+
+Without `--approver-root` or `OPENADAPT_APPROVER_ROOT`, `wrap` trusts only an
+approver list rooted in your own key. For a team list, pin its root and set
+the passphrase. If you aren't on the list, `wrap` stops and prints the
+command an approver on it runs to add you. To use a statement signed
+elsewhere, pass `--teach-authorization` and `--approver-root` instead.
+
+`--person` needs an interactive terminal: the person's answers are the
+admission evidence, so `wrap` refuses `--person` when input is piped or the
+run is a script. The questions go to stderr, so you can send stdout (the JSON
+result) to a file. To admit without a person at the terminal, pass
 `--admit-key` with the encrypted key of a registered admitter instead.
 
 If the model key for `--provider` is not set, `wrap` stops before the agent
 starts with `[MISSING_MODEL_KEY]` and the variable to set. Nothing is recorded.
+
+`wrap` prints one JSON result. `verified` says whether this call's own save
+was read back `VERIFIED`: run 1's save on a first run, the program's save on
+a later run. The exit status follows from it:
+
+| Exit status | When |
+|---|---|
+| 0 | `verified` is `true`, or `status` is `admitted`. |
+| 1 | Anything else that ran, such as a run that halted or an attempt to check in the app (`RECONCILIATION_REQUIRED`). |
+| 2 | Nothing ran: a setup problem, a missing model key, or `wrap run` with no admitted program. |
+| 130 | Interrupted (Ctrl-C); the wrapped command was stopped. |
+
+Run 1 can save and be read back while the program is not admitted yet (a
+`draft`, or a failed canary), so check `status` as well as the exit status.
+
+A program is admitted only after its canary ended `VERIFIED`, so admission
+exits 0 even when `verified` is `false`. That happens when you run `wrap`
+again after a failed canary: the earlier attempt's run 1 already saved your
+values, so this attempt only runs the canary and admits the program. `wrap`
+says on stderr that this attempt saved nothing with your inputs. Check the
+app before you save the same values again. When you wrap your own agent
+command (`-- COMMAND`) and it exits with an error, `wrap` exits with that
+command's status instead.
+
+The first run writes a JIT draft (its recording, bundle and run folders) in
+plaintext. `wrap` prints one warning about it per run, and every plaintext
+write still gets a line in the plaintext ledger
+(`~/.openadapt/plaintext-at-rest.jsonl` by default). With
+`OPENADAPT_FLOW_AT_REST=strict`, Flow refuses to write the plaintext draft.
 
 ## 5. Publish
 

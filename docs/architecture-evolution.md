@@ -8,7 +8,7 @@
 
 ## Executive Summary
 
-This document traces the evolution of OpenAdapt from its original alpha vision through the modern modular implementation, synthesizing state-of-the-art GUI agent research into a unified framework. OpenAdapt's core innovation is **demonstration-conditioned automation**: "show, don't tell."
+This document traces the evolution of OpenAdapt from its original alpha vision through the modern modular implementation, drawing on current GUI agent research. OpenAdapt's core innovation is **demonstration-conditioned automation**: "show, don't tell."
 
 ---
 

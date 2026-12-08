@@ -7,7 +7,7 @@ practice-management fixture served through its real transactional backend.
 ```bash
 openadapt-flow demo                                      # both runs, one proof page
 openadapt-flow tutorial                                  # the whole loop, VERIFIED
-openadapt-flow tutorial --break-it                       # then watch it catch a failed save
+openadapt-flow tutorial --break-it                       # then watch it catch a dropped note
 openadapt-flow tutorial --guided                         # perform the demo yourself
 ```
 
@@ -16,7 +16,7 @@ openadapt-flow tutorial --guided                         # perform the demo your
 `demo` runs `tutorial --break-it` without the stage-by-stage output, then
 writes one self-contained page, `openadapt-demo/index.html`, and opens it when
 a display is available (`--no-open` skips that). The page puts the two final
-screens side by side, shows the record check under each run (1 note, then 0),
+screens side by side, shows the record check under each run (1 typed note, then 0),
 lists the choices a person gets when the second run stops, and folds the
 engine's exact terms under "Technical details". When the demo goes as
 expected, the terminal shows 8 lines. If the first run doesn't end "Done and
@@ -74,30 +74,33 @@ shown.
 
 ## What `--break-it` does
 
-`--break-it` reruns the **same certified bundle** with the save set to fail:
-the server rejects the write, so nothing lands, yet every on-screen check
-still passes. The independent read of the system of record refutes the mined
-`record_written` contract and the engine **HALTS** at the consequential step
-instead of reporting done. The
-caught fault's evidence is a clearly-labeled local `run-broken/REPORT.md`; no
-shareable receipt is emitted for it, because only `VERIFIED` runs may use the
-success rail.
+`--break-it` reruns the **same certified bundle** against a partial save
+(`?fault=partial`): the app stores the encounter but drops the typed note,
+the way real apps do when a field fails a length, encoding or mapping rule
+without an error. The form closes and the saved message shows the note, so
+every on-screen check passes. Reading the record back shows the encounter with
+a blank note, which is what a careful person sees when they reopen it. The
+mined `field_equals` contract on the note is refuted and the engine **HALTS**
+at the consequential step instead of reporting done. The caught fault's
+evidence is a clearly-labeled local `run-broken/REPORT.md`; no shareable
+receipt is emitted for it, because only `VERIFIED` runs may use the success
+rail.
 
 ```
-  The screen claimed:  every on-screen check passed -- the app painted its success banner
+  Injected fault:      'partial' -- the app saves the encounter but drops the typed note
+  On screen:           every on-screen check passed, including the saved message
                        (observed on screen: "Encountersaved-")
-  The verifier found:  1/2 declared effect(s) REFUTED by an independent
-                       read of the system of record, which holds 0 record(s)
+  The verifier found:  1/2 declared effect(s) REFUTED by reading the record
+                       back: 1 encounter(s), 0 with the note as typed
   The engine did:      HALTED at the consequential step instead of claiming
                        success (transaction: RECONCILIATION_REQUIRED, billable: no)
   Result:              Check the record. A save may have gone through. A person checks the record before anything is retried.
 ```
 
-The halted run doesn't retry the write either: delivery is uncertain, so the
-transaction ends in `RECONCILIATION_REQUIRED` for a person to settle. That's
-why the plain result is "Check the record" and not "Stopped before saving":
-the store really is empty, but the engine says nothing was written only when
-it can prove that for every declared effect.
+The halted run doesn't retry the write either: part of the save landed, so
+a resend could create a second encounter. The transaction ends in
+`RECONCILIATION_REQUIRED` for a person to settle. That's why the plain
+result is "Check the record" and not "Stopped before saving".
 
 ## What `--guided` does
 
@@ -121,6 +124,23 @@ The tutorial's signed `receipt.json` is signed with the demo key, not this
 computer's Seal key, because MockMed is a synthetic app. A receiver that pins
 this computer's key refuses it, so it can't pass for proof about a real
 system. See [`RECEIPTS.md`](RECEIPTS.md#runs-on-a-synthetic-app-use-the-demo-key).
+
+`openadapt quickstart` compiles its bundled MockMed recording with a fixed
+`reproducible_seed` (see [`phi_at_rest.md`](phi_at_rest.md)) when the installed
+openadapt-flow supports it, so repeated runs of one release produce the same
+program bundle and the same `bundle_content_digest`. This has been measured
+for headless runs on macOS. A run that encrypts its files at rest (the
+default) and one that doesn't give two different digests, since `encrypted`
+is part of the program. A visible (`--watch`) run or another operating system
+may render the screenshots differently and so give another digest. OpenAdapt
+Cloud lists a published tutorial Seal only
+when that digest is in its pinned list (`RECEIPT_GALLERY_SAMPLE_BUNDLE_DIGESTS`).
+The digest belongs to a release: it changes whenever the tutorial app, the
+recorded demonstration, or the compiler's output changes, so each release that
+changes it needs its new digest added to that list. Check it by running the
+quickstart twice and comparing `content_digest` in `bundle/manifest.json`.
+`openadapt-flow tutorial` and `demo` still compile with fresh random salts, so
+their digests differ from run to run.
 
 ## Drive the same stages by hand
 

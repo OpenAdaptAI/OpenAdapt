@@ -240,8 +240,16 @@ async function sendMsg(msg, senderUrl) {{
     'chrome-extension://testext/sidepanel.html'
   );
 
-  // 1. Child popup tab opens from active run's parent quoting tab 10
+  // 1. Child popup tab opens from active run's parent quoting tab 10; its
+  // page reports in with the window.opener a popup keeps.
   listeners.tabsCreated[0](tabsById[25]);
+  await new Promise((resolve) => {{
+    listeners.onMessage[0](
+      {{ type: 'CONTENT_READY', hasOpener: true }},
+      {{ tab: {{ id: 25 }}, frameId: 0 }},
+      resolve
+    );
+  }});
   await new Promise((r) => setTimeout(r, 20));
 
   // 2. Non-sidepanel sender is rejected
@@ -457,7 +465,7 @@ const bgCtx = vm.createContext({{
       onCreated: {{ addListener: () => {{}} }},
       onUpdated: {{ addListener: (fn) => tabUpdatedListeners.push(fn) }},
       onRemoved: {{ addListener: (fn) => tabRemovedListeners.push(fn) }},
-      query: (q, cb) => cb([{{ id: 42, active: true, url: 'https://portal.example.com/quote' }}]),
+      query: (q, cb) => cb([{{ id: 42, windowId: 1, active: true, url: 'https://portal.example.com/quote' }}]),
       sendMessage: (id, m, cb) => {{ tabMessages.push({{ tabId: id, msg: m }}); if (cb) cb(); }},
     }},
     windows: {{
@@ -502,13 +510,13 @@ function sendBg(msg, sender) {{
     {{ tab: {{ id: 42 }}, frameId: 0, origin: 'https://portal.example.com' }}
   );
   const okSetRec = await sendBg(
-    {{ type: 'SET_RECORDING', active: true }},
+    {{ type: 'SET_RECORDING', active: true, windowId: 1 }},
     {{ url: 'chrome-extension://testext/sidepanel.html' }}
   );
 
   // 2. Real COPILOT_SYNC_STATE wires activeRunTabId=42 from active tab and broadcasts SET_RUN_ACTIVE
   const initialSync = await sendBg(
-    {{ type: 'COPILOT_SYNC_STATE' }},
+    {{ type: 'COPILOT_SYNC_STATE', windowId: 1 }},
     {{ url: 'chrome-extension://testext/sidepanel.html' }}
   );
   const wiredRunTabId = bgCtx.__openadaptExtensionBackground.activeRunTabId;
@@ -544,7 +552,7 @@ function sendBg(msg, sender) {{
   const pendingWhilePaused = bgCtx.__openadaptExtensionBackground.pendingSaves;
 
   const syncResp = await sendBg(
-    {{ type: 'COPILOT_SYNC_STATE' }},
+    {{ type: 'COPILOT_SYNC_STATE', windowId: 1 }},
     {{ url: 'chrome-extension://testext/sidepanel.html' }}
   );
 
@@ -1057,7 +1065,7 @@ const chromeMock = {{
     onCreated: {{ addListener: (fn) => listeners.tabsCreated.push(fn) }},
     onUpdated: {{ addListener: (fn) => listeners.tabsUpdated.push(fn) }},
     onRemoved: {{ addListener: () => {{}} }},
-    query: (q, cb) => cb([{{ id: 77, windowId: 1 }}]),
+    query: (q, cb) => cb([{{ id: 77, windowId: 1, active: true, url: 'https://sso.example.com/login' }}]),
     sendMessage: (tabId, msg, cb) => {{ tabMessages.push({{ tabId, msg }}); if (cb) cb(); }},
   }},
   windows: {{
@@ -1085,7 +1093,7 @@ function send(msg, sender) {{
 (async () => {{
   const sp = {{ url: 'chrome-extension://testext/sidepanel.html' }};
   // Enable recording via sidepanel (no active co-pilot run!)
-  const recOn = await send({{ type: 'SET_RECORDING', active: true }}, sp);
+  const recOn = await send({{ type: 'SET_RECORDING', active: true, windowId: 1 }}, sp);
   const recGet = await send({{ type: 'GET_RECORDING' }}, sp);
 
   // Content script detects sign-in wall during recording-only mode
@@ -1162,7 +1170,10 @@ const chromeBg = {{
     onCreated: {{ addListener: (fn) => tabCreatedListeners.push(fn) }},
     onUpdated: {{ addListener: () => {{}} }},
     onRemoved: {{ addListener: () => {{}} }},
-    query: (_q, cb) => cb([{{ id: 10, windowId: 1 }}, {{ id: 99, windowId: 2 }}]),
+    query: (_q, cb) => cb([
+      {{ id: 10, windowId: 1, active: true, url: 'https://portal.example.com/quote' }},
+      {{ id: 99, windowId: 2, active: true, url: 'https://other.example.com/' }},
+    ]),
     get: async (id) => ({{ id, windowId: id === 10 ? 1 : 2 }}),
     sendMessage: (tabId, msg, cb) => {{
       tabMessages.push({{ tabId, msg }});
@@ -1265,7 +1276,7 @@ function mkInput(attrs) {{
   }};
 
   // User clicks Start Recording in side panel -> background broadcasts SET_RECORDING(true)
-  await sendToBg({{ type: 'SET_RECORDING', active: true }}, sp);
+  await sendToBg({{ type: 'SET_RECORDING', active: true, windowId: 1 }}, sp);
   await new Promise((r) => setTimeout(r, 30));
   const recOnlyAuth = await sendToBg({{ type: 'COPILOT_GET_AUTH_STATE', tabId: 10 }}, sp);
   const tab10Paused = c10.authPaused;

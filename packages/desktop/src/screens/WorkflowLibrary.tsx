@@ -40,7 +40,6 @@ export function WorkflowLibrary({
     <div className="content">
       <div className="page-head">
         <div className="titles">
-          <p className="eyebrow">Local library</p>
           <h1>Workflows</h1>
         </div>
         <Button variant="primary" onClick={onRecord}>
@@ -50,9 +49,7 @@ export function WorkflowLibrary({
 
       <Card>
         <CardHead
-          eyebrow="Compiled"
           title="Your workflows"
-          sub="Recorded, compiled, and replayable on this machine."
         />
         {loading ? (
           <p className="page-sub">Loading…</p>

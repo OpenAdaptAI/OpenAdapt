@@ -261,9 +261,21 @@ class WrappedTask:
                         "status": "REFUSED",
                         "reason": "RECEIPT_BINDING_UNAVAILABLE",
                     }
-        except Exception:  # noqa: BLE001 - preserve uncertain writes without reflecting values
+        except Exception as exc:  # noqa: BLE001 - preserve uncertain writes without reflecting values
             # The call may have written before failing. A terminal, nonretryable
-            # result keeps this request from being sent again.
+            # result keeps this request from being sent again. Name the error's
+            # type (never its message, which can hold values) so the person can
+            # find the cause.
+            import sys
+
+            # The run id carries no caller text; the request id may.
+            print(
+                f"openadapt wrap: run {begin.run_id} stopped with "
+                f"{type(exc).__module__}.{type(exc).__name__} before it had "
+                "a result; it may have written, so it is "
+                "RECONCILIATION_REQUIRED",
+                file=sys.stderr,
+            )
             result = dict(envelope, status="RECONCILIATION_REQUIRED", verified=False)
         if "receipt_binding" not in result:
             result["receipt_binding"] = unbound("NO_RECEIPT")
@@ -278,10 +290,22 @@ class WrappedTask:
         return result
 
 
+#: Skill-path statuses where no program ran, so no producer is named: no
+#: admitted program, a held attempt, or no baseline to check against.
+_NOTHING_RAN = frozenset(
+    {"NO_ADMITTED_PROGRAM", "CACHE_HALTED", "BASELINE_UNAVAILABLE"}
+)
+
+
 def _agent_used(run: SkillRun, agent: Any) -> str | None:
     """Identify the agent or compiled plan that produced this wrapped run."""
-    if run.path == "program":
-        sha = run.replay.get("program_sha256") if isinstance(run.replay, dict) else None
+    if run.path == "skill":
+        # The cached path never runs the agent: either the compiled program
+        # replayed, or nothing ran (see ``_NOTHING_RAN``).
+        if run.status in _NOTHING_RAN:
+            return None
+        replay = run.replay if isinstance(run.replay, dict) else {}
+        sha = replay.get("program_sha256")
         return f"compiled-plan@{str(sha)[:12]}" if sha else "compiled-plan"
     if agent is None:
         return None

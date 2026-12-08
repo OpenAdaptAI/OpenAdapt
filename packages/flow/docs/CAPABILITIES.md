@@ -169,7 +169,7 @@ Compiled workflows can also be emitted as Agent Skills or MCP servers
 ## From a prompt to a program
 
 `openadapt-flow compile-agent "<prompt>"` lets a computer-use agent (Claude, on
-your own key) do the task once in a harness that gives it the page's structure
+your own key) do the task in a harness that gives it the page's structure
 first and a screenshot only when it asks or after a save, and that checks the
 right record is on screen before every save. If the system of record shows
 exactly the record the task named, the run is compiled, a person confirms the

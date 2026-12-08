@@ -34,16 +34,48 @@ changes the run's exit code and calls no model.
 - a disclosure map: salted commitments to the program name, Flow version and
   run id;
 - an evidence scope (`evidence_scope`, `openadapt.evidence-scope/v1`): the
-  check level the weakest save reached, the receipt word (`VERIFIED` only at
-  level 3, a separate session, or level 4, the system of record, and then
-  with its basis; otherwise `SHOWN` or `RECORDED`), the wire the run watched,
-  and what the evidence did not cover. It always lists server-side async and
-  outbound effects, and, because a run report has no per-read time yet,
-  `read_back_time`. `VERIFIED` means the read-back showed the value when it
-  ran, not that it persisted. A run whose saves were checked below level 3
-  gets `UNKNOWN` (`below_verified_level`), never `VERIFIED`. Receipts written
-  before this field, and a `VERIFIED` run whose report has no `readback`
-  block (it made no save), have no evidence scope and still verify.
+  check level the weakest save reached, the receipt word, its basis, the
+  wire the run watched, and what the evidence did not cover. `VERIFIED`
+  always names the basis that earned it. The baseline is the check a careful
+  person does after a save, basis `post_save_screen` (level 1): the form left
+  edit mode, no error is shown, and every intended value was read on the
+  screen, field by field, and matched. A banner or toast alone never earns
+  it. The same check after reopening the record is `reopened_record`
+  (level 2). Stronger evidence is a stronger basis on the same word:
+  `separate_session` or `fresh_reload` (level 3), and `system_api`,
+  `activity_log`, `db_frame` or `owned_connection` (level 4). Anything less,
+  such as a field that was not read, is `RECORDED`. The block always lists
+  server-side async and outbound effects, and, because a run report has no
+  per-read time yet, `read_back_time`. `VERIFIED` means the read-back showed
+  the value when it ran, not that it persisted.
+- In a browser, the runtime records a post-save screen check for each save
+  in `report.json` (`readback.saves[].screen_check`, counts and flags only):
+  how many typed values were read under their label and matched, whether
+  the form left edit mode, and whether an error appeared. A run checked on
+  the acting screen earns `post_save_screen` only when every save's check is
+  complete. Without that, and on a backend that can't read the page
+  (desktop, Citrix, RDP), its receipt says `RECORDED`, with outcome `UNKNOWN`
+  (`below_verified_level`). A regulated profile (`separate_session` or
+  stronger) refuses to run a program whose saves can only be checked on the
+  screen.
+- When the post-save check is complete and reloading the page can't repeat
+  the save, the runtime then reopens the record the way a person does: it
+  loads the same page fresh in a new tab of the same session and reads every
+  typed value again. If they all show, the save is checked at level 2 and
+  the receipt names `reopened_record`. If one is missing (the browser showed
+  a value the server dropped or refused), the run stops at that save.
+  Reloading counts as safe when the save didn't load a new page, or when the
+  new page's address has no query string. Otherwise, or on a backend that
+  can't reopen, the check stays at level 1 (`post_save_screen`), and a value
+  the server dropped while the page still shows it can pass.
+- What a reopened check still can't see: an identical older record (same
+  values) that first appears after the save, and effects that happen on the
+  server later or are sent elsewhere (listed on every receipt).
+- Older receipts may say `SHOWN` for a re-read of the acting screen. They
+  still verify, and `openadapt receipt verify` labels the word as the older
+  format. Receipts written before the evidence scope existed, and a
+  `VERIFIED` run whose report has no `readback` block (it made no save), have
+  no evidence scope and still verify.
 
 **A receipt and its public card never contain screenshots, typed values,
 URLs or page text.** Evidence files, screenshots included, appear only by

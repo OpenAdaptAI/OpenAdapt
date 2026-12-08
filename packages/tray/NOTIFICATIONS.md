@@ -1,6 +1,6 @@
 # Notification System
 
-OpenAdapt Tray uses [desktop-notifier](https://github.com/samschott/desktop-notifier) for modern, native notifications across all platforms. This provides a rich notification experience with support for callbacks, action buttons, and platform-specific features.
+OpenAdapt Tray uses [desktop-notifier](https://github.com/samschott/desktop-notifier) for native notifications on macOS, Windows, and Linux, with support for callbacks, action buttons, and platform-specific features.
 
 ## Overview
 
@@ -171,7 +171,7 @@ notifications.cleanup()
 
 ## Integration with TrayApplication
 
-The notification system integrates seamlessly with the tray app:
+The tray app creates a `NotificationManager` at startup:
 
 ```python
 # In app.py

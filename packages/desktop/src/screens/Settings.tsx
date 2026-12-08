@@ -481,7 +481,7 @@ function GroundingModelCard({
         </p>
       ) : noOrgPolicy ? (
         <>
-          <Field label="Grounding-model rung">
+          <Field label="AI model">
             <Pill tone="ok">Off (local only)</Pill>
           </Field>
           <p className="page-sub">
@@ -497,7 +497,7 @@ function GroundingModelCard({
         </p>
       ) : (
         <>
-          <Field label="Grounding-model rung">
+          <Field label="AI model">
             <Pill tone={enabled ? "warn" : "ok"}>{enabled ? "On" : "Off (local only)"}</Pill>
           </Field>
           {enabled && (
@@ -534,7 +534,7 @@ function GroundingModelCard({
           <Pill tone="neutral">read-only</Pill>
           <span className="page-sub">
             {isAdmin
-              ? "Admins change this in the cloud dashboard (the single canonical write path)."
+              ? "Admins change this in the OpenAdapt Cloud dashboard."
               : "Only an organization admin can change this."}
           </span>
           <span className="spacer" />

@@ -1000,7 +1000,7 @@ halt does not prove earlier actions were harmless.
 
 ### 6. An agent that reads the app can be steered by it
 
-When an agent does a task once so it can be compiled (teach), or proposes a
+When an agent does a task so it can be compiled (teach), or proposes a
 repair, it reads the live app. A record note, a banner, a tooltip, an image's
 alt text or a server response can hold text written to steer it. Published
 work on computer-use agents shows such text often works. OpenAdapt does not
@@ -1139,6 +1139,13 @@ this computer's device key and, in organization mode, the organization's key
 ([`phi_at_rest.md`](phi_at_rest.md)). It protects
 files at rest, not a running session: anyone who can run commands as the
 signed-in person can read them, as Flow does.
+
+A network capture keeps only declared fields by default. What reads a
+capture (undo proposals, record checks, API steps, readiness import) works
+from the kept fields or refuses, naming the withheld field. It never treats
+a withheld body as empty. API steps and record checks from the app's reads
+need `--capture-network-bodies raw`
+([`NETWORK_CAPTURE.md`](NETWORK_CAPTURE.md#bodies-minimized-by-default)).
 
 See [`SANITIZED_ARTIFACTS.md`](SANITIZED_ARTIFACTS.md) for the review and
 exact-hash workflow, [`PRIVACY.md`](PRIVACY.md) for the field-level data map,

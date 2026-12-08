@@ -1,0 +1,18 @@
+{
+  "os": "macOS",
+  "image": "macos26",
+  "arch": "arm64",
+  "runs": [
+    {
+      "run": 1,
+      "digest": "c79eaaaa0cfc747fd4243acfc8e0c96c5885028ee8c53eb16f7630265c11fc24",
+      "encrypted": true
+    },
+    {
+      "run": 2,
+      "digest": "c79eaaaa0cfc747fd4243acfc8e0c96c5885028ee8c53eb16f7630265c11fc24",
+      "encrypted": true
+    }
+  ],
+  "stable": true
+}

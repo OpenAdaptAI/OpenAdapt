@@ -96,8 +96,18 @@ def test_the_kernel_job_lints_typechecks_and_runs_the_whole_suite():
     assert "mypy" in runs
     assert "pytest tests" in runs
     # Nothing narrows the suite on the PR tier.
-    (pytest_line,) = [line for line in runs.splitlines() if "pytest" in line]
-    assert pytest_line.strip() == "uv run --no-sync pytest tests -q"
+    pytest_lines = [
+        line.strip()
+        for line in runs.splitlines()
+        if line.strip().startswith("uv run --no-sync pytest")
+    ]
+    assert pytest_lines[0] == "uv run --no-sync pytest tests -q"
+    # The only other run is demo synthesis, over both of its test modules, and
+    # it fails when any of them is skipped or none ran.
+    (demo,) = pytest_lines[1:]
+    assert "../../tests/test_demo_synthesis.py" in demo
+    assert "../../tests/test_demo_synthesis_e2e.py" in demo and "-rs" in demo
+    assert "skipped" in runs and "--lock packages/types" in runs
     for step in job["steps"]:
         if "uses" in step:
             ref = step["uses"].split("@", 1)[1].split()[0]
@@ -113,6 +123,8 @@ def test_the_kernel_job_lints_typechecks_and_runs_the_whole_suite():
         ([".github/workflows/packages.yml"], "true"),
         (["packages/flow/openadapt_flow/ir.py"], "false"),
         (["openadapt/cli.py"], "false"),
+        (["openadapt/demo_synthesis.py"], "true"),
+        (["tests/test_demo_synthesis_e2e.py"], "true"),
         (["README.md"], "false"),
     ],
 )

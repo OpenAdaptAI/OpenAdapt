@@ -2,6 +2,18 @@
 
 Releases up to v2.2.0 are recorded in the [openadapt-agent repository](https://github.com/OpenAdaptAI/openadapt-agent/blob/main/CHANGELOG.md).
 
+## v2.3.0 (2026-12-08)
+
+- Support Python 3.13 and 3.14 (`requires-python = ">=3.11,<3.15"`), matching
+  `openadapt-flow` 4.2.0, which replaces `rapidocr-onnxruntime` with `rapidocr`
+  3.8.4 on 3.13 and newer.
+- Require `openadapt-flow[vision]>=4.2.0,<5` (and
+  `openadapt-flow[browser,macos,vision]>=4.2.0,<5` for the `tutorial` extra), so
+  an install on 3.13 or 3.14 always gets a Flow release that runs there.
+- The MCPB bundle's `uv.lock` resolves `openadapt-flow` 4.2.0 from PyPI. It no
+  longer points at a local `../flow` checkout, which a standalone bundle does
+  not have.
+
 ## v2.2.4 (2026-11-24)
 
 - Accept `openadapt-flow` 4.x (`openadapt-flow[vision]>=2.2.0,<5` and

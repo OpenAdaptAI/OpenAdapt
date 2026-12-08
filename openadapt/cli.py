@@ -218,7 +218,7 @@ def main():
     \b
     Quick Start (uv fetches Python 3.12 if needed):
         uvx --python 3.12 openadapt@latest quickstart
-    Or, on Python 3.11-3.12:
+    Or, on Python 3.11-3.14 (3.11-3.13 on an Intel Mac):
         python -m pip install --upgrade openadapt
         openadapt quickstart
 
@@ -452,14 +452,26 @@ def _run_flow(argv: list[str]) -> None:
 
 _DEFAULT_QUICKSTART_DIR = "openadapt-quickstart"
 
-# Oldest and newest interpreter the engine supports. openadapt-flow,
-# openadapt-agent, and Flow's OCR dependency publish Requires-Python <3.13, so
-# pyproject.toml installs them only below 3.13 while the launcher itself
-# installs on any Python >=3.11. Without that split, pip on 3.13 and 3.14
-# silently backtracked to openadapt 1.3.0, an unrelated pre-compiler CLI.
+# Oldest and newest interpreter the engine supports. openadapt-flow and
+# openadapt-agent publish Requires-Python <3.15 (onnxruntime has no wheels for
+# newer Pythons yet), so pyproject.toml installs them only below 3.15 while the
+# launcher itself installs on any Python >=3.11. Without that split, pip on a
+# newer Python silently backtracks to openadapt 1.3.0, an unrelated
+# pre-compiler CLI, as it did on 3.13 and 3.14 before Flow supported them.
 # tests/test_python_support.py keeps this range, the dependency markers, the
 # classifiers, and the CI guard matrix in step.
-_SUPPORTED_PYTHON = ((3, 11), (3, 12))
+_SUPPORTED_PYTHON = ((3, 11), (3, 14))
+
+#: The supported range as printed, for example "3.11\u20133.14".
+_SUPPORTED_RANGE = "{}.{}\u2013{}.{}".format(
+    *_SUPPORTED_PYTHON[0], *_SUPPORTED_PYTHON[1]
+)
+
+# Newest interpreter the engine supports on an Intel Mac. Flow's vision stack
+# needs onnxruntime, which publishes no macOS x86_64 wheel for Python 3.14, so
+# pyproject.toml leaves the engine out there and pip installs the launcher
+# alone (without that clause pip rejected 1.28.0 and fell back to 1.27.0).
+_INTEL_MAC_NEWEST_PYTHON = (3, 13)
 
 #: The documented first command: the newest launcher, on a Python the engine
 #: supports, with nothing installed first. tests/test_quickstart_command.py
@@ -473,6 +485,28 @@ _PYTHON_RERUN_ENV = "OPENADAPT_PYTHON_RERUN"
 
 def _host_platform() -> str:
     return sys.platform
+
+
+def _host_machine() -> str:
+    return platform.machine()
+
+
+def _intel_mac() -> bool:
+    return _host_platform() == "darwin" and _host_machine() == "x86_64"
+
+
+def _supported_python() -> tuple[tuple[int, int], tuple[int, int]]:
+    """Return the oldest and newest interpreter the engine supports here."""
+    oldest, newest = _SUPPORTED_PYTHON
+    if _intel_mac():
+        newest = min(newest, _INTEL_MAC_NEWEST_PYTHON)
+    return oldest, newest
+
+
+def _supported_range() -> str:
+    """Return this host's supported range as printed, for example "3.11\u20133.13"."""
+    oldest, newest = _supported_python()
+    return "{}.{}\u2013{}.{}".format(*oldest, *newest)
 
 
 def _python_fix() -> str:
@@ -525,23 +559,31 @@ def _python_minor() -> tuple[int, int]:
 
 def _python_supported() -> bool:
     """Return whether this interpreter is in the engine's supported range."""
-    oldest, newest = _SUPPORTED_PYTHON
+    oldest, newest = _supported_python()
     return oldest <= _python_minor() <= newest
 
 
 def _python_remedy() -> str:
     """Return the plain-language fix for this interpreter."""
     current = "{}.{}".format(*_python_minor())
+    supported = _supported_range()
     if _python_supported():
         # A supported interpreter can still refuse installs (PEP 668).
         reason = (
-            "OpenAdapt needs Python 3.11\u20133.12 in its own environment. "
+            f"OpenAdapt needs Python {supported} in its own environment. "
             f"This Python {current} is managed by your operating system, so "
             "pip can't add packages to it."
         )
+    elif _intel_mac() and _python_minor() <= _SUPPORTED_PYTHON[1]:
+        reason = (
+            f"OpenAdapt on an Intel Mac needs Python {supported}. This is "
+            f"Python {current}, and onnxruntime, which the engine needs, has no "
+            f"Intel Mac build for Python {current}, so only the launcher is "
+            "installed."
+        )
     else:
         reason = (
-            "OpenAdapt needs Python 3.11\u20133.12. This is Python "
+            f"OpenAdapt needs Python {supported}. This is Python "
             f"{current}, which the OpenAdapt engine doesn't support yet, so "
             "only the launcher is installed."
         )
@@ -556,9 +598,10 @@ def _echo_python_remedy() -> None:
 def _require_supported_python() -> None:
     """Stop before delegation when this interpreter cannot run the engine.
 
-    On Python 3.13 and newer pip installs the launcher without the engine
-    (see `_SUPPORTED_PYTHON`). Any command that needs the engine stops here
-    with the remedy instead of an ImportError or a misleading reinstall hint.
+    On a Python newer than the engine supports, pip installs the launcher
+    without the engine (see `_SUPPORTED_PYTHON`). Any command that needs the
+    engine stops here with the remedy instead of an ImportError or a
+    misleading reinstall hint.
     """
     if not _python_supported():
         _rerun_with_supported_python()
@@ -590,8 +633,8 @@ def _rerun_command() -> Optional[tuple[list[str], str]]:
 def _rerun_with_supported_python() -> None:
     """Rerun this command with Python 3.12 under ``uvx``; return if it can't.
 
-    ``uvx openadapt@latest quickstart`` on Python 3.13 or newer installs only
-    the launcher (the engine needs 3.11 or 3.12). uv can fetch 3.12 itself,
+    ``uvx openadapt@latest quickstart`` on a Python newer than the engine
+    supports installs only the launcher. uv can fetch 3.12 itself,
     so the same command runs again with ``--python 3.12`` and its exit code
     becomes this one's. Elsewhere this returns and the caller prints the fix.
     """
@@ -603,8 +646,8 @@ def _rerun_with_supported_python() -> None:
     argv, shown = rerun
     current = "{}.{}".format(*_python_minor())
     click.echo(
-        f"Python {current} can't run the OpenAdapt engine (it needs 3.11 or "
-        f"3.12), so this runs it with Python 3.12:\n  {shown}",
+        f"Python {current} can't run the OpenAdapt engine (it needs "
+        f"{_supported_range()}), so this runs it with Python 3.12:\n  {shown}",
         err=True,
     )
     try:
@@ -693,6 +736,7 @@ _QUICKSTART_OPTIONS = frozenset(
         "--watch",
         "--open",
         "--headless",
+        "--no-restart",
         "--no-break",
         "--verbose",
         "--headed",
@@ -823,7 +867,7 @@ def _quickstart_own(root: Path, url: Optional[str], watch: bool) -> None:
     default="mockmed",
     show_default=True,
     help=(
-        "The app to run it in. mockmed is bundled (about 22 seconds, no Docker). "
+        "The app to run it in. mockmed is bundled (about 30 seconds, no Docker). "
         "openemr runs OpenEMR 8.0.0.3 in Docker from a clone of the repository; "
         "the first run downloads and installs it, later runs reuse it."
     ),
@@ -846,11 +890,16 @@ def _quickstart_own(root: Path, url: Optional[str], watch: bool) -> None:
     ),
 )
 @click.option(
-    "--no-break",
-    "no_break",
+    "--no-restart",
+    "no_restart",
     is_flag=True,
-    help="Skip the last part, where one save fails silently.",
+    help=(
+        "Skip the last part, where the runner is stopped partway through a "
+        "batch and restarted."
+    ),
 )
+# The old name of --no-restart, kept so existing scripts still work.
+@click.option("--no-break", "no_break", is_flag=True, hidden=True)
 @click.option(
     "--verbose",
     is_flag=True,
@@ -877,7 +926,7 @@ def _quickstart_own(root: Path, url: Optional[str], watch: bool) -> None:
     "--own",
     is_flag=True,
     help=(
-        "Your own task: record it once (in the sample app, or your web app "
+        "Your own task: record it (in the sample app, or your web app "
         "with --url), run it with new inputs, and end with an agent tool."
     ),
 )
@@ -963,6 +1012,7 @@ def quickstart(
     app: str,
     watch: bool,
     open_seal: bool,
+    no_restart: bool,
     no_break: bool,
     verbose: bool,
     more: bool,
@@ -982,13 +1032,15 @@ def quickstart(
     headless: bool,
     break_it: bool,
 ) -> None:
-    """Show a task once, run it, then watch it catch a save that didn't happen.
+    """Show OpenAdapt a task, then run it, stop it mid-batch and restart it.
 
-    About 25 seconds, in a synthetic clinic app on this computer. OpenAdapt
+    About 30 seconds, in a synthetic clinic app on this computer. OpenAdapt
     turns one demonstration into a program, runs it on a new note and checks
-    the save in the app's database, then makes one save fail silently: the
-    screen says saved, the database has nothing, and OpenAdapt stops. The
-    program makes no AI calls. Nothing in the output directory is overwritten.
+    the save in the app's database. Then it starts a batch of two notes,
+    stops the runner process hard after note 1 saves, and starts it again:
+    the restart reads the write ledger on disk, skips note 1, and saves only
+    note 2. The program makes no AI calls. Nothing in the output directory is
+    overwritten.
 
     With --app openemr, the same three acts run on OpenEMR 8.0.0.3 in Docker,
     with the certified referral program: referrals registered at once and
@@ -1092,7 +1144,7 @@ def quickstart(
             outcome = run_quickstart(
                 root,
                 visible=visible,
-                break_it=not no_break,
+                last_act=not (no_restart or no_break),
                 verbose=verbose,
                 steps=steps,
                 interactive=False if yes else None,
@@ -1115,8 +1167,13 @@ def quickstart(
                 f"The quickstart stopped: {error}\nAnything it wrote is in {root}"
             ) from error
         raise
-    if outcome.checked != len(outcome.runs) or (
-        outcome.broken is not None and not outcome.broken.stopped
+    restart = outcome.restart
+    if (
+        outcome.checked != len(outcome.runs)
+        or (outcome.broken is not None and not outcome.broken.stopped)
+        # A restart that ran and went another way; one that couldn't start
+        # (no second process) was skipped, not failed.
+        or (restart is not None and not restart.error and not restart.held)
     ):
         raise click.exceptions.Exit(1)
 
@@ -1484,8 +1541,10 @@ _SECRET_REFERENCE = re.compile(r"^(?:env:[A-Z][A-Z0-9_]*|keychain:[^/\s]+/[^/\s]
 # clock (`Postcondition.text_clock`), which Flow 3.2 ignores. Launcher 1.24
 # requires Flow 4.0 (encryption at rest by default, receipts, handoffs/A2A,
 # `openadapt wrap`, and `openadapt flight`). Launcher 1.24.1 requires Flow
-# 4.0.1 (encrypted quickstart sealing fix #2683).
-_SUPPORTED_FLOW_RANGE = ">=4.0.1,<5.0.0"
+# 4.0.1 (encrypted quickstart sealing fix #2683). Launcher 1.27 requires
+# Flow 4.1 (the reproducible tutorial compile seed, #2881). Launcher 1.28
+# requires Flow 4.2 (the first release that runs on Python 3.13 and 3.14).
+_SUPPORTED_FLOW_RANGE = ">=4.2.0,<5.0.0"
 _RDP_INSTALL_COMMAND = _pip_install("openadapt[rdp]")
 _CHROMIUM_SYSTEM_LIBS_COMMAND = (
     f"{shlex.quote(sys.executable)} -m playwright install-deps chromium"
@@ -1495,7 +1554,7 @@ _CHROMIUM_SYSTEM_LIBS_COMMAND = (
 def _supported_flow_version(value: str) -> bool:
     """Return whether a stable Flow version is in the launcher's supported range."""
     parsed = _release_tuple(value)
-    return parsed is not None and (4, 0, 1) <= parsed < (5, 0, 0)
+    return parsed is not None and (4, 2, 0) <= parsed < (5, 0, 0)
 
 
 # The Python modules each native or remote Flow backend imports when its
@@ -1624,14 +1683,14 @@ def deploy(backend: str, secret_ref: tuple[str, ...]) -> None:
     if not _python_supported():
         click.echo(
             f"  [UNSUPPORTED] Python {platform.python_version()}; the OpenAdapt "
-            "engine supports Python 3.11\u20133.12"
+            f"engine supports Python {_supported_range()}"
         )
         for line in _python_fix().splitlines():
             click.echo(f"     {line}")
         # The engine and Playwright can't install on this interpreter, so the
         # later checks would only suggest a reinstall that can't help here.
         raise click.ClickException(
-            "Preflight failed. Reinstall OpenAdapt with Python 3.11\u20133.12 "
+            f"Preflight failed. Reinstall OpenAdapt with Python {_supported_range()} "
             "as shown above, and then run this command again."
         )
     flow_importable = find_spec("openadapt_flow") is not None
@@ -2505,7 +2564,7 @@ def proxy(command_ctx: click.Context) -> None:
 )
 @click.pass_context
 def wrap(command_ctx: click.Context) -> None:
-    """Run an agent task once, then reuse its checked compiled tool."""
+    """Run an agent task, then reuse its checked compiled tool."""
     _require_supported_python()
     wrap_main = _optional_engine_entrypoint(command_ctx, ("openadapt_flow.wrap.cli",))
     if wrap_main is None:
@@ -3557,6 +3616,11 @@ def _seal_publish_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--yes", action="store_true", help="publish without asking")
     parser.add_argument(
+        "--no-gallery",
+        action="store_true",
+        help="keep a sample-app run out of the public receipt gallery",
+    )
+    parser.add_argument(
         "--allow-ci",
         action="store_true",
         help="with --yes, publish even when CI is set",
@@ -3654,6 +3718,7 @@ def _publish_seal(argv: list[str]) -> int:
             dry_run=options.dry_run,
             names=options.names,
             github=options.github,
+            gallery=not options.no_gallery,
             endpoint_value=options.endpoint,
             say=click.echo,
             ask=_ask_line,
@@ -4564,7 +4629,7 @@ def _doctor_uv_tool_command(arguments: str) -> Optional[str]:
     ):
         return None
     major, minor = sys.version_info[:2]
-    py = f"{major}.{minor}" if (major, minor) in ((3, 11), (3, 12)) else "3.12"
+    py = f"{major}.{minor}" if _python_supported() else "3.12"
     flag = " --upgrade" if upgrade else ""
     return f"uv tool install --python {py}{flag} {spec}"
 
@@ -4735,11 +4800,11 @@ def doctor(backend: str | None, install_browser: bool, recording: bool):
         # Every later check would report the engine as missing and suggest a
         # reinstall that can't help on this interpreter. Say what will.
         click.echo(
-            "  [UNSUPPORTED] The OpenAdapt engine supports Python 3.11\u20133.12."
+            f"  [UNSUPPORTED] The OpenAdapt engine supports Python {_supported_range()}."
         )
         click.echo(_python_remedy())
         raise click.ClickException(
-            "System check failed. Reinstall OpenAdapt with Python 3.11\u20133.12 "
+            f"System check failed. Reinstall OpenAdapt with Python {_supported_range()} "
             "as shown above, and then run this command again."
         )
 

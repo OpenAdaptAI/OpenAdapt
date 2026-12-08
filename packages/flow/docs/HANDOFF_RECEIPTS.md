@@ -157,7 +157,9 @@ These rules apply to the verdict:
 `openadapt agent serve --handoffs` adds two read-only tools:
 
 - **`get_handoff {run_id}`** returns the run's public result as the payload,
-  with its receipt attached.
+  with its receipt attached. For an encrypted run it opens the public card
+  through the run's sealed set. It refuses sandbox runs and runs without a receipt
+  ([A2A.md](A2A.md), "When a run has no receipt").
 - **`verify_handoff {handoff}`** returns the verdict, checked against the
   server's pinned keys.
 

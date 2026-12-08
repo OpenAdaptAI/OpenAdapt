@@ -43,6 +43,7 @@ Stdlib only (``keyring`` and ``cryptography`` are imported lazily), so
 from __future__ import annotations
 
 import base64
+import contextvars
 import json
 import os
 import secrets
@@ -78,6 +79,11 @@ _KEYCHAIN_TIMEOUT_S: Final[float] = 30.0
 _KEY_BYTES: Final[int] = 32
 _lock = threading.Lock()
 _warned: set[str] = set()
+#: Open :func:`one_warning_line` blocks, and whether one of them already
+#: printed its line. Process-wide (not per thread): a wrapped run writes from
+#: its MCP endpoint's threads too, and the run gets one line in all.
+_one_line_depth = 0
+_one_line_printed = False
 
 
 class LocalKeyError(RuntimeError):
@@ -133,6 +139,29 @@ def opted_out(source: str) -> Iterator[None]:
                 os.environ.pop(name, None)
             else:
                 os.environ[name] = value
+
+
+@contextmanager
+def one_warning_line() -> Iterator[None]:
+    """Print at most one plaintext-at-rest warning while the block runs.
+
+    For one run of a command that writes several plaintext artifacts (a JIT
+    draft's recording, bundle and run directories): the first write prints
+    one line that names it and the ledger, and every later write in the block
+    gets its ledger line only. Nothing else changes: strict mode still
+    refuses before anything is written, and a write the ledger can't record
+    is still refused.
+    """
+    global _one_line_depth, _one_line_printed
+    with _lock:
+        _one_line_depth += 1
+    try:
+        yield
+    finally:
+        with _lock:
+            _one_line_depth -= 1
+            if _one_line_depth == 0:
+                _one_line_printed = False
 
 
 def explicit_key() -> bool:
@@ -286,12 +315,22 @@ def record_plaintext(purpose: str, reason: str) -> None:
 def _record(
     purpose: str, reason: str, *, warning: str, path: Optional[str] = None
 ) -> None:
+    global _one_line_printed
     strict()  # an unknown mode stops here too, not only at the CLI
     with _lock:
         if purpose in _warned:
             return
         _warned.add(purpose)
-    print(warning, file=sys.stderr)
+        quiet = _one_line_depth > 0 and _one_line_printed
+        if _one_line_depth > 0 and not quiet:
+            _one_line_printed = True
+            warning = (
+                "WARNING: this run writes files in plaintext that can hold "
+                f"patient data, starting with {purpose}. Each one is listed in "
+                f"{ledger_path()}. Set {MODE_ENV}=strict to refuse instead."
+            )
+    if not quiet:
+        print(warning, file=sys.stderr)
     try:
         ledger = ledger_path()
         ledger.parent.mkdir(parents=True, exist_ok=True)
@@ -763,14 +802,42 @@ def key_location() -> Optional[str]:
 DEFAULT_SEALS_ARTIFACTS: Final[bool] = True
 
 
+#: Set by :func:`plaintext_draft` for one block on one thread (or task).
+_PLAINTEXT_DRAFT: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "openadapt_plaintext_draft", default=None
+)
+
+
+@contextmanager
+def plaintext_draft(source: str) -> Iterator[None]:
+    """Write new bundles in plaintext inside this block, on this thread only.
+
+    For an artifact that is plaintext by design, such as a JIT draft
+    recompiled in place. Unlike :func:`opted_out`, it changes no environment
+    variable, so another thread, a child process and everything after the
+    block keep the default. Strict mode still seals (and the caller refuses
+    first, through :func:`unsealed_write`).
+    """
+    token = _PLAINTEXT_DRAFT.set(source)
+    try:
+        yield
+    finally:
+        _PLAINTEXT_DRAFT.reset(token)
+
+
 def seal_new(artifact: str, path: Path | str) -> bool:
     """Whether a new bundle or recording at ``path`` is written sealed.
 
-    True in strict mode, and by default. Otherwise (the opt-out, or a default
-    mode that doesn't seal it) the plaintext write is named and recorded.
+    True in strict mode, and by default. Otherwise (the opt-out, a
+    :func:`plaintext_draft` block, or a default mode that doesn't seal it) the
+    plaintext write is named and recorded.
     """
     if strict():
         return True
+    draft = _PLAINTEXT_DRAFT.get()
+    if draft is not None:
+        record_plaintext(artifact, draft)
+        return False
     if opt_out_reason() is not None:
         plaintext_allowed(artifact)
         return False
@@ -845,5 +912,8 @@ def default_key() -> Optional[str]:
 
 
 def _reset_for_tests() -> None:
+    global _one_line_depth, _one_line_printed
     with _lock:
         _warned.clear()
+        _one_line_depth = 0
+        _one_line_printed = False

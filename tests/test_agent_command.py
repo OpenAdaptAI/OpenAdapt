@@ -102,7 +102,7 @@ def test_agent_without_the_bridge_says_how_to_install_it(monkeypatch, supported_
 
 
 def test_agent_on_unsupported_python_prints_the_remedy(monkeypatch, fake_agent):
-    monkeypatch.setattr("openadapt.cli._python_minor", lambda: (3, 14))
+    monkeypatch.setattr("openadapt.cli._python_minor", lambda: (3, 15))
 
     result = CliRunner().invoke(cli_main, ["agent", "serve"])
 

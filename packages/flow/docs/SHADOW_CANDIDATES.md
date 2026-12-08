@@ -55,7 +55,7 @@ recorded demonstrations. The result is a `MotifCandidate`:
 | `admitted`, `runnable` | Always `False`. The model rejects any other value. |
 | `induction_certified` | Whether induction found the episodes structurally consistent. This is a statement about shape only. |
 | `draft` | The induced program, or `None` when induction refused. |
-| `record_next` | What to record or decide next. The first item is always "record this task once with OpenAdapt Capture". |
+| `record_next` | What to record or decide next. The first item is always "record this task with OpenAdapt Capture". |
 | `proposed_checks` | Verification checks the episodes suggest. |
 | `admission_path` | The steps that turn the candidate into a program. |
 
@@ -79,7 +79,7 @@ treats the folder as a bundle, and it refuses a folder that already holds one.
 
 ## How a candidate is admitted
 
-Record the task once with Capture. Then run one command:
+Record the task with Capture. Then run one command:
 
 ```bash
 openadapt flow admit --candidate abc --out admissions/abc --name report-mail
