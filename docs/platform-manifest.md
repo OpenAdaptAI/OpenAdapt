@@ -143,7 +143,7 @@ a stale red dot on a repository nobody has open.
 
 `tests/test_platform_manifest_drift.py` proves the guard fails on a simulated
 future release, a tampered digest, a tampered URL, and a version PyPI never
-published — and that it does NOT fail on the two transient release-time
+published, and that it does not fail on the two transient release-time
 conditions above.
 
 Validated today:
@@ -168,7 +168,7 @@ Validated today:
   An exact version supplied through `--component-version` can remain behind
   the latest release; the validator records a warning and still verifies all
   selected files and source provenance.
-  An unreachable PyPI warns rather than fails — it is not evidence of drift —
+  An unreachable PyPI warns rather than fails (it is not evidence of drift)
   unless `--require-network` is passed.
 - Release source references: every component binds its exact public release
   ref, commit, and tree. Network validation resolves each ref again and

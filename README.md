@@ -32,11 +32,11 @@ pip install --upgrade openadapt
 brew install openadaptai/tap/openadapt
 ```
 
-For browser workflows with zero CLI setup, install the 1-click Chrome extension: **[OpenAdapt Co-Pilot on the Chrome Web Store](https://chromewebstore.google.com/detail/openadapt-co-pilot/bcpliibliddclnibacbjbmbpgffkjefd)**.
+For browser workflows without the CLI, install the Chrome extension: **[OpenAdapt Co-Pilot on the Chrome Web Store](https://chromewebstore.google.com/detail/openadapt-co-pilot/bcpliibliddclnibacbjbmbpgffkjefd)**.
 
 ### Wrap Any Python Agent or Tool in 2 Lines
 
-Add pinned record checks, duplicate-submit protection on uncertain writes, a post-action check, and a signed Ed25519 receipt to any Python function, Playwright helper, MCP tool, or agent with zero YAML files. Run `openadapt trust init` once so receipts are signed with this computer's key; without a key, receipts carry a SHA-256 digest only and `openadapt.wrap` says so.
+Add pinned record checks, duplicate-submit protection on uncertain writes, a post-action check, and a signed Ed25519 receipt to any Python function, Playwright helper, MCP tool, or agent, with no YAML files. Run `openadapt trust init` once so receipts are signed with this computer's key; without a key, receipts carry a SHA-256 digest only and `openadapt.wrap` says so.
 
 ```python
 import openadapt
@@ -97,8 +97,8 @@ openadapt flow replay bundle --url https://staging.your-app.example --run-dir ru
 ## Why OpenAdapt
 
 - **Commit-Boundary Verification:** Checks active record identity before consequential clicks, checks observable evidence after each action (on the current screen by default, including in-place edits and non-idempotent portals that cannot reload, or via a reopened view, separate read-only session, or direct API/database/file check when available), and stamps how each action was checked (`same_screen`, `reopened`, `separate_session`, `system_of_record`, or `caller_check` for a plain `check=` function) on a signed Ed25519 receipt ([inspect a live receipt](https://openadapt.ai/receipts/3fb27257dbc65e58), [receipt reference](https://docs.openadapt.ai/reference/receipts/)).
-- **Zero-API-Call Compiled Replay (No `429` Limits):** Compiles repeated GUI workflows into deterministic programs and direct HTTP or MCP tools, eliminating warm model calls and rate limits (`219 -> 10` calls on Gemini 3.1 Pro).
-- **Stage-Only & Human Sign-Off in Your Browser (Zero-PHI Local Execution):** Runs inside existing authenticated Chrome sessions via [OpenAdapt Co-Pilot](https://chromewebstore.google.com/detail/openadapt-co-pilot/bcpliibliddclnibacbjbmbpgffkjefd) or local and VPC runners. Screens, typed values, and recordings stay on your machine, and uncertain writes pause for a human to review and approve.
+- **Compiled Replay Without Model Calls:** Compiles repeated GUI workflows into deterministic programs and direct HTTP or MCP tools, so warm replays make no model calls and hit no model rate limits (`219 -> 10` calls on Gemini 3.1 Pro).
+- **Stage-Only Review and Human Sign-Off in Your Browser:** Runs inside existing authenticated Chrome sessions via [OpenAdapt Co-Pilot](https://chromewebstore.google.com/detail/openadapt-co-pilot/bcpliibliddclnibacbjbmbpgffkjefd) or local and VPC runners. Screens, typed values, and recordings stay on your machine, and uncertain writes pause for a human to review and approve.
 - **Local 4B Verifier (`OpenAdapt-Veto-4B-r6`):** Open-weights 4B local safety verifier on [Hugging Face](https://huggingface.co/OpenAdapt/openadapt-veto-4b-r6) that checks screenshots locally in 3.15 GB VRAM (`357 ms` latency) before clicks land.
 
 ## Verified Results

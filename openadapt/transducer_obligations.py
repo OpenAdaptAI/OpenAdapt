@@ -204,10 +204,35 @@ _PREFIX_WORDS: dict[str, frozenset[str]] = {
 }
 
 
+#: Words in front of a free-text label's head noun that point at another
+#: record or at text that isn't the saved value: ``Previous Notes``, ``Draft
+#: Comment``, ``Expected Summary``. A label with one of them never names a
+#: phrase obligation through its head noun.
+_OTHER_RECORD_MODIFIERS = frozenset(
+    {
+        "previous", "prior", "old", "older", "original", "former", "last",
+        "earlier", "draft", "pending", "proposed", "suggested", "expected",
+        "example", "sample", "template", "default", "rejected", "deleted",
+        "archived", "superseded", "merged", "parent", "linked", "related",
+        "other", "unsaved", "new",
+    }
+)  # fmt: skip
+_FREE_TEXT_KINDS = frozenset({"phrase", "narrative_criterion"})
+
+
 def _label_names_obligation(ob: CompiledFieldObligation, label: str) -> bool:
     """Every word of the page label names the obligation: a word of its kind
     (``_KIND_LABEL_WORDS``), of its own label, or, for an ID, its prefix or
-    a listed name for it (``_PREFIX_WORDS``)."""
+    a listed name for it (``_PREFIX_WORDS``).
+
+    A free-text obligation (a quoted phrase) is also named by a compound
+    field label whose head noun, its last word, is a free-text word
+    (``Customer Details``, ``Clinical Notes``, ``Appeal Reason``), as long as
+    no word before the head points at another record or an unsaved state
+    (``Previous Notes``, ``Draft Comment``). Free-text fields are usually
+    named for what they describe, so requiring every word to be a kind word
+    rejected correct saves. Amounts, dates, codes and IDs keep the full rule.
+    """
 
     words = re.findall(r"[a-z]+", _abbreviated_label(label))
     if not words:
@@ -218,7 +243,14 @@ def _label_names_obligation(ob: CompiledFieldObligation, label: str) -> bool:
     prefix = _id_prefix(ob)
     if prefix is not None:
         allowed |= {prefix.lower()} | _PREFIX_WORDS.get(prefix, frozenset())
-    return set(words) <= allowed
+    if set(words) <= allowed:
+        return True
+    if ob.kind not in _FREE_TEXT_KINDS or len(words) > 4:
+        return False
+    head, modifiers = words[-1], set(words[:-1])
+    return (
+        head in _KIND_LABEL_WORDS["phrase"] and not modifiers & _OTHER_RECORD_MODIFIERS
+    )
 
 
 def _abbreviated_label(label: str) -> str:
@@ -318,6 +350,10 @@ def _value_in_text(ob: CompiledFieldObligation, text: str) -> bool:
 
     if not ob.expected_value:
         return False
+    if ob.kind == "write":
+        return _write_value_proven(ob, text)
+    if ob.kind == "record_identity":
+        return _identity_proven(ob, text)
     if ob.kind == "identifier" and _other_ids_with_prefix(ob, text):
         return False
     kind = _evidence_kind(ob)
@@ -335,6 +371,93 @@ def _value_in_text(ob: CompiledFieldObligation, text: str) -> bool:
     return results[0].verdict is Verdict.MATCH
 
 
+_FIELD_LINE_RE = re.compile(
+    r"^[ \t]*(?P<label>[^:\n]{1,80}?)[ \t]*:[ \t]*(?P<value>.*?)[ \t]*$", re.M
+)
+_LABEL_STOPWORDS = frozenset(
+    {"the", "of", "for", "and", "in", "on", "to", "a", "an", "no", "id"}
+)
+
+
+def _field_lines(text: str) -> list[tuple[str, str]]:
+    """``(label, value)`` for every ``Label: value`` line of a read-back."""
+
+    return [(m.group("label"), m.group("value")) for m in _FIELD_LINE_RE.finditer(text)]
+
+
+def _label_tokens(label: str) -> set[str]:
+    return {
+        w
+        for w in re.findall(r"[a-z0-9]+", label.lower())
+        if len(w) > 1 and w not in _LABEL_STOPWORDS
+    }
+
+
+def _write_value_proven(ob: CompiledFieldObligation, text: str) -> bool:
+    """A written value is proven by the read-back's field for its label.
+
+    When the instruction's label binds on the read-back (``Tax ID: X``), every
+    bound value must equal the expected value under the strict matcher. When it
+    doesn't (the page calls the field ``Billing Currency`` where the
+    instruction said ``Default Currency``, or ``Customer Details`` where it
+    said ``details``), the value must be the whole value of a field whose
+    label shares a word with the instruction's label. A value found inside a
+    longer field, or only under an unrelated label, is not proof, so ``5``
+    never verifies against ``Dose: 50 mg``.
+    """
+
+    lines = _field_lines(text)
+    names = {" ".join(label.lower().split()) for label in _labels(ob)}
+    exact = [
+        value for label, value in lines if " ".join(label.lower().split()) in names
+    ]
+    if exact:
+        # One field per line: the whole rest of the line is the field's value,
+        # including any ";" or run of spaces in it, and it alone decides.
+        for value in exact:
+            if not _whole_line_value_matches(ob.expected_value, value):
+                return False
+        return True
+    for label in _labels(ob):
+        result = evaluate_field(ob.expected_value, text, label=label)
+        if result.basis == "label":
+            return result.verdict is Verdict.MATCH
+    wanted = set().union(*(_label_tokens(label) for label in _labels(ob))) or set()
+    for label, value in lines:
+        if wanted & _label_tokens(label) and value.strip():
+            if evaluate_field(ob.expected_value, value).verdict is Verdict.MATCH:
+                return True
+    return False
+
+
+def _whole_line_value_matches(expected: str, value: str) -> bool:
+    """``value`` (a whole field value) is ``expected``, allowing only unit words
+    after a number (``5 mg`` for ``5``)."""
+
+    if evaluate_field(expected, value).verdict is Verdict.MATCH:
+        return True
+    if re.search(r";|\s{2,}", value):
+        return False
+    return (
+        evaluate_field(expected, f"Field: {value}", label="Field").verdict
+        is Verdict.MATCH
+    )
+
+
+def _identity_proven(ob: CompiledFieldObligation, text: str) -> bool:
+    """The record's identity is the whole value of some field on the read-back."""
+
+    if evaluate_field(ob.expected_value, text).verdict is Verdict.MATCH:
+        return True
+    for _label, value in _field_lines(text):
+        if (
+            value.strip()
+            and evaluate_field(ob.expected_value, value).verdict is Verdict.MATCH
+        ):
+            return True
+    return False
+
+
 def _value_located(ob: CompiledFieldObligation, text: str) -> bool:
     """The value appears in ``text`` as whole tokens. Locates, never proves."""
 
@@ -347,7 +470,15 @@ def compile_obligations_from_spec(
     task_instruction: str,
     structured_fields: Mapping[str, Any] | None = None,
 ) -> list[CompiledFieldObligation]:
-    """Extract typed, verifiable obligations from a spec or prompt."""
+    """Extract every typed fact (IDs, dates, amounts, codes, quoted phrases)
+    from a spec or prompt.
+
+    These are facts the text mentions, not values a run must save: a pasted
+    letter's dates and amounts come out too. The runtime compiles save
+    obligations with
+    :func:`openadapt.transducer_write_intents.compile_write_obligations` and
+    uses this function only for document facts, which are never required.
+    """
     out: list[CompiledFieldObligation] = []
     seen: set[tuple[str, str]] = set()
 
@@ -458,11 +589,16 @@ def merge_obligations_from_document(
     structured_fields: Mapping[str, Any] | None = None,
     task_instruction: str = "",
 ) -> list[CompiledFieldObligation]:
-    """Add obligations visible in a mid-episode document to ``existing``.
+    """Add facts visible in a mid-episode document to ``existing``.
 
+    A document's dates, amounts, codes and IDs are facts the agent may read,
+    not values the run must save, so each one is added with
+    ``required=False``: it is tracked, but it never blocks a run and never
+    counts toward verifying one. Values the instruction asks to be written
+    come from :func:`openadapt.transducer_write_intents.compile_write_obligations`.
     Existing obligations keep their status; duplicates (same kind and
     case-insensitive value) are not added. Returns a new list.
-    On worklists, only values already in scope can become obligations.
+    On worklists, only values already in scope are added.
     """
     merged = list(existing)
     seen = {_ob_key(o) for o in merged}
@@ -492,6 +628,7 @@ def merge_obligations_from_document(
         seen.add(key)
         if source_label and source_label not in ob.label:
             ob.label = f"{ob.label} ({source_label})"
+        ob.required = False
         merged.append(ob)
     return merged
 

@@ -75,7 +75,7 @@ Tests all code examples in documentation to ensure they work.
 
 When adding new scripts:
 
-1. Add comprehensive docstrings
+1. Add docstrings
 2. Include usage examples
 3. Update this README
 4. Add error handling

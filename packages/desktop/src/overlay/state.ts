@@ -418,7 +418,9 @@ const SURFACE_LABEL: Record<TargetBackend | "configured", string> = {
   configured: "Configured surface",
 };
 
-export function overlaySafetyLabel(phase: OverlayPhase): string {
+// A badge only for a state that differs from "working normally". Running,
+// verifying, pausing and the like already show in the plain status line.
+export function overlaySafetyLabel(phase: OverlayPhase): string | null {
   switch (phase) {
     case "verified":
       return "VERIFIED";
@@ -436,7 +438,7 @@ export function overlaySafetyLabel(phase: OverlayPhase): string {
     case "observing":
       return "LOCAL CAPTURE";
     default:
-      return "CHECKS ACTIVE";
+      return null;
   }
 }
 
@@ -471,10 +473,6 @@ export function overlayPlainStatus(phase: OverlayPhase): string {
     case "rolled_back":
       return "Check the record";
   }
-}
-
-export function overlayShowsExecutionRail(phase: OverlayPhase): boolean {
-  return !["idle", "observing", "recording"].includes(phase);
 }
 
 function compactDuration(seconds: number): string {

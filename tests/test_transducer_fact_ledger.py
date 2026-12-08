@@ -21,6 +21,12 @@ from openadapt.transducer_fact_ledger import (
     is_non_gui_modality,
 )
 
+#: These tests exercise WAL, reconcile, ledger and cartridge mechanics with
+#: bare-boolean verifiers. Under the default rule a save verifies only on a
+#: fresh-view read-back that shows every written value (tested in
+#: test_transducer_fresh_view.py), so they opt out of it.
+_LEGACY_SAVE_RULE = SupervisorConfig(require_fresh_view_for_saves=False)
+
 
 @dataclass
 class _Action:
@@ -126,7 +132,7 @@ def test_two_view_check_locks_each_fact_once_and_verifies_without_ping_pong() ->
             _Action(type="done"),
         ]
     )
-    wrapped = SimplexTransducer(agent)
+    wrapped = SimplexTransducer(agent, config=_LEGACY_SAVE_RULE)
     task = {"run_id": "r", "task_id": "explorer", "required_facts": _FACTS}
 
     a1 = wrapped.act(_explorer("Documents", ["report.txt", "Archive"]), task)
@@ -195,7 +201,7 @@ def test_done_does_not_overwrite_an_already_verified_commit() -> None:
             _Action(type="done"),
         ]
     )
-    wrapped = SimplexTransducer(agent, rung2_verifier=rung2)
+    wrapped = SimplexTransducer(agent, config=_LEGACY_SAVE_RULE, rung2_verifier=rung2)
     task = {"run_id": "r", "task_id": "flip"}
     wrapped.act({"url": "https://app/form", "remaining_steps": 2}, task)
     wrapped.act({"url": "https://app/record/1", "remaining_steps": 1}, task)
@@ -337,7 +343,7 @@ def test_step_cap_audit_recovers_a_completed_task() -> None:
         calls.append(state.step_count)
         return bool(observation.get("saved"))
 
-    wrapped = SimplexTransducer(agent, rung2_verifier=rung2)
+    wrapped = SimplexTransducer(agent, config=_LEGACY_SAVE_RULE, rung2_verifier=rung2)
     task = {"run_id": "r", "task_id": "cap", "max_steps": 2}
     wrapped.act({"url": "https://a/form"}, task)
     wrapped.act({"url": "https://a/form"}, task)
@@ -371,7 +377,7 @@ def test_step_cap_verifies_when_rung2_holds_and_all_facts_are_proven() -> None:
         calls.append(state.step_count)
         return True
 
-    wrapped = SimplexTransducer(agent, rung2_verifier=rung2)
+    wrapped = SimplexTransducer(agent, config=_LEGACY_SAVE_RULE, rung2_verifier=rung2)
     task = {"run_id": "r", "task_id": "cap3", "required_facts": ["moved"]}
     wrapped.act(_explorer("Documents", ["a.txt"]), task)
     receipt = wrapped.finalize_on_step_cap(
@@ -387,6 +393,7 @@ def test_step_cap_verifies_when_rung3_holds_and_all_facts_are_proven() -> None:
     agent = _Agent([_Action(type="click", is_commit=True, target_name="Move")])
     wrapped = SimplexTransducer(
         agent,
+        config=_LEGACY_SAVE_RULE,
         rung3_verifier=lambda o, t, s: {"verified": True},
         rung2_verifier=lambda o, t, s: False,
     )
@@ -457,7 +464,7 @@ def test_step_cap_after_earlier_saves_with_unproven_facts_is_not_verified() -> N
         calls.append(state.step_count)
         return True
 
-    wrapped = SimplexTransducer(agent, rung2_verifier=rung2)
+    wrapped = SimplexTransducer(agent, config=_LEGACY_SAVE_RULE, rung2_verifier=rung2)
     task = {
         "run_id": "r",
         "task_id": "hab-stepcap",
@@ -644,6 +651,7 @@ def test_step_cap_after_resumed_commit_can_still_verify(tmp_path: Any) -> None:
     first = SimplexTransducer(
         _Agent([_Action(type="click", is_commit=True, target_name="Submit")]),
         wal=WriteAheadSagaLog(wal_path),
+        config=_LEGACY_SAVE_RULE,
     )
     task = {"run_id": "r", "task_id": "cap-resume", "max_steps": 1}
     first.act({"url": "https://a/form"}, task)
@@ -651,6 +659,7 @@ def test_step_cap_after_resumed_commit_can_still_verify(tmp_path: Any) -> None:
     resumed = SimplexTransducer(
         _Agent([_Action(type="scroll")]),
         wal=WriteAheadSagaLog(wal_path),
+        config=_LEGACY_SAVE_RULE,
         rung2_verifier=lambda o, t, s: bool(o.get("saved")),
     )
     receipt = resumed.finalize_on_step_cap({"url": "https://a/form", "saved": 1}, task)
@@ -675,13 +684,17 @@ def test_step_cap_is_not_verified_while_compiled_obligations_are_open() -> None:
 
     tr = SimplexTransducer(
         _StubAgent(),
-        config=SupervisorConfig(enable_obligation_compiler=True),
+        # The fresh-view rule refuses this bare-boolean check on its own (see
+        # test_transducer_fresh_view.py); this test covers the guard without it.
+        config=SupervisorConfig(
+            enable_obligation_compiler=True, require_fresh_view_for_saves=False
+        ),
         rung2_verifier=_rung2,
     )
     task = {
         "run_id": "r1",
         "task_id": "stepcap-open-obligations",
-        "instruction": "Close request REF-4471-09 dated 2031-05-14.",
+        "instruction": "Set the Status of request 'REF-4471-09' to 'Closed'.",
     }
     tr.act({"dom": "<div>worklist</div>", "run_id": "r1"}, task)
     state = tr.get_state("r1", "stepcap-open-obligations")

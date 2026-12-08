@@ -89,8 +89,9 @@ def ocr_available() -> bool:
     if _font_path() is None:
         return False
     try:
-        import rapidocr_onnxruntime  # noqa: F401
+        from openadapt_flow.vision.rapidocr_engine import distribution
 
+        distribution()
         return True
     except Exception:
         return False
