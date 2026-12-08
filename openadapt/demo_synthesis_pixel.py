@@ -54,13 +54,18 @@ from one that never moved. A screenshot is used only when the screen shows
 the same origin and document before and after it (``NAVIGATED`` otherwise),
 and text is typed only into the document the field was clicked in.
 
-OCR line text often drops the spaces between words, so control labels are
-compared on letters and digits alone. Identifiers are never split: "A123" and
-"123A" each stay one identifier and never match "123". The one exception is a
-field label the catalog declares on the identity anchor (``identity_labels``):
-a header read as "MRN4471029" gets its space back after the declared "MRN".
-Dialog prompts and option labels are compared with only their spacing
-normalized, so "Confirm 1.25 mg?" never passes for "Confirm 125 mg?".
+OCR line text often drops the spaces between words, so a ``text:`` label
+matches with its case and spacing ignored, but never a space next to a digit
+or any punctuation: "text:1.25 mg" never clicks "125 mg". A label shown on
+more than one control is never clicked (``ANCHOR_AMBIGUOUS``). Identifiers are
+never split: "A123" and "123A" each stay one identifier and never match "123".
+The one exception is a field label the catalog declares on the identity
+anchor (``identity_labels``): a header read as "MARENMRN4471029" gets its
+spaces back around the declared "MRN", unless "MRN" follows a digit or
+already shows as a word of its own (see :func:`ocr_word_breaks`).
+Dialog prompts and every option label are compared as read, before
+redaction, with only their spacing normalized, so "Confirm 1.25 mg?" never
+passes for "Confirm 125 mg?" and one email address never passes for another.
 
 Scale: screenshots are taken in CSS pixels, the units the mouse clicks in,
 so OCR box centers land on the controls on a high-density display too.
@@ -83,6 +88,7 @@ from openadapt.demo_synthesis import (
     Escalation,
     InterruptState,
     ModalSnapshot,
+    _copy_matches,
     _origin_of,
     clear_interrupts,
     collect_list_and_detail,
@@ -122,11 +128,44 @@ class PixelScreen(Protocol):
         ...
 
 
+#: True when the document that would receive input has the page's own
+#: origin: the one under the point ``[x, y]``, or with no point the one
+#: holding keyboard focus. Walks into nested same-origin frames; a frame
+#: whose document cannot be reached (a cross-origin one) gives false. Reads
+#: origins only, never any text.
+INPUT_ORIGIN_JS = """
+(point) => {
+  let doc = document;
+  let x = point ? point[0] : 0, y = point ? point[1] : 0;
+  for (let depth = 0; depth < 32; depth++) {
+    const el = point ? doc.elementFromPoint(x, y) : doc.activeElement;
+    if (!el || !['IFRAME', 'FRAME'].includes(el.tagName)) {
+      return doc.location.origin === document.location.origin;
+    }
+    let inner = null;
+    try { inner = el.contentDocument; } catch (e) { inner = null; }
+    if (!inner) return false;
+    if (point) {
+      const r = el.getBoundingClientRect();
+      x -= r.left + el.clientLeft;
+      y -= r.top + el.clientTop;
+    }
+    doc = inner;
+  }
+  return false;
+}
+"""
+
+
 class PlaywrightPixelScreen:
-    """A :class:`PixelScreen` on a Playwright page, with no DOM reads.
+    """A :class:`PixelScreen` on a Playwright page, with no DOM text reads.
 
     Screenshots, mouse, keyboard and the clipboard, plus the address bar for
-    the origin. Every main-frame navigation counts as a new document.
+    the origin. Every main-frame navigation counts as a new document. Before
+    a click, a key press and each typed key, it reads the origin of the frame that would
+    receive the input (:data:`INPUT_ORIGIN_JS`, origins only): a frame from
+    another origin under the point or holding focus halts ``CROSS_ORIGIN``
+    before any input is sent.
     """
 
     def __init__(self, page: Any, base: str = "") -> None:
@@ -144,19 +183,28 @@ class PlaywrightPixelScreen:
         # of 2 a device-pixel capture would put every OCR box twice as far.
         return self.page.screenshot(scale="css")
 
+    def _require_input_origin(self, point: tuple[int, int] | None) -> None:
+        """Halt unless the frame that would receive input is the page's own."""
+        point_arg = list(point) if point else None
+        if self.page.evaluate(INPUT_ORIGIN_JS, point_arg) is not True:
+            raise Escalation("CROSS_ORIGIN", "input would reach another origin")
+
     def click(self, x: int, y: int) -> None:
+        self._require_input_origin((x, y))
         self.page.mouse.click(x, y)
 
     def type_text(self, text: str) -> None:
         # One key at a time, so a page that navigates mid-typing gets no
-        # further keys.
+        # further keys, and a focus moved into a foreign frame gets none.
         start = self._generation
         for char in text:
             if self._generation != start:
                 raise Escalation("NAVIGATED", "the page changed while typing")
+            self._require_input_origin(None)
             self.page.keyboard.type(char)
 
     def press(self, key: str) -> None:
+        self._require_input_origin(None)
         self.page.keyboard.press(key)
 
     def clipboard_write(self, text: str) -> None:
@@ -183,17 +231,32 @@ def _compact(text: str) -> str:
 
 
 def ocr_word_breaks(text: str, labels: Sequence[str] = ()) -> str:
-    """Put back the space OCR drops after a declared field label.
+    """Put back the spaces OCR drops around a declared field label.
 
-    With ``labels=("MRN",)``, "MAREN MRN4471029" and "MARENMRN4471029" both
-    get "MRN 4471029", so an identity check that needs whole words still
-    finds the MRN. Nothing else is split: "A123" and "123A" each stay one
-    identifier, so neither matches "123".
+    With ``labels=("MRN",)``, "MAREN MRN4471029" gets "MAREN MRN 4471029"
+    and "MARENMRN4471029" gets "MAREN MRN 4471029", so an identity check
+    that needs whole words still finds the name and the MRN. A label is
+    split out of a word only when it is followed by a letter or digit, is
+    not preceded by a digit, and does not already show as a word of its own
+    in ``text``: "A12MRN345" is one identifier, so neither it nor
+    "SYNTH MRN A12MRN345" ever shows "345". Nothing else is split: "A123"
+    and "123A" each stay one identifier, so neither matches "123".
     """
     for label in labels:
-        if label.strip():
-            pattern = re.escape(label.strip()) + r"(?=[^\W_])"
-            text = re.sub(pattern, lambda m: m.group(0) + " ", text, flags=re.I)
+        label = label.strip()
+        if not label:
+            continue
+        escaped = re.escape(label)
+        standalone = r"(?<![^\W_])" + escaped + r"(?![^\W_])"
+        if re.search(standalone, text, flags=re.I):
+            continue
+        glued = r"(?<![0-9])" + escaped + r"(?=[^\W_])"
+
+        def spaced(m: re.Match[str]) -> str:
+            before = m.start() > 0 and m.string[m.start() - 1].isalpha()
+            return (" " if before else "") + m.group(0) + " "
+
+        text = re.sub(glued, spaced, text, flags=re.I)
     return text
 
 
@@ -269,10 +332,28 @@ def _spaced(text: str) -> str:
     return " ".join(str(text).casefold().split())
 
 
-def _prompt_key(snap: ModalSnapshot) -> str:
-    """A dialog's prompt: the text of its words that are not controls."""
-    words = [w for w in snap.words if not getattr(w, "interactive", False)]
-    return _spaced(" ".join(w.text for row in _rows(words) for w in row))
+def _label_matches(text: str, label: str) -> bool:
+    """True when OCR ``text`` reads as the control label ``label``.
+
+    Case and spacing may differ, since OCR drops spaces between words, but
+    not next to a digit, and punctuation is kept: "1.25 mg" never matches
+    "125 mg" or "1 25 mg".
+    """
+    return _copy_matches(_spaced(text), _spaced(label), ocr_spacing=True)
+
+
+def _dialog_key(snap: ModalSnapshot) -> tuple[str, tuple[str, ...]]:
+    """A dialog as read, before redaction: its prompt and its control labels.
+
+    The prompt is the text of the words that are not controls; the labels
+    are every control in reading order. Only spacing is normalized, so two
+    different email addresses never compare equal here, unlike the
+    redacted options of the PrepareCard.
+    """
+    rows = [w for row in _rows(snap.words) for w in row]
+    prompt = [w.text for w in rows if not getattr(w, "interactive", False)]
+    labels = [w.text for w in rows if getattr(w, "interactive", False)]
+    return _spaced(" ".join(prompt)), tuple(_spaced(t) for t in labels)
 
 
 def _center(word: Any) -> tuple[int, int]:
@@ -461,8 +542,10 @@ class PixelAnchorKernel:
         if not callable(getattr(screen, "generation", None)):
             raise ValueError("a pixel screen must report generation()")
         #: The dialog :meth:`probe_modal` read last; an answer is clicked only
-        #: on that same dialog.
+        #: on that same dialog. ``_probed_key`` is its raw prompt and control
+        #: labels (:func:`_dialog_key`), kept in memory only, never exported.
         self._probed: ModalSnapshot | None = None
+        self._probed_key: tuple[str, tuple[str, ...]] | None = None
         kind, _, luma = catalog.modal_selector.partition(":")
         if kind != "dim":
             raise ValueError("a pixel catalog needs modal_selector 'dim:<luma>'")
@@ -529,8 +612,7 @@ class PixelAnchorKernel:
         words = [w for w in self._words(png) if _inside(w, sel.region)]
         if sel.kind != "text":
             return words
-        want = _compact(sel.label)
-        found = [w for w in words if _compact(w.text) == want]
+        found = [w for w in words if _label_matches(w.text, sel.label)]
         if sel.ink:
             disabled = sel.ink == "disabled"
             found = [
@@ -621,11 +703,13 @@ class PixelAnchorKernel:
 
     def probe_modal(self) -> ModalSnapshot | None:
         # An approval is replaced by each probe, never carried past one.
-        self._probed = None
+        self._probed, self._probed_key = None, None
         # A dialog off the authorized origin is never read.
         self.require_origin()
-        self._probed = self._read_dialog(self.screenshot())
-        return self._probed
+        snap = self._read_dialog(self.screenshot())
+        if snap is not None:
+            self._probed, self._probed_key = snap, _dialog_key(snap)
+        return snap
 
     def _read_dialog(self, png: bytes) -> ModalSnapshot | None:
         from openadapt_flow.cloud_prepare_bridge import ZeroPhiViolationError
@@ -651,12 +735,14 @@ class PixelAnchorKernel:
     def choose_modal_option(self, option: str) -> None:
         """Click ``option`` on the dialog :meth:`probe_modal` just read.
 
-        The dialog is read again first. Its prompt and its option labels
-        must be the ones the branch table approved (``DIALOG_CHANGED``), and
-        exactly one control may carry the label (``OPTION_AMBIGUOUS``).
+        The dialog is read again first. Its prompt and every control label,
+        compared as read before any redaction, must be the ones the branch
+        table approved (``DIALOG_CHANGED``), and exactly one control may
+        carry the label (``OPTION_AMBIGUOUS``).
         """
         self.require_origin()
         approved, self._probed = self._probed, None
+        approved_key, self._probed_key = self._probed_key, None
         # An approved answer is for the dialog as taught, not for one that
         # now shows an error.
         if self.error_banner_visible():
@@ -668,9 +754,7 @@ class PixelAnchorKernel:
         now = self._read_dialog(self.screenshot())
         if now is None:
             raise Escalation("OPTION_MISSING", "the dialog closed")
-        if _prompt_key(now) != _prompt_key(approved) or now.options != (
-            approved.options
-        ):
+        if _dialog_key(now) != approved_key or now.options != approved.options:
             raise Escalation("DIALOG_CHANGED", "the dialog is not the approved one")
         controls = [
             w
@@ -728,23 +812,35 @@ class PixelAnchorKernel:
         )
 
     def _click_anchor(self, anchor_id: str, index: int = 0) -> None:
+        """Click an anchor where the capture it was found on showed it.
+
+        The click is sent only if the screen still shows the document that
+        capture was taken of: a page change during OCR halts ``NAVIGATED``
+        (``CROSS_ORIGIN`` off the bound origin) before any click. A text
+        label on more than one control halts ``ANCHOR_AMBIGUOUS``.
+        """
         sel = _parse_selector(self.catalog.spec(anchor_id).selector)
+        doc = self.require_document()
         if sel.kind == "region" and sel.region is not None:
             x, y, w, h = sel.region
-            self.screen.click(x + w // 2, y + h // 2)
-            return
-        if sel.kind in ("rows", "table"):
-            rows = _rows(self._find(anchor_id))
-            if sel.kind == "table":
-                rows = rows[1:]
-            if not 0 <= index < len(rows):
-                raise Escalation("UNKNOWN_ANCHOR", "row is not on screen")
-            self._click_word(rows[index][0])
-            return
-        found = self._find(anchor_id)
-        if not found:
-            raise Escalation("UNKNOWN_ANCHOR", "control is not on screen")
-        self._click_word(found[0])
+            point = (x + w // 2, y + h // 2)
+        else:
+            found = self._find(anchor_id, self.screenshot())
+            if sel.kind in ("rows", "table"):
+                rows = _rows(found)
+                if sel.kind == "table":
+                    rows = rows[1:]
+                if not 0 <= index < len(rows):
+                    raise Escalation("UNKNOWN_ANCHOR", "row is not on screen")
+                point = _center(rows[index][0])
+            elif not found:
+                raise Escalation("UNKNOWN_ANCHOR", "control is not on screen")
+            elif len(found) > 1:
+                raise Escalation("ANCHOR_AMBIGUOUS", "the label is on several controls")
+            else:
+                point = _center(found[0])
+        self.require_same_document(doc, "the screen changed page during OCR")
+        self.screen.click(*point)
 
     # -- kernel API ---------------------------------------------------------
     def fill(self, anchor_id: str, text: str) -> None:
@@ -948,9 +1044,6 @@ class _PixelPager:
 
     def identity_text(self) -> str:
         return self._identity(self.a["identity_anchor"])
-
-    def has_empty_marker(self) -> bool:
-        return bool(self.a.get("empty_anchor"))
 
     def empty_shown(self) -> bool:
         empty = self.a.get("empty_anchor")

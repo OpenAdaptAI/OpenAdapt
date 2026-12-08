@@ -459,7 +459,8 @@ class NoDomPage:
     """A Playwright page with every way to read text from the DOM removed.
 
     Left: screenshots, mouse, keyboard, page loads, the address bar and
-    navigation events, and the two clipboard scripts.
+    navigation events, the two clipboard scripts, and the script that reads
+    which origin would receive input (origins only, no text).
     """
 
     _ALLOWED = frozenset(
@@ -480,7 +481,7 @@ class NoDomPage:
         object.__setattr__(self, "blocked", [])
 
     def evaluate(self, script: str, *args: Any) -> Any:
-        if script not in (_CLIPBOARD_WRITE, _CLIPBOARD_READ):
+        if script not in (_CLIPBOARD_WRITE, _CLIPBOARD_READ, pixel.INPUT_ORIGIN_JS):
             self.blocked.append("evaluate")
             raise PermissionError("DOM scripts are disabled on the pixel surface")
         return self._page.evaluate(script, *args)
@@ -1342,6 +1343,11 @@ class _FakePage:
     def wait_for_timeout(self, ms: int) -> None:
         pass
 
+    def evaluate(self, script: str, *args: Any) -> Any:
+        # Only the input-origin check: no frames here, input stays on the page.
+        assert script == pixel.INPUT_ORIGIN_JS
+        return True
+
     def click(self, x: int, y: int) -> None:
         pass
 
@@ -1485,6 +1491,8 @@ def test_a_page_that_navigates_while_typing_halts() -> None:
 def test_ocr_identity_never_splits_digits_from_the_letters_after_them(
     header: str, matches: bool
 ) -> None:
+    import dataclasses
+
     from openadapt_flow.pixel_prepare_card import OcrWord
 
     from openadapt.demo_synthesis_pixel import (
@@ -1494,12 +1502,20 @@ def test_ocr_identity_never_splits_digits_from_the_letters_after_them(
     )
 
     assert ocr_word_breaks("123A") == "123A"
-    words = [OcrWord(text=header, x=20, y=16, width=400, height=22)]
-    kernel = _fake_kernel(_FakeScreen(), pixel_catalog(), words=words)
+    words = [
+        OcrWord(text=header, x=20, y=16, width=400, height=22),
+        # The list's empty marker: only a declared marker ends a list empty.
+        OcrWord(text="No notes", x=20, y=100, width=90, height=22),
+    ]
+    cat = pixel_catalog()
+    marker = AnchorSpec("no_notes", "text:No notes", "control", "No notes yet")
+    cat = dataclasses.replace(cat, anchors={**cat.anchors, "no_notes": marker})
+    kernel = _fake_kernel(_FakeScreen(), cat, words=words)
     anchors = {
         "item_anchor": "note_item",
         "identity_anchor": "chart_header",
         "detail_identity_anchor": "chart_header",
+        "empty_anchor": "no_notes",
     }
     identity = {"last": "Hartwell", "mrn": "123"}
     pager = _PixelPager(kernel, **anchors)
@@ -1547,6 +1563,36 @@ def test_identity_splits_only_after_a_declared_label(
     pager = _PixelPager(kernel, identity_anchor="chart_header")
     identity = {"last": "Hartwell", "mrn": mrn}
     assert _identity_matches(pager.identity_text(), identity) is matches
+
+
+@pytest.mark.parametrize(
+    ("header", "identity", "matches"),
+    [
+        # "MRN" inside the identifier A12MRN345 is not the label: 345 is not
+        # shown, with or without a separate "MRN" in the header.
+        ("SYNTH MRN A12MRN345", {"last": "SYNTH", "mrn": "345"}, False),
+        ("SYNTH A12MRN345", {"last": "SYNTH", "mrn": "345"}, False),
+        ("SYNTH MRN A12MRN345", {"last": "SYNTH", "mrn": "A12MRN345"}, True),
+        # The label run into the name before it and the value after it.
+        (
+            "HARTWELL,MARENMRN4471029",
+            {"last": "HARTWELL", "first": "MAREN", "mrn": "4471029"},
+            True,
+        ),
+        ("HARTWELL,MAREN MRN4471029", {"last": "HARTWELL", "mrn": "4471029"}, True),
+    ],
+)
+def test_a_declared_label_inside_an_identifier_is_never_split(
+    header: str, identity: dict[str, str], matches: bool
+) -> None:
+    from openadapt.demo_synthesis_pixel import ocr_word_breaks
+
+    labels = ("MRN",)
+    assert ocr_word_breaks("A12MRN345", labels) == "A12MRN345"
+    assert ocr_word_breaks("SYNTH MRN A12MRN345", labels) == "SYNTH MRN A12MRN345"
+    assert ocr_word_breaks("MARENMRN4471029", labels) == "MAREN MRN 4471029"
+    text = ocr_word_breaks(header, labels)
+    assert _identity_matches(text, identity) is matches
 
 
 def test_identity_labels_round_trip_through_catalog_json() -> None:
@@ -1669,6 +1715,32 @@ def test_a_dialog_prompt_keeps_its_decimal_point_and_digits() -> None:
     assert screen.clicks == [(352, 338)]
 
 
+def test_an_unselected_option_changed_after_approval_is_not_answered() -> None:
+    # Both addresses redact to the same PrepareCard option, so only the raw
+    # labels, kept in memory, tell the two dialogs apart.
+    first = [("alice@example.com", 270), ("Dismiss", 480)]
+    second = [("bob@example.com", 270), ("Dismiss", 480)]
+    screen = _FakeScreen()
+    screen.png = _dialog_png(first)
+    words = _dialog_words("Save the changes?", first)
+    kernel = _fake_kernel(screen, pixel_catalog(), words=words)
+    snap = kernel.probe_modal()
+    assert snap is not None and "alice@example.com" not in snap.options
+    screen.png = _dialog_png(second)
+    words[:] = _dialog_words("Save the changes?", second)
+    assert kernel._read_dialog(screen.png).options == snap.options
+    with pytest.raises(Escalation) as exc:
+        kernel.choose_modal_option("Dismiss")
+    assert exc.value.code == "DIALOG_CHANGED"
+    assert screen.clicks == []
+    # Unchanged, the same dialog is answered.
+    screen.png = _dialog_png(first)
+    words[:] = _dialog_words("Save the changes?", first)
+    assert kernel.probe_modal() is not None
+    kernel.choose_modal_option("Dismiss")
+    assert len(screen.clicks) == 1
+
+
 def test_a_label_on_two_controls_is_never_clicked() -> None:
     dup = [("Continue", 270), ("Continue", 400), ("Dismiss", 530)]
     kernel, screen, words = _dialog_kernel(TWO_BUTTONS)
@@ -1695,6 +1767,178 @@ def test_an_answer_without_a_probed_dialog_is_refused() -> None:
         kernel.choose_modal_option("Continue")
     assert exc.value.code == "OPTION_MISSING"
     assert screen.clicks == []
+
+
+# --- text anchors keep their digits and match one control -------------------------
+
+
+def _anchor_kernel(
+    words: list[Any], selector: str
+) -> tuple[PixelAnchorKernel, _FakeScreen]:
+    import dataclasses
+
+    cat = pixel_catalog()
+    spec = AnchorSpec("dose", selector, "control", "Dose button")
+    cat = dataclasses.replace(cat, anchors={**cat.anchors, "dose": spec})
+    screen = _FakeScreen()
+    return _fake_kernel(screen, cat, words=words), screen
+
+
+@pytest.mark.parametrize("shown", ["125 mg", "1 25 mg", "1,25 mg", "1.25mg"])
+def test_a_text_anchor_never_clicks_another_number(shown: str) -> None:
+    from openadapt_flow.pixel_prepare_card import OcrWord
+
+    words = [OcrWord(text=shown, x=40, y=40, width=80, height=20)]
+    kernel, screen = _anchor_kernel(words, "text:1.25 mg")
+    with pytest.raises(Escalation) as exc:
+        kernel.click("dose")
+    assert exc.value.code == "UNKNOWN_ANCHOR"
+    assert screen.clicks == []
+
+
+def test_a_text_anchor_ignores_only_case_and_spacing_between_words() -> None:
+    from openadapt_flow.pixel_prepare_card import OcrWord
+
+    words = [OcrWord(text="GIVEDOSE  1.25 MG", x=40, y=40, width=80, height=20)]
+    kernel, screen = _anchor_kernel(words, "text:Give dose 1.25 mg")
+    kernel.click("dose")
+    assert screen.clicks == [(80, 50)]
+
+
+def test_a_text_anchor_on_two_controls_is_never_clicked() -> None:
+    from openadapt_flow.pixel_prepare_card import OcrWord
+
+    words = [
+        OcrWord(text="1.25 mg", x=40, y=40, width=80, height=20),
+        OcrWord(text="1.25 mg", x=40, y=120, width=80, height=20),
+    ]
+    kernel, screen = _anchor_kernel(words, "text:1.25 mg")
+    with pytest.raises(Escalation) as exc:
+        kernel.click("dose")
+    assert exc.value.code == "ANCHOR_AMBIGUOUS"
+    assert screen.clicks == []
+
+
+# --- a click goes only to the document its capture showed --------------------------
+
+
+@pytest.mark.parametrize(
+    ("change", "code"), [("generation", "NAVIGATED"), ("origin", "CROSS_ORIGIN")]
+)
+def test_a_page_change_during_ocr_sends_no_click(change: str, code: str) -> None:
+    from openadapt_flow.pixel_prepare_card import OcrWord
+
+    screen = _FakeScreen()
+    words = [OcrWord(text="Open Chart", x=40, y=40, width=100, height=20)]
+
+    def ocr_then_navigate(_png: bytes) -> list[Any]:
+        # The page changes while OCR reads the capture.
+        if change == "generation":
+            screen.gen += 1
+        else:
+            screen.at = "http://127.0.0.1:2"
+        return list(words)
+
+    kernel = PixelAnchorKernel(
+        screen,  # type: ignore[arg-type]
+        pixel_catalog(),
+        InterruptState(table=LivingBranchTable(), portal_origin=PORTAL),
+        ocr_fn=ocr_then_navigate,
+        origin="http://127.0.0.1:1",
+    )
+    with pytest.raises(Escalation) as exc:
+        kernel._click_anchor("open_chart")
+    assert exc.value.code == code
+    assert screen.clicks == []
+
+
+# --- input never reaches a frame from another origin -------------------------------
+
+_FRAME_BUTTON = (
+    '<button style="position:absolute;left:20px;top:20px;width:90px;height:30px;'
+    'font:16px sans-serif" onclick="window.hits=(window.hits||0)+1">{}</button>'
+)
+_FOREIGN_FRAME = (
+    '<body style="margin:0;background:#fff">'
+    + _FRAME_BUTTON.format("Apply")
+    + '<input id="field" style="position:absolute;left:20px;top:80px">'
+    "</body>"
+)
+_SAME_FRAME = (
+    '<body style="margin:0;background:#fff">'
+    + _FRAME_BUTTON.format("Inner")
+    + '<iframe src="http://frames-b.example/frame" style="position:absolute;'
+    'left:20px;top:80px;width:300px;height:140px;border:0"></iframe></body>'
+)
+_MAIN_PAGE = (
+    '<body style="margin:0;background:#fff">'
+    + _FRAME_BUTTON.format("Main")
+    + '<iframe src="http://frames-b.example/frame" style="position:absolute;'
+    'left:300px;top:40px;width:300px;height:140px;border:0"></iframe>'
+    '<iframe src="http://frames-a.example/same" style="position:absolute;'
+    'left:40px;top:250px;width:400px;height:240px;border:0"></iframe></body>'
+)
+
+
+def test_input_over_a_cross_origin_frame_is_never_sent(env: Env) -> None:
+    import dataclasses
+
+    pages = {
+        "http://frames-a.example/": _MAIN_PAGE,
+        "http://frames-a.example/same": _SAME_FRAME,
+        "http://frames-b.example/frame": _FOREIGN_FRAME,
+    }
+    context = env.browser.new_context(viewport=VIEWPORT)
+    try:
+        context.route(
+            re.compile(r"http://frames-[ab]\.example/.*"),
+            lambda route: route.fulfill(
+                content_type="text/html", body=pages[route.request.url]
+            ),
+        )
+        page = context.new_page()
+        # The kernel's own screen, not the test's DOM-free subclass.
+        screen = pixel.PlaywrightPixelScreen(page)
+        cat = pixel_catalog()
+        apply = AnchorSpec("apply", "text:Apply@300,40,300,140", "control", "Apply")
+        cat = dataclasses.replace(cat, anchors={**cat.anchors, "apply": apply})
+        kernel = PixelAnchorKernel(
+            screen,
+            cat,
+            InterruptState(table=LivingBranchTable(), portal_origin=PORTAL),
+        )
+        kernel.goto("http://frames-a.example/")
+        main = page.main_frame
+        same = next(f for f in page.frames if f.url.endswith("/same"))
+        foreign = next(f for f in main.child_frames if "frames-b" in f.url)
+        nested = next(f for f in same.child_frames if "frames-b" in f.url)
+
+        def hits(frame: Any) -> int:
+            return int(frame.evaluate("() => window.hits || 0"))
+
+        # Found by OCR on the cross-origin frame: halted before the click.
+        with pytest.raises(Escalation) as exc:
+            kernel.click("apply")
+        assert exc.value.code == "CROSS_ORIGIN"
+        # The same frame directly, and one nested in a same-origin frame.
+        for x, y in ((365, 75), (125, 365)):
+            with pytest.raises(Escalation) as exc:
+                screen.click(x, y)
+            assert exc.value.code == "CROSS_ORIGIN"
+        assert hits(foreign) == 0 and hits(nested) == 0
+        # The page's own controls and its same-origin frame take clicks.
+        screen.click(65, 35)
+        screen.click(105, 285)
+        assert hits(main) == 1 and hits(same) == 1
+        # Focus moved into the cross-origin frame: no key is sent.
+        foreign.focus("#field")
+        for send in (lambda: screen.type_text("abc"), lambda: screen.press("x")):
+            with pytest.raises(Escalation) as exc:
+                send()
+            assert exc.value.code == "CROSS_ORIGIN"
+        assert foreign.evaluate("() => document.getElementById('field').value") == ""
+    finally:
+        context.close()
 
 
 # --- error selectors are checked when the kernel is built --------------------------

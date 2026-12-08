@@ -1230,6 +1230,35 @@ def test_load_checks_the_bundle_digest_and_exact_anchor_definitions(
         load_synthesized_program(program_path, catalog=_catalog(), input_fields=SCHEMA)
 
 
+@pytest.mark.parametrize(
+    ("saved", "loaded"), [((), ("A",)), (("A",), ()), (("A",), ("B",))]
+)
+def test_load_checks_the_identity_labels_each_anchor_was_verified_with(
+    tmp_path: Path, saved: tuple[str, ...], loaded: tuple[str, ...]
+) -> None:
+    import dataclasses
+
+    def catalog(labels: tuple[str, ...]) -> AnchorCatalog:
+        cat = _catalog()
+        cat.anchors["go"] = dataclasses.replace(
+            cat.anchors["go"], identity_labels=labels
+        )
+        return cat
+
+    _, result = _synthesize(tmp_path, catalog=catalog(saved))
+    program_path = tmp_path / "program.py"
+    meta_path = save_program(result, program_path)
+    recorded = json.loads(meta_path.read_text())["anchors"]
+    go = next(a for a in recorded if a["anchor_id"] == "go")
+    assert go.get("identity_labels", []) == list(saved)
+    load_synthesized_program(program_path, catalog=catalog(saved), input_fields=SCHEMA)
+    # The same anchor with other identity labels splits headers differently.
+    with pytest.raises(Escalation, match="ANCHOR_CHANGED"):
+        load_synthesized_program(
+            program_path, catalog=catalog(loaded), input_fields=SCHEMA
+        )
+
+
 def test_identity_needs_contiguous_phrases_and_distinct_values() -> None:
     assert not _identity_matches("Mary Smith Ann", {"f": "Mary Ann", "l": "Smith"})
     assert _identity_matches("SMITH, MARY-ANN 123", {"f": "Mary Ann", "m": "123"})
@@ -2217,9 +2246,6 @@ def test_paging_waits_for_a_first_page_still_loading() -> None:
         def empty_shown(self) -> bool:
             return self.marker and not self.loading and not self.body
 
-        def has_empty_marker(self) -> bool:
-            return self.marker
-
         def page_digest(self) -> str:
             return self._body()
 
@@ -2248,8 +2274,57 @@ def test_paging_waits_for_a_first_page_still_loading() -> None:
         run("note one", loading=50, marker=True)
     # The marker on the first page is a truly empty list.
     assert run("", loading=0, marker=True) == []
-    # No marker declared: an empty first page is still taken as empty.
-    assert run("note one", loading=2, marker=False) == []
+    # No marker declared: the first row, arriving after 2 polls, is waited for.
+    assert run("note one", loading=2, marker=False) == ["note one"]
+    # No marker declared and no row ever arrives: halt, never an empty list.
+    with pytest.raises(Escalation, match="STALE_PAGE"):
+        run("note one", loading=50, marker=False)
+    with pytest.raises(Escalation, match="STALE_PAGE"):
+        run("", loading=0, marker=False)
+
+
+def test_paging_checks_identity_again_after_the_first_page_loads() -> None:
+    class Pager(_CopyPager):
+        def __init__(self, body: str, marker: bool) -> None:
+            super().__init__("", "")
+            self.body, self.marker = body, marker
+            self.loading, self.header = 2, "Long 123"
+
+        def identity_text(self) -> str:
+            return self.header
+
+        def _body(self) -> str:
+            return "" if self.loading else self.body
+
+        def is_empty(self) -> bool:
+            return not self._body()
+
+        def empty_shown(self) -> bool:
+            return self.marker and not self.loading and not self.body
+
+        def page_digest(self) -> str:
+            return self._body()
+
+        def visible_body(self) -> str:
+            return self._body()
+
+        def copy_body(self, sentinel: str) -> str:
+            return self._body()
+
+        def wait(self, seconds: float) -> None:
+            # Record B finishes loading while record A's header was shown.
+            self.loading = max(0, self.loading - 1)
+            if not self.loading:
+                self.header = "Long 456"
+
+    for body, marker in (("note of B", False), ("", True)):
+        with pytest.raises(Escalation, match="WRONG_RECORD"):
+            collect_paginated(
+                Pager(body, marker),  # type: ignore[arg-type]
+                identity={"last": "Long", "mrn": "123"},
+                settle_polls=3,
+                settle_s=0,
+            )
 
 
 def test_every_paged_item_is_charged_even_with_no_skip_statuses() -> None:

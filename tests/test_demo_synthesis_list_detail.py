@@ -65,9 +65,6 @@ class ScriptedPager:
     def empty_shown(self) -> bool:
         return self.empty_marker and not self.loading and not self.pages[self.page]
 
-    def has_empty_marker(self) -> bool:
-        return self.empty_marker
-
     def page_digest(self) -> str:
         items = self._rows() if self.open is None else [{"x": "detail"}]
         return hashlib.sha256(repr(items).encode()).hexdigest()
@@ -238,8 +235,8 @@ def test_the_catalog_empty_marker_ends_the_list_after_next() -> None:
 
 
 def test_a_first_page_still_loading_waits_for_rows_or_the_empty_marker() -> None:
-    # The catalog declares an empty marker: a first page with neither rows
-    # nor the marker is still loading, never an empty list.
+    # A first page with neither rows nor the marker is still loading, never
+    # an empty list.
     pager = ScriptedPager([[_item(1)]])
     pager.empty_marker = True
     pager.loading = 2  # within the 3 polls _collect allows
@@ -254,8 +251,45 @@ def test_a_first_page_still_loading_waits_for_rows_or_the_empty_marker() -> None
     pager = ScriptedPager([[]])
     pager.empty_marker = True
     assert _collect(pager) == []
-    # With no marker declared, an empty first page is still taken as empty.
-    assert _collect(ScriptedPager([[]])) == []
+    # With no marker declared, an empty first page is never an empty list.
+    with pytest.raises(Escalation) as exc:
+        _collect(ScriptedPager([[]]))
+    assert exc.value.code == "STALE_PAGE"
+
+
+def test_a_first_page_without_an_empty_marker_still_waits_for_rows() -> None:
+    # No marker declared: the first row arrives after 2 polls and is read.
+    pager = ScriptedPager([[_item(1)]])
+    pager.loading = 2
+    assert [o["title"] for o in _collect(pager)] == ["Item 1"]
+    assert pager.waits == 2
+    # No row ever arrives: halt, never an empty list.
+    pager = ScriptedPager([[_item(1)]])
+    pager.loading = 50
+    with pytest.raises(Escalation) as exc:
+        _collect(pager)
+    assert exc.value.code == "STALE_PAGE"
+
+
+class SwitchingPager(ScriptedPager):
+    """Record A's header shows at first; record B loads during the wait."""
+
+    def wait(self, seconds: float) -> None:
+        super().wait(seconds)
+        if not self.loading:
+            self.header = self.detail_header = "acme / gadgets"
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_identity_is_checked_again_after_the_first_page_loads(empty: bool) -> None:
+    pager = SwitchingPager([[] if empty else [_item(1)]])
+    pager.empty_marker = empty
+    pager.loading = 2
+    with pytest.raises(Escalation) as exc:
+        _collect(pager)
+    assert exc.value.code == "WRONG_RECORD"
+    # No item of record B was opened for record A.
+    assert pager.open is None
 
 
 class MasterDetailPager(ScriptedPager):
@@ -288,6 +322,27 @@ def test_a_detail_pane_already_open_never_passes_for_the_first_item() -> None:
     # never be read as Item 1.
     pager = MasterDetailPager(pages, shown=2)
     pager.dead_first_click = True
+    with pytest.raises(Escalation) as exc:
+        _collect(pager)
+    assert exc.value.code == "STALE_DETAIL"
+
+
+class BackRestoresPager(MasterDetailPager):
+    """Back leaves the pane on Item 1; the click on the third row does nothing."""
+
+    def back(self) -> None:
+        self.open = 0
+
+    def open_item(self, index: int) -> None:
+        if index == 2:
+            return
+        self.open = index
+
+
+def test_a_dead_click_after_back_never_rereads_the_pane_back_restored() -> None:
+    pager = BackRestoresPager([[_item(1), _item(2), _item(3)]], shown=0)
+    pager.open = None  # no pane before the first click
+    # Without the check this returns Item 1, Item 2, Item 1.
     with pytest.raises(Escalation) as exc:
         _collect(pager)
     assert exc.value.code == "STALE_DETAIL"
