@@ -23,6 +23,7 @@ import time
 import uuid
 import zlib
 from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -358,21 +359,35 @@ def _readback_text(result: Any) -> str:
     return str(_extract_attr_or_key(result, "readback_text", "") or "")
 
 
+def _scope_items(value: Any, item: type) -> list[Any] | None:
+    """``value`` as a list when it is a list, tuple or set whose every element
+    is exactly of type ``item`` (an ``int`` index is never a float or a bool),
+    else ``None``."""
+    if isinstance(value, (str, bytes)) or not isinstance(
+        value, (Sequence, AbstractSet)
+    ):
+        return None
+    items = list(value)
+    return items if all(type(i) is item for i in items) else None
+
+
 def _named_commits(
     result: Any, commits: Sequence[SagaCommitRecord] = ()
 ) -> list[int] | None:
     """The commits a verifier result or frame names in
     ``verified_commit_indices``, else by idempotency key in ``verified_keys``
     (the keys of ``commits`` it names, none when it names no logged key), or
-    ``None`` when it names none either way."""
+    ``None`` when it names none either way. A malformed scope (a bare string,
+    a float index ``1.9``) names no commit: it is never read as unscoped, nor
+    rounded to another commit."""
     if result is None or isinstance(result, (bool, str)):
         return None
     named = _extract_attr_or_key(result, "verified_commit_indices", None)
-    if isinstance(named, Sequence) and not isinstance(named, (str, bytes)):
-        return [int(i) for i in named if not isinstance(i, bool)]
+    if named is not None:
+        return _scope_items(named, int) or []
     keys = _extract_attr_or_key(result, "verified_keys", None)
-    if isinstance(keys, Sequence) and not isinstance(keys, (str, bytes)):
-        wanted = {str(k) for k in keys}
+    if keys is not None:
+        wanted = set(_scope_items(keys, str) or [])
         return [
             c.commit_index
             for c in commits
@@ -3172,6 +3187,7 @@ class SimplexTransducer:
                 "verified",
                 "reason",
                 "verified_commit_indices",
+                "verified_keys",
             ):
                 if key not in evidence:
                     value = _extract_attr_or_key(original, key, None)
@@ -3645,14 +3661,17 @@ class SimplexTransducer:
 
     def _mark_verified(
         self, state: EpisodeState, commit_index: int, *, tier: int
-    ) -> None:
+    ) -> bool:
+        """Mark ``commit_index`` verified; whether its WAL commit moved to
+        ``VERIFIED`` here."""
         if self._save_gate_applies(state) and not self._save_evidence_covers(state):
             # Every path that verifies a save goes through here: without a
             # fresh-view read-back admitted since the latest commit, nothing
             # is marked verified.
-            return
+            return False
         if any(w.commit_index == commit_index for w in self._v3.unseen_writes(state)):
-            return  # a value this commit saved was never read back as saved
+            return False  # a value this commit saved was never read back as saved
+        transitioned = False
         with state._lock:
             state.pending_verification = False
             for ob in state.accrued_obligations:
@@ -3674,11 +3693,13 @@ class SimplexTransducer:
                     SagaState.VERIFIED,
                     evidence={"tier": tier},
                 )
+                transitioned = True
                 state.saga_commits = self.wal.commits_for(state.run_id, state.task_id)
                 state.next_commit_index = self.wal.resume_point(
                     state.run_id, state.task_id
                 )
         self._lease.on_verified(state)
+        return transitioned
 
     def _check_stream_disconnect(
         self, state: EpisodeState, observation: Any
@@ -3744,22 +3765,10 @@ class SimplexTransducer:
         res: Any, pending_records: list[SagaCommitRecord]
     ) -> list[int]:
         if isinstance(res, Mapping):
-            explicit_indices = res.get("verified_commit_indices")
-            if isinstance(explicit_indices, Sequence) and not isinstance(
-                explicit_indices, (str, bytes)
-            ):
+            named = _named_commits(res, pending_records)
+            if named is not None:
                 pending_set = {rec.commit_index for rec in pending_records}
-                return [int(i) for i in explicit_indices if int(i) in pending_set]
-            explicit_keys = res.get("verified_keys")
-            if isinstance(explicit_keys, Sequence) and not isinstance(
-                explicit_keys, (str, bytes)
-            ):
-                key_set = {str(k) for k in explicit_keys}
-                return [
-                    rec.commit_index
-                    for rec in pending_records
-                    if rec.idempotency_key and rec.idempotency_key in key_set
-                ]
+                return [i for i in named if i in pending_set]
             if res.get("verified") is True:
                 return [rec.commit_index for rec in pending_records]
             return []
@@ -3813,8 +3822,8 @@ class SimplexTransducer:
                     matched = []
             matched = self._typed_values_read_back(state, res, matched)
             for idx in matched:
-                self._mark_verified(state, idx, tier=2)
-                verified_indices.append(idx)
+                if self._mark_verified(state, idx, tier=2):
+                    verified_indices.append(idx)
             pending = self.wal.pending_reconcile(state.run_id, state.task_id)
 
         if pending and self.rung2_verifier is not None:
@@ -3827,8 +3836,8 @@ class SimplexTransducer:
                     matched = []
             matched = self._typed_values_read_back(state, res, matched)
             for idx in matched:
-                self._mark_verified(state, idx, tier=1)
-                verified_indices.append(idx)
+                if self._mark_verified(state, idx, tier=1):
+                    verified_indices.append(idx)
             pending = self.wal.pending_reconcile(state.run_id, state.task_id)
 
         if pending and self.reopen_executor is not None:
@@ -3846,8 +3855,8 @@ class SimplexTransducer:
                             for idx in self._typed_values_read_back(
                                 state, frame, self._frame_indices(frame, pending)
                             ):
-                                self._mark_verified(state, idx, tier=tier)
-                                verified_indices.append(idx)
+                                if self._mark_verified(state, idx, tier=tier):
+                                    verified_indices.append(idx)
                             pending = self.wal.pending_reconcile(
                                 state.run_id, state.task_id
                             )
@@ -3873,8 +3882,8 @@ class SimplexTransducer:
                     for idx in self._typed_values_read_back(
                         state, verif_frame, self._frame_indices(verif_frame, pending)
                     ):
-                        self._mark_verified(state, idx, tier=tier)
-                        verified_indices.append(idx)
+                        if self._mark_verified(state, idx, tier=tier):
+                            verified_indices.append(idx)
 
         return verified_indices
 

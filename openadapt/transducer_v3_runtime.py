@@ -194,16 +194,18 @@ Control = tuple[str, str, str, str]
 
 
 def _same_control(a: Control, b: Control) -> bool:
-    """``a`` and ``b`` are the same control of the same form: same field key;
-    the same DOM id when both have one, else the same selector when both have
-    one; and the same container (form or frame) when both report one. Two
-    forms may each hold a ``Notes`` input with no id. Writes restored from a
-    legacy WAL have no id, selector or container, so they match the key alone;
-    a control with any of them needs an id or a selector both share."""
+    """The saved control ``a`` and the control ``b`` are the same control of
+    the same form: same field key; the same DOM id when both have one, else
+    the same selector when both have one; and the same container (form or
+    frame) when both report one. Two forms may each hold a ``Notes`` input
+    with no id. A write restored from a legacy WAL (``a``) has no id, selector
+    or container, so it matches the key alone; a saved control with any of
+    them needs an id or a selector both share, so a control on screen with
+    none never matches it."""
     (key_a, id_a, sel_a, cont_a), (key_b, id_b, sel_b, cont_b) = a, b
     if key_a != key_b:
         return False
-    if not (id_a or sel_a or cont_a) or not (id_b or sel_b or cont_b):
+    if not (id_a or sel_a or cont_a):
         return True
     if id_a and id_b:
         if id_a != id_b:
@@ -218,8 +220,10 @@ def _control_of(w: SavedWrite) -> Control:
 
 
 def _same_write(a: SavedWrite, b: SavedWrite) -> bool:
-    """``a`` and ``b`` were written to the same control of the same form."""
-    return _same_control(_control_of(a), _control_of(b))
+    """``a`` and ``b`` were written to the same control of the same form;
+    either may be a legacy write."""
+    ca, cb = _control_of(a), _control_of(b)
+    return _same_control(ca, cb) or _same_control(cb, ca)
 
 
 def _container_of(el: Mapping[str, Any]) -> str:
@@ -252,17 +256,18 @@ def _shows_pins(text: str, pins: Mapping[str, str]) -> bool:
         label = _norm_text(str(key).replace("_", " "))
         if not label:
             continue
+        # The value ends at the end of the line or field; a comma ends it only
+        # before another ``Label:`` (``Name: Delta Co, Dose: 5``), so
+        # ``Name: Delta Co, West`` is one value, and every occurrence of the
+        # label is read (``Name: Delta Co, Name: Echo Co``).
         shown = re.findall(
             rf"{_FIELD_START}{_label_pattern(label)}[^\S\n]*[:=][^\S\n]*"
-            r"([^\n\r|;]*)",
+            r"((?:[^\n\r|;,]|,(?![^\n\r|;,:=]*[:=]))*)",
             lines,
         )
-        # The whole value, ending a sentence (``MRN: 12.``) or before a comma
-        # (``Name: Delta Co, Dose: 5``); a pin with a comma still matches whole.
-        if any(
-            not re.fullmatch(rf"{re.escape(pin)}\.?(?:,.*)?", _norm_text(v))
-            for v in shown
-        ):
+        # The whole value, ending a sentence (``MRN: 12.``); a pin with a
+        # comma still matches whole.
+        if any(not re.fullmatch(rf"{re.escape(pin)}\.?", _norm_text(v)) for v in shown):
             return False
     return True
 
@@ -1286,6 +1291,15 @@ class TransducerV3Hooks:
                 or (raw.get("parsed_json") or {}).get("text")
             )
             pairs.append((target, value))
+            on_screen = self._screen_map(observation)
+            if (
+                target
+                and str(target) in on_screen
+                and str(target) not in ep.plan_labels
+            ):
+                # A control on screen with no label of its own is keyed by its
+                # selector, as a fill-and-submit plan field is.
+                ep.plan_labels[str(target)] = _norm_text(str(target))
         elif kind == "fill_form":
             for write in _plan_fields(raw):
                 pairs.append((write.get("selector"), write.get("value")))
@@ -1676,26 +1690,34 @@ class TransducerV3Hooks:
         dom = raw_obs.get("dom_elements") if isinstance(raw_obs, Mapping) else None
         # field key -> [(control, value)]: controls may share a field key.
         reopened: dict[str, list[tuple[Control, str]]] = {}
+        # Controls with no label of their own, found by DOM id or selector.
+        unlabeled: list[tuple[Control, str]] = []
         for el in dom or []:
             if isinstance(el, Mapping) and el.get("reopened") is True:
                 key = _field_key(el)
+                control = (
+                    key,
+                    str(el.get("id") or ""),
+                    str(el.get("selector") or ""),
+                    _container_of(el),
+                )
+                shown_value = _norm_text(el.get("value") or "")
                 if key:
-                    control = (
-                        key,
-                        str(el.get("id") or ""),
-                        str(el.get("selector") or ""),
-                        _container_of(el),
-                    )
-                    reopened.setdefault(key, []).append(
-                        (control, _norm_text(el.get("value") or ""))
-                    )
+                    reopened.setdefault(key, []).append((control, shown_value))
+                elif control[1] or control[2]:
+                    unlabeled.append((control, shown_value))
         for w in ep.writes:
             if w.confirmed or w.superseded or not w.value.strip():
                 continue
             if w.field_key in ep.typed_keys_since_commit:
                 continue  # typed again since the save: the screen may echo it
             value = _norm_text(w.value)
-            controls = reopened.get(w.field_key)
+            controls = reopened.get(w.field_key, []) + [
+                ((w.field_key, c[1], c[2], c[3]), v)
+                for c, v in unlabeled
+                if (w.dom_id and c[1] == w.dom_id)
+                or (w.selector and c[2] == w.selector)
+            ]
             if controls:
                 # The field itself is on screen in a reopened form: only an exact
                 # match there confirms it, and a different value there is never

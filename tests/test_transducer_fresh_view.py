@@ -2849,3 +2849,209 @@ def test_a_selector_change_on_one_dom_control_is_one_write() -> None:
     state = tr.get_state("r", "selector-change")
     [note] = [w for w in tr._v3.ep(state).writes if w.in_form]
     assert note.value == "PA-72" and note.confirmed
+
+
+# -- object-frame keys, strict scope, comma pins, unlabeled controls (Codex R5)
+
+
+def test_object_frame_naming_an_unlogged_key_covers_no_commit(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    from openadapt.simplex_transducer import SagaState, WriteAheadSagaLog
+
+    wal = tmp_path / "wal.jsonl"
+    task = _task("absent-key-obj")
+    first = SimplexTransducer(
+        _Agent(
+            [_fill("#d", "5"), _commit(), {"type": "click"}]
+            + [_fill("#n", "Ships Monday"), {**_commit(), "text": "second"}]
+        ),
+        wal=WriteAheadSagaLog(wal),
+    )
+    first.act(_rec_obs(), task)
+    first.act(_rec_obs(dose="5"), task)  # save 1
+    first.act(_rec_obs(), task)
+    first.act(_rec_obs(), task)
+    first.act(_rec_obs(note="Ships Monday"), task)  # save 2, then the crash
+
+    frame = SimpleNamespace(
+        is_editable=False, is_toast=False, has_delta=True, record_status="Saved",
+        readback_text=MATCH, verified_keys=["absent"],
+    )  # fmt: skip
+    second = _reopening(frame, tmp_path, WriteAheadSagaLog(wal))
+    for _ in range(3):
+        second.act(_rec_obs(MATCH, dose="5"), task)
+    resumed = second.get_state("r", "absent-key-obj")
+    assert resumed.save_evidence_commit == 0
+    commits = second.wal.commits_for("r", "absent-key-obj")
+    assert all(c.state is not SagaState.VERIFIED for c in commits)
+
+
+@pytest.mark.parametrize(
+    "scope",
+    [
+        {"verified_keys": "absent"},
+        {"verified_keys": [1]},
+        {"verified_commit_indices": [1.9]},
+        {"verified_commit_indices": [True]},
+        {"verified_commit_indices": "1"},
+    ],
+)
+def test_a_malformed_commit_scope_names_no_commit(scope: dict[str, Any]) -> None:
+    from openadapt.simplex_transducer import SagaCommitRecord, SagaState, _named_commits
+
+    commits = [
+        SagaCommitRecord("r", "t", i, SagaState.PENDING_EFFECT, idempotency_key=f"k{i}")
+        for i in (1, 2)
+    ]
+    assert _named_commits(scope, commits) == []
+    assert (
+        SimplexTransducer._extract_verified_indices(
+            {**scope, "verified": True}, commits
+        )
+        == []
+    )
+
+
+@pytest.mark.parametrize(
+    "scope", [{"verified_keys": "absent"}, {"verified_commit_indices": [1.9]}]
+)
+def test_a_malformed_scope_on_a_read_back_covers_no_commit(
+    scope: dict[str, Any],
+) -> None:
+    from openadapt.simplex_transducer import SagaState
+
+    observer = _Observer()
+    armed: list[bool] = []
+
+    def check(*_args: Any) -> Any:
+        if not armed:
+            return {"verified": False}
+        observer.see()
+        return {"readback_text": DOSE_AND_NOTE, "verified": True, **scope}
+
+    tr = SimplexTransducer(
+        _Agent(_TWO_SAVES + [{"type": "done"}] * 6),
+        pinned={"name": "Delta Co"},
+        rung3_verifier=check,
+        fetch_observer=observer,
+    )
+    task = _task("malformed-scope")
+    _two_saves(tr, task)
+    armed.append(True)
+    for _ in range(6):
+        tr.act(_two_forms(dose="5", note="PA-77"), task)
+    state = tr.get_state("r", "malformed-scope")
+    assert state.save_evidence_commit == 0
+    commits = tr.wal.commits_for("r", "malformed-scope")
+    assert all(c.state is not SagaState.VERIFIED for c in commits)
+
+
+def test_a_comma_does_not_hide_another_record_name() -> None:
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    pins = {"name": "Delta Co"}
+    assert not _shows_pins("Name: Delta Co, West\nDose: 5", pins)
+    assert not _shows_pins("Name: Delta Co, Name: Echo Co\nDose: 5", pins)
+    assert not _shows_pins("Name: Delta Co; Name: Echo Co", pins)
+    assert _shows_pins("Name: Delta Co, Dose: 5", pins)
+    assert _shows_pins("Name: Delta Co.\nDose: 5", pins)
+    assert _shows_pins("Name: Smith, John\nDose: 5", {"name": "Smith, John"})
+
+
+def test_a_reopened_control_without_a_locator_does_not_confirm_a_located_write() -> (
+    None
+):
+    from openadapt.transducer_v3_runtime import _same_control
+
+    located, bare = ("input|dose", "d", "#d", ""), ("input|dose", "", "", "")
+    assert not _same_control(located, bare)
+    assert _same_control(bare, located)  # a legacy write matches by key alone
+    tr = SimplexTransducer(
+        _Agent([_fill("#d", "5"), _commit(), {"type": "click"}]),
+        pinned={"name": "Delta Co"},
+    )
+    task = _task("reopen-no-locator")
+    tr.act(_rec_obs("Name: Delta Co"), task)
+    tr.act(_rec_obs("Name: Delta Co", dose="5"), task)  # save
+    dose = {"tag": "input", "text": "Dose", "value": "5", "reopened": True}
+    raw = {"dom_elements": [dose], "readback_text": "Name: Delta Co"}
+    tr.act({"url": "https://app.test", "raw_observation": raw}, task)
+    state = tr.get_state("r", "reopen-no-locator")
+    [write] = tr._v3.ep(state).writes
+    assert write.selector == "#d" and not write.confirmed
+
+
+def test_a_reopened_unlabeled_control_overrules_page_text() -> None:
+    field = {"selector": "#n", "value": "Ships Monday"}
+    tr = SimplexTransducer(
+        _Agent([_submit([field], is_commit=True), {"type": "click"}]),
+        pinned={"name": "Delta Co"},
+    )
+    task = _task("reopen-unlabeled")
+    dom = [
+        {"selector": "#n", "tag": "input", "value": ""},
+        {"selector": "Save", "tag": "button", "text": "Save"},
+    ]
+    raw = {"dom_elements": dom, "readback_text": "Name: Delta Co"}
+    tr.act({"url": "https://app.test", "raw_observation": raw}, task)  # save
+    reopened = {"selector": "#n", "tag": "input", "value": "Other value",
+                "reopened": True}  # fmt: skip
+    text = "Name: Delta Co\nPrevious Notes: Ships Monday"
+    raw = {"dom_elements": [reopened], "readback_text": text}
+    tr.act({"url": "https://app.test", "raw_observation": raw}, task)
+    state = tr.get_state("r", "reopen-unlabeled")
+    [write] = tr._v3.ep(state).writes
+    assert write.selector == "#n" and not write.confirmed
+
+
+def test_a_standalone_fill_on_an_unlabeled_control_is_logged() -> None:
+    tr = SimplexTransducer(
+        _Agent([{"type": "fill", "target_name": "#n", "text": "PA-77"}, _commit()]),
+        pinned={"name": "Delta Co"},
+    )
+    dom = [
+        {"selector": "#n", "tag": "input", "value": ""},
+        {"selector": "Save", "tag": "button", "text": "Save"},
+    ]
+    obs = {"url": "https://app.test", "raw_observation": {"dom_elements": dom}}
+    task = _task("fill-unlabeled")
+    tr.act(obs, task)
+    tr.act(obs, task)  # save
+    [commit] = tr.wal.commits_for("r", "fill-unlabeled")
+    writes = commit.action_summary["field_writes"]
+    assert [(fw["selector"], fw["value"]) for fw in writes] == [("#n", "PA-77")]
+    assert all(fw["field_key"] for fw in writes)
+
+
+def test_commit_verified_names_only_commits_the_log_marks_verified() -> None:
+    from openadapt.simplex_transducer import SagaState
+
+    observer = _Observer()
+    armed: list[bool] = []
+
+    def check(*_args: Any) -> Any:
+        if not armed:
+            return {"verified": False}
+        observer.see()
+        return {"readback_text": DOSE_AND_NOTE, "verified_commit_indices": [1]}
+
+    tr = SimplexTransducer(
+        _Agent(list(_TWO_SAVES)),
+        pinned={"name": "Delta Co"},
+        rung3_verifier=check,
+        fetch_observer=observer,
+    )
+    task = _task("hint-scope")
+    _two_saves(tr, task)
+    armed.append(True)
+    state = tr.get_state("r", "hint-scope")
+    reconciled = tr._reconcile_pending_commits(state, _two_forms(), task)
+    verified = [
+        c.commit_index
+        for c in tr.wal.commits_for("r", "hint-scope")
+        if c.state is SagaState.VERIFIED
+    ]
+    assert reconciled == verified
