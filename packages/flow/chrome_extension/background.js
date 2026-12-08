@@ -292,9 +292,15 @@ function getActiveAuthPause(tabId) {
 }
 
 function persistSession(key, value) {
+  persistSessionValues({ [key]: value });
+}
+
+// Several keys in one write, so a partial failure cannot keep some and lose
+// the rest.
+function persistSessionValues(values) {
   try {
     if (chrome && chrome.storage && chrome.storage.session && typeof chrome.storage.session.set === 'function') {
-      const p = chrome.storage.session.set({ [key]: value });
+      const p = chrome.storage.session.set(values);
       if (p && typeof p.catch === 'function') p.catch(() => {});
     }
   } catch (e) {}
@@ -303,6 +309,7 @@ function persistSession(key, value) {
 // Restore session state once per worker start. Every handler that binds,
 // checks or revokes the run tab awaits this first, so a worker restarted by an
 // event never binds a tab before it knows which run is revoked or bound.
+// Resolves true once the stored state is known, false if the read failed.
 function hydrateSessionState() {
   try {
     if (chrome && chrome.storage && chrome.storage.session && typeof chrome.storage.session.get === 'function') {
@@ -338,7 +345,17 @@ function hydrateSessionState() {
           ) {
             boundRunId = bound.runId;
             boundRunTabId = Number.isInteger(bound.tabId) ? bound.tabId : null;
+            // Its tab closed while the stored state was unknown.
+            if (Number.isInteger(boundRunTabId) && tabsClosedBeforeHydration.has(boundRunTabId)) {
+              boundRunTabId = null;
+              if (revokedRunId === null) revokedRunId = boundRunId;
+              persistSessionValues({
+                [SESSION_BOUND_RUN_KEY]: { runId: boundRunId, tabId: null },
+                [SESSION_REVOKED_RUN_KEY]: revokedRunId,
+              });
+            }
           }
+          tabsClosedBeforeHydration.clear();
           if (data && Array.isArray(data[SESSION_AUTH_KEY])) {
             authPauseByTab = new Map(
               data[SESSION_AUTH_KEY]
@@ -347,14 +364,33 @@ function hydrateSessionState() {
             );
             setBadge(recording);
           }
-        }).catch(() => {});
+          return true;
+        }).catch(() => false);
       }
     }
-  } catch (e) {}
-  return Promise.resolve();
+  } catch (e) {
+    return Promise.resolve(false);
+  }
+  return Promise.resolve(true);
 }
 
-let hydrationPromise = Promise.resolve();
+let sessionHydrated = false;
+let hydrationPromise = null;
+const tabsClosedBeforeHydration = new Set();
+
+// A failed read is not cached: the next caller reads again, and until a read
+// succeeds no run tab is bound.
+function ensureSessionHydrated() {
+  if (sessionHydrated) return Promise.resolve(true);
+  if (!hydrationPromise) {
+    hydrationPromise = hydrateSessionState().then((ok) => {
+      if (ok) sessionHydrated = true;
+      else hydrationPromise = null;
+      return ok;
+    });
+  }
+  return hydrationPromise;
+}
 
 function serializePopups() {
   return Array.from(trackedPopups.values());
@@ -431,7 +467,7 @@ async function trackOpenedChildTab(tab) {
   }
   // The scope is taken when the popup opens; storage restore and the parent
   // lookup below may let it end, which the re-check after them catches.
-  await hydrationPromise;
+  await ensureSessionHydrated();
   let parentWindowId = tab.windowId;
   try {
     if (chrome && chrome.tabs && typeof chrome.tabs.get === 'function') {
@@ -499,7 +535,9 @@ function clearAuthStateForTab(tabId) {
 }
 
 async function handleClosedChildTab(tabId) {
-  await hydrationPromise;
+  if (!(await ensureSessionHydrated()) && Number.isInteger(tabId)) {
+    tabsClosedBeforeHydration.add(tabId);
+  }
   clearAuthStateForTab(tabId);
   if (activeRunTabId === tabId) {
     activeRunTabId = null;
@@ -508,11 +546,14 @@ async function handleClosedChildTab(tabId) {
   // The run's own tab closed, even while sync is down or the worker restarted:
   // this run keeps no tab until a new run ID starts.
   if (Number.isInteger(tabId) && boundRunTabId === tabId) {
-    if (boundRunId) {
-      revokedRunId = boundRunId;
-      persistSession(SESSION_REVOKED_RUN_KEY, revokedRunId);
-    }
-    setBoundRun(boundRunId, null);
+    if (boundRunId) revokedRunId = boundRunId;
+    boundRunTabId = null;
+    // The revocation and the cleared tab are written together.
+    const values = {
+      [SESSION_BOUND_RUN_KEY]: boundRunId ? { runId: boundRunId, tabId: null } : null,
+    };
+    if (boundRunId) values[SESSION_REVOKED_RUN_KEY] = revokedRunId;
+    persistSessionValues(values);
   }
   if (recordingTabId === tabId) {
     recordingTabId = null;
@@ -527,7 +568,7 @@ async function handleClosedChildTab(tabId) {
 }
 
 async function handleClosedChildWindow(windowId) {
-  await hydrationPromise;
+  await ensureSessionHydrated();
   let returned = false;
   for (const [childTabId, entry] of Array.from(trackedPopups.entries())) {
     if (entry.childWindowId === windowId) {
@@ -556,7 +597,7 @@ function handleWindowFocusChanged(windowId) {
 const authPauseAckPromises = new WeakMap();
 
 async function recordAuthInterstitial(msg, sender) {
-  await hydrationPromise;
+  await ensureSessionHydrated();
   const tabId = sender && sender.tab && Number.isInteger(sender.tab.id) ? sender.tab.id : null;
   if (!Number.isInteger(tabId)) {
     return { ok: false, error: 'auth_sender_missing_tab' };
@@ -633,7 +674,7 @@ async function recordAuthInterstitial(msg, sender) {
 }
 
 async function resumeAfterAuth(tabId) {
-  await hydrationPromise;
+  await ensureSessionHydrated();
   const entry = getActiveAuthPause(tabId);
   if (!entry) {
     return { ok: true, resumed: false };
@@ -699,7 +740,7 @@ async function resumeAfterAuth(tabId) {
 }
 
 if (typeof chrome !== 'undefined') {
-  hydrationPromise = hydrateSessionState();
+  void ensureSessionHydrated();
   try {
     if (chrome.tabs && chrome.tabs.onCreated && typeof chrome.tabs.onCreated.addListener === 'function') {
       chrome.tabs.onCreated.addListener((tab) => {
@@ -1435,7 +1476,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
   if (msg.type === 'COPILOT_SYNC_STATE') {
     (async () => {
-      await hydrationPromise;
+      const hydrated = await ensureSessionHydrated();
       const reply = await sendCopilotNative({ type: 'COPILOT_GET_STATE' });
       if (!reply || !reply.ok) {
         copilotRunActive = false;
@@ -1458,7 +1499,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (copilotRunActive) {
         const explicitTabId = Number.isInteger(msg.tabId) ? msg.tabId : undefined;
         const windowId = Number.isInteger(msg.windowId) ? msg.windowId : undefined;
-        await resolveAndSetActiveRunTab(explicitTabId, windowId, state.run_id);
+        if (hydrated) {
+          await resolveAndSetActiveRunTab(explicitTabId, windowId, state.run_id);
+        } else if (Number.isInteger(activeRunTabId)) {
+          // Stored state unknown: the run may be revoked or bound elsewhere.
+          setActiveRunTab(null);
+        }
       } else {
         // A terminal run (aborted, verified, refuted...) keeps no tab or popups.
         if (Number.isInteger(activeRunTabId)) setActiveRunTab(null);

@@ -31,6 +31,10 @@ let hostFails = false;
 // chrome.storage.session survives a worker restart: a scenario may start from
 // the store a previous worker left behind, read back after a delay.
 const sessionStore = Object.assign({}, scenario.sessionStore || {});
+// The first `storageGetFailures` reads reject; every write is logged per step.
+let storageGetFailures = scenario.storageGetFailures || 0;
+const sessionSets = [];
+let stepIndex = -1;
 const delivered = [];
 const tabMessages = [];
 const queries = [];
@@ -74,12 +78,17 @@ const chromeMock = {
   storage: {
     session: {
       get: (keys) => {
+        if (storageGetFailures > 0) {
+          storageGetFailures -= 1;
+          return Promise.reject(new Error('session read failed'));
+        }
         const out = {};
         for (const k of keys) if (k in sessionStore) out[k] = JSON.parse(JSON.stringify(sessionStore[k]));
         if (!scenario.storageGetDelayMs) return Promise.resolve(out);
         return new Promise((r) => setTimeout(() => r(out), scenario.storageGetDelayMs));
       },
       set: (obj) => {
+        sessionSets.push({ step: stepIndex, keys: Object.keys(obj).sort(), values: JSON.parse(JSON.stringify(obj)) });
         Object.assign(sessionStore, JSON.parse(JSON.stringify(obj)));
         return Promise.resolve();
       },
@@ -142,6 +151,7 @@ async function evidence(tabId, frameId) {
 (async () => {
   const results = [];
   for (const step of scenario.steps) {
+    stepIndex += 1;
     const r = { op: step.op };
     if (step.op === 'send') r.reply = await send(step.msg, step.sender);
     else if (step.op === 'sendAll') {
@@ -173,7 +183,7 @@ async function evidence(tabId, frameId) {
     results.push(r);
   }
   await tick();
-  console.log(JSON.stringify({ results, queries, tabMessages, sessionStore }));
+  console.log(JSON.stringify({ results, queries, tabMessages, sessionStore, sessionSets }));
 })();
 """
 
@@ -1244,3 +1254,62 @@ def test_a_poll_before_storage_loads_never_binds_a_revoked_run() -> None:
     )
     assert r[0]["activeRunTabId"] is None
     assert r[1]["captured"] is False
+
+
+def test_a_failed_session_read_keeps_the_run_unbound_until_a_read_succeeds() -> None:
+    bound = _session_after([_sync(windowId=1)])
+    revoked = _session_after([_sync(windowId=1), {"op": "close", "tabId": 10}])
+    steps = [_sync(windowId=1), {"op": "evidence", "tabId": 40}, _sync(windowId=1)]
+    tabs = [_EMR_BEHIND, _MAIL_ACTIVE]
+    # The worker-start read, which the first poll waits on, fails; the second
+    # poll reads storage again.
+    on_bound = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "sessionStore": bound,
+            "storageGetFailures": 1,
+            "tabs": tabs,
+            "steps": steps,
+        }
+    )["results"]
+    assert on_bound[0]["activeRunTabId"] is None
+    assert on_bound[1]["captured"] is False
+    # Once the read succeeds the run returns to its own tab, not active tab 40.
+    assert on_bound[2]["activeRunTabId"] == 10
+    on_revoked = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "sessionStore": revoked,
+            "storageGetFailures": 1,
+            "tabs": [_MAIL_ACTIVE],
+            "steps": steps,
+        }
+    )["results"]
+    assert on_revoked[0]["activeRunTabId"] is None
+    assert on_revoked[1]["captured"] is False
+    assert on_revoked[2]["activeRunTabId"] is None
+
+
+def test_closing_the_run_tab_writes_revocation_and_cleared_tab_in_one_set() -> None:
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "tabs": [_EMR_TAB],
+            "steps": [_sync(windowId=1), {"op": "close", "tabId": 10}],
+        }
+    )
+    revoked_key = "openadapt_copilot_revoked_run"
+    bound_key = "openadapt_copilot_bound_run"
+    on_close = [
+        s
+        for s in out["sessionSets"]
+        if s["step"] == 1 and (revoked_key in s["keys"] or bound_key in s["keys"])
+    ]
+    assert len(on_close) == 1, on_close
+    values = on_close[0]["values"]
+    run_id = values[revoked_key]
+    assert run_id
+    assert values[bound_key] == {"runId": run_id, "tabId": None}
