@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import re
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -520,6 +522,9 @@ class FakeKernel:
     def clear_interrupts(self) -> int:
         return 0
 
+    def require_origin(self) -> None:
+        return None
+
     def settle_writes(self) -> bool:
         return True
 
@@ -746,6 +751,32 @@ for _name, _answer, _shows in (
         f"{'true' if _shows else 'false'}) document.getElementById('status')"
         ".innerText = 'Saved note for LONG, JANE'; })\">Save</button>"
     )
+#: A status container whose unchanged patient line sits next to a banner
+#: that Save changes: to unrelated text, or to a line naming the row.
+for _name, _banner in (
+    ("/chart-banner", "Saved"),
+    ("/chart-banner-row", "Saved note for LONG, JANE"),
+):
+    _PAGES[_name] = (
+        '<div id="header">Chart</div><div id="status"><div>Patient: LONG, JANE'
+        '</div><div id="banner">Draft</div></div>'
+        "<button id=\"save\" onclick=\"fetch('/save-ok', {method: 'POST', "
+        "body: 'x'}).then(r => r.json()).then(d => { "
+        f"document.getElementById('banner').innerText = '{_banner}'; }})\">"
+        "Save</button>"
+    )
+#: A write already in flight when Save (which sends nothing) is clicked; its
+#: late 2xx answer and the line it shows belong to no click.
+_PAGES["/chart-inflight"] = (
+    '<div id="header">Patient: LONG, JANE</div><div id="status"></div>'
+    "<script>fetch('/save-slow', {method: 'POST', body: 'x'}).then(r => r.json())"
+    ".then(d => { document.getElementById('status').innerText = "
+    "'Saved note for LONG, JANE'; });</script>"
+    '<button id="save">Save</button>'
+)
+_PAGES["/pager-bad-copy"] = _PAGES["/pager"].replace(
+    "document.getElementById('body').innerText", "'Some other text'"
+)
 _PAGES["/chart-silent"] = (
     '<div id="header">Patient: LONG, JANE</div><div id="status"></div>'
     '<button id="save">Save</button>'
@@ -775,6 +806,9 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802 - stdlib name
         self.rfile.read(int(self.headers.get("Content-Length", "0")))
         _POSTS.append(self.path)
+        if self.path == "/save-slow":
+            time.sleep(0.6)
+            self.path = "/save-ok"
         code, body = {
             "/clicked": (200, b"{}"),
             "/save-ok": (200, b'{"ok": true}'),
@@ -880,9 +914,10 @@ def test_branch_matching_uses_the_page_origin_after_navigation(
         kernel.page.goto(f"http://127.0.0.1:{port}/modal")
         assert kernel.clear_interrupts() == 1  # same origin: answered
         kernel.page.goto(f"http://localhost:{port}/modal")
-        with pytest.raises(Escalation, match="UNSEEN_MODAL"):
+        # Off the authorized origin the dialog is never read or matched.
+        with pytest.raises(Escalation, match="CROSS_ORIGIN"):
             kernel.clear_interrupts()
-        assert table.origins[-1] == f"http://localhost:{port}"
+        assert table.origins == ["records.example"]
     finally:
         kernel.page.context.close()
 
@@ -1378,7 +1413,8 @@ def test_failed_and_unanswered_writes_are_rejections(browser_site: Any) -> None:
         kernel.page.context.close()
 
 
-def test_kernel_argument_names_keep_their_words_on_the_wire(tmp_path: Path) -> None:
+def test_kernel_argument_names_are_whole_names_on_the_wire(tmp_path: Path) -> None:
+    # A structural name stays; any other is aliased whole, never word by word.
     fields = {"visit_date": "status_text", "note_status": "status_text"}
     event = {
         "op": "collect_paginated",
@@ -1387,8 +1423,10 @@ def test_kernel_argument_names_keep_their_words_on_the_wire(tmp_path: Path) -> N
     }
     wire, _ = _synthesize(tmp_path, traces=_traces([event]))
     sent = json.loads(wire)["demonstrations"][0]["events"][-1]
-    assert set(sent["args"]["fields"]) == {"visit_date", "note_status"}
-    assert set(sent["result"][0]) == {"visit_date", "note_status"}
+    alias = (set(sent["args"]["fields"]) - {"visit_date"}).pop()
+    assert re.fullmatch(r"field_\d+", alias)
+    assert set(sent["result"][0]) == {"visit_date", alias}
+    assert "note_status" not in wire
 
 
 def test_a_status_label_read_back_does_not_acknowledge_a_write(tmp_path: Path) -> None:
@@ -1568,7 +1606,8 @@ def test_kernel_arguments_that_are_not_anchors_are_screen_text(
     wire, _ = _synthesize(tmp_path, traces=_traces([event]))
     assert "okonkwo" not in wire.casefold() and "731942" not in wire
     sent = json.loads(wire)["demonstrations"][0]["events"][-1]["args"]
-    assert set(sent["fields"]) == {"note_status", "visit_date"}
+    assert "visit_date" in sent["fields"] and len(sent["fields"]) == 2
+    assert "note_status" not in sent["fields"]
 
 
 def test_navigation_while_waiting_never_acts_on_the_new_origin(
@@ -1697,7 +1736,7 @@ def test_a_result_changed_after_replay_cannot_be_saved(tmp_path: Path) -> None:
         )
 
 
-def _pager_kernel(browser: Any, port: int) -> Any:
+def _pager_kernel(browser: Any, port: int, path: str = "/pager") -> Any:
     context = browser.new_context(permissions=["clipboard-read", "clipboard-write"])
     page = context.new_page()
     specs = [
@@ -1717,7 +1756,7 @@ def _pager_kernel(browser: Any, port: int) -> Any:
     )
     state = InterruptState(table=None, portal_origin="records.example")
     kernel = PlaywrightAnchorKernel(page, catalog, state, timeout_ms=3000)
-    kernel.goto(f"http://127.0.0.1:{port}/pager")
+    kernel.goto(f"http://127.0.0.1:{port}{path}")
     return kernel
 
 
@@ -1821,3 +1860,295 @@ def test_result_files_must_store_this_rows_key(tmp_path: Path) -> None:
     assert path is not None and path.name == item_file_name("r3")
     assert path.read_text() == raw
     assert not (out / "results" / "r3.json").exists()
+
+
+# ---------------------------------------------------------------------------
+# Round 4 regressions
+# ---------------------------------------------------------------------------
+
+
+def test_kernel_argument_keys_are_aliased_whole_and_translated_back(
+    tmp_path: Path,
+) -> None:
+    # Ordinary words, but together a name: never sent word by word.
+    event = {
+        "op": "collect_paginated",
+        "args": {
+            "item_anchor": "go",
+            "fields": {"may_day": "status_text"},
+            "identity": {"rose_hill": "x", "mrn": "y"},
+        },
+        "result": [{"may_day": "Draft", "text": "body"}],
+    }
+    reply = (
+        "def process_record(record, ctx):\n"
+        "    items = ctx.collect_paginated(item_anchor='go', fields={'FIELD': "
+        "'status_text'}, identity={'IDENT': record.row_id, 'mrn': "
+        "record.name.last})\n"
+        "    return {'status': items[0]['FIELD']}\n"
+    )
+    sent_prompts: list[str] = []
+
+    def answer(prompt: str) -> str:
+        sent = json.loads(prompt)["demonstrations"][0]["events"][-1]
+        field = next(iter(sent["args"]["fields"]))
+        ident = next(k for k in sent["args"]["identity"] if k != "mrn")
+        sent_prompts.append(prompt)
+        return reply.replace("FIELD", field).replace("IDENT", ident)
+
+    synth = TraceSynthesizer(
+        transport=answer,
+        egress_ledger=tmp_path / "ledger.jsonl",
+        shifter=FormatPreservingPhiShifter(SECRET, today_ref=TODAY),
+        catalog=_catalog(),
+        input_schema=SCHEMA,
+        output_schema=OUT_SCHEMA,
+        narration="Collect the notes.",
+    )
+    result = synth.synthesize(
+        _traces([event]),
+        replay=lambda code, trace: trace.output,
+        held_out_index=2,
+        allowed_literals=("OK",),
+    )
+    wire = sent_prompts[0]
+    sent = json.loads(wire)["demonstrations"][0]["events"][-1]
+    assert "may_day" not in wire and "rose_hill" not in wire
+    (field,) = sent["args"]["fields"]
+    assert re.fullmatch(r"field_\d+", field)
+    assert set(sent["result"][0]) == {field, "text"}
+    ident = set(sent["args"]["identity"]) - {"mrn"}
+    assert len(ident) == 1 and re.fullmatch(r"field_\d+", ident.pop())
+    assert "'may_day'" in result.code and "'rose_hill'" in result.code
+    assert "field_" not in result.code
+
+
+def test_punctuation_only_identifiers_still_change() -> None:
+    shifter = FormatPreservingPhiShifter(SECRET, today_ref=TODAY)
+    for raw in ("---", "/", "#.#", "*"):
+        out = shifter.shift_identifier(raw)
+        assert out and out != raw, raw
+        assert shifter.shift_identifier(raw) == out  # stable
+    # A punctuation-only identifier does not rewrite slashes in free text.
+    shifted = shifter.shift_text("seen 03/15/2026")
+    assert re.search(r"\d\d/\d\d/\d{4}", shifted), shifted
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "    x = 'a'.replace('a', 'aa', count=5)\n",
+        "    x = ','.join(['a'], **{})\n",
+    ],
+)
+def test_replace_and_join_with_keywords_are_rejected(line: str) -> None:
+    out = _violations(HEAD + line + "    return {}\n")
+    assert any(v.startswith("forbidden_") for v in out), out
+
+
+@pytest.mark.parametrize("op", ["+=", "-=", "*=", "|=", "%=", "//=", "^=", ">>="])
+def test_every_subscript_augmented_assign_is_rejected(op: str) -> None:
+    body = f"    d = {{'k': 1}}\n    d['k'] {op} 2\n    return {{}}\n"
+    assert "augmented_assign_needs_a_name" in _violations(HEAD + body)
+
+
+def test_negative_number_literals_are_checked_signed() -> None:
+    from openadapt.demo_synthesis import TaintSet, _trace_literals_json
+
+    taint = TaintSet.from_literals(_trace_literals_json({"result": -731942.0}))
+    for lit in ("-731942.0", "-731942", "731942"):
+        code = HEAD + f"    x = {lit}\n    return {{}}\n"
+        assert "tainted_demo_literal" in _violations_with(code, taint), lit
+    signed_only = TaintSet.from_literals(["-731942.0"])
+    code = HEAD + "    x = -731942.0\n    return {}\n"
+    assert "tainted_demo_literal" in _violations_with(code, signed_only)
+    ok = HEAD + "    x = -7\n    return {}\n"
+    assert "tainted_demo_literal" not in _violations_with(ok, taint)
+
+
+def test_off_origin_dialogs_and_screens_are_never_read(browser_site: Any) -> None:
+    browser, port = browser_site
+    kernel = _kernel(browser, port, "/modal", table=_RecordingTable())
+    try:
+        kernel.page.goto(f"http://localhost:{port}/modal")
+        for call in (kernel.probe_modal, kernel.clear_interrupts, kernel.screenshot):
+            with pytest.raises(Escalation) as exc:
+                call()
+            assert exc.value.code == "CROSS_ORIGIN", call
+        with pytest.raises(Escalation) as exc:
+            kernel.click("go")
+        assert exc.value.code == "CROSS_ORIGIN"
+        assert kernel.interrupts.table.origins == []
+    finally:
+        kernel.page.context.close()
+
+
+def test_no_screenshot_is_taken_off_the_authorized_origin(tmp_path: Path) -> None:
+    kernel = FakeKernel(_catalog_home_only())
+    shots: list[int] = []
+    kernel.screenshot = lambda: shots.append(1) or b"png"  # type: ignore[method-assign]
+    off = {"now": False}
+
+    def require_origin() -> None:
+        if off["now"]:
+            raise Escalation("CROSS_ORIGIN", "the page left the authorized origin")
+
+    kernel.require_origin = require_origin  # type: ignore[method-assign]
+
+    def program(record: Any, ctx: Any) -> dict[str, Any]:
+        off["now"] = True
+        raise Escalation("UNSEEN_MODAL", "no approved branch", ModalSnapshot([], []))
+
+    crystallizer = _Crystallizer()
+    runner, _ = _runner(tmp_path, kernel, program, crystallizer=crystallizer)
+    report = runner.run([{"row_id": "r1"}])
+    assert report.outcomes[0].escalation == "CROSS_ORIGIN"
+    assert shots == [] and crystallizer.calls == 0
+
+
+def test_a_committing_copy_is_never_clicked_twice(browser_site: Any) -> None:
+    browser, port = browser_site
+    kernel = _pager_kernel(browser, port, "/pager-bad-copy")
+    try:
+        with pytest.raises(Escalation) as exc:
+            kernel.collect_paginated(
+                item_anchor="item",
+                next_anchor="next",
+                copy_anchor="copy",
+                body_anchor="body",
+                identity_anchor="ident",
+                fields={},
+                identity={"last": "Long", "mrn": "123"},
+            )
+        assert exc.value.code == "STALE_CLIPBOARD"
+        assert kernel.commits_sent == 1
+    finally:
+        kernel.page.context.close()
+
+
+def test_a_non_committing_copy_is_still_retried() -> None:
+    class Pager:
+        copies = 0
+
+        def identity_text(self) -> str:
+            return "LONG, JANE MRN 123"
+
+        def is_empty(self) -> bool:
+            return False
+
+        def page_digest(self) -> str:
+            return "d1"
+
+        def read_fields(self) -> dict[str, str]:
+            return {}
+
+        def visible_body(self) -> str:
+            return "body"
+
+        def copy_body(self, sentinel: str) -> str:
+            Pager.copies += 1
+            return "wrong"
+
+        def wait(self, seconds: float) -> None:
+            return None
+
+    for retries, clicks in ((0, 1), (2, 3)):
+        Pager.copies = 0
+        with pytest.raises(Escalation, match="STALE_CLIPBOARD"):
+            collect_paginated(
+                Pager(),  # type: ignore[arg-type]
+                identity={"last": "Long", "mrn": "123"},
+                copy_retries=retries,
+                settle_s=0,
+            )
+        assert Pager.copies == clicks
+
+
+@pytest.mark.parametrize(
+    ("path", "acknowledged"),
+    [
+        ("/chart-banner", False),  # new banner, unchanged patient line
+        ("/chart-banner-row", True),  # the new line itself names the row
+    ],
+)
+def test_only_the_new_lines_can_name_the_saved_row(
+    browser_site: Any, path: str, acknowledged: bool
+) -> None:
+    browser, port = browser_site
+    kernel = _chart_kernel(browser, port, path)
+    try:
+        kernel.click("save")
+        kernel.page.wait_for_selector("#banner:not(:text-is('Draft'))", timeout=3000)
+        assert "LONG, JANE" in kernel.read_text("status")
+        assert kernel.settle_writes()
+        assert kernel.row_acknowledged(["Long", "LONG, JANE"]) is acknowledged
+    finally:
+        kernel.page.context.close()
+
+
+def test_a_write_in_flight_before_the_click_confirms_nothing(
+    browser_site: Any,
+) -> None:
+    browser, port = browser_site
+    kernel = _chart_kernel(browser, port, "/chart-inflight")
+    try:
+        kernel.click("save")  # sends no write; the earlier one answers late
+        kernel.page.wait_for_selector("#status:not(:empty)", timeout=3000)
+        assert "LONG, JANE" in kernel.read_text("status")
+        kernel.settle_writes()
+        assert kernel.writes_confirmed == 0
+        assert not kernel.row_acknowledged(["Long", "LONG, JANE"])
+    finally:
+        kernel.page.context.close()
+
+
+def test_assembled_output_verifies_every_stored_key(tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    # Without key_field, a file under this key's name storing another key
+    # is still refused.
+    _result_file(out, item_file_name("r1"), {"row_id": "r2", "status": "OK"})
+    _result_file(out, item_file_name("r5"), {"row_id": "r5", "status": "OK"})
+    assert assemble_output(out, ["r1", "r5"]).splitlines() == [
+        canonical_json({"row_id": "r5", "status": "OK"})
+    ]
+    with pytest.raises(Escalation, match="RESULT_MISSING"):
+        assemble_output(out, ["r1"], committed=["r1"])
+
+
+def test_assembled_output_reads_each_result_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = tmp_path / "out"
+    _result_file(out, item_file_name("r1"), {"row_id": "r1", "status": "OK"})
+    reads: list[str] = []
+    real = Path.read_bytes
+
+    def counted(self: Path) -> bytes:
+        reads.append(self.name)
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", counted)
+    monkeypatch.setattr(
+        Path, "read_text", lambda *a, **k: pytest.fail("result read twice")
+    )
+    assert json.loads(assemble_output(out, ["r1"], key_field="row_id")) == {
+        "row_id": "r1",
+        "status": "OK",
+    }
+    assert reads == [item_file_name("r1")]
+
+
+def test_legacy_results_move_byte_for_byte(tmp_path: Path) -> None:
+    from openadapt.demo_synthesis import find_result_file
+
+    out = tmp_path / "out"
+    (out / "results").mkdir(parents=True)
+    (out / "receipts").mkdir(parents=True)
+    raw = b'{"row_id": "r3",\r\n "status": "OK"}\r\n'
+    receipt = b'{"sig": "x"}\r\n'
+    (out / "results" / "r3.json").write_bytes(raw)
+    (out / "receipts" / "r3.json").write_bytes(receipt)
+    path = find_result_file(out, "r3", key_field="row_id")
+    assert path is not None and path.read_bytes() == raw
+    assert (out / "receipts" / path.name).read_bytes() == receipt
+    assert assemble_output(out, ["r3"], key_field="row_id") == raw.decode() + "\n"

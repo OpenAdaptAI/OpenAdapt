@@ -429,6 +429,10 @@ class FormatPreservingPhiShifter:
                         base = ord("A") if c.isupper() else ord("a")
                         chars[i] = chr(base + (ord(c.lower()) - ord("a") + 1) % 26)
                         break
+                else:
+                    # Punctuation only ("---"): no digit or letter to move,
+                    # so a stream letter follows and the value still changes.
+                    chars.append(chr(ord("a") + stream[0] % 26))
             out = "".join(chars)
             self._ident_map[raw] = out
             self._out_tokens.update(re.findall(r"\w+", out))
@@ -451,7 +455,10 @@ class FormatPreservingPhiShifter:
             lambda m: str(self.shift_date(DateParam.parse(m.group(0)))), text
         )
         for raw, sub in sorted(self._ident_map.items(), key=lambda kv: -len(kv[0])):
-            out = out.replace(raw, sub)
+            if re.search(r"\w", raw):
+                # A punctuation-only identifier would rewrite every slash
+                # or dash in free text, dates included.
+                out = out.replace(raw, sub)
         for name in sorted(self._known_names, key=lambda n: -len(str(n))):
             # A value that is exactly a name part is a name field, even when
             # the part is an ordinary word such as "May".
@@ -953,8 +960,9 @@ def shift_trace(
             return value
         if kind == "arg_name":
             # A name the program author chose (``fields`` and ``identity``
-            # keys): vetted word by word, like narration.
-            return shifter.vet_text(str(value))
+            # keys, item keys): kept whole here and aliased whole on the
+            # wire, like schema keys (see :func:`_alias_trace`).
+            return value if isinstance(value, str) else shift(value, "text")
         if nested(value, kind):
             if isinstance(value, Mapping):
                 return {shift(k, "text"): shift(v, kind) for k, v in value.items()}
@@ -1273,14 +1281,28 @@ def verify_record_program_ast(
             ):
                 if any(text in tainted for text in _number_texts(node.value)):
                     violations.append("tainted_demo_literal")
+        elif (
+            isinstance(node, ast.UnaryOp)
+            and isinstance(node.op, (ast.USub, ast.UAdd))
+            and isinstance(node.operand, ast.Constant)
+            and isinstance(node.operand.value, (int, float))
+            and not isinstance(node.operand.value, bool)
+        ):
+            # ``-731942.0`` is one signed number; its inner constant is
+            # checked on its own as well.
+            signed = node.operand.value
+            if isinstance(node.op, ast.USub):
+                signed = -signed
+            if any(text in tainted for text in _number_texts(signed)):
+                violations.append("tainted_demo_literal")
         elif isinstance(node, ast.BinOp):
             folded = _folded_str(node)
             if folded is not None:
                 literal_ok(folded)
         elif isinstance(node, ast.AugAssign):
             # Only ``name op= value`` is routed through the bounded operators;
-            # ``d[k] += x`` would grow a value unmetered.
-            if type(node.op) in _BINOPS and not isinstance(node.target, ast.Name):
+            # ``d[k] op= x`` is refused for every operator.
+            if not isinstance(node.target, ast.Name):
                 violations.append("augmented_assign_needs_a_name")
         elif isinstance(node, (ast.For, ast.comprehension)):
             iter_ok(node.iter)
@@ -1312,6 +1334,9 @@ def verify_record_program_ast(
                             violations.append("collect_paginated_takes_keywords_only")
                 elif func.attr not in PURE_METHODS:
                     violations.append(f"forbidden_method:{func.attr}")
+                elif func.attr in ("join", "replace") and node.keywords:
+                    # ``replace(count=...)`` would skip the metered call.
+                    violations.append(f"forbidden_call:{func.attr}_keywords")
             elif isinstance(func, ast.Name):
                 if func.id not in _ALLOWED_NAMES:
                     violations.append(f"forbidden_call:{func.id}")
@@ -1821,6 +1846,7 @@ def collect_paginated(
     ``skip_statuses`` are skipped. The body is copied through the clipboard
     with a sentinel written first; a copy that leaves the sentinel or does not
     equal the visible body is retried, then escalates ``STALE_CLIPBOARD``.
+    ``copy_retries=0`` (a copy control that commits) never clicks twice.
     The list ends when Next is disabled, or, with no Next control, when
     scrolling no longer changes the page.
     """
@@ -2006,16 +2032,21 @@ class PlaywrightAnchorKernel:
         self.before_commit: Callable[[], None] | None = None
         #: Text read since the last committing click, for the row check.
         self.reads_since_commit: list[str] = []
-        #: Of those, the reads that were not on screen before the click.
+        #: Of those, the lines that were not on screen before the click: the
+        #: new text itself, without unchanged lines read alongside it.
         self.fresh_reads_since_commit: list[str] = []
         #: Write requests answered 2xx with no error body since the last
         #: committing click.
         self.writes_confirmed = 0
         self._pending_writes: set[int] = set()
+        #: Write requests sent after the last committing click began; only
+        #: these can confirm it (not one already in flight before it).
+        self._commit_writes: set[int] = set()
         self._answered_writes: list[Any] = []
         self._watch_writes = False
-        self._last_reads: dict[str, str] = {}
-        self._pre_commit_reads: dict[str, str] = {}
+        self._last_reads: dict[str, list[str]] = {}
+        self._pre_commit_reads: dict[str, list[str]] = {}
+        self._pre_commit_lines: set[str] = set()
         self._pre_commit_screen = ""
         #: Main-frame navigations off the authorized origin; only grows.
         self._left_origin = 0
@@ -2027,6 +2058,8 @@ class PlaywrightAnchorKernel:
     def _on_request(self, request: Any) -> None:
         if request.method in _WRITE_METHODS:
             self._pending_writes.add(id(request))
+            if self._watch_writes:
+                self._commit_writes.add(id(request))
 
     def _on_request_failed(self, request: Any) -> None:
         if request.method in _WRITE_METHODS:
@@ -2041,7 +2074,9 @@ class PlaywrightAnchorKernel:
             return
         if response.status >= 400:
             self.rejections += 1
-        elif self._watch_writes and 200 <= response.status < 300:
+        elif id(response.request) in self._commit_writes and (
+            200 <= response.status < 300
+        ):
             # Bodies are read later, outside the event handler.
             self._answered_writes.append(response)
 
@@ -2090,10 +2125,11 @@ class PlaywrightAnchorKernel:
     def row_acknowledged(self, values: Sequence[str]) -> bool:
         """True when the last write is confirmed by new evidence for this row.
 
-        A write request since the last committing click was answered 2xx
-        with no error in its body, and text read after the click names this
-        row and was not on screen before the click. A chart header that
-        already showed the name, read again unchanged, proves nothing.
+        A write request sent after the last committing click began was
+        answered 2xx with no error in its body, and a line read after the
+        click that was not on screen before it names this row. A chart
+        header that already showed the name proves nothing, also when it is
+        read again in the same container as a new, unrelated banner.
         """
         if self.writes_confirmed < 1:
             return False
@@ -2104,35 +2140,38 @@ class PlaywrightAnchorKernel:
             if len(re.findall(r"\w", str(v))) >= 2
         )
 
-    def _screen_text(self) -> str:
-        return " ".join(
-            str(
-                self.page.evaluate("() => document.body ? document.body.innerText : ''")
-            ).split()
+    def _screen_raw(self) -> str:
+        return str(
+            self.page.evaluate("() => document.body ? document.body.innerText : ''")
         )
 
     def _note_read(self, value: Any, anchor_id: str) -> Any:
         if isinstance(value, str):
-            text = value
+            raw_lines = value.splitlines()
         elif isinstance(value, list):
-            # A table read as the words a person sees, row by row.
-            text = " ".join(
-                str(cell)
+            # A table read as the words a person sees, one line per row.
+            raw_lines = [
+                " ".join(str(cell) for cell in row.values())
                 for row in value
                 if isinstance(row, Mapping)
-                for cell in row.values()
-            )
+            ]
         else:
-            text = canonical_json(value)
-        text = " ".join(text.split())
-        self.reads_since_commit.append(text)
-        if (
-            text
-            and text != self._pre_commit_reads.get(anchor_id)
-            and text.casefold() not in self._pre_commit_screen.casefold()
-        ):
-            self.fresh_reads_since_commit.append(text)
-        self._last_reads[anchor_id] = text
+            raw_lines = [canonical_json(value)]
+        lines = [" ".join(line.split()) for line in raw_lines]
+        lines = [line for line in lines if line]
+        self.reads_since_commit.append(" ".join(lines))
+        before = {line.casefold() for line in self._pre_commit_reads.get(anchor_id, [])}
+        for line in lines:
+            low = line.casefold()
+            # The delta: a whole line that was neither on screen nor in this
+            # control before the click, and is no piece of what was shown.
+            if (
+                low not in before
+                and low not in self._pre_commit_lines
+                and low not in self._pre_commit_screen
+            ):
+                self.fresh_reads_since_commit.append(line)
+        self._last_reads[anchor_id] = lines
         return value
 
     # -- origin ---------------------------------------------------------------
@@ -2233,9 +2272,15 @@ class PlaywrightAnchorKernel:
     def probe_modal(self) -> ModalSnapshot | None:
         from openadapt_flow.pixel_prepare_card import OcrWord
 
+        # A dialog off the authorized origin is never read: CROSS_ORIGIN, not
+        # UNSEEN_MODAL, and its text never reaches a card.
+        self.require_origin()
+        left = self._left_origin
         root = self._visible_modal()
         if root is None:
+            self._still_home(left)
             return None
+        root = self._bind(root, left)
         words = []
         nodes = root.query_selector_all(
             f"{self.catalog.modal_text_selector}, {self.catalog.modal_option_selector}"
@@ -2258,6 +2303,7 @@ class PlaywrightAnchorKernel:
             " ".join(b.inner_text().split())
             for b in root.query_selector_all(self.catalog.modal_option_selector)
         ]
+        self._still_home(left)
         return ModalSnapshot(
             words=words,
             options=[o for o in options if o],
@@ -2351,7 +2397,11 @@ class PlaywrightAnchorKernel:
             if commits:
                 # What the screen showed before the write, so a confirmation
                 # must be something new.
-                self._pre_commit_screen = self._screen_text()
+                raw = self._screen_raw()
+                self._pre_commit_screen = " ".join(raw.split()).casefold()
+                self._pre_commit_lines = {
+                    " ".join(line.split()).casefold() for line in raw.splitlines()
+                }
                 self._pre_commit_reads = dict(self._last_reads)
                 if self.before_commit is not None:
                     self.before_commit()
@@ -2360,6 +2410,8 @@ class PlaywrightAnchorKernel:
                 self.fresh_reads_since_commit.clear()
                 self.writes_confirmed = 0
                 self._answered_writes.clear()
+                # Only requests sent from here on belong to this click.
+                self._commit_writes.clear()
                 self._watch_writes = True
             result = action()
             if settle:
@@ -2368,6 +2420,8 @@ class PlaywrightAnchorKernel:
                 self.settle_writes()
             return result
 
+        # Before any dialog is probed, not just before the action.
+        self.require_origin()
         before = self.rejections
         result = step_with_interrupts(
             run,
@@ -2409,12 +2463,10 @@ class PlaywrightAnchorKernel:
         self._step(lambda: self._act(anchor_id, row), settle=True, anchor_id=anchor_id)
 
     def read_text(self, anchor_id: str) -> str:
-        return self._note_read(
-            self._step(
-                lambda: self._act(anchor_id, lambda h: " ".join(h.inner_text().split()))
-            ),
-            anchor_id,
-        )
+        # Lines are kept for the write check; the program gets one line.
+        raw = self._step(lambda: self._act(anchor_id, lambda h: str(h.inner_text())))
+        self._note_read(raw, anchor_id)
+        return " ".join(raw.split())
 
     def is_visible(self, anchor_id: str) -> bool:
         def check() -> bool:
@@ -2479,7 +2531,15 @@ class PlaywrightAnchorKernel:
             fields=dict(fields),
         )
         self.clear_interrupts()
-        return collect_paginated(pager, identity=identity, skip_statuses=skip_statuses)
+        # A copy control that commits is clicked once per item: a clipboard
+        # mismatch leaves the row uncertain instead of sending it again.
+        retries = 0 if self.catalog.spec(copy_anchor).commits else 2
+        return collect_paginated(
+            pager,
+            identity=identity,
+            skip_statuses=skip_statuses,
+            copy_retries=retries,
+        )
 
     # -- session helpers (not exposed to programs) -------------------------------
     def goto(self, url: str) -> None:
@@ -2501,6 +2561,8 @@ class PlaywrightAnchorKernel:
         self.settle()
 
     def screenshot(self) -> bytes:
+        """A screenshot of the page, only while it is on the authorized origin."""
+        self.require_origin()
         return self.page.screenshot()
 
 
@@ -2832,18 +2894,63 @@ def item_file_name(key: str) -> str:
     return f"{_slug(key)}_{digest}.json"
 
 
-def _result_for_key(path: Path, key: str, key_field: str) -> str | None:
-    """The text of ``path`` when its stored ``key_field`` is exactly ``key``."""
+def _result_for_key(path: Path, key: str, key_field: str | None) -> bytes | None:
+    """The bytes of ``path``, read once, when they store exactly ``key``.
+
+    With ``key_field``, its stored value must be the key. Without one, some
+    top-level value must be (the runner always stores the row key).
+    """
     try:
-        text = path.read_text(encoding="utf-8")
-        stored = json.loads(text)
+        raw = path.read_bytes()
+        stored = json.loads(raw.decode("utf-8"))
     except (OSError, ValueError):
         return None
-    if not isinstance(stored, Mapping) or key_field not in stored:
+    if not isinstance(stored, Mapping):
         return None
-    if canonical_item_key(stored[key_field]) != key:
+    if key_field is not None:
+        values = [stored[key_field]] if key_field in stored else []
+    else:
+        values = list(stored.values())
+    if not any(
+        isinstance(v, (str, int, float))
+        and not isinstance(v, bool)
+        and canonical_item_key(v) == key
+        for v in values
+    ):
         return None
-    return text
+    return raw
+
+
+def _load_result(
+    output_dir: str | Path,
+    key: str,
+    *,
+    key_field: str | None,
+    others: Iterable[str],
+) -> tuple[Path, bytes] | None:
+    """The verified result file of ``key`` and the exact bytes checked."""
+    results = Path(output_dir) / "results"
+    path = results / item_file_name(key)
+    if path.exists():
+        raw = _result_for_key(path, key, key_field)
+        return None if raw is None else (path, raw)
+    legacy = results / f"{_slug(key)}.json"
+    if key_field is None or not legacy.exists():
+        return None
+    if any(o != key and _slug(o) == _slug(key) for o in others):
+        return None  # ambiguous: two keys share the legacy name
+    raw = _result_for_key(legacy, key, key_field)
+    if raw is None:
+        return None
+    _atomic_write_bytes(path, raw)
+    legacy_receipt = Path(output_dir) / "receipts" / legacy.name
+    if legacy_receipt.exists():
+        _atomic_write_bytes(
+            Path(output_dir) / "receipts" / path.name, legacy_receipt.read_bytes()
+        )
+        legacy_receipt.unlink()
+    legacy.unlink()
+    return path, raw
 
 
 def find_result_file(
@@ -2855,45 +2962,27 @@ def find_result_file(
 ) -> Path | None:
     """The result file of ``key``, adopting a legacy slug-only file.
 
-    With ``key_field``, a file is accepted only when its stored
-    ``key_field`` value is exactly this key, under the current name as well
-    as the legacy one. Earlier runs named a result ``{slug}.json``. Such a
-    file is adopted (and moved to the current name, with its receipt) only
-    when ``key_field`` is given, its stored key matches, and no other key in
+    A file is accepted only when it stores exactly this key: its
+    ``key_field`` value, or without ``key_field`` some top-level value.
+    Earlier runs named a result ``{slug}.json``. Such a file is adopted
+    (and moved to the current name, with its receipt) only when
+    ``key_field`` is given, its stored key matches, and no other key in
     ``others`` has the same slug; the exact bytes that were checked are the
     bytes written. Otherwise None.
     """
-    results = Path(output_dir) / "results"
-    path = results / item_file_name(key)
-    if path.exists():
-        if key_field is None or _result_for_key(path, key, key_field) is not None:
-            return path
-        return None
-    legacy = results / f"{_slug(key)}.json"
-    if key_field is None or not legacy.exists():
-        return None
-    if any(o != key and _slug(o) == _slug(key) for o in others):
-        return None  # ambiguous: two keys share the legacy name
-    text = _result_for_key(legacy, key, key_field)
-    if text is None:
-        return None
-    _atomic_write(path, text)
-    legacy_receipt = Path(output_dir) / "receipts" / legacy.name
-    if legacy_receipt.exists():
-        _atomic_write(
-            Path(output_dir) / "receipts" / path.name,
-            legacy_receipt.read_text(encoding="utf-8"),
-        )
-        legacy_receipt.unlink()
-    legacy.unlink()
-    return path
+    found = _load_result(output_dir, key, key_field=key_field, others=others)
+    return None if found is None else found[0]
 
 
 def _atomic_write(path: Path, text: str) -> None:
+    _atomic_write_bytes(path, text.encode("utf-8"))
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-", suffix=path.suffix)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(text)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
         fh.flush()
         os.fsync(fh.fileno())
     os.replace(tmp, path)
@@ -3119,6 +3208,8 @@ class BatchQueueRunner:
                     if esc.code == "UNSEEN_MODAL" and self.crystallizer is not None:
                         try:
                             snap: ModalSnapshot = esc.snapshot
+                            # Never capture another site's page.
+                            self.kernel.require_origin()
                             snap.screenshot_png = self.kernel.screenshot()
                             self.crystallizer.crystallize(
                                 snap, known_phi_values=self.known_phi_values(record)
@@ -3171,19 +3262,20 @@ def assemble_output(
 ) -> str:
     """Join per-item results into JSONL in worklist order.
 
-    A legacy slug-only result file is adopted when ``key_field`` proves it
-    belongs to the key (see :func:`find_result_file`). A key in
-    ``committed`` with no result file raises ``RESULT_MISSING`` instead of
-    being left out silently.
+    Every result file must store its key (see :func:`find_result_file`);
+    the bytes verified are the bytes joined, from one read. A legacy
+    slug-only result file is adopted when ``key_field`` proves it belongs
+    to the key. A key in ``committed`` with no result file raises
+    ``RESULT_MISSING`` instead of being left out silently.
     """
     canon = [canonical_item_key(k) for k in keys]
     must = {canonical_item_key(k) for k in committed}
     lines = []
     missing = []
     for key in canon:
-        path = find_result_file(output_dir, key, key_field=key_field, others=canon)
-        if path is not None:
-            lines.append(path.read_text(encoding="utf-8"))
+        found = _load_result(output_dir, key, key_field=key_field, others=canon)
+        if found is not None:
+            lines.append(found[1].decode("utf-8"))
         elif key in must:
             missing.append(key)
     if missing:
@@ -3524,6 +3616,25 @@ def _unalias_code(code: str, back: Mapping[str, str]) -> str:
     return ast.unparse(tree) + "\n" if changed else code
 
 
+def _trace_arg_names(traces: Sequence[DemoTrace]) -> set[str]:
+    """``fields`` and ``identity`` keys and item keys of paged results."""
+    out: set[str] = set()
+    for t in traces:
+        for ev in t.events:
+            args = ev.get("args")
+            if isinstance(args, Mapping):
+                for k in ("fields", "identity"):
+                    if isinstance(args.get(k), Mapping):
+                        out.update(f for f in args[k] if isinstance(f, str))
+            if ev.get("op") == "collect_paginated" and isinstance(
+                ev.get("result"), list
+            ):
+                for item in ev["result"]:
+                    if isinstance(item, Mapping):
+                        out.update(f for f in item if isinstance(f, str))
+    return out
+
+
 def _alias_trace(
     trace: dict[str, Any],
     aliases: _WireAliases,
@@ -3534,6 +3645,11 @@ def _alias_trace(
 
     def anchor(a: Any) -> Any:
         return aliases.name(a, "anchor") if isinstance(a, str) and a in catalog else a
+
+    def arg_name(f: Any) -> Any:
+        # ``fields``/``identity`` keys and item keys: whole names, aliased
+        # unless structural, exactly like schema keys.
+        return aliases.name(f, "field") if isinstance(f, str) else f
 
     def output(value: Any, schema: Any) -> Any:
         if isinstance(schema, list) and isinstance(value, list):
@@ -3556,8 +3672,17 @@ def _alias_trace(
                 if k.endswith("_anchor"):
                     args[k] = anchor(v)
                 elif k == "fields" and isinstance(v, Mapping):
-                    args[k] = {f: anchor(a) for f, a in v.items()}
+                    args[k] = {arg_name(f): anchor(a) for f, a in v.items()}
+                elif k == "identity" and isinstance(v, Mapping):
+                    args[k] = {arg_name(f): x for f, x in v.items()}
             out["args"] = args
+        if ev.get("op") == "collect_paginated" and isinstance(out.get("result"), list):
+            out["result"] = [
+                {arg_name(f): x for f, x in item.items()}
+                if isinstance(item, Mapping)
+                else item
+                for item in out["result"]
+            ]
         if ev.get("op") == "read_table" and isinstance(out.get("result"), list):
             columns = catalog.spec(ev["anchor"]).columns
             out["result"] = [
@@ -3641,11 +3766,16 @@ class TraceSynthesizer:
             payload["checker_feedback"] = feedback
         return payload
 
-    def _wire_aliases(self, catalog: AnchorCatalog) -> _WireAliases:
-        """Wire names for every schema key, anchor id and declared header."""
+    def _wire_aliases(
+        self, catalog: AnchorCatalog, traces: Sequence[DemoTrace] = ()
+    ) -> _WireAliases:
+        """Wire names for every schema key, anchor id, declared header and
+        kernel argument name (``fields``/``identity`` keys, item keys)."""
         reserved = set(catalog.anchors)
         for spec in catalog.anchors.values():
             reserved |= set(spec.columns)
+        arg_names = _trace_arg_names(traces)
+        reserved |= arg_names
 
         def keys(schema: Any) -> None:
             if isinstance(schema, Mapping):
@@ -3665,6 +3795,8 @@ class TraceSynthesizer:
             aliases.name(spec.anchor_id, "anchor")
             for col in spec.columns:
                 aliases.name(col, "col")
+        for name in sorted(arg_names):
+            aliases.name(name, "field")
         return aliases
 
     def _wire_catalog(
@@ -3783,7 +3915,7 @@ class TraceSynthesizer:
                 "fb": list(_FEEDBACK_VOCAB),
             },
         )
-        aliases = self._wire_aliases(catalog)
+        aliases = self._wire_aliases(catalog, traces)
         self._aliases = aliases
         vocabulary = self._vocabulary(static_parts, allowed_literals, aliases)
         self.shifter.vocabulary = vocabulary
@@ -3987,7 +4119,8 @@ def _trace_literals_json(value: Any) -> set[str]:
         ):
             # A numeric identifier, such as an MRN read as a number, also
             # when it arrives as a float (731942.0) or has 3+ digits (12.5).
-            out.update(_number_texts(v))
+            # A negative one is tainted signed and unsigned.
+            out.update(_number_texts(v) | _number_texts(abs(v)))
 
     walk(value)
     return out
