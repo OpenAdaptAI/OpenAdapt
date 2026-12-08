@@ -7,6 +7,7 @@ a real DOM use headless Chromium and skip when it is not installed.
 
 from __future__ import annotations
 
+import ast
 import datetime as dt
 import json
 import re
@@ -782,6 +783,31 @@ _PAGES["/chart-silent"] = (
     '<button id="save">Save</button>'
 )
 
+#: Hovering Save sends a write; the click itself sends none.
+_PAGES["/chart-hover"] = (
+    '<div id="header">Patient: LONG, JANE</div><div id="status"></div>'
+    "<button id=\"save\" onmouseenter=\"fetch('/save-ok', {method: 'POST', "
+    "body: 'x'})\" onclick=\"document.getElementById('status').innerText = "
+    "'Saved note for LONG, JANE'\">Save</button>"
+)
+#: A table whose Save changes only a status cell, or adds a new row.
+for _name, _js in (
+    ("/table-status", "t.rows[1].cells[2].innerText = 'Signed'"),
+    (
+        "/table-new-row",
+        "t.tBodies[0].insertRow().innerHTML = '<td>r9</td>"
+        "<td>LONG, JANE</td><td>Draft</td>'",
+    ),
+):
+    _PAGES[_name] = (
+        '<table id="rows"><thead><tr><th>ID</th><th>Name</th><th>Status</th>'
+        "</tr></thead><tbody><tr><td>r1</td><td>LONG, JANE</td><td>Draft</td>"
+        "</tr></tbody></table>"
+        "<button id=\"save\" onclick=\"fetch('/save-ok', {method: 'POST', "
+        "body: 'x'}).then(r => r.json()).then(d => { "
+        f"const t = document.getElementById('rows'); {_js}; }})\">Save</button>"
+    )
+
 #: POST paths the test server has seen, in order.
 _POSTS: list[str] = []
 
@@ -1277,6 +1303,12 @@ def test_write_needs_a_row_specific_readback(tmp_path: Path, screen: str) -> Non
 def _result_file(out: Path, name: str, data: dict[str, Any]) -> None:
     (out / "results").mkdir(parents=True, exist_ok=True)
     (out / "results" / name).write_text(canonical_json(data))
+
+
+def _key_record(out: Path, key: str, recorded: str) -> None:
+    """What the runner records beside the result file of ``key``."""
+    (out / "keys").mkdir(parents=True, exist_ok=True)
+    (out / "keys" / item_file_name(key)).write_text(canonical_json({"key": recorded}))
 
 
 def test_legacy_slug_only_results_are_adopted_only_for_the_same_key(
@@ -2108,6 +2140,7 @@ def test_assembled_output_verifies_every_stored_key(tmp_path: Path) -> None:
     # is still refused.
     _result_file(out, item_file_name("r1"), {"row_id": "r2", "status": "OK"})
     _result_file(out, item_file_name("r5"), {"row_id": "r5", "status": "OK"})
+    _key_record(out, "r5", "r5")
     assert assemble_output(out, ["r1", "r5"]).splitlines() == [
         canonical_json({"row_id": "r5", "status": "OK"})
     ]
@@ -2124,7 +2157,7 @@ def test_assembled_output_reads_each_result_once(
     real = Path.read_bytes
 
     def counted(self: Path) -> bytes:
-        reads.append(self.name)
+        reads.append(f"{self.parent.name}/{self.name}")
         return real(self)
 
     monkeypatch.setattr(Path, "read_bytes", counted)
@@ -2135,7 +2168,10 @@ def test_assembled_output_reads_each_result_once(
         "row_id": "r1",
         "status": "OK",
     }
-    assert reads == [item_file_name("r1")]
+    # The key record (none here) is a separate file; the result is read once.
+    assert [r for r in reads if r.startswith("results/")] == [
+        f"results/{item_file_name('r1')}"
+    ]
 
 
 def test_legacy_results_move_byte_for_byte(tmp_path: Path) -> None:
@@ -2152,3 +2188,187 @@ def test_legacy_results_move_byte_for_byte(tmp_path: Path) -> None:
     assert path is not None and path.read_bytes() == raw
     assert (out / "receipts" / path.name).read_bytes() == receipt
     assert assemble_output(out, ["r3"], key_field="row_id") == raw.decode() + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Round 5 regressions
+# ---------------------------------------------------------------------------
+
+
+def test_aliased_keyword_names_are_translated_back() -> None:
+    from openadapt.demo_synthesis import _unalias_code
+
+    back = {"field_1": "rose_hill", "field_2": "May Day", "field_3": "mrn"}
+    code = (
+        "def process_record(record, ctx):\n"
+        "    return ctx.collect_paginated(identity=dict(field_1=record.row_id, "
+        "field_3=record.name.last), fields=dict(field_2='status_text'))\n"
+    )
+    out = _unalias_code(code, back)
+    assert "field_" not in out
+    call = ast.parse(out).body[0].body[0].value  # type: ignore[attr-defined]
+    identity = next(kw.value for kw in call.keywords if kw.arg == "identity")
+    assert [kw.arg for kw in identity.keywords] == ["rose_hill", "mrn"]
+    # "May Day" is no identifier: the dict(...) call becomes a dict literal.
+    fields = next(kw.value for kw in call.keywords if kw.arg == "fields")
+    assert isinstance(fields, ast.Dict)
+    assert [k.value for k in fields.keys] == ["May Day"]  # type: ignore[union-attr]
+    # Any other call gets it spread from a dict.
+    spread = _unalias_code("f(field_2=1, field_1=2)\n", back)
+    assert ast.dump(ast.parse(spread)) == ast.dump(
+        ast.parse("f(rose_hill=2, **{'May Day': 1})")
+    )
+
+
+def test_a_navigation_during_the_screenshot_discards_it(browser_site: Any) -> None:
+    browser, port = browser_site
+    kernel = _kernel(browser, port, "/status-ok")
+    real = kernel.page
+
+    class Page:
+        """The real page, but it leaves and comes back while capturing."""
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real, name)
+
+        def screenshot(self) -> bytes:
+            real.goto(f"http://localhost:{port}/banner")
+            real.goto(f"http://127.0.0.1:{port}/status-ok")
+            return real.screenshot()
+
+    try:
+        assert kernel.screenshot()
+        kernel.page = Page()
+        with pytest.raises(Escalation) as exc:
+            kernel.screenshot()
+        assert exc.value.code == "CROSS_ORIGIN"
+        assert kernel.page.url.startswith(f"http://127.0.0.1:{port}")
+    finally:
+        real.context.close()
+
+
+def test_a_write_sent_on_hover_does_not_confirm_the_click(browser_site: Any) -> None:
+    browser, port = browser_site
+    kernel = _chart_kernel(browser, port, "/chart-hover")
+    try:
+        kernel.click("save")
+        assert "LONG, JANE" in kernel.read_text("status")
+        assert kernel.settle_writes()
+        assert "/save-ok" in _POSTS  # the hover write went out and was answered
+        assert kernel.writes_confirmed == 0
+        assert not kernel.row_acknowledged(["Long", "LONG, JANE"])
+    finally:
+        kernel.page.context.close()
+
+
+def _table_kernel(browser: Any, port: int, path: str) -> Any:
+    page = browser.new_context().new_page()
+    specs = [
+        AnchorSpec("rows", "#rows", "table"),
+        AnchorSpec("save", "#save", "button", commits=True),
+    ]
+    catalog = AnchorCatalog(
+        portal_origin="records.example",
+        anchors={s.anchor_id: s for s in specs},
+        modal_selector=".modal",
+        modal_text_selector=".title",
+        modal_option_selector=".option",
+        home_anchor="rows",
+    )
+    state = InterruptState(table=None, portal_origin="records.example")
+    kernel = PlaywrightAnchorKernel(page, catalog, state, timeout_ms=3000)
+    kernel.goto(f"http://127.0.0.1:{port}{path}")
+    return kernel
+
+
+@pytest.mark.parametrize(
+    ("path", "values", "acknowledged"),
+    [
+        ("/table-status", ["r1", "LONG, JANE"], False),  # only Status changed
+        ("/table-new-row", ["r9"], True),  # a new row ID cell
+    ],
+)
+def test_table_evidence_is_judged_cell_by_cell(
+    browser_site: Any, path: str, values: list[str], acknowledged: bool
+) -> None:
+    browser, port = browser_site
+    kernel = _table_kernel(browser, port, path)
+    try:
+        kernel.read_table("rows")
+        kernel.click("save")
+        kernel.page.wait_for_function(
+            "() => !document.body.innerText.includes('Draft') || "
+            "document.querySelectorAll('#rows tbody tr').length > 1",
+            timeout=3000,
+        )
+        kernel.read_table("rows")
+        assert kernel.settle_writes() and kernel.writes_confirmed == 1
+        assert kernel.row_acknowledged(values) is acknowledged
+    finally:
+        kernel.page.context.close()
+
+
+def test_a_page_cycle_halts_before_copying_a_page_again() -> None:
+    class Pager:
+        def __init__(self) -> None:
+            self.pages = ["A", "B", "A", "B"]
+            self.at = 0
+            self.copies: list[str] = []
+
+        def identity_text(self) -> str:
+            return "LONG, JANE MRN 123"
+
+        def is_empty(self) -> bool:
+            return False
+
+        def page_digest(self) -> str:
+            return self.pages[self.at]
+
+        def read_fields(self) -> dict[str, str]:
+            return {}
+
+        def visible_body(self) -> str:
+            return f"body {self.page_digest()}"
+
+        def copy_body(self, sentinel: str) -> str:
+            self.copies.append(self.page_digest())
+            return self.visible_body()
+
+        def next_state(self) -> bool:
+            return True
+
+        def advance(self) -> None:
+            self.at += 1
+
+        def wait(self, seconds: float) -> None:
+            return None
+
+    pager = Pager()
+    with pytest.raises(Escalation, match="STALE_PAGE"):
+        collect_paginated(
+            pager,  # type: ignore[arg-type]
+            identity={"last": "Long", "mrn": "123"},
+            copy_retries=0,
+            settle_s=0,
+        )
+    assert pager.copies == ["A", "B"]
+
+
+def test_without_key_field_only_the_recorded_key_counts(tmp_path: Path) -> None:
+    from openadapt.demo_synthesis import find_result_file
+
+    out = tmp_path / "out"
+    # Another row's result that mentions r1 in an unrelated field.
+    _result_file(out, item_file_name("r1"), {"row_id": "r2", "related_id": "r1"})
+    assert find_result_file(out, "r1") is None
+    assert assemble_output(out, ["r1"]) == ""
+    # A key record for another key is refused also with key_field.
+    _key_record(out, "r1", "r2")
+    _result_file(out, item_file_name("r1"), {"row_id": "r1", "status": "OK"})
+    assert find_result_file(out, "r1") is None
+    assert find_result_file(out, "r1", key_field="row_id") is None
+    # The runner records the key with every result it writes.
+    kernel = FakeKernel(_catalog_home_only())
+    runner, _ = _runner(tmp_path, kernel, lambda record, ctx: {"status": "OK"})
+    runner.run([{"row_id": "r7"}])
+    assert json.loads(assemble_output(out, ["r7"])) == {"row_id": "r7", "status": "OK"}

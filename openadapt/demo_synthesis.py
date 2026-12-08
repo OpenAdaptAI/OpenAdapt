@@ -41,6 +41,7 @@ import datetime as dt
 import hashlib
 import hmac
 import json
+import keyword
 import math
 import os
 import re
@@ -1842,7 +1843,7 @@ def collect_paginated(
     On every page: the identity header must show all of ``identity`` (at
     least two fields, for example last name plus first name or MRN), or the
     run escalates ``WRONG_RECORD``. The page content digest must differ from
-    the previous page's (``STALE_PAGE``). Items whose status is in
+    every page already read (``STALE_PAGE``). Items whose status is in
     ``skip_statuses`` are skipped. The body is copied through the clipboard
     with a sentinel written first; a copy that leaves the sentinel or does not
     equal the visible body is retried, then escalates ``STALE_CLIPBOARD``.
@@ -1855,15 +1856,17 @@ def collect_paginated(
         raise Escalation("WEAK_IDENTITY", "need at least two identity fields")
     skip = {s.casefold() for s in skip_statuses}
     items: list[dict[str, str]] = []
-    prev_digest: str | None = None
+    seen_digests: set[str] = set()
     for _page in loop_guard(max_iters=max_pages + 1):
         if not _identity_matches(pager.identity_text(), expected):
             raise Escalation("WRONG_RECORD", "identity header does not match")
         if pager.is_empty():
             break
         digest = pager.page_digest()
-        if digest == prev_digest:
-            raise Escalation("STALE_PAGE", "page did not change")
+        if digest in seen_digests:
+            # The same page again (A -> B -> A included): never copy it twice.
+            raise Escalation("STALE_PAGE", "page was already read")
+        seen_digests.add(digest)
         fields = pager.read_fields()
         status = fields.pop(status_field, "")
         if status.strip().casefold() not in skip:
@@ -1878,7 +1881,6 @@ def collect_paginated(
             if text is None:
                 raise Escalation("STALE_CLIPBOARD", "copy did not match the page")
             items.append({**fields, "text": text})
-        prev_digest = digest
         state = pager.next_state()
         if state is False:
             break
@@ -2050,6 +2052,8 @@ class PlaywrightAnchorKernel:
         self._pre_commit_screen = ""
         #: Main-frame navigations off the authorized origin; only grows.
         self._left_origin = 0
+        #: Every main-frame navigation, on the origin or off it; only grows.
+        self._main_navigations = 0
         page.on("request", self._on_request)
         page.on("requestfailed", self._on_request_failed)
         page.on("response", self._on_response)
@@ -2081,11 +2085,10 @@ class PlaywrightAnchorKernel:
             self._answered_writes.append(response)
 
     def _on_navigated(self, frame: Any) -> None:
-        if (
-            frame.parent_frame is None
-            and self.bound_origin is not None
-            and _origin_of(frame.url) != self.bound_origin
-        ):
+        if frame.parent_frame is not None:
+            return
+        self._main_navigations += 1
+        if self.bound_origin is not None and _origin_of(frame.url) != self.bound_origin:
             self._left_origin += 1
 
     def _check_answered_writes(self) -> None:
@@ -2149,11 +2152,13 @@ class PlaywrightAnchorKernel:
         if isinstance(value, str):
             raw_lines = value.splitlines()
         elif isinstance(value, list):
-            # A table read as the words a person sees, one line per row.
+            # A table read cell by cell: an unchanged row ID cell beside a
+            # changed status cell is no new evidence that names the row.
             raw_lines = [
-                " ".join(str(cell) for cell in row.values())
+                str(cell)
                 for row in value
                 if isinstance(row, Mapping)
+                for cell in row.values()
             ]
         else:
             raw_lines = [canonical_json(value)]
@@ -2408,11 +2413,10 @@ class PlaywrightAnchorKernel:
                 self.commits_sent += 1
                 self.reads_since_commit.clear()
                 self.fresh_reads_since_commit.clear()
-                self.writes_confirmed = 0
-                self._answered_writes.clear()
-                # Only requests sent from here on belong to this click.
-                self._commit_writes.clear()
-                self._watch_writes = True
+                # Requests sent while the control is looked up or hovered
+                # are not the click's: the watch starts in ``_click_now``.
+                self._arm_commit_watch()
+                self._watch_writes = False
             result = action()
             if settle:
                 self.settle()
@@ -2432,6 +2436,23 @@ class PlaywrightAnchorKernel:
         self._halt_if_refused(before)
         return result
 
+    def _arm_commit_watch(self) -> None:
+        """From here on, write requests belong to the committing click."""
+        self.writes_confirmed = 0
+        self._answered_writes.clear()
+        self._commit_writes.clear()
+        self._watch_writes = True
+
+    def _click_now(self, handle: Any, anchor_id: str) -> Any:
+        """Hover, then watch writes only from the click itself.
+
+        A write the app sends on lookup or hover never confirms the click.
+        """
+        if self.catalog.spec(anchor_id).commits:
+            handle.hover(timeout=self.timeout_ms)
+            self._arm_commit_watch()
+        return handle.click(timeout=self.timeout_ms)
+
     # -- kernel API -------------------------------------------------------------
     def fill(self, anchor_id: str, text: str) -> None:
         self._step(
@@ -2442,7 +2463,7 @@ class PlaywrightAnchorKernel:
 
     def click(self, anchor_id: str) -> None:
         self._step(
-            lambda: self._act(anchor_id, lambda h: h.click(timeout=self.timeout_ms)),
+            lambda: self._act(anchor_id, lambda h: self._click_now(h, anchor_id)),
             settle=True,
             anchor_id=anchor_id,
         )
@@ -2458,7 +2479,7 @@ class PlaywrightAnchorKernel:
                 waited += 50
             if not 0 <= int(index) < len(rows):
                 raise Escalation("STALE_PAGE", "the table row is not on screen")
-            return rows[int(index)].click(timeout=self.timeout_ms)
+            return self._click_now(rows[int(index)], anchor_id)
 
         self._step(lambda: self._act(anchor_id, row), settle=True, anchor_id=anchor_id)
 
@@ -2561,9 +2582,19 @@ class PlaywrightAnchorKernel:
         self.settle()
 
     def screenshot(self) -> bytes:
-        """A screenshot of the page, only while it is on the authorized origin."""
+        """A screenshot of the page, only while it is on the authorized origin.
+
+        The page is checked before and after the capture. Bytes captured
+        while the main frame navigated (even away and back) are discarded.
+        """
         self.require_origin()
-        return self.page.screenshot()
+        navigations = self._main_navigations
+        left = self._left_origin
+        shot = self.page.screenshot()
+        if self._main_navigations != navigations or self._left_origin != left:
+            raise Escalation("CROSS_ORIGIN", "the page navigated during capture")
+        self.require_origin()
+        return shot
 
 
 class _PlaywrightPager:
@@ -2894,12 +2925,39 @@ def item_file_name(key: str) -> str:
     return f"{_slug(key)}_{digest}.json"
 
 
-def _result_for_key(path: Path, key: str, key_field: str | None) -> bytes | None:
+def _key_record_path(output_dir: str | Path, name: str) -> Path:
+    """Where the runner records the exact key a result file was written for."""
+    return Path(output_dir) / "keys" / name
+
+
+def _write_key_record(output_dir: str | Path, name: str, key: str) -> None:
+    _atomic_write(_key_record_path(output_dir, name), canonical_json({"key": key}))
+
+
+def _recorded_key(output_dir: str | Path, name: str) -> str | None:
+    try:
+        stored = json.loads(_key_record_path(output_dir, name).read_bytes())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(stored, Mapping) or not isinstance(stored.get("key"), str):
+        return None
+    return stored["key"]
+
+
+def _result_for_key(
+    path: Path, key: str, key_field: str | None, recorded: str | None
+) -> bytes | None:
     """The bytes of ``path``, read once, when they store exactly ``key``.
 
-    With ``key_field``, its stored value must be the key. Without one, some
-    top-level value must be (the runner always stores the row key).
+    ``recorded`` is the key the runner recorded for this file; when present
+    it must be ``key``. With ``key_field``, its stored value must be the key
+    too. Without ``key_field``, the recorded key is the only proof: some
+    other field that happens to hold the key ("related_id") proves nothing.
     """
+    if recorded is not None and recorded != key:
+        return None
+    if key_field is None and recorded is None:
+        return None
     try:
         raw = path.read_bytes()
         stored = json.loads(raw.decode("utf-8"))
@@ -2907,15 +2965,13 @@ def _result_for_key(path: Path, key: str, key_field: str | None) -> bytes | None
         return None
     if not isinstance(stored, Mapping):
         return None
-    if key_field is not None:
-        values = [stored[key_field]] if key_field in stored else []
-    else:
-        values = list(stored.values())
-    if not any(
-        isinstance(v, (str, int, float))
-        and not isinstance(v, bool)
-        and canonical_item_key(v) == key
-        for v in values
+    if key_field is None:
+        return raw
+    value = stored.get(key_field)
+    if (
+        not isinstance(value, (str, int, float))
+        or isinstance(value, bool)
+        or canonical_item_key(value) != key
     ):
         return None
     return raw
@@ -2932,16 +2988,18 @@ def _load_result(
     results = Path(output_dir) / "results"
     path = results / item_file_name(key)
     if path.exists():
-        raw = _result_for_key(path, key, key_field)
+        recorded = _recorded_key(output_dir, path.name)
+        raw = _result_for_key(path, key, key_field, recorded)
         return None if raw is None else (path, raw)
     legacy = results / f"{_slug(key)}.json"
     if key_field is None or not legacy.exists():
         return None
     if any(o != key and _slug(o) == _slug(key) for o in others):
         return None  # ambiguous: two keys share the legacy name
-    raw = _result_for_key(legacy, key, key_field)
+    raw = _result_for_key(legacy, key, key_field, None)
     if raw is None:
         return None
+    _write_key_record(output_dir, path.name, key)
     _atomic_write_bytes(path, raw)
     legacy_receipt = Path(output_dir) / "receipts" / legacy.name
     if legacy_receipt.exists():
@@ -2962,8 +3020,9 @@ def find_result_file(
 ) -> Path | None:
     """The result file of ``key``, adopting a legacy slug-only file.
 
-    A file is accepted only when it stores exactly this key: its
-    ``key_field`` value, or without ``key_field`` some top-level value.
+    A file is accepted only when it stores exactly this key: the key the
+    runner recorded for it, when there is one, and its ``key_field`` value;
+    without ``key_field``, the recorded key alone.
     Earlier runs named a result ``{slug}.json``. Such a file is adopted
     (and moved to the current name, with its receipt) only when
     ``key_field`` is given, its stored key matches, and no other key in
@@ -3237,6 +3296,8 @@ class BatchQueueRunner:
                         key, "CHECK_FAILED", receipt=receipt, attempts=attempts
                     )
                 name = item_file_name(key)
+                # The key first: a result file is never left without it.
+                _write_key_record(self.output_dir, name, key)
                 _atomic_write(self.results_dir / name, canonical_json(holder["output"]))
                 _atomic_write(self.receipts_dir / name, canonical_json(receipt))
                 if not self.lease.commit(claim, note="done"):
@@ -3613,7 +3674,64 @@ def _unalias_code(code: str, back: Mapping[str, str]) -> str:
         elif isinstance(node, ast.Attribute) and node.attr in back:
             node.attr = back[node.attr]
             changed = True
+    keywords = _UnaliasKeywords(back)
+    tree = keywords.visit(tree)
+    changed = changed or keywords.changed
     return ast.unparse(tree) + "\n" if changed else code
+
+
+def _is_keyword_name(name: str | None) -> bool:
+    return name is None or (name.isidentifier() and not keyword.iskeyword(name))
+
+
+class _UnaliasKeywords(ast.NodeTransformer):
+    """Put real names in place of aliased keyword names (``dict(field_1=x)``).
+
+    A real name that is no identifier ("May Day") cannot be a keyword: a
+    ``dict(...)`` call of keywords only becomes a dict literal; any other
+    call gets it as ``**{"May Day": x}``.
+    """
+
+    def __init__(self, back: Mapping[str, str]) -> None:
+        self.back = back
+        self.changed = False
+
+    def visit_Call(self, node: ast.Call) -> ast.AST:  # noqa: N802 - ast API
+        self.generic_visit(node)
+        if not any(kw.arg in self.back for kw in node.keywords):
+            return node
+        self.changed = True
+        reals = [
+            self.back.get(kw.arg, kw.arg) if kw.arg else None for kw in node.keywords
+        ]
+        if all(_is_keyword_name(r) for r in reals):
+            for kw, real in zip(node.keywords, reals):
+                kw.arg = real
+            return node
+        if (
+            isinstance(node.func, ast.Name)
+            and node.func.id == "dict"
+            and not node.args
+            and all(r is not None for r in reals)
+        ):
+            return ast.copy_location(
+                ast.Dict(
+                    keys=[ast.Constant(r) for r in reals],
+                    values=[kw.value for kw in node.keywords],
+                ),
+                node,
+            )
+        kept: list[ast.keyword] = []
+        spread = ast.Dict(keys=[], values=[])
+        for kw, real in zip(node.keywords, reals):
+            if _is_keyword_name(real):
+                kw.arg = real
+                kept.append(kw)
+            else:
+                spread.keys.append(ast.Constant(real))
+                spread.values.append(kw.value)
+        node.keywords = [*kept, ast.keyword(arg=None, value=spread)]
+        return node
 
 
 def _trace_arg_names(traces: Sequence[DemoTrace]) -> set[str]:
