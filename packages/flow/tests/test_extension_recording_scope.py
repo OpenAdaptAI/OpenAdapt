@@ -23,7 +23,8 @@ const vm = require('vm');
 const [bgPath, scenarioJson] = process.argv.slice(1);
 const scenario = JSON.parse(scenarioJson);
 
-const listeners = { onMessage: [], tabsCreated: [], tabsRemoved: [] };
+const listeners = { onMessage: [], tabsCreated: [], tabsUpdated: [], tabsRemoved: [] };
+const webRequest = { onBeforeRequest: [], onCompleted: [] };
 let tabs = scenario.tabs.slice();
 let lastFocusedWindowId = scenario.lastFocusedWindowId;
 let hostState = scenario.hostState || null;
@@ -31,6 +32,17 @@ let hostFails = false;
 // chrome.storage.session survives a worker restart: a scenario may start from
 // the store a previous worker left behind, read back after a delay.
 const sessionStore = Object.assign({}, scenario.sessionStore || {});
+// The first `storageGetFailures` reads reject; every write is logged per step.
+let storageGetFailures = scenario.storageGetFailures || 0;
+// A write whose value for `key` names `tabId` rejects and stores nothing; a
+// rule with no `tabId` rejects every write that includes `key`.
+// A rejected write fails as late as a landing write would.
+let storageSetRejects = scenario.storageSetRejects || [];
+// Writes resolve (and land) this many ms late, so steps can run mid-write.
+let storageSetDelayMs = scenario.storageSetDelayMs || 0;
+const inFlight = {};
+const sessionSets = [];
+let stepIndex = -1;
 const delivered = [];
 const tabMessages = [];
 const queries = [];
@@ -74,20 +86,41 @@ const chromeMock = {
   storage: {
     session: {
       get: (keys) => {
+        if (storageGetFailures > 0) {
+          storageGetFailures -= 1;
+          return Promise.reject(new Error('session read failed'));
+        }
         const out = {};
         for (const k of keys) if (k in sessionStore) out[k] = JSON.parse(JSON.stringify(sessionStore[k]));
         if (!scenario.storageGetDelayMs) return Promise.resolve(out);
         return new Promise((r) => setTimeout(() => r(out), scenario.storageGetDelayMs));
       },
       set: (obj) => {
-        Object.assign(sessionStore, JSON.parse(JSON.stringify(obj)));
-        return Promise.resolve();
+        const rejected = storageSetRejects.some((r) =>
+          'tabId' in r ? obj[r.key] && obj[r.key].tabId === r.tabId : r.key in obj
+        );
+        if (rejected) {
+          const err = new Error('session write failed');
+          if (!storageSetDelayMs) return Promise.reject(err);
+          return new Promise((_, j) => setTimeout(() => j(err), storageSetDelayMs));
+        }
+        const step = stepIndex;
+        const copy = JSON.parse(JSON.stringify(obj));
+        const land = () => {
+          sessionSets.push({ step, keys: Object.keys(copy).sort(), values: copy });
+          Object.assign(sessionStore, JSON.parse(JSON.stringify(copy)));
+        };
+        if (!storageSetDelayMs) {
+          land();
+          return Promise.resolve();
+        }
+        return new Promise((r) => setTimeout(() => { land(); r(); }, storageSetDelayMs));
       },
     },
   },
   tabs: {
     onCreated: { addListener: (fn) => listeners.tabsCreated.push(fn) },
-    onUpdated: { addListener: () => {} },
+    onUpdated: { addListener: (fn) => listeners.tabsUpdated.push(fn) },
     onRemoved: { addListener: (fn) => listeners.tabsRemoved.push(fn) },
     query(q, cb) {
       queries.push(q);
@@ -104,10 +137,9 @@ const chromeMock = {
     },
     update: () => Promise.resolve(),
     sendMessage: (tabId, msg, cb) => {
-      tabMessages.push({
-        tabId, type: msg.type, active: msg.active,
-        highlights: Array.isArray(msg.highlights) ? msg.highlights.length : null,
-      });
+      const m = { step: stepIndex, tabId, type: msg.type, active: msg.active };
+      if (Array.isArray(msg.highlights)) m.highlights = msg.highlights.length;
+      tabMessages.push(m);
       if (cb) cb();
     },
   },
@@ -117,17 +149,19 @@ const chromeMock = {
     update: () => Promise.resolve(),
   },
   webRequest: {
-    onBeforeRequest: { addListener: () => {} },
+    onBeforeRequest: { addListener: (fn) => webRequest.onBeforeRequest.push(fn) },
     onBeforeSendHeaders: { addListener: () => {} },
-    onCompleted: { addListener: () => {} },
+    onCompleted: { addListener: (fn) => webRequest.onCompleted.push(fn) },
     onErrorOccurred: { addListener: () => {} },
   },
 };
 const ctx = vm.createContext({
   chrome: chromeMock, globalThis: {}, importScripts: () => {},
-  URL, Date, Map, Set, Promise, setTimeout, clearTimeout,
+  URL, URLSearchParams, TextDecoder, atob, Date, Map, Set, Promise, setTimeout, clearTimeout,
 });
 ctx.globalThis = ctx;
+const redactPath = require('path').join(require('path').dirname(bgPath), 'network_redact.js');
+vm.runInContext(fs.readFileSync(redactPath, 'utf8'), ctx);
 vm.runInContext(fs.readFileSync(bgPath, 'utf8'), ctx);
 const api = ctx.__openadaptExtensionBackground;
 
@@ -148,6 +182,7 @@ async function evidence(tabId, frameId) {
 (async () => {
   const results = [];
   for (const step of scenario.steps) {
+    stepIndex += 1;
     const r = { op: step.op };
     const messagesBefore = tabMessages.length;
     if (step.op === 'send') r.reply = await send(step.msg, step.sender);
@@ -155,18 +190,61 @@ async function evidence(tabId, frameId) {
       // Messages sent back to back, before any reply arrives.
       r.replies = await Promise.all(step.msgs.map((m) => send(m, step.sender)));
     }
+    else if (step.op === 'begin') {
+      // Sent now; its reply is collected by a later 'await' step.
+      inFlight[step.id] = send(step.msg, step.sender);
+    }
+    else if (step.op === 'await') r.reply = await inFlight[step.id];
+    else if (step.op === 'storageSetDelay') storageSetDelayMs = step.ms;
     else if (step.op === 'evidence') Object.assign(r, await evidence(step.tabId, step.frameId));
     else if (step.op === 'open') {
       const tab = Object.assign({ active: true }, step.tab);
-      tabs.push(tab);
+      // `stored` is what chrome.tabs.get reports once the tab exists.
+      tabs.push(Object.assign({}, tab, step.stored || {}));
       listeners.tabsCreated.forEach((fn) => fn(tab));
-      if (step.wait !== false) await tick();
+      // A tab opened on a web page loads it: its page reports in with the
+      // window.opener a popup keeps, unless the step says otherwise.
+      const isWeb = (u) => typeof u === 'string' && /^https?:/.test(u);
+      let ready = null;
+      if (step.ready !== false && (isWeb(tab.url) || isWeb(tab.pendingUrl))) {
+        ready = send(
+          Object.assign({ type: 'CONTENT_READY', hasOpener: true }, step.ready || {}),
+          { tab: { id: tab.id, url: tab.url || tab.pendingUrl }, frameId: 0 }
+        );
+      }
+      if (step.wait !== false) {
+        await ready;
+        await tick();
+      }
+    } else if (step.op === 'saveStart' || step.op === 'saveDone') {
+      // A POST from the tab: its request starts, and later completes.
+      const details = {
+        requestId: step.requestId, method: 'POST', url: step.url, type: 'xmlhttprequest',
+        tabId: step.tabId, frameId: 0, timeStamp: Date.now(), statusCode: 201,
+        requestHeaders: [], responseHeaders: [],
+      };
+      const fns = step.op === 'saveStart' ? webRequest.onBeforeRequest : webRequest.onCompleted;
+      fns.forEach((fn) => fn(details));
+    } else if (step.op === 'update') {
+      const i = tabs.findIndex((t) => t.id === step.tabId);
+      const change = step.change;
+      if (i >= 0 && change.url) tabs[i] = Object.assign({}, tabs[i], { url: change.url });
+      // A page Chrome does not name (a browser page or about:blank).
+      if (i >= 0 && step.hidden) {
+        tabs[i] = Object.assign({}, tabs[i]);
+        delete tabs[i].url;
+        delete tabs[i].pendingUrl;
+      }
+      const tab = i >= 0 ? tabs[i] : { id: step.tabId };
+      listeners.tabsUpdated.forEach((fn) => fn(step.tabId, change, tab));
+      await tick();
     } else if (step.op === 'close') {
       tabs = tabs.filter((t) => t.id !== step.tabId);
       listeners.tabsRemoved.forEach((fn) => fn(step.tabId, {}));
       await tick();
     } else if (step.op === 'host') hostState = step.state;
     else if (step.op === 'hostFails') hostFails = step.fails;
+    else if (step.op === 'storageSetRejects') storageSetRejects = step.rejects;
     else if (step.op === 'activate') {
       const target = tabs.find((t) => t.id === step.tabId);
       tabs = tabs.map((t) => (t.windowId === target.windowId ? Object.assign({}, t, { active: t.id === step.tabId }) : t));
@@ -182,10 +260,11 @@ async function evidence(tabId, frameId) {
       .filter((m) => m.type === 'COPILOT_APPLY_HIGHLIGHTS');
     r.highlightedTabs = highlightMessages.filter((m) => m.highlights > 0).map((m) => m.tabId);
     r.clearedTabs = highlightMessages.filter((m) => m.highlights === 0).map((m) => m.tabId);
+    r.saves = delivered.filter((e) => e.kind === 'network_save').map((e) => e.url);
     results.push(r);
   }
   await tick();
-  console.log(JSON.stringify({ results, queries, tabMessages, sessionStore }));
+  console.log(JSON.stringify({ results, queries, tabMessages, sessionStore, sessionSets }));
 })();
 """
 
@@ -842,6 +921,8 @@ _BRIDGE_SETUP = r"""
   window.chrome = { runtime: {
     sendMessage(msg, cb) {
       window.__emitted.push(msg.type);
+      // Tab 11 is a popup tab 10 opened: its page keeps window.opener.
+      if (msg.type === 'CONTENT_READY') msg = Object.assign({}, msg, { hasOpener: true });
       toWorker(msg, { tab: { id: POPUP }, frameId: 0 }).then((r) => { if (cb) cb(r); });
     },
     onMessage: { addListener: (fn) => { contentListener = fn; } },
@@ -979,7 +1060,7 @@ def _highlight_state(run_id: str, outcome: str | None, caption: str) -> dict:
     }
 
 
-def _ready(tab_id: int) -> dict:
+def _caption_ready(tab_id: int) -> dict:
     return {
         "op": "send",
         "msg": {"type": "CONTENT_READY"},
@@ -1018,8 +1099,8 @@ def test_a_run_that_cannot_bind_shows_its_captions_nowhere() -> None:
                 _sync(windowId=1),
                 {"op": "host", "state": _highlight_state("run-b", None, "B")},
                 _sync(),
-                _ready(30),
-                _ready(40),
+                _caption_ready(30),
+                _caption_ready(40),
                 _sync(windowId=5),
             ],
         }
@@ -1058,7 +1139,7 @@ def test_final_captions_of_an_unseen_run_never_land_on_an_earlier_runs_tab() -> 
                     "state": _highlight_state("run-b", "verified_done", "B"),
                 },
                 _sync(windowId=1),
-                _ready(30),
+                _caption_ready(30),
             ],
         }
     )
@@ -1354,7 +1435,7 @@ def test_a_new_run_never_inherits_the_previous_runs_tab(panel_window: int) -> No
                 _sync(windowId=1),
                 {"op": "host", "state": _highlight_state("run-b", None, "B")},
                 _sync(windowId=panel_window),
-                _ready(30),
+                _caption_ready(30),
                 {"op": "evidence", "tabId": 30},
                 {"op": "evidence", "tabId": 40},
                 {"op": "evidence", "tabId": 50},
@@ -1404,14 +1485,14 @@ def test_a_closed_run_tab_moves_neither_captions_nor_capture() -> None:
                     },
                 },
                 _sync(windowId=1),
-                _ready(41),
+                _caption_ready(41),
                 {"op": "evidence", "tabId": 41},
                 {
                     "op": "host",
                     "state": _highlight_state("run-a", "verified_done", "A"),
                 },
                 _sync(windowId=1),
-                _ready(41),
+                _caption_ready(41),
                 {"op": "host", "state": _highlight_state("run-b", None, "B")},
                 _sync(windowId=1),
             ],
@@ -1454,12 +1535,12 @@ def test_a_terminal_run_revokes_capture_and_captions_beyond_its_own_tab(
                         "url": "https://sso.example.com/login",
                     },
                 },
-                _ready(31),
+                _caption_ready(31),
                 {"op": "host", "state": _highlight_state("run-a", outcome, "A")},
                 _sync(windowId=1),
-                _ready(31),
-                _ready(50),
-                _ready(30),
+                _caption_ready(31),
+                _caption_ready(50),
+                _caption_ready(30),
                 {"op": "evidence", "tabId": 30},
                 {"op": "evidence", "tabId": 31},
                 {"op": "evidence", "tabId": 50},
@@ -1682,16 +1763,16 @@ def test_captions_never_move_to_another_tab_across_a_failed_poll() -> None:
                 _sync(windowId=1),
                 {"op": "close", "tabId": 10},
                 {"op": "open", "tab": _MAIL_TAB},
-                _ready(40),
+                _caption_ready(40),
                 {"op": "hostFails", "fails": False},
                 _sync(windowId=1),
-                _ready(40),
+                _caption_ready(40),
                 {
                     "op": "host",
                     "state": _highlight_state("run-1", "verified_done", "A"),
                 },
                 _sync(windowId=1),
-                _ready(40),
+                _caption_ready(40),
             ],
         }
     )
@@ -1713,10 +1794,10 @@ def test_captions_return_only_to_the_run_tab_after_a_failed_poll() -> None:
                 _sync(windowId=1),
                 {"op": "open", "tab": _MAIL_TAB},
                 {"op": "activate", "tabId": 40},
-                _ready(40),
+                _caption_ready(40),
                 {"op": "hostFails", "fails": False},
                 _sync(windowId=1),
-                _ready(40),
+                _caption_ready(40),
             ],
         }
     )
@@ -1742,7 +1823,8 @@ def _restarted_with_captions(store: dict, steps: list[dict]) -> list[dict]:
 def test_a_restarted_worker_returns_captions_only_to_the_bound_tab() -> None:
     store = _session_after([_sync(windowId=1)])
     r = _restarted_with_captions(
-        store, [_ready(40), _sync(windowId=1), _ready(40), _ready(10)]
+        store,
+        [_caption_ready(40), _sync(windowId=1), _caption_ready(40), _caption_ready(10)],
     )
     assert r[1]["activeRunTabId"] == 10 and r[1]["highlightedTabs"] == [10]
     assert 40 in r[1]["clearedTabs"]
@@ -1757,10 +1839,1357 @@ def test_a_restarted_worker_shows_a_revoked_runs_captions_nowhere() -> None:
         [
             {"op": "close", "tabId": 10},
             _sync(windowId=1),
-            _ready(40),
+            _caption_ready(40),
             _sync(windowId=1, tabId=40),
-            _ready(40),
+            _caption_ready(40),
         ],
     )
     assert r[1]["activeRunTabId"] is None
     assert _highlighted_anywhere(r) == set()
+
+
+def test_a_failed_session_read_keeps_the_run_unbound_until_a_read_succeeds() -> None:
+    bound = _session_after([_sync(windowId=1)])
+    revoked = _session_after([_sync(windowId=1), {"op": "close", "tabId": 10}])
+    steps = [_sync(windowId=1), {"op": "evidence", "tabId": 40}, _sync(windowId=1)]
+    tabs = [_EMR_BEHIND, _MAIL_ACTIVE]
+    # The worker-start read, which the first poll waits on, fails; the second
+    # poll reads storage again.
+    on_bound = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "sessionStore": bound,
+            "storageGetFailures": 1,
+            "tabs": tabs,
+            "steps": steps,
+        }
+    )["results"]
+    assert on_bound[0]["activeRunTabId"] is None
+    assert on_bound[1]["captured"] is False
+    # Once the read succeeds the run returns to its own tab, not active tab 40.
+    assert on_bound[2]["activeRunTabId"] == 10
+    on_revoked = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "sessionStore": revoked,
+            "storageGetFailures": 1,
+            "tabs": [_MAIL_ACTIVE],
+            "steps": steps,
+        }
+    )["results"]
+    assert on_revoked[0]["activeRunTabId"] is None
+    assert on_revoked[1]["captured"] is False
+    assert on_revoked[2]["activeRunTabId"] is None
+
+
+def test_a_tab_closed_in_a_failed_read_revokes_its_own_run() -> None:
+    # An older run was revoked earlier; run-1 is bound to tab 20.
+    store = {
+        "openadapt_copilot_revoked_run": "run-0",
+        "openadapt_copilot_bound_run": {"runId": "run-1", "tabId": 20},
+    }
+    run_tab = {
+        "id": 20,
+        "windowId": 1,
+        "active": False,
+        "url": "https://emr.example.com/",
+    }
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "sessionStore": store,
+            # The worker-start read fails, and fails again as tab 20 closes;
+            # the next poll's read succeeds.
+            "storageGetFailures": 2,
+            "tabs": [run_tab, _MAIL_ACTIVE],
+            "steps": [
+                _sync(windowId=1),
+                {"op": "close", "tabId": 20},
+                _sync(windowId=1),
+                {"op": "evidence", "tabId": 40},
+                _sync(windowId=1, tabId=40),
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[0]["activeRunTabId"] is None
+    assert r[2]["activeRunTabId"] is None
+    assert r[3]["captured"] is False
+    assert r[4]["activeRunTabId"] is None
+    assert out["sessionStore"]["openadapt_copilot_revoked_run"] == "run-1"
+    assert out["sessionStore"]["openadapt_copilot_bound_run"] == {
+        "runId": "run-1",
+        "tabId": None,
+    }
+
+
+def test_closing_the_run_tab_writes_revocation_and_cleared_tab_in_one_set() -> None:
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "tabs": [_EMR_TAB],
+            "steps": [_sync(windowId=1), {"op": "close", "tabId": 10}],
+        }
+    )
+    revoked_key = "openadapt_copilot_revoked_run"
+    bound_key = "openadapt_copilot_bound_run"
+    on_close = [
+        s
+        for s in out["sessionSets"]
+        if s["step"] == 1 and (revoked_key in s["keys"] or bound_key in s["keys"])
+    ]
+    assert len(on_close) == 1, on_close
+    values = on_close[0]["values"]
+    run_id = values[revoked_key]
+    assert run_id
+    assert values[bound_key] == {"runId": run_id, "tabId": None}
+
+
+_BOUND_KEY = "openadapt_copilot_bound_run"
+
+
+@pytest.mark.parametrize("explicit", (False, True))
+def test_a_run_binds_no_tab_until_its_binding_is_stored(explicit: bool) -> None:
+    sync = _sync(windowId=1, tabId=10) if explicit else _sync(windowId=1)
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "tabs": [_EMR_TAB],
+            "storageSetRejects": [{"key": _BOUND_KEY, "tabId": 10}],
+            "steps": [
+                sync,
+                {"op": "storageSetRejects", "rejects": []},
+                sync,
+            ],
+        }
+    )
+    failed, _, stored = out["results"]
+    # The write naming tab 10 failed: a restarted worker would read the run
+    # as unbound, so this worker must not capture tab 10 either.
+    assert failed["activeRunTabId"] is None
+    assert not any(
+        m["step"] == 0 and m["type"] == "SET_RUN_ACTIVE" and m["active"]
+        for m in out["tabMessages"]
+    )
+    first_writes = [
+        s["values"][_BOUND_KEY]
+        for s in out["sessionSets"]
+        if s["step"] == 0 and _BOUND_KEY in s["keys"]
+    ]
+    assert first_writes == [{"runId": "run-1", "tabId": None}]
+    # Once a write succeeds, the run binds the tab that write stored.
+    assert stored["activeRunTabId"] == 10
+    assert out["sessionStore"][_BOUND_KEY] == {"runId": "run-1", "tabId": 10}
+
+
+_POPUPS_KEY = "openadapt_copilot_popups"
+_POPUP_TAB = {
+    "id": 11,
+    "windowId": 2,
+    "openerTabId": 10,
+    "url": "https://idp.example.com/",
+}
+
+
+def test_a_new_run_never_inherits_a_popup_restored_after_a_worker_restart() -> None:
+    first = _session_after([_sync(windowId=1), {"op": "open", "tab": _POPUP_TAB}])
+    assert [p["childTabId"] for p in first[_POPUPS_KEY]] == [11]
+    # The new worker restores popup 11 with no run tab active; run 2 then
+    # binds tab 10, the tab that opened it for run 1.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": {"run_id": "run-2", "outcome": None, "halts": []},
+            "sessionStore": first,
+            "storageGetDelayMs": 40,
+            "tabs": [_EMR_TAB, _POPUP_TAB],
+            "steps": [
+                _sync(windowId=1),
+                {
+                    "op": "send",
+                    "msg": {"type": "CONTENT_READY"},
+                    "sender": {"tab": {"id": 11}},
+                },
+            ],
+        }
+    )
+    sync, ready = out["results"]
+    assert sync["activeRunTabId"] == 10
+    assert sync["popups"] == []
+    assert ready["reply"]["runActive"] is False
+    assert out["sessionStore"][_POPUPS_KEY] == []
+    assert out["sessionStore"][_BOUND_KEY] == {"runId": "run-2", "tabId": 10}
+    assert any(
+        m["tabId"] == 11 and m["type"] == "SET_RUN_ACTIVE" and m["active"] is False
+        for m in out["tabMessages"]
+    )
+    # The cleared popups are stored before run 2 binds its tab.
+    bound_sets = [s for s in out["sessionSets"] if _BOUND_KEY in s["keys"]]
+    assert bound_sets[0]["values"] == {
+        _BOUND_KEY: {"runId": "run-2", "tabId": None},
+        _POPUPS_KEY: [],
+    }
+
+
+_PAUSED_STORE = {
+    "openadapt_copilot_auth_pause": [
+        {
+            "paused": True,
+            "kind": "mfa",
+            "tabId": 10,
+            "origin": "https://emr.example.com",
+            "signals": ["otp_field"],
+            "detectedAt": 1,
+            "hostAcked": False,
+            "mode": "capture_paused_local",
+        }
+    ]
+}
+
+
+def test_recording_waits_for_a_stored_sign_in_pause_to_load() -> None:
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "sessionStore": _PAUSED_STORE,
+            "storageGetDelayMs": 40,
+            "tabs": [_EMR_TAB],
+            "steps": [_start(window_id=1), {"op": "evidence", "tabId": 10}],
+        }
+    )
+    start, probe = out["results"]
+    assert start["reply"]["ok"] is True and start["recordingTabId"] == 10
+    # Start waited for storage, so tab 10 is known to be paused.
+    assert probe["captured"] is False
+
+
+def test_recording_never_starts_while_session_state_is_unknown() -> None:
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "sessionStore": _PAUSED_STORE,
+            # The worker-start read, which the first Start waits on, fails.
+            "storageGetFailures": 1,
+            "tabs": [_EMR_TAB],
+            "steps": [
+                _start(window_id=1),
+                {"op": "evidence", "tabId": 10},
+                _start(window_id=1),
+                {"op": "evidence", "tabId": 10},
+            ],
+        }
+    )
+    refused, before, started, after = out["results"]
+    assert refused["reply"] == {
+        "ok": False,
+        "error": "session_not_loaded",
+        "active": False,
+        "tabId": None,
+    }
+    assert refused["recording"] is False
+    assert before["captured"] is False
+    # The next Start reads storage again and finds tab 10 paused.
+    assert started["reply"]["ok"] is True and started["recordingTabId"] == 10
+    assert after["captured"] is False
+
+
+def test_a_tab_closed_during_its_binding_write_never_becomes_the_run_tab() -> None:
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "tabs": [_EMR_TAB, _MAIL_TAB],
+            "steps": [
+                # Run 1 is stored with no tab yet.
+                _sync(),
+                {"op": "storageSetDelay", "ms": 60},
+                # Tab 10 closes while the write binding it is in flight.
+                {
+                    "op": "begin",
+                    "id": "bind",
+                    "msg": {"type": "COPILOT_SYNC_STATE", "windowId": 1, "tabId": 10},
+                    "sender": SIDE_PANEL,
+                },
+                {"op": "sleep", "ms": 15},
+                {"op": "close", "tabId": 10},
+                {"op": "await", "id": "bind"},
+                {"op": "sleep", "ms": 150},
+                {"op": "storageSetDelay", "ms": 0},
+                _sync(windowId=1, tabId=40),
+                {"op": "evidence", "tabId": 10},
+                {"op": "evidence", "tabId": 40},
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[5]["activeRunTabId"] is None
+    assert not any(
+        m["tabId"] == 10 and m["type"] == "SET_RUN_ACTIVE" and m["active"]
+        for m in out["tabMessages"]
+    )
+    # The revoked run never binds another tab either.
+    assert r[8]["activeRunTabId"] is None
+    assert r[9]["captured"] is False
+    assert r[10]["captured"] is False
+    # The bind write landed after the close: storage still ends revoked.
+    assert out["sessionStore"][_BOUND_KEY] == {"runId": "run-1", "tabId": None}
+    assert out["sessionStore"]["openadapt_copilot_revoked_run"] == "run-1"
+
+
+def test_a_failed_run_change_write_is_retried_with_its_popup_cleanup() -> None:
+    run_2 = {"run_id": "run-2", "outcome": None, "halts": []}
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "tabs": [_EMR_TAB],
+            "steps": [
+                _sync(windowId=1),
+                {"op": "open", "tab": _POPUP_TAB},
+                {"op": "host", "state": run_2},
+                # Every write clearing run 1's popups fails on this poll.
+                {"op": "storageSetRejects", "rejects": [{"key": _POPUPS_KEY}]},
+                _sync(windowId=1),
+                {"op": "storageSetRejects", "rejects": []},
+                _sync(windowId=1),
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[1]["popups"] == [11]
+    assert r[4]["activeRunTabId"] is None
+    assert r[6]["activeRunTabId"] == 10
+    store = out["sessionStore"]
+    assert store[_POPUPS_KEY] == []
+    assert store[_BOUND_KEY] == {"runId": "run-2", "tabId": 10}
+    # The retry wrote the cleanup and the new run together.
+    retry = [
+        s for s in out["sessionSets"] if s["step"] == 6 and _BOUND_KEY in s["keys"]
+    ]
+    assert retry[0]["values"] == {
+        _BOUND_KEY: {"runId": "run-2", "tabId": None},
+        _POPUPS_KEY: [],
+    }
+    # After a worker restart, run 1's popup is not restored for run 2.
+    restarted = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": run_2,
+            "sessionStore": store,
+            "storageGetDelayMs": 40,
+            "tabs": [_EMR_TAB, _POPUP_TAB],
+            "steps": [
+                _start(window_id=1),
+                _sync(windowId=1),
+                {"op": "evidence", "tabId": 11},
+            ],
+        }
+    )["results"]
+    assert restarted[1]["activeRunTabId"] == 10
+    assert restarted[1]["popups"] == []
+    assert restarted[2]["captured"] is False
+
+
+def test_a_new_recording_never_adopts_a_restored_popup_of_a_previous_run() -> None:
+    first = _session_after([_sync(windowId=1), {"op": "open", "tab": _POPUP_TAB}])
+    assert [p["childTabId"] for p in first[_POPUPS_KEY]] == [11]
+    stored_shapes = {
+        # As an older version stored it: no owner, so it belongs to run 1.
+        "legacy": {
+            **first,
+            _POPUPS_KEY: [
+                {k: v for k, v in p.items() if k not in ("runId", "openedByRun")}
+                for p in first[_POPUPS_KEY]
+            ],
+        },
+        # As this version stores it: owned by run 1.
+        "owned": first,
+    }
+    for shape, store in stored_shapes.items():
+        # A restarted worker restores popup 11; a recording starts on tab 10,
+        # the tab that opened it for run 1; then run 2 starts.
+        out = _run(
+            {
+                "lastFocusedWindowId": 1,
+                "hostState": {"run_id": "run-2", "outcome": None, "halts": []},
+                "sessionStore": store,
+                "storageGetDelayMs": 40,
+                "tabs": [_EMR_TAB, _POPUP_TAB],
+                "steps": [
+                    _start(window_id=1),
+                    {"op": "evidence", "tabId": 11},
+                    _sync(windowId=1),
+                    {"op": "evidence", "tabId": 11},
+                ],
+            }
+        )
+        start, before, sync, after = out["results"]
+        assert start["recordingTabId"] == 10, shape
+        assert before["captured"] is False, shape
+        assert sync["activeRunTabId"] == 10, shape
+        assert sync["popups"] == [], shape
+        assert after["captured"] is False, shape
+        assert out["sessionStore"][_POPUPS_KEY] == [], shape
+        assert not any(
+            m["tabId"] == 11 and m["type"] == "SET_RECORDING" and m["active"]
+            for m in out["tabMessages"]
+        ), shape
+    # The popup's owner is stored with it.
+    assert first[_POPUPS_KEY][0]["openedByRun"] is True
+    assert first[_POPUPS_KEY][0]["runId"] == "run-1"
+
+
+def test_a_popup_the_live_recording_opened_survives_a_run_change() -> None:
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": None,
+            "tabs": [_EMR_TAB],
+            "steps": [
+                _start(window_id=1),
+                {"op": "open", "tab": _POPUP_TAB},
+                {"op": "host", "state": RUNNING},
+                _sync(windowId=1),
+                {"op": "evidence", "tabId": 11},
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[3]["popups"] == [11]
+    assert r[4]["captured"] is True
+    # The recording token never reaches storage.
+    assert all("recordingToken" not in p for p in out["sessionStore"][_POPUPS_KEY])
+
+
+def test_a_run_tab_bound_after_recording_starts_gets_the_recording_state() -> None:
+    billing_here = {**_BILLING_TAB, "windowId": 1, "active": False}
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "tabs": [_EMR_TAB, billing_here],
+            "steps": [
+                _start(window_id=1),
+                _sync(windowId=1, tabId=30),
+                {"op": "evidence", "tabId": 30},
+                {"op": "host", "state": None},
+                _sync(windowId=1),
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[0]["recordingTabId"] == 10
+    assert r[1]["activeRunTabId"] == 30
+    assert r[2]["captured"] is True
+    on_bind = [m for m in out["tabMessages"] if m["step"] == 1 and m["tabId"] == 30]
+    assert {"step": 1, "tabId": 30, "type": "SET_RUN_ACTIVE", "active": True} in on_bind
+    # The page's DOM listeners attach now, not after a reload.
+    assert {"step": 1, "tabId": 30, "type": "SET_RECORDING", "active": True} in on_bind
+    # Once the run ends, tab 30 (not the recording's tab) stops recording.
+    on_end = [m for m in out["tabMessages"] if m["step"] == 4 and m["tabId"] == 30]
+    assert {"step": 4, "tabId": 30, "type": "SET_RECORDING", "active": False} in on_end
+
+
+_SSO = {"windowId": 3, "pendingUrl": "https://sso.example.com/login"}
+
+
+def test_a_popup_opened_by_a_run_popup_while_recording_elsewhere_is_captured() -> None:
+    billing_here = {**_BILLING_TAB, "windowId": 1, "active": False}
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "tabs": [_EMR_TAB, billing_here],
+            "steps": [
+                _start(window_id=1),
+                _sync(windowId=1, tabId=30),
+                {"op": "open", "tab": {**_SSO, "id": 31, "openerTabId": 30}},
+                {"op": "open", "tab": {**_SSO, "id": 32, "openerTabId": 31}},
+                {"op": "evidence", "tabId": 32},
+                {
+                    "op": "host",
+                    "state": {"run_id": "run-2", "outcome": None, "halts": []},
+                },
+                _sync(windowId=1),
+                {"op": "evidence", "tabId": 32},
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[3]["popups"] == [31, 32]
+    assert r[4]["captured"] is True
+    # Both belong to run 1, so run 2 drops them although recording continues.
+    assert r[6]["popups"] == []
+    assert r[7]["captured"] is False
+
+
+_RUN_B = {"run_id": "run-b", "outcome": None, "halts": []}
+_OTHER_WINDOW_EMR = {
+    "id": 20,
+    "windowId": 2,
+    "active": True,
+    "url": "https://emr.example.com/b",
+}
+
+
+def _begin_sync(bind_id: str, **extra: object) -> dict:
+    return {
+        "op": "begin",
+        "id": bind_id,
+        "msg": {"type": "COPILOT_SYNC_STATE", **extra},
+        "sender": SIDE_PANEL,
+    }
+
+
+def test_a_new_run_never_inherits_a_bind_the_previous_run_finished_late() -> None:
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "tabs": [_EMR_TAB, _OTHER_WINDOW_EMR, _BILLING_TAB],
+            "steps": [
+                # Recording elsewhere, so capture follows the run tab alone.
+                _start(window_id=4),
+                # Run 1 is stored with no tab yet.
+                _sync(),
+                {"op": "storageSetDelay", "ms": 60},
+                # Run 1 starts binding tab 10 in window 1.
+                _begin_sync("bind-a", windowId=1),
+                {"op": "sleep", "ms": 15},
+                # Run B polls from window 2 while that write is in flight; run
+                # 1's bind lands during run B's cleanup write.
+                {"op": "host", "state": _RUN_B},
+                _begin_sync("change-b", windowId=2),
+                {"op": "await", "id": "bind-a"},
+                {"op": "await", "id": "change-b"},
+                {"op": "sleep", "ms": 150},
+                {"op": "storageSetDelay", "ms": 0},
+                {"op": "evidence", "tabId": 10},
+                {"op": "evidence", "tabId": 20},
+            ],
+        }
+    )
+    r = out["results"]
+    # Run 1's superseded bind never activated tab 10.
+    assert not any(
+        m["tabId"] == 10 and m["type"] == "SET_RUN_ACTIVE" and m["active"]
+        for m in out["tabMessages"]
+    )
+    # Run B bound its own window's tab, never run 1's.
+    assert r[8]["activeRunTabId"] == 20
+    assert r[11]["captured"] is False
+    assert r[12]["captured"] is True
+    assert out["sessionStore"][_BOUND_KEY] == {"runId": "run-b", "tabId": 20}
+    assert not any(
+        s["values"].get(_BOUND_KEY) == {"runId": "run-b", "tabId": 10}
+        for s in out["sessionSets"]
+    )
+
+
+def test_closing_a_pending_bind_never_leaves_its_revoked_run_capturing() -> None:
+    # Two windows poll the same unbound run: tab 10's bind lands first, and
+    # tab 20 closes while its own bind is still being written.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "tabs": [_EMR_TAB, _OTHER_WINDOW_EMR, _BILLING_TAB],
+            "steps": [
+                # Recording elsewhere, so capture follows the run tab alone.
+                _start(window_id=4),
+                _sync(),
+                {"op": "storageSetDelay", "ms": 60},
+                _begin_sync("bind-10", windowId=1, tabId=10),
+                {"op": "sleep", "ms": 15},
+                _begin_sync("bind-20", windowId=2, tabId=20),
+                {"op": "await", "id": "bind-10"},
+                {"op": "close", "tabId": 20},
+                {"op": "await", "id": "bind-20"},
+                {"op": "sleep", "ms": 150},
+                {"op": "storageSetDelay", "ms": 0},
+                {"op": "evidence", "tabId": 10},
+            ],
+        }
+    )
+    r = out["results"]
+    store = out["sessionStore"]
+    # The second bind for a run already binding a tab never starts, so tab 20
+    # was never the run's and closing it leaves run 1 on tab 10.
+    assert not any(
+        s["values"].get(_BOUND_KEY) == {"runId": "run-1", "tabId": 20}
+        for s in out["sessionSets"]
+    )
+    assert "openadapt_copilot_revoked_run" not in store
+    assert r[11]["activeRunTabId"] == 10
+    assert store[_BOUND_KEY] == {"runId": "run-1", "tabId": 10}
+    assert r[11]["captured"] is True
+
+    # Run 1 is on tab 10 and its popup is open; a poll rebinding it to tab 20
+    # is in flight when tab 20 closes. That revokes the whole run.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "tabs": [_EMR_TAB, _OTHER_WINDOW_EMR, _BILLING_TAB],
+            "steps": [
+                # Recording elsewhere, so capture follows the run tab alone.
+                _start(window_id=4),
+                _sync(windowId=1),
+                {"op": "open", "tab": _POPUP_TAB},
+                {"op": "storageSetDelay", "ms": 60},
+                _begin_sync("bind-20", windowId=2, tabId=20),
+                {"op": "sleep", "ms": 15},
+                {"op": "close", "tabId": 20},
+                {"op": "await", "id": "bind-20"},
+                {"op": "sleep", "ms": 150},
+                {"op": "storageSetDelay", "ms": 0},
+                {"op": "evidence", "tabId": 10},
+                {"op": "evidence", "tabId": 11},
+                _sync(windowId=1),
+            ],
+        }
+    )
+    r = out["results"]
+    store = out["sessionStore"]
+    assert r[2]["popups"] == [11]
+    assert r[6]["activeRunTabId"] is None and r[6]["popups"] == []
+    assert r[10]["captured"] is False
+    assert r[11]["captured"] is False
+    assert r[12]["activeRunTabId"] is None
+    assert {"step": 6, "tabId": 10, "type": "SET_RUN_ACTIVE", "active": False} in out[
+        "tabMessages"
+    ]
+    assert store["openadapt_copilot_revoked_run"] == "run-1"
+    assert store[_BOUND_KEY] == {"runId": "run-1", "tabId": None}
+    assert store[_POPUPS_KEY] == []
+
+
+def test_a_recording_started_before_the_first_poll_keeps_the_run_popup() -> None:
+    first = _session_after([_sync(windowId=1), {"op": "open", "tab": _POPUP_TAB}])
+    assert first[_BOUND_KEY] == {"runId": "run-1", "tabId": 10}
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "sessionStore": first,
+            "storageGetDelayMs": 40,
+            "tabs": [_EMR_TAB, _POPUP_TAB],
+            "steps": [
+                _start(window_id=1),
+                {"op": "evidence", "tabId": 11},
+                _sync(windowId=1),
+                {"op": "evidence", "tabId": 11},
+            ],
+        }
+    )
+    start, before, sync, after = out["results"]
+    assert start["recordingTabId"] == 10
+    # Unconfirmed until the poll: kept, but never captured.
+    assert start["popups"] == [11]
+    assert before["captured"] is False
+    assert not any(
+        m["tabId"] == 11 and m["type"] == "SET_RECORDING" and m["active"]
+        for m in out["tabMessages"]
+        if m["step"] < 2
+    )
+    # The poll confirms run 1 on tab 10: the popup is live and recording.
+    assert sync["activeRunTabId"] == 10
+    assert sync["popups"] == [11]
+    assert after["captured"] is True
+    assert {"step": 2, "tabId": 11, "type": "SET_RECORDING", "active": True} in out[
+        "tabMessages"
+    ]
+    assert [p["childTabId"] for p in out["sessionStore"][_POPUPS_KEY]] == [11]
+
+
+def test_a_revocation_whose_write_failed_is_stored_once_storage_recovers() -> None:
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "tabs": [_EMR_TAB],
+            "steps": [
+                # Run 1 is stored with no tab yet.
+                _sync(),
+                {"op": "storageSetDelay", "ms": 60},
+                # Every binding write fails: binding tab 10, and the revocation
+                # written when tab 10 closes during that bind.
+                {"op": "storageSetRejects", "rejects": [{"key": _BOUND_KEY}]},
+                _begin_sync("bind-10", windowId=1, tabId=10),
+                {"op": "sleep", "ms": 15},
+                {"op": "close", "tabId": 10},
+                {"op": "await", "id": "bind-10"},
+                {"op": "sleep", "ms": 150},
+                {"op": "storageSetDelay", "ms": 0},
+                # Storage recovers; the next poll for the revoked run stores it.
+                {"op": "storageSetRejects", "rejects": []},
+                _sync(windowId=1),
+            ],
+        }
+    )
+    store = out["sessionStore"]
+    assert out["results"][10]["activeRunTabId"] is None
+    assert store["openadapt_copilot_revoked_run"] == "run-1"
+    assert store[_BOUND_KEY] == {"runId": "run-1", "tabId": None}
+    # A restarted worker reads run 1 as revoked: a poll from window 2 never
+    # binds tab 20, while a recording runs on tab 30.
+    r = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "sessionStore": store,
+            "storageGetDelayMs": 40,
+            "tabs": [_OTHER_WINDOW_EMR, _BILLING_TAB],
+            "steps": [
+                _start(window_id=4),
+                _sync(windowId=2),
+                {"op": "evidence", "tabId": 20},
+            ],
+        }
+    )["results"]
+    assert r[0]["recordingTabId"] == 30
+    assert r[1]["activeRunTabId"] is None
+    assert r[2]["captured"] is False
+
+
+_NEW_TAB_PAGES = (
+    {"pendingUrl": "chrome://newtab/"},
+    {"url": "chrome://newtab/"},
+    {"pendingUrl": "edge://newtab/"},
+    {"pendingUrl": "brave://newtab/"},
+    {"pendingUrl": "chrome-search://local-ntp/local-ntp.html"},
+    {"pendingUrl": "about:newtab"},
+    {"pendingUrl": "about:home"},
+    {"pendingUrl": "chrome-extension://otherext/newtab.html"},
+    {"url": "about:blank", "pendingUrl": "chrome://newtab/"},
+)
+
+
+@pytest.mark.parametrize("page", _NEW_TAB_PAGES)
+def test_a_new_tab_opened_from_the_recorded_tab_is_not_its_popup(page: dict) -> None:
+    # Chrome gives a tab opened with + or Ctrl+T the active tab as its opener.
+    # The new tab is the user's own, so wherever they browse in it next (here,
+    # their webmail) stays out of the recording.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "tabs": [_EMR_TAB],
+            "steps": [
+                _start(window_id=1),
+                {
+                    "op": "open",
+                    "tab": {"id": 77, "windowId": 1, "openerTabId": 10, **page},
+                },
+                {
+                    "op": "send",
+                    "msg": {"type": "CONTENT_READY"},
+                    "sender": {"tab": {"id": 77, "url": "https://mail.example.org/"}},
+                },
+                {"op": "evidence", "tabId": 77},
+            ],
+        }
+    )
+    start, opened, ready, probe = out["results"]
+    assert start["recordingTabId"] == 10
+    assert 77 not in opened["popups"] and 77 not in probe["popups"]
+    assert ready["reply"]["active"] is False
+    assert probe["active"] is False and probe["captured"] is False
+    assert not any(m["tabId"] == 77 and m["active"] for m in out["tabMessages"])
+
+
+@pytest.mark.parametrize(
+    "page",
+    ({}, {"pendingUrl": ""}, {"pendingUrl": "about:blank"}, {"url": "about:blank"}),
+)
+def test_a_page_opened_popup_with_no_url_yet_is_still_captured(page: dict) -> None:
+    # window.open(url) tabs open with no URL Chrome shows the extension, then
+    # load their web page, which keeps window.opener.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "tabs": [_EMR_TAB],
+            "steps": [
+                _start(window_id=1),
+                {
+                    "op": "open",
+                    "tab": {"id": 77, "windowId": 3, "openerTabId": 10, **page},
+                },
+                {"op": "evidence", "tabId": 77},
+                _update(77, status="loading", url="https://sso.example.com/login"),
+                {"op": "evidence", "tabId": 77},
+                _ready(77, "https://sso.example.com/login", has_opener=True),
+                {"op": "evidence", "tabId": 77},
+            ],
+        }
+    )
+    _, opened, early, loaded, before_ready, ready, probe = out["results"]
+    # Not captured while it could still be a tab the browser opened.
+    assert opened["popups"] == [] and early["captured"] is False
+    assert loaded["popups"] == [] and before_ready["captured"] is False
+    assert ready["popups"] == [77] and ready["reply"]["active"] is True
+    assert probe["captured"] is True
+
+
+def _update(tab_id: int, *, hidden: bool = False, **change: object) -> dict:
+    return {"op": "update", "tabId": tab_id, "change": change, "hidden": hidden}
+
+
+def _ready(tab_id: int, url: str, *, has_opener: bool, referrer: str = "") -> dict:
+    return {
+        "op": "send",
+        "msg": {"type": "CONTENT_READY", "hasOpener": has_opener, "referrer": referrer},
+        "sender": {"tab": {"id": tab_id, "url": url}, "frameId": 0},
+    }
+
+
+_MAIL = "https://mail.example.test/"
+
+
+def _assert_never_captured(out: dict, tab_id: int) -> None:
+    for step in out["results"]:
+        assert tab_id not in step["popups"]
+        if step["op"] == "evidence":
+            assert step["active"] is False and step["captured"] is False
+        if "runActive" in step.get("reply", {}):  # CONTENT_READY replies
+            assert step["reply"].get("active") is not True
+            assert step["reply"].get("runActive") is not True
+    assert not any(m["tabId"] == tab_id and m["active"] for m in out["tabMessages"])
+
+
+def test_a_new_tab_whose_page_chrome_hides_is_not_a_popup() -> None:
+    # Real Chrome, without the tabs permission: Ctrl+T gives the new tab the
+    # recorded tab as opener and no URL, its new-tab page loads with no URL
+    # either, then the user types their webmail's address.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "tabs": [_EMR_TAB],
+            "steps": [
+                _start(window_id=1),
+                {"op": "open", "tab": {"id": 77, "windowId": 1, "openerTabId": 10}},
+                _update(77, status="loading"),
+                _update(77, status="complete"),
+                {"op": "evidence", "tabId": 77},
+                _update(77, status="loading", url=_MAIL),
+                _ready(77, _MAIL, has_opener=False),
+                {"op": "evidence", "tabId": 77},
+                _update(77, status="complete"),
+                {"op": "evidence", "tabId": 77},
+            ],
+        }
+    )
+    assert out["results"][0]["recordingTabId"] == 10
+    _assert_never_captured(out, 77)
+
+
+def test_a_new_tab_that_shows_its_browser_page_is_never_a_popup() -> None:
+    # Where Chrome does name the new-tab page, the tab is dropped at once and
+    # the web page typed into it later never joins.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "tabs": [_EMR_TAB],
+            "steps": [
+                _start(window_id=1),
+                {"op": "open", "tab": {"id": 77, "windowId": 1, "openerTabId": 10}},
+                _update(77, status="loading", url="chrome://new-tab-page/"),
+                _update(77, status="loading", url=_MAIL),
+                _ready(77, _MAIL, has_opener=True),
+                {"op": "evidence", "tabId": 77},
+            ],
+        }
+    )
+    _assert_never_captured(out, 77)
+
+
+def test_a_tracked_popup_that_loads_a_browser_page_is_evicted() -> None:
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "tabs": [_EMR_TAB],
+            "steps": [
+                _start(window_id=1),
+                {
+                    "op": "open",
+                    "tab": {
+                        "id": 77,
+                        "windowId": 3,
+                        "openerTabId": 10,
+                        "pendingUrl": "https://sso.example.com/login",
+                    },
+                },
+                {"op": "evidence", "tabId": 77},
+                _update(77, url="chrome://new-tab-page/"),
+                _update(77, status="loading", url=_MAIL),
+                {"op": "evidence", "tabId": 77},
+            ],
+        }
+    )
+    _, opened, before, evicted, _mail, after = out["results"]
+    assert opened["popups"] == [77] and before["captured"] is True
+    assert evicted["popups"] == [] and after["popups"] == []
+    assert after["active"] is False and after["captured"] is False
+    revoked = [
+        (m["type"], m["active"])
+        for m in out["tabMessages"]
+        if m["tabId"] == 77 and m["step"] == 3
+    ]
+    assert ("SET_RECORDING", False) in revoked
+    assert ("SET_RUN_ACTIVE", False) in revoked
+
+
+@pytest.mark.parametrize("status", ["loading", "complete"])
+def test_a_tracked_popup_that_loads_a_page_chrome_hides_is_evicted(status: str) -> None:
+    # Real Chrome, without the tabs permission: a popup navigated to its
+    # new-tab page reports a status change with no URL at all. The webmail
+    # typed into it next is the user's own.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "tabs": [_EMR_TAB],
+            "steps": [
+                _start(window_id=1),
+                {
+                    "op": "open",
+                    "tab": {
+                        "id": 77,
+                        "windowId": 3,
+                        "openerTabId": 10,
+                        "pendingUrl": "https://sso.example.com/login",
+                    },
+                },
+                # A title change on its web page keeps it.
+                _update(77, title="Sign in"),
+                {"op": "evidence", "tabId": 77},
+                _update(77, hidden=True, status=status),
+                _update(77, status="loading", url=_MAIL),
+                _ready(77, _MAIL, has_opener=False),
+                {"op": "evidence", "tabId": 77},
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[1]["popups"] == [77] and r[2]["popups"] == [77]
+    assert r[3]["captured"] is True
+    assert r[4]["popups"] == [] and r[7]["popups"] == []
+    assert r[6]["reply"]["active"] is False and r[6]["reply"]["runActive"] is False
+    assert r[7]["active"] is False and r[7]["captured"] is False
+    revoked = [
+        (m["type"], m["active"])
+        for m in out["tabMessages"]
+        if m["tabId"] == 77 and m["step"] == 4
+    ]
+    assert ("SET_RECORDING", False) in revoked
+    assert ("SET_RUN_ACTIVE", False) in revoked
+    assert out["sessionStore"][_POPUPS_KEY] == []
+
+
+def test_a_save_that_finishes_while_a_popup_is_admitted_is_kept() -> None:
+    # A form posted into a blank named popup streams its response: the POST
+    # completes after the popup's page reports in, while the opener lookup
+    # that admits it is still pending.
+    pay = "https://pay.example.com/api/pay"
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "tabsGetDelayMs": 60,
+            "tabs": [_EMR_TAB],
+            "steps": [
+                _start(window_id=1),
+                {"op": "open", "tab": {"id": 77, "windowId": 3, "openerTabId": 10}},
+                {"op": "saveStart", "tabId": 77, "requestId": "r1", "url": pay},
+                _update(77, status="loading", url=pay),
+                {
+                    "op": "begin",
+                    "id": "ready",
+                    "msg": {"type": "CONTENT_READY", "hasOpener": True},
+                    "sender": {"tab": {"id": 77, "url": pay}, "frameId": 0},
+                },
+                {"op": "sleep", "ms": 20},
+                {"op": "saveDone", "tabId": 77, "requestId": "r1", "url": pay},
+                {"op": "await", "id": "ready"},
+                {"op": "tick"},
+            ],
+        }
+    )
+    r = out["results"]
+    # Held, not lost and not yet sent, while the lookup runs.
+    assert r[6]["popups"] == [] and r[6]["saves"] == []
+    assert r[7]["reply"]["active"] is True and r[7]["popups"] == [77]
+    assert r[8]["saves"] == [pay]
+
+
+def test_a_blank_popup_its_opener_navigates_is_captured() -> None:
+    # window.open() with no URL loads about:blank (hidden, like a new-tab
+    # page); the web page its opener then loads keeps window.opener.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "tabs": [_EMR_TAB],
+            "steps": [
+                _start(window_id=1),
+                {"op": "open", "tab": {"id": 77, "windowId": 3, "openerTabId": 10}},
+                _update(77, status="loading"),
+                _update(77, status="complete"),
+                _update(77, status="loading", url="https://sso.example.com/login"),
+                {"op": "evidence", "tabId": 77},
+                _ready(77, "https://sso.example.com/login", has_opener=True),
+                {"op": "evidence", "tabId": 77},
+            ],
+        }
+    )
+    results = out["results"]
+    assert results[4]["popups"] == [] and results[5]["captured"] is False
+    assert results[6]["reply"]["active"] is True
+    assert results[6]["popups"] == [77]
+    assert results[7]["captured"] is True
+
+
+def test_a_subframe_opener_never_admits_a_new_tab() -> None:
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "tabs": [_EMR_TAB],
+            "steps": [
+                _start(window_id=1),
+                {"op": "open", "tab": {"id": 77, "windowId": 1, "openerTabId": 10}},
+                _update(77, status="complete"),
+                _update(77, status="loading", url=_MAIL),
+                {
+                    "op": "send",
+                    "msg": {"type": "CONTENT_READY", "hasOpener": True},
+                    "sender": {"tab": {"id": 77, "url": _MAIL}, "frameId": 4},
+                },
+                _ready(77, _MAIL, has_opener=False),
+                _ready(77, _MAIL, has_opener=True),
+                {"op": "evidence", "tabId": 77},
+            ],
+        }
+    )
+    _assert_never_captured(out, 77)
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [{}, {"pendingUrl": "https://sso.example.com/login"}],
+    ids=["blank", "named"],
+)
+def test_a_noopener_link_tab_that_names_its_opener_as_referrer_is_captured(
+    stored: dict,
+) -> None:
+    # A target=_blank link (and window.open(url, '_blank', 'noopener')) has no
+    # window.opener; its page names the page that opened it as referrer.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "tabs": [_EMR_TAB],
+            "steps": [
+                _start(window_id=1),
+                {
+                    "op": "open",
+                    "tab": {"id": 77, "windowId": 3, "openerTabId": 10},
+                    "stored": stored,
+                },
+                {"op": "tick"},
+                {"op": "evidence", "tabId": 77},
+                _update(77, status="loading", url="https://sso.example.com/login"),
+                _ready(
+                    77,
+                    "https://sso.example.com/login",
+                    has_opener=False,
+                    referrer="https://emr.example.com/",
+                ),
+                {"op": "evidence", "tabId": 77},
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[2]["popups"] == [] and r[3]["captured"] is False
+    assert r[5]["popups"] == [77] and r[5]["reply"]["active"] is True
+    assert r[6]["captured"] is True
+
+
+@pytest.mark.parametrize(
+    "referrer",
+    ["", "https://mail.example.test/", "chrome://newtab/", "not a url"],
+    ids=["none", "other_origin", "browser_page", "garbage"],
+)
+def test_a_tab_the_browser_opened_on_a_web_page_is_not_a_popup(referrer: str) -> None:
+    # A bookmark or a URL typed with Alt+Enter while the recorded tab is
+    # active: Chrome names the web page and gives the recorded tab as opener,
+    # but the page has no window.opener and no referrer from that tab. Saves
+    # it makes before its page reports in are dropped with it.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "tabs": [_EMR_TAB],
+            "steps": [
+                _start(window_id=1),
+                {
+                    "op": "open",
+                    "tab": {
+                        "id": 77,
+                        "windowId": 1,
+                        "openerTabId": 10,
+                        "pendingUrl": _MAIL,
+                    },
+                    "ready": {"hasOpener": False, "referrer": referrer},
+                },
+                {"op": "evidence", "tabId": 77},
+                _update(77, status="complete", url=_MAIL),
+                # A later page with an opener signal never reopens the question.
+                _ready(77, _MAIL, has_opener=True),
+                {"op": "evidence", "tabId": 77},
+            ],
+        }
+    )
+    assert out["results"][0]["recordingTabId"] == 10
+    _assert_never_captured(out, 77)
+
+
+def test_a_blank_tab_is_not_admitted_after_its_recording_ends() -> None:
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "tabs": [_EMR_TAB],
+            "steps": [
+                _start(window_id=1),
+                {"op": "open", "tab": {"id": 77, "windowId": 3, "openerTabId": 10}},
+                _stop(),
+                _start(window_id=1),
+                _update(77, status="loading", url="https://sso.example.com/login"),
+                {"op": "evidence", "tabId": 77},
+            ],
+        }
+    )
+    _assert_never_captured(out, 77)
+
+
+def test_a_restarted_worker_never_binds_a_run_stored_with_no_tab() -> None:
+    # Tab 10 closes during run 1's first bind while every binding write fails,
+    # the revocation included: storage keeps run 1 with no tab and no
+    # revocation, the same as a run that never tried to bind.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "tabs": [_EMR_TAB],
+            "steps": [
+                _sync(),
+                {"op": "storageSetDelay", "ms": 60},
+                {"op": "storageSetRejects", "rejects": [{"key": _BOUND_KEY}]},
+                _begin_sync("bind-10", windowId=1, tabId=10),
+                {"op": "sleep", "ms": 15},
+                {"op": "close", "tabId": 10},
+                {"op": "await", "id": "bind-10"},
+                {"op": "sleep", "ms": 150},
+            ],
+        }
+    )
+    store = out["sessionStore"]
+    assert store[_BOUND_KEY] == {"runId": "run-1", "tabId": None}
+    assert "openadapt_copilot_revoked_run" not in store
+    # The worker restarts before any poll could retry the revocation.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "sessionStore": store,
+            "storageGetDelayMs": 40,
+            "tabs": [_OTHER_WINDOW_EMR, _BILLING_TAB],
+            "steps": [
+                _start(window_id=4),
+                _sync(windowId=2),
+                {"op": "evidence", "tabId": 20},
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[0]["recordingTabId"] == 30
+    assert r[1]["activeRunTabId"] is None
+    assert r[2]["captured"] is False
+    assert not any(
+        m["tabId"] == 20 and m["type"] == "SET_RUN_ACTIVE" and m["active"]
+        for m in out["tabMessages"]
+    )
+    # The poll stores run 1 as revoked, so later restarts know it too.
+    assert out["sessionStore"]["openadapt_copilot_revoked_run"] == "run-1"
+
+
+@pytest.mark.parametrize("hidden", (True, False))
+def test_a_popup_that_leaves_its_page_while_being_admitted_is_never_tracked(
+    hidden: bool,
+) -> None:
+    # Its first page reports in and the opener lookup that admits it is still
+    # running when it navigates to its new-tab page.
+    if hidden:
+        leave = _update(77, hidden=True, status="loading")
+    else:
+        leave = _update(77, status="loading", url="chrome://new-tab-page/")
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "tabsGetDelayMs": 40,
+            "tabs": [_EMR_TAB],
+            "steps": [
+                _start(window_id=1),
+                {
+                    "op": "open",
+                    "wait": False,
+                    "tab": {
+                        "id": 77,
+                        "windowId": 3,
+                        "openerTabId": 10,
+                        "pendingUrl": "https://sso.example.com/login",
+                    },
+                },
+                {"op": "tick"},
+                leave,
+                {"op": "sleep", "ms": 80},
+                {"op": "evidence", "tabId": 77},
+            ],
+        }
+    )
+    _assert_never_captured(out, 77)
+    assert out["sessionStore"].get(_POPUPS_KEY, []) == []
+
+
+def test_a_restored_popup_that_leaves_its_page_before_load_is_dropped() -> None:
+    first = _session_after([_sync(windowId=1), {"op": "open", "tab": _POPUP_TAB}])
+    assert [p["childTabId"] for p in first[_POPUPS_KEY]] == [11]
+    # A popup 11 opened while recording belongs to the run through 11.
+    nested = {
+        "id": 12,
+        "windowId": 2,
+        "openerTabId": 11,
+        "url": "https://idp.example.com/mfa",
+    }
+    first[_POPUPS_KEY].append(
+        {
+            **first[_POPUPS_KEY][0],
+            "childTabId": 12,
+            "parentTabId": 11,
+            "childWindowId": 2,
+        }
+    )
+    # On the new worker popup 11 goes to its new-tab page before storage
+    # loads; it and the popup it opened are not restored.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "sessionStore": first,
+            "storageGetDelayMs": 40,
+            "tabs": [_EMR_TAB, _POPUP_TAB, nested],
+            "steps": [
+                _update(11, hidden=True, status="loading"),
+                {"op": "sleep", "ms": 60},
+                _sync(windowId=1),
+                {"op": "evidence", "tabId": 11},
+                {"op": "evidence", "tabId": 12},
+            ],
+        }
+    )
+    _, _, sync, popup, child = out["results"]
+    assert sync["activeRunTabId"] == 10 and sync["popups"] == []
+    assert popup["captured"] is False and child["captured"] is False
+    assert out["sessionStore"][_POPUPS_KEY] == []
+
+
+def test_a_failed_hydration_cleanup_write_is_retried_before_a_restart() -> None:
+    first = _session_after([_sync(windowId=1), {"op": "open", "tab": _POPUP_TAB}])
+    assert [p["childTabId"] for p in first[_POPUPS_KEY]] == [11]
+    # Popup 11 goes to its new-tab page before storage loads, and the write
+    # that forgets it fails.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "sessionStore": first,
+            "storageGetDelayMs": 40,
+            "storageSetRejects": [{"key": _POPUPS_KEY}],
+            "tabs": [_EMR_TAB, _POPUP_TAB],
+            "steps": [
+                _update(11, hidden=True, status="loading"),
+                {"op": "sleep", "ms": 60},
+                _sync(windowId=1),
+                # Storage recovers; the next poll of the same run stores it.
+                {"op": "storageSetRejects", "rejects": []},
+                _sync(windowId=1),
+            ],
+        }
+    )
+    failed, retried = out["results"][2], out["results"][4]
+    assert failed["popups"] == [] and retried["popups"] == []
+    assert retried["activeRunTabId"] == 10
+    store = out["sessionStore"]
+    assert store[_POPUPS_KEY] == []
+    # A second restart neither restores nor reactivates popup 11.
+    second = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "sessionStore": store,
+            "storageGetDelayMs": 40,
+            "tabs": [_EMR_TAB, _POPUP_TAB],
+            "steps": [
+                _sync(windowId=1),
+                {"op": "evidence", "tabId": 11},
+            ],
+        }
+    )
+    sync, popup = second["results"]
+    assert sync["activeRunTabId"] == 10 and sync["popups"] == []
+    assert popup["captured"] is False
+    assert not any(m["tabId"] == 11 and m.get("active") for m in second["tabMessages"])
+
+
+def test_a_run_tab_that_navigates_before_load_keeps_its_own_popup() -> None:
+    # Recording tab 10 opened popup 11; the run is then bound to 11, and 11
+    # opened popup 12 for the run.
+    first = _session_after([_sync(windowId=1), {"op": "open", "tab": _POPUP_TAB}])
+    first[_BOUND_KEY] = {"runId": "run-1", "tabId": 11}
+    nested = {
+        "id": 12,
+        "windowId": 2,
+        "openerTabId": 11,
+        "url": "https://idp.example.com/mfa",
+    }
+    first[_POPUPS_KEY].append(
+        {
+            **first[_POPUPS_KEY][0],
+            "childTabId": 12,
+            "parentTabId": 11,
+            "childWindowId": 2,
+        }
+    )
+    # On the new worker the run tab 11 loads a hidden page before storage
+    # loads: its stale popup entry goes, but its own popup 12 stays.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "sessionStore": first,
+            "storageGetDelayMs": 40,
+            "tabs": [_EMR_TAB, _POPUP_TAB, nested],
+            "steps": [
+                _update(11, hidden=True, status="loading"),
+                {"op": "sleep", "ms": 60},
+                _sync(windowId=1),
+                _ready(12, "https://idp.example.com/mfa", has_opener=True),
+            ],
+        }
+    )
+    _, _, sync, child = out["results"]
+    assert sync["activeRunTabId"] == 11 and sync["popups"] == [12]
+    assert child["reply"]["runActive"] is True
+    assert any(m["tabId"] == 12 and m.get("active") is True for m in out["tabMessages"])
+    assert not any(
+        m["tabId"] == 12 and m.get("active") is False for m in out["tabMessages"]
+    )
+    assert [p["childTabId"] for p in out["sessionStore"][_POPUPS_KEY]] == [12]

@@ -42,6 +42,21 @@ let lastRunId = null;
 let boundRunId = null;
 let boundRunTabId = null;
 let revokedRunId = null;
+// The revoked run whose revocation is known to be in session storage. Until it
+// matches revokedRunId, every poll for that run retries the write, so a worker
+// restarted later never reads the run back as bound but not revoked.
+let persistedRevokedRunId = null;
+// Bindings whose write is still in flight. A tab closed during the write
+// revokes its run at once, so the write landing later never activates it.
+const pendingBinds = new Set(); // { runId, tabId, closed, generation }
+// Bumped each time a run change starts; a change superseded during its write
+// leaves the bound run to the newer one, and a bind started before it never
+// activates a tab or writes the binding once it lands.
+let runChangeGeneration = 0;
+// Whether a poll has reported the host's run since this worker started. Until
+// then, popups restored for the stored run wait for it (see
+// isUnconfirmedRunPopup).
+let runStatePolled = false;
 // Bumped whenever the recording or the run tab changes. An async step that
 // checked capture scope re-checks it against the same epochs after awaiting.
 let recordingEpoch = 0;
@@ -50,10 +65,24 @@ let runEpoch = 0;
 // tab, the active run tab and the popups they open: webmail or banking opened
 // in another tab mid-recording must never reach extension_evidence.jsonl.
 let recordingTabId = null;
+// Identifies this worker's current recording. Popups that recording opens
+// carry it; it is never restored from storage, so a popup restored after a
+// worker restart never belongs to a recording started since.
+const workerToken = Math.random().toString(36).slice(2);
+let recordingSessionCount = 0;
+let recordingToken = null;
 // Ephemeral MV3 service worker state is mirrored into chrome.storage.session
 // whenever available so popup tracking & per-tab auth pauses survive worker sleep.
-let trackedPopups = new Map(); // childTabId -> { childTabId, childWindowId, parentTabId, parentWindowId, focused, openedAt }
+// Each popup records its owners when it opens: openedByRun with runId (the run
+// whose tab opened it) and recordingToken (the recording that opened it, in
+// memory only).
+let trackedPopups = new Map(); // childTabId -> { childTabId, childWindowId, parentTabId, parentWindowId, focused, openedAt, openedByRun, runId, recordingToken }
 let authPauseByTab = new Map(); // tabId -> { paused: true, kind, tabId, origin, signals, detectedAt, hostAcked, mode }
+// True while the stored popups may differ from trackedPopups because a write
+// of them failed: every poll writes them again until one is stored, so a
+// popup forgotten here is never restored by a restarted worker.
+let trackedPopupsPersistDirty = false;
+let popupsWriteSeq = 0;
 
 const SESSION_POPUPS_KEY = 'openadapt_copilot_popups';
 const SESSION_AUTH_KEY = 'openadapt_copilot_auth_pause';
@@ -110,35 +139,75 @@ function isCaptureRoot(tabId) {
   );
 }
 
-// A tracked popup is live only while the chain of openers above it reaches a
-// live capture root. When the recording stops, its tab closes, or the run
-// ends, the popups it opened lose capture at once, even if they stay open.
+// A tracked popup is live only while an owner it was opened for is live and
+// the chain of openers above it reaches that owner's tab: the run it was
+// opened for, on that run's tab, or the recording that opened it, on the
+// recording's tab. When the recording stops, its tab closes, or the run ends
+// or changes, the popups it opened lose capture at once, even if they stay
+// open, and even if a new recording or run now uses the same opener tab.
 function isLivePopup(tabId) {
-  return popupOpenedBy(tabId, isCaptureRoot);
+  const entry = trackedPopups.get(tabId);
+  if (!entry) return false;
+  if (
+    entry.openedByRun === true &&
+    entry.runId === boundRunId &&
+    popupReachesTab(tabId, activeRunTabId)
+  ) {
+    return true;
+  }
+  return Boolean(
+    recording &&
+      recordingToken &&
+      entry.recordingToken === recordingToken &&
+      popupReachesTab(tabId, recordingTabId)
+  );
 }
 
-// Whether a tracked popup's chain of openers reaches a tab that `isOwner`
-// accepts. The walk stops at the first opener that is not a tracked popup.
-function popupOpenedBy(tabId, isOwner) {
+function popupReachesTab(tabId, rootTabId) {
+  if (!Number.isInteger(rootTabId)) return false;
   let current = tabId;
   for (let depth = 0; depth < 16; depth += 1) {
     const entry = trackedPopups.get(current);
     if (!entry) return false;
-    const parent = entry.parentTabId;
-    if (isOwner(parent)) return true;
-    current = parent;
+    if (entry.parentTabId === rootTabId) return true;
+    current = entry.parentTabId;
   }
   return false;
 }
 
 // Co-Pilot highlights belong to the run: they go only to the run tab and the
-// popups it opened, never to the recording's tab or any other page. Once the
-// run ends, only the tab it ran on keeps receiving its final highlights.
+// popups opened for that run, never to the recording's tab or any other page.
+// Once the run ends, only the tab it ran on keeps receiving its final
+// highlights.
 function isRunTab(tabId) {
   if (!Number.isInteger(tabId)) return false;
   // A live run with no bound tab shows its captions nowhere.
   if (!Number.isInteger(activeRunTabId)) return !copilotRunActive && tabId === lastRunTabId;
-  return tabId === activeRunTabId || popupOpenedBy(tabId, (t) => t === activeRunTabId);
+  if (tabId === activeRunTabId) return true;
+  const entry = trackedPopups.get(tabId);
+  return Boolean(
+    entry &&
+      entry.openedByRun === true &&
+      entry.runId === boundRunId &&
+      popupReachesTab(tabId, activeRunTabId)
+  );
+}
+
+// A popup restored after a worker restart for the stored run, on that run's
+// stored tab, before the first poll says whether that run is still the host's.
+// It is out of capture scope, but kept: the poll either confirms the run on
+// that tab, which makes the popup live again, or retires it with the run.
+function isUnconfirmedRunPopup(tabId) {
+  if (runStatePolled || Number.isInteger(activeRunTabId)) return false;
+  const entry = trackedPopups.get(tabId);
+  return Boolean(
+    entry &&
+      entry.openedByRun === true &&
+      boundRunId &&
+      entry.runId === boundRunId &&
+      boundRunId !== revokedRunId &&
+      popupReachesTab(tabId, boundRunTabId)
+  );
 }
 
 // Forget popups whose owner has ended, so they are neither captured nor
@@ -146,7 +215,7 @@ function isRunTab(tabId) {
 function pruneOrphanedPopups() {
   const revoked = [];
   for (const childTabId of Array.from(trackedPopups.keys())) {
-    if (!isLivePopup(childTabId)) {
+    if (!isLivePopup(childTabId) && !isUnconfirmedRunPopup(childTabId)) {
       trackedPopups.delete(childTabId);
       revoked.push(childTabId);
     }
@@ -230,7 +299,55 @@ function setActiveRunTab(tabId) {
         }
       );
     } catch (e) {}
+    // The recording broadcast went out before this tab became the run tab;
+    // without it the page keeps its DOM listeners off until it reloads.
+    if (recording && prevTabId !== nextTabId) sendRecordingToTab(activeRunTabId, true);
+    // Popups restored for this run come back into scope with its tab.
+    if (prevTabId !== nextTabId) {
+      for (const [childTabId, entry] of trackedPopups) {
+        if (entry.openedByRun !== true || !isLivePopup(childTabId)) continue;
+        try {
+          chrome.tabs.sendMessage(
+            childTabId,
+            { type: 'SET_RUN_ACTIVE', active: true },
+            () => {
+              void (chrome.runtime && chrome.runtime.lastError);
+            }
+          );
+        } catch (e) {}
+        if (recording) sendRecordingToTab(childTabId, true);
+      }
+    }
   }
+}
+
+// Revoke a run whose tab, or a tab it was being bound to, closed: it keeps no
+// tab, no popups and no binding in flight until a new run ID starts. The
+// revocation, the cleared tab and the pruned popups are written together.
+function revokeRun(runId) {
+  if (!runId) return;
+  revokedRunId = runId;
+  for (const pending of pendingBinds) {
+    if (pending.runId === runId) pending.closed = true;
+  }
+  if (boundRunId === runId) boundRunTabId = null;
+  if (Number.isInteger(activeRunTabId)) setActiveRunTab(null);
+  pruneOrphanedPopups();
+  void persistRevocation();
+}
+
+// Write the revocation, the bound run with no tab and the popups together.
+// Resolves true once stored; on failure the next poll for the run retries it.
+async function persistRevocation() {
+  const runId = revokedRunId;
+  if (!runId) return true;
+  const ok = await persistSessionValues({
+    [SESSION_BOUND_RUN_KEY]: boundRunId ? { runId: boundRunId, tabId: boundRunTabId } : null,
+    [SESSION_REVOKED_RUN_KEY]: runId,
+    [SESSION_POPUPS_KEY]: serializePopups(),
+  });
+  if (ok && revokedRunId === runId) persistedRevokedRunId = runId;
+  return ok;
 }
 
 // Bind the Co-Pilot run to a tab: the explicit tab, the tab already bound, or
@@ -249,31 +366,118 @@ function setBoundRun(runId, tabId) {
   );
 }
 
-function resolveAndSetActiveRunTab(explicitTabId, windowId, runId) {
+// The run captures a tab only once that binding is stored: a worker restarted
+// after a failed write would otherwise not know the run already has a tab, and
+// could bind it to another. Resolves to the run tab, or null when unbound.
+// `generation` is the run change the caller's run was current for.
+async function bindRunTab(runId, tabId, generation) {
+  const currentTabId = () => (Number.isInteger(activeRunTabId) ? activeRunTabId : null);
+  if (generation !== runChangeGeneration) return currentTabId();
+  if (boundRunId === runId && boundRunTabId === tabId) {
+    setActiveRunTab(tabId);
+    return tabId;
+  }
+  // One binding per run at a time: a second window polling the same run while
+  // its first binding is in flight never binds another tab.
+  for (const other of pendingBinds) {
+    if (
+      other.runId === runId &&
+      other.tabId !== tabId &&
+      !other.closed &&
+      other.generation === runChangeGeneration
+    ) {
+      return currentTabId();
+    }
+  }
+  const prevTabId = activeRunTabId;
+  const pending = { runId, tabId, closed: false, generation };
+  pendingBinds.add(pending);
+  let stored;
+  try {
+    stored = await persistSessionValues({
+      [SESSION_BOUND_RUN_KEY]: { runId, tabId },
+    });
+  } finally {
+    pendingBinds.delete(pending);
+  }
+  // A run change started during the write: the newer run's own write, issued
+  // after this one, holds the stored binding, so this bind neither activates a
+  // tab nor writes anything over it.
+  if (generation !== runChangeGeneration) return currentTabId();
+  // The run ended, changed, was revoked, bound elsewhere or lost this tab
+  // during the write.
+  if (
+    !stored ||
+    pending.closed ||
+    !copilotRunActive ||
+    boundRunId !== runId ||
+    runId === revokedRunId ||
+    activeRunTabId !== prevTabId
+  ) {
+    // A write that landed after the run moved on is overwritten with the
+    // binding and revocation still in force.
+    if (stored) {
+      const values = {
+        [SESSION_BOUND_RUN_KEY]: boundRunId ? { runId: boundRunId, tabId: boundRunTabId } : null,
+      };
+      if (revokedRunId) values[SESSION_REVOKED_RUN_KEY] = revokedRunId;
+      persistSessionValues(values);
+    }
+    return currentTabId();
+  }
+  boundRunTabId = tabId;
+  setActiveRunTab(tabId);
+  return tabId;
+}
+
+async function resolveAndSetActiveRunTab(explicitTabId, windowId, runId) {
   // A run whose tab closed is never rebound, not even to an explicit tab.
   if (typeof runId === 'string' && runId && runId === revokedRunId) {
     if (Number.isInteger(activeRunTabId)) setActiveRunTab(null);
-    return Promise.resolve(null);
+    pruneOrphanedPopups();
+    // A revocation whose write failed is written again: the run stays revoked
+    // here either way, but a restarted worker knows only what was stored.
+    if (persistedRevokedRunId !== revokedRunId) await persistRevocation();
+    return null;
   }
   if (boundRunId !== runId) {
-    // A different run: the previous run's tab is not inherited.
+    // A different run inherits neither the previous run's tab nor its popups,
+    // including popups restored after a worker restart. Only popups this
+    // worker's live recording opened stay.
     if (Number.isInteger(activeRunTabId)) setActiveRunTab(null);
-    setBoundRun(runId, null);
+    pruneOrphanedPopups();
+    const nextRunId = typeof runId === 'string' && runId ? runId : null;
+    const generation = ++runChangeGeneration;
+    const stored = await persistSessionValues({
+      [SESSION_BOUND_RUN_KEY]: nextRunId ? { runId: nextRunId, tabId: null } : null,
+      [SESSION_POPUPS_KEY]: serializePopups(),
+    });
+    // Until the new run and the revoked popups are stored, the previous run
+    // stays bound (with no active tab), so every later poll retries the
+    // cleanup and the combined write. A newer change supersedes this one.
+    if (!stored || generation !== runChangeGeneration || !copilotRunActive) return null;
+    // Whatever tab the previous run activated meanwhile is not the new run's.
+    if (Number.isInteger(activeRunTabId)) setActiveRunTab(null);
+    if (boundRunId !== nextRunId) {
+      boundRunId = nextRunId;
+      boundRunTabId = null;
+      pruneOrphanedPopups();
+    }
+    if (boundRunId !== runId) return null;
   }
+  const generation = runChangeGeneration;
   if (Number.isInteger(explicitTabId)) {
-    setActiveRunTab(explicitTabId);
-    return Promise.resolve(explicitTabId);
+    return bindRunTab(runId, explicitTabId, generation);
   }
   // Re-assert SET_RUN_ACTIVE in case the tab was already open before run start.
   // After a failed sync or a worker restart, the run returns to the tab it was
   // bound to, never to whatever tab is active now.
   const keptTabId = Number.isInteger(activeRunTabId) ? activeRunTabId : boundRunTabId;
   if (Number.isInteger(keptTabId)) {
-    setActiveRunTab(keptTabId);
-    return Promise.resolve(keptTabId);
+    return bindRunTab(runId, keptTabId, generation);
   }
-  if (!Number.isInteger(windowId)) return Promise.resolve(null);
-  return new Promise((resolve) => {
+  if (!Number.isInteger(windowId)) return null;
+  const matchId = await new Promise((resolve) => {
     try {
       chrome.tabs.query({ active: true, windowId }, (tabs) => {
         void (chrome.runtime && chrome.runtime.lastError);
@@ -284,24 +488,25 @@ function resolveAndSetActiveRunTab(explicitTabId, windowId, runId) {
             t.windowId === windowId &&
             extractHostname(t.url)
         );
-        // The run ended, changed or lost its tab while the query ran.
-        if (
-          !match ||
-          !copilotRunActive ||
-          boundRunId !== runId ||
-          (runId && runId === revokedRunId) ||
-          Number.isInteger(activeRunTabId)
-        ) {
-          resolve(Number.isInteger(activeRunTabId) ? activeRunTabId : null);
-          return;
-        }
-        setActiveRunTab(match.id);
-        resolve(match.id);
+        resolve(match ? match.id : null);
       });
     } catch (e) {
       resolve(null);
     }
   });
+  // The run ended, changed or lost its tab while the query ran.
+  if (
+    !Number.isInteger(matchId) ||
+    generation !== runChangeGeneration ||
+    !copilotRunActive ||
+    boundRunId !== runId ||
+    (runId && runId === revokedRunId) ||
+    Number.isInteger(activeRunTabId) ||
+    Number.isInteger(boundRunTabId)
+  ) {
+    return Number.isInteger(activeRunTabId) ? activeRunTabId : null;
+  }
+  return bindRunTab(runId, matchId, generation);
 }
 
 function serializeAuthPauses() {
@@ -320,17 +525,59 @@ function getActiveAuthPause(tabId) {
 }
 
 function persistSession(key, value) {
+  void persistSessionValues({ [key]: value });
+}
+
+// Several keys in one write, so a partial failure cannot keep some and lose
+// the rest. Resolves true once stored (or with no session storage at all),
+// false if the write failed.
+function persistSessionValues(values) {
+  const result = writeSessionValues(values);
+  if (!(SESSION_POPUPS_KEY in values)) return result;
+  // Only the latest popup write can leave the stored popups current.
+  const seq = ++popupsWriteSeq;
+  return result.then((ok) => {
+    if (!ok) trackedPopupsPersistDirty = true;
+    else if (seq === popupsWriteSeq) trackedPopupsPersistDirty = false;
+    return ok;
+  });
+}
+
+function writeSessionValues(values) {
   try {
     if (chrome && chrome.storage && chrome.storage.session && typeof chrome.storage.session.set === 'function') {
-      const p = chrome.storage.session.set({ [key]: value });
-      if (p && typeof p.catch === 'function') p.catch(() => {});
+      const p = chrome.storage.session.set(values);
+      if (p && typeof p.then === 'function') return p.then(() => true, () => false);
     }
-  } catch (e) {}
+  } catch (e) {
+    return Promise.resolve(false);
+  }
+  return Promise.resolve(true);
+}
+
+// Write the popups again after a failed write. Resolves true once stored.
+async function retryPopupsPersist() {
+  if (!trackedPopupsPersistDirty) return true;
+  return persistSessionValues({ [SESSION_POPUPS_KEY]: serializePopups() });
+}
+
+function hasSessionStorage() {
+  try {
+    return Boolean(
+      chrome &&
+        chrome.storage &&
+        chrome.storage.session &&
+        typeof chrome.storage.session.get === 'function'
+    );
+  } catch (e) {
+    return false;
+  }
 }
 
 // Restore session state once per worker start. Every handler that binds,
 // checks or revokes the run tab awaits this first, so a worker restarted by an
 // event never binds a tab before it knows which run is revoked or bound.
+// Resolves true once the stored state is known, false if the read failed.
 function hydrateSessionState() {
   try {
     if (chrome && chrome.storage && chrome.storage.session && typeof chrome.storage.session.get === 'function') {
@@ -342,13 +589,70 @@ function hydrateSessionState() {
       ]);
       if (p && typeof p.then === 'function') {
         return p.then((data) => {
+          const storedBound = data && data[SESSION_BOUND_RUN_KEY];
+          const storedRunId =
+            storedBound && typeof storedBound.runId === 'string' && storedBound.runId
+              ? storedBound.runId
+              : null;
           if (data && Array.isArray(data[SESSION_POPUPS_KEY])) {
+            // A restored popup belongs only to the run it was opened for (a
+            // legacy entry with no owner, to the stored run), never to a
+            // recording: no recording survives a worker restart.
             trackedPopups = new Map(
               data[SESSION_POPUPS_KEY]
                 .filter((e) => e && Number.isInteger(e.childTabId))
-                .map((e) => [e.childTabId, e])
+                .map((e) => [
+                  e.childTabId,
+                  Object.assign(
+                    {},
+                    e,
+                    'openedByRun' in e
+                      ? { openedByRun: e.openedByRun === true }
+                      : { openedByRun: true, runId: storedRunId },
+                    { recordingToken: null }
+                  ),
+                ])
             );
+            // A restored popup that loaded a browser page while the stored
+            // state was unknown is the user's own, and so is every popup it
+            // opened. The run's own tab is never one: a stale popup entry for
+            // it is forgotten, but the popups it opened for the run stay.
+            const runRootTabId =
+              boundRunId !== null
+                ? boundRunTabId
+                : storedRunId && Number.isInteger(storedBound.tabId)
+                  ? storedBound.tabId
+                  : null;
+            const staleRoot =
+              Number.isInteger(runRootTabId) &&
+              trackedPopups.has(runRootTabId) &&
+              tabsEvictedBeforeHydration.has(runRootTabId);
+            const dropped = new Set(
+              Array.from(tabsEvictedBeforeHydration).filter(
+                (id) => trackedPopups.has(id) && id !== runRootTabId
+              )
+            );
+            for (let grew = dropped.size > 0; grew; ) {
+              grew = false;
+              for (const entry of trackedPopups.values()) {
+                if (
+                  !dropped.has(entry.childTabId) &&
+                  entry.childTabId !== runRootTabId &&
+                  dropped.has(entry.parentTabId)
+                ) {
+                  dropped.add(entry.childTabId);
+                  grew = true;
+                }
+              }
+            }
+            if (staleRoot) trackedPopups.delete(runRootTabId);
+            if (dropped.size || staleRoot) {
+              for (const id of dropped) trackedPopups.delete(id);
+              persistSession(SESSION_POPUPS_KEY, serializePopups());
+              for (const id of dropped) revokeCaptureInTab(id);
+            }
           }
+          tabsEvictedBeforeHydration.clear();
           if (
             data &&
             typeof data[SESSION_REVOKED_RUN_KEY] === 'string' &&
@@ -356,6 +660,7 @@ function hydrateSessionState() {
             revokedRunId === null
           ) {
             revokedRunId = data[SESSION_REVOKED_RUN_KEY];
+            persistedRevokedRunId = revokedRunId;
           }
           const bound = data && data[SESSION_BOUND_RUN_KEY];
           if (
@@ -366,7 +671,19 @@ function hydrateSessionState() {
           ) {
             boundRunId = bound.runId;
             boundRunTabId = Number.isInteger(bound.tabId) ? bound.tabId : null;
+            if (!Number.isInteger(boundRunTabId)) {
+              // A run stored with no tab may have lost a tab whose binding and
+              // revocation writes both failed, which storage cannot tell from
+              // a run not yet bound. It is revoked: a run that was still
+              // unbound when the worker stopped binds no tab until a new run
+              // ID starts.
+              revokeRun(boundRunId);
+            } else if (tabsClosedBeforeHydration.has(boundRunTabId)) {
+              // Its tab closed while the stored state was unknown.
+              revokeRun(boundRunId);
+            }
           }
+          tabsClosedBeforeHydration.clear();
           if (data && Array.isArray(data[SESSION_AUTH_KEY])) {
             authPauseByTab = new Map(
               data[SESSION_AUTH_KEY]
@@ -375,17 +692,44 @@ function hydrateSessionState() {
             );
             setBadge(recording);
           }
-        }).catch(() => {});
+          return true;
+        }).catch(() => false);
       }
     }
-  } catch (e) {}
-  return Promise.resolve();
+  } catch (e) {
+    return Promise.resolve(false);
+  }
+  return Promise.resolve(true);
 }
 
-let hydrationPromise = Promise.resolve();
+let sessionHydrated = false;
+let hydrationPromise = null;
+const tabsClosedBeforeHydration = new Set();
+const tabsEvictedBeforeHydration = new Set();
 
+// A failed read is not cached: the next caller reads again, and until a read
+// succeeds no run tab is bound.
+function ensureSessionHydrated() {
+  // With no session storage there is nothing to restore.
+  if (!sessionHydrated && !hasSessionStorage()) sessionHydrated = true;
+  if (sessionHydrated) return Promise.resolve(true);
+  if (!hydrationPromise) {
+    hydrationPromise = hydrateSessionState().then((ok) => {
+      if (ok) sessionHydrated = true;
+      else hydrationPromise = null;
+      return ok;
+    });
+  }
+  return hydrationPromise;
+}
+
+// The recording token stays in memory: it is neither stored nor shown.
 function serializePopups() {
-  return Array.from(trackedPopups.values());
+  return Array.from(trackedPopups.values(), (entry) => {
+    const out = Object.assign({}, entry);
+    delete out.recordingToken;
+    return out;
+  });
 }
 
 function getActivePopupSummary() {
@@ -430,6 +774,7 @@ function openerScope(opener) {
     recordingEpoch,
     runEpoch,
     runId: boundRunId,
+    recordingToken,
   };
 }
 
@@ -442,24 +787,196 @@ function sameOpenerScope(a, b) {
       a.viaRecording === b.viaRecording &&
       a.recordingEpoch === b.recordingEpoch &&
       a.runEpoch === b.runEpoch &&
-      a.runId === b.runId
+      a.runId === b.runId &&
+      a.recordingToken === b.recordingToken
   );
 }
 
-async function trackOpenedChildTab(tab) {
+function isPageOpenedTabUrl(url) {
+  if (typeof url !== 'string' || !url || url === 'about:blank') return true;
+  return isWebUrl(url);
+}
+
+function isWebUrl(url) {
+  if (typeof url !== 'string' || !url) return false;
+  try {
+    const protocol = new URL(url).protocol;
+    return protocol === 'http:' || protocol === 'https:';
+  } catch (e) {
+    return false;
+  }
+}
+
+// Tabs opened from a capture tab, held until their first page shows a page
+// opened them: tabId -> { tab, scope, heldSaves, admission }. Chrome gives
+// the active tab as opener to every tab the browser opens beside it, too: one
+// opened with + or Ctrl+T, a bookmark, or a URL typed with Alt+Enter, and the
+// latter two name their web page from the start. So no URL admits a tab. Its
+// first page does: one a page opened keeps that page's window.opener
+// (window.open(url)), or names it as referrer (target=_blank links and
+// window.open(url, '_blank', 'noopener')), and one the browser opened has
+// neither. Saves a held tab makes first (a form posted into a blank named
+// popup) wait in memory: they are sent if it is admitted and dropped if not.
+const pendingPopups = new Map();
+const MAX_HELD_SAVES = 20;
+
+function handleOpenedTab(tab) {
+  if (!hasActiveRun()) return;
+  if (!tab || !Number.isInteger(tab.id) || !Number.isInteger(tab.openerTabId)) return;
+  if (!isPageOpenedTabUrl(tab.pendingUrl) || !isPageOpenedTabUrl(tab.url)) return;
+  const scope = openerScope(tab.openerTabId);
+  if (!scope) return;
+  pendingPopups.set(tab.id, { tab, scope, heldSaves: [], admission: null });
+}
+
+// Whether a held tab's first page (its CONTENT_READY) was opened by its opener.
+async function isOpenedByPage(openerTabId, ready) {
+  if (!ready) return false;
+  if (ready.hasOpener === true) return true;
+  const referrer = typeof ready.referrer === 'string' ? ready.referrer : '';
+  if (!isWebUrl(referrer)) return false;
+  try {
+    const opener = await chrome.tabs.get(openerTabId);
+    const openerUrl = opener && (opener.url || opener.pendingUrl);
+    return isWebUrl(openerUrl) && new URL(openerUrl).origin === new URL(referrer).origin;
+  } catch (e) {
+    return false;
+  }
+}
+
+// The held tab's first page decides: it joins, with the saves held for it, or
+// is the user's own for good. It stays held while that is looked up, so saves
+// that finish meanwhile are held too, not lost.
+function admitPendingPopup(tabId, ready) {
+  const pending = pendingPopups.get(tabId);
+  if (!pending) return Promise.resolve(null);
+  if (pending.admission) return pending.admission;
+  pending.admission = (async () => {
+    let entry = null;
+    try {
+      if (await isOpenedByPage(pending.tab.openerTabId, ready)) {
+        entry = await trackOpenedChildTab(
+          pending.tab,
+          pending.scope,
+          () => !pending.invalidated && pendingPopups.get(tabId) === pending
+        );
+      }
+    } catch (e) {}
+    if (pending.invalidated || pendingPopups.get(tabId) !== pending) {
+      // Closed, or gone to a browser page, during the lookup.
+      if (entry) evictTrackedPopup(tabId);
+      return null;
+    }
+    pendingPopups.delete(tabId);
+    if (entry && isCaptureTab(tabId)) {
+      for (const record of pending.heldSaves) deliver(record);
+    }
+    return entry;
+  })();
+  return pending.admission;
+}
+
+function handleTabUpdated(tabId, changeInfo, tab) {
+  const url = [changeInfo && changeInfo.url, tab && tab.url, tab && tab.pendingUrl].find(
+    (u) => typeof u === 'string' && u
+  );
+  // A browser page (new tab, settings, another extension) is the user's own
+  // tab, even if it began as a popup.
+  if (url && !isPageOpenedTabUrl(url)) {
+    dropPendingPopup(tabId);
+    evictPopupOnUpdate(tabId);
+    return;
+  }
+  // With host access to every web page, Chrome names every page but a browser
+  // page or about:blank. A popup that loads one has left the page it was
+  // opened on, and whatever is typed into it next is the user's own. (A held
+  // tab may show about:blank first; its first web page decides. Once that
+  // page has reported in and is being admitted, it has left it too.)
+  if (!url && changeInfo && changeInfo.status) {
+    const pending = pendingPopups.get(tabId);
+    if (pending && pending.admission) dropPendingPopup(tabId);
+    evictPopupOnUpdate(tabId);
+  }
+}
+
+// A held tab dropped while its admission may be in flight is never admitted.
+function dropPendingPopup(tabId) {
+  const pending = pendingPopups.get(tabId);
+  if (!pending) return;
+  pending.invalidated = true;
+  pending.heldSaves = [];
+  pendingPopups.delete(tabId);
+}
+
+// Before the stored popups load, the tab is remembered so it is not restored.
+function evictPopupOnUpdate(tabId) {
+  if (!sessionHydrated && Number.isInteger(tabId)) tabsEvictedBeforeHydration.add(tabId);
+  evictTrackedPopup(tabId);
+}
+
+function handleContentReady(sender, sendResponse) {
+  if (
+    lastCopilotHighlights.length > 0 &&
+    sender &&
+    sender.tab &&
+    Number.isInteger(sender.tab.id) &&
+    isRunTab(sender.tab.id)
+  ) {
+    try {
+      chrome.tabs.sendMessage(
+        sender.tab.id,
+        {
+          type: 'COPILOT_APPLY_HIGHLIGHTS',
+          highlights: lastCopilotHighlights,
+          forceScroll: false,
+        },
+        () => {
+          void (chrome.runtime && chrome.runtime.lastError);
+        }
+      );
+    } catch (e) {}
+  }
+  const senderTabId = sender && sender.tab && Number.isInteger(sender.tab.id) ? sender.tab.id : null;
+  const isTrackedPopup = Number.isInteger(senderTabId) && isLivePopup(senderTabId);
+  const runActiveForTab =
+    (hasActiveRun() && Number.isInteger(activeRunTabId) && senderTabId === activeRunTabId) ||
+    isTrackedPopup;
+  sendResponse({
+    active: recording && isCaptureTab(senderTabId),
+    runActive: runActiveForTab,
+    authPaused: isTabAuthPaused(senderTabId),
+  });
+}
+
+function evictTrackedPopup(tabId) {
+  if (!trackedPopups.delete(tabId)) return false;
+  persistSession(SESSION_POPUPS_KEY, serializePopups());
+  pruneOrphanedPopups();
+  if (!isCaptureTab(tabId)) revokeCaptureInTab(tabId);
+  return true;
+}
+
+// `createdScope`, for a tab admitted after it opened, is the scope it opened
+// in: it joins only while that scope still holds, and while `isCurrent` (its
+// held entry) still says it may.
+async function trackOpenedChildTab(tab, createdScope, isCurrent) {
   // Never track popups or steal focus outside an active OpenAdapt run or recording.
   if (!hasActiveRun()) return null;
   if (!tab || !Number.isInteger(tab.id) || !Number.isInteger(tab.openerTabId)) return null;
+  // Chrome also gives a tab the user opens with + or Ctrl+T the active tab as
+  // its opener. Only a page-opened tab (blank, about:blank or http(s)) is a
+  // popup; a new-tab or other browser page is the user's own tab.
+  if (!isPageOpenedTabUrl(tab.pendingUrl) || !isPageOpenedTabUrl(tab.url)) return null;
   // Only popups opened by the run tab or the recording's tab (or, while
   // recording, by a popup already tracked) join the capture scope.
   const opener = tab.openerTabId;
   const scope = openerScope(opener);
-  if (!scope) {
+  if (!scope || (createdScope && !sameOpenerScope(createdScope, scope))) {
     return null;
   }
   // The scope is taken when the popup opens; storage restore and the parent
   // lookup below may let it end, which the re-check after them catches.
-  await hydrationPromise;
+  await ensureSessionHydrated();
   let parentWindowId = tab.windowId;
   try {
     if (chrome && chrome.tabs && typeof chrome.tabs.get === 'function') {
@@ -474,6 +991,7 @@ async function trackOpenedChildTab(tab) {
   if (!sameOpenerScope(scope, openerScope(opener))) {
     return null;
   }
+  if (isCurrent && !isCurrent()) return null;
   let childOrigin = null;
   const rawUrl = typeof tab.url === 'string' && tab.url ? tab.url : tab.pendingUrl;
   if (typeof rawUrl === 'string' && rawUrl) {
@@ -484,6 +1002,12 @@ async function trackOpenedChildTab(tab) {
       }
     } catch (e) {}
   }
+  // A popup opened by a run popup belongs to that run too, so it reaches the
+  // run tab through its opener and ends with that run.
+  const parentEntry = trackedPopups.get(opener);
+  const inheritsRun = Boolean(parentEntry && parentEntry.openedByRun === true);
+  const viaRun = scope.viaRun || inheritsRun;
+  const runId = scope.viaRun ? scope.runId : inheritsRun ? parentEntry.runId : null;
   const entry = {
     childTabId: tab.id,
     childWindowId: Number.isInteger(tab.windowId) ? tab.windowId : null,
@@ -492,6 +1016,9 @@ async function trackOpenedChildTab(tab) {
     parentWindowId: Number.isInteger(parentWindowId) ? parentWindowId : null,
     focused: Boolean(tab.active),
     openedAt: Date.now(),
+    openedByRun: viaRun,
+    runId,
+    recordingToken: scope.viaRecording ? scope.recordingToken : null,
   };
   trackedPopups.set(tab.id, entry);
   persistSession(SESSION_POPUPS_KEY, serializePopups());
@@ -527,20 +1054,33 @@ function clearAuthStateForTab(tabId) {
 }
 
 async function handleClosedChildTab(tabId) {
-  await hydrationPromise;
+  pendingPopups.delete(tabId);
+  if (!(await ensureSessionHydrated()) && Number.isInteger(tabId)) {
+    tabsClosedBeforeHydration.add(tabId);
+  }
   clearAuthStateForTab(tabId);
   if (activeRunTabId === tabId) {
     activeRunTabId = null;
     runEpoch += 1;
   }
-  // The run's own tab closed, even while sync is down or the worker restarted:
-  // this run keeps no tab until a new run ID starts.
-  if (Number.isInteger(tabId) && boundRunTabId === tabId) {
+  // A tab closed while its binding was being written: the run never binds
+  // it, nor any other tab.
+  let closedPendingBind = false;
+  for (const pending of pendingBinds) {
+    if (pending.tabId !== tabId) continue;
+    pending.closed = true;
+    if (pending.runId === boundRunId) closedPendingBind = true;
+  }
+  // The run's own tab closed, even while sync is down or the worker restarted,
+  // or a tab it was being bound to closed: the whole run is revoked, including
+  // any other tab it already has, and keeps no tab until a new run ID starts.
+  if (Number.isInteger(tabId) && (boundRunTabId === tabId || closedPendingBind)) {
     if (boundRunId) {
-      revokedRunId = boundRunId;
-      persistSession(SESSION_REVOKED_RUN_KEY, revokedRunId);
+      revokeRun(boundRunId);
+    } else {
+      boundRunTabId = null;
+      persistSessionValues({ [SESSION_BOUND_RUN_KEY]: null });
     }
-    setBoundRun(boundRunId, null);
   }
   if (lastRunTabId === tabId) lastRunTabId = null;
   if (recordingTabId === tabId) {
@@ -556,7 +1096,7 @@ async function handleClosedChildTab(tabId) {
 }
 
 async function handleClosedChildWindow(windowId) {
-  await hydrationPromise;
+  await ensureSessionHydrated();
   let returned = false;
   for (const [childTabId, entry] of Array.from(trackedPopups.entries())) {
     if (entry.childWindowId === windowId) {
@@ -585,7 +1125,7 @@ function handleWindowFocusChanged(windowId) {
 const authPauseAckPromises = new WeakMap();
 
 async function recordAuthInterstitial(msg, sender) {
-  await hydrationPromise;
+  await ensureSessionHydrated();
   const tabId = sender && sender.tab && Number.isInteger(sender.tab.id) ? sender.tab.id : null;
   if (!Number.isInteger(tabId)) {
     return { ok: false, error: 'auth_sender_missing_tab' };
@@ -662,7 +1202,7 @@ async function recordAuthInterstitial(msg, sender) {
 }
 
 async function resumeAfterAuth(tabId) {
-  await hydrationPromise;
+  await ensureSessionHydrated();
   const entry = getActiveAuthPause(tabId);
   if (!entry) {
     return { ok: true, resumed: false };
@@ -728,15 +1268,14 @@ async function resumeAfterAuth(tabId) {
 }
 
 if (typeof chrome !== 'undefined') {
-  hydrationPromise = hydrateSessionState();
+  void ensureSessionHydrated();
   try {
     if (chrome.tabs && chrome.tabs.onCreated && typeof chrome.tabs.onCreated.addListener === 'function') {
-      chrome.tabs.onCreated.addListener((tab) => {
-        void trackOpenedChildTab(tab);
-      });
+      chrome.tabs.onCreated.addListener(handleOpenedTab);
     }
     if (chrome.tabs && chrome.tabs.onUpdated && typeof chrome.tabs.onUpdated.addListener === 'function') {
-      chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+      chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+        handleTabUpdated(tabId, changeInfo, tab);
         // Keep sign-in/MFA pause active across password -> MFA redirects until
         // the operator explicitly clicks Resume (COPILOT_RESUME_AUTH) or closes
         // the tab; re-notify the new document once navigation completes.
@@ -1191,8 +1730,13 @@ function broadcastRecording(active) {
 
 function clearTrackedPopupsIfIdle() {
   if (hasActiveRun() || trackedPopups.size === 0) return;
-  trackedPopups.clear();
-  persistSession(SESSION_POPUPS_KEY, serializePopups());
+  let cleared = false;
+  for (const childTabId of Array.from(trackedPopups.keys())) {
+    if (isUnconfirmedRunPopup(childTabId)) continue;
+    trackedPopups.delete(childTabId);
+    cleared = true;
+  }
+  if (cleared) persistSession(SESSION_POPUPS_KEY, serializePopups());
 }
 
 function bindRecordingTab(tabId) {
@@ -1241,6 +1785,7 @@ function stopRecording() {
   recordingEpoch += 1;
   recording = false;
   recordingTabId = null;
+  recordingToken = null;
   setBadge(false);
   broadcastRecording(false);
   queued = [];
@@ -1250,6 +1795,12 @@ function stopRecording() {
 }
 
 function startRecordingOn(tabId) {
+  // A Start while recording rebinds the same recording; a fresh one gets a
+  // new token, so no popup from before it counts as its own.
+  if (!recording || !recordingToken) {
+    recordingSessionCount += 1;
+    recordingToken = `${workerToken}:${recordingSessionCount}`;
+  }
   recording = true;
   setBadge(true);
   return bindRecordingTab(tabId);
@@ -1263,7 +1814,14 @@ function setRecording(active, tabId, windowId) {
     stopRecording();
     return Promise.resolve(null);
   }
-  if (Number.isInteger(tabId)) return Promise.resolve(startRecordingOn(tabId));
+  if (Number.isInteger(tabId)) {
+    if (sessionHydrated) return Promise.resolve(startRecordingOn(tabId));
+    const generation = ++recordingStartGeneration;
+    return ensureSessionHydrated().then((hydrated) => {
+      if (generation !== recordingStartGeneration) return recording ? recordingTabId : null;
+      return hydrated ? startRecordingOn(tabId) : null;
+    });
+  }
   return startRecordingInWindow(windowId).then((r) =>
     r.superseded ? (recording ? recordingTabId : null) : r.tabId
   );
@@ -1271,13 +1829,17 @@ function setRecording(active, tabId, windowId) {
 
 // A side-panel Start: resolves to { superseded, tabId }. A Stop or another
 // Start that arrived while the query ran wins, and this Start bound nothing.
-function startRecordingInWindow(windowId) {
+// Recording starts only once session state, including persisted sign-in
+// pauses, has loaded: until then a paused tab looks unpaused.
+async function startRecordingInWindow(windowId) {
   const generation = ++recordingStartGeneration;
-  return queryRecordingTab(windowId).then((found) => {
-    if (generation !== recordingStartGeneration) return { superseded: true, tabId: null };
-    if (!Number.isInteger(found)) return { superseded: false, tabId: null };
-    return { superseded: false, tabId: startRecordingOn(found) };
-  });
+  const hydrated = await ensureSessionHydrated();
+  if (generation !== recordingStartGeneration) return { superseded: true, tabId: null };
+  if (!hydrated) return { superseded: false, tabId: null, error: 'session_not_loaded' };
+  const found = await queryRecordingTab(windowId);
+  if (generation !== recordingStartGeneration) return { superseded: true, tabId: null };
+  if (!Number.isInteger(found)) return { superseded: false, tabId: null };
+  return { superseded: false, tabId: startRecordingOn(found) };
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
@@ -1315,11 +1877,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse({ ok: true, active: recording, tabId: null });
       return true;
     }
-    startRecordingInWindow(windowId).then(({ superseded, tabId }) => {
+    startRecordingInWindow(windowId).then(({ superseded, tabId, error }) => {
       // A later Start or a Stop replaced this one; never report another
       // window's recording tab as this Start's.
       if (superseded) {
         sendResponse({ ok: false, error: 'superseded', active: recording, tabId: null });
+        return;
+      }
+      if (error) {
+        sendResponse({ ok: false, error, active: recording, tabId: null });
         return;
       }
       // Start bound no tab in this window. Another window's recording may
@@ -1338,41 +1904,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
   if (msg.type === 'CONTENT_READY') {
-    if (
-      lastCopilotHighlights.length > 0 &&
-      sender &&
-      sender.tab &&
-      Number.isInteger(sender.tab.id) &&
-      isRunTab(sender.tab.id)
-    ) {
-      try {
-        chrome.tabs.sendMessage(
-          sender.tab.id,
-          {
-            type: 'COPILOT_APPLY_HIGHLIGHTS',
-            highlights: lastCopilotHighlights,
-            forceScroll: false,
-          },
-          () => {
-            void (chrome.runtime && chrome.runtime.lastError);
-          }
-        );
-      } catch (e) {}
+    const readyTabId = sender && sender.tab && Number.isInteger(sender.tab.id) ? sender.tab.id : null;
+    if (pendingPopups.has(readyTabId) && !(sender && sender.frameId)) {
+      const reply = () => handleContentReady(sender, sendResponse);
+      void admitPendingPopup(readyTabId, msg).then(reply, reply);
+      return true;
     }
-    const senderTabId = sender && sender.tab && Number.isInteger(sender.tab.id) ? sender.tab.id : null;
-    const isTrackedPopup = Number.isInteger(senderTabId) && isLivePopup(senderTabId);
-    const runActiveForTab =
-      (hasActiveRun() && Number.isInteger(activeRunTabId) && senderTabId === activeRunTabId) ||
-      isTrackedPopup;
-    sendResponse({
-      active: recording && isCaptureTab(senderTabId),
-      runActive: runActiveForTab,
-      authPaused: isTabAuthPaused(senderTabId),
-    });
+    handleContentReady(sender, sendResponse);
     return true;
   }
   if (msg.type === 'EXTENSION_EVIDENCE') {
     const senderTabId = sender && sender.tab && Number.isInteger(sender.tab.id) ? sender.tab.id : null;
+    // Persisted sign-in pauses are unknown until session state loads.
+    if (!sessionHydrated) {
+      void ensureSessionHydrated();
+      sendResponse({ ok: true, active: false });
+      return true;
+    }
     if (isTabAuthPaused(senderTabId)) {
       sendResponse({ ok: true, active: recording, paused: true });
       return true;
@@ -1468,7 +2016,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
   if (msg.type === 'COPILOT_SYNC_STATE') {
     (async () => {
-      await hydrationPromise;
+      const hydrated = await ensureSessionHydrated();
+      // Popups forgotten after a failed write are stored again first.
+      if (hydrated) await retryPopupsPersist();
       const reply = await sendCopilotNative({ type: 'COPILOT_GET_STATE' });
       if (!reply || !reply.ok) {
         copilotRunActive = false;
@@ -1494,14 +2044,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       // run, even one whose predecessor's end this panel never saw, inherits
       // no tab: the old tab gets an empty list below, clearing its captions.
       if (copilotRunId !== lastRunId) lastRunTabId = null;
+      // The host's run is known: restored popups of the stored run are now
+      // either confirmed with its tab below or retired with it.
+      if (hydrated) runStatePolled = true;
       if (copilotRunActive) {
         const explicitTabId = Number.isInteger(msg.tabId) ? msg.tabId : undefined;
         const windowId = Number.isInteger(msg.windowId) ? msg.windowId : undefined;
-        await resolveAndSetActiveRunTab(explicitTabId, windowId, state.run_id);
+        if (hydrated) {
+          await resolveAndSetActiveRunTab(explicitTabId, windowId, state.run_id);
+        } else if (Number.isInteger(activeRunTabId)) {
+          // Stored state unknown: the run may be revoked or bound elsewhere.
+          setActiveRunTab(null);
+        }
       } else {
         // A terminal run (aborted, verified, refuted...) keeps no tab or popups.
         if (Number.isInteger(activeRunTabId)) setActiveRunTab(null);
         setBoundRun(null, null);
+        pruneOrphanedPopups();
       }
       clearTrackedPopupsIfIdle();
       copilotHaltCount =
@@ -1553,11 +2112,11 @@ function networkRedactor() {
 }
 
 function isTrackedSave(details) {
-  if (!recording || !details) return false;
+  if (!recording || !details || !sessionHydrated) return false;
   if (!SAVE_METHODS.has(String(details.method || '').toUpperCase())) return false;
   // tabId -1: the extension's own or browser-internal traffic.
   if (!Number.isInteger(details.tabId) || details.tabId < 0) return false;
-  if (!isCaptureTab(details.tabId)) return false;
+  if (!isCaptureTab(details.tabId) && !pendingPopups.has(details.tabId)) return false;
   if (isTabAuthPaused(details.tabId)) return false;
   return true;
 }
@@ -1586,7 +2145,9 @@ function onSaveCompleted(details) {
   if (!pending) return;
   pendingSaves.delete(details.requestId);
   const redactor = networkRedactor();
-  if (!recording || !redactor || !isCaptureTab(pending.tabId)) return;
+  if (!recording || !sessionHydrated || !redactor) return;
+  const held = pendingPopups.get(pending.tabId);
+  if (!held && !isCaptureTab(pending.tabId)) return;
   if (isTabAuthPaused(pending.tabId)) return;
   const record = redactor.redactNetworkSave(
     Object.assign({}, pending, {
@@ -1594,7 +2155,9 @@ function onSaveCompleted(details) {
       responseHeaders: details.responseHeaders || [],
     })
   );
-  if (record) deliver(record);
+  if (!record) return;
+  if (!held) deliver(record);
+  else if (held.heldSaves.length < MAX_HELD_SAVES) held.heldSaves.push(record);
 }
 
 function onSaveFailed(details) {
@@ -1674,13 +2237,21 @@ if (typeof globalThis !== 'undefined') {
       boundRunId = null;
       boundRunTabId = null;
       revokedRunId = null;
+      persistedRevokedRunId = null;
+      pendingBinds.clear();
+      runChangeGeneration += 1;
       recordingTabId = null;
+      recordingToken = null;
       queued = [];
       pendingSaves.clear();
       port = null;
       copilotHaltCount = 0;
       lastCopilotHighlights = [];
       trackedPopups = new Map();
+      pendingPopups.clear();
+      tabsEvictedBeforeHydration.clear();
+      trackedPopupsPersistDirty = false;
+      popupsWriteSeq = 0;
       authPauseByTab = new Map();
       persistSession(SESSION_POPUPS_KEY, []);
       persistSession(SESSION_AUTH_KEY, []);
