@@ -545,7 +545,7 @@
     header.className = 'receipt-header';
     const title = document.createElement('h2');
     title.className = 'receipt-title';
-    title.textContent = 'Verified Receipt';
+    title.textContent = 'Receipt';
     const badge = document.createElement('span');
     badge.className = 'receipt-badge';
     badge.textContent = state.receipt_verified
@@ -639,7 +639,7 @@
       ? authPause.kind === 'mfa'
         ? '2FA Capture Paused'
         : 'Sign-In Capture Paused'
-      : 'Sign-In Protected (Local)';
+      : 'Sign-In Paused';
     header.appendChild(badge);
     card.appendChild(header);
 
@@ -662,7 +662,7 @@
     resumeBtn.id = 'auth-resume-btn';
     resumeBtn.className = 'action-btn btn-primary';
     resumeBtn.setAttribute('data-action', 'auth_resume');
-    resumeBtn.textContent = hostAcked ? 'I Signed In — Resume' : 'Dismiss Notice';
+    resumeBtn.textContent = hostAcked ? 'I Signed In. Resume' : 'Dismiss Notice';
     resumeBtn.addEventListener('click', async () => {
       resumeBtn.disabled = true;
       const resp = await sendRuntimeMessage({
@@ -821,7 +821,7 @@
         ? 'Capture paused on sign-in screen. Sign in in Chrome, then click Resume.'
         : currentState
           ? String(currentState.status_line || '')
-          : 'Ready for a local form session. Everything stays staged before Submit.';
+          : 'Ready. Open a form to begin.';
 
     // Hide progress bar when in pure standalone mode (no local host yet)
     if (progressPanelEl) {

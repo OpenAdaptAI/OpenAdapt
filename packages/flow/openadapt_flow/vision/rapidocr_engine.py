@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import sys
 from pathlib import Path
 from typing import Any, Optional
 
@@ -39,30 +40,32 @@ _V4_MODELS = {
 }
 
 
+#: Module names whose absence means no engine is installed, as opposed to an
+#: installed engine missing one of its own dependencies.
+ENGINE_MODULES = frozenset({"rapidocr_onnxruntime", "rapidocr"})
+
+
 def distribution() -> str:
-    """Return the installed RapidOCR distribution the engine will use.
+    """Return the RapidOCR distribution this Python's ``vision`` extra pins.
+
+    Matches the ``python_version`` markers in pyproject.toml: 3.13 and newer
+    use ``rapidocr``, older Pythons ``rapidocr-onnxruntime``. Each Python uses
+    only its own engine. An environment upgraded to 3.13 that still holds
+    ``rapidocr-onnxruntime`` but not ``rapidocr`` has no OCR engine, because
+    1.4.4 does not support 3.13.
 
     Raises:
-        ModuleNotFoundError: Neither distribution is installed. ``name`` is
-            ``rapidocr_onnxruntime`` so the CLI's vision hint names the extra.
+        ModuleNotFoundError: The pinned distribution is not installed. ``name``
+            is its module so the CLI's vision hint names the extra. An
+            installed engine missing a dependency raises that module's error.
     """
-    try:
-        import rapidocr_onnxruntime  # noqa: F401
-
-        return "rapidocr-onnxruntime"
-    except ModuleNotFoundError as exc:
-        if exc.name != "rapidocr_onnxruntime":
-            raise
-    try:
+    if sys.version_info >= (3, 13):
         import rapidocr  # noqa: F401
 
         return "rapidocr"
-    except ModuleNotFoundError as exc:
-        if exc.name != "rapidocr":
-            raise
-    raise ModuleNotFoundError(
-        "No module named 'rapidocr_onnxruntime'", name="rapidocr_onnxruntime"
-    )
+    import rapidocr_onnxruntime  # noqa: F401
+
+    return "rapidocr-onnxruntime"
 
 
 def create_engine(threads: Optional[int] = None) -> Any:
@@ -76,6 +79,11 @@ def create_engine(threads: Optional[int] = None) -> Any:
 
         return RapidOCR(intra_op_num_threads=threads) if threads else RapidOCR()
     return Rapidocr3Engine(threads)
+
+
+def engine_distribution(engine: Any) -> str:
+    """Return the distribution that built ``engine``."""
+    return "rapidocr" if isinstance(engine, Rapidocr3Engine) else "rapidocr-onnxruntime"
 
 
 def threads_from_env() -> Optional[int]:

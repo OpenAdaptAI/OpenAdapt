@@ -58,6 +58,11 @@
 # its size budget, then opens the quickstart fixture's Seal pages from file://
 # in Chromium (tests/test_seal_view.py): valid, tampered, and no requests.
 #
+# @openadapt/wrap (packages/wrap-ts), the TypeScript autoCompile SDK, runs
+# its typecheck, its node:test suite and the package build, with headless
+# Chromium for its browser test and Python (cryptography from the ci-tools
+# lock) for the receipt tests that sign and verify across both languages.
+#
 # OpenAdapt Desktop (packages/desktop) runs two reusable workflows:
 # desktop-test.yml (the Python engine on Linux for a PR and in the queue, plus
 # macOS and Windows on main, and the bundled-Flow qualification contract) and
@@ -135,6 +140,7 @@ jobs:
       tray: ${{ steps.classify.outputs.tray }}
       program_graph: ${{ steps.classify.outputs.program_graph }}
       seal_view: ${{ steps.classify.outputs.seal_view }}
+      wrap_ts: ${{ steps.classify.outputs.wrap_ts }}
       weight: ${{ steps.classify.outputs.weight }}
       fast_checks: ${{ steps.classify.outputs.fast_checks }}
     steps:
@@ -156,7 +162,7 @@ jobs:
           if [ "$EVENT_NAME" = pull_request ]; then unit_shards=4; else unit_shards=2; fi
           echo "flow_unit_shards=$unit_shards" >> "$GITHUB_OUTPUT"
           all() {
-            for pkg in flow flow_at_rest flow_onprem flow_agent_frameworks types agent eligibility verify kernel capture privacy desktop tray program_graph seal_view weight fast_checks; do echo "$pkg=true" >> "$GITHUB_OUTPUT"; done
+            for pkg in flow flow_at_rest flow_onprem flow_agent_frameworks types agent eligibility verify kernel capture privacy desktop tray program_graph seal_view wrap_ts weight fast_checks; do echo "$pkg=true" >> "$GITHUB_OUTPUT"; done
             exit 0
           }
           case "$EVENT_NAME" in
@@ -230,6 +236,7 @@ jobs:
           program_graph="$(hit "^packages/program-graph/|^packages/flow/schemas/program-graph-v2\.json$|^\.github/workflows/release-program-graph\.yml$|$wf")"
           # The Seal viewer inlines the program map's source.
           seal_view="$(hit "^packages/(seal-view|program-graph)/|^openadapt/seal_view/|^tests/test_seal_view\.py$|^tests/fixtures/seal_view/|$browser_support|$wf")"
+          wrap_ts="$(hit "^packages/wrap-ts/|^openadapt/wrap_sdk\.py$|^\.github/ci-tools/|$wf")"
           # Any package's metadata, or the launcher's, can change what an
           # install pulls in.
           weight="$(hit "^packages/|^pyproject\.toml$|^openadapt/|^hatch_build\.py$|^scripts/install_weight/|$wf")"
@@ -256,6 +263,7 @@ jobs:
             echo "tray=$tray"
             echo "program_graph=$program_graph"
             echo "seal_view=$seal_view"
+            echo "wrap_ts=$wrap_ts"
             echo "weight=$weight"
             echo "fast_checks=$fast_checks"
           } | tee -a "$GITHUB_OUTPUT"
@@ -336,8 +344,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # PR and queue tiers: one Python; main adds the oldest.
-        python-version: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'merge_group') && '["3.12"]' || '["3.11", "3.12"]') }}
+        # PR and queue tiers: one Python; main adds the oldest and 3.13 and
+        # 3.14, which Flow supports since #2907.
+        python-version: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'merge_group') && '["3.12"]' || '["3.11", "3.12", "3.13", "3.14"]') }}
     defaults:
       run:
         working-directory: packages/agent
@@ -1584,6 +1593,8 @@ jobs:
               found = None
           assert found is None, f"rapidocr-onnxruntime {found} installed"
           PY
+      - name: Install Chromium
+        run: python -m playwright install --with-deps chromium
       - name: OCR, vision and identity tests
         run: >-
           pytest -q -n auto --dist loadfile
@@ -1592,8 +1603,9 @@ jobs:
           tests/test_dense_surface.py tests/test_lookup_detect.py
           tests/test_identity*.py
       - name: Browser tutorial, verified save and halt
+        # bash -eo pipefail: a failing tutorial fails the step through tee.
+        shell: bash
         run: |
-          python -m playwright install --with-deps chromium
           mkdir -p "$RUNNER_TEMP/tutorial" && cd "$RUNNER_TEMP/tutorial"
           openadapt-flow tutorial --break-it | tee tutorial.log
           grep -q "transaction     VERIFIED" tutorial.log
@@ -1993,6 +2005,44 @@ jobs:
           node scripts/vendor.mjs --out "$RUNNER_TEMP/program-graph"
           node "$RUNNER_TEMP/program-graph/check.mjs"
 
+  wrap-ts:
+    name: wrap-ts (typecheck, test, build)
+    needs: scope
+    if: github.event.pull_request.draft != true && (needs.scope.outputs.wrap_ts == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: packages/wrap-ts
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: packages/wrap-ts/package-lock.json
+      # The receipt tests run openadapt.wrap_sdk from the checkout, which needs cryptography.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: .github/ci-tools/uv.lock
+          cache-suffix: wrap-ts
+      - name: Install the locked Python dependency
+        run: python ../../scripts/ci/locked_install.py --lock .github/ci-tools:wrap-ts
+      - name: Install locked dependencies
+        run: npm ci --ignore-scripts
+      - name: Install headless Chromium for the browser test
+        run: npx playwright-core install --with-deps chromium-headless-shell
+      - name: Typecheck and test
+        run: npm test
+      - name: Build
+        run: npm run build
+
   seal-view:
     name: seal-view (test, viewer build, browser)
     needs: scope
@@ -2210,6 +2260,7 @@ jobs:
       - tray-desktop-ipc
       - program-graph
       - seal-view
+      - wrap-ts
       - install-weight
       - capture-core-record
       - fast-checks
@@ -2267,6 +2318,7 @@ jobs:
               "tray": "tray",
               "tray-desktop-ipc": "tray",
               "program-graph": "program_graph",
+              "wrap-ts": "wrap_ts",
               "install-weight": "weight",
               "fast-checks": "fast_checks",
           }

@@ -4,10 +4,12 @@ build-backend = "hatchling.build"
 
 [project]
 name = "openadapt-agent"
-version = "2.2.4"
+version = "2.3.0"
 description = "Let your AI agent enter information in apps with no API and get back whether it saved (MCP and Agent Skills)"
 readme = "README.md"
-# Matches openadapt-flow's range; see the comment above its requires-python.
+# Matches openadapt-flow, which runs on 3.11 to 3.14 since 4.2.0 (rapidocr
+# 3.8.4 replaces rapidocr-onnxruntime on 3.13 and newer). The Flow floor below
+# is 4.2.0 so every Python in this range resolves a Flow release that supports it.
 requires-python = ">=3.11,<3.15"
 license = "MIT"
 authors = [
@@ -57,7 +59,8 @@ dependencies = [
     # Flow 3 moved its vision stack to the `vision` extra; replay needs it.
     # Flow 4 enables encryption at rest by default; the agent shells out to the
     # Flow CLI and loads bundle metadata through Flow's IR, so it accepts 4.x.
-    "openadapt-flow[vision]>=2.2.0,<5",
+    # 4.2.0 is the first Flow release that installs on Python 3.13 and 3.14.
+    "openadapt-flow[vision]>=4.2.0,<5",
     # Flow uses cryptography for encrypted bundles and signed runtime evidence.
     # Keep the published Agent artifact above the PKCS#7 oracle fixed by 50.0.0
     # (GHSA-g6cj-pr64-35w5), even when an existing environment already has an
@@ -95,7 +98,7 @@ tutorial = [
     # query, added in openadapt-flow 1.29.0. Older Flow falls back to the
     # simulated engine. Flow's macos extra (pyobjc, darwin-only markers) lets
     # `serve --authoring` without --url pin the frontmost macOS window.
-    "openadapt-flow[browser,macos,vision]>=2.2.0,<5",
+    "openadapt-flow[browser,macos,vision]>=4.2.0,<5",
 ]
 
 [project.scripts]
@@ -128,6 +131,12 @@ required-environments = [
     "python_version == '3.11' and sys_platform == 'linux'",
     "python_version == '3.11' and sys_platform == 'darwin'",
     "python_version == '3.11' and sys_platform == 'win32'",
+]
+# A required environment is satisfied by an sdist, so the lock kept NumPy 2.2.6
+# for Python 3.14 too, which has no cp314 wheel. This floor applies to the lock
+# only; 3.11 to 3.13 keep their version. Same floor as packages/flow.
+constraint-dependencies = [
+    "numpy>=2.3.3,<2.5; python_version >= '3.14'",
 ]
 
 [tool.ruff]

@@ -149,7 +149,7 @@ export function Onboarding({ onStart }: { onStart?: () => void }) {
           <Card>
             <CardHead
               title="Screen and input permissions"
-              sub="Check these preflights, then verify access to the selected app."
+              sub="Check these permissions, then check access to the app you chose."
             />
             <div className="stack">
               <div className="row">

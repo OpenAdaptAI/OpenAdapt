@@ -631,9 +631,6 @@ def verifier_passed(res: Any) -> bool:
     return res is True
 
 
-_ok = verifier_passed
-
-
 class FactLedgerHooks:
     """Connect the fact ledger and the form latch to one ``SimplexTransducer``.
 
@@ -803,6 +800,9 @@ class FactLedgerHooks:
         owner = self.owner
         ledger = state.fact_ledger
         if not ledger.unproven_facts(required):
+            if owner._save_gate_applies(state):
+                # Facts proven across views are not a fresh read of the save.
+                return None
             owner._mark_verified(state, commit_idx, tier=0)
             self._emit_verified(
                 state,
@@ -862,7 +862,8 @@ class FactLedgerHooks:
         requires all of: the episode reached a commit boundary, no compiled
         obligation is still open, every ``required_fact_ids`` entry is proven,
         and an attached Rung 3 or Rung 2 verifier passes on the final
-        observation. Otherwise returns ``COMPLETED_UNVERIFIED`` with
+        observation (for a save, with a fresh-view read-back of the saved
+        record that shows every written value). Otherwise returns ``COMPLETED_UNVERIFIED`` with
         ``delivery_uncertain=True`` (``commit_index=0`` when no save was made).
         """
         owner = self.owner
@@ -906,7 +907,9 @@ class FactLedgerHooks:
         # The v3 hooks live at ``owner._v3``; each episode's compiled
         # obligations hang off its state (``v3.ep(state)``).
         v3 = getattr(owner, "_v3", None)
-        if v3 is not None:
+        # With the fresh-view rule on, a save verifies only when a fresh read
+        # proves every required obligation, which the checks below enforce.
+        if v3 is not None and not owner._save_gate_applies(state):
             ep = v3.ep(state)
             if getattr(ep, "obligations", None):
                 from openadapt.transducer_obligations import ObligationStatus
@@ -914,7 +917,8 @@ class FactLedgerHooks:
                 unmet = [
                     o
                     for o in ep.obligations
-                    if getattr(o, "status", None) is not ObligationStatus.VERIFIED
+                    if getattr(o, "required", True)
+                    and getattr(o, "status", None) is not ObligationStatus.VERIFIED
                 ]
                 if unmet:
                     return owner._emit_receipt(
@@ -960,7 +964,12 @@ class FactLedgerHooks:
             if verifier is None:
                 continue
             attached = True
-            if _ok(verifier(observation, task, state)):
+            # The same timed check and screen flags as at DONE: an editable
+            # form or a toast on this screen never verifies a same-session read.
+            result = verifier(observation, task, state)
+            if v3 is not None:
+                result = v3.flag_check(state, result, observation)
+            if owner._admit_verifier_result(state, result):
                 owner._mark_verified(state, commit_idx, tier=tier)
                 return self._emit_verified(
                     state,

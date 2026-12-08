@@ -32,15 +32,24 @@ or the task carries.
 from __future__ import annotations
 
 import enum
+import hashlib
+import hmac
+import http.client
+import json
 import os
+import re
 import sqlite3
 import threading
 import time
 import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -52,15 +61,20 @@ __all__ = [
     "BoundedSettleAndReconcile",
     "ClaimDecision",
     "LeaseClaim",
+    "LeaseConfigurationError",
     "LeaseRecord",
     "LeaseState",
+    "LeaseUnavailable",
     "ReadBack",
+    "RemoteWorkLease",
     "SettleOutcome",
     "SettleResult",
     "SharedWorkLease",
     "SubmitStatus",
     "WorkLeaseHooks",
     "canonical_item_key",
+    "lease_note",
+    "no_redirect_opener",
     "work_item_for",
 ]
 
@@ -89,7 +103,9 @@ def canonical_item_key(*parts: Any) -> str:
     """One stable key for a work item, whatever spacing or case the source used.
 
     Each part is NFKC-normalized, case-folded and has its runs of whitespace
-    collapsed; empty parts are dropped. Parts are joined with ``|``.
+    collapsed; empty parts are dropped. Multi-part keys are joined with ``|``,
+    and ``|`` inside a component of a multi-part key raises ``ValueError`` so
+    component boundaries never collide without changing the shared wire format.
     """
     out: list[str] = []
     for part in parts:
@@ -97,8 +113,12 @@ def canonical_item_key(*parts: Any) -> str:
             continue
         text = unicodedata.normalize("NFKC", str(part)).casefold()
         text = " ".join(text.split())
+        if len(parts) > 1 and "|" in text:
+            raise ValueError("multi-part item keys may not contain '|'")
         if text:
             out.append(text)
+    if len(parts) > 1 and out and out[0].startswith("json:"):
+        raise ValueError("multi-part item keys may not start with 'json:'")
     return "|".join(out)
 
 
@@ -179,7 +199,77 @@ class LeaseClaim:
         return self.decision in (ClaimDecision.GRANTED, ClaimDecision.TAKEOVER)
 
 
-class SharedWorkLease:
+class _LeaseWaits:
+    """``wait`` and ``keep_alive``, written over ``status`` and ``heartbeat``.
+
+    Shared by the local SQLite lease and the HTTP lease client.
+    """
+
+    ttl_s: float
+    clock: Callable[[], float]
+
+    def status(self, app: str, item_key: str) -> LeaseRecord | None:
+        raise NotImplementedError
+
+    def heartbeat(self, claim: LeaseClaim, *, ttl_s: float | None = None) -> bool:
+        raise NotImplementedError
+
+    def wait(
+        self,
+        app: str,
+        item_key: str,
+        *,
+        timeout_s: float,
+        poll_s: float = 0.5,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> LeaseRecord | None:
+        """Wait until the item is no longer held by a live claim, or time runs out.
+
+        Returns the last row seen. A caller that gets ``COMMITTED`` skips the
+        item; one that gets ``RELEASED`` or an expired ``PENDING`` may claim it.
+        """
+        deadline = self.clock() + max(0.0, timeout_s)
+        while True:
+            rec = self.status(app, item_key)
+            if (
+                rec is None
+                or rec.state is not LeaseState.PENDING
+                or (not rec.uncertain and rec.expires_at <= self.clock())
+            ):
+                return rec
+            if self.clock() >= deadline:
+                return rec
+            sleep(poll_s)
+
+    @contextmanager
+    def keep_alive(
+        self, claim: LeaseClaim, *, interval_s: float | None = None
+    ) -> Iterator[threading.Event]:
+        """Renew *claim* from a background thread while the block runs.
+
+        The yielded event is set if a heartbeat fails (the claim was lost).
+        """
+        lost = threading.Event()
+        stop = threading.Event()
+        interval = self.ttl_s / 3 if interval_s is None else interval_s
+
+        def _beat() -> None:
+            while not stop.wait(interval):
+                if not self.heartbeat(claim):
+                    lost.set()
+                    return
+
+        thread = threading.Thread(target=_beat, name="work-lease-heartbeat")
+        thread.daemon = True
+        thread.start()
+        try:
+            yield lost
+        finally:
+            stop.set()
+            thread.join(timeout=max(1.0, interval * 2))
+
+
+class SharedWorkLease(_LeaseWaits):
     """Keyed claim lease over a local SQLite file in WAL mode.
 
     One instance is one worker (``worker_id``). Each call opens its own
@@ -434,59 +524,371 @@ class SharedWorkLease:
             con.close()
         return [LeaseRecord.from_row(r) for r in rows]
 
-    def wait(
-        self,
-        app: str,
-        item_key: str,
-        *,
-        timeout_s: float,
-        poll_s: float = 0.5,
-        sleep: Callable[[float], None] = time.sleep,
-    ) -> LeaseRecord | None:
-        """Wait until the item is no longer held by a live claim, or time runs out.
 
-        Returns the last row seen. A caller that gets ``COMMITTED`` skips the
-        item; one that gets ``RELEASED`` or an expired ``PENDING`` may claim it.
-        """
-        deadline = self.clock() + max(0.0, timeout_s)
-        while True:
-            rec = self.status(app, item_key)
-            if (
-                rec is None
-                or rec.state is not LeaseState.PENDING
-                or (not rec.uncertain and rec.expires_at <= self.clock())
-            ):
-                return rec
-            if self.clock() >= deadline:
-                return rec
-            sleep(poll_s)
+class LeaseUnavailable(OSError):
+    """The lease server could not be reached or gave an answer that isn't one.
 
-    @contextmanager
-    def keep_alive(
-        self, claim: LeaseClaim, *, interval_s: float | None = None
-    ) -> Iterator[threading.Event]:
-        """Renew *claim* from a background thread while the block runs.
+    Raised by ``RemoteWorkLease.claim`` so a network problem never reads as a
+    granted claim.
+    """
 
-        The yielded event is set if a heartbeat fails (the claim was lost).
-        """
-        lost = threading.Event()
-        stop = threading.Event()
-        interval = self.ttl_s / 3 if interval_s is None else interval_s
 
-        def _beat() -> None:
-            while not stop.wait(interval):
-                if not self.heartbeat(claim):
-                    lost.set()
-                    return
+class LeaseConfigurationError(LeaseUnavailable, ValueError):
+    """``RemoteWorkLease`` can't be used as configured: no HMAC key, or an
+    app, worker id or TTL the lease server refuses. Nothing was sent."""
 
-        thread = threading.Thread(target=_beat, name="work-lease-heartbeat")
-        thread.daemon = True
-        thread.start()
+
+# The shapes the lease server accepts (openadapt-cloud ``workLeaseStore.ts``).
+# Matched with ``fullmatch``, so a trailing newline doesn't slip past ``$``.
+LEASE_ITEM_KEY_RE = re.compile(r"^[0-9a-f]{64}$")
+LEASE_APP_RE = re.compile(r"^[a-z0-9][a-z0-9._:-]{0,99}$")
+LEASE_HOLDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
+LEASE_NOTE_RE = re.compile(r"^[A-Za-z0-9_.:-]{0,64}$")
+LEASE_MIN_TTL_S = 1.0
+LEASE_MAX_TTL_S = 3600.0
+#: The note sent in place of one the server would refuse.
+LEASE_OTHER_NOTE = "other"
+
+
+class _RefuseRedirect(urllib.request.HTTPRedirectHandler):
+    """Turn every redirect into an ``HTTPError``.
+
+    The default handler follows a redirect to another origin with the
+    ``Authorization`` header still on the request.
+    """
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+def no_redirect_opener() -> urllib.request.OpenerDirector:
+    """An opener for authenticated requests: a 3xx answer is an error, not a hop."""
+    return urllib.request.build_opener(_RefuseRedirect)
+
+
+def _epoch(value: Any) -> float | None:
+    """Seconds since the epoch from a number or an ISO-8601 string
+    (``2026-12-04T15:00:00.000Z``); None stays None."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise TypeError("a timestamp can't be a boolean")
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        text = value.strip()
         try:
-            yield lost
-        finally:
-            stop.set()
-            thread.join(timeout=max(1.0, interval * 2))
+            return float(text)
+        except ValueError:
+            pass
+        moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        return moment.timestamp()
+    raise TypeError(f"not a timestamp: {type(value).__name__}")
+
+
+def lease_note(note: Any) -> str:
+    """``note`` when the lease server accepts it as a reason code, else
+    ``"other"``. A free-text note never goes over the wire, so a value
+    typed into a form can't ride along in it."""
+    text = "" if note is None else str(note)
+    return text if LEASE_NOTE_RE.fullmatch(text) else LEASE_OTHER_NOTE
+
+
+class RemoteWorkLease(_LeaseWaits):
+    """The ``SharedWorkLease`` methods over HTTP, for workers on several machines.
+
+    Each method is one JSON request to ``<base_url>/api/v1/leases/<verb>``,
+    with ``Authorization: Bearer <api_key>`` when a key is given:
+
+    * ``POST claim`` ``{app, item_key, holder, ttl_s}`` answers
+      ``{decision, fence, expires_at, previous_holder, record}``.
+    * ``POST heartbeat`` ``{app, item_key, holder, fence, ttl_s}``,
+      ``POST commit`` / ``POST uncertain`` ``{..., note}`` and
+      ``POST release`` ``{..., note, even_if_uncertain}`` answer ``{"ok": true}``,
+      or ``409`` when the claim no longer holds the item (a takeover moved
+      the fence, the item already ended, or a release meets an uncertain save).
+    * ``GET status?app=&item_key=`` answers ``{record}`` (``null`` when unknown).
+
+    The server never sees the work item. ``item_key`` goes over the wire as
+    ``HMAC-SHA256(hmac_key, canonical_item_key(item_key))`` in lowercase hex,
+    under a key the server does not hold: ``hmac_key=`` or the
+    ``OPENADAPT_LEASE_HMAC_KEY`` environment variable. Every worker that
+    shares a lease must use the same key. Without one the constructor raises
+    ``LeaseConfigurationError``. ``app`` is sent stripped and lowercased and
+    must then be a short code (``a-z 0-9 . _ : -``). A note that isn't a
+    reason code of up to 64 characters is sent as ``"other"``. ``ttl_s`` is
+    1 to 3600 seconds. Timestamps in answers may be ISO-8601 strings or
+    epoch seconds.
+
+    A ``LeaseClaim`` from ``claim`` carries the normalized app and the
+    digest, which the fenced calls send back. They send nothing for a claim
+    this client did not grant (a ``SharedWorkLease`` claim holds the plain
+    item key): they return ``False`` before any request. ``status`` and
+    ``wait`` take the plain item key and hash it.
+
+    A ``record`` has the ``LeaseRecord`` fields. The server makes every claim
+    decision, so the rules are the ones ``SharedWorkLease`` applies to its
+    SQLite file. A network error, a cut-off answer or a redirect on ``claim``
+    raises ``LeaseUnavailable``; on the other calls it returns ``False``,
+    which callers already treat as a lost claim. Redirects are never
+    followed, so the API key only goes to ``base_url``. ``wait`` compares
+    ``expires_at`` with this computer's clock, so a skewed clock only changes
+    how long a waiter polls: the server still refuses a claim that is live.
+    """
+
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str | None = None,
+        *,
+        worker_id: str | None = None,
+        ttl_s: float = 60.0,
+        timeout_s: float = 10.0,
+        clock: Callable[[], float] = time.time,
+        hmac_key: str | bytes | None = None,
+    ) -> None:
+        if not base_url.strip():
+            raise ValueError("base_url must not be empty")
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key or None
+        self.worker_id = worker_id or f"{os.getpid()}-{uuid.uuid4().hex[:12]}"
+        if not LEASE_HOLDER_RE.fullmatch(self.worker_id):
+            raise LeaseConfigurationError(
+                "worker_id must be 1-128 characters of A-Z a-z 0-9 . _ : - "
+                "starting with a letter or digit"
+            )
+        self.ttl_s = self._ttl(ttl_s)
+        self.timeout_s = float(timeout_s)
+        self.clock = clock
+        key = (
+            hmac_key
+            if hmac_key is not None
+            else os.environ.get("OPENADAPT_LEASE_HMAC_KEY")
+        )
+        key_bytes = key.encode("utf-8") if isinstance(key, str) else key
+        if not key_bytes or len(key_bytes) < 16:
+            raise LeaseConfigurationError(
+                "a remote work lease needs an HMAC key of at least 16 bytes "
+                "(hmac_key= or OPENADAPT_LEASE_HMAC_KEY), so item keys reach "
+                "the server only as digests; every worker sharing the lease "
+                "must use the same key"
+            )
+        self._hmac_key = bytes(key_bytes)
+        self._opener = no_redirect_opener()
+        # (app, digest, holder, fence) of every claim this client granted.
+        self._granted: set[tuple[str, str, str, int]] = set()
+        self._granted_lock = threading.Lock()
+
+    @staticmethod
+    def _ttl(ttl_s: float) -> float:
+        ttl = float(ttl_s)
+        if not LEASE_MIN_TTL_S <= ttl <= LEASE_MAX_TTL_S:
+            raise LeaseConfigurationError(
+                f"ttl_s must be from {LEASE_MIN_TTL_S:g} to {LEASE_MAX_TTL_S:g} seconds"
+            )
+        return ttl
+
+    @staticmethod
+    def wire_app(app: str) -> str:
+        """``app`` as the server takes it: stripped, lowercased, a short code."""
+        code = str(app).strip().lower()
+        if not LEASE_APP_RE.fullmatch(code):
+            raise LeaseConfigurationError(
+                f"app {app!r} is not a lease code: 1-100 characters of "
+                "a-z 0-9 . _ : - starting with a letter or digit"
+            )
+        return code
+
+    def item_key_digest(self, item_key: str) -> str:
+        """The ``item_key`` the server sees: an HMAC-SHA256 hex digest of
+        ``canonical_item_key(item_key)``."""
+        canonical = canonical_item_key(item_key)
+        return hmac.new(
+            self._hmac_key, canonical.encode("utf-8"), hashlib.sha256
+        ).hexdigest()
+
+    def _request(
+        self, method: str, verb: str, body: Mapping[str, Any] | None = None
+    ) -> tuple[int, Any]:
+        """One call. Returns ``(status, parsed JSON)``; raises on no answer."""
+        url = f"{self.base_url}/api/v1/leases/{verb}"
+        data = None
+        headers = {"Accept": "application/json"}
+        if method == "GET" and body:
+            url += "?" + urllib.parse.urlencode(body)
+        elif body is not None:
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        where = f"{method} {self.base_url}/api/v1/leases/{verb}"
+        try:
+            with self._opener.open(req, timeout=self.timeout_s) as resp:
+                status, raw = resp.status, resp.read()
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+            try:
+                raw = exc.read()
+            except (OSError, http.client.HTTPException):
+                raw = b""
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+            # IncompleteRead (a cut-off body) is an HTTPException, not an OSError.
+            raise LeaseUnavailable(f"{where}: {type(exc).__name__}: {exc}") from exc
+        try:
+            return status, json.loads(raw or b"null")
+        except ValueError as exc:
+            raise LeaseUnavailable(f"{where}: not JSON ({status})") from exc
+
+    def _issued(self, claim: LeaseClaim) -> bool:
+        """True only for a claim this client's ``claim`` granted.
+
+        Checked before any request: a ``LeaseClaim`` from another lease has
+        the same type but may hold a plain item key, which must not leave.
+        """
+        if not (
+            isinstance(claim, LeaseClaim)
+            and claim.granted
+            and isinstance(claim.item_key, str)
+            and _DIGEST_RE.fullmatch(claim.item_key)
+            and isinstance(claim.app, str)
+            and LEASE_APP_RE.fullmatch(claim.app)
+            and claim.holder == self.worker_id
+        ):
+            return False
+        with self._granted_lock:
+            return (claim.app, claim.item_key, claim.holder, claim.fence) in (
+                self._granted
+            )
+
+    def _held_call(self, verb: str, claim: LeaseClaim, **extra: Any) -> bool:
+        if not self._issued(claim):
+            return False
+        if "note" in extra:
+            extra["note"] = lease_note(extra["note"])
+        body = {
+            "app": claim.app,
+            "item_key": claim.item_key,
+            "holder": claim.holder,
+            "fence": claim.fence,
+            **extra,
+        }
+        try:
+            status, payload = self._request("POST", verb, body)
+        except LeaseUnavailable:
+            return False
+        ok = (
+            status == 200 and isinstance(payload, Mapping) and payload.get("ok") is True
+        )
+        if ok and verb in ("commit", "release"):
+            # The claim has ended; the server refuses it from now on.
+            with self._granted_lock:
+                self._granted.discard(
+                    (claim.app, claim.item_key, claim.holder, claim.fence)
+                )
+        return ok
+
+    @staticmethod
+    def _record(raw: Any) -> LeaseRecord | None:
+        if not isinstance(raw, Mapping):
+            return None
+        row = {
+            k: raw.get(k)
+            for k in (
+                "app",
+                "item_key",
+                "holder",
+                "fence",
+                "state",
+                "uncertain",
+                "claimed_at",
+                "expires_at",
+                "committed_at",
+                "note",
+            )
+        }
+        for k in ("claimed_at", "expires_at", "committed_at"):
+            row[k] = _epoch(row[k])
+        return LeaseRecord.from_row(tuple(row.values()))
+
+    def claim(
+        self, app: str, item_key: str, *, ttl_s: float | None = None
+    ) -> LeaseClaim:
+        """Ask the server for the item. Raises ``LeaseUnavailable`` on no answer."""
+        ttl = self.ttl_s if ttl_s is None else self._ttl(ttl_s)
+        wire_app = self.wire_app(app)
+        wire_key = self.item_key_digest(item_key)
+        status, payload = self._request(
+            "POST",
+            "claim",
+            {
+                "app": wire_app,
+                "item_key": wire_key,
+                "holder": self.worker_id,
+                "ttl_s": ttl,
+            },
+        )
+        if status != 200 or not isinstance(payload, Mapping):
+            raise LeaseUnavailable(f"claim answered {status}: {payload!r}")
+        try:
+            decision = ClaimDecision(payload.get("decision"))
+            record = self._record(payload.get("record"))
+            fence = int(payload.get("fence") or 0)
+            expires_at = _epoch(payload.get("expires_at")) or 0.0
+        except (ValueError, TypeError, KeyError) as exc:
+            raise LeaseUnavailable(f"claim answer can't be read: {exc}") from exc
+        granted = decision in (ClaimDecision.GRANTED, ClaimDecision.TAKEOVER)
+        if granted and fence < 1:
+            raise LeaseUnavailable("claim granted without a fence")
+        if granted:
+            with self._granted_lock:
+                self._granted.add((wire_app, wire_key, self.worker_id, fence))
+        return LeaseClaim(
+            wire_app,
+            wire_key,
+            self.worker_id,
+            decision,
+            fence=fence,
+            expires_at=expires_at,
+            previous_holder=str(payload.get("previous_holder") or ""),
+            record=record,
+        )
+
+    def heartbeat(self, claim: LeaseClaim, *, ttl_s: float | None = None) -> bool:
+        """Renew the claim. False when it was taken over, ended, or unreachable."""
+        ttl = self.ttl_s if ttl_s is None else self._ttl(ttl_s)
+        return self._held_call("heartbeat", claim, ttl_s=ttl)
+
+    def commit(self, claim: LeaseClaim, *, note: str = "") -> bool:
+        return self._held_call("commit", claim, note=note)
+
+    def release(
+        self, claim: LeaseClaim, *, note: str = "", even_if_uncertain: bool = False
+    ) -> bool:
+        return self._held_call(
+            "release", claim, note=note, even_if_uncertain=even_if_uncertain
+        )
+
+    def mark_uncertain(self, claim: LeaseClaim, *, note: str = "") -> bool:
+        return self._held_call("uncertain", claim, note=note)
+
+    def status(self, app: str, item_key: str) -> LeaseRecord | None:
+        """The server's row, or None. Raises ``LeaseUnavailable`` on no answer,
+        so ``wait`` can't take a dropped connection for a free item."""
+        status, payload = self._request(
+            "GET",
+            "status",
+            {"app": self.wire_app(app), "item_key": self.item_key_digest(item_key)},
+        )
+        if status != 200 or not isinstance(payload, Mapping):
+            raise LeaseUnavailable(f"status answered {status}: {payload!r}")
+        try:
+            return self._record(payload.get("record"))
+        except (ValueError, TypeError) as exc:
+            raise LeaseUnavailable(f"status answer can't be read: {exc}") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -746,7 +1148,9 @@ class BoundedSettleAndReconcile:
                 )
             if before is not ReadBack.ABSENT:
                 if lease is not None and claim is not None:
-                    lease.release(claim, note=f"read-back {before.value} before submit")
+                    lease.release(
+                        claim, note=f"readback_{before.value.lower()}_before_submit"
+                    )
                 return SettleResult(
                     SettleOutcome.UNCHECKED,
                     f"the record could not be shown absent before submitting "
@@ -762,7 +1166,7 @@ class BoundedSettleAndReconcile:
         if lease is not None and claim is not None:
             if not (
                 lease.heartbeat(claim)
-                and lease.mark_uncertain(claim, note="submit in flight")
+                and lease.mark_uncertain(claim, note="submit_in_flight")
             ):
                 return SettleResult(
                     SettleOutcome.WAIT,
@@ -785,7 +1189,7 @@ class BoundedSettleAndReconcile:
 
         if status is SubmitStatus.NOT_SENT:
             if lease is not None and claim is not None:
-                lease.release(claim, note=f"not sent: {detail}", even_if_uncertain=True)
+                lease.release(claim, note="not_sent", even_if_uncertain=True)
             return SettleResult(
                 SettleOutcome.RETRY_SAFE,
                 f"the submit was not sent ({detail})",
@@ -798,7 +1202,7 @@ class BoundedSettleAndReconcile:
         # visible yet. The item stays uncertain while settling so that, if this
         # worker dies now, no other worker takes it over and submits again.
         if lease is not None and claim is not None:
-            lease.mark_uncertain(claim, note=f"settling after {detail} submit")
+            lease.mark_uncertain(claim, note=f"settling_{status.value.lower()}")
 
         reads: list[ReadBack] = []
         waited: list[float] = []
@@ -830,9 +1234,7 @@ class BoundedSettleAndReconcile:
 
         if self.absent_is_final and reads and all(r is ReadBack.ABSENT for r in reads):
             if lease is not None and claim is not None:
-                lease.release(
-                    claim, note="absent after settle window", even_if_uncertain=True
-                )
+                lease.release(claim, note="absent_after_settle", even_if_uncertain=True)
             return SettleResult(
                 SettleOutcome.RETRY_SAFE,
                 f"record absent on all {len(reads)} polls and absence is final",
@@ -849,7 +1251,7 @@ class BoundedSettleAndReconcile:
             f"over {sum(waited):.1f}s"
         )
         if lease is not None and claim is not None:
-            lease.mark_uncertain(claim, note=reason)
+            lease.mark_uncertain(claim, note=f"unverified_{status.value.lower()}")
         _latch()
         with self._lock:
             self._unverified[(app, item_key)] = reason
@@ -988,7 +1390,7 @@ class WorkLeaseHooks:
     def on_verified(self, state: EpisodeState) -> None:
         claim = self.claim_for(state)
         if self.lease is not None and claim is not None:
-            self.lease.commit(claim, note=f"verified in run {state.run_id}")
+            self.lease.commit(claim, note="verified")
 
     def forget(self, run_id: str | None = None, task_id: str | None = None) -> None:
         with self._lock:

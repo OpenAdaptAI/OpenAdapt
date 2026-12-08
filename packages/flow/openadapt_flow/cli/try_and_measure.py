@@ -21,11 +21,11 @@ def register_demo(
         "demo",
         help=(
             "See the proof in one command: a checked run and a run whose save "
-            "fails, side by side on one page (fake clinic data, no AI calls)"
+            "drops the note, side by side on one page (fake clinic data, no AI calls)"
         ),
         description=(
             "Run the bundled tutorial twice on a fake clinic app: once with a "
-            "normal save, and once with the save set to fail on the server. "
+            "normal save, and once with a save that drops the typed note. "
             "Writes one self-contained HTML "
             "page with both final screens, the record check for each run, and "
             "what a person sees when a run stops, and opens it when a display "
@@ -127,10 +127,10 @@ def register_tutorial(
         dest="break_it",
         help=(
             "After the clean VERIFIED run, rerun the SAME certified bundle "
-            "against a backend that silently rejects the write AFTER the app "
-            "paints its success banner -- and watch the engine HALT instead of "
-            "believing the screen. The halted run's evidence lands in "
-            "<out>/run-broken/REPORT.md"
+            "against an app whose save keeps the encounter but drops the typed "
+            "note while still showing it as saved -- and watch the engine HALT "
+            "when it reopens the record and finds the note blank. The halted "
+            "run's evidence lands in <out>/run-broken/REPORT.md"
         ),
     )
     p.set_defaults(func=main._cmd_tutorial)
