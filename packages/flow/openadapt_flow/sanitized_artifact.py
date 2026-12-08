@@ -37,6 +37,7 @@ import tempfile
 import tomllib
 import webbrowser
 import zipfile
+from collections.abc import Callable
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -243,7 +244,7 @@ def _source_files(src: Path) -> list[Path]:
             )
         if path.is_symlink():
             raise SanitizationError(
-                f"Symlink is not reviewable: {path.relative_to(src)}"
+                "Artifact contains a symlink, which is not reviewable"
             )
         if path.is_file():
             files.append(path)
@@ -364,12 +365,17 @@ def _is_plain_relative_path(rel: Any) -> bool:
     )
 
 
-def _require_outbound_path(rel: str, kind: str, scrubber: Any) -> None:
+def _require_outbound_path(
+    rel: str, kind: str, scrubber: Any, generated: Optional[frozenset[str]]
+) -> None:
     """Refuse a derivative path unless it is one sanitization could write.
 
     A path leaves the machine as an archive member name, so it must be a
     plain relative path, never a key-shaped or unclassified-container name,
-    and a fixed point of filename scrubbing. Errors never quote the path."""
+    and a fixed point of filename scrubbing. A generated frame or template
+    name skips filename scrubbing only when ``generated`` (the names the
+    artifact's own events or steps account for) holds it; any other
+    generated-looking name is refused. Errors never quote the path."""
     from openadapt_flow.evidence_files import is_publication_input_path_excluded
 
     if not _is_plain_relative_path(rel):
@@ -378,8 +384,12 @@ def _require_outbound_path(rel: str, kind: str, scrubber: Any) -> None:
         raise SanitizationError(
             "A derivative path is key-shaped or an unclassified container name"
         )
-    if _is_generated_artifact_path(kind, Path(rel)):
+    if _is_generated_artifact_path(kind, Path(rel), generated):
         return
+    if generated is not None and _looks_generated(kind, rel):
+        raise SanitizationError(
+            "A derivative path looks generated but matches no verified event or step"
+        )
     if _sanitized_relpath(Path(rel), scrubber) != (Path(rel), False):
         raise SanitizationError(
             "A derivative path still changes under filename sanitization"
@@ -551,6 +561,21 @@ def _identifier_crop_missing_reasons() -> frozenset[str]:
     )
 
 
+#: The value forms behind the generated key suffixes of bundle metadata.
+_DIGEST_VALUE = re.compile(r"(?:sha256:)?[0-9a-f]{16,128}")
+#: A PEP 440 version (``4.2.0``, ``2.8.0.dev12+gabc1234``, ``v1.2.3rc1``).
+_VERSION_VALUE = re.compile(
+    r"v?[0-9]+(?:\.[0-9]+){1,3}"
+    r"(?:(?:a|b|rc)[0-9]+)?(?:\.post[0-9]+)?(?:\.dev[0-9]+)?"
+    r"(?:\+[a-z0-9]+(?:\.[a-z0-9]+)*)?"
+)
+#: An ISO-8601 date, or a date and time with an optional fraction and offset.
+_TIMESTAMP_VALUE = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
+    r"(?:[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:?[0-9]{2})?)?"
+)
+
+
 def _bundle_string_is_structural(path: tuple[str | int, ...], value: str) -> bool:
     """Return whether a bundle string is generated operational metadata.
 
@@ -561,12 +586,16 @@ def _bundle_string_is_structural(path: tuple[str | int, ...], value: str) -> boo
     """
 
     key = path[-1] if path and isinstance(path[-1], str) else ""
-    if key.endswith(("_sha256", "_digest", "_hash", "_version")):
-        return True
+    # A key's suffix names the form its value must have; it never exempts a
+    # value on its own, so free text in ``created_at`` is still scrubbed.
+    if key.endswith(("_sha256", "_digest", "_hash")):
+        return bool(_DIGEST_VALUE.fullmatch(value))
+    if key.endswith("_version"):
+        return bool(_VERSION_VALUE.fullmatch(value))
     if key == "sha256" and re.fullmatch(r"[0-9a-f]{64}", value):
         return True
-    if key.endswith("_at") and value:
-        return True
+    if key.endswith("_at"):
+        return bool(_TIMESTAMP_VALUE.fullmatch(value))
     if key in {"recording_id", "id", "step_id"} and _OPAQUE_MACHINE_ID.fullmatch(value):
         return True
     if key.endswith("_id") and re.fullmatch(
@@ -1634,7 +1663,7 @@ def _redact_image_rectangles(
 
     from PIL import Image, ImageDraw
 
-    image = Image.open(BytesIO(data)).convert("RGB")
+    image = privacy.to_8bit(Image.open(BytesIO(data))).convert("RGB")
     draw = ImageDraw.Draw(image)
     applied: list[dict[str, Any]] = []
     for item in matches:
@@ -1676,12 +1705,7 @@ def _scrub_text_file(
     path_map: dict[str, str],
     known_paths: set[str],
 ) -> tuple[bytes, list[dict[str, Any]]]:
-    try:
-        raw = _read_text(source)
-    except UnicodeDecodeError as exc:
-        raise SanitizationError(f"Text artifact is not valid UTF-8: {rel}") from exc
-    if "\x00" in raw:
-        raise SanitizationError(f"Text artifact contains NUL/binary data: {rel}")
+    raw = _member_text(_read(source), rel)
     suffix = source.suffix.lower()
     _validate_structured_text(suffix, raw, rel)
     structured = _scrub_structured_text(
@@ -1760,6 +1784,11 @@ def _forbidden_binary_type(path: Path) -> Optional[str]:
     else:
         with path.open("rb") as fh:
             head = fh.read(512)
+    return _binary_signature(head)
+
+
+def _binary_signature(head: bytes) -> Optional[str]:
+    """The kind of binary file ``head`` (a file's first bytes) starts, if any."""
     signatures = (
         (b"SQLite format 3\x00", "SQLite database"),
         (b"PK\x03\x04", "ZIP/archive"),
@@ -1822,8 +1851,10 @@ def _image_pixels_equal(left: bytes, right: bytes) -> bool:
             Image.open(BytesIO(left)) as left_image,
             Image.open(BytesIO(right)) as right_image,
         ):
-            left_rgba = left_image.convert("RGBA")
-            right_rgba = right_image.convert("RGBA")
+            # 16-bit gray is scaled to 8 bits as the scrubber saw it, never
+            # clamped: clamped, every 16-bit image compared equal to white.
+            left_rgba = privacy.to_8bit(left_image).convert("RGBA")
+            right_rgba = privacy.to_8bit(right_image).convert("RGBA")
             # Compare every channel's bytes. ``ImageChops.difference`` of two
             # opaque images has alpha 0 everywhere, and ``getbbox`` treats
             # alpha 0 as empty, so black and white compared equal.
@@ -1853,19 +1884,23 @@ def _image_metadata_free(data: bytes) -> bool:
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 #: Pixel and rendering chunks, with their fixed or maximum data length. Text,
 #: EXIF, private and unknown chunks can carry free text, so they are refused.
+#: A palette (``PLTE``) can hold entries no pixel uses and ``tRNS`` a color
+#: no pixel has, so neither is allowed.
 _PNG_CHUNK_LIMITS = {
     b"IHDR": (13, 13),
-    b"PLTE": (3, 768),
     b"IDAT": (0, 1 << 31),
     b"IEND": (0, 0),
-    b"tRNS": (1, 256),
     b"sRGB": (1, 1),
     b"gAMA": (4, 4),
     b"cHRM": (32, 32),
     b"pHYs": (9, 9),
 }
-#: Samples per pixel for each PNG color type.
-_PNG_CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+#: Rendering chunks: each at most once, and only before the image data.
+_PNG_RENDERING_CHUNKS = (b"sRGB", b"gAMA", b"cHRM", b"pHYs")
+#: Samples per pixel of each allowed color type: 8-bit gray, RGB and RGBA.
+#: Other depths decode differently in Pillow (16-bit gray clamps to white)
+#: and indexed images carry a palette, so their raw bytes are never kept.
+_PNG_CHANNELS = {0: 1, 2: 3, 6: 4}
 
 
 def _png_container_is_clean(data: bytes) -> bool:
@@ -1873,9 +1908,10 @@ def _png_container_is_clean(data: bytes) -> bool:
 
     Decoded pixels and Pillow's ``info`` miss bytes after ``IEND``, unknown
     ancillary chunks and data after the end of the compressed stream. Raw
-    bytes leave unchanged only when every chunk is a pixel or rendering
-    chunk with a valid CRC, the stream ends exactly at ``IEND``, and the
-    image data inflates to exactly the size its header declares."""
+    bytes leave unchanged only when the image is 8-bit gray, RGB or RGBA,
+    every chunk is a pixel chunk or one rendering chunk with a valid CRC,
+    the stream ends exactly at ``IEND``, and the image data inflates to
+    exactly the size its header declares."""
     import zlib
 
     if not data.startswith(_PNG_SIGNATURE):
@@ -1917,6 +1953,7 @@ def _png_container_is_clean(data: bytes) -> bool:
         or types.count(b"IHDR") != 1
         or types.count(b"IEND") != 1
         or b"IDAT" not in types
+        or any(types.count(kind) > 1 for kind in _PNG_RENDERING_CHUNKS)
     ):
         return False
     first_idat = types.index(b"IDAT")
@@ -1928,7 +1965,7 @@ def _png_container_is_clean(data: bytes) -> bool:
     channels = _PNG_CHANNELS.get(color)
     if (
         channels is None
-        or depth not in {1, 2, 4, 8, 16}
+        or depth != 8
         or compression != 0
         or filtering != 0
         or interlace != 0
@@ -2023,22 +2060,90 @@ _BUNDLE_GENERATED_TEMPLATE_PATH = re.compile(
 )
 
 
-def _is_generated_artifact_path(kind: str, rel: Path) -> bool:
-    """Protect exact compiler/recorder schema paths from NLP false positives."""
+_GENERATED_FIXED_PATHS = {
+    "recording": frozenset({"meta.json", "events.jsonl"}),
+    "bundle": frozenset(
+        {"workflow.json", "workflow.json.enc", "workflow.py", "manifest.json"}
+    ),
+}
+_STEP_ID = re.compile(r"step_[0-9]+")
+
+
+def _looks_generated(kind: str, value: str) -> bool:
+    """Whether ``value`` has the shape of a recorder frame or compiler template."""
+    if kind == "recording":
+        return bool(_RECORDING_FRAME_PATH.fullmatch(value))
+    if kind == "bundle":
+        return bool(_BUNDLE_GENERATED_TEMPLATE_PATH.fullmatch(value))
+    return False
+
+
+def _verified_generated_paths(
+    kind: str, read: Callable[[str], Optional[bytes]]
+) -> Optional[frozenset[str]]:
+    """The frame or template names the artifact's own record accounts for.
+
+    A recording's frames are named by the ``i`` of each event in
+    ``events.jsonl``; a bundle's templates by the ids of the steps in
+    ``workflow.json``. ``read`` returns a file's bytes, or None when the
+    artifact has no such file. None means there is no record to check names
+    against, so generated-looking names are scrubbed like any other."""
+    name = {"recording": "events.jsonl", "bundle": "workflow.json"}.get(kind)
+    raw = read(name) if name is not None else None
+    if raw is None:
+        return None
+    found: set[str] = set()
+    try:
+        text = raw.decode("utf-8")
+        if kind == "recording":
+            for line in text.splitlines():
+                if not line.strip():
+                    continue
+                event = _load_json(line)
+                index = event.get("i") if isinstance(event, dict) else None
+                if type(index) is int and index >= 0:
+                    found.update(
+                        f"frames/{index:04d}_{when}.png" for when in ("before", "after")
+                    )
+        else:
+
+            def visit(node: Any) -> None:
+                if isinstance(node, dict):
+                    steps = node.get("steps")
+                    for step in steps if isinstance(steps, list) else ():
+                        step_id = step.get("id") if isinstance(step, dict) else None
+                        if isinstance(step_id, str) and _STEP_ID.fullmatch(step_id):
+                            found.update(
+                                f"templates/{step_id}{tail}{sealed}"
+                                for tail in ("", "_expect")
+                                for sealed in (".png", ".png.enc")
+                            )
+                    for child in node.values():
+                        visit(child)
+                elif isinstance(node, list):
+                    for child in node:
+                        visit(child)
+
+            visit(_load_json(text))
+    except (SanitizationError, UnicodeDecodeError, ValueError, RecursionError):
+        return None
+    return frozenset(found)
+
+
+def _is_generated_artifact_path(
+    kind: str, rel: Path, generated: Optional[frozenset[str]]
+) -> bool:
+    """Protect exact compiler/recorder schema paths from NLP false positives.
+
+    A frame or template name is protected only when the artifact's verified
+    events or steps account for it (see ``_verified_generated_paths``)."""
 
     value = rel.as_posix()
-    if kind == "recording":
-        return value in {"meta.json", "events.jsonl"} or bool(
-            _RECORDING_FRAME_PATH.fullmatch(value)
-        )
-    if kind == "bundle":
-        return value in {
-            "workflow.json",
-            "workflow.json.enc",
-            "workflow.py",
-            "manifest.json",
-        } or bool(_BUNDLE_GENERATED_TEMPLATE_PATH.fullmatch(value))
-    return False
+    if value in _GENERATED_FIXED_PATHS.get(kind, frozenset()):
+        return True
+    return (
+        generated is not None and value in generated and _looks_generated(kind, value)
+    )
 
 
 def _sanitization_operation():
@@ -2161,9 +2266,13 @@ def _sanitize_artifact(
         path_plan: list[tuple[Path, Path, Path, bool]] = []
         path_map: dict[str, str] = {}
         seen_paths: set[str] = set()
+        source_rels = {path.relative_to(source).as_posix() for path in files}
+        generated = _verified_generated_paths(
+            kind, lambda name: _read(source / name) if name in source_rels else None
+        )
         for path in files:
             rel = path.relative_to(source)
-            if _is_generated_artifact_path(kind, rel):
+            if _is_generated_artifact_path(kind, rel, generated):
                 safe_rel, renamed = rel, False
             else:
                 safe_rel, renamed = _sanitized_relpath(rel, scrubber)
@@ -2174,7 +2283,7 @@ def _sanitize_artifact(
                 safe_rel = safe_rel.with_suffix(".png")
                 renamed = True
             safe_rel_str = safe_rel.as_posix()
-            _require_outbound_path(safe_rel_str, kind, scrubber)
+            _require_outbound_path(safe_rel_str, kind, scrubber, generated)
             if safe_rel_str in seen_paths:
                 raise SanitizationError(f"Sanitized filename collision: {safe_rel_str}")
             seen_paths.add(safe_rel_str)
@@ -2509,9 +2618,8 @@ def load_and_verify_derivative(destination: Path) -> dict[str, Any]:
     destination = Path(destination)
     for path in destination.rglob("*"):
         if path.is_symlink():
-            raise SanitizationError(
-                f"Derivative contains an unreviewed symlink: {path.relative_to(destination)}"
-            )
+            # The link's name is unvalidated and may itself be an identifier.
+            raise SanitizationError("Derivative contains an unreviewed symlink")
     manifest_path = destination / MANIFEST_NAME
     if not artifacts.is_file(manifest_path):
         raise SanitizationError(f"No {MANIFEST_NAME} in {destination}")
@@ -2571,11 +2679,17 @@ def _verified_members(
 
 
 def _member_text(raw: bytes, rel: str) -> str:
-    """A buffer's text with the newline translation of ``_read_text``."""
+    """A text file's buffer as text, with the newline translation of
+    ``_read_text``. Sanitization and the approval rescan both read text
+    through here, so NUL bytes or a binary signature are refused on either
+    side: a BOM-less UTF-16 file is valid UTF-8 whose NULs split every
+    word apart, so no text detector would read it."""
+    if b"\x00" in raw or _binary_signature(raw[:512]) is not None:
+        raise SanitizationError(f"Text artifact contains NUL/binary data: {rel}")
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
-        raise SanitizationError(f"{rel} is not UTF-8 text") from exc
+        raise SanitizationError(f"Text artifact is not valid UTF-8: {rel}") from exc
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
@@ -2644,8 +2758,13 @@ def _rescan_derivative_impl(
         raise SanitizationError(
             "Cannot approve without the manifest's scrubbing capability"
         )
+    members = _verified_members(destination, manifest)
+    buffers = dict(members)
+    # Generated names are checked against the frozen buffers the rescan reads
+    # and the archive writes, never a second read of the record.
+    generated = _verified_generated_paths(manifest["kind"], buffers.get)
     for entry in manifest["files"]:
-        _require_outbound_path(entry["path"], manifest["kind"], scrubber)
+        _require_outbound_path(entry["path"], manifest["kind"], scrubber, generated)
         suffix = PurePosixPath(entry["path"]).suffix.lower()
         if (entry["handler"] == "utf8-text" and suffix not in _TEXT_SUFFIXES) or (
             entry["handler"] == "image-ocr-redaction" and suffix != ".png"
@@ -2653,8 +2772,6 @@ def _rescan_derivative_impl(
             raise SanitizationError(
                 "A derivative path's type does not match its verification handler"
             )
-    members = _verified_members(destination, manifest)
-    buffers = dict(members)
     known_paths = {entry["path"] for entry in manifest["files"]}
     bundle_workflow: Any = None
     for entry in manifest["files"]:

@@ -3507,3 +3507,364 @@ def test_approval_rescan_refuses_image_bytes_outside_the_pixels(tmp_path, dirty)
     with pytest.raises(SanitizationError, match="outside its pixels"):
         approve_derivative(dest, source=source, reviewer="alice")
     assert not approved_archive_path(dest).exists()
+
+
+# -- Codex R5: image depth/palette, structural values, generated paths,
+# -- binary text at approval and symlink diagnostics ----------------------------
+
+_SIXTEEN_BIT_SHADES = (1024, 16384, 60000)
+
+
+def _sixteen_bit_gray_png() -> bytes:
+    image = Image.new("I;16", (len(_SIXTEEN_BIT_SHADES), 1))
+    for x, value in enumerate(_SIXTEEN_BIT_SHADES):
+        image.putpixel((x, 0), value)
+    out = io.BytesIO()
+    image.save(out, format="PNG")
+    data = out.getvalue()
+    assert data[24:26] == b"\x10\x00"  # IHDR: bit depth 16, grayscale
+    return data
+
+
+def _palette_png() -> bytes:
+    """A two-color indexed PNG whose unused palette entries carry text."""
+    image = Image.new("P", (8, 8), 0)
+    image.putpalette(
+        [255, 255, 255, 0, 0, 0] + list(b"PATIENT_MRN_999111".ljust(30, b"_"))
+    )
+    image.putpixel((1, 1), 1)
+    out = io.BytesIO()
+    image.save(out, format="PNG")
+    data = out.getvalue()
+    assert data[25] == 3 and b"PATIENT_MRN_999111" in data
+    return data
+
+
+def _with_chunks_after_ihdr(png: bytes, *chunks: bytes) -> bytes:
+    ihdr_end = 8 + 12 + 13
+    return png[:ihdr_end] + b"".join(chunks) + png[ihdr_end:]
+
+
+def _duplicate_srgb_png() -> bytes:
+    srgb = _png_chunk(b"sRGB", b"\x00")
+    return _with_chunks_after_ihdr(_solid_png("white"), srgb, srgb)
+
+
+def _duplicate_gama_png() -> bytes:
+    gama = _png_chunk(b"gAMA", (45455).to_bytes(4, "big"))
+    return _with_chunks_after_ihdr(_solid_png("white"), gama, gama)
+
+
+def _gray_levels(data: bytes) -> list[int]:
+    with Image.open(io.BytesIO(data)) as image:
+        assert image.mode == "RGB"
+        return [image.getpixel((x, 0))[0] for x in range(image.width)]
+
+
+class _CapturingScrubber(FakeScrubber):
+    def __init__(self):
+        self.seen: list[Image.Image] = []
+
+    def scrub_image(self, image, fill_color=None):
+        self.seen.append(image.copy())
+        return image
+
+
+def test_sixteen_bit_gray_is_downscaled_not_clamped_for_ocr_and_output():
+    """Pillow's ``convert("RGB")`` clamps 16-bit gray to 255, so OCR saw a
+    blank image and the pixel comparison matched any 16-bit content."""
+    from openadapt_flow.sanitized_artifact import (
+        _image_pixels_equal,
+        _png_container_is_clean,
+    )
+
+    png16 = _sixteen_bit_gray_png()
+    expected = [value >> 8 for value in _SIXTEEN_BIT_SHADES]
+    assert len(set(expected)) == len(expected)
+    capturing = _CapturingScrubber()
+    privacy.set_text_scrubber(capturing)
+    scrubbed = privacy.scrub_image_bytes(png16, force=True)
+    (seen,) = capturing.seen
+    assert seen.mode == "RGB"
+    assert [seen.getpixel((x, 0))[0] for x in range(seen.width)] == expected
+    assert scrubbed[24:26] == b"\x08\x02"  # an 8-bit RGB PNG
+    assert _gray_levels(scrubbed) == expected
+    assert not _png_container_is_clean(png16)
+    assert _image_pixels_equal(png16, scrubbed)
+    assert not _image_pixels_equal(png16, _solid_png("white", (3, 1)))
+
+
+@pytest.mark.parametrize(
+    "image",
+    [
+        pytest.param(_sixteen_bit_gray_png, id="16-bit-gray"),
+        pytest.param(_palette_png, id="indexed-palette"),
+        pytest.param(_duplicate_srgb_png, id="duplicate-sRGB"),
+        pytest.param(_duplicate_gama_png, id="duplicate-gAMA"),
+    ],
+)
+def test_png_container_check_refuses_non_8bit_palette_and_repeated_chunks(image):
+    from openadapt_flow.sanitized_artifact import _png_container_is_clean
+
+    assert not _png_container_is_clean(image())
+
+
+def test_png_container_check_allows_one_of_each_rendering_chunk():
+    from openadapt_flow.sanitized_artifact import _png_container_is_clean
+
+    chunks = (
+        _png_chunk(b"sRGB", b"\x00"),
+        _png_chunk(b"gAMA", (45455).to_bytes(4, "big")),
+        _png_chunk(b"cHRM", bytes(32)),
+        _png_chunk(b"pHYs", bytes(9)),
+    )
+    assert _png_container_is_clean(
+        _with_chunks_after_ihdr(_solid_png("white"), *chunks)
+    )
+    rgba = io.BytesIO()
+    Image.new("RGBA", (4, 4), (1, 2, 3, 4)).save(rgba, format="PNG")
+    gray = io.BytesIO()
+    Image.new("L", (4, 4), 7).save(gray, format="PNG")
+    assert _png_container_is_clean(rgba.getvalue())
+    assert _png_container_is_clean(gray.getvalue())
+
+
+@pytest.mark.parametrize(
+    "image",
+    [
+        pytest.param(_sixteen_bit_gray_png, id="16-bit-gray"),
+        pytest.param(_palette_png, id="indexed-palette"),
+        pytest.param(_duplicate_srgb_png, id="duplicate-sRGB"),
+        pytest.param(_duplicate_gama_png, id="duplicate-gAMA"),
+    ],
+)
+def test_sanitization_never_preserves_raw_non_8bit_palette_or_repeated_chunk_png(
+    tmp_path, image
+):
+    original = image()
+    bundle = tmp_path / "bundle"
+    (bundle / "templates").mkdir(parents=True)
+    (bundle / "templates" / "step_000.png").write_bytes(original)
+    destination = tmp_path / "sanitized"
+    sanitize_artifact(bundle, destination, kind="bundle")
+    shipped = (destination / "templates" / "step_000.png").read_bytes()
+    assert shipped != original
+    assert b"PATIENT_MRN_999111" not in shipped
+    assert shipped[24] == 8 and shipped[25] in (0, 2, 6)
+    if image is _sixteen_bit_gray_png:
+        assert _gray_levels(shipped) == [v >> 8 for v in _SIXTEEN_BIT_SHADES]
+    approve_derivative(destination, source=bundle, reviewer="privacy-reviewer")
+
+
+@pytest.mark.parametrize(
+    "image",
+    [
+        pytest.param(_sixteen_bit_gray_png, id="16-bit-gray"),
+        pytest.param(_palette_png, id="indexed-palette"),
+        pytest.param(_duplicate_srgb_png, id="duplicate-sRGB"),
+        pytest.param(_duplicate_gama_png, id="duplicate-gAMA"),
+    ],
+)
+def test_approval_refuses_injected_non_8bit_palette_or_repeated_chunk_png(
+    tmp_path, image
+):
+    source = _recording(tmp_path)
+    dest = tmp_path / "sanitized"
+    sanitize_artifact(source, dest, kind="recording")
+    (dest / "frames" / "before.png").write_bytes(image())
+    _reinventory(dest, "frames/before.png")
+    with pytest.raises(SanitizationError, match="outside its pixels"):
+        approve_derivative(dest, source=source, reviewer="alice")
+    assert not approved_archive_path(dest).exists()
+
+
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        (("manifest", "provenance", "compiler_version"), "Jane Doe MRN-123"),
+        (("manifest", "provenance", "created_at"), "Jane Doe MRN-123"),
+        (("manifest", "content_digest"), "Jane Doe MRN-123"),
+        (("manifest", "provenance", "source_recording_sha256"), "Jane Doe"),
+        (("steps", 0, "frame_hash"), "PATIENT 999111"),
+        (("manifest", "provenance", "created_at"), "2026-12-08 Jane Doe"),
+        (("manifest", "provenance", "compiler_version"), "4.2.0 Jane"),
+    ],
+)
+def test_structural_key_suffixes_do_not_exempt_free_text_values(path, value):
+    assert not _bundle_string_is_structural(path, value)
+
+
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        (("manifest", "provenance", "compiler_version"), "4.2.0"),
+        (("manifest", "provenance", "compiler_version"), "2.8.0.dev12+gabc1234"),
+        (("manifest", "provenance", "compiler_version"), "v1.2.3rc1"),
+        (("manifest", "provenance", "created_at"), "2026-12-08T19:00:00Z"),
+        (("manifest", "provenance", "created_at"), "2026-12-08T19:00:00.123+00:00"),
+        (("manifest", "provenance", "certified_at"), "2026-12-08"),
+        (("manifest", "content_digest"), "a" * 64),
+        (("steps", 0, "spec_digest"), "sha256:" + "b" * 64),
+    ],
+)
+def test_structural_key_suffixes_keep_values_of_their_declared_form(path, value):
+    assert _bundle_string_is_structural(path, value)
+
+
+def _sidecar_only_bundle_with(tmp_path: Path, **provenance: str) -> Path:
+    bundle = _sidecar_only_bundle(tmp_path, None)
+    sidecar = bundle / "manifest.json"
+    data = json.loads(sidecar.read_text(encoding="utf-8"))
+    data["provenance"].update(provenance)
+    sidecar.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    Workflow.load(bundle)
+    return bundle
+
+
+def test_free_text_in_version_and_timestamp_fields_is_scrubbed(tmp_path):
+    bundle = _sidecar_only_bundle_with(
+        tmp_path, compiler_version="Jane Doe MRN-123", created_at="Jane Doe MRN-123"
+    )
+    destination = tmp_path / "sanitized"
+    sanitize_artifact(bundle, destination, kind="bundle")
+    approve_derivative(destination, source=bundle, reviewer="privacy-reviewer")
+    with zipfile.ZipFile(approved_archive_path(destination)) as zf:
+        for name in zf.namelist():
+            data = zf.read(name)
+            assert b"Jane Doe" not in data, name
+            assert b"MRN-123" not in data, name
+
+
+def test_valid_version_and_timestamp_fields_survive_byte_for_byte(tmp_path):
+    bundle = _sidecar_only_bundle_with(
+        tmp_path, compiler_version="4.2.0", created_at="2026-12-08T19:00:00Z"
+    )
+    destination = tmp_path / "sanitized"
+    manifest = sanitize_artifact(bundle, destination, kind="bundle")
+    assert manifest["execution_semantics"] == "preserved"
+    provenance = json.loads((destination / "manifest.json").read_text())["provenance"]
+    assert provenance["compiler_version"] == "4.2.0"
+    assert provenance["created_at"] == "2026-12-08T19:00:00Z"
+    approve_derivative(destination, source=bundle, reviewer="privacy-reviewer")
+
+
+@pytest.mark.parametrize("field", ["compiler_version", "created_at"])
+def test_approval_refuses_free_text_injected_into_a_structural_field(tmp_path, field):
+    bundle = _sidecar_only_bundle_with(
+        tmp_path, compiler_version="4.2.0", created_at="2026-12-08T19:00:00Z"
+    )
+    destination = tmp_path / "sanitized"
+    sanitize_artifact(bundle, destination, kind="bundle")
+    sidecar = destination / "manifest.json"
+    data = json.loads(sidecar.read_text(encoding="utf-8"))
+    data["provenance"][field] = "Jane Doe MRN-123"
+    sidecar.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    _reinventory(destination, "manifest.json")
+    with pytest.raises(SanitizationError, match="remaining identifier in manifest"):
+        approve_derivative(destination, source=bundle, reviewer="privacy-reviewer")
+    assert not approved_archive_path(destination).exists()
+
+
+def _template_bundle(tmp_path: Path) -> Path:
+    """A bundle whose workflow.json names its one step (not a canonical
+    bundle, so approval reads it only as scrubbed text)."""
+    bundle = tmp_path / "bundle"
+    (bundle / "templates").mkdir(parents=True)
+    (bundle / "templates" / "step_000.png").write_bytes(_png())
+    (bundle / "workflow.json").write_text(
+        json.dumps({"steps": [{"id": "step_000"}]}), encoding="utf-8"
+    )
+    return bundle
+
+
+def test_a_generated_template_path_of_a_verified_step_is_approved(tmp_path):
+    bundle = _template_bundle(tmp_path)
+    destination = tmp_path / "sanitized"
+    sanitize_artifact(bundle, destination, kind="bundle")
+    approve_derivative(destination, source=bundle, reviewer="privacy-reviewer")
+
+
+@pytest.mark.parametrize(
+    ("kind", "old", "new"),
+    [
+        ("recording", "frames/before.png", "frames/987654321_before.png"),
+        ("recording", "frames/before.png", "frames/0000_after.png"),
+        ("bundle", "templates/step_000.png", "templates/step_987654321.png"),
+        ("bundle", "templates/step_000.png", "templates/step_987654321_expect.png"),
+    ],
+)
+def test_approval_refuses_a_generated_looking_path_no_verified_event_names(
+    tmp_path, kind, old, new
+):
+    """The generated-name exemption accepted any digits, so an identifier in
+    a frame or template name skipped filename scrubbing."""
+    source = _recording(tmp_path) if kind == "recording" else _template_bundle(tmp_path)
+    dest = tmp_path / "sanitized"
+    sanitize_artifact(source, dest, kind=kind)
+    _rename_derivative(dest, old, new)
+    load_and_verify_derivative(dest)
+    with pytest.raises(SanitizationError, match="no verified event or step") as exc:
+        approve_derivative(dest, source=source, reviewer="alice")
+    assert "987654321" not in str(exc.value)
+    assert not approved_archive_path(dest).exists()
+
+
+def test_recorded_frames_of_verified_events_keep_their_generated_names(tmp_path):
+    source = tmp_path / "recording"
+    (source / "frames").mkdir(parents=True)
+    (source / "meta.json").write_text('{"id": "r"}', encoding="utf-8")
+    (source / "events.jsonl").write_text(
+        '{"i": 0, "kind": "click"}\n{"i": 1, "kind": "click"}\n', encoding="utf-8"
+    )
+    for name in ("0000_before", "0000_after", "0001_before", "0001_after"):
+        (source / "frames" / f"{name}.png").write_bytes(_png())
+    dest = tmp_path / "sanitized"
+    sanitize_artifact(source, dest, kind="recording")
+    assert (dest / "frames" / "0001_after.png").is_file()
+    approve_derivative(dest, source=source, reviewer="alice")
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param("Jane Doe MRN-123".encode("utf-16-le"), id="utf-16le-no-bom"),
+        pytest.param(b"%PDF-1.4 synthetic", id="pdf-signature"),
+        pytest.param(b"synthetic\x00", id="nul"),
+    ],
+)
+def test_approval_refuses_nul_or_binary_bytes_in_a_text_member(tmp_path, payload):
+    """Sanitization refused NUL and binary signatures in text, but approval
+    decoded a BOM-less UTF-16LE file as UTF-8 and the scrubber read
+    ``J\\x00a\\x00n\\x00e`` as no name at all."""
+    source = _recording(tmp_path)
+    (source / "notes.txt").write_text("synthetic", encoding="utf-8")
+    dest = tmp_path / "sanitized"
+    sanitize_artifact(source, dest, kind="recording")
+    (dest / "notes.txt").write_bytes(payload)
+    _reinventory(dest, "notes.txt")
+    with pytest.raises(SanitizationError, match="NUL/binary"):
+        approve_derivative(dest, source=source, reviewer="alice")
+    assert not approved_archive_path(dest).exists()
+
+
+def test_sanitization_refuses_a_bomless_utf16_text_file(tmp_path):
+    source = _recording(tmp_path)
+    (source / "notes.txt").write_bytes("Jane Doe MRN-123".encode("utf-16-le"))
+    with pytest.raises(SanitizationError, match="NUL/binary"):
+        sanitize_artifact(source, tmp_path / "sanitized", kind="recording")
+
+
+def test_a_derivative_symlink_error_never_names_the_link(tmp_path):
+    source = _recording(tmp_path)
+    dest = tmp_path / "sanitized"
+    sanitize_artifact(source, dest, kind="recording")
+    link = dest / "Jane_Doe_MRN_999.txt"
+    try:
+        link.symlink_to(dest / "meta.json")
+    except OSError:
+        pytest.skip("symlinks unavailable on this platform")
+    with pytest.raises(SanitizationError, match="symlink") as exc:
+        approve_derivative(dest, source=source, reviewer="alice")
+    assert "Jane_Doe" not in str(exc.value)
+    assert "999" not in str(exc.value)
+    assert not approved_archive_path(dest).exists()

@@ -48,6 +48,8 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
     from pathlib import Path
 
+    from PIL import Image
+
 __all__ = [
     "PrivacyNotAvailable",
     "scrub_mode",
@@ -57,6 +59,7 @@ __all__ = [
     "scrub_text",
     "scrub_params",
     "scrub_image_bytes",
+    "to_8bit",
     "get_text_scrubber",
     "get_scrubber",
     "scrubbing_available",
@@ -322,6 +325,22 @@ def scrub_params(params: dict[str, str]) -> dict[str, str]:
         return params
 
 
+#: Pillow modes holding more than 8 bits of gray per pixel (16-bit PNGs).
+_WIDE_GRAY_MODES = frozenset({"I", "I;16", "I;16B", "I;16L", "I;16N"})
+
+
+def to_8bit(image: "Image.Image") -> "Image.Image":
+    """``image`` with 8-bit samples, ready for ``convert("RGB"/"RGBA")``.
+
+    Pillow's ``convert`` clamps 16-bit gray to 255, so distinct shades all
+    became white: OCR saw a blank image and the re-encoded output lost them.
+    Scale them down instead (``v >> 8``), so 1024, 16384 and 60000 stay
+    distinct as 4, 64 and 234."""
+    if image.mode in _WIDE_GRAY_MODES:
+        return image.convert("I").point(lambda v: v * (1 / 256)).convert("L")
+    return image
+
+
 def scrub_image_bytes(png: bytes, *, force: bool = False) -> bytes:
     """Redact PII/PHI regions from a PNG, or return it unchanged when redaction is off.
 
@@ -352,7 +371,7 @@ def scrub_image_bytes(png: bytes, *, force: bool = False) -> bytes:
     try:
         from PIL import Image
 
-        image = Image.open(io.BytesIO(png)).convert("RGB")
+        image = to_8bit(Image.open(io.BytesIO(png))).convert("RGB")
         redacted = scrubber.scrub_image(image)
         out = io.BytesIO()
         redacted.save(out, format="PNG")
@@ -472,7 +491,7 @@ def scrub_outbound_image(png: bytes, scrubber: Scrubber) -> bytes:
         return png
     from PIL import Image
 
-    image = Image.open(io.BytesIO(png)).convert("RGB")
+    image = to_8bit(Image.open(io.BytesIO(png))).convert("RGB")
     redacted = scrubber.scrub_image(image)
     out = io.BytesIO()
     redacted.save(out, format="PNG")
@@ -651,7 +670,7 @@ def label_regions(
         return png
     from PIL import Image, ImageDraw, ImageFont
 
-    image = Image.open(io.BytesIO(png)).convert("RGB")
+    image = to_8bit(Image.open(io.BytesIO(png))).convert("RGB")
     draw = ImageDraw.Draw(image)
     for (x, y, w, h), text in labels:
         if w <= 0 or h <= 0:
