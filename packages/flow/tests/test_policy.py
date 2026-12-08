@@ -306,8 +306,11 @@ class TestPolicyLoading:
         assert "permissive" in names
         assert "clinical-write" in names
         assert "record-write" in names
+        assert "screen-write" in names
 
-    @pytest.mark.parametrize("name", ["permissive", "clinical-write", "record-write"])
+    @pytest.mark.parametrize(
+        "name", ["permissive", "clinical-write", "record-write", "screen-write"]
+    )
     def test_example_policies_parse(self, name):
         pol = load_policy(name)
         assert isinstance(pol, Policy)
@@ -354,6 +357,47 @@ class TestPolicyLoading:
 
         assert refusals("record-write")
         assert refusals("record-write") == refusals("clinical-write")
+
+    def test_screen_write_is_record_write_without_the_idempotency_key_rule(self):
+        # screen-write is for a customer without database or API access: a
+        # write's declared check may read the screen after the save and the
+        # reopened record. Such a check carries no system idempotency key, so
+        # that one rule is dropped (the run's at-most-once ledger holds off a
+        # repeated save). Every other rule is pinned to record-write.
+        def rules(policy: Policy) -> dict:
+            return policy.model_dump(
+                exclude={"name", "description", "require_idempotency_key_for"}
+            )
+
+        screen, record = load_policy("screen-write"), load_policy("record-write")
+        assert rules(screen) == rules(record)
+        assert not screen.require_idempotency_key_for
+        assert "write" in screen.require_system_effects_for
+        assert not re.search(r"clinic|patient|emr\b", screen.description, re.I)
+
+    def test_screen_write_refuses_a_save_with_no_check_and_passes_a_checked_one(
+        self,
+    ):
+        unchecked = _clean_workflow()
+        report = evaluate_policy(unchecked, load_policy("screen-write"))
+        assert not report.passed
+        assert any(
+            v.rule == "require_system_effects_for" and v.step_id == "step_001"
+            for v in report.violations
+        )
+
+        checked = _clean_workflow()
+        checked.steps[1].effects = [
+            Effect(
+                kind=EffectKind.FIELD_EQUALS,
+                value=ValueExpr(literal="Follow-up in two weeks"),
+            )
+        ]
+        assert evaluate_policy(checked, load_policy("screen-write")).passed
+
+    def test_screen_write_refuses_a_gappy_bundle(self):
+        report = evaluate_policy(_gappy_workflow(), load_policy("screen-write"))
+        assert not report.passed
 
     def test_an_app_selects_record_write_in_its_verify_yaml(self):
         from openadapt_flow.qualify.config import CampaignConfig

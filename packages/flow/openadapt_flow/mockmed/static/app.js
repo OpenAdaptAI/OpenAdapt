@@ -314,8 +314,11 @@ function renderPatient(id) {
   var encs = state.encounters[p.id] || [];
   var encHtml;
   if (encs.length) {
+    // Each saved encounter shows its fields with their labels, the way a
+    // record view in a real EMR does, so a person checking the save reads
+    // each value under its label (not only in the "saved" banner).
     encHtml = '<ul id="encounter-list">' + encs.map(function (e) {
-      return '<li class="enc-item">' + esc(e.type) + ' — ' +
+      return '<li class="enc-item">Type: ' + esc(e.type) + ' | Note: ' +
         esc(e.note.slice(0, 60)) + '</li>';
     }).join('') + '</ul>';
   } else {
@@ -661,3 +664,23 @@ window.addEventListener('hashchange', function () {
   slowTimer = setTimeout(function () { slowTimer = null; route(); }, SLOW_MS);
 });
 route();
+
+// A fresh page load reads the saved encounters back from the server, the way
+// a real record view does, so reopening a record shows what was stored, not
+// what this tab remembers. Only with the fault backend (?fault=), which
+// serves /api/db; the plain demo app keeps everything in the page.
+if (FAULT) {
+  fetch('/api/db').then(function (res) { return res.ok ? res.json() : null; })
+    .then(function (data) {
+      if (!data || !Array.isArray(data.records)) { return; }
+      var stored = {};
+      data.records.forEach(function (r) {
+        if (!stored[r.patient_id]) { stored[r.patient_id] = []; }
+        stored[r.patient_id].push({ type: r.type || '', note: r.note || '' });
+      });
+      state.encounters = stored;
+      // Re-render only a record view; any other screen reads it when shown.
+      if (/^#patient\//.test(location.hash)) { route(); }
+    })
+    .catch(function () {});
+}

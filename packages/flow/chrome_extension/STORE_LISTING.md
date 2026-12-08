@@ -1,4 +1,4 @@
-# Chrome Web Store Submission Package — OpenAdapt Co-Pilot
+# Chrome Web Store Submission Package: OpenAdapt Co-Pilot
 
 This document contains the store listing copy, single-purpose statement,
 per-permission justifications, and local-only privacy policy required for
@@ -46,7 +46,7 @@ What it helps you do:
   password, passkey, or one-time code on the active run tab, OpenAdapt Co-Pilot
   pauses browser evidence and network capture on that tab, shows a sign-in
   notice in the side panel, and signals the local host. It never reads or
-  stores credentials—sign in normally with your password manager or
+  stores credentials; sign in normally with your password manager or
   authenticator, then click Resume.
 - **Verify every finished run:** View a tamper-evident local receipt summarizing
   extracted outputs once a workflow completes.

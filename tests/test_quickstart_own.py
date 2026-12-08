@@ -32,6 +32,9 @@ class Run:
     effects_confirmed: int = 2
     effects_required: int = 2
     model_calls: int = 0
+    execution_outcome: str = "VERIFIED"
+    transaction_outcome: str = "VERIFIED"
+    not_ready: bool = False
 
 
 class FakeSample:
@@ -151,8 +154,9 @@ def test_sharing_is_offered_only_when_both_runs_checked(tmp_path, monkeypatch):
             self.root / f"own-run-{index}", note, checked=False
         ),
     )
-    _go(tmp_path, share=share)
+    _, out, _ = _go(tmp_path, share=share)
     assert shared == []
+    assert "Done and checked" not in out
 
 
 def test_own_app_needs_a_screen_and_says_so_in_one_line(tmp_path):

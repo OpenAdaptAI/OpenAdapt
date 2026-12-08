@@ -85,10 +85,6 @@ function TaskCard({
           {task.current.version != null && (
             <span className="task-meta-item mono tnum">v{task.current.version}</span>
           )}
-          <span className="prov-chip">compiled-plan</span>
-          {task.current.certified && (
-            <span className="prov-chip prov-chip-accent">Veto-4B-r6</span>
-          )}
           {counts.done_checked > 0 && (
             <span className="task-meta-item tnum">
               {plural(counts.done_checked, "item")} done and checked
@@ -214,7 +210,6 @@ export function Tasks({
     <div className="content simple">
       <PageHead
         title="Workflows"
-        sub="What OpenAdapt does for you, and what each workflow needs next."
         action={
           tasks.length > 0 ? (
             <Button variant="primary" onClick={actions.onShow}>
@@ -250,39 +245,6 @@ export function Tasks({
         </section>
       ) : (
         <div className="task-list">
-          <div className="lifecycle-banner" aria-label="Workflow lifecycle">
-            <div className="lifecycle-banner-step">
-              <span className="lifecycle-banner-num tnum">01</span>
-              <div>
-                <strong>Demonstrate</strong>
-                <span>Record once locally</span>
-              </div>
-            </div>
-            <span className="lifecycle-banner-arrow" aria-hidden="true">→</span>
-            <div className="lifecycle-banner-step">
-              <span className="lifecycle-banner-num tnum">02</span>
-              <div>
-                <strong>Compile</strong>
-                <span className="tnum">$0.00 / replay</span>
-              </div>
-            </div>
-            <span className="lifecycle-banner-arrow" aria-hidden="true">→</span>
-            <div className="lifecycle-banner-step">
-              <span className="lifecycle-banner-num tnum">03</span>
-              <div>
-                <strong>Verify &amp; self-heal</strong>
-                <span>Deterministic · Veto-4B-r6</span>
-              </div>
-            </div>
-            <span className="lifecycle-banner-arrow" aria-hidden="true">→</span>
-            <div className="lifecycle-banner-step">
-              <span className="lifecycle-banner-num tnum">04</span>
-              <div>
-                <strong>Signed receipt</strong>
-                <span>Bound read-back proof</span>
-              </div>
-            </div>
-          </div>
           {modeError && (
             <div className="notice warn" role="status">
               <span>{modeError}</span>

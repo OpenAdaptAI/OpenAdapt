@@ -302,7 +302,7 @@ wheels = [
 
 [[package]]
 name = "openadapt-types"
-version = "0.24.2"
+version = "0.24.3"
 source = { editable = "." }
 dependencies = [
     { name = "pydantic" },

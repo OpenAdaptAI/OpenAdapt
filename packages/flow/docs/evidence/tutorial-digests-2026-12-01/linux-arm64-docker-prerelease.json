@@ -1,0 +1,21 @@
+{
+  "os": "Linux",
+  "image": "Docker linux/arm64 on a developer Mac",
+  "arch": "aarch64",
+  "packages": {
+    "source": "OpenAdapt PR #2881 head (pre-release); not re-measured on the released packages"
+  },
+  "runs": [
+    {
+      "run": 1,
+      "digest": "e255ebe9e866bd8ce2f6c45ea88b2a3aad6be75eae3b50abe54f700e118d0d0e",
+      "encrypted": true
+    },
+    {
+      "run": 2,
+      "digest": "e255ebe9e866bd8ce2f6c45ea88b2a3aad6be75eae3b50abe54f700e118d0d0e",
+      "encrypted": true
+    }
+  ],
+  "stable": true
+}

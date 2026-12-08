@@ -96,9 +96,32 @@ headers (`Location`, `Referer`, `Content-Location`, `Refresh`). A HAR that
 is marked minimized but has a body with other text or form `params` is
 refused when loaded (`load_har`, `from_har`).
 
-Readers find no body in a minimized file and propose nothing from it: no
-API step, no undo proposal, no record check from the app's reads. Record
-with `--capture-network-bodies raw` for those and for debugging. Raw is
+Readers rebuild what they need from the kept fields, or refuse and say
+why; none reads a withheld body as an empty one
+(`openadapt_flow/capture_bodies.py`):
+
+- **Undo proposal** finds the save by its kept record fields and reads the
+  new record's id from the kept response fields (declare it with
+  `--identifier`). A selector field the capture withheld, a later write it
+  withheld, or a withheld id refuses the network undo.
+- **Record check** (`scaffold-verifier`) matches on the save's kept sent
+  values and notes the withheld ones. A write it can't read is listed as
+  not covered, with that reason. It does not build a check from the app's
+  reads, since a minimized response keeps only declared fields (a page,
+  nothing). Read discovery (`--probe-reads`) refuses when the capture
+  withheld any field of a write, since a withheld value would count as
+  not sent.
+- **`--prove`** sends the save's body, so it refuses unless every field was
+  kept.
+- **Reference import** (`readiness import`) compares only fields that were
+  kept, and refuses when a task field was withheld.
+- **API steps** are not proposed: they send every field of the save again,
+  and a form save also needs the form page.
+- **Lens induction from a capture** (`tx.network_bridge`) raises an error.
+
+An opaque or cut body is refused as unreadable. Record with
+`--capture-network-bodies raw` for API steps, record checks from reads and
+debugging, or declare the fields a reader needs. Raw is
 refused unless the recording is encrypted (set `OPENADAPT_RECORDING_KEY` or
 `OPENADAPT_BUNDLE_KEY`, or use `OPENADAPT_FLOW_AT_REST=strict`; never with
 `--no-encrypt`) or `OPENADAPT_FLOW_PLAINTEXT_AT_REST` explicitly allows

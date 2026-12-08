@@ -13,6 +13,7 @@ import pytest
 from benchmark.ophth_vdi_preflight import app as preflight_app
 from benchmark.ophth_vdi_preflight import run_preflight
 from openadapt_flow.pagination import PageSnapshot, PaginationStatus, paginate_until_eof
+from tests._ocr_support import require_ocr_engine
 
 
 def _request_json(
@@ -208,7 +209,7 @@ def test_draft_vs_commit_oracle_and_allergy_server_guard() -> None:
 def test_full_six_condition_canvas_preflight_suite() -> None:
     """Run all 6 zero-DOM HTML5 <canvas> pre-flight checks in headless Chromium."""
     pytest.importorskip("playwright.sync_api")
-    pytest.importorskip("rapidocr_onnxruntime")
+    require_ocr_engine()
 
     scoreboard = run_preflight.run_preflight_suite(
         latency_ms=200,

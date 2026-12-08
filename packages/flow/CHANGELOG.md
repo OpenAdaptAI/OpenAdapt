@@ -15,6 +15,98 @@
 
 <!-- version list -->
 
+## v4.2.0 (2026-12-08)
+
+### Python 3.13 and 3.14
+
+- Flow installs and runs on Python 3.13 and 3.14 (`requires-python` is now
+  `>=3.11,<3.15`). rapidocr-onnxruntime 1.4.4 stops at Python 3.12, so on
+  3.13 and newer the vision extra installs rapidocr 3.8.4, a later release
+  of the same project. Flow checks each PP-OCRv4 model's SHA-256 against
+  the 1.4.4 files and loads them by explicit path, with no download step.
+  The OCR engine contract binds the engine's type, version and model
+  digests, so a guard proven under one engine never passes under the other.
+  Python 3.11 and 3.12 resolve exactly as before. The identity and
+  dense-surface measurements were rerun on rapidocr 3.8.4 (#2907).
+
+### Capture readers
+
+- A default capture keeps only declared fields. The undo proposal, record
+  check synthesis and proof, API step proposal and network-to-HAR bridge
+  read only the full body, so they saw an empty one. They now rebuild the
+  kept JSON and form fields, or refuse an opaque body or a withheld field
+  they need and name the recording flag that fixes it. Read discovery
+  refuses a write with withheld fields or with no recorded parameter value
+  sent (#2819).
+
+### Tutorial
+
+- the break-it tutorial now shows a partial save: the backend stores the
+  encounter but drops the typed note, the app still shows its saved
+  message, and the read-back finds a blank note. The run halts with
+  `RECONCILIATION_REQUIRED` on the note's `field_equals` contract (#2905).
+- The quickstart tutorial bundle digests for Flow 4.1.0 are registered as a
+  public artifact (#2899).
+
+### Tests
+
+- The legacy whole-table contract's concurrent-diff test plants an
+  unrelated-row change after the first snapshot instead of racing
+  background traffic, so it no longer fails under load (#2919).
+
+## v4.1.0 (2026-11-30)
+
+### Self-serve wrap
+
+- `openadapt wrap --person` admits a program in two questions. Before the
+  agent's first run it shows what the agent may do (the app's origins, the
+  values passed, the declared text and the one record it may save) and asks
+  `Allow it? [y/N]`. The answer is recorded as the signed teach
+  authorization that admission requires, and the person's approver key and
+  roster are created on first use without a passphrase prompt. After the run
+  it asks `Admit this program if its test save verifies? [y/N]` once, for
+  the record checks, the step review and the admission, which happens only
+  after the canary is VERIFIED. Inputs are bound by digest. Before, the run
+  ended in `RECONCILIATION_REQUIRED` (`teach_auth_not_recorded`) (#2837).
+- Confirming a draft's parameters recompiles the plaintext draft in
+  plaintext, scoped to that thread. Under the default at-rest mode every
+  wrap with an input ended in `RECONCILIATION_REQUIRED` at the person's
+  confirmation (#2842).
+- `wrap publish` keeps `templates/constellations.json` intact. The outbound
+  scrubber treated it as free text, so every publish of a program with a
+  constellation was refused with `SANITIZATION_CHANGED_PROGRAM` (#2848).
+- A person at a terminal is stdin plus stdout or stderr, so the JSON result
+  of `wrap` can go to a file. An exception that `WrappedTask.call` turns into
+  `RECONCILIATION_REQUIRED` is now named, by type, on stderr.
+
+### Grounding and verification
+
+- An OCR constellation grounder resolves targets by the words around them,
+  scale-normalized, ahead of the image matcher. It handles icon-only targets
+  across a light/dark theme change, row actions and blank inputs.
+- Relative postconditions, semantic whole-run pixel gates, graded VERIFIED
+  floors and general on-screen read-back.
+- Closed-loop focus-before-write verification.
+- Exact read-back, and no retype without a verified clear (#2754).
+- Stricter evidence matching: labels bind only at a field's start or a hard
+  separator, lookalike values are refused before a guarded write, pagination
+  clicks bind to the found row, and dates and names match in one matcher.
+
+### Regulated desktops
+
+- A canvas backend and synthetic VDI pre-flight harnesses, a worklist
+  draft-to-commit co-pilot runner and clinic hooks wired into the replayer.
+- Opt-in zero-PHI paths: a Cloud Prepare bridge, a zero-data-retention VLM
+  grounder with Set-of-Mark tagging, and synthetic-twin masking.
+- MCP `continue_halted_run`, with a strict human sign-off boundary.
+
+### Native Windows
+
+- Windowless UIA controls (grid cells, headers, title bars, read-only
+  values) are read into approval evidence as digest-only or unverified, never
+  masked or complete.
+- The Windows agent refuses an exposed bind without a token.
+
 ## v4.0.1 (2026-11-25)
 
 ### Native Windows qualification
@@ -1504,7 +1596,7 @@ First release from the [OpenAdapt monorepo](https://github.com/OpenAdaptAI/OpenA
   ([#434](https://github.com/OpenAdaptAI/openadapt-flow/pull/434),
   [`a43e005`](https://github.com/OpenAdaptAI/openadapt-flow/commit/a43e005c5e7f2a19e4910b908f80bad7a0cb84d4))
 
-- **qualify**: Execute --break-it oracle gate before accept
+- **qualify**: Execute break-it oracle gate before accept
   ([`5a2ebc8`](https://github.com/OpenAdaptAI/openadapt-flow/commit/5a2ebc8b8d7530ae33f69f0e94212d37125643f0))
 
 - **qualify**: Propose production-shaped pins from a demo
@@ -2544,7 +2636,7 @@ First release from the [OpenAdapt monorepo](https://github.com/OpenAdaptAI/OpenA
 
 ### Features
 
-- **tutorial**: Add --break-it, the caught-fault demonstration
+- **tutorial**: Add break-it, the caught-fault demonstration
   ([#331](https://github.com/OpenAdaptAI/openadapt-flow/pull/331),
   [`902b987`](https://github.com/OpenAdaptAI/openadapt-flow/commit/902b9871ae0964744d6a9e0ae8a87973d654f838))
 

@@ -23,9 +23,18 @@ except ImportError:  # Python 3.10
     import tomli as tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
-VISION = ("numpy", "cv2", "PIL", "rapidocr_onnxruntime")
+VISION = ("numpy", "cv2", "PIL", "rapidocr_onnxruntime", "rapidocr")
 REFUSED = VISION + ("onnxruntime", "playwright", "torch", "scipy", "matplotlib")
-VISION_DISTRIBUTIONS = {"numpy", "opencv-python", "pillow", "rapidocr-onnxruntime"}
+# rapidocr and onnxruntime are the Python 3.13+ OCR engine; see
+# openadapt_flow/vision/rapidocr_engine.py.
+VISION_DISTRIBUTIONS = {
+    "numpy",
+    "opencv-python",
+    "pillow",
+    "rapidocr-onnxruntime",
+    "rapidocr",
+    "onnxruntime",
+}
 
 _SCRIPT = textwrap.dedent(
     """

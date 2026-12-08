@@ -81,6 +81,7 @@ a warning; request its superseding receipt before relying on continued success.
 | `contracts` | `authorization_passed`, `identity_passed`, `postcondition_passed`, `effect_passed`, `minimum_effect_strength`, nullable `observed_effect_strength`, `model_used`, `external_network_used` |
 | `delivery_uncertain`, `compensation_effect_verified` | Delivery uncertainty and independently checked compensation |
 | `seal_signature` | Optional issuer signature; absent or null means unsigned |
+| `synthetic_target` | Present only on a run against Cloud's own synthetic acceptance target, with the value `execute-synthetic-target-v1`. It is signed. `openadapt-agent seal verify` reports it, and every verifier refuses any other value. Such a run proves nothing about a customer system, so it never makes an agent result `sealed` |
 
 [`SealSignatureV1`](../../types/openadapt_types/seal.py) contains `schema`,
 `issuer`, `algorithm`, `key_id`, `receipt_sha256`, `run_id`, `issued_at` and

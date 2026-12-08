@@ -49,7 +49,10 @@ def _load() -> None:
 
         if active_backend_name() == "rapidocr":
             import cv2  # noqa: F401
-            import rapidocr_onnxruntime  # noqa: F401
+
+            from openadapt_flow.vision.rapidocr_engine import distribution
+
+            distribution()
 
         from openadapt_flow.vision.ocr import _get_engine
 
