@@ -997,6 +997,8 @@
         forceScroll,
         windowId,
       });
+      // A newer poll replaced this one; its own reply renders the state.
+      if (resp && resp.superseded) return { connected: hostConnected };
       const extras = {
         authPause: resp && resp.authPause ? resp.authPause : null,
         popupState: resp && resp.popupState ? resp.popupState : null,

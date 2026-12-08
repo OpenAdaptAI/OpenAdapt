@@ -2034,6 +2034,7 @@ def test_a_new_run_never_inherits_a_popup_restored_after_a_worker_restart() -> N
     bound_sets = [s for s in out["sessionSets"] if _BOUND_KEY in s["keys"]]
     assert bound_sets[0]["values"] == {
         _BOUND_KEY: {"runId": "run-2", "tabId": None},
+        _LAST_RUN_KEY: None,
         _POPUPS_KEY: [],
     }
 
@@ -2171,10 +2172,13 @@ def test_a_failed_run_change_write_is_retried_with_its_popup_cleanup() -> None:
     assert store[_BOUND_KEY] == {"runId": "run-2", "tabId": 10}
     # The retry wrote the cleanup and the new run together.
     retry = [
-        s for s in out["sessionSets"] if s["step"] == 6 and _BOUND_KEY in s["keys"]
+        s
+        for s in out["sessionSets"]
+        if s["step"] == 6 and {_BOUND_KEY, _POPUPS_KEY} <= set(s["keys"])
     ]
     assert retry[0]["values"] == {
         _BOUND_KEY: {"runId": "run-2", "tabId": None},
+        _LAST_RUN_KEY: None,
         _POPUPS_KEY: [],
     }
     # After a worker restart, run 1's popup is not restored for run 2.
@@ -3204,6 +3208,13 @@ def test_a_run_tab_that_navigates_before_load_keeps_its_own_popup() -> None:
 _LAST_RUN_KEY = "openadapt_copilot_last_run"
 _RUN_TAB = {"id": 30, "windowId": 1, "active": True, "url": "https://emr.example.com/"}
 
+_OTHER_RUN_TAB = {
+    "id": 31,
+    "windowId": 1,
+    "active": False,
+    "url": "https://emr.example.com/",
+}
+
 
 def _captions(run_id: str, outcome: str | None, count: int) -> dict:
     # `count` highlights, so the harness's per-message count says whose
@@ -3440,6 +3451,225 @@ def test_final_badges_survive_a_worker_restart() -> None:
     r = closed["results"]
     assert r[1]["lastRunTabId"] is None and r[1]["highlightedTabs"] == []
     assert closed["sessionStore"][_LAST_RUN_KEY] is None
+
+
+def test_an_older_live_poll_never_overwrites_the_same_runs_final_captions() -> None:
+    # Poll 1 for run A is still writing its tab binding when poll 2 binds A
+    # to tab 30 and poll 3 reports A finished. Poll 1 then resumes with the
+    # same run ID and run change: its two live captions must not replace the
+    # one final caption on tab 30, also when the tab reloads.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-a", None, 2),
+            "tabs": [_RUN_TAB],
+            "steps": [
+                # Run A is known but bound to no tab yet.
+                _sync(),
+                {"op": "storageSetDelay", "ms": 80},
+                {
+                    "op": "begin",
+                    "id": "p1",
+                    "msg": {"type": "COPILOT_SYNC_STATE", "tabId": 30},
+                    "sender": SIDE_PANEL,
+                },
+                {"op": "tick"},
+                {"op": "storageSetDelay", "ms": 0},
+                _sync(tabId=30),
+                {"op": "host", "state": _captions("run-a", "verified_done", 1)},
+                _sync(windowId=1),
+                {"op": "await", "id": "p1"},
+                _caption_ready(30),
+            ],
+        }
+    )
+    r = out["results"]
+    assert _highlight_counts(out, 5, 30) == [2]
+    assert _highlight_counts(out, 7, 30) == [1]
+    assert r[7]["lastRunConfirmedTerminal"] is True
+    assert r[8]["reply"]["superseded"] is True
+    assert _highlight_counts(out, 8, 30) == []
+    assert r[8]["lastRunConfirmedTerminal"] is True
+    assert _highlight_counts(out, 9, 30) == [1]
+
+
+def test_a_recording_popup_loses_the_runs_captions_when_the_run_tab_closes() -> None:
+    # Popup 31, opened for the run on tab 30, then starts a recording of its
+    # own. Tab 30 closes: 31 leaves the run, so its captions clear, but it
+    # keeps recording.
+    popup = {
+        "id": 31,
+        "windowId": 3,
+        "active": True,
+        "openerTabId": 30,
+        "url": "https://sso.example.com/login",
+    }
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-1", None, 1),
+            "tabs": [_RUN_TAB],
+            "steps": [
+                _sync(tabId=30),
+                {"op": "open", "tab": popup},
+                _start(window_id=3),
+                {"op": "close", "tabId": 30},
+                {"op": "evidence", "tabId": 31},
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[2]["recording"] is True and r[2]["recordingTabId"] == 31
+    assert r[3]["popups"] == []
+    assert _clears(out, 31) == [3]
+    assert r[3]["recording"] is True and r[3]["recordingTabId"] == 31
+    assert not any(
+        m["tabId"] == 31 and m["type"] == "SET_RECORDING" and m["active"] is False
+        for m in out["tabMessages"]
+    )
+    assert r[4]["captured"] is True
+
+
+def test_a_restart_sends_final_captions_to_the_stored_run_tab() -> None:
+    # The stored binding says run A moved to tab 31 but the last-run record,
+    # from an older write, still says 30. The binding wins after a restart.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-a", "verified_done", 1),
+            "sessionStore": {
+                _BOUND_KEY: {"runId": "run-a", "tabId": 31},
+                _LAST_RUN_KEY: {
+                    "runId": "run-a",
+                    "tabId": 30,
+                    "confirmedTerminal": False,
+                },
+            },
+            "tabs": [_RUN_TAB, _OTHER_RUN_TAB],
+            "steps": [_sync(windowId=1), _caption_ready(31), _caption_ready(30)],
+        }
+    )
+    r = out["results"]
+    assert r[0]["highlightedTabs"] == [31] and r[0]["lastRunTabId"] == 31
+    assert r[1]["highlightedTabs"] == [31]
+    assert r[2]["highlightedTabs"] == []
+
+
+def test_the_last_run_tab_is_stored_with_the_binding() -> None:
+    # Rebinding run A from tab 30 to 31 fails only where 31 would be stored as
+    # the last-run tab: the binding and the last-run tab still agree.
+    first = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-a", None, 1),
+            "tabs": [_RUN_TAB, _OTHER_RUN_TAB],
+            "steps": [
+                _sync(tabId=30),
+                {
+                    "op": "storageSetRejects",
+                    "rejects": [{"key": _LAST_RUN_KEY, "tabId": 31}],
+                },
+                _sync(tabId=31),
+            ],
+        }
+    )
+    store = first["sessionStore"]
+    assert store[_BOUND_KEY]["tabId"] == store[_LAST_RUN_KEY]["tabId"]
+    # A restarted worker sends A's final captions to that same tab.
+    restarted = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-a", "verified_done", 1),
+            "sessionStore": store,
+            "tabs": [_RUN_TAB, _OTHER_RUN_TAB],
+            "steps": [_sync(windowId=1)],
+        }
+    )
+    assert restarted["results"][0]["highlightedTabs"] == [store[_BOUND_KEY]["tabId"]]
+    # A failed write of the confirmed finish is retried by the next poll.
+    retried = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-a", None, 1),
+            "tabs": [_RUN_TAB],
+            "steps": [
+                _sync(tabId=30),
+                {"op": "host", "state": _captions("run-a", "verified_done", 1)},
+                {"op": "storageSetRejects", "rejects": [{"key": _LAST_RUN_KEY}]},
+                _sync(windowId=1),
+                {"op": "storageSetRejects", "rejects": []},
+                _sync(windowId=1),
+            ],
+        }
+    )
+    assert retried["results"][3]["lastRunConfirmedTerminal"] is True
+    assert retried["sessionStore"][_LAST_RUN_KEY] == {
+        "runId": "run-a",
+        "tabId": 30,
+        "confirmedTerminal": True,
+    }
+
+
+def test_a_revoked_run_never_gets_final_captions() -> None:
+    # Run A on tab 30 is being rebound to 31 when 31 closes: A is revoked and
+    # tab 30 cleared. A later verified_done poll for A shows its final
+    # captions nowhere, also when tab 30 reloads.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-a", None, 1),
+            "tabs": [_RUN_TAB, _OTHER_RUN_TAB],
+            "steps": [
+                _sync(tabId=30),
+                {"op": "storageSetDelay", "ms": 80},
+                {
+                    "op": "begin",
+                    "id": "rebind",
+                    "msg": {"type": "COPILOT_SYNC_STATE", "tabId": 31},
+                    "sender": SIDE_PANEL,
+                },
+                {"op": "tick"},
+                {"op": "close", "tabId": 31},
+                {"op": "storageSetDelay", "ms": 0},
+                {"op": "await", "id": "rebind"},
+                {"op": "sleep", "ms": 100},
+                {"op": "host", "state": _captions("run-a", "verified_done", 1)},
+                _sync(windowId=1),
+                _caption_ready(30),
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[4]["activeRunTabId"] is None
+    assert r[4]["lastRunTabId"] is None
+    assert r[9]["highlightedTabs"] == [] and r[9]["lastRunConfirmedTerminal"] is False
+    assert r[10]["highlightedTabs"] == []
+    assert out["sessionStore"]["openadapt_copilot_revoked_run"] == "run-a"
+    assert out["sessionStore"][_LAST_RUN_KEY] is None
+
+
+def test_a_failed_poll_keeps_a_confirmed_finish_on_its_tab() -> None:
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-1", None, 1),
+            "tabs": [_RUN_TAB],
+            "steps": [
+                _sync(windowId=1),
+                {"op": "host", "state": _captions("run-1", "verified_done", 1)},
+                _sync(windowId=1),
+                {"op": "hostFails", "fails": True},
+                _sync(windowId=1),
+                _caption_ready(30),
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[2]["lastRunConfirmedTerminal"] is True
+    assert r[4]["reply"]["ok"] is False
+    assert r[4]["lastRunTabId"] == 30 and r[4]["lastRunConfirmedTerminal"] is True
+    assert r[5]["highlightedTabs"] == [30]
+    assert out["sessionStore"][_LAST_RUN_KEY]["confirmedTerminal"] is True
 
 
 CONTENT_HARNESS = r"""
