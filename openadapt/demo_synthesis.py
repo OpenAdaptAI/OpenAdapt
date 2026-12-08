@@ -4505,9 +4505,16 @@ def run_batch_from_config(config: Mapping[str, Any]) -> BatchReport:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="python -m openadapt.demo_synthesis")
+    parser = argparse.ArgumentParser(
+        prog="python -m openadapt.demo_synthesis",
+        allow_abbrev=False,
+    )
     sub = parser.add_subparsers(dest="cmd", required=True)
-    run = sub.add_parser("run-batch", help="run a checked program over a worklist")
+    run = sub.add_parser(
+        "run-batch",
+        help="run a checked program over a worklist",
+        allow_abbrev=False,
+    )
     run.add_argument("--config", required=True, help="path to a JSON config")
     args = parser.parse_args(argv)
     if args.cmd == "run-batch":
