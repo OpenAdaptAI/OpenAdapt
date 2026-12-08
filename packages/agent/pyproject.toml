@@ -4,13 +4,12 @@ build-backend = "hatchling.build"
 
 [project]
 name = "openadapt-agent"
-version = "2.2.4"
+version = "2.3.0"
 description = "Let your AI agent enter information in apps with no API and get back whether it saved (MCP and Agent Skills)"
 readme = "README.md"
-# Matches openadapt-flow, which runs on 3.11 to 3.14 since #2907 (rapidocr
-# 3.8.4 replaces rapidocr-onnxruntime on 3.13 and newer). On 3.13 and 3.14 pip
-# skips every Flow release capped below 3.13, so this needs a Flow release
-# with that change on PyPI.
+# Matches openadapt-flow, which runs on 3.11 to 3.14 since 4.2.0 (rapidocr
+# 3.8.4 replaces rapidocr-onnxruntime on 3.13 and newer). The Flow floor below
+# is 4.2.0 so every Python in this range resolves a Flow release that supports it.
 requires-python = ">=3.11,<3.15"
 license = "MIT"
 authors = [
@@ -60,7 +59,8 @@ dependencies = [
     # Flow 3 moved its vision stack to the `vision` extra; replay needs it.
     # Flow 4 enables encryption at rest by default; the agent shells out to the
     # Flow CLI and loads bundle metadata through Flow's IR, so it accepts 4.x.
-    "openadapt-flow[vision]>=2.2.0,<5",
+    # 4.2.0 is the first Flow release that installs on Python 3.13 and 3.14.
+    "openadapt-flow[vision]>=4.2.0,<5",
     # Flow uses cryptography for encrypted bundles and signed runtime evidence.
     # Keep the published Agent artifact above the PKCS#7 oracle fixed by 50.0.0
     # (GHSA-g6cj-pr64-35w5), even when an existing environment already has an
@@ -98,7 +98,7 @@ tutorial = [
     # query, added in openadapt-flow 1.29.0. Older Flow falls back to the
     # simulated engine. Flow's macos extra (pyobjc, darwin-only markers) lets
     # `serve --authoring` without --url pin the frontmost macOS window.
-    "openadapt-flow[browser,macos,vision]>=2.2.0,<5",
+    "openadapt-flow[browser,macos,vision]>=4.2.0,<5",
 ]
 
 [project.scripts]
@@ -120,14 +120,6 @@ core-metadata-version = "2.4"
 
 [tool.hatch.build.targets.sdist]
 core-metadata-version = "2.4"
-
-[tool.uv.sources]
-# Lock against the in-tree Flow, like packages/connectors/eligibility. Every
-# Flow release on PyPI still needs rapidocr-onnxruntime, which stops at 3.12,
-# so a lock of the published Flow could not install on 3.13 or 3.14. Build
-# tools ignore this table; the published wheel still requires the Flow range
-# above from PyPI.
-openadapt-flow = { path = "../flow", editable = true }
 
 [tool.uv]
 # Wheel-only dependencies drop old Pythons (onnxruntime 1.24 has no cp310

@@ -1634,7 +1634,7 @@ wheels = [
 
 [[package]]
 name = "openadapt-agent"
-version = "2.2.4"
+version = "2.3.0"
 source = { editable = "." }
 dependencies = [
     { name = "anyio" },
@@ -1669,8 +1669,8 @@ requires-dist = [
     { name = "cryptography", specifier = ">=50.0.0" },
     { name = "jsonschema", specifier = ">=4.20.0" },
     { name = "mcp", specifier = ">=1.28,<3" },
-    { name = "openadapt-flow", extras = ["browser", "macos", "vision"], marker = "extra == 'tutorial'", editable = "../flow" },
-    { name = "openadapt-flow", extras = ["vision"], editable = "../flow" },
+    { name = "openadapt-flow", extras = ["browser", "macos", "vision"], marker = "extra == 'tutorial'", specifier = ">=4.2.0,<5" },
+    { name = "openadapt-flow", extras = ["vision"], specifier = ">=4.2.0,<5" },
     { name = "openadapt-privacy", extras = ["presidio"], marker = "extra == 'repair-screens'", specifier = ">=1.1.2" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.4.0" },
@@ -1680,8 +1680,8 @@ provides-extras = ["dev", "repair-screens", "a2a", "tutorial"]
 
 [[package]]
 name = "openadapt-flow"
-version = "4.1.0"
-source = { editable = "../flow" }
+version = "4.2.0"
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cryptography" },
     { name = "httpx" },
@@ -1689,6 +1689,10 @@ dependencies = [
     { name = "openadapt-types" },
     { name = "pydantic" },
     { name = "pyyaml" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/ef/cb/6aa8de814be5d601823236ca3a5bde1c501d4e5b45725ca5223e0e510f03/openadapt_flow-4.2.0.tar.gz", hash = "sha256:3d58744f7dd1c9f64c04a74eed5d1e1ecbc0aa82f82c0e1502299db4befb57d7", size = 66379191, upload-time = "2026-12-08T08:38:46.369Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/83/ba/13d4d70f7f5a9cdbc0e14909b2d5c46cfd25cf5d4da9eca2584b01084c45/openadapt_flow-4.2.0-py3-none-any.whl", hash = "sha256:fdd6636bd39402c8b36879b587c33b83d22a1015afa1c9bc730ed582995816f1", size = 6706748, upload-time = "2026-12-08T08:38:42.541Z" },
 ]
 
 [package.optional-dependencies]
@@ -1723,122 +1727,6 @@ vision = [
     { name = "rapidocr", marker = "python_full_version >= '3.13'" },
     { name = "rapidocr-onnxruntime", marker = "python_full_version < '3.13'" },
 ]
-
-[package.metadata]
-requires-dist = [
-    { name = "a2a-sdk", extras = ["http-server"], marker = "extra == 'a2a'", specifier = ">=1.3.1,<2" },
-    { name = "aardwolf", marker = "extra == 'rdp'", specifier = "==0.2.14" },
-    { name = "anthropic", marker = "extra == 'agent-test'", specifier = ">=0.40" },
-    { name = "anthropic", marker = "extra == 'dev'", specifier = ">=0.40" },
-    { name = "anthropic", marker = "extra == 'grounder'", specifier = ">=0.40" },
-    { name = "anyio", marker = "extra == 'agent'", specifier = ">=4.0" },
-    { name = "asn1crypto", marker = "extra == 'countersign'", specifier = ">=1.5" },
-    { name = "asn1crypto", marker = "extra == 'dev'", specifier = ">=1.5" },
-    { name = "cbor2", marker = "extra == 'dev'", specifier = ">=5.6,<6" },
-    { name = "cbor2", marker = "extra == 'receipts'", specifier = ">=5.6,<6" },
-    { name = "claude-agent-sdk", marker = "extra == 'claude-agent-sdk'", specifier = ">=0.2.174,<0.3" },
-    { name = "click", marker = "extra == 'privacy'", specifier = ">=8.0,<9" },
-    { name = "cryptography", specifier = ">=50.0" },
-    { name = "cryptography", marker = "extra == 'agent'", specifier = ">=50.0.0" },
-    { name = "cwt", marker = "extra == 'dev'", specifier = ">=3.3,<4" },
-    { name = "cwt", marker = "extra == 'receipts'", specifier = ">=3.3,<4" },
-    { name = "fastapi", marker = "extra == 'console'", specifier = ">=0.110" },
-    { name = "fastapi", marker = "extra == 'dev'", specifier = ">=0.110" },
-    { name = "fastapi", marker = "extra == 'execute'", specifier = ">=0.110" },
-    { name = "fastapi", marker = "extra == 'openenv'", specifier = ">=0.110" },
-    { name = "fastapi", marker = "extra == 'reward'", specifier = ">=0.110" },
-    { name = "fastapi", marker = "extra == 'service'", specifier = ">=0.110" },
-    { name = "fastapi", marker = "extra == 'service-mlx'", specifier = ">=0.110" },
-    { name = "httpx", specifier = ">=0.27" },
-    { name = "hypothesis", marker = "extra == 'dev'", specifier = ">=6.100" },
-    { name = "idna", specifier = ">=3.6" },
-    { name = "jinja2", marker = "extra == 'service-mlx'", specifier = ">=3.1,<4" },
-    { name = "jsonschema", marker = "extra == 'agent'", specifier = ">=4.20.0" },
-    { name = "jsonschema", marker = "extra == 'dev'", specifier = ">=4.21" },
-    { name = "keyring", marker = "extra == 'hosted'", specifier = ">=25" },
-    { name = "keyring", marker = "extra == 'keychain'", specifier = ">=24" },
-    { name = "langchain-core", marker = "extra == 'langgraph'", specifier = ">=1.7,<2" },
-    { name = "langgraph", marker = "extra == 'langgraph'", specifier = ">=1.2,<2" },
-    { name = "matplotlib", marker = "extra == 'dev'", specifier = ">=3.8" },
-    { name = "mcp", marker = "extra == 'agent'", specifier = ">=1.28,<3" },
-    { name = "mlx-vlm", marker = "extra == 'service-mlx'", specifier = ">=0.6.17,<0.8" },
-    { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.11" },
-    { name = "numpy", marker = "extra == 'dev'", specifier = ">=1.26" },
-    { name = "numpy", marker = "extra == 'vision'", specifier = ">=1.26" },
-    { name = "onnxruntime", marker = "python_full_version >= '3.13' and extra == 'dev'", specifier = ">=1.20" },
-    { name = "onnxruntime", marker = "python_full_version >= '3.13' and extra == 'vision'", specifier = ">=1.20" },
-    { name = "onnxruntime", marker = "extra == 'local-grounding'", specifier = ">=1.17" },
-    { name = "openadapt-capture", marker = "extra == 'capture'", specifier = ">=1.2.0" },
-    { name = "openadapt-flow", extras = ["agent"], marker = "extra == 'a2a'" },
-    { name = "openadapt-flow", extras = ["vision"], marker = "extra == 'browser'" },
-    { name = "openadapt-flow", extras = ["vision"], marker = "extra == 'capture'" },
-    { name = "openadapt-flow", extras = ["vision"], marker = "extra == 'linux'" },
-    { name = "openadapt-flow", extras = ["vision"], marker = "extra == 'local-grounding'" },
-    { name = "openadapt-flow", extras = ["vision"], marker = "extra == 'macos'" },
-    { name = "openadapt-flow", extras = ["vision"], marker = "extra == 'native-ocr'" },
-    { name = "openadapt-flow", extras = ["vision"], marker = "extra == 'openenv'" },
-    { name = "openadapt-flow", extras = ["vision"], marker = "extra == 'rdp'" },
-    { name = "openadapt-flow", extras = ["vision"], marker = "extra == 'windows'" },
-    { name = "openadapt-grounding", marker = "extra == 'grounding'", specifier = ">=0.1.0" },
-    { name = "openadapt-privacy", extras = ["presidio"], marker = "extra == 'privacy'", specifier = ">=1.1.4" },
-    { name = "openadapt-types", specifier = ">=0.24.2,<0.25.0" },
-    { name = "openai", marker = "extra == 'agent-test'", specifier = ">=1.60" },
-    { name = "openai-agents", marker = "extra == 'openai-agents'", specifier = ">=0.24,<0.25" },
-    { name = "opencv-python", marker = "extra == 'dev'", specifier = ">=4.9,<5.1" },
-    { name = "opencv-python", marker = "extra == 'vision'", specifier = ">=4.9,<5.1" },
-    { name = "openenv", marker = "extra == 'openenv'", specifier = ">=0.11,<0.12" },
-    { name = "pillow", marker = "extra == 'dev'", specifier = ">=10.0" },
-    { name = "pillow", marker = "extra == 'vision'", specifier = ">=10.0" },
-    { name = "playwright", marker = "extra == 'agent-test'", specifier = ">=1.44" },
-    { name = "playwright", marker = "extra == 'browser'", specifier = ">=1.44" },
-    { name = "playwright", marker = "extra == 'dev'", specifier = ">=1.44" },
-    { name = "playwright", marker = "extra == 'openenv'", specifier = ">=1.44" },
-    { name = "pydantic", specifier = ">=2.5" },
-    { name = "pygobject", marker = "sys_platform == 'linux' and extra == 'linux'", specifier = ">=3.46" },
-    { name = "pyobjc-core", marker = "sys_platform == 'darwin' and extra == 'native-ocr'", specifier = ">=10.0" },
-    { name = "pyobjc-framework-applicationservices", marker = "sys_platform == 'darwin' and extra == 'macos'", specifier = ">=10.3" },
-    { name = "pyobjc-framework-cocoa", marker = "sys_platform == 'darwin' and extra == 'macos'", specifier = ">=10.3" },
-    { name = "pyobjc-framework-cocoa", marker = "sys_platform == 'darwin' and extra == 'native-ocr'", specifier = ">=10.0" },
-    { name = "pyobjc-framework-quartz", marker = "sys_platform == 'darwin' and extra == 'macos'", specifier = ">=10.3" },
-    { name = "pytesseract", marker = "extra == 'dev'", specifier = ">=0.3.10" },
-    { name = "pytest", marker = "extra == 'dev'", specifier = ">=8" },
-    { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=5.0" },
-    { name = "pytest-timeout", marker = "extra == 'dev'", specifier = ">=2.2" },
-    { name = "pytest-xdist", marker = "extra == 'dev'", specifier = ">=3.6" },
-    { name = "python-pkcs11", marker = "extra == 'pkcs11'", specifier = ">=0.7" },
-    { name = "pywin32", marker = "sys_platform == 'win32' and extra == 'connector-windows'", specifier = ">=306" },
-    { name = "pywin32", marker = "sys_platform == 'win32' and extra == 'windows'", specifier = ">=312" },
-    { name = "pyyaml", specifier = ">=6.0" },
-    { name = "rapidocr", marker = "python_full_version >= '3.13' and extra == 'dev'", specifier = ">=3.8.4,<3.9" },
-    { name = "rapidocr", marker = "python_full_version >= '3.13' and extra == 'vision'", specifier = ">=3.8.4,<3.9" },
-    { name = "rapidocr-onnxruntime", marker = "python_full_version < '3.13' and extra == 'dev'", specifier = ">=1.3" },
-    { name = "rapidocr-onnxruntime", marker = "python_full_version < '3.13' and extra == 'vision'", specifier = ">=1.3" },
-    { name = "requests", marker = "extra == 'dev'", specifier = ">=2.31" },
-    { name = "requests", marker = "extra == 'windows'", specifier = ">=2.31" },
-    { name = "ruff", marker = "extra == 'dev'", specifier = "==0.17.0" },
-    { name = "scikit-image", marker = "extra == 'dev'", specifier = ">=0.22" },
-    { name = "sigstore", marker = "extra == 'dev'", specifier = ">=4.5,<5" },
-    { name = "sigstore", marker = "extra == 'registry'", specifier = ">=4.5,<5" },
-    { name = "tink", marker = "extra == 'dev'", specifier = ">=1.16,<2" },
-    { name = "transformers", marker = "extra == 'service-mlx'", specifier = ">=5.14,<5.18" },
-    { name = "uiautomation", marker = "sys_platform == 'win32' and extra == 'dev'", specifier = ">=2.0.20" },
-    { name = "uvicorn", marker = "extra == 'a2a'", specifier = ">=0.29" },
-    { name = "uvicorn", marker = "extra == 'console'", specifier = ">=0.29" },
-    { name = "uvicorn", marker = "extra == 'dev'", specifier = ">=0.29" },
-    { name = "uvicorn", marker = "extra == 'execute'", specifier = ">=0.29" },
-    { name = "uvicorn", marker = "extra == 'openenv'", specifier = ">=0.29" },
-    { name = "uvicorn", marker = "extra == 'reward'", specifier = ">=0.29" },
-    { name = "uvicorn", extras = ["standard"], marker = "extra == 'service'", specifier = ">=0.29" },
-    { name = "uvicorn", extras = ["standard"], marker = "extra == 'service-mlx'", specifier = ">=0.29" },
-    { name = "winrt-runtime", marker = "sys_platform == 'win32' and extra == 'native-ocr'", specifier = ">=2.0" },
-    { name = "winrt-windows-foundation", marker = "sys_platform == 'win32' and extra == 'native-ocr'", specifier = ">=2.0" },
-    { name = "winrt-windows-foundation-collections", marker = "sys_platform == 'win32' and extra == 'native-ocr'", specifier = ">=2.0" },
-    { name = "winrt-windows-globalization", marker = "sys_platform == 'win32' and extra == 'native-ocr'", specifier = ">=2.0" },
-    { name = "winrt-windows-graphics-imaging", marker = "sys_platform == 'win32' and extra == 'native-ocr'", specifier = ">=2.0" },
-    { name = "winrt-windows-media-ocr", marker = "sys_platform == 'win32' and extra == 'native-ocr'", specifier = ">=2.0" },
-    { name = "winrt-windows-storage-streams", marker = "sys_platform == 'win32' and extra == 'native-ocr'", specifier = ">=2.0" },
-]
-provides-extras = ["vision", "native-ocr", "browser", "agent-test", "dev", "grounder", "grounding", "local-grounding", "console", "countersign", "receipts", "keychain", "pkcs11", "execute", "windows", "connector-windows", "reward", "openenv", "macos", "linux", "rdp", "registry", "privacy", "hosted", "service", "service-mlx", "capture", "interop", "agent", "a2a", "claude-agent-sdk", "openai-agents", "langgraph"]
 
 [[package]]
 name = "openadapt-privacy"
