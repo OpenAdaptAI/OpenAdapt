@@ -1,7 +1,7 @@
 {
   "manifest_kind": "openadapt-platform-release-manifest",
   "schema_version": "2.0.0",
-  "generated_at": "2026-12-08T11:26:33+00:00",
+  "generated_at": "2026-12-08T17:15:26+00:00",
   "generation": {
     "files": [
       {
@@ -21,7 +21,7 @@
       "capture": "1.4.0",
       "desktop": "0.35.5",
       "flow": "4.2.0",
-      "launcher": "1.27.0",
+      "launcher": "1.28.0",
       "privacy": "1.1.4",
       "types": "0.24.3"
     }
@@ -29,12 +29,12 @@
   "components": {
     "launcher": {
       "package": "openadapt",
-      "version": "1.27.0",
+      "version": "1.28.0",
       "source": "pypi",
       "requires_python": ">=3.11",
       "requires": {
         "openadapt-agent": [
-          "<3,>=2.2.4"
+          "<3,>=2.3.0"
         ],
         "openadapt-capture": [
           "<2.0.0,>=1.2.0"
@@ -43,7 +43,7 @@
           ">=0.1.0"
         ],
         "openadapt-flow": [
-          "<5.0.0,>=4.1.0"
+          "<5.0.0,>=4.2.0"
         ],
         "openadapt-grounding": [
           ">=0.1.0"
@@ -67,21 +67,21 @@
       "dependency_constraints": [
         {
           "package": "openadapt-agent",
-          "requires": "<3,>=2.2.4",
+          "requires": "<3,>=2.3.0",
           "extras": null,
-          "marker": "python_version < \"3.13\""
+          "marker": "(python_version < \"3.15\" and (sys_platform != \"darwin\" or platform_machine != \"x86_64\" or python_version < \"3.14\")) and extra == \"agent\""
         },
         {
           "package": "openadapt-agent",
-          "requires": "<3,>=2.2.4",
+          "requires": "<3,>=2.3.0",
           "extras": null,
-          "marker": "python_version < \"3.13\" and extra == \"agent\""
+          "marker": "(python_version < \"3.15\" and (sys_platform != \"darwin\" or platform_machine != \"x86_64\" or python_version < \"3.14\")) and extra == \"all\""
         },
         {
           "package": "openadapt-agent",
-          "requires": "<3,>=2.2.4",
+          "requires": "<3,>=2.3.0",
           "extras": null,
-          "marker": "python_version < \"3.13\" and extra == \"all\""
+          "marker": "python_version < \"3.15\" and (sys_platform != \"darwin\" or platform_machine != \"x86_64\" or python_version < \"3.14\")"
         },
         {
           "package": "openadapt-capture",
@@ -121,111 +121,111 @@
         },
         {
           "package": "openadapt-flow",
-          "requires": "<5.0.0,>=4.1.0",
+          "requires": "<5.0.0,>=4.2.0",
           "extras": "browser",
-          "marker": "python_version < \"3.13\" and extra == \"all\""
+          "marker": "(python_version < \"3.15\" and (sys_platform != \"darwin\" or platform_machine != \"x86_64\" or python_version < \"3.14\")) and extra == \"all\""
         },
         {
           "package": "openadapt-flow",
-          "requires": "<5.0.0,>=4.1.0",
+          "requires": "<5.0.0,>=4.2.0",
           "extras": "browser",
-          "marker": "python_version < \"3.13\" and extra == \"browser\""
+          "marker": "(python_version < \"3.15\" and (sys_platform != \"darwin\" or platform_machine != \"x86_64\" or python_version < \"3.14\")) and extra == \"browser\""
         },
         {
           "package": "openadapt-flow",
-          "requires": "<5.0.0,>=4.1.0",
+          "requires": "<5.0.0,>=4.2.0",
           "extras": "browser,hosted",
-          "marker": "python_version < \"3.13\""
+          "marker": "python_version < \"3.15\" and (sys_platform != \"darwin\" or platform_machine != \"x86_64\" or python_version < \"3.14\")"
         },
         {
           "package": "openadapt-flow",
-          "requires": "<5.0.0,>=4.1.0",
+          "requires": "<5.0.0,>=4.2.0",
           "extras": "capture",
-          "marker": "python_version < \"3.13\" and extra == \"all\""
+          "marker": "(python_version < \"3.15\" and (sys_platform != \"darwin\" or platform_machine != \"x86_64\" or python_version < \"3.14\")) and extra == \"all\""
         },
         {
           "package": "openadapt-flow",
-          "requires": "<5.0.0,>=4.1.0",
+          "requires": "<5.0.0,>=4.2.0",
           "extras": "capture",
-          "marker": "python_version < \"3.13\" and extra == \"capture\""
+          "marker": "(python_version < \"3.15\" and (sys_platform != \"darwin\" or platform_machine != \"x86_64\" or python_version < \"3.14\")) and extra == \"capture\""
         },
         {
           "package": "openadapt-flow",
-          "requires": "<5.0.0,>=4.1.0",
+          "requires": "<5.0.0,>=4.2.0",
           "extras": "capture",
-          "marker": "python_version < \"3.13\" and extra == \"core\""
+          "marker": "(python_version < \"3.15\" and (sys_platform != \"darwin\" or platform_machine != \"x86_64\" or python_version < \"3.14\")) and extra == \"core\""
         },
         {
           "package": "openadapt-flow",
-          "requires": "<5.0.0,>=4.1.0",
+          "requires": "<5.0.0,>=4.2.0",
           "extras": "linux",
-          "marker": "(sys_platform == \"linux\" and python_version < \"3.13\") and extra == \"all\""
+          "marker": "(sys_platform == \"linux\" and python_version < \"3.15\") and extra == \"all\""
         },
         {
           "package": "openadapt-flow",
-          "requires": "<5.0.0,>=4.1.0",
+          "requires": "<5.0.0,>=4.2.0",
           "extras": "linux",
-          "marker": "(sys_platform == \"linux\" and python_version < \"3.13\") and extra == \"linux\""
+          "marker": "(sys_platform == \"linux\" and python_version < \"3.15\") and extra == \"linux\""
         },
         {
           "package": "openadapt-flow",
-          "requires": "<5.0.0,>=4.1.0",
+          "requires": "<5.0.0,>=4.2.0",
           "extras": "macos",
-          "marker": "(sys_platform == \"darwin\" and python_version < \"3.13\") and extra == \"all\""
+          "marker": "(sys_platform == \"darwin\" and python_version < \"3.15\" and (platform_machine != \"x86_64\" or python_version < \"3.14\")) and extra == \"all\""
         },
         {
           "package": "openadapt-flow",
-          "requires": "<5.0.0,>=4.1.0",
+          "requires": "<5.0.0,>=4.2.0",
           "extras": "macos",
-          "marker": "(sys_platform == \"darwin\" and python_version < \"3.13\") and extra == \"macos\""
+          "marker": "(sys_platform == \"darwin\" and python_version < \"3.15\" and (platform_machine != \"x86_64\" or python_version < \"3.14\")) and extra == \"macos\""
         },
         {
           "package": "openadapt-flow",
-          "requires": "<5.0.0,>=4.1.0",
+          "requires": "<5.0.0,>=4.2.0",
           "extras": "privacy",
-          "marker": "python_version < \"3.13\" and extra == \"all\""
+          "marker": "(python_version < \"3.15\" and (sys_platform != \"darwin\" or platform_machine != \"x86_64\" or python_version < \"3.14\")) and extra == \"all\""
         },
         {
           "package": "openadapt-flow",
-          "requires": "<5.0.0,>=4.1.0",
+          "requires": "<5.0.0,>=4.2.0",
           "extras": "privacy",
-          "marker": "python_version < \"3.13\" and extra == \"privacy\""
+          "marker": "(python_version < \"3.15\" and (sys_platform != \"darwin\" or platform_machine != \"x86_64\" or python_version < \"3.14\")) and extra == \"privacy\""
         },
         {
           "package": "openadapt-flow",
-          "requires": "<5.0.0,>=4.1.0",
+          "requires": "<5.0.0,>=4.2.0",
           "extras": "rdp",
-          "marker": "python_version < \"3.13\" and extra == \"all\""
+          "marker": "(python_version < \"3.15\" and (sys_platform != \"darwin\" or platform_machine != \"x86_64\" or python_version < \"3.14\")) and extra == \"all\""
         },
         {
           "package": "openadapt-flow",
-          "requires": "<5.0.0,>=4.1.0",
+          "requires": "<5.0.0,>=4.2.0",
           "extras": "rdp",
-          "marker": "python_version < \"3.13\" and extra == \"rdp\""
+          "marker": "(python_version < \"3.15\" and (sys_platform != \"darwin\" or platform_machine != \"x86_64\" or python_version < \"3.14\")) and extra == \"rdp\""
         },
         {
           "package": "openadapt-flow",
-          "requires": "<5.0.0,>=4.1.0",
+          "requires": "<5.0.0,>=4.2.0",
           "extras": "vision",
-          "marker": "python_version < \"3.13\" and extra == \"all\""
+          "marker": "(python_version < \"3.15\" and (sys_platform != \"darwin\" or platform_machine != \"x86_64\" or python_version < \"3.14\")) and extra == \"all\""
         },
         {
           "package": "openadapt-flow",
-          "requires": "<5.0.0,>=4.1.0",
+          "requires": "<5.0.0,>=4.2.0",
           "extras": "vision",
-          "marker": "python_version < \"3.13\" and extra == \"flow\""
+          "marker": "(python_version < \"3.15\" and (sys_platform != \"darwin\" or platform_machine != \"x86_64\" or python_version < \"3.14\")) and extra == \"flow\""
         },
         {
           "package": "openadapt-flow",
-          "requires": "<5.0.0,>=4.1.0",
+          "requires": "<5.0.0,>=4.2.0",
           "extras": "windows",
-          "marker": "python_version < \"3.13\" and extra == \"all\""
+          "marker": "(python_version < \"3.15\" and (sys_platform != \"darwin\" or platform_machine != \"x86_64\" or python_version < \"3.14\")) and extra == \"all\""
         },
         {
           "package": "openadapt-flow",
-          "requires": "<5.0.0,>=4.1.0",
+          "requires": "<5.0.0,>=4.2.0",
           "extras": "windows",
-          "marker": "python_version < \"3.13\" and extra == \"windows\""
+          "marker": "(python_version < \"3.15\" and (sys_platform != \"darwin\" or platform_machine != \"x86_64\" or python_version < \"3.14\")) and extra == \"windows\""
         },
         {
           "package": "openadapt-grounding",
@@ -279,7 +279,7 @@
           "package": "openadapt-types",
           "requires": "<0.25.0,>=0.24.2",
           "extras": null,
-          "marker": "python_version < \"3.13\""
+          "marker": "python_version < \"3.15\""
         },
         {
           "package": "openadapt-viewer",
@@ -302,23 +302,23 @@
       ],
       "provenance": {
         "repository": "OpenAdaptAI/OpenAdapt",
-        "release_ref": "v1.27.0",
-        "commit": "372e715b19e02871d94a2e3c37ff411d7f282d9c",
-        "tree": "48317064417d8f8d76a260dcbc3ea8224941c24b",
-        "url": "https://github.com/OpenAdaptAI/OpenAdapt/tree/v1.27.0"
+        "release_ref": "v1.28.0",
+        "commit": "5329a437a085582e8db6d165d997b25483f1f3f0",
+        "tree": "fe367a29804dc0648787f0b76b65cdd74a871225",
+        "url": "https://github.com/OpenAdaptAI/OpenAdapt/tree/v1.28.0"
       },
       "artifacts": [
         {
           "type": "bdist_wheel",
-          "filename": "openadapt-1.27.0-py3-none-any.whl",
-          "url": "https://files.pythonhosted.org/packages/68/de/33da5ee15d4840da39b8ce97f464e6108781fdc928ad1c6e0f9ccb3232f1/openadapt-1.27.0-py3-none-any.whl",
-          "sha256": "76f58d0cb8aa77e3f6191746d83eb0bcb28aa150d705d25ef9cb3c1cc24322c7"
+          "filename": "openadapt-1.28.0-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/1a/93/afb3ce36afd81f5328bc92cdada30a4d4f1df5c6172f9875a23b96ccf0e8/openadapt-1.28.0-py3-none-any.whl",
+          "sha256": "dc399779e06490af39f47672a824ff892fbf4af97e23b07865084e93209d2dd9"
         },
         {
           "type": "sdist",
-          "filename": "openadapt-1.27.0.tar.gz",
-          "url": "https://files.pythonhosted.org/packages/df/db/1c6026d5f7d22edf0ae391311ca2fcd4cf0cd7ce15995d220f05277c2b42/openadapt-1.27.0.tar.gz",
-          "sha256": "fb29065769fd1c16e1eb9a4a2cdb4369583d77ffef1c8893de78dec7e4ef7f58"
+          "filename": "openadapt-1.28.0.tar.gz",
+          "url": "https://files.pythonhosted.org/packages/45/21/ef27849672fb5e10e6bf435d97cb70450d9c37aceb9ca9f5eee9f9c61eed/openadapt-1.28.0.tar.gz",
+          "sha256": "3b71bf328ee782fee7770d54b7de32854fc2b546088cc2b10b6fc40fe426274f"
         }
       ]
     },
@@ -625,15 +625,15 @@
   "runtime_units": {
     "launcher_environment": {
       "kind": "launcher-environment",
-      "version": "1.27.0",
+      "version": "1.28.0",
       "source_component": "launcher",
       "entry_point": "openadapt",
       "requirements": {
-        "openadapt": "==1.27.0",
-        "openadapt-flow": "<5.0.0,>=4.1.0"
+        "openadapt": "==1.28.0",
+        "openadapt-flow": "<5.0.0,>=4.2.0"
       },
       "selected": {
-        "openadapt": "1.27.0",
+        "openadapt": "1.28.0",
         "openadapt-flow": "4.2.0"
       }
     },
@@ -860,23 +860,23 @@
       "scope": "selected-platform",
       "source_role": "launcher",
       "source_package": "openadapt",
-      "source_version": "1.27.0",
+      "source_version": "1.28.0",
       "target_role": "agent",
       "target_package": "openadapt-agent",
-      "requires": "<3,>=2.2.4",
+      "requires": "<3,>=2.3.0",
       "resolved": "2.3.0",
       "activations": [
         {
           "extras": null,
-          "marker": "python_version < \"3.13\""
+          "marker": "(python_version < \"3.15\" and (sys_platform != \"darwin\" or platform_machine != \"x86_64\" or python_version < \"3.14\")) and extra == \"agent\""
         },
         {
           "extras": null,
-          "marker": "python_version < \"3.13\" and extra == \"agent\""
+          "marker": "(python_version < \"3.15\" and (sys_platform != \"darwin\" or platform_machine != \"x86_64\" or python_version < \"3.14\")) and extra == \"all\""
         },
         {
           "extras": null,
-          "marker": "python_version < \"3.13\" and extra == \"all\""
+          "marker": "python_version < \"3.15\" and (sys_platform != \"darwin\" or platform_machine != \"x86_64\" or python_version < \"3.14\")"
         }
       ]
     },
@@ -884,7 +884,7 @@
       "scope": "selected-platform",
       "source_role": "launcher",
       "source_package": "openadapt",
-      "source_version": "1.27.0",
+      "source_version": "1.28.0",
       "target_role": "capture",
       "target_package": "openadapt-capture",
       "requires": "<2.0.0,>=1.2.0",
@@ -908,83 +908,83 @@
       "scope": "selected-platform",
       "source_role": "launcher",
       "source_package": "openadapt",
-      "source_version": "1.27.0",
+      "source_version": "1.28.0",
       "target_role": "flow",
       "target_package": "openadapt-flow",
-      "requires": "<5.0.0,>=4.1.0",
+      "requires": "<5.0.0,>=4.2.0",
       "resolved": "4.2.0",
       "activations": [
         {
           "extras": "browser",
-          "marker": "python_version < \"3.13\" and extra == \"all\""
+          "marker": "(python_version < \"3.15\" and (sys_platform != \"darwin\" or platform_machine != \"x86_64\" or python_version < \"3.14\")) and extra == \"all\""
         },
         {
           "extras": "browser",
-          "marker": "python_version < \"3.13\" and extra == \"browser\""
+          "marker": "(python_version < \"3.15\" and (sys_platform != \"darwin\" or platform_machine != \"x86_64\" or python_version < \"3.14\")) and extra == \"browser\""
         },
         {
           "extras": "browser,hosted",
-          "marker": "python_version < \"3.13\""
+          "marker": "python_version < \"3.15\" and (sys_platform != \"darwin\" or platform_machine != \"x86_64\" or python_version < \"3.14\")"
         },
         {
           "extras": "capture",
-          "marker": "python_version < \"3.13\" and extra == \"all\""
+          "marker": "(python_version < \"3.15\" and (sys_platform != \"darwin\" or platform_machine != \"x86_64\" or python_version < \"3.14\")) and extra == \"all\""
         },
         {
           "extras": "capture",
-          "marker": "python_version < \"3.13\" and extra == \"capture\""
+          "marker": "(python_version < \"3.15\" and (sys_platform != \"darwin\" or platform_machine != \"x86_64\" or python_version < \"3.14\")) and extra == \"capture\""
         },
         {
           "extras": "capture",
-          "marker": "python_version < \"3.13\" and extra == \"core\""
+          "marker": "(python_version < \"3.15\" and (sys_platform != \"darwin\" or platform_machine != \"x86_64\" or python_version < \"3.14\")) and extra == \"core\""
         },
         {
           "extras": "linux",
-          "marker": "(sys_platform == \"linux\" and python_version < \"3.13\") and extra == \"all\""
+          "marker": "(sys_platform == \"linux\" and python_version < \"3.15\") and extra == \"all\""
         },
         {
           "extras": "linux",
-          "marker": "(sys_platform == \"linux\" and python_version < \"3.13\") and extra == \"linux\""
+          "marker": "(sys_platform == \"linux\" and python_version < \"3.15\") and extra == \"linux\""
         },
         {
           "extras": "macos",
-          "marker": "(sys_platform == \"darwin\" and python_version < \"3.13\") and extra == \"all\""
+          "marker": "(sys_platform == \"darwin\" and python_version < \"3.15\" and (platform_machine != \"x86_64\" or python_version < \"3.14\")) and extra == \"all\""
         },
         {
           "extras": "macos",
-          "marker": "(sys_platform == \"darwin\" and python_version < \"3.13\") and extra == \"macos\""
+          "marker": "(sys_platform == \"darwin\" and python_version < \"3.15\" and (platform_machine != \"x86_64\" or python_version < \"3.14\")) and extra == \"macos\""
         },
         {
           "extras": "privacy",
-          "marker": "python_version < \"3.13\" and extra == \"all\""
+          "marker": "(python_version < \"3.15\" and (sys_platform != \"darwin\" or platform_machine != \"x86_64\" or python_version < \"3.14\")) and extra == \"all\""
         },
         {
           "extras": "privacy",
-          "marker": "python_version < \"3.13\" and extra == \"privacy\""
+          "marker": "(python_version < \"3.15\" and (sys_platform != \"darwin\" or platform_machine != \"x86_64\" or python_version < \"3.14\")) and extra == \"privacy\""
         },
         {
           "extras": "rdp",
-          "marker": "python_version < \"3.13\" and extra == \"all\""
+          "marker": "(python_version < \"3.15\" and (sys_platform != \"darwin\" or platform_machine != \"x86_64\" or python_version < \"3.14\")) and extra == \"all\""
         },
         {
           "extras": "rdp",
-          "marker": "python_version < \"3.13\" and extra == \"rdp\""
+          "marker": "(python_version < \"3.15\" and (sys_platform != \"darwin\" or platform_machine != \"x86_64\" or python_version < \"3.14\")) and extra == \"rdp\""
         },
         {
           "extras": "vision",
-          "marker": "python_version < \"3.13\" and extra == \"all\""
+          "marker": "(python_version < \"3.15\" and (sys_platform != \"darwin\" or platform_machine != \"x86_64\" or python_version < \"3.14\")) and extra == \"all\""
         },
         {
           "extras": "vision",
-          "marker": "python_version < \"3.13\" and extra == \"flow\""
+          "marker": "(python_version < \"3.15\" and (sys_platform != \"darwin\" or platform_machine != \"x86_64\" or python_version < \"3.14\")) and extra == \"flow\""
         },
         {
           "extras": "windows",
-          "marker": "python_version < \"3.13\" and extra == \"all\""
+          "marker": "(python_version < \"3.15\" and (sys_platform != \"darwin\" or platform_machine != \"x86_64\" or python_version < \"3.14\")) and extra == \"all\""
         },
         {
           "extras": "windows",
-          "marker": "python_version < \"3.13\" and extra == \"windows\""
+          "marker": "(python_version < \"3.15\" and (sys_platform != \"darwin\" or platform_machine != \"x86_64\" or python_version < \"3.14\")) and extra == \"windows\""
         }
       ]
     },
@@ -992,7 +992,7 @@
       "scope": "selected-platform",
       "source_role": "launcher",
       "source_package": "openadapt",
-      "source_version": "1.27.0",
+      "source_version": "1.28.0",
       "target_role": "types",
       "target_package": "openadapt-types",
       "requires": "<0.25.0,>=0.24.2",
@@ -1000,7 +1000,7 @@
       "activations": [
         {
           "extras": null,
-          "marker": "python_version < \"3.13\""
+          "marker": "python_version < \"3.15\""
         }
       ]
     }
