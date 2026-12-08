@@ -3033,12 +3033,14 @@ class SimplexTransducer:
         return statuses
 
     def _evaluate_verification_frame(
-        self, frame: Any, state: EpisodeState | None = None
+        self, frame: Any, state: EpisodeState | None = None, observation: Any = None
     ) -> tuple[bool, str, str | None]:
         """Verify non-editable, non-toast persisted delta + frame status.
 
         With ``state`` and a save to verify, the frame must also pass the
-        fresh-view save check (:meth:`_admit_save_evidence`).
+        fresh-view save check (:meth:`_admit_save_evidence`). With
+        ``observation``, the frame is attached to that screen and inherits its
+        editable and toast flags (:func:`with_screen_flags`).
 
         Returns ``(verified, reason, observed_effect_strength)``.
         """
@@ -3058,6 +3060,9 @@ class SimplexTransducer:
                 ),
                 "reopened": _extract_attr_or_key(frame, "reopened", False),
             }
+        if observation is not None:
+            fresh_view = _extract_attr_or_key(original, "fresh_view", None)
+            frame = with_screen_flags({**frame, "fresh_view": fresh_view}, observation)
         is_toast = bool(frame.get("is_toast", False))
         if is_toast:
             return (
@@ -3274,7 +3279,9 @@ class SimplexTransducer:
 
         # 1. Check Rung 3 / Rung 2 attached verifiers first
         if self.rung3_verifier is not None:
-            res = self.rung3_verifier(observation, task, state)
+            res = with_screen_flags(
+                self.rung3_verifier(observation, task, state), observation
+            )
             ok = self._admit_verifier_result(state, res)
             if ok:
                 self._mark_verified(state, commit_idx, tier=2)
@@ -3295,7 +3302,9 @@ class SimplexTransducer:
                 return action
 
         if self.rung2_verifier is not None:
-            res = self.rung2_verifier(observation, task, state)
+            res = with_screen_flags(
+                self.rung2_verifier(observation, task, state), observation
+            )
             ok = self._admit_verifier_result(state, res)
             if ok:
                 self._mark_verified(state, commit_idx, tier=1)
@@ -3347,7 +3356,9 @@ class SimplexTransducer:
         # 3. Check current observation if it already carries a reopened verification frame
         verif_frame = _extract_attr_or_key(observation, "verification_frame", None)
         if verif_frame is not None:
-            ok, reason, strength = self._evaluate_verification_frame(verif_frame, state)
+            ok, reason, strength = self._evaluate_verification_frame(
+                verif_frame, state, observation
+            )
             if ok and strength is not None:
                 tier = 1 if strength == "independent_session" else 0
                 self._mark_verified(state, commit_idx, tier=tier)
@@ -3643,7 +3654,7 @@ class SimplexTransducer:
             verif_frame = _extract_attr_or_key(observation, "verification_frame", None)
             if verif_frame is not None:
                 ok, _reason, strength = self._evaluate_verification_frame(
-                    verif_frame, state
+                    verif_frame, state, observation
                 )
                 if ok and strength is not None:
                     tier = 1 if strength == "independent_session" else 0

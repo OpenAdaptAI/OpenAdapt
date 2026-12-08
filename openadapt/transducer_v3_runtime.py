@@ -236,13 +236,20 @@ def with_screen_flags(result: Any, observation: Any) -> Any:
         return result
     view = fresh_view_of(result)
     if view is not None and view.kind == "separate_session":
-        return result
+        return result  # a malformed one (no session id) keeps the flags
     out = dict(result)
     if raw_obs.get("is_editable") or raw_obs.get("editable"):
         out["is_editable"] = True
     if raw_obs.get("is_toast") or raw_obs.get("toast"):
         out["is_toast"] = True
     return out
+
+
+def _declares_separate_session(result: Mapping[str, Any]) -> bool:
+    """``result`` says another session read it, valid evidence or not."""
+    view = result.get("fresh_view")
+    kind = view.get("kind") if isinstance(view, Mapping) else ""
+    return str(kind or "").strip().lower() == "separate_session"
 
 
 #: A saved value shorter than this is too easy to find by chance on a page,
@@ -1121,6 +1128,8 @@ class TransducerV3Hooks:
                 continue
             key, container = hit
             draft = (key, ids.get(str(target or ""), ""))
+            # Reinsert, so the drafts iterate in most-recent-write order.
+            ep.drafts.pop(draft, None)
             ep.drafts[draft] = str(value)
             ep.draft_containers[draft] = container
             ep.typed_keys_since_commit.add(key)
@@ -1389,9 +1398,9 @@ class TransducerV3Hooks:
         if back is None or readback_refusal(back) is not None:
             ep.screen_on_record = False
             return
-        view = fresh_view_of(back)
-        if view is not None and view.kind == "separate_session":
-            # Another session's text never vouches for this screen's fields.
+        if _declares_separate_session(back):
+            # Another session's text never vouches for this screen's fields,
+            # even when its evidence is malformed (no session id).
             ep.screen_on_record = False
             return
         saved = _norm_text(back.get("readback_text") or "")
