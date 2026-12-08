@@ -2482,7 +2482,11 @@ def test_aliased_keywords_beside_a_base_dict_pass_the_firewall() -> None:
     assert program(record, Ctx()) == {"status": "OK", "May Day": "r1"}
 
 
-def test_aliased_keywords_beside_a_pair_list_and_canonical_keys() -> None:
+def test_aliased_keywords_beside_a_pair_list_and_canonical_keys(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
     from openadapt.demo_synthesis import _unalias_code
 
     code = (
@@ -2499,16 +2503,13 @@ def test_aliased_keywords_beside_a_pair_list_and_canonical_keys() -> None:
     assert program(record, object()) == {"status": "OK", "May Day": "r1"}
 
     # Output key checks match _result_for_key: None cannot overwrite "None",
-    # while "R1" and "r1" share the same canonical key.
-    from types import SimpleNamespace
-
+    # while "R1" and "r1" share the same canonical key and confirm cleanly.
     runner = object.__new__(BatchQueueRunner)
-    runner.kernel = SimpleNamespace(
-        rejections=0, commits_sent=0, catalog=SimpleNamespace(has_commits=False)
-    )
+    runner.kernel = FakeKernel(_catalog())
     runner.key_field = "row_id"
+    runner.input_schema = SCHEMA
     runner.signing_key = None
-    runner.output_dir = Path(".")
+    runner.output_dir = tmp_path
 
     runner.program = lambda rec, ctx: {"row_id": None, "status": "OK"}
     with pytest.raises(Escalation) as exc:
@@ -2517,5 +2518,8 @@ def test_aliased_keywords_beside_a_pair_list_and_canonical_keys() -> None:
 
     runner.program = lambda rec, ctx: {"row_id": "r1", "status": "OK"}
     holder: dict[str, object] = {}
-    runner._wrapped(SimpleNamespace(row_id="R1"), holder)("r1", 1, 1)
+    wrapped = runner._wrapped(SimpleNamespace(row_id="R1"), holder)
+    wrapped("r1", 1, 1)
     assert holder["output"]["row_id"] == "r1"
+    assert wrapped.last_receipt is not None
+    assert wrapped.last_receipt.outcome == "confirmed"
