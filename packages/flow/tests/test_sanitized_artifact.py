@@ -3779,8 +3779,19 @@ def _template_bundle(tmp_path: Path) -> Path:
 
 def test_a_generated_template_path_of_a_verified_step_is_approved(tmp_path):
     bundle = _template_bundle(tmp_path)
+    (bundle / "templates" / "step_007_expect.png").write_bytes(_png())
+    (bundle / "workflow.json").write_text(
+        json.dumps(
+            {
+                "steps": [{"id": "step_000"}],
+                "program": {"states": {"s": {"step": {"id": "step_007"}}}},
+            }
+        ),
+        encoding="utf-8",
+    )
     destination = tmp_path / "sanitized"
     sanitize_artifact(bundle, destination, kind="bundle")
+    assert (destination / "templates" / "step_007_expect.png").is_file()
     approve_derivative(destination, source=bundle, reviewer="privacy-reviewer")
 
 

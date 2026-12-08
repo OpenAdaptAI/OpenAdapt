@@ -2107,18 +2107,25 @@ def _verified_generated_paths(
                     )
         else:
 
+            def add_step(step: Any) -> None:
+                step_id = step.get("id") if isinstance(step, dict) else None
+                if isinstance(step_id, str) and _STEP_ID.fullmatch(step_id):
+                    found.update(
+                        f"templates/{step_id}{tail}{sealed}"
+                        for tail in ("", "_expect")
+                        for sealed in (".png", ".png.enc")
+                    )
+
             def visit(node: Any) -> None:
                 if isinstance(node, dict):
-                    steps = node.get("steps")
-                    for step in steps if isinstance(steps, list) else ():
-                        step_id = step.get("id") if isinstance(step, dict) else None
-                        if isinstance(step_id, str) and _STEP_ID.fullmatch(step_id):
-                            found.update(
-                                f"templates/{step_id}{tail}{sealed}"
-                                for tail in ("", "_expect")
-                                for sealed in (".png", ".png.enc")
-                            )
-                    for child in node.values():
+                    # Steps sit in lists (``steps``, a dismissal's or undo's
+                    # ``steps``) or alone (a program graph state's ``step``).
+                    for key, child in node.items():
+                        if key == "step":
+                            add_step(child)
+                        elif key.endswith("steps") and isinstance(child, list):
+                            for step in child:
+                                add_step(step)
                         visit(child)
                 elif isinstance(node, list):
                     for child in node:
