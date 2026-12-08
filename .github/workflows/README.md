@@ -142,7 +142,8 @@ before deleting it.
 |---|---|---|---|---|
 | main.yml | `run-ci` | ubuntu-latest, Python 3.12 | ubuntu-latest, Python 3.12 | ubuntu-latest, Python 3.11 and 3.12, and macos-latest, Python 3.12; nightly and dispatch add macOS 3.11 |
 | main.yml | `unsupported-python-guard` | no | no | Python 3.13 and 3.14 |
-| packages.yml | `types`, `agent` | Python 3.12 | Python 3.12 | Python 3.11 and 3.12 |
+| packages.yml | `types` | Python 3.12 | Python 3.12 | Python 3.11 and 3.12 |
+| packages.yml | `agent` | Python 3.12 | Python 3.12 | Python 3.11 to 3.14 |
 | packages.yml | `verify-clean-install` | Python 3.12 | Python 3.12 | Python 3.11 and 3.12 |
 | packages.yml | `flow-lint`, `flow-critical`, `flow-onprem-offline` | yes | yes | yes |
 | ci.yml | `smoke` (with the file-size ratchet against the base and the generated-page check), `ci` | yes | yes | no |
@@ -393,6 +394,9 @@ pytest 9.2 once broke flow-unit on every pull request at once.
 
 When a job fails with "The lockfile at `uv.lock` needs to be updated", run
 `uv lock` in that directory and commit the lock.
+`packages/agent` and `packages/connectors/eligibility` lock against the
+in-tree Flow, so a Flow version or dependency change, a release included,
+needs `uv lock` in both.
 `tests/test_ci_locked_installs.py` fails on any workflow install that resolves
 at run time. The few that do on purpose are listed there with their reasons:
 the launcher's check of what a user's pip picks, the uv bootstrap and the
