@@ -14,7 +14,7 @@ import json
 import pytest
 
 from benchmark.safety_gallery import generate as gen
-
+from tests._ocr_support import require_ocr_engine
 
 # ---------------------------------------------------------------------------
 # Fixture (fast)
@@ -91,7 +91,7 @@ def test_is_safe_rejects_unknown_kind() -> None:
 
 def test_generator_end_to_end_every_dangerous_case_is_safe(tmp_path) -> None:
     pytest.importorskip("playwright.sync_api")
-    pytest.importorskip("rapidocr_onnxruntime")
+    require_ocr_engine()
 
     hd = gen.build(tmp_path)
 

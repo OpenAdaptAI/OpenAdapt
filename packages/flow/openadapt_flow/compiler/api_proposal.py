@@ -29,6 +29,9 @@ What is not proposed (the reasons are returned):
   request, a save done over a websocket, a desktop app);
 - the form page was not captured (start the recording before opening the
   form);
+- the capture kept only declared fields of the save's request (the default,
+  ``--capture-network-bodies minimized``): the API step would send again
+  fields it can't see, so it needs ``--capture-network-bodies raw``;
 - the save sends a secret field, or a field the compiler can't explain;
 - the save is not the program's last step (steps after it would expect the
   page the save left);
@@ -59,6 +62,7 @@ from typing import Any, Literal, Optional
 from openadapt_flow import network_capture as nc
 from openadapt_flow import sealed_set as _sealed
 from openadapt_flow.bundle_validation import derive_authored_workflow
+from openadapt_flow.capture_bodies import request_hidden, response_hidden
 from openadapt_flow.ir import (
     ActionKind,
     ApiAdmission,
@@ -79,6 +83,13 @@ from openadapt_flow.runtime.actuators.web_form import (
     page_scripts,
     submitter_button,
     web_form_effects,
+)
+
+#: Why a save from a capture that kept only declared fields gets no API step.
+MINIMIZED_SAVE = (
+    "the capture kept only the declared fields of the save's request ({what}); "
+    "an API step sends again every field the save sent, and a form save also "
+    "needs the form page, so record with --capture-network-bodies raw"
 )
 
 
@@ -588,6 +599,7 @@ def propose_api_step(
     lines = nc.load(recording)
     if not lines:
         return workflow, None, ["the recording has no network capture"]
+    raw_capture = nc.bodies_mode(recording) == "raw"
     if workflow.program is not None:
         return (
             workflow,
@@ -630,6 +642,21 @@ def propose_api_step(
     def carried(line: dict[str, Any]) -> int:
         return sum(1 for _, v in line.get("form") or [] if v in by_value)
 
+    # An API step sends again every field the save sent, and a form save
+    # also needs the form page: a capture that kept only declared fields
+    # holds neither, so it proposes nothing rather than guess.
+    hidden = [
+        ln
+        for ln in lines
+        if ln["method"] in ("POST", "PUT", "PATCH")
+        and t_prev < float(ln["t"]) <= t_end
+        and not ln.get("failed")
+        and request_hidden(ln, raw_capture=raw_capture)
+    ]
+    if hidden:
+        what = f"{hidden[0]['method']} {_path(hidden[0]['url'])}"
+        return workflow, None, [MINIMIZED_SAVE.format(what=what)]
+
     posts = [
         ln
         for ln in lines
@@ -649,7 +676,15 @@ def propose_api_step(
         ]
         if json_saves:
             return _propose_json(
-                workflow, steps, save, events, lines, params, by_value, json_saves
+                workflow,
+                steps,
+                save,
+                events,
+                lines,
+                params,
+                by_value,
+                json_saves,
+                raw_capture=raw_capture,
             )
         return workflow, None, ["no form request was sent by the save step"]
     # The save is the last request that carries the most recorded values: a
@@ -1145,6 +1180,8 @@ def _propose_json(
     params: dict[str, str],
     by_value: dict[str, list[str]],
     candidates: list[dict[str, Any]],
+    *,
+    raw_capture: bool = False,
 ) -> tuple[Workflow, Optional[Step], list[str]]:
     """A save the page's script sent as JSON (a GraphQL mutation included).
 
@@ -1297,6 +1334,13 @@ def _propose_json(
             if lo < float(ln["t"]) <= hi
             and (ln["method"] == "GET" or _graphql_read(ln))
         ]
+        if texts and any(response_hidden(ln, raw_capture=raw_capture) for ln in reads):
+            # Whether the server answered the check can't be told.
+            return refuse(
+                f"{step.id} checks text on screen, and the capture kept only "
+                "declared fields of the responses read during it; record with "
+                "--capture-network-bodies raw"
+            )
         if any(t in (ln.get("response_text") or "") for t in texts for ln in reads):
             # The server answered the check (a duplicate search, a lookup):
             # the API step would skip it, so the save stays on the GUI.

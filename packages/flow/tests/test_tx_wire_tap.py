@@ -50,6 +50,7 @@ FORBIDDEN_IMPORT_ROOTS = frozenset(
         "numpy",
         "cv2",
         "PIL",
+        "rapidocr",
         "rapidocr_onnxruntime",
         "onnxruntime",
         "playwright",

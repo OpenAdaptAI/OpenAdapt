@@ -11,11 +11,46 @@
   Re-record with `python scripts/record_quickstart.py --out
   docs/quickstart/story`. `quickstart.gif` predates the five-step story and
   needs a fresh `vhs` take.
-- `inline-screenshot.png`: the third act on a terminal that draws images
-  (WezTerm), with the halted run's screenshot beside the database's answer.
+- `inline-screenshot.png`: an earlier third act, which MockMed no longer
+  runs, on a terminal that draws images (WezTerm).
 - `timing-2026-10-20.json`: the engine tutorial with `--break-it` (what
-  `openadapt quickstart --break-it` ran before) against the new quickstart,
-  three rounds each, interleaved, from `scripts/quickstart_timing.py`.
+  the quickstart ran before) against the new quickstart, three rounds each,
+  interleaved, from `scripts/quickstart_timing.py`.
+
+## The quickstart on MockMed
+
+```bash
+uvx --python 3.12 openadapt@latest quickstart
+```
+
+- **Record the task, then compile a program.** A script records the task in
+  MockMed, a synthetic clinic app, and OpenAdapt compiles the recording.
+- **Run it on a new note.** The save is checked twice: the screen after the save (the form closed, no
+  error shown), then the record reopened with the typed note read back under
+  its label. The program is compiled from a copy of the demonstration with no
+  database snapshots, certified under the `screen-write` policy, and run with
+  the on-screen read-back as its only verifier; nothing reads the app's
+  database.
+- **Run it against a faulty server.** The demo server keeps the encounter
+  but drops its note and still reports success. The screen after the save
+  looks right and shows the note; the reopened record doesn't have it.
+  OpenAdapt stops, doesn't mark the save done, and leaves the record for a
+  person to check.
+- **Kill the runner mid-batch, then restart it.** A batch of two new notes runs
+  in a separate worker process. Each note's run reserves its key in the
+  engine's write ledger (`IdempotencyLedger`, in `restart/ledger/` under the
+  output folder) before its first action and records the outcome after the
+  check. When note 1 is saved and checked, the quickstart stops the
+  worker with SIGKILL, before note 2 starts. It then runs the batch again in
+  its own process with the same ledger: the replayer finds note 1's key and
+  sends no save for it (its report shows an idempotent replay with 0
+  actions), and note 2 runs and saves. Last, it reopens each patient's chart
+  in a browser and counts the encounters showing the note. That count alone
+  would not catch a resend: MockMed's demo save carries a fixed key the app
+  de-duplicates on. The evidence that no second save was sent is note 1's
+  restart report. Each note has its own copy of the clinic app, as in Act 2,
+  because the program reads the first encounter on the chart.
+  `--no-restart` skips this act.
 
 ## On a real app: `--app openemr`
 
@@ -25,7 +60,7 @@ openadapt quickstart --app openemr
 
 The same three acts on OpenEMR 8.0.0.3, a real open-source EHR, instead of the
 bundled MockMed. The default stays MockMed: it needs no Docker and finishes in
-about 22 seconds.
+about 30 seconds.
 
 - **Needs** Docker (Docker Desktop, or Podman with `DOCKER_HOST` pointed at
   its socket) and a clone of this repository, because the OpenEMR fixture is
@@ -57,7 +92,7 @@ about 22 seconds.
   account and browser. Each runs through the certified run path (the Standard
   run gate, then the REST record check) and is read back from OpenEMR's
   database with SQL: "✓ checked in OpenEMR's record".
-- **Act 3, break it.** The quickstart adds an existing chart (Rosa Delgado,
+- **Act 3, a referral that matches a chart.** The quickstart adds an existing chart (Rosa Delgado,
   born 1958-03-27), then runs a referral for a Rosa Delgado born 1958-03-22.
   OpenEMR's duplicate check lists the match, and the program stops before
   saving ("Stopped before saving: possible duplicate"). SQL finds 0 new charts.

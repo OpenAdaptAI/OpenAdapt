@@ -201,9 +201,8 @@ export function JudgmentCaseCapture({
   return (
     <Card id="qualification-judgment-cases-section">
       <CardHead
-        eyebrow="Judgment cases"
         title="Capture reviewed examples before you automate a choice"
-        sub="Use this optional path when the choice depends on institutional policy, precedence, or local context. Direct branch authoring remains the fast path."
+        sub="Use this optional path when the choice depends on institutional policy, precedence, or local context."
       />
       <Callout tone="info" title="An example is not a new policy.">
         A saved case can support a reviewed rule candidate. It cannot change a production

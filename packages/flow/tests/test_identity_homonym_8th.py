@@ -31,8 +31,10 @@ from datetime import date
 
 import pytest
 
+from tests._ocr_support import require_ocr_engine
+
 pytest.importorskip("playwright")
-pytest.importorskip("rapidocr_onnxruntime")
+require_ocr_engine()
 
 import openadapt_flow.vision as vision  # noqa: E402
 from openadapt_flow.ir import Anchor, Resolution, Step, Workflow  # noqa: E402
@@ -40,8 +42,8 @@ from openadapt_flow.runtime import identity as I  # noqa: E402
 from openadapt_flow.runtime.replayer import Replayer  # noqa: E402
 from openadapt_flow.validation.dense_surface import (  # noqa: E402
     DenseTable,
-    Row,
     RenderCondition,
+    Row,
     render_frame,
 )
 

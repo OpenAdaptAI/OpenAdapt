@@ -283,3 +283,31 @@ def test_escalation_capped():
     d.reset()
     d.observe_step("/a", DOM, None, _click("#a"))
     assert d.observe_step("/a", DOM, None, _click("#a")).escalate_effort
+
+
+def test_click_that_changes_the_screen_is_never_blacklisted():
+    # A control that once did nothing is cleared when its click later changes
+    # the screen; a cycle of screen-changing clicks names no control to avoid.
+    d = NoProgressDetector(stall_threshold=2)
+    other = DOM + [{"tag": "input", "selector": "#form"}]
+    d.observe_step("/a", DOM, None, None)
+    d.observe_step("/a", DOM, None, _click("#open"))  # nothing changed
+    d.observe_step("/a", other, None, _click("#open"))  # now it changed the screen
+    plan = None
+    for i in range(4):  # chart <-> form, each click changes the screen
+        dom, sel = (DOM, "#chart") if i % 2 == 0 else (other, "#open")
+        plan = d.observe_step("/a", dom, None, _click(sel)) or plan
+    assert plan is not None and plan.is_stalled and "alternate" in plan.hint
+    assert "#open" not in plan.blacklisted_selectors
+    assert "#chart" not in plan.blacklisted_selectors
+    assert "Do not retry" not in plan.hint
+
+
+def test_click_that_really_changes_nothing_is_still_a_stall():
+    d = NoProgressDetector(stall_threshold=2)
+    d.observe_step("/a", DOM, None, None)
+    d.observe_step("/a", DOM, None, _click("#dead"))
+    plan = d.observe_step("/a", DOM, None, _click("#dead"))
+    assert plan and plan.is_stalled and plan.stall_count == 2
+    assert plan.blacklisted_selectors == ["#dead"]
+    assert "Do not retry: #dead" in plan.hint

@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 from openadapt_types.check_level import (
     BASES,
+    INDEPENDENT_LEVELS,
     VERIFIED_LEVELS,
     CheckLevel,
     from_effect_strength,
@@ -63,16 +64,20 @@ def test_path_tables_are_derived_from_check_level() -> None:
         assert verify_run_mod._STRENGTH_RANK[strength] == int(level)
     for strength, rank in _EFFECT_STRENGTH_RANK.items():
         assert from_effect_strength(strength) == rank
-    # The runtime's VERIFIED floor is the ladder's weakest VERIFIED level.
-    assert VERIFIED_EFFECT_TIER.check_level is min(VERIFIED_LEVELS)
+    # The runtime's independent floor is the ladder's weakest independent level.
+    assert VERIFIED_EFFECT_TIER.check_level is min(INDEPENDENT_LEVELS)
+    # VERIFIED names every level from the post-save screen check up.
+    assert min(VERIFIED_LEVELS) is CheckLevel.SAME_SCREEN
     assert tier_floor("separate_session").check_level is CheckLevel.SEPARATE_SESSION
     assert tier_floor("system_of_record").check_level is CheckLevel.SYSTEM_OF_RECORD
 
 
 def test_each_basis_names_one_level() -> None:
+    assert level_for_basis("post_save_screen") is CheckLevel.SAME_SCREEN
+    assert level_for_basis("reopened_record") is CheckLevel.REOPENED
     assert level_for_basis("separate_session") is CheckLevel.SEPARATE_SESSION
     assert level_for_basis("fresh_reload") is CheckLevel.SEPARATE_SESSION
-    for basis in BASES[2:]:
+    for basis in BASES[4:]:
         assert level_for_basis(basis) is CheckLevel.SYSTEM_OF_RECORD
     with pytest.raises(ValueError):
         level_for_basis("screen")
@@ -91,8 +96,13 @@ def test_each_basis_names_one_level() -> None:
         (CheckLevel.SEPARATE_SESSION, "fresh_reload", False, False, "RECORDED"),
         # No basis: a level 3 or 4 read is never VERIFIED.
         (CheckLevel.SYSTEM_OF_RECORD, None, True, False, "RECORDED"),
-        (CheckLevel.REOPENED, None, True, False, "SHOWN"),
-        (CheckLevel.SAME_SCREEN, None, True, False, "SHOWN"),
+        # A screen read is VERIFIED only with the basis a complete post-save
+        # check earns; without it, it claims no check. SHOWN is never written.
+        (CheckLevel.SAME_SCREEN, "post_save_screen", True, False, "VERIFIED"),
+        (CheckLevel.REOPENED, "reopened_record", True, False, "VERIFIED"),
+        (CheckLevel.SAME_SCREEN, "post_save_screen", False, False, "RECORDED"),
+        (CheckLevel.REOPENED, None, True, False, "RECORDED"),
+        (CheckLevel.SAME_SCREEN, None, True, False, "RECORDED"),
         (CheckLevel.COUNTERPARTY_CONFIRMED, None, True, False, "CONFIRMED"),
         (CheckLevel.UNCHECKED, None, True, True, "ATTESTED"),
         (CheckLevel.UNCHECKED, None, True, False, "RECORDED"),
@@ -112,10 +122,20 @@ def test_a_raised_minimum_keeps_a_separate_session_read_from_verified() -> None:
         )
         == "RECORDED"
     )
-    # A minimum can raise the floor, never lower it below separate_session.
+    # A regulated floor keeps a complete post-save screen check from VERIFIED.
     assert (
-        outcome_word(CheckLevel.REOPENED, None, minimum=CheckLevel.SAME_SCREEN)
-        == "SHOWN"
+        outcome_word(
+            CheckLevel.SAME_SCREEN,
+            "post_save_screen",
+            minimum=CheckLevel.SEPARATE_SESSION,
+        )
+        == "RECORDED"
+    )
+    assert (
+        outcome_word(
+            CheckLevel.SAME_SCREEN, "post_save_screen", minimum=CheckLevel.SAME_SCREEN
+        )
+        == "VERIFIED"
     )
 
 
@@ -207,14 +227,17 @@ def test_same_evidence_same_level_word_and_basis_on_every_path(
     assert runtime == verify == direct == expected
 
 
-def test_screen_reads_are_shown_and_never_verified_on_every_path(tmp_path) -> None:
+def test_a_screen_tier_alone_never_earns_verified_on_any_path(tmp_path) -> None:
+    # Without a per-save screen check record, a tier 3 or 4 read claims no
+    # check: the tier alone never earns post_save_screen.
     for tier in (
         VerificationTier.PERSISTED_STATE_REACQUISITION,
         VerificationTier.IMMEDIATE_SCREEN,
     ):
         runtime = _key(_runtime_scope(int(tier)))
         verify = _key(_verify_run_scope(tier, tmp_path))
-        assert runtime == verify == (tier.check_level.label, "SHOWN", None)
+        assert runtime == verify == (tier.check_level.label, "RECORDED", None)
+        assert basis_for_tier(int(tier)) is None
 
 
 def test_verify_run_names_db_frame_for_a_sql_read() -> None:
@@ -390,12 +413,14 @@ def test_run_receipt_states_its_evidence_scope(checked_how, word, basis) -> None
     )
 
 
-def test_run_receipt_never_says_verified_below_level_3() -> None:
+def test_run_receipt_without_a_screen_check_record_is_not_verified() -> None:
     predicate = _statement(_run_report("reopened"))
     assert predicate["outcome"] == "UNKNOWN"
     assert predicate["reason_code"] == "below_verified_level"
-    # A confirmed level 2 re-read is SHOWN, never VERIFIED.
-    assert predicate["evidence_scope"]["word"] == "SHOWN"
+    # The runtime's report carries no per-save screen check yet, so a
+    # confirmed level 2 re-read earns no basis and claims no check.
+    assert predicate["evidence_scope"]["word"] == "RECORDED"
+    assert "basis" not in predicate["evidence_scope"]
 
 
 def test_run_receipt_without_a_readback_block_keeps_its_old_shape() -> None:
@@ -419,9 +444,11 @@ def test_stopped_run_receipt_is_recorded() -> None:
 
 
 def test_a_fresh_reload_is_never_level_2_or_4() -> None:
-    # A reopen without the reload proof has no basis and stays SHOWN; the
-    # reload basis can't be claimed for a reopen or a system-of-record read.
-    assert outcome_word(CheckLevel.REOPENED, None) == "SHOWN"
+    # A reopen without the reload proof is level 2; the reload basis can't be
+    # claimed for a reopen or a system-of-record read.
+    assert outcome_word(CheckLevel.REOPENED, None) == "RECORDED"
+    with pytest.raises(ValueError):
+        outcome_word(CheckLevel.SEPARATE_SESSION, "reopened_record")
     with pytest.raises(ValueError):
         outcome_word(CheckLevel.REOPENED, "fresh_reload")
     with pytest.raises(ValueError):

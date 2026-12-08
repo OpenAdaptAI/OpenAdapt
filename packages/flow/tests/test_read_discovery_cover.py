@@ -522,6 +522,44 @@ def test_cover_never_probes_a_remote_base(make_app):
     assert "not the local machine" in search.read_discovery["covering_read"]["reason"]
 
 
+def test_cover_refuses_when_no_write_sent_a_recorded_value(make_app):
+    # A raw capture whose write sent none of the recorded values: "the read
+    # holds every written value" would hold for any read, so nothing covers.
+    from openadapt_flow import record_check_synthesis as rcs
+
+    app = make_app(root="merged")
+    sent: list[str] = []
+    search = rcs.ReadSearch()
+    search.read_discovery = {"probes": []}
+    search.write_requests = [
+        {
+            "method": "POST",
+            "url": app.url + "/api/transfer",
+            "request_type": "application/json",
+            "body": json.dumps({"account": "acct-0001", "memo": "earlier memo"}),
+            "status": 200,
+        }
+    ]
+    promoted = rcs.Surface(
+        name="api_transfers",
+        config={"base_url": app.url, "records_path": "/api/transfers"},
+        after=[],
+        before=[],
+        before_recorded=False,
+        source="probe",
+    )
+    assert (
+        read_discovery.cover(
+            PARAMS, search, promoted, captured=[], get=lambda url: sent.append(url)
+        )
+        is None
+    )
+    assert sent == []
+    covering = search.read_discovery["covering_read"]
+    assert covering["status"] == "not found"
+    assert covering["reason"] == "the write sent no recorded parameter value"
+
+
 def test_sibling_paths_come_from_the_apps_own_gets():
     origin = "http://127.0.0.1:9"
     captured = [
