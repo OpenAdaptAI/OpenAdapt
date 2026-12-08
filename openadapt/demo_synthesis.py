@@ -45,6 +45,7 @@ import keyword
 import math
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -320,8 +321,15 @@ class FormatPreservingPhiShifter:
     """
 
     def __init__(
-        self, secret: bytes, *, today_ref: dt.date, max_weeks: int = 52
+        self,
+        secret: bytes | None = None,
+        *,
+        today_ref: dt.date,
+        max_weeks: int = 52,
     ) -> None:
+        # No secret: 32 random bytes for this session only, kept in memory.
+        if secret is None:
+            secret = secrets.token_bytes(32)
         if len(secret) < 16:
             raise ValueError("secret must be at least 16 bytes")
         self._secret = secret
@@ -445,7 +453,9 @@ class FormatPreservingPhiShifter:
         return self.shift_identifier(str(value))
 
     def opaque(self, text: str) -> str:
-        key = hashlib.sha256(str(text).encode("utf-8")).hexdigest()
+        key = hmac.new(
+            self._secret, f"opaque|{text}".encode("utf-8"), hashlib.sha256
+        ).hexdigest()
         if key not in self._opaque:
             self._opaque[key] = f"<OPAQUE_{len(self._opaque) + 1}>"
         return self._opaque[key]
@@ -4115,6 +4125,14 @@ class TraceSynthesizer:
         narration = self.shifter.vet_text(aliases.text(self.narration))
         catalog_desc = self._wire_catalog(catalog, aliases)
         guard = LocalEgressGuard(self.egress_ledger, policy=self._policy(vocabulary))
+        # Second check before the guard: no raw demonstration value may appear
+        # whole in the wire, whatever the vocabulary allows.
+        raw_literals = frozenset(
+            t for t in _trace_literals(traces) if t.strip().casefold() not in allowed
+        )
+        wire_words = frozenset(w.casefold() for w in vocabulary) | frozenset(
+            w.casefold() for w in self.shifter.output_vocabulary()
+        )
         allowed_anchors = tuple(sorted(catalog.anchors))
         anchor_specs = tuple(
             _anchor_spec_json(catalog.anchors[a]) for a in allowed_anchors
@@ -4127,6 +4145,9 @@ class TraceSynthesizer:
                 today_ref, shifted, narration, catalog_desc, feedback
             )
             wire = canonical_json(payload)
+            leaked = raw_value_leaks(wire, raw_literals, wire_words)
+            if leaked:
+                raise RawValueEgressError(leaked)
             verdict = guard.check_and_record(payload, destination="synthesizer")
             if not verdict.allowed:
                 raise EgressBlockedError(verdict)
@@ -4248,6 +4269,45 @@ _FEEDBACK_VOCAB = (
     "builtin rebinding WORK BUDGET ERROR BANNER WRITE REJECTED augmented assign "
     "REPLAY ESCALATED MISMATCH DIALOG CROSS ORIGIN NOT PINNED held out"
 ).split()
+
+
+class RawValueEgressError(RuntimeError):
+    """A payload held a raw demonstration value; nothing was sent.
+
+    The message gives only a count: the values themselves may be PHI.
+    """
+
+    def __init__(self, count: int) -> None:
+        self.count = count
+        super().__init__(
+            f"refused to send: {count} raw demonstration value(s) appear in the payload"
+        )
+
+
+def raw_value_leaks(
+    wire: str, raw_literals: Iterable[str], allowed_words: Iterable[str] = ()
+) -> int:
+    """How many raw values from ``raw_literals`` appear whole in ``wire``.
+
+    A value is looked for as a whole-word, case-folded match, both as written
+    and as JSON escapes it. A value of fewer than three characters, or made
+    only of ``allowed_words`` (the fixed vocabulary and the shifter's own
+    surrogates), carries nothing beyond that vocabulary and is skipped.
+    """
+    allowed = {w.casefold() for w in allowed_words}
+    haystack = wire.casefold()
+    count = 0
+    for raw in raw_literals:
+        text = str(raw).strip()
+        if len(text) < 3:
+            continue
+        words = [w.casefold() for w in re.findall(r"\w+", text)]
+        if not words or all(w in allowed for w in words):
+            continue
+        forms = {text.casefold(), json.dumps(text)[1:-1].casefold()}
+        if any(re.search(rf"(?<!\w){re.escape(f)}(?!\w)", haystack) for f in forms):
+            count += 1
+    return count
 
 
 def _trace_literals(traces: Sequence[DemoTrace]) -> set[str]:

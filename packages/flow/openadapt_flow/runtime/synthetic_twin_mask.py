@@ -4,6 +4,10 @@ Replaces known dossier strings and detected PHI/PII patterns (dates, phone
 numbers, SSNs, emails, currency amounts, member IDs) with format-preserving
 realistic fake values before a screenshot or prompt is sent to an external VLM,
 then translates any returned synthetic tokens back to the local values.
+Twins come from HMAC-SHA256 under a random per-session key, so a twin can't
+be reversed by hashing candidate values. Values no dossier listed are masked
+when a label, a title or the ``LAST, First`` layout marks them, and bare runs
+of six or more digits always are.
 
 Dossier values are matched by category, not only as exact strings:
 case-folded, accent-stripped name components in any order (so
@@ -23,9 +27,12 @@ package stays importable without the ``vision`` extra.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import io
 import re
+import secrets
 import unicodedata
+import warnings
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional, Sequence
 
@@ -68,6 +75,60 @@ _PATTERN_SPECS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("currency", _CURRENCY_RE),
     ("member_id", _MEMBER_ID_RE),
 )
+
+# Values no dossier listed, found by the label or title a screen puts next to
+# them. Each pattern masks only its ``v`` group, so the label stays readable.
+# A bare capitalized pair ("Save Changes") is never taken as a name: only a
+# label, a title or the ``LAST, First`` layout marks one.
+_NAME_WORD = r"[A-Z][A-Za-z'\-]+"
+_LABELED_NAME_RE = re.compile(
+    r"(?i:\b(?:patient|member|subscriber|insured|guarantor|beneficiary|client|"
+    r"resident|employee|customer|full|contact)?\s*name|\bpatient|\bmember|"
+    r"\bsubscriber|\binsured|\bguarantor)\s*[:#]\s*"
+    rf"(?P<v>{_NAME_WORD}(?:,\s*|\s+){_NAME_WORD}(?:\s+[A-Z]\.?(?!\w))?)"
+)
+_TITLED_NAME_RE = re.compile(
+    rf"\b(?:Dr|Mr|Mrs|Ms|Mx)\.?\s+(?P<v>{_NAME_WORD}(?:\s+{_NAME_WORD})?)"
+)
+# ``OKONKWO, Margaret``: an upper-case surname of three or more letters, a
+# comma and a capitalized given name. Pairs of interface words in that layout
+# ("CSV, Excel", "FAQ, Help") are left alone.
+_UI_WORDS = (
+    "OK|CSV|PDF|FAQ|XML|JSON|HTML|API|URL|USA|NEW|ALL|YES|ADD|"
+    "Cancel|Excel|Help|Save|Close|Edit|Delete|Next|Back|Yes|No|Submit|Search|"
+    "Print|Export|Import|Open|View|Home|Settings|Apply|Reset|Clear|Word|Text"
+)
+_LAST_FIRST_RE = re.compile(
+    rf"\b(?P<v>(?!(?:{_UI_WORDS}),)[A-Z][A-Z'\-]{{2,}},\s?"
+    rf"(?!(?:{_UI_WORDS})\b)[A-Z][a-z'\-]+[A-Za-z'\-]*)\b"
+)
+_LABELED_ID_RE = re.compile(
+    r"(?i:\b(?:mrn|chart|medical\s+record|record|patient\s+id|member\s+id|"
+    r"subscriber\s+id|account|acct|policy|claim|case)\s*(?:no\.?|number|#)?)"
+    r"\s*[:#]?\s*(?P<v>(?=[A-Za-z0-9-]*\d)[A-Za-z0-9][A-Za-z0-9-]{3,})"
+)
+_LABELED_DOB_RE = re.compile(
+    r"(?i:\b(?:dob|d\.o\.b\.|date\s+of\s+birth|birth\s*date|born))\s*[:#]?\s*"
+    r"(?P<v>\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4})"
+)
+#: Six or more digits standing alone: a chart number or account number. An
+#: order number or a timestamp is masked too; that costs a VLM a number it
+#: rarely needs, while letting an unlisted MRN through would leak it.
+_BARE_DIGITS_RE = re.compile(r"(?<![\w$.,/-])(?P<v>\d{6,12})(?![\w/-])")
+
+_UNLISTED_SPECS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("name", _LABELED_NAME_RE),
+    ("name", _TITLED_NAME_RE),
+    ("name", _LAST_FIRST_RE),
+    ("generic", _LABELED_ID_RE),
+    ("date", _LABELED_DOB_RE),
+    ("generic", _BARE_DIGITS_RE),
+)
+
+
+class InsecureTwinSeedWarning(UserWarning):
+    """A projector was built from a guessable seed instead of a secret key."""
+
 
 _FIRST_NAMES: tuple[str, ...] = (
     "Claire",
@@ -158,9 +219,15 @@ class MaskReport:
     leaked_box_indices: tuple[int, ...] = ()
 
 
-def _hash_int(seed: int, raw: str, nonce: int) -> int:
-    digest = hashlib.sha256(f"{seed}:{nonce}:{raw}".encode("utf-8")).digest()
-    return int.from_bytes(digest[:8], "big")
+def _hash_int(hkey: bytes, raw: str, nonce: int) -> int:
+    """64 bits of HMAC-SHA256 over ``raw`` under the projector's secret key.
+
+    Without the key, a twin says nothing about its raw value: an attacker who
+    sees ``MRN-731904`` can't hash every six-digit MRN to find the original,
+    as they could when twins came from an unkeyed hash with a known seed.
+    """
+    digest = hmac.new(hkey, f"{nonce}:{raw}".encode("utf-8"), hashlib.sha256)
+    return int.from_bytes(digest.digest()[:8], "big")
 
 
 def _infer_category(value: str, key_hint: Optional[str] = None) -> str:
@@ -210,16 +277,16 @@ def _infer_category(value: str, key_hint: Optional[str] = None) -> str:
     return "generic"
 
 
-def _gen_iso_date(seed: int, raw: str, nonce: int) -> str:
-    h = _hash_int(seed, raw, nonce)
+def _gen_iso_date(hkey: bytes, raw: str, nonce: int) -> str:
+    h = _hash_int(hkey, raw, nonce)
     year = 1950 + (h % 50)
     month = 1 + ((h >> 8) % 12)
     day = 1 + ((h >> 16) % 28)
     return f"{year:04d}-{month:02d}-{day:02d}"
 
 
-def _gen_us_date(seed: int, raw: str, nonce: int) -> str:
-    h = _hash_int(seed, raw, nonce)
+def _gen_us_date(hkey: bytes, raw: str, nonce: int) -> str:
+    h = _hash_int(hkey, raw, nonce)
     year = 1950 + (h % 50)
     month = 1 + ((h >> 8) % 12)
     day = 1 + ((h >> 16) % 28)
@@ -231,16 +298,16 @@ def _gen_us_date(seed: int, raw: str, nonce: int) -> str:
     return f"{m_str}/{d_str}/{year:04d}"
 
 
-def _gen_date(seed: int, raw: str, nonce: int) -> str:
+def _gen_date(hkey: bytes, raw: str, nonce: int) -> str:
     """A fake date in ``raw``'s layout (``Apr 14, 1988`` -> ``Jul 3, 1962``)."""
-    h = _hash_int(seed, raw, nonce)
+    h = _hash_int(hkey, raw, nonce)
     reading = (1950 + (h % 50), 1 + ((h >> 8) % 12), 1 + ((h >> 16) % 28))
     rendered = render_like(raw, reading) or month_like(raw, reading[1])
-    return rendered if rendered is not None else _gen_generic(seed, raw, nonce)
+    return rendered if rendered is not None else _gen_generic(hkey, raw, nonce)
 
 
-def _gen_ssn(seed: int, raw: str, nonce: int) -> str:
-    h = _hash_int(seed, raw, nonce)
+def _gen_ssn(hkey: bytes, raw: str, nonce: int) -> str:
+    h = _hash_int(hkey, raw, nonce)
     # Valid-shaped non-real area code outside 000, 666, and 900-999.
     area = 200 + (h % 450)
     group = 10 + ((h >> 12) % 89)
@@ -248,8 +315,8 @@ def _gen_ssn(seed: int, raw: str, nonce: int) -> str:
     return f"{area:03d}-{group:02d}-{serial:04d}"
 
 
-def _gen_phone(seed: int, raw: str, nonce: int) -> str:
-    h = _hash_int(seed, raw, nonce)
+def _gen_phone(hkey: bytes, raw: str, nonce: int) -> str:
+    h = _hash_int(hkey, raw, nonce)
     area = 201 + (h % 780)
     if area == 555:
         area = 556
@@ -269,16 +336,16 @@ def _gen_phone(seed: int, raw: str, nonce: int) -> str:
     return "".join(chars)
 
 
-def _gen_email(seed: int, raw: str, nonce: int) -> str:
-    h = _hash_int(seed, raw, nonce)
+def _gen_email(hkey: bytes, raw: str, nonce: int) -> str:
+    h = _hash_int(hkey, raw, nonce)
     first = _FIRST_NAMES[h % len(_FIRST_NAMES)].lower()
     last = _LAST_NAMES[(h >> 8) % len(_LAST_NAMES)].lower()
     num = 10 + ((h >> 16) % 89)
     return f"{first}.{last}{num}@example.test"
 
 
-def _gen_currency(seed: int, raw: str, nonce: int) -> str:
-    h = _hash_int(seed, raw, nonce)
+def _gen_currency(hkey: bytes, raw: str, nonce: int) -> str:
+    h = _hash_int(hkey, raw, nonce)
     has_cents = "." in raw
     has_commas = "," in raw
     raw_num = raw.lstrip("$").replace(",", "")
@@ -295,9 +362,9 @@ def _gen_currency(seed: int, raw: str, nonce: int) -> str:
     return f"${formatted_dollars}"
 
 
-def _gen_member_id(seed: int, raw: str, nonce: int) -> str:
+def _gen_member_id(hkey: bytes, raw: str, nonce: int) -> str:
     """Preserve prefix and separator layout while replacing digits deterministically."""
-    h = _hash_int(seed, raw, nonce)
+    h = _hash_int(hkey, raw, nonce)
     out: list[str] = []
     # Keep leading alphabetic prefix (e.g. "MRN", "MEM", "ID") so visual layout
     # and semantics stay recognizable to a VLM.
@@ -307,7 +374,7 @@ def _gen_member_id(seed: int, raw: str, nonce: int) -> str:
     out.append(raw[:prefix_end])
     state = h
     for i, ch in enumerate(raw[prefix_end:], start=prefix_end):
-        state = _hash_int(seed, f"{raw}:{i}", nonce + i)
+        state = _hash_int(hkey, f"{raw}:{i}", nonce + i)
         if ch.isdigit():
             out.append(str(state % 10))
         elif ch.isupper():
@@ -319,8 +386,8 @@ def _gen_member_id(seed: int, raw: str, nonce: int) -> str:
     return "".join(out)
 
 
-def _gen_name(seed: int, raw: str, nonce: int) -> str:
-    h = _hash_int(seed, raw, nonce)
+def _gen_name(hkey: bytes, raw: str, nonce: int) -> str:
+    h = _hash_int(hkey, raw, nonce)
     words = raw.split()
     first = _FIRST_NAMES[h % len(_FIRST_NAMES)]
     last = _LAST_NAMES[(h >> 8) % len(_LAST_NAMES)]
@@ -332,11 +399,11 @@ def _gen_name(seed: int, raw: str, nonce: int) -> str:
     return f"{first} {mid}. {last}"
 
 
-def _gen_generic(seed: int, raw: str, nonce: int) -> str:
-    h = _hash_int(seed, raw, nonce)
+def _gen_generic(hkey: bytes, raw: str, nonce: int) -> str:
+    h = _hash_int(hkey, raw, nonce)
     out: list[str] = []
     for i, ch in enumerate(raw):
-        v = _hash_int(seed, f"{raw}:{i}", nonce + i)
+        v = _hash_int(hkey, f"{raw}:{i}", nonce + i)
         if ch.isdigit():
             out.append(str(v % 10))
         elif ch.isupper():
@@ -498,15 +565,42 @@ class SyntheticTwinProjector:
 
     Every raw value maps to a unique format-preserving synthetic twin, and
     every synthetic twin maps back to its exact original raw value.
+
+    Twins come from HMAC-SHA256 under a secret key. By default the key is 32
+    random bytes from :func:`secrets.token_bytes`, made per projector and
+    never written anywhere, so twins can't be reversed by hashing every
+    candidate value. Pass ``secret=`` (at least 16 bytes) to share one key
+    between projectors that must agree. ``seed=`` is for tests only: it
+    derives a guessable key and warns with :class:`InsecureTwinSeedWarning`.
     """
 
     def __init__(
         self,
         dossier: Optional[Mapping[str, str]] = None,
         *,
-        seed: int = 0,
+        secret: Optional[bytes] = None,
+        seed: Optional[int] = None,
     ) -> None:
-        self._seed = int(seed)
+        if secret is not None and seed is not None:
+            raise ValueError("pass secret= or seed=, not both")
+        if secret is not None:
+            if len(secret) < 16:
+                raise ValueError("secret must be at least 16 bytes")
+            self._hkey = bytes(secret)
+        elif seed is not None:
+            warnings.warn(
+                "SyntheticTwinProjector(seed=...) derives a guessable key, so "
+                "anyone who knows the seed can reverse short twins such as "
+                "MRNs; use it only in tests. Leave seed unset for a random "
+                "per-session key, or pass secret=.",
+                InsecureTwinSeedWarning,
+                stacklevel=2,
+            )
+            self._hkey = hashlib.sha256(
+                f"openadapt-twin-test-seed:{int(seed)}".encode("utf-8")
+            ).digest()
+        else:
+            self._hkey = secrets.token_bytes(32)
         self._dossier: dict[str, str] = {}
         self._raw_to_twin: dict[str, str] = {}
         self._twin_to_raw: dict[str, str] = {}
@@ -558,7 +652,7 @@ class SyntheticTwinProjector:
         cat = category or _infer_category(raw_value)
         gen = _GENERATORS.get(cat, _gen_generic)
         for nonce in range(1024):
-            candidate = gen(self._seed, raw_value, nonce)
+            candidate = gen(self._hkey, raw_value, nonce)
             if (
                 candidate != raw_value
                 and candidate not in self._twin_to_raw
@@ -610,7 +704,7 @@ class SyntheticTwinProjector:
         reading = self._date_twin_reading.get(key)
         if reading is None:
             for nonce in range(1024):
-                h = _hash_int(self._seed, f"date:{key}", nonce)
+                h = _hash_int(self._hkey, f"date:{key}", nonce)
                 candidate = (
                     1950 + (h % 50),
                     1 + ((h >> 8) % 12),
@@ -738,8 +832,10 @@ class SyntheticTwinProjector:
 
         Exact registered values are replaced first; then every dossier
         occurrence found by :meth:`_match_hits` (longest first, digit runs
-        last); then regex-detected PHI patterns and any date with a
-        four-digit year.
+        last); then regex-detected PHI patterns, values no dossier listed
+        (a name after a label such as ``Patient:`` or a title such as
+        ``Dr.``, a ``LAST, First`` name, a labeled ID or birth date, a bare
+        run of six or more digits) and any date with a four-digit year.
 
         Args:
             text: Text to mask.
@@ -802,6 +898,11 @@ class SyntheticTwinProjector:
         for cat, pattern in _PATTERN_SPECS:
             for match in pattern.finditer(text):
                 _add(match.start(), match.end(), cat)
+        # 5. Values no dossier listed: labeled or titled names, labeled IDs and
+        # birth dates, and long bare digit runs.
+        for cat, pattern in _UNLISTED_SPECS:
+            for match in pattern.finditer(text):
+                _add(match.start("v"), match.end("v"), cat)
         for span in find_dates(text):
             if span.full_year:
                 _add(span.start, span.end, "date")
