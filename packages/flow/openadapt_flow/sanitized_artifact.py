@@ -2295,7 +2295,9 @@ def _verified_generated_paths(
     artifact has no such file. None means there is no record to check names
     against, so generated-looking names are scrubbed like any other."""
     name = {"recording": "events.jsonl", "bundle": "workflow.json"}.get(kind)
-    raw = read(name) if name is not None else None
+    if name is None:
+        return None
+    raw = read(name)
     if raw is None:
         return None
     found: set[str] = set()
