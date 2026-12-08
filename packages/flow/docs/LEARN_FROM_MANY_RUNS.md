@@ -96,7 +96,7 @@ as suggestions, never applied. Today a script calls `induce_candidate` and
 
 A candidate becomes a program only through `admit`:
 
-1. Record the task once with Capture, so the program has real anchors.
+1. Record the task with Capture, so the program has real anchors.
 2. `openadapt-flow admit --candidate ID --out DIR --name NAME` compiles the
    recordings, induces one program, proposes checks, and stops once.
 3. A person accepts at a terminal or in the MCP client's form. An agent can

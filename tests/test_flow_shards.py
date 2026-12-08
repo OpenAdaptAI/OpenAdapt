@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
-from pathlib import Path
+import sys
+from pathlib import Path, PurePosixPath
 
 import pytest
 
@@ -130,3 +131,95 @@ def test_the_workflow_shards_with_this_script() -> None:
     assert "NR % n" not in text
     data = json.loads(flow_shards.DURATIONS.read_text(encoding="utf-8"))
     assert all(v >= 0 for v in data["seconds"].values())
+
+
+def _assert_all_ancestors_contiguous(shard: list[str]) -> None:
+    ancestors = {
+        parent
+        for f in shard
+        for parent in PurePosixPath(f).parents
+        if parent != PurePosixPath(".")
+    }
+    for ancestor in ancestors:
+        ix = [i for i, f in enumerate(shard) if ancestor in PurePosixPath(f).parents]
+        assert ix[-1] - ix[0] + 1 == len(ix), (
+            f"ancestor {ancestor} split across indices {ix} in shard"
+        )
+
+
+def test_subdirectory_files_stay_contiguous_for_conftest_loading() -> None:
+    seconds = {
+        "tests/gui/test_long.py": 73.1,
+        "tests/test_middle.py": 40.0,
+        "tests/gui/test_mid.py": 25.0,
+        "tests/test_small.py": 18.0,
+        "tests/gui/test_short.py": 16.8,
+        "tests/gui/sub/test_nested.py": 10.0,
+    }
+    shards = flow_shards.plan(list(seconds), 1, seconds)
+    order = shards[0]
+    _assert_all_ancestors_contiguous(order)
+    assert order[:4] == [
+        "tests/gui/test_long.py",
+        "tests/gui/test_mid.py",
+        "tests/gui/test_short.py",
+        "tests/gui/sub/test_nested.py",
+    ]
+    assert order[4:] == ["tests/test_middle.py", "tests/test_small.py"]
+
+
+@pytest.mark.parametrize("shards", [1, 2, 3, 4])
+def test_real_unit_shards_keep_every_subdirectory_contiguous(shards: int) -> None:
+    files = _unit_files()
+    planned = flow_shards.plan(files, shards, flow_shards.load())
+    for shard in planned:
+        _assert_all_ancestors_contiguous(shard)
+
+
+def test_multi_root_and_nested_ancestors_stay_contiguous() -> None:
+    seconds = {
+        "a/test_1.py": 100.0,
+        "a/b/c/test_2.py": 80.0,
+        "x/y/test_3.py": 50.0,
+        "a/test_4.py": 20.0,
+        "a/b/test_5.py": 10.0,
+    }
+    order = flow_shards.plan(list(seconds), 1, seconds)[0]
+    _assert_all_ancestors_contiguous(order)
+    assert order == [
+        "a/test_1.py",
+        "a/b/c/test_2.py",
+        "a/b/test_5.py",
+        "a/test_4.py",
+        "x/y/test_3.py",
+    ]
+
+
+def test_mixed_path_spellings_normalize_deduplicate_and_stay_contiguous() -> None:
+    files = [
+        "./tests/gui/test_a.py",
+        "tests/other/test_m.py",
+        r"tests\gui\test_b.py",
+        "tests/gui/test_a.py",
+    ]
+    seconds = {
+        "tests/gui/test_a.py": 100.0,
+        "tests/other/test_m.py": 50.0,
+        r"tests\gui\test_b.py": 10.0,
+    }
+    order = flow_shards.plan(files, 1, seconds)[0]
+    _assert_all_ancestors_contiguous(order)
+    assert order == [
+        "tests/gui/test_a.py",
+        "tests/gui/test_b.py",
+        "tests/other/test_m.py",
+    ]
+
+
+def test_deep_nesting_does_not_hit_recursion_limit() -> None:
+    prefix = "a/" * (sys.getrecursionlimit() + 50)
+    files = [f"{prefix}test_1.py", "b/test_mid.py", f"{prefix}test_2.py"]
+    seconds = {files[0]: 100.0, files[1]: 50.0, files[2]: 10.0}
+    order = flow_shards.plan(files, 1, seconds)[0]
+    _assert_all_ancestors_contiguous(order)
+    assert order == [files[0], files[2], files[1]]

@@ -758,7 +758,6 @@ export function QualificationLifecycle({
 
       <Card id="qualification-artifact-section">
         <CardHead
-          eyebrow="Artifact lifecycle"
           title="Version, seal, export, or deploy"
           sub="Prior versions remain intact. Sealing creates an encrypted version and stores only its key reference in the operating system credential store. Run cases and certify the exact sealed version before export or deployment."
         />

@@ -175,7 +175,7 @@ reply = guard.run(order, lambda: my_api.create(**order))
 From an MCP client, use `openadapt verify serve` instead
 ([VERIFY_WRITES.md](VERIFY_WRITES.md)).
 
-## Skill cache: run a browser task once with the agent, then as a program
+## Skill cache: run a browser task with the agent, then as a program
 
 When your agent does a browser task and the write is verified, the run can
 become a program. The next time the same task comes in, the program runs

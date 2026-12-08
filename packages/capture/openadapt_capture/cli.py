@@ -550,11 +550,15 @@ def share(
     from openadapt_capture.share import receive, send
 
     if action == "send":
-        send(path_or_code, unscrubbed=unscrubbed, reason=reason)
+        result = send(path_or_code, unscrubbed=unscrubbed, reason=reason)
     elif action == "receive":
-        receive(path_or_code, output_dir)
+        result = receive(path_or_code, output_dir)
     else:
         print(f"Unknown action: {action}. Use 'send' or 'receive'.")
+        raise SystemExit(2)
+    if result is None:
+        # send/receive already printed why nothing was transferred.
+        raise SystemExit(1)
 
 
 def main() -> None:

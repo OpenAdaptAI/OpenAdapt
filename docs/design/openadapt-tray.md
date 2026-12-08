@@ -1225,6 +1225,3 @@ The new tray app maintains backward compatibility with:
 3. Legacy can be deprecated when new tray is stable
 4. Configuration migration script provided
 
----
-
-*This design enables a lightweight, cross-platform system tray experience while maintaining integration with the OpenAdapt ecosystem's CLI-first architecture.*

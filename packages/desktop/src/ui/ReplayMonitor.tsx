@@ -182,11 +182,6 @@ export function ReplayMonitor({
       <div className="monitor-head">
         <div className="monitor-head-title">
           <strong>{workflowName}</strong>
-          <div className="monitor-provenance">
-            <span className="prov-chip">compiled-plan</span>
-            <span className="prov-chip">deterministic</span>
-            <span className="prov-chip prov-chip-accent">Veto-4B-r6</span>
-          </div>
         </div>
         <span className="monitor-count tnum">
           {done}/{total} steps

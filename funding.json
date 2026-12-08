@@ -6,7 +6,7 @@
     "role": "owner",
     "name": "MLDSAI Inc. (OpenAdapt.AI)",
     "email": "richard@openadapt.ai",
-    "description": "MLDSAI Inc. is a small software company in Toronto, Canada, that maintains OpenAdapt, an MIT-licensed open-source project. OpenAdapt turns a task a person or an AI agent does once in a web, desktop or remote-desktop application into a program that repeats it, and checks each save by reading it back from the application. The project is maintained by its founder, Richard Abrich, with part-time contributors.",
+    "description": "MLDSAI Inc. is a small software company in Toronto, Canada, that maintains OpenAdapt, an MIT-licensed open-source project. OpenAdapt turns a task a person or an AI agent does in a web, desktop or remote-desktop application into a program that repeats it, and checks each save by reading it back from the application. The project is maintained by its founder, Richard Abrich, with part-time contributors.",
     "webpageUrl": {
       "url": "https://github.com/OpenAdaptAI"
     }

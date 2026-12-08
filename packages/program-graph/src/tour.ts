@@ -46,7 +46,7 @@ export function defaultTourStops(
   if (actions.length) {
     stops.push({
       id: "recording",
-      title: "Recorded once",
+      title: "Recorded from a demonstration",
       body: `OpenAdapt compiled these ${actions.length} steps from one recorded run of the task. Each card is a step, or a section of steps you can open.`,
       select: actions[0].id,
       cursor: trace ? 0 : null,

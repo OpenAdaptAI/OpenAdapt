@@ -50,6 +50,7 @@ _VALID_OUTCOMES = frozenset({"VERIFIED", "STOPPED", "UNKNOWN", "FAILED"})
 _VALID_CHECKS = frozenset({"confirmed", "refuted", "not_checked"})
 _VALID_STRENGTHS = frozenset({"read_back", "same_screen", "none"})
 _VERIFIED_WORDS = frozenset({"VERIFIED", "CONFIRMED"})
+_SCREEN_BASES = frozenset({"post_save_screen", "reopened_record"})
 
 _KERNEL_OUTCOME_MAP: Final[Mapping[str, str]] = {
     "VERIFIED": "VERIFIED",
@@ -65,6 +66,10 @@ _KERNEL_OUTCOME_MAP: Final[Mapping[str, str]] = {
 }
 
 # Maps kernel ReadBackProof.channel to (check_level, basis) in openadapt_types.check_level.
+# A channel not listed here earns no level: the line is not checked, so the
+# receipt is never VERIFIED on a channel this bridge does not know.
+# ``post_save_screen`` is not listed: it earns its level only from a complete
+# screen check (see :func:`_screen_level_and_basis`).
 _CHANNEL_LEVEL_AND_BASIS: Final[Mapping[str, Tuple[int, str, str]]] = {
     "fresh_reload": (3, "separate_session", "fresh_reload"),
     "cross_tab": (3, "separate_session", "separate_session"),
@@ -73,6 +78,86 @@ _CHANNEL_LEVEL_AND_BASIS: Final[Mapping[str, Tuple[int, str, str]]] = {
     "pdf_stream": (4, "system_of_record", "owned_connection"),
     "artifact_file": (4, "system_of_record", "owned_connection"),
 }
+
+
+#: The channel of a post-save screen check (``openadapt_types`` basis
+#: ``post_save_screen``, or ``reopened_record`` after a reopen).
+POST_SAVE_SCREEN_CHANNEL: Final = "post_save_screen"
+_SCREEN_COUNTS: Final = ("fields_intended", "fields_read", "fields_matched")
+_SCREEN_KEYS: Final = (
+    *_SCREEN_COUNTS,
+    "left_edit_mode",
+    "error_shown",
+    "banner_only",
+    "reopened",
+)
+#: The proof channels the bridge grades; any other earns nothing.
+KNOWN_CHANNELS: Final = frozenset(
+    {
+        "fresh_reload",
+        "cross_tab",
+        "api_read",
+        "sql_read",
+        "pdf_stream",
+        "artifact_file",
+        "post_save_screen",
+    }
+)
+
+
+def _screen_check_summary(raw: Any) -> Optional[Dict[str, Any]]:
+    """The counts and flags of a proof's ``screen_check``; None when malformed.
+
+    Holds no value, only counts and booleans, so it may go in the receipt.
+    """
+
+    if not isinstance(raw, Mapping):
+        return None
+    if set(raw) - set(_SCREEN_KEYS):
+        return None  # an unexpected key may hold a value; never carry it
+    out: Dict[str, Any] = {}
+    for key in _SCREEN_COUNTS:
+        value = raw.get(key)
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            return None
+        out[key] = value
+    for key in ("left_edit_mode", "error_shown"):
+        value = raw.get(key)
+        if value is not None and not isinstance(value, bool):
+            return None
+        out[key] = value
+    for key in ("banner_only", "reopened"):
+        value = raw.get(key, False)
+        if not isinstance(value, bool):
+            return None
+        out[key] = value
+    return out
+
+
+def _screen_level_and_basis(summary: Optional[Mapping[str, Any]]) -> Optional[Tuple[int, str, str]]:
+    """The level a post-save screen check earns, the same rule as
+    ``openadapt_types.check_level.post_save_screen_basis``.
+
+    Only when every intended value was read on the screen field by field and
+    matched, the form left edit mode, no error is shown and the sign of the
+    save is not only a banner. Anything less earns nothing.
+    """
+
+    if summary is None:
+        return None
+    intended = summary["fields_intended"]
+    if not (
+        intended >= 1
+        and summary["fields_read"] == intended
+        and summary["fields_matched"] == intended
+        and summary["left_edit_mode"] is True
+        and summary["error_shown"] is False
+        and summary["banner_only"] is False
+    ):
+        return None
+    if summary["reopened"]:
+        return (2, "reopened", "reopened_record")
+    return (1, "same_screen", "post_save_screen")
 
 
 def canonical_json(value: Any) -> str:
@@ -265,13 +350,16 @@ def _extract_proof_summary(proof: Any) -> Optional[Dict[str, Any]]:
     if not cited_hashes:
         return None
 
-    return {
+    summary: Dict[str, Any] = {
         "channel": channel,
         "cited_value_sha256": cited_hashes,
         "external_ref_sha256": resolved_ext_hash,
         "origin_sha256": origin_hash,
         "observed_at_utc": valid_ts,
     }
+    if channel == POST_SAVE_SCREEN_CHANNEL:
+        summary["screen_check"] = _screen_check_summary(proof.get("screen_check"))
+    return summary
 
 
 def kernel_receipt_to_dsse_record(
@@ -282,8 +370,14 @@ def kernel_receipt_to_dsse_record(
     surface: str = "dom",
     pack_digest: Optional[str] = None,
     model_calls: int = 0,
+    minimum_level: int = 1,
 ) -> Dict[str, Any]:
     """Convert an ``openadapt.kernel.receipt/v1`` receipt into a signed DSSE ``record/run/v1`` envelope.
+
+    ``minimum_level`` is the weakest check level (``openadapt_types.check_level``)
+    the caller's policy accepts for ``VERIFIED``: 1, the post-save screen
+    check, by default; a regulated caller passes 3 (a separate session). A
+    run whose weakest read is below it is ``UNKNOWN`` (``below_verified_level``).
 
     The resulting envelope uses ``payloadType`` :data:`DSSE_PAYLOAD_TYPE_RECORD_RUN_V1`,
     wraps a canonical in-toto ``Statement/v1`` with ``predicateType``
@@ -353,14 +447,22 @@ def kernel_receipt_to_dsse_record(
         channel = proof_summary["channel"] if proof_summary is not None else ""
         target_kind = "api" if channel in ("api_read", "sql_read") else "gui"
 
-        if state in ("COMMITTED", "EXEMPT") and proof_summary is not None:
+        level_tuple: Optional[Tuple[int, str, str]] = None
+        if proof_summary is not None:
+            if channel == POST_SAVE_SCREEN_CHANNEL:
+                level_tuple = _screen_level_and_basis(proof_summary.get("screen_check"))
+            else:
+                level_tuple = _CHANNEL_LEVEL_AND_BASIS.get(channel)
+        not_checked: List[str]
+        if (
+            state in ("COMMITTED", "EXEMPT")
+            and level_tuple is not None
+            and proof_summary is not None
+        ):
             check = "confirmed"
-            strength = "read_back"
-            not_checked: List[str] = []
+            strength = "same_screen" if level_tuple[0] <= 2 else "read_back"
+            not_checked = []
             confirmed_count += 1
-            level_tuple = _CHANNEL_LEVEL_AND_BASIS.get(
-                channel, (3, "separate_session", "fresh_reload")
-            )
             if weakest_proof_level is None or level_tuple[0] < weakest_proof_level[0]:
                 weakest_proof_level = level_tuple
             obs_ts = proof_summary.get("observed_at_utc")
@@ -417,6 +519,13 @@ def kernel_receipt_to_dsse_record(
     if mapped_outcome == "VERIFIED" and lines and confirmed_count != len(lines):
         mapped_outcome = "UNKNOWN"
         reason_code = "unverified_write"
+    if (
+        mapped_outcome == "VERIFIED"
+        and int(minimum_level) > 1
+        and (weakest_proof_level is None or weakest_proof_level[0] < int(minimum_level))
+    ):
+        mapped_outcome = "UNKNOWN"
+        reason_code = "below_verified_level"
 
     total_steps = len(lines)
     ok_steps = confirmed_count
@@ -614,6 +723,21 @@ def _validate_statement_consistency(statement: Mapping[str, Any]) -> Optional[st
             return "evidence_scope_outcome_mismatch"
         if outcome != "VERIFIED" and word in _VERIFIED_WORDS:
             return "evidence_scope_outcome_mismatch"
+        basis = scope.get("basis")
+        if isinstance(basis, str) and basis in _SCREEN_BASES:
+            # A screen check confirms every write it covers and reads every
+            # intended field (openadapt_types.evidence_scope).
+            for line in lines:
+                skipped = line.get("not_checked")
+                if (
+                    line.get("check") != "confirmed"
+                    or not isinstance(skipped, list)
+                    or "field_values" in skipped
+                ):
+                    return "evidence_scope_lines"
+            not_covered = scope.get("not_covered")
+            if not isinstance(not_covered, list) or "fields_not_read" in not_covered:
+                return "evidence_scope_lines"
 
     return None
 

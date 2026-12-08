@@ -1,6 +1,22 @@
 # CHANGELOG
 
 
+## v0.35.5 (2026-12-06)
+
+### Bug Fixes
+
+- **desktop**: cut unmotivated UI smells across desktop, receipt viewer, extension and docs
+
+
+
+## v0.35.4 (2026-11-30)
+
+### Bug Fixes
+
+- **desktop**: send engine events only to clients that sent the session token
+
+
+
 ## v0.35.3 (2026-11-30)
 
 ### Bug Fixes

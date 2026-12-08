@@ -80,8 +80,9 @@ The check level comes from the start condition the adapter achieved:
 
 The receipt word comes from `openadapt_types.check_level.outcome_word`, so
 this package never decides what `VERIFIED` means. A same-screen read or a
-fresh navigation without the reload proof is `SHOWN`; a proven fresh reload
-is `VERIFIED`. A new session is `VERIFIED`. Another channel is
+fresh navigation without the reload proof earns no basis here, because a
+reading does not record whether the form left edit mode or an error was
+shown, so it is `RECORDED`; a proven fresh reload is `VERIFIED`. A new session is `VERIFIED`. Another channel is
 `VERIFIED` only with a basis, otherwise `RECORDED`. Until `outcome_word` is on
 main, the word is `None`.
 

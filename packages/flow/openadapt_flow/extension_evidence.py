@@ -16,8 +16,11 @@ Schema ``openadapt.extension-evidence/1``. Secret field values are withheld
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Any, Iterable, Mapping, MutableMapping, Optional
 from urllib.parse import urlsplit
@@ -228,8 +231,33 @@ class ExtensionEvidenceBuffer:
             if row.get("secret_field") and "value" in row:
                 row["value"] = "<secret>"
             chunks.append(json.dumps(row, sort_keys=True))
-        path.write_text("\n".join(chunks) + "\n", encoding="utf-8")
+        _write_owner_only(path, "\n".join(chunks) + "\n")
         return path
+
+
+def _write_owner_only(path: Path, text: str) -> None:
+    """Replace ``path`` with ``text`` through a 0600 temp file in its folder.
+
+    A reconnecting native host rewrites an existing file. Writing in place
+    would keep that file's old mode (often 0644); replacing it with a fresh
+    owner-only file does not, and a crash never leaves a half-written file.
+    """
+
+    fd, tmp_name = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
+    )
+    try:
+        if os.name != "nt":
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp_name)
+        raise
 
 
 def load_extension_evidence(recording_dir: Path | str) -> list[dict[str, Any]]:

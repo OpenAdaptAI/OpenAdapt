@@ -30,7 +30,6 @@ export function QualificationJourney({
   return (
     <Card className="qualification-journey" data-testid="qualification-journey">
       <CardHead
-        eyebrow="Qualification journey"
         title={active ? `Next: ${active.label}` : "Qualification is ready"}
         sub={active?.detail}
       />

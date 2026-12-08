@@ -86,6 +86,19 @@ def _claim_all(bridge, binding):
     return result
 
 
+def _tab_id(worker, url: str) -> int:
+    """The id of the open tab showing exactly ``url``.
+
+    In Chrome the side panel sits beside the active web tab. In these tests it
+    is an ordinary tab and is itself the active one, so a test names the web
+    tab it means instead of relying on the active tab.
+    """
+    return worker.evaluate(
+        "async (url) => (await chrome.tabs.query({})).find((t) => t.url === url).id",
+        url,
+    )
+
+
 def _frame(message: object) -> bytes:
     raw = json.dumps(message).encode("utf-8")
     return struct.pack("<I", len(raw)) + raw
@@ -754,6 +767,7 @@ def test_sidepanel_idle_running_text_input_badge_and_scroll(chrome_copilot):
     )
     panel_page.locator("#refresh-btn").click()
     panel_page.locator('#status-pill[data-status="running"]').wait_for(timeout=10000)
+    portal_tab_id = _tab_id(worker, "http://portal.local/form")
     assert panel_page.locator("#status-pill").inner_text() == "Running"
     assert panel_page.locator("#progress-counter").inner_text() == "2 / 5"
 
@@ -846,7 +860,10 @@ def test_sidepanel_idle_running_text_input_badge_and_scroll(chrome_copilot):
     # restores HALT once recording stops.
     badge_halt = worker.evaluate("() => chrome.action.getBadgeText({})")
     assert badge_halt == "HALT"
-    worker.evaluate("() => __openadaptExtensionBackground.setRecording(true)")
+    worker.evaluate(
+        "(tabId) => __openadaptExtensionBackground.setRecording(true, tabId)",
+        portal_tab_id,
+    )
     assert worker.evaluate("() => chrome.action.getBadgeText({})") == "REC"
     worker.evaluate("() => __openadaptExtensionBackground.setRecording(false)")
     worker.evaluate("() => __openadaptExtensionBackground.resumeAfterAuth()")

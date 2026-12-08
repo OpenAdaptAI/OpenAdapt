@@ -1,6 +1,6 @@
 # Threat model: demonstration, teach, repair and run
 
-OpenAdapt lets an agent do a task once and compiles that run into a program
+OpenAdapt lets an agent do a task and compiles that run into a program
 that makes no model calls. Before each save the program checks that the right
 record is open; after the save it reads the record back through the strongest
 path the deployment provides, and the run's report names how it was checked. This page
@@ -22,6 +22,27 @@ it.
 All data in the tests on this page is synthetic.
 
 ## Which layer guarantees what
+
+### The baseline: check like a careful operator
+
+OpenAdapt checks a save the way a careful person checks their own work, not
+the way an all-seeing observer would. After a save, the person sees the form
+close, sees no error, and finds every value they meant to enter on the
+screen. That post-save screen check is the baseline. When it reads every
+intended value field by field and each one matches, the receipt says
+`VERIFIED` with basis `post_save_screen`. A banner or toast alone is not
+enough, and a value that could not be read means the save was not checked.
+
+Stronger checks are upgrades on the same word, used when they are available:
+reopening the record (`reopened_record`), a separate session
+(`separate_session`, `fresh_reload`), and the system of record
+(`system_api`, `activity_log`, `db_frame`, `owned_connection`). The wire
+check and undo add protection on top. A policy can require one of the
+stronger checks: the `Regulated` profile requires a separate session or the
+system of record, and a run checked only on the screen is not `VERIFIED`
+there. Effects no person could see either (server-side jobs that run later,
+outbound messages) are listed on every receipt as not covered; they are out
+of scope, not failures.
 
 Safety rests on three layers. Each threat has one owner, and the other
 checks only reduce how often that owner has to act.
@@ -51,12 +72,21 @@ screen postcondition and is not graded.
   (level 3) is the strongest read available there. Changes to other records that the log does
   not show, server-side jobs that run later, and outbound messages (HL7,
   queues, email) are outside it.
-- **Reads in the acting session** (`same_screen`, `reopened`) confirm only
-  what the acting surface showed at the time of the read. Under `Standard`
-  they reach `VERIFIED` (with `same_screen` or `reopened` recorded on the
-  report and receipt) unless `minimum_readback` sets a higher floor; under
-  `Regulated` (or when `minimum_readback` sets a higher floor) they end
-  `COMPLETED_UNVERIFIED`.
+- **Reads in the acting session** (`same_screen`, `reopened`) confirm what
+  the acting surface showed at the time of the read. Under `Standard` they
+  reach `VERIFIED` on the run report unless `minimum_readback` sets a higher
+  floor; under `Regulated` (or when `minimum_readback` sets a higher floor)
+  they end `COMPLETED_UNVERIFIED`. The receipt names the basis
+  `post_save_screen` or `reopened_record` only when the check recorded, per
+  save, that the form left edit mode, no error was shown, and every intended
+  value was read under its label and matched. The runtime records that check
+  in a browser; on a backend that can't read the page, the receipt says
+  `RECORDED`. When reloading the page can't repeat the save, the runtime
+  also reopens the record on a fresh page load and reads every value again
+  (`reopened_record`); a value the browser showed but the server didn't keep
+  stops the run there. Where it can't reopen safely, the check stays at the
+  post-save page, and such a value can pass; a separate session or a
+  system-of-record read catches it.
 
 `VERIFIED` means "as of the read-back time, the read showed this value". It
 does not mean the value persisted after that, and it does not mean the run
@@ -66,8 +96,9 @@ are not observed.
 The wire check (layer 2) is evidence about what was sent. It is not a check
 level and does not by itself make a run `VERIFIED`.
 
-Everything else, including the identity checks before a click, look-alike
-row counting, focus and form checks and pixel grounding, is a **pre-check**.
+The post-save screen check is part of layer 1, not a pre-check. Everything
+else, including the identity checks before a click, look-alike row counting,
+focus and form checks and pixel grounding, is a **pre-check**.
 A pre-check avoids bad writes and wasted runs. It must fail closed when
 unsure, but it is never the thing that makes a run safe: if a pre-check is
 fooled, layer 1 catches a result that its read path covers and layer 3
@@ -95,7 +126,7 @@ test that layer instead.
 | Phase | Who acts | What it reads | Model calls |
 | --- | --- | --- | --- |
 | **Demonstration** | A person records a task | The live app | None |
-| **Teach** (run 1) | An agent does the task once while Flow records it: `compile_agent` (`openadapt_flow.jit`), `compile-agent` (`openadapt_flow.compile_agent`), teach over MCP (`openadapt-agent serve --teach`), the airbag guard on an agent's own browser (`openadapt-flow guard`), or an agent working through a guarded save (`openadapt_flow.guard`) | The live app: every screen, note, banner, tooltip and server response | The customer's agent, with the customer's key |
+| **Teach** (run 1) | An agent does the task while Flow records it: `compile_agent` (`openadapt_flow.jit`), `compile-agent` (`openadapt_flow.compile_agent`), teach over MCP (`openadapt-agent serve --teach`), the airbag guard on an agent's own browser (`openadapt-flow guard`), or an agent working through a guarded save (`openadapt_flow.guard`) | The live app: every screen, note, banner, tooltip and server response | The customer's agent, with the customer's key |
 | **Repair** | An agent proposes one corrected action for a step that halted (`openadapt_flow.repair.self_repair`) | The live screen at the halt, scrubbed by default | The customer's agent, with the customer's key |
 | **Run** | The compiled program | The live app, through the recorded checks | None |
 

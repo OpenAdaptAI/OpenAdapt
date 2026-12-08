@@ -251,9 +251,7 @@ export function BusinessDecisionAuthoring({
     return (
       <Card id="qualification-business-decisions-section">
         <CardHead
-          eyebrow="Human judgment"
           title="Qualified decision branches"
-          sub="The qualification cockpit will use Flow's typed decision contract when the embedded runtime includes that capability."
         />
         <Callout tone="info" title="Runtime update required">
           Update the embedded OpenAdapt Flow runtime to author typed decisions. Risk,
@@ -267,7 +265,6 @@ export function BusinessDecisionAuthoring({
   return (
     <Card id="qualification-business-decisions-section">
       <CardHead
-        eyebrow="Human judgment"
         title="Capture the choices that require institutional knowledge"
         sub="Add a reviewed question where the program must stop and ask an authorized person which qualified branch can continue."
       />

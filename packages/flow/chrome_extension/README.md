@@ -9,7 +9,7 @@ install. Accessibility cannot see open shadow DOM detail, cross-origin
 iframes, or network saves. This Manifest V3 extension is an optional evidence
 source for those gaps. Without it, recording still works.
 
-## This slice (Part of #1872)
+## What it records
 
 - Content script builds a shadow-piercing target path across **open** shadow
   roots (`host >>> inner`).
@@ -28,9 +28,8 @@ source for those gaps. Without it, recording still works.
 - The Flow engine reads that file through
   `openadapt_flow.extension_evidence` and treats a missing file as empty.
 
-Not yet (follow-up PRs): response bodies and API-step compilation from
-network saves, compiler use of extension and frame paths in identity checks,
-and Chrome Web Store packaging.
+Not covered: response bodies and API-step compilation from network saves,
+and compiler use of extension and frame paths in identity checks.
 
 ## Network saves
 

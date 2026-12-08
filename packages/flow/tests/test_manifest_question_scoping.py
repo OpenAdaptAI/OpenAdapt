@@ -123,3 +123,82 @@ def test_choose_refuses_dependent_kind_but_allows_unrelated_kind(
     # this minimal fixture has no variants).
     with pytest.raises(gen.GenerateError, match="no contract for kind 'update_order'"):
         gen.choose(manifest_path, "update_order", {})
+
+
+# -- scoping fails closed (#2823) -------------------------------------------------------
+
+
+def _scoped(kinds: list, key: str = "q.scoped") -> dict:
+    return _manifest_with_open_questions(
+        questions=[
+            {
+                "number": 1,
+                "key": key,
+                "text": "scoped",
+                "proposal": None,
+                "answered": False,
+                "kinds": kinds,
+            }
+        ],
+        questions_open=[key],
+    )
+
+
+ALL_KINDS = ("create_order", "update_order", "create_voucher")
+
+
+@pytest.mark.parametrize(
+    "kinds",
+    [
+        ["create_ordr"],  # misspelled
+        ["delete_order"],  # not declared
+        ["create_order", "creat_voucher"],  # one good, one misspelled
+        ["create_order", 3],  # not a kind name
+    ],
+)
+def test_a_scope_naming_an_undeclared_kind_blocks_every_kind(kinds: list) -> None:
+    manifest = _scoped(kinds)
+    for kind in ALL_KINDS:
+        assert gen.open_questions_for_kind(manifest, kind) == ["q.scoped"], kind
+
+
+def test_a_valid_scope_still_narrows() -> None:
+    manifest = _scoped(["create_order", "update_order"])
+    assert gen.open_questions_for_kind(manifest, "create_order") == ["q.scoped"]
+    assert gen.open_questions_for_kind(manifest, "update_order") == ["q.scoped"]
+    assert gen.open_questions_for_kind(manifest, "create_voucher") == []
+
+
+def test_a_question_key_given_twice_blocks_every_kind() -> None:
+    entry = {"text": "dup", "proposal": None, "answered": False}
+    manifest = _manifest_with_open_questions(
+        questions=[
+            dict(
+                entry,
+                number=1,
+                key="q.dup",
+                kinds=["create_order", "update_order", "create_voucher"],
+            ),
+            dict(entry, number=2, key="q.dup", kinds=["create_order"]),
+        ],
+        questions_open=["q.dup"],
+    )
+    for kind in ALL_KINDS:
+        assert gen.open_questions_for_kind(manifest, kind) == ["q.dup"], kind
+
+
+# -- a malformed explicit scope never falls back to the key prefix (#2823) -------------
+
+
+@pytest.mark.parametrize(
+    "kinds",
+    ["update_order", "create_order", None, 3, [], {}, ("create_order",)],
+)
+def test_a_malformed_kinds_field_blocks_every_kind(kinds: object) -> None:
+    # The key alone would scope to create_order; an explicit but malformed
+    # `kinds` must not narrow the question through that prefix.
+    manifest = _scoped(kinds, key="locations.create_order")  # type: ignore[arg-type]
+    for kind in ALL_KINDS:
+        assert gen.open_questions_for_kind(manifest, kind) == [
+            "locations.create_order"
+        ], kind

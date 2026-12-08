@@ -18,6 +18,7 @@ from openadapt_flow.runtime.layout_drift import (
     compare,
     fingerprint,
 )
+from tests._ocr_support import require_ocr_engine
 
 
 @dataclass
@@ -152,7 +153,7 @@ def _render(font="Arial", size=16, left=40, top=40, shift=0, vw=1280, vh=800):
 
 @pytest.fixture(scope="module")
 def recorded():
-    pytest.importorskip("rapidocr_onnxruntime")
+    require_ocr_engine()
     return _render()
 
 

@@ -22,8 +22,8 @@ def _key():
     return private, {"key_id": _key_id(raw), "public_key": base64.b64encode(raw).decode(), "status": "active"}
 
 
-def _sealed_receipt(private, entry, *, execution_id=RUN, outcome="verified"):
-    receipt = {"schema_version": "openadapt.execute-evidence-receipt/v1", "execution_id": execution_id, "outcome": outcome}
+def _sealed_receipt(private, entry, *, execution_id=RUN, outcome="verified", **extra):
+    receipt = {"schema_version": "openadapt.execute-evidence-receipt/v1", "execution_id": execution_id, "outcome": outcome, **extra}
     sig = {
         "schema": "openadapt.seal-signature/v1", "issuer": "openadapt-cloud", "algorithm": "ed25519",
         "key_id": entry["key_id"], "receipt_sha256": receipt_sha256(receipt), "run_id": execution_id,
@@ -73,6 +73,14 @@ def test_runner_reports_sealed_only_with_pinned_keys(monkeypatch, tmp_path, runn
     payload = outcome.to_dict()
     assert payload["sealed"] is True and payload["proof"] == "sealed" and payload["outcome"] == "done"
 
+    # A receipt from Cloud's synthetic acceptance target, or one whose signed
+    # marker Cloud doesn't issue, never makes this run's result sealed.
+    for marker in ("execute-synthetic-target-v1", "production"):
+        outcome.report = dict(outcome.report, execute_receipt=_sealed_receipt(
+            private, entry, execution_id=outcome.run_id, synthetic_target=marker))
+        payload = outcome.to_dict()
+        assert payload["sealed"] is False and payload["proof"] == "local", marker
+
 
 def test_cloud_execution_binding() -> None:
     private, entry = _key()
@@ -83,3 +91,30 @@ def test_cloud_execution_binding() -> None:
     # A Seal for some other Cloud execution does not seal this run.
     other = dict(report, cloud_execution_id="another-execution")
     assert not run_is_sealed(other, run_id=RUN, execution_outcome="VERIFIED", registry=registry)
+
+
+def test_synthetic_target_marker_through_both_entry_points() -> None:
+    from openadapt_agent.seal import explain_receipt_seal, verify_document
+
+    private, entry = _key()
+    registry = parse_registry({"keys": [entry]})
+    absent = _sealed_receipt(private, entry)
+    recognized = _sealed_receipt(private, entry, synthetic_target="execute-synthetic-target-v1")
+    unknown = _sealed_receipt(private, entry, synthetic_target="production")
+    altered = {**recognized, "synthetic_target": "execute-synthetic-target-v2"}
+
+    assert explain_receipt_seal(absent, registry)[1] == "verified"
+    assert explain_receipt_seal(recognized, registry)[1] == "verified"
+    assert explain_receipt_seal(unknown, registry) == (None, "malformed_marker")
+    assert explain_receipt_seal(altered, registry) == (None, "receipt_mismatch")
+
+    assert "synthetic_target" not in verify_document(absent, registry)
+    assert verify_document(recognized, registry)["synthetic_target"] is True
+    assert verify_document(unknown, registry)["reason"] == "malformed_marker"
+    assert verify_document(altered, registry)["verified"] is False
+
+    def sealed(receipt):
+        return run_is_sealed({"execute_receipt": receipt}, run_id=RUN, execution_outcome="VERIFIED", registry=registry)
+
+    assert sealed(absent)
+    assert not sealed(recognized) and not sealed(unknown) and not sealed(altered)
