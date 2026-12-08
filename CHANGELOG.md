@@ -2,6 +2,38 @@
 
 <!-- version list -->
 
+## v1.28.0 (2026-12-08)
+
+### Features
+
+- The launcher installs the engine on Python 3.11, 3.12, 3.13 and 3.14.
+  Every openadapt-flow and openadapt-agent requirement now carries
+  `python_version < '3.15'`, the classifiers list 3.13 and 3.14, and
+  `openadapt doctor`, `deploy` and the quickstart run on all four. On
+  Python 3.15 or newer the launcher installs alone and prints how to
+  install with Python 3.12 (#2908).
+- `SharedWorkLease` lets several local workers share one queue of work
+  without doing an item twice: a claim is fenced, renewed by heartbeat and
+  taken over only after its holder stops renewing.
+  `BoundedSettleAndReconcile` handles a save whose response may be lost or
+  that the app finishes in a background job: it sends once, never
+  re-submits on an uncertain outcome, and reopens the record with bounded
+  backoff until the saved value shows up or the budget runs out (#2902).
+- `openadapt quickstart` checks each MockMed save the way a person would:
+  the run is `VERIFIED` only when the screen after the save shows the form
+  closed with no error and the reopened record shows every typed value
+  under its label. A save that drops a value is not shown as done and is
+  left for a person (#2883).
+
+### Bug fixes
+
+- The quickstart never shows an unconfirmed run as done and checked.
+
+### Dependencies
+
+- Requires openadapt-flow 4.2.0 or later and openadapt-agent 2.3.0 or
+  later, the first releases that install on Python 3.13 and 3.14.
+
 ## v1.27.0 (2026-12-01)
 
 ### Features

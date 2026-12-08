@@ -1506,8 +1506,9 @@ _SECRET_REFERENCE = re.compile(r"^(?:env:[A-Z][A-Z0-9_]*|keychain:[^/\s]+/[^/\s]
 # requires Flow 4.0 (encryption at rest by default, receipts, handoffs/A2A,
 # `openadapt wrap`, and `openadapt flight`). Launcher 1.24.1 requires Flow
 # 4.0.1 (encrypted quickstart sealing fix #2683). Launcher 1.27 requires
-# Flow 4.1 (the reproducible tutorial compile seed, #2881).
-_SUPPORTED_FLOW_RANGE = ">=4.1.0,<5.0.0"
+# Flow 4.1 (the reproducible tutorial compile seed, #2881). Launcher 1.28
+# requires Flow 4.2 (the first release that runs on Python 3.13 and 3.14).
+_SUPPORTED_FLOW_RANGE = ">=4.2.0,<5.0.0"
 _RDP_INSTALL_COMMAND = _pip_install("openadapt[rdp]")
 _CHROMIUM_SYSTEM_LIBS_COMMAND = (
     f"{shlex.quote(sys.executable)} -m playwright install-deps chromium"
@@ -1517,7 +1518,7 @@ _CHROMIUM_SYSTEM_LIBS_COMMAND = (
 def _supported_flow_version(value: str) -> bool:
     """Return whether a stable Flow version is in the launcher's supported range."""
     parsed = _release_tuple(value)
-    return parsed is not None and (4, 1, 0) <= parsed < (5, 0, 0)
+    return parsed is not None and (4, 2, 0) <= parsed < (5, 0, 0)
 
 
 # The Python modules each native or remote Flow backend imports when its

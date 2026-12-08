@@ -171,3 +171,7 @@ now runs on 3.15, the first Python the engine does not support. On one Mac
 (macOS arm64), `openadapt quickstart` completed all three acts on 3.13.7 and
 3.14.9, and `openadapt-flow tutorial --break-it` halted with
 `RECONCILIATION_REQUIRED` as it does on 3.12.
+
+The first releases with this support are openadapt-flow 4.2.0 and
+openadapt-agent 2.3.0, both published 2026-12-08. Launcher 1.28.0 requires
+them on every supported Python.
