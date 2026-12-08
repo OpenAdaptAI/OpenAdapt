@@ -921,3 +921,21 @@ def test_an_empty_list_of_another_record_is_refused() -> None:
     with pytest.raises(Escalation) as exc:
         _collect(pager)
     assert exc.value.code == "WRONG_RECORD"
+
+
+class BackToAnotherRecordPager(ScriptedPager):
+    """Back lands on another record whose first page has the same rows."""
+
+    def back(self) -> None:
+        super().back()
+        self.header = "acme / gadgets"
+        # The other record's list has one page: Next shows disabled.
+        self.next_states = [False, False]
+
+
+def test_back_onto_another_record_with_the_same_rows_halts() -> None:
+    pager = BackToAnotherRecordPager([[_item(1)], [_item(2)]])
+    # Without the check this returns Item 1 alone and never reads Item 2.
+    with pytest.raises(Escalation) as exc:
+        _collect(pager)
+    assert exc.value.code == "WRONG_RECORD"

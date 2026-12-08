@@ -2158,6 +2158,76 @@ def test_input_over_a_cross_origin_frame_in_a_closed_shadow_root_is_never_sent(
         context.close()
 
 
+def _sandboxed_srcdoc_page(sandbox: str) -> str:
+    """A closed shadow root holding a srcdoc frame sandboxed ``sandbox``."""
+    frame = html.escape(_FOREIGN_FRAME, quote=True)
+    return _CLOSED_SHADOW_PAGE.split("<script>")[0] + (
+        "<script>document.getElementById('host')"
+        ".attachShadow({mode: 'closed'}).innerHTML = "
+        + json.dumps(
+            _FRAME_BUTTON.format("Inner")
+            + f'<iframe sandbox="{sandbox}" srcdoc="{frame}" '
+            'style="position:absolute;left:0;top:50px;width:300px;'
+            'height:140px;border:0"></iframe>'
+        )
+        + ";</script></body>"
+    )
+
+
+@pytest.mark.parametrize(
+    ("sandbox", "opaque"),
+    [("allow-scripts", True), ("allow-scripts allow-same-origin", False)],
+)
+def test_input_into_an_opaque_srcdoc_frame_in_a_closed_shadow_root_is_never_sent(
+    env: Env, sandbox: str, opaque: bool
+) -> None:
+    context = env.browser.new_context(viewport=VIEWPORT)
+    try:
+        context.route(
+            "http://frames-a.example/",
+            lambda route: route.fulfill(
+                content_type="text/html", body=_sandboxed_srcdoc_page(sandbox)
+            ),
+        )
+        page = context.new_page()
+        screen = pixel.PlaywrightPixelScreen(page)
+        page.goto("http://frames-a.example/")
+        inner = next(f for f in page.frames if f.parent_frame is not None)
+        inner.wait_for_selector("#field")
+        # The srcdoc frame's address carries no origin of its own.
+        assert inner.url == "about:srcdoc"
+        origin = inner.evaluate("() => window.origin")
+        assert (origin == "null") is opaque
+
+        def hits(frame: Any) -> int:
+            return int(frame.evaluate("() => window.hits || 0"))
+
+        # The DOM walk sees only the host of the closed shadow root.
+        assert page.evaluate(pixel.INPUT_ORIGIN_JS, [365, 125]) is True
+        if not opaque:
+            # A srcdoc frame of the page's own origin takes input as before.
+            screen.click(365, 125)
+            assert hits(inner) == 1
+            return
+        with pytest.raises(Escalation) as exc:
+            screen.click(365, 125)
+        assert exc.value.code == "CROSS_ORIGIN"
+        assert hits(inner) == 0
+        # The shadow root's own button is the page's and takes the click.
+        screen.click(365, 75)
+        assert hits(page.main_frame) == 1
+        # Focus in the opaque frame: no key is sent.
+        inner.focus("#field")
+        assert page.evaluate(pixel.INPUT_ORIGIN_JS, None) is True
+        for send in (lambda: screen.type_text("abc"), lambda: screen.press("x")):
+            with pytest.raises(Escalation) as exc:
+                send()
+            assert exc.value.code == "CROSS_ORIGIN"
+        assert inner.evaluate("() => document.getElementById('field').value") == ""
+    finally:
+        context.close()
+
+
 _PADDED_PAGE = (
     '<body style="margin:0;background:#fff">'
     + _FRAME_BUTTON.format("Main")

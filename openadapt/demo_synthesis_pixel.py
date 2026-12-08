@@ -95,6 +95,7 @@ from openadapt.demo_synthesis import (
     clear_interrupts,
     collect_list_and_detail,
     collect_paginated,
+    item_digest_of,
     step_with_interrupts,
 )
 
@@ -218,8 +219,9 @@ class PlaywrightPixelScreen:
     a click, a key press and each typed key, it reads the origin of the frame that would
     receive the input (:data:`INPUT_ORIGIN_JS`, origins only), and checks
     every frame Playwright lists from another origin, so one inside a closed
-    shadow root is seen too: a frame from another origin under the point or
-    holding focus halts ``CROSS_ORIGIN`` before any input is sent.
+    shadow root is seen too: a frame from another origin (an opaque one, a
+    sandboxed srcdoc frame, included) under the point or holding focus halts
+    ``CROSS_ORIGIN`` before any input is sent.
     """
 
     def __init__(self, page: Any, base: str = "") -> None:
@@ -236,12 +238,20 @@ class PlaywrightPixelScreen:
         # of 2 a device-pixel capture would put every OCR box twice as far.
         return self.page.screenshot(scale="css")
 
-    def _frame_origin(self, frame: Any) -> str:
-        # about:blank and about:srcdoc documents take their parent's origin.
-        parent = frame.parent_frame
-        if str(frame.url).startswith("about:") and parent is not None:
-            return self._frame_origin(parent)
-        return _origin_of(frame.url)
+    def _frame_is_foreign(self, frame: Any, own: str) -> bool:
+        """True unless ``frame``'s document is on the page's own origin.
+
+        Its address and the origin the browser itself reports
+        (``window.origin``) must both be ``own``: an about:srcdoc frame takes
+        its parent's address but, sandboxed without ``allow-same-origin``,
+        has an opaque origin (``"null"``). A failed read raises: the caller
+        halts on it.
+        """
+        url = str(frame.url)
+        if not url.startswith("about:") and _origin_of(url) != own:
+            return True
+        origin = frame.evaluate("() => window.origin")
+        return not isinstance(origin, str) or origin in ("", "null") or origin != own
 
     def _require_input_origin(self, point: tuple[int, int] | None) -> None:
         """Halt unless the frame that would receive input is the page's own.
@@ -250,7 +260,8 @@ class PlaywrightPixelScreen:
         shadow root, so every attached frame of another origin is checked
         too: with a point, one whose box holds the point (or whose box cannot
         be read) halts; with none, one that holds keyboard focus (or cannot
-        say) halts. A frame Playwright fails to check halts too.
+        say) halts. A frame whose origin or box Playwright fails to read
+        halts too.
         """
         point_arg = list(point) if point else None
         if self.page.evaluate(INPUT_ORIGIN_JS, point_arg) is not True:
@@ -259,9 +270,9 @@ class PlaywrightPixelScreen:
         for frame in list(self.page.frames):
             if frame.parent_frame is None or frame.is_detached():
                 continue
-            if self._frame_origin(frame) == own:
-                continue
             try:
+                if not self._frame_is_foreign(frame, own):
+                    continue
                 if point is None:
                     hit = frame.evaluate(FRAME_FOCUS_JS) is not False
                 else:
@@ -1243,6 +1254,18 @@ class _PixelPager:
 
     def visible_body(self) -> str:
         return self.k._anchor_text(self.a["body_anchor"])
+
+    def read_page_snapshot(self) -> tuple[str, dict[str, str], str, str]:
+        """Identity, fields and body OCR'd from one capture: one moment."""
+        png = self.k.screenshot()
+        identity_id = self.a["identity_anchor"]
+        labels = self.k.catalog.spec(identity_id).identity_labels
+        identity = ocr_word_breaks(self.k._anchor_text(identity_id, png), labels)
+        fields = {
+            name: self.k._anchor_text(a, png) for name, a in self.a["fields"].items()
+        }
+        body = self.k._anchor_text(self.a["body_anchor"], png)
+        return identity, fields, body, item_digest_of(fields, body)
 
     def copy_body(self, sentinel: str) -> str:
         self.k.screen.clipboard_write(sentinel)

@@ -2257,6 +2257,47 @@ def test_a_page_that_changes_during_its_read_or_copy_is_refused(
     assert exc.value.code == code
 
 
+class _FieldsOfAnotherItemPager(_CopyPager):
+    """The title is read while item B shows; the body once item A is back."""
+
+    def __init__(self) -> None:
+        super().__init__("Body A", "Body A")
+        self.title_reads = 0
+
+    def read_fields(self) -> dict[str, str]:
+        self.title_reads += 1
+        return {"title": "Title B" if self.title_reads == 1 else "Title A"}
+
+
+def test_a_pager_read_field_by_field_never_mixes_two_items() -> None:
+    # Header and page digest show item A on both looks; without reading the
+    # item's content again this returns Title B beside Body A.
+    with pytest.raises(Escalation) as exc:
+        collect_paginated(
+            _FieldsOfAnotherItemPager(),  # type: ignore[arg-type]
+            identity={"last": "Long", "mrn": "123"},
+            settle_s=0,
+        )
+    assert exc.value.code == "STALE_PAGE"
+
+
+def test_a_snapshot_whose_digest_is_not_its_content_is_refused() -> None:
+    from openadapt.demo_synthesis import item_digest_of
+
+    class Pager(_CopyPager):
+        def read_page_snapshot(self) -> tuple[str, dict[str, str], str, str]:
+            digest = item_digest_of({"title": "Title A"}, "Body A")
+            return "LONG, JANE MRN 123", {"title": "Title B"}, "Body A", digest
+
+    with pytest.raises(Escalation) as exc:
+        collect_paginated(
+            Pager("Body A", "Body A"),  # type: ignore[arg-type]
+            identity={"last": "Long", "mrn": "123"},
+            settle_s=0,
+        )
+    assert exc.value.code == "STALE_PAGE"
+
+
 def _copy(visible: str, copied: str, *, ocr_spacing: bool) -> list[dict[str, str]]:
     return collect_paginated(
         _CopyPager(visible, copied),  # type: ignore[arg-type]

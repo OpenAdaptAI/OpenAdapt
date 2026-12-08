@@ -1547,6 +1547,100 @@ def test_kernel_reads_a_server_rendered_list_with_hover_only_copy(env: Env) -> N
         server.shutdown()
 
 
+#: Two notes of one record. ``show(n)`` puts note ``n`` on screen at once.
+#: Note 1 is the only one (Next disabled) unless ``copyFirst`` is set: then
+#: Copy copies note 1's body and shows note 2, whose Next is disabled.
+_SNAPSHOT_SITE = (
+    '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+    '<div id="item"><span id="title"></span><div class="wrap">'
+    '<pre id="body"></pre><button id="copy">Copy</button></div></div>'
+    '<button id="next">Next</button><script>'
+    "const notes = {1: ['Title A', 'Body A'], 2: ['Title B', 'Body B']};"
+    "window.show = n => {"
+    " document.getElementById('title').innerText = notes[n][0];"
+    " document.getElementById('body').innerText = notes[n][1];"
+    " document.getElementById('next').disabled = n === 2 || !window.copyFirst; };"
+    "document.getElementById('copy').onclick = () => {"
+    " navigator.clipboard.writeText(document.getElementById('body').innerText);"
+    " if (window.copyFirst) show(2); };"
+    "show(1);</script></body></html>"
+)
+
+
+def _snapshot_kernel(env: Env, context: Any) -> PlaywrightAnchorKernel:
+    ids = ("item", "next", "copy", "body", "header", "title")
+    catalog = AnchorCatalog(
+        portal_origin="review.example",
+        anchors={i: AnchorSpec(i, f"#{i}") for i in ids},
+        modal_selector=".modal",
+        modal_text_selector=".title",
+        modal_option_selector=".option",
+        home_anchor="header",
+    )
+    context.route(
+        "https://review.example/",
+        lambda route: route.fulfill(content_type="text/html", body=_SNAPSHOT_SITE),
+    )
+    state = InterruptState(table=LivingBranchTable(), portal_origin="review.example")
+    kernel = PlaywrightAnchorKernel(
+        context.new_page(), catalog, state, today=DateParam(TODAY)
+    )
+    kernel.goto("https://review.example/")
+    return kernel
+
+
+def _collect_notes(kernel: PlaywrightAnchorKernel) -> list[dict[str, str]]:
+    return kernel.collect_paginated(
+        item_anchor="item",
+        next_anchor="next",
+        copy_anchor="copy",
+        body_anchor="body",
+        identity_anchor="header",
+        fields={"title": "title"},
+        identity={"last": "Rivera", "first": "Ana"},
+    )
+
+
+def test_a_paged_item_never_mixes_one_notes_title_with_anothers_body(
+    env: Env,
+) -> None:
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        kernel = _snapshot_kernel(env, context)
+        # Note 2 takes the screen as the title is looked up, and note 1 is
+        # back as the body is looked up: both header and digest checks, before
+        # and after, see note 1.
+        look_up = kernel._handle
+
+        def switching(anchor_id: str, *, wait: bool = True) -> Any:
+            if anchor_id == "title":
+                kernel.page.evaluate("show(2)")
+            elif anchor_id == "body":
+                kernel.page.evaluate("show(1)")
+            return look_up(anchor_id, wait=wait)
+
+        kernel._handle = switching  # type: ignore[method-assign]
+        notes = _collect_notes(kernel)
+        assert notes == [{"title": "Title A", "text": "Body A"}]
+    finally:
+        context.close()
+
+
+def test_a_copy_that_brings_up_the_next_note_never_ends_the_list(env: Env) -> None:
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        kernel = _snapshot_kernel(env, context)
+        kernel.page.evaluate("window.copyFirst = true")
+        # Note 1's body reaches the clipboard, then note 2 shows with Next
+        # disabled: ending the list there would never read note 2.
+        with pytest.raises(Escalation) as exc:
+            _collect_notes(kernel)
+        assert exc.value.code == "STALE_PAGE"
+        assert kernel.page.inner_text("#title") == "Title B"
+    finally:
+        context.close()
+
+
 # ---------------------------------------------------------------------------
 # Gate 4: 30-row batch with crystallization
 # ---------------------------------------------------------------------------

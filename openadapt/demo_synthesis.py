@@ -1844,6 +1844,11 @@ class Pager(Protocol):
 
     def copy_body(self, sentinel: str) -> str: ...
 
+    # Optional: ``read_page_snapshot() -> (identity_text, fields, body,
+    # digest)`` reads all of them from one look at the screen, with
+    # ``digest == item_digest_of(fields, body)``. A pager without it is read
+    # field by field and its content read again to check it held still.
+
     def next_state(self) -> bool | None:
         """True: Next enabled. False: Next disabled. None: no Next control (scroll)."""
         ...
@@ -2029,6 +2034,37 @@ def _first_page_loaded(pager: Any, settle_polls: int, settle_s: float) -> None:
         )
 
 
+def item_digest_of(fields: Mapping[str, str], body: str) -> str:
+    """Digest of an item's stable content: its fields and visible body.
+
+    Controls shown only on hover (a copy button) are no part of it, so a
+    hover leaves it unchanged while another item taking the screen does not.
+    """
+    content = canonical_json({"fields": dict(fields), "body": body})
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def _read_item(
+    pager: Any, wanted: Callable[[Mapping[str, str]], bool]
+) -> tuple[str | None, dict[str, str], str]:
+    """``(identity_text, fields, body)`` of the item on screen.
+
+    From one snapshot when the pager has ``read_page_snapshot``, whose digest
+    must be that of the fields and body it returned (``STALE_PAGE``). Else
+    field by field, with no identity (None) and the body only when
+    ``wanted(fields)``: the caller reads the content again to check it.
+    """
+    snapshot = getattr(pager, "read_page_snapshot", None)
+    if callable(snapshot):
+        identity_text, fields, body, digest = snapshot()
+        fields, body = dict(fields), str(body)
+        if digest != item_digest_of(fields, body):
+            raise Escalation("STALE_PAGE", "snapshot digest is not its content")
+        return str(identity_text), fields, body
+    fields = dict(pager.read_fields())
+    return None, fields, pager.visible_body() if wanted(fields) else ""
+
+
 def collect_paginated(
     pager: Pager,
     *,
@@ -2046,11 +2082,15 @@ def collect_paginated(
     On every page: the identity header must show all of ``identity`` (at
     least two fields, for example last name plus first name or MRN), or the
     run escalates ``WRONG_RECORD``. The page content digest must differ from
-    every page already read (``STALE_PAGE``). Once the fields and the
-    visible body are read, the header and digest are checked again, and the
-    header once more after the copy, so a page that changed meanwhile halts
-    ``WRONG_RECORD`` or ``STALE_PAGE`` instead of filing its content under
-    the record checked before. Items whose status is in ``skip_statuses``
+    every page already read (``STALE_PAGE``). The header, fields and
+    visible body come from one snapshot when the pager can take one (see
+    :func:`_read_item`). Once they are read, the header and digest are
+    checked again, and the item's content (:func:`item_digest_of`) is read
+    again and must match; after the copy the header and the content are
+    checked once more, before Next is looked at. A page that changed
+    meanwhile halts ``WRONG_RECORD`` or ``STALE_PAGE`` instead of filing its
+    content under the record checked before, or ending the list on the next
+    item's disabled Next. Items whose status is in ``skip_statuses``
     are skipped. The body is copied through the clipboard
     with a sentinel written first; a copy that leaves the sentinel or differs
     from the visible body in anything but spacing is retried, then escalates
@@ -2095,12 +2135,33 @@ def collect_paginated(
             # The same page again (A -> B -> A included): never copy it twice.
             raise Escalation("STALE_PAGE", "page was already read")
         seen_digests.add(digest)
-        fields = pager.read_fields()
-        status = fields.pop(status_field, "")
+
+        def wanted_item(fields: Mapping[str, str]) -> bool:
+            return _compact(fields.get(status_field, "")) not in skip
+
+        def item_now() -> tuple[str | None, dict[str, str], str]:
+            shown_identity, fields, body = _read_item(pager, wanted_item)
+            if shown_identity is not None and not _identity_matches(
+                shown_identity, expected
+            ):
+                raise Escalation("WRONG_RECORD", "identity header does not match")
+            return shown_identity, fields, body
+
+        _shown, fields, body = item_now()
+        content = item_digest_of(fields, body)
+
+        def require_same_item(why: str) -> None:
+            # The item's own fields and body, read again: the page digest
+            # alone misses fields of one item beside the body of another.
+            if item_digest_of(*item_now()[1:]) != content:
+                raise Escalation("STALE_PAGE", why)
+
+        wanted = wanted_item(fields)
+        fields.pop(status_field, None)
         # At least one unit per item, even with no statuses to compare.
         _charge_work(max(1, len(skip)))
-        wanted = _compact(status) not in skip
-        body = pager.visible_body() if wanted else ""
+        if not wanted:
+            body = ""
         # The fields and the body must come from the page whose header and
         # digest were checked: a record or page that changed while they were
         # read is refused, even on the last page. Checked before the copy,
@@ -2109,6 +2170,7 @@ def collect_paginated(
             raise Escalation("WRONG_RECORD", "identity header changed during the read")
         if pager.page_digest() != digest:
             raise Escalation("STALE_PAGE", "page changed during the read")
+        require_same_item("item changed during the read")
         if wanted:
             text = None
             for _attempt in range(copy_retries + 1):
@@ -2128,8 +2190,12 @@ def collect_paginated(
                     "WRONG_RECORD", "identity header changed during the copy"
                 )
             items.append({**fields, "text": text})
+        # A copy that brought up the next item must not have its Next state
+        # end the list: the item on screen must still be the one read.
+        require_same_item("item changed during the copy")
         state = pager.next_state()
         if state is False:
+            require_same_item("item changed before the end of the list")
             break
         pager.advance()
         if not _poll(
@@ -2238,7 +2304,9 @@ def collect_list_and_detail(
     An item is skipped when any of
     ``status_fields`` contains one of ``skip_statuses`` as a whole phrase;
     status fields are dropped from the output. Each item, field read and
-    status comparison is charged to the running program's work budget. The list ends only when
+    status comparison is charged to the running program's work budget. Back
+    must land on this record's list: same rows and same identity header
+    (``WRONG_RECORD``). The list ends only when
     Next is shown disabled. A list with no Next control at all counts as one
     page only on the first page; a Next control that vanishes later
     escalates ``NEXT_UNKNOWN``. On the first page and after Next, the run
@@ -2358,6 +2426,11 @@ def collect_list_and_detail(
             pager.back()
             if not poll(lambda: pager.page_digest() == digest):
                 raise Escalation("LOST_PLACE", "back did not return to the same page")
+            # Rows alike on two records' lists: Back must land on this one.
+            if not _identity_matches(pager.identity_text(), expected):
+                raise Escalation(
+                    "WRONG_RECORD", "list identity header changed after back"
+                )
         state = pager.next_state()
         if state is False:
             break
@@ -3147,6 +3220,14 @@ class PlaywrightAnchorKernel:
         self.page.wait_for_timeout(int(seconds * 1000))
 
 
+#: The text of each element (``null`` for one not on the page) in one task,
+#: or ``null`` when any of them left the document since it was found.
+_SNAPSHOT_JS = """
+els => els.some(e => e && !e.isConnected) ? null
+  : els.map(e => (e ? e.innerText : ''))
+"""
+
+
 class _PlaywrightPager:
     def __init__(self, kernel: PlaywrightAnchorKernel, **anchors: Any) -> None:
         self.k = kernel
@@ -3182,6 +3263,22 @@ class _PlaywrightPager:
 
     def visible_body(self) -> str:
         return self._text(self.a["body_anchor"])
+
+    def read_page_snapshot(self) -> tuple[str, dict[str, str], str, str]:
+        """Identity, fields and body read in one ``evaluate``: one moment."""
+        names = list(self.a["fields"])
+        anchors = [self.a["identity_anchor"], *self.a["fields"].values()]
+        anchors.append(self.a["body_anchor"])
+        k = self.k
+        left = k._left_origin
+        handles = [k._handle(anchor, wait=False) for anchor in anchors]
+        texts = k.page.evaluate(_SNAPSHOT_JS, handles)
+        k._still_home(left)
+        if texts is None:
+            raise Escalation("STALE_PAGE", "the page changed during the read")
+        texts = [" ".join(str(t).split()) for t in texts]
+        fields = dict(zip(names, texts[1:-1], strict=True))
+        return texts[0], fields, texts[-1], item_digest_of(fields, texts[-1])
 
     def copy_body(self, sentinel: str) -> str:
         page = self.k.page
