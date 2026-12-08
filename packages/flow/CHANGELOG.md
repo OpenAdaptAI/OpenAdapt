@@ -41,7 +41,7 @@
 
 ### Tutorial
 
-- `tutorial --break-it` now shows a partial save: the backend stores the
+- the break-it tutorial now shows a partial save: the backend stores the
   encounter but drops the typed note, the app still shows its saved
   message, and the read-back finds a blank note. The run halts with
   `RECONCILIATION_REQUIRED` on the note's `field_equals` contract (#2905).
@@ -1596,7 +1596,7 @@ First release from the [OpenAdapt monorepo](https://github.com/OpenAdaptAI/OpenA
   ([#434](https://github.com/OpenAdaptAI/openadapt-flow/pull/434),
   [`a43e005`](https://github.com/OpenAdaptAI/openadapt-flow/commit/a43e005c5e7f2a19e4910b908f80bad7a0cb84d4))
 
-- **qualify**: Execute --break-it oracle gate before accept
+- **qualify**: Execute break-it oracle gate before accept
   ([`5a2ebc8`](https://github.com/OpenAdaptAI/openadapt-flow/commit/5a2ebc8b8d7530ae33f69f0e94212d37125643f0))
 
 - **qualify**: Propose production-shaped pins from a demo
@@ -2636,7 +2636,7 @@ First release from the [OpenAdapt monorepo](https://github.com/OpenAdaptAI/OpenA
 
 ### Features
 
-- **tutorial**: Add --break-it, the caught-fault demonstration
+- **tutorial**: Add break-it, the caught-fault demonstration
   ([#331](https://github.com/OpenAdaptAI/openadapt-flow/pull/331),
   [`902b987`](https://github.com/OpenAdaptAI/openadapt-flow/commit/902b9871ae0964744d6a9e0ae8a87973d654f838))
 
