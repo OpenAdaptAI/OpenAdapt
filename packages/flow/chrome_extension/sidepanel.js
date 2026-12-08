@@ -1178,6 +1178,9 @@
       const resp = await sendRuntimeMessage({ type: 'SET_RECORDING', active: next, windowId });
       if (resp && resp.ok) {
         updateRecordingUi(Boolean(resp.active));
+      } else if (resp && resp.error === 'superseded') {
+        // A later click replaced this one; its own reply sets the UI.
+        updateRecordingUi(Boolean(resp.active));
       } else if (resp && resp.error === 'recording_needs_window') {
         updateRecordingUi(Boolean(resp.active));
         setErrorBanner('Could not identify this window. Close and reopen the side panel, then click Start.');

@@ -27,6 +27,10 @@ const listeners = { onMessage: [], tabsCreated: [], tabsRemoved: [] };
 let tabs = scenario.tabs.slice();
 let lastFocusedWindowId = scenario.lastFocusedWindowId;
 let hostState = scenario.hostState || null;
+let hostFails = false;
+// chrome.storage.session survives a worker restart: a scenario may start from
+// the store a previous worker left behind, read back after a delay.
+const sessionStore = Object.assign({}, scenario.sessionStore || {});
 const delivered = [];
 const tabMessages = [];
 const queries = [];
@@ -43,7 +47,9 @@ function makePort() {
         return;
       }
       if (msg.type === 'COPILOT_GET_STATE') {
-        const reply = { request_id: msg.request_id, type: 'COPILOT_STATE', ok: true, state: hostState };
+        const reply = hostFails
+          ? { request_id: msg.request_id, type: 'COPILOT_STATE', ok: false, error: 'host_unreachable' }
+          : { request_id: msg.request_id, type: 'COPILOT_STATE', ok: true, state: hostState };
         setTimeout(() => msgListeners.forEach((fn) => fn(reply)), 0);
       }
     },
@@ -65,7 +71,20 @@ const chromeMock = {
     setTitle: () => {},
   },
   sidePanel: { setPanelBehavior: () => Promise.resolve() },
-  storage: { session: { get: () => Promise.resolve({}), set: () => Promise.resolve() } },
+  storage: {
+    session: {
+      get: (keys) => {
+        const out = {};
+        for (const k of keys) if (k in sessionStore) out[k] = JSON.parse(JSON.stringify(sessionStore[k]));
+        if (!scenario.storageGetDelayMs) return Promise.resolve(out);
+        return new Promise((r) => setTimeout(() => r(out), scenario.storageGetDelayMs));
+      },
+      set: (obj) => {
+        Object.assign(sessionStore, JSON.parse(JSON.stringify(obj)));
+        return Promise.resolve();
+      },
+    },
+  },
   tabs: {
     onCreated: { addListener: (fn) => listeners.tabsCreated.push(fn) },
     onUpdated: { addListener: () => {} },
@@ -125,6 +144,10 @@ async function evidence(tabId, frameId) {
   for (const step of scenario.steps) {
     const r = { op: step.op };
     if (step.op === 'send') r.reply = await send(step.msg, step.sender);
+    else if (step.op === 'sendAll') {
+      // Messages sent back to back, before any reply arrives.
+      r.replies = await Promise.all(step.msgs.map((m) => send(m, step.sender)));
+    }
     else if (step.op === 'evidence') Object.assign(r, await evidence(step.tabId, step.frameId));
     else if (step.op === 'open') {
       const tab = Object.assign({ active: true }, step.tab);
@@ -136,6 +159,11 @@ async function evidence(tabId, frameId) {
       listeners.tabsRemoved.forEach((fn) => fn(step.tabId, {}));
       await tick();
     } else if (step.op === 'host') hostState = step.state;
+    else if (step.op === 'hostFails') hostFails = step.fails;
+    else if (step.op === 'activate') {
+      const target = tabs.find((t) => t.id === step.tabId);
+      tabs = tabs.map((t) => (t.windowId === target.windowId ? Object.assign({}, t, { active: t.id === step.tabId }) : t));
+    }
     else if (step.op === 'tick') await tick();
     else if (step.op === 'sleep') await new Promise((r) => setTimeout(r, step.ms));
     r.recording = api.recording;
@@ -144,7 +172,8 @@ async function evidence(tabId, frameId) {
     r.popups = api.trackedPopups.map((p) => p.childTabId);
     results.push(r);
   }
-  console.log(JSON.stringify({ results, queries, tabMessages }));
+  await tick();
+  console.log(JSON.stringify({ results, queries, tabMessages, sessionStore }));
 })();
 """
 
@@ -1040,3 +1069,178 @@ def test_start_in_a_window_without_a_web_tab_fails_while_another_records() -> No
     assert reply["active"] is True
     assert second["recording"] is True and second["recordingTabId"] == 10
     assert probe["captured"] is True
+
+
+def test_overlapping_starts_in_a_window_without_a_web_tab_both_fail() -> None:
+    out = _run(
+        {
+            "lastFocusedWindowId": 2,
+            "tabs": [
+                _EMR_TAB,
+                {"id": 20, "windowId": 2, "active": True, "url": "chrome://newtab/"},
+            ],
+            "steps": [
+                _start(window_id=1),
+                {
+                    "op": "sendAll",
+                    "msgs": [
+                        {"type": "SET_RECORDING", "active": True, "windowId": 2},
+                        {"type": "SET_RECORDING", "active": True, "windowId": 2},
+                    ],
+                    "sender": SIDE_PANEL,
+                },
+                {"op": "evidence", "tabId": 10},
+            ],
+        }
+    )
+    first, pair, probe = out["results"]
+    assert first["reply"]["ok"] is True and first["reply"]["tabId"] == 10
+    superseded, latest = pair["replies"]
+    # The superseded Start never reports window 1's tab as its own.
+    assert superseded == {
+        "ok": False,
+        "error": "superseded",
+        "active": True,
+        "tabId": None,
+    }
+    assert latest["ok"] is False and latest["tabId"] is None
+    assert latest["error"] == "recording_needs_web_page"
+    assert pair["recording"] is True and pair["recordingTabId"] == 10
+    assert probe["captured"] is True
+
+
+# Tab 40 is an unrelated signed-in site Chrome activates in the run's window.
+_MAIL_TAB = {"id": 40, "windowId": 1, "url": "https://mail.example.org/"}
+
+
+def test_a_run_tab_closed_while_host_sync_fails_is_revoked() -> None:
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "tabs": [_EMR_TAB],
+            "steps": [
+                _sync(windowId=1),
+                {"op": "hostFails", "fails": True},
+                _sync(windowId=1),
+                {"op": "close", "tabId": 10},
+                {"op": "open", "tab": _MAIL_TAB},
+                {"op": "hostFails", "fails": False},
+                _sync(windowId=1),
+                _sync(windowId=1, tabId=40),
+                {"op": "evidence", "tabId": 40},
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[0]["activeRunTabId"] == 10
+    # The failed sync drops capture at once.
+    assert r[2]["reply"]["ok"] is False and r[2]["activeRunTabId"] is None
+    # On recovery the same run binds neither the newly active tab nor an
+    # explicit one.
+    assert r[6]["reply"]["ok"] is True and r[6]["activeRunTabId"] is None
+    assert r[7]["activeRunTabId"] is None
+    assert r[8]["captured"] is False
+    assert not any(
+        m["tabId"] == 40 and m["type"] == "SET_RUN_ACTIVE" and m["active"]
+        for m in out["tabMessages"]
+    )
+
+
+def test_a_run_recovering_from_failed_sync_returns_to_its_own_tab() -> None:
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "tabs": [_EMR_TAB],
+            "steps": [
+                _sync(windowId=1),
+                {"op": "hostFails", "fails": True},
+                _sync(windowId=1),
+                # Tab 10 stays open, but tab 40 is now the active one.
+                {"op": "open", "tab": _MAIL_TAB},
+                {"op": "activate", "tabId": 40},
+                {"op": "hostFails", "fails": False},
+                _sync(windowId=1),
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[2]["activeRunTabId"] is None
+    assert r[6]["activeRunTabId"] == 10
+
+
+def _session_after(steps: list[dict]) -> dict:
+    """What chrome.storage.session holds when a first worker stops."""
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "tabs": [_EMR_TAB],
+            "steps": steps,
+        }
+    )
+    return out["sessionStore"]
+
+
+def _restarted(store: dict, steps: list[dict], tabs: list[dict]) -> list[dict]:
+    """Run steps on a new worker whose session storage resolves late."""
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "sessionStore": store,
+            "storageGetDelayMs": 40,
+            "tabs": tabs,
+            "steps": steps,
+        }
+    )
+    return out["results"]
+
+
+_MAIL_ACTIVE = {**_MAIL_TAB, "active": True}
+_EMR_BEHIND = {**_EMR_TAB, "active": False}
+
+
+def test_a_run_tab_closed_after_a_worker_restart_is_revoked() -> None:
+    store = _session_after([_sync(windowId=1)])
+    # The run tab closes first thing on the new worker, before storage loads.
+    r = _restarted(
+        store,
+        [
+            {"op": "close", "tabId": 10},
+            _sync(windowId=1),
+            _sync(windowId=1, tabId=40),
+            {"op": "evidence", "tabId": 40},
+        ],
+        [_EMR_BEHIND, _MAIL_ACTIVE],
+    )
+    assert r[1]["activeRunTabId"] is None
+    assert r[2]["activeRunTabId"] is None
+    assert r[3]["captured"] is False
+
+
+def test_a_restarted_worker_rebinds_the_run_to_its_own_tab_only() -> None:
+    store = _session_after([_sync(windowId=1)])
+    r = _restarted(
+        store,
+        [_sync(windowId=1), {"op": "close", "tabId": 10}, _sync(windowId=1)],
+        [_EMR_BEHIND, _MAIL_ACTIVE],
+    )
+    # The poll waits for storage, then returns to tab 10, not active tab 40.
+    assert r[0]["activeRunTabId"] == 10
+    assert r[1]["activeRunTabId"] is None
+    assert r[2]["activeRunTabId"] is None
+
+
+def test_a_poll_before_storage_loads_never_binds_a_revoked_run() -> None:
+    store = _session_after([_sync(windowId=1), {"op": "close", "tabId": 10}])
+    # The tab closed on the old worker; the new worker's first poll arrives
+    # before storage resolves, with an unrelated tab active.
+    r = _restarted(
+        store,
+        [_sync(windowId=1), {"op": "evidence", "tabId": 40}],
+        [_MAIL_ACTIVE],
+    )
+    assert r[0]["activeRunTabId"] is None
+    assert r[1]["captured"] is False
