@@ -130,3 +130,56 @@ def test_the_workflow_shards_with_this_script() -> None:
     assert "NR % n" not in text
     data = json.loads(flow_shards.DURATIONS.read_text(encoding="utf-8"))
     assert all(v >= 0 for v in data["seconds"].values())
+
+
+def test_subdirectory_files_stay_contiguous_for_conftest_loading() -> None:
+    seconds = {
+        "tests/gui/test_long.py": 73.1,
+        "tests/test_middle.py": 40.0,
+        "tests/gui/test_mid.py": 25.0,
+        "tests/test_small.py": 18.0,
+        "tests/gui/test_short.py": 16.8,
+        "tests/gui/sub/test_nested.py": 10.0,
+    }
+    shards = flow_shards.plan(list(seconds), 1, seconds)
+    order = shards[0]
+    gui_indices = [i for i, f in enumerate(order) if f.startswith("tests/gui/")]
+    assert gui_indices == list(range(min(gui_indices), max(gui_indices) + 1))
+    assert order[:4] == [
+        "tests/gui/test_long.py",
+        "tests/gui/test_mid.py",
+        "tests/gui/test_short.py",
+        "tests/gui/sub/test_nested.py",
+    ]
+    assert order[4:] == ["tests/test_middle.py", "tests/test_small.py"]
+
+
+@pytest.mark.parametrize("shards", [1, 2, 3, 4])
+def test_real_unit_shards_keep_every_subdirectory_contiguous(shards: int) -> None:
+    files = _unit_files()
+    planned = flow_shards.plan(files, shards, flow_shards.load())
+    for shard in planned:
+        seen_dirs: set[str] = set()
+        current_dir: str | None = None
+        for f in shard:
+            parent = f.rsplit("/", 1)[0]
+            if parent == "tests":
+                current_dir = None
+                continue
+            if parent != current_dir:
+                assert parent not in seen_dirs, (
+                    f"{parent} split non-contiguously in shard: {f}"
+                )
+                seen_dirs.add(parent)
+                current_dir = parent
+
+
+def test_multi_root_subdirectory_files_stay_contiguous() -> None:
+    seconds = {
+        "a/b/test_1.py": 100.0,
+        "x/y/test_2.py": 50.0,
+        "a/b/test_3.py": 10.0,
+    }
+    assert flow_shards.plan(list(seconds), 1, seconds) == [
+        ["a/b/test_1.py", "a/b/test_3.py", "x/y/test_2.py"]
+    ]

@@ -47,6 +47,42 @@ def load(path: Path = DURATIONS) -> dict[str, float]:
     return json.loads(path.read_text(encoding="utf-8"))["seconds"]
 
 
+def _keep_subdirs_contiguous(shard: list[str]) -> list[str]:
+    """Keep files sharing any subdirectory contiguous within a shard.
+
+    pytest 9.1.1 drops a subdirectory's conftest.py for later CLI arguments in
+    that subdirectory when a file from another directory appears between them.
+    Placing each subdirectory's files contiguously at its longest member's
+    position keeps every conftest.py attached while preserving longest-first
+    ordering for top-level files and within each subdirectory.
+    """
+    if len(shard) <= 1:
+        return list(shard)
+
+    def _order(items: list[str], depth: int) -> list[str]:
+        if len(items) <= 1:
+            return items
+        buckets: dict[str, list[str]] = {}
+        for f in items:
+            parts = f.split("/")
+            if len(parts) - 1 > depth:
+                buckets.setdefault("/".join(parts[: depth + 1]), []).append(f)
+        out: list[str] = []
+        emitted: set[str] = set()
+        for f in items:
+            parts = f.split("/")
+            if len(parts) - 1 > depth:
+                key = "/".join(parts[: depth + 1])
+                if key not in emitted:
+                    emitted.add(key)
+                    out.extend(_order(buckets[key], depth + 1))
+            else:
+                out.append(f)
+        return out
+
+    return _order(shard, 0)
+
+
 def plan(files: list[str], shards: int, seconds: dict[str, float]) -> list[list[str]]:
     """Shards of `files`, each longest first, with about equal total time."""
     known = [seconds[f] for f in files if f in seconds]
@@ -58,7 +94,7 @@ def plan(files: list[str], shards: int, seconds: dict[str, float]) -> list[list[
         i = min(range(shards), key=lambda i: (loads[i], i))
         out[i].append(f)
         loads[i] += cost[f]
-    return out
+    return [_keep_subdirs_contiguous(shard) for shard in out]
 
 
 def from_logs(paths: list[Path]) -> dict[str, float]:
