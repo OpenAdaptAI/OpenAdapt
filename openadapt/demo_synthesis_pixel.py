@@ -74,6 +74,7 @@ so OCR box centers land on the controls on a high-density display too.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import io
 import json
 import math
@@ -134,22 +135,41 @@ class PixelScreen(Protocol):
 #: origin: the one under the point ``[x, y]``, or with no point the one
 #: holding keyboard focus. Walks into open shadow roots and nested
 #: same-origin frames; a frame
-#: whose document cannot be reached (a cross-origin one) gives false. Reads
-#: origins only, never any text.
+#: whose document cannot be reached (a cross-origin one) gives false, as do
+#: shadow roots or frames nested deeper than it walks, and a point inside a
+#: frame that is scaled, rotated or zoomed, whose own coordinates cannot be
+#: told from the page's. Reads origins and styles only, never any text.
 INPUT_ORIGIN_JS = """
 (point) => {
   let doc = document;
   let x = point ? point[0] : 0, y = point ? point[1] : 0;
+  // True when nothing from ``node`` up to its document's root, across
+  // shadow hosts, is transformed or zoomed.
+  const flat = (node) => {
+    for (let n = node; n; n = n.parentNode || n.host) {
+      if (n.nodeType !== 1) continue;
+      const st = n.ownerDocument.defaultView.getComputedStyle(n);
+      for (const prop of ['transform', 'scale', 'rotate', 'translate']) {
+        if (st[prop] && st[prop] !== 'none') return false;
+      }
+      if (st.zoom && st.zoom !== '1' && st.zoom !== 'normal') return false;
+    }
+    return true;
+  };
   for (let depth = 0; depth < 32; depth++) {
     let el = point ? doc.elementFromPoint(x, y) : doc.activeElement;
     // An open shadow root shows its host here: look inside it, so a frame
     // in a web component is checked like one in the page.
-    for (let s = 0; s < 32 && el && el.shadowRoot; s++) {
+    let s = 0;
+    for (; s < 32 && el && el.shadowRoot; s++) {
       const root = el.shadowRoot;
       const inner = point ? root.elementFromPoint(x, y) : root.activeElement;
       if (!inner || inner === el) break;
       el = inner;
     }
+    // Still on a shadow host after the last root walked: what is inside
+    // was never checked.
+    if (s === 32 && el && el.shadowRoot) return false;
     if (!el || !['IFRAME', 'FRAME'].includes(el.tagName)) {
       return doc.location.origin === document.location.origin;
     }
@@ -158,6 +178,10 @@ INPUT_ORIGIN_JS = """
     if (!inner) return false;
     if (point) {
       const r = el.getBoundingClientRect();
+      if (!flat(el) || Math.abs(r.width - el.offsetWidth) > 1
+          || Math.abs(r.height - el.offsetHeight) > 1) {
+        return false;
+      }
       x -= r.left + el.clientLeft;
       y -= r.top + el.clientTop;
     }
@@ -201,8 +225,22 @@ class PlaywrightPixelScreen:
         if self.page.evaluate(INPUT_ORIGIN_JS, point_arg) is not True:
             raise Escalation("CROSS_ORIGIN", "input would reach another origin")
 
-    def click(self, x: int, y: int) -> None:
+    def click(self, x: int, y: int, expected_generation: int | None = None) -> None:
+        """Click ``[x, y]`` if the screen still shows the expected document.
+
+        ``expected_generation`` is the generation the caller found the point
+        on (by default the one shown now). The origin check yields to
+        Playwright, which may only then deliver a frame navigation that
+        happened earlier: the generation is checked again after it, right
+        before the click is sent.
+        """
+        if expected_generation is None:
+            expected_generation = self._generation
+        if self._generation != expected_generation:
+            raise Escalation("NAVIGATED", "the page changed before the click")
         self._require_input_origin((x, y))
+        if self._generation != expected_generation:
+            raise Escalation("NAVIGATED", "the page changed before the click")
         self.page.mouse.click(x, y)
 
     def type_text(self, text: str) -> None:
@@ -253,7 +291,8 @@ def ocr_word_breaks(text: str, labels: Sequence[str] = ()) -> str:
     in ``text``: "A12MRN345" is one identifier, so neither it nor
     "SYNTH MRN A12MRN345" ever shows "345". A label that occurs more than
     once anywhere in ``text`` is never split, since which one is the label
-    cannot be told: "SYNTH MRNA12XMRN345" stays as it is. Nothing else is
+    cannot be told: "SYNTH MRNA12XMRN345" stays as it is, and so does
+    "SYNTH ABABA123" with ``labels=("ABA",)``. Nothing else is
     split: "A123" and "123A" each stay one identifier, so neither matches
     "123".
     """
@@ -262,7 +301,8 @@ def ocr_word_breaks(text: str, labels: Sequence[str] = ()) -> str:
         if not label:
             continue
         escaped = re.escape(label)
-        if len(re.findall(escaped, text, flags=re.I)) > 1:
+        # Overlapping starts count too: "ABA" starts twice in "ABABA".
+        if len(re.findall("(?=" + escaped + ")", text, flags=re.I)) > 1:
             continue
         standalone = r"(?<![^\W_])" + escaped + r"(?![^\W_])"
         if re.search(standalone, text, flags=re.I):
@@ -574,6 +614,11 @@ class PixelAnchorKernel:
         self.bound_origin = origin or None
         if not callable(getattr(screen, "generation", None)):
             raise ValueError("a pixel screen must report generation()")
+        try:
+            click_params = inspect.signature(getattr(screen, "click", None)).parameters
+        except (TypeError, ValueError):
+            click_params = {}
+        self._click_takes_generation = "expected_generation" in click_params
         #: The dialog :meth:`probe_modal` read last; an answer is clicked only
         #: on that same dialog. ``_probed_key`` is its raw prompt and control
         #: labels (:func:`_dialog_key`), kept in memory only, never exported.
@@ -659,8 +704,18 @@ class PixelAnchorKernel:
         words = self._find(anchor_id)
         return " ".join(" ".join(w.text for w in row) for row in _rows(words))
 
-    def _click_word(self, word: Any) -> None:
-        self.screen.click(*_center(word))
+    def _send_click(self, point: tuple[int, int], doc: tuple[str, int]) -> None:
+        """Click ``point`` on document ``doc``, already checked by the caller.
+
+        A screen that can check the generation itself
+        (:class:`PlaywrightPixelScreen`) gets it, so a navigation it learns of
+        only while checking the input origin halts ``NAVIGATED`` before the
+        click is sent.
+        """
+        if self._click_takes_generation:
+            self.screen.click(*point, expected_generation=doc[1])  # type: ignore[call-arg]
+        else:
+            self.screen.click(*point)
 
     def settle(self) -> None:
         """Wait until two screenshots in a row are the same, of one document.
@@ -798,7 +853,7 @@ class PixelAnchorKernel:
             code = "OPTION_AMBIGUOUS" if controls else "OPTION_MISSING"
             raise Escalation(code, "approved option is not one control on screen")
         self.require_same_document(doc, "the dialog's page changed")
-        self._click_word(controls[0])
+        self._send_click(_center(controls[0]), doc)
         self.settle()
 
     def clear_interrupts(self) -> int:
@@ -873,7 +928,7 @@ class PixelAnchorKernel:
             else:
                 point = _center(found[0])
         self.require_same_document(doc, "the screen changed page during OCR")
-        self.screen.click(*point)
+        self._send_click(point, doc)
 
     # -- kernel API ---------------------------------------------------------
     def fill(self, anchor_id: str, text: str) -> None:

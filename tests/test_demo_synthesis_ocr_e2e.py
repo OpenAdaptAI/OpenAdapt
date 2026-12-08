@@ -2146,3 +2146,175 @@ def test_a_screen_without_document_generations_is_refused() -> None:
 
     with pytest.raises(ValueError, match="generation"):
         _fake_kernel(NoGeneration(), pixel_catalog())
+
+
+# --- R5: overlapping labels, late navigation events, deep and scaled frames --------
+
+
+def test_a_label_that_overlaps_itself_is_never_split() -> None:
+    from openadapt.demo_synthesis_pixel import ocr_word_breaks
+
+    # "ABA" starts twice in "ABABA123": which one is the label is unknown.
+    assert ocr_word_breaks("SYNTH ABABA123", ("ABA",)) == "SYNTH ABABA123"
+    text = ocr_word_breaks("SYNTH ABABA123", ("ABA",))
+    assert not _identity_matches(text, {"last": "SYNTH", "mrn": "BA123"})
+    assert ocr_word_breaks("SYNTH ABA123", ("ABA",)) == "SYNTH ABA 123"
+
+
+_LATE_NAV_PAGE = (
+    '<body style="margin:0;background:#fff">'
+    '<button style="position:absolute;left:40px;top:40px;width:100px;height:20px"'
+    ' onclick="window.hits=(window.hits||0)+1">Open</button>'
+    '<iframe srcdoc="<body>one</body>" style="position:absolute;'
+    'left:40px;top:250px;width:300px;height:140px;border:0"></iframe></body>'
+)
+
+
+def test_a_frame_navigation_seen_only_during_the_origin_check_sends_no_click(
+    env: Env,
+) -> None:
+    import time
+
+    from openadapt_flow.pixel_prepare_card import OcrWord
+
+    context = env.browser.new_context(viewport=VIEWPORT)
+    try:
+        context.route(
+            re.compile(r"http://frames-a\.example/.*"),
+            lambda route: route.fulfill(content_type="text/html", body=_LATE_NAV_PAGE),
+        )
+        page = context.new_page()
+        screen = pixel.PlaywrightPixelScreen(page)
+        words = [OcrWord(text="Open Chart", x=40, y=40, width=100, height=20)]
+        armed: list[bool] = []
+
+        def slow_ocr(_png: bytes) -> list[Any]:
+            # Blocking OCR: the frame navigates in Chromium meanwhile, but
+            # Python sees the event only at its next call into Playwright.
+            if armed:
+                armed.clear()
+                time.sleep(1.0)
+            return list(words)
+
+        kernel = PixelAnchorKernel(
+            screen,
+            pixel_catalog(),
+            InterruptState(table=LivingBranchTable(), portal_origin=PORTAL),
+            ocr_fn=slow_ocr,
+        )
+        kernel.goto("http://frames-a.example/")
+        page.wait_for_timeout(100)
+        before = screen.generation()
+        page.evaluate(
+            "() => setTimeout(() => {"
+            " document.querySelector('iframe').srcdoc = '<body>two</body>';"
+            " }, 100)"
+        )
+        armed.append(True)
+        with pytest.raises(Escalation) as exc:
+            kernel._click_anchor("open_chart")
+        assert exc.value.code == "NAVIGATED"
+        assert screen.generation() > before
+        assert page.evaluate("() => window.hits || 0") == 0
+    finally:
+        context.close()
+
+
+def _nested_shadow_page(depth: int, inner: str) -> str:
+    # ``depth`` open shadow roots, each holding the next host, all one size.
+    return (
+        '<body style="margin:0;background:#fff">'
+        '<div id="host" style="position:absolute;left:300px;top:40px;'
+        'width:300px;height:200px"></div><script>'
+        "let host = document.getElementById('host');"
+        f"for (let i = 0; i < {depth}; i++) {{"
+        "  const root = host.attachShadow({mode: 'open'});"
+        "  const next = document.createElement('div');"
+        "  next.style.cssText = 'position:absolute;left:0;top:0;"
+        "width:300px;height:200px';"
+        "  root.appendChild(next);"
+        "  host = next;"
+        "}"
+        f"host.attachShadow({{mode: 'open'}}).innerHTML = {json.dumps(inner)};"
+        "</script></body>"
+    )
+
+
+@pytest.mark.parametrize("depth", [3, 40])
+def test_input_under_shadow_roots_too_deep_to_walk_is_never_sent(
+    env: Env, depth: int
+) -> None:
+    inner = (
+        '<iframe src="http://frames-b.example/frame" style="position:absolute;'
+        'left:0;top:0;width:300px;height:200px;border:0"></iframe>'
+    )
+    pages = {
+        "http://frames-a.example/": _nested_shadow_page(depth, inner),
+        "http://frames-b.example/frame": _FOREIGN_FRAME,
+    }
+    context = env.browser.new_context(viewport=VIEWPORT)
+    try:
+        context.route(
+            re.compile(r"http://frames-[ab]\.example/.*"),
+            lambda route: route.fulfill(
+                content_type="text/html", body=pages[route.request.url]
+            ),
+        )
+        page = context.new_page()
+        screen = pixel.PlaywrightPixelScreen(page)
+        page.goto("http://frames-a.example/")
+        foreign = next(f for f in page.frames if "frames-b" in f.url)
+        foreign.wait_for_load_state()
+        # The foreign frame's Apply button, under every shadow root.
+        with pytest.raises(Escalation) as exc:
+            screen.click(365, 75)
+        assert exc.value.code == "CROSS_ORIGIN"
+        assert int(foreign.evaluate("() => window.hits || 0")) == 0
+    finally:
+        context.close()
+
+
+_SCALED_PAGE = (
+    '<body style="margin:0;background:#fff">'
+    + _FRAME_BUTTON.format("Main")
+    + '<iframe src="http://frames-a.example/same" style="position:absolute;'
+    "left:40px;top:250px;width:400px;height:240px;border:0;"
+    'transform:scale(0.5);transform-origin:0 0"></iframe></body>'
+)
+_SCALED_SAME_FRAME = (
+    '<body style="margin:0;background:#fff">'
+    '<iframe src="http://frames-b.example/frame" style="position:absolute;'
+    'left:200px;top:0;width:200px;height:240px;border:0"></iframe></body>'
+)
+
+
+def test_input_into_a_scaled_frame_is_never_sent(env: Env) -> None:
+    pages = {
+        "http://frames-a.example/": _SCALED_PAGE,
+        "http://frames-a.example/same": _SCALED_SAME_FRAME,
+        "http://frames-b.example/frame": _FOREIGN_FRAME,
+    }
+    context = env.browser.new_context(viewport=VIEWPORT)
+    try:
+        context.route(
+            re.compile(r"http://frames-[ab]\.example/.*"),
+            lambda route: route.fulfill(
+                content_type="text/html", body=pages[route.request.url]
+            ),
+        )
+        page = context.new_page()
+        screen = pixel.PlaywrightPixelScreen(page)
+        page.goto("http://frames-a.example/")
+        foreign = next(f for f in page.frames if "frames-b" in f.url)
+        foreign.wait_for_load_state()
+        # The foreign Apply button shows at (40 + (200 + 65) / 2, 250 + 35 / 2)
+        # on screen; unscaled, that point maps to the same-origin page.
+        with pytest.raises(Escalation) as exc:
+            screen.click(172, 267)
+        assert exc.value.code == "CROSS_ORIGIN"
+        assert int(foreign.evaluate("() => window.hits || 0")) == 0
+        # The page's own control, outside the scaled frame, still takes clicks.
+        screen.click(65, 35)
+        assert int(page.evaluate("() => window.hits || 0")) == 1
+    finally:
+        context.close()

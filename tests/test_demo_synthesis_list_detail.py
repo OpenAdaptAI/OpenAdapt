@@ -849,3 +849,52 @@ def test_stop_codes_pass_the_egress_guard_on_retry(code: str, tmp_path: Any) -> 
     result = synthesizer.synthesize(traces, replay=replay, allowed_literals=["OK"])
     assert result.lodo_passed and result.attempts == 2
     assert f"replay_held_out:escalated:{code}" in sent[1]
+
+
+class FlickerPager(ScriptedPager):
+    """Item 2 shows for one look, then the pane reverts to item 1."""
+
+    def __init__(self, pages: list[list[dict[str, str]]]) -> None:
+        super().__init__(pages)
+        self.flicker = False
+
+    def open_item(self, index: int) -> None:
+        super().open_item(index)
+        self.flicker = index == 1
+
+    def detail_digest(self) -> str:
+        digest = super().detail_digest()
+        if self.flicker:
+            # Seen once as item 2, then the screen goes back to item 1.
+            self.flicker = False
+            self.open = 0
+        return digest
+
+
+def test_a_detail_that_reverts_after_the_freshness_check_is_stale() -> None:
+    pager = FlickerPager([[_item(1), _item(2)]])
+    # Without keeping the digest that passed, this reads Item 1 twice.
+    with pytest.raises(Escalation) as exc:
+        _collect(pager)
+    assert exc.value.code == "STALE_DETAIL"
+
+
+class ChangedOnEmptyPager(ScriptedPager):
+    """An empty list whose header turns to another record once it loads."""
+
+    def __init__(self, pages: list[list[dict[str, str]]]) -> None:
+        super().__init__(pages)
+        self.header_reads = 0
+
+    def identity_text(self) -> str:
+        self.header_reads += 1
+        # Right for the two checks before the empty-list exit, then record B.
+        return HEADER if self.header_reads <= 2 else "acme / gadgets"
+
+
+def test_an_empty_list_of_another_record_is_refused() -> None:
+    pager = ChangedOnEmptyPager([[]])
+    pager.empty_marker = True
+    with pytest.raises(Escalation) as exc:
+        _collect(pager)
+    assert exc.value.code == "WRONG_RECORD"

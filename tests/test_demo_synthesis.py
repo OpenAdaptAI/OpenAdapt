@@ -467,6 +467,20 @@ def test_identity_match_uses_whole_tokens() -> None:
     )
 
 
+def test_identifiers_with_digits_match_with_their_case() -> None:
+    # aB12 and Ab12 are two identifiers: only the digits make one an ID.
+    assert not _identity_matches("SYNTH Ab12", {"l": "SYNTH", "id": "aB12"})
+    assert _identity_matches("SYNTH aB12", {"l": "SYNTH", "id": "aB12"})
+    assert not _identity_matches("SYNTH p-100A", {"l": "SYNTH", "id": "P-100a"})
+    assert _identity_matches("SYNTH P-100a", {"l": "SYNTH", "id": "P-100a"})
+    # Names still match a header in capitals.
+    assert _identity_matches(
+        "HARTWELL, MAREN MRN 4471029",
+        {"f": "Maren", "l": "Hartwell", "m": "4471029"},
+    )
+    assert _identity_matches("synth aB12", {"l": "SYNTH", "id": "aB12"})
+
+
 class _OnePagePager:
     def identity_text(self) -> str:
         return "Longer 91234"

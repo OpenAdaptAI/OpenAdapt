@@ -1909,16 +1909,27 @@ def _identity_matches(identity_text: str, expected: Mapping[str, str]) -> bool:
     """True when every expected value shows as its own contiguous phrase.
 
     Each value must match a span of the header no other value already used,
-    so one displayed name cannot count as two identity fields.
+    so one displayed name cannot count as two identity fields. Words are
+    compared ignoring case ("Maren" matches "MAREN"), except a word with a
+    digit in it, an identifier, which must show with its own case: "aB12"
+    does not match "Ab12".
     """
-    text = identity_text.casefold()
+    text = identity_text
     claimed: list[tuple[int, int]] = []
     values = sorted(expected.values(), key=lambda v: -len(_identity_tokens(v)))
     for value in values:
-        pattern = _phrase_pattern(value)
-        if pattern is None:
+        words = re.findall(r"[^\W_]+", str(value))
+        if not words:
             return False
-        for m in re.finditer(pattern, text):
+        pattern = (
+            r"(?<![^\W_])"
+            + r"[\W_]+".join(
+                f"(?-i:{re.escape(w)})" if any(c.isdigit() for c in w) else re.escape(w)
+                for w in words
+            )
+            + r"(?![^\W_])"
+        )
+        for m in re.finditer(pattern, text, flags=re.IGNORECASE):
             if all(m.end() <= a or m.start() >= b for a, b in claimed):
                 claimed.append(m.span())
                 break
@@ -2055,8 +2066,12 @@ def collect_paginated(
             if not _identity_matches(pager.identity_text(), expected):
                 raise Escalation("WRONG_RECORD", "identity header does not match")
         if pager.is_empty():
+            # An empty list ends the run only with the empty marker shown,
+            # for the same record.
             if not pager.empty_shown():
                 raise Escalation("STALE_PAGE", "the page shows no rows")
+            if not _identity_matches(pager.identity_text(), expected):
+                raise Escalation("WRONG_RECORD", "identity header does not match")
             break
         digest = pager.page_digest()
         if digest in seen_digests:
@@ -2228,8 +2243,12 @@ def collect_list_and_detail(
             if not _identity_matches(pager.identity_text(), expected):
                 raise Escalation("WRONG_RECORD", "list identity header does not match")
         if pager.is_empty():
+            # An empty list ends the run only with the empty marker shown,
+            # for the same record.
             if not pager.empty_shown():
                 raise Escalation("STALE_PAGE", "the page shows no rows")
+            if not _identity_matches(pager.identity_text(), expected):
+                raise Escalation("WRONG_RECORD", "list identity header does not match")
             break
         digest = pager.page_digest()
         if digest in seen_digests:
@@ -2258,15 +2277,27 @@ def collect_list_and_detail(
             shown = pager.detail_digest() if pager.detail_ready() else None
             stale = {d for d in (shown, prev_detail) if d is not None}
             pager.open_item(index)
-            if not poll(
-                lambda: pager.detail_ready() and pager.detail_digest() not in stale
-            ):
+            # Keep the digest that passed: the fields must come from it, so a
+            # pane that shows the new item for a moment and then reverts is
+            # caught by the check after the read.
+            fresh: list[str] = []
+
+            def fresh_detail() -> bool:
+                if not pager.detail_ready():
+                    return False
+                seen = pager.detail_digest()
+                if seen in stale:
+                    return False
+                fresh[:] = [seen]
+                return True
+
+            if not poll(fresh_detail):
                 raise Escalation("STALE_DETAIL", "detail page did not load")
             if not _identity_matches(pager.detail_identity_text(), expected):
                 raise Escalation(
                     "WRONG_RECORD", "detail identity header does not match"
                 )
-            prev_detail = pager.detail_digest()
+            prev_detail = fresh[0]
             fields = pager.read_detail()
             # The fields must come from the detail whose header was checked:
             # a record or item that changed during the read is refused.
