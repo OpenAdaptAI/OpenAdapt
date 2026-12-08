@@ -167,22 +167,22 @@ def test_identity_needs_two_fields() -> None:
 
 
 @pytest.mark.parametrize(
-    ("header", "identity"),
+    ("header", "identity", "code"),
     [
         # Each word of the name shows, but not as the name: not the record.
-        ("Smith John, DOB 1980", {"name": "John Smith", "dob": "1980"}),
+        ("Smith John, DOB 1980", {"name": "John Smith", "dob": "1980"}, "WRONG_RECORD"),
         # One shown value cannot count as two identity fields.
-        ("Ann", {"a": "Ann", "b": "Ann"}),
+        ("Ann", {"a": "Ann", "b": "Ann"}, "WEAK_IDENTITY"),
     ],
 )
 def test_identity_values_must_each_show_as_their_own_phrase(
-    header: str, identity: dict[str, str]
+    header: str, identity: dict[str, str], code: str
 ) -> None:
     pager = ScriptedPager([[_item(1)]])
     pager.header = pager.detail_header = header
     with pytest.raises(Escalation) as exc:
         collect_list_and_detail(pager, identity=identity, settle_polls=3, settle_s=0)
-    assert exc.value.code in ("WRONG_RECORD", "WEAK_IDENTITY")
+    assert exc.value.code == code
 
 
 def test_a_page_seen_before_is_never_read_again() -> None:
