@@ -2182,7 +2182,10 @@ def collect_paginated(
     The page digest must also hold across the Next lookup (``STALE_PAGE``).
     A pager with ``point_at_next`` has the pointer brought onto Next first,
     and the header and item checked again, before Next is pressed: a page
-    that switches items as the pointer arrives is caught.
+    that switches items as the pointer arrives is caught. A pager with
+    ``point_at_copy`` has the pointer brought onto the body before the copy,
+    and the copy controls a hover shows then are the item's from there on:
+    one that turns into another item's as it is pressed halts ``STALE_PAGE``.
     Items whose status is in ``skip_statuses`` are skipped. The body is copied through the clipboard
     with a sentinel written first; a copy that leaves the sentinel or differs
     from the visible body in anything but spacing is retried, then escalates
@@ -2224,12 +2227,22 @@ def collect_paginated(
             break
         # Taken once, as the item is first read: every later check compares
         # with it, so a page that changed during a later read is never
-        # taken as the baseline.
+        # taken as the baseline. Only the copy controls shown are added,
+        # the first time some show (a hover brought them up): from then on
+        # they must stay those, or none.
         digest = pager.page_digest()
         if any(_same_page(digest, seen) for seen in seen_digests):
             # The same page again (A -> B -> A included): never copy it twice.
             raise Escalation("STALE_PAGE", "page was already read")
         seen_digests.add(digest)
+
+        def same_page(now: str) -> bool:
+            nonlocal digest
+            if not _same_page(now, digest):
+                return False
+            if _SHOWN_COPY not in digest:
+                digest = now
+            return True
 
         def wanted_item(fields: Mapping[str, str]) -> bool:
             return _compact(fields.get(status_field, "")) not in skip
@@ -2264,9 +2277,17 @@ def collect_paginated(
         # whose hover may show controls that change the page digest.
         if not _identity_matches(pager.identity_text(), expected):
             raise Escalation("WRONG_RECORD", "identity header changed during the read")
-        if not _same_page(pager.page_digest(), digest):
+        if not same_page(pager.page_digest()):
             raise Escalation("STALE_PAGE", "page changed during the read")
         require_same_item("item changed during the read")
+        point_at_copy = getattr(pager, "point_at_copy", None)
+        if wanted and callable(point_at_copy):
+            # A copy control shown only on hover is seen before it is
+            # pressed: one that turns into another item's as it is pressed
+            # ("Copy note 1" gone, "Copy note 2" shown) is caught.
+            point_at_copy()
+            if not same_page(pager.page_digest()):
+                raise Escalation("STALE_PAGE", "page changed as Copy came up")
         if wanted:
             # Two items alike in fields, body and item text may differ only
             # in the page digest (their copy control's label): a copy that
@@ -2289,7 +2310,7 @@ def collect_paginated(
                 raise Escalation(
                     "WRONG_RECORD", "identity header changed during the copy"
                 )
-            if not _same_page(pager.page_digest(), digest):
+            if not same_page(pager.page_digest()):
                 raise Escalation("STALE_PAGE", "page changed during the copy")
             items.append({**fields, "text": text})
         # A copy that brought up the next item must not have its Next state
@@ -2303,7 +2324,7 @@ def collect_paginated(
             raise Escalation(
                 "WRONG_RECORD", "identity header changed during the Next lookup"
             )
-        if not _same_page(pager.page_digest(), digest):
+        if not same_page(pager.page_digest()):
             raise Escalation("STALE_PAGE", "page changed during the Next lookup")
         require_same_item("item changed during the Next lookup")
         if state is False:
@@ -3151,6 +3172,14 @@ class PlaywrightAnchorKernel:
             self._arm_commit_watch()
         return handle.click(timeout=self.timeout_ms)
 
+    def _click_point(self, x: float, y: float, anchor_id: str) -> None:
+        """:meth:`_click_now` at a point on the page (text with no box of its
+        own to click)."""
+        if self.catalog.spec(anchor_id).commits:
+            self.page.mouse.move(x, y)
+            self._arm_commit_watch()
+        self.page.mouse.click(x, y)
+
     # -- kernel API -------------------------------------------------------------
     def fill(self, anchor_id: str, text: str) -> None:
         self._step(
@@ -3407,9 +3436,11 @@ _LOOK_JS = (
   // shows a label below it. Only an ancestor holding the node's box clips
   // it: a positioned box escapes static ancestors (a fixed one all but a
   // transformed or contained one), and an inline box clips nothing. The
-  // root and body clip only as the viewport, which counts as shown.
-  const unclipped = (node, rect) => {
-    let [l, t, r, b] = [rect.left, rect.top, rect.right, rect.bottom];
+  // root and body clip only as the viewport, which counts as shown. The
+  // padding box is taken on screen: a scaled ancestor's client box scaled
+  // as its border box is.
+  const clipBox = node => {
+    let [l, t, r, b] = [-Infinity, -Infinity, Infinity, Infinity];
     let pos = node.nodeType === 1 ? getComputedStyle(node).position : 'static';
     for (let a = flatParent(node); a && a !== document.body
          && a !== document.documentElement; a = flatParent(a)) {
@@ -3422,20 +3453,27 @@ _LOOK_JS = (
       pos = s.position;
       if (s.display === 'inline') continue;
       const box = a.getBoundingClientRect();
-      const left = box.left + a.clientLeft, top = box.top + a.clientTop;
+      const sx = Math.abs(box.width - a.offsetWidth) > 1 ? box.width / a.offsetWidth : 1;
+      const sy = Math.abs(box.height - a.offsetHeight) > 1 ? box.height / a.offsetHeight : 1;
+      const left = box.left + a.clientLeft * sx, top = box.top + a.clientTop * sy;
       if (CLIPS.has(s.overflowX)) {
         l = Math.max(l, left);
-        r = Math.min(r, left + a.clientWidth);
+        r = Math.min(r, left + a.clientWidth * sx);
       }
       if (CLIPS.has(s.overflowY)) {
         t = Math.max(t, top);
-        b = Math.min(b, top + a.clientHeight);
+        b = Math.min(b, top + a.clientHeight * sy);
       }
-      if (r <= l || b <= t) return false;
     }
-    return r > l && b > t;
+    return [l, t, r, b];
   };
-  const showsBox = (node, rects) => [...rects].some(r => unclipped(node, r));
+  // Whether some of rect is left inside clip, a clipBox.
+  const within = (rect, [l, t, r, b]) => Math.min(r, rect.right) > Math.max(l, rect.left)
+    && Math.min(b, rect.bottom) > Math.max(t, rect.top);
+  const showsBox = (node, rects) => {
+    const clip = clipBox(node);
+    return [...rects].some(r => within(r, clip));
+  };
   // A text node takes its style from the element it renders in: the slot
   // it is assigned to, else its parent. Visibility is inherited down that
   // flat tree (and a child may set it back to visible), so the computed
@@ -3449,6 +3487,25 @@ _LOOK_JS = (
     range.selectNodeContents(n);
     return showsBox(n, range.getClientRects());
   };
+  // The part of a shown text node left inside its clip: all of it when no
+  // clip cuts its box, else each character with some of its box inside
+  // (spacing kept, for the words around it).
+  const shownText = n => {
+    if (!textShown(n)) return '';
+    const clip = clipBox(n), range = document.createRange();
+    range.selectNodeContents(n);
+    const [l, t, r, b] = clip;
+    if ([...range.getClientRects()].every(x => x.left >= l && x.right <= r
+        && x.top >= t && x.bottom <= b)) return n.data;
+    let out = '', at = 0;
+    for (const ch of n.data) {
+      range.setStart(n, at);
+      range.setEnd(n, at + ch.length);
+      at += ch.length;
+      if (/\\s/.test(ch) || [...range.getClientRects()].some(x => within(x, clip))) out += ch;
+    }
+    return out;
+  };
   // An element's own box shows: visible, of a size, not clipped away.
   const ownBoxShown = el => {
     const s = getComputedStyle(el);
@@ -3457,24 +3514,45 @@ _LOOK_JS = (
   };
   // An element paints something on screen: its own box, or, when that is
   // of no size, clipped away, hidden or absent (display: contents), a
-  // descendant overflowing it or set back to visible.
+  // descendant overflowing it or set back to visible. With no box,
+  // ::before/::after text renders in the box it would be in (generated()).
   const shown = el => {
     if (!el.isConnected || faded(el)) return false;
-    if (getComputedStyle(el).display !== 'contents' && !visibleBox(el)) return false;
+    const contents = getComputedStyle(el).display === 'contents';
+    if (!contents && !visibleBox(el)) return false;
     if (ownBoxShown(el)) return true;
-    return flatKids(el).some(c => c.nodeType === 1 ? shown(c)
-      : c.nodeType === 3 && textShown(c));
+    if (flatKids(el).some(c => c.nodeType === 1 ? shown(c)
+      : c.nodeType === 3 && textShown(c))) return true;
+    const box = contents && boxed(el);
+    return Boolean(box) && visibleBox(box) && generated(el);
   };
-  // Where a person clicks a shown element: its own box, else the first
-  // descendant whose own box shows (a row of no height whose label
-  // overflows it). Null for none.
-  const clickTarget = el => {
+  const INTERACTIVE = 'button, a, input, select, textarea, [role="button"],'
+    + ' [role="link"], [tabindex]';
+  // Where a person clicks a shown element, as [element, x, y] (x, y null
+  // for the element's own box): its own box, else what of it shows (a row
+  // of no height whose label overflows it), in its order: a descendant's
+  // box or the middle of its own text, a control in it (Preview) only when
+  // nothing else shows. A point counts only where the element itself is hit.
+  // Null for none.
+  const clickTarget = el => clickIn(el, false) || clickIn(el, true);
+  const clickIn = (el, controls) => {
     if (!shown(el)) return null;
-    if (ownBoxShown(el)) return el;
+    if (ownBoxShown(el)) return [el, null, null];
     for (const c of flatKids(el)) {
-      if (c.nodeType !== 1) continue;
-      const found = clickTarget(c);
-      if (found) return found;
+      if (c.nodeType === 1 && (controls || !c.matches(INTERACTIVE))) {
+        const found = clickIn(c, controls);
+        if (found) return found;
+      } else if (c.nodeType === 3 && !controls && textShown(c)) {
+        const range = document.createRange();
+        range.selectNodeContents(c);
+        const [l, t, r, b] = clipBox(c);
+        for (const x of range.getClientRects()) {
+          const px = (Math.max(l, x.left) + Math.min(r, x.right)) / 2;
+          const py = (Math.max(t, x.top) + Math.min(b, x.bottom)) / 2;
+          const hit = within(x, [l, t, r, b]) && el.getRootNode().elementFromPoint(px, py);
+          for (let e = hit; e; e = flatParent(e)) if (e === el) return [el, px, py];
+        }
+      }
     }
     return null;
   };
@@ -3510,8 +3588,12 @@ _LOOK_JS = (
       return upper ? text.toUpperCase() : text.toLowerCase();
     }
   };
-  // A character after which a capitalized word starts.
-  const WORD_BREAK = /[\s(\[{"'\u201c\u2018\u00ab]/u;
+  // A character after which a capitalized word starts: any but a letter,
+  // digit, mark, connector ("a_b"), apostrophe ("don't"), middle dot or
+  // soft hyphen, as Chromium capitalizes ("micro-gram" shows "Micro-Gram").
+  const IN_WORD = "\\p{L}\\p{N}\\p{M}\\p{Pc}\\p{Cf}'\\u2019\\u00b7";
+  const WORD_BREAK = new RegExp(`[^${IN_WORD}]`, 'u');
+  const CAPITALIZE = new RegExp(`(^|[^${IN_WORD}])(\\p{L})`, 'gu');
   // Text as CSS text-transform shows it, in its language (Turkish "iki"
   // shows "İKİ"). ``wordStart`` says the text rendered just before it
   // (inline boxes included) ends a word.
@@ -3519,7 +3601,7 @@ _LOOK_JS = (
     if (how.includes('uppercase')) return cased(text, true, lang);
     if (how.includes('lowercase')) return cased(text, false, lang);
     if (how.includes('capitalize')) {
-      return text.replace(/(^|[\s(\[{"'\u201c\u2018\u00ab])(\p{L})/gu,
+      return text.replace(CAPITALIZE,
         (m, pre, ch, at) => at === 0 && !pre && !wordStart ? m
           : pre + cased(ch, true, lang));
     }
@@ -3568,6 +3650,16 @@ _LOOK_JS = (
         || s.visibility !== 'visible' || parseFloat(s.opacity) <= 0) return '';
     return transformed(contentText(el, c), s.textTransform, wordStart, langOf(el));
   };
+  // Text an element with no box shows through ::before/::after; one that
+  // cannot be read counts as shown, for the reader to halt on.
+  const generated = el => {
+    try {
+      return Boolean(pseudoText(el, '::before', true) || pseudoText(el, '::after', true));
+    } catch (e) {
+      if (e instanceof Unreadable) return true;
+      throw e;
+    }
+  };
   const NO_VALUE = new Set(['password', 'hidden', 'checkbox', 'radio', 'file',
     'image', 'range', 'color']);
   const fieldText = el => {
@@ -3593,9 +3685,10 @@ _LOOK_JS = (
     const kids = node => {
       for (const c of flatKids(node)) {
         if (c.nodeType === 3) {
-          if (textShown(c)) {
+          const text = shownText(c);
+          if (text) {
             const el = flatParent(c);
-            out.push(transformed(c.data, getComputedStyle(el).textTransform,
+            out.push(transformed(text, getComputedStyle(el).textTransform,
               wordStart(), langOf(el)));
           }
         } else if (c.nodeType === 1) {
@@ -3610,6 +3703,9 @@ _LOOK_JS = (
       const on = shown(el);
       const block = !s.display.startsWith('inline') && s.display !== 'contents';
       if (block) out.push(' ');
+      if (on && s.display.includes('list-item')) {
+        out.push(pseudoText(el, '::marker', wordStart()));
+      }
       if (on) out.push(pseudoText(el, '::before', wordStart()));
       const value = fieldText(el);
       if (value !== null) {
@@ -3865,16 +3961,22 @@ _RENDERED_JS = (
 #: away, a descendant that shows.
 _ROW_SHOWN_JS = "el => {" + _LOOK_JS + "return shown(el);\n}"
 
-#: Where to click one list row (:data:`_LOOK_JS`): the row, or, when its own
-#: box does not show (no height), the first descendant whose box does.
-_CLICK_TARGET_JS = "el => {" + _LOOK_JS + "return clickTarget(el);\n}"
+#: Where to click one list row (:data:`_LOOK_JS`), as ``[element, x, y]``:
+#: the row, or, when its own box does not show (no height), what of it
+#: shows: a descendant's box (``x``, ``y`` null), or a point on its own text
+#: (``clickTarget``). All three null for none.
+_CLICK_TARGET_JS = (
+    "el => {" + _LOOK_JS + "return clickTarget(el) || [null, null, null];\n}"
+)
 
 #: The item's page digest material, in one task: the rendered text of its
 #: first shown match outside the copy controls, every copy control's labels
 #: whether shown or not (its text, an input's value, its aria-label), and
-#: which of them show. A copy control shown only on hover changes only the
-#: last, while one whose label changes ("Copy note 1" to "Copy note 2"), or
-#: another taking its place, changes the rest. ``null`` for a selector
+#: which of them show, each with the text it renders. A copy control shown
+#: only on hover changes only the last, while one whose label changes
+#: ("Copy note 1" to "Copy note 2", in its markup or only in which of its
+#: labels renders), or another taking its place, changes the rest or the
+#: text it shows. ``null`` for a selector
 #: :data:`_LOOK_JS` cannot match or order, or text it cannot read.
 _PAGE_JS = (
     "([item, copy]) => {"
@@ -3889,7 +3991,8 @@ _PAGE_JS = (
       el.localName === 'input' ? el.value : '',
       el.getAttribute('aria-label') || '',
     ]);
-    const showing = copies.map((el, i) => shown(el) ? i : -1).filter(i => i >= 0);
+    const showing = copies.map((el, i) => shown(el)
+      ? [i, renderedText(el).split(/\\s+/).join(' ').trim()] : null).filter(Boolean);
     return [text, labels, showing];
   } catch (e) {
     return null;
@@ -4017,7 +4120,8 @@ class _PlaywrightPager:
         From :data:`_PAGE_JS`, so the pointer showing or hiding a hover-only
         copy control leaves it unchanged (:func:`_same_page`), while another
         item taking the screen (its copy label, an input's value or
-        aria-label, or another copy control shown in its place) does not. A
+        aria-label, the label it renders, or another copy control shown in
+        its place) does not. A
         selector only Playwright parses takes the item's whole shown text
         instead.
         """
@@ -4100,15 +4204,24 @@ class _PlaywrightPager:
         timeout = self.k.timeout_ms
 
         def click() -> None:
-            # Many apps show a copy button only while the pointer is over the
-            # text, so point at the text first, as a person would.
-            self.k._act(self.a["body_anchor"], lambda h: h.hover(timeout=timeout))
+            self._point_at_body()
             self.k._act(self.a["copy_anchor"], lambda h: h.click(timeout=timeout))
 
         # The copy control goes through the same write fence as any other
         # control the catalog marks as committing.
         self.k._step(click, settle=True, anchor_id=self.a["copy_anchor"])
         return str(page.evaluate("() => navigator.clipboard.readText()"))
+
+    def _point_at_body(self) -> None:
+        # Many apps show a copy button only while the pointer is over the
+        # text, so point at the text first, as a person would.
+        timeout = self.k.timeout_ms
+        self.k._act(self.a["body_anchor"], lambda h: h.hover(timeout=timeout))
+
+    def point_at_copy(self) -> None:
+        """Bring the pointer onto the body, as :meth:`copy_body` does first,
+        pressing nothing: a copy control shown only on hover shows."""
+        self.k._step(self._point_at_body, settle=True)
 
     def next_state(self) -> bool | None:
         # Only a Next control on screen counts: a hidden one, disabled or
@@ -4199,10 +4312,18 @@ class _PlaywrightListDetailPager(_PlaywrightPager):
                 raise Escalation("STALE_PAGE", "the list item is not on screen")
             # A row of no height shows only what overflows it: that is
             # what a person clicks, and the click reaches the row.
-            target = items[int(index)].evaluate_handle(_CLICK_TARGET_JS).as_element()
+            found = items[int(index)].evaluate_handle(_CLICK_TARGET_JS)
+            target = found.get_property("0").as_element()
             if target is None:
                 raise Escalation("STALE_PAGE", "the list item shows nothing to click")
-            return self.k._click_now(self.k._bind(target, left), anchor)
+            target = self.k._bind(target, left)
+            x, y = (
+                found.get_property("1").json_value(),
+                found.get_property("2").json_value(),
+            )
+            if x is None:
+                return self.k._click_now(target, anchor)
+            return self.k._click_point(float(x), float(y), anchor)
 
         self.k._step(click, settle=True, anchor_id=anchor)
 

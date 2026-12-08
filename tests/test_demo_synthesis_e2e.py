@@ -2738,17 +2738,19 @@ def test_identity_text_clipped_away_by_a_zero_size_ancestor_is_never_read(
         context.close()
 
 
-def _zero_height_rows_site(row_style: str) -> str:
+_NOTE_2_LABEL = '<span style="display:block">Note 2</span>'
+
+
+def _zero_height_rows_site(row_style: str, label: str = _NOTE_2_LABEL) -> str:
     """Two notes as list rows; the second row is ``row_style`` (no height),
-    its label shown below it, clear of the controls after the list. Opening
-    a row shows its note."""
+    its ``label`` shown below it, clear of the controls after the list.
+    Opening a row shows its note."""
     return (
         '<!doctype html><html><body><h1 class="hdr">Rivera, Ana Unit A12</h1>'
         '<div id="list" style="padding-bottom:40px"><a class="item" href="#"'
         ' style="display:block" onclick="show(1); return false">Note 1</a>'
         f'<a class="item" href="#" style="display:block;{row_style}"'
-        ' onclick="show(2); return false"><span style="display:block">Note 2'
-        '</span></a></div><div id="detail" hidden>'
+        f' onclick="show(2); return false">{label}</a></div><div id="detail" hidden>'
         '<h1 class="dhdr">Rivera, Ana Unit A12</h1><span id="title"></span>'
         '<button id="back" onclick="'
         "document.getElementById('detail').hidden = true\">Back</button></div>"
@@ -2759,10 +2761,12 @@ def _zero_height_rows_site(row_style: str) -> str:
     )
 
 
-def _zero_height_rows_kernel(context: Any, row_style: str) -> PlaywrightAnchorKernel:
+def _zero_height_rows_kernel(
+    context: Any, row_style: str, label: str = _NOTE_2_LABEL
+) -> PlaywrightAnchorKernel:
     kernel = _site_kernel(
         context,
-        _zero_height_rows_site(row_style),
+        _zero_height_rows_site(row_style, label),
         ("item", "next", "next_off", "header", "dheader", "title", "back"),
         {
             "item": "#list .item",
@@ -2777,18 +2781,29 @@ def _zero_height_rows_kernel(context: Any, row_style: str) -> PlaywrightAnchorKe
 
 
 @pytest.mark.parametrize(
-    "row_style",
-    ["width:200px;height:0;overflow-x:clip;overflow-y:visible", "height:0"],
-    ids=["clip-x-only", "overflow-visible"],
+    ("row_style", "label"),
+    [
+        ("width:200px;height:0;overflow-x:clip;overflow-y:visible", _NOTE_2_LABEL),
+        ("height:0", _NOTE_2_LABEL),
+        # A control in the row is not the row: pressing Preview opens nothing.
+        (
+            "height:0",
+            '<button onclick="event.stopPropagation(); return false">Preview'
+            "</button>" + _NOTE_2_LABEL,
+        ),
+        # The label is the row's own text, with no element of its own.
+        ("height:0", "Note 2"),
+    ],
+    ids=["clip-x-only", "overflow-visible", "preview-button", "bare-text"],
 )
 def test_a_zero_height_row_showing_its_label_is_counted_and_opened(
-    env: Env, row_style: str
+    env: Env, row_style: str, label: str
 ) -> None:
     from openadapt.demo_synthesis import _PlaywrightListDetailPager
 
     context = env.browser.new_context()
     try:
-        kernel = _zero_height_rows_kernel(context, row_style)
+        kernel = _zero_height_rows_kernel(context, row_style, label)
         # Clipping only across, the row still shows "Note 2" below it.
         pager = _PlaywrightListDetailPager(kernel, item_anchor="item")
         assert pager.item_count() == 2
@@ -2858,8 +2873,26 @@ _COPY_CONTROL_NOTES = (
             '<button class="copy" aria-label="Copy note 1">Copy</button>',
             "document.querySelector('.copy').setAttribute('aria-label', 'Copy note 2')",
         ),
+        (
+            '<button class="copy"><span>Copy note 1</span>'
+            '<span style="display:none">Copy note 2</span></button>',
+            "for (const s of document.querySelectorAll('.copy span'))"
+            " s.style.display = s.style.display ? '' : 'none'",
+        ),
+        (
+            "<style>.copy{visibility:hidden}.wrap:hover .copy.on{visibility:visible}"
+            '</style><button class="copy on">Copy note 1</button>'
+            '<button class="copy">Copy note 2</button>',
+            "for (const b of document.querySelectorAll('.copy')) b.classList.toggle('on')",
+        ),
     ],
-    ids=["input-value", "swapped-buttons", "aria-label"],
+    ids=[
+        "input-value",
+        "swapped-buttons",
+        "aria-label",
+        "swapped-labels-in-one-button",
+        "hover-only-pair",
+    ],
 )
 def test_a_copy_control_that_changes_to_another_notes_halts(
     env: Env, copy: str, show: str
@@ -2971,8 +3004,13 @@ def test_a_body_with_a_css_counter_is_never_verified_without_it(env: Env) -> Non
             '<span style="text-transform:capitalize">micro<span>gram</span></span>',
             "Microgram",
         ),
+        (
+            '<span style="text-transform:capitalize">micro-gram foo/bar a_b'
+            " don't x.y rock'n'roll</span>",
+            "Micro-Gram Foo/Bar A_b Don't X.Y Rock'n'roll",
+        ),
     ],
-    ids=["turkish-uppercase", "capitalize-across-span"],
+    ids=["turkish-uppercase", "capitalize-across-span", "capitalize-word-breaks"],
 )
 def test_a_body_is_read_in_its_language_and_across_inline_boxes(
     env: Env, body: str, shown: str
@@ -2982,6 +3020,69 @@ def test_a_body_is_read_in_its_language_and_across_inline_boxes(
     try:
         assert kernel.page.inner_text("#body") == shown
         assert _collect_with_status(kernel) == [{"text": shown}]
+    finally:
+        context.close()
+
+
+# --- Codex R14: clipped text, scaled clips, generated content, markers --------
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        # One text node, its tail past the clip edge.
+        '<span style="display:inline-block;width:12ch;overflow:hidden;'
+        'white-space:nowrap;vertical-align:top">Other Record | Rivera, Ana</span>',
+        # A clip box drawn at half size: the surname lies past its edge.
+        '<span style="display:inline-block;width:100px;overflow:hidden;'
+        "white-space:nowrap;transform:scale(.5);transform-origin:0 0;"
+        'vertical-align:top"><span style="display:inline-block;width:100px">'
+        "Other</span> <span>Rivera, Ana</span></span>",
+    ],
+    ids=["partly-clipped-text", "scaled-clip"],
+)
+def test_identity_text_past_a_clip_edge_is_never_read(env: Env, header: str) -> None:
+    site = _status_site(
+        '<span id="status">Final</span>',
+        f"document.getElementById('header').innerHTML = '{header}';",
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        with pytest.raises(Escalation) as exc:
+            _collect_with_status(kernel)
+        assert exc.value.code == "WRONG_RECORD"
+    finally:
+        context.close()
+
+
+def test_a_status_shown_only_as_generated_content_is_read(env: Env) -> None:
+    # No box and no children: the screen still shows "In Error".
+    site = _status_site(
+        '<style>#status::before{content:"In Error"}</style>'
+        '<span id="status" style="display:contents"></span>'
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        assert _collect_with_status(kernel) == []
+    finally:
+        context.close()
+
+
+def test_a_body_with_a_counter_in_its_list_marker_is_never_verified(
+    env: Env,
+) -> None:
+    # The screen shows "10 mg"; the copy holds "mg".
+    site = _status_site(
+        '<span id="status">Final</span>',
+        body='<style>ol{counter-reset:dose 10}li::marker{content:counter(dose) " "}'
+        "</style><ol><li>mg</li></ol>",
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        assert kernel.page.inner_text("#body").strip() == "mg"
+        with pytest.raises(Escalation) as exc:
+            _collect_with_status(kernel)
+        assert exc.value.code == "STALE_PAGE"
     finally:
         context.close()
 

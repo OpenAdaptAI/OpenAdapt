@@ -1470,6 +1470,9 @@ class _PixelPager:
     def __init__(self, kernel: PixelAnchorKernel, **anchors: Any) -> None:
         self.k = kernel
         self.a = anchors
+        #: Where the item's copy control was last read by its label, as
+        #: ``(left, top, right, bottom)``; None before it is.
+        self._copy_box: tuple[int, int, int, int] | None = None
 
     def _identity(self, anchor_id: str) -> str:
         labels = self.k.catalog.spec(anchor_id).identity_labels
@@ -1494,7 +1497,8 @@ class _PixelPager:
         (:func:`~openadapt.demo_synthesis.page_digest_of`). A copy control
         that comes and goes (shown on hover, or gone once clicked) changes
         nothing, while one shown throughout whose label changes ("Copy note
-        1" to "Copy note 2") is another item.
+        1" to "Copy note 2"), there or where it was read before, is
+        another item.
         """
         png = self.k.screenshot()
         copy = self._copy_words(png)
@@ -1509,8 +1513,32 @@ class _PixelPager:
         return page_digest_of(stable, shown)
 
     def _copy_words(self, png: bytes) -> list[Any]:
+        """The copy control's words: those reading as its label, and any
+        others where this item's control was read before (its label
+        changed, "Copy note 1" to "Copy note 2")."""
         copy_id = self.a.get("copy_anchor")
-        return self.k._find(copy_id, png) if copy_id else []
+        if not copy_id:
+            return []
+        found = self.k._find(copy_id, png)
+        if found:
+            self._copy_box = (
+                min(w.x for w in found),
+                min(w.y for w in found),
+                max(w.x + w.width for w in found),
+                max(w.y + w.height for w in found),
+            )
+        if self._copy_box is None:
+            return found
+        left, top, right, bottom = self._copy_box
+        region = _parse_selector(self.k.catalog.spec(copy_id).selector).region
+        there = [
+            w
+            for w in self.k._words(png)
+            if _inside(w, region)
+            and _inside(w, (left, top, right - left, bottom - top))
+            and not any(w is f for f in found)
+        ]
+        return [*found, *there]
 
     def _item_words(self, png: bytes) -> list[Any]:
         """The OCR words in the item's region, but the copy control's."""
@@ -1588,6 +1616,8 @@ class _PixelPager:
         )
 
     def advance(self) -> None:
+        # The next item's copy control is its own, read afresh.
+        self._copy_box = None
         self.k._step(lambda: self.k._click_anchor(self.a["next_anchor"]), settle=True)
 
     def wait(self, seconds: float) -> None:

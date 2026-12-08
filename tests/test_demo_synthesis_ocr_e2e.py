@@ -2189,6 +2189,63 @@ def test_an_always_shown_copy_label_that_changes_is_part_of_the_ocr_digest() -> 
     assert screen.note == 2
 
 
+class _ToolbarCopyScreen(_NumberedCopyScreen):
+    """As :class:`_NumberedCopyScreen`, its Copy control in a toolbar below
+    the note's region."""
+
+    def words(self) -> list[Any]:
+        from openadapt_flow.pixel_prepare_card import OcrWord
+
+        label = f"Copy note {self.note}"
+        return [
+            *super().words()[:-1],
+            OcrWord(text=label, x=700, y=246, width=120, height=22),
+        ]
+
+    def click(self, x: int, y: int) -> None:
+        _FakeScreen.click(self, x, y)
+        if 690 <= x <= 890 and 240 <= y <= 274:
+            self.clipboard = "Stable."
+            self.copied = True
+            self.note = 2
+
+
+def test_a_toolbar_copy_label_that_changes_is_part_of_the_ocr_digest() -> None:
+    import dataclasses
+
+    from openadapt.demo_synthesis_pixel import _PixelPager
+
+    cat = pixel_catalog()
+    copy = AnchorSpec("note_copy", "text:Copy note 1@690,240,200,34", "control", "")
+    cat = dataclasses.replace(cat, anchors={**cat.anchors, "note_copy": copy})
+    screen = _ToolbarCopyScreen()
+    kernel = PixelAnchorKernel(
+        screen,  # type: ignore[arg-type]
+        cat,
+        InterruptState(table=LivingBranchTable(), portal_origin=PORTAL),
+        ocr_fn=lambda _png: screen.words(),
+        origin="http://127.0.0.1:1",
+    )
+    pager = _PixelPager(
+        kernel,
+        item_anchor="note_item",
+        next_anchor="note_next",
+        copy_anchor="note_copy",
+        body_anchor="note_body",
+        identity_anchor="chart_header",
+        empty_anchor=None,
+        fields={"date": "note_date", "status": "note_status"},
+    )
+    # Where "Copy note 1" was, "Copy note 2" reads once it is pressed: the
+    # only sign of note 2, whose Next reads disabled.
+    with pytest.raises(Escalation) as exc:
+        collect_paginated(
+            pager, identity={"last": "Hartwell", "mrn": "123"}, settle_s=0
+        )
+    assert exc.value.code == "STALE_PAGE"
+    assert screen.note == 2
+
+
 #: Three notes on one page, laid out as the chart app's notes page. Next's
 #: first pointerenter shows note 2; a press shows the note after the one
 #: shown; note 3's Next is drawn disabled.
