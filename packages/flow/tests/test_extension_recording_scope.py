@@ -33,6 +33,8 @@ let hostFails = false;
 const sessionStore = Object.assign({}, scenario.sessionStore || {});
 // The first `storageGetFailures` reads reject; every write is logged per step.
 let storageGetFailures = scenario.storageGetFailures || 0;
+// A write whose value for `key` names `tabId` rejects and stores nothing.
+let storageSetRejects = scenario.storageSetRejects || [];
 const sessionSets = [];
 let stepIndex = -1;
 const delivered = [];
@@ -88,6 +90,9 @@ const chromeMock = {
         return new Promise((r) => setTimeout(() => r(out), scenario.storageGetDelayMs));
       },
       set: (obj) => {
+        if (storageSetRejects.some((r) => obj[r.key] && obj[r.key].tabId === r.tabId)) {
+          return Promise.reject(new Error('session write failed'));
+        }
         sessionSets.push({ step: stepIndex, keys: Object.keys(obj).sort(), values: JSON.parse(JSON.stringify(obj)) });
         Object.assign(sessionStore, JSON.parse(JSON.stringify(obj)));
         return Promise.resolve();
@@ -112,7 +117,7 @@ const chromeMock = {
       return new Promise((r) => setTimeout(() => r(found), scenario.tabsGetDelayMs));
     },
     update: () => Promise.resolve(),
-    sendMessage: (tabId, msg, cb) => { tabMessages.push({ tabId, type: msg.type, active: msg.active }); if (cb) cb(); },
+    sendMessage: (tabId, msg, cb) => { tabMessages.push({ step: stepIndex, tabId, type: msg.type, active: msg.active }); if (cb) cb(); },
   },
   windows: {
     onRemoved: { addListener: () => {} },
@@ -170,6 +175,7 @@ async function evidence(tabId, frameId) {
       await tick();
     } else if (step.op === 'host') hostState = step.state;
     else if (step.op === 'hostFails') hostFails = step.fails;
+    else if (step.op === 'storageSetRejects') storageSetRejects = step.rejects;
     else if (step.op === 'activate') {
       const target = tabs.find((t) => t.id === step.tabId);
       tabs = tabs.map((t) => (t.windowId === target.windowId ? Object.assign({}, t, { active: t.id === step.tabId }) : t));
@@ -1355,3 +1361,152 @@ def test_closing_the_run_tab_writes_revocation_and_cleared_tab_in_one_set() -> N
     run_id = values[revoked_key]
     assert run_id
     assert values[bound_key] == {"runId": run_id, "tabId": None}
+
+
+_BOUND_KEY = "openadapt_copilot_bound_run"
+
+
+@pytest.mark.parametrize("explicit", (False, True))
+def test_a_run_binds_no_tab_until_its_binding_is_stored(explicit: bool) -> None:
+    sync = _sync(windowId=1, tabId=10) if explicit else _sync(windowId=1)
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "tabs": [_EMR_TAB],
+            "storageSetRejects": [{"key": _BOUND_KEY, "tabId": 10}],
+            "steps": [
+                sync,
+                {"op": "storageSetRejects", "rejects": []},
+                sync,
+            ],
+        }
+    )
+    failed, _, stored = out["results"]
+    # The write naming tab 10 failed: a restarted worker would read the run
+    # as unbound, so this worker must not capture tab 10 either.
+    assert failed["activeRunTabId"] is None
+    assert not any(
+        m["step"] == 0 and m["type"] == "SET_RUN_ACTIVE" and m["active"]
+        for m in out["tabMessages"]
+    )
+    first_writes = [
+        s["values"][_BOUND_KEY]
+        for s in out["sessionSets"]
+        if s["step"] == 0 and _BOUND_KEY in s["keys"]
+    ]
+    assert first_writes == [{"runId": "run-1", "tabId": None}]
+    # Once a write succeeds, the run binds the tab that write stored.
+    assert stored["activeRunTabId"] == 10
+    assert out["sessionStore"][_BOUND_KEY] == {"runId": "run-1", "tabId": 10}
+
+
+_POPUPS_KEY = "openadapt_copilot_popups"
+_POPUP_TAB = {
+    "id": 11,
+    "windowId": 2,
+    "openerTabId": 10,
+    "url": "https://idp.example.com/",
+}
+
+
+def test_a_new_run_never_inherits_a_popup_restored_after_a_worker_restart() -> None:
+    first = _session_after([_sync(windowId=1), {"op": "open", "tab": _POPUP_TAB}])
+    assert [p["childTabId"] for p in first[_POPUPS_KEY]] == [11]
+    # The new worker restores popup 11 with no run tab active; run 2 then
+    # binds tab 10, the tab that opened it for run 1.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": {"run_id": "run-2", "outcome": None, "halts": []},
+            "sessionStore": first,
+            "storageGetDelayMs": 40,
+            "tabs": [_EMR_TAB, _POPUP_TAB],
+            "steps": [
+                _sync(windowId=1),
+                {
+                    "op": "send",
+                    "msg": {"type": "CONTENT_READY"},
+                    "sender": {"tab": {"id": 11}},
+                },
+            ],
+        }
+    )
+    sync, ready = out["results"]
+    assert sync["activeRunTabId"] == 10
+    assert sync["popups"] == []
+    assert ready["reply"]["runActive"] is False
+    assert out["sessionStore"][_POPUPS_KEY] == []
+    assert out["sessionStore"][_BOUND_KEY] == {"runId": "run-2", "tabId": 10}
+    assert any(
+        m["tabId"] == 11 and m["type"] == "SET_RUN_ACTIVE" and m["active"] is False
+        for m in out["tabMessages"]
+    )
+    # The cleared popups are stored before run 2 binds its tab.
+    bound_sets = [s for s in out["sessionSets"] if _BOUND_KEY in s["keys"]]
+    assert bound_sets[0]["values"] == {
+        _BOUND_KEY: {"runId": "run-2", "tabId": None},
+        _POPUPS_KEY: [],
+    }
+
+
+_PAUSED_STORE = {
+    "openadapt_copilot_auth_pause": [
+        {
+            "paused": True,
+            "kind": "mfa",
+            "tabId": 10,
+            "origin": "https://emr.example.com",
+            "signals": ["otp_field"],
+            "detectedAt": 1,
+            "hostAcked": False,
+            "mode": "capture_paused_local",
+        }
+    ]
+}
+
+
+def test_recording_waits_for_a_stored_sign_in_pause_to_load() -> None:
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "sessionStore": _PAUSED_STORE,
+            "storageGetDelayMs": 40,
+            "tabs": [_EMR_TAB],
+            "steps": [_start(window_id=1), {"op": "evidence", "tabId": 10}],
+        }
+    )
+    start, probe = out["results"]
+    assert start["reply"]["ok"] is True and start["recordingTabId"] == 10
+    # Start waited for storage, so tab 10 is known to be paused.
+    assert probe["captured"] is False
+
+
+def test_recording_never_starts_while_session_state_is_unknown() -> None:
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "sessionStore": _PAUSED_STORE,
+            # The worker-start read, which the first Start waits on, fails.
+            "storageGetFailures": 1,
+            "tabs": [_EMR_TAB],
+            "steps": [
+                _start(window_id=1),
+                {"op": "evidence", "tabId": 10},
+                _start(window_id=1),
+                {"op": "evidence", "tabId": 10},
+            ],
+        }
+    )
+    refused, before, started, after = out["results"]
+    assert refused["reply"] == {
+        "ok": False,
+        "error": "session_not_loaded",
+        "active": False,
+        "tabId": None,
+    }
+    assert refused["recording"] is False
+    assert before["captured"] is False
+    # The next Start reads storage again and finds tab 10 paused.
+    assert started["reply"]["ok"] is True and started["recordingTabId"] == 10
+    assert after["captured"] is False

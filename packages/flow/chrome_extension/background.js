@@ -221,31 +221,74 @@ function setBoundRun(runId, tabId) {
   );
 }
 
-function resolveAndSetActiveRunTab(explicitTabId, windowId, runId) {
+// The run captures a tab only once that binding is stored: a worker restarted
+// after a failed write would otherwise not know the run already has a tab, and
+// could bind it to another. Resolves to the run tab, or null when unbound.
+async function bindRunTab(runId, tabId) {
+  if (boundRunId === runId && boundRunTabId === tabId) {
+    setActiveRunTab(tabId);
+    return tabId;
+  }
+  const prevTabId = activeRunTabId;
+  const stored = await persistSessionValues({
+    [SESSION_BOUND_RUN_KEY]: { runId, tabId },
+  });
+  // The run ended, changed, was revoked or bound elsewhere during the write.
+  if (
+    !stored ||
+    !copilotRunActive ||
+    boundRunId !== runId ||
+    runId === revokedRunId ||
+    activeRunTabId !== prevTabId
+  ) {
+    // A write that landed after the run moved on is overwritten with the
+    // binding still in force.
+    if (stored) {
+      persistSession(
+        SESSION_BOUND_RUN_KEY,
+        boundRunId ? { runId: boundRunId, tabId: boundRunTabId } : null
+      );
+    }
+    return Number.isInteger(activeRunTabId) ? activeRunTabId : null;
+  }
+  boundRunTabId = tabId;
+  setActiveRunTab(tabId);
+  return tabId;
+}
+
+async function resolveAndSetActiveRunTab(explicitTabId, windowId, runId) {
   // A run whose tab closed is never rebound, not even to an explicit tab.
   if (typeof runId === 'string' && runId && runId === revokedRunId) {
     if (Number.isInteger(activeRunTabId)) setActiveRunTab(null);
-    return Promise.resolve(null);
+    return null;
   }
   if (boundRunId !== runId) {
-    // A different run: the previous run's tab is not inherited.
+    // A different run inherits neither the previous run's tab nor its popups,
+    // including popups restored after a worker restart, when no run tab is
+    // active. Only popups a live recording opened stay.
     if (Number.isInteger(activeRunTabId)) setActiveRunTab(null);
-    setBoundRun(runId, null);
+    pruneOrphanedPopups();
+    boundRunId = typeof runId === 'string' && runId ? runId : null;
+    boundRunTabId = null;
+    const stored = await persistSessionValues({
+      [SESSION_BOUND_RUN_KEY]: boundRunId ? { runId: boundRunId, tabId: null } : null,
+      [SESSION_POPUPS_KEY]: serializePopups(),
+    });
+    // Until the new run and the revoked popups are stored, it binds no tab.
+    if (!stored || boundRunId !== runId) return null;
   }
   if (Number.isInteger(explicitTabId)) {
-    setActiveRunTab(explicitTabId);
-    return Promise.resolve(explicitTabId);
+    return bindRunTab(runId, explicitTabId);
   }
   // Re-assert SET_RUN_ACTIVE in case the tab was already open before run start.
   // After a failed sync or a worker restart, the run returns to the tab it was
   // bound to, never to whatever tab is active now.
   const keptTabId = Number.isInteger(activeRunTabId) ? activeRunTabId : boundRunTabId;
   if (Number.isInteger(keptTabId)) {
-    setActiveRunTab(keptTabId);
-    return Promise.resolve(keptTabId);
+    return bindRunTab(runId, keptTabId);
   }
-  if (!Number.isInteger(windowId)) return Promise.resolve(null);
-  return new Promise((resolve) => {
+  if (!Number.isInteger(windowId)) return null;
+  const matchId = await new Promise((resolve) => {
     try {
       chrome.tabs.query({ active: true, windowId }, (tabs) => {
         void (chrome.runtime && chrome.runtime.lastError);
@@ -256,24 +299,24 @@ function resolveAndSetActiveRunTab(explicitTabId, windowId, runId) {
             t.windowId === windowId &&
             extractHostname(t.url)
         );
-        // The run ended, changed or lost its tab while the query ran.
-        if (
-          !match ||
-          !copilotRunActive ||
-          boundRunId !== runId ||
-          (runId && runId === revokedRunId) ||
-          Number.isInteger(activeRunTabId)
-        ) {
-          resolve(Number.isInteger(activeRunTabId) ? activeRunTabId : null);
-          return;
-        }
-        setActiveRunTab(match.id);
-        resolve(match.id);
+        resolve(match ? match.id : null);
       });
     } catch (e) {
       resolve(null);
     }
   });
+  // The run ended, changed or lost its tab while the query ran.
+  if (
+    !Number.isInteger(matchId) ||
+    !copilotRunActive ||
+    boundRunId !== runId ||
+    (runId && runId === revokedRunId) ||
+    Number.isInteger(activeRunTabId) ||
+    Number.isInteger(boundRunTabId)
+  ) {
+    return Number.isInteger(activeRunTabId) ? activeRunTabId : null;
+  }
+  return bindRunTab(runId, matchId);
 }
 
 function serializeAuthPauses() {
@@ -292,18 +335,35 @@ function getActiveAuthPause(tabId) {
 }
 
 function persistSession(key, value) {
-  persistSessionValues({ [key]: value });
+  void persistSessionValues({ [key]: value });
 }
 
 // Several keys in one write, so a partial failure cannot keep some and lose
-// the rest.
+// the rest. Resolves true once stored (or with no session storage at all),
+// false if the write failed.
 function persistSessionValues(values) {
   try {
     if (chrome && chrome.storage && chrome.storage.session && typeof chrome.storage.session.set === 'function') {
       const p = chrome.storage.session.set(values);
-      if (p && typeof p.catch === 'function') p.catch(() => {});
+      if (p && typeof p.then === 'function') return p.then(() => true, () => false);
     }
-  } catch (e) {}
+  } catch (e) {
+    return Promise.resolve(false);
+  }
+  return Promise.resolve(true);
+}
+
+function hasSessionStorage() {
+  try {
+    return Boolean(
+      chrome &&
+        chrome.storage &&
+        chrome.storage.session &&
+        typeof chrome.storage.session.get === 'function'
+    );
+  } catch (e) {
+    return false;
+  }
 }
 
 // Restore session state once per worker start. Every handler that binds,
@@ -381,6 +441,8 @@ const tabsClosedBeforeHydration = new Set();
 // A failed read is not cached: the next caller reads again, and until a read
 // succeeds no run tab is bound.
 function ensureSessionHydrated() {
+  // With no session storage there is nothing to restore.
+  if (!sessionHydrated && !hasSessionStorage()) sessionHydrated = true;
   if (sessionHydrated) return Promise.resolve(true);
   if (!hydrationPromise) {
     hydrationPromise = hydrateSessionState().then((ok) => {
@@ -1272,7 +1334,14 @@ function setRecording(active, tabId, windowId) {
     stopRecording();
     return Promise.resolve(null);
   }
-  if (Number.isInteger(tabId)) return Promise.resolve(startRecordingOn(tabId));
+  if (Number.isInteger(tabId)) {
+    if (sessionHydrated) return Promise.resolve(startRecordingOn(tabId));
+    const generation = ++recordingStartGeneration;
+    return ensureSessionHydrated().then((hydrated) => {
+      if (generation !== recordingStartGeneration) return recording ? recordingTabId : null;
+      return hydrated ? startRecordingOn(tabId) : null;
+    });
+  }
   return startRecordingInWindow(windowId).then((r) =>
     r.superseded ? (recording ? recordingTabId : null) : r.tabId
   );
@@ -1280,13 +1349,17 @@ function setRecording(active, tabId, windowId) {
 
 // A side-panel Start: resolves to { superseded, tabId }. A Stop or another
 // Start that arrived while the query ran wins, and this Start bound nothing.
-function startRecordingInWindow(windowId) {
+// Recording starts only once session state, including persisted sign-in
+// pauses, has loaded: until then a paused tab looks unpaused.
+async function startRecordingInWindow(windowId) {
   const generation = ++recordingStartGeneration;
-  return queryRecordingTab(windowId).then((found) => {
-    if (generation !== recordingStartGeneration) return { superseded: true, tabId: null };
-    if (!Number.isInteger(found)) return { superseded: false, tabId: null };
-    return { superseded: false, tabId: startRecordingOn(found) };
-  });
+  const hydrated = await ensureSessionHydrated();
+  if (generation !== recordingStartGeneration) return { superseded: true, tabId: null };
+  if (!hydrated) return { superseded: false, tabId: null, error: 'session_not_loaded' };
+  const found = await queryRecordingTab(windowId);
+  if (generation !== recordingStartGeneration) return { superseded: true, tabId: null };
+  if (!Number.isInteger(found)) return { superseded: false, tabId: null };
+  return { superseded: false, tabId: startRecordingOn(found) };
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
@@ -1324,11 +1397,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse({ ok: true, active: recording, tabId: null });
       return true;
     }
-    startRecordingInWindow(windowId).then(({ superseded, tabId }) => {
+    startRecordingInWindow(windowId).then(({ superseded, tabId, error }) => {
       // A later Start or a Stop replaced this one; never report another
       // window's recording tab as this Start's.
       if (superseded) {
         sendResponse({ ok: false, error: 'superseded', active: recording, tabId: null });
+        return;
+      }
+      if (error) {
+        sendResponse({ ok: false, error, active: recording, tabId: null });
         return;
       }
       // Start bound no tab in this window. Another window's recording may
@@ -1381,6 +1458,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
   if (msg.type === 'EXTENSION_EVIDENCE') {
     const senderTabId = sender && sender.tab && Number.isInteger(sender.tab.id) ? sender.tab.id : null;
+    // Persisted sign-in pauses are unknown until session state loads.
+    if (!sessionHydrated) {
+      void ensureSessionHydrated();
+      sendResponse({ ok: true, active: false });
+      return true;
+    }
     if (isTabAuthPaused(senderTabId)) {
       sendResponse({ ok: true, active: recording, paused: true });
       return true;
@@ -1560,7 +1643,7 @@ function networkRedactor() {
 }
 
 function isTrackedSave(details) {
-  if (!recording || !details) return false;
+  if (!recording || !details || !sessionHydrated) return false;
   if (!SAVE_METHODS.has(String(details.method || '').toUpperCase())) return false;
   // tabId -1: the extension's own or browser-internal traffic.
   if (!Number.isInteger(details.tabId) || details.tabId < 0) return false;
@@ -1593,7 +1676,7 @@ function onSaveCompleted(details) {
   if (!pending) return;
   pendingSaves.delete(details.requestId);
   const redactor = networkRedactor();
-  if (!recording || !redactor || !isCaptureTab(pending.tabId)) return;
+  if (!recording || !sessionHydrated || !redactor || !isCaptureTab(pending.tabId)) return;
   if (isTabAuthPaused(pending.tabId)) return;
   const record = redactor.redactNetworkSave(
     Object.assign({}, pending, {
