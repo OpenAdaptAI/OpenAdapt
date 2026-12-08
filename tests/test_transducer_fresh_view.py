@@ -1800,7 +1800,11 @@ def test_step_cap_same_session_reload_on_a_plain_screen_verifies() -> None:
     [
         "https://app.test/static/logo.png",
         "https://app.test/assets/app.js?v=3#main",
+        "https://app.test/assets/site.mjs",
+        "https://app.test/assets/hero.avif",
         "https://app.test/fonts/Inter.WOFF2",
+        "https://app.test/fonts/Inter.otf",
+        "https://app.test/assets/app.js.map",
         "/styles/site.CSS?x=1",
     ],
 )
@@ -1816,3 +1820,37 @@ def test_a_static_asset_load_is_not_a_fresh_view(url: str) -> None:
         [ObservedFetch("GET", url, 200, now), ObservedFetch("GET", URL, 200, now)]
     )
     assert view is not None and view.kind == "server_reload"
+
+
+@pytest.mark.parametrize(
+    "asset_url",
+    [
+        "https://app.test/assets/site.mjs",
+        "https://app.test/assets/site.avif",
+        "https://app.test/assets/site.otf",
+        "https://app.test/assets/site.js.map",
+        "https://app.test/assets/site.wasm",
+    ],
+)
+def test_step_cap_rejects_static_asset_only_fetch(asset_url: str) -> None:
+    observer = _CountingObserver()
+    armed = {"on": False}
+
+    def check(*_args: Any) -> Any:
+        if not armed["on"]:
+            return {"verified": False}
+        observer.fetches.append(ObservedFetch("GET", asset_url, 200, time.time()))
+        return {"readback_text": MATCH}
+
+    tr = SimplexTransducer(
+        _Agent([_fill("#d", "5"), _commit()]),
+        rung2_verifier=check,
+        fetch_observer=observer,
+    )
+    task = _task("cap-asset")
+    tr.act(_rec_obs(), task)
+    tr.act(_rec_obs(dose="5"), task)
+    armed["on"] = True
+    receipt = tr.finalize_on_step_cap(_rec_obs(dose="5"), task)
+    assert str(receipt.outcome) == "COMPLETED_UNVERIFIED"
+    assert "VERIFIED" not in _outcomes(tr.get_state("r", "cap-asset"))

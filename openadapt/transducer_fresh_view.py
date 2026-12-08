@@ -103,7 +103,10 @@ def _status_ok(status: Any) -> bool:
 # Background loads of page assets, never a read of a record.
 _STATIC_ASSET_SUFFIXES = (
     ".js",
+    ".mjs",
+    ".cjs",
     ".css",
+    ".map",
     ".png",
     ".jpg",
     ".jpeg",
@@ -111,9 +114,22 @@ _STATIC_ASSET_SUFFIXES = (
     ".svg",
     ".ico",
     ".webp",
+    ".avif",
+    ".bmp",
+    ".tif",
+    ".tiff",
+    ".cur",
     ".woff",
     ".woff2",
     ".ttf",
+    ".otf",
+    ".eot",
+    ".mp4",
+    ".webm",
+    ".mp3",
+    ".wav",
+    ".ogg",
+    ".wasm",
 )
 
 
