@@ -1759,18 +1759,27 @@ class PlaywrightAnchorKernel:
         root = self._visible_modal()
         if root is None:
             return None
+        buttons = root.locator(self.catalog.modal_option_selector)
+        # A button's box includes its padding, so two buttons 10 px apart
+        # would read as one label; mark each button box as its own control.
+        option_boxes = set()
+        for i in range(buttons.count()):
+            box = buttons.nth(i).bounding_box()
+            if box is not None:
+                option_boxes.add(
+                    tuple(int(box[k]) for k in ("x", "y", "width", "height"))
+                )
         words = []
-        option_selector = self.catalog.modal_option_selector
-        nodes = root.locator(f"{self.catalog.modal_text_selector}, {option_selector}")
+        nodes = root.locator(
+            f"{self.catalog.modal_text_selector}, {self.catalog.modal_option_selector}"
+        )
         for i in range(nodes.count()):
             node = nodes.nth(i)
             text = " ".join(node.inner_text().split())
             box = node.bounding_box()
             if not text or box is None:
                 continue
-            # A button's box includes its padding, so two buttons 10 px apart
-            # would read as one label; mark each as its own control.
-            is_option = bool(node.evaluate("(el, s) => el.matches(s)", option_selector))
+            key = tuple(int(box[k]) for k in ("x", "y", "width", "height"))
             words.append(
                 OcrWord(
                     text=text,
@@ -1778,10 +1787,9 @@ class PlaywrightAnchorKernel:
                     y=int(box["y"]),
                     width=max(1, int(box["width"])),
                     height=max(1, int(box["height"])),
-                    interactive=is_option,
+                    interactive=key in option_boxes,
                 )
             )
-        buttons = root.locator(self.catalog.modal_option_selector)
         options = [
             " ".join(buttons.nth(i).inner_text().split())
             for i in range(buttons.count())
@@ -3102,7 +3110,7 @@ class TraceSynthesizer:
 
 
 _FEEDBACK_VOCAB = (
-    "firewall replay held_out train escalated mismatch syntax error module must contain "
+    "firewall replay held out train escalated mismatch syntax error module must contain "
     "only process record signature plain unbounded while use for i in loop guard max iters "
     "forbidden underscore identifier attribute unknown name ctx method anchor id dynamic missing "
     "tainted demo literal hardcoded date bytes needs constant range bound too large format call "

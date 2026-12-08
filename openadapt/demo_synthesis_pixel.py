@@ -403,19 +403,24 @@ class PixelAnchorKernel:
         return out or [word]
 
     def probe_modal(self) -> ModalSnapshot | None:
+        from openadapt_flow.cloud_prepare_bridge import ZeroPhiViolationError
         from openadapt_flow.pixel_prepare_card import extract_pixel_prepare_card
 
         png = self.screen.screenshot()
         words = self._dialog_words(png)
         if words is None:
             return None
-        card = extract_pixel_prepare_card(
-            before_png=None,
-            after_png=png,
-            portal_origin=self.catalog.portal_origin,
-            field_label="Dialog Choice",
-            ocr_fn=lambda _png: words,
-        )
+        try:
+            card = extract_pixel_prepare_card(
+                before_png=None,
+                after_png=png,
+                portal_origin=self.catalog.portal_origin,
+                field_label="Dialog Choice",
+                ocr_fn=lambda _png: words,
+            )
+        except ZeroPhiViolationError:
+            # A value on the dialog could not be redacted: stop and ask.
+            raise Escalation("UNSEEN_MODAL", "dialog text cannot be redacted") from None
         options = card["unresolved_slots"][0]["allowed_enum_options"]
         return ModalSnapshot(words=list(words), options=list(options))
 

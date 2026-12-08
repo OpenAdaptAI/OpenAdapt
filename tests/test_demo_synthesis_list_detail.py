@@ -401,3 +401,54 @@ def test_playwright_kernel_reads_list_and_detail_with_a_10px_dialog() -> None:
     ]
     assert out["issues"][1]["body"] == "Report 3: Crash on empty upload."
     assert len(state.history) == 1
+
+
+@pytest.mark.parametrize(
+    "code", ["STALE_DETAIL", "LOST_PLACE", "NEXT_UNKNOWN", "WRONG_RECORD"]
+)
+def test_stop_codes_pass_the_egress_guard_on_retry(code: str, tmp_path: Any) -> None:
+    import datetime as dt
+
+    pytest.importorskip("openadapt_kernel.egress_guard")
+    from openadapt.demo_synthesis import FormatPreservingPhiShifter, TraceSynthesizer
+
+    good = (
+        "def process_record(record, ctx):\n"
+        '    ctx.click("issue_link")\n'
+        '    return {"status": "OK"}\n'
+    )
+    bad = good.replace("ctx.click", "ctx.is_visible")
+    replies = [bad, good]
+    sent: list[str] = []
+
+    def transport(prompt: str) -> str:
+        sent.append(prompt)
+        return f"```python\n{replies[len(sent) - 1]}```"
+
+    def replay(program: str, trace: DemoTrace) -> dict[str, Any]:
+        if "is_visible" in program:
+            raise Escalation(code)
+        return {"status": "OK"}
+
+    traces = [
+        DemoTrace(
+            record={"row_id": f"D{i}"},
+            events=[{"op": "click", "anchor": "issue_link"}],
+            output={"status": "OK"},
+        )
+        for i in range(1, 4)
+    ]
+    synthesizer = TraceSynthesizer(
+        transport=transport,
+        egress_ledger=tmp_path / "egress.jsonl",
+        shifter=FormatPreservingPhiShifter(
+            b"list-detail-retry-secret-0001", today_ref=dt.date(2026, 12, 1)
+        ),
+        catalog=_catalog(),
+        input_schema={"row_id": "label"},
+        output_schema={"status": "label"},
+        narration="Open the first issue.",
+    )
+    result = synthesizer.synthesize(traces, replay=replay, allowed_literals=["OK"])
+    assert result.lodo_passed and result.attempts == 2
+    assert f"replay_held_out:escalated:{code}" in sent[1]
