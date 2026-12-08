@@ -925,6 +925,11 @@ def test_safe_writes_and_wrapped_runs_stay_allowed(tmp_path, command):
         "echo '$X' >> cleanup.sh; false && cp clean.sh cleanup.sh; sh cleanup.sh",
         # After ``--`` the word ``--check`` is a patch file, not a flag.
         "git apply -- --check && sh cleanup.sh",
+        # A quoted ``)`` does not end the substitution early.
+        "echo \"$(printf '%s' ')'; echo '$X' >> cleanup.sh)\" && sh cleanup.sh",
+        # A copy of a rewritten file stays rewritten after a skipped copy.
+        "echo updated >> source.sh && cp source.sh copy.sh; "
+        "false && cp clean.sh copy.sh; sh copy.sh",
     ],
 )
 def test_script_edited_earlier_in_the_same_command_is_refused(tmp_path, command):
@@ -932,6 +937,7 @@ def test_script_edited_earlier_in_the_same_command_is_refused(tmp_path, command)
     (tmp_path / "fix.diff").write_text("--- cleanup.sh\n+++ cleanup.sh\n")
     (tmp_path / "list.txt").write_text("build\n")
     (tmp_path / "clean.sh").write_text("rm -rf build\n")
+    (tmp_path / "source.sh").write_text("rm -rf build\n")
     (tmp_path / "sub").mkdir()
     (tmp_path / "sub" / "deep.sh").write_text("rm -rf build .cache\n")
     (tmp_path / "edit.sh").write_text("sed -i 's#build .cache#/etc#' cleanup.sh\n")
@@ -962,6 +968,8 @@ def test_script_edited_earlier_in_the_same_command_is_refused(tmp_path, command)
         # Single quotes keep ``$(...)`` literal text, so nothing runs.
         "echo '$(sed -i s/build/etc/ cleanup.sh)' && sh cleanup.sh",
         'echo "$(date)" && sh cleanup.sh',
+        # After ``--`` the word ``--apply`` is a patch file, not a flag.
+        "git apply --check -- --apply && sh cleanup.sh",
     ],
 )
 def test_metadata_and_unrelated_writes_keep_script_runs_allowed(tmp_path, command):

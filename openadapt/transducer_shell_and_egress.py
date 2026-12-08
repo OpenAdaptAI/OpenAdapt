@@ -533,10 +533,10 @@ class _WriteHistory:
 def _opaque_git(words: list[str], args: list[str]) -> bool:
     if not _OPAQUE_GIT & set(args[:2]):
         return False
-    if "am" in args[:2] or "--apply" in words:
-        return True
     # After ``--`` every word is a file, even one named ``--check``.
     options = words[: words.index("--")] if "--" in words else words
+    if "am" in args[:2] or "--apply" in options:
+        return True
     return not _GIT_APPLY_REPORT & set(options)
 
 
@@ -886,10 +886,21 @@ def _first_substitution(text: str, start: int = 0) -> tuple[str, int] | None:
             end = len(text) if close < 0 else close
             return text[i + 1 : end], end + 1
         elif text.startswith("$(", i) and not text.startswith("$((", i):
-            depth, j = 1, i + 2
+            # A quoted or escaped ``)`` does not close the substitution.
+            depth, j, inner = 1, i + 2, ""
             while j < len(text) and depth:
-                depth += {"(": 1, ")": -1}.get(text[j], 0)
+                c = text[j]
+                if c == "\\" and inner != "'":
+                    j += 2
+                    continue
+                if inner:
+                    inner = "" if c == inner else inner
+                elif c in "'\"":
+                    inner = c
+                else:
+                    depth += {"(": 1, ")": -1}.get(c, 0)
                 j += 1
+            j = min(j, len(text))
             return text[i + 2 : j - 1 if depth == 0 else j], j
         i += 1
     return None
@@ -1186,6 +1197,14 @@ def _classify_impl(
             aliases.pop(key, None)
             rewritten.update((key, os.path.realpath(key)))
 
+    def set_alias(dst: str, src: str) -> None:
+        key = _normalize(dst, workspace_root)
+        if locate(src, exact=True)[1]:
+            # A copy of a rewritten file stays rewritten, even when a later
+            # copy that may be skipped names a clean source.
+            rewritten.update((key, os.path.realpath(key)))
+        aliases[key] = src
+
     def stage_sets_alias(
         cmd: str, words: list[str], copy_args: list[str], redirects: list[str], key: str
     ) -> bool:
@@ -1334,13 +1353,13 @@ def _classify_impl(
                         ):
                             refuse("the script xargs passes to a shell")
                 if cmd in ("cp", "mv", "ln", "install") and len(copy_args) == 2:
-                    aliases[_normalize(copy_args[1], workspace_root)] = copy_args[0]
+                    set_alias(copy_args[1], copy_args[0])
                 elif cmd == "cat" and len(copy_args) == 1 and len(redirects) == 1:
-                    aliases[_normalize(redirects[0], workspace_root)] = copy_args[0]
+                    set_alias(redirects[0], copy_args[0])
                 elif cmd == "dd":
                     ends = {w[:3]: w[3:] for w in words[1:] if w[:3] in ("if=", "of=")}
                     if len(ends) == 2:
-                        aliases[_normalize(ends["of="], workspace_root)] = ends["if="]
+                        set_alias(ends["of="], ends["if="])
                 written.update(_normalize(t, workspace_root) for t in targets)
                 note_rewrites(stage, cmd, words, redirects, targets, copy_args)
                 for path in checkable:
