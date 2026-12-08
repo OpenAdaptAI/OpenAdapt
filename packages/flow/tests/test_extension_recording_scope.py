@@ -254,6 +254,8 @@ async function evidence(tabId, frameId) {
     r.recording = api.recording;
     r.recordingTabId = api.recordingTabId;
     r.activeRunTabId = api.activeRunTabId;
+    r.lastRunTabId = api.lastRunTabId;
+    r.lastRunConfirmedTerminal = api.lastRunConfirmedTerminal;
     r.popups = api.trackedPopups.map((p) => p.childTabId);
     const highlightMessages = tabMessages
       .slice(messagesBefore)
@@ -2735,12 +2737,13 @@ def test_a_tracked_popup_that_loads_a_browser_page_is_evicted() -> None:
     assert evicted["popups"] == [] and after["popups"] == []
     assert after["active"] is False and after["captured"] is False
     revoked = [
-        (m["type"], m["active"])
+        (m["type"], m.get("active"))
         for m in out["tabMessages"]
         if m["tabId"] == 77 and m["step"] == 3
     ]
     assert ("SET_RECORDING", False) in revoked
     assert ("SET_RUN_ACTIVE", False) in revoked
+    assert ("COPILOT_CLEAR_HIGHLIGHTS", None) in revoked
 
 
 @pytest.mark.parametrize("status", ["loading", "complete"])
@@ -2780,12 +2783,13 @@ def test_a_tracked_popup_that_loads_a_page_chrome_hides_is_evicted(status: str) 
     assert r[6]["reply"]["active"] is False and r[6]["reply"]["runActive"] is False
     assert r[7]["active"] is False and r[7]["captured"] is False
     revoked = [
-        (m["type"], m["active"])
+        (m["type"], m.get("active"))
         for m in out["tabMessages"]
         if m["tabId"] == 77 and m["step"] == 4
     ]
     assert ("SET_RECORDING", False) in revoked
     assert ("SET_RUN_ACTIVE", False) in revoked
+    assert ("COPILOT_CLEAR_HIGHLIGHTS", None) in revoked
     assert out["sessionStore"][_POPUPS_KEY] == []
 
 
@@ -3193,3 +3197,314 @@ def test_a_run_tab_that_navigates_before_load_keeps_its_own_popup() -> None:
         m["tabId"] == 12 and m.get("active") is False for m in out["tabMessages"]
     )
     assert [p["childTabId"] for p in out["sessionStore"][_POPUPS_KEY]] == [12]
+
+
+# --- Caption ownership: superseded polls, revoked popups, final replay -----
+
+_LAST_RUN_KEY = "openadapt_copilot_last_run"
+_RUN_TAB = {"id": 30, "windowId": 1, "active": True, "url": "https://emr.example.com/"}
+
+
+def _captions(run_id: str, outcome: str | None, count: int) -> dict:
+    # `count` highlights, so the harness's per-message count says whose
+    # captions reached a tab.
+    return {
+        "run_id": run_id,
+        "outcome": outcome,
+        "halts": [],
+        "field_highlights": [
+            {"dom_selector": f"#field-{i}", "badge_state": "halt", "caption": run_id}
+            for i in range(count)
+        ],
+    }
+
+
+def _highlight_counts(out: dict, step: int, tab_id: int) -> list[int]:
+    return [
+        m["highlights"]
+        for m in out["tabMessages"]
+        if m["step"] == step
+        and m["tabId"] == tab_id
+        and m["type"] == "COPILOT_APPLY_HIGHLIGHTS"
+    ]
+
+
+def _clears(out: dict, tab_id: int) -> list[int]:
+    return [
+        m["step"]
+        for m in out["tabMessages"]
+        if m["tabId"] == tab_id and m["type"] == "COPILOT_CLEAR_HIGHLIGHTS"
+    ]
+
+
+def test_a_superseded_poll_never_sends_its_captions_to_the_next_runs_tab() -> None:
+    # Run A's poll is still binding (its write is slow) when run B starts and
+    # binds tab 30. A's poll then finishes: it must neither cache nor send A's
+    # two captions; tab 30 keeps B's one, also when it reloads.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-a", None, 2),
+            "tabs": [_RUN_TAB],
+            "steps": [
+                {"op": "storageSetDelay", "ms": 80},
+                {
+                    "op": "begin",
+                    "id": "a",
+                    "msg": {"type": "COPILOT_SYNC_STATE", "windowId": 1},
+                    "sender": SIDE_PANEL,
+                },
+                {"op": "tick"},
+                {"op": "storageSetDelay", "ms": 0},
+                {"op": "host", "state": _captions("run-b", None, 1)},
+                _sync(tabId=30),
+                {"op": "await", "id": "a"},
+                _caption_ready(30),
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[5]["activeRunTabId"] == 30
+    assert _highlight_counts(out, 5, 30) == [1]
+    assert r[6]["activeRunTabId"] == 30
+    assert _highlight_counts(out, 6, 30) == []
+    assert r[6]["reply"]["superseded"] is True
+    assert _highlight_counts(out, 7, 30) == [1]
+
+
+def test_a_revoked_popup_loses_its_caption_but_the_run_tab_keeps_final_badges() -> None:
+    popup = {
+        "id": 31,
+        "windowId": 3,
+        "openerTabId": 30,
+        "url": "https://sso.example.com/login",
+    }
+    live = _captions("run-1", None, 1)
+    # The run tab closes with the side panel shut: no poll follows, so the
+    # popup itself is told to clear its caption.
+    closed = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": live,
+            "tabs": [_RUN_TAB],
+            "steps": [
+                _sync(tabId=30),
+                {"op": "open", "tab": popup},
+                _caption_ready(31),
+                {"op": "close", "tabId": 30},
+            ],
+        }
+    )
+    r = closed["results"]
+    assert r[2]["highlightedTabs"] == [31]
+    assert r[3]["popups"] == []
+    assert _clears(closed, 31) == [3]
+    # A popup that leaves for a browser page is evicted and cleared too.
+    evicted = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": live,
+            "tabs": [_RUN_TAB],
+            "steps": [
+                _sync(tabId=30),
+                {"op": "open", "tab": popup},
+                _caption_ready(31),
+                {"op": "update", "tabId": 31, "change": {"url": "chrome://newtab/"}},
+            ],
+        }
+    )
+    assert evicted["results"][3]["popups"] == []
+    assert _clears(evicted, 31) == [3]
+    # A run that finishes normally clears its popup, never its own tab.
+    finished = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": live,
+            "tabs": [_RUN_TAB],
+            "steps": [
+                _sync(tabId=30),
+                {"op": "open", "tab": popup},
+                {"op": "host", "state": _captions("run-1", "verified_done", 1)},
+                _sync(windowId=1),
+                _caption_ready(30),
+            ],
+        }
+    )
+    r = finished["results"]
+    assert r[3]["highlightedTabs"] == [30]
+    assert _clears(finished, 31) == [3]
+    assert _clears(finished, 30) == []
+    assert r[4]["highlightedTabs"] == [30]
+
+
+def test_a_failed_poll_never_replays_live_captions_as_final() -> None:
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-1", None, 1),
+            "tabs": [_RUN_TAB],
+            "steps": [
+                _sync(windowId=1),
+                {"op": "hostFails", "fails": True},
+                _sync(windowId=1),
+                # The run tab loads another page.
+                _caption_ready(30),
+                {"op": "hostFails", "fails": False},
+                _sync(windowId=1),
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[0]["highlightedTabs"] == [30]
+    assert r[2]["reply"]["ok"] is False and r[2]["activeRunTabId"] is None
+    assert r[3]["highlightedTabs"] == []
+    assert r[2]["lastRunConfirmedTerminal"] is False
+    # The host is back and the run is still live: its tab gets them again.
+    assert r[5]["activeRunTabId"] == 30 and r[5]["highlightedTabs"] == [30]
+
+
+def _finished_run_store() -> dict:
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-1", None, 1),
+            "tabs": [_RUN_TAB],
+            "steps": [
+                _sync(windowId=1),
+                {"op": "host", "state": _captions("run-1", "verified_done", 1)},
+                _sync(windowId=1),
+            ],
+        }
+    )
+    final = out["results"][2]
+    assert final["highlightedTabs"] == [30]
+    return out["sessionStore"]
+
+
+def test_final_badges_survive_a_worker_restart() -> None:
+    store = _finished_run_store()
+    # A restarted worker polls the same finished run: its badges stay on tab
+    # 30 and a reload there shows them again.
+    same = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-1", "verified_done", 1),
+            "sessionStore": store,
+            "tabs": [_RUN_TAB],
+            "steps": [_sync(windowId=1), _caption_ready(30)],
+        }
+    )
+    r = same["results"]
+    assert r[0]["highlightedTabs"] == [30] and 30 not in r[0]["clearedTabs"]
+    assert r[1]["highlightedTabs"] == [30]
+    assert r[0]["lastRunTabId"] == 30 and r[0]["lastRunConfirmedTerminal"] is True
+    assert store[_LAST_RUN_KEY] == {
+        "runId": "run-1",
+        "tabId": 30,
+        "confirmedTerminal": True,
+    }
+    # A new run clears them.
+    new_run = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-2", "verified_done", 1),
+            "sessionStore": store,
+            "tabs": [_RUN_TAB],
+            "steps": [_sync(windowId=1), _caption_ready(30)],
+        }
+    )
+    r = new_run["results"]
+    assert r[0]["highlightedTabs"] == [] and r[0]["clearedTabs"] == [30]
+    assert r[0]["lastRunTabId"] is None
+    assert r[1]["highlightedTabs"] == []
+    assert new_run["sessionStore"][_LAST_RUN_KEY] is None
+    # Closing the tab, even before storage loads, forgets it.
+    closed = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-1", "verified_done", 1),
+            "sessionStore": store,
+            "storageGetFailures": 1,
+            "tabs": [
+                _RUN_TAB,
+                {
+                    "id": 40,
+                    "windowId": 1,
+                    "active": False,
+                    "url": "https://emr.example.com/",
+                },
+            ],
+            "steps": [{"op": "close", "tabId": 30}, _sync(windowId=1)],
+        }
+    )
+    r = closed["results"]
+    assert r[1]["lastRunTabId"] is None and r[1]["highlightedTabs"] == []
+    assert closed["sessionStore"][_LAST_RUN_KEY] is None
+
+
+CONTENT_HARNESS = r"""
+const fs = require('fs');
+const vm = require('vm');
+const [contentPath] = process.argv.slice(1);
+let listener = null;
+let readyState = 'complete';
+const domReady = [];
+const field = {
+  attrs: {},
+  setAttribute(k, v) { this.attrs[k] = String(v); },
+  removeAttribute(k) { delete this.attrs[k]; },
+  getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; },
+};
+const document = {
+  get readyState() { return readyState; },
+  addEventListener: (type, fn) => { if (type === 'DOMContentLoaded') domReady.push(fn); },
+  removeEventListener: () => {},
+  createElement: () => ({ setAttribute() {} }),
+  head: { appendChild() {} },
+  documentElement: {},
+  querySelector: (sel) => (sel === '#field-0' ? field : null),
+  querySelectorAll: (sel) =>
+    sel === '[data-openadapt-copilot-state]' && 'data-openadapt-copilot-state' in field.attrs ? [field] : [],
+};
+const ctx = vm.createContext({
+  chrome: { runtime: { onMessage: { addListener: (fn) => { listener = fn; } }, sendMessage: () => {} } },
+  window: { addEventListener() {}, removeEventListener() {}, location: { href: 'https://sso.example.com/' } },
+  document, location: { href: 'https://sso.example.com/' },
+  MutationObserver: class { observe() {} disconnect() {} },
+  URL, Date, Map, Set, setTimeout, clearTimeout,
+});
+ctx.window.top = ctx.window;
+ctx.globalThis = ctx;
+vm.runInContext(fs.readFileSync(contentPath, 'utf8'), ctx);
+const apply = { type: 'COPILOT_APPLY_HIGHLIGHTS', highlights: [{ dom_selector: '#field-0', badge_state: 'halt', caption: 'Check' }] };
+const out = {};
+listener(apply, {}, () => {});
+out.applied = field.getAttribute('data-openadapt-copilot-caption');
+listener({ type: 'COPILOT_CLEAR_HIGHLIGHTS' }, {}, () => {});
+out.cleared = field.getAttribute('data-openadapt-copilot-caption');
+// A clear that arrives while the page loads also drops captions queued for
+// DOMContentLoaded.
+readyState = 'loading';
+listener(apply, {}, () => {});
+listener({ type: 'COPILOT_CLEAR_HIGHLIGHTS' }, {}, () => {});
+readyState = 'complete';
+domReady.forEach((fn) => fn());
+out.afterLoad = field.getAttribute('data-openadapt-copilot-caption');
+console.log(JSON.stringify(out));
+"""
+
+
+def test_content_clears_a_rendered_caption_on_request() -> None:
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+    proc = subprocess.run(
+        [node, "-e", CONTENT_HARNESS, str(EXT_DIR / "content.js")],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert out == {"applied": "Check", "cleared": None, "afterLoad": None}

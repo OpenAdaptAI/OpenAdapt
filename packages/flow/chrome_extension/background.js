@@ -23,6 +23,9 @@ let copilotPending = new Map(); // requestId -> { resolve, timer, expectedType }
 let nextCopilotRequestId = 1;
 let copilotHaltCount = 0;
 let lastCopilotHighlights = [];
+// The run whose state lastCopilotHighlights came from. Cached highlights go
+// only to that run's tabs.
+let lastCopilotHighlightsRunId = null;
 let copilotRunActive = false;
 let activeRunTabId = null;
 // The tab the latest run used. After the run ends, its final highlights (for
@@ -33,6 +36,10 @@ let lastRunTabId = null;
 // A finished run's captions go only to the tab bound for that same run.
 let copilotRunId = null;
 let lastRunId = null;
+// Whether the host reported lastRunId finished (a terminal outcome) while it
+// was bound to lastRunTabId. Only then does that tab keep its final captions:
+// a failed poll ends nothing, so its live captions are never replayed as final.
+let lastRunConfirmedTerminal = false;
 // The run ID the run tab was bound for, and a run whose tab closed. A closed
 // run tab is never replaced: that run stays unbound until a new run ID starts,
 // so the next side-panel poll cannot hand it whatever tab Chrome activated.
@@ -88,6 +95,7 @@ const SESSION_POPUPS_KEY = 'openadapt_copilot_popups';
 const SESSION_AUTH_KEY = 'openadapt_copilot_auth_pause';
 const SESSION_REVOKED_RUN_KEY = 'openadapt_copilot_revoked_run';
 const SESSION_BOUND_RUN_KEY = 'openadapt_copilot_bound_run';
+const SESSION_LAST_RUN_KEY = 'openadapt_copilot_last_run';
 const VALID_AUTH_KINDS = new Set(['mfa', 'signin', 'sso']);
 // Outcomes after which the run no longer drives the page (FormTxOutcome).
 // Paused outcomes (halted_needs_human, auth_required, validation_blocked)
@@ -181,8 +189,12 @@ function popupReachesTab(tabId, rootTabId) {
 // highlights.
 function isRunTab(tabId) {
   if (!Number.isInteger(tabId)) return false;
-  // A live run with no bound tab shows its captions nowhere.
-  if (!Number.isInteger(activeRunTabId)) return !copilotRunActive && tabId === lastRunTabId;
+  // A live run with no bound tab shows its captions nowhere. A finished run
+  // shows its final captions only on its own tab, once the host confirmed it
+  // finished.
+  if (!Number.isInteger(activeRunTabId)) {
+    return !copilotRunActive && lastRunConfirmedTerminal && tabId === lastRunTabId;
+  }
   if (tabId === activeRunTabId) return true;
   const entry = trackedPopups.get(tabId);
   return Boolean(
@@ -191,6 +203,40 @@ function isRunTab(tabId) {
       entry.runId === boundRunId &&
       popupReachesTab(tabId, activeRunTabId)
   );
+}
+
+// The cached highlights this tab may show: the current run's, on its tabs.
+function highlightsForTab(tabId) {
+  if (!isRunTab(tabId) || !lastCopilotHighlightsRunId) return [];
+  const ownerRunId = Number.isInteger(activeRunTabId) ? boundRunId : lastRunId;
+  return lastCopilotHighlightsRunId === ownerRunId && lastCopilotHighlightsRunId === copilotRunId
+    ? lastCopilotHighlights
+    : [];
+}
+
+// The finished run's tab and whether the host confirmed it finished, stored
+// so a restarted worker keeps its final captions on that tab.
+function setLastRun(runId, tabId, confirmedTerminal) {
+  const nextRunId = typeof runId === 'string' && runId ? runId : null;
+  const nextTabId = Number.isInteger(tabId) ? tabId : null;
+  const nextConfirmed = Boolean(confirmedTerminal && nextRunId && Number.isInteger(nextTabId));
+  if (
+    nextRunId === lastRunId &&
+    nextTabId === lastRunTabId &&
+    nextConfirmed === lastRunConfirmedTerminal
+  ) {
+    return;
+  }
+  lastRunId = nextRunId;
+  lastRunTabId = nextTabId;
+  lastRunConfirmedTerminal = nextConfirmed;
+  persistSession(SESSION_LAST_RUN_KEY, serializeLastRun());
+}
+
+function serializeLastRun() {
+  return lastRunId && Number.isInteger(lastRunTabId)
+    ? { runId: lastRunId, tabId: lastRunTabId, confirmedTerminal: lastRunConfirmedTerminal }
+    : null;
 }
 
 // A popup restored after a worker restart for the stored run, on that run's
@@ -230,10 +276,14 @@ function pruneOrphanedPopups() {
   return true;
 }
 
+// Also clears the run's captions in the page: a popup that left the run keeps
+// none, even with the side panel closed and no poll to send it an empty list.
+// Never sent to the run's own tab, which keeps its final captions.
 function revokeCaptureInTab(tabId) {
   for (const msg of [
     { type: 'SET_RECORDING', active: false },
     { type: 'SET_RUN_ACTIVE', active: false },
+    { type: 'COPILOT_CLEAR_HIGHLIGHTS' },
   ]) {
     try {
       chrome.tabs.sendMessage(tabId, msg, () => {
@@ -266,8 +316,7 @@ function setActiveRunTab(tabId) {
   activeRunTabId = nextTabId;
   if (Number.isInteger(nextTabId)) {
     setBoundRun(boundRunId, nextTabId);
-    lastRunTabId = nextTabId;
-    lastRunId = boundRunId;
+    setLastRun(boundRunId, nextTabId, false);
   }
   if (prevTabId !== nextTabId) {
     runEpoch += 1;
@@ -586,6 +635,7 @@ function hydrateSessionState() {
         SESSION_AUTH_KEY,
         SESSION_REVOKED_RUN_KEY,
         SESSION_BOUND_RUN_KEY,
+        SESSION_LAST_RUN_KEY,
       ]);
       if (p && typeof p.then === 'function') {
         return p.then((data) => {
@@ -681,6 +731,25 @@ function hydrateSessionState() {
             } else if (tabsClosedBeforeHydration.has(boundRunTabId)) {
               // Its tab closed while the stored state was unknown.
               revokeRun(boundRunId);
+            }
+          }
+          // The finished run's tab, unless a run was bound since this worker
+          // started or that tab closed while the stored state was unknown.
+          const last = data && data[SESSION_LAST_RUN_KEY];
+          if (
+            last &&
+            typeof last.runId === 'string' &&
+            last.runId &&
+            Number.isInteger(last.tabId) &&
+            lastRunId === null &&
+            lastRunTabId === null
+          ) {
+            if (tabsClosedBeforeHydration.has(last.tabId)) {
+              persistSession(SESSION_LAST_RUN_KEY, null);
+            } else {
+              lastRunId = last.runId;
+              lastRunTabId = last.tabId;
+              lastRunConfirmedTerminal = last.confirmedTerminal === true;
             }
           }
           tabsClosedBeforeHydration.clear();
@@ -915,19 +984,15 @@ function evictPopupOnUpdate(tabId) {
 }
 
 function handleContentReady(sender, sendResponse) {
-  if (
-    lastCopilotHighlights.length > 0 &&
-    sender &&
-    sender.tab &&
-    Number.isInteger(sender.tab.id) &&
-    isRunTab(sender.tab.id)
-  ) {
+  const replay =
+    sender && sender.tab && Number.isInteger(sender.tab.id) ? highlightsForTab(sender.tab.id) : [];
+  if (replay.length > 0) {
     try {
       chrome.tabs.sendMessage(
         sender.tab.id,
         {
           type: 'COPILOT_APPLY_HIGHLIGHTS',
-          highlights: lastCopilotHighlights,
+          highlights: replay,
           forceScroll: false,
         },
         () => {
@@ -1082,7 +1147,7 @@ async function handleClosedChildTab(tabId) {
       persistSessionValues({ [SESSION_BOUND_RUN_KEY]: null });
     }
   }
-  if (lastRunTabId === tabId) lastRunTabId = null;
+  if (lastRunTabId === tabId) setLastRun(lastRunId, null, false);
   if (recordingTabId === tabId) {
     recordingTabId = null;
     recordingEpoch += 1;
@@ -1618,8 +1683,9 @@ async function inspectActiveWebTab(explicitTabId) {
   });
 }
 
-function broadcastCopilotHighlights(highlights, forceScroll) {
+function broadcastCopilotHighlights(highlights, forceScroll, runId) {
   lastCopilotHighlights = Array.isArray(highlights) ? highlights.slice() : [];
+  lastCopilotHighlightsRunId = typeof runId === 'string' && runId ? runId : null;
   return new Promise((resolve) => {
     try {
       chrome.tabs.query({}, (tabs) => {
@@ -1653,7 +1719,7 @@ function broadcastCopilotHighlights(highlights, forceScroll) {
               tab.id,
               {
                 type: 'COPILOT_APPLY_HIGHLIGHTS',
-                highlights: isRunTab(tab.id) ? lastCopilotHighlights : [],
+                highlights: highlightsForTab(tab.id),
                 forceScroll: Boolean(forceScroll),
               },
               onOneDone
@@ -2022,6 +2088,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const reply = await sendCopilotNative({ type: 'COPILOT_GET_STATE' });
       if (!reply || !reply.ok) {
         copilotRunActive = false;
+        // Nothing confirmed the run finished: its tab keeps no final captions.
+        setLastRun(lastRunId, lastRunTabId, false);
         // A recording has its own tab; the former run tab leaves capture scope.
         if (Number.isInteger(activeRunTabId)) {
           setActiveRunTab(null);
@@ -2043,21 +2111,46 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       // Final captions stay only on the tab bound for this same run ID. A new
       // run, even one whose predecessor's end this panel never saw, inherits
       // no tab: the old tab gets an empty list below, clearing its captions.
-      if (copilotRunId !== lastRunId) lastRunTabId = null;
+      if (copilotRunId !== lastRunId) setLastRun(lastRunId, null, false);
       // The host's run is known: restored popups of the stored run are now
       // either confirmed with its tab below or retired with it.
       if (hydrated) runStatePolled = true;
       if (copilotRunActive) {
         const explicitTabId = Number.isInteger(msg.tabId) ? msg.tabId : undefined;
         const windowId = Number.isInteger(msg.windowId) ? msg.windowId : undefined;
+        // A live run's tab shows final captions only once the run finishes.
+        setLastRun(lastRunId, lastRunTabId, false);
         if (hydrated) {
-          await resolveAndSetActiveRunTab(explicitTabId, windowId, state.run_id);
+          // The run change, if any, starts synchronously; a later one (a newer
+          // poll binding another run) supersedes this poll.
+          const binding = resolveAndSetActiveRunTab(explicitTabId, windowId, state.run_id);
+          const syncGen = runChangeGeneration;
+          await binding;
+          if (syncGen !== runChangeGeneration || copilotRunId !== state.run_id) {
+            // Superseded during the tab lookup: this poll's captions are not
+            // the current run's, so it neither caches nor sends them.
+            sendResponse({
+              ok: true,
+              superseded: true,
+              type: 'COPILOT_STATE',
+              state,
+              popupState: getActivePopupSummary(),
+              authPause: getActiveAuthPause(),
+            });
+            return;
+          }
         } else if (Number.isInteger(activeRunTabId)) {
           // Stored state unknown: the run may be revoked or bound elsewhere.
           setActiveRunTab(null);
         }
       } else {
         // A terminal run (aborted, verified, refuted...) keeps no tab or popups.
+        // Its final captions stay on the tab bound for this same run.
+        setLastRun(
+          lastRunId,
+          lastRunTabId,
+          Boolean(copilotRunId && copilotRunId === lastRunId)
+        );
         if (Number.isInteger(activeRunTabId)) setActiveRunTab(null);
         setBoundRun(null, null);
         pruneOrphanedPopups();
@@ -2067,7 +2160,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         state && Array.isArray(state.halts) ? state.halts.length : 0;
       setBadge(recording);
       const highlights = collectCopilotHighlights(state);
-      await broadcastCopilotHighlights(highlights, Boolean(msg.forceScroll));
+      await broadcastCopilotHighlights(highlights, Boolean(msg.forceScroll), copilotRunId);
       sendResponse({
         ok: true,
         type: 'COPILOT_STATE',
@@ -2203,6 +2296,12 @@ if (typeof globalThis !== 'undefined') {
     get activeRunTabId() {
       return activeRunTabId;
     },
+    get lastRunTabId() {
+      return lastRunTabId;
+    },
+    get lastRunConfirmedTerminal() {
+      return lastRunConfirmedTerminal;
+    },
     get recordingTabId() {
       return recordingTabId;
     },
@@ -2234,6 +2333,7 @@ if (typeof globalThis !== 'undefined') {
       lastRunTabId = null;
       copilotRunId = null;
       lastRunId = null;
+      lastRunConfirmedTerminal = false;
       boundRunId = null;
       boundRunTabId = null;
       revokedRunId = null;
@@ -2247,6 +2347,7 @@ if (typeof globalThis !== 'undefined') {
       port = null;
       copilotHaltCount = 0;
       lastCopilotHighlights = [];
+      lastCopilotHighlightsRunId = null;
       trackedPopups = new Map();
       pendingPopups.clear();
       tabsEvictedBeforeHydration.clear();
@@ -2257,6 +2358,7 @@ if (typeof globalThis !== 'undefined') {
       persistSession(SESSION_AUTH_KEY, []);
       persistSession(SESSION_REVOKED_RUN_KEY, null);
       persistSession(SESSION_BOUND_RUN_KEY, null);
+      persistSession(SESSION_LAST_RUN_KEY, null);
       if (copilotPort) {
         try {
           copilotPort.disconnect();
