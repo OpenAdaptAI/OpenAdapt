@@ -42,7 +42,9 @@ def test_intermediate_form_drafts_each_field_and_done_checks_missing_obligations
         repair,
         config=SupervisorConfig(enable_obligation_compiler=True),
     )
-    task = {"instruction": "Record CLM-17, REF-20 and ORD-42."}
+    task = {
+        "instruction": "Set Claim to 'CLM-17', Reference to 'REF-20' and Order to 'ORD-42'."
+    }
 
     assert wrapped.act(_observation(), task) is form
     state = wrapped.get_state("default-run", "default-task")
@@ -92,7 +94,7 @@ def test_invalid_form_repairs_are_validated_and_do_not_draft(field, problem):
         config=SupervisorConfig(enable_obligation_compiler=True),
     )
 
-    action = wrapped.act(_observation(), {"instruction": "Record REF-20."})
+    action = wrapped.act(_observation(), {"instruction": "Set Reference to 'REF-20'."})
     assert action.is_abstained and action.raw_action["trap_code"] == "FORM_PLAN_INVALID"
     assert problem in action.raw_action["reason"]
     assert agent.act.call_count == 2
@@ -152,7 +154,11 @@ def test_done_audits_entity_documents_and_uses_task_prompt_to_scope_worklists():
     assert state.v3_ep.intake_docs == [document]
     assert [ob.expected_value for ob in state.v3_ep.obligations] == ["CLM-3", "REF-20"]
     auditor.assert_called_once_with(f"{instruction}\n\n{document}", readback)
-    assert wrapped.last_receipt.outcome == ReceiptOutcome.VERIFIED
+    # Both values come from documents, not from the instruction, so neither is
+    # required: a document fact can't verify a run, even when it is on screen.
+    assert not any(ob.required for ob in state.v3_ep.obligations)
+    assert wrapped.last_receipt.outcome != ReceiptOutcome.VERIFIED
+    assert "names no value to write" in wrapped.last_receipt.reason
 
 
 def test_sentence_readback_of_a_save_does_not_verify():
