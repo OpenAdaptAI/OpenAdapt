@@ -149,7 +149,7 @@ flowchart LR
 
 ## Episode Segmentation
 
-**NEW (January 2026)**: Automatically segment recordings into distinct task episodes using ML.
+Automatically segment recordings into distinct task episodes using ML.
 
 ### Overview
 

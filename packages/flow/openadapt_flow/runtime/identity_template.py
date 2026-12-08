@@ -110,12 +110,36 @@ def salted_digest(salt_hex: str, text: str) -> str:
     return _signal_hash(_salt_bytes(salt_hex), text)
 
 
-def new_salt_hex() -> str:
-    """Fresh per-bundle salt (hex). Empty when an external env salt is set, so
-    the bundle stores no salt and the hashes are one-way without the secret."""
+# Domain separation for salts derived from a reproducible-build seed. Changing
+# this string changes every reproducible bundle's digest.
+_SEEDED_SALT_DOMAIN = b"openadapt-flow/seeded-salt/v1:"
+
+
+def new_salt_hex(seed: Optional[bytes] = None, purpose: str = "identity") -> str:
+    """Per-bundle salt (hex). Empty when an external env salt is set, so the
+    bundle stores no salt and the hashes are one-way without the secret.
+
+    Without ``seed`` (the default, and the only right choice for a real
+    recording) the salt is 16 fresh random bytes, so salted hashes of screen
+    text cannot be linked across bundles. With ``seed`` the salt is
+    ``HMAC-SHA256(seed, domain + purpose)`` truncated to the same 16 bytes:
+    the same seed and purpose always give the same salt, which makes a
+    compile of synthetic data reproducible byte for byte. ``purpose`` keeps
+    the salts for different uses in one bundle distinct.
+    """
     if os.environ.get(IDENTITY_SALT_ENV):
         return ""
-    return os.urandom(16).hex()
+    if seed is None:
+        return os.urandom(16).hex()
+    if not isinstance(seed, (bytes, bytearray)) or not seed:
+        raise ValueError("a reproducible salt seed must be non-empty bytes")
+    return (
+        hmac.new(
+            bytes(seed), _SEEDED_SALT_DOMAIN + purpose.encode("utf-8"), hashlib.sha256
+        )
+        .digest()[:16]
+        .hex()
+    )
 
 
 # ---------------------------------------------------------------------------

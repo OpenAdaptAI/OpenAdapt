@@ -1,0 +1,18 @@
+{
+  "os": "Windows",
+  "image": "win25-vs2026",
+  "arch": "AMD64",
+  "runs": [
+    {
+      "run": 1,
+      "digest": "d5a5525a913aa3065f66e70fd309663b7de94dbab1f61f578772d0823727146c",
+      "encrypted": true
+    },
+    {
+      "run": 2,
+      "digest": "d5a5525a913aa3065f66e70fd309663b7de94dbab1f61f578772d0823727146c",
+      "encrypted": true
+    }
+  ],
+  "stable": true
+}

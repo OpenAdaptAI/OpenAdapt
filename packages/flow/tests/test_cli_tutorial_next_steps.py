@@ -67,7 +67,7 @@ def _broken_result(root: Path) -> BreakItResult:
     return BreakItResult(
         run_dir=root / "run-broken",
         report_path=root / "run-broken" / "REPORT.md",
-        fault="optimistic",
+        fault="partial",
         execution_outcome="HALTED",
         transaction_outcome="RECONCILIATION_REQUIRED",
         transaction_billable=False,
@@ -75,8 +75,9 @@ def _broken_result(root: Path) -> BreakItResult:
         screen_claim_text="Encounter saved",
         effects_required=2,
         effects_refuted=1,
-        halt_reason="record_written refuted against the rest system of record",
-        system_of_record_records=0,
+        halt_reason="field_equals refuted against the rest system of record",
+        system_of_record_records=1,
+        notes_as_typed=0,
     )
 
 

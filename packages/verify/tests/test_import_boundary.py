@@ -20,6 +20,7 @@ HEAVY = (
     "cv2",
     "PIL",
     "rapidocr_onnxruntime",
+    "rapidocr",
     "onnxruntime",
     "playwright",
     "torch",

@@ -199,7 +199,7 @@ Desktop shows a QR code; the phone shows a short code back. Following RFC
 - The QR link is `https://<your-ingress>/pair#c=<secret>`. The secret rides in
   the **fragment**, which browsers never transmit, so it cannot land in a proxy
   access log or a referrer header.
-- The QR carries **only a pairing secret** — no console capability, no pause
+- The QR carries **only a pairing secret**: no console capability, no pause
   capability, no tenant, run, or pause identifier.
 - The secret is **claimable exactly once**, atomically. Two phones scanning the
   same code cannot both pair; the second is refused with `already_claimed`.
@@ -214,7 +214,7 @@ Desktop shows a QR code; the phone shows a short code back. Following RFC
 
   The direction matters. If the code were derived from the pairing and shown on
   Desktop, an attacker who photographed the QR from across the room and claimed
-  it first would be shown the very code the operator's screen was displaying —
+  it first would be shown the very code the operator's screen was displaying, so
   the "matching code" would confirm the attacker. Minting per claim means a
   remote attacker's phone shows a code the operator cannot see.
 - Showing a new QR retires every earlier unapproved pairing, including one that
@@ -290,7 +290,7 @@ Task projections, decision outcomes, and evidence crops are served
 cache by the shell. The service worker in `openadapt_desktop/portal/shell/sw.js` precaches
 one frozen literal list of shell assets, has no after-the-fact cache write, and
 its fetch handler is an allowlist that returns without intercepting anything
-else — so a newly added protected route is excluded by default. Shell assets
+else, so a newly added protected route is excluded by default. Shell assets
 themselves are served network-first with the precached copy only as an offline
 fallback, so a fix shipped in `app.js` still reaches an already-paired phone.
 `tests/test_portal/test_shell.py` asserts each of those clauses structurally.
@@ -331,7 +331,7 @@ the step's ordinal, its action kind, the target's role, and the target's label
 content*. The shell composes "Step 1 of 6 could not start: OpenAdapt could not
 find the button labelled “Open” on the screen, so it did not click anything."
 When the label is withheld the role noun stands alone, so a TYPE step degrades
-to "could not find the text field" — never to the typed value.
+to "could not find the text field", never to the typed value.
 
 **What was tried, and what continuing costs.** The resolution ladder is shown
 per rung with its verdict, and rungs with no recorded evidence are reported as
@@ -356,7 +356,7 @@ If either is absent, it reports an incomplete receipt instead of success.
 
 **Stop and needs-more-help are not two phrasings of one answer.** Escalation
 *parks* the run: the durable pause stays intact and a qualified operator can
-still continue it. A rejection *terminates* it — the engine marks the pause
+still continue it. A rejection *terminates* it: the engine marks the pause
 rejected, no approval resumes it, and the run report records the terminal
 transaction outcome. The two exist separately because merging them would leave
 the recorded answer distribution unable to distinguish "I don't know" from
@@ -380,7 +380,7 @@ constant, so the outcome line is never left underneath it.
 **What came back.** Flow returns `HumanDecisionReceiptV1`: a `state` and a
 `reason_code` from fixed enums, and no message. The shell maps every
 `(state, reason_code)` pair to its own copy in `RECEIPT_COPY`. A pair it does
-not recognise is reported as an unknown outcome, never as a refusal — showing a
+not recognise is reported as an unknown outcome, never as a refusal. Showing a
 real `halted` as "that decision was refused" is the exact defect that mapping
 prevents. A runner still returning the older decision record is mapped through
 Flow's own status table so it renders identically. `src/portalShell.test.ts`
@@ -420,7 +420,7 @@ Operating-system notifications are generic by construction. Desktop reads a
 single integer count from Flow's PHI-free notification endpoint and renders the
 body from a fixed template; no upstream string is ever forwarded. The payload
 may carry only `{title, body, open_count, route}`, and
-`assert_generic_notification` refuses anything wider — in the portal service, in
+`assert_generic_notification` refuses anything wider: in the portal service, in
 the dispatcher, and again in the shell before the plugin is called.
 
 ## Current wiring status
@@ -460,8 +460,8 @@ Both remaining portal-side gaps are closed, and both still fail closed.
 ### How long the staged deployment config lives, and why
 
 The staged file is **not** session-lived. `data_dir/deployment.json` carries
-reusable credentials — `rdp_password`, `rdp_username`, `rdp_domain`,
-`agent_token`, `agent_tls_pin` — alongside PHI-capable window/URL selectors;
+reusable credentials (`rdp_password`, `rdp_username`, `rdp_domain`,
+`agent_token`, `agent_tls_pin`) alongside PHI-capable window/URL selectors;
 `private_flow_config` already treats every `password`/`token`/`secret` key as
 sensitive when it derives log redactions. A file like that is not eligible to
 sit on disk for the hours a portal session can last.
@@ -479,7 +479,7 @@ removed the instant the capability banner arrives. `serve()` prints that banner
 strictly downstream of the config load, in the same `with` statement, so the
 banner is a happens-after proof rather than a timing guess. What this actually
 protects against is a same-user backup, file-sync client, crash reporter, or
-support bundle sweeping the staged copy — duration is the whole exposure there,
+support bundle sweeping the staged copy. Duration is the whole exposure there,
 and it drops from hours to about five seconds. It does not protect against an
 attacker with same-user code execution, who already has the operator's own
 `deployment.json` and the console's in-memory copy; no file lifetime changes
@@ -505,7 +505,7 @@ Whether an attended session can attach is classified from **Flow's own
 refusal**, not from a hardcoded platform list. Flow implements a window-scoped
 replay client on macOS (Quartz) and Windows (Win32) and refuses elsewhere by
 design, so on Linux the smoke records `console_attended_session:
-"no-host-window-client"`. Any *other* startup failure still fails the smoke —
+"no-host-window-client"`. Any *other* startup failure still fails the smoke, so
 a genuinely broken frozen build cannot be mistaken for an unsupported host.
 
 Every platform, including Linux, still proves the frozen binary **read** the

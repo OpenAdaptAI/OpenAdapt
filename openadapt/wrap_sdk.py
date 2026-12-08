@@ -216,18 +216,27 @@ def _load_signing_key(signing_key: Any) -> Any:
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+    def ed25519(pem: bytes) -> Any:
+        # A valid PEM of another key type (EC, RSA) loads but can't sign a
+        # receipt, so it is refused here, before any run touches a form.
+        key = serialization.load_pem_private_key(pem, password=None)
+        if not isinstance(key, Ed25519PrivateKey):
+            raise TypeError(
+                f"signing_key must be an Ed25519 key, not {type(key).__name__}"
+            )
+        return key
+
     if isinstance(signing_key, Ed25519PrivateKey):
         return signing_key
     if isinstance(signing_key, (bytes, bytearray)):
         raw = bytes(signing_key)
         if len(raw) == 32:
             return Ed25519PrivateKey.from_private_bytes(raw)
-        return serialization.load_pem_private_key(raw, password=None)
+        return ed25519(raw)
     if isinstance(signing_key, Path) or (
         isinstance(signing_key, str) and Path(signing_key).is_file()
     ):
-        pem = Path(signing_key).read_bytes()
-        return serialization.load_pem_private_key(pem, password=None)
+        return ed25519(Path(signing_key).read_bytes())
     if isinstance(signing_key, str):
         stripped = signing_key.strip()
         if len(stripped) == 64:
@@ -235,9 +244,7 @@ def _load_signing_key(signing_key: Any) -> Any:
                 return Ed25519PrivateKey.from_private_bytes(bytes.fromhex(stripped))
             except ValueError:
                 pass
-        return serialization.load_pem_private_key(
-            stripped.encode("utf-8"), password=None
-        )
+        return ed25519(stripped.encode("utf-8"))
     raise TypeError(
         "signing_key must be an Ed25519PrivateKey, 32-byte seed, 64-char hex seed, or PEM path"
     )
@@ -2462,6 +2469,42 @@ class WrappedAgentProxy:
         return f"WrappedAgentProxy({inner!r})"
 
 
+def _auto_compile_bridge(
+    target: Any,
+    spec: Mapping[str, Any] | str,
+    *,
+    signing_key: Any,
+    work_lease: Any,
+) -> Any:
+    from openadapt.auto_compile import AutoCompiler
+
+    if isinstance(spec, str):
+        options: dict[str, Any] = {"workflow_id": spec}
+    elif isinstance(spec, Mapping):
+        options = dict(spec)
+    else:
+        raise TypeError("auto_compile must be a workflow id or a mapping of options")
+    if "workflow_id" not in options:
+        raise TypeError("auto_compile needs a workflow_id")
+    # An outer value fills a nested option that is missing or None; two
+    # different explicit values are a mistake, not a silent choice.
+    for name, outer in (("signing_key", signing_key), ("lease", work_lease)):
+        if outer is None:
+            continue
+        inner = options.get(name)
+        if inner is not None and inner is not outer:
+            raise TypeError(
+                f"auto_compile[{name!r}] and wrap({'work_lease' if name == 'lease' else name}=) "
+                "are both set; pass one"
+            )
+        options[name] = outer
+    # Built now, so a bad option or signing key fails before any form is touched.
+    AutoCompiler(object(), **options)
+    if target is None:
+        return lambda agent: AutoCompiler(agent, **options)
+    return AutoCompiler(target, **options)
+
+
 def wrap(
     target: Any = None,
     *,
@@ -2503,6 +2546,9 @@ def wrap(
     sop_contract: Any = None,
     dual_egress: Any = None,
     compounding_handoff: Any = None,
+    work_lease: Any = None,
+    auto_compile: Mapping[str, Any] | str | None = None,
+    fetch_observer: Any = None,
 ) -> Any:
     """Wrap a Python function, coroutine, tool, or agent with commit-boundary checks.
 
@@ -2521,7 +2567,35 @@ def wrap(
     ``checked_how`` declares how ``check`` reads the result. Without it a
     ``check`` is recorded as ``caller_check``; a value the check returns in a
     mapping is ignored, so a check can't claim ``system_of_record`` for itself.
+
+    ``work_lease`` (a ``SharedWorkLease``) lets several workers share one queue
+    of items. It applies to ``.act`` agents only: an episode claims the task's
+    ``work_item_key`` before its first commit, waits while another worker holds
+    it, and stops instead of saving an item another worker already committed.
+
+    ``auto_compile`` turns a browser agent into one that runs once and is then
+    replayed with no agent: ``openadapt.wrap(agent, auto_compile="new-member")``
+    (the workflow id) or ``auto_compile={"workflow_id": ..., **options}``
+    returns an ``openadapt.auto_compile.AutoCompiler``; call
+    ``.run(driver, params)`` on it. ``signing_key`` and ``work_lease`` carry
+    over; the other ``wrap`` options don't apply there and raise ``TypeError``.
     """
+    if auto_compile is not None:
+        bound = dict(locals())
+        unused = sorted(
+            name
+            for name, param in inspect.signature(wrap).parameters.items()
+            if name not in ("target", "auto_compile", "signing_key", "work_lease")
+            and bound[name] is not param.default
+        )
+        if unused:
+            raise TypeError(
+                "these wrap() options don't apply with auto_compile: "
+                + ", ".join(unused)
+            )
+        return _auto_compile_bridge(
+            target, auto_compile, signing_key=signing_key, work_lease=work_lease
+        )
     if check is not None and expect is not None:
         raise ValueError("pass either check= or expect=, not both")
     resolved_check = check if check is not None else expect
@@ -2604,6 +2678,7 @@ def wrap(
                 rung3_verifier=rung3_verifier,
                 rung2_verifier=rung2_verifier,
                 reopen_executor=reopen_executor,
+                fetch_observer=fetch_observer,
                 pinned=resolved_pinned,
                 macro_store=macro_store,
                 regression_test_runner=regression_test_runner,
@@ -2618,6 +2693,12 @@ def wrap(
                 sop_contract=sop_contract,
                 dual_egress=dual_egress,
                 compounding_handoff=compounding_handoff,
+                work_lease=work_lease,
+            )
+        if work_lease is not None:
+            raise TypeError(
+                "work_lease applies to agents exposing .act; use "
+                "BoundedSettleAndReconcile(...).run(submit, lease=...) for a function"
             )
         if callable(obj) and not inspect.isclass(obj):
             action_name = (

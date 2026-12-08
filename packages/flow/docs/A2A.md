@@ -85,16 +85,36 @@ says nothing about any run. That is what the run's receipt is for.
 ## When a run has no receipt
 
 Flow writes `receipt.json` after every `openadapt-flow run` and `replay`.
-Three kinds of run have none:
+Two kinds of run have none:
 
-- **Sandbox runs.** `--mode sandbox` runs on a synthetic app, not through
-  the Flow CLI.
-- **Encrypted runs.** With `OPENADAPT_FLOW_AT_REST=strict`, the run folder is
-  encrypted at rest and Flow writes no receipt.
+- **Sandbox runs.** `--mode sandbox` runs on MockMed, a synthetic app, not
+  through the Flow CLI. `get_handoff` refuses any result whose `mode` is
+  `sandbox`, before it reads the run folder. A `record/run/v1` receipt has no
+  field that marks a run as synthetic, and the receiver's key registry, not
+  the signed statement, decides what a key means. A sandbox receipt signed
+  with this computer's key would therefore read like proof about a real
+  system. The result's `mode: "sandbox"` is the marker instead.
 - **Runs with receipts off.** Runs with `OPENADAPT_RECEIPT=off`.
 
 For these, `get_handoff` refuses, and the A2A artifact carries the run result
-without a handoff.
+with a text part that says why, and no handoff.
+
+Encrypted runs do have one. With `OPENADAPT_FLOW_AT_REST=strict` the run
+folder is encrypted at rest, and the receipt is still written: `receipt.json`
+stays plaintext beside the run, and the public card (`receipt.card.json`) is
+sealed with it ([phi_at_rest.md](phi_at_rest.md), "Receipts"). `get_handoff`
+reads `receipt.json` as it is. With `public`, it opens the card through the
+run's sealed set, in memory. Either way it attaches the receipt only when the
+receipt's signed `report.json` digest matches this run's own report, read
+through the sealed set; a receipt from another run, even one signed by the
+same key, is refused. That check needs the at-rest key, so without it
+`get_handoff` refuses. It writes nothing. The signed statement is the same
+as for a plaintext run of the same report.
+
+Whether a run may carry a receipt at all is decided from its stored run
+record: the record must be finished and name `attended` or `production` as
+the mode it ran under. A runs folder reopened under another mode keeps each
+run's original mode, and a record with no known mode gets no receipt.
 
 ## Same rules as MCP
 

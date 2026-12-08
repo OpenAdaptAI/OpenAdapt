@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any, Literal
+import time
+from typing import Any, Callable, Literal, Optional
 
 from openadapt_flow.qualification_environment import (
     BackendQualificationEnvironmentObserver,
@@ -34,6 +35,54 @@ WINDOWS_FAULT_DRIVER_CONTRACT_SHA256 = hashlib.sha256(
     b"weak_effect@effect_strength; "
     b"missing_effect@effect_verifier; owned cleanup"
 ).hexdigest()
+
+
+#: How long a staged native frame must stay byte-identical before the driver
+#: signs it. Longer than a text caret's whole blink cycle (Windows default:
+#: 530 ms shown, 530 ms hidden), so a frame caught in one phase of a blink is
+#: never signed while the caret is still blinking.
+STEADY_FRAME_S = 1.2
+#: How long to wait for such a frame before falling back to three equal
+#: captures (a caret set to blink forever never holds still that long).
+STEADY_BUDGET_S = 8.0
+STEADY_INTERVAL_S = 0.1
+
+
+def _steady_screenshot(capture: Callable[[], bytes]) -> Optional[bytes]:
+    """A frame that stayed byte-identical for :data:`STEADY_FRAME_S`.
+
+    The engine binds the staged fault to its own capture of exactly the
+    signed bytes. Windows stops a text caret blinking a few seconds after the
+    last key press and leaves it shown. A frame signed in the caret's last
+    hidden phase is then never on screen again, and the receipt can never
+    bind (hosted Windows, ``fault-ambiguity``: every accepted signed frame
+    showed the caret). Waiting for a frame that outlasts a blink cycle signs
+    the screen as it stays. ``None`` if a capture fails, as with
+    :func:`~openadapt_flow.qualification_drills._settled_screenshot`, which
+    is also the fallback when nothing holds still within the budget.
+    """
+    from openadapt_flow.qualification_drills import _settled_screenshot
+    from openadapt_flow.verdict import Observed, observe
+
+    deadline = time.monotonic() + STEADY_BUDGET_S
+    previous: Optional[bytes] = None
+    run_start = 0.0
+    count = 0
+    while True:
+        shot = observe(capture)
+        if not isinstance(shot, Observed) or not isinstance(shot.value, bytes):
+            return None  # an unavailable capture signs nothing
+        frame = shot.value
+        now = time.monotonic()
+        if previous is not None and frame == previous:
+            count += 1
+        else:
+            previous, run_start, count = frame, now, 1
+        if count >= 3 and now - run_start >= STEADY_FRAME_S:
+            return frame
+        if now >= deadline:
+            return _settled_screenshot(capture)
+        time.sleep(STEADY_INTERVAL_S)
 
 
 class WindowsEnvironmentObserver:
@@ -87,7 +136,6 @@ class WindowsFaultDriver(WebFaultDriver):
         return f"{WINDOWS_FAULT_DRIVER_ID}/{kind}/v2\n".encode("ascii")
 
     def _screen_fault(self, context: Any) -> str | None:
-        from openadapt_flow.qualification_drills import _settled_screenshot
         from openadapt_flow.qualification_faults import sha256_bytes
 
         step = self._steps.get(context.step_id)
@@ -127,9 +175,11 @@ class WindowsFaultDriver(WebFaultDriver):
             capture = (
                 getattr(context, "capture_frame", None) or context.backend.screenshot
             )
-            frame = _settled_screenshot(capture)
-            if frame is None and capture is not context.backend.screenshot:
-                frame = _settled_screenshot(context.backend.screenshot)
+            frame = _steady_screenshot(capture)
+            # ``!=``, not ``is not``: a bound method is a new object per
+            # lookup, so ``is not`` retried the same capture path every time.
+            if frame is None and capture != context.backend.screenshot:
+                frame = _steady_screenshot(context.backend.screenshot)
             if frame is None:
                 self.declined = "native_fault_did_not_settle"
                 return None

@@ -93,12 +93,15 @@ def _plain_recording(src: Path, out: Path) -> None:
         )
 
 
-def compile_checked(recording: Path, bundle: Path, name: str) -> Any:
+def compile_checked(
+    recording: Path, bundle: Path, name: str, **compile_options: Any
+) -> Any:
     """Compile ``recording`` into a program whose save is checked on screen.
 
     Returns the certified workflow. Raises :class:`ScreenCheckError` when the
     program has no single save with an on-screen check, or when it is not
-    certified under :data:`SCREEN_POLICY`.
+    certified under :data:`SCREEN_POLICY`. ``compile_options`` go to the
+    compiler unchanged (the quickstart passes its ``reproducible_seed``).
     """
 
     from openadapt_flow.compiler import compile_recording
@@ -113,6 +116,7 @@ def compile_checked(recording: Path, bundle: Path, name: str) -> Any:
             name=name,
             mine_effects=True,
             bind_effect_params=True,
+            **compile_options,
         )
     finally:
         shutil.rmtree(plain, ignore_errors=True)

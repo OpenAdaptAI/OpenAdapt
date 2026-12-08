@@ -854,7 +854,11 @@ def public_reveal(run_dir: Path) -> list[str]:
     summary = read_run_summary(run_dir) or {}
     reveal = ["flow_version"]
     try:
-        report = loads_strict((Path(run_dir) / "report.json").read_text("utf-8"))
+        # Through the sealed set, so an encrypted run's card opens the same
+        # fields as a plaintext run's.
+        from openadapt_flow import sealed_set
+
+        report = loads_strict(sealed_set.read_text(Path(run_dir) / "report.json"))
     except (OSError, ValueError):
         report = {}
     if (
