@@ -257,6 +257,20 @@ def test_a_suffix_is_needed_only_when_a_record_already_matches(tmp_path: Path) -
     assert not _canary_would_collide(path, [{"list": "x", "note": "Canary note"}], row)
 
 
+def test_a_stored_number_collides_with_the_same_value_as_decimal_text(
+    tmp_path: Path,
+) -> None:
+    # The SQL record check reads "2.00" as the stored number 2
+    # (record_matches(text_numbers=True)), so the canary needs its suffix.
+    path = _confirmed(tmp_path, {"qty": {"param": "qty"}, "note": {"param": "note"}})
+    row = {"qty": "2.00", "note": "Canary note"}
+    assert _canary_would_collide(path, [{"qty": 2, "note": "Canary note"}], row)
+    assert _canary_would_collide(path, [{"qty": 2.0, "note": "canary note"}], row)
+    assert not _canary_would_collide(path, [{"qty": 3, "note": "Canary note"}], row)
+    # Text stored as text stays exact, as in the check.
+    assert not _canary_would_collide(path, [{"qty": "2", "note": "Canary note"}], row)
+
+
 def test_what_it_cannot_judge_counts_as_a_possible_match(tmp_path: Path) -> None:
     path = _confirmed(tmp_path, {"note": {"param": "note"}})
     assert _canary_would_collide(path, None, {"note": "a"})  # no read
@@ -385,6 +399,27 @@ def test_the_terminal_canary_line_names_the_suffix(
     }
     assert review("admit", shown)
     assert "note ends in oa1b2c3d" in capsys.readouterr().out
+
+
+def test_the_person_review_canary_line_names_the_suffix() -> None:
+    from openadapt_flow.wrap.person_prompts import PersonPrompts
+
+    shown_lines: list[str] = []
+    prompts = PersonPrompts(
+        person="Pat Example", ask=lambda prompt: "y", out=shown_lines.append
+    )
+    prompts.agreed = True
+    shown = {
+        "canaries": [
+            {
+                "status": "VERIFIED",
+                "receipt_outcome": "VERIFIED",
+                "stamp": {"param": "note", "suffix": "oa1b2c3d"},
+            }
+        ]
+    }
+    assert prompts.review("admit", shown)
+    assert any("note ends in oa1b2c3d" in line for line in shown_lines)
 
 
 # -- 1. the task file turns it on by default -------------------------------------

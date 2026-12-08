@@ -2,8 +2,6 @@
 # <node id> | <reason>. Group (a): the test reads or plants plaintext and the
 # product correctly refuses. Group (b, open): a known product limitation.
 
-tests/e2e/test_wrap_canary_unique_e2e.py::test_same_values_still_halt_and_a_cli_retry_admits_with_exit_zero | known limitation (b, open): confirming a JIT draft's parameters recompiles it into its plaintext folder, which the default mode refuses; OpenAdaptAI/OpenAdapt#2842 fixes it
-tests/e2e/test_wrap_canary_unique_e2e.py::test_two_wraps_of_one_task_both_admit_without_a_reset | known limitation (b, open): confirming a JIT draft's parameters recompiles it into its plaintext folder, which the default mode refuses; OpenAdaptAI/OpenAdapt#2842 fixes it
 tests/test_admit_pipeline.py::test_a_decision_file_written_without_the_admission_key_admits_nothing | the test plants or edits a plaintext file inside an encrypted set, or recompiles into a plaintext directory; the product refuses it, as it should
 tests/test_admit_pipeline.py::test_a_signed_decision_edited_afterwards_admits_nothing | the test reads a run, recording or bundle file from disk as plaintext; by default it is ciphertext in an encrypted set (the product reads it through the set)
 tests/test_admit_pipeline.py::test_an_agent_admission_stops_applying_when_its_grant_does | the test reads a run, recording or bundle file from disk as plaintext; by default it is ciphertext in an encrypted set (the product reads it through the set)

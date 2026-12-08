@@ -60,6 +60,7 @@ from openadapt_flow.jit.compile_agent import (
 from openadapt_flow.jit.keys import CustomerModelKey
 from openadapt_flow.jit.signature import TaskSignature
 from openadapt_flow.privacy import task_bindings
+from openadapt_flow.runtime.effects.effect import number_matches
 
 __all__ = [
     "BACKENDS",
@@ -1555,7 +1556,8 @@ def _canary_would_collide(
 
     Compares each new-record claim's match with every record: a literal with
     the record's field, an input with the canary's value, ignoring case and
-    repeated spaces. Anything it can't judge counts as a possible match
+    repeated spaces, and a stored number with decimal text by value as the
+    SQL record check does. Anything it can't judge counts as a possible match
     (no read, a claim routed to another read, an input the checks read as a
     code or a typed value), so the canary then gets its suffix.
     """
@@ -1593,6 +1595,10 @@ def _canary_would_collide(
                 return True
         if stored is None or wanted is None:
             return stored is None and wanted is None
+        # A SQL read compares a stored number with decimal text by value
+        # (the verifier's text_numbers), so a stored 2 matches "2.00".
+        if number_matches(stored, str(wanted), text_numbers=True):
+            return True
         return text(stored) == text(wanted)
 
     for claim in claims:
