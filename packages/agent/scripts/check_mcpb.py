@@ -73,7 +73,7 @@ def local_lock_sources(lock: dict) -> list[str]:
         elif (
             set(source) != {"registry"}
             or not isinstance(source["registry"], str)
-            or source["registry"].rstrip("/") != _PYPI_INDEX
+            or source["registry"].removesuffix("/") != _PYPI_INDEX
         ):
             local.append(str(package.get("name")))
     return sorted(local)

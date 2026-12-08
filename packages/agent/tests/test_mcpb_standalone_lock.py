@@ -99,9 +99,10 @@ def test_checker_rejects_a_non_pypi_registry() -> None:
             {"name": "extra-key", "source": {"registry": "https://pypi.org/simple", "x": 1}},
             {"name": "mcp", "source": {"registry": "https://pypi.org/simple"}},
             {"name": "slash", "source": {"registry": "https://pypi.org/simple/"}},
+            {"name": "double-slash", "source": {"registry": "https://pypi.org/simple//"}},
         ]
     }
-    assert _load_checker().local_lock_sources(lock) == ["evil", "extra-key", "openadapt-flow"]
+    assert _load_checker().local_lock_sources(lock) == ["double-slash", "evil", "extra-key", "openadapt-flow"]
 
 
 def test_packed_bundle_passes_the_release_check(bundle: Path, tmp_path: Path) -> None:
