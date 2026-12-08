@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -45,6 +46,17 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self):  # noqa: N802
         length = int(self.headers.get("Content-Length") or 0)
         self.rfile.read(length)
+        if self.path.startswith("/api/stream"):
+            # A streamed page: it starts loading (and its content script
+            # reports in) well before the POST that loads it completes.
+            self.send_response(201)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(b"<!doctype html><title>paid</title>" + b" " * 4096)
+            self.wfile.flush()
+            time.sleep(0.4)
+            self.wfile.write(b"<p>done</p>")
+            return
         self._send(b'{"id": 7}', "application/json")
 
 
@@ -310,26 +322,46 @@ def test_real_chrome_new_tab_from_the_recorded_tab_is_not_captured(extension, se
     assert _kinds(worker) == []
 
 
-@pytest.mark.parametrize(
-    "blank", [False, True], ids=["with_url", "blank_then_opener_navigates"]
-)
-def test_real_chrome_page_opened_popup_is_still_captured(extension, server, blank):
+_OPENS = {
+    "with_url": "(url) => { window.open(url); }",
+    "blank_then_opener_navigates": "() => { window.__popup = window.open(); }",
+    # No window.opener: the page names the recorded page as its referrer.
+    "noopener": "(url) => { window.open(url, '_blank', 'noopener'); }",
+    "target_blank_link": """(url) => {
+      const a = document.createElement('a');
+      a.href = url;
+      a.target = '_blank';
+      document.body.appendChild(a);
+      a.click();
+    }""",
+}
+
+
+@pytest.mark.parametrize("cross_origin", [False, True], ids=["same_origin", "sso"])
+@pytest.mark.parametrize("how", list(_OPENS))
+def test_real_chrome_page_opened_popup_is_still_captured(
+    extension, server, how, cross_origin
+):
     context, worker = extension
     recorded = _record(context, worker, server)
     recorded.bring_to_front()
+    blank = how == "blank_then_opener_navigates"
+    # A sign-in popup on another site gets only the recorded page's origin as
+    # its referrer.
+    port = server.rsplit(":", 1)[1]
+    target = f"http://mail.example.test:{port}" if cross_origin else server
     with context.expect_page() as opened:
-        if blank:
-            recorded.evaluate("() => { window.__popup = window.open(); }")
-        else:
-            recorded.evaluate("(url) => { window.open(url); }", server + "/popup")
+        recorded.evaluate(_OPENS[how], target + "/popup")
     popup = opened.value
     if blank:
         recorded.wait_for_timeout(300)
         recorded.evaluate(
-            "(url) => { window.__popup.location = url; }", server + "/popup"
+            "(url) => { window.__popup.location = url; }", target + "/popup"
         )
         popup.wait_for_url("**/popup")
     popup.wait_for_load_state()
+    if cross_origin and how in ("noopener", "target_blank_link"):
+        assert popup.evaluate("() => document.referrer") == server + "/"
     _use_page(popup)
     for _ in range(50):
         if "network_save" in _kinds(worker):
@@ -372,4 +404,96 @@ def test_real_chrome_form_posted_into_a_blank_popup_is_captured(extension, serve
         if m["evidence"].get("kind") == "network_save"
     ]
     assert [s["url"] for s in saves] == [server + "/api/pay"]
+    assert len(_popup_ids(worker)) == 1
+
+
+def test_real_chrome_web_tab_the_browser_opens_is_not_captured(extension, server):
+    """A bookmark or Alt+Enter while recording: Chrome names the web page and
+    gives the recorded tab as opener, but the page has no window.opener and no
+    referrer; the webmail it shows never leaves the browser."""
+    context, worker = extension
+    recorded = _record(context, worker, server)
+    recorded.bring_to_front()
+    port = server.rsplit(":", 1)[1]
+    cdp = context.new_cdp_session(recorded)
+    with context.expect_page() as opened:
+        cdp.send("Target.createTarget", {"url": f"http://mail.example.test:{port}/"})
+    inbox = opened.value
+    inbox.wait_for_load_state()
+    assert inbox.evaluate("() => [window.opener, document.referrer]") == [None, ""]
+    _use_page(inbox)
+    inbox.wait_for_timeout(800)
+    assert _popup_ids(worker) == []
+    assert _kinds(worker) == []
+
+
+def test_real_chrome_popup_that_goes_to_a_new_tab_page_is_evicted(extension, server):
+    """A popup navigated to its new-tab page (whose URL Chrome hides), then to
+    webmail: the webmail is the user's own and never leaves the browser."""
+    context, worker = extension
+    recorded = _record(context, worker, server)
+    recorded.bring_to_front()
+    with context.expect_page() as opened:
+        recorded.evaluate("(url) => { window.open(url); }", server + "/popup")
+    popup = opened.value
+    popup.wait_for_load_state()
+    for _ in range(50):
+        if _popup_ids(worker):
+            break
+        popup.wait_for_timeout(100)
+    assert len(_popup_ids(worker)) == 1
+    popup.goto("chrome://newtab/")
+    popup.wait_for_timeout(500)
+    assert _popup_ids(worker) == []
+    port = server.rsplit(":", 1)[1]
+    popup.goto(f"http://mail.example.test:{port}/inbox")
+    _use_page(popup)
+    popup.wait_for_timeout(800)
+    assert _popup_ids(worker) == []
+    assert _kinds(worker) == []
+
+
+def test_real_chrome_save_that_finishes_during_popup_admission_is_kept(
+    extension, server
+):
+    """A form posted into a blank named popup streams its page: the popup is
+    admitted on that page while the POST is still loading, and the POST
+    completes while the opener lookup is slow. The save is still sent."""
+    context, worker = extension
+    recorded = _record(context, worker, server)
+    recorded.bring_to_front()
+    worker.evaluate(
+        """() => {
+          const get = chrome.tabs.get.bind(chrome.tabs);
+          chrome.tabs.get = (id) =>
+            new Promise((r) => setTimeout(r, 1500)).then(() => get(id));
+        }"""
+    )
+    with context.expect_page() as opened:
+        recorded.evaluate("() => { window.open('', 'pay'); }")
+    popup = opened.value
+    recorded.wait_for_timeout(300)
+    recorded.evaluate(
+        """(url) => {
+          const form = document.createElement('form');
+          form.method = 'POST';
+          form.action = url;
+          form.target = 'pay';
+          form.innerHTML = '<input name=amount value=7>';
+          document.body.appendChild(form);
+          form.submit();
+        }""",
+        server + "/api/stream",
+    )
+    popup.wait_for_url("**/api/stream")
+    for _ in range(50):
+        if "network_save" in _kinds(worker):
+            break
+        popup.wait_for_timeout(100)
+    saves = [
+        m["evidence"]
+        for m in worker.evaluate("() => globalThis.__posted")
+        if m["evidence"].get("kind") == "network_save"
+    ]
+    assert [s["url"] for s in saves] == [server + "/api/stream"]
     assert len(_popup_ids(worker)) == 1

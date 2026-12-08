@@ -882,13 +882,18 @@
   // Ask background for current state on load (idempotent).
   // Outside an active run, do zero background DOM scanning or mutation observing.
   try {
-    // A popup's page keeps the window.opener of the page that opened it; a
-    // URL the user typed in their own new tab has none.
+    // A popup's page keeps the window.opener of the page that opened it, or
+    // (a noopener link or window.open) names that page as referrer; a tab the
+    // browser opened (new tab, bookmark, typed URL) has neither.
     let hasOpener = false;
+    let referrer = '';
     try {
-      hasOpener = window.top === window && window.opener != null;
+      if (window.top === window) {
+        hasOpener = window.opener != null;
+        referrer = String(document.referrer || '');
+      }
     } catch (e) {}
-    chrome.runtime.sendMessage({ type: 'CONTENT_READY', hasOpener }, (resp) => {
+    chrome.runtime.sendMessage({ type: 'CONTENT_READY', hasOpener, referrer }, (resp) => {
       if (resp && typeof resp.authPaused === 'boolean') setAuthPaused(resp.authPaused);
       if (resp && typeof resp.active === 'boolean') setRecording(resp.active);
       if (resp && resp.runActive) setRunActive(true);

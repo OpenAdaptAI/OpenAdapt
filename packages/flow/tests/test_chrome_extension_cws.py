@@ -240,8 +240,16 @@ async function sendMsg(msg, senderUrl) {{
     'chrome-extension://testext/sidepanel.html'
   );
 
-  // 1. Child popup tab opens from active run's parent quoting tab 10
+  // 1. Child popup tab opens from active run's parent quoting tab 10; its
+  // page reports in with the window.opener a popup keeps.
   listeners.tabsCreated[0](tabsById[25]);
+  await new Promise((resolve) => {{
+    listeners.onMessage[0](
+      {{ type: 'CONTENT_READY', hasOpener: true }},
+      {{ tab: {{ id: 25 }}, frameId: 0 }},
+      resolve
+    );
+  }});
   await new Promise((r) => setTimeout(r, 20));
 
   // 2. Non-sidepanel sender is rejected

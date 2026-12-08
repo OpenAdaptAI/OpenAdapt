@@ -714,59 +714,69 @@ function isWebUrl(url) {
   }
 }
 
-// Tabs opened from a capture tab with no web URL yet: tabId -> { tab, scope,
-// sawHiddenPage, heldSaves }. Without the tabs permission Chrome hides every URL but a
-// web page's, so a tab the user opens with + or Ctrl+T (which Chrome also
-// gives the active tab as opener) looks just like a blank window.open() popup.
-// Neither is captured until it shows it is page-opened: its first page is a
-// web page (window.open(url), target=_blank), or its web page still has the
-// window.opener that a typed URL in a new tab never has. Saves a held tab
-// makes first (a form posted into a blank named popup) wait in memory: they
-// are sent if it is admitted and dropped if it is the user's own.
-const blankOpenedTabs = new Map();
+// Tabs opened from a capture tab, held until their first page shows a page
+// opened them: tabId -> { tab, scope, heldSaves, admission }. Chrome gives
+// the active tab as opener to every tab the browser opens beside it, too: one
+// opened with + or Ctrl+T, a bookmark, or a URL typed with Alt+Enter, and the
+// latter two name their web page from the start. So no URL admits a tab. Its
+// first page does: one a page opened keeps that page's window.opener
+// (window.open(url)), or names it as referrer (target=_blank links and
+// window.open(url, '_blank', 'noopener')), and one the browser opened has
+// neither. Saves a held tab makes first (a form posted into a blank named
+// popup) wait in memory: they are sent if it is admitted and dropped if not.
+const pendingPopups = new Map();
 const MAX_HELD_SAVES = 20;
 
 function handleOpenedTab(tab) {
   if (!hasActiveRun()) return;
   if (!tab || !Number.isInteger(tab.id) || !Number.isInteger(tab.openerTabId)) return;
   if (!isPageOpenedTabUrl(tab.pendingUrl) || !isPageOpenedTabUrl(tab.url)) return;
-  if (isWebUrl(tab.pendingUrl) || isWebUrl(tab.url)) {
-    void trackOpenedChildTab(tab);
-    return;
-  }
   const scope = openerScope(tab.openerTabId);
   if (!scope) return;
-  blankOpenedTabs.set(tab.id, { tab, scope, sawHiddenPage: false, heldSaves: [] });
-  // A target=_blank link's tab names its web page here before it loads.
-  try {
-    if (chrome && chrome.tabs && typeof chrome.tabs.get === 'function') {
-      Promise.resolve(chrome.tabs.get(tab.id))
-        .then((current) => {
-          const pending = blankOpenedTabs.get(tab.id);
-          if (
-            pending &&
-            !pending.sawHiddenPage &&
-            current &&
-            (isWebUrl(current.pendingUrl) || isWebUrl(current.url))
-          ) {
-            void admitBlankOpenedTab(tab.id);
-          }
-        })
-        .catch(() => {});
-    }
-  } catch (e) {}
+  pendingPopups.set(tab.id, { tab, scope, heldSaves: [], admission: null });
 }
 
-function admitBlankOpenedTab(tabId) {
-  const pending = blankOpenedTabs.get(tabId);
+// Whether a held tab's first page (its CONTENT_READY) was opened by its opener.
+async function isOpenedByPage(openerTabId, ready) {
+  if (!ready) return false;
+  if (ready.hasOpener === true) return true;
+  const referrer = typeof ready.referrer === 'string' ? ready.referrer : '';
+  if (!isWebUrl(referrer)) return false;
+  try {
+    const opener = await chrome.tabs.get(openerTabId);
+    const openerUrl = opener && (opener.url || opener.pendingUrl);
+    return isWebUrl(openerUrl) && new URL(openerUrl).origin === new URL(referrer).origin;
+  } catch (e) {
+    return false;
+  }
+}
+
+// The held tab's first page decides: it joins, with the saves held for it, or
+// is the user's own for good. It stays held while that is looked up, so saves
+// that finish meanwhile are held too, not lost.
+function admitPendingPopup(tabId, ready) {
+  const pending = pendingPopups.get(tabId);
   if (!pending) return Promise.resolve(null);
-  blankOpenedTabs.delete(tabId);
-  return trackOpenedChildTab(pending.tab, pending.scope).then((entry) => {
+  if (pending.admission) return pending.admission;
+  pending.admission = (async () => {
+    let entry = null;
+    try {
+      if (await isOpenedByPage(pending.tab.openerTabId, ready)) {
+        entry = await trackOpenedChildTab(pending.tab, pending.scope);
+      }
+    } catch (e) {}
+    if (pendingPopups.get(tabId) !== pending) {
+      // Closed, or gone to a browser page, during the lookup.
+      if (entry) evictTrackedPopup(tabId);
+      return null;
+    }
+    pendingPopups.delete(tabId);
     if (entry && isCaptureTab(tabId)) {
       for (const record of pending.heldSaves) deliver(record);
     }
     return entry;
-  });
+  })();
+  return pending.admission;
 }
 
 function handleTabUpdated(tabId, changeInfo, tab) {
@@ -776,20 +786,15 @@ function handleTabUpdated(tabId, changeInfo, tab) {
   // A browser page (new tab, settings, another extension) is the user's own
   // tab, even if it began as a popup.
   if (url && !isPageOpenedTabUrl(url)) {
-    blankOpenedTabs.delete(tabId);
+    pendingPopups.delete(tabId);
     evictTrackedPopup(tabId);
     return;
   }
-  const pending = blankOpenedTabs.get(tabId);
-  if (!pending) return;
-  if (isWebUrl(url)) {
-    if (!pending.sawHiddenPage) void admitBlankOpenedTab(tabId);
-  } else if (changeInfo && changeInfo.status) {
-    // A page Chrome does not name (a new-tab page or about:blank) loaded
-    // first: only the window.opener of the web page that follows tells a
-    // blank popup from the user's own new tab.
-    pending.sawHiddenPage = true;
-  }
+  // With host access to every web page, Chrome names every page but a browser
+  // page or about:blank. A popup that loads one has left the page it was
+  // opened on, and whatever is typed into it next is the user's own. (A held
+  // tab may show about:blank first; its first web page decides.)
+  if (!url && changeInfo && changeInfo.status) evictTrackedPopup(tabId);
 }
 
 function handleContentReady(sender, sendResponse) {
@@ -929,7 +934,7 @@ function clearAuthStateForTab(tabId) {
 }
 
 async function handleClosedChildTab(tabId) {
-  blankOpenedTabs.delete(tabId);
+  pendingPopups.delete(tabId);
   if (!(await ensureSessionHydrated()) && Number.isInteger(tabId)) {
     tabsClosedBeforeHydration.add(tabId);
   }
@@ -1776,16 +1781,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
   if (msg.type === 'CONTENT_READY') {
     const readyTabId = sender && sender.tab && Number.isInteger(sender.tab.id) ? sender.tab.id : null;
-    const blank = blankOpenedTabs.get(readyTabId);
-    if (blank && !(sender && sender.frameId)) {
-      if (msg.hasOpener === true) {
-        const reply = () => handleContentReady(sender, sendResponse);
-        void admitBlankOpenedTab(readyTabId).then(reply, reply);
-        return true;
-      }
-      // A web page with no opener after a page Chrome does not name: a URL
-      // the user typed in their own new tab.
-      if (blank.sawHiddenPage) blankOpenedTabs.delete(readyTabId);
+    if (pendingPopups.has(readyTabId) && !(sender && sender.frameId)) {
+      const reply = () => handleContentReady(sender, sendResponse);
+      void admitPendingPopup(readyTabId, msg).then(reply, reply);
+      return true;
     }
     handleContentReady(sender, sendResponse);
     return true;
@@ -1985,7 +1984,7 @@ function isTrackedSave(details) {
   if (!SAVE_METHODS.has(String(details.method || '').toUpperCase())) return false;
   // tabId -1: the extension's own or browser-internal traffic.
   if (!Number.isInteger(details.tabId) || details.tabId < 0) return false;
-  if (!isCaptureTab(details.tabId) && !blankOpenedTabs.has(details.tabId)) return false;
+  if (!isCaptureTab(details.tabId) && !pendingPopups.has(details.tabId)) return false;
   if (isTabAuthPaused(details.tabId)) return false;
   return true;
 }
@@ -2015,7 +2014,7 @@ function onSaveCompleted(details) {
   pendingSaves.delete(details.requestId);
   const redactor = networkRedactor();
   if (!recording || !sessionHydrated || !redactor) return;
-  const held = blankOpenedTabs.get(pending.tabId);
+  const held = pendingPopups.get(pending.tabId);
   if (!held && !isCaptureTab(pending.tabId)) return;
   if (isTabAuthPaused(pending.tabId)) return;
   const record = redactor.redactNetworkSave(
@@ -2114,7 +2113,7 @@ if (typeof globalThis !== 'undefined') {
       copilotHaltCount = 0;
       lastCopilotHighlights = [];
       trackedPopups = new Map();
-      blankOpenedTabs.clear();
+      pendingPopups.clear();
       authPauseByTab = new Map();
       persistSession(SESSION_POPUPS_KEY, []);
       persistSession(SESSION_AUTH_KEY, []);
