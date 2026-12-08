@@ -18,8 +18,17 @@ NETWORK_SCHEMA = "openadapt.network-capture/1"
 
 def network_capture_entries_to_har(
     entries: Sequence[Mapping[str, Any]],
+    *,
+    raw_capture: bool = False,
 ) -> dict[str, Any]:
-    """Convert ``openadapt.network-capture/1`` exchange dicts into a HAR 1.2 document."""
+    """Convert ``openadapt.network-capture/1`` exchange dicts into a HAR 1.2 document.
+
+    A capture that kept only declared fields of a body (the default,
+    ``--capture-network-bodies minimized``) raises ``ValueError``: lens
+    induction reads whole bodies, and a body it can't see is not an empty one.
+    """
+    from openadapt_flow.capture_bodies import request_hidden, response_hidden
+
     har_entries: list[dict[str, Any]] = []
     for item in entries:
         if item.get("failed"):
@@ -28,6 +37,16 @@ def network_capture_entries_to_har(
         url = str(item.get("url") or "")
         if not url:
             continue
+        for side, hidden in (
+            ("request", request_hidden(item, raw_capture=raw_capture)),
+            ("response", response_hidden(item, raw_capture=raw_capture)),
+        ):
+            if hidden:
+                raise ValueError(
+                    f"the capture kept only declared fields of the {side} body "
+                    f"of {method} {urlsplit(url).path}; a HAR for lens induction "
+                    "needs whole bodies: record with --capture-network-bodies raw"
+                )
         parsed = urlsplit(url)
         query_list = [
             {"name": k, "value": v}
@@ -138,4 +157,6 @@ def load_network_capture_as_har(path: Union[str, Path]) -> dict[str, Any]:
         )
 
     exchanges = [json.loads(line) for line in lines[1:]]
-    return network_capture_entries_to_har(exchanges)
+    # A header without ``bodies`` predates minimization: raw.
+    raw = str(header.get("bodies") or "raw") == "raw"
+    return network_capture_entries_to_har(exchanges, raw_capture=raw)

@@ -47,8 +47,9 @@ BELOW_FLOOR = [
     "3.3.0",
     "3.4.0",
     "4.0.0",
+    "4.0.1",
 ]
-ACCEPTED = "4.0.1"
+ACCEPTED = "4.1.0"
 
 
 def _flow_requirements() -> list[Requirement]:

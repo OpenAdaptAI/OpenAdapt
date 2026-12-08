@@ -11,6 +11,7 @@ from __future__ import annotations
 import dataclasses
 import difflib
 import hashlib
+import hmac
 import json
 import logging
 import math
@@ -2815,6 +2816,20 @@ def _locale_invariants_from_meta(meta: dict[str, Any]) -> Any:
         ) from exc
 
 
+#: ``Workflow.created_at`` of a reproducible compile (``reproducible_seed``):
+#: a fixed value, since a wall-clock time would change the content digest.
+REPRODUCIBLE_CREATED_AT = "1970-01-01T00:00:00+00:00"
+
+
+def _reproducible_recording_id(seed: bytes) -> str:
+    """The ``recording_id`` of a reproducible compile, in the recorder's
+    ``uuid4().hex`` format: 32 hex characters derived from the seed."""
+
+    return hmac.new(
+        bytes(seed), b"openadapt-flow/recording-id/v1", hashlib.sha256
+    ).hexdigest()[:32]
+
+
 def compile_recording(
     recording_dir: Path | str,
     out_bundle_dir: Path | str,
@@ -2883,6 +2898,7 @@ def _compile_recording(
     bind_effect_params: bool = False,
     drop_redundant_keys: bool = False,
     phi_free_identity: bool = True,
+    reproducible_seed: Optional[bytes] = None,
 ) -> Workflow:
     """Compile a recording directory into a workflow bundle.
 
@@ -3022,6 +3038,20 @@ def _compile_recording(
             in the demonstration. Off by default: the TYPE read-back at replay
             doesn't catch a wrong drop (see
             :mod:`openadapt_flow.compiler.fixup_passes`).
+        reproducible_seed: Opt-in reproducible build, for SYNTHETIC
+            recordings only (a bundled tutorial or test fixture). None (the
+            default) keeps every per-bundle salt fresh and random, so salted
+            hashes of screen text cannot be linked across real bundles. With
+            a seed, the identity-template salt and the layout-fingerprint
+            landmark salt are derived from it
+            (:func:`openadapt_flow.runtime.identity_template.new_salt_hex`),
+            ``created_at`` is the fixed :data:`REPRODUCIBLE_CREATED_AT`, and
+            ``recording_id`` is derived from the seed instead of copied from
+            the recording's random ``meta.json`` id. Two compiles of
+            recordings with the same frames and events then give the same
+            content digest. Anyone who knows the seed can test guesses
+            against the salted hashes, so never pass one for a real
+            recording. ``OPENADAPT_FLOW_IDENTITY_SALT`` still wins over it.
 
     Returns:
         The compiled :class:`Workflow` (also saved to the bundle).
@@ -3037,6 +3067,10 @@ def _compile_recording(
     from openadapt_flow.compiler.codegen import render_workflow_py
 
     recording = Path(recording_dir)
+    if reproducible_seed is not None and (
+        not isinstance(reproducible_seed, (bytes, bytearray)) or not reproducible_seed
+    ):
+        raise ValueError("reproducible_seed must be non-empty bytes")
     bundle = Path(out_bundle_dir)
     meta = json.loads(_sealed.read_text(recording / "meta.json"))
     review = meta.get("multi_surface_record")
@@ -3162,7 +3196,7 @@ def _compile_recording(
     constellations: dict[str, "_constellation.TargetConstellation"] = {}
     from openadapt_flow.runtime import render_scale as _render_scale
 
-    scale_salt = _render_scale.new_salt_hex()
+    scale_salt = _render_scale.new_salt_hex(reproducible_seed)
     scale_landmarks: dict[str, list[list[Any]]] = {}
 
     def cached_lines(i: int, suffix: str, png: bytes) -> list[OcrLine]:
@@ -4455,7 +4489,9 @@ def _compile_recording(
     # (see compiler.effect_mining). Off by default → bundle byte-identical.
     if mine_effects:
         from openadapt_flow.compiler.effect_mining import (
+            bind_labelled_field_values,
             derive_different_path_readback,
+            mark_labelled_field,
             mine_reference,
             mine_step_effects,
         )
@@ -4513,6 +4549,31 @@ def _compile_recording(
             i_event = int(event["i"])
             if _sa is not None:
                 view_lines[step.id] = cached_lines(i_event, "after", _sa)
+            if mined.disposition == "readback" and _sa is not None:
+                # Read the saved value where the record shows it under its
+                # label, not in a banner (effect_mining.mark_labelled_field).
+                # Labels of the fields typed for this save only: steps after
+                # the previous save, up to this one.
+                labels_by_value: dict[str, str] = {}
+                for earlier in steps[: steps.index(step)]:
+                    if earlier.effects:
+                        labels_by_value.clear()
+                    elif (
+                        earlier.action is ActionKind.TYPE
+                        and earlier.text
+                        and earlier.field_label
+                    ):
+                        labels_by_value[" ".join(earlier.text.lower().split())] = (
+                            earlier.field_label
+                        )
+                if mark_labelled_field(
+                    step,
+                    view_lines[step.id],
+                    labels_by_value,
+                    param_bindings=bindings or None,
+                    structural=isinstance(event.get("structural"), dict),
+                ):
+                    logger.info("effect-mining %s: read the labelled field", step.id)
             if mined.disposition == "readback" and _sb is not None and _sa is not None:
                 # A reference number the save's screen newly shows: same-screen
                 # evidence, and a way to find the record again.
@@ -4551,6 +4612,7 @@ def _compile_recording(
                 "different-path (re-open) oracle",
                 upgraded,
             )
+        bind_labelled_field_values(steps)
 
     if admit_api_bindings:
         from openadapt_flow.compiler.binding_admission import (
@@ -4647,7 +4709,11 @@ def _compile_recording(
             )
     workflow = Workflow(
         name=name,
-        recording_id=meta.get("id"),
+        recording_id=(
+            meta.get("id")
+            if reproducible_seed is None
+            else _reproducible_recording_id(reproducible_seed)
+        ),
         viewport=tuple(viewport) if viewport else None,
         backend_hints=backend_hints,
         locale_invariants=locale_invariants,
@@ -4678,6 +4744,8 @@ def _compile_recording(
             },
         ),
     )
+    if reproducible_seed is not None:
+        workflow.created_at = REPRODUCIBLE_CREATED_AT
 
     source_recording_sha256: Optional[str] = None
     if _sealed.is_file(recording / ".openadapt-approval.json"):
@@ -4966,7 +5034,7 @@ def _compile_recording(
     # hashes the bands itself once the loop's row columns are known
     # (compiler.induction.phi_free_program_identity).
     if phi_free_identity:
-        _phi_free_identity(workflow)
+        _phi_free_identity(workflow, seed=reproducible_seed)
 
     # PHI governance manifest (audit REM-1): classify the bundle so an operator
     # inventory and the pre-commit/CI guard can act on it.
@@ -5185,7 +5253,7 @@ def _attach_submit_bindings(
             typed_since_commit = []
 
 
-def _phi_free_identity(workflow: Workflow) -> None:
+def _phi_free_identity(workflow: Workflow, *, seed: Optional[bytes] = None) -> None:
     """Convert every anchor's plaintext identity evidence to a PHI-free,
     salted-hash :class:`~openadapt_flow.ir.IdentityTemplate` in place.
 
@@ -5198,7 +5266,7 @@ def _phi_free_identity(workflow: Workflow) -> None:
         new_salt_hex,
     )
 
-    salt = new_salt_hex()
+    salt = new_salt_hex(seed, purpose="identity")
     for step in workflow.steps:
         anchor = step.anchor
         if anchor is None or anchor.identity_template is not None:

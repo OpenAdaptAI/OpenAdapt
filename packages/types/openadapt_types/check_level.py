@@ -38,25 +38,42 @@ Receipt words and the basis
 ---------------------------
 
 A receipt names its outcome with one word, chosen by :func:`outcome_word`
-from the level and the basis (who produced the evidence, not its type):
+from the level and the basis (who produced the evidence, not its type). The
+baseline is the check a careful person does after a save; stronger evidence
+is a stronger basis on the same word, not a better word.
 
-- ``VERIFIED``: levels 3 and 4 only, always with a basis. Level 3 has basis
-  ``separate_session`` or ``fresh_reload`` (a new navigation in the acting
-  session that is proven to have fetched from the server: the request was
-  sent with the cache bypassed and the response shows no cache, with the
-  request kept as evidence). A reopen without that proof is level 2,
-  ``SHOWN``. Level 4 has ``system_api`` (a cache-bypassed,
-  version-checked API read), ``activity_log`` (the system's own log),
-  ``db_frame`` (a database read of the record and its frame) or
-  ``owned_connection`` (a connection the verifier owns, such as its own SQL
-  or file read). It means "as of the read-back time, the read-back showed
-  this value", never "persisted".
-- ``SHOWN``: levels 1 and 2, the acting screen re-read.
+- ``VERIFIED``: levels 1 to 4, always with a basis that reaches exactly that
+  level.
+
+  - Level 1, ``post_save_screen``: after the save the form left edit mode,
+    no error is shown, and every intended value was read on the screen,
+    field by field, and matched. :func:`post_save_screen_basis` decides it
+    from a :class:`ScreenCheck`. A banner or toast alone never qualifies, and
+    a field that was not read means no basis.
+  - Level 2, ``reopened_record``: the same field-by-field check after the
+    acting session reopened the record.
+  - Level 3, ``separate_session`` or ``fresh_reload`` (a new navigation in
+    the acting session that is proven to have fetched from the server: the
+    request was sent with the cache bypassed and the response shows no
+    cache, with the request kept as evidence).
+  - Level 4, ``system_api`` (a cache-bypassed, version-checked API read),
+    ``activity_log`` (the system's own log), ``db_frame`` (a database read of
+    the record and its frame) or ``owned_connection`` (a connection the
+    verifier owns, such as its own SQL or file read).
+
+  It means "as of the read-back time, the read-back showed this value",
+  never "persisted". A run or policy can require a stronger level (the
+  ``minimum`` argument); a check below it is not ``VERIFIED``.
 - ``CONFIRMED``: level 5, the counterparty acknowledged the item.
 - ``ATTESTED``: an operator confirmed it.
 - ``RECORDED``: the receipt records the run and claims no check. A check that
-  did not confirm, or a level 3 or 4 read below the run's required level, is
-  ``RECORDED``.
+  did not confirm, a level 1 or 2 read without its basis (a field not read,
+  no proof the form closed without an error, or only a banner), or a read
+  below the run's required level is ``RECORDED``.
+- ``SHOWN``: the older word for a level 1 or 2 re-read of the acting screen.
+  No producer writes it any more. Receipts that carry it still parse and
+  verify; :data:`LEGACY_WORDS` names it so tools can label it as the older
+  format.
 
 ``openadapt_types.evidence_scope`` builds the receipt block that states the
 level, basis, word and what the evidence did not cover.
@@ -67,6 +84,8 @@ runtime can both use it. ``openadapt_flow.check_level`` re-exports it.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import dataclass
 from enum import IntEnum
 from typing import Iterable, Literal, Optional
 
@@ -75,7 +94,11 @@ __all__ = [
     "Basis",
     "CheckLevel",
     "CONFIRMED_WORD",
+    "INDEPENDENT_LEVELS",
+    "LEGACY_WORDS",
     "OUTCOME_WORDS",
+    "SCREEN_BASES",
+    "ScreenCheck",
     "OutcomeWord",
     "ReadbackLabel",
     "VERIFIED_LEVELS",
@@ -85,6 +108,8 @@ __all__ = [
     "from_verification_tier",
     "level_for_basis",
     "outcome_word",
+    "post_save_screen_basis",
+    "screen_basis_for",
     "to_effect_strength",
     "to_oracle_tier",
     "to_readback_label",
@@ -245,6 +270,8 @@ def to_effect_strength(level: CheckLevel) -> Optional[str]:
 
 #: Who produced the evidence for a ``VERIFIED`` read-back.
 Basis = Literal[
+    "post_save_screen",
+    "reopened_record",
     "separate_session",
     "fresh_reload",
     "system_api",
@@ -253,6 +280,8 @@ Basis = Literal[
     "owned_connection",
 ]
 BASES: tuple[Basis, ...] = (
+    "post_save_screen",
+    "reopened_record",
     "separate_session",
     "fresh_reload",
     "system_api",
@@ -260,7 +289,12 @@ BASES: tuple[Basis, ...] = (
     "db_frame",
     "owned_connection",
 )
+#: The bases a screen check earns (levels 1 and 2). Only
+#: :func:`post_save_screen_basis` hands them out.
+SCREEN_BASES: tuple[Basis, ...] = ("post_save_screen", "reopened_record")
 _BASIS_LEVEL: dict[str, CheckLevel] = {
+    "post_save_screen": CheckLevel.SAME_SCREEN,
+    "reopened_record": CheckLevel.REOPENED,
     "separate_session": CheckLevel.SEPARATE_SESSION,
     "fresh_reload": CheckLevel.SEPARATE_SESSION,
     "system_api": CheckLevel.SYSTEM_OF_RECORD,
@@ -269,7 +303,7 @@ _BASIS_LEVEL: dict[str, CheckLevel] = {
     "owned_connection": CheckLevel.SYSTEM_OF_RECORD,
 }
 
-#: The receipt outcome words.
+#: The receipt outcome words. ``SHOWN`` is kept so older receipts parse.
 OutcomeWord = Literal["VERIFIED", "SHOWN", "CONFIRMED", "ATTESTED", "RECORDED"]
 VERIFIED_WORD: OutcomeWord = "VERIFIED"
 CONFIRMED_WORD: OutcomeWord = "CONFIRMED"
@@ -280,11 +314,172 @@ OUTCOME_WORDS: tuple[OutcomeWord, ...] = (
     "ATTESTED",
     "RECORDED",
 )
-#: The only levels a ``VERIFIED`` word may name.
+#: Words older receipts carry that no producer writes any more.
+LEGACY_WORDS: frozenset[str] = frozenset({"SHOWN"})
+#: The levels a ``VERIFIED`` word may name (each with its basis).
 VERIFIED_LEVELS: tuple[CheckLevel, ...] = (
+    CheckLevel.SAME_SCREEN,
+    CheckLevel.REOPENED,
     CheckLevel.SEPARATE_SESSION,
     CheckLevel.SYSTEM_OF_RECORD,
 )
+#: The levels whose read does not go through the acting session's screens.
+INDEPENDENT_LEVELS: tuple[CheckLevel, ...] = (
+    CheckLevel.SEPARATE_SESSION,
+    CheckLevel.SYSTEM_OF_RECORD,
+)
+
+
+_SCREEN_CHECK_KEYS = frozenset(
+    {
+        "fields_intended",
+        "fields_read",
+        "fields_matched",
+        "left_edit_mode",
+        "error_shown",
+        "banner_only",
+        "reopened",
+    }
+)
+
+
+@dataclass(frozen=True)
+class ScreenCheck:
+    """What a post-save screen check saw, for one save.
+
+    ``fields_intended``: the values the save meant to write.
+    ``fields_read``: how many of them were read on the screen, field by
+    field (not found in a banner or toast).
+    ``fields_matched``: how many of those read values matched exactly.
+    ``left_edit_mode``: the form or editor closed after the save (True),
+    stayed open (False), or nobody looked (None).
+    ``error_shown``: an error was on the screen (True), none was (False), or
+    nobody looked (None).
+    ``banner_only``: the only sign of the save was a banner, toast or
+    "saved" message.
+    ``reopened``: the acting session reopened the record before reading.
+    """
+
+    fields_intended: int
+    fields_read: int
+    fields_matched: int
+    left_edit_mode: Optional[bool]
+    error_shown: Optional[bool]
+    banner_only: bool = False
+    reopened: bool = False
+
+    def __post_init__(self) -> None:
+        for name in ("fields_intended", "fields_read", "fields_matched"):
+            value = getattr(self, name)
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                raise ValueError(f"{name} must be a count, not {value!r}")
+        for name in ("left_edit_mode", "error_shown"):
+            value = getattr(self, name)
+            if value is not None and not isinstance(value, bool):
+                raise ValueError(f"{name} must be True, False or None")
+        for name in ("banner_only", "reopened"):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"{name} must be True or False")
+
+    @property
+    def complete(self) -> bool:
+        """Every intended value was read and matched, with the form closed
+        and no error shown."""
+
+        return (
+            self.fields_intended >= 1
+            and self.fields_read == self.fields_intended
+            and self.fields_matched == self.fields_intended
+            and self.left_edit_mode is True
+            and self.error_shown is False
+            and self.banner_only is False
+        )
+
+    @property
+    def fields_not_read(self) -> bool:
+        """Some intended value was not read on the screen."""
+
+        return not (
+            self.fields_intended >= 1 and self.fields_read >= self.fields_intended
+        )
+
+    @classmethod
+    def from_mapping(cls, data: object) -> Optional["ScreenCheck"]:
+        """The check a ``screen_check`` mapping records; None when it is not
+        one (a missing or mistyped key)."""
+
+        if not isinstance(data, Mapping):
+            return None
+        if set(data) - _SCREEN_CHECK_KEYS:
+            return None
+        counts: list[int] = []
+        for key in ("fields_intended", "fields_read", "fields_matched"):
+            value = data.get(key)
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                return None
+            counts.append(value)
+        flags: list[Optional[bool]] = []
+        for key in ("left_edit_mode", "error_shown"):
+            flag = data.get(key)
+            if flag is not None and not isinstance(flag, bool):
+                return None
+            flags.append(flag)
+        extra: list[bool] = []
+        for key in ("banner_only", "reopened"):
+            mark = data.get(key, False)
+            if not isinstance(mark, bool):
+                return None
+            extra.append(mark)
+        return cls(
+            fields_intended=counts[0],
+            fields_read=counts[1],
+            fields_matched=counts[2],
+            left_edit_mode=flags[0],
+            error_shown=flags[1],
+            banner_only=extra[0],
+            reopened=extra[1],
+        )
+
+
+def post_save_screen_basis(check: Optional[ScreenCheck]) -> Optional[Basis]:
+    """The basis a screen check earns, or None when it earns none.
+
+    ``post_save_screen`` (level 1), or ``reopened_record`` (level 2) when the
+    acting session reopened the record first, only when :attr:`ScreenCheck.complete`
+    holds. Anything less (a field not read or not matching, the form still
+    open, an error, nobody looked, or only a banner) earns no basis.
+    """
+
+    if not isinstance(check, ScreenCheck) or not check.complete:
+        return None
+    return "reopened_record" if check.reopened else "post_save_screen"
+
+
+def screen_basis_for(level: CheckLevel, checks: Iterable[object]) -> Optional[Basis]:
+    """The basis a level 1 or 2 result earns from one screen check per save.
+
+    ``checks`` holds one :class:`ScreenCheck` (or a ``screen_check`` mapping)
+    for each save the result covers; the caller passes exactly one per save.
+    The basis is earned only when there is at least one, every one is
+    complete, and every one reaches ``level`` (a reopen check also reaches
+    level 1). Then it is the basis of ``level``: ``post_save_screen`` at
+    level 1, ``reopened_record`` at level 2. None otherwise.
+    """
+
+    level = CheckLevel(level)
+    if level not in (CheckLevel.SAME_SCREEN, CheckLevel.REOPENED):
+        return None
+    items = list(checks)
+    if not items:
+        return None
+    for item in items:
+        check = (
+            item if isinstance(item, ScreenCheck) else ScreenCheck.from_mapping(item)
+        )
+        basis = post_save_screen_basis(check)
+        if basis is None or _BASIS_LEVEL[basis] < level:
+            return None
+    return "post_save_screen" if level is CheckLevel.SAME_SCREEN else "reopened_record"
 
 
 def level_for_basis(basis: str) -> CheckLevel:
@@ -302,18 +497,20 @@ def outcome_word(
     *,
     confirmed: bool = True,
     attested: bool = False,
-    minimum: CheckLevel = CheckLevel.SEPARATE_SESSION,
+    minimum: CheckLevel = CheckLevel.SAME_SCREEN,
 ) -> OutcomeWord:
     """The receipt word for one check, the same on every path.
 
     ``level`` is the level the check reached, ``basis`` who produced the
     evidence, ``confirmed`` whether the read-back matched, ``attested``
     whether an operator confirmed it, and ``minimum`` the weakest level the
-    run accepts for ``VERIFIED`` (never below ``separate_session``).
+    run or its policy accepts for ``VERIFIED`` (``same_screen`` by default;
+    a regulated policy raises it to ``separate_session``).
 
-    A level 3 or 4 check is ``VERIFIED`` only with a basis that reaches that
-    exact level. A basis that names a different level is a producer bug and
-    raises ``ValueError``; a missing basis fails closed to ``RECORDED``.
+    A level 1 to 4 check is ``VERIFIED`` only with a basis that reaches that
+    exact level, at or above ``minimum``. A basis that names a different
+    level is a producer bug and raises ``ValueError``; a missing basis fails
+    closed to ``RECORDED``. This function never returns ``SHOWN``.
     """
 
     level = CheckLevel(level)
@@ -324,10 +521,7 @@ def outcome_word(
     if level is CheckLevel.COUNTERPARTY_CONFIRMED:
         return "CONFIRMED"
     if level in VERIFIED_LEVELS:
-        floor = max(CheckLevel(minimum), CheckLevel.SEPARATE_SESSION)
+        floor = max(CheckLevel(minimum), CheckLevel.SAME_SCREEN)
         if basis is not None and level >= floor:
             return "VERIFIED"
-        return "ATTESTED" if attested else "RECORDED"
-    if level >= CheckLevel.SAME_SCREEN:
-        return "SHOWN"
     return "ATTESTED" if attested else "RECORDED"

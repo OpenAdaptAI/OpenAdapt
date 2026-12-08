@@ -120,10 +120,12 @@ def _digest(salt_hex: str, text: str) -> str:
     return _hash(_salt_bytes(salt_hex), _canonical(text))
 
 
-def new_salt_hex() -> str:
+def new_salt_hex(seed: Optional[bytes] = None) -> str:
+    """Per-bundle landmark salt; see
+    :func:`openadapt_flow.runtime.identity_template.new_salt_hex`."""
     from openadapt_flow.runtime.identity_template import new_salt_hex as _new
 
-    return _new()
+    return _new(seed, purpose="scale-landmarks")
 
 
 def scale_landmark_set(

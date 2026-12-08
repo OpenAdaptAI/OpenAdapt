@@ -106,11 +106,13 @@
     },
     {
       "id": "wrap-and-transducer",
-      "rationale": "The wrap SDK and the simplex transducer decide what an agent's write is allowed to commit and what it reports back.",
+      "rationale": "The wrap SDKs (Python and TypeScript) and the simplex transducer decide what an agent's write is allowed to commit and what it reports back.",
       "paths": [
         "openadapt/wrap_sdk.py",
         "openadapt/simplex_transducer.py",
-        "openadapt/transducer_*.py"
+        "openadapt/transducer_*.py",
+        "packages/wrap-ts/src/**",
+        "packages/wrap-ts/test/**"
       ]
     },
     {

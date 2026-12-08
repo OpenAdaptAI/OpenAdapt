@@ -52,22 +52,23 @@ class _SettledVision(FakeVision):
 
 
 def test_builtin_evaluator_contract_binds_nested_ocr_threshold(monkeypatch):
-    from rapidocr_onnxruntime import RapidOCR
-
     import openadapt_flow.vision as vision
+    from openadapt_flow.vision.rapidocr_engine import create_engine
 
     ocr_module = __import__(vision.ocr.__module__, fromlist=["_engine"])
-    engine = RapidOCR()
+    engine = create_engine()
     monkeypatch.setattr(ocr_module, "_engine", engine)
+    # rapidocr 3.x (Python 3.13+) keeps the pipeline behind the wrapper.
+    pipeline = getattr(engine, "engine", engine)
     before = program_predicate_evaluator_contract_sha256(vision)
 
-    engine.text_cls.cls_thresh = 0.01
+    pipeline.text_cls.cls_thresh = 0.01
 
     assert program_predicate_evaluator_contract_sha256(vision) != before
 
-    engine.text_cls.cls_thresh = 0.9
+    pipeline.text_cls.cls_thresh = 0.9
     before = program_predicate_evaluator_contract_sha256(vision)
-    engine.text_rec.postprocess_op.character[1] = "FORGED_CHARACTER"
+    pipeline.text_rec.postprocess_op.character[1] = "FORGED_CHARACTER"
     assert program_predicate_evaluator_contract_sha256(vision) != before
 
 

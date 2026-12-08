@@ -1517,6 +1517,20 @@
         ],
         "default": null,
         "title": "Date Order"
+       },
+       "label": {
+        "anyOf": [
+         {
+          "maxLength": 120,
+          "minLength": 1,
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "title": "Label"
        }
       },
       "required": [
@@ -7312,7 +7326,9 @@
        "scroll",
        "read",
        "switch_surface",
-       "second_factor"
+       "second_factor",
+       "extract",
+       "paginate_until_eof"
       ],
       "title": "ActionKind",
       "type": "string"
@@ -9395,7 +9411,9 @@
        "scroll",
        "read",
        "switch_surface",
-       "second_factor"
+       "second_factor",
+       "extract",
+       "paginate_until_eof"
       ],
       "title": "ActionKind",
       "type": "string"
@@ -11555,6 +11573,20 @@
         ],
         "default": null,
         "title": "Date Order"
+       },
+       "label": {
+        "anyOf": [
+         {
+          "maxLength": 120,
+          "minLength": 1,
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "title": "Label"
        }
       },
       "required": [
@@ -20009,7 +20041,9 @@
        "scroll",
        "read",
        "switch_surface",
-       "second_factor"
+       "second_factor",
+       "extract",
+       "paginate_until_eof"
       ],
       "title": "ActionKind",
       "type": "string"
@@ -20105,7 +20139,9 @@
        "scroll",
        "read",
        "switch_surface",
-       "second_factor"
+       "second_factor",
+       "extract",
+       "paginate_until_eof"
       ],
       "title": "ActionKind",
       "type": "string"
@@ -21531,7 +21567,9 @@
        "scroll",
        "read",
        "switch_surface",
-       "second_factor"
+       "second_factor",
+       "extract",
+       "paginate_until_eof"
       ],
       "title": "ActionKind",
       "type": "string"
@@ -23824,6 +23862,20 @@
         ],
         "default": null,
         "title": "Date Order"
+       },
+       "label": {
+        "anyOf": [
+         {
+          "maxLength": 120,
+          "minLength": 1,
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "title": "Label"
        }
       },
       "required": [
@@ -26751,6 +26803,19 @@
         ],
         "default": null,
         "title": "Flow Tier"
+       },
+       "screen_check": {
+        "anyOf": [
+         {
+          "additionalProperties": true,
+          "type": "object"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "title": "Screen Check"
        }
       },
       "required": [
@@ -26848,6 +26913,19 @@
         ],
         "default": null,
         "title": "Flow Tier"
+       },
+       "screen_check": {
+        "anyOf": [
+         {
+          "additionalProperties": true,
+          "type": "object"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "title": "Screen Check"
        }
       },
       "required": [
@@ -26945,6 +27023,19 @@
       ],
       "default": null,
       "title": "Flow Tier"
+     },
+     "screen_check": {
+      "anyOf": [
+       {
+        "additionalProperties": true,
+        "type": "object"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Screen Check"
      }
     },
     "required": [
@@ -26987,6 +27078,19 @@
       ],
       "default": null,
       "title": "Flow Tier"
+     },
+     "screen_check": {
+      "anyOf": [
+       {
+        "additionalProperties": true,
+        "type": "object"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Screen Check"
      }
     },
     "required": [
@@ -28446,7 +28550,9 @@
        "scroll",
        "read",
        "switch_surface",
-       "second_factor"
+       "second_factor",
+       "extract",
+       "paginate_until_eof"
       ],
       "title": "ActionKind",
       "type": "string"
@@ -32687,6 +32793,19 @@
         ],
         "default": null,
         "title": "Flow Tier"
+       },
+       "screen_check": {
+        "anyOf": [
+         {
+          "additionalProperties": true,
+          "type": "object"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "title": "Screen Check"
        }
       },
       "required": [
@@ -33872,6 +33991,19 @@
         },
         "title": "Server Responses",
         "type": "array"
+       },
+       "post_save_screen": {
+        "anyOf": [
+         {
+          "additionalProperties": true,
+          "type": "object"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "title": "Post Save Screen"
        },
        "effect_field_checks": {
         "items": {
@@ -36803,7 +36935,9 @@
        "scroll",
        "read",
        "switch_surface",
-       "second_factor"
+       "second_factor",
+       "extract",
+       "paginate_until_eof"
       ],
       "title": "ActionKind",
       "type": "string"
@@ -39096,6 +39230,20 @@
         ],
         "default": null,
         "title": "Date Order"
+       },
+       "label": {
+        "anyOf": [
+         {
+          "maxLength": 120,
+          "minLength": 1,
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "title": "Label"
        }
       },
       "required": [
@@ -40854,7 +41002,9 @@
        "scroll",
        "read",
        "switch_surface",
-       "second_factor"
+       "second_factor",
+       "extract",
+       "paginate_until_eof"
       ],
       "title": "ActionKind",
       "type": "string"
@@ -42975,6 +43125,20 @@
         ],
         "default": null,
         "title": "Date Order"
+       },
+       "label": {
+        "anyOf": [
+         {
+          "maxLength": 120,
+          "minLength": 1,
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "title": "Label"
        }
       },
       "required": [
@@ -47727,6 +47891,19 @@
       "title": "Server Responses",
       "type": "array"
      },
+     "post_save_screen": {
+      "anyOf": [
+       {
+        "additionalProperties": true,
+        "type": "object"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Post Save Screen"
+     },
      "effect_field_checks": {
       "items": {
        "$ref": "#/$defs/EffectFieldCheck"
@@ -50409,7 +50586,9 @@
        "scroll",
        "read",
        "switch_surface",
-       "second_factor"
+       "second_factor",
+       "extract",
+       "paginate_until_eof"
       ],
       "title": "ActionKind",
       "type": "string"
@@ -52530,6 +52709,20 @@
         ],
         "default": null,
         "title": "Date Order"
+       },
+       "label": {
+        "anyOf": [
+         {
+          "maxLength": 120,
+          "minLength": 1,
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "title": "Label"
        }
       },
       "required": [
@@ -55504,7 +55697,9 @@
        "scroll",
        "read",
        "switch_surface",
-       "second_factor"
+       "second_factor",
+       "extract",
+       "paginate_until_eof"
       ],
       "title": "ActionKind",
       "type": "string"
@@ -60475,6 +60670,20 @@
         ],
         "default": null,
         "title": "Date Order"
+       },
+       "label": {
+        "anyOf": [
+         {
+          "maxLength": 120,
+          "minLength": 1,
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "title": "Label"
        }
       },
       "required": [

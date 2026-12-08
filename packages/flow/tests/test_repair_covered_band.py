@@ -24,6 +24,7 @@ from openadapt_flow.ir import (
 from openadapt_flow.repair.self_repair import _covered_band_halt
 from openadapt_flow.runtime.effects import Effect, EffectKind
 from openadapt_flow.runtime.identity_template import build_identity_template
+from tests._ocr_support import require_ocr_engine
 
 BAND = (200, 300, 220, 30)
 RECORDED = "Patient: Neil Sorenson (1984-03-12)"
@@ -739,7 +740,7 @@ def test_a_run_together_token_must_split_into_notice_words(text) -> None:
 def test_the_real_ocr_reads_a_session_notice_as_dismissable() -> None:
     # The run's own OCR on a drawn "Session notice" dialog (the lab app's
     # wording), so OCR quirks such as run-together words are covered.
-    pytest.importorskip("rapidocr_onnxruntime")
+    require_ocr_engine()
     import io
 
     from PIL import Image, ImageDraw, ImageFont

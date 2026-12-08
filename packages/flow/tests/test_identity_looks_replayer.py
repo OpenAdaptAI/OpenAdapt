@@ -14,8 +14,10 @@ from datetime import date
 
 import pytest
 
+from tests._ocr_support import require_ocr_engine
+
 pytest.importorskip("playwright")
-pytest.importorskip("rapidocr_onnxruntime")
+require_ocr_engine()
 
 from PIL import Image, ImageDraw  # noqa: E402
 

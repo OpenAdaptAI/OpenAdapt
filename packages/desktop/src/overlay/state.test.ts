@@ -4,6 +4,7 @@ import {
   EMPTY_OVERLAY_STATE,
   overlayExpands,
   overlayPlainStatus,
+  overlaySafetyLabel,
   overlaySecondaryItems,
   reduceControlOverlay,
 } from "./state";
@@ -405,4 +406,12 @@ it("omits a ghost ring from overlay state when the rect has no binding", () => {
     },
   });
   expect(unbound.coach?.target).toBeNull();
+});
+
+it("badges only states that differ from working normally", () => {
+  expect(overlaySafetyLabel("executing")).toBeNull();
+  expect(overlaySafetyLabel("verifying")).toBeNull();
+  expect(overlaySafetyLabel("recording")).toBe("LOCAL CAPTURE");
+  expect(overlaySafetyLabel("verified")).toBe("VERIFIED");
+  expect(overlaySafetyLabel("halted")).toBe("HALTED");
 });
