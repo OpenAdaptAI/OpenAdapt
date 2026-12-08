@@ -280,8 +280,6 @@ OTHER_DATE_RE = re.compile(
 _DIGIT_GROUPS_RE = re.compile(r"(?<![\w])\d+(?:[\s./:,-]+\d+)+(?![\w])")
 _URL_RE = re.compile(r"(?:\b[a-z][a-z0-9+.-]*://|\bwww\.)\S+|\S+@\S+\.\w+", re.I)
 _VET_TOKEN_RE = re.compile(r"<OPAQUE_\d+>|\w+")
-#: A screen label longer than this many words is a note, not a label.
-MAX_LABEL_WORDS = 16
 
 
 def _hmac_int(secret: bytes, *parts: str) -> int:
@@ -309,12 +307,14 @@ class FormatPreservingPhiShifter:
     length (letters to letters, digits to digits). Free text becomes
     ``<OPAQUE_n>``.
 
-    Text that is not a typed value (narration, descriptions, screen labels)
-    goes through :meth:`vet_text` once ``vocabulary`` is set: after names,
-    identifiers and dates are replaced, every remaining word that is not in
-    that fixed vocabulary or among this shifter's own surrogates becomes
-    ``<OPAQUE_n>``. Nothing read from the screen or typed by a person ever
-    enters the allowed vocabulary.
+    Once ``vocabulary`` is set, text a person wrote (narration, descriptions)
+    goes through :meth:`vet_text`: after names, identifiers and dates are
+    replaced, every remaining word that is not in that fixed vocabulary or
+    among this shifter's own surrogates becomes ``<OPAQUE_n>``. Text read
+    from the screen goes through :meth:`vet_screen_text`, which keeps a value
+    only when it is known whole and otherwise replaces all of it. Nothing
+    read from the screen or typed by a person ever enters the allowed
+    vocabulary.
     """
 
     def __init__(
@@ -822,7 +822,7 @@ def shift_trace(
                     kind = catalog.spec(fields[key]).value_type
                 else:
                     kind = "text"
-                shifted[fn(key, "text")] = fn(val, kind)
+                shifted[fn(key, "arg_name")] = fn(val, kind)
             out.append(shifted)
         return out
 
@@ -847,7 +847,8 @@ def shift_trace(
                 args = dict(ev["args"])
                 if "identity" in args:
                     args["identity"] = {
-                        k: fn(v, "text") for k, v in args["identity"].items()
+                        fn(k, "arg_name"): fn(v, "text")
+                        for k, v in args["identity"].items()
                     }
                 for k, v in args.items():
                     if k == "identity" or (
@@ -855,7 +856,7 @@ def shift_trace(
                     ):
                         continue
                     if k == "fields" and isinstance(v, Mapping):
-                        args[k] = {fn(f, "text"): a for f, a in v.items()}
+                        args[k] = {fn(f, "arg_name"): a for f, a in v.items()}
                     else:
                         args[k] = any_value(v, fn)
                 out["args"] = args
@@ -908,6 +909,10 @@ def shift_trace(
         if kind == "row_index":
             shifter.note_structural_number(value)
             return value
+        if kind == "arg_name":
+            # A name the program author chose (``fields`` and ``identity``
+            # keys): vetted word by word, like narration.
+            return shifter.vet_text(str(value))
         if nested(value, kind):
             if isinstance(value, Mapping):
                 return {shift(k, "text"): shift(v, kind) for k, v in value.items()}
@@ -1310,6 +1315,8 @@ MAX_SEQUENCE_REPEAT = 1000
 MAX_SEQUENCE_LEN = 1_000_000
 #: Largest exponent ``**`` and ``<<`` may use.
 MAX_EXPONENT = 64
+#: Largest integer, in bits, any ``*``, ``+``, ``**`` or ``<<`` may produce.
+MAX_INT_BITS = 4096
 
 _SEQUENCES = (str, list, tuple)
 
@@ -1366,6 +1373,13 @@ def _metered_builtins(budget: _WorkBudget) -> dict[str, Any]:
 
 def _oa_binop(op: str, left: Any, right: Any) -> Any:
     """``*``, ``+``, ``**`` and ``<<`` with bounded results."""
+    out = _oa_binop_raw(op, left, right)
+    if isinstance(out, int) and out.bit_length() > MAX_INT_BITS:
+        raise Escalation("WORK_BUDGET_EXCEEDED", f"int>{MAX_INT_BITS}_bits")
+    return out
+
+
+def _oa_binop_raw(op: str, left: Any, right: Any) -> Any:
     if op == "mul":
         for seq, n in ((left, right), (right, left)):
             if isinstance(seq, _SEQUENCES) and isinstance(n, int):
@@ -2309,6 +2323,9 @@ def recover_home_state(
     """
     cat = kernel.catalog
     for attempt in range(12):
+        if home_url and _origin_of(kernel.page.url) != kernel.bound_origin:
+            # Off the authorized origin nothing may be clicked: go home.
+            kernel.goto(home_url)
         kernel.clear_interrupts()
         home = kernel.page.locator(cat.spec(cat.home_anchor).selector)
         if home.count() > 0 and home.first.is_visible():
@@ -2583,13 +2600,18 @@ class BatchQueueRunner:
         self.receipts_dir = self.output_dir / "receipts"
 
     def _row_values(self, record: RecordView) -> list[str]:
-        """Values on a confirmation screen that would show it is this row."""
+        """Values on a confirmation screen that would show it is this row.
+
+        The row key, name parts and dates. Other labels are left out: a
+        status-like value ("OK", "Yes") on screen says nothing about which
+        row was saved.
+        """
         out = [str(getattr(record, self.key_field))]
         for key, kind in self.input_schema.items():
             value = getattr(record, key)
             if kind == "name":
                 out += [value.last, str(value)]
-            elif kind in ("label", "date"):
+            elif kind == "date":
                 out.append(str(value))
         return [v for v in out if v.strip()]
 

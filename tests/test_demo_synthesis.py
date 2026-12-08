@@ -1323,3 +1323,63 @@ def test_failed_and_unanswered_writes_are_rejections(browser_site: Any) -> None:
         assert kernel.rejections == 2
     finally:
         kernel.page.context.close()
+
+
+def test_kernel_argument_names_keep_their_words_on_the_wire(tmp_path: Path) -> None:
+    fields = {"visit_date": "status_text", "note_status": "status_text"}
+    event = {
+        "op": "collect_paginated",
+        "args": {"item_anchor": "go", "fields": fields, "identity": {}},
+        "result": [{"visit_date": "03/02/2026", "note_status": "Draft"}],
+    }
+    wire, _ = _synthesize(tmp_path, traces=_traces([event]))
+    sent = json.loads(wire)["demonstrations"][0]["events"][-1]
+    assert set(sent["args"]["fields"]) == {"visit_date", "note_status"}
+    assert set(sent["result"][0]) == {"visit_date", "note_status"}
+
+
+def test_a_status_label_read_back_does_not_acknowledge_a_write(tmp_path: Path) -> None:
+    kernel = FakeKernel(_write_catalog())
+    kernel.screen_text = "Saved OK"
+
+    def program(record: Any, ctx: Any) -> dict[str, Any]:
+        ctx.click("save")
+        ctx.read_text("status")
+        return {"status": "OK"}
+
+    lease = SharedWorkLease(tmp_path / "lease.sqlite", ttl_s=10.0)
+    runner = BatchQueueRunner(
+        program=program,
+        kernel=kernel,  # type: ignore[arg-type]
+        input_schema={"row_id": "label", "flag": "label"},
+        key_field="row_id",
+        lease=lease,
+        app="records.example",
+        output_dir=tmp_path / "out",
+        signing_key=Ed25519PrivateKey.generate(),
+    )
+    report = runner.run([{"row_id": "r1", "flag": "OK"}])
+    assert report.outcomes[0].status == "UNCERTAIN"
+
+
+def test_integer_growth_is_bounded() -> None:
+    body = "    x = 3\n    for i in range(40):\n        x = x * x\n"
+    program = compile_record_program(
+        HEAD + body + "    return {}\n", catalog=_catalog(), input_fields=SCHEMA
+    )
+    record = parse_record({"row_id": "r", "name": "A, B"}, SCHEMA)
+    with pytest.raises(Escalation, match="WORK_BUDGET_EXCEEDED"):
+        program(record, object())
+
+
+def test_recovery_goes_home_when_the_page_left_the_origin(browser_site: Any) -> None:
+    from openadapt.demo_synthesis import recover_home_state
+
+    browser, port = browser_site
+    kernel = _kernel(browser, port, "/status-ok")
+    try:
+        kernel.page.goto(f"http://localhost:{port}/status-ok")
+        recover_home_state(kernel, home_url=f"http://127.0.0.1:{port}/status-ok")
+        assert kernel.page.url.startswith(f"http://127.0.0.1:{port}/")
+    finally:
+        kernel.page.context.close()
