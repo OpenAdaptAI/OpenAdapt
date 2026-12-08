@@ -1485,8 +1485,26 @@ class _PixelPager:
         return self.empty_shown() or not self.k._find(self.a["item_anchor"])
 
     def page_digest(self) -> str:
-        rows = _rows(self.k._find(self.a["item_anchor"]))
-        return _ordered_digest([" ".join(w.text for w in row) for row in rows])
+        """Digest of the words in the item's region but the copy control's.
+
+        A copy control that comes and goes (shown on hover, or gone once
+        clicked) changes nothing; one only ever shown is no part of the
+        digest either, as no capture can tell its label while it hides.
+        """
+        png = self.k.screenshot()
+        return _ordered_digest(
+            [" ".join(w.text for w in row) for row in _rows(self._item_words(png))]
+        )
+
+    def _item_words(self, png: bytes) -> list[Any]:
+        """The OCR words in the item's region, but the copy control's."""
+        copy_id = self.a.get("copy_anchor")
+        copy = self.k._find(copy_id, png) if copy_id else []
+        return [
+            w
+            for w in self.k._find(self.a["item_anchor"], png)
+            if not any(w is c for c in copy)
+        ]
 
     def read_fields(self) -> dict[str, str]:
         # Every field from one capture, so all of them show the same moment.
@@ -1514,14 +1532,8 @@ class _PixelPager:
             name: self.k._anchor_text(a, png) for name, a in self.a["fields"].items()
         }
         body = self.k._anchor_text(self.a["body_anchor"], png)
-        copy_id = self.a.get("copy_anchor")
-        copy = self.k._find(copy_id, png) if copy_id else []
-        words = [
-            w
-            for w in self.k._find(self.a["item_anchor"], png)
-            if not any(w is c for c in copy)
-        ]
-        item_text = " ".join(" ".join(w.text for w in row) for row in _rows(words))
+        rows = _rows(self._item_words(png))
+        item_text = " ".join(" ".join(w.text for w in row) for row in rows)
         digest = item_digest_of(fields, body, item_text)
         return identity, fields, body, digest, item_text
 
@@ -1542,10 +1554,17 @@ class _PixelPager:
 
         The caller checks the item again before :meth:`advance` presses it,
         so a page that changes the item as the pointer arrives is caught. A
-        screen that cannot move the pointer alone halts ``STALE_PAGE``: its
-        click would bring the pointer and press Next in one, unchecked.
+        screen that cannot move the pointer alone (no ``move``, or only the
+        protocol's empty one) halts ``STALE_PAGE``: its click would bring the
+        pointer and press Next in one, unchecked.
         """
-        if not callable(getattr(self.k.screen, "move", None)):
+        screen = self.k.screen
+        # A class declared a PixelScreen that leaves out ``move`` inherits
+        # the protocol's empty one, which moves nothing.
+        if (
+            not callable(getattr(screen, "move", None))
+            or getattr(type(screen), "move", None) is PixelScreen.move
+        ):
             raise Escalation(
                 "STALE_PAGE", "the screen cannot point at Next before pressing it"
             )

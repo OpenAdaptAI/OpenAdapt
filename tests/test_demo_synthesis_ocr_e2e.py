@@ -2199,8 +2199,33 @@ class _ClickOnlyScreen(pixel.PlaywrightPixelScreen):
     move = None  # type: ignore[assignment]
 
 
+class _ProtocolClickOnlyScreen(pixel.PixelScreen):
+    """A screen declared a :class:`PixelScreen` that implements all but
+    ``move``, so it inherits the protocol's empty one."""
+
+    def __init__(self, page: Any) -> None:
+        self.inner = pixel.PlaywrightPixelScreen(page)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.inner, name)
+
+
+for _name in (
+    "screenshot click type_text press clipboard_write clipboard_read wait open"
+    " origin generation"
+).split():
+    setattr(
+        _ProtocolClickOnlyScreen,
+        _name,
+        lambda self, *a, _n=_name, **kw: getattr(self.inner, _n)(*a, **kw),
+    )
+
+
+@pytest.mark.parametrize(
+    "screen", [_ClickOnlyScreen, _ProtocolClickOnlyScreen], ids=["none", "inherited"]
+)
 def test_an_ocr_note_on_a_screen_that_cannot_hover_never_presses_next(
-    env: Env,
+    env: Env, screen: Any
 ) -> None:
     context = env.browser.new_context(
         viewport=VIEWPORT, permissions=["clipboard-read", "clipboard-write"]
@@ -2214,7 +2239,7 @@ def test_an_ocr_note_on_a_screen_that_cannot_hover_never_presses_next(
         )
         page = context.new_page()
         kernel = PixelAnchorKernel(
-            _ClickOnlyScreen(page),
+            screen(page),
             pixel_catalog(),
             InterruptState(table=LivingBranchTable(), portal_origin=PORTAL),
         )

@@ -2498,6 +2498,223 @@ def test_a_list_row_at_opacity_zero_is_never_counted_or_opened(env: Env) -> None
         context.close()
 
 
+# --- Codex R12: slotted visibility, traversal order, content, transforms ----------
+
+
+@pytest.mark.parametrize("hide", ["visibility:hidden", "visibility:collapse"])
+def test_slotted_identity_text_in_a_hidden_span_is_never_read(
+    env: Env, hide: str
+) -> None:
+    # The light-DOM header says "Rivera, Ana", but it renders through a slot
+    # inside a hidden span: the screen shows "Other Record" only.
+    site = _status_site(
+        '<span id="status">Final</span>',
+        "document.getElementById('header').attachShadow({mode: 'open'})"
+        f".innerHTML = 'Other Record <span style=\"{hide}\"><slot></slot></span>';",
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        with pytest.raises(Escalation) as exc:
+            _collect_with_status(kernel)
+        assert exc.value.code == "WRONG_RECORD"
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "site",
+    [
+        _status_site(
+            '<span id="shost">In Error</span>',
+            "document.getElementById('shost').attachShadow({mode: 'open'})"
+            '.innerHTML = \'<div id="status" style="display:contents">'
+            "<slot></slot></div>';",
+        ),
+        _status_site(
+            '<style>#status::before{content: url("data:image/gif;base64,'
+            'R0lGODlhAQABAAAAACw=") / ""}</style><span id="status">In Error</span>'
+        ),
+    ],
+    ids=["display-contents-slot", "url-content"],
+)
+def test_a_status_renders_through_slots_and_url_content(env: Env, site: str) -> None:
+    # A display:contents wrapper shows its slotted text, and an image in
+    # ::before shows no text: each status reads "In Error", and the note is
+    # skipped.
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        assert _collect_with_status(kernel) == []
+    finally:
+        context.close()
+
+
+def test_playwright_matches_light_dom_before_a_shadow_root(env: Env) -> None:
+    # The shadow host comes first in the page, but Playwright matches the
+    # light DOM first: the status reads "In Error", never "Final".
+    site = _status_site(
+        '<span id="shost"></span><span class="status">In Error</span>',
+        "document.getElementById('shost').attachShadow({mode: 'open'})"
+        ".innerHTML = '<span class=\"status\">Final</span>';",
+    )
+    context, kernel = _status_kernel(env, site, ".status")
+    try:
+        assert kernel.page.locator(".status").all_inner_texts() == [
+            "In Error",
+            "Final",
+        ]
+        assert _collect_with_status(kernel) == []
+    finally:
+        context.close()
+
+
+def test_an_escaped_scope_selector_is_refused(env: Env) -> None:
+    site = _status_site(
+        '<span class="status">Final</span><span id="actual">In Error</span>'
+    )
+    context, kernel = _status_kernel(env, site, r":is(:\73 cope > .status, #actual)")
+    try:
+        with pytest.raises(Escalation) as exc:
+            _collect_with_status(kernel)
+        assert exc.value.code == "STALE_PAGE"
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    ("copy", "expected"),
+    [("innerText", [{"text": "DOSE 10 ML"}]), ("textContent", None)],
+)
+def test_a_body_is_read_with_its_text_transform(
+    env: Env, copy: str, expected: list[dict[str, str]] | None
+) -> None:
+    # The screen shows "DOSE 10 ML": a copy of that matches, while a copy of
+    # the unrendered "dose 10 mL" does not.
+    site = _status_site(
+        '<span id="status">Final</span>',
+        "document.getElementById('copy').onclick = () => navigator.clipboard"
+        f".writeText(document.getElementById('body').{copy});",
+        body='<span style="text-transform:uppercase">dose 10 mL</span>',
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        if expected is not None:
+            assert _collect_with_status(kernel) == expected
+        else:
+            with pytest.raises(Escalation) as exc:
+                _collect_with_status(kernel)
+            assert exc.value.code == "STALE_CLIPBOARD"
+    finally:
+        context.close()
+
+
+#: Notes alike in title and body; only the Copy label ("Copy note 1") tells
+#: them apart. ``HIDE`` is replaced with a style that shows Copy on hover only.
+_COPY_LABEL_NOTES = (
+    "<!doctype html><html><head><style>HIDE</style></head><body>"
+    '<h1 id="header">Rivera, Ana</h1><div id="item"><span id="title">Follow-up'
+    '</span><div class="wrap"><pre id="body">Stable.</pre>'
+    '<button id="copy"></button></div></div><button id="next">Next</button>'
+    "<script>let at = 1; const last = LAST;"
+    "window.show = n => { at = n;"
+    " document.getElementById('copy').innerText = `Copy note ${n}`;"
+    " document.getElementById('next').disabled = n === last; };"
+    "document.getElementById('copy').onclick = () => { navigator.clipboard"
+    ".writeText(document.getElementById('body').innerText); ON_COPY };"
+    "document.getElementById('next').onclick = () => show(at + 1);"
+    "let entered = false;"
+    "document.getElementById('next').onpointerenter = () => { ON_ENTER };"
+    "show(1);</script></body></html>"
+)
+
+_HOVER_ONLY_COPY = "#copy{visibility:hidden}.wrap:hover #copy{visibility:visible}"
+
+
+@pytest.mark.parametrize("hide", ["", _HOVER_ONLY_COPY], ids=["shown", "hover-only"])
+@pytest.mark.parametrize("when", ["copy", "pointer"])
+def test_a_note_told_apart_only_by_its_copy_label_is_never_skipped(
+    env: Env, hide: str, when: str
+) -> None:
+    # "copy": Copy shows note 2, whose Next is disabled; ending there returns
+    # one note of two. "pointer": note 2 shows as the pointer reaches Next;
+    # pressing it would skip note 2.
+    on_copy, on_enter, last = (
+        ("show(2);", "", "2")
+        if when == "copy"
+        else ("", "if (!entered) { entered = true; show(2); }", "3")
+    )
+    site = (
+        _COPY_LABEL_NOTES.replace("HIDE", hide)
+        .replace("LAST", last)
+        .replace("ON_COPY", on_copy)
+        .replace("ON_ENTER", on_enter)
+    )
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        kernel = _site_kernel(
+            context, site, ("item", "next", "copy", "body", "header", "title"), {}
+        )
+        with pytest.raises(Escalation) as exc:
+            _collect_notes(kernel)
+        assert exc.value.code == "STALE_PAGE"
+        # Halted before Next was pressed on note 2.
+        assert kernel.page.text_content("#copy") == "Copy note 2"
+    finally:
+        context.close()
+
+
+def test_copy_labels_that_never_change_read_every_note(env: Env) -> None:
+    # Control: a hover-only Copy that keeps note 1's label throughout still
+    # reads both notes, though the pointer shows and hides it.
+    site = (
+        _COPY_LABEL_NOTES.replace("HIDE", _HOVER_ONLY_COPY)
+        .replace("LAST", "2")
+        .replace("ON_COPY", "")
+        .replace("ON_ENTER", "")
+        .replace("`Copy note ${n}`", "'Copy note'")
+        .replace("Stable.</pre>", "Stable.</pre><i id='pos'></i>")
+        .replace(
+            "window.show = n => { at = n;",
+            "window.show = n => { at = n;"
+            " document.getElementById('pos').innerText = `${n} of 2`;",
+        )
+    )
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        kernel = _site_kernel(
+            context, site, ("item", "next", "copy", "body", "header", "title"), {}
+        )
+        assert _collect_notes(kernel) == [
+            {"title": "Follow-up", "text": "Stable."},
+            {"title": "Follow-up", "text": "Stable."},
+        ]
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(("overflow", "count"), [("visible", 2), ("hidden", 1)])
+def test_a_zero_height_row_counts_only_when_its_label_overflows_into_view(
+    env: Env, overflow: str, count: int
+) -> None:
+    from openadapt.demo_synthesis import _PlaywrightListDetailPager
+
+    site = (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        '<div id="list"><a class="item" href="#" style="display:block">Note 1</a>'
+        '<a class="item" href="#" style="display:block;height:0;'
+        f'overflow:{overflow};position:relative"><span style="position:absolute;'
+        'top:0">Note 2</span></a></div></body></html>'
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(
+            context, site, ("item", "header"), {"item": "#list .item"}
+        )
+        pager = _PlaywrightListDetailPager(kernel, item_anchor="item")
+        assert pager.item_count() == count
+    finally:
+        context.close()
+
+
 # ---------------------------------------------------------------------------
 # Gate 4: 30-row batch with crystallization
 # ---------------------------------------------------------------------------
@@ -2762,7 +2979,10 @@ def test_gate5_sigkill_mid_row_then_resume(
         )
     finally:
         if _group_alive(pgid):
-            os.killpg(pgid, signal.SIGKILL)
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass  # the group exited after the check
         app.kill_target = None
         app.kill_release.set()
     for _ in range(50):
