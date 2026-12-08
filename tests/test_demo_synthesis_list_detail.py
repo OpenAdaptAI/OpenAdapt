@@ -1,0 +1,403 @@
+"""Tests for ``collect_list_and_detail``: open each list item, read it, go back.
+
+The first group drives the combinator with a scripted pager to check every
+stop condition. The last test runs it through the Playwright kernel against a
+small server-rendered list with detail pages, Next links, and a dialog whose
+two buttons are 10 px apart.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import html
+import threading
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+import pytest
+
+from openadapt.demo_synthesis import (
+    AnchorCatalog,
+    AnchorSpec,
+    DemoTrace,
+    Escalation,
+    collect_list_and_detail,
+    verify_record_program_ast,
+)
+
+IDENTITY = {"owner": "acme", "repo": "widgets"}
+HEADER = "acme / widgets"
+
+
+class ScriptedPager:
+    """A list of pages of items; each item has detail fields."""
+
+    def __init__(self, pages: list[list[dict[str, str]]]) -> None:
+        self.pages = pages
+        self.page = 0
+        self.open: int | None = None
+        self.waits = 0
+        self.header = HEADER
+        self.detail_header = HEADER
+        self.next_states: list[bool | None] | None = None
+        self.stuck_detail = False
+        self.lost_on_back = False
+        self.stuck_next = False
+
+    def identity_text(self) -> str:
+        return self.header
+
+    def detail_identity_text(self) -> str:
+        return self.detail_header
+
+    def is_empty(self) -> bool:
+        return not self.pages[self.page]
+
+    def page_digest(self) -> str:
+        items = self.pages[self.page] if self.open is None else [{"x": "detail"}]
+        return hashlib.sha256(repr(items).encode()).hexdigest()
+
+    def item_count(self) -> int:
+        return len(self.pages[self.page])
+
+    def open_item(self, index: int) -> None:
+        if self.stuck_detail and index == 1:
+            return
+        self.open = index
+
+    def detail_ready(self) -> bool:
+        return self.open is not None
+
+    def detail_digest(self) -> str:
+        return hashlib.sha256(repr(self.read_detail()).encode()).hexdigest()
+
+    def read_detail(self) -> dict[str, str]:
+        assert self.open is not None
+        return dict(self.pages[self.page][self.open])
+
+    def back(self) -> None:
+        self.open = None
+        if self.lost_on_back:
+            self.page = (self.page + 1) % len(self.pages)
+
+    def next_state(self) -> bool | None:
+        if self.next_states is not None:
+            return self.next_states[self.page]
+        return self.page < len(self.pages) - 1
+
+    def advance(self) -> None:
+        if not self.stuck_next:
+            self.page += 1
+
+    def wait(self, seconds: float) -> None:
+        self.waits += 1
+
+
+def _item(n: int, status: str = "Open", labels: str = "") -> dict[str, str]:
+    return {
+        "title": f"Item {n}",
+        "status": status,
+        "labels": labels,
+        "body": f"Body of item {n}.",
+    }
+
+
+def _collect(pager: ScriptedPager, **kw: Any) -> list[dict[str, str]]:
+    return collect_list_and_detail(
+        pager,
+        identity=IDENTITY,
+        skip_statuses=("closed", "invalid"),
+        status_fields=("status", "labels"),
+        settle_polls=3,
+        settle_s=0,
+        **kw,
+    )
+
+
+def test_reads_every_detail_skips_statuses_and_stops_at_disabled_next() -> None:
+    pager = ScriptedPager(
+        [
+            [_item(1), _item(2, status="Closed")],
+            [_item(3, labels="bug invalid"), _item(4, labels="invalid-ish")],
+            [_item(5)],
+        ]
+    )
+    out = _collect(pager)
+    assert [o["title"] for o in out] == ["Item 1", "Item 4", "Item 5"]
+    assert all(set(o) == {"title", "body"} for o in out)
+
+
+def test_single_page_without_next_control_is_one_page() -> None:
+    pager = ScriptedPager([[_item(1), _item(2)]])
+    pager.next_states = [None]
+    assert len(_collect(pager)) == 2
+
+
+def test_next_control_vanishing_after_page_one_escalates() -> None:
+    pager = ScriptedPager([[_item(1)], [_item(2)]])
+    pager.next_states = [True, None]
+    with pytest.raises(Escalation) as exc:
+        _collect(pager)
+    assert exc.value.code == "NEXT_UNKNOWN"
+
+
+@pytest.mark.parametrize(
+    ("attr", "value", "code"),
+    [
+        ("header", "acme / gadgets", "WRONG_RECORD"),
+        ("detail_header", "other / widgets", "WRONG_RECORD"),
+        ("stuck_detail", True, "STALE_DETAIL"),
+        ("lost_on_back", True, "LOST_PLACE"),
+        ("stuck_next", True, "STALE_PAGE"),
+    ],
+)
+def test_stop_conditions(attr: str, value: Any, code: str) -> None:
+    pager = ScriptedPager([[_item(1), _item(2)], [_item(3)]])
+    setattr(pager, attr, value)
+    with pytest.raises(Escalation) as exc:
+        _collect(pager)
+    assert exc.value.code == code
+
+
+def test_identity_needs_two_fields() -> None:
+    with pytest.raises(Escalation) as exc:
+        collect_list_and_detail(ScriptedPager([[_item(1)]]), identity={"repo": "w"})
+    assert exc.value.code == "WEAK_IDENTITY"
+
+
+def test_page_bound_escalates() -> None:
+    pager = ScriptedPager([[_item(n)] for n in range(5)])
+    with pytest.raises(Escalation) as exc:
+        _collect(pager, max_pages=2)
+    assert exc.value.code == "LOOP_GUARD_EXCEEDED"
+
+
+def _catalog() -> AnchorCatalog:
+    names = (
+        "issue_link",
+        "next_link",
+        "next_disabled",
+        "repo_header",
+        "issue_title",
+        "issue_state",
+        "issue_labels",
+        "issue_body",
+        "back_link",
+        "home",
+    )
+    sel = {
+        "issue_link": "#list a.item",
+        "next_link": ".pager a.next[href]",
+        "next_disabled": ".pager a.next.disabled",
+        "repo_header": "#repo",
+        "issue_title": "#title",
+        "issue_state": "#state",
+        "issue_labels": "#labels",
+        "issue_body": "#body",
+        "back_link": "#back",
+        "home": "#repo",
+    }
+    return AnchorCatalog(
+        portal_origin="http://127.0.0.1",
+        anchors={
+            n: AnchorSpec(
+                n, sel[n], value_type="free_text" if n == "issue_body" else "label"
+            )
+            for n in names
+        },
+        modal_selector="#modal",
+        modal_text_selector=".text",
+        modal_option_selector=".actions button",
+        home_anchor="home",
+    )
+
+
+PROGRAM = """
+def process_record(record, ctx):
+    items = ctx.collect_list_and_detail(
+        item_anchor="issue_link", next_anchor="next_link",
+        next_disabled_anchor="next_disabled", identity_anchor="repo_header",
+        detail_identity_anchor="repo_header", detail_ready_anchor="issue_title",
+        back_anchor="back_link", empty_anchor=None,
+        fields={"title": "issue_title", "status": "issue_state",
+                "labels": "issue_labels", "body": "issue_body"},
+        identity={"owner": record.owner, "repo": record.repo},
+        skip_statuses=["Closed", "Invalid"], status_fields=["status", "labels"])
+    return {"status": "OK", "issues": items}
+"""
+
+
+def test_firewall_checks_list_and_detail_anchors() -> None:
+    cat = _catalog()
+    ok = verify_record_program_ast(PROGRAM, catalog=cat, input_fields=["owner", "repo"])
+    assert ok.ok, ok.violations
+    bad = PROGRAM.replace('"issue_body"', '"secret_panel"')
+    res = verify_record_program_ast(bad, catalog=cat, input_fields=["owner", "repo"])
+    assert "unknown_anchor_id:fields" in res.violations
+    positional = PROGRAM.replace(
+        "ctx.collect_list_and_detail(", 'ctx.collect_list_and_detail("issue_link", '
+    )
+    res = verify_record_program_ast(
+        positional, catalog=cat, input_fields=["owner", "repo"]
+    )
+    assert "collect_list_and_detail_takes_keywords_only" in res.violations
+
+
+def test_trace_anchor_set_includes_detail_fields() -> None:
+    trace = DemoTrace(
+        record={},
+        events=[
+            {
+                "op": "collect_list_and_detail",
+                "args": {
+                    "item_anchor": "issue_link",
+                    "back_anchor": None,
+                    "fields": {"title": "issue_title", "body": "issue_body"},
+                },
+                "result": [],
+            }
+        ],
+        output={},
+    )
+    assert trace.anchors_used() == {"issue_link", "issue_title", "issue_body"}
+
+
+# --- Playwright: a server-rendered list with detail pages -----------------------
+
+ISSUES = [
+    (1, "Login page times out", "Open", ""),
+    (2, "Typo on settings page", "Closed", ""),
+    (3, "Crash on empty upload", "Open", "bug"),
+    (4, "Duplicate of #3", "Open", "invalid"),
+    (5, "Dark mode contrast", "Open", "enhancement"),
+]
+PER_PAGE = 2
+
+_STYLE = """
+body{font-family:Arial,sans-serif}
+#modal{position:fixed;inset:0;background:rgba(0,0,0,.6)}
+#modal .box{background:#fff;width:360px;margin:120px auto;padding:20px}
+#modal .actions{text-align:right}
+#modal .actions button{padding:8px 16px;margin:0}
+#modal .actions button + button{margin-left:10px}
+"""
+
+_MODAL = """<div id="modal"><div class="box">
+<p class="text">Your session is about to expire.</p>
+<div class="actions"><button onclick="document.getElementById('modal').remove()">
+Stay signed in</button><button onclick="location.href='/logout'">Sign out</button>
+</div></div></div>"""
+
+
+class _Site(BaseHTTPRequestHandler):
+    shown_dialog = False
+
+    def log_message(self, *args: Any) -> None:
+        pass
+
+    def _send(self, body: str) -> None:
+        data = (
+            f"<!doctype html><html><head><style>{_STYLE}</style></head><body>"
+            f'<div id="repo">acme / widgets</div>{body}</body></html>'
+        ).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self) -> None:  # noqa: N802 - stdlib name
+        url = urllib.parse.urlsplit(self.path)
+        query = urllib.parse.parse_qs(url.query)
+        if url.path.startswith("/issues/"):
+            n = int(url.path.rsplit("/", 1)[1])
+            _, title, state, labels = ISSUES[n - 1]
+            page = (n - 1) // PER_PAGE + 1
+            dialog = ""
+            if n == 3 and not _Site.shown_dialog:
+                _Site.shown_dialog = True
+                dialog = _MODAL
+            self._send(
+                f'<h1 id="title">{html.escape(title)}</h1>'
+                f'<span id="state">{state}</span> <span id="labels">{labels}</span>'
+                f'<p id="body">Report {n}: {html.escape(title)}.</p>'
+                f'<a id="back" href="/issues?page={page}">Back</a>{dialog}'
+            )
+            return
+        page = int(query.get("page", ["1"])[0])
+        rows = ISSUES[(page - 1) * PER_PAGE : page * PER_PAGE]
+        links = "".join(
+            f'<a class="item" href="/issues/{n}">#{n} {html.escape(t)}</a><br>'
+            for n, t, _, _ in rows
+        )
+        last = page * PER_PAGE >= len(ISSUES)
+        nxt = (
+            '<a class="next disabled">Next</a>'
+            if last
+            else f'<a class="next" href="/issues?page={page + 1}">Next</a>'
+        )
+        self._send(f'<div id="list">{links}</div><div class="pager">{nxt}</div>')
+
+
+def test_playwright_kernel_reads_list_and_detail_with_a_10px_dialog() -> None:
+    sync_api = pytest.importorskip("playwright.sync_api")
+    pytest.importorskip("openadapt_flow.compiler.living_program")
+    from openadapt_flow.compiler.living_program import LivingBranchTable
+
+    from openadapt.demo_synthesis import (
+        CrystallizationLoop,
+        InterruptState,
+        PlaywrightAnchorKernel,
+        Resolution,
+        compile_record_program,
+    )
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Site)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    _Site.shown_dialog = False
+    cat = _catalog()
+    program = compile_record_program(
+        PROGRAM, catalog=cat, input_fields=["owner", "repo"]
+    )
+    state = InterruptState(table=LivingBranchTable(), portal_origin=cat.portal_origin)
+    record = type("R", (), {"owner": "acme", "repo": "widgets"})()
+    try:
+        with sync_api.sync_playwright() as pw:
+            browser = pw.chromium.launch()
+            page = browser.new_page()
+            kernel = PlaywrightAnchorKernel(page, cat, state)
+            kernel.goto(f"{base}/issues")
+            with pytest.raises(Escalation) as exc:
+                program(record, kernel)
+            assert exc.value.code == "UNSEEN_MODAL"
+            snap = exc.value.snapshot
+            buttons = page.locator("#modal .actions button")
+            a, b = buttons.nth(0).bounding_box(), buttons.nth(1).bounding_box()
+            assert round(b["x"] - (a["x"] + a["width"])) == 10
+            snap.screenshot_png = kernel.screenshot()
+            cards: list[dict[str, Any]] = []
+
+            def resolver(card: dict[str, Any]) -> Resolution:
+                cards.append(card)
+                return Resolution("Stay signed in", "operator")
+
+            CrystallizationLoop(state, resolver=resolver).crystallize(
+                snap, known_phi_values=()
+            )
+            options = cards[0]["unresolved_slots"][0]["allowed_enum_options"]
+            assert options == ["Stay signed in", "Sign out"]
+            _Site.shown_dialog = False
+            kernel.goto(f"{base}/issues")
+            out = program(record, kernel)
+            browser.close()
+    finally:
+        server.shutdown()
+    assert [i["title"] for i in out["issues"]] == [
+        "Login page times out",
+        "Crash on empty upload",
+        "Dark mode contrast",
+    ]
+    assert out["issues"][1]["body"] == "Report 3: Crash on empty upload."
+    assert len(state.history) == 1

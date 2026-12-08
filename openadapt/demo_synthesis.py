@@ -21,6 +21,8 @@ The parts, in the order data flows through them:
   answers known pop-up dialogs from a ``LivingBranchTable`` and stops on any
   dialog it has not been taught. :func:`collect_paginated` reads a paged
   list with per-page freshness, identity and stale-clipboard checks.
+  :func:`collect_list_and_detail` opens each item of a paged list, reads its
+  detail page and returns to the same list page before moving on.
 * :class:`BatchQueueRunner` walks a CSV worklist. Each row is claimed through
   ``SharedWorkLease``, starts from :func:`recover_home_state`, gets an Ed25519
   receipt from ``openadapt.wrap``, and is committed only after its result file
@@ -802,7 +804,7 @@ def shift_trace(
                     out["result"] = table_rows(
                         ev["result"], catalog.spec(ev["anchor"]), fn
                     )
-                elif op == "collect_paginated":
+                elif op in ("collect_paginated", "collect_list_and_detail"):
                     out["result"] = paged_items(ev, fn)
                 elif op == "read_text":
                     out["result"] = fn(
@@ -850,7 +852,9 @@ def shift_trace(
 CTX_ANCHOR_METHODS = frozenset(
     {"fill", "click", "click_row", "read_text", "read_table", "is_visible"}
 )
-CTX_METHODS = CTX_ANCHOR_METHODS | {"collect_paginated", "escalate", "date"}
+#: Combinators that take anchors as keyword arguments only.
+CTX_COLLECT_METHODS = frozenset({"collect_paginated", "collect_list_and_detail"})
+CTX_METHODS = CTX_ANCHOR_METHODS | CTX_COLLECT_METHODS | {"escalate", "date"}
 CTX_ATTRIBUTES = frozenset({"today"})
 
 #: Pure value methods a program may call.
@@ -1150,9 +1154,13 @@ def verify_record_program_ast(
                             anchor_ok(node.args[0], func.attr)
                         else:
                             violations.append(f"missing_anchor_id:{func.attr}")
-                    elif func.attr == "collect_paginated":
+                    elif func.attr in CTX_COLLECT_METHODS:
                         for kw in node.keywords:
                             if kw.arg and kw.arg.endswith("_anchor"):
+                                if isinstance(kw.value, ast.Constant) and (
+                                    kw.value.value is None
+                                ):
+                                    continue
                                 anchor_ok(kw.value, kw.arg)
                             elif kw.arg == "fields":
                                 if not isinstance(kw.value, ast.Dict):
@@ -1161,7 +1169,7 @@ def verify_record_program_ast(
                                     for v in kw.value.values:
                                         anchor_ok(v, "fields")
                         if node.args:
-                            violations.append("collect_paginated_takes_keywords_only")
+                            violations.append(f"{func.attr}_takes_keywords_only")
                 elif func.attr not in PURE_METHODS:
                     violations.append(f"forbidden_method:{func.attr}")
             elif isinstance(func, ast.Name):
@@ -1420,6 +1428,15 @@ def _identity_matches(identity_text: str, expected: Mapping[str, str]) -> bool:
     return True
 
 
+def _compact(text: str) -> str:
+    """Letters and digits only, case-folded.
+
+    Screen text read by OCR often loses the spaces between words, so a copied
+    body is compared with the visible one on letters and digits alone.
+    """
+    return re.sub(r"[\W_]+", "", text.casefold())
+
+
 def collect_paginated(
     pager: Pager,
     *,
@@ -1438,8 +1455,9 @@ def collect_paginated(
     run escalates ``WRONG_RECORD``. The page content digest must differ from
     the previous page's (``STALE_PAGE``). Items whose status is in
     ``skip_statuses`` are skipped. The body is copied through the clipboard
-    with a sentinel written first; a copy that leaves the sentinel or does not
-    equal the visible body is retried, then escalates ``STALE_CLIPBOARD``.
+    with a sentinel written first; a copy that leaves the sentinel or whose
+    letters and digits differ from the visible body's is retried, then
+    escalates ``STALE_CLIPBOARD``.
     The list ends when Next is disabled, or, with no Next control, when
     scrolling no longer changes the page.
     """
@@ -1460,11 +1478,11 @@ def collect_paginated(
         fields = pager.read_fields()
         status = fields.pop(status_field, "")
         if status.strip().casefold() not in skip:
-            body = " ".join(pager.visible_body().split())
+            body = _compact(pager.visible_body())
             text = None
             for _attempt in range(copy_retries + 1):
                 copied = pager.copy_body(CLIPBOARD_SENTINEL)
-                if copied != CLIPBOARD_SENTINEL and " ".join(copied.split()) == body:
+                if copied != CLIPBOARD_SENTINEL and _compact(copied) == body:
                     text = copied
                     break
                 pager.wait(settle_s)
@@ -1483,6 +1501,142 @@ def collect_paginated(
         else:
             if state is None:
                 break  # scroll mode: the page stopped moving, so the list ended
+            raise Escalation("STALE_PAGE", "Next did not load a new page")
+    return items
+
+
+# ---------------------------------------------------------------------------
+# Runtime combinator 3: collect_list_and_detail
+# ---------------------------------------------------------------------------
+
+
+class ListDetailPager(Protocol):
+    """What :func:`collect_list_and_detail` needs from a list with detail pages."""
+
+    def identity_text(self) -> str:
+        """Identity header on the list page."""
+        ...
+
+    def detail_identity_text(self) -> str:
+        """Identity header on a detail page."""
+        ...
+
+    def is_empty(self) -> bool: ...
+
+    def page_digest(self) -> str:
+        """Digest of the list page's items."""
+        ...
+
+    def item_count(self) -> int: ...
+
+    def open_item(self, index: int) -> None: ...
+
+    def detail_ready(self) -> bool:
+        """True once a detail page is on screen."""
+        ...
+
+    def detail_digest(self) -> str: ...
+
+    def read_detail(self) -> dict[str, str]: ...
+
+    def back(self) -> None:
+        """Return from a detail page to the list page it was opened from."""
+        ...
+
+    def next_state(self) -> bool | None:
+        """True: Next enabled. False: Next shown disabled. None: no Next shown."""
+        ...
+
+    def advance(self) -> None: ...
+
+    def wait(self, seconds: float) -> None: ...
+
+
+def _has_phrase(text: str, phrase: str) -> bool:
+    phrase = re.escape(" ".join(phrase.casefold().split()))
+    pattern = r"(?<![\w-])" + phrase + r"(?![\w-])"
+    return re.search(pattern, " ".join(text.casefold().split())) is not None
+
+
+def collect_list_and_detail(
+    pager: ListDetailPager,
+    *,
+    identity: Mapping[str, str],
+    skip_statuses: Sequence[str] = ("in error",),
+    status_fields: Sequence[str] = ("status",),
+    max_pages: int = 50,
+    max_items_per_page: int = 100,
+    settle_polls: int = 40,
+    settle_s: float = 0.05,
+) -> list[dict[str, str]]:
+    """Open every item of a paged list, read its detail page, and come back.
+
+    On every list page the identity header must show all of ``identity`` (at
+    least two fields) or the run escalates ``WRONG_RECORD``, and the page
+    digest must differ from the previous page's (``STALE_PAGE``). For each
+    item: open it, wait for a detail page whose digest differs from the
+    previous item's (``STALE_DETAIL``), check the detail page's identity
+    header the same way, read its fields, go back, and wait until the list
+    page digest equals the one recorded before the item was opened
+    (``LOST_PLACE``). An item is skipped when any of ``status_fields``
+    contains one of ``skip_statuses`` as a whole phrase; status fields are
+    dropped from the output. The list ends only when Next is shown disabled.
+    A list with no Next control at all counts as one page only on the first
+    page; a Next control that vanishes later escalates ``NEXT_UNKNOWN``.
+    """
+    expected = {k: str(v) for k, v in identity.items() if str(v).strip()}
+    if len(expected) < 2:
+        raise Escalation("WEAK_IDENTITY", "need at least two identity fields")
+
+    def poll(check: Callable[[], bool]) -> bool:
+        for _poll in range(settle_polls):
+            if check():
+                return True
+            pager.wait(settle_s)
+        return check()
+
+    items: list[dict[str, str]] = []
+    prev_digest: str | None = None
+    for page_no in loop_guard(max_iters=max_pages + 1):
+        if not _identity_matches(pager.identity_text(), expected):
+            raise Escalation("WRONG_RECORD", "list identity header does not match")
+        if pager.is_empty():
+            break
+        digest = pager.page_digest()
+        if digest == prev_digest:
+            raise Escalation("STALE_PAGE", "page did not change")
+        count = pager.item_count()
+        if count > max_items_per_page:
+            raise Escalation("LOOP_GUARD_EXCEEDED", "too many items on one page")
+        prev_detail: str | None = None
+        for index in range(count):
+            pager.open_item(index)
+            if not poll(
+                lambda: pager.detail_ready() and pager.detail_digest() != prev_detail
+            ):
+                raise Escalation("STALE_DETAIL", "detail page did not load")
+            if not _identity_matches(pager.detail_identity_text(), expected):
+                raise Escalation(
+                    "WRONG_RECORD", "detail identity header does not match"
+                )
+            prev_detail = pager.detail_digest()
+            fields = pager.read_detail()
+            statuses = [fields.pop(name, "") for name in status_fields]
+            if not any(_has_phrase(v, s) for v in statuses for s in skip_statuses):
+                items.append(fields)
+            pager.back()
+            if not poll(lambda: pager.page_digest() == digest):
+                raise Escalation("LOST_PLACE", "back did not return to the same page")
+        prev_digest = digest
+        state = pager.next_state()
+        if state is False:
+            break
+        if state is None:
+            if page_no == 0:
+                break
+            raise Escalation("NEXT_UNKNOWN", "Next control is gone")
+        pager.advance()
+        if not poll(lambda: pager.page_digest() != digest):
             raise Escalation("STALE_PAGE", "Next did not load a new page")
     return items
 
@@ -1811,6 +1965,42 @@ class PlaywrightAnchorKernel:
         self.clear_interrupts()
         return collect_paginated(pager, identity=identity, skip_statuses=skip_statuses)
 
+    def collect_list_and_detail(
+        self,
+        *,
+        item_anchor: str,
+        next_anchor: str,
+        next_disabled_anchor: str,
+        identity_anchor: str,
+        detail_identity_anchor: str,
+        detail_ready_anchor: str,
+        fields: Mapping[str, str],
+        identity: Mapping[str, str],
+        back_anchor: str | None = None,
+        empty_anchor: str | None = None,
+        skip_statuses: Sequence[str] = ("in error",),
+        status_fields: Sequence[str] = ("status",),
+    ) -> list[dict[str, str]]:
+        pager = _PlaywrightListDetailPager(
+            self,
+            item_anchor=item_anchor,
+            next_anchor=next_anchor,
+            next_disabled_anchor=next_disabled_anchor,
+            identity_anchor=identity_anchor,
+            detail_identity_anchor=detail_identity_anchor,
+            detail_ready_anchor=detail_ready_anchor,
+            back_anchor=back_anchor,
+            empty_anchor=empty_anchor,
+            fields=dict(fields),
+        )
+        self.clear_interrupts()
+        return collect_list_and_detail(
+            pager,
+            identity=identity,
+            skip_statuses=skip_statuses,
+            status_fields=status_fields,
+        )
+
     # -- session helpers (not exposed to programs) -------------------------------
     def goto(self, url: str) -> None:
         self.page.goto(url)
@@ -1821,6 +2011,9 @@ class PlaywrightAnchorKernel:
 
     def screenshot(self) -> bytes:
         return self.page.screenshot()
+
+    def wait(self, seconds: float) -> None:
+        self.page.wait_for_timeout(int(seconds * 1000))
 
 
 class _PlaywrightPager:
@@ -1886,7 +2079,57 @@ class _PlaywrightPager:
             )
 
     def wait(self, seconds: float) -> None:
-        self.k.page.wait_for_timeout(int(seconds * 1000))
+        self.k.wait(seconds)
+
+
+class _PlaywrightListDetailPager(_PlaywrightPager):
+    def _visible(self, anchor_id: str | None) -> bool:
+        if not anchor_id:
+            return False
+        loc = self.k._loc(anchor_id)
+        return loc.count() > 0 and loc.first.is_visible()
+
+    def detail_identity_text(self) -> str:
+        return self._text(self.a["detail_identity_anchor"])
+
+    def item_count(self) -> int:
+        return self.k._loc(self.a["item_anchor"]).count()
+
+    def page_digest(self) -> str:
+        texts = self.k._loc(self.a["item_anchor"]).all_inner_texts()
+        joined = "\n".join(" ".join(t.split()) for t in texts)
+        return hashlib.sha256(joined.encode("utf-8")).hexdigest()
+
+    def open_item(self, index: int) -> None:
+        loc = self.k._loc(self.a["item_anchor"]).nth(int(index))
+        self.k._step(lambda: loc.click(timeout=self.k.timeout_ms), settle=True)
+
+    def detail_ready(self) -> bool:
+        return self._visible(self.a["detail_ready_anchor"])
+
+    def detail_digest(self) -> str:
+        text = "\n".join(self._text(a) for a in self.a["fields"].values())
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    def read_detail(self) -> dict[str, str]:
+        return self.read_fields()
+
+    def back(self) -> None:
+        back = self.a.get("back_anchor")
+        if back:
+            loc = self.k._loc(back)
+            self.k._step(
+                lambda: loc.first.click(timeout=self.k.timeout_ms), settle=True
+            )
+        else:
+            self.k._step(lambda: self.k.page.go_back(), settle=True)
+
+    def next_state(self) -> bool | None:
+        if self._visible(self.a["next_anchor"]):
+            return True
+        if self._visible(self.a["next_disabled_anchor"]):
+            return False
+        return None
 
 
 class RecordingKernel:
@@ -1941,6 +2184,13 @@ class RecordingKernel:
         self.events.append({"op": "collect_paginated", "args": args, "result": out})
         return out
 
+    def collect_list_and_detail(self, **kwargs: Any) -> list[dict[str, str]]:
+        out = self.inner.collect_list_and_detail(**kwargs)
+        self.events.append(
+            {"op": "collect_list_and_detail", "args": dict(kwargs), "result": out}
+        )
+        return out
+
 
 # ---------------------------------------------------------------------------
 # Home-state recovery
@@ -1959,19 +2209,17 @@ def recover_home_state(
     cat = kernel.catalog
     for attempt in range(12):
         kernel.clear_interrupts()
-        home = kernel.page.locator(cat.spec(cat.home_anchor).selector)
-        if home.count() > 0 and home.first.is_visible():
+        if kernel.is_visible(cat.home_anchor):
             return
         for anchor in cat.close_anchors:
-            loc = kernel.page.locator(cat.spec(anchor).selector)
-            if loc.count() > 0 and loc.first.is_visible():
+            if kernel.is_visible(anchor):
                 kernel.click(anchor)
                 break
         else:
             if home_url and attempt % 3 == 2:
                 kernel.goto(home_url)
             else:
-                kernel.page.wait_for_timeout(100)
+                kernel.wait(0.1)
     raise Escalation("HOME_NOT_REACHED", "could not return to the home screen")
 
 
@@ -2394,8 +2642,20 @@ ctx methods (anchor ids must be string literals from anchor_catalog):
                                     skip_statuses are skipped (default: In
                                     Error); identity needs at least two values
                                     that the identity header must show.
-Call collect_paginated with the same keyword arguments the demonstrations
-show, and pass its result through unchanged.
+  ctx.collect_list_and_detail(item_anchor=..., next_anchor=...,
+      next_disabled_anchor=..., identity_anchor=...,
+      detail_identity_anchor=..., detail_ready_anchor=..., back_anchor=...,
+      empty_anchor=..., fields={"name": anchor, ...},
+      identity={"key": value, ...}, skip_statuses=[...],
+      status_fields=[...])
+                                    open each item of a paged list, read the
+                                    fields on its detail page, go back, and
+                                    continue until Next is disabled; returns
+                                    a list of dicts with the fields; items
+                                    whose status_fields contain a skip status
+                                    are skipped and status fields are dropped.
+Call collect_paginated and collect_list_and_detail with the same keyword
+arguments the demonstrations show, and pass their result through unchanged.
 
 Rules (a static checker rejects the program otherwise):
 - Only the one function. No imports, classes, nested functions, lambdas,
@@ -2846,7 +3106,8 @@ _FEEDBACK_VOCAB = (
     "indirect nested function fields dict takes keywords double star kwargs field "
     "PROGRAM REJECTED UNSEEN MODAL INTERRUPT LOOP WRONG RECORD STALE PAGE CLIPBOARD WEAK "
     "IDENTITY BAD DATE OUTPUT GUARD EXCEEDED UNKNOWN ANCHOR OPTION "
-    "builtin rebinding WORK BUDGET ERROR BANNER WRITE REJECTED"
+    "builtin rebinding WORK BUDGET ERROR BANNER WRITE REJECTED DETAIL LOST PLACE "
+    "NEXT list and detail"
 ).split()
 
 
