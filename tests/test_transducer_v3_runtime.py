@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -268,7 +268,10 @@ def test_stall_detector_receives_only_supported_optional_inputs(signature, expec
         "extended": extended,
         "kwargs": kwargs,
     }[signature]
-    wrapped, _ = _wrap({"type": "click", "target_name": "Open"})
+    wrapped, _ = _wrap(
+        {"type": "click", "target_name": "Open"},
+        {"type": "click", "target_name": "Next"},
+    )
     state = wrapped.get_state("default-run", "default-task")
     wrapped._v3.ep(state).detector = SimpleNamespace(observe_step=observe_step)
     dom = [{"tag": "button", "selector": "#open"}]
@@ -276,8 +279,14 @@ def test_stall_detector_receives_only_supported_optional_inputs(signature, expec
     observation.update(screenshot=b"frame", text_digest="page-a")
 
     wrapped.act(observation, {"instruction": "Open the record."})
+    wrapped.act(observation, {"instruction": "Open the record."})
 
-    captured.assert_called_once_with(
+    # Each screen is credited to the action that produced it: none for the
+    # first screen, the "Open" click for the second. The action chosen on a
+    # screen has not run yet when that screen is observed.
+    first, second = captured.call_args_list
+    assert first == call(observation["url"], dom, b"frame", None, **expected)
+    assert second == call(
         observation["url"],
         dom,
         b"frame",
