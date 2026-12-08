@@ -23,7 +23,7 @@ const vm = require('vm');
 const [bgPath, scenarioJson] = process.argv.slice(1);
 const scenario = JSON.parse(scenarioJson);
 
-const listeners = { onMessage: [], tabsCreated: [], tabsRemoved: [] };
+const listeners = { onMessage: [], tabsCreated: [], tabsUpdated: [], tabsRemoved: [] };
 let tabs = scenario.tabs.slice();
 let lastFocusedWindowId = scenario.lastFocusedWindowId;
 let hostState = scenario.hostState || null;
@@ -119,7 +119,7 @@ const chromeMock = {
   },
   tabs: {
     onCreated: { addListener: (fn) => listeners.tabsCreated.push(fn) },
-    onUpdated: { addListener: () => {} },
+    onUpdated: { addListener: (fn) => listeners.tabsUpdated.push(fn) },
     onRemoved: { addListener: (fn) => listeners.tabsRemoved.push(fn) },
     query(q, cb) {
       queries.push(q);
@@ -190,9 +190,17 @@ async function evidence(tabId, frameId) {
     else if (step.op === 'evidence') Object.assign(r, await evidence(step.tabId, step.frameId));
     else if (step.op === 'open') {
       const tab = Object.assign({ active: true }, step.tab);
-      tabs.push(tab);
+      // `stored` is what chrome.tabs.get reports once the tab exists.
+      tabs.push(Object.assign({}, tab, step.stored || {}));
       listeners.tabsCreated.forEach((fn) => fn(tab));
       if (step.wait !== false) await tick();
+    } else if (step.op === 'update') {
+      const i = tabs.findIndex((t) => t.id === step.tabId);
+      const change = step.change;
+      if (i >= 0 && change.url) tabs[i] = Object.assign({}, tabs[i], { url: change.url });
+      const tab = i >= 0 ? tabs[i] : { id: step.tabId };
+      listeners.tabsUpdated.forEach((fn) => fn(step.tabId, change, tab));
+      await tick();
     } else if (step.op === 'close') {
       tabs = tabs.filter((t) => t.id !== step.tabId);
       listeners.tabsRemoved.forEach((fn) => fn(step.tabId, {}));
@@ -1733,6 +1741,9 @@ def test_a_run_tab_bound_after_recording_starts_gets_the_recording_state() -> No
     assert {"step": 4, "tabId": 30, "type": "SET_RECORDING", "active": False} in on_end
 
 
+_SSO = {"windowId": 3, "pendingUrl": "https://sso.example.com/login"}
+
+
 def test_a_popup_opened_by_a_run_popup_while_recording_elsewhere_is_captured() -> None:
     billing_here = {**_BILLING_TAB, "windowId": 1, "active": False}
     out = _run(
@@ -1743,8 +1754,8 @@ def test_a_popup_opened_by_a_run_popup_while_recording_elsewhere_is_captured() -
             "steps": [
                 _start(window_id=1),
                 _sync(windowId=1, tabId=30),
-                {"op": "open", "tab": {"id": 31, "windowId": 3, "openerTabId": 30}},
-                {"op": "open", "tab": {"id": 32, "windowId": 3, "openerTabId": 31}},
+                {"op": "open", "tab": {**_SSO, "id": 31, "openerTabId": 30}},
+                {"op": "open", "tab": {**_SSO, "id": 32, "openerTabId": 31}},
                 {"op": "evidence", "tabId": 32},
                 {
                     "op": "host",
@@ -2042,7 +2053,8 @@ def test_a_new_tab_opened_from_the_recorded_tab_is_not_its_popup(page: dict) -> 
     ({}, {"pendingUrl": ""}, {"pendingUrl": "about:blank"}, {"url": "about:blank"}),
 )
 def test_a_page_opened_popup_with_no_url_yet_is_still_captured(page: dict) -> None:
-    # window.open() and target=_blank tabs start blank or at their target.
+    # window.open(url) tabs open with no URL Chrome shows the extension, then
+    # load their web page first, before any other page.
     out = _run(
         {
             "lastFocusedWindowId": 1,
@@ -2054,12 +2066,215 @@ def test_a_page_opened_popup_with_no_url_yet_is_still_captured(page: dict) -> No
                     "tab": {"id": 77, "windowId": 3, "openerTabId": 10, **page},
                 },
                 {"op": "evidence", "tabId": 77},
+                _update(77, status="loading", url="https://sso.example.com/login"),
+                {"op": "evidence", "tabId": 77},
             ],
         }
     )
-    _, opened, probe = out["results"]
-    assert opened["popups"] == [77]
+    _, opened, early, loaded, probe = out["results"]
+    # Not captured while it could still be the user's own new tab.
+    assert opened["popups"] == [] and early["captured"] is False
+    assert loaded["popups"] == [77]
     assert probe["captured"] is True
+
+
+def _update(tab_id: int, **change: object) -> dict:
+    return {"op": "update", "tabId": tab_id, "change": change}
+
+
+def _ready(tab_id: int, url: str, *, has_opener: bool) -> dict:
+    return {
+        "op": "send",
+        "msg": {"type": "CONTENT_READY", "hasOpener": has_opener},
+        "sender": {"tab": {"id": tab_id, "url": url}, "frameId": 0},
+    }
+
+
+_MAIL = "https://mail.example.test/"
+
+
+def _assert_never_captured(out: dict, tab_id: int) -> None:
+    for step in out["results"]:
+        assert tab_id not in step["popups"]
+        if step["op"] == "evidence":
+            assert step["active"] is False and step["captured"] is False
+        if "runActive" in step.get("reply", {}):  # CONTENT_READY replies
+            assert step["reply"].get("active") is not True
+            assert step["reply"].get("runActive") is not True
+    assert not any(m["tabId"] == tab_id and m["active"] for m in out["tabMessages"])
+
+
+def test_a_new_tab_whose_page_chrome_hides_is_not_a_popup() -> None:
+    # Real Chrome, without the tabs permission: Ctrl+T gives the new tab the
+    # recorded tab as opener and no URL, its new-tab page loads with no URL
+    # either, then the user types their webmail's address.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "tabs": [_EMR_TAB],
+            "steps": [
+                _start(window_id=1),
+                {"op": "open", "tab": {"id": 77, "windowId": 1, "openerTabId": 10}},
+                _update(77, status="loading"),
+                _update(77, status="complete"),
+                {"op": "evidence", "tabId": 77},
+                _update(77, status="loading", url=_MAIL),
+                _ready(77, _MAIL, has_opener=False),
+                {"op": "evidence", "tabId": 77},
+                _update(77, status="complete"),
+                {"op": "evidence", "tabId": 77},
+            ],
+        }
+    )
+    assert out["results"][0]["recordingTabId"] == 10
+    _assert_never_captured(out, 77)
+
+
+def test_a_new_tab_that_shows_its_browser_page_is_never_a_popup() -> None:
+    # Where Chrome does name the new-tab page, the tab is dropped at once and
+    # the web page typed into it later never joins.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "tabs": [_EMR_TAB],
+            "steps": [
+                _start(window_id=1),
+                {"op": "open", "tab": {"id": 77, "windowId": 1, "openerTabId": 10}},
+                _update(77, status="loading", url="chrome://new-tab-page/"),
+                _update(77, status="loading", url=_MAIL),
+                _ready(77, _MAIL, has_opener=True),
+                {"op": "evidence", "tabId": 77},
+            ],
+        }
+    )
+    _assert_never_captured(out, 77)
+
+
+def test_a_tracked_popup_that_loads_a_browser_page_is_evicted() -> None:
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "tabs": [_EMR_TAB],
+            "steps": [
+                _start(window_id=1),
+                {
+                    "op": "open",
+                    "tab": {
+                        "id": 77,
+                        "windowId": 3,
+                        "openerTabId": 10,
+                        "pendingUrl": "https://sso.example.com/login",
+                    },
+                },
+                {"op": "evidence", "tabId": 77},
+                _update(77, url="chrome://new-tab-page/"),
+                _update(77, status="loading", url=_MAIL),
+                {"op": "evidence", "tabId": 77},
+            ],
+        }
+    )
+    _, opened, before, evicted, _mail, after = out["results"]
+    assert opened["popups"] == [77] and before["captured"] is True
+    assert evicted["popups"] == [] and after["popups"] == []
+    assert after["active"] is False and after["captured"] is False
+    revoked = [
+        (m["type"], m["active"])
+        for m in out["tabMessages"]
+        if m["tabId"] == 77 and m["step"] == 3
+    ]
+    assert ("SET_RECORDING", False) in revoked
+    assert ("SET_RUN_ACTIVE", False) in revoked
+
+
+def test_a_blank_popup_its_opener_navigates_is_captured() -> None:
+    # window.open() with no URL loads about:blank (hidden, like a new-tab
+    # page); the web page its opener then loads keeps window.opener.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "tabs": [_EMR_TAB],
+            "steps": [
+                _start(window_id=1),
+                {"op": "open", "tab": {"id": 77, "windowId": 3, "openerTabId": 10}},
+                _update(77, status="loading"),
+                _update(77, status="complete"),
+                _update(77, status="loading", url="https://sso.example.com/login"),
+                {"op": "evidence", "tabId": 77},
+                _ready(77, "https://sso.example.com/login", has_opener=True),
+                {"op": "evidence", "tabId": 77},
+            ],
+        }
+    )
+    results = out["results"]
+    assert results[4]["popups"] == [] and results[5]["captured"] is False
+    assert results[6]["reply"]["active"] is True
+    assert results[6]["popups"] == [77]
+    assert results[7]["captured"] is True
+
+
+def test_a_subframe_opener_never_admits_a_new_tab() -> None:
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "tabs": [_EMR_TAB],
+            "steps": [
+                _start(window_id=1),
+                {"op": "open", "tab": {"id": 77, "windowId": 1, "openerTabId": 10}},
+                _update(77, status="complete"),
+                _update(77, status="loading", url=_MAIL),
+                {
+                    "op": "send",
+                    "msg": {"type": "CONTENT_READY", "hasOpener": True},
+                    "sender": {"tab": {"id": 77, "url": _MAIL}, "frameId": 4},
+                },
+                _ready(77, _MAIL, has_opener=False),
+                _ready(77, _MAIL, has_opener=True),
+                {"op": "evidence", "tabId": 77},
+            ],
+        }
+    )
+    _assert_never_captured(out, 77)
+
+
+def test_a_link_tab_chrome_names_on_lookup_is_captured() -> None:
+    # A target=_blank tab opens with no URL, but chrome.tabs.get already
+    # names the web page it is about to load.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "tabs": [_EMR_TAB],
+            "steps": [
+                _start(window_id=1),
+                {
+                    "op": "open",
+                    "tab": {"id": 77, "windowId": 3, "openerTabId": 10},
+                    "stored": {"pendingUrl": "https://sso.example.com/login"},
+                },
+                {"op": "tick"},
+                {"op": "evidence", "tabId": 77},
+            ],
+        }
+    )
+    assert out["results"][2]["popups"] == [77]
+    assert out["results"][3]["captured"] is True
+
+
+def test_a_blank_tab_is_not_admitted_after_its_recording_ends() -> None:
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "tabs": [_EMR_TAB],
+            "steps": [
+                _start(window_id=1),
+                {"op": "open", "tab": {"id": 77, "windowId": 3, "openerTabId": 10}},
+                _stop(),
+                _start(window_id=1),
+                _update(77, status="loading", url="https://sso.example.com/login"),
+                {"op": "evidence", "tabId": 77},
+            ],
+        }
+    )
+    _assert_never_captured(out, 77)
 
 
 def test_a_restarted_worker_never_binds_a_run_stored_with_no_tab() -> None:

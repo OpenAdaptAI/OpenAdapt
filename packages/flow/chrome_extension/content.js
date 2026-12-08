@@ -882,7 +882,13 @@
   // Ask background for current state on load (idempotent).
   // Outside an active run, do zero background DOM scanning or mutation observing.
   try {
-    chrome.runtime.sendMessage({ type: 'CONTENT_READY' }, (resp) => {
+    // A popup's page keeps the window.opener of the page that opened it; a
+    // URL the user typed in their own new tab has none.
+    let hasOpener = false;
+    try {
+      hasOpener = window.top === window && window.opener != null;
+    } catch (e) {}
+    chrome.runtime.sendMessage({ type: 'CONTENT_READY', hasOpener }, (resp) => {
       if (resp && typeof resp.authPaused === 'boolean') setAuthPaused(resp.authPaused);
       if (resp && typeof resp.active === 'boolean') setRecording(resp.active);
       if (resp && resp.runActive) setRunActive(true);

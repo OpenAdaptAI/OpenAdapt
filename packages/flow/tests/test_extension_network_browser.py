@@ -69,6 +69,8 @@ def extension(tmp_path):
                 args=[
                     f"--disable-extensions-except={EXT}",
                     f"--load-extension={EXT}",
+                    # A webmail host for the new-tab tests, served locally.
+                    "--host-resolver-rules=MAP mail.example.test 127.0.0.1",
                 ],
             )
         except Exception as exc:  # noqa: BLE001 - no browser on this machine
@@ -250,3 +252,88 @@ def test_real_chrome_withheld_subtree_leaf_never_reaches_native_disk(
     assert "ordinary browser note" in stored
     assert leaf not in stored
     assert leaf not in json.dumps(posted)
+
+
+def _kinds(worker) -> list[str]:
+    return [
+        m["evidence"].get("kind")
+        for m in worker.evaluate("() => globalThis.__posted")
+        if m.get("evidence")
+    ]
+
+
+def _popup_ids(worker) -> list[int]:
+    return [
+        p["childTabId"]
+        for p in worker.evaluate("() => __openadaptExtensionBackground.trackedPopups")
+    ]
+
+
+def _use_page(page) -> None:
+    """Type into and save from `page`, as a user would."""
+    page.evaluate(
+        "() => { document.body.insertAdjacentHTML('beforeend', '<input id=f>'); }"
+    )
+    page.click("#f")
+    page.type("#f", "hi")
+    page.evaluate("() => fetch('/api/send', {method: 'POST', body: '{}'})")
+
+
+def _record(context, worker, server):
+    recorded = context.new_page()
+    recorded.goto(server + "/form")
+    recorded_id = _tab_id(worker, server + "/form")
+    bound = worker.evaluate(
+        "(id) => __openadaptExtensionBackground.setRecording(true, id)", recorded_id
+    )
+    assert bound == recorded_id
+    return recorded
+
+
+def test_real_chrome_new_tab_from_the_recorded_tab_is_not_captured(extension, server):
+    """Ctrl+T while recording: Chrome gives the new tab the recorded tab as
+    opener and hides its new-tab page's URL; the webmail typed into it next is
+    the user's own and never leaves the browser."""
+    context, worker = extension
+    recorded = _record(context, worker, server)
+    cdp = context.new_cdp_session(recorded)
+    with context.expect_page() as opened:
+        cdp.send("Target.createTarget", {"url": "chrome://newtab/"})
+    new_tab = opened.value
+    new_tab.wait_for_timeout(500)
+    assert _popup_ids(worker) == []
+    port = server.rsplit(":", 1)[1]
+    new_tab.goto(f"http://mail.example.test:{port}/inbox")
+    _use_page(new_tab)
+    new_tab.wait_for_timeout(800)
+    assert _popup_ids(worker) == []
+    assert _kinds(worker) == []
+
+
+@pytest.mark.parametrize(
+    "blank", [False, True], ids=["with_url", "blank_then_opener_navigates"]
+)
+def test_real_chrome_page_opened_popup_is_still_captured(extension, server, blank):
+    context, worker = extension
+    recorded = _record(context, worker, server)
+    recorded.bring_to_front()
+    with context.expect_page() as opened:
+        if blank:
+            recorded.evaluate("() => { window.__popup = window.open(); }")
+        else:
+            recorded.evaluate("(url) => { window.open(url); }", server + "/popup")
+    popup = opened.value
+    if blank:
+        recorded.wait_for_timeout(300)
+        recorded.evaluate(
+            "(url) => { window.__popup.location = url; }", server + "/popup"
+        )
+        popup.wait_for_url("**/popup")
+    popup.wait_for_load_state()
+    _use_page(popup)
+    for _ in range(50):
+        if "network_save" in _kinds(worker):
+            break
+        popup.wait_for_timeout(100)
+    assert len(_popup_ids(worker)) == 1
+    assert "network_save" in _kinds(worker)

@@ -701,6 +701,11 @@ function sameOpenerScope(a, b) {
 
 function isPageOpenedTabUrl(url) {
   if (typeof url !== 'string' || !url || url === 'about:blank') return true;
+  return isWebUrl(url);
+}
+
+function isWebUrl(url) {
+  if (typeof url !== 'string' || !url) return false;
   try {
     const protocol = new URL(url).protocol;
     return protocol === 'http:' || protocol === 'https:';
@@ -709,7 +714,120 @@ function isPageOpenedTabUrl(url) {
   }
 }
 
-async function trackOpenedChildTab(tab) {
+// Tabs opened from a capture tab with no web URL yet: tabId -> { tab, scope,
+// sawHiddenPage }. Without the tabs permission Chrome hides every URL but a
+// web page's, so a tab the user opens with + or Ctrl+T (which Chrome also
+// gives the active tab as opener) looks just like a blank window.open() popup.
+// Neither is captured until it shows it is page-opened: its first page is a
+// web page (window.open(url), target=_blank), or its web page still has the
+// window.opener that a typed URL in a new tab never has.
+const blankOpenedTabs = new Map();
+
+function handleOpenedTab(tab) {
+  if (!hasActiveRun()) return;
+  if (!tab || !Number.isInteger(tab.id) || !Number.isInteger(tab.openerTabId)) return;
+  if (!isPageOpenedTabUrl(tab.pendingUrl) || !isPageOpenedTabUrl(tab.url)) return;
+  if (isWebUrl(tab.pendingUrl) || isWebUrl(tab.url)) {
+    void trackOpenedChildTab(tab);
+    return;
+  }
+  const scope = openerScope(tab.openerTabId);
+  if (!scope) return;
+  blankOpenedTabs.set(tab.id, { tab, scope, sawHiddenPage: false });
+  // A target=_blank link's tab names its web page here before it loads.
+  try {
+    if (chrome && chrome.tabs && typeof chrome.tabs.get === 'function') {
+      Promise.resolve(chrome.tabs.get(tab.id))
+        .then((current) => {
+          const pending = blankOpenedTabs.get(tab.id);
+          if (
+            pending &&
+            !pending.sawHiddenPage &&
+            current &&
+            (isWebUrl(current.pendingUrl) || isWebUrl(current.url))
+          ) {
+            void admitBlankOpenedTab(tab.id);
+          }
+        })
+        .catch(() => {});
+    }
+  } catch (e) {}
+}
+
+function admitBlankOpenedTab(tabId) {
+  const pending = blankOpenedTabs.get(tabId);
+  if (!pending) return Promise.resolve(null);
+  blankOpenedTabs.delete(tabId);
+  return trackOpenedChildTab(pending.tab, pending.scope);
+}
+
+function handleTabUpdated(tabId, changeInfo, tab) {
+  const url = [changeInfo && changeInfo.url, tab && tab.url, tab && tab.pendingUrl].find(
+    (u) => typeof u === 'string' && u
+  );
+  // A browser page (new tab, settings, another extension) is the user's own
+  // tab, even if it began as a popup.
+  if (url && !isPageOpenedTabUrl(url)) {
+    blankOpenedTabs.delete(tabId);
+    evictTrackedPopup(tabId);
+    return;
+  }
+  const pending = blankOpenedTabs.get(tabId);
+  if (!pending) return;
+  if (isWebUrl(url)) {
+    if (!pending.sawHiddenPage) void admitBlankOpenedTab(tabId);
+  } else if (changeInfo && changeInfo.status) {
+    // A page Chrome does not name (a new-tab page or about:blank) loaded
+    // first: only the window.opener of the web page that follows tells a
+    // blank popup from the user's own new tab.
+    pending.sawHiddenPage = true;
+  }
+}
+
+function handleContentReady(sender, sendResponse) {
+  if (
+    lastCopilotHighlights.length > 0 &&
+    sender &&
+    sender.tab &&
+    Number.isInteger(sender.tab.id)
+  ) {
+    try {
+      chrome.tabs.sendMessage(
+        sender.tab.id,
+        {
+          type: 'COPILOT_APPLY_HIGHLIGHTS',
+          highlights: lastCopilotHighlights,
+          forceScroll: false,
+        },
+        () => {
+          void (chrome.runtime && chrome.runtime.lastError);
+        }
+      );
+    } catch (e) {}
+  }
+  const senderTabId = sender && sender.tab && Number.isInteger(sender.tab.id) ? sender.tab.id : null;
+  const isTrackedPopup = Number.isInteger(senderTabId) && isLivePopup(senderTabId);
+  const runActiveForTab =
+    (hasActiveRun() && Number.isInteger(activeRunTabId) && senderTabId === activeRunTabId) ||
+    isTrackedPopup;
+  sendResponse({
+    active: recording && isCaptureTab(senderTabId),
+    runActive: runActiveForTab,
+    authPaused: isTabAuthPaused(senderTabId),
+  });
+}
+
+function evictTrackedPopup(tabId) {
+  if (!trackedPopups.delete(tabId)) return false;
+  persistSession(SESSION_POPUPS_KEY, serializePopups());
+  pruneOrphanedPopups();
+  if (!isCaptureTab(tabId)) revokeCaptureInTab(tabId);
+  return true;
+}
+
+// `createdScope`, for a tab admitted after it opened, is the scope it opened
+// in: it joins only while that scope still holds.
+async function trackOpenedChildTab(tab, createdScope) {
   // Never track popups or steal focus outside an active OpenAdapt run or recording.
   if (!hasActiveRun()) return null;
   if (!tab || !Number.isInteger(tab.id) || !Number.isInteger(tab.openerTabId)) return null;
@@ -721,7 +839,7 @@ async function trackOpenedChildTab(tab) {
   // recording, by a popup already tracked) join the capture scope.
   const opener = tab.openerTabId;
   const scope = openerScope(opener);
-  if (!scope) {
+  if (!scope || (createdScope && !sameOpenerScope(createdScope, scope))) {
     return null;
   }
   // The scope is taken when the popup opens; storage restore and the parent
@@ -803,6 +921,7 @@ function clearAuthStateForTab(tabId) {
 }
 
 async function handleClosedChildTab(tabId) {
+  blankOpenedTabs.delete(tabId);
   if (!(await ensureSessionHydrated()) && Number.isInteger(tabId)) {
     tabsClosedBeforeHydration.add(tabId);
   }
@@ -1018,12 +1137,11 @@ if (typeof chrome !== 'undefined') {
   void ensureSessionHydrated();
   try {
     if (chrome.tabs && chrome.tabs.onCreated && typeof chrome.tabs.onCreated.addListener === 'function') {
-      chrome.tabs.onCreated.addListener((tab) => {
-        void trackOpenedChildTab(tab);
-      });
+      chrome.tabs.onCreated.addListener(handleOpenedTab);
     }
     if (chrome.tabs && chrome.tabs.onUpdated && typeof chrome.tabs.onUpdated.addListener === 'function') {
-      chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+      chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+        handleTabUpdated(tabId, changeInfo, tab);
         // Keep sign-in/MFA pause active across password -> MFA redirects until
         // the operator explicitly clicks Resume (COPILOT_RESUME_AUTH) or closes
         // the tab; re-notify the new document once navigation completes.
@@ -1649,36 +1767,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
   if (msg.type === 'CONTENT_READY') {
-    if (
-      lastCopilotHighlights.length > 0 &&
-      sender &&
-      sender.tab &&
-      Number.isInteger(sender.tab.id)
-    ) {
-      try {
-        chrome.tabs.sendMessage(
-          sender.tab.id,
-          {
-            type: 'COPILOT_APPLY_HIGHLIGHTS',
-            highlights: lastCopilotHighlights,
-            forceScroll: false,
-          },
-          () => {
-            void (chrome.runtime && chrome.runtime.lastError);
-          }
-        );
-      } catch (e) {}
+    const readyTabId = sender && sender.tab && Number.isInteger(sender.tab.id) ? sender.tab.id : null;
+    const blank = blankOpenedTabs.get(readyTabId);
+    if (blank && !(sender && sender.frameId)) {
+      if (msg.hasOpener === true) {
+        void admitBlankOpenedTab(readyTabId).then(() => handleContentReady(sender, sendResponse));
+        return true;
+      }
+      // A web page with no opener after a page Chrome does not name: a URL
+      // the user typed in their own new tab.
+      if (blank.sawHiddenPage) blankOpenedTabs.delete(readyTabId);
     }
-    const senderTabId = sender && sender.tab && Number.isInteger(sender.tab.id) ? sender.tab.id : null;
-    const isTrackedPopup = Number.isInteger(senderTabId) && isLivePopup(senderTabId);
-    const runActiveForTab =
-      (hasActiveRun() && Number.isInteger(activeRunTabId) && senderTabId === activeRunTabId) ||
-      isTrackedPopup;
-    sendResponse({
-      active: recording && isCaptureTab(senderTabId),
-      runActive: runActiveForTab,
-      authPaused: isTabAuthPaused(senderTabId),
-    });
+    handleContentReady(sender, sendResponse);
     return true;
   }
   if (msg.type === 'EXTENSION_EVIDENCE') {
@@ -2001,6 +2101,7 @@ if (typeof globalThis !== 'undefined') {
       copilotHaltCount = 0;
       lastCopilotHighlights = [];
       trackedPopups = new Map();
+      blankOpenedTabs.clear();
       authPauseByTab = new Map();
       persistSession(SESSION_POPUPS_KEY, []);
       persistSession(SESSION_AUTH_KEY, []);
