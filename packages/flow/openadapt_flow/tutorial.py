@@ -988,3 +988,32 @@ def seed_demo_reward(
     paths = seed_mockmed(data_dir, key, issuer_key_id)
     store = Path(data_dir) / "mockmed"
     return paths, store / "records.db", store / "screen.json"
+
+
+def seed_demo_reward_signed(
+    data_dir: Path, contract: Optional[str]
+) -> tuple[dict[str, Path], tuple[Path, Path], Optional[str], Optional[Path]]:
+    """Seed the demo reward bundles, signed with the demo key.
+
+    The seeded contracts are about the bundled synthetic app, so the demo key
+    signs them, never the worker's own key. Returns (bundles, (db, screen),
+    contract, key_dir): ``contract`` defaults to the tier-2 bundle, and
+    ``key_dir`` is the demo key directory when the served contract is one of
+    the seeded bundles (otherwise ``None``: the worker signs with its own key).
+    """
+
+    from openadapt_flow.execute.keys import (
+        DEMO_KEY_DIR,
+        fingerprint_of,
+        load_or_create_private_key,
+    )
+
+    demo_dir = Path(data_dir) / DEMO_KEY_DIR
+    demo_signer = load_or_create_private_key(demo_dir)
+    issuer = "self_signed:" + fingerprint_of(demo_signer.public_key())
+    paths, store_db, store_screen = seed_demo_reward(data_dir, demo_signer, issuer)
+    if contract is None:
+        contract = str(paths["tier2"])
+    seeded = {Path(p).resolve() for p in paths.values()}
+    key_dir = demo_dir if Path(contract).resolve() in seeded else None
+    return paths, (store_db, store_screen), contract, key_dir

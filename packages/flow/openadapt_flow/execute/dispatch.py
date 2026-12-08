@@ -59,7 +59,7 @@ class DispatchResult:
     workflow_digest: str
     evidence_digest: str
     #: The run was on the worker's bundled demo app (a synthetic projection or
-    #: an in-process replay on MockMed). Its seal is signed with the demo key.
+    #: an in-process replay on the bundled demo app). Its seal is signed with the demo key.
     demo_app: bool = False
 
 

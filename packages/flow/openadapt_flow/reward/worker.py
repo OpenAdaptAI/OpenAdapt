@@ -327,7 +327,7 @@ class RewardWorker:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         # ``key_dir`` holds the signing key when it isn't the data dir: the
-        # seeded synthetic MockMed contract uses the demo key, so a client that
+        # seeded synthetic demo-app contract uses the demo key, so a client that
         # pins this worker's key never accepts a reward about a synthetic app.
         self.key_dir = Path(key_dir).expanduser() if key_dir else self.data_dir
         self._key: Ed25519PrivateKey = load_or_create_private_key(self.key_dir)

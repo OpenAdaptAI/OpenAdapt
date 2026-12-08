@@ -86,7 +86,7 @@ class ExecuteService:
         self._key: Ed25519PrivateKey = load_or_create_private_key(self.data_dir)
         self.token = load_or_create_token(self.data_dir, token)
         self.fingerprint = fingerprint_of(self._key.public_key())
-        # Runs on the bundled demo app (MockMed) are signed with a separate
+        # Runs on the bundled synthetic demo app are signed with a separate
         # demo key, so a client that pins this worker's key never accepts a
         # seal about a synthetic app as proof about a real system.
         self._demo_key: Ed25519PrivateKey = load_or_create_private_key(
