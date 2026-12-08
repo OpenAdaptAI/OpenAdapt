@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextvars
 import csv
 import datetime as dt
 import hashlib
@@ -1076,6 +1077,12 @@ for _name in ("TryStar", "Match"):
 MAX_LOOP_BOUND = 1000
 #: Most loop and comprehension steps one call of a program may take in total.
 MAX_RUNTIME_STEPS = 10_000
+#: Most entries a program may pass as ``skip_statuses`` or ``status_fields``,
+#: and the longest each entry may be. Every status comparison a collector
+#: makes is one step of the record's :data:`MAX_RUNTIME_STEPS`: with 2 fields
+#: and 2 statuses a record can check 2500 items, with 8 and 8 about 150.
+MAX_STATUS_ENTRIES = 8
+MAX_STATUS_LEN = 100
 
 
 @dataclass(frozen=True)
@@ -1339,6 +1346,8 @@ def verify_record_program_ast(
                                 else:
                                     for v in kw.value.values:
                                         anchor_ok(v, "fields")
+                            elif kw.arg in ("skip_statuses", "status_fields"):
+                                violations.extend(_status_list_violations(kw))
                         if node.args:
                             violations.append(f"{func.attr}_takes_keywords_only")
                 elif func.attr not in PURE_METHODS:
@@ -1369,12 +1378,49 @@ def verify_record_program_ast(
     return FirewallResult(not violations, tuple(dict.fromkeys(violations)))
 
 
+def _status_list_violations(kw: ast.keyword) -> list[str]:
+    """Firewall check of a ``skip_statuses`` or ``status_fields`` argument:
+    a list or tuple literal of at most :data:`MAX_STATUS_ENTRIES` strings,
+    each at most :data:`MAX_STATUS_LEN` long."""
+    value = kw.value
+    if not isinstance(value, (ast.List, ast.Tuple)) or not all(
+        isinstance(e, ast.Constant) and isinstance(e.value, str) for e in value.elts
+    ):
+        return [f"{kw.arg}_must_be_string_list_literal"]
+    if len(value.elts) > MAX_STATUS_ENTRIES or any(
+        len(e.value) > MAX_STATUS_LEN for e in value.elts
+    ):
+        return [f"{kw.arg}_too_long"]
+    return []
+
+
+def _status_list(value: Any, name: str) -> tuple[str, ...]:
+    """Run-time check of the same argument; programs reach the collectors
+    through the kernel, and other callers skip the firewall."""
+    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+        raise Escalation("BAD_ARGUMENT", f"{name} must be a list of strings")
+    if len(value) > MAX_STATUS_ENTRIES:
+        raise Escalation("WORK_BUDGET_EXCEEDED", f"{name}>{MAX_STATUS_ENTRIES}")
+    for entry in value:
+        if not isinstance(entry, str):
+            raise Escalation("BAD_ARGUMENT", f"{name} must be a list of strings")
+        if len(entry) > MAX_STATUS_LEN:
+            raise Escalation("WORK_BUDGET_EXCEEDED", f"{name}_entry>{MAX_STATUS_LEN}")
+    return tuple(value)
+
+
 class _WorkBudget:
     """Counts loop and comprehension steps during one call of a program."""
 
     def __init__(self, max_steps: int = MAX_RUNTIME_STEPS) -> None:
         self.max_steps = max_steps
         self.steps = 0
+
+    def charge(self, steps: int = 1) -> None:
+        """Count ``steps`` units of work done for the program by the runtime."""
+        self.steps += steps
+        if self.steps > self.max_steps:
+            raise Escalation("WORK_BUDGET_EXCEEDED", f"steps>{self.max_steps}")
 
     def iterate(self, iterable: Iterable[Any]) -> Iterator[Any]:
         taken = 0
@@ -1386,6 +1432,20 @@ class _WorkBudget:
             if self.steps > self.max_steps:
                 raise Escalation("WORK_BUDGET_EXCEEDED", f"steps>{self.max_steps}")
             yield item
+
+
+#: Budget of the program call now running, so runtime combinators the program
+#: calls through ``ctx`` charge their work to the same record.
+_ACTIVE_BUDGET: contextvars.ContextVar[_WorkBudget | None] = contextvars.ContextVar(
+    "openadapt_demo_synthesis_budget", default=None
+)
+
+
+def _charge_work(steps: int = 1) -> None:
+    """Charge ``steps`` to the running program's budget (none outside one)."""
+    budget = _ACTIVE_BUDGET.get()
+    if budget is not None:
+        budget.charge(steps)
 
 
 def _bounded_range(*args: int) -> range:
@@ -1629,7 +1689,11 @@ def compile_record_program(
 
     def process_record(record: RecordView, ctx: Any) -> dict[str, Any]:
         budget.steps = 0
-        return fn(record, ctx)
+        token = _ACTIVE_BUDGET.set(budget)
+        try:
+            return fn(record, ctx)
+        finally:
+            _ACTIVE_BUDGET.reset(token)
 
     return process_record
 
@@ -1749,6 +1813,10 @@ class Pager(Protocol):
 
     def is_empty(self) -> bool: ...
 
+    def empty_shown(self) -> bool:
+        """True when the catalog's empty-list marker is on screen."""
+        ...
+
     def page_digest(self) -> str: ...
 
     def read_fields(self) -> dict[str, str]: ...
@@ -1845,14 +1913,58 @@ def _compact(text: str) -> str:
     return re.sub(r"[\W_]+", "", text.casefold())
 
 
-def _unspaced(text: str) -> str:
-    """``text`` with all spacing removed and nothing else changed.
+def _space_breaks(text: str) -> set[int]:
+    """Offsets into ``text`` without spaces at which ``text`` had a space."""
+    breaks: set[int] = set()
+    offset = 0
+    for ch in text:
+        if ch == " ":
+            breaks.add(offset)
+        else:
+            offset += 1
+    return breaks
 
-    Screen text read by OCR often loses the spaces between words, so a copied
-    body is compared with the visible one without spacing; any other
-    difference (a lost decimal point, a changed digit) still fails the copy.
+
+def _copy_matches(copied: str, visible: str, *, ocr_spacing: bool = False) -> bool:
+    """True when a copied body says what the screen shows.
+
+    Both are compared with each run of spacing made one space. Screen text
+    read by OCR (``ocr_spacing``) often loses or gains the space between two
+    words, so there a difference in spacing alone also passes, except next
+    to a digit: "1 25 mg" and "125 mg" are different doses. Any other
+    difference (a lost decimal point, a changed digit) fails the copy.
     """
-    return "".join(text.split())
+    a, b = " ".join(copied.split()), " ".join(visible.split())
+    if a == b:
+        return True
+    joined = a.replace(" ", "")
+    if not ocr_spacing or joined != b.replace(" ", ""):
+        return False
+    changed = _space_breaks(a) ^ _space_breaks(b)
+    return not any(joined[i - 1].isdigit() or joined[i].isdigit() for i in changed)
+
+
+def _poll(
+    pager: Any, check: Callable[[], bool], settle_polls: int, settle_s: float
+) -> bool:
+    """True once ``check`` passes, waiting ``settle_s`` between tries."""
+    for _poll_no in range(settle_polls):
+        if check():
+            return True
+        pager.wait(settle_s)
+    return check()
+
+
+def _next_page_loaded(pager: Any, digest: str) -> bool:
+    """True once the page after Next is on screen.
+
+    That is rows that differ from the page before, or the catalog's
+    empty-list marker. The old rows being gone proves nothing: a page still
+    loading shows no rows either.
+    """
+    if pager.empty_shown():
+        return True
+    return not pager.is_empty() and pager.page_digest() != digest
 
 
 def collect_paginated(
@@ -1865,6 +1977,7 @@ def collect_paginated(
     copy_retries: int = 2,
     settle_polls: int = 40,
     settle_s: float = 0.05,
+    ocr_spacing: bool = False,
 ) -> list[dict[str, str]]:
     """Read every item of a paged list, one page at a time.
 
@@ -1876,20 +1989,28 @@ def collect_paginated(
     with a sentinel written first; a copy that leaves the sentinel or differs
     from the visible body in anything but spacing is retried, then escalates
     ``STALE_CLIPBOARD``. ``copy_retries=0`` (a copy control that commits)
-    never clicks twice.
+    never clicks twice. ``ocr_spacing`` says the visible body was read by
+    OCR (see :func:`_copy_matches`).
     The list ends when Next is disabled, or, with no Next control, when
-    scrolling no longer changes the page.
+    scrolling no longer changes the page. After Next, the run waits for new
+    rows or the catalog's empty-list marker; a page with neither escalates
+    ``STALE_PAGE`` instead of ending the list early.
+    Each status comparison is charged to the running program's work budget.
     """
     expected = {str(i): v for i, v in enumerate(_distinct_identity(identity))}
     if len(expected) < 2:
         raise Escalation("WEAK_IDENTITY", "need at least two identity fields")
+    skip_statuses = _status_list(skip_statuses, "skip_statuses")
+    _charge_work(len(skip_statuses))
     skip = {_compact(s) for s in skip_statuses}
     items: list[dict[str, str]] = []
     seen_digests: set[str] = set()
-    for _page in loop_guard(max_iters=max_pages + 1):
+    for page_no in loop_guard(max_iters=max_pages + 1):
         if not _identity_matches(pager.identity_text(), expected):
             raise Escalation("WRONG_RECORD", "identity header does not match")
         if pager.is_empty():
+            if page_no and not pager.empty_shown():
+                raise Escalation("STALE_PAGE", "the page after Next shows no rows")
             break
         digest = pager.page_digest()
         if digest in seen_digests:
@@ -1898,12 +2019,15 @@ def collect_paginated(
         seen_digests.add(digest)
         fields = pager.read_fields()
         status = fields.pop(status_field, "")
+        _charge_work(max(1, len(skip)))
         if _compact(status) not in skip:
-            body = _unspaced(pager.visible_body())
+            body = pager.visible_body()
             text = None
             for _attempt in range(copy_retries + 1):
                 copied = pager.copy_body(CLIPBOARD_SENTINEL)
-                if copied != CLIPBOARD_SENTINEL and _unspaced(copied) == body:
+                if copied != CLIPBOARD_SENTINEL and _copy_matches(
+                    copied, body, ocr_spacing=ocr_spacing
+                ):
                     text = copied
                     break
                 pager.wait(settle_s)
@@ -1914,12 +2038,14 @@ def collect_paginated(
         if state is False:
             break
         pager.advance()
-        for _poll in range(settle_polls):
-            if pager.page_digest() != digest:
-                break
-            pager.wait(settle_s)
-        else:
-            if state is None:
+        if not _poll(
+            pager, lambda: _next_page_loaded(pager, digest), settle_polls, settle_s
+        ):
+            if (
+                state is None
+                and not pager.is_empty()
+                and (pager.page_digest() == digest)
+            ):
                 break  # scroll mode: the page stopped moving, so the list ended
             raise Escalation("STALE_PAGE", "Next did not load a new page")
     return items
@@ -1942,6 +2068,10 @@ class ListDetailPager(Protocol):
         ...
 
     def is_empty(self) -> bool: ...
+
+    def empty_shown(self) -> bool:
+        """True when the catalog's empty-list marker is on screen."""
+        ...
 
     def page_digest(self) -> str:
         """Digest of the list page's items."""
@@ -2004,20 +2134,34 @@ def collect_list_and_detail(
     page digest equals the one recorded before the item was opened
     (``LOST_PLACE``). An item is skipped when any of ``status_fields``
     contains one of ``skip_statuses`` as a whole phrase; status fields are
-    dropped from the output. The list ends only when Next is shown disabled.
-    A list with no Next control at all counts as one page only on the first
-    page; a Next control that vanishes later escalates ``NEXT_UNKNOWN``.
+    dropped from the output. Each field read and status comparison is
+    charged to the running program's work budget. The list ends only when
+    Next is shown disabled. A list with no Next control at all counts as one
+    page only on the first page; a Next control that vanishes later
+    escalates ``NEXT_UNKNOWN``. After Next, the run waits for new rows or the
+    catalog's empty-list marker; a page with neither escalates
+    ``STALE_PAGE`` instead of ending the list early.
     """
     expected = {str(i): v for i, v in enumerate(_distinct_identity(identity))}
     if len(expected) < 2:
         raise Escalation("WEAK_IDENTITY", "need at least two identity fields")
+    skip_statuses = _status_list(skip_statuses, "skip_statuses")
+    status_fields = _status_list(status_fields, "status_fields")
 
     def poll(check: Callable[[], bool]) -> bool:
-        for _poll in range(settle_polls):
-            if check():
-                return True
-            pager.wait(settle_s)
-        return check()
+        return _poll(pager, check, settle_polls, settle_s)
+
+    def skipped(fields: dict[str, str]) -> bool:
+        statuses = []
+        for name in status_fields:
+            _charge_work()
+            statuses.append(fields.pop(name, ""))
+        hit = False
+        for value in statuses:
+            for status in skip_statuses:
+                _charge_work()
+                hit = hit or _has_phrase(value, status)
+        return hit
 
     items: list[dict[str, str]] = []
     seen_digests: set[str] = set()
@@ -2025,6 +2169,8 @@ def collect_list_and_detail(
         if not _identity_matches(pager.identity_text(), expected):
             raise Escalation("WRONG_RECORD", "list identity header does not match")
         if pager.is_empty():
+            if page_no and not pager.empty_shown():
+                raise Escalation("STALE_PAGE", "the page after Next shows no rows")
             break
         digest = pager.page_digest()
         if digest in seen_digests:
@@ -2047,8 +2193,7 @@ def collect_list_and_detail(
                 )
             prev_detail = pager.detail_digest()
             fields = pager.read_detail()
-            statuses = [fields.pop(name, "") for name in status_fields]
-            if not any(_has_phrase(v, s) for v in statuses for s in skip_statuses):
+            if not skipped(fields):
                 items.append(fields)
             pager.back()
             if not poll(lambda: pager.page_digest() == digest):
@@ -2061,7 +2206,7 @@ def collect_list_and_detail(
                 break
             raise Escalation("NEXT_UNKNOWN", "Next control is gone")
         pager.advance()
-        if not poll(lambda: pager.page_digest() != digest):
+        if not poll(lambda: _next_page_loaded(pager, digest)):
             raise Escalation("STALE_PAGE", "Next did not load a new page")
     return items
 
@@ -2860,11 +3005,12 @@ class _PlaywrightPager:
     def identity_text(self) -> str:
         return self._text(self.a["identity_anchor"])
 
-    def is_empty(self) -> bool:
+    def empty_shown(self) -> bool:
         empty = self.a.get("empty_anchor")
-        if empty and self._shown(empty):
-            return True
-        return not self._shown(self.a["item_anchor"])
+        return bool(empty) and self._shown(empty)
+
+    def is_empty(self) -> bool:
+        return self.empty_shown() or not self._shown(self.a["item_anchor"])
 
     def page_digest(self) -> str:
         return hashlib.sha256(

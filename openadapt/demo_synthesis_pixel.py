@@ -34,29 +34,39 @@ what the branch table matches, and its options are the separate boxes on its
 bottom row, as the PrepareCard extractor reads them. Dialogs that do not dim
 the page are not detected by this rule.
 
-Errors: a pixel catalog's ``error_selector`` must be a ``text:`` or
-``region:`` selector (a ``region:`` counts any text inside it as an error).
-A catalog whose error message the kernel cannot read is refused, rather than
-run with the error check skipped.
+Errors: a pixel catalog's ``error_selector`` must be a ``text:`` selector
+with a label or a ``region:`` selector with a positive area (a ``region:``
+counts any text inside it as an error). A catalog whose error message the
+kernel cannot read is refused, rather than run with the error check skipped.
 
 Writes: the kernel cannot see whether the app accepted a write, so it refuses
 a catalog with any control marked ``commits``. It runs reading programs only.
 
 Origin: the screen reports the origin of the app it shows (``origin()``).
 The kernel is bound to one origin, given up front or pinned by the first
-:meth:`PixelAnchorKernel.goto`, and halts with ``CROSS_ORIGIN`` before acting,
-reading a dialog or taking a screenshot anywhere else.
+:meth:`PixelAnchorKernel.goto` from its target before the app is opened, and
+halts with ``CROSS_ORIGIN`` before acting, reading a dialog or taking a
+screenshot anywhere else.
+
+Documents: the screen also counts the documents it has shown
+(``generation()``), so a page that navigates away and back is told apart
+from one that never moved. A screenshot is used only when the screen shows
+the same origin and document before and after it (``NAVIGATED`` otherwise),
+and text is typed only into the document the field was clicked in.
 
 OCR line text often drops the spaces between words, so labels are compared on
-letters and digits alone, and identity headers get a space back wherever
-letters run into digits.
+letters and digits alone, and identity headers get a space back where letters
+run into digits ("MRN4471029"). Digits running into letters are never split:
+"123A" stays one identifier and never matches "123".
 """
 
 from __future__ import annotations
 
 import hashlib
 import io
+import math
 import re
+import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -67,6 +77,7 @@ from openadapt.demo_synthesis import (
     Escalation,
     InterruptState,
     ModalSnapshot,
+    _origin_of,
     clear_interrupts,
     collect_list_and_detail,
     collect_paginated,
@@ -99,18 +110,73 @@ class PixelScreen(Protocol):
         """Origin of the app the screen shows now (scheme, host and port)."""
         ...
 
+    def generation(self) -> int:
+        """Count of documents shown so far; it grows on every navigation,
+        including a redirect away and back to the same origin."""
+        ...
+
+
+class PlaywrightPixelScreen:
+    """A :class:`PixelScreen` on a Playwright page, with no DOM reads.
+
+    Screenshots, mouse, keyboard and the clipboard, plus the address bar for
+    the origin. Every main-frame navigation counts as a new document.
+    """
+
+    def __init__(self, page: Any, base: str = "") -> None:
+        self.page = page
+        self.base = base
+        self._generation = 0
+        page.on("framenavigated", self._on_navigated)
+
+    def _on_navigated(self, frame: Any) -> None:
+        if frame == self.page.main_frame:
+            self._generation += 1
+
+    def screenshot(self) -> bytes:
+        return self.page.screenshot()
+
+    def click(self, x: int, y: int) -> None:
+        self.page.mouse.click(x, y)
+
+    def type_text(self, text: str) -> None:
+        self.page.keyboard.type(text)
+
+    def press(self, key: str) -> None:
+        self.page.keyboard.press(key)
+
+    def clipboard_write(self, text: str) -> None:
+        self.page.evaluate("s => navigator.clipboard.writeText(s)", text)
+
+    def clipboard_read(self) -> str:
+        return str(self.page.evaluate("() => navigator.clipboard.readText()"))
+
+    def wait(self, seconds: float) -> None:
+        self.page.wait_for_timeout(int(seconds * 1000))
+
+    def open(self, target: str) -> None:
+        self.page.goto(urllib.parse.urljoin(self.base, target))
+
+    def origin(self) -> str:
+        return _origin_of(self.page.url)
+
+    def generation(self) -> int:
+        return self._generation
+
 
 def _compact(text: str) -> str:
     return re.sub(r"[\W_]+", "", str(text).casefold())
 
 
 def ocr_word_breaks(text: str) -> str:
-    """Put back the space OCR drops where letters run into digits.
+    """Put back the space OCR drops where a label's letters run into digits.
 
     "MRN4471029" becomes "MRN 4471029", so an identity check that needs whole
-    words still finds the MRN. Digits are never split from digits.
+    words still finds the MRN. Digits are never split from digits, nor from
+    letters after them: "123A" stays one identifier, so it never matches
+    "123".
     """
-    return re.sub(r"(?<=[^\W\d_])(?=\d)|(?<=\d)(?=[^\W\d_])", " ", text)
+    return re.sub(r"(?<=[^\W\d_])(?=\d)", " ", text)
 
 
 def local_ocr(png: bytes) -> list[Any]:
@@ -142,6 +208,20 @@ class _Selector:
     ink: str = ""
 
 
+def _parse_region(box: str) -> tuple[int, int, int, int]:
+    """``x,y,w,h``: four finite numbers with a positive width and height."""
+    try:
+        values = [float(v) for v in box.split(",")]
+    except ValueError:
+        raise ValueError(f"a region needs x,y,w,h numbers: {box!r}") from None
+    if len(values) != 4 or not all(math.isfinite(v) for v in values):
+        raise ValueError(f"a region needs four finite numbers x,y,w,h: {box!r}")
+    x, y, w, h = (int(v) for v in values)
+    if w <= 0 or h <= 0:
+        raise ValueError(f"a region needs a positive width and height: {box!r}")
+    return x, y, w, h
+
+
 def _parse_selector(selector: str) -> _Selector:
     kind, _, rest = selector.partition(":")
     ink = ""
@@ -149,17 +229,24 @@ def _parse_selector(selector: str) -> _Selector:
         rest, _, ink = rest.rpartition("#")
     region = None
     label = rest
-    if kind == "text" and "@" in rest:
-        label, _, box = rest.rpartition("@")
-        region = tuple(int(v) for v in box.split(","))  # type: ignore[assignment]
+    if kind == "text":
+        if "@" in rest:
+            label, _, box = rest.rpartition("@")
+            region = _parse_region(box)
+        if not label.strip():
+            raise ValueError(f"a text selector needs a label: {selector!r}")
     elif kind in ("region", "rows", "table"):
-        region = tuple(int(v) for v in rest.split(","))  # type: ignore[assignment]
+        region = _parse_region(rest)
         label = ""
-    elif kind != "text":
+    else:
         raise ValueError(f"unknown pixel selector kind: {kind}")
-    if region is not None and len(region) != 4:
-        raise ValueError("a region needs x,y,w,h")
     return _Selector(kind, label, region, ink)
+
+
+def _prompt_key(snap: ModalSnapshot) -> str:
+    """A dialog's prompt: the text of its words that are not controls."""
+    words = [w for w in snap.words if not getattr(w, "interactive", False)]
+    return _compact(" ".join(w.text for row in _rows(words) for w in row))
 
 
 def _center(word: Any) -> tuple[int, int]:
@@ -342,7 +429,14 @@ class PixelAnchorKernel:
         self.rejections = 0
         #: The batch runner sets this before a write; never called here.
         self.before_commit: Callable[[], None] | None = None
+        if origin and _origin_of(origin) != origin:
+            raise ValueError(f"origin must be scheme://host[:port]: {origin!r}")
         self.bound_origin = origin or None
+        if not callable(getattr(screen, "generation", None)):
+            raise ValueError("a pixel screen must report generation()")
+        #: The dialog :meth:`probe_modal` read last; an answer is clicked only
+        #: on that same dialog.
+        self._probed: ModalSnapshot | None = None
         kind, _, luma = catalog.modal_selector.partition(":")
         if kind != "dim":
             raise ValueError("a pixel catalog needs modal_selector 'dim:<luma>'")
@@ -351,6 +445,10 @@ class PixelAnchorKernel:
             raise ValueError(
                 "a pixel catalog needs a 'text:' or 'region:' error_selector"
             )
+        try:
+            _parse_selector(catalog.error_selector)
+        except ValueError as exc:
+            raise ValueError(f"unreadable error_selector: {exc}") from None
         if catalog.has_commits:
             raise ValueError(
                 "the pixel kernel cannot confirm a write; "
@@ -370,6 +468,25 @@ class PixelAnchorKernel:
         return self.bound_origin is not None and (
             self.screen.origin() == self.bound_origin
         )
+
+    def _document(self) -> tuple[str, int]:
+        return self.screen.origin(), self.screen.generation()
+
+    def require_document(self) -> tuple[str, int]:
+        """Halt unless on the bound origin; return its ``(origin, generation)``."""
+        self.require_origin()
+        doc = self._document()
+        if doc[0] != self.bound_origin:
+            raise Escalation("CROSS_ORIGIN", "the screen left the authorized origin")
+        return doc
+
+    def require_same_document(self, doc: tuple[str, int], why: str) -> None:
+        """Halt unless the screen still shows document ``doc``."""
+        now = self._document()
+        if now[0] != self.bound_origin:
+            raise Escalation("CROSS_ORIGIN", "the screen left the authorized origin")
+        if now != doc:
+            raise Escalation("NAVIGATED", why)
 
     # -- reading the screen -------------------------------------------------
     def _words(self, png: bytes) -> list[Any]:
@@ -405,16 +522,23 @@ class PixelAnchorKernel:
         self.screen.click(*_center(word))
 
     def settle(self) -> None:
-        """Wait until two screenshots in a row are the same.
+        """Wait until two screenshots in a row are the same, of one document.
 
         A screen still changing after ``settle_polls`` waits escalates
         ``UNSETTLED``: nothing is read from or clicked on a moving screen.
         """
-        last = hashlib.sha256(self.screen.screenshot()).hexdigest()
+
+        def look() -> tuple[str, tuple[str, int], bool]:
+            # A screen settles only when its document stays the same too.
+            doc = self._document()
+            digest = hashlib.sha256(self.screen.screenshot()).hexdigest()
+            return digest, doc, self._document() == doc
+
+        last = look()
         for _ in range(self.settle_polls):
             self.screen.wait(self.settle_s)
-            now = hashlib.sha256(self.screen.screenshot()).hexdigest()
-            if now == last:
+            now = look()
+            if now[2] and now == last:
                 return
             last = now
         raise Escalation("UNSETTLED", "the screen did not stop changing")
@@ -466,12 +590,17 @@ class PixelAnchorKernel:
         return out or [word]
 
     def probe_modal(self) -> ModalSnapshot | None:
+        # An approval is replaced by each probe, never carried past one.
+        self._probed = None
+        # A dialog off the authorized origin is never read.
+        self.require_origin()
+        self._probed = self._read_dialog(self.screenshot())
+        return self._probed
+
+    def _read_dialog(self, png: bytes) -> ModalSnapshot | None:
         from openadapt_flow.cloud_prepare_bridge import ZeroPhiViolationError
         from openadapt_flow.pixel_prepare_card import extract_pixel_prepare_card
 
-        # A dialog off the authorized origin is never read.
-        self.require_origin()
-        png = self.screenshot()
         words = self._dialog_words(png)
         if words is None:
             return None
@@ -490,19 +619,40 @@ class PixelAnchorKernel:
         return ModalSnapshot(words=list(words), options=list(options))
 
     def choose_modal_option(self, option: str) -> None:
+        """Click ``option`` on the dialog :meth:`probe_modal` just read.
+
+        The dialog is read again first. Its prompt and its option labels
+        must be the ones the branch table approved (``DIALOG_CHANGED``), and
+        exactly one control may carry the label (``OPTION_AMBIGUOUS``).
+        """
         self.require_origin()
+        approved, self._probed = self._probed, None
         # An approved answer is for the dialog as taught, not for one that
         # now shows an error.
         if self.error_banner_visible():
             self.rejections += 1
             raise Escalation("ERROR_BANNER", "an error message is on screen")
-        words = self._dialog_words(self.screenshot()) or []
-        for word in words:
-            if _compact(word.text) == _compact(option):
-                self._click_word(word)
-                self.settle()
-                return
-        raise Escalation("OPTION_MISSING", "approved option not on screen")
+        if approved is None or option not in approved.options:
+            raise Escalation("OPTION_MISSING", "no approved dialog to answer")
+        doc = self.require_document()
+        now = self._read_dialog(self.screenshot())
+        if now is None:
+            raise Escalation("OPTION_MISSING", "the dialog closed")
+        if _prompt_key(now) != _prompt_key(approved) or now.options != (
+            approved.options
+        ):
+            raise Escalation("DIALOG_CHANGED", "the dialog is not the approved one")
+        controls = [
+            w
+            for w in now.words
+            if getattr(w, "interactive", False) and _compact(w.text) == _compact(option)
+        ]
+        if len(controls) != 1:
+            code = "OPTION_AMBIGUOUS" if controls else "OPTION_MISSING"
+            raise Escalation(code, "approved option is not one control on screen")
+        self.require_same_document(doc, "the dialog's page changed")
+        self._click_word(controls[0])
+        self.settle()
 
     def clear_interrupts(self) -> int:
         return clear_interrupts(
@@ -569,8 +719,15 @@ class PixelAnchorKernel:
     # -- kernel API ---------------------------------------------------------
     def fill(self, anchor_id: str, text: str) -> None:
         def run() -> None:
+            # Type only into the document the field was clicked in: a focus
+            # click that navigates halts before a key is sent.
+            self.settle()
+            doc = self.require_document()
             self._click_anchor(anchor_id)
+            self.settle()
+            self.require_same_document(doc, "the focus click opened another page")
             self.screen.press("ControlOrMeta+A")
+            self.require_same_document(doc, "the page changed before typing")
             self.screen.type_text(str(text))
 
         self._step(run, settle=True)
@@ -646,6 +803,7 @@ class PixelAnchorKernel:
             identity=identity,
             skip_statuses=skip_statuses,
             settle_s=self.settle_s,
+            ocr_spacing=True,
         )
 
     def collect_list_and_detail(
@@ -694,23 +852,46 @@ class PixelAnchorKernel:
         return False
 
     # -- session helpers (not exposed to programs) ---------------------------
-    def goto(self, target: str) -> None:
-        """Open ``target``; the first call pins the origin if none was given."""
-        self.screen.open(target)
+    def goto(self, target: str, *, origin: str | None = None) -> None:
+        """Open ``target`` on the authorized origin.
+
+        The origin is pinned before the app is opened, never read back from
+        wherever the screen lands: from an absolute ``target``, else from
+        ``origin``, else the origin already bound. A relative ``target`` on
+        an unbound kernel needs ``origin`` (``ValueError``). A target off the
+        bound origin halts ``CROSS_ORIGIN`` without opening anything; a
+        screen that lands elsewhere halts ``CROSS_ORIGIN`` after.
+        """
+        if origin is not None and _origin_of(origin) != origin:
+            raise ValueError(f"origin must be scheme://host[:port]: {origin!r}")
+        parts = urllib.parse.urlsplit(target)
+        if parts.netloc and not parts.scheme:
+            raise ValueError("a target naming a host needs a scheme")
+        intended = _origin_of(target)
+        if intended and origin and intended != origin:
+            raise ValueError("target is not on the given origin")
+        intended = intended or origin or self.bound_origin or ""
+        if not intended:
+            raise ValueError("a relative target needs origin= to pin the app")
         if self.bound_origin is None:
-            origin = self.screen.origin()
-            if not origin:
-                raise Escalation("ORIGIN_NOT_PINNED", "the screen has no origin")
-            self.bound_origin = origin
+            self.bound_origin = intended
+        elif intended != self.bound_origin:
+            raise Escalation("CROSS_ORIGIN", "target is off the authorized origin")
+        self.screen.open(target)
         self.require_origin()
         self.settle()
         self.require_origin()
 
     def screenshot(self) -> bytes:
-        """A screenshot, only while the screen is on the authorized origin."""
-        self.require_origin()
+        """A screenshot of one document on the authorized origin.
+
+        The screen must show the same origin and document before and after
+        the capture, so a redirect away and back during it halts
+        ``NAVIGATED``.
+        """
+        doc = self.require_document()
         shot = self.screen.screenshot()
-        self.require_origin()
+        self.require_same_document(doc, "the screen changed page during a capture")
         return shot
 
     def wait(self, seconds: float) -> None:
@@ -725,11 +906,12 @@ class _PixelPager:
     def identity_text(self) -> str:
         return ocr_word_breaks(self.k._anchor_text(self.a["identity_anchor"]))
 
-    def is_empty(self) -> bool:
+    def empty_shown(self) -> bool:
         empty = self.a.get("empty_anchor")
-        if empty and self.k._find(empty):
-            return True
-        return not self.k._find(self.a["item_anchor"])
+        return bool(empty) and bool(self.k._find(empty))
+
+    def is_empty(self) -> bool:
+        return self.empty_shown() or not self.k._find(self.a["item_anchor"])
 
     def page_digest(self) -> str:
         text = _compact(self.k._anchor_text(self.a["item_anchor"]))

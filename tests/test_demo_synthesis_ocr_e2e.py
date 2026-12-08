@@ -51,6 +51,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (  # noqa: E402
 )
 from openadapt_flow.compiler.living_program import LivingBranchTable  # noqa: E402
 
+from openadapt import demo_synthesis_pixel as pixel  # noqa: E402
 from openadapt.demo_synthesis import (  # noqa: E402
     DATE_RE,
     AnchorCatalog,
@@ -65,7 +66,9 @@ from openadapt.demo_synthesis import (  # noqa: E402
     RecordingKernel,
     Resolution,
     TraceSynthesizer,
+    _identity_matches,
     assemble_output,
+    collect_paginated,
     compile_record_program,
     parse_record,
     read_worklist,
@@ -453,10 +456,23 @@ _CLIPBOARD_READ = "() => navigator.clipboard.readText()"
 
 
 class NoDomPage:
-    """A Playwright page with every way to read text from the DOM removed."""
+    """A Playwright page with every way to read text from the DOM removed.
+
+    Left: screenshots, mouse, keyboard, page loads, the address bar and
+    navigation events, and the two clipboard scripts.
+    """
 
     _ALLOWED = frozenset(
-        {"screenshot", "mouse", "keyboard", "goto", "wait_for_timeout"}
+        {
+            "screenshot",
+            "mouse",
+            "keyboard",
+            "goto",
+            "wait_for_timeout",
+            "url",
+            "on",
+            "main_frame",
+        }
     )
 
     def __init__(self, page: Any) -> None:
@@ -476,12 +492,11 @@ class NoDomPage:
         return getattr(self._page, name)
 
 
-class PlaywrightPixelScreen:
-    """Screenshots, clicks, keys and the clipboard. Nothing else."""
+class PlaywrightPixelScreen(pixel.PlaywrightPixelScreen):
+    """The kernel's Playwright screen on a page with DOM reads removed."""
 
     def __init__(self, page: Any, base: str) -> None:
-        self._page = NoDomPage(page)
-        self._base = base
+        super().__init__(NoDomPage(page), base)
         self.screenshots = 0
 
     def screenshot(self) -> bytes:
@@ -490,37 +505,11 @@ class PlaywrightPixelScreen:
         # Chromium; the next one returns at once.
         for attempt in range(5):
             try:
-                return self._page.screenshot(timeout=2000)
+                return self.page.screenshot(timeout=2000)
             except sync_api.TimeoutError:
                 if attempt == 4:
                     raise
         raise AssertionError("unreachable")
-
-    def click(self, x: int, y: int) -> None:
-        self._page.mouse.click(x, y)
-
-    def type_text(self, text: str) -> None:
-        self._page.keyboard.type(text)
-
-    def press(self, key: str) -> None:
-        self._page.keyboard.press(key)
-
-    def clipboard_write(self, text: str) -> None:
-        self._page.evaluate(_CLIPBOARD_WRITE, text)
-
-    def clipboard_read(self) -> str:
-        return str(self._page.evaluate(_CLIPBOARD_READ))
-
-    def wait(self, seconds: float) -> None:
-        self._page.wait_for_timeout(int(seconds * 1000))
-
-    def open(self, target: str) -> None:
-        self._page.goto(self._base + target)
-
-    def origin(self) -> str:
-        # The address bar a person sees, not the page's DOM.
-        parts = urllib.parse.urlsplit(self._page._page.url)
-        return f"{parts.scheme}://{parts.netloc}" if parts.netloc else ""
 
 
 _LEADING_ZERO_DATE = re.compile(r"^0(\d/\d{2}/\d{4})$")
@@ -737,7 +726,7 @@ class Env:
             today=DateParam(TODAY),
             ocr_fn=ocr_reading_zero_as_o,
         )
-        kernel.goto("/")
+        kernel.goto("/", origin=self.base)
         return kernel
 
 
@@ -895,7 +884,19 @@ def test_dialog_buttons_are_10px_apart_and_read_as_two_options(
 def test_demonstrations_run_on_pixels_only(env: Env, demos: Demos) -> None:
     assert demos.ok == [True, True, True]
     assert all(s.screenshots > 0 for s in env.screens)
-    assert all(not s._page.blocked for s in env.screens)
+    assert all(not s.page.blocked for s in env.screens)
+
+
+def test_the_playwright_screen_counts_every_page_load(env: Env) -> None:
+    kernel = env.kernel(InterruptState(table=LivingBranchTable(), portal_origin=PORTAL))
+    first = kernel.screen.generation()
+    assert first > 0
+    kernel.goto(f"/chart?mrn={DEMOS[1].mrn}")
+    second = kernel.screen.generation()
+    assert second > first
+    # A page load back to the same address is still a new document.
+    kernel.goto(f"/chart?mrn={DEMOS[1].mrn}")
+    assert kernel.screen.generation() > second
 
 
 def test_encounter_dates_read_as_letter_o_are_recovered(demos: Demos) -> None:
@@ -1019,7 +1020,7 @@ def test_batch_crystallizes_once_and_signs_every_row(
     ]
     assert len(receipts) == len(BATCH)
     assert all(verify_wrap_receipt(r, public_key=key.public_key()) for r in receipts)
-    assert all(not s._page.blocked for s in env.screens)
+    assert all(not s.page.blocked for s in env.screens)
 
 
 def test_one_ocr_box_over_two_buttons_is_cut_at_their_borders() -> None:
@@ -1072,6 +1073,9 @@ def test_error_message_read_from_pixels_stops_the_step() -> None:
         def origin(self) -> str:
             return "http://127.0.0.1:1"
 
+        def generation(self) -> int:
+            return 1
+
     words = [
         OcrWord(text="Patient Lookup", x=20, y=16, width=140, height=22),
         OcrWord(text="Error: the save failed", x=20, y=120, width=200, height=22),
@@ -1101,14 +1105,40 @@ class _FakeScreen:
         self.changing = changing
         self.shots = 0
         self.at = "http://127.0.0.1:1"
+        self.gen = 1
+        #: Where ``open`` lands, and generations a capture or a click adds.
+        self.lands = ""
+        self.gen_per_shot = 0
+        self.gen_per_click = 0
+        self.opened: list[str] = []
+        self.clicks: list[tuple[int, int]] = []
+        self.keys: list[str] = []
+        self.typed: list[str] = []
         buf = io.BytesIO()
         Image.new("RGB", (400, 200), "white").save(buf, format="PNG")
         self.png = buf.getvalue()
 
     def screenshot(self) -> bytes:
         self.shots += 1
+        # Away and back to the same origin while the capture is taken.
+        self.gen += self.gen_per_shot
         # A changing screen differs on every capture (a trailing counter).
         return self.png + self.shots.to_bytes(4, "big") if self.changing else self.png
+
+    def open(self, target: str) -> None:
+        self.opened.append(target)
+        self.at = self.lands or self.at
+        self.gen += 1
+
+    def click(self, x: int, y: int) -> None:
+        self.clicks.append((x, y))
+        self.gen += self.gen_per_click
+
+    def press(self, key: str) -> None:
+        self.keys.append(key)
+
+    def type_text(self, text: str) -> None:
+        self.typed.append(text)
 
     def wait(self, seconds: float) -> None:
         pass
@@ -1116,17 +1146,27 @@ class _FakeScreen:
     def origin(self) -> str:
         return self.at
 
+    def generation(self) -> int:
+        return self.gen
 
-def _fake_kernel(screen: _FakeScreen, catalog: AnchorCatalog) -> PixelAnchorKernel:
+
+def _fake_kernel(
+    screen: _FakeScreen,
+    catalog: AnchorCatalog,
+    *,
+    words: list[Any] | None = None,
+    origin: str | None = "http://127.0.0.1:1",
+) -> PixelAnchorKernel:
     from openadapt_flow.pixel_prepare_card import OcrWord
 
-    words = [OcrWord(text="Patient Lookup", x=20, y=16, width=140, height=22)]
+    if words is None:
+        words = [OcrWord(text="Patient Lookup", x=20, y=16, width=140, height=22)]
     return PixelAnchorKernel(
         screen,  # type: ignore[arg-type]
         catalog,
         InterruptState(table=LivingBranchTable(), portal_origin=PORTAL),
-        ocr_fn=lambda _png: words,
-        origin="http://127.0.0.1:1",
+        ocr_fn=lambda _png: list(words),
+        origin=origin,
     )
 
 
@@ -1177,3 +1217,294 @@ def test_nothing_is_read_or_captured_off_the_bound_origin() -> None:
         assert exc.value.code == "CROSS_ORIGIN"
     assert screen.shots == shots
     assert not kernel.on_origin()
+
+
+# --- origin pinned before the first open -------------------------------------------
+
+
+def test_a_relative_first_target_needs_an_explicit_origin() -> None:
+    screen = _FakeScreen()
+    kernel = _fake_kernel(screen, pixel_catalog(), origin=None)
+    with pytest.raises(ValueError, match="origin="):
+        kernel.goto("/")
+    assert screen.opened == [] and kernel.bound_origin is None
+    with pytest.raises(ValueError, match="not on the given origin"):
+        kernel.goto("http://127.0.0.1:1/", origin="http://127.0.0.1:2")
+    with pytest.raises(ValueError, match="scheme://host"):
+        kernel.goto("/", origin="http://127.0.0.1:1/home")
+    with pytest.raises(ValueError, match="needs a scheme"):
+        kernel.goto("//127.0.0.1:1/")
+    assert screen.opened == []
+    kernel.goto("/", origin="http://127.0.0.1:1")
+    assert kernel.bound_origin == "http://127.0.0.1:1"
+    assert screen.opened == ["/"]
+
+
+def test_the_origin_is_pinned_from_the_target_not_from_where_the_screen_lands() -> None:
+    screen = _FakeScreen()
+    screen.lands = "http://attacker.example"
+    kernel = _fake_kernel(screen, pixel_catalog(), origin=None)
+    with pytest.raises(Escalation) as exc:
+        kernel.goto("http://127.0.0.1:1/")
+    assert exc.value.code == "CROSS_ORIGIN"
+    # The redirect target was never adopted as the authorized origin.
+    assert kernel.bound_origin == "http://127.0.0.1:1"
+    assert not kernel.on_origin()
+
+
+def test_a_bound_kernel_never_opens_a_foreign_target() -> None:
+    screen = _FakeScreen()
+    kernel = _fake_kernel(screen, pixel_catalog())
+    for target, origin in (
+        ("http://elsewhere.example/", None),
+        ("/", "http://elsewhere.example"),
+    ):
+        with pytest.raises(Escalation) as exc:
+            kernel.goto(target, origin=origin)
+        assert exc.value.code == "CROSS_ORIGIN"
+    assert screen.opened == []
+    # A relative target (recovering home) stays on the bound origin.
+    kernel.goto("/")
+    assert screen.opened == ["/"]
+
+
+# --- one document per capture and per typed value ----------------------------------
+
+
+def test_a_capture_across_a_redirect_away_and_back_is_refused() -> None:
+    screen = _FakeScreen()
+    kernel = _fake_kernel(screen, pixel_catalog())
+    assert kernel.screenshot()
+    # Same origin before and after, but another document in between.
+    screen.gen_per_shot = 2
+    for act in (kernel.screenshot, lambda: kernel.read_text("lookup_title")):
+        with pytest.raises(Escalation) as exc:
+            act()
+        assert exc.value.code == "NAVIGATED"
+
+
+def test_a_screen_that_keeps_navigating_never_settles() -> None:
+    screen = _FakeScreen()
+    kernel = _fake_kernel(screen, pixel_catalog())
+    screen.gen_per_shot = 1
+    with pytest.raises(Escalation) as exc:
+        kernel.settle()
+    assert exc.value.code == "UNSETTLED"
+
+
+def test_text_is_typed_only_into_the_document_the_field_was_clicked_in() -> None:
+    screen = _FakeScreen()
+    kernel = _fake_kernel(screen, pixel_catalog())
+    kernel.fill("mrn_field", "4471029")
+    assert screen.typed == ["4471029"] and len(screen.clicks) == 1
+    # The focus click navigates: halt before a key is sent.
+    screen.gen_per_click = 1
+    with pytest.raises(Escalation) as exc:
+        kernel.fill("mrn_field", "5820316")
+    assert exc.value.code == "NAVIGATED"
+    assert screen.typed == ["4471029"] and screen.keys == ["ControlOrMeta+A"]
+    # So does a focus click that leaves the origin.
+    screen.gen_per_click = 0
+    real_click = screen.click
+
+    def click_away(x: int, y: int) -> None:
+        real_click(x, y)
+        screen.at = "http://elsewhere.example"
+
+    screen.click = click_away  # type: ignore[method-assign]
+    with pytest.raises(Escalation) as exc:
+        kernel.fill("mrn_field", "5820316")
+    assert exc.value.code == "CROSS_ORIGIN"
+    assert screen.typed == ["4471029"]
+
+
+# --- identity headers keep whole identifiers ---------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("header", "matches"),
+    [
+        ("HARTWELL,MARENMRN123", True),  # label run into the number
+        ("HARTWELL,MAREN MRN 123", True),
+        ("HARTWELL,MARENMRN123A", False),  # 123A is another record
+        ("HARTWELL,MAREN 123A", False),
+        ("HARTWELL,MARENMRN1234", False),
+    ],
+)
+def test_ocr_identity_never_splits_digits_from_the_letters_after_them(
+    header: str, matches: bool
+) -> None:
+    from openadapt_flow.pixel_prepare_card import OcrWord
+
+    from openadapt.demo_synthesis_pixel import (
+        _PixelListDetailPager,
+        _PixelPager,
+        ocr_word_breaks,
+    )
+
+    assert ocr_word_breaks("123A") == "123A"
+    words = [OcrWord(text=header, x=20, y=16, width=400, height=22)]
+    kernel = _fake_kernel(_FakeScreen(), pixel_catalog(), words=words)
+    anchors = {
+        "item_anchor": "note_item",
+        "identity_anchor": "chart_header",
+        "detail_identity_anchor": "chart_header",
+    }
+    identity = {"last": "Hartwell", "mrn": "123"}
+    pager = _PixelPager(kernel, **anchors)
+    if matches:
+        assert collect_paginated(pager, identity=identity, settle_s=0) == []
+    else:
+        with pytest.raises(Escalation) as exc:
+            collect_paginated(pager, identity=identity, settle_s=0)
+        assert exc.value.code == "WRONG_RECORD"
+    detail = _PixelListDetailPager(kernel, **anchors)
+    assert _identity_matches(detail.detail_identity_text(), identity) is matches
+
+
+# --- a dialog answer is clicked only on the approved dialog ------------------------
+
+
+def _dialog_png(
+    buttons: list[tuple[str, int]], prompt: str = "Save the changes?"
+) -> bytes:
+    import io
+
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGB", (900, 600), (60, 60, 60))  # the page, dimmed
+    draw = ImageDraw.Draw(img)
+    draw.rectangle((250, 200, 650, 400), fill=(255, 255, 255))
+    draw.text((380, 250), prompt, fill=(20, 20, 20))
+    for label, x in buttons:
+        draw.rectangle((x, 320, x + 110, 360), fill=(242, 242, 242), outline=(119,) * 3)
+        draw.text((x + 25, 333), label, fill=(20, 20, 20))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _dialog_words(prompt: str, buttons: list[tuple[str, int]]) -> list[Any]:
+    from openadapt_flow.pixel_prepare_card import OcrWord
+
+    words = [OcrWord(text=prompt, x=380, y=248, width=110, height=16)]
+    for label, x in buttons:
+        words.append(OcrWord(text=label, x=x + 22, y=330, width=60, height=16))
+    return words
+
+
+def _dialog_kernel(
+    buttons: list[tuple[str, int]],
+) -> tuple[PixelAnchorKernel, _FakeScreen, list[Any]]:
+    screen = _FakeScreen()
+    screen.png = _dialog_png(buttons)
+    words = _dialog_words("Save the changes?", buttons)
+    kernel = _fake_kernel(screen, pixel_catalog(), words=words)
+    return kernel, screen, words
+
+
+TWO_BUTTONS = [("Continue", 300), ("Dismiss", 480)]
+
+
+def test_the_approved_dialog_is_answered_on_its_one_matching_control() -> None:
+    kernel, screen, _words = _dialog_kernel(TWO_BUTTONS)
+    snap = kernel.probe_modal()
+    assert snap is not None and snap.options == ["Continue", "Dismiss"]
+    kernel.choose_modal_option("Continue")
+    assert screen.clicks == [(352, 338)]
+    # The approval is used once: a second answer needs a fresh probe.
+    with pytest.raises(Escalation) as exc:
+        kernel.choose_modal_option("Continue")
+    assert exc.value.code == "OPTION_MISSING"
+
+
+@pytest.mark.parametrize(
+    ("change", "code"),
+    [
+        ("prompt", "DIALOG_CHANGED"),  # same buttons, another question
+        ("options", "DIALOG_CHANGED"),  # same question, another button
+        ("closed", "OPTION_MISSING"),
+    ],
+)
+def test_a_dialog_replaced_after_approval_is_not_answered(
+    change: str, code: str
+) -> None:
+    kernel, screen, words = _dialog_kernel(TWO_BUTTONS)
+    assert kernel.probe_modal() is not None
+    if change == "prompt":
+        screen.png = _dialog_png(TWO_BUTTONS, "Delete the chart?")
+        words[:] = _dialog_words("Delete the chart?", TWO_BUTTONS)
+    elif change == "options":
+        swapped = [("Continue", 300), ("Discard", 480)]
+        screen.png = _dialog_png(swapped)
+        words[:] = _dialog_words("Save the changes?", swapped)
+    else:
+        screen.png = _FakeScreen().png
+    with pytest.raises(Escalation) as exc:
+        kernel.choose_modal_option("Continue")
+    assert exc.value.code == code
+    assert screen.clicks == []
+
+
+def test_a_label_on_two_controls_is_never_clicked() -> None:
+    dup = [("Continue", 270), ("Continue", 400), ("Dismiss", 530)]
+    kernel, screen, words = _dialog_kernel(TWO_BUTTONS)
+    assert kernel.probe_modal() is not None
+    # The approved dialog grows a second control with the approved label.
+    screen.png = _dialog_png(dup)
+    words[:] = _dialog_words("Save the changes?", dup)
+    with pytest.raises(Escalation) as exc:
+        kernel.choose_modal_option("Continue")
+    assert exc.value.code in ("DIALOG_CHANGED", "OPTION_AMBIGUOUS")
+    assert screen.clicks == []
+    # Approved with the duplicate already on screen: still never clicked.
+    kernel, screen, _words = _dialog_kernel(dup)
+    assert kernel.probe_modal() is not None
+    with pytest.raises(Escalation) as exc:
+        kernel.choose_modal_option("Continue")
+    assert exc.value.code == "OPTION_AMBIGUOUS"
+    assert screen.clicks == []
+
+
+def test_an_answer_without_a_probed_dialog_is_refused() -> None:
+    kernel, screen, _words = _dialog_kernel(TWO_BUTTONS)
+    with pytest.raises(Escalation) as exc:
+        kernel.choose_modal_option("Continue")
+    assert exc.value.code == "OPTION_MISSING"
+    assert screen.clicks == []
+
+
+# --- error selectors are checked when the kernel is built --------------------------
+
+
+@pytest.mark.parametrize(
+    "selector",
+    [
+        "text:",
+        "text:   ",
+        "text:@0,0,10,10",
+        "text:#enabled",
+        "text:Error@0,0,0,10",
+        "region:0,0,0,10",
+        "region:0,0,10,-1",
+        "region:0,0,inf,10",
+        "region:0,0,nan,10",
+        "region:1,2,3",
+        "region:a,b,c,d",
+        "region:",
+    ],
+)
+def test_an_error_selector_that_reads_nothing_is_refused(selector: str) -> None:
+    import dataclasses
+
+    catalog = dataclasses.replace(pixel_catalog(), error_selector=selector)
+    with pytest.raises(ValueError, match="error_selector"):
+        _fake_kernel(_FakeScreen(), catalog)
+
+
+def test_a_screen_without_document_generations_is_refused() -> None:
+    class NoGeneration(_FakeScreen):
+        generation = None  # type: ignore[assignment]
+
+    with pytest.raises(ValueError, match="generation"):
+        _fake_kernel(NoGeneration(), pixel_catalog())

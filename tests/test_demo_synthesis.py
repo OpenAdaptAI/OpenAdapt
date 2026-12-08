@@ -2105,6 +2105,137 @@ def test_a_non_committing_copy_is_still_retried() -> None:
         assert Pager.copies == clicks
 
 
+class _CopyPager:
+    """One page whose visible body and clipboard text a test sets."""
+
+    def __init__(self, visible: str, copied: str) -> None:
+        self.visible, self.copied = visible, copied
+
+    def identity_text(self) -> str:
+        return "LONG, JANE MRN 123"
+
+    def is_empty(self) -> bool:
+        return False
+
+    def page_digest(self) -> str:
+        return "d1"
+
+    def read_fields(self) -> dict[str, str]:
+        return {}
+
+    def visible_body(self) -> str:
+        return self.visible
+
+    def copy_body(self, sentinel: str) -> str:
+        return self.copied
+
+    def next_state(self) -> bool:
+        return False
+
+    def wait(self, seconds: float) -> None:
+        return None
+
+
+def _copy(visible: str, copied: str, *, ocr_spacing: bool) -> list[dict[str, str]]:
+    return collect_paginated(
+        _CopyPager(visible, copied),  # type: ignore[arg-type]
+        identity={"last": "Long", "mrn": "123"},
+        settle_s=0,
+        ocr_spacing=ocr_spacing,
+    )
+
+
+def test_paging_waits_for_the_next_page_and_never_ends_on_a_blank_one() -> None:
+    class Pager(_CopyPager):
+        def __init__(self, pages: list[str], loading: int, marker: bool) -> None:
+            super().__init__("", "")
+            self.pages, self.at = pages, 0
+            self.loading_polls, self.loading = loading, 0
+            self.marker = marker
+
+        def _body(self) -> str:
+            return "" if self.loading else self.pages[self.at]
+
+        def is_empty(self) -> bool:
+            return not self._body()
+
+        def empty_shown(self) -> bool:
+            return self.marker and not self.loading and not self.pages[self.at]
+
+        def page_digest(self) -> str:
+            return self._body()
+
+        def visible_body(self) -> str:
+            return self._body()
+
+        def copy_body(self, sentinel: str) -> str:
+            return self._body()
+
+        def next_state(self) -> bool:
+            return self.at < len(self.pages) - 1
+
+        def advance(self) -> None:
+            self.at += 1
+            self.loading = self.loading_polls
+
+        def wait(self, seconds: float) -> None:
+            self.loading = max(0, self.loading - 1)
+
+    def run(pages: list[str], loading: int = 0, marker: bool = False) -> list[str]:
+        out = collect_paginated(
+            Pager(pages, loading, marker),  # type: ignore[arg-type]
+            identity={"last": "Long", "mrn": "123"},
+            settle_polls=3,
+            settle_s=0,
+        )
+        return [o["text"] for o in out]
+
+    # The old page's rows are gone while the next one loads: keep waiting.
+    assert run(["note one", "note two"], loading=2) == ["note one", "note two"]
+    # Still blank when the wait runs out: halt, never a partial list.
+    with pytest.raises(Escalation, match="STALE_PAGE"):
+        run(["note one", "note two"], loading=50)
+    # A blank page after Next with no empty marker halts too.
+    with pytest.raises(Escalation, match="STALE_PAGE"):
+        run(["note one", ""])
+    # The catalog's empty marker is a real end of the list.
+    assert run(["note one", ""], marker=True) == ["note one"]
+
+
+@pytest.mark.parametrize("ocr_spacing", [False, True])
+def test_a_copy_that_splits_a_number_never_matches(ocr_spacing: bool) -> None:
+    # "1 25 mg" is not "125 mg", whether the screen was read from the DOM
+    # or by OCR.
+    for visible, copied in (("125 mg", "1 25 mg"), ("1 25 mg", "125 mg")):
+        with pytest.raises(Escalation, match="STALE_CLIPBOARD"):
+            _copy(visible, copied, ocr_spacing=ocr_spacing)
+    # Nor a number split from its unit by OCR.
+    with pytest.raises(Escalation, match="STALE_CLIPBOARD"):
+        _copy("Give 125mg daily", "Give 125 mg daily", ocr_spacing=True)
+
+
+def test_dom_copies_compare_on_normalized_whitespace_only() -> None:
+    out = _copy("Give  125 mg\n daily", " Give 125 mg daily ", ocr_spacing=False)
+    assert out == [{"text": " Give 125 mg daily "}]
+    # A lost word space is a difference on a DOM-read screen.
+    with pytest.raises(Escalation, match="STALE_CLIPBOARD"):
+        _copy("Thepatient was seen", "The patient was seen", ocr_spacing=False)
+
+
+def test_ocr_copies_tolerate_a_lost_space_between_words() -> None:
+    out = _copy(
+        "Thepatient wasseen, 125 mg", "The patient was seen, 125 mg", ocr_spacing=True
+    )
+    assert out == [{"text": "The patient was seen, 125 mg"}]
+    # Any other difference still fails.
+    with pytest.raises(Escalation, match="STALE_CLIPBOARD"):
+        _copy(
+            "The patient was seen, 12.5 mg",
+            "The patient was seen, 125 mg",
+            ocr_spacing=True,
+        )
+
+
 @pytest.mark.parametrize(
     ("path", "acknowledged"),
     [
@@ -2342,6 +2473,9 @@ def test_a_page_cycle_halts_before_copying_a_page_again() -> None:
         def copy_body(self, sentinel: str) -> str:
             self.copies.append(self.page_digest())
             return self.visible_body()
+
+        def empty_shown(self) -> bool:
+            return False
 
         def next_state(self) -> bool:
             return True

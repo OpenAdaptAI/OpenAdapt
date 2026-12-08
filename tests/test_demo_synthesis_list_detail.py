@@ -44,6 +44,11 @@ class ScriptedPager:
         self.stuck_detail = False
         self.lost_on_back = False
         self.stuck_next = False
+        #: Polls the page after Next shows no rows while it loads.
+        self.loading_polls = 0
+        self.loading = 0
+        #: The catalog's empty-list marker shows on a page with no items.
+        self.empty_marker = False
 
     def identity_text(self) -> str:
         return self.header
@@ -51,15 +56,21 @@ class ScriptedPager:
     def detail_identity_text(self) -> str:
         return self.detail_header
 
+    def _rows(self) -> list[dict[str, str]]:
+        return [] if self.loading else self.pages[self.page]
+
     def is_empty(self) -> bool:
-        return not self.pages[self.page]
+        return not self._rows()
+
+    def empty_shown(self) -> bool:
+        return self.empty_marker and not self.loading and not self.pages[self.page]
 
     def page_digest(self) -> str:
-        items = self.pages[self.page] if self.open is None else [{"x": "detail"}]
+        items = self._rows() if self.open is None else [{"x": "detail"}]
         return hashlib.sha256(repr(items).encode()).hexdigest()
 
     def item_count(self) -> int:
-        return len(self.pages[self.page])
+        return len(self._rows())
 
     def open_item(self, index: int) -> None:
         if self.stuck_detail and index == 1:
@@ -89,9 +100,11 @@ class ScriptedPager:
     def advance(self) -> None:
         if not self.stuck_next:
             self.page += 1
+            self.loading = self.loading_polls
 
     def wait(self, seconds: float) -> None:
         self.waits += 1
+        self.loading = max(0, self.loading - 1)
 
 
 def _item(n: int, status: str = "Open", labels: str = "") -> dict[str, str]:
@@ -191,6 +204,117 @@ def test_a_page_seen_before_is_never_read_again() -> None:
     with pytest.raises(Escalation) as exc:
         _collect(pager)
     assert exc.value.code == "STALE_PAGE"
+
+
+def test_rows_gone_after_next_wait_for_the_next_page() -> None:
+    pager = ScriptedPager([[_item(1)], [_item(2)]])
+    pager.loading_polls = 2  # within the 3 polls _collect allows
+    assert [o["title"] for o in _collect(pager)] == ["Item 1", "Item 2"]
+
+
+def test_a_next_page_that_never_shows_rows_halts_instead_of_ending() -> None:
+    # Old rows gone and no new rows nor empty marker: not proof of a last
+    # page, so no partial list is returned as complete.
+    pager = ScriptedPager([[_item(1)], [_item(2)]])
+    pager.loading_polls = 50
+    with pytest.raises(Escalation) as exc:
+        _collect(pager)
+    assert exc.value.code == "STALE_PAGE"
+    # An empty page after Next with no marker halts as well.
+    pager = ScriptedPager([[_item(1)], []])
+    with pytest.raises(Escalation) as exc:
+        _collect(pager)
+    assert exc.value.code == "STALE_PAGE"
+
+
+def test_the_catalog_empty_marker_ends_the_list_after_next() -> None:
+    pager = ScriptedPager([[_item(1)], []])
+    pager.empty_marker = True
+    pager.next_states = [True, False]
+    assert [o["title"] for o in _collect(pager)] == ["Item 1"]
+
+
+def test_status_arguments_are_bounded_and_typed_at_run_time() -> None:
+    from openadapt.demo_synthesis import MAX_STATUS_ENTRIES, MAX_STATUS_LEN
+
+    for kw, code in (
+        ({"skip_statuses": "closed"}, "BAD_ARGUMENT"),  # a str, not a list
+        ({"status_fields": [1]}, "BAD_ARGUMENT"),
+        ({"skip_statuses": ["x"] * (MAX_STATUS_ENTRIES + 1)}, "WORK_BUDGET_EXCEEDED"),
+        ({"status_fields": ["s" * (MAX_STATUS_LEN + 1)]}, "WORK_BUDGET_EXCEEDED"),
+    ):
+        pager = ScriptedPager([[_item(1)]])
+        args = {"skip_statuses": ("closed",), "status_fields": ("status",), **kw}
+        with pytest.raises(Escalation) as exc:
+            collect_list_and_detail(pager, identity=IDENTITY, settle_s=0, **args)
+        assert exc.value.code == code
+        assert pager.open is None  # refused before any item was opened
+
+
+def test_status_arguments_are_bounded_by_the_firewall() -> None:
+    cat = _catalog()
+    fields = ["owner", "repo"]
+    for old, new, violation in (
+        (
+            'status_fields=["status", "labels"]',
+            "status_fields=record.repo",
+            "status_fields_must_be_string_list_literal",
+        ),
+        (
+            'skip_statuses=["Closed", "Invalid"]',
+            "skip_statuses=[" + ", ".join(['"x"'] * 9) + "]",
+            "skip_statuses_too_long",
+        ),
+        (
+            'skip_statuses=["Closed", "Invalid"]',
+            'skip_statuses=["' + "x" * 101 + '"]',
+            "skip_statuses_too_long",
+        ),
+    ):
+        res = verify_record_program_ast(
+            PROGRAM.replace(old, new), catalog=cat, input_fields=fields
+        )
+        assert violation in res.violations
+
+
+def test_status_comparisons_are_charged_to_the_record_budget() -> None:
+    from openadapt.demo_synthesis import (
+        MAX_RUNTIME_STEPS,
+        compile_record_program,
+        parse_record,
+    )
+
+    class Ctx:
+        def __init__(self, items: int) -> None:
+            self.pager = ScriptedPager([[_item(n) for n in range(items)]])
+
+        def collect_list_and_detail(self, **kw: Any) -> list[dict[str, str]]:
+            return collect_list_and_detail(
+                self.pager,
+                identity=kw["identity"],
+                skip_statuses=kw["skip_statuses"],
+                status_fields=kw["status_fields"],
+                max_items_per_page=MAX_RUNTIME_STEPS,
+                settle_s=0,
+            )
+
+    statuses = ", ".join(f'"s{n}"' for n in range(8))
+    code = PROGRAM.replace(
+        'skip_statuses=["Closed", "Invalid"], status_fields=["status", "labels"]',
+        f"skip_statuses=[{statuses}], status_fields=[{statuses}]",
+    )
+    program = compile_record_program(
+        code, catalog=_catalog(), input_fields=["owner", "repo"]
+    )
+    record = parse_record(
+        {"owner": "acme", "repo": "widgets"}, {"owner": "label", "repo": "label"}
+    )
+    # 8 field reads + 64 comparisons per item: 100 items fit the budget.
+    assert len(program(record, Ctx(100))["issues"]) == 100
+    # The same program over 200 items does not.
+    with pytest.raises(Escalation) as exc:
+        program(record, Ctx(200))
+    assert exc.value.code == "WORK_BUDGET_EXCEEDED"
 
 
 def test_page_bound_escalates() -> None:
