@@ -635,6 +635,12 @@ async function trackOpenedChildTab(tab) {
       }
     } catch (e) {}
   }
+  // A popup opened by a run popup belongs to that run too, so it reaches the
+  // run tab through its opener and ends with that run.
+  const parentEntry = trackedPopups.get(opener);
+  const inheritsRun = Boolean(parentEntry && parentEntry.openedByRun === true);
+  const viaRun = scope.viaRun || inheritsRun;
+  const runId = scope.viaRun ? scope.runId : inheritsRun ? parentEntry.runId : null;
   const entry = {
     childTabId: tab.id,
     childWindowId: Number.isInteger(tab.windowId) ? tab.windowId : null,
@@ -643,8 +649,8 @@ async function trackOpenedChildTab(tab) {
     parentWindowId: Number.isInteger(parentWindowId) ? parentWindowId : null,
     focused: Boolean(tab.active),
     openedAt: Date.now(),
-    openedByRun: scope.viaRun,
-    runId: scope.viaRun ? scope.runId : null,
+    openedByRun: viaRun,
+    runId,
     recordingToken: scope.viaRecording ? scope.recordingToken : null,
   };
   trackedPopups.set(tab.id, entry);

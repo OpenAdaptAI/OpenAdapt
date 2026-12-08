@@ -1728,3 +1728,33 @@ def test_a_run_tab_bound_after_recording_starts_gets_the_recording_state() -> No
     # Once the run ends, tab 30 (not the recording's tab) stops recording.
     on_end = [m for m in out["tabMessages"] if m["step"] == 4 and m["tabId"] == 30]
     assert {"step": 4, "tabId": 30, "type": "SET_RECORDING", "active": False} in on_end
+
+
+def test_a_popup_opened_by_a_run_popup_while_recording_elsewhere_is_captured() -> None:
+    billing_here = {**_BILLING_TAB, "windowId": 1, "active": False}
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "tabs": [_EMR_TAB, billing_here],
+            "steps": [
+                _start(window_id=1),
+                _sync(windowId=1, tabId=30),
+                {"op": "open", "tab": {"id": 31, "windowId": 3, "openerTabId": 30}},
+                {"op": "open", "tab": {"id": 32, "windowId": 3, "openerTabId": 31}},
+                {"op": "evidence", "tabId": 32},
+                {
+                    "op": "host",
+                    "state": {"run_id": "run-2", "outcome": None, "halts": []},
+                },
+                _sync(windowId=1),
+                {"op": "evidence", "tabId": 32},
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[3]["popups"] == [31, 32]
+    assert r[4]["captured"] is True
+    # Both belong to run 1, so run 2 drops them although recording continues.
+    assert r[6]["popups"] == []
+    assert r[7]["captured"] is False
