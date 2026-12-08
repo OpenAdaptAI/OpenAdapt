@@ -939,3 +939,39 @@ def test_back_onto_another_record_with_the_same_rows_halts() -> None:
     with pytest.raises(Escalation) as exc:
         _collect(pager)
     assert exc.value.code == "WRONG_RECORD"
+
+
+class LateListPager(ScriptedPager):
+    """Another record with the same first-page rows loads as Next is read."""
+
+    def next_state(self) -> bool | None:
+        state = super().next_state()
+        # The switch lands after the Next control was looked at: Item 2 on
+        # this record's page 2 is never read if the list ends here.
+        self.header = "acme / gadgets"
+        return state if state is not True else False
+
+
+def test_a_record_switch_during_the_next_lookup_halts() -> None:
+    pager = LateListPager([[_item(1)], [_item(2)]])
+    # Without the check this returns Item 1 alone.
+    with pytest.raises(Escalation) as exc:
+        _collect(pager)
+    assert exc.value.code == "WRONG_RECORD"
+
+
+class PageChangesDuringNextLookupPager(ScriptedPager):
+    """Page 2 takes the screen as Next is looked at, showing Next disabled."""
+
+    def next_state(self) -> bool | None:
+        if self.page == 0:
+            self.page = 1
+            return False
+        return super().next_state()
+
+
+def test_a_page_change_during_the_next_lookup_halts() -> None:
+    pager = PageChangesDuringNextLookupPager([[_item(1)], [_item(2)]])
+    with pytest.raises(Escalation) as exc:
+        _collect(pager)
+    assert exc.value.code == "STALE_PAGE"

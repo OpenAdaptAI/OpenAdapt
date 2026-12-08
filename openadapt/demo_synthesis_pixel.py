@@ -208,6 +208,15 @@ INPUT_ORIGIN_JS = """
 #: True when keyboard focus is in the frame it runs in (or a frame in it).
 FRAME_FOCUS_JS = "() => document.hasFocus()"
 
+#: The frame's real origin and whether it holds focus. Run in an isolated
+#: world, where page script that redefines ``window.origin`` or
+#: ``document.hasFocus`` changes nothing.
+FRAME_TRUTH_JS = "[window.origin, document.hasFocus()]"
+
+#: Addresses that name no origin of their own: the frame's real origin is
+#: whatever the browser gave its document (an opaque one when sandboxed).
+_ORIGINLESS_SCHEMES = ("about:", "data:", "blob:", "javascript:")
+
 
 class PlaywrightPixelScreen:
     """A :class:`PixelScreen` on a Playwright page, with no DOM text reads.
@@ -218,16 +227,22 @@ class PlaywrightPixelScreen:
     the capture showed. Before
     a click, a key press and each typed key, it reads the origin of the frame that would
     receive the input (:data:`INPUT_ORIGIN_JS`, origins only), and checks
-    every frame Playwright lists from another origin, so one inside a closed
-    shadow root is seen too: a frame from another origin (an opaque one, a
-    sandboxed srcdoc frame, included) under the point or holding focus halts
-    ``CROSS_ORIGIN`` before any input is sent.
+    every frame in the page, so one inside a closed shadow root is seen too:
+    a frame from another origin (an opaque one, a sandboxed srcdoc frame,
+    included) under the point or holding focus halts ``CROSS_ORIGIN`` before
+    any input is sent. On Chromium each frame's origin and focus come from
+    the browser (DevTools), never from the frame's own script; without
+    DevTools, a frame whose address names no origin counts as foreign.
     """
 
     def __init__(self, page: Any, base: str = "") -> None:
         self.page = page
         self.base = base
         self._generation = 0
+        self._cdp: Any = None
+        #: Isolated-world context per frame, for the generation it was made in.
+        self._worlds: dict[str, int] = {}
+        self._worlds_generation = -1
         page.on("framenavigated", self._on_navigated)
 
     def _on_navigated(self, frame: Any) -> None:
@@ -238,43 +253,150 @@ class PlaywrightPixelScreen:
         # of 2 a device-pixel capture would put every OCR box twice as far.
         return self.page.screenshot(scale="css")
 
-    def _frame_is_foreign(self, frame: Any, own: str) -> bool:
-        """True unless ``frame``'s document is on the page's own origin.
+    def _devtools(self) -> Any:
+        """A DevTools session on the page, or None where there is none.
 
-        Its address and the origin the browser itself reports
-        (``window.origin``) must both be ``own``: an about:srcdoc frame takes
-        its parent's address but, sandboxed without ``allow-same-origin``,
-        has an opaque origin (``"null"``). A failed read raises: the caller
-        halts on it.
+        Another browser than Chromium, or a page with no
+        ``context.new_cdp_session`` (a test double), has none; the frame
+        checks then fall back to addresses. A Chromium session that cannot
+        be opened raises: the caller halts on it.
+        """
+        if self._cdp is None:
+            context = getattr(self.page, "context", None)
+            browser = getattr(context, "browser", None)
+            kind = getattr(getattr(browser, "browser_type", None), "name", "chromium")
+            factory = getattr(context, "new_cdp_session", None)
+            if kind != "chromium" or not callable(factory):
+                return None
+            self._cdp = factory(self.page)
+        return self._cdp
+
+    def _frame_truth(self, cdp: Any, frame_id: str) -> tuple[Any, Any]:
+        """``(origin, has_focus)`` of a frame, read in an isolated world."""
+        from playwright.sync_api import Error as PlaywrightError
+
+        if self._worlds_generation != self._generation:
+            self._worlds = {}
+            self._worlds_generation = self._generation
+        for attempt in range(2):
+            context = self._worlds.get(frame_id)
+            if context is None:
+                world = cdp.send(
+                    "Page.createIsolatedWorld",
+                    {"frameId": frame_id, "worldName": "openadapt-origin"},
+                )
+                context = int(world["executionContextId"])
+                self._worlds[frame_id] = context
+            try:
+                answer = cdp.send(
+                    "Runtime.evaluate",
+                    {
+                        "expression": FRAME_TRUTH_JS,
+                        "contextId": context,
+                        "returnByValue": True,
+                    },
+                )
+            except PlaywrightError:
+                # The world went with a document the frame since replaced.
+                self._worlds.pop(frame_id, None)
+                if attempt:
+                    raise
+                continue
+            value = answer.get("result", {}).get("value")
+            if not isinstance(value, list) or len(value) != 2:
+                raise ValueError("the frame did not report its origin")
+            return value[0], value[1]
+        raise AssertionError("unreachable")
+
+    def _check_devtools_frames(
+        self, cdp: Any, own: str, point: tuple[int, int] | None
+    ) -> None:
+        """Halt when a frame of another origin would take the input.
+
+        Every frame in the browser's own frame tree, closed shadow roots and
+        nested frames included. A frame is foreign when the browser's
+        ``securityOrigin`` names another origin, or its document's origin
+        read in an isolated world is not ``own`` (a sandboxed srcdoc frame
+        reports ``"null"`` there whatever its script defines). Its box comes
+        from its owner element as the browser lays it out, its focus from the
+        isolated world. Anything that cannot be read halts.
+        """
+        tree = cdp.send("Page.getFrameTree")["frameTree"]
+        pending = list(tree.get("childFrames", []))
+        while pending:
+            node = pending.pop()
+            pending.extend(node.get("childFrames", []))
+            frame = node["frame"]
+            claimed = str(frame.get("securityOrigin", ""))
+            origin, focused = self._frame_truth(cdp, str(frame["id"]))
+            if claimed not in ("://", own) or origin != own:
+                if point is None:
+                    hit = focused is not False
+                else:
+                    owner = cdp.send("DOM.getFrameOwner", {"frameId": frame["id"]})
+                    quad = cdp.send(
+                        "DOM.getBoxModel", {"backendNodeId": owner["backendNodeId"]}
+                    )["model"]["border"]
+                    xs, ys = quad[0::2], quad[1::2]
+                    x, y = point
+                    hit = (
+                        min(xs) - 1 <= x <= max(xs) + 1
+                        and min(ys) - 1 <= y <= max(ys) + 1
+                    )
+                if hit:
+                    raise Escalation("CROSS_ORIGIN", "input would reach another origin")
+
+    def _frame_is_foreign(self, frame: Any, own: str) -> bool:
+        """True unless ``frame``'s address shows it is on the page's own origin.
+
+        An address that names no origin (about:srcdoc, about:blank, data:,
+        blob:) counts as foreign: the origin its script reports
+        (``window.origin``) is the page's to redefine, so it proves nothing.
+        Only used where the browser cannot report the origin itself.
         """
         url = str(frame.url)
-        if not url.startswith("about:") and _origin_of(url) != own:
-            return True
-        origin = frame.evaluate("() => window.origin")
-        return not isinstance(origin, str) or origin in ("", "null") or origin != own
+        return url.startswith(_ORIGINLESS_SCHEMES) or _origin_of(url) != own
 
     def _require_input_origin(self, point: tuple[int, int] | None) -> None:
         """Halt unless the frame that would receive input is the page's own.
 
         The DOM walk (:data:`INPUT_ORIGIN_JS`) cannot see into a closed
-        shadow root, so every attached frame of another origin is checked
-        too: with a point, one whose box holds the point (or whose box cannot
-        be read) halts; with none, one that holds keyboard focus (or cannot
-        say) halts. A frame whose origin or box Playwright fails to read
-        halts too.
+        shadow root, so every frame is checked too: with DevTools, through
+        the browser's frame tree (:meth:`_check_devtools_frames`). Every
+        frame Playwright lists is checked by its address as well: with a
+        point, one whose box holds the point (or whose box cannot be read)
+        halts; with none, one that holds keyboard focus (or cannot say)
+        halts. A frame whose origin, box or focus cannot be read halts too.
         """
         point_arg = list(point) if point else None
         if self.page.evaluate(INPUT_ORIGIN_JS, point_arg) is not True:
             raise Escalation("CROSS_ORIGIN", "input would reach another origin")
         own = _origin_of(self.page.url)
+        try:
+            cdp = self._devtools()
+            if cdp is not None:
+                self._check_devtools_frames(cdp, own, point)
+        except Escalation:
+            raise
+        except Exception as exc:
+            raise Escalation(
+                "CROSS_ORIGIN", "a frame's origin could not be checked"
+            ) from exc
         for frame in list(self.page.frames):
             if frame.parent_frame is None or frame.is_detached():
                 continue
+            url = str(frame.url)
+            if cdp is not None and url.startswith(_ORIGINLESS_SCHEMES):
+                continue  # its real origin was read from the browser above
             try:
                 if not self._frame_is_foreign(frame, own):
                     continue
                 if point is None:
-                    hit = frame.evaluate(FRAME_FOCUS_JS) is not False
+                    # No browser to ask: a frame with no origin of its own
+                    # could be holding focus whatever its script says.
+                    hit = url.startswith(_ORIGINLESS_SCHEMES) or (
+                        frame.evaluate(FRAME_FOCUS_JS) is not False
+                    )
                 else:
                     box = frame.frame_element().bounding_box()
                     x, y = point

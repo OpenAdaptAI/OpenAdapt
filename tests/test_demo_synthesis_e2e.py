@@ -1641,6 +1641,235 @@ def test_a_copy_that_brings_up_the_next_note_never_ends_the_list(env: Env) -> No
         context.close()
 
 
+def _site_kernel(
+    context: Any, site: str, ids: tuple[str, ...], selectors: dict[str, str]
+) -> PlaywrightAnchorKernel:
+    """A kernel on ``site`` served at review.example; ``selectors`` override."""
+    catalog = AnchorCatalog(
+        portal_origin="review.example",
+        anchors={i: AnchorSpec(i, selectors.get(i, f"#{i}")) for i in ids},
+        modal_selector=".modal",
+        modal_text_selector=".modal-title",
+        modal_option_selector=".option",
+        home_anchor="header",
+    )
+    context.route(
+        "https://review.example/",
+        lambda route: route.fulfill(content_type="text/html", body=site),
+    )
+    state = InterruptState(table=LivingBranchTable(), portal_origin="review.example")
+    kernel = PlaywrightAnchorKernel(
+        context.new_page(), catalog, state, today=DateParam(TODAY)
+    )
+    kernel.goto("https://review.example/")
+    return kernel
+
+
+#: Two notes, each its own cached pane: ``show(n)`` hides the other pane,
+#: which stays attached. Next is disabled: one note on this record.
+_CACHED_PANES_SITE = (
+    '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+    '<div id="item">'
+    '<div class="note" data-n="1"><span class="title">Title A</span>'
+    '<pre class="body">Body A</pre></div>'
+    '<div class="note" data-n="2" hidden><span class="title">Title B</span>'
+    '<pre class="body">Body B</pre></div>'
+    '<button id="copy">Copy</button></div>'
+    '<button id="next" disabled>Next</button><script>'
+    "window.show = n => document.querySelectorAll('.note').forEach("
+    " el => { el.hidden = el.dataset.n !== String(n); });"
+    "document.getElementById('copy').onclick = () => navigator.clipboard"
+    ".writeText(document.querySelector('.note:not([hidden]) .body').innerText);"
+    "</script></body></html>"
+)
+
+
+def test_a_snapshot_reads_only_what_is_shown_at_one_moment(env: Env) -> None:
+    from openadapt.demo_synthesis import _PlaywrightPager
+
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        kernel = _site_kernel(
+            context,
+            _CACHED_PANES_SITE,
+            ("item", "next", "copy", "body", "header", "title"),
+            {
+                "title": ".note:not([hidden]) .title",
+                "body": ".note:not([hidden]) .body",
+            },
+        )
+        # Note 2 takes the screen as the title is looked up and note 1 is
+        # back as the body is: an element found then, kept attached but
+        # hidden later, must never be read beside the other note's.
+        page = kernel.page
+        look_up, query_all = kernel._handle, page.query_selector_all
+
+        def switch(anchor_id_or_selector: str) -> None:
+            if "title" in anchor_id_or_selector:
+                page.evaluate("show(2)")
+            elif "body" in anchor_id_or_selector:
+                page.evaluate("show(1)")
+
+        def switching(anchor_id: str, *, wait: bool = True) -> Any:
+            switch(anchor_id)
+            return look_up(anchor_id, wait=wait)
+
+        def switching_all(selector: str) -> Any:
+            switch(selector)
+            return query_all(selector)
+
+        kernel._handle = switching  # type: ignore[method-assign]
+        page.query_selector_all = switching_all  # type: ignore[method-assign]
+        pager = _PlaywrightPager(
+            kernel,
+            item_anchor="item",
+            next_anchor="next",
+            copy_anchor="copy",
+            body_anchor="body",
+            identity_anchor="header",
+            empty_anchor=None,
+            fields={"title": "title"},
+        )
+        _identity, fields, body, *_digest = pager.read_page_snapshot()
+        assert (fields["title"], body) in {("Title A", "Body A"), ("Title B", "Body B")}
+        notes = _collect_notes(kernel)
+        assert notes in (
+            [{"title": "Title A", "text": "Body A"}],
+            [{"title": "Title B", "text": "Body B"}],
+        )
+        # With note 2 shown, note 1's hidden pane is never what is read.
+        kernel._handle = look_up  # type: ignore[method-assign]
+        page.query_selector_all = query_all  # type: ignore[method-assign]
+        page.evaluate("show(2)")
+        _identity, fields, body, *_digest = pager.read_page_snapshot()
+        assert (fields["title"], body) == ("Title B", "Body B")
+    finally:
+        context.close()
+
+
+def test_a_snapshot_skips_a_cached_element_kept_attached_but_hidden(
+    env: Env,
+) -> None:
+    from openadapt.demo_synthesis import _PlaywrightPager
+
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        # Each selector matches both panes: note 1's comes first in the page
+        # and stays attached, hidden, once note 2 shows.
+        kernel = _site_kernel(
+            context,
+            _CACHED_PANES_SITE,
+            ("item", "next", "copy", "body", "header", "title"),
+            {"title": ".title", "body": ".body"},
+        )
+        pager = _PlaywrightPager(
+            kernel,
+            item_anchor="item",
+            next_anchor="next",
+            copy_anchor="copy",
+            body_anchor="body",
+            identity_anchor="header",
+            empty_anchor=None,
+            fields={"title": "title"},
+        )
+        _identity, fields, body, *_digest = pager.read_page_snapshot()
+        assert (fields["title"], body) == ("Title A", "Body A")
+        kernel.page.evaluate("show(2)")
+        _identity, fields, body, *_digest = pager.read_page_snapshot()
+        assert (fields["title"], body) == ("Title B", "Body B")
+    finally:
+        context.close()
+
+
+#: Two notes alike in title and body; only the item's position label tells
+#: them apart. Copy (shown on hover only) copies note 1 and shows note 2,
+#: whose Next is disabled.
+_TWIN_NOTES_SITE = (
+    "<!doctype html><html><head><style>#copy{visibility:hidden}"
+    ".wrap:hover #copy{visibility:visible}</style></head><body>"
+    '<h1 id="header">Rivera, Ana</h1><div id="item"><span id="pos"></span>'
+    '<span id="title">Follow-up</span><div class="wrap"><pre id="body">'
+    'Stable.</pre><button id="copy">Copy</button></div></div>'
+    '<button id="next">Next</button><script>'
+    "window.show = n => {"
+    " document.getElementById('pos').innerText = `Item ${n} of 2`;"
+    " document.getElementById('next').disabled = n === 2; };"
+    "document.getElementById('copy').onclick = () => {"
+    " navigator.clipboard.writeText(document.getElementById('body').innerText);"
+    " show(2); };"
+    "show(1);</script></body></html>"
+)
+
+
+def test_a_copy_that_brings_up_a_twin_note_never_ends_the_list(env: Env) -> None:
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        kernel = _site_kernel(
+            context,
+            _TWIN_NOTES_SITE,
+            ("item", "next", "copy", "body", "header", "title"),
+            {},
+        )
+        # Same title and body: only "Item 1 of 2" -> "Item 2 of 2" shows the
+        # copy brought up another note. Ending there returns one note of two.
+        with pytest.raises(Escalation) as exc:
+            _collect_notes(kernel)
+        assert exc.value.code == "STALE_PAGE"
+        assert kernel.page.inner_text("#pos") == "Item 2 of 2"
+    finally:
+        context.close()
+
+
+#: Three notes; Next shows the next one, and is disabled on note 3.
+_THREE_NOTES_SITE = (
+    '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+    '<div id="item"><span id="title"></span><div class="wrap">'
+    '<pre id="body"></pre><button id="copy">Copy</button></div></div>'
+    '<button id="next">Next</button><script>'
+    "let at = 1;"
+    "window.show = n => { at = n;"
+    " document.getElementById('title').innerText = `Title ${n}`;"
+    " document.getElementById('body').innerText = `Body ${n}`;"
+    " document.getElementById('next').disabled = n === 3; };"
+    "document.getElementById('copy').onclick = () => navigator.clipboard"
+    ".writeText(document.getElementById('body').innerText);"
+    "document.getElementById('next').onclick = () => show(at + 1);"
+    "show(1);</script></body></html>"
+)
+
+
+def test_next_is_never_clicked_for_an_item_other_than_the_one_read(
+    env: Env,
+) -> None:
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        kernel = _site_kernel(
+            context,
+            _THREE_NOTES_SITE,
+            ("item", "next", "copy", "body", "header", "title"),
+            {},
+        )
+        # Note 2 takes the screen as Next is first looked at; its Next is
+        # enabled too. Clicking it would skip note 2 and return notes 1, 3.
+        look_up = kernel._handle
+        switched: list[str] = []
+
+        def switching(anchor_id: str, *, wait: bool = True) -> Any:
+            if anchor_id == "next" and not switched:
+                switched.append(anchor_id)
+                kernel.page.evaluate("show(2)")
+            return look_up(anchor_id, wait=wait)
+
+        kernel._handle = switching  # type: ignore[method-assign]
+        with pytest.raises(Escalation) as exc:
+            _collect_notes(kernel)
+        assert exc.value.code == "STALE_PAGE"
+        assert switched
+        assert kernel.page.inner_text("#title") == "Title 2"
+    finally:
+        context.close()
+
+
 # ---------------------------------------------------------------------------
 # Gate 4: 30-row batch with crystallization
 # ---------------------------------------------------------------------------

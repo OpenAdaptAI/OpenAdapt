@@ -1846,8 +1846,11 @@ class Pager(Protocol):
 
     # Optional: ``read_page_snapshot() -> (identity_text, fields, body,
     # digest)`` reads all of them from one look at the screen, with
-    # ``digest == item_digest_of(fields, body)``. A pager without it is read
-    # field by field and its content read again to check it held still.
+    # ``digest == item_digest_of(fields, body)``. It may add a fifth value,
+    # the item's own stable text (``item_text``), and then
+    # ``digest == item_digest_of(fields, body, item_text)``. A pager without
+    # it is read field by field and its content read again to check it held
+    # still.
 
     def next_state(self) -> bool | None:
         """True: Next enabled. False: Next disabled. None: no Next control (scroll)."""
@@ -2034,35 +2037,42 @@ def _first_page_loaded(pager: Any, settle_polls: int, settle_s: float) -> None:
         )
 
 
-def item_digest_of(fields: Mapping[str, str], body: str) -> str:
-    """Digest of an item's stable content: its fields and visible body.
+def item_digest_of(fields: Mapping[str, str], body: str, item_text: str = "") -> str:
+    """Digest of an item's stable content: its fields, visible body and text.
 
-    Controls shown only on hover (a copy button) are no part of it, so a
-    hover leaves it unchanged while another item taking the screen does not.
+    ``item_text`` is the item's own visible text (an "Item 2 of 2" label),
+    so two items with the same fields and body still differ. Controls shown
+    only on hover (a copy button) are no part of it, so a hover leaves it
+    unchanged while another item taking the screen does not.
     """
-    content = canonical_json({"fields": dict(fields), "body": body})
+    stable: dict[str, Any] = {"fields": dict(fields), "body": body}
+    if item_text:
+        stable["item"] = item_text
+    content = canonical_json(stable)
     return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
 def _read_item(
     pager: Any, wanted: Callable[[Mapping[str, str]], bool]
-) -> tuple[str | None, dict[str, str], str]:
-    """``(identity_text, fields, body)`` of the item on screen.
+) -> tuple[str | None, dict[str, str], str, str]:
+    """``(identity_text, fields, body, item_text)`` of the item on screen.
 
     From one snapshot when the pager has ``read_page_snapshot``, whose digest
-    must be that of the fields and body it returned (``STALE_PAGE``). Else
-    field by field, with no identity (None) and the body only when
-    ``wanted(fields)``: the caller reads the content again to check it.
+    must be that of the fields, body and item text it returned
+    (``STALE_PAGE``). Else field by field, with no identity (None), no item
+    text and the body only when ``wanted(fields)``: the caller reads the
+    content again to check it.
     """
     snapshot = getattr(pager, "read_page_snapshot", None)
     if callable(snapshot):
-        identity_text, fields, body, digest = snapshot()
+        identity_text, fields, body, digest, *rest = snapshot()
         fields, body = dict(fields), str(body)
-        if digest != item_digest_of(fields, body):
+        item_text = str(rest[0]) if rest else ""
+        if digest != item_digest_of(fields, body, item_text):
             raise Escalation("STALE_PAGE", "snapshot digest is not its content")
-        return str(identity_text), fields, body
+        return str(identity_text), fields, body, item_text
     fields = dict(pager.read_fields())
-    return None, fields, pager.visible_body() if wanted(fields) else ""
+    return None, fields, pager.visible_body() if wanted(fields) else "", ""
 
 
 def collect_paginated(
@@ -2087,11 +2097,12 @@ def collect_paginated(
     :func:`_read_item`). Once they are read, the header and digest are
     checked again, and the item's content (:func:`item_digest_of`) is read
     again and must match; after the copy the header and the content are
-    checked once more, before Next is looked at. A page that changed
+    checked once more, before Next is looked at, and again once its state is
+    read, before Next is clicked or the list ends. A page that changed
     meanwhile halts ``WRONG_RECORD`` or ``STALE_PAGE`` instead of filing its
-    content under the record checked before, or ending the list on the next
-    item's disabled Next. Items whose status is in ``skip_statuses``
-    are skipped. The body is copied through the clipboard
+    content under the record checked before, ending the list on the next
+    item's disabled Next, or clicking the next item's Next and skipping it.
+    Items whose status is in ``skip_statuses`` are skipped. The body is copied through the clipboard
     with a sentinel written first; a copy that leaves the sentinel or differs
     from the visible body in anything but spacing is retried, then escalates
     ``STALE_CLIPBOARD``. ``copy_retries=0`` (a copy control that commits)
@@ -2139,20 +2150,21 @@ def collect_paginated(
         def wanted_item(fields: Mapping[str, str]) -> bool:
             return _compact(fields.get(status_field, "")) not in skip
 
-        def item_now() -> tuple[str | None, dict[str, str], str]:
-            shown_identity, fields, body = _read_item(pager, wanted_item)
+        def item_now() -> tuple[str | None, dict[str, str], str, str]:
+            shown_identity, fields, body, item_text = _read_item(pager, wanted_item)
             if shown_identity is not None and not _identity_matches(
                 shown_identity, expected
             ):
                 raise Escalation("WRONG_RECORD", "identity header does not match")
-            return shown_identity, fields, body
+            return shown_identity, fields, body, item_text
 
-        _shown, fields, body = item_now()
-        content = item_digest_of(fields, body)
+        _shown, fields, body, item_text = item_now()
+        content = item_digest_of(fields, body, item_text)
 
         def require_same_item(why: str) -> None:
-            # The item's own fields and body, read again: the page digest
-            # alone misses fields of one item beside the body of another.
+            # The item's own fields, body and text, read again: the page
+            # digest alone misses fields of one item beside the body of
+            # another, and a hover-only control changes it.
             if item_digest_of(*item_now()[1:]) != content:
                 raise Escalation("STALE_PAGE", why)
 
@@ -2194,8 +2206,15 @@ def collect_paginated(
         # end the list: the item on screen must still be the one read.
         require_same_item("item changed during the copy")
         state = pager.next_state()
+        # The Next state must be the read item's, on this record: an item
+        # that changed while Next was looked at would end the list on its
+        # disabled Next, or have its own enabled Next clicked and be skipped.
+        if not _identity_matches(pager.identity_text(), expected):
+            raise Escalation(
+                "WRONG_RECORD", "identity header changed during the Next lookup"
+            )
+        require_same_item("item changed during the Next lookup")
         if state is False:
-            require_same_item("item changed before the end of the list")
             break
         pager.advance()
         if not _poll(
@@ -2306,7 +2325,8 @@ def collect_list_and_detail(
     status fields are dropped from the output. Each item, field read and
     status comparison is charged to the running program's work budget. Back
     must land on this record's list: same rows and same identity header
-    (``WRONG_RECORD``). The list ends only when
+    (``WRONG_RECORD``), checked again once Next's state is read, before the
+    list ends or Next is clicked. The list ends only when
     Next is shown disabled. A list with no Next control at all counts as one
     page only on the first page; a Next control that vanishes later
     escalates ``NEXT_UNKNOWN``. On the first page and after Next, the run
@@ -2432,6 +2452,14 @@ def collect_list_and_detail(
                     "WRONG_RECORD", "list identity header changed after back"
                 )
         state = pager.next_state()
+        # The Next state must be this record's page: one that changed while
+        # Next was looked at would end the list or turn another page.
+        if not _identity_matches(pager.identity_text(), expected):
+            raise Escalation(
+                "WRONG_RECORD", "list identity header changed during the Next lookup"
+            )
+        if pager.page_digest() != digest:
+            raise Escalation("STALE_PAGE", "page changed during the Next lookup")
         if state is False:
             break
         if state is None:
@@ -3220,11 +3248,51 @@ class PlaywrightAnchorKernel:
         self.page.wait_for_timeout(int(seconds * 1000))
 
 
-#: The text of each element (``null`` for one not on the page) in one task,
-#: or ``null`` when any of them left the document since it was found.
+#: In one task: the text of the first visible match of each anchor ('' for
+#: none), and the visible text of the item anchor outside its copy control.
+#: Each anchor is a CSS selector, searched through open shadow roots, with
+#: the elements Playwright found for it as the fallback for a selector CSS
+#: cannot parse (``null`` when it has none: the caller passes them then).
+#: Nothing found in an earlier call is trusted to still be shown: an
+#: element kept attached but hidden is skipped.
 _SNAPSHOT_JS = """
-els => els.some(e => e && !e.isConnected) ? null
-  : els.map(e => (e ? e.innerText : ''))
+([anchors, item, copy]) => {
+  const shown = el => el.isConnected && el.getClientRects().length > 0
+    && getComputedStyle(el).visibility !== 'hidden'
+    && (!el.checkVisibility || el.checkVisibility({visibilityProperty: true}));
+  const deep = (root, sel, out) => {
+    root.querySelectorAll(sel).forEach(e => out.push(e));
+    root.querySelectorAll('*').forEach(e => {
+      if (e.shadowRoot) deep(e.shadowRoot, sel, out);
+    });
+    return out;
+  };
+  const all = ([sel, found]) => {
+    try { return deep(document, sel, []); } catch (e) {
+      if (found === null) throw new Error('openadapt:need-elements');
+      return found;
+    }
+  };
+  const first = a => all(a).find(shown) || null;
+  let texts, host, skip;
+  try {
+    texts = anchors.map(a => { const el = first(a); return el ? el.innerText : ''; });
+    host = first(item);
+    skip = host ? all(copy) : [];
+  } catch (e) {
+    if (String(e.message).includes('openadapt:need-elements')) return null;
+    throw e;
+  }
+  if (!host) return [texts, ''];
+  const walker = document.createTreeWalker(host, NodeFilter.SHOW_TEXT);
+  const words = [];
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    const el = n.parentElement;
+    if (!el || !shown(el) || skip.some(c => c.contains(el))) continue;
+    words.push(n.data);
+  }
+  return [texts, words.join(' ')];
+}
 """
 
 
@@ -3264,21 +3332,48 @@ class _PlaywrightPager:
     def visible_body(self) -> str:
         return self._text(self.a["body_anchor"])
 
-    def read_page_snapshot(self) -> tuple[str, dict[str, str], str, str]:
-        """Identity, fields and body read in one ``evaluate``: one moment."""
-        names = list(self.a["fields"])
-        anchors = [self.a["identity_anchor"], *self.a["fields"].values()]
-        anchors.append(self.a["body_anchor"])
+    def _snapshot_anchor(self, anchor_id: str, *, elements: bool) -> list[Any]:
+        """``[selector, elements]`` of an anchor for :data:`_SNAPSHOT_JS`.
+
+        The elements (origin-checked) only when ``elements``; else None.
+        """
         k = self.k
+        selector = k.catalog.spec(anchor_id).selector
+        if not elements:
+            return [selector, None]
         left = k._left_origin
-        handles = [k._handle(anchor, wait=False) for anchor in anchors]
-        texts = k.page.evaluate(_SNAPSHOT_JS, handles)
-        k._still_home(left)
-        if texts is None:
-            raise Escalation("STALE_PAGE", "the page changed during the read")
+        found = [k._bind(h, left) for h in k.page.query_selector_all(selector)]
+        return [selector, found]
+
+    def read_page_snapshot(self) -> tuple[str, dict[str, str], str, str, str]:
+        """Identity, fields, body and item text, all found and read in one
+        ``evaluate``: one moment, of what is shown at that moment."""
+        names = list(self.a["fields"])
+        anchor_ids = [self.a["identity_anchor"], *self.a["fields"].values()]
+        anchor_ids.append(self.a["body_anchor"])
+        k = self.k
+        k.require_origin()
+        left = k._left_origin
+        anchor_ids += [self.a["item_anchor"], self.a["copy_anchor"]]
+        read = None
+        # CSS selectors first; a selector only Playwright can parse takes
+        # the elements it finds now, still checked for being shown in the
+        # same task as their text is read.
+        for elements in (False, True):
+            specs = [self._snapshot_anchor(a, elements=elements) for a in anchor_ids]
+            read = k.page.evaluate(_SNAPSHOT_JS, [specs[:-2], specs[-2], specs[-1]])
+            k._still_home(left)
+            if read is not None:
+                break
+        if read is None:
+            raise Escalation("STALE_PAGE", "the page could not be read in one look")
+        texts, item_text = read
         texts = [" ".join(str(t).split()) for t in texts]
+        item_text = " ".join(str(item_text).split())
         fields = dict(zip(names, texts[1:-1], strict=True))
-        return texts[0], fields, texts[-1], item_digest_of(fields, texts[-1])
+        body = texts[-1]
+        digest = item_digest_of(fields, body, item_text)
+        return texts[0], fields, body, digest, item_text
 
     def copy_body(self, sentinel: str) -> str:
         page = self.k.page

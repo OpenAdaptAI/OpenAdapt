@@ -2298,6 +2298,35 @@ def test_a_snapshot_whose_digest_is_not_its_content_is_refused() -> None:
     assert exc.value.code == "STALE_PAGE"
 
 
+class _LegacyPager(_CopyPager):
+    """A pager with no snapshot: another record with the same note loads as
+    its Next control is looked at, and shows Next disabled."""
+
+    def __init__(self) -> None:
+        super().__init__("Same note.", "Same note.")
+        self.header = "LONG, JANE MRN 123"
+
+    def identity_text(self) -> str:
+        return self.header
+
+    def next_state(self) -> bool:
+        self.header = "LONG, JOHN MRN 456"
+        return False
+
+
+def test_a_record_switch_during_the_next_lookup_halts_without_a_snapshot() -> None:
+    # The item's fields and body read again are the same: only the identity
+    # header shows the other record. Without that check this returns one
+    # note filed under MRN 123 and ends the list on MRN 456's Next.
+    with pytest.raises(Escalation) as exc:
+        collect_paginated(
+            _LegacyPager(),  # type: ignore[arg-type]
+            identity={"last": "Long", "mrn": "123"},
+            settle_s=0,
+        )
+    assert exc.value.code == "WRONG_RECORD"
+
+
 def _copy(visible: str, copied: str, *, ocr_spacing: bool) -> list[dict[str, str]]:
     return collect_paginated(
         _CopyPager(visible, copied),  # type: ignore[arg-type]

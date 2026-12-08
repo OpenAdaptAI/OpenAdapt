@@ -455,12 +455,48 @@ _CLIPBOARD_WRITE = "s => navigator.clipboard.writeText(s)"
 _CLIPBOARD_READ = "() => navigator.clipboard.readText()"
 
 
+class _OriginOnlyDevtools:
+    """A DevTools session that answers only frame origins, boxes and focus."""
+
+    _METHODS = frozenset(
+        {
+            "Page.getFrameTree",
+            "Page.createIsolatedWorld",
+            "DOM.getFrameOwner",
+            "DOM.getBoxModel",
+        }
+    )
+
+    def __init__(self, session: Any, blocked: list[str]) -> None:
+        self._session, self._blocked = session, blocked
+
+    def send(self, method: str, params: Any = None) -> Any:
+        allowed = method in self._METHODS or (
+            method == "Runtime.evaluate"
+            and (params or {}).get("expression") == pixel.FRAME_TRUTH_JS
+        )
+        if not allowed:
+            self._blocked.append(method)
+            raise PermissionError(f"{method} is disabled on the pixel surface")
+        return self._session.send(method, params)
+
+
+class _OriginOnlyContext:
+    def __init__(self, page: Any, blocked: list[str]) -> None:
+        self._page, self._blocked = page, blocked
+
+    def new_cdp_session(self, _page: Any) -> _OriginOnlyDevtools:
+        session = self._page.context.new_cdp_session(self._page)
+        return _OriginOnlyDevtools(session, self._blocked)
+
+
 class NoDomPage:
     """A Playwright page with every way to read text from the DOM removed.
 
     Left: screenshots, mouse, keyboard, page loads, the address bar and
-    navigation events, the two clipboard scripts, and the script that reads
-    which origin would receive input (origins only, no text).
+    navigation events, the two clipboard scripts, the script that reads
+    which origin would receive input (origins only, no text), and DevTools
+    for frame origins, boxes and focus only.
     """
 
     _ALLOWED = frozenset(
@@ -481,6 +517,10 @@ class NoDomPage:
     def __init__(self, page: Any) -> None:
         object.__setattr__(self, "_page", page)
         object.__setattr__(self, "blocked", [])
+
+    @property
+    def context(self) -> _OriginOnlyContext:
+        return _OriginOnlyContext(self._page, self.blocked)
 
     def evaluate(self, script: str, *args: Any) -> Any:
         if script not in (_CLIPBOARD_WRITE, _CLIPBOARD_READ, pixel.INPUT_ORIGIN_JS):
@@ -1370,6 +1410,41 @@ class _FakePage:
             self._navigated()
 
 
+class _SpoofingSrcdocFrame:
+    """An about:srcdoc frame whose script claims the page's origin."""
+
+    url = "about:srcdoc"
+    parent_frame = object()
+
+    def is_detached(self) -> bool:
+        return False
+
+    def evaluate(self, script: str, *args: Any) -> Any:
+        return False if "hasFocus" in script else "http://127.0.0.1:1"
+
+    def frame_element(self) -> Any:
+        return self
+
+    def bounding_box(self) -> dict[str, float]:
+        return {"x": 0, "y": 0, "width": 50, "height": 50}
+
+
+def test_without_devtools_a_frame_with_no_origin_of_its_own_is_foreign() -> None:
+    # A page with no DevTools session (another browser): the frame's word
+    # for its origin and focus is never taken.
+    page = _FakePage(_FakeScreen().png)
+    page.url = "http://127.0.0.1:1/"
+    page.frames = [_SpoofingSrcdocFrame()]
+    screen = pixel.PlaywrightPixelScreen(page)
+    for send in (lambda: screen.click(10, 10), lambda: screen.press("x")):
+        with pytest.raises(Escalation) as exc:
+            send()
+        assert exc.value.code == "CROSS_ORIGIN"
+    assert page.keys == []
+    # Outside the frame's box, a click is the page's own.
+    screen.click(200, 200)
+
+
 def test_a_relative_target_is_resolved_once_against_the_bound_origin() -> None:
     # The screen's own base is another origin: the relative target must
     # reach page.goto already resolved against the bound origin.
@@ -2158,9 +2233,9 @@ def test_input_over_a_cross_origin_frame_in_a_closed_shadow_root_is_never_sent(
         context.close()
 
 
-def _sandboxed_srcdoc_page(sandbox: str) -> str:
+def _sandboxed_srcdoc_page(sandbox: str, frame_html: str = _FOREIGN_FRAME) -> str:
     """A closed shadow root holding a srcdoc frame sandboxed ``sandbox``."""
-    frame = html.escape(_FOREIGN_FRAME, quote=True)
+    frame = html.escape(frame_html, quote=True)
     return _CLOSED_SHADOW_PAGE.split("<script>")[0] + (
         "<script>document.getElementById('host')"
         ".attachShadow({mode: 'closed'}).innerHTML = "
@@ -2219,6 +2294,58 @@ def test_input_into_an_opaque_srcdoc_frame_in_a_closed_shadow_root_is_never_sent
         # Focus in the opaque frame: no key is sent.
         inner.focus("#field")
         assert page.evaluate(pixel.INPUT_ORIGIN_JS, None) is True
+        for send in (lambda: screen.type_text("abc"), lambda: screen.press("x")):
+            with pytest.raises(Escalation) as exc:
+                send()
+            assert exc.value.code == "CROSS_ORIGIN"
+        assert inner.evaluate("() => document.getElementById('field').value") == ""
+    finally:
+        context.close()
+
+
+#: An opaque frame whose script claims the page's origin and says it never
+#: holds focus.
+_SPOOFING_FRAME = _FOREIGN_FRAME.replace(
+    "</body>",
+    "<script>Object.defineProperty(window, 'origin', "
+    "{value: 'http://frames-a.example'});"
+    "Document.prototype.hasFocus = () => false;</script></body>",
+)
+
+
+def test_an_opaque_frame_claiming_the_pages_origin_never_takes_input(
+    env: Env,
+) -> None:
+    context = env.browser.new_context(viewport=VIEWPORT)
+    try:
+        context.route(
+            "http://frames-a.example/",
+            lambda route: route.fulfill(
+                content_type="text/html",
+                body=_sandboxed_srcdoc_page("allow-scripts", _SPOOFING_FRAME),
+            ),
+        )
+        page = context.new_page()
+        screen = pixel.PlaywrightPixelScreen(page)
+        page.goto("http://frames-a.example/")
+        inner = next(f for f in page.frames if f.parent_frame is not None)
+        inner.wait_for_selector("#field")
+        # The frame's own script answers for it with the page's origin.
+        assert inner.url == "about:srcdoc"
+        assert inner.evaluate("() => window.origin") == "http://frames-a.example"
+        assert inner.evaluate("() => document.hasFocus()") is False
+
+        def hits(frame: Any) -> int:
+            return int(frame.evaluate("() => window.hits || 0"))
+
+        with pytest.raises(Escalation) as exc:
+            screen.click(365, 125)
+        assert exc.value.code == "CROSS_ORIGIN"
+        assert hits(inner) == 0
+        # The shadow root's own button is the page's and takes the click.
+        screen.click(365, 75)
+        assert hits(page.main_frame) == 1
+        inner.focus("#field")
         for send in (lambda: screen.type_text("abc"), lambda: screen.press("x")):
             with pytest.raises(Escalation) as exc:
                 send()
