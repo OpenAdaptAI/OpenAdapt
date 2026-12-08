@@ -1959,8 +1959,8 @@ def _copy_matches(copied: str, visible: str, *, ocr_spacing: bool = False) -> bo
     joined = a.replace(" ", "")
     if not ocr_spacing or joined != b.replace(" ", ""):
         return False
-    changed = _space_breaks(a) ^ _space_breaks(b)
-    return not any(joined[i - 1].isdigit() or joined[i].isdigit() for i in changed)
+    gap_shifts = _space_breaks(a) ^ _space_breaks(b)
+    return not any(joined[i - 1].isdigit() or joined[i].isdigit() for i in gap_shifts)
 
 
 def _poll(
