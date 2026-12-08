@@ -692,10 +692,14 @@ _DIGEST_MAPS = frozenset({"signal_hashes", "file_hashes", "punctuation_body_keys
 
 @lru_cache(maxsize=None)
 def _bundle_json_schema(rel: str) -> Optional[dict[str, Any]]:
-    from openadapt_flow import ir
+    from openadapt_flow.ir import BundleManifest, Workflow
 
+    schemas = {
+        "Workflow": Workflow.model_json_schema,
+        "BundleManifest": BundleManifest.model_json_schema,
+    }
     root = _BUNDLE_SCHEMA_ROOTS.get(rel)
-    return None if root is None else getattr(ir, root).model_json_schema()
+    return None if root is None else schemas[root]()
 
 
 def _schema_branches(
