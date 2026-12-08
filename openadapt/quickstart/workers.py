@@ -2,7 +2,7 @@
 
 Each worker starts while Act 1 is still demonstrating and compiling: it loads
 the engine, starts its own browser, and serves its own copy of the clinic app
-with its own database. When the program is ready, each worker runs it once
+with its own copy of the clinic app. When the program is ready, each worker runs it once
 for one note, through the same governed path as any run (the Standard run
 gate, identity checks, postconditions, the database read-back), and sends
 back the facts. Nothing is shared between runs but the program on disk, which
@@ -151,9 +151,12 @@ def _worker_main(conn: Connection, visible: bool, browser: str = "") -> None:
 
 def _facts(fields: dict[str, Any]) -> Any:
     from openadapt.quickstart.engine import RunFacts
+    from openadapt.quickstart.screen_check import ScreenCheck
 
     fields = dict(fields)
     fields["run_dir"] = Path(fields["run_dir"])
+    if isinstance(fields.get("check"), dict):
+        fields["check"] = ScreenCheck(**fields["check"])
     return RunFacts(**fields)
 
 

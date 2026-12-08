@@ -16,20 +16,16 @@ pytest.importorskip("openadapt_flow.compiler.compile")
 
 
 def _compile(tmp_path, monkeypatch):
-    import openadapt_flow.compiler as compiler
-    import openadapt_flow.tutorial as tutorial
-
+    from openadapt.quickstart import screen_check
     from openadapt.quickstart.engine import FlowEngine
 
     calls = []
 
-    def fake_compile(recording_dir, bundle_dir, **kwargs):
+    def fake_compile_checked(recording_dir, bundle_dir, name, **kwargs):
         calls.append(kwargs)
-        return SimpleNamespace(steps=[object()] * 6, name=kwargs["name"])
+        return SimpleNamespace(steps=[object()] * 6, name=name)
 
-    monkeypatch.setattr(compiler, "compile_recording", fake_compile)
-    monkeypatch.setattr(tutorial, "consequential_step", lambda workflow: None)
-    monkeypatch.setattr(tutorial, "certify_tutorial", lambda workflow: None)
+    monkeypatch.setattr(screen_check, "compile_checked", fake_compile_checked)
     assert FlowEngine(tmp_path, visible=False).compile() == 6
     return calls
 
