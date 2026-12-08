@@ -344,8 +344,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # PR and queue tiers: one Python; main adds the oldest.
-        python-version: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'merge_group') && '["3.12"]' || '["3.11", "3.12"]') }}
+        # PR and queue tiers: one Python; main adds the oldest and 3.13 and
+        # 3.14, which Flow supports since #2907.
+        python-version: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'merge_group') && '["3.12"]' || '["3.11", "3.12", "3.13", "3.14"]') }}
     defaults:
       run:
         working-directory: packages/agent

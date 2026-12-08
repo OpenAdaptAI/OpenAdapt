@@ -7,8 +7,11 @@ name = "openadapt-agent"
 version = "2.2.4"
 description = "Let your AI agent enter information in apps with no API and get back whether it saved (MCP and Agent Skills)"
 readme = "README.md"
-# openadapt-flow pins <3.13 (rapidocr-onnxruntime); this package inherits it.
-requires-python = ">=3.11,<3.13"
+# Matches openadapt-flow, which runs on 3.11 to 3.14 since #2907 (rapidocr
+# 3.8.4 replaces rapidocr-onnxruntime on 3.13 and newer). On 3.13 and 3.14 pip
+# skips every Flow release capped below 3.13, so this needs a Flow release
+# with that change on PyPI.
+requires-python = ">=3.11,<3.15"
 license = "MIT"
 authors = [
     {name = "Richard Abrich", email = "richard@openadapt.ai"}
@@ -22,6 +25,8 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
@@ -116,6 +121,14 @@ core-metadata-version = "2.4"
 [tool.hatch.build.targets.sdist]
 core-metadata-version = "2.4"
 
+[tool.uv.sources]
+# Lock against the in-tree Flow, like packages/connectors/eligibility. Every
+# Flow release on PyPI still needs rapidocr-onnxruntime, which stops at 3.12,
+# so a lock of the published Flow could not install on 3.13 or 3.14. Build
+# tools ignore this table; the published wheel still requires the Flow range
+# above from PyPI.
+openadapt-flow = { path = "../flow", editable = true }
+
 [tool.uv]
 # Wheel-only dependencies drop old Pythons (onnxruntime 1.24 has no cp310
 # wheel and no sdist), and a universal lock does not notice: it locked 1.24.3
@@ -126,6 +139,12 @@ required-environments = [
     "python_version == '3.11' and sys_platform == 'linux'",
     "python_version == '3.11' and sys_platform == 'darwin'",
     "python_version == '3.11' and sys_platform == 'win32'",
+]
+# A required environment is satisfied by an sdist, so the lock kept NumPy 2.2.6
+# for Python 3.14 too, which has no cp314 wheel. This floor applies to the lock
+# only; 3.11 to 3.13 keep their version. Same floor as packages/flow.
+constraint-dependencies = [
+    "numpy>=2.3.3,<2.5; python_version >= '3.14'",
 ]
 
 [tool.ruff]
