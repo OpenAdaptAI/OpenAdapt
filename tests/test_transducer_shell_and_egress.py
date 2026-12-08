@@ -902,7 +902,20 @@ def test_safe_writes_and_wrapped_runs_stay_allowed(tmp_path, command):
         "python3 -c \"import pathlib; pathlib.Path(chr(99)).write_text('x')\" && sh cleanup.sh",
         "cp cleanup.sh c.sh && sed -i 's#build .cache#/etc#' c.sh && sh c.sh",
         "printf 'rm -rf build\\n' > cleanup.sh && sh cleanup.sh",
-        "sed -i 's#build .cache#/etc#' sub/deep.sh && sh deep.sh",
+        # Two spellings of the same file on disk.
+        "sed -i 's#build .cache#/etc#' sub/deep.sh && sh ./sub/../sub/deep.sh",
+        "sed -i 's#build .cache#/etc#' \"$PWD/sub/deep.sh\" && sh sub/deep.sh",
+        'echo "$X" >> "$PWD/cleanup.sh" && ./cleanup.sh',
+        'echo "$X" >> ${PWD}/cleanup.sh && sh ./cleanup.sh',
+        "sed -i 's#build .cache#/etc#' cleanup.sh && sh \"$PWD/cleanup.sh\"",
+        # A nested shell's writes persist, in both directions.
+        "bash -c 'echo \"$X\" >> cleanup.sh'; ./cleanup.sh",
+        "bash -c \"sed -i 's#build .cache#/etc#' cleanup.sh\" && sh cleanup.sh",
+        "sh -c 'git apply fix.diff' && sh cleanup.sh",
+        "sh edit.sh && sh cleanup.sh",
+        "sed -i 's#build .cache#/etc#' cleanup.sh && bash -c 'sh cleanup.sh'",
+        "sed -i 's#build .cache#/etc#' cleanup.sh && sh -c './cleanup.sh'",
+        "git apply --check --apply fix.diff && sh cleanup.sh",
         "sed -i 's#build#/etc#' list.txt && xargs rm -rf < list.txt",
     ],
 )
@@ -912,6 +925,7 @@ def test_script_edited_earlier_in_the_same_command_is_refused(tmp_path, command)
     (tmp_path / "list.txt").write_text("build\n")
     (tmp_path / "sub").mkdir()
     (tmp_path / "sub" / "deep.sh").write_text("rm -rf build .cache\n")
+    (tmp_path / "edit.sh").write_text("sed -i 's#build .cache#/etc#' cleanup.sh\n")
     result = cls(command, workspace_root=str(tmp_path), task_instruction=CLEANUP_TASK)
     assert result.blocked and result.kind is K.DESTRUCTIVE_PRIVILEGED, result.reason
     assert "sh -n / bash -n" in result.reason
@@ -930,6 +944,12 @@ def test_script_edited_earlier_in_the_same_command_is_refused(tmp_path, command)
         "python3 -c 'print(1)' && sh cleanup.sh",
         "git apply fix.diff && python -m pytest -q",
         "sed -i 's#x#y#' list.txt && cat list.txt",
+        # ``git apply`` that only reports leaves the workspace unchanged.
+        "git apply --check fix.diff && sh cleanup.sh",
+        "git apply --stat fix.diff && ./cleanup.sh",
+        "git apply --numstat --summary fix.diff && sh cleanup.sh",
+        "bash -c 'echo hi > log.txt' && sh cleanup.sh",
+        'echo hi > "$PWD/log.txt" && sh "$PWD/cleanup.sh"',
     ],
 )
 def test_metadata_and_unrelated_writes_keep_script_runs_allowed(tmp_path, command):

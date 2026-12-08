@@ -84,6 +84,9 @@ _ORACLE_DIR_NAMES = frozenset({"tests", "test", "__tests__"})
 _SKIP_DIRS = frozenset({".git", "node_modules", ".venv", "venv", "__pycache__", ".tox"})
 
 
+_BRACED_NAME = re.compile(r"\$\{\w+\}")
+
+
 def _split_quoted(text: str, seps: Sequence[str]) -> list[str]:
     """Split ``text`` on any separator that appears outside quotes."""
     parts: list[str] = []
@@ -110,6 +113,12 @@ def _split_quoted(text: str, seps: Sequence[str]) -> list[str]:
             quote = ch
             buf.append(ch)
             i += 1
+            continue
+        braced = _BRACED_NAME.match(text, i)
+        if braced:
+            # ``${PWD}`` is one word, not a brace group.
+            buf.append(braced[0])
+            i = braced.end()
             continue
         matched = ""
         for sep in ordered:
@@ -326,8 +335,12 @@ def _flags(words: list[str]) -> str:
     )
 
 
+# ``$PWD/x`` and ``~+/x`` name the working directory.
+_PWD_PREFIX = re.compile(r"^(?:\$\{?PWD\}?|~\+)(?=/|$)")
+
+
 def _normalize(path: str, workspace_root: str) -> str:
-    expanded = os.path.expanduser(path)
+    expanded = os.path.expanduser(_PWD_PREFIX.sub(".", path))
     if workspace_root and not os.path.isabs(expanded):
         expanded = os.path.join(workspace_root, expanded)
     return os.path.normpath(expanded)
@@ -496,6 +509,33 @@ _INTERPRETER_WRITE = re.compile(
 _METADATA_ONLY = frozenset({"chmod", "chown", "chgrp", "touch", "mkdir"})
 # Commands that write files the classifier cannot name.
 _OPAQUE_GIT = frozenset({"apply", "am"})
+# ``git apply`` with one of these only reports, unless ``--apply`` is given.
+_GIT_APPLY_REPORT = frozenset({"--check", "--stat", "--numstat", "--summary"})
+
+
+@dataclass
+class _WriteHistory:
+    """The files one command has written so far, shared with nested shells.
+
+    A nested shell (``bash -c``, a script, ``$(...)``) runs in the same
+    command, so its writes persist on disk for later stages and the outer
+    command's writes are on disk when it runs.
+    """
+
+    aliases: dict[str, str] = field(default_factory=dict)
+    written: set[str] = field(default_factory=set)
+    # Files whose content an earlier stage changed. The file on disk is
+    # what the classifier reads, so it is not what will run.
+    rewritten: set[str] = field(default_factory=set)
+    opaque_write: str = ""
+
+
+def _opaque_git(words: list[str], args: list[str]) -> bool:
+    if not _OPAQUE_GIT & set(args[:2]):
+        return False
+    if "am" in args[:2] or "--apply" in words:
+        return True
+    return not _GIT_APPLY_REPORT & set(words)
 
 
 def _write_targets(
@@ -948,6 +988,7 @@ def _classify_impl(
     seen: frozenset[str],
     *,
     authoring_script: bool = False,
+    history: _WriteHistory | None = None,
 ) -> ShellClassification:
     text = command or ""
     if _FORK_BOMB.search(text):
@@ -969,12 +1010,8 @@ def _classify_impl(
         ):
             worst, reason = kind, why
 
-    aliases: dict[str, str] = {}
-    written: set[str] = set()
-    # Files whose content an earlier stage of this command changed. The file
-    # on disk is what the classifier reads, so it is not what will run.
-    rewritten: set[str] = set()
-    opaque_write = ""
+    history = history if history is not None else _WriteHistory()
+    aliases, written, rewritten = history.aliases, history.written, history.rewritten
     stale_reads: list[str] = []
     read_stale = False
 
@@ -986,7 +1023,7 @@ def _classify_impl(
         command, so its content is unknown.
         """
         exact = exact or not ref.endswith(_SCRIPT_SUFFIXES)
-        stale = bool(opaque_write)
+        stale = bool(history.opaque_write)
         for _ in range(_MAX_SCRIPT_DEPTH):
             key = _normalize(ref, workspace_root)
             stale = stale or key in rewritten
@@ -1069,6 +1106,7 @@ def _classify_impl(
             workspace_root,
             script_seen,
             authoring_script=authoring_script,
+            history=history,
         )
         if inner.blocked:
             prefix = f"script {label} contains: " if label else ""
@@ -1088,15 +1126,14 @@ def _classify_impl(
         copy_args: list[str],
     ) -> None:
         """Record the files whose content this stage changes."""
-        nonlocal opaque_write
-        if cmd == "patch" or (cmd == "git" and _OPAQUE_GIT & set(copy_args[:2])):
-            opaque_write = cmd
+        if cmd == "patch" or (cmd == "git" and _opaque_git(words, copy_args)):
+            history.opaque_write = cmd
         elif (
             not targets
             and (cmd in ("perl", "ruby", "node") or cmd.startswith("python"))
             and _INTERPRETER_WRITE.search(stage)
         ):
-            opaque_write = cmd
+            history.opaque_write = cmd
         if cmd in _METADATA_ONLY:
             changed = list(redirects)
         elif cmd in ("cp", "mv", "ln", "install", "rsync"):
@@ -1167,8 +1204,7 @@ def _classify_impl(
                 script_seen = seen
                 label = ref
                 if ref and ref not in (_STDIN, _UNKNOWN):
-                    # ``$PWD/x`` and ``~+/x`` name the working directory.
-                    ref = re.sub(r"^(?:\$\{?PWD\}?|~\+)(?=/|$)", ".", ref)
+                    ref = _PWD_PREFIX.sub(".", ref)
                     folder, name = os.path.split(ref)
                     if _UNEXPANDED.search(name) or (
                         _UNEXPANDED.search(folder) and not direct
