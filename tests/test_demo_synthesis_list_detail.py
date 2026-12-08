@@ -166,6 +166,33 @@ def test_identity_needs_two_fields() -> None:
     assert exc.value.code == "WEAK_IDENTITY"
 
 
+@pytest.mark.parametrize(
+    ("header", "identity"),
+    [
+        # Each word of the name shows, but not as the name: not the record.
+        ("Smith John, DOB 1980", {"name": "John Smith", "dob": "1980"}),
+        # One shown value cannot count as two identity fields.
+        ("Ann", {"a": "Ann", "b": "Ann"}),
+    ],
+)
+def test_identity_values_must_each_show_as_their_own_phrase(
+    header: str, identity: dict[str, str]
+) -> None:
+    pager = ScriptedPager([[_item(1)]])
+    pager.header = pager.detail_header = header
+    with pytest.raises(Escalation) as exc:
+        collect_list_and_detail(pager, identity=identity, settle_polls=3, settle_s=0)
+    assert exc.value.code in ("WRONG_RECORD", "WEAK_IDENTITY")
+
+
+def test_a_page_seen_before_is_never_read_again() -> None:
+    # Next goes A -> B -> A: the third page is the first one again.
+    pager = ScriptedPager([[_item(1)], [_item(2)], [_item(1)]])
+    with pytest.raises(Escalation) as exc:
+        _collect(pager)
+    assert exc.value.code == "STALE_PAGE"
+
+
 def test_page_bound_escalates() -> None:
     pager = ScriptedPager([[_item(n)] for n in range(5)])
     with pytest.raises(Escalation) as exc:
@@ -365,7 +392,10 @@ def test_playwright_kernel_reads_list_and_detail_with_a_10px_dialog() -> None:
     record = type("R", (), {"owner": "acme", "repo": "widgets"})()
     try:
         with sync_api.sync_playwright() as pw:
-            browser = pw.chromium.launch()
+            try:
+                browser = pw.chromium.launch()
+            except Exception as exc:  # noqa: BLE001 - missing browser build
+                pytest.skip(f"Chromium is not installed for Playwright: {exc}")
             page = browser.new_page()
             kernel = PlaywrightAnchorKernel(page, cat, state)
             kernel.goto(f"{base}/issues")
@@ -404,7 +434,8 @@ def test_playwright_kernel_reads_list_and_detail_with_a_10px_dialog() -> None:
 
 
 @pytest.mark.parametrize(
-    "code", ["STALE_DETAIL", "LOST_PLACE", "NEXT_UNKNOWN", "WRONG_RECORD"]
+    "code",
+    ["STALE_DETAIL", "LOST_PLACE", "NEXT_UNKNOWN", "WRONG_RECORD", "UNSETTLED"],
 )
 def test_stop_codes_pass_the_egress_guard_on_retry(code: str, tmp_path: Any) -> None:
     import datetime as dt

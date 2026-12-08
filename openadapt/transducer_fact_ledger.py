@@ -964,7 +964,12 @@ class FactLedgerHooks:
             if verifier is None:
                 continue
             attached = True
-            if owner._admit_verifier_result(state, verifier(observation, task, state)):
+            # The same timed check and screen flags as at DONE: an editable
+            # form or a toast on this screen never verifies a same-session read.
+            result = verifier(observation, task, state)
+            if v3 is not None:
+                result = v3.flag_check(state, result, observation)
+            if owner._admit_verifier_result(state, result):
                 owner._mark_verified(state, commit_idx, tier=tier)
                 return self._emit_verified(
                     state,

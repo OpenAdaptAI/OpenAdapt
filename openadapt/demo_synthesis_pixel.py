@@ -34,6 +34,19 @@ what the branch table matches, and its options are the separate boxes on its
 bottom row, as the PrepareCard extractor reads them. Dialogs that do not dim
 the page are not detected by this rule.
 
+Errors: a pixel catalog's ``error_selector`` must be a ``text:`` or
+``region:`` selector (a ``region:`` counts any text inside it as an error).
+A catalog whose error message the kernel cannot read is refused, rather than
+run with the error check skipped.
+
+Writes: the kernel cannot see whether the app accepted a write, so it refuses
+a catalog with any control marked ``commits``. It runs reading programs only.
+
+Origin: the screen reports the origin of the app it shows (``origin()``).
+The kernel is bound to one origin, given up front or pinned by the first
+:meth:`PixelAnchorKernel.goto`, and halts with ``CROSS_ORIGIN`` before acting,
+reading a dialog or taking a screenshot anywhere else.
+
 OCR line text often drops the spaces between words, so labels are compared on
 letters and digits alone, and identity headers get a space back wherever
 letters run into digits.
@@ -80,6 +93,10 @@ class PixelScreen(Protocol):
 
     def open(self, target: str) -> None:
         """Start the app again at ``target`` (used only to recover home)."""
+        ...
+
+    def origin(self) -> str:
+        """Origin of the app the screen shows now (scheme, host and port)."""
         ...
 
 
@@ -306,6 +323,7 @@ class PixelAnchorKernel:
         settle_polls: int = 40,
         settle_s: float = 0.05,
         disabled_contrast: float = 140.0,
+        origin: str | None = None,
     ) -> None:
         import datetime as dt
 
@@ -318,14 +336,40 @@ class PixelAnchorKernel:
         self.settle_s = settle_s
         self.disabled_contrast = disabled_contrast
         self._ocr_cache: dict[str, list[Any]] = {}
-        #: Same counters as the Playwright kernel: clicks on controls the
-        #: catalog marks ``commits``, and error messages seen on screen.
+        #: Same counters as the Playwright kernel. No control commits here, so
+        #: ``commits_sent`` stays 0; ``rejections`` counts error messages seen.
         self.commits_sent = 0
         self.rejections = 0
+        #: The batch runner sets this before a write; never called here.
+        self.before_commit: Callable[[], None] | None = None
+        self.bound_origin = origin or None
         kind, _, luma = catalog.modal_selector.partition(":")
         if kind != "dim":
             raise ValueError("a pixel catalog needs modal_selector 'dim:<luma>'")
         self.corner_luma = int(luma)
+        if not catalog.error_selector.startswith(("text:", "region:")):
+            raise ValueError(
+                "a pixel catalog needs a 'text:' or 'region:' error_selector"
+            )
+        if catalog.has_commits:
+            raise ValueError(
+                "the pixel kernel cannot confirm a write; "
+                "it runs catalogs with no committing control only"
+            )
+
+    # -- origin -------------------------------------------------------------
+    def require_origin(self) -> None:
+        """Halt unless the screen shows the bound origin."""
+        if self.bound_origin is None:
+            raise Escalation("ORIGIN_NOT_PINNED", "open the app with goto first")
+        if self.screen.origin() != self.bound_origin:
+            raise Escalation("CROSS_ORIGIN", "the screen left the authorized origin")
+
+    def on_origin(self) -> bool:
+        """True when the kernel is bound and the screen shows that origin."""
+        return self.bound_origin is not None and (
+            self.screen.origin() == self.bound_origin
+        )
 
     # -- reading the screen -------------------------------------------------
     def _words(self, png: bytes) -> list[Any]:
@@ -338,7 +382,7 @@ class PixelAnchorKernel:
 
     def _find(self, anchor_id: str, png: bytes | None = None) -> list[Any]:
         sel = _parse_selector(self.catalog.spec(anchor_id).selector)
-        png = png if png is not None else self.screen.screenshot()
+        png = png if png is not None else self.screenshot()
         words = [w for w in self._words(png) if _inside(w, sel.region)]
         if sel.kind != "text":
             return words
@@ -361,7 +405,11 @@ class PixelAnchorKernel:
         self.screen.click(*_center(word))
 
     def settle(self) -> None:
-        """Wait until two screenshots in a row are the same."""
+        """Wait until two screenshots in a row are the same.
+
+        A screen still changing after ``settle_polls`` waits escalates
+        ``UNSETTLED``: nothing is read from or clicked on a moving screen.
+        """
         last = hashlib.sha256(self.screen.screenshot()).hexdigest()
         for _ in range(self.settle_polls):
             self.screen.wait(self.settle_s)
@@ -369,6 +417,7 @@ class PixelAnchorKernel:
             if now == last:
                 return
             last = now
+        raise Escalation("UNSETTLED", "the screen did not stop changing")
 
     # -- dialogs ------------------------------------------------------------
     def _dialog_words(self, png: bytes) -> list[Any] | None:
@@ -420,7 +469,9 @@ class PixelAnchorKernel:
         from openadapt_flow.cloud_prepare_bridge import ZeroPhiViolationError
         from openadapt_flow.pixel_prepare_card import extract_pixel_prepare_card
 
-        png = self.screen.screenshot()
+        # A dialog off the authorized origin is never read.
+        self.require_origin()
+        png = self.screenshot()
         words = self._dialog_words(png)
         if words is None:
             return None
@@ -439,7 +490,13 @@ class PixelAnchorKernel:
         return ModalSnapshot(words=list(words), options=list(options))
 
     def choose_modal_option(self, option: str) -> None:
-        words = self._dialog_words(self.screen.screenshot()) or []
+        self.require_origin()
+        # An approved answer is for the dialog as taught, not for one that
+        # now shows an error.
+        if self.error_banner_visible():
+            self.rejections += 1
+            raise Escalation("ERROR_BANNER", "an error message is on screen")
+        words = self._dialog_words(self.screenshot()) or []
         for word in words:
             if _compact(word.text) == _compact(option):
                 self._click_word(word)
@@ -455,41 +512,34 @@ class PixelAnchorKernel:
         )
 
     def error_banner_visible(self) -> bool:
-        """True when the catalog's error selector is a pixel selector on screen.
+        """True when the catalog's error message is on screen.
 
-        A pixel catalog names its error message as ``text:`` or ``region:``;
-        any other value (such as the CSS default) is not checked here.
+        The constructor refused any selector other than ``text:`` or
+        ``region:``, so this check is never skipped.
         """
-        sel = self.catalog.error_selector
-        if not sel.startswith(("text:", "region:")):
-            return False
-        parsed = _parse_selector(sel)
-        png = self.screen.screenshot()
+        parsed = _parse_selector(self.catalog.error_selector)
+        png = self.screenshot()
         words = [w for w in self._words(png) if _inside(w, parsed.region)]
         if parsed.kind == "text":
             want = _compact(parsed.label)
             return any(_compact(w.text) == want for w in words)
         return bool(words)
 
-    def _step(
-        self,
-        action: Callable[[], Any],
-        *,
-        settle: bool = False,
-        anchor_id: str | None = None,
-    ) -> Any:
+    def _step(self, action: Callable[[], Any], *, settle: bool = False) -> Any:
         def run() -> Any:
-            # Act only on a screen that shows no error message.
+            # Act only on the authorized origin, on a screen with no error.
+            self.require_origin()
             if self.error_banner_visible():
                 self.rejections += 1
                 raise Escalation("ERROR_BANNER", "an error message is on screen")
-            if anchor_id is not None and self.catalog.spec(anchor_id).commits:
-                self.commits_sent += 1
             result = action()
             if settle:
                 self.settle()
+                self.require_origin()
             return result
 
+        # Before any dialog is probed, not just before the action.
+        self.require_origin()
         return step_with_interrupts(
             run,
             probe=self.probe_modal,
@@ -526,9 +576,7 @@ class PixelAnchorKernel:
         self._step(run, settle=True)
 
     def click(self, anchor_id: str) -> None:
-        self._step(
-            lambda: self._click_anchor(anchor_id), settle=True, anchor_id=anchor_id
-        )
+        self._step(lambda: self._click_anchor(anchor_id), settle=True)
 
     def click_row(self, anchor_id: str, index: int) -> None:
         self._step(lambda: self._click_anchor(anchor_id, int(index)), settle=True)
@@ -637,13 +685,33 @@ class PixelAnchorKernel:
             settle_s=self.settle_s,
         )
 
+    def settle_writes(self) -> bool:
+        """No write can be sent from this kernel, so none is left pending."""
+        return self.commits_sent == 0
+
+    def row_acknowledged(self, values: Sequence[str]) -> bool:
+        """Never: this kernel cannot see a write confirmed."""
+        return False
+
     # -- session helpers (not exposed to programs) ---------------------------
     def goto(self, target: str) -> None:
+        """Open ``target``; the first call pins the origin if none was given."""
         self.screen.open(target)
+        if self.bound_origin is None:
+            origin = self.screen.origin()
+            if not origin:
+                raise Escalation("ORIGIN_NOT_PINNED", "the screen has no origin")
+            self.bound_origin = origin
+        self.require_origin()
         self.settle()
+        self.require_origin()
 
     def screenshot(self) -> bytes:
-        return self.screen.screenshot()
+        """A screenshot, only while the screen is on the authorized origin."""
+        self.require_origin()
+        shot = self.screen.screenshot()
+        self.require_origin()
+        return shot
 
     def wait(self, seconds: float) -> None:
         self.screen.wait(seconds)
@@ -679,7 +747,7 @@ class _PixelPager:
         return self.k.screen.clipboard_read()
 
     def next_state(self) -> bool | None:
-        png = self.k.screen.screenshot()
+        png = self.k.screenshot()
         found = self.k._find(self.a["next_anchor"], png)
         if not found:
             return None

@@ -517,6 +517,11 @@ class PlaywrightPixelScreen:
     def open(self, target: str) -> None:
         self._page.goto(self._base + target)
 
+    def origin(self) -> str:
+        # The address bar a person sees, not the page's DOM.
+        parts = urllib.parse.urlsplit(self._page._page.url)
+        return f"{parts.scheme}://{parts.netloc}" if parts.netloc else ""
+
 
 _LEADING_ZERO_DATE = re.compile(r"^0(\d/\d{2}/\d{4})$")
 
@@ -590,6 +595,8 @@ def pixel_catalog() -> AnchorCatalog:
         portal_origin=PORTAL,
         anchors={s.anchor_id: s for s in specs},
         modal_selector="dim:160",
+        # A strip no screen of the app draws on: any text there is an error.
+        error_selector="region:0,540,900,60",
         modal_text_selector="",
         modal_option_selector="",
         home_anchor="lookup_title",
@@ -740,11 +747,16 @@ def env() -> Any:
     server = ThreadingHTTPServer(("127.0.0.1", 0), _handler(app))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{server.server_address[1]}"
-    with sync_api.sync_playwright() as pw:
-        browser = pw.chromium.launch()
-        yield Env(app, base, browser)
-        browser.close()
-    server.shutdown()
+    try:
+        with sync_api.sync_playwright() as pw:
+            try:
+                browser = pw.chromium.launch()
+            except Exception as exc:  # noqa: BLE001 - missing browser build
+                pytest.skip(f"Chromium is not installed for Playwright: {exc}")
+            yield Env(app, base, browser)
+            browser.close()
+    finally:
+        server.shutdown()
 
 
 def _run_with_teacher(
@@ -1057,6 +1069,9 @@ def test_error_message_read_from_pixels_stops_the_step() -> None:
         def wait(self, seconds: float) -> None:
             pass
 
+        def origin(self) -> str:
+            return "http://127.0.0.1:1"
+
     words = [
         OcrWord(text="Patient Lookup", x=20, y=16, width=140, height=22),
         OcrWord(text="Error: the save failed", x=20, y=120, width=200, height=22),
@@ -1067,8 +1082,98 @@ def test_error_message_read_from_pixels_stops_the_step() -> None:
         catalog,
         InterruptState(table=LivingBranchTable(), portal_origin=PORTAL),
         ocr_fn=lambda _png: words,
+        origin="http://127.0.0.1:1",
     )
     with pytest.raises(Escalation) as exc:
         kernel.is_visible("lookup_title")
     assert exc.value.code == "ERROR_BANNER"
     assert kernel.rejections == 1
+
+
+class _FakeScreen:
+    """A screen whose pixels and origin a test sets directly."""
+
+    def __init__(self, *, changing: bool = False) -> None:
+        import io
+
+        from PIL import Image
+
+        self.changing = changing
+        self.shots = 0
+        self.at = "http://127.0.0.1:1"
+        buf = io.BytesIO()
+        Image.new("RGB", (400, 200), "white").save(buf, format="PNG")
+        self.png = buf.getvalue()
+
+    def screenshot(self) -> bytes:
+        self.shots += 1
+        # A changing screen differs on every capture (a trailing counter).
+        return self.png + self.shots.to_bytes(4, "big") if self.changing else self.png
+
+    def wait(self, seconds: float) -> None:
+        pass
+
+    def origin(self) -> str:
+        return self.at
+
+
+def _fake_kernel(screen: _FakeScreen, catalog: AnchorCatalog) -> PixelAnchorKernel:
+    from openadapt_flow.pixel_prepare_card import OcrWord
+
+    words = [OcrWord(text="Patient Lookup", x=20, y=16, width=140, height=22)]
+    return PixelAnchorKernel(
+        screen,  # type: ignore[arg-type]
+        catalog,
+        InterruptState(table=LivingBranchTable(), portal_origin=PORTAL),
+        ocr_fn=lambda _png: words,
+        origin="http://127.0.0.1:1",
+    )
+
+
+def test_a_catalog_whose_error_message_cannot_be_read_is_refused() -> None:
+    import dataclasses
+
+    from openadapt.demo_synthesis import DEFAULT_ERROR_SELECTOR
+
+    catalog = dataclasses.replace(
+        pixel_catalog(), error_selector=DEFAULT_ERROR_SELECTOR
+    )
+    with pytest.raises(ValueError, match="error_selector"):
+        _fake_kernel(_FakeScreen(), catalog)
+
+
+def test_a_catalog_with_a_committing_control_is_refused() -> None:
+    import dataclasses
+
+    cat = pixel_catalog()
+    anchors = dict(cat.anchors)
+    anchors["open_chart"] = dataclasses.replace(anchors["open_chart"], commits=True)
+    with pytest.raises(ValueError, match="confirm a write"):
+        _fake_kernel(_FakeScreen(), dataclasses.replace(cat, anchors=anchors))
+
+
+def test_a_screen_that_never_stops_changing_escalates() -> None:
+    screen = _FakeScreen(changing=True)
+    kernel = _fake_kernel(screen, pixel_catalog())
+    with pytest.raises(Escalation) as exc:
+        kernel.settle()
+    assert exc.value.code == "UNSETTLED"
+    assert screen.shots == kernel.settle_polls + 1
+
+
+def test_nothing_is_read_or_captured_off_the_bound_origin() -> None:
+    screen = _FakeScreen()
+    kernel = _fake_kernel(screen, pixel_catalog())
+    assert kernel.is_visible("lookup_title")
+    screen.at = "http://elsewhere.example"
+    shots = screen.shots
+    for act in (
+        lambda: kernel.is_visible("lookup_title"),
+        kernel.probe_modal,
+        kernel.screenshot,
+    ):
+        with pytest.raises(Escalation) as exc:
+            act()
+        assert exc.value.code == "CROSS_ORIGIN"
+    assert screen.shots == shots
+    assert not kernel.on_origin()

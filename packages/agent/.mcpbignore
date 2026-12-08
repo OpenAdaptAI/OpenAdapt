@@ -10,6 +10,7 @@ tests/
 *.egg-info/
 **/__pycache__/
 *.pyc
+CHANGELOG.md
 CLAUDE.md
 SECURITY.md
 llms.txt

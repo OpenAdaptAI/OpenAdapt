@@ -202,7 +202,7 @@ def test_a_wide_terminal_draws_at_most_max_width(root, monkeypatch, columns):
     # Only an unbroken file:// address may run past the cap.
     assert all("file://" in line for line in long), long
     # Each step's timing sits right after its text, not at the right edge.
-    for title in ("Show it once", "Turn it into a program"):
+    for title in ("Record the task", "Compile a program"):
         line = next(line for line in lines if title in line)
         assert line.rstrip().endswith("s") and len(line.rstrip()) < 80, line
 
@@ -271,7 +271,7 @@ def test_quickstart_prints_no_alias_notice():
 def _uvx(monkeypatch, version="1.24.0"):
     monkeypatch.setattr(sys, "prefix", "/Users/x/.cache/uv/archive-v0/abc")
     monkeypatch.setattr(cli, "__version__", version)
-    monkeypatch.setattr(cli, "_python_minor", lambda: (3, 14))
+    monkeypatch.setattr(cli, "_python_minor", lambda: (3, 15))
     monkeypatch.setenv("UV", "/opt/uv")
     monkeypatch.delenv("OPENADAPT_PYTHON_RERUN", raising=False)
     monkeypatch.setattr(sys, "argv", ["/x/bin/openadapt", "quickstart", "--break-it"])
@@ -325,7 +325,7 @@ def test_the_rerun_never_loops(monkeypatch):
 
 
 def test_outside_uvx_the_fix_leads_with_the_one_line_command(monkeypatch):
-    monkeypatch.setattr(cli, "_python_minor", lambda: (3, 14))
+    monkeypatch.setattr(cli, "_python_minor", lambda: (3, 15))
     monkeypatch.setattr(sys, "prefix", "/usr/local")
     monkeypatch.setattr("subprocess.call", lambda *a, **k: pytest.fail("reran"))
     result = CliRunner().invoke(cli.main, ["quickstart"])

@@ -1,7 +1,7 @@
 {
   "manifest_kind": "openadapt-platform-release-manifest",
   "schema_version": "2.0.0",
-  "generated_at": "2026-12-01T21:33:06+00:00",
+  "generated_at": "2026-12-08T11:26:33+00:00",
   "generation": {
     "files": [
       {
@@ -17,19 +17,19 @@
   "release_selection": {
     "mode": "explicit-published",
     "component_versions": {
-      "agent": "2.2.4",
+      "agent": "2.3.0",
       "capture": "1.4.0",
-      "desktop": "0.35.0",
-      "flow": "4.1.0",
-      "launcher": "1.26.0",
+      "desktop": "0.35.5",
+      "flow": "4.2.0",
+      "launcher": "1.27.0",
       "privacy": "1.1.4",
-      "types": "0.24.2"
+      "types": "0.24.3"
     }
   },
   "components": {
     "launcher": {
       "package": "openadapt",
-      "version": "1.26.0",
+      "version": "1.27.0",
       "source": "pypi",
       "requires_python": ">=3.11",
       "requires": {
@@ -43,7 +43,7 @@
           ">=0.1.0"
         ],
         "openadapt-flow": [
-          "<5.0.0,>=4.0.1"
+          "<5.0.0,>=4.1.0"
         ],
         "openadapt-grounding": [
           ">=0.1.0"
@@ -121,109 +121,109 @@
         },
         {
           "package": "openadapt-flow",
-          "requires": "<5.0.0,>=4.0.1",
+          "requires": "<5.0.0,>=4.1.0",
           "extras": "browser",
           "marker": "python_version < \"3.13\" and extra == \"all\""
         },
         {
           "package": "openadapt-flow",
-          "requires": "<5.0.0,>=4.0.1",
+          "requires": "<5.0.0,>=4.1.0",
           "extras": "browser",
           "marker": "python_version < \"3.13\" and extra == \"browser\""
         },
         {
           "package": "openadapt-flow",
-          "requires": "<5.0.0,>=4.0.1",
+          "requires": "<5.0.0,>=4.1.0",
           "extras": "browser,hosted",
           "marker": "python_version < \"3.13\""
         },
         {
           "package": "openadapt-flow",
-          "requires": "<5.0.0,>=4.0.1",
+          "requires": "<5.0.0,>=4.1.0",
           "extras": "capture",
           "marker": "python_version < \"3.13\" and extra == \"all\""
         },
         {
           "package": "openadapt-flow",
-          "requires": "<5.0.0,>=4.0.1",
+          "requires": "<5.0.0,>=4.1.0",
           "extras": "capture",
           "marker": "python_version < \"3.13\" and extra == \"capture\""
         },
         {
           "package": "openadapt-flow",
-          "requires": "<5.0.0,>=4.0.1",
+          "requires": "<5.0.0,>=4.1.0",
           "extras": "capture",
           "marker": "python_version < \"3.13\" and extra == \"core\""
         },
         {
           "package": "openadapt-flow",
-          "requires": "<5.0.0,>=4.0.1",
+          "requires": "<5.0.0,>=4.1.0",
           "extras": "linux",
           "marker": "(sys_platform == \"linux\" and python_version < \"3.13\") and extra == \"all\""
         },
         {
           "package": "openadapt-flow",
-          "requires": "<5.0.0,>=4.0.1",
+          "requires": "<5.0.0,>=4.1.0",
           "extras": "linux",
           "marker": "(sys_platform == \"linux\" and python_version < \"3.13\") and extra == \"linux\""
         },
         {
           "package": "openadapt-flow",
-          "requires": "<5.0.0,>=4.0.1",
+          "requires": "<5.0.0,>=4.1.0",
           "extras": "macos",
           "marker": "(sys_platform == \"darwin\" and python_version < \"3.13\") and extra == \"all\""
         },
         {
           "package": "openadapt-flow",
-          "requires": "<5.0.0,>=4.0.1",
+          "requires": "<5.0.0,>=4.1.0",
           "extras": "macos",
           "marker": "(sys_platform == \"darwin\" and python_version < \"3.13\") and extra == \"macos\""
         },
         {
           "package": "openadapt-flow",
-          "requires": "<5.0.0,>=4.0.1",
+          "requires": "<5.0.0,>=4.1.0",
           "extras": "privacy",
           "marker": "python_version < \"3.13\" and extra == \"all\""
         },
         {
           "package": "openadapt-flow",
-          "requires": "<5.0.0,>=4.0.1",
+          "requires": "<5.0.0,>=4.1.0",
           "extras": "privacy",
           "marker": "python_version < \"3.13\" and extra == \"privacy\""
         },
         {
           "package": "openadapt-flow",
-          "requires": "<5.0.0,>=4.0.1",
+          "requires": "<5.0.0,>=4.1.0",
           "extras": "rdp",
           "marker": "python_version < \"3.13\" and extra == \"all\""
         },
         {
           "package": "openadapt-flow",
-          "requires": "<5.0.0,>=4.0.1",
+          "requires": "<5.0.0,>=4.1.0",
           "extras": "rdp",
           "marker": "python_version < \"3.13\" and extra == \"rdp\""
         },
         {
           "package": "openadapt-flow",
-          "requires": "<5.0.0,>=4.0.1",
+          "requires": "<5.0.0,>=4.1.0",
           "extras": "vision",
           "marker": "python_version < \"3.13\" and extra == \"all\""
         },
         {
           "package": "openadapt-flow",
-          "requires": "<5.0.0,>=4.0.1",
+          "requires": "<5.0.0,>=4.1.0",
           "extras": "vision",
           "marker": "python_version < \"3.13\" and extra == \"flow\""
         },
         {
           "package": "openadapt-flow",
-          "requires": "<5.0.0,>=4.0.1",
+          "requires": "<5.0.0,>=4.1.0",
           "extras": "windows",
           "marker": "python_version < \"3.13\" and extra == \"all\""
         },
         {
           "package": "openadapt-flow",
-          "requires": "<5.0.0,>=4.0.1",
+          "requires": "<5.0.0,>=4.1.0",
           "extras": "windows",
           "marker": "python_version < \"3.13\" and extra == \"windows\""
         },
@@ -302,31 +302,31 @@
       ],
       "provenance": {
         "repository": "OpenAdaptAI/OpenAdapt",
-        "release_ref": "v1.26.0",
-        "commit": "dd8bb971abd56d13e55263eb477b8d45797fdb13",
-        "tree": "64af933d8c490859445ba8ff0efd177835428307",
-        "url": "https://github.com/OpenAdaptAI/OpenAdapt/tree/v1.26.0"
+        "release_ref": "v1.27.0",
+        "commit": "372e715b19e02871d94a2e3c37ff411d7f282d9c",
+        "tree": "48317064417d8f8d76a260dcbc3ea8224941c24b",
+        "url": "https://github.com/OpenAdaptAI/OpenAdapt/tree/v1.27.0"
       },
       "artifacts": [
         {
           "type": "bdist_wheel",
-          "filename": "openadapt-1.26.0-py3-none-any.whl",
-          "url": "https://files.pythonhosted.org/packages/52/28/97aa9669145368ce50b6f7af85a1e975f7462eba3724decb139988755a6f/openadapt-1.26.0-py3-none-any.whl",
-          "sha256": "d98225ec0249848c9e9ee021f40d963cbd48a258ec3d693484bbc82555496a11"
+          "filename": "openadapt-1.27.0-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/68/de/33da5ee15d4840da39b8ce97f464e6108781fdc928ad1c6e0f9ccb3232f1/openadapt-1.27.0-py3-none-any.whl",
+          "sha256": "76f58d0cb8aa77e3f6191746d83eb0bcb28aa150d705d25ef9cb3c1cc24322c7"
         },
         {
           "type": "sdist",
-          "filename": "openadapt-1.26.0.tar.gz",
-          "url": "https://files.pythonhosted.org/packages/9b/8a/26f347d00868d877317eba51fb590ea30ea684f1dfc2cabced431006f8f3/openadapt-1.26.0.tar.gz",
-          "sha256": "b188948e60001b94e3e1b0b30a2f358284eb8c47ed4f10cc5494ae0dba16d4eb"
+          "filename": "openadapt-1.27.0.tar.gz",
+          "url": "https://files.pythonhosted.org/packages/df/db/1c6026d5f7d22edf0ae391311ca2fcd4cf0cd7ce15995d220f05277c2b42/openadapt-1.27.0.tar.gz",
+          "sha256": "fb29065769fd1c16e1eb9a4a2cdb4369583d77ffef1c8893de78dec7e4ef7f58"
         }
       ]
     },
     "flow": {
       "package": "openadapt-flow",
-      "version": "4.1.0",
+      "version": "4.2.0",
       "source": "pypi",
-      "requires_python": "<3.13,>=3.11",
+      "requires_python": "<3.15,>=3.11",
       "requires": {
         "openadapt-capture": [
           ">=1.2.0"
@@ -369,24 +369,24 @@
       ],
       "provenance": {
         "repository": "OpenAdaptAI/OpenAdapt",
-        "release_ref": "openadapt-flow-v4.1.0",
-        "commit": "02aa6887b25ce21eb5000f4f2a9c08c0018204a9",
-        "tree": "3e701d578ffac22621f8a882ea18934ea2d63c22",
-        "url": "https://github.com/OpenAdaptAI/OpenAdapt/tree/openadapt-flow-v4.1.0/packages/flow",
+        "release_ref": "openadapt-flow-v4.2.0",
+        "commit": "7aa9bcf9b96fc2c5698d556f3cfb0fdce568b98a",
+        "tree": "2c7a49823d4c57a298dd05b09c9370f1229b9918",
+        "url": "https://github.com/OpenAdaptAI/OpenAdapt/tree/openadapt-flow-v4.2.0/packages/flow",
         "source_root": "packages/flow"
       },
       "artifacts": [
         {
           "type": "bdist_wheel",
-          "filename": "openadapt_flow-4.1.0-py3-none-any.whl",
-          "url": "https://files.pythonhosted.org/packages/46/76/4e98f77efcdbeb5f2d0d8af77b3bc85bd5ae58d5c5c3d0bd4e89b6d8063b/openadapt_flow-4.1.0-py3-none-any.whl",
-          "sha256": "c1ea3374adf4ae788a36824d33e1384c359a051db690da05c825fb8c1b79e365"
+          "filename": "openadapt_flow-4.2.0-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/83/ba/13d4d70f7f5a9cdbc0e14909b2d5c46cfd25cf5d4da9eca2584b01084c45/openadapt_flow-4.2.0-py3-none-any.whl",
+          "sha256": "fdd6636bd39402c8b36879b587c33b83d22a1015afa1c9bc730ed582995816f1"
         },
         {
           "type": "sdist",
-          "filename": "openadapt_flow-4.1.0.tar.gz",
-          "url": "https://files.pythonhosted.org/packages/b9/f7/064b54972fb2143cdea3723b3920e872b035f4a9e8e0ac1c6b5a9fdee974/openadapt_flow-4.1.0.tar.gz",
-          "sha256": "d3f411f2d4794263b00554e72d228fb69ff0ea5616773d10b7e591eba5813df9"
+          "filename": "openadapt_flow-4.2.0.tar.gz",
+          "url": "https://files.pythonhosted.org/packages/ef/cb/6aa8de814be5d601823236ca3a5bde1c501d4e5b45725ca5223e0e510f03/openadapt_flow-4.2.0.tar.gz",
+          "sha256": "3d58744f7dd1c9f64c04a74eed5d1e1ecbc0aa82f82c0e1502299db4befb57d7"
         }
       ]
     },
@@ -469,37 +469,37 @@
     },
     "types": {
       "package": "openadapt-types",
-      "version": "0.24.2",
+      "version": "0.24.3",
       "source": "pypi",
       "requires_python": ">=3.11",
       "requires": {},
       "dependency_constraints": [],
       "provenance": {
         "repository": "OpenAdaptAI/OpenAdapt",
-        "release_ref": "openadapt-types-v0.24.2",
-        "commit": "88200fec28d003cbf7fb8b5ba5de448ba468931c",
-        "tree": "f3b4c26cc1bf625b0ebcb9c3607b8454161fce3b",
-        "url": "https://github.com/OpenAdaptAI/OpenAdapt/tree/openadapt-types-v0.24.2/packages/types",
+        "release_ref": "openadapt-types-v0.24.3",
+        "commit": "7c30a43617eedadaa0a563353f53e8cb0cca9eb3",
+        "tree": "8f695bdb448ac58a1ee3f60acb021c3b3af6d8e9",
+        "url": "https://github.com/OpenAdaptAI/OpenAdapt/tree/openadapt-types-v0.24.3/packages/types",
         "source_root": "packages/types"
       },
       "artifacts": [
         {
           "type": "bdist_wheel",
-          "filename": "openadapt_types-0.24.2-py3-none-any.whl",
-          "url": "https://files.pythonhosted.org/packages/2f/a2/494c1fbb7484adc7b117a502b4b23417b46d82ac09de38642631e21cfca0/openadapt_types-0.24.2-py3-none-any.whl",
-          "sha256": "4a160cc78ce00a3c7d835d682ecc2e20bcce79384d358e01bd0353e75b3df867"
+          "filename": "openadapt_types-0.24.3-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/8d/92/8ec822e0f5142801fe081ef24e164b02b89ae1ba8400b1415c55f69b4c27/openadapt_types-0.24.3-py3-none-any.whl",
+          "sha256": "fdd658ea8737983f25b83397430e64644fafcdf238ef810a44d08c6cca167441"
         },
         {
           "type": "sdist",
-          "filename": "openadapt_types-0.24.2.tar.gz",
-          "url": "https://files.pythonhosted.org/packages/c2/6a/93d3468422a5b3df6e2e58441fe9ce53569c367f72aeb01745fdef720289/openadapt_types-0.24.2.tar.gz",
-          "sha256": "0770abefbd0939b9e41d3cb0548eeff95c59fc283c3e289ca0b2f3b6caf07e89"
+          "filename": "openadapt_types-0.24.3.tar.gz",
+          "url": "https://files.pythonhosted.org/packages/6e/a6/f58e990d34c0327110a08edc2676e7febf2a6a0942a8c5fcf5d706ce021e/openadapt_types-0.24.3.tar.gz",
+          "sha256": "1d11c18aa9a570ee2ff19d8155507c7d622213b0929f1aef4c8e60e293fe014a"
         }
       ]
     },
     "desktop": {
       "package": "openadapt-desktop",
-      "version": "0.35.0",
+      "version": "0.35.5",
       "source": "pypi",
       "requires_python": ">=3.11",
       "requires": {
@@ -544,35 +544,35 @@
       ],
       "provenance": {
         "repository": "OpenAdaptAI/OpenAdapt",
-        "release_ref": "openadapt-desktop-v0.35.0",
-        "commit": "4fa6ccfafd201ad913303df545534e4115c95db3",
-        "tree": "e6a76b59b60621e6a41ed5983dbed211e5b999ab",
-        "url": "https://github.com/OpenAdaptAI/OpenAdapt/tree/openadapt-desktop-v0.35.0/packages/desktop",
+        "release_ref": "openadapt-desktop-v0.35.5",
+        "commit": "c96cc1278845eb3e8c330d9e8eb30e38d49ac4e4",
+        "tree": "59ad0e3728fbfd58073d9cd2d133d08ace267cb5",
+        "url": "https://github.com/OpenAdaptAI/OpenAdapt/tree/openadapt-desktop-v0.35.5/packages/desktop",
         "source_root": "packages/desktop"
       },
       "artifacts": [
         {
           "type": "bdist_wheel",
-          "filename": "openadapt_desktop-0.35.0-py3-none-any.whl",
-          "url": "https://files.pythonhosted.org/packages/ee/e6/1e95b575758c0cf57791098a9c9aa236620e251571577b5a8828e27f63d4/openadapt_desktop-0.35.0-py3-none-any.whl",
-          "sha256": "380af4c9cc694b2a39856c5b5295b567277295ac94cf9d06537e9c603aa21023"
+          "filename": "openadapt_desktop-0.35.5-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/2b/f9/4da5b80c7d44a969dc5dbd928f3dcdfb2af66a898603bfc6f6cb62923a56/openadapt_desktop-0.35.5-py3-none-any.whl",
+          "sha256": "fe3f36d2b671b651476165338613983c95927c351cdf26134a28f08d94aee3f5"
         },
         {
           "type": "sdist",
-          "filename": "openadapt_desktop-0.35.0.tar.gz",
-          "url": "https://files.pythonhosted.org/packages/46/e6/0227c00466a6d388154f9258fd333dad3860b00f515810999458fcb2fb73/openadapt_desktop-0.35.0.tar.gz",
-          "sha256": "396a66a158ef749f28c689548b3d6e076a0a74e66d353dd387c29329f5a0884e"
+          "filename": "openadapt_desktop-0.35.5.tar.gz",
+          "url": "https://files.pythonhosted.org/packages/0a/0c/88c50b7338d3b8d3f9cd138c35c6e9585f1dd57532ae24cc5c5bf4cc6380/openadapt_desktop-0.35.5.tar.gz",
+          "sha256": "f21a0096066543b63ec063150561c941e50851d3e2166d9e3d961e355ac7b76b"
         }
       ]
     },
     "agent": {
       "package": "openadapt-agent",
-      "version": "2.2.4",
+      "version": "2.3.0",
       "source": "pypi",
-      "requires_python": "<3.13,>=3.11",
+      "requires_python": "<3.15,>=3.11",
       "requires": {
         "openadapt-flow": [
-          "<5,>=2.2.0"
+          "<5,>=4.2.0"
         ],
         "openadapt-privacy": [
           ">=1.1.2"
@@ -581,13 +581,13 @@
       "dependency_constraints": [
         {
           "package": "openadapt-flow",
-          "requires": "<5,>=2.2.0",
+          "requires": "<5,>=4.2.0",
           "extras": "browser,macos,vision",
           "marker": "extra == \"tutorial\""
         },
         {
           "package": "openadapt-flow",
-          "requires": "<5,>=2.2.0",
+          "requires": "<5,>=4.2.0",
           "extras": "vision",
           "marker": null
         },
@@ -600,24 +600,24 @@
       ],
       "provenance": {
         "repository": "OpenAdaptAI/OpenAdapt",
-        "release_ref": "openadapt-agent-v2.2.4",
-        "commit": "e2d14b761be7eb0afbd404a6d8f10e395fcd65a0",
-        "tree": "b91d492bb6453125b1e1233a5ae4c67b32eae0a3",
-        "url": "https://github.com/OpenAdaptAI/OpenAdapt/tree/openadapt-agent-v2.2.4/packages/agent",
+        "release_ref": "openadapt-agent-v2.3.0",
+        "commit": "b428d99a37248c0d2810c617b263f548b78b24e2",
+        "tree": "886ea590ca72252f6f4b637f84803339e5743b5e",
+        "url": "https://github.com/OpenAdaptAI/OpenAdapt/tree/openadapt-agent-v2.3.0/packages/agent",
         "source_root": "packages/agent"
       },
       "artifacts": [
         {
           "type": "bdist_wheel",
-          "filename": "openadapt_agent-2.2.4-py3-none-any.whl",
-          "url": "https://files.pythonhosted.org/packages/1b/7c/0d8ec5e79e184b07c599a9b1873ced1c687e25059cc40dd00e864fe7724a/openadapt_agent-2.2.4-py3-none-any.whl",
-          "sha256": "52c3f9ac325312474ee9a47d9bec2d73d21ad39119be29e83484edc2592f39a0"
+          "filename": "openadapt_agent-2.3.0-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/77/54/3ac20501e5a694f21863501ac2d002cd3f3c96aba98674bafc2110d83823/openadapt_agent-2.3.0-py3-none-any.whl",
+          "sha256": "0e2c082c860c41b46a9929dc7fe29ea1d1af250d0b5f35d53175827fc846f312"
         },
         {
           "type": "sdist",
-          "filename": "openadapt_agent-2.2.4.tar.gz",
-          "url": "https://files.pythonhosted.org/packages/4e/65/5e2bdb430d13ebc5c54ae73e57cb8528022468187c9215b8c0b4d8c33a93/openadapt_agent-2.2.4.tar.gz",
-          "sha256": "abfb161979c4113146fb43fdd7ae9206178b4a22a19a60c944f52c45164db710"
+          "filename": "openadapt_agent-2.3.0.tar.gz",
+          "url": "https://files.pythonhosted.org/packages/9f/ac/12f6d0d6d77e307b5a23664c3a71bb5caa41dcac212f4af0ca56221d4c8d/openadapt_agent-2.3.0.tar.gz",
+          "sha256": "08d027ff3736c3159cc17d7edf512c1c9ac18b4a7641c0f7ab636d771d45a89e"
         }
       ]
     }
@@ -625,39 +625,39 @@
   "runtime_units": {
     "launcher_environment": {
       "kind": "launcher-environment",
-      "version": "1.26.0",
+      "version": "1.27.0",
       "source_component": "launcher",
       "entry_point": "openadapt",
       "requirements": {
-        "openadapt": "==1.26.0",
-        "openadapt-flow": "<5.0.0,>=4.0.1"
+        "openadapt": "==1.27.0",
+        "openadapt-flow": "<5.0.0,>=4.1.0"
       },
       "selected": {
-        "openadapt": "1.26.0",
-        "openadapt-flow": "4.1.0"
+        "openadapt": "1.27.0",
+        "openadapt-flow": "4.2.0"
       }
     },
     "customer_runner": {
       "kind": "customer-controlled-runner",
-      "version": "4.1.0",
+      "version": "4.2.0",
       "source_component": "flow",
       "entry_point": "openadapt-flow",
       "requirements": {
-        "openadapt-flow": "==4.1.0",
+        "openadapt-flow": "==4.2.0",
         "openadapt-types": "<0.25.0,>=0.24.2"
       },
       "selected": {
-        "openadapt-flow": "4.1.0",
-        "openadapt-types": "0.24.2"
+        "openadapt-flow": "4.2.0",
+        "openadapt-types": "0.24.3"
       }
     },
     "desktop_sidecar": {
       "kind": "frozen-desktop-sidecar",
-      "version": "0.35.0",
+      "version": "0.35.5",
       "source_component": "desktop",
-      "source_ref": "openadapt-desktop-v0.35.0",
-      "lock_url": "https://raw.githubusercontent.com/OpenAdaptAI/OpenAdapt/openadapt-desktop-v0.35.0/packages/desktop/uv.lock",
-      "lock_sha256": "4771d5061cb63a5010cd342834104cce16fb4e21709bc2cdeb24bd771489e0df",
+      "source_ref": "openadapt-desktop-v0.35.5",
+      "lock_url": "https://raw.githubusercontent.com/OpenAdaptAI/OpenAdapt/openadapt-desktop-v0.35.5/packages/desktop/uv.lock",
+      "lock_sha256": "689ac8300ddcead84ae4ce385197018cfbf69e365209119d46652c63ffd2e3ae",
       "binary": "openadapt-engine",
       "requirements": {
         "openadapt-flow": "==2.4.1",
@@ -674,16 +674,16 @@
     },
     "agent_bridge": {
       "kind": "governed-agent-bridge",
-      "version": "2.2.4",
+      "version": "2.3.0",
       "source_component": "agent",
       "entry_point": "openadapt-agent",
       "requirements": {
-        "openadapt-agent": "==2.2.4",
-        "openadapt-flow": "<5,>=2.2.0"
+        "openadapt-agent": "==2.3.0",
+        "openadapt-flow": "<5,>=4.2.0"
       },
       "selected": {
-        "openadapt-agent": "2.2.4",
-        "openadapt-flow": "4.1.0"
+        "openadapt-agent": "2.3.0",
+        "openadapt-flow": "4.2.0"
       }
     }
   },
@@ -692,7 +692,7 @@
       "scope": "desktop-sidecar-lock",
       "source_role": "desktop",
       "source_package": "openadapt-desktop",
-      "source_version": "0.35.0",
+      "source_version": "0.35.5",
       "target_role": "capture",
       "target_package": "openadapt-capture",
       "requires": ">=1.3.0",
@@ -708,7 +708,7 @@
       "scope": "desktop-sidecar-lock",
       "source_role": "desktop",
       "source_package": "openadapt-desktop",
-      "source_version": "0.35.0",
+      "source_version": "0.35.5",
       "target_role": "flow",
       "target_package": "openadapt-flow",
       "requires": "==2.4.1",
@@ -724,7 +724,7 @@
       "scope": "desktop-sidecar-lock",
       "source_role": "desktop",
       "source_package": "openadapt-desktop",
-      "source_version": "0.35.0",
+      "source_version": "0.35.5",
       "target_role": "privacy",
       "target_package": "openadapt-privacy",
       "requires": ">=1.0.0",
@@ -740,7 +740,7 @@
       "scope": "desktop-sidecar-lock",
       "source_role": "desktop",
       "source_package": "openadapt-desktop",
-      "source_version": "0.35.0",
+      "source_version": "0.35.5",
       "target_role": "types",
       "target_package": "openadapt-types",
       "requires": "<0.25.0,>=0.24.0",
@@ -756,11 +756,11 @@
       "scope": "selected-platform",
       "source_role": "agent",
       "source_package": "openadapt-agent",
-      "source_version": "2.2.4",
+      "source_version": "2.3.0",
       "target_role": "flow",
       "target_package": "openadapt-flow",
-      "requires": "<5,>=2.2.0",
-      "resolved": "4.1.0",
+      "requires": "<5,>=4.2.0",
+      "resolved": "4.2.0",
       "activations": [
         {
           "extras": "browser,macos,vision",
@@ -776,7 +776,7 @@
       "scope": "selected-platform",
       "source_role": "agent",
       "source_package": "openadapt-agent",
-      "source_version": "2.2.4",
+      "source_version": "2.3.0",
       "target_role": "privacy",
       "target_package": "openadapt-privacy",
       "requires": ">=1.1.2",
@@ -812,7 +812,7 @@
       "scope": "selected-platform",
       "source_role": "flow",
       "source_package": "openadapt-flow",
-      "source_version": "4.1.0",
+      "source_version": "4.2.0",
       "target_role": "capture",
       "target_package": "openadapt-capture",
       "requires": ">=1.2.0",
@@ -828,7 +828,7 @@
       "scope": "selected-platform",
       "source_role": "flow",
       "source_package": "openadapt-flow",
-      "source_version": "4.1.0",
+      "source_version": "4.2.0",
       "target_role": "privacy",
       "target_package": "openadapt-privacy",
       "requires": ">=1.1.4",
@@ -844,11 +844,11 @@
       "scope": "selected-platform",
       "source_role": "flow",
       "source_package": "openadapt-flow",
-      "source_version": "4.1.0",
+      "source_version": "4.2.0",
       "target_role": "types",
       "target_package": "openadapt-types",
       "requires": "<0.25.0,>=0.24.2",
-      "resolved": "0.24.2",
+      "resolved": "0.24.3",
       "activations": [
         {
           "extras": null,
@@ -860,11 +860,11 @@
       "scope": "selected-platform",
       "source_role": "launcher",
       "source_package": "openadapt",
-      "source_version": "1.26.0",
+      "source_version": "1.27.0",
       "target_role": "agent",
       "target_package": "openadapt-agent",
       "requires": "<3,>=2.2.4",
-      "resolved": "2.2.4",
+      "resolved": "2.3.0",
       "activations": [
         {
           "extras": null,
@@ -884,7 +884,7 @@
       "scope": "selected-platform",
       "source_role": "launcher",
       "source_package": "openadapt",
-      "source_version": "1.26.0",
+      "source_version": "1.27.0",
       "target_role": "capture",
       "target_package": "openadapt-capture",
       "requires": "<2.0.0,>=1.2.0",
@@ -908,11 +908,11 @@
       "scope": "selected-platform",
       "source_role": "launcher",
       "source_package": "openadapt",
-      "source_version": "1.26.0",
+      "source_version": "1.27.0",
       "target_role": "flow",
       "target_package": "openadapt-flow",
-      "requires": "<5.0.0,>=4.0.1",
-      "resolved": "4.1.0",
+      "requires": "<5.0.0,>=4.1.0",
+      "resolved": "4.2.0",
       "activations": [
         {
           "extras": "browser",
@@ -992,11 +992,11 @@
       "scope": "selected-platform",
       "source_role": "launcher",
       "source_package": "openadapt",
-      "source_version": "1.26.0",
+      "source_version": "1.27.0",
       "target_role": "types",
       "target_package": "openadapt-types",
       "requires": "<0.25.0,>=0.24.2",
-      "resolved": "0.24.2",
+      "resolved": "0.24.3",
       "activations": [
         {
           "extras": null,
@@ -1016,17 +1016,17 @@
       ],
       "minimum": 1,
       "maximum": 2,
-      "source_commit": "02aa6887b25ce21eb5000f4f2a9c08c0018204a9",
+      "source_commit": "7aa9bcf9b96fc2c5698d556f3cfb0fdce568b98a",
       "source_files": [
         {
           "path": "packages/flow/openadapt_flow/bundle_validation.py",
-          "url": "https://github.com/OpenAdaptAI/OpenAdapt/blob/02aa6887b25ce21eb5000f4f2a9c08c0018204a9/packages/flow/openadapt_flow/bundle_validation.py",
+          "url": "https://github.com/OpenAdaptAI/OpenAdapt/blob/7aa9bcf9b96fc2c5698d556f3cfb0fdce568b98a/packages/flow/openadapt_flow/bundle_validation.py",
           "git_blob": "c5b80285d364046ba4e214ee0cea369e686b2e02",
           "sha256": "528e0cd0095e29abcb01bde79d13c9c3c3297ef305cd3b454b907f944ed5019f"
         },
         {
           "path": "packages/flow/openadapt_flow/ir.py",
-          "url": "https://github.com/OpenAdaptAI/OpenAdapt/blob/02aa6887b25ce21eb5000f4f2a9c08c0018204a9/packages/flow/openadapt_flow/ir.py",
+          "url": "https://github.com/OpenAdaptAI/OpenAdapt/blob/7aa9bcf9b96fc2c5698d556f3cfb0fdce568b98a/packages/flow/openadapt_flow/ir.py",
           "git_blob": "be07b8d834c8d6aefd8361205b01c1df1c5c7656",
           "sha256": "7e161b27fadb5e232c2c17b7b48ec3e1bcdc73e73b8c7c2d3d06e9e7833fbecd"
         }
@@ -1059,17 +1059,17 @@
       ],
       "minimum": 1,
       "maximum": 2,
-      "source_commit": "88200fec28d003cbf7fb8b5ba5de448ba468931c",
+      "source_commit": "7c30a43617eedadaa0a563353f53e8cb0cca9eb3",
       "source_files": [
         {
           "path": "packages/types/openadapt_types/control_overlay.py",
-          "url": "https://github.com/OpenAdaptAI/OpenAdapt/blob/88200fec28d003cbf7fb8b5ba5de448ba468931c/packages/types/openadapt_types/control_overlay.py",
+          "url": "https://github.com/OpenAdaptAI/OpenAdapt/blob/7c30a43617eedadaa0a563353f53e8cb0cca9eb3/packages/types/openadapt_types/control_overlay.py",
           "git_blob": "8eaa7b82ae2606fa59943218e3839efe19ebc54b",
           "sha256": "3aa01f89b43e12478c9e2ff1a9e61689397370691d15247ded9dcd5b05242790"
         },
         {
           "path": "packages/types/openadapt_types/control_overlay_tracking.py",
-          "url": "https://github.com/OpenAdaptAI/OpenAdapt/blob/88200fec28d003cbf7fb8b5ba5de448ba468931c/packages/types/openadapt_types/control_overlay_tracking.py",
+          "url": "https://github.com/OpenAdaptAI/OpenAdapt/blob/7c30a43617eedadaa0a563353f53e8cb0cca9eb3/packages/types/openadapt_types/control_overlay_tracking.py",
           "git_blob": "222b9bade823332df869f496bc035aa31faed5a2",
           "sha256": "af8d934f0572c5f4e9c63ba720d4a1d0e73c8cdf3f7b87cc4562c01a8a551755"
         }
@@ -1084,17 +1084,17 @@
       ],
       "minimum": 1,
       "maximum": 2,
-      "source_commit": "88200fec28d003cbf7fb8b5ba5de448ba468931c",
+      "source_commit": "7c30a43617eedadaa0a563353f53e8cb0cca9eb3",
       "source_files": [
         {
           "path": "packages/types/openadapt_types/control_overlay.py",
-          "url": "https://github.com/OpenAdaptAI/OpenAdapt/blob/88200fec28d003cbf7fb8b5ba5de448ba468931c/packages/types/openadapt_types/control_overlay.py",
+          "url": "https://github.com/OpenAdaptAI/OpenAdapt/blob/7c30a43617eedadaa0a563353f53e8cb0cca9eb3/packages/types/openadapt_types/control_overlay.py",
           "git_blob": "8eaa7b82ae2606fa59943218e3839efe19ebc54b",
           "sha256": "3aa01f89b43e12478c9e2ff1a9e61689397370691d15247ded9dcd5b05242790"
         },
         {
           "path": "packages/types/openadapt_types/control_overlay_tracking.py",
-          "url": "https://github.com/OpenAdaptAI/OpenAdapt/blob/88200fec28d003cbf7fb8b5ba5de448ba468931c/packages/types/openadapt_types/control_overlay_tracking.py",
+          "url": "https://github.com/OpenAdaptAI/OpenAdapt/blob/7c30a43617eedadaa0a563353f53e8cb0cca9eb3/packages/types/openadapt_types/control_overlay_tracking.py",
           "git_blob": "222b9bade823332df869f496bc035aa31faed5a2",
           "sha256": "af8d934f0572c5f4e9c63ba720d4a1d0e73c8cdf3f7b87cc4562c01a8a551755"
         }
@@ -1109,11 +1109,11 @@
       ],
       "minimum": 1,
       "maximum": 2,
-      "source_commit": "88200fec28d003cbf7fb8b5ba5de448ba468931c",
+      "source_commit": "7c30a43617eedadaa0a563353f53e8cb0cca9eb3",
       "source_files": [
         {
           "path": "packages/types/openadapt_types/human_decision.py",
-          "url": "https://github.com/OpenAdaptAI/OpenAdapt/blob/88200fec28d003cbf7fb8b5ba5de448ba468931c/packages/types/openadapt_types/human_decision.py",
+          "url": "https://github.com/OpenAdaptAI/OpenAdapt/blob/7c30a43617eedadaa0a563353f53e8cb0cca9eb3/packages/types/openadapt_types/human_decision.py",
           "git_blob": "ff7c1181075d87116f2d0c144bb72b1fffc256dd",
           "sha256": "0bb39a3575f511e10d01d92858b340982adee2f0fc20d2409441dbc0b2c55c4f"
         }
@@ -1127,11 +1127,11 @@
       ],
       "minimum": 1,
       "maximum": 1,
-      "source_commit": "88200fec28d003cbf7fb8b5ba5de448ba468931c",
+      "source_commit": "7c30a43617eedadaa0a563353f53e8cb0cca9eb3",
       "source_files": [
         {
           "path": "packages/types/openadapt_types/human_decision.py",
-          "url": "https://github.com/OpenAdaptAI/OpenAdapt/blob/88200fec28d003cbf7fb8b5ba5de448ba468931c/packages/types/openadapt_types/human_decision.py",
+          "url": "https://github.com/OpenAdaptAI/OpenAdapt/blob/7c30a43617eedadaa0a563353f53e8cb0cca9eb3/packages/types/openadapt_types/human_decision.py",
           "git_blob": "ff7c1181075d87116f2d0c144bb72b1fffc256dd",
           "sha256": "0bb39a3575f511e10d01d92858b340982adee2f0fc20d2409441dbc0b2c55c4f"
         }
@@ -1145,11 +1145,11 @@
       ],
       "minimum": 2,
       "maximum": 2,
-      "source_commit": "02aa6887b25ce21eb5000f4f2a9c08c0018204a9",
+      "source_commit": "7aa9bcf9b96fc2c5698d556f3cfb0fdce568b98a",
       "source_files": [
         {
           "path": "packages/flow/openadapt_flow/console/decision_relay.py",
-          "url": "https://github.com/OpenAdaptAI/OpenAdapt/blob/02aa6887b25ce21eb5000f4f2a9c08c0018204a9/packages/flow/openadapt_flow/console/decision_relay.py",
+          "url": "https://github.com/OpenAdaptAI/OpenAdapt/blob/7aa9bcf9b96fc2c5698d556f3cfb0fdce568b98a/packages/flow/openadapt_flow/console/decision_relay.py",
           "git_blob": "297d2f71727f83496221091a4237d704c25665d6",
           "sha256": "d5320404d4342dbb52be1f2ead1cdb5cf0e22877feaaa1e47974b301df697292"
         }
@@ -1163,11 +1163,11 @@
       ],
       "minimum": 1,
       "maximum": 1,
-      "source_commit": "02aa6887b25ce21eb5000f4f2a9c08c0018204a9",
+      "source_commit": "7aa9bcf9b96fc2c5698d556f3cfb0fdce568b98a",
       "source_files": [
         {
           "path": "packages/flow/openadapt_flow/console/human_decisions.py",
-          "url": "https://github.com/OpenAdaptAI/OpenAdapt/blob/02aa6887b25ce21eb5000f4f2a9c08c0018204a9/packages/flow/openadapt_flow/console/human_decisions.py",
+          "url": "https://github.com/OpenAdaptAI/OpenAdapt/blob/7aa9bcf9b96fc2c5698d556f3cfb0fdce568b98a/packages/flow/openadapt_flow/console/human_decisions.py",
           "git_blob": "caaf87396aca4770eace5eead3fdf6515e31fbfc",
           "sha256": "02651ad8888a5c17bfff6fb47165ba861193243dc0f7c951f8b94f544ca19477"
         }
@@ -1183,11 +1183,11 @@
       ],
       "minimum": 1,
       "maximum": 3,
-      "source_commit": "02aa6887b25ce21eb5000f4f2a9c08c0018204a9",
+      "source_commit": "7aa9bcf9b96fc2c5698d556f3cfb0fdce568b98a",
       "source_files": [
         {
           "path": "packages/flow/openadapt_flow/runtime_validation.py",
-          "url": "https://github.com/OpenAdaptAI/OpenAdapt/blob/02aa6887b25ce21eb5000f4f2a9c08c0018204a9/packages/flow/openadapt_flow/runtime_validation.py",
+          "url": "https://github.com/OpenAdaptAI/OpenAdapt/blob/7aa9bcf9b96fc2c5698d556f3cfb0fdce568b98a/packages/flow/openadapt_flow/runtime_validation.py",
           "git_blob": "8f37afc02940c1db7e00ef655b1e40f583ab8523",
           "sha256": "07dff87613708db1745b650c48e0c8a4553264206f76aac66218c2b9ffd47f52"
         }
@@ -1198,7 +1198,7 @@
     "python": ">=3.11",
     "launcher_requires": {
       "openadapt-agent": [
-        ">=2.2.4,<3"
+        ">=2.3.0,<3"
       ],
       "openadapt-capture": [
         ">=1.2.0,<2.0.0"
@@ -1207,7 +1207,7 @@
         ">=0.1.0"
       ],
       "openadapt-flow": [
-        ">=4.1.0,<5.0.0"
+        ">=4.2.0,<5.0.0"
       ],
       "openadapt-grounding": [
         ">=0.1.0"
@@ -1279,10 +1279,10 @@
       "repository": "OpenAdaptAI/OpenAdapt",
       "path": "packages/flow/public-demo/evidence-packs",
       "description": "Versioned public evidence packs with per-pack manifest files, replay evidence, and fault-case results.",
-      "source_commit": "02aa6887b25ce21eb5000f4f2a9c08c0018204a9",
+      "source_commit": "7aa9bcf9b96fc2c5698d556f3cfb0fdce568b98a",
       "source_object_type": "tree",
       "source_object_sha": "2eac2252f62349e873b461866546dd0295169a19",
-      "url": "https://github.com/OpenAdaptAI/OpenAdapt/tree/02aa6887b25ce21eb5000f4f2a9c08c0018204a9/packages/flow/public-demo/evidence-packs"
+      "url": "https://github.com/OpenAdaptAI/OpenAdapt/tree/7aa9bcf9b96fc2c5698d556f3cfb0fdce568b98a/packages/flow/public-demo/evidence-packs"
     },
     {
       "id": "flow-effectbench-task-pack",
@@ -1291,10 +1291,10 @@
       "repository": "OpenAdaptAI/OpenAdapt",
       "path": "packages/flow/benchmark/effectbench/task_pack/manifest.json",
       "description": "Effect-verification benchmark task pack manifest used by the flow qualification harness.",
-      "source_commit": "02aa6887b25ce21eb5000f4f2a9c08c0018204a9",
+      "source_commit": "7aa9bcf9b96fc2c5698d556f3cfb0fdce568b98a",
       "source_object_type": "blob",
       "source_object_sha": "e19d185ab1931801e642f1f3a284a0941979263c",
-      "url": "https://github.com/OpenAdaptAI/OpenAdapt/blob/02aa6887b25ce21eb5000f4f2a9c08c0018204a9/packages/flow/benchmark/effectbench/task_pack/manifest.json"
+      "url": "https://github.com/OpenAdaptAI/OpenAdapt/blob/7aa9bcf9b96fc2c5698d556f3cfb0fdce568b98a/packages/flow/benchmark/effectbench/task_pack/manifest.json"
     }
   ],
   "signature": {

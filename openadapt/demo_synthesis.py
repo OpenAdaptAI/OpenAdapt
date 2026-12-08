@@ -43,6 +43,8 @@ import datetime as dt
 import hashlib
 import hmac
 import json
+import keyword
+import math
 import os
 import re
 import shutil
@@ -273,12 +275,15 @@ _NOT_LETTER_AFTER = r"(?![^\W\d_])"
 #: dashed or dotted day-month-year. Never sent and never hardcoded.
 OTHER_DATE_RE = re.compile(
     r"(?<![\w/.-])(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-.]\d{1,2}[-.]\d{2,4})"
-    r"(?![\w/.-])"
+    # A time may follow straight after the day ("2025-04-12T10:30") and a
+    # sentence may end on the date ("2025-04-12.").
+    r"(?!\d)(?![/.-]\d)(?:(?=T\d)|(?![^\W\d_]))"
 )
+#: Digit groups joined by separators ("12-34-56", "12 34 56"): an identifier
+#: written in parts, never a count.
+_DIGIT_GROUPS_RE = re.compile(r"(?<![\w])\d+(?:[\s./:,-]+\d+)+(?![\w])")
 _URL_RE = re.compile(r"(?:\b[a-z][a-z0-9+.-]*://|\bwww\.)\S+|\S+@\S+\.\w+", re.I)
 _VET_TOKEN_RE = re.compile(r"<OPAQUE_\d+>|\w+")
-#: A screen label longer than this many words is a note, not a label.
-MAX_LABEL_WORDS = 16
 
 
 def _hmac_int(secret: bytes, *parts: str) -> int:
@@ -306,12 +311,14 @@ class FormatPreservingPhiShifter:
     length (letters to letters, digits to digits). Free text becomes
     ``<OPAQUE_n>``.
 
-    Text that is not a typed value (narration, descriptions, screen labels)
-    goes through :meth:`vet_text` once ``vocabulary`` is set: after names,
-    identifiers and dates are replaced, every remaining word that is not in
-    that fixed vocabulary or among this shifter's own surrogates becomes
-    ``<OPAQUE_n>``. Nothing read from the screen or typed by a person ever
-    enters the allowed vocabulary.
+    Once ``vocabulary`` is set, text a person wrote (narration, descriptions)
+    goes through :meth:`vet_text`: after names, identifiers and dates are
+    replaced, every remaining word that is not in that fixed vocabulary or
+    among this shifter's own surrogates becomes ``<OPAQUE_n>``. Text read
+    from the screen goes through :meth:`vet_screen_text`, which keeps a value
+    only when it is known whole and otherwise replaces all of it. Nothing
+    read from the screen or typed by a person ever enters the allowed
+    vocabulary.
     """
 
     def __init__(
@@ -329,6 +336,12 @@ class FormatPreservingPhiShifter:
         self._opaque: dict[str, str] = {}
         self._known_names: list[NameParam] = []
         self._out_tokens: set[str] = set()
+        #: Whole values this shifter produced: shifted dates and identifiers.
+        self._out_values: set[str] = set()
+        #: Surrogate name words this shifter produced.
+        self._surrogate_tokens: set[str] = set()
+        #: Developer-declared values a screen label may equal exactly.
+        self.allowed_labels: frozenset[str] = frozenset()
         #: Fixed words free text may keep; None leaves text unvetted.
         self.vocabulary: frozenset[str] | None = None
 
@@ -340,6 +353,7 @@ class FormatPreservingPhiShifter:
     def shift_date(self, date: DateParam) -> DateParam:
         shifted = date.shift_days(self.offset_days)
         self._out_tokens.update(re.findall(r"\w+", str(shifted)))
+        self._out_values.add(str(shifted))
         return shifted
 
     def _surrogate_part(self, role: str, part: str) -> str:
@@ -357,14 +371,19 @@ class FormatPreservingPhiShifter:
             self._name_map[key] = cand
         out = _match_case(part, self._name_map[key])
         self._out_tokens.add(out)
+        self._surrogate_tokens.add(out.casefold())
         return out
 
     def _shift_name_part(self, role: str, text: str) -> str:
+        """Replace every letter run with a surrogate and every digit run too.
+
+        A chart number typed next to a surname ("Smith 48291") is shifted as
+        an identifier; it never survives or becomes approved output.
+        """
         shifted = _NAME_PART_RE.sub(
             lambda m: self._surrogate_part(role, m.group(0)), text
         )
-        self._out_tokens.update(re.findall(r"\w+", shifted))
-        return shifted
+        return re.sub(r"\d+", lambda m: self.shift_identifier(m.group(0)), shifted)
 
     def shift_name(self, name: NameParam) -> NameParam:
         self.register_name(name)
@@ -376,6 +395,9 @@ class FormatPreservingPhiShifter:
     def register_name(self, name: NameParam) -> None:
         if name not in self._known_names:
             self._known_names.append(name)
+        # Digits inside a name are an identifier wherever else they appear.
+        for run in re.findall(r"\d+", f"{name.last} {name.first}"):
+            self.shift_identifier(run)
 
     def shift_identifier(self, text: str) -> str:
         """Replace every digit with a digit and every letter with a letter."""
@@ -399,9 +421,25 @@ class FormatPreservingPhiShifter:
                     chars.append(letter.upper() if c.isupper() else letter)
                 else:
                     chars.append(c)
+            if chars == list(raw):
+                # The stream may map a short run ("7", "42") to itself. Move
+                # the first digit or letter one step so no value survives.
+                for i, c in enumerate(chars):
+                    if c.isdigit():
+                        chars[i] = str((int(c) + 1) % 10)
+                        break
+                    if c.isalpha():
+                        base = ord("A") if c.isupper() else ord("a")
+                        chars[i] = chr(base + (ord(c.lower()) - ord("a") + 1) % 26)
+                        break
+                else:
+                    # Punctuation only ("---"): no digit or letter to move,
+                    # so a stream letter follows and the value still changes.
+                    chars.append(chr(ord("a") + stream[0] % 26))
             out = "".join(chars)
             self._ident_map[raw] = out
             self._out_tokens.update(re.findall(r"\w+", out))
+            self._out_values.add(out)
         return self._ident_map[raw]
 
     def shift_number(self, value: int | float) -> str:
@@ -420,7 +458,10 @@ class FormatPreservingPhiShifter:
             lambda m: str(self.shift_date(DateParam.parse(m.group(0)))), text
         )
         for raw, sub in sorted(self._ident_map.items(), key=lambda kv: -len(kv[0])):
-            out = out.replace(raw, sub)
+            if re.search(r"\w", raw):
+                # A punctuation-only identifier would rewrite every slash
+                # or dash in free text, dates included.
+                out = out.replace(raw, sub)
         for name in sorted(self._known_names, key=lambda n: -len(str(n))):
             # A value that is exactly a name part is a name field, even when
             # the part is an ordinary word such as "May".
@@ -471,9 +512,10 @@ class FormatPreservingPhiShifter:
     def vet_text(self, text: str, *, max_words: int | None = None) -> str:
         """Shift ``text``, then keep only vetted words; everything else is opaque.
 
-        URLs, e-mail addresses and dates in shapes the shifter does not move
-        are replaced whole. Text longer than ``max_words`` words is a note and
-        is replaced whole.
+        For text a person wrote (narration, descriptions). URLs, e-mail
+        addresses, dates in shapes the shifter does not move and digit groups
+        joined by separators are replaced whole. Text longer than
+        ``max_words`` words is a note and is replaced whole.
         """
         out = self.shift_text(str(text))
         if self.vocabulary is None:
@@ -482,6 +524,14 @@ class FormatPreservingPhiShifter:
             return self.opaque(text)
         out = _URL_RE.sub(lambda m: self.opaque(m.group(0)), out)
         out = OTHER_DATE_RE.sub(lambda m: self.opaque(m.group(0)), out)
+        out = _DIGIT_GROUPS_RE.sub(
+            lambda m: (
+                m.group(0)
+                if m.group(0) in self._out_values
+                else self.opaque(m.group(0))
+            ),
+            out,
+        )
         vocab = self.vocabulary
         produced = {t.casefold() for t in self._out_tokens}
 
@@ -489,7 +539,7 @@ class FormatPreservingPhiShifter:
             token = m.group(0)
             low = token.casefold()
             if token.isdigit() and len(token) <= 2:
-                # "minus 7 days": a small count, too short to identify anyone.
+                # "minus 7 days": a lone small count, too short to identify.
                 self._out_tokens.add(token)
                 return token
             if (
@@ -502,6 +552,39 @@ class FormatPreservingPhiShifter:
             return self.opaque(token)
 
         return _VET_TOKEN_RE.sub(keep, out)
+
+    def vet_screen_text(self, text: str) -> str:
+        """Shift text read from the screen; keep it only if it is known whole.
+
+        A screen label survives only as: a developer-declared value
+        (``allowed_labels``), one structural word with no digits, a whole
+        value this shifter produced (a shifted date or identifier), or
+        surrogate name words. Anything else, such as a short note made of
+        ordinary words or a grouped number like ``12-34-56``, becomes one
+        ``<OPAQUE_n>``.
+        """
+        out = self.shift_text(str(text))
+        if self.vocabulary is None:
+            return out
+        norm = " ".join(out.split())
+        if not norm:
+            return out
+        if norm.casefold() in self.allowed_labels or norm in self._out_values:
+            return out
+        tokens = re.findall(r"\w+", norm)
+        if (
+            len(tokens) == 1
+            and re.fullmatch(r"\w+", norm)
+            and not any(c.isdigit() for c in norm)
+            and norm.casefold() in self.vocabulary
+        ):
+            return out
+        if tokens and all(
+            t.casefold() in self._surrogate_tokens and not any(c.isdigit() for c in t)
+            for t in tokens
+        ):
+            return out
+        return self.opaque(text)
 
     # -- typed values -----------------------------------------------------
     def register(self, value: Any, kind: str) -> None:
@@ -530,9 +613,8 @@ class FormatPreservingPhiShifter:
             return self.opaque(str(value))
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             return self.shift_number(value)
-        if kind == "label":
-            return self.vet_text(str(value), max_words=MAX_LABEL_WORDS)
-        return self.vet_text(str(value))
+        # Labels and any other untyped value come from the screen.
+        return self.vet_screen_text(str(value))
 
     def note_structural_number(self, value: int) -> None:
         """Allow a small layout number, such as the row index a person clicked."""
@@ -569,7 +651,7 @@ class AnchorSpec:
 #: a catalog anchor and not inside a dialog halts the row.
 DEFAULT_ERROR_SELECTOR = (
     "[role='alert'], .alert-danger, .alert-error, .error, .error-message, "
-    ".errors, .validation-error, .invalid-feedback"
+    ".errors, .validation-error, .invalid-feedback, [aria-invalid='true']"
 )
 
 
@@ -703,6 +785,21 @@ class DemoTrace:
         return {"record": self.record, "events": self.events, "output": self.output}
 
 
+#: Keyword names of kernel calls; any other argument name is screen text.
+_KERNEL_ARG_NAMES = frozenset(
+    {
+        "item_anchor",
+        "next_anchor",
+        "copy_anchor",
+        "body_anchor",
+        "identity_anchor",
+        "empty_anchor",
+        "fields",
+        "identity",
+        "skip_statuses",
+    }
+)
+
 #: Output field types the runner and shifter understand.
 OUTPUT_ITEM_TYPES = ("label", "identifier", "date", "free_text")
 
@@ -750,19 +847,48 @@ def shift_trace(
             return value
         return fn(value, "text")
 
+    def anchor_arg(value: Any, fn: Callable[[Any, str], Any]) -> Any:
+        # A catalog anchor id is layout; anything else in its place, at any
+        # depth, is screen text.
+        if isinstance(value, str) and value in catalog:
+            return value
+        return any_value(value, fn)
+
+    def kernel_args(args: Any, fn: Callable[[Any, str], Any]) -> Any:
+        if not isinstance(args, Mapping):
+            return any_value(args, fn)
+        out: dict[Any, Any] = {}
+        for k, v in args.items():
+            key = k if k in _KERNEL_ARG_NAMES else fn(k, "text")
+            if k == "identity" and isinstance(v, Mapping):
+                out[key] = {fn(f, "arg_name"): fn(x, "text") for f, x in v.items()}
+            elif k == "fields" and isinstance(v, Mapping):
+                out[key] = {fn(f, "arg_name"): anchor_arg(a, fn) for f, a in v.items()}
+            elif isinstance(k, str) and k.endswith("_anchor"):
+                out[key] = anchor_arg(v, fn)
+            else:
+                out[key] = any_value(v, fn)
+        return out
+
     def paged_items(ev: Mapping[str, Any], fn: Callable[[Any, str], Any]) -> Any:
         fields = (ev.get("args") or {}).get("fields") or {}
+        if not isinstance(fields, Mapping):
+            fields = {}
         out = []
         for item in ev.get("result") or []:
             shifted = {}
             for key, val in item.items():
                 if key == "text":
                     kind = "free_text"
-                elif key in fields:
+                elif (
+                    key in fields
+                    and isinstance(fields[key], str)
+                    and fields[key] in catalog
+                ):
                     kind = catalog.spec(fields[key]).value_type
                 else:
                     kind = "text"
-                shifted[fn(key, "text")] = fn(val, kind)
+                shifted[fn(key, "arg_name")] = fn(val, kind)
             out.append(shifted)
         return out
 
@@ -772,7 +898,7 @@ def shift_trace(
         for ev in trace.events:
             out = {}
             for k, v in ev.items():
-                if (k == "anchor" and isinstance(v, str)) or (
+                if (k == "anchor" and isinstance(v, str) and v in catalog) or (
                     k == "op" and v in CTX_METHODS
                 ):
                     out[k] = v
@@ -784,21 +910,7 @@ def shift_trace(
             if "value" in ev:
                 out["value"] = any_value(ev["value"], fn)
             if "args" in ev:
-                args = dict(ev["args"])
-                if "identity" in args:
-                    args["identity"] = {
-                        k: fn(v, "text") for k, v in args["identity"].items()
-                    }
-                for k, v in args.items():
-                    if k == "identity" or (
-                        k.endswith("_anchor") and isinstance(v, str)
-                    ):
-                        continue
-                    if k == "fields" and isinstance(v, Mapping):
-                        args[k] = {fn(f, "text"): a for f, a in v.items()}
-                    else:
-                        args[k] = any_value(v, fn)
-                out["args"] = args
+                out["args"] = kernel_args(ev["args"], fn)
             if "result" in ev:
                 if op == "read_table":
                     out["result"] = table_rows(
@@ -816,14 +928,31 @@ def shift_trace(
         output = walk_output(trace.output, output_schema, fn)
         return {"record": record, "events": events, "output": output}
 
+    def nested(value: Any, kind: str) -> bool:
+        # A container where a scalar belongs: walked, never passed through.
+        if kind == "name" and isinstance(value, Mapping):
+            return False
+        if kind == "date_list" and isinstance(value, (list, tuple)):
+            return False
+        return isinstance(value, (Mapping, list, tuple))
+
     def register(value: Any, kind: str) -> Any:
-        if kind in ("name", "identifier"):
+        if nested(value, kind):
+            if isinstance(value, Mapping):
+                for k, v in value.items():
+                    register(k, "text")
+                    register(v, kind)
+            else:
+                for v in value:
+                    register(v, kind)
+        elif kind in ("name", "identifier"):
             shifter.register(value, kind)
-        elif isinstance(value, int) and not isinstance(value, bool) and kind == "text":
+        elif isinstance(value, (int, float)) and not isinstance(value, bool):
             # A bare number of three or more digits may be an identifier
             # that also appears inside text elsewhere in the trace.
-            if len(str(abs(value))) >= 3:
-                shifter.register(str(value), "identifier")
+            if kind != "row_index" and len(re.sub(r"\D", "", str(value))) >= 3:
+                for text in _number_texts(value):
+                    shifter.register(text, "identifier")
         return value
 
     visit(register)
@@ -832,12 +961,21 @@ def shift_trace(
         if kind == "row_index":
             shifter.note_structural_number(value)
             return value
-        if kind == "text":
-            if isinstance(value, str):
-                return shifter.vet_text(value)
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
-                return shifter.shift_number(value)
+        if kind == "arg_name":
+            # A name the program author chose (``fields`` and ``identity``
+            # keys, item keys): kept whole here and aliased whole on the
+            # wire, like schema keys (see :func:`_alias_trace`).
+            return value if isinstance(value, str) else shift(value, "text")
+        if nested(value, kind):
+            if isinstance(value, Mapping):
+                return {shift(k, "text"): shift(v, kind) for k, v in value.items()}
+            return [shift(v, kind) for v in value]
+        if value is None or isinstance(value, bool):
             return value
+        if kind == "text":
+            if isinstance(value, (int, float)):
+                return shifter.shift_number(value)
+            return shifter.vet_screen_text(str(value))
         return shifter.shift_value(value, kind)
 
     return visit(shift)
@@ -944,6 +1082,14 @@ MAX_RUNTIME_STEPS = 10_000
 class FirewallResult:
     ok: bool
     violations: tuple[str, ...]
+
+
+def _number_texts(value: int | float) -> set[str]:
+    """How a number may appear as text: ``731942.0`` is also ``731942``."""
+    out = {str(value)}
+    if isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        out.add(str(int(value)))
+    return out
 
 
 def _date_shaped(text: str) -> bool:
@@ -1124,6 +1270,10 @@ def verify_record_program_ast(
         elif isinstance(node, ast.Attribute):
             if node.attr.startswith("_"):
                 violations.append("underscore_attribute")
+            if isinstance(node.ctx, (ast.Store, ast.Del)):
+                # ``ctx.today = ...`` or ``record.x += 1`` would change the
+                # runtime objects the program is handed.
+                violations.append("attribute_store")
         elif isinstance(node, ast.keyword) and node.arg is None:
             violations.append("forbidden_syntax:double_star_kwargs")
         elif isinstance(node, ast.Constant):
@@ -1131,13 +1281,34 @@ def verify_record_program_ast(
                 violations.append("bytes_literal")
             elif isinstance(node.value, str):
                 literal_ok(node.value)
-            elif isinstance(node.value, int) and not isinstance(node.value, bool):
-                if str(node.value) in tainted:
+            elif isinstance(node.value, (int, float)) and not isinstance(
+                node.value, bool
+            ):
+                if any(text in tainted for text in _number_texts(node.value)):
                     violations.append("tainted_demo_literal")
+        elif (
+            isinstance(node, ast.UnaryOp)
+            and isinstance(node.op, (ast.USub, ast.UAdd))
+            and isinstance(node.operand, ast.Constant)
+            and isinstance(node.operand.value, (int, float))
+            and not isinstance(node.operand.value, bool)
+        ):
+            # ``-731942.0`` is one signed number; its inner constant is
+            # checked on its own as well.
+            signed = node.operand.value
+            if isinstance(node.op, ast.USub):
+                signed = -signed
+            if any(text in tainted for text in _number_texts(signed)):
+                violations.append("tainted_demo_literal")
         elif isinstance(node, ast.BinOp):
             folded = _folded_str(node)
             if folded is not None:
                 literal_ok(folded)
+        elif isinstance(node, ast.AugAssign):
+            # Only ``name op= value`` is routed through the bounded operators;
+            # ``d[k] op= x`` is refused for every operator.
+            if not isinstance(node.target, ast.Name):
+                violations.append("augmented_assign_needs_a_name")
         elif isinstance(node, (ast.For, ast.comprehension)):
             iter_ok(node.iter)
         elif isinstance(node, ast.Call):
@@ -1172,6 +1343,9 @@ def verify_record_program_ast(
                             violations.append(f"{func.attr}_takes_keywords_only")
                 elif func.attr not in PURE_METHODS:
                     violations.append(f"forbidden_method:{func.attr}")
+                elif func.attr in ("join", "replace") and node.keywords:
+                    # ``replace(count=...)`` would skip the metered call.
+                    violations.append(f"forbidden_call:{func.attr}_keywords")
             elif isinstance(func, ast.Name):
                 if func.id not in _ALLOWED_NAMES:
                     violations.append(f"forbidden_call:{func.id}")
@@ -1221,8 +1395,146 @@ def _bounded_range(*args: int) -> range:
     return out
 
 
+#: Longest string, list or tuple ``*`` may build.
+MAX_SEQUENCE_REPEAT = 1000
+#: Longest string, list or tuple any one operation may build.
+MAX_SEQUENCE_LEN = 1_000_000
+#: Largest exponent ``**`` and ``<<`` may use.
+MAX_EXPONENT = 64
+#: Largest integer, in bits, any ``*``, ``+``, ``**`` or ``<<`` may produce.
+MAX_INT_BITS = 4096
+
+_SEQUENCES = (str, list, tuple)
+
+
+def _sized(value: Any, cap: int = MAX_SEQUENCE_LEN) -> Any:
+    if isinstance(value, _SEQUENCES) and len(value) > cap:
+        raise Escalation("WORK_BUDGET_EXCEEDED", f"sequence>{cap}")
+    return value
+
+
+def _metered_builtins(budget: _WorkBudget) -> dict[str, Any]:
+    """Builtins that consume a whole iterable, each counted by ``budget``."""
+    it = budget.iterate
+
+    def one_or_many(fn: Callable[..., Any]) -> Callable[..., Any]:
+        # min(a, b) compares values; min(xs) walks xs.
+        def call(*args: Any, **kwargs: Any) -> Any:
+            if len(args) == 1:
+                return fn(it(args[0]), **kwargs)
+            return fn(*args, **kwargs)
+
+        return call
+
+    def single(fn: Callable[..., Any]) -> Callable[..., Any]:
+        def call(*args: Any, **kwargs: Any) -> Any:
+            if args:
+                return fn(it(args[0]), *args[1:], **kwargs)
+            return fn(**kwargs)
+
+        return call
+
+    def metered_dict(*args: Any, **kwargs: Any) -> dict[Any, Any]:
+        if args:
+            src = args[0]
+            pairs = src.items() if isinstance(src, Mapping) else src
+            return dict(it(pairs), **kwargs)
+        return dict(**kwargs)
+
+    return {
+        "list": single(list),
+        "tuple": single(tuple),
+        "sorted": single(sorted),
+        "sum": single(sum),
+        "any": single(any),
+        "all": single(all),
+        "enumerate": single(enumerate),
+        "min": one_or_many(min),
+        "max": one_or_many(max),
+        "zip": lambda *args: zip(*(it(a) for a in args)),
+        "reversed": lambda seq: reversed(list(it(seq))),
+        "dict": metered_dict,
+    }
+
+
+def _oa_binop(op: str, left: Any, right: Any) -> Any:
+    """``*``, ``+``, ``**`` and ``<<`` with bounded results."""
+    out = _oa_binop_raw(op, left, right)
+    if isinstance(out, int) and out.bit_length() > MAX_INT_BITS:
+        raise Escalation("WORK_BUDGET_EXCEEDED", f"int>{MAX_INT_BITS}_bits")
+    return out
+
+
+def _oa_binop_raw(op: str, left: Any, right: Any) -> Any:
+    if op == "mul":
+        for seq, n in ((left, right), (right, left)):
+            if isinstance(seq, _SEQUENCES) and isinstance(n, int):
+                if len(seq) * max(n, 0) > MAX_SEQUENCE_REPEAT:
+                    raise Escalation(
+                        "WORK_BUDGET_EXCEEDED", f"repeat>{MAX_SEQUENCE_REPEAT}"
+                    )
+        return left * right
+    if op == "add":
+        if isinstance(left, _SEQUENCES) and isinstance(right, _SEQUENCES):
+            if len(left) + len(right) > MAX_SEQUENCE_LEN:
+                raise Escalation("WORK_BUDGET_EXCEEDED", f"sequence>{MAX_SEQUENCE_LEN}")
+        return left + right
+    if isinstance(right, (int, float)) and abs(right) > MAX_EXPONENT:
+        raise Escalation("WORK_BUDGET_EXCEEDED", f"exponent>{MAX_EXPONENT}")
+    return left**right if op == "pow" else left << right
+
+
+def _bounded_join(sep: Any, items: Iterable[Any], budget: _WorkBudget) -> Any:
+    """``sep.join(items)``, refused before building a result over the cap."""
+    if not isinstance(sep, str):
+        return _sized(sep.join(budget.iterate(items)))
+    pieces = list(budget.iterate(items))
+    total = len(sep) * max(len(pieces) - 1, 0)
+    for piece in pieces:
+        if isinstance(piece, str):
+            total += len(piece)
+        if total > MAX_SEQUENCE_LEN:
+            raise Escalation("WORK_BUDGET_EXCEEDED", f"sequence>{MAX_SEQUENCE_LEN}")
+    return sep.join(pieces)
+
+
+def _bounded_replace(s: Any, *args: Any) -> Any:
+    """``s.replace(old, new[, count])``, refused before building an oversize result."""
+    if not (
+        isinstance(s, str)
+        and 2 <= len(args) <= 3
+        and isinstance(args[0], str)
+        and isinstance(args[1], str)
+    ):
+        return _sized(s.replace(*args))
+    old, new = args[0], args[1]
+    hits = len(s) + 1 if old == "" else s.count(old)
+    if len(args) == 3 and isinstance(args[2], int) and args[2] >= 0:
+        hits = min(hits, args[2])
+    if len(s) + hits * max(0, len(new) - len(old)) > MAX_SEQUENCE_LEN:
+        raise Escalation("WORK_BUDGET_EXCEEDED", f"sequence>{MAX_SEQUENCE_LEN}")
+    return s.replace(*args)
+
+
+def _metered_method(budget: _WorkBudget) -> Callable[..., Any]:
+    """``.join`` walks its argument through ``budget``; results are bounded
+    before they are built."""
+
+    def call(recv: Any, name: str, *args: Any) -> Any:
+        if name == "join" and len(args) == 1:
+            return _bounded_join(recv, args[0], budget)
+        if name == "replace":
+            return _bounded_replace(recv, *args)
+        return _sized(getattr(recv, name)(*args))
+
+    return call
+
+
+_BINOPS = {ast.Mult: "mul", ast.Add: "add", ast.Pow: "pow", ast.LShift: "lshift"}
+
+
 class _MeterLoops(ast.NodeTransformer):
-    """Route every ``for`` and comprehension iterable through the work budget."""
+    """Route loops, sequence-building operators and ``join`` through the budget."""
 
     def _meter(self, it: ast.expr) -> ast.expr:
         return ast.Call(
@@ -1237,6 +1549,44 @@ class _MeterLoops(ast.NodeTransformer):
     def visit_comprehension(self, node: ast.comprehension) -> ast.AST:
         self.generic_visit(node)
         node.iter = self._meter(node.iter)
+        return node
+
+    def _binop(self, op: ast.operator, left: ast.expr, right: ast.expr) -> ast.expr:
+        return ast.Call(
+            func=ast.Name(id="__oa_binop__", ctx=ast.Load()),
+            args=[ast.Constant(_BINOPS[type(op)]), left, right],
+            keywords=[],
+        )
+
+    def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
+        self.generic_visit(node)
+        if type(node.op) in _BINOPS:
+            return self._binop(node.op, node.left, node.right)
+        return node
+
+    def visit_AugAssign(self, node: ast.AugAssign) -> ast.AST:
+        self.generic_visit(node)
+        if type(node.op) in _BINOPS and isinstance(node.target, ast.Name):
+            load = ast.Name(id=node.target.id, ctx=ast.Load())
+            return ast.Assign(
+                targets=[node.target], value=self._binop(node.op, load, node.value)
+            )
+        return node
+
+    def visit_Call(self, node: ast.Call) -> ast.AST:
+        self.generic_visit(node)
+        func = node.func
+        if (
+            isinstance(func, ast.Attribute)
+            and func.attr in ("join", "replace")
+            and not node.keywords
+            and not (isinstance(func.value, ast.Name) and func.value.id == "ctx")
+        ):
+            return ast.Call(
+                func=ast.Name(id="__oa_method__", ctx=ast.Load()),
+                args=[func.value, ast.Constant(func.attr), *node.args],
+                keywords=[],
+            )
         return node
 
 
@@ -1264,9 +1614,15 @@ def compile_record_program(
     budget = _WorkBudget()
     tree = ast.fix_missing_locations(_MeterLoops().visit(ast.parse(code)))
     namespace: dict[str, Any] = {
-        "__builtins__": {**SAFE_BUILTINS, "range": _bounded_range},
+        "__builtins__": {
+            **SAFE_BUILTINS,
+            **_metered_builtins(budget),
+            "range": _bounded_range,
+        },
         "loop_guard": loop_guard,
         "__oa_iter__": budget.iterate,
+        "__oa_binop__": _oa_binop,
+        "__oa_method__": _metered_method(budget),
     }
     exec(compile(tree, "<process_record>", "exec"), namespace)  # noqa: S102
     fn = namespace["process_record"]
@@ -1410,31 +1766,93 @@ class Pager(Protocol):
     def wait(self, seconds: float) -> None: ...
 
 
-def _identity_matches(identity_text: str, expected: Mapping[str, str]) -> bool:
-    """True when every expected value shows as whole words in the header.
+def _identity_tokens(value: Any) -> tuple[str, ...]:
+    """Case-folded words of ``value``; ``_`` and punctuation separate words."""
+    return tuple(re.findall(r"[^\W_]+", str(value).casefold()))
 
+
+def _phrase_pattern(value: str) -> str | None:
+    parts = _identity_tokens(value)
+    if not parts:
+        return None
+    return r"(?<![^\W_])" + r"[\W_]+".join(map(re.escape, parts)) + r"(?![^\W_])"
+
+
+def _cells(line: str) -> list[str]:
+    """``line`` split into table cells on tabs and runs of two or more spaces."""
+    return re.split(r"\t| {2,}", line)
+
+
+def _phrase_shown(text: str, value: str) -> bool:
+    """True when ``value``'s words appear in ``text`` in order, side by side.
+
+    Only punctuation and spaces may sit between them, so "Garcia-Lopez"
+    matches "GARCIA LOPEZ" but "Mary Ann" does not match "Mary Smith Ann".
     "Long" does not match "Longer" and "123" does not match "91234".
     """
-    tokens = set(re.findall(r"[\w'-]+", identity_text.casefold()))
-    joined = " ".join(identity_text.casefold().split())
-    for value in expected.values():
-        val = " ".join(str(value).casefold().split())
-        parts = re.findall(r"[\w'-]+", val)
-        if not parts:
+    pattern = _phrase_pattern(value)
+    return pattern is not None and re.search(pattern, text.casefold()) is not None
+
+
+def _contains_run(outer: tuple[str, ...], inner: tuple[str, ...]) -> bool:
+    n = len(inner)
+    return any(outer[i : i + n] == inner for i in range(len(outer) - n + 1))
+
+
+def _distinct_identity(identity: Mapping[str, Any]) -> list[str]:
+    """Identity values with blanks, repeats and contained values removed.
+
+    The same value under two keys is one field, not two, and so is a value
+    whose words run inside another's: "Long" adds nothing to "Jane Long".
+    Words are split exactly as :func:`_phrase_shown` splits them.
+    """
+    seen: dict[tuple[str, ...], str] = {}
+    for value in identity.values():
+        tokens = _identity_tokens(value)
+        if tokens and tokens not in seen:
+            seen[tokens] = str(value)
+    return [
+        value
+        for tokens, value in seen.items()
+        if not any(other != tokens and _contains_run(other, tokens) for other in seen)
+    ]
+
+
+def _identity_matches(identity_text: str, expected: Mapping[str, str]) -> bool:
+    """True when every expected value shows as its own contiguous phrase.
+
+    Each value must match a span of the header no other value already used,
+    so one displayed name cannot count as two identity fields.
+    """
+    text = identity_text.casefold()
+    claimed: list[tuple[int, int]] = []
+    values = sorted(expected.values(), key=lambda v: -len(_identity_tokens(v)))
+    for value in values:
+        pattern = _phrase_pattern(value)
+        if pattern is None:
             return False
-        phrase = re.search(rf"(?<![\w'-]){re.escape(val)}(?![\w'-])", joined)
-        if not (all(p in tokens for p in parts) or phrase):
+        for m in re.finditer(pattern, text):
+            if all(m.end() <= a or m.start() >= b for a, b in claimed):
+                claimed.append(m.span())
+                break
+        else:
             return False
     return True
 
 
 def _compact(text: str) -> str:
-    """Letters and digits only, case-folded.
+    """Letters and digits only, case-folded, for matching status words."""
+    return re.sub(r"[\W_]+", "", text.casefold())
+
+
+def _unspaced(text: str) -> str:
+    """``text`` with all spacing removed and nothing else changed.
 
     Screen text read by OCR often loses the spaces between words, so a copied
-    body is compared with the visible one on letters and digits alone.
+    body is compared with the visible one without spacing; any other
+    difference (a lost decimal point, a changed digit) still fails the copy.
     """
-    return re.sub(r"[\W_]+", "", text.casefold())
+    return "".join(text.split())
 
 
 def collect_paginated(
@@ -1453,43 +1871,45 @@ def collect_paginated(
     On every page: the identity header must show all of ``identity`` (at
     least two fields, for example last name plus first name or MRN), or the
     run escalates ``WRONG_RECORD``. The page content digest must differ from
-    the previous page's (``STALE_PAGE``). Items whose status is in
+    every page already read (``STALE_PAGE``). Items whose status is in
     ``skip_statuses`` are skipped. The body is copied through the clipboard
-    with a sentinel written first; a copy that leaves the sentinel or whose
-    letters and digits differ from the visible body's is retried, then
-    escalates ``STALE_CLIPBOARD``.
+    with a sentinel written first; a copy that leaves the sentinel or differs
+    from the visible body in anything but spacing is retried, then escalates
+    ``STALE_CLIPBOARD``. ``copy_retries=0`` (a copy control that commits)
+    never clicks twice.
     The list ends when Next is disabled, or, with no Next control, when
     scrolling no longer changes the page.
     """
-    expected = {k: str(v) for k, v in identity.items() if str(v).strip()}
+    expected = {str(i): v for i, v in enumerate(_distinct_identity(identity))}
     if len(expected) < 2:
         raise Escalation("WEAK_IDENTITY", "need at least two identity fields")
     skip = {_compact(s) for s in skip_statuses}
     items: list[dict[str, str]] = []
-    prev_digest: str | None = None
+    seen_digests: set[str] = set()
     for _page in loop_guard(max_iters=max_pages + 1):
         if not _identity_matches(pager.identity_text(), expected):
             raise Escalation("WRONG_RECORD", "identity header does not match")
         if pager.is_empty():
             break
         digest = pager.page_digest()
-        if digest == prev_digest:
-            raise Escalation("STALE_PAGE", "page did not change")
+        if digest in seen_digests:
+            # The same page again (A -> B -> A included): never copy it twice.
+            raise Escalation("STALE_PAGE", "page was already read")
+        seen_digests.add(digest)
         fields = pager.read_fields()
         status = fields.pop(status_field, "")
         if _compact(status) not in skip:
-            body = _compact(pager.visible_body())
+            body = _unspaced(pager.visible_body())
             text = None
             for _attempt in range(copy_retries + 1):
                 copied = pager.copy_body(CLIPBOARD_SENTINEL)
-                if copied != CLIPBOARD_SENTINEL and _compact(copied) == body:
+                if copied != CLIPBOARD_SENTINEL and _unspaced(copied) == body:
                     text = copied
                     break
                 pager.wait(settle_s)
             if text is None:
                 raise Escalation("STALE_CLIPBOARD", "copy did not match the page")
             items.append({**fields, "text": text})
-        prev_digest = digest
         state = pager.next_state()
         if state is False:
             break
@@ -1575,8 +1995,9 @@ def collect_list_and_detail(
     """Open every item of a paged list, read its detail page, and come back.
 
     On every list page the identity header must show all of ``identity`` (at
-    least two fields) or the run escalates ``WRONG_RECORD``, and the page
-    digest must differ from the previous page's (``STALE_PAGE``). For each
+    least two distinct fields, each its own phrase) or the run escalates
+    ``WRONG_RECORD``, and the page digest must differ from every page already
+    read (``STALE_PAGE``). For each
     item: open it, wait for a detail page whose digest differs from the
     previous item's (``STALE_DETAIL``), check the detail page's identity
     header the same way, read its fields, go back, and wait until the list
@@ -1587,7 +2008,7 @@ def collect_list_and_detail(
     A list with no Next control at all counts as one page only on the first
     page; a Next control that vanishes later escalates ``NEXT_UNKNOWN``.
     """
-    expected = {k: str(v) for k, v in identity.items() if str(v).strip()}
+    expected = {str(i): v for i, v in enumerate(_distinct_identity(identity))}
     if len(expected) < 2:
         raise Escalation("WEAK_IDENTITY", "need at least two identity fields")
 
@@ -1599,15 +2020,17 @@ def collect_list_and_detail(
         return check()
 
     items: list[dict[str, str]] = []
-    prev_digest: str | None = None
+    seen_digests: set[str] = set()
     for page_no in loop_guard(max_iters=max_pages + 1):
         if not _identity_matches(pager.identity_text(), expected):
             raise Escalation("WRONG_RECORD", "list identity header does not match")
         if pager.is_empty():
             break
         digest = pager.page_digest()
-        if digest == prev_digest:
-            raise Escalation("STALE_PAGE", "page did not change")
+        if digest in seen_digests:
+            # The same page again (A -> B -> A included): never read it twice.
+            raise Escalation("STALE_PAGE", "page was already read")
+        seen_digests.add(digest)
         count = pager.item_count()
         if count > max_items_per_page:
             raise Escalation("LOOP_GUARD_EXCEEDED", "too many items on one page")
@@ -1630,7 +2053,6 @@ def collect_list_and_detail(
             pager.back()
             if not poll(lambda: pager.page_digest() == digest):
                 raise Escalation("LOST_PLACE", "back did not return to the same page")
-        prev_digest = digest
         state = pager.next_state()
         if state is False:
             break
@@ -1673,21 +2095,57 @@ async ([quietMs, maxMs]) => {
 """
 
 
-#: True when a visible, non-empty error message is on screen outside any
-#: dialog and is not itself a catalog anchor the program reads.
+#: True when a visible, non-empty error message is on screen, or a visible
+#: control marked ``aria-invalid="true"`` (an input has no text of its own).
+#: Messages inside a dialog count only when ``inModal`` is set. A catalog
+#: anchor the program reads (a status line) is exempt unless it says it is an
+#: error: an alert role, ``aria-invalid``, an error class, or failure wording.
 _ERROR_BANNER_JS = """
-([errorSel, modalSel, anchorSels]) => [...document.querySelectorAll(errorSel)].some(el => {
-  if (!el.getClientRects().length) return false;
-  const st = getComputedStyle(el);
-  if (st.visibility === 'hidden' || st.display === 'none') return false;
-  if (!(el.innerText || '').trim()) return false;
-  if (modalSel && el.closest(modalSel)) return false;
-  return !anchorSels.some(s => { try { return el.matches(s); } catch (e) { return false; } });
-})
+([errorSel, modalSel, anchorSels, inModal]) => {
+  const failure = /\\b(error|errors|failed|failure|invalid|denied|refused|rejected|unable|cannot|could not|not saved|not allowed)\\b/i;
+  const explicit = el => el.getAttribute('role') === 'alert'
+    || el.getAttribute('aria-invalid') === 'true'
+    || el.matches('.error, .alert-danger, .alert-error, .error-message, .validation-error')
+    || failure.test(el.innerText || '');
+  return [...document.querySelectorAll(errorSel)].some(el => {
+    if (!el.getClientRects().length) return false;
+    const st = getComputedStyle(el);
+    if (st.visibility === 'hidden' || st.display === 'none') return false;
+    const invalid = el.getAttribute('aria-invalid') === 'true';
+    if (!invalid && !(el.innerText || '').trim()) return false;
+    if (modalSel && el.closest(modalSel) && !inModal) return false;
+    const anchored = anchorSels.some(s => { try { return el.matches(s); } catch (e) { return false; } });
+    return !anchored || explicit(el);
+  });
+}
 """
 
 #: HTTP methods that may change data on the server.
 _WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
+#: Keys of a JSON write answer that report an application error.
+_REFUSAL_KEYS = ("error", "errors", "rejected", "failure")
+#: ``status`` values of a JSON write answer that report one.
+_REFUSAL_STATUSES = frozenset(("error", "failed", "failure", "rejected", "refused"))
+
+
+def _write_body_refused(body: str) -> bool:
+    """True when a 2xx write answer's JSON body says the write failed:
+    ``{"ok": false}``, ``{"success": false}``, a non-empty ``error`` or a
+    failure status. A body that is not JSON is judged by the screen."""
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return False
+    if not isinstance(data, Mapping):
+        return False
+    if data.get("ok") is False or data.get("success") is False:
+        return True
+    if any(data.get(k) for k in _REFUSAL_KEYS):
+        return True
+    status = data.get("status")
+    return isinstance(status, str) and status.strip().casefold() in _REFUSAL_STATUSES
 
 
 def _origin_of(url: str) -> str:
@@ -1700,8 +2158,20 @@ class PlaywrightAnchorKernel:
 
     Two counters let the runner decide whether a row may be retried or
     committed: ``commits_sent`` counts clicks on controls the catalog marks
-    ``commits``; ``rejections`` counts error messages seen on screen and
-    write requests the server answered with an HTTP error. Both only grow.
+    ``commits``; ``rejections`` counts error messages seen on screen, write
+    requests the server answered with an HTTP error, write requests that
+    failed in transit and writes still unanswered when the screen settled.
+    Both only grow.
+
+    The page may hold record data only while it is on the authorized origin:
+    ``authorized_origin``, or else the origin of the first URL passed to
+    :meth:`goto`, pinned before the browser navigates. Every anchor action
+    checks it first, so a redirect or navigation to another site halts with
+    ``CROSS_ORIGIN`` before anything is typed, clicked or read there. The
+    control is then resolved to an element handle, which belongs to one
+    document, and that document's origin is checked again before the action
+    goes to it; a navigation away while the control was awaited also halts
+    with ``CROSS_ORIGIN``. A handle never acts on a replacement page.
     """
 
     def __init__(
@@ -1713,6 +2183,8 @@ class PlaywrightAnchorKernel:
         today: DateParam | None = None,
         timeout_ms: int = 5000,
         quiet_ms: int = 40,
+        authorized_origin: str | None = None,
+        write_settle_ms: int = 3000,
     ) -> None:
         self.quiet_ms = quiet_ms
         self.page = page
@@ -1720,61 +2192,301 @@ class PlaywrightAnchorKernel:
         self.interrupts = interrupts
         self.today = today or DateParam(dt.date.today())
         self.timeout_ms = timeout_ms
+        self.write_settle_ms = write_settle_ms
         self.commits_sent = 0
         self.rejections = 0
-        #: The page origin the catalog's portal_origin stands for; bound at
-        #: the first navigation.
-        self.bound_origin: str | None = None
+        #: The page origin the catalog's portal_origin stands for.
+        self.bound_origin: str | None = (
+            _origin_of(authorized_origin) if authorized_origin else None
+        )
+        #: Called just before a committing click is dispatched; the runner
+        #: uses it to write a durable write-intent marker first.
+        self.before_commit: Callable[[], None] | None = None
+        #: Text read since the last committing click, for the row check.
+        self.reads_since_commit: list[str] = []
+        #: Of those, the lines that were not on screen before the click: the
+        #: new text itself, without unchanged lines read alongside it.
+        self.fresh_reads_since_commit: list[str] = []
+        #: Write requests answered 2xx with no error body since the last
+        #: committing click.
+        self.writes_confirmed = 0
+        self._pending_writes: set[int] = set()
+        #: Write requests sent after the last committing click began; only
+        #: these can confirm it (not one already in flight before it).
+        self._commit_writes: set[int] = set()
+        self._answered_writes: list[Any] = []
+        self._watch_writes = False
+        self._last_reads: dict[str, list[str]] = {}
+        self._pre_commit_reads: dict[str, list[str]] = {}
+        self._pre_commit_lines: set[str] = set()
+        self._pre_commit_screen = ""
+        #: Main-frame navigations off the authorized origin; only grows.
+        self._left_origin = 0
+        #: Every main-frame navigation, on the origin or off it; only grows.
+        self._main_navigations = 0
+        page.on("request", self._on_request)
+        page.on("requestfailed", self._on_request_failed)
         page.on("response", self._on_response)
+        page.on("framenavigated", self._on_navigated)
+
+    def _on_request(self, request: Any) -> None:
+        if request.method in _WRITE_METHODS:
+            self._pending_writes.add(id(request))
+            if self._watch_writes:
+                self._commit_writes.add(id(request))
+
+    def _on_request_failed(self, request: Any) -> None:
+        if request.method in _WRITE_METHODS:
+            self._pending_writes.discard(id(request))
+            self.rejections += 1
 
     def _on_response(self, response: Any) -> None:
-        if response.status >= 400 and response.request.method in _WRITE_METHODS:
+        # The server answered: the write is no longer in flight. (A fetch
+        # whose body is never read gets no ``requestfinished``.)
+        self._pending_writes.discard(id(response.request))
+        if response.request.method not in _WRITE_METHODS:
+            return
+        if response.status >= 400:
             self.rejections += 1
+        elif id(response.request) in self._commit_writes and (
+            200 <= response.status < 300
+        ):
+            # Bodies are read later, outside the event handler.
+            self._answered_writes.append(response)
+
+    def _on_navigated(self, frame: Any) -> None:
+        if frame.parent_frame is not None:
+            return
+        self._main_navigations += 1
+        if self.bound_origin is not None and _origin_of(frame.url) != self.bound_origin:
+            self._left_origin += 1
+
+    def _check_answered_writes(self) -> None:
+        """Count each 2xx write answer as a confirmation or, when its body
+        reports an application error, as a rejection."""
+        from playwright.sync_api import Error as PlaywrightError
+
+        answered, self._answered_writes = self._answered_writes, []
+        for response in answered:
+            try:
+                body = response.text()
+            except PlaywrightError:
+                continue  # the body is gone: no confirmation
+            if _write_body_refused(body):
+                self.rejections += 1
+            else:
+                self.writes_confirmed += 1
+
+    def settle_writes(self) -> bool:
+        """Wait for write requests in flight; True when none is left.
+
+        A write still unanswered after ``write_settle_ms`` has an unknown
+        outcome and counts as a rejection.
+        """
+        waited = 0
+        while self._pending_writes and waited < self.write_settle_ms:
+            self.page.wait_for_timeout(20)
+            waited += 20
+        if self._pending_writes:
+            self._pending_writes.clear()
+            self.rejections += 1
+            self._check_answered_writes()
+            return False
+        self._check_answered_writes()
+        return True
+
+    def row_acknowledged(self, values: Sequence[str]) -> bool:
+        """True when the last write is confirmed by new evidence for this row.
+
+        A write request sent after the last committing click began was
+        answered 2xx with no error in its body, and a line read after the
+        click that was not on screen before it names this row. A chart
+        header that already showed the name proves nothing, also when it is
+        read again in the same container as a new, unrelated banner.
+        """
+        if self.writes_confirmed < 1:
+            return False
+        return any(
+            _phrase_shown(text, v)
+            for text in self.fresh_reads_since_commit
+            for v in values
+            if len(re.findall(r"\w", str(v))) >= 2
+        )
+
+    def _screen_raw(self) -> str:
+        return str(
+            self.page.evaluate("() => document.body ? document.body.innerText : ''")
+        )
+
+    def _note_pre_commit_screen(self, raw: str) -> None:
+        self._pre_commit_screen = " ".join(raw.split()).casefold()
+        self._pre_commit_lines = {
+            " ".join(cell.split()).casefold()
+            for line in raw.splitlines()
+            for cell in _cells(line)
+        }
+        self._pre_commit_reads = dict(self._last_reads)
+
+    def _note_read(self, value: Any, anchor_id: str) -> Any:
+        if isinstance(value, str):
+            # Text tables are judged cell by cell too: columns are split on
+            # tabs and runs of spaces.
+            raw_lines = [cell for line in value.splitlines() for cell in _cells(line)]
+        elif isinstance(value, list):
+            # A table read cell by cell: an unchanged row ID cell beside a
+            # changed status cell is no new evidence that names the row.
+            raw_lines = [
+                str(cell)
+                for row in value
+                if isinstance(row, Mapping)
+                for cell in row.values()
+            ]
+        else:
+            raw_lines = [canonical_json(value)]
+        lines = [" ".join(line.split()) for line in raw_lines]
+        lines = [line for line in lines if line]
+        self.reads_since_commit.append(" ".join(lines))
+        before = {line.casefold() for line in self._pre_commit_reads.get(anchor_id, [])}
+        for line in lines:
+            low = line.casefold()
+            # The delta: a whole line that was neither on screen nor in this
+            # control before the click, and is no piece of what was shown.
+            if (
+                low not in before
+                and low not in self._pre_commit_lines
+                and low not in self._pre_commit_screen
+            ):
+                self.fresh_reads_since_commit.append(line)
+        self._last_reads[anchor_id] = lines
+        return value
+
+    # -- origin ---------------------------------------------------------------
+    def on_origin(self) -> bool:
+        """True when an origin is pinned and the page is on it."""
+        return self.bound_origin is not None and (
+            _origin_of(self.page.url) == self.bound_origin
+        )
+
+    def require_origin(self) -> None:
+        """Halt unless the page is on the pinned authorized origin."""
+        if self.bound_origin is None:
+            raise Escalation("ORIGIN_NOT_PINNED", "open the app with goto first")
+        if _origin_of(self.page.url) != self.bound_origin:
+            raise Escalation("CROSS_ORIGIN", "the page left the authorized origin")
+
+    def _still_home(self, left_before: int) -> None:
+        """Halt if the page left the authorized origin since ``left_before``."""
+        if self._left_origin != left_before:
+            raise Escalation("CROSS_ORIGIN", "the page left during the action")
+        self.require_origin()
+
+    def _bind(self, handle: Any, left_before: int) -> Any:
+        """``handle`` when its own document is on the authorized origin."""
+        from playwright.sync_api import Error as PlaywrightError
+
+        self._still_home(left_before)
+        try:
+            url = handle.evaluate("el => el.ownerDocument.URL")
+        except PlaywrightError:
+            self._still_home(left_before)
+            raise Escalation(
+                "STALE_PAGE", "the page changed under the control"
+            ) from None
+        if _origin_of(str(url)) != self.bound_origin:
+            raise Escalation("CROSS_ORIGIN", "the control is on another origin")
+        return handle
+
+    def _handle(self, anchor_id: str, *, wait: bool = True) -> Any:
+        """The anchor's element in the current document, origin-checked.
+
+        ``wait`` waits up to ``timeout_ms`` for it to be attached; otherwise
+        None when it is not on the page now.
+        """
+        from playwright.sync_api import Error as PlaywrightError
+
+        selector = self.catalog.spec(anchor_id).selector
+        self.require_origin()
+        left = self._left_origin
+        try:
+            if wait:
+                handle = self.page.wait_for_selector(
+                    selector, state="attached", timeout=self.timeout_ms
+                )
+            else:
+                handle = self.page.query_selector(selector)
+        except PlaywrightError:
+            self._still_home(left)
+            raise
+        if handle is None:
+            self._still_home(left)
+            return None
+        return self._bind(handle, left)
+
+    def _act(self, anchor_id: str, action: Callable[[Any], Any]) -> Any:
+        """Resolve the anchor and run ``action`` on that element only.
+
+        An element the app re-rendered before the action reached it is
+        resolved again, in the current document and with the origin checked
+        again; nothing was dispatched to the detached one.
+        """
+        from playwright.sync_api import Error as PlaywrightError
+
+        for attempt in range(3):
+            left = self._left_origin
+            handle = self._handle(anchor_id)
+            try:
+                return action(self._bind(handle, left))
+            except PlaywrightError as exc:
+                self._still_home(left)
+                if attempt == 2 or "not attached" not in str(exc):
+                    raise
+        raise AssertionError("unreachable")
 
     # -- dialogs ------------------------------------------------------------
     def current_origin(self) -> str:
         """The branch-table origin for the page as it is now.
 
-        The configured ``portal_origin`` only while the page is still on the
-        origin it was first opened on; after a navigation elsewhere, the
-        page's real origin, which no taught branch carries.
+        The configured ``portal_origin`` only while the page is on the pinned
+        authorized origin; anywhere else, the page's real origin, which no
+        taught branch carries.
         """
         actual = _origin_of(self.page.url)
-        if self.bound_origin is None and actual:
-            self.bound_origin = actual
         if actual and actual == self.bound_origin:
             return self.interrupts.portal_origin
         return actual or "about:blank"
 
     def _visible_modal(self) -> Any:
-        modals = self.page.locator(self.catalog.modal_selector)
-        for i in range(modals.count()):
-            if modals.nth(i).is_visible():
-                return modals.nth(i)
+        for modal in self.page.query_selector_all(self.catalog.modal_selector):
+            if modal.is_visible():
+                return modal
         return None
 
     def probe_modal(self) -> ModalSnapshot | None:
         from openadapt_flow.pixel_prepare_card import OcrWord
 
+        # A dialog off the authorized origin is never read: CROSS_ORIGIN, not
+        # UNSEEN_MODAL, and its text never reaches a card.
+        self.require_origin()
+        left = self._left_origin
         root = self._visible_modal()
         if root is None:
+            self._still_home(left)
             return None
-        buttons = root.locator(self.catalog.modal_option_selector)
+        root = self._bind(root, left)
         # A button's box includes its padding, so two buttons 10 px apart
         # would read as one label; mark each button box as its own control.
         option_boxes = set()
-        for i in range(buttons.count()):
-            box = buttons.nth(i).bounding_box()
+        for button in root.query_selector_all(self.catalog.modal_option_selector):
+            box = button.bounding_box()
             if box is not None:
                 option_boxes.add(
                     tuple(int(box[k]) for k in ("x", "y", "width", "height"))
                 )
         words = []
-        nodes = root.locator(
+        nodes = root.query_selector_all(
             f"{self.catalog.modal_text_selector}, {self.catalog.modal_option_selector}"
         )
-        for i in range(nodes.count()):
-            node = nodes.nth(i)
+        for node in nodes:
             text = " ".join(node.inner_text().split())
             box = node.bounding_box()
             if not text or box is None:
@@ -1791,9 +2503,10 @@ class PlaywrightAnchorKernel:
                 )
             )
         options = [
-            " ".join(buttons.nth(i).inner_text().split())
-            for i in range(buttons.count())
+            " ".join(b.inner_text().split())
+            for b in root.query_selector_all(self.catalog.modal_option_selector)
         ]
+        self._still_home(left)
         return ModalSnapshot(
             words=words,
             options=[o for o in options if o],
@@ -1801,13 +2514,25 @@ class PlaywrightAnchorKernel:
         )
 
     def choose_modal_option(self, option: str) -> None:
+        from playwright.sync_api import Error as PlaywrightError
+
+        self.require_origin()
+        left = self._left_origin
         root = self._visible_modal()
         if root is None:
             raise Escalation("OPTION_MISSING", "the dialog closed")
-        buttons = root.locator(self.catalog.modal_option_selector)
-        for i in range(buttons.count()):
-            if " ".join(buttons.nth(i).inner_text().split()) == option:
-                buttons.nth(i).click(timeout=self.timeout_ms)
+        # An approved answer is for the dialog as taught: not for one that
+        # now carries an error, nor while an error shows behind it.
+        if self.error_banner_visible(in_modal=True):
+            self.rejections += 1
+            raise Escalation("ERROR_BANNER", "an error message is on screen")
+        for button in root.query_selector_all(self.catalog.modal_option_selector):
+            if " ".join(button.inner_text().split()) == option:
+                try:
+                    self._bind(button, left).click(timeout=self.timeout_ms)
+                except PlaywrightError:
+                    self._still_home(left)
+                    raise
                 self.settle()
                 return
         raise Escalation("OPTION_MISSING", "approved option not on screen")
@@ -1839,12 +2564,17 @@ class PlaywrightAnchorKernel:
             state=self.interrupts,
         )
 
-    def error_banner_visible(self) -> bool:
+    def error_banner_visible(self, *, in_modal: bool = False) -> bool:
         anchors = [s.selector for s in self.catalog.anchors.values()]
         return bool(
             self.page.evaluate(
                 _ERROR_BANNER_JS,
-                [self.catalog.error_selector, self.catalog.modal_selector, anchors],
+                [
+                    self.catalog.error_selector,
+                    self.catalog.modal_selector,
+                    anchors,
+                    in_modal,
+                ],
             )
         )
 
@@ -1863,15 +2593,32 @@ class PlaywrightAnchorKernel:
         anchor_id: str | None = None,
     ) -> Any:
         def run() -> Any:
-            # Act only on a screen that shows no error message.
+            # Act only on the authorized origin, on a screen with no error.
+            self.require_origin()
             self._halt_if_refused(self.rejections)
-            if anchor_id is not None and self.catalog.spec(anchor_id).commits:
+            commits = anchor_id is not None and self.catalog.spec(anchor_id).commits
+            if commits:
+                # What the screen showed before the write, so a confirmation
+                # must be something new.
+                self._note_pre_commit_screen(self._screen_raw())
+                if self.before_commit is not None:
+                    self.before_commit()
                 self.commits_sent += 1
+                self.reads_since_commit.clear()
+                self.fresh_reads_since_commit.clear()
+                # Requests sent while the control is looked up or hovered
+                # are not the click's: the watch starts in ``_click_now``.
+                self._arm_commit_watch()
+                self._watch_writes = False
             result = action()
             if settle:
                 self.settle()
+            if commits:
+                self.settle_writes()
             return result
 
+        # Before any dialog is probed, not just before the action.
+        self.require_origin()
         before = self.rejections
         result = step_with_interrupts(
             run,
@@ -1882,48 +2629,72 @@ class PlaywrightAnchorKernel:
         self._halt_if_refused(before)
         return result
 
-    def _loc(self, anchor_id: str) -> Any:
-        return self.page.locator(self.catalog.spec(anchor_id).selector)
+    def _arm_commit_watch(self) -> None:
+        """From here on, write requests belong to the committing click."""
+        self.writes_confirmed = 0
+        self._answered_writes.clear()
+        self._commit_writes.clear()
+        self._watch_writes = True
+
+    def _click_now(self, handle: Any, anchor_id: str) -> Any:
+        """Hover, then watch writes only from the click itself.
+
+        A write the app sends on lookup or hover never confirms the click.
+        """
+        if self.catalog.spec(anchor_id).commits:
+            handle.hover(timeout=self.timeout_ms)
+            self._arm_commit_watch()
+        return handle.click(timeout=self.timeout_ms)
 
     # -- kernel API -------------------------------------------------------------
     def fill(self, anchor_id: str, text: str) -> None:
         self._step(
-            lambda: self._loc(anchor_id).first.fill(str(text), timeout=self.timeout_ms)
+            lambda: self._act(
+                anchor_id, lambda h: h.fill(str(text), timeout=self.timeout_ms)
+            )
         )
 
     def click(self, anchor_id: str) -> None:
         self._step(
-            lambda: self._loc(anchor_id).first.click(timeout=self.timeout_ms),
+            lambda: self._act(anchor_id, lambda h: self._click_now(h, anchor_id)),
             settle=True,
             anchor_id=anchor_id,
         )
 
     def click_row(self, anchor_id: str, index: int) -> None:
-        rows = self._loc(anchor_id).first.locator("tbody tr")
-        self._step(
-            lambda: rows.nth(int(index)).click(timeout=self.timeout_ms),
-            settle=True,
-            anchor_id=anchor_id,
-        )
+        def row(table: Any) -> Any:
+            waited = 0
+            while True:
+                rows = table.query_selector_all("tbody tr")
+                if 0 <= int(index) < len(rows) or waited >= self.timeout_ms:
+                    break
+                self.page.wait_for_timeout(50)
+                waited += 50
+            if not 0 <= int(index) < len(rows):
+                raise Escalation("STALE_PAGE", "the table row is not on screen")
+            return self._click_now(rows[int(index)], anchor_id)
+
+        self._step(lambda: self._act(anchor_id, row), settle=True, anchor_id=anchor_id)
 
     def read_text(self, anchor_id: str) -> str:
-        return self._step(
-            lambda: " ".join(self._loc(anchor_id).first.inner_text().split())
-        )
+        # Lines are kept for the write check; the program gets one line.
+        raw = self._step(lambda: self._act(anchor_id, lambda h: str(h.inner_text())))
+        self._note_read(raw, anchor_id)
+        return " ".join(raw.split())
 
     def is_visible(self, anchor_id: str) -> bool:
         def check() -> bool:
-            loc = self._loc(anchor_id)
-            return loc.count() > 0 and loc.first.is_visible()
+            handle = self._handle(anchor_id, wait=False)
+            return handle is not None and handle.is_visible()
 
         return self._step(check)
 
     def read_table(self, anchor_id: str) -> list[dict[str, str]]:
         def read() -> list[dict[str, str]]:
-            table = self._loc(anchor_id)
-            if table.count() == 0 or not table.first.is_visible():
+            table = self._handle(anchor_id, wait=False)
+            if table is None or not table.is_visible():
                 return []
-            return table.first.evaluate(
+            return table.evaluate(
                 """t => {
                     const heads = [...t.querySelectorAll('thead th')].map(
                         h => h.innerText.trim());
@@ -1939,7 +2710,7 @@ class PlaywrightAnchorKernel:
                 }"""
             )
 
-        return self._step(read)
+        return self._note_read(self._step(read), anchor_id)
 
     def date(self, text: str) -> DateParam:
         try:
@@ -1974,7 +2745,15 @@ class PlaywrightAnchorKernel:
             fields=dict(fields),
         )
         self.clear_interrupts()
-        return collect_paginated(pager, identity=identity, skip_statuses=skip_statuses)
+        # A copy control that commits is clicked once per item: a clipboard
+        # mismatch leaves the row uncertain instead of sending it again.
+        retries = 0 if self.catalog.spec(copy_anchor).commits else 2
+        return collect_paginated(
+            pager,
+            identity=identity,
+            skip_statuses=skip_statuses,
+            copy_retries=retries,
+        )
 
     def collect_list_and_detail(
         self,
@@ -2014,14 +2793,50 @@ class PlaywrightAnchorKernel:
 
     # -- session helpers (not exposed to programs) -------------------------------
     def goto(self, url: str) -> None:
+        """Open ``url`` on the authorized origin.
+
+        The first call pins the origin from ``url`` itself, before the
+        browser moves, so a redirect elsewhere cannot become the origin.
+        """
+        target = _origin_of(url)
+        if self.bound_origin is None:
+            if not target:
+                raise Escalation("ORIGIN_NOT_PINNED", "the URL has no origin")
+            self.bound_origin = target
+        if target != self.bound_origin:
+            raise Escalation("CROSS_ORIGIN", "the URL is on another origin")
         self.page.goto(url)
         self.page.wait_for_load_state()
-        if self.bound_origin is None:
-            self.bound_origin = _origin_of(self.page.url) or None
+        self.require_origin()
         self.settle()
 
     def screenshot(self) -> bytes:
-        return self.page.screenshot()
+        """A screenshot of the page, only while it is on the authorized origin.
+
+        The page is checked before and after the capture. Bytes captured
+        while the main frame navigated (even away and back) are discarded.
+        """
+        self.require_origin()
+        navigations = self._main_navigations
+        left = self._left_origin
+        try:
+            shot = self.page.screenshot()
+        except Exception:
+            # A capture cut short by the page leaving is a cross-origin halt,
+            # not a browser error.
+            if (
+                self._main_navigations != navigations
+                or self._left_origin != left
+                or _origin_of(self.page.url) != self.bound_origin
+            ):
+                raise Escalation(
+                    "CROSS_ORIGIN", "the page navigated during capture"
+                ) from None
+            raise
+        if self._main_navigations != navigations or self._left_origin != left:
+            raise Escalation("CROSS_ORIGIN", "the page navigated during capture")
+        self.require_origin()
+        return shot
 
     def wait(self, seconds: float) -> None:
         self.page.wait_for_timeout(int(seconds * 1000))
@@ -2033,22 +2848,23 @@ class _PlaywrightPager:
         self.a = anchors
 
     def _text(self, anchor_id: str) -> str:
-        loc = self.k._loc(anchor_id)
-        if loc.count() == 0:
+        handle = self.k._handle(anchor_id, wait=False)
+        if handle is None:
             return ""
-        return " ".join(loc.first.inner_text().split())
+        return " ".join(handle.inner_text().split())
+
+    def _shown(self, anchor_id: str) -> bool:
+        handle = self.k._handle(anchor_id, wait=False)
+        return handle is not None and handle.is_visible()
 
     def identity_text(self) -> str:
         return self._text(self.a["identity_anchor"])
 
     def is_empty(self) -> bool:
         empty = self.a.get("empty_anchor")
-        if empty:
-            loc = self.k._loc(empty)
-            if loc.count() > 0 and loc.first.is_visible():
-                return True
-        loc = self.k._loc(self.a["item_anchor"])
-        return loc.count() == 0 or not loc.first.is_visible()
+        if empty and self._shown(empty):
+            return True
+        return not self._shown(self.a["item_anchor"])
 
     def page_digest(self) -> str:
         return hashlib.sha256(
@@ -2064,29 +2880,36 @@ class _PlaywrightPager:
     def copy_body(self, sentinel: str) -> str:
         page = self.k.page
         page.evaluate("s => navigator.clipboard.writeText(s)", sentinel)
+        timeout = self.k.timeout_ms
 
         def click() -> None:
             # Many apps show a copy button only while the pointer is over the
             # text, so point at the text first, as a person would.
-            self.k._loc(self.a["body_anchor"]).first.hover(timeout=self.k.timeout_ms)
-            self.k._loc(self.a["copy_anchor"]).first.click(timeout=self.k.timeout_ms)
+            self.k._act(self.a["body_anchor"], lambda h: h.hover(timeout=timeout))
+            self.k._act(self.a["copy_anchor"], lambda h: h.click(timeout=timeout))
 
-        self.k._step(click, settle=True)
+        # The copy control goes through the same write fence as any other
+        # control the catalog marks as committing.
+        self.k._step(click, settle=True, anchor_id=self.a["copy_anchor"])
         return str(page.evaluate("() => navigator.clipboard.readText()"))
 
     def next_state(self) -> bool | None:
-        loc = self.k._loc(self.a["next_anchor"])
-        if loc.count() == 0:
+        handle = self.k._handle(self.a["next_anchor"], wait=False)
+        if handle is None:
             return None
-        return bool(loc.first.is_enabled())
+        return bool(handle.is_enabled())
 
     def advance(self) -> None:
-        loc = self.k._loc(self.a["next_anchor"])
-        if loc.count() == 0:
+        anchor = self.a["next_anchor"]
+        if self.k._handle(anchor, wait=False) is None:
             self.k.page.mouse.wheel(0, 600)
         else:
             self.k._step(
-                lambda: loc.first.click(timeout=self.k.timeout_ms), settle=True
+                lambda: self.k._act(
+                    anchor, lambda h: h.click(timeout=self.k.timeout_ms)
+                ),
+                settle=True,
+                anchor_id=anchor,
             )
 
     def wait(self, seconds: float) -> None:
@@ -2094,29 +2917,37 @@ class _PlaywrightPager:
 
 
 class _PlaywrightListDetailPager(_PlaywrightPager):
-    def _visible(self, anchor_id: str | None) -> bool:
-        if not anchor_id:
-            return False
-        loc = self.k._loc(anchor_id)
-        return loc.count() > 0 and loc.first.is_visible()
+    def _items(self) -> list[Any]:
+        """The list's item elements, each bound to the authorized origin."""
+        k = self.k
+        selector = k.catalog.spec(self.a["item_anchor"]).selector
+        k.require_origin()
+        left = k._left_origin
+        return [k._bind(h, left) for h in k.page.query_selector_all(selector)]
 
     def detail_identity_text(self) -> str:
         return self._text(self.a["detail_identity_anchor"])
 
     def item_count(self) -> int:
-        return self.k._loc(self.a["item_anchor"]).count()
+        return len(self._items())
 
     def page_digest(self) -> str:
-        texts = self.k._loc(self.a["item_anchor"]).all_inner_texts()
-        joined = "\n".join(" ".join(t.split()) for t in texts)
-        return hashlib.sha256(joined.encode("utf-8")).hexdigest()
+        texts = [" ".join(h.inner_text().split()) for h in self._items()]
+        return hashlib.sha256("\n".join(texts).encode("utf-8")).hexdigest()
 
     def open_item(self, index: int) -> None:
-        loc = self.k._loc(self.a["item_anchor"]).nth(int(index))
-        self.k._step(lambda: loc.click(timeout=self.k.timeout_ms), settle=True)
+        anchor = self.a["item_anchor"]
+
+        def click() -> Any:
+            items = self._items()
+            if not 0 <= int(index) < len(items):
+                raise Escalation("STALE_PAGE", "the list item is not on screen")
+            return self.k._click_now(items[int(index)], anchor)
+
+        self.k._step(click, settle=True, anchor_id=anchor)
 
     def detail_ready(self) -> bool:
-        return self._visible(self.a["detail_ready_anchor"])
+        return self._shown(self.a["detail_ready_anchor"])
 
     def detail_digest(self) -> str:
         text = "\n".join(self._text(a) for a in self.a["fields"].values())
@@ -2126,19 +2957,23 @@ class _PlaywrightListDetailPager(_PlaywrightPager):
         return self.read_fields()
 
     def back(self) -> None:
+        k = self.k
         back = self.a.get("back_anchor")
         if back:
-            loc = self.k._loc(back)
-            self.k._step(
-                lambda: loc.first.click(timeout=self.k.timeout_ms), settle=True
+            k._step(
+                lambda: k._act(back, lambda h: k._click_now(h, back)),
+                settle=True,
+                anchor_id=back,
             )
         else:
-            self.k._step(lambda: self.k.page.go_back(), settle=True)
+            k._step(lambda: k.page.go_back(), settle=True)
+        # History can lead anywhere: the page must still be on the origin.
+        k.require_origin()
 
     def next_state(self) -> bool | None:
-        if self._visible(self.a["next_anchor"]):
+        if self._shown(self.a["next_anchor"]):
             return True
-        if self._visible(self.a["next_disabled_anchor"]):
+        if self._shown(self.a["next_disabled_anchor"]):
             return False
         return None
 
@@ -2219,6 +3054,9 @@ def recover_home_state(
     """
     cat = kernel.catalog
     for attempt in range(12):
+        if home_url and not kernel.on_origin():
+            # Off the authorized origin nothing may be clicked: go home.
+            kernel.goto(home_url)
         kernel.clear_interrupts()
         if kernel.is_visible(cat.home_anchor):
             return
@@ -2373,6 +3211,8 @@ class ItemOutcome:
 class BatchReport:
     outcomes: list[ItemOutcome] = field(default_factory=list)
     skipped_committed: list[str] = field(default_factory=list)
+    #: Rows the lease says are committed but whose result file is gone.
+    missing_results: list[str] = field(default_factory=list)
     crystallizations: int = 0
     llm_calls: int = 0
     halts: list[dict[str, Any]] = field(default_factory=list)
@@ -2383,22 +3223,137 @@ def read_worklist(path: str | Path) -> list[dict[str, str]]:
         return [dict(row) for row in csv.DictReader(fh)]
 
 
+def _slug(key: str) -> str:
+    return re.sub(r"[^\w.-]", "_", key)
+
+
 def item_file_name(key: str) -> str:
     """Result and receipt file name for an item key.
 
     The readable slug alone is not unique ("A/B" and "A_B" both become
     "A_B"), so a short digest of the exact key follows it.
     """
-    slug = re.sub(r"[^\w.-]", "_", key)
     digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
-    return f"{slug}_{digest}.json"
+    return f"{_slug(key)}_{digest}.json"
+
+
+def _key_record_path(output_dir: str | Path, name: str) -> Path:
+    """Where the runner records the exact key a result file was written for."""
+    return Path(output_dir) / "keys" / name
+
+
+def _write_key_record(output_dir: str | Path, name: str, key: str) -> None:
+    _atomic_write(_key_record_path(output_dir, name), canonical_json({"key": key}))
+
+
+def _recorded_key(output_dir: str | Path, name: str) -> str | None:
+    try:
+        stored = json.loads(_key_record_path(output_dir, name).read_bytes())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(stored, Mapping) or not isinstance(stored.get("key"), str):
+        return None
+    return stored["key"]
+
+
+def _result_for_key(
+    path: Path, key: str, key_field: str | None, recorded: str | None
+) -> bytes | None:
+    """The bytes of ``path``, read once, when they store exactly ``key``.
+
+    ``recorded`` is the key the runner recorded for this file; when present
+    it must be ``key``. With ``key_field``, its stored value must be the key
+    too. Without ``key_field``, the recorded key is the only proof: some
+    other field that happens to hold the key ("related_id") proves nothing.
+    """
+    if recorded is not None and recorded != key:
+        return None
+    if key_field is None and recorded is None:
+        return None
+    try:
+        raw = path.read_bytes()
+        stored = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(stored, Mapping):
+        return None
+    if key_field is None:
+        return raw
+    value = stored.get(key_field)
+    if (
+        not isinstance(value, (str, int, float))
+        or isinstance(value, bool)
+        or canonical_item_key(value) != key
+    ):
+        return None
+    return raw
+
+
+def _load_result(
+    output_dir: str | Path,
+    key: str,
+    *,
+    key_field: str | None,
+    others: Iterable[str],
+) -> tuple[Path, bytes] | None:
+    """The verified result file of ``key`` and the exact bytes checked."""
+    results = Path(output_dir) / "results"
+    path = results / item_file_name(key)
+    if path.exists():
+        recorded = _recorded_key(output_dir, path.name)
+        raw = _result_for_key(path, key, key_field, recorded)
+        return None if raw is None else (path, raw)
+    legacy = results / f"{_slug(key)}.json"
+    if key_field is None or not legacy.exists():
+        return None
+    if any(o != key and _slug(o) == _slug(key) for o in others):
+        return None  # ambiguous: two keys share the legacy name
+    raw = _result_for_key(legacy, key, key_field, None)
+    if raw is None:
+        return None
+    _write_key_record(output_dir, path.name, key)
+    _atomic_write_bytes(path, raw)
+    legacy_receipt = Path(output_dir) / "receipts" / legacy.name
+    if legacy_receipt.exists():
+        _atomic_write_bytes(
+            Path(output_dir) / "receipts" / path.name, legacy_receipt.read_bytes()
+        )
+        legacy_receipt.unlink()
+    legacy.unlink()
+    return path, raw
+
+
+def find_result_file(
+    output_dir: str | Path,
+    key: str,
+    *,
+    key_field: str | None = None,
+    others: Iterable[str] = (),
+) -> Path | None:
+    """The result file of ``key``, adopting a legacy slug-only file.
+
+    A file is accepted only when it stores exactly this key: the key the
+    runner recorded for it, when there is one, and its ``key_field`` value;
+    without ``key_field``, the recorded key alone.
+    Earlier runs named a result ``{slug}.json``. Such a file is adopted
+    (and moved to the current name, with its receipt) only when
+    ``key_field`` is given, its stored key matches, and no other key in
+    ``others`` has the same slug; the exact bytes that were checked are the
+    bytes written. Otherwise None.
+    """
+    found = _load_result(output_dir, key, key_field=key_field, others=others)
+    return None if found is None else found[0]
 
 
 def _atomic_write(path: Path, text: str) -> None:
+    _atomic_write_bytes(path, text.encode("utf-8"))
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-", suffix=path.suffix)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(text)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
         fh.flush()
         os.fsync(fh.fileno())
     os.replace(tmp, path)
@@ -2442,17 +3397,51 @@ class BatchQueueRunner:
         self.results_dir = self.output_dir / "results"
         self.receipts_dir = self.output_dir / "receipts"
 
+    def _row_values(self, record: RecordView) -> list[str]:
+        """Values on a confirmation screen that would show it is this row.
+
+        The row key, name parts and dates. Other labels are left out: a
+        status-like value ("OK", "Yes") on screen says nothing about which
+        row was saved.
+        """
+        out = [str(getattr(record, self.key_field))]
+        for key, kind in self.input_schema.items():
+            value = getattr(record, key)
+            if kind == "name":
+                out += [value.last, str(value)]
+            elif kind == "date":
+                out.append(str(value))
+        return [v for v in out if v.strip()]
+
     def _wrapped(
         self, record: RecordView, holder: dict[str, Any]
-    ) -> Callable[[str], Any]:
+    ) -> Callable[..., Any]:
         from openadapt.wrap_sdk import wrap
 
-        def extract(item_key: str) -> dict[str, Any]:
+        def extract(item_key: str, fence: int, attempt: int) -> dict[str, Any]:
+            # ``fence`` and ``attempt`` make each try its own wrap request: a
+            # halt before any write may be taught and retried. After a write,
+            # the runner never retries and the lease marker blocks takeover.
             output = self.program(record, self.kernel)
             if not isinstance(output, Mapping):
                 raise Escalation("BAD_OUTPUT", "program must return a dict")
+            key = getattr(record, self.key_field)
+            if self.key_field in output:
+                out_key = output[self.key_field]
+                if (
+                    not isinstance(out_key, (str, int, float))
+                    or isinstance(out_key, bool)
+                    or canonical_item_key(out_key) != canonical_item_key(key)
+                ):
+                    # The stored key must match the reader's type and canonical
+                    # key checks: None must not overwrite "None", and another
+                    # row's key must not be written beside this row's record.
+                    raise Escalation(
+                        "CONFLICTING_OUTPUT_KEY",
+                        "the program returned another row's key",
+                    )
             holder["output"] = {
-                self.key_field: getattr(record, self.key_field),
+                self.key_field: key,
                 **dict(output),
             }
             # The receipt and wrap's ledger see only this zero-PHI summary.
@@ -2465,18 +3454,26 @@ class BatchQueueRunner:
             }
 
         rejections_before = self.kernel.rejections
+        commits_before = self.kernel.commits_sent
 
         def check(summary: Mapping[str, Any]) -> bool:
             # Same-screen check a careful operator would make: the program
             # finished on a screen with no open dialog and no error message,
-            # returned a status, and nothing it did was refused on the way. A
-            # refused save stays refused whatever came after it.
-            return (
-                bool(summary.get("status"))
+            # returned a status, every write it sent was answered, and nothing
+            # was refused on the way. A refused save stays refused whatever
+            # came after it. After a write, the screen must also have been
+            # read back showing this row, not just any status.
+            settled = self.kernel.settle_writes()
+            ok = (
+                settled
+                and bool(summary.get("status"))
                 and self.kernel.rejections == rejections_before
                 and self.kernel.probe_modal() is None
                 and not self.kernel.error_banner_visible()
             )
+            if ok and self.kernel.commits_sent > commits_before:
+                ok = self.kernel.row_acknowledged(self._row_values(record))
+            return ok
 
         # A program over a catalog with no committing control only reads, so
         # repeating it after an interrupted attempt cannot duplicate anything.
@@ -2512,6 +3509,9 @@ class BatchQueueRunner:
     ) -> BatchReport:
         report = BatchReport()
         llm_before = self.llm_call_counter()
+        keys = [
+            canonical_item_key(str(row.get(self.key_field, "")).strip()) for row in rows
+        ]
         for row in rows:
             record = parse_record(row, self.input_schema)
             key = canonical_item_key(getattr(record, self.key_field))
@@ -2519,6 +3519,16 @@ class BatchQueueRunner:
             claim = self._claim(key)
             if claim.decision is ClaimDecision.SKIP_COMMITTED:
                 report.skipped_committed.append(key)
+                if (
+                    find_result_file(
+                        self.output_dir, key, key_field=self.key_field, others=keys
+                    )
+                    is None
+                ):
+                    report.missing_results.append(key)
+                    report.outcomes.append(
+                        ItemOutcome(key, "RESULT_MISSING", "COMMITTED_WITHOUT_RESULT")
+                    )
                 continue
             if not claim.granted:
                 report.outcomes.append(
@@ -2532,7 +3542,26 @@ class BatchQueueRunner:
         report.llm_calls = self.llm_call_counter() - llm_before
         return report
 
+    def _write_intent(self, claim: Any) -> Callable[[], None]:
+        def mark() -> None:
+            # Durable and fenced, before the click goes out: a crash right
+            # after Save leaves the row HELD_UNCERTAIN, so no takeover can
+            # send the write again.
+            if not self.lease.mark_uncertain(claim, note="write_intent"):
+                raise Escalation("LEASE_LOST", "write intent not recorded")
+
+        return mark
+
     def _run_item(
+        self, record: RecordView, key: str, claim: Any, report: BatchReport
+    ) -> ItemOutcome:
+        self.kernel.before_commit = self._write_intent(claim)
+        try:
+            return self._attempt_item(record, key, claim, report)
+        finally:
+            self.kernel.before_commit = None
+
+    def _attempt_item(
         self, record: RecordView, key: str, claim: Any, report: BatchReport
     ) -> ItemOutcome:
         attempts = 0
@@ -2547,7 +3576,7 @@ class BatchQueueRunner:
                         # After a dialog was taught, start the row again from
                         # home. A dialog met on the way is this row's own.
                         recover_home_state(self.kernel, home_url=self.home_url)
-                    result = self._wrapped(record, holder)(key)
+                    result = self._wrapped(record, holder)(key, claim.fence, attempts)
                 except Escalation as esc:
                     report.halts.append(
                         {"item_key": key, "code": esc.code, "attempt": attempts}
@@ -2565,6 +3594,8 @@ class BatchQueueRunner:
                     if esc.code == "UNSEEN_MODAL" and self.crystallizer is not None:
                         try:
                             snap: ModalSnapshot = esc.snapshot
+                            # Never capture another site's page.
+                            self.kernel.require_origin()
                             snap.screenshot_png = self.kernel.screenshot()
                             self.crystallizer.crystallize(
                                 snap, known_phi_values=self.known_phi_values(record)
@@ -2592,6 +3623,8 @@ class BatchQueueRunner:
                         key, "CHECK_FAILED", receipt=receipt, attempts=attempts
                     )
                 name = item_file_name(key)
+                # The key first: a result file is never left without it.
+                _write_key_record(self.output_dir, name, key)
                 _atomic_write(self.results_dir / name, canonical_json(holder["output"]))
                 _atomic_write(self.receipts_dir / name, canonical_json(receipt))
                 if not self.lease.commit(claim, note="done"):
@@ -2608,14 +3641,33 @@ class BatchQueueRunner:
         return ItemOutcome(key, "ESCALATED", "MAX_ATTEMPTS", attempts=attempts)
 
 
-def assemble_output(output_dir: str | Path, keys: Sequence[str]) -> str:
-    """Join per-item results into JSONL in worklist order."""
+def assemble_output(
+    output_dir: str | Path,
+    keys: Sequence[str],
+    *,
+    key_field: str | None = None,
+    committed: Iterable[str] = (),
+) -> str:
+    """Join per-item results into JSONL in worklist order.
+
+    Every result file must store its key (see :func:`find_result_file`);
+    the bytes verified are the bytes joined, from one read. A legacy
+    slug-only result file is adopted when ``key_field`` proves it belongs
+    to the key. A key in ``committed`` with no result file raises
+    ``RESULT_MISSING`` instead of being left out silently.
+    """
+    canon = [canonical_item_key(k) for k in keys]
+    must = {canonical_item_key(k) for k in committed}
     lines = []
-    results = Path(output_dir) / "results"
-    for key in keys:
-        path = results / item_file_name(canonical_item_key(key))
-        if path.exists():
-            lines.append(path.read_text(encoding="utf-8"))
+    missing = []
+    for key in canon:
+        found = _load_result(output_dir, key, key_field=key_field, others=canon)
+        if found is not None:
+            lines.append(found[1].decode("utf-8"))
+        elif key in must:
+            missing.append(key)
+    if missing:
+        raise Escalation("RESULT_MISSING", f"{len(missing)} committed rows")
     return "\n".join(lines) + ("\n" if lines else "")
 
 
@@ -2793,6 +3845,14 @@ class SynthesisResult:
     allowed_anchors: tuple[str, ...] = ()
     #: Demonstration values the program may not hardcode.
     taint: TaintSet | None = None
+    #: The demonstrated anchors as checked: exact selector, kind, value type,
+    #: columns and whether the control writes.
+    anchor_specs: tuple[dict[str, Any], ...] = ()
+    #: :func:`program_bundle_sha256` of exactly what passed the firewall and
+    #: the leave-one-out replay, computed when the replay passed. A result
+    #: whose code, anchors or taint set changed afterwards no longer matches
+    #: it and cannot be saved.
+    verified_bundle_sha256: str = ""
 
 
 #: Plain instruction words narration and descriptions may keep. Any other word
@@ -2847,6 +3907,269 @@ def _schema_tokens(schema: Any) -> set[str]:
     return out
 
 
+def _structural_vocab() -> frozenset[str]:
+    """Fixed words free text (narration, screen labels) may keep as they are."""
+    from openadapt_kernel.egress_guard import EgressPolicy
+
+    return frozenset(EgressPolicy().effective_tokens() | _INSTRUCTION_VOCAB)
+
+
+#: Developer names that leave the machine as they are, compared as whole
+#: strings (case-folded). Every other schema key, declared column header and
+#: anchor id leaves as ``field_n``, ``col_n`` or ``anchor_n``, even when each
+#: of its words is an ordinary word: "May Day" is two words and a name.
+_STRUCTURAL_NAMES = frozenset(
+    "status state result results outcome reason action message error code type "
+    "kind label value text title header body notes note comment comments flag "
+    "count total page rows items id row_id record_id item_id patient name "
+    "first_name last_name full_name dob date mrn date_of_birth birth_date "
+    "visit_date due_date admit disch search go save submit next previous back "
+    "close cancel home ok table grid list".split()
+)
+
+
+def _is_structural(name: str) -> bool:
+    """True when ``name`` is exactly one of :data:`_STRUCTURAL_NAMES`."""
+    return isinstance(name, str) and name.casefold() in _STRUCTURAL_NAMES
+
+
+class _WireAliases:
+    """Local aliases for developer names that are not structural words.
+
+    Schema keys, declared column headers and anchor ids leave the machine as
+    they are only when :func:`_is_structural` holds (a fixed whole-string
+    list); any other name, such as a header that is a person's name or a key
+    with a chart number in it, leaves as ``field_n``, ``col_n`` or
+    ``anchor_n``. The returned program is translated back with
+    :func:`_unalias_code`. Raw names never enter the egress allowlist.
+    """
+
+    def __init__(self, reserved: Iterable[str]) -> None:
+        self.reserved = set(reserved)
+        self.to_alias: dict[str, str] = {}
+        self._counts: dict[str, int] = {}
+        self._issued: set[str] = set()
+
+    def name(self, real: str, prefix: str) -> str:
+        if real in self.to_alias:
+            return self.to_alias[real]
+        if _is_structural(real):
+            self._issued.add(real)
+            return real
+        n = self._counts.get(prefix, 0)
+        while True:
+            n += 1
+            alias = f"{prefix}_{n}"
+            if alias not in self.reserved:
+                break
+        self._counts[prefix] = n
+        self.to_alias[real] = alias
+        self._issued.add(alias)
+        return alias
+
+    def back(self) -> dict[str, str]:
+        return {a: r for r, a in self.to_alias.items()}
+
+    def schema(self, schema: Any) -> Any:
+        if isinstance(schema, Mapping):
+            return {
+                self.name(str(k), "field"): self.schema(v) for k, v in schema.items()
+            }
+        if isinstance(schema, (list, tuple)):
+            return [self.schema(v) for v in schema]
+        return schema
+
+    def text(self, text: str) -> str:
+        """Put aliases in place of aliased names in narration or descriptions."""
+        for real in sorted(self.to_alias, key=len, reverse=True):
+            words = re.findall(r"[^\W_]+", real)
+            if not words:
+                continue
+            pattern = (
+                r"(?<![^\W_])" + r"[\W_]+".join(map(re.escape, words)) + r"(?![^\W_])"
+            )
+            text = re.sub(pattern, self.to_alias[real], text, flags=re.I)
+        return text
+
+    def wire_names(self) -> set[str]:
+        """Every name given out: aliases and structural names kept as is."""
+        return set(self._issued)
+
+
+def _unalias_code(code: str, back: Mapping[str, str]) -> str:
+    """Translate aliases in a returned program back to the real names."""
+    if not back:
+        return code
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return code
+    changed = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if node.value in back:
+                node.value = back[node.value]
+                changed = True
+        elif isinstance(node, ast.Attribute) and node.attr in back:
+            node.attr = back[node.attr]
+            changed = True
+    keywords = _UnaliasKeywords(back)
+    tree = keywords.visit(tree)
+    changed = changed or keywords.changed
+    return ast.unparse(tree) + "\n" if changed else code
+
+
+def _is_keyword_name(name: str | None) -> bool:
+    return name is None or (name.isidentifier() and not keyword.iskeyword(name))
+
+
+class _UnaliasKeywords(ast.NodeTransformer):
+    """Put real names in place of aliased keyword names (``dict(field_1=x)``).
+
+    A real name that is no identifier ("May Day") cannot be a keyword: a
+    ``dict(...)`` call becomes a dict literal (``dict(base, field_1=x)``
+    becomes ``{**base, "May Day": x}``); any other call gets it as
+    ``**{"May Day": x}``, which :func:`verify_record_program_ast` refuses.
+    """
+
+    def __init__(self, back: Mapping[str, str]) -> None:
+        self.back = back
+        self.changed = False
+
+    def visit_Call(self, node: ast.Call) -> ast.AST:  # noqa: N802 - ast API
+        self.generic_visit(node)
+        if not any(kw.arg in self.back for kw in node.keywords):
+            return node
+        self.changed = True
+        reals = [
+            self.back.get(kw.arg, kw.arg) if kw.arg else None for kw in node.keywords
+        ]
+        if all(_is_keyword_name(r) for r in reals):
+            for kw, real in zip(node.keywords, reals):
+                kw.arg = real
+            return node
+        if (
+            isinstance(node.func, ast.Name)
+            and node.func.id == "dict"
+            and len(node.args) <= 1
+            and all(r is not None for r in reals)
+        ):
+            # ``{**dict(base), ...}`` keeps the base's items first, accepts
+            # pair sequences just like dict(), and stays metered via dict().
+            base_values = [
+                ast.Call(
+                    func=ast.Name(id="dict", ctx=ast.Load()),
+                    args=[arg],
+                    keywords=[],
+                )
+                for arg in node.args
+            ]
+            return ast.copy_location(
+                ast.Dict(
+                    keys=[None] * len(base_values) + [ast.Constant(r) for r in reals],
+                    values=[*base_values, *(kw.value for kw in node.keywords)],
+                ),
+                node,
+            )
+        kept: list[ast.keyword] = []
+        spread = ast.Dict(keys=[], values=[])
+        for kw, real in zip(node.keywords, reals):
+            if _is_keyword_name(real):
+                kw.arg = real
+                kept.append(kw)
+            else:
+                spread.keys.append(ast.Constant(real))
+                spread.values.append(kw.value)
+        node.keywords = [*kept, ast.keyword(arg=None, value=spread)]
+        return node
+
+
+def _trace_arg_names(traces: Sequence[DemoTrace]) -> set[str]:
+    """``fields`` and ``identity`` keys and item keys of paged results."""
+    out: set[str] = set()
+    for t in traces:
+        for ev in t.events:
+            args = ev.get("args")
+            if isinstance(args, Mapping):
+                for k in ("fields", "identity"):
+                    if isinstance(args.get(k), Mapping):
+                        out.update(f for f in args[k] if isinstance(f, str))
+            if ev.get("op") in CTX_COLLECT_METHODS and isinstance(
+                ev.get("result"), list
+            ):
+                for item in ev["result"]:
+                    if isinstance(item, Mapping):
+                        out.update(f for f in item if isinstance(f, str))
+    return out
+
+
+def _alias_trace(
+    trace: dict[str, Any],
+    aliases: _WireAliases,
+    catalog: AnchorCatalog,
+    output_schema: Mapping[str, Any],
+) -> dict[str, Any]:
+    """A shifted trace with schema keys, declared headers and anchor ids aliased."""
+
+    def anchor(a: Any) -> Any:
+        return aliases.name(a, "anchor") if isinstance(a, str) and a in catalog else a
+
+    def arg_name(f: Any) -> Any:
+        # ``fields``/``identity`` keys and item keys: whole names, aliased
+        # unless structural, exactly like schema keys.
+        return aliases.name(f, "field") if isinstance(f, str) else f
+
+    def output(value: Any, schema: Any) -> Any:
+        if isinstance(schema, list) and isinstance(value, list):
+            return [output(v, schema[0]) for v in value]
+        if isinstance(schema, Mapping) and isinstance(value, Mapping):
+            return {
+                aliases.name(k, "field") if k in schema else k: output(v, schema.get(k))
+                for k, v in value.items()
+            }
+        return value
+
+    events = []
+    for ev in trace["events"]:
+        out = dict(ev)
+        if "anchor" in out:
+            out["anchor"] = anchor(out["anchor"])
+        if isinstance(out.get("args"), Mapping):
+            args = dict(out["args"])
+            for k, v in args.items():
+                if k.endswith("_anchor"):
+                    args[k] = anchor(v)
+                elif k == "fields" and isinstance(v, Mapping):
+                    args[k] = {arg_name(f): anchor(a) for f, a in v.items()}
+                elif k == "identity" and isinstance(v, Mapping):
+                    args[k] = {arg_name(f): x for f, x in v.items()}
+            out["args"] = args
+        if ev.get("op") in CTX_COLLECT_METHODS and isinstance(out.get("result"), list):
+            out["result"] = [
+                {arg_name(f): x for f, x in item.items()}
+                if isinstance(item, Mapping)
+                else item
+                for item in out["result"]
+            ]
+        if ev.get("op") == "read_table" and isinstance(out.get("result"), list):
+            columns = catalog.spec(ev["anchor"]).columns
+            out["result"] = [
+                {
+                    aliases.name(c, "col") if c in columns else c: v
+                    for c, v in row.items()
+                }
+                if isinstance(row, Mapping)
+                else row
+                for row in out["result"]
+            ]
+        events.append(out)
+    return {
+        "record": {aliases.name(k, "field"): v for k, v in trace["record"].items()},
+        "events": events,
+        "output": output(trace["output"], output_schema),
+    }
+
+
 class TraceSynthesizer:
     """Write ``process_record`` from shifted demonstrations and check it.
 
@@ -2854,11 +4177,12 @@ class TraceSynthesizer:
     anchor catalog description and the kernel API text. The payload is
     inspected by ``LocalEgressGuard`` and the exact bytes approved are the
     bytes sent. The allowlist is the guard's default vocabulary, a fixed list
-    of instruction words, the fixed kernel API text, developer configuration
-    (schema keys, anchor ids, declared column headers, ``allowed_literals``)
-    and the surrogates the shifter itself produced. Narration, descriptions
-    and screen text are shifted and vetted against that list; they never add
-    words to it. Numeric leaves are inspected too.
+    of instruction words, the fixed kernel API text, ``allowed_literals``,
+    the wire names of schema keys, anchor ids and declared column headers
+    (structural words, or local aliases for anything else; see
+    :class:`_WireAliases`) and the surrogates the shifter itself produced.
+    Narration, descriptions and screen text are shifted and vetted against
+    that list; they never add words to it. Numeric leaves are inspected too.
     """
 
     def __init__(
@@ -2879,9 +4203,10 @@ class TraceSynthesizer:
         self.catalog = catalog
         self.input_schema = dict(input_schema)
         self.output_schema = dict(output_schema)
-        self._schema_vocab = _schema_tokens(self.input_schema) | _schema_tokens(
-            self.output_schema
-        )
+        # Refuses anything but plain identifier keys and known types.
+        _schema_tokens(self.input_schema)
+        _schema_tokens(self.output_schema)
+        self._aliases: _WireAliases | None = None
         self.narration = narration
         self.max_attempts = max_attempts
         self.llm_calls = 0
@@ -2895,11 +4220,12 @@ class TraceSynthesizer:
         catalog_desc: list[dict[str, Any]],
         feedback: list[str],
     ) -> dict[str, Any]:
+        assert self._aliases is not None
         payload: dict[str, Any] = {
             "instructions": KERNEL_API_DOC,
             "narration": narration,
-            "input_schema": self.input_schema,
-            "output_schema": self.output_schema,
+            "input_schema": self._aliases.schema(self.input_schema),
+            "output_schema": self._aliases.schema(self.output_schema),
             "anchor_catalog": catalog_desc,
             "today_ref": today_ref,
             "demonstrations": shifted,
@@ -2908,10 +4234,61 @@ class TraceSynthesizer:
             payload["checker_feedback"] = feedback
         return payload
 
+    def _wire_aliases(
+        self, catalog: AnchorCatalog, traces: Sequence[DemoTrace] = ()
+    ) -> _WireAliases:
+        """Wire names for every schema key, anchor id, declared header and
+        kernel argument name (``fields``/``identity`` keys, item keys)."""
+        reserved = set(catalog.anchors)
+        for spec in catalog.anchors.values():
+            reserved |= set(spec.columns)
+        arg_names = _trace_arg_names(traces)
+        reserved |= arg_names
+
+        def keys(schema: Any) -> None:
+            if isinstance(schema, Mapping):
+                for k, v in schema.items():
+                    reserved.add(str(k))
+                    keys(v)
+            elif isinstance(schema, (list, tuple)):
+                for v in schema:
+                    keys(v)
+
+        keys(self.input_schema)
+        keys(self.output_schema)
+        aliases = _WireAliases(reserved)
+        aliases.schema(self.input_schema)
+        aliases.schema(self.output_schema)
+        for spec in catalog.anchors.values():
+            aliases.name(spec.anchor_id, "anchor")
+            for col in spec.columns:
+                aliases.name(col, "col")
+        for name in sorted(arg_names):
+            aliases.name(name, "field")
+        return aliases
+
+    def _wire_catalog(
+        self, catalog: AnchorCatalog, aliases: _WireAliases
+    ) -> list[dict[str, Any]]:
+        out = []
+        for item in catalog.describe():
+            item = dict(item)
+            item["anchor"] = aliases.name(item["anchor"], "anchor")
+            if "description" in item:
+                item["description"] = self.shifter.vet_text(
+                    aliases.text(item["description"])
+                )
+            if "columns" in item:
+                item["columns"] = {
+                    aliases.name(c, "col"): t for c, t in item["columns"].items()
+                }
+            out.append(item)
+        return out
+
     def _vocabulary(
-        self, static_parts: Any, catalog: AnchorCatalog, allowed: Iterable[str]
+        self, static_parts: Any, allowed: Iterable[str], aliases: _WireAliases
     ) -> frozenset[str]:
-        """Fixed words and developer configuration; never data or narration."""
+        """Fixed words, allowed literals and wire names; never data or narration."""
         from openadapt_kernel.egress_guard import EgressPolicy
 
         declared: set[str] = set()
@@ -2929,14 +4306,16 @@ class TraceSynthesizer:
 
         collect(static_parts)
         collect(list(allowed))
-        for spec in catalog.anchors.values():
-            collect(spec.anchor_id)
-            collect(list(spec.columns))
+        collect(list(_SCHEMA_TYPES))
+        for name in aliases.wire_names():
+            # The alias or structural name itself and each of its words; the
+            # number of an alias ("12" in "field_12") is not a word.
+            declared.add(name.lower())
+            declared.update(
+                p.lower() for p in re.split(r"[_\W]+", name) if p and not p.isdigit()
+            )
         return frozenset(
-            EgressPolicy().effective_tokens()
-            | _INSTRUCTION_VOCAB
-            | self._schema_vocab
-            | declared
+            EgressPolicy().effective_tokens() | _INSTRUCTION_VOCAB | declared
         )
 
     def _policy(self, vocabulary: frozenset[str]) -> Any:
@@ -3004,9 +4383,14 @@ class TraceSynthesizer:
                 "fb": list(_FEEDBACK_VOCAB),
             },
         )
-        vocabulary = self._vocabulary(static_parts, catalog, allowed_literals)
+        aliases = self._wire_aliases(catalog, traces)
+        self._aliases = aliases
+        vocabulary = self._vocabulary(static_parts, allowed_literals, aliases)
         self.shifter.vocabulary = vocabulary
-        shifted = [
+        self.shifter.allowed_labels = frozenset(
+            " ".join(a.split()).casefold() for a in allowed_literals
+        )
+        shifted_real = [
             shift_trace(
                 t,
                 self.shifter,
@@ -3016,24 +4400,25 @@ class TraceSynthesizer:
             )
             for t in train
         ]
+        shifted = [
+            _alias_trace(t, aliases, catalog, self.output_schema) for t in shifted_real
+        ]
         allowed = {a.strip().casefold() for a in allowed_literals}
         taint = TaintSet.from_literals(
             t
             for t in set(tainted_extra)
             | _trace_literals(traces)
-            | _trace_literals_json(shifted)
+            | _trace_literals_json(shifted_real)
             if t.strip().casefold() not in allowed
         )
         today_ref = str(self.shifter.shifted_today)
-        narration = self.shifter.vet_text(self.narration)
-        catalog_desc = [
-            {**item, "description": self.shifter.vet_text(item["description"])}
-            if "description" in item
-            else item
-            for item in catalog.describe()
-        ]
+        narration = self.shifter.vet_text(aliases.text(self.narration))
+        catalog_desc = self._wire_catalog(catalog, aliases)
         guard = LocalEgressGuard(self.egress_ledger, policy=self._policy(vocabulary))
         allowed_anchors = tuple(sorted(catalog.anchors))
+        anchor_specs = tuple(
+            _anchor_spec_json(catalog.anchors[a]) for a in allowed_anchors
+        )
         feedback: list[str] = []
         firewall = FirewallResult(False, ("not_run",))
         code = ""
@@ -3047,7 +4432,7 @@ class TraceSynthesizer:
                 raise EgressBlockedError(verdict)
             self.sent_payloads.append(wire)
             self.llm_calls += 1
-            code = extract_code(self.transport(wire))
+            code = _unalias_code(extract_code(self.transport(wire)), aliases.back())
             firewall = verify_record_program_ast(
                 code,
                 catalog=catalog,
@@ -3059,6 +4444,11 @@ class TraceSynthesizer:
                 continue
             mismatches = self._replay_all(code, traces, held, replay)
             if not mismatches:
+                # Bind the digest now, to the exact code, anchors, taint set
+                # and verdict that just passed.
+                verified = program_bundle_sha256(
+                    code, _verified_meta(code, anchor_specs, taint, held)
+                )
                 return SynthesisResult(
                     code=code,
                     attempts=attempt,
@@ -3070,6 +4460,8 @@ class TraceSynthesizer:
                     feedback=feedback,
                     allowed_anchors=allowed_anchors,
                     taint=taint,
+                    anchor_specs=anchor_specs,
+                    verified_bundle_sha256=verified,
                 )
             feedback = mismatches
         return SynthesisResult(
@@ -3083,6 +4475,7 @@ class TraceSynthesizer:
             feedback=feedback,
             allowed_anchors=allowed_anchors,
             taint=taint,
+            anchor_specs=anchor_specs,
         )
 
     def _replay_all(
@@ -3101,13 +4494,49 @@ class TraceSynthesizer:
             try:
                 got = replay(code, traces[i])
             except Escalation as esc:
-                out.append(f"replay_{role}:escalated:{esc.code}")
+                # A program can escalate with any text it builds, so only a
+                # fixed code goes back to the synthesizer.
+                code_out = (
+                    esc.code if esc.code in _FEEDBACK_CODES else "REPLAY_ESCALATED"
+                )
+                out.append(f"replay_{role}:escalated:{code_out}")
+                continue
+            except _PROGRAM_CRASHES:
+                # A program bug; its message may hold screen text.
+                out.append(f"replay_{role}:REPLAY_ERROR")
+                continue
+            if not isinstance(got, Mapping):
+                out.append(f"replay_{role}:REPLAY_MISMATCH")
                 continue
             for key in self.output_schema:
                 if got.get(key) != traces[i].output.get(key):
-                    out.append(f"replay_{role}:mismatch:{key}")
+                    wire_key = (
+                        self._aliases.name(key, "field") if self._aliases else key
+                    )
+                    out.append(f"replay_{role}:mismatch:{wire_key}")
         return out
 
+
+#: Errors a synthesized program can raise by itself while it is replayed.
+_PROGRAM_CRASHES = (
+    ArithmeticError,
+    AttributeError,
+    LookupError,
+    RuntimeError,
+    TypeError,
+    ValueError,
+)
+
+#: The only replay escalation codes sent back to the synthesizer; any other
+#: code becomes ``REPLAY_ESCALATED``.
+_FEEDBACK_CODES = frozenset(
+    "REPLAY_ESCALATED REPLAY_MISMATCH REPLAY_ERROR UNSEEN_DIALOG UNSEEN_MODAL "
+    "CROSS_ORIGIN ORIGIN_NOT_PINNED INTERRUPT_LOOP WRONG_RECORD STALE_PAGE "
+    "STALE_CLIPBOARD WEAK_IDENTITY BAD_DATE BAD_OUTPUT LOOP_GUARD_EXCEEDED "
+    "UNKNOWN_ANCHOR OPTION_MISSING WORK_BUDGET_EXCEEDED ERROR_BANNER "
+    "WRITE_REJECTED PROGRAM_REJECTED STALE_DETAIL LOST_PLACE NEXT_UNKNOWN "
+    "UNSETTLED".split()
+)
 
 _FEEDBACK_VOCAB = (
     "firewall replay held out train escalated mismatch syntax error module must contain "
@@ -3117,8 +4546,9 @@ _FEEDBACK_VOCAB = (
     "indirect nested function fields dict takes keywords double star kwargs field "
     "PROGRAM REJECTED UNSEEN MODAL INTERRUPT LOOP WRONG RECORD STALE PAGE CLIPBOARD WEAK "
     "IDENTITY BAD DATE OUTPUT GUARD EXCEEDED UNKNOWN ANCHOR OPTION "
-    "builtin rebinding WORK BUDGET ERROR BANNER WRITE REJECTED DETAIL LOST PLACE "
-    "NEXT list and detail"
+    "builtin rebinding WORK BUDGET ERROR BANNER WRITE REJECTED augmented assign "
+    "REPLAY ESCALATED MISMATCH DIALOG CROSS ORIGIN NOT PINNED held out "
+    "DETAIL LOST PLACE NEXT list and detail UNSETTLED"
 ).split()
 
 
@@ -3130,7 +4560,8 @@ def _trace_literals(traces: Sequence[DemoTrace]) -> set[str]:
 
 
 def _trace_literals_json(value: Any) -> set[str]:
-    """Values a program must not hardcode: every string leaf of a trace."""
+    """Values a program must not hardcode: every string leaf of a trace and
+    every number of three or more digits."""
     out: set[str] = set()
 
     def walk(v: Any, key: str = "") -> None:
@@ -3150,6 +4581,16 @@ def _trace_literals_json(value: Any) -> set[str]:
             if text:
                 out.add(text)
                 out.update(p.strip() for p in text.split(",") if len(p.strip()) >= 3)
+        elif (
+            isinstance(v, (int, float))
+            and not isinstance(v, bool)
+            and key != "index"
+            and len(re.sub(r"\D", "", str(v)).lstrip("0")) >= 3
+        ):
+            # A numeric identifier, such as an MRN read as a number, also
+            # when it arrives as a float (731942.0) or has 3+ digits (12.5).
+            # A negative one is tainted signed and unsigned.
+            out.update(_number_texts(v) | _number_texts(abs(v)))
 
     walk(value)
     return out
@@ -3160,29 +4601,82 @@ def _trace_literals_json(value: Any) -> set[str]:
 # ---------------------------------------------------------------------------
 
 
-PROGRAM_META_SCHEMA = "demo_synthesis_program_meta_v1"
+PROGRAM_META_SCHEMA = "demo_synthesis_program_meta_v2"
+
+
+def _anchor_spec_json(spec: AnchorSpec) -> dict[str, Any]:
+    """What a program was checked against for one anchor, exactly."""
+    return {
+        "anchor_id": spec.anchor_id,
+        "selector": spec.selector,
+        "kind": spec.kind,
+        "value_type": spec.value_type,
+        "columns": dict(spec.columns),
+        "commits": bool(spec.commits),
+    }
 
 
 def _meta_path(program_path: Path) -> Path:
     return program_path.with_name(program_path.name + ".meta.json")
 
 
-def save_program(result: SynthesisResult, program_path: str | Path) -> Path:
-    """Write a synthesized program and the restrictions it was checked under.
+def program_bundle_sha256(code: str, meta: Mapping[str, Any]) -> str:
+    """One digest over the code, anchors, taint digests and replay verdict."""
+    bundle = {
+        "program_sha256": hashlib.sha256(code.encode("utf-8")).hexdigest(),
+        "anchors": meta.get("anchors"),
+        "taint": meta.get("taint"),
+        "verification": meta.get("verification"),
+    }
+    return hashlib.sha256(canonical_json(bundle).encode("utf-8")).hexdigest()
 
-    The metadata names the demonstrated anchors and holds the taint set as
-    salted digests, bound to the program by its SHA-256. Returns its path.
+
+def _verified_meta(
+    code: str,
+    anchor_specs: Sequence[Mapping[str, Any]],
+    taint: TaintSet,
+    held_out_index: int,
+) -> dict[str, Any]:
+    """The metadata of a program that passed the firewall and the replay."""
+    return {
+        "schema": PROGRAM_META_SCHEMA,
+        "program_sha256": hashlib.sha256(code.encode("utf-8")).hexdigest(),
+        "anchors": [dict(a) for a in anchor_specs],
+        "taint": taint.to_json(),
+        "verification": {
+            "firewall_ok": True,
+            "lodo_passed": True,
+            "held_out_index": held_out_index,
+        },
+    }
+
+
+def save_program(result: SynthesisResult, program_path: str | Path) -> Path:
+    """Write a verified synthesized program and what it was checked under.
+
+    Only a program that passed the firewall and the leave-one-out replay may
+    be saved, unchanged: the bundle digest of the code, anchors, taint set
+    and verdict must equal ``result.verified_bundle_sha256``, which
+    :meth:`TraceSynthesizer.synthesize` computed when the replay passed. The
+    metadata names the demonstrated anchors with their exact selectors and
+    write classification, holds the taint set as salted digests and the
+    replay verdict, and binds all of it and the code with one SHA-256
+    (:func:`program_bundle_sha256`). Returns its path.
     """
-    if result.taint is None or not result.allowed_anchors:
+    if not (result.firewall.ok and result.lodo_passed):
+        raise ValueError("program did not pass the firewall and leave-one-out replay")
+    if result.taint is None or not result.allowed_anchors or not result.anchor_specs:
         raise ValueError("result carries no synthesis restrictions")
     path = Path(program_path)
+    meta = _verified_meta(
+        result.code, result.anchor_specs, result.taint, result.held_out_index
+    )
+    meta["bundle_sha256"] = program_bundle_sha256(result.code, meta)
+    if not result.verified_bundle_sha256 or not hmac.compare_digest(
+        meta["bundle_sha256"], result.verified_bundle_sha256
+    ):
+        raise ValueError("program changed after the leave-one-out replay passed")
     _atomic_write(path, result.code)
-    meta = {
-        "schema": PROGRAM_META_SCHEMA,
-        "program_sha256": hashlib.sha256(result.code.encode("utf-8")).hexdigest(),
-        "allowed_anchors": list(result.allowed_anchors),
-        "taint": result.taint.to_json(),
-    }
     meta_path = _meta_path(path)
     _atomic_write(meta_path, canonical_json(meta))
     return meta_path
@@ -3194,11 +4688,21 @@ def load_synthesized_program(
     catalog: AnchorCatalog,
     input_fields: Iterable[str],
     meta_path: str | Path | None = None,
+    expected_bundle_sha256: str | None = None,
 ) -> Callable[[RecordView, Any], dict[str, Any]]:
     """Compile a saved program under the same checks synthesis used.
 
-    Only the demonstrated anchors are allowed and the demonstration taint set
-    applies. Missing or mismatched metadata refuses the program.
+    The bundle digest must match, the recorded replay verdict must be a
+    pass, and every recorded anchor must be in ``catalog`` with the same
+    selector, kind, value type, columns and write classification. Only those
+    anchors are allowed and the demonstration taint set applies. Anything
+    missing or different refuses the program.
+
+    Trust boundary: the sidecar digest only shows that the code and its
+    metadata belong together. Anyone who can write both files can write a
+    matching pair, so a caller holding the digest from a trusted channel
+    (``SynthesisResult.verified_bundle_sha256``, recorded at synthesis)
+    passes it as ``expected_bundle_sha256`` and any other bundle is refused.
     """
     path = Path(program_path)
     code = path.read_text(encoding="utf-8")
@@ -3212,12 +4716,26 @@ def load_synthesized_program(
         or meta.get("schema") != PROGRAM_META_SCHEMA
         or meta.get("program_sha256")
         != hashlib.sha256(code.encode("utf-8")).hexdigest()
+        or meta.get("bundle_sha256") != program_bundle_sha256(code, meta)
     ):
         raise Escalation("PROGRAM_META_MISMATCH", "metadata is for another program")
-    allowed = [str(a) for a in meta["allowed_anchors"]]
-    unknown = [a for a in allowed if a not in catalog]
-    if unknown or not allowed:
-        raise Escalation("PROGRAM_META_MISMATCH", "anchors not in the catalog")
+    if expected_bundle_sha256 is not None and not hmac.compare_digest(
+        str(meta.get("bundle_sha256")), str(expected_bundle_sha256)
+    ):
+        raise Escalation("PROGRAM_META_MISMATCH", "not the pinned program bundle")
+    verification = meta.get("verification") or {}
+    if not (verification.get("firewall_ok") and verification.get("lodo_passed")):
+        raise Escalation("PROGRAM_UNVERIFIED", "no passing replay verdict")
+    recorded = meta.get("anchors") or []
+    if not recorded:
+        raise Escalation("PROGRAM_META_MISMATCH", "no anchors recorded")
+    for anchor in recorded:
+        anchor_id = str(anchor.get("anchor_id", ""))
+        if anchor_id not in catalog:
+            raise Escalation("PROGRAM_META_MISMATCH", "anchors not in the catalog")
+        if _anchor_spec_json(catalog.spec(anchor_id)) != anchor:
+            raise Escalation("ANCHOR_CHANGED", "selector or write class differs")
+    allowed = [str(a["anchor_id"]) for a in recorded]
     return compile_record_program(
         code,
         catalog=catalog.restricted_to(allowed),
@@ -3249,6 +4767,7 @@ def run_batch_from_config(config: Mapping[str, Any]) -> BatchReport:
         catalog=catalog,
         input_fields=input_schema,
         meta_path=config.get("program_meta"),
+        expected_bundle_sha256=config.get("program_bundle_sha256"),
     )
     state = InterruptState(table=table, portal_origin=catalog.portal_origin)
     lease = SharedWorkLease(
@@ -3281,15 +4800,23 @@ def run_batch_from_config(config: Mapping[str, Any]) -> BatchReport:
     summary = {
         "outcomes": [[o.item_key, o.status, o.escalation] for o in report.outcomes],
         "skipped_committed": report.skipped_committed,
+        "missing_results": report.missing_results,
     }
     print("BATCH_DONE " + canonical_json(summary), flush=True)
     return report
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="python -m openadapt.demo_synthesis")
+    parser = argparse.ArgumentParser(
+        prog="python -m openadapt.demo_synthesis",
+        allow_abbrev=False,
+    )
     sub = parser.add_subparsers(dest="cmd", required=True)
-    run = sub.add_parser("run-batch", help="run a checked program over a worklist")
+    run = sub.add_parser(
+        "run-batch",
+        help="run a checked program over a worklist",
+        allow_abbrev=False,
+    )
     run.add_argument("--config", required=True, help="path to a JSON config")
     args = parser.parse_args(argv)
     if args.cmd == "run-batch":

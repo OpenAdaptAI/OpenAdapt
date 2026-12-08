@@ -166,7 +166,7 @@ def test_kill_stops_the_worker_with_sigkill(monkeypatch):
 
 def test_saved_once_needs_the_skip_not_just_one_record_each():
     """MockMed drops a resend whose key it already has, so [1, 1] alone can't
-    show "saved once": the line needs note 1 skipped with no actions."""
+    show "appears once": the line needs note 1 skipped with no actions."""
 
     from openadapt.quickstart.restart import RestartFacts
     from openadapt.quickstart.restart_view import copies_line
@@ -182,8 +182,8 @@ def test_saved_once_needs_the_skip_not_just_one_record_each():
     ]
     resent.copies = [1, 1]
     assert not resent.held
-    assert "saved once" not in copies_line(resent)
-    assert copies_line(resent) == "note 1: 1 record, note 2: 1 record"
+    assert "appears once" not in copies_line(resent)
+    assert copies_line(resent) == "note 1: 1 encounter, note 2: 1 encounter"
 
     held = replace(
         resent,
@@ -193,4 +193,4 @@ def test_saved_once_needs_the_skip_not_just_one_record_each():
         ],
     )
     assert held.held
-    assert copies_line(held).startswith("each note saved once (")
+    assert copies_line(held) == "each note appears once"

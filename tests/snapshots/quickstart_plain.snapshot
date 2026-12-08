@@ -1,48 +1,52 @@
-OpenAdapt quickstart: show a task once, run it, then stop it mid-batch and watch the restart skip what was already saved.
+OpenAdapt quickstart: OpenAdapt turns a task shown once into a program and checks every save it makes. Here a script stands in for you, in a demo clinic app.
 Synthetic data only. Files go to openadapt-quickstart
 
-[1/5] ✓ Clinic app ready · synthetic data, on this computer
-[2/5] Show it once · a demonstration in a synthetic clinic app, in a hidden browser
+[1/6] ✓ Clinic app ready · on this computer
+[2/6] Record the task · in the demo clinic app, in a hidden browser
       ✓ Click Open                               0.4s
       ✓ Click New Encounter                      0.7s
       ✓ Click Triage                             0.9s
       ✓ Click Note                               1.1s
       ✓ Type "Synthetic follow-up in two weeks"  1.3s
       ✓ Click Save Encounter                     1.6s
-[3/5] ✓ Turn it into a program · 6 steps, local-quickstart  0.0s
-[4/5] Run it on 5 new notes · all at once
-      1/5  Follow-up in two weeks             ✓ checked in the database  2.6s
-      2/5  Recheck blood pressure next month  ✓ checked in the database  2.7s
-      3/5  Refer to physical therapy          ✓ checked in the database  2.8s
-      4/5  Repeat labs before next visit      ✓ checked in the database  2.9s
-      5/5  No change to the care plan         ✓ checked in the database  3.0s
-      5 of 5 saved and checked · 0 AI calls · $0.00 · 0.5s
+[3/6] ✓ Compile a program · 6 steps, in openadapt-quickstart/bundle  0.0s
+[4/6] Run it on 5 new notes · all at once
+      1/5  Follow-up in two weeks             ✓ VERIFIED  2.6s
+      2/5  Recheck blood pressure next month  ✓ VERIFIED  2.7s
+      3/5  Refer to physical therapy          ✓ VERIFIED  2.8s
+      4/5  Repeat labs before next visit      ✓ VERIFIED  2.9s
+      5/5  No change to the care plan         ✓ VERIFIED  3.0s
+      5 of 5 VERIFIED · 0 model calls · $0.00 · 0.5s
 
-✓ Saved and checked
-  The record, read back from the database:
-    ✓ patient_id  p1
-    ✓ type        Triage
-    ✓ note        "Follow-up in two weeks"
-  5 of 5 runs · 0 model calls · $0.00 · 0.5s
+      Typed:                "Follow-up in two weeks"
+      After the save:       form closed · no error shown
+      Reopened the record:  ✓ Note "Follow-up in two weeks"
+      Verdict:              ✓ VERIFIED
 
-[5/5] Stop it mid-batch, then restart
-      A batch of 2 new notes, each in its own copy of the clinic's database. The runner process is stopped hard after note 1 saves, then started again.
-      1/2  Refer to physical therapy          ✓ checked in the database  3.1s
-      ■ Runner process stopped with SIGKILL after note 1, before note 2
-      Restarted with the same ledger:
-      1/2  Refer to physical therapy          · Skipped: the ledger has it as done, no save sent  0.4s
-      2/2  Repeat labs before next visit      ✓ checked in the database  3.2s
-      The database: each note saved once (note 1: 1 record, note 2: 1 record)
-      Why: OpenAdapt records each note in a ledger on disk before it saves it, and records the outcome after the record check. On restart it found note 1 marked done, so it sent no save for note 1 and saved only note 2.
+[5/6] Run it against a faulty server
+      The demo server drops the note but still reports success.
+      Typed:                "Recheck blood pressure next month"
+      After the save:       form closed · no error shown · "saved" message · note shown
+      Reopened the record:  ✗ Note: typed value not found
+      Verdict:              ■ STOPPED: a person needs to check the record  2.9s
 
-The runner was killed partway through the batch. On restart, OpenAdapt sent no save for note 1 and saved note 2.
+[6/6] Kill the runner mid-batch, then restart it
+      A batch of 2 notes. The runner is killed after note 1 is saved.
+      1/2  Refer to physical therapy          ✓ VERIFIED  3.1s
+      ■ Runner killed with SIGKILL after note 1, before note 2
+      After restart:
+      1/2  Refer to physical therapy          · SKIPPED: logged as saved before the kill  0.4s
+      2/2  Repeat labs before next visit      ✓ VERIFIED  3.2s
+      Reopened the records: each note appears once
+
+Total: 8 saves · ✓ 7 VERIFIED · ■ 1 STOPPED · 0 model calls
 
 Your receipt: Signed
-  Signed by this computer
+  Signed on this computer
   key seal-ed25519-0123456789abcdef · 5 reports signed
   Open it: openadapt-quickstart/run-1/seal.html
     checks the signature in your browser, offline; nothing is uploaded
-  Real receipts from OpenEMR runs: https://openadapt.ai/seals
+  Example receipts from OpenEMR runs: https://openadapt.ai/seals
 
 Next: Give your agent this task as a tool
   claude mcp add openadapt -- openadapt agent serve --allow-run

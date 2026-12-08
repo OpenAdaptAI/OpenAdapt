@@ -164,8 +164,10 @@ class EgressPolicy:
     allowed_var_keys: FrozenSet[str] = field(default_factory=frozenset)
     allow_bijective_symbols: bool = True
     #: Also inspect int and float leaves, so a numeric identifier such as
-    #: ``{"mrn": 731942}`` cannot pass unchecked.
-    inspect_numeric_leaves: bool = False
+    #: ``{"mrn": 731942}`` cannot pass unchecked. Scalar layout, count and
+    #: status values under structural keys and fractions below 1 pass; see
+    #: ``numeric_leaf_allowed``.
+    inspect_numeric_leaves: bool = True
 
     def effective_tokens(self) -> FrozenSet[str]:
         base = set(self.allowed_tokens)
@@ -235,18 +237,60 @@ def _strip_safe_html_numeric_syntax(text: str, include_html: bool) -> str:
     return _SAFE_STYLE_ATTR_RE.sub(_scrub_style, cleaned)
 
 
-def _iter_strings(obj: Any, numeric: bool = False) -> Iterator[str]:
+#: Keys whose numeric values are layout, counts, indexes or protocol codes,
+#: never a person's identifier.
+_STRUCTURAL_NUMERIC_KEYS: FrozenSet[str] = frozenset(
+    "x y w h x0 y0 x1 y1 cx cy dx dy left top right bottom width height "
+    "page_x page_y offset_x offset_y scroll_x scroll_y zoom scale "
+    "idx index row col column turn turns max_turns step steps attempt attempts "
+    "count total length size limit offset page pages depth level retries "
+    "status status_code http_status code_class elapsed_ms duration_ms timeout_ms "
+    "latency_ms ms seconds score confidence threshold ratio weight version "
+    "byte_length tokens max_tokens temperature".split()
+)
+#: Largest magnitude a structural numeric value may have.
+_STRUCTURAL_NUMERIC_MAX = 100_000
+
+
+def numeric_leaf_allowed(value: Union[int, float], key: str = "") -> bool:
+    """True when a number cannot be an identifier.
+
+    ``key`` is the dict key that holds the number as a scalar, or ``""`` for
+    a list element or a bare top-level number. A keyed scalar below 100 (a
+    count, a small layout value) passes, and a keyed scalar under a
+    structural key (layout, count, index, protocol status) passes below
+    ``_STRUCTURAL_NUMERIC_MAX``. A fraction between -1 and 1 (a score or
+    ratio) passes anywhere. Numbers in a list have no key, whatever key holds
+    the list, so ``{"status_code": [12, 34]}`` and ``{"parts": [12, 34, 56]}``
+    (an identifier split into pieces) are refused, as is ``{"mrn": 731942}``.
+    Such values must be allowlisted as tokens like any other value.
+    """
+    if isinstance(value, float):
+        if value != value or value in (float("inf"), float("-inf")):
+            return True
+        if not value.is_integer() and abs(value) < 1:
+            return True
+    if not key:
+        return False
+    if abs(value) < 100:
+        return True
+    return key.lower() in _STRUCTURAL_NUMERIC_KEYS and abs(value) < _STRUCTURAL_NUMERIC_MAX
+
+
+def _iter_strings(obj: Any, numeric: bool = False, key: str = "") -> Iterator[str]:
     if isinstance(obj, str):
         yield obj
     elif isinstance(obj, dict):
         for k, v in obj.items():
             yield str(k)
-            yield from _iter_strings(v, numeric)
+            yield from _iter_strings(v, numeric, str(k))
     elif isinstance(obj, (list, tuple)):
+        # A structural key names one scalar; it does not vouch for a list.
         for item in obj:
-            yield from _iter_strings(item, numeric)
+            yield from _iter_strings(item, numeric, "")
     elif numeric and isinstance(obj, (int, float)) and not isinstance(obj, bool):
-        yield str(obj)
+        if not numeric_leaf_allowed(obj, key):
+            yield str(obj)
 
 
 def inspect_outbound_payload(
