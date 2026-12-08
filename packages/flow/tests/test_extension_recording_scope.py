@@ -120,6 +120,14 @@ const chromeMock = {
         }
         return new Promise((r) => setTimeout(() => { land(); r(); }, storageSetDelayMs));
       },
+      // Only with `storageRemove`: removing keys succeeds even while writes
+      // reject.
+      remove: scenario.storageRemove
+        ? (keys) => {
+            for (const k of [].concat(keys)) delete sessionStore[k];
+            return Promise.resolve();
+          }
+        : undefined,
     },
   },
   tabs: {
@@ -2459,7 +2467,9 @@ def test_closing_a_pending_bind_never_leaves_its_revoked_run_capturing() -> None
     assert r[11]["captured"] is True
 
     # Run 1 is on tab 10 and its popup is open; a poll rebinding it to tab 20
-    # is in flight when tab 20 closes. That revokes the whole run.
+    # is in flight when tab 20 closes. Once the proposal naming tab 20 is
+    # stored, a restarted worker would revoke the run, so the whole run is
+    # revoked then (step 7), not while storage still holds it on tab 10.
     out = _run(
         {
             "lastFocusedWindowId": 1,
@@ -2486,11 +2496,11 @@ def test_closing_a_pending_bind_never_leaves_its_revoked_run_capturing() -> None
     r = out["results"]
     store = out["sessionStore"]
     assert r[2]["popups"] == [11]
-    assert r[6]["activeRunTabId"] is None and r[6]["popups"] == []
+    assert r[7]["activeRunTabId"] is None and r[7]["popups"] == []
     assert r[10]["captured"] is False
     assert r[11]["captured"] is False
     assert r[12]["activeRunTabId"] is None
-    assert {"step": 6, "tabId": 10, "type": "SET_RUN_ACTIVE", "active": False} in out[
+    assert {"step": 7, "tabId": 10, "type": "SET_RUN_ACTIVE", "active": False} in out[
         "tabMessages"
     ]
     assert store["openadapt_copilot_revoked_run"] == "run-1"
@@ -3634,9 +3644,10 @@ def test_the_last_run_tab_is_stored_with_the_binding() -> None:
 
 
 def test_a_revoked_run_never_gets_final_captions() -> None:
-    # Run A on tab 30 is being rebound to 31 when 31 closes: A is revoked and
-    # tab 30 cleared. A later verified_done poll for A shows its final
-    # captions nowhere, also when tab 30 reloads.
+    # Run A on tab 30 is being rebound to 31 when 31 closes: once the
+    # proposal naming 31 is stored (step 6), A is revoked and tab 30 cleared.
+    # A later verified_done poll for A shows its final captions nowhere, also
+    # when tab 30 reloads.
     out = _run(
         {
             "lastFocusedWindowId": 1,
@@ -3663,8 +3674,8 @@ def test_a_revoked_run_never_gets_final_captions() -> None:
         }
     )
     r = out["results"]
-    assert r[4]["activeRunTabId"] is None
-    assert r[4]["lastRunTabId"] is None
+    assert r[6]["activeRunTabId"] is None
+    assert r[6]["lastRunTabId"] is None
     assert r[9]["highlightedTabs"] == [] and r[9]["lastRunConfirmedTerminal"] is False
     assert r[10]["highlightedTabs"] == []
     assert out["sessionStore"]["openadapt_copilot_revoked_run"] == "run-a"
@@ -3873,8 +3884,8 @@ def test_closing_the_run_tab_clears_every_run_popup_a_recording_keeps() -> None:
 
 def test_a_revoked_runs_surviving_tab_clears_its_captions() -> None:
     # Tab 30 shows run A's two captions while A is being rebound to 31; 31
-    # closes mid-write, revoking A. Tab 30 stays open and loses its captions,
-    # not only the run.
+    # closes mid-write, revoking A once the proposal naming 31 is stored (step
+    # 6). Tab 30 stays open and loses its captions, not only the run.
     out = _run(
         {
             "lastFocusedWindowId": 1,
@@ -3892,11 +3903,11 @@ def test_a_revoked_runs_surviving_tab_clears_its_captions() -> None:
         }
     )
     assert _highlight_counts(out, 0, 30) == [2]
-    assert out["results"][4]["activeRunTabId"] is None
-    assert {"step": 4, "tabId": 30, "type": "SET_RUN_ACTIVE", "active": False} in out[
+    assert out["results"][6]["activeRunTabId"] is None
+    assert {"step": 6, "tabId": 30, "type": "SET_RUN_ACTIVE", "active": False} in out[
         "tabMessages"
     ]
-    assert _clears(out, 30) == [4]
+    assert _clears(out, 30) == [6]
     assert _clears(out, 31) == []
 
 
@@ -4954,6 +4965,227 @@ def test_a_restart_drops_a_popup_on_a_page_chrome_hides() -> None:
         )
     assert r[2]["captured"] is False
     assert out["sessionStore"][_POPUPS_KEY] == []
+
+
+_SSO_POPUP = {
+    "id": 41,
+    "windowId": 3,
+    "active": True,
+    "openerTabId": 30,
+    "url": "https://sso.example.com/login",
+}
+_SSO_CHILD = {
+    "id": 42,
+    "windowId": 4,
+    "active": True,
+    "openerTabId": 41,
+    "url": "https://sso.example.com/mfa",
+}
+
+
+def _evicted_popups_store(steps_after: list[dict], **scenario: object) -> dict:
+    # Run tab 30, while recording, opens popup 41, which opens popup 42. 41
+    # loads a page Chrome hides, which takes both out of scope, but that
+    # write fails; `steps_after` follow.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-a", None, 1),
+            "tabs": [_RUN_TAB],
+            "steps": [
+                _sync(tabId=30),
+                _start(window_id=1),
+                {"op": "open", "tab": _SSO_POPUP},
+                {"op": "open", "tab": _SSO_CHILD},
+                {"op": "storageSetRejects", "rejects": [{"key": _POPUPS_KEY}]},
+                _update(41, hidden=True, status="loading"),
+                *steps_after,
+            ],
+            **scenario,
+        }
+    )
+    r = out["results"]
+    assert r[3]["popups"] == [41, 42]
+    assert r[5]["popups"] == []
+    return out
+
+
+def _assert_restart_keeps_evicted_popups_out(store: dict) -> None:
+    # A worker restarted with 41 back on a web page polls the same run:
+    # neither popup comes back into run scope.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-a", None, 1),
+            "sessionStore": store,
+            "storageGetDelayMs": 40,
+            "tabs": [
+                _RUN_TAB,
+                {**_SSO_POPUP, "active": False, "url": "https://other.example/"},
+                {**_SSO_CHILD, "active": False},
+            ],
+            "steps": [
+                _sync(windowId=1),
+                _caption_ready(41),
+                _caption_ready(42),
+                {"op": "evidence", "tabId": 41},
+                {"op": "evidence", "tabId": 42},
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[0]["activeRunTabId"] == 30
+    assert 30 in r[0]["highlightedTabs"]
+    for tab_id in (41, 42):
+        assert all(tab_id not in step["highlightedTabs"] for step in r)
+        assert all(tab_id not in step["popups"] for step in r)
+        assert not any(
+            m["tabId"] == tab_id and m["type"] == "SET_RUN_ACTIVE" and m["active"]
+            for m in out["tabMessages"]
+        )
+    assert r[3]["captured"] is False
+    assert r[4]["captured"] is False
+
+
+def test_a_failed_popup_cleanup_is_written_again_on_the_next_tab_event() -> None:
+    # The cleanup write fails; storage takes writes again, and 41 then loads
+    # an unrelated web page. That event writes the cleanup again, so a
+    # restarted worker restores neither popup, though 41 is on a web page.
+    out = _evicted_popups_store(
+        [
+            {"op": "storageSetRejects", "rejects": []},
+            _update(41, url="https://other.example/", status="loading"),
+        ]
+    )
+    assert out["results"][7]["popups"] == []
+    store = out["sessionStore"]
+    assert store[_POPUPS_KEY] == []
+    assert store[_BOUND_KEY] == {"runId": "run-a", "tabId": 30}
+    _assert_restart_keeps_evicted_popups_out(store)
+
+
+def test_a_failed_popup_cleanup_removes_the_stored_popups() -> None:
+    # The cleanup write fails and every later write including the popups
+    # fails too, but storage can still remove them: the stored popups are
+    # removed, so a restarted worker restores neither popup, even with no
+    # later event before it restarts.
+    out = _evicted_popups_store([], storageRemove=True)
+    store = out["sessionStore"]
+    assert _POPUPS_KEY not in store
+    assert store[_BOUND_KEY] == {"runId": "run-a", "tabId": 30}
+    _assert_restart_keeps_evicted_popups_out(store)
+
+
+def test_popups_are_still_stored_and_restored_while_writes_succeed() -> None:
+    # No write fails: both popups are stored, and a restarted worker restores
+    # them for the run on tab 30 (back in run scope; no recording survives a
+    # restart).
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-a", None, 1),
+            "storageRemove": True,
+            "tabs": [_RUN_TAB],
+            "steps": [
+                _sync(tabId=30),
+                _start(window_id=1),
+                {"op": "open", "tab": _SSO_POPUP},
+                {"op": "open", "tab": _SSO_CHILD},
+                _update(41, url="https://sso.example.com/next", status="loading"),
+            ],
+        }
+    )
+    assert out["results"][4]["popups"] == [41, 42]
+    store = out["sessionStore"]
+    assert [p["childTabId"] for p in store[_POPUPS_KEY]] == [41, 42]
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-a", None, 1),
+            "sessionStore": store,
+            "storageGetDelayMs": 40,
+            "tabs": [
+                _RUN_TAB,
+                {**_SSO_POPUP, "active": False},
+                {**_SSO_CHILD, "active": False},
+            ],
+            "steps": [_sync(windowId=1)],
+        }
+    )
+    r = out["results"]
+    assert r[0]["activeRunTabId"] == 30
+    assert r[0]["popups"] == [41, 42]
+    for tab_id in (41, 42):
+        assert any(
+            m["tabId"] == tab_id and m["type"] == "SET_RUN_ACTIVE" and m["active"]
+            for m in out["tabMessages"]
+        )
+
+
+def _rebind_closing_the_proposed_tab(proposal_fails: bool) -> dict:
+    # Run A on tab 30 is rebound to 31, and 31 closes while the proposal (31
+    # proposed, 30 in force) is being written. The proposal lands or fails as
+    # asked; every write after it fails.
+    rejects = {"op": "storageSetRejects", "rejects": [{"key": _BOUND_KEY}]}
+    steps = [_sync(tabId=30), {"op": "storageSetDelay", "ms": 80}]
+    if proposal_fails:
+        steps.append(rejects)
+    steps += [
+        _begin_poll("p1", tabId=31),
+        {"op": "tick"},
+        {"op": "close", "tabId": 31},
+        rejects,
+        {"op": "await", "id": "p1"},
+        {"op": "sleep", "ms": 300},
+    ]
+    return _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-a", None, 1),
+            "tabs": [_RUN_TAB, _OTHER_RUN_TAB],
+            "steps": steps,
+        }
+    )
+
+
+def test_closing_the_proposed_tab_before_a_failed_proposal_keeps_the_run() -> None:
+    # The proposal fails: storage never named 31 and still holds A on 30. The
+    # live worker keeps A on 30, as a restarted worker with 30 open does.
+    out = _rebind_closing_the_proposed_tab(proposal_fails=True)
+    r = out["results"]
+    store = out["sessionStore"]
+    assert not any(
+        (s["values"].get(_BOUND_KEY) or {}).get("tabId") == 31
+        for s in out["sessionSets"]
+    )
+    assert store[_BOUND_KEY] == {"runId": "run-a", "tabId": 30}
+    assert "openadapt_copilot_revoked_run" not in store
+    assert r[-1]["activeRunTabId"] == 30
+    tab, _ = _restarted_run_tab(store, tabs=[_RUN_TAB])
+    assert tab == 30
+
+
+def test_closing_the_proposed_tab_before_a_stored_proposal_revokes_the_run() -> None:
+    # The proposal lands after 31 closed, and the revocation fails: storage
+    # names 31, closed, as proposed. The live worker revokes A once the
+    # proposal is stored, as a restarted worker with 30 open does.
+    out = _rebind_closing_the_proposed_tab(proposal_fails=False)
+    r = out["results"]
+    store = out["sessionStore"]
+    assert store[_BOUND_KEY] == {"runId": "run-a", "tabId": 31}
+    assert store[_COMMITTED_KEY] == {"runId": "run-a", "tabId": 30}
+    assert "openadapt_copilot_revoked_run" not in store
+    assert r[-1]["activeRunTabId"] is None
+    assert not any(
+        m["tabId"] == 31 and m["type"] == "SET_RUN_ACTIVE" and m["active"]
+        for m in out["tabMessages"]
+    )
+    tab, messages = _restarted_run_tab(store, tabs=[_RUN_TAB])
+    assert tab is None
+    assert not any(
+        m["tabId"] == 30 and m["type"] == "SET_RUN_ACTIVE" and m["active"]
+        for m in messages
+    )
 
 
 def test_a_popup_write_during_a_rebind_keeps_the_proposal_for_a_restart() -> None:

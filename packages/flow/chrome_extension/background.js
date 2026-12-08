@@ -96,10 +96,19 @@ let authPauseByTab = new Map(); // tabId -> { paused: true, kind, tabId, origin,
 // The bound run, the last-run tab, the popups and the revoked run are always
 // written together, as one snapshot of this worker's state. True while that
 // stored snapshot may differ from memory: a write failed, or one that was
-// superseded landed last. Every poll writes the whole snapshot again until one
-// is stored, so a restarted worker never reads a binding to one tab and a
-// last-run tab of another, or a run's binding a newer run already replaced.
+// superseded landed last. Every poll, and every tab or runtime event after it
+// (retryStaleSession), writes the whole snapshot again until one is stored, so
+// a restarted worker never reads a binding to one tab and a last-run tab of
+// another, a run's binding a newer run already replaced, or a popup this
+// worker already let go.
 let sessionPersistDirty = false;
+// A retry of the whole snapshot (retryStaleSession) is queued: events that
+// arrive meanwhile queue no other.
+let sessionRetryQueued = false;
+// The popups storage may hold: those the last stored snapshot (or the state
+// read at startup) named. A failed write that lets one of them go removes the
+// stored popups instead, when it can (see persistSessionValues).
+let storedPopupIds = new Set();
 // Every session write waits for the one before it to settle, so storage
 // always ends with the last write issued: a slow write never lands over a
 // newer one. A run state write builds its values when its turn comes, from
@@ -646,6 +655,19 @@ async function bindRunTab(runId, tabId, generation, syncSeq) {
     });
     // A proposal that failed to store leaves the binding in force there.
     if (!stored) pending.proposed = false;
+    else pending.proposalStored = true;
+    // The proposed tab closed while its proposal was being written, and it
+    // is stored: a restarted worker reads the run on a closed tab and revokes
+    // it, so this worker does too (see closeTabState). Had it failed, the run
+    // would stay on its tab here, as storage holds it.
+    if (
+      stored &&
+      pending.closedBeforeProposalStored &&
+      boundRunId === runId &&
+      runId !== revokedRunId
+    ) {
+      revokeRun(runId, tabId);
+    }
     if (stored && canLand()) return await commitBinding(pending, binding, prevTabId);
   } finally {
     pendingBinds.delete(pending);
@@ -898,6 +920,7 @@ function persistSessionValues(values) {
     const built = build();
     if (!built) return false;
     const ok = await writeSessionValues(built);
+    if (SESSION_POPUPS_KEY in built) await settleStoredPopups(built[SESSION_POPUPS_KEY], ok);
     if (!(SESSION_BOUND_RUN_KEY in built)) return ok;
     if (ok && revokedRunId && built[SESSION_REVOKED_RUN_KEY] === revokedRunId) {
       persistedRevokedRunId = revokedRunId;
@@ -914,6 +937,34 @@ function persistSessionValues(values) {
     () => {}
   );
   return write;
+}
+
+// Track the popups storage holds after a write of `popups`. A failed write
+// that lets a stored popup go leaves it in storage, where a restarted worker
+// could restore it if its tab later loads a web page again: the stored popups
+// are removed instead, if storage allows that, and the next event writes the
+// ones still tracked again (retryStaleSession). Runs in the write's turn.
+async function settleStoredPopups(popups, ok) {
+  const ids = (Array.isArray(popups) ? popups : [])
+    .map((e) => e && e.childTabId)
+    .filter((id) => Number.isInteger(id));
+  if (ok) {
+    storedPopupIds = new Set(ids);
+    return;
+  }
+  const kept = new Set(ids);
+  if (!Array.from(storedPopupIds).some((id) => !kept.has(id))) return;
+  if (await removeSessionKeys([SESSION_POPUPS_KEY])) storedPopupIds = new Set();
+}
+
+function removeSessionKeys(keys) {
+  try {
+    if (chrome && chrome.storage && chrome.storage.session && typeof chrome.storage.session.remove === 'function') {
+      const p = chrome.storage.session.remove(keys);
+      if (p && typeof p.then === 'function') return p.then(() => true, () => false);
+    }
+  } catch (e) {}
+  return Promise.resolve(false);
 }
 
 function writeSessionValues(values) {
@@ -933,6 +984,19 @@ function writeSessionValues(values) {
 async function retrySessionPersist() {
   if (!sessionPersistDirty) return true;
   return persistRunSnapshot();
+}
+
+// After a failed write, a tab or runtime event writes the whole run state
+// again, without waiting for it: storage drops a popup this worker let go
+// (or holds whatever else memory changed) as soon as storage takes writes
+// again, not only at the next poll.
+function retryStaleSession() {
+  if (!sessionPersistDirty || !sessionHydrated || sessionHydrating || sessionRetryQueued) return;
+  sessionRetryQueued = true;
+  const done = () => {
+    sessionRetryQueued = false;
+  };
+  retrySessionPersist().then(done, done);
 }
 
 function hasSessionStorage() {
@@ -1104,6 +1168,11 @@ function mergeStoredSession(data) {
       ? storedBound.runId
       : null;
   if (data && Array.isArray(data[SESSION_POPUPS_KEY])) {
+    storedPopupIds = new Set(
+      data[SESSION_POPUPS_KEY]
+        .map((e) => e && e.childTabId)
+        .filter((id) => Number.isInteger(id))
+    );
     // A restored popup belongs only to the run it was opened for (a
     // legacy entry with no owner, to the stored run), never to a
     // recording: no recording survives a worker restart.
@@ -1627,7 +1696,7 @@ function closeTabState(tabId) {
     runEpoch += 1;
   }
   // A tab closed while its binding was being written: the run never binds
-  // it, nor any other tab.
+  // it, nor any other tab, once storage may hold that binding.
   let closedPendingBind = false;
   // A binding a newer run change or poll superseded lands nowhere, so its tab
   // closing never revokes the run's newer tab. One being committed still
@@ -1648,7 +1717,16 @@ function closeTabState(tabId) {
     }
     if (pending.tabId !== tabId) continue;
     pending.closed = true;
-    if (pending.runId === boundRunId && pendingBindCanLand(pending)) closedPendingBind = true;
+    if (pending.runId !== boundRunId || !pendingBindCanLand(pending)) continue;
+    // A rebind's proposal not yet stored leaves storage with the run on its
+    // tab, where a restarted worker keeps it: the run stays there unless that
+    // proposal is stored after all (bindRunTab revokes it then). A first
+    // binding stored with no tab is revoked on restart either way.
+    if (Number.isInteger(boundRunTabId) && !pending.proposalStored) {
+      pending.closedBeforeProposalStored = true;
+    } else {
+      closedPendingBind = true;
+    }
   }
   const deferred = Boolean(committingAway) && !closedPendingBind;
   if (deferred) committingAway.oldTabClosed = true;
@@ -1854,7 +1932,10 @@ if (typeof chrome !== 'undefined') {
   void ensureSessionHydrated();
   try {
     if (chrome.tabs && chrome.tabs.onCreated && typeof chrome.tabs.onCreated.addListener === 'function') {
-      chrome.tabs.onCreated.addListener(handleOpenedTab);
+      chrome.tabs.onCreated.addListener((tab) => {
+        handleOpenedTab(tab);
+        retryStaleSession();
+      });
     }
     if (chrome.tabs && chrome.tabs.onUpdated && typeof chrome.tabs.onUpdated.addListener === 'function') {
       chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
@@ -1865,16 +1946,17 @@ if (typeof chrome !== 'undefined') {
         if (changeInfo && changeInfo.status === 'complete' && isTabAuthPaused(tabId)) {
           notifyTabAuthPaused(tabId, true);
         }
+        retryStaleSession();
       });
     }
     if (chrome.tabs && chrome.tabs.onRemoved && typeof chrome.tabs.onRemoved.addListener === 'function') {
       chrome.tabs.onRemoved.addListener((tabId) => {
-        void handleClosedChildTab(tabId);
+        void handleClosedChildTab(tabId).then(retryStaleSession, retryStaleSession);
       });
     }
     if (chrome.windows && chrome.windows.onRemoved && typeof chrome.windows.onRemoved.addListener === 'function') {
       chrome.windows.onRemoved.addListener((windowId) => {
-        void handleClosedChildWindow(windowId);
+        void handleClosedChildWindow(windowId).then(retryStaleSession, retryStaleSession);
       });
     }
     if (chrome.windows && chrome.windows.onFocusChanged && typeof chrome.windows.onFocusChanged.addListener === 'function') {
@@ -2428,6 +2510,9 @@ async function startRecordingInWindow(windowId) {
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg !== 'object') return;
+  // A poll retries the stored state itself, after it hydrates and waits for
+  // any commit in flight.
+  if (msg.type !== 'COPILOT_SYNC_STATE') retryStaleSession();
   if (msg.type === 'GET_RECORDING') {
     const isSidePanel =
       sender &&
@@ -2906,6 +2991,8 @@ if (typeof globalThis !== 'undefined') {
       pendingPopups.clear();
       tabsEvictedBeforeHydration.clear();
       sessionPersistDirty = false;
+      sessionRetryQueued = false;
+      storedPopupIds = new Set();
       sessionWriteQueue = Promise.resolve();
       runCommitSettled = null;
       runTabDecisionSeq = 0;
