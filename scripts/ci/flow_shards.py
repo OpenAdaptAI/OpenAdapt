@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import posixpath
 import re
 import statistics
 import sys
@@ -47,6 +48,11 @@ def load(path: Path = DURATIONS) -> dict[str, float]:
     return json.loads(path.read_text(encoding="utf-8"))["seconds"]
 
 
+def _canonical_path(path: str) -> str:
+    """Normalize path separators and redundant segments to a canonical POSIX form."""
+    return posixpath.normpath(path.replace("\\", "/"))
+
+
 def _keep_subdirs_contiguous(shard: list[str]) -> list[str]:
     """Keep files sharing any subdirectory contiguous within a shard.
 
@@ -54,43 +60,50 @@ def _keep_subdirs_contiguous(shard: list[str]) -> list[str]:
     that subdirectory when a file from another directory appears between them.
     Placing each subdirectory's files contiguously at its longest member's
     position keeps every conftest.py attached while preserving longest-first
-    ordering for top-level files and within each subdirectory.
+    ordering for direct siblings at each directory level.
     """
     if len(shard) <= 1:
         return list(shard)
 
-    def _order(items: list[str], depth: int) -> list[str]:
+    out: list[str] = []
+    stack: list[tuple[list[tuple[str, list[str]]], int]] = [
+        ([(f, _canonical_path(f).split("/")) for f in shard], 0)
+    ]
+    while stack:
+        items, depth = stack.pop()
         if len(items) <= 1:
-            return items
-        buckets: dict[str, list[str]] = {}
-        for f in items:
-            parts = f.split("/")
+            out.extend(f for f, _ in items)
+            continue
+        buckets: dict[str, list[tuple[str, list[str]]]] = {}
+        for item in items:
+            _, parts = item
             if len(parts) - 1 > depth:
-                buckets.setdefault("/".join(parts[: depth + 1]), []).append(f)
-        out: list[str] = []
+                buckets.setdefault(parts[depth], []).append(item)
         emitted: set[str] = set()
-        for f in items:
-            parts = f.split("/")
+        work: list[tuple[list[tuple[str, list[str]]], int]] = []
+        for item in items:
+            f, parts = item
             if len(parts) - 1 > depth:
-                key = "/".join(parts[: depth + 1])
+                key = parts[depth]
                 if key not in emitted:
                     emitted.add(key)
-                    out.extend(_order(buckets[key], depth + 1))
+                    work.append((buckets[key], depth + 1))
             else:
-                out.append(f)
-        return out
-
-    return _order(shard, 0)
+                work.append(([item], depth))
+        stack.extend(reversed(work))
+    return out
 
 
 def plan(files: list[str], shards: int, seconds: dict[str, float]) -> list[list[str]]:
     """Shards of `files`, each longest first, with about equal total time."""
-    known = [seconds[f] for f in files if f in seconds]
+    norm_seconds = {_canonical_path(k): v for k, v in seconds.items()}
+    unique_files = sorted({_canonical_path(f) for f in files})
+    known = [norm_seconds[f] for f in unique_files if f in norm_seconds]
     default = statistics.median(known) if known else 1.0
-    cost = {f: seconds.get(f, default) for f in files}
+    cost = {f: norm_seconds.get(f, default) for f in unique_files}
     loads = [0.0] * shards
     out: list[list[str]] = [[] for _ in range(shards)]
-    for f in sorted(set(files), key=lambda f: (-cost[f], f)):
+    for f in sorted(unique_files, key=lambda f: (-cost[f], f)):
         i = min(range(shards), key=lambda i: (loads[i], i))
         out[i].append(f)
         loads[i] += cost[f]
