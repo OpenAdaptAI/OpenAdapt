@@ -2550,6 +2550,9 @@ if (typeof globalThis !== 'undefined') {
       pendingPopups.clear();
       tabsEvictedBeforeHydration.clear();
       sessionPersistDirty = false;
+      sessionWriteSeq = 0;
+      sessionWritesInFlight = 0;
+      runTabDecisionSeq = 0;
       authPauseByTab = new Map();
       persistSession(SESSION_POPUPS_KEY, []);
       persistSession(SESSION_AUTH_KEY, []);
