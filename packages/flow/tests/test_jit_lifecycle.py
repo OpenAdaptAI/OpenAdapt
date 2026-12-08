@@ -1062,6 +1062,43 @@ def test_a_plaintext_draft_covers_only_its_own_root(
         assert asyncio.run(from_a_task()) == [False, True]
 
 
+def test_a_task_that_outlives_its_plaintext_draft_block_seals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``ContextVar.reset`` restores only the exiting context. A task started
+    inside the block holds a copy that still named the draft, so a write it
+    made after the block closed was plaintext."""
+
+    import asyncio
+
+    from openadapt_flow import at_rest
+
+    for name in (at_rest.OPT_OUT_ENV, at_rest.ENCRYPT_ENV, at_rest.MODE_ENV):
+        monkeypatch.delenv(name, raising=False)
+    draft_dir = tmp_path / "draft"
+
+    async def main() -> tuple[bool, bool]:
+        started, resume = asyncio.Event(), asyncio.Event()
+
+        async def child() -> tuple[bool, bool]:
+            before = at_rest.seal_new("a compiled bundle", draft_dir / "bundle")
+            started.set()
+            await resume.wait()
+            after = at_rest.seal_new("a compiled bundle", draft_dir / "bundle")
+            return before, after
+
+        with at_rest.plaintext_draft("a JIT draft", root=draft_dir):
+            task = asyncio.create_task(child())
+            await started.wait()
+        assert at_rest.seal_new("a compiled bundle", draft_dir / "bundle")
+        resume.set()
+        return await task
+
+    before, after = asyncio.run(main())
+    assert before is False
+    assert after is True
+
+
 def _bare_recordings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, count: int
 ) -> list[Any]:

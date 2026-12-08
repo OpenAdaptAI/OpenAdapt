@@ -52,6 +52,7 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Iterator, Optional
 
@@ -764,9 +765,20 @@ def key_location() -> Optional[str]:
 DEFAULT_SEALS_ARTIFACTS: Final[bool] = True
 
 
-#: Set by :func:`plaintext_draft` for one block on one thread (or task): the
-#: source to record and the resolved directory the exception covers.
-_PLAINTEXT_DRAFT: contextvars.ContextVar[Optional[tuple[str, Path]]] = (
+@dataclass
+class _PlaintextDraft:
+    """One :func:`plaintext_draft` block: the source to record, the resolved
+    directory the exception covers, and whether the block is still open."""
+
+    source: str
+    root: Path
+    active: bool = True
+
+
+#: Set by :func:`plaintext_draft` for one block on one thread (or task). A
+#: task or worker started inside the block inherits the same handle, so
+#: closing the block (``active = False``) ends the exception for it too.
+_PLAINTEXT_DRAFT: contextvars.ContextVar[Optional[_PlaintextDraft]] = (
     contextvars.ContextVar("openadapt_plaintext_draft", default=None)
 )
 
@@ -778,25 +790,28 @@ def plaintext_draft(source: str, *, root: Path | str) -> Iterator[None]:
     For an artifact that is plaintext by design, such as a JIT draft
     recompiled in place. The exception covers only paths inside ``root``:
     a write anywhere else keeps the default, including from an asyncio task
-    or worker that inherits this context. Unlike :func:`opted_out`, it
+    or worker that inherits this context. It ends when the block exits, also
+    for such a task that runs on after it. Unlike :func:`opted_out`, it
     changes no environment variable, so another thread, a child process and
     everything after the block keep the default. Strict mode still seals
     (and the caller refuses first, through :func:`unsealed_write`).
     """
-    token = _PLAINTEXT_DRAFT.set((source, Path(root).resolve()))
+    handle = _PlaintextDraft(source, Path(root).resolve())
+    token = _PLAINTEXT_DRAFT.set(handle)
     try:
         yield
     finally:
+        handle.active = False
         _PLAINTEXT_DRAFT.reset(token)
 
 
 def _inside_plaintext_draft(path: Path | str) -> Optional[str]:
-    """The :func:`plaintext_draft` source when ``path`` is inside its root."""
+    """The :func:`plaintext_draft` source when ``path`` is inside the root of
+    a block that is still open."""
     draft = _PLAINTEXT_DRAFT.get()
-    if draft is None:
+    if draft is None or not draft.active:
         return None
-    source, root = draft
-    return source if Path(path).resolve().is_relative_to(root) else None
+    return draft.source if Path(path).resolve().is_relative_to(draft.root) else None
 
 
 def seal_new(artifact: str, path: Path | str) -> bool:

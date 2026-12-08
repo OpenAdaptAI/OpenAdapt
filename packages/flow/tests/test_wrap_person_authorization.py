@@ -247,6 +247,41 @@ def test_a_kept_statement_that_no_longer_verifies_says_what_to_remove(
     assert str(tmp_path / "program") in exc.value.message
 
 
+def test_a_kept_statement_missing_a_required_forbidden_action_is_not_reused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A statement signed before downloads and HTTP DELETE joined the
+    forbidden list still verified, for the same task and inputs, and was
+    reused: the retry ran with the older, broader permission."""
+    from openadapt_flow.wrap import person_authorization as pa
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            pa,
+            "FORBIDDEN_ACTIONS",
+            tuple(
+                a
+                for a in pa.FORBIDDEN_ACTIONS
+                if a not in ("download", "delete_request")
+            ),
+        )
+        first = _sign(tmp_path, "y")
+    kept = tmp_path / "program" / "teach-authorization"
+    ta.copy_into(first.statement, kept)
+    check = ta.TeachAuthority(
+        kept / ta.STATEMENT_FILE,
+        key_dir=tmp_path / "keys",
+        approver_root=first.approver_root,
+    ).verify(purpose="teach", task_id="skill-0123456789abcdef")
+    assert check.ok and "download" not in check.statement.forbidden.actions
+    # Nothing is asked: the kept statement is refused, not replaced.
+    with pytest.raises(PersonAuthorizationError) as exc:
+        _sign(tmp_path, kept_dir=kept)
+    assert exc.value.code == "teach_auth_pending_draft"
+    assert "delete_request, download" in exc.value.message
+    assert str(tmp_path / "program") in exc.value.message
+
+
 def test_someone_elses_roster_is_never_joined(tmp_path: Path) -> None:
     _sign(tmp_path, "y", person="Pat Example")
     with pytest.raises(PersonAuthorizationError) as exc:

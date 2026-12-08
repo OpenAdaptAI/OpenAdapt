@@ -320,6 +320,19 @@ def person_teach_authority(
                 raise PersonAuthorizationError(
                     "teach_auth_pending_draft", f"{stale} ({exc.code})"
                 ) from exc
+            # A statement signed before an action joined the forbidden list
+            # allows that action now: it no longer covers this run.
+            missing = set(spec["forbidden"]["actions"]) - set(
+                check.statement.forbidden.actions
+            )
+            if missing:
+                raise PersonAuthorizationError(
+                    "teach_auth_pending_draft",
+                    f"{kept_dir} holds a teach authorization from an earlier "
+                    "attempt that doesn't forbid everything this run must "
+                    f"forbid ({', '.join(sorted(missing))}). Remove "
+                    f"{Path(kept_dir or '.').parent} to teach this task again",
+                )
             out(f"Using the permission you gave for this task earlier ({kept}).")
             return reused
     else:

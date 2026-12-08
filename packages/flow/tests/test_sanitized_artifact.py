@@ -469,7 +469,7 @@ def test_a_repeated_json_key_is_refused_before_scrubbing(tmp_path, suffix):
     published with it."""
     from openadapt_flow.sanitized_artifact import _scrub_structured_text
 
-    with pytest.raises(SanitizationError, match="repeats the key 'x'"):
+    with pytest.raises(SanitizationError, match="duplicate JSON object key"):
         _scrub_structured_text(
             _DUPLICATE_KEY_JSON + "\n",
             suffix=suffix,
@@ -483,7 +483,7 @@ def test_a_repeated_json_key_is_refused_before_scrubbing(tmp_path, suffix):
     source = _recording(tmp_path)
     (source / f"extra{suffix}").write_text(_DUPLICATE_KEY_JSON + "\n", encoding="utf-8")
     destination = tmp_path / "sanitized"
-    with pytest.raises(SanitizationError, match="repeats the key 'x'"):
+    with pytest.raises(SanitizationError, match="duplicate JSON object key"):
         sanitize_artifact(source, destination, kind="recording")
     if destination.exists():
         assert all(
@@ -503,7 +503,7 @@ def test_approval_rescan_refuses_a_repeated_json_key(tmp_path):
     assert '"SENSITIVE_VALUE","patient":1' in (dest / "meta.json").read_text(
         encoding="utf-8"
     )
-    with pytest.raises(SanitizationError, match="repeats the key 'patient'"):
+    with pytest.raises(SanitizationError, match="duplicate JSON object key"):
         approve_derivative(dest, source=source, reviewer="alice")
 
 
@@ -2666,3 +2666,244 @@ def test_a_string_in_a_number_field_is_replaced_even_if_unrecognized(tmp_path):
     # A malformed viewport is replaced as a whole.
     assert out_layout["steps"]["step_002"]["viewport"] == REDACTED
     assert out_layout["steps"]["step_002"]["char_width"] == 8.4
+
+
+# --- R2: approval archives only verified bytes; strict JSON everywhere ---
+
+
+def test_a_nested_sanitization_manifest_name_is_inventoried_not_exempt(tmp_path):
+    """Only the root ``.openadapt-sanitization.json`` is metadata. A file of
+    that name added deeper after sanitization reached the approved archive
+    with no hash check or rescan."""
+    source = _recording(tmp_path)
+    dest = tmp_path / "sanitized"
+    sanitize_artifact(source, dest, kind="recording")
+    (dest / "frames" / MANIFEST_NAME).write_text(
+        '{"patient": "PATIENT_MRN_999111"}', encoding="utf-8"
+    )
+    with pytest.raises(SanitizationError, match="not fully inventoried"):
+        approve_derivative(dest, source=source, reviewer="alice")
+    assert not approved_archive_path(dest).exists()
+
+
+def test_the_approved_archive_holds_only_the_verified_inventory(tmp_path):
+    dest, approval, archive = _approved_recording(tmp_path)
+    manifest = json.loads((dest / MANIFEST_NAME).read_text(encoding="utf-8"))
+    with zipfile.ZipFile(archive) as zf:
+        names = set(zf.namelist())
+    assert names == {entry["path"] for entry in manifest["files"]} | {MANIFEST_NAME}
+
+
+def test_a_root_sanitization_manifest_with_a_repeated_key_is_refused(tmp_path):
+    """``json.loads`` kept the last value, so the parsed manifest (and its
+    hash) stayed valid while the archive copied the raw bytes holding the
+    discarded value."""
+    source = _recording(tmp_path)
+    dest = tmp_path / "sanitized"
+    sanitize_artifact(source, dest, kind="recording")
+    path = dest / MANIFEST_NAME
+    text = path.read_text(encoding="utf-8")
+    assert text.startswith("{\n")
+    path.write_text('{\n  "kind": "PATIENT_MRN_999111",\n' + text[2:], encoding="utf-8")
+    with pytest.raises(SanitizationError, match="duplicate JSON object key") as exc:
+        approve_derivative(dest, source=source, reviewer="alice")
+    assert "PATIENT_MRN_999111" not in str(exc.value)
+    with pytest.raises(SanitizationError, match="duplicate JSON object key"):
+        load_and_verify_derivative(dest)
+    assert not approved_archive_path(dest).exists()
+
+
+def _phi_free_canonical_bundle(tmp_path: Path) -> Path:
+    bundle = tmp_path / "bundle"
+    template = bundle / "templates" / "step_000.png"
+    template.parent.mkdir(parents=True)
+    template.write_bytes(_png())
+    workflow = Workflow(
+        name="intake",
+        recording_id="c770c8bdbb6c4864a5e29eec19f4bafd",
+        viewport=(8, 8),
+        steps=[
+            Step(
+                id="step_000",
+                intent="open the form",
+                action=ActionKind.CLICK,
+                anchor=Anchor(
+                    template="templates/step_000.png",
+                    region=(0, 0, 8, 8),
+                    click_point=(4, 4),
+                ),
+                expect=[
+                    Postcondition(
+                        kind=PostconditionKind.REGION_STABLE,
+                        region=(0, 0, 8, 8),
+                        phash="0000000000000000",
+                        template="templates/step_000.png",
+                    )
+                ],
+            )
+        ],
+    )
+    workflow.save(bundle)
+    (bundle / "workflow.py").write_text(render_workflow_py(workflow), encoding="utf-8")
+    return bundle
+
+
+def test_a_canonical_bundle_sidecar_manifest_is_parsed_strictly(tmp_path):
+    """The workflow loads its embedded manifest and leaves ``manifest.json``
+    unread, and sanitization copied the sidecar verbatim, so a value hidden
+    behind a repeated key survived."""
+    bundle = _phi_free_canonical_bundle(tmp_path)
+    assert json.loads((bundle / "workflow.json").read_text()).get("manifest")
+    sidecar = bundle / "manifest.json"
+    text = sidecar.read_text(encoding="utf-8")
+    assert text.startswith("{")
+    sidecar.write_text(
+        '{"PATIENT_MRN_999111": 1, "PATIENT_MRN_999111": 2, ' + text[1:],
+        encoding="utf-8",
+    )
+    Workflow.load(bundle)  # the embedded manifest still verifies
+    destination = tmp_path / "sanitized"
+    with pytest.raises(SanitizationError, match="duplicate JSON object key") as exc:
+        sanitize_artifact(bundle, destination, kind="bundle")
+    assert "PATIENT_MRN_999111" not in str(exc.value)
+    assert not destination.exists()
+
+
+def test_a_canonical_bundle_sidecar_manifest_must_match_the_sealed_one(tmp_path):
+    bundle = _phi_free_canonical_bundle(tmp_path)
+    sidecar = bundle / "manifest.json"
+    data = json.loads(sidecar.read_text(encoding="utf-8"))
+    data["note"] = "PATIENT_MRN_999111"
+    sidecar.write_text(json.dumps(data), encoding="utf-8")
+    destination = tmp_path / "sanitized"
+    with pytest.raises(SanitizationError, match="does not match the sealed"):
+        sanitize_artifact(bundle, destination, kind="bundle")
+    assert not destination.exists()
+
+
+def test_an_unchanged_canonical_bundle_sidecar_still_sanitizes(tmp_path):
+    bundle = _phi_free_canonical_bundle(tmp_path)
+    destination = tmp_path / "sanitized"
+    sanitize_artifact(bundle, destination, kind="bundle")
+    assert (destination / "manifest.json").read_bytes() == (
+        bundle / "manifest.json"
+    ).read_bytes()
+    approve_derivative(destination, source=bundle, reviewer="privacy-reviewer")
+
+
+def test_a_repeated_json_key_is_never_named_in_errors_or_cli_output(tmp_path, capsys):
+    """A JSON key can itself be a patient identifier, and ``sanitize``
+    prints the error."""
+    import argparse
+
+    from openadapt_flow.__main__ import _cmd_sanitize
+    from openadapt_flow.sanitized_artifact import _load_json
+
+    key = "PATIENT_MRN_999111"
+    document = f'{{"{key}": 1, "{key}": 2}}'
+    with pytest.raises(SanitizationError) as exc:
+        _load_json(document)
+    assert key not in str(exc.value)
+    assert key not in repr(exc.value)
+
+    source = _recording(tmp_path)
+    (source / "extra.json").write_text(document, encoding="utf-8")
+    code = _cmd_sanitize(
+        argparse.Namespace(
+            path=str(source),
+            out=str(tmp_path / "sanitized"),
+            kind="recording",
+            redactions=None,
+            overwrite=False,
+        )
+    )
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "duplicate JSON object key" in captured.out
+    assert key not in captured.out
+    assert key not in captured.err
+
+
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+def test_a_non_finite_json_number_is_refused(tmp_path, constant):
+    from openadapt_flow.sanitized_artifact import _load_json
+
+    with pytest.raises(SanitizationError, match="non-finite JSON number"):
+        _load_json(f'{{"viewport": [1280, {constant}]}}')
+    bundle, keys = tmp_path / "bundle", tmp_path / "keys"
+    _wrap_files(bundle, keys=keys)
+    layout_path = bundle / "templates" / "layout_fingerprint.json"
+    text = json.dumps(json.loads(layout_path.read_text(encoding="utf-8")))
+    assert '"viewport": [1280, 800]' in text
+    layout_path.write_text(
+        text.replace('"viewport": [1280, 800]', f'"viewport": [1280, {constant}]'),
+        encoding="utf-8",
+    )
+    with pytest.raises(SanitizationError, match="non-finite JSON number"):
+        sanitize_artifact(bundle, tmp_path / "sanitized", kind="bundle")
+
+
+def test_a_viewport_pair_requires_finite_numbers():
+    from openadapt_flow.sanitized_artifact import _is_number_pair
+
+    assert not _is_number_pair([1280, float("inf")])
+    assert not _is_number_pair([float("-inf"), 800])
+    assert not _is_number_pair([float("nan"), 800])
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        # A hex-shaped identifier in a coordinate slot.
+        ["35009404e49e6eb9", "abcdef0123456789abcd", 122.0, 40, 24],
+        ["35009404e49e6eb9", 52.0, 122.0, 40, "abcdef0123456789abcd"],
+        # Wrong length.
+        ["35009404e49e6eb9", 52.0, 122.0, 40],
+        ["35009404e49e6eb9", 52.0, 122.0, 40, 24, "abcdef0123456789abcd"],
+        # Not a digest first.
+        ["OPAQUE_CLINIC_TOKEN", 52.0, 122.0, 40, 24],
+        [52.0, 52.0, 122.0, 40, 24],
+        # Booleans are not coordinates.
+        ["35009404e49e6eb9", True, 122.0, 40, 24],
+        "abcdef0123456789abcd",
+        {"abcdef0123456789abcd": 1},
+    ],
+)
+def test_a_malformed_scale_landmark_row_is_replaced_whole(tmp_path, row):
+    """Every element of a landmark row was declared hex, so a hex-shaped
+    identifier in a coordinate slot passed through."""
+    from openadapt_flow.report_redaction import REDACTED
+
+    privacy.set_text_scrubber(PresidioLikeScrubber())
+    bundle, keys = tmp_path / "bundle", tmp_path / "keys"
+    _wrap_files(bundle, keys=keys)
+    layout_path = bundle / "templates" / "layout_fingerprint.json"
+    layout = json.loads(layout_path.read_text())
+    layout["scale_landmarks"]["steps"]["step_002"] = [
+        ["35009404e49e6eb9", 52.0, 122.0, 40, 24],
+        row,
+    ]
+    layout_path.write_text(json.dumps(layout), encoding="utf-8")
+
+    destination = tmp_path / "sanitized"
+    sanitize_artifact(bundle, destination, kind="bundle")
+
+    for rel, data in _tree(destination).items():
+        assert b"abcdef0123456789abcd" not in data, rel
+        assert b"OPAQUE_CLINIC_TOKEN" not in data, rel
+    out_layout = json.loads(
+        (destination / "templates" / "layout_fingerprint.json").read_text()
+    )
+    assert out_layout["scale_landmarks"]["steps"]["step_002"] == [
+        ["35009404e49e6eb9", 52.0, 122.0, 40, 24],
+        REDACTED,
+    ]
+
+
+def test_a_landmark_row_requires_a_digest_and_four_finite_numbers():
+    from openadapt_flow.sanitized_artifact import _is_landmark_row
+
+    assert _is_landmark_row(["35009404e49e6eb9", 52.0, 122.0, 40, 24])
+    assert not _is_landmark_row(["35009404e49e6eb9", float("inf"), 122.0, 40, 24])
+    assert not _is_landmark_row(["35009404e49e6eb9", 52.0, float("nan"), 40, 24])
+    assert not _is_landmark_row(("35009404e49e6eb9", 52.0, 122.0, 40, 24))

@@ -27,6 +27,7 @@ import hmac
 import html
 import importlib.metadata
 import json
+import math
 import mimetypes
 import os
 import re
@@ -642,6 +643,10 @@ _SHAPES: dict[str, re.Pattern[str]] = {
         # Exactly two numbers, such as a frame's width and height. It matches
         # no string: anything but a two-number list is replaced as a whole.
         "number_pair": r"(?!)",
+        # A scale landmark (runtime/render_scale.py): a label digest and four
+        # numbers, its centre and size. It matches no string: anything but
+        # that five-item list is replaced as a whole.
+        "landmark_row": r"(?!)",
         # A principal that may leave the machine: a namespaced machine handle
         # (``ci:release``, ``agent:generic``, ``service:intake``), a key
         # fingerprint, a repair's policy or probe approver, or the keyed HMAC
@@ -1057,6 +1062,7 @@ def _declared_bundle_files() -> dict[str, _DeclaredFields]:
         {
             "schema": "schema",
             "scale_landmarks.salt": "hex",
+            "scale_landmarks.steps.*.*": "landmark_row",
             "scale_landmarks.steps.*.*.*": "hex",
             "steps.*.char_width": "number",
             "steps.*.lines": "number",
@@ -1136,15 +1142,33 @@ def _merge_applied_redactions(
         current["matches"] += item["matches"]
 
 
+def _is_finite_number(value: Any) -> bool:
+    """Whether ``value`` is a finite JSON number (no booleans, NaN or infinity)."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
+
+
 def _is_number_pair(value: Any) -> bool:
-    """Whether ``value`` is a list of exactly two numbers (no booleans)."""
+    """Whether ``value`` is a list of exactly two finite numbers."""
     return (
         isinstance(value, list)
         and len(value) == 2
-        and all(
-            isinstance(item, (int, float)) and not isinstance(item, bool)
-            for item in value
-        )
+        and all(_is_finite_number(item) for item in value)
+    )
+
+
+def _is_landmark_row(value: Any) -> bool:
+    """Whether ``value`` is ``[digest, x, y, w, h]``: a hex label digest and
+    four finite numbers, as render_scale writes a scale landmark."""
+    return (
+        isinstance(value, list)
+        and len(value) == 5
+        and isinstance(value[0], str)
+        and bool(_SHAPES["hex"].fullmatch(value[0]))
+        and all(_is_finite_number(item) for item in value[1:])
     )
 
 
@@ -1158,14 +1182,26 @@ def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:
         if key in result:
-            raise SanitizationError(f"JSON object repeats the key {key!r}")
+            # Never name the key: a key can itself be a patient identifier,
+            # and this message reaches the terminal.
+            raise SanitizationError("duplicate JSON object key")
         result[key] = value
     return result
 
 
+def _reject_json_constant(name: str) -> Any:
+    """A ``parse_constant`` hook: ``NaN``, ``Infinity`` and ``-Infinity`` are
+    not JSON, and no field Flow writes holds one."""
+    raise SanitizationError("non-finite JSON number")
+
+
 def _load_json(text: str) -> Any:
-    """Parse JSON, refusing any object that repeats a key."""
-    return json.loads(text, object_pairs_hook=_unique_json_object)
+    """Parse JSON, refusing a repeated key or a non-finite number."""
+    return json.loads(
+        text,
+        object_pairs_hook=_unique_json_object,
+        parse_constant=_reject_json_constant,
+    )
 
 
 def _scrub_json_value(
@@ -1192,10 +1228,9 @@ def _scrub_json_value(
         from openadapt_flow.report_redaction import REDACTED
 
         return REDACTED, []
-    if (
-        fields is not None
-        and fields.shape_at(path) == "number_pair"
-        and not _is_number_pair(value)
+    if fields is not None and (
+        (fields.shape_at(path) == "number_pair" and not _is_number_pair(value))
+        or (fields.shape_at(path) == "landmark_row" and not _is_landmark_row(value))
     ):
         # A string, an object, a null or a list of another length or type
         # there is replaced whole, whether or not the scrubber recognizes it.
@@ -1235,7 +1270,7 @@ def _scrub_json_value(
                 _merge_applied_redactions(aggregate, key_applied)
             if safe_key in transformed:
                 raise SanitizationError(
-                    f"Scrubbing produced a duplicate JSON key in {rel}: {safe_key!r}"
+                    f"Scrubbing produced a duplicate JSON key in {rel}"
                 )
             updated, applied = _scrub_json_value(
                 child,
@@ -1758,11 +1793,25 @@ def _derivative_files(dest: Path) -> list[Path]:
 
 
 def _tree_rows(dest: Path) -> list[tuple[str, str]]:
+    # Only the root manifest and approval are metadata. A file with either
+    # name deeper in the tree is content: it is inventoried, hashed and
+    # rescanned like any other.
     return [
-        (str(path.relative_to(dest)), _sha256_file(path))
+        (path.relative_to(dest).as_posix(), _sha256_file(path))
         for path in _derivative_files(dest)
-        if path.name not in _SYSTEM_FILES
+        if path.relative_to(dest).as_posix() not in _SYSTEM_FILES
     ]
+
+
+def _require_sidecar_manifest(text: str, workflow: Any, context: str) -> None:
+    """Refuse a bundle's ``manifest.json`` unless it parses strictly (no
+    repeated key, no non-finite number) to the workflow's sealed manifest."""
+    if workflow.manifest is None or _load_json(text) != workflow.manifest.model_dump(
+        mode="json"
+    ):
+        raise SanitizationError(
+            f"{context} found manifest.json does not match the sealed workflow manifest"
+        )
 
 
 def _reseal_sanitized_bundle(
@@ -1968,6 +2017,16 @@ def _sanitize_artifact(
                 # Preserve them byte-for-byte when workflow data is unchanged;
                 # a load-bearing transform reseals/regenerates them below.
                 output, manual = _read(path), []
+                if rel.as_posix() == "manifest.json":
+                    # The workflow loaded its embedded manifest and never read
+                    # this sidecar: check it before its bytes are copied.
+                    try:
+                        text = output.decode("utf-8")
+                    except UnicodeDecodeError as exc:
+                        raise SanitizationError(
+                            "Sanitization found manifest.json is not UTF-8"
+                        ) from exc
+                    _require_sidecar_manifest(text, verified_source, "Sanitization")
                 handler = "utf8-text"
             elif suffix in _TEXT_SUFFIXES:
                 output, manual = _scrub_text_file(
@@ -2097,9 +2156,11 @@ def load_and_verify_derivative(destination: Path) -> dict[str, Any]:
     if not artifacts.is_file(manifest_path):
         raise SanitizationError(f"No {MANIFEST_NAME} in {destination}")
     try:
-        manifest = json.loads(_read_text(manifest_path))
+        manifest = _load_json(_read_text(manifest_path))
     except json.JSONDecodeError as exc:
         raise SanitizationError(f"Invalid sanitization manifest: {exc}") from exc
+    if not isinstance(manifest, dict):
+        raise SanitizationError("Invalid sanitization manifest: not an object")
     if manifest.get("schema_version") != SCHEMA_VERSION:
         raise SanitizationError("Unsupported sanitization manifest version")
     _require_current_transformation(manifest)
@@ -2160,12 +2221,9 @@ def _rescan_derivative_impl(destination: Path) -> dict[str, Any]:
                             "deterministic rendering of workflow.json"
                         )
                 else:
-                    expected_manifest = bundle_workflow.manifest.model_dump(mode="json")
-                    if _load_json(current_text) != expected_manifest:
-                        raise SanitizationError(
-                            "Approval rescan found manifest.json does not match "
-                            "the sealed workflow manifest"
-                        )
+                    _require_sidecar_manifest(
+                        current_text, bundle_workflow, "Approval rescan"
+                    )
                 continue
             suffix = path.suffix.lower()
             _validate_structured_text(suffix, current_text, entry["path"])
@@ -2224,9 +2282,38 @@ def read_approved_archive(destination: Path) -> bytes:
         raise SanitizationError(f"Approved archive cannot be opened: {exc}") from exc
 
 
-def _write_deterministic_archive(destination: Path) -> bytes:
+def _approved_members(
+    destination: Path, manifest: dict[str, Any]
+) -> list[tuple[str, bytes]]:
+    """The archive's members: each inventoried file, read once and checked
+    against its verified hash, and the root manifest, checked to parse
+    strictly to the verified ``manifest``. Nothing else in the directory
+    reaches the archive."""
+    members: list[tuple[str, bytes]] = []
+    for entry in manifest["files"]:
+        data = _read(destination / entry["path"])
+        if _sha256_bytes(data) != entry["derivative_sha256"]:
+            raise SanitizationError(
+                "Derivative files changed after verification; approve again"
+            )
+        members.append((entry["path"], data))
+    raw = _read(destination / MANIFEST_NAME)
+    try:
+        parsed = _load_json(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SanitizationError(f"Invalid sanitization manifest: {exc}") from exc
+    if parsed != manifest:
+        raise SanitizationError(
+            "The sanitization manifest changed after verification; approve again"
+        )
+    members.append((MANIFEST_NAME, raw))
+    return sorted(members, key=lambda member: Path(member[0]))
+
+
+def _write_deterministic_archive(destination: Path, manifest: dict[str, Any]) -> bytes:
     """Freeze the reviewed bytes with stable names, order, metadata, and time.
 
+    Only the verified inventory and the verified root manifest are archived.
     The zip is built in memory. A sealed derivative's archive is encrypted
     before it is written; the approval hashes the zip bytes either way."""
     archive = approved_archive_path(destination)
@@ -2234,17 +2321,14 @@ def _write_deterministic_archive(destination: Path) -> bytes:
     with zipfile.ZipFile(
         buffer, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9
     ) as zf:
-        for path in _derivative_files(destination):
-            if path.name == APPROVAL_NAME:
-                continue
-            rel = path.relative_to(destination).as_posix()
+        for rel, data in _approved_members(destination, manifest):
             info = zipfile.ZipInfo(rel, date_time=(1980, 1, 1, 0, 0, 0))
             info.compress_type = zipfile.ZIP_DEFLATED
             info.external_attr = 0o100600 << 16
             info.create_system = 3
             zf.writestr(
                 info,
-                _read(path),
+                data,
                 compress_type=zipfile.ZIP_DEFLATED,
                 compresslevel=9,
             )
@@ -2297,7 +2381,7 @@ def approve_derivative(
         }
         manifest["approval_verification"] = existing_verification
         _write_manifest(destination, manifest)
-    archive_bytes = _write_deterministic_archive(destination)
+    archive_bytes = _write_deterministic_archive(destination, manifest)
     archive_hash = _sha256_bytes(archive_bytes)
     approval = {
         "schema_version": SCHEMA_VERSION,
@@ -2348,9 +2432,11 @@ def load_valid_approval(destination: Path) -> dict[str, Any]:
             "locally, then approve it."
         )
     try:
-        approval = json.loads(_read_text(path))
+        approval = _load_json(_read_text(path))
     except json.JSONDecodeError as exc:
         raise SanitizationError(f"Invalid approval: {exc}") from exc
+    if not isinstance(approval, dict):
+        raise SanitizationError("Invalid approval: not an object")
     if approval.get("transformation_sha256") != manifest["transformation_sha256"]:
         raise SanitizationError("Approval is stale: transformation identity changed")
     if approval.get("manifest_sha256") != _manifest_hash(manifest):
@@ -2714,7 +2800,7 @@ def build_ingest_manifest(destination: Path) -> dict[str, Any]:
 def _update_entry(destination: Path, rel: str, redaction: dict[str, Any]) -> None:
     manifest_path = destination / MANIFEST_NAME
     try:
-        manifest = json.loads(_read_text(manifest_path))
+        manifest = _load_json(_read_text(manifest_path))
     except (OSError, json.JSONDecodeError) as exc:
         raise SanitizationError(f"Cannot update sanitization manifest: {exc}") from exc
     entry = next((item for item in manifest["files"] if item["path"] == rel), None)
