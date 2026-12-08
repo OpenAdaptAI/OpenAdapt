@@ -200,7 +200,7 @@ class Scene:
 
 MOCKMED = Scene(
     intro=(
-        "OpenAdapt turns a task shown once into a program and checks every "
+        "OpenAdapt turns a task you show it into a program and checks every "
         "save it makes. Here a script stands in for you, in a demo clinic app."
     ),
     starting="Starting the synthetic clinic app",
@@ -224,11 +224,11 @@ MOCKMED = Scene(
 
 OPENEMR = Scene(
     intro=(
-        "show a task once in OpenEMR, run it, then watch it stop before saving a "
+        "show OpenAdapt a task in OpenEMR, run it, then watch it stop before saving a "
         "duplicate chart."
     ),
     starting="Starting OpenEMR",
-    act1_where="a referral as it was demonstrated once in OpenEMR 8.0.0.3",
+    act1_where="a referral as it was demonstrated in OpenEMR 8.0.0.3",
     inputs_noun="referrals",
     checked_in="checked in OpenEMR's record",
     act3_title="Try a referral that matches a chart",

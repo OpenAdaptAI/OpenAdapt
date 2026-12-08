@@ -16,10 +16,10 @@ function welcomeText(): string {
 
 test("says what OpenAdapt does for any app, for a person or an AI agent", () => {
   const text = welcomeText();
-  expect(text).toContain("A person or an AI agent does a workflow once, in any app.");
+  expect(text).toContain("A person or an AI agent does a workflow in any app.");
   expect(text).toContain("checks each save by reading it back");
   expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(
-    "Do a workflow once. OpenAdapt repeats it.",
+    "Show OpenAdapt a workflow. OpenAdapt repeats it.",
   );
 });
 

@@ -1,6 +1,6 @@
 # OpenEMR spike — findings
 
-Can a workflow recorded once against a real third-party application replay
+Can a workflow recorded against a real third-party application replay
 vision-only, deterministically, with zero model calls? This spike ran the
 full record → compile → replay loop against the official OpenEMR public
 demo (`https://demo.openemr.io/openemr`, OpenEMR 8.0.0, published demo

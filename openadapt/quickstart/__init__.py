@@ -1,4 +1,4 @@
-"""``openadapt quickstart``: show a task once, run it, stop and restart it.
+"""``openadapt quickstart``: show OpenAdapt a task, run it, stop and restart it.
 
 The first command anyone runs. It demonstrates one task in a synthetic clinic
 app (MockMed), compiles it into a program, runs the program on a new note and

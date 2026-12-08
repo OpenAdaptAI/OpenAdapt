@@ -112,7 +112,7 @@ field, or a value.
 - **Review draft** saves a draft file in `drafts` in the shadow folder,
   readable only by your user account. It isn't encrypted and is kept until
   you turn shadow mode off. The draft is not an automation.
-  To automate the task, record it once; a person reviews and admits the
+  To automate the task, record it; a person reviews and admits the
   automation before it can run.
 - **Ignore** stops the offer for that task.
 

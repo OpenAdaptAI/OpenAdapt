@@ -605,7 +605,7 @@ class FlowEngine:
     # -- act 1 ------------------------------------------------------------
 
     def record(self, on_step: Callable[[DemoStep], None]) -> list[DemoStep]:
-        """Demonstrate the task once in the browser, reporting each step."""
+        """Demonstrate the task in the browser, reporting each step."""
 
         from openadapt_flow.tutorial import record_tutorial
 

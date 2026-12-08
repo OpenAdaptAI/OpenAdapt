@@ -1,7 +1,7 @@
 """``openadapt quickstart --own``: your own task, from recording to a tool.
 
 The demo quickstart shows OpenAdapt on a task it brings. This path is the
-next step: you record a task once, OpenAdapt compiles it into a program,
+next step: you record a task, OpenAdapt compiles it into a program,
 runs it with two new inputs and checks each save, and the run ends with
 what to do with the program.
 
@@ -138,13 +138,13 @@ def run_own(
     say("Your own task, in the sample app (synthetic data, on this computer).")
     with sample_factory(root, visible=visible) as app:
         say("")
-        say("1. Record the task once")
+        say("1. Record the task")
         if can_record_here and _answer(
             ask, "   Do it yourself in a browser window? [y/N] "
         ):
             app.record_yourself()
         else:
-            say("   OpenAdapt does it once in a hidden browser:")
+            say("   OpenAdapt does it in a hidden browser:")
             app.record_for_you(lambda step: say(f"     {step.label}"))
         steps = app.compile()
         say("")
@@ -195,11 +195,11 @@ def record_own_app(
     bundle_dir = root / "bundle"
     say(f"Your own task, in {url}.")
     say("")
-    say("1. Record the task once")
+    say("1. Record the task")
     if script is None:
         if not _answer(
             ask,
-            "   A browser window opens on your app. Do the task once, then "
+            "   A browser window opens on your app. Do the task, then "
             "close the window. Open it? [y/N] ",
         ):
             raise OwnTaskError("Not recorded: no window was opened.")

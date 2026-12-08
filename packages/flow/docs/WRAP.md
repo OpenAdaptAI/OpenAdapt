@@ -1,6 +1,6 @@
 # Wrap an agent task
 
-`openadapt wrap` lets an agent do a task once, reads the save back from the
+`openadapt wrap` lets an agent do a task, reads the save back from the
 system of record, compiles the run into a program, and admits it. Later
 calls with new inputs run the program instead of the agent: no model calls,
 and every save is read back again.

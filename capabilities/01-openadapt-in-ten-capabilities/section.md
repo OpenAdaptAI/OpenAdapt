@@ -6,7 +6,7 @@ means it ships in the current PyPI packages; "on main" means merged into the
 monorepo and installable from source.
 
 1. **Learns from any successful run, a person's or an agent's.** A person
-   records a task, or a computer-use agent does it once and OpenAdapt compiles
+   records a task, or a computer-use agent does it, and OpenAdapt compiles
    the verified run into a program (`openadapt_flow.jit`, released;
    prompt-to-program `compile-agent`, on main; the agent acts through code by
    default, not screenshots, and every save the gate detects in its run is read
