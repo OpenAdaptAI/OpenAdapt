@@ -225,7 +225,7 @@ export function Tasks({
         <section className="first-task" aria-label="Get started">
           <h2>Hand off your first workflow</h2>
           <p>
-            You or an AI agent do a workflow once, in the app where it's
+            You or an AI agent do a workflow in the app where it's
             normally done. OpenAdapt repeats it, checks each saved record, and stops to ask you
             when something doesn't match.
           </p>
@@ -233,7 +233,7 @@ export function Tasks({
             <ChoiceButton
               tone="primary"
               title="Show OpenAdapt your workflow"
-              sub="Do it once on test data, or have a connected AI agent do it."
+              sub="Do it on test data, or have a connected AI agent do it."
               onClick={actions.onShow}
             />
             <ChoiceButton

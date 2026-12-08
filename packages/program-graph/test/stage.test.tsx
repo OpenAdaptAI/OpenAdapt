@@ -96,7 +96,7 @@ describe("tour", () => {
     const { container } = render(
       <ProgramWorkbench spec={referral.spec} folds={referral.folds} trace={referral.trace} tour onTourEnd={onTourEnd} iterationNoun="referral" />,
     );
-    const tour = () => screen.getByRole("region", { name: /Recorded once|One step|The loop|right-record|A stop|The Seal/ });
+    const tour = () => screen.getByRole("region", { name: /Recorded from a demonstration|One step|The loop|right-record|A stop|The Seal/ });
     expect(tour().textContent).toContain("1 of 6");
     fireEvent.click(screen.getByRole("button", { name: "Next" }));
     fireEvent.click(screen.getByRole("button", { name: "Next" }));
@@ -120,7 +120,7 @@ describe("tour", () => {
     render(<ProgramWorkbench spec={referral.spec} trace={referral.trace} tour tourSeen onTourEnd={onTourEnd} />);
     expect(screen.queryByText(/1 of 6/)).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Take the tour" }));
-    const heading = screen.getByRole("heading", { name: "Recorded once" });
+    const heading = screen.getByRole("heading", { name: "Recorded from a demonstration" });
     expect(document.activeElement).toBe(heading);
     act(() => {
       fireEvent.keyDown(heading, { key: "Escape" });

@@ -67,7 +67,7 @@ const CHOICES: Record<AttentionAction, Omit<AttentionChoice, "action">> = {
   },
   teach: {
     title: "Show OpenAdapt the right way",
-    sub: "Teach the fix once. A person approves it before it's used.",
+    sub: "Teach the fix. A person approves it before it's used.",
   },
   confirmed_saved: {
     title: "It saved. Mark it done",

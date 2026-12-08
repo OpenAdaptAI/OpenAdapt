@@ -1,4 +1,4 @@
-"""Run an agent once, then replay what it did with no agent and no YAML.
+"""Run an agent, then replay what it did with no agent and no YAML.
 
 ``auto_compile(agent, workflow_id=...)`` returns an ``AutoCompiler``. Its
 ``run(driver, params)`` does one of two things:

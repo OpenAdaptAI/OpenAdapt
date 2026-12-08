@@ -1000,7 +1000,7 @@ halt does not prove earlier actions were harmless.
 
 ### 6. An agent that reads the app can be steered by it
 
-When an agent does a task once so it can be compiled (teach), or proposes a
+When an agent does a task so it can be compiled (teach), or proposes a
 repair, it reads the live app. A record note, a banner, a tooltip, an image's
 alt text or a server response can hold text written to steer it. Published
 work on computer-use agents shows such text often works. OpenAdapt does not

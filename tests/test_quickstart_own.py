@@ -109,7 +109,7 @@ def test_without_a_screen_openadapt_records_the_sample_and_asks_nothing(tmp_path
         "closed",
     ]
     assert FakeSample.last.visible is False
-    assert "OpenAdapt does it once in a hidden browser" in out
+    assert "OpenAdapt does it in a hidden browser" in out
     assert [r.note for r in result.runs] == list(OWN_NOTES)
     assert "6-step program" in out
 

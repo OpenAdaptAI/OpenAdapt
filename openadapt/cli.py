@@ -926,7 +926,7 @@ def _quickstart_own(root: Path, url: Optional[str], watch: bool) -> None:
     "--own",
     is_flag=True,
     help=(
-        "Your own task: record it once (in the sample app, or your web app "
+        "Your own task: record it (in the sample app, or your web app "
         "with --url), run it with new inputs, and end with an agent tool."
     ),
 )
@@ -1032,7 +1032,7 @@ def quickstart(
     headless: bool,
     break_it: bool,
 ) -> None:
-    """Show a task once, run it, then stop it mid-batch and restart it.
+    """Show OpenAdapt a task, then run it, stop it mid-batch and restart it.
 
     About 30 seconds, in a synthetic clinic app on this computer. OpenAdapt
     turns one demonstration into a program, runs it on a new note and checks
@@ -2564,7 +2564,7 @@ def proxy(command_ctx: click.Context) -> None:
 )
 @click.pass_context
 def wrap(command_ctx: click.Context) -> None:
-    """Run an agent task once, then reuse its checked compiled tool."""
+    """Run an agent task, then reuse its checked compiled tool."""
     _require_supported_python()
     wrap_main = _optional_engine_entrypoint(command_ctx, ("openadapt_flow.wrap.cli",))
     if wrap_main is None:

@@ -2573,7 +2573,7 @@ def wrap(
     ``work_item_key`` before its first commit, waits while another worker holds
     it, and stops instead of saving an item another worker already committed.
 
-    ``auto_compile`` turns a browser agent into one that runs once and is then
+    ``auto_compile`` turns a browser agent's first good run into a program that is then
     replayed with no agent: ``openadapt.wrap(agent, auto_compile="new-member")``
     (the workflow id) or ``auto_compile={"workflow_id": ..., **options}``
     returns an ``openadapt.auto_compile.AutoCompiler``; call

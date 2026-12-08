@@ -98,7 +98,7 @@ export function taskStatus(
       next: "show",
       nextLabel: "Show it",
       detail:
-        "OpenAdapt couldn't do a step the way you showed it. Show it the right way once; a person approves the fix before it's used.",
+        "OpenAdapt couldn't do a step the way you showed it. Show it the right way; a person approves the fix before it's used.",
     };
   }
   if (task.openItems > 0) {
