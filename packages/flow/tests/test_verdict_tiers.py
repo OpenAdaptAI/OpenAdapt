@@ -11,6 +11,7 @@ row, a removed row, a duplicate) still stops it. Records are made up.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 from pathlib import Path
@@ -628,3 +629,75 @@ def test_a_gating_contract_whose_log_becomes_unreadable_still_blocks(
     assert mode == "gating"
     result = dataclasses.replace(refuted, enforcement=mode)
     assert result.blocks is True
+
+
+def _gated_contract(digest: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from openadapt_flow.verifier import Outcome
+
+    monkeypatch.delenv("OPENADAPT_ENFORCEMENT", raising=False)
+    monkeypatch.setenv("OPENADAPT_GATE_CLEAN_RUNS", "20")
+    for i in range(20):
+        enforcement.observe(
+            digest,
+            type(
+                "R",
+                (),
+                {"write_id": f"w{i}", "outcome": Outcome.CONFIRMED, "tier": "clean"},
+            )(),
+        )
+    enforcement.enable(digest, "A. Reviewer")
+    assert enforcement.status(digest).mode == "gating"
+
+
+def _refuted_blocks(digest: str) -> None:
+    import dataclasses
+
+    from openadapt_flow.verifier import Outcome, Scope, Window, WriteResult
+
+    scope = Scope((), (), (), Window(None, None, None), "unchecked", ())
+    refuted = WriteResult(outcome=Outcome.REFUTED, scope=scope)
+    mode = enforcement.observe(digest, refuted)
+    assert mode == "gating"
+    assert dataclasses.replace(refuted, enforcement=mode).blocks is True
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "geteuid") or os.geteuid() == 0,
+    reason="root reads through directory permissions",
+)
+def test_a_gating_contract_behind_an_unreadable_directory_still_blocks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#2825: ``Path.exists()`` says False on a PermissionError, which read
+    as an empty history and let a gated contract fall back to shadow."""
+
+    digest = "sha256:" + "3" * 64
+    _gated_contract(digest, monkeypatch)
+    # Python 3.14's Path.exists() is os.path.exists(): False on any OSError.
+    monkeypatch.setattr(Path, "exists", lambda self, **kw: os.path.exists(self))
+    gates = enforcement.gate_dir()
+    os.chmod(gates, 0o000)
+    try:
+        with pytest.raises(PermissionError):
+            enforcement.status(digest)
+        _refuted_blocks(digest)
+    finally:
+        os.chmod(gates, 0o700)
+
+
+@pytest.mark.parametrize("corrupt", ['{"event": "enable", "contr', "[1, 2]"])
+def test_a_gating_contract_with_a_corrupted_log_line_still_blocks(
+    corrupt: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2825: a malformed line (here the ``enable`` record itself) was
+    skipped, so the contract silently fell back to shadow."""
+
+    digest = "sha256:" + "4" * 64
+    _gated_contract(digest, monkeypatch)
+    path = enforcement._file(digest)
+    lines = path.read_text(encoding="utf-8").splitlines()
+    lines = [corrupt if '"enable"' in line else line for line in lines]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        enforcement.status(digest)
+    _refuted_blocks(digest)

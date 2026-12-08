@@ -86,16 +86,21 @@ def _append(digest: str, entry: dict[str, Any]) -> None:
 
 
 def _entries(digest: str) -> list[dict[str, Any]]:
-    path = _file(digest)
-    if not path.exists():
+    # Only a missing log is an empty history. A log that can't be read
+    # (``Path.exists()`` says False on a PermissionError) or holds a line that
+    # isn't a record (a corrupted ``enable``) raises, so ``observe`` gates.
+    try:
+        text = _file(digest).read_text(encoding="utf-8")
+    except FileNotFoundError:
         return []
     out = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        try:
-            item = json.loads(line)
-        except ValueError:
+    for line in text.splitlines():
+        if not line.strip():
             continue
-        if isinstance(item, dict) and item.get("contract") == digest:
+        item = json.loads(line)
+        if not isinstance(item, dict):
+            raise ValueError("gate log line is not a record")
+        if item.get("contract") == digest:
             out.append(item)
     return out
 
