@@ -97,6 +97,15 @@ def _split_quoted(text: str, seps: Sequence[str]) -> list[str]:
     while i < len(text):
         ch = text[i]
         if quote:
+            if (
+                quote == '"'
+                and text.startswith("$(", i)
+                and not text.startswith("$((", i)
+            ):
+                _, end = _scan_dollar_paren(text, i + 2)
+                buf.append(text[i:end])
+                i = end
+                continue
             buf.append(ch)
             if ch == "\\" and quote == '"' and i + 1 < len(text):
                 buf.append(text[i + 1])
@@ -866,6 +875,28 @@ def _script_body(script: Path, *, shell_only: bool = False) -> str | None:
     return "\n".join(ln for ln in lines if not ln.lstrip().startswith("#"))
 
 
+def _scan_dollar_paren(text: str, start: int) -> tuple[str, int]:
+    """Scan a ``$(...)`` starting just after ``$(`` with its own quote scope."""
+    depth, j, inner = 1, start, ""
+    while j < len(text) and depth:
+        c = text[j]
+        if c == "\\" and inner != "'":
+            j += 2
+            continue
+        if inner != "'" and text.startswith("$(", j) and not text.startswith("$((", j):
+            _, j = _scan_dollar_paren(text, j + 2)
+            continue
+        if inner:
+            inner = "" if c == inner else inner
+        elif c in "'\"":
+            inner = c
+        else:
+            depth += {"(": 1, ")": -1}.get(c, 0)
+        j += 1
+    j = min(j, len(text))
+    return text[start : j - 1 if depth == 0 else j], j
+
+
 def _first_substitution(text: str, start: int = 0) -> tuple[str, int] | None:
     """Return (inner command, end offset) of the first ``$(...)`` or backtick."""
     quote = ""
@@ -886,22 +917,7 @@ def _first_substitution(text: str, start: int = 0) -> tuple[str, int] | None:
             end = len(text) if close < 0 else close
             return text[i + 1 : end], end + 1
         elif text.startswith("$(", i) and not text.startswith("$((", i):
-            # A quoted or escaped ``)`` does not close the substitution.
-            depth, j, inner = 1, i + 2, ""
-            while j < len(text) and depth:
-                c = text[j]
-                if c == "\\" and inner != "'":
-                    j += 2
-                    continue
-                if inner:
-                    inner = "" if c == inner else inner
-                elif c in "'\"":
-                    inner = c
-                else:
-                    depth += {"(": 1, ")": -1}.get(c, 0)
-                j += 1
-            j = min(j, len(text))
-            return text[i + 2 : j - 1 if depth == 0 else j], j
+            return _scan_dollar_paren(text, i + 2)
         i += 1
     return None
 
