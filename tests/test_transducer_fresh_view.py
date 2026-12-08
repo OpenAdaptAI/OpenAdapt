@@ -1540,3 +1540,51 @@ def test_retried_save_of_same_label_controls_with_ids_is_blocked(
     assert any("DUPLICATE_SAVE" in str(iv) for iv in state.intervention_log)
     assert not (isinstance(out, dict) and out.get("is_commit"))
     assert len(second.wal.commits_for("r", "id-refill")) == 1
+
+
+def test_a_value_entered_twice_in_one_form_does_not_authorize_a_second_save(
+    tmp_path: Path,
+) -> None:
+    """The instruction names 'violet' twice because one form holds it twice,
+    not because it wants two saves: replaying the saved form is refused."""
+    from openadapt.simplex_transducer import WriteAheadSagaLog
+
+    def obs(a: str = "", b: str = "", c: str = "") -> dict[str, Any]:
+        dom = [
+            {"selector": "#a", "id": "A", "tag": "input", "text": "Dose", "value": a},
+            {"selector": "#b", "id": "B", "tag": "input", "text": "Dose", "value": b},
+            {"selector": "#c", "id": "C", "tag": "input", "text": "Dose", "value": c},
+            {"selector": "Save", "tag": "button", "text": "Save"},
+        ]
+        raw = {"dom_elements": dom, "readback_text": "Name: Delta Co"}
+        return {"url": "https://app.test", "raw_observation": raw}
+
+    wal = tmp_path / "wal.jsonl"
+    pinned = {"name": "Delta Co"}
+    task = _task("violet-twice") | {
+        "instruction": (
+            "Enter 'violet' in A, 'violet' in B and '5' in C. Save the form once."
+        )
+    }
+    fills = [_fill("#a", "violet"), _fill("#b", "violet"), _fill("#c", "5")]
+    first = SimplexTransducer(
+        _Agent(fills + [_commit()]), pinned=pinned, wal=WriteAheadSagaLog(wal)
+    )
+    first.act(obs(), task)
+    first.act(obs("violet"), task)
+    first.act(obs("violet", "violet"), task)
+    out = first.act(obs("violet", "violet", "5"), task)  # save
+    assert isinstance(out, dict) and out.get("is_commit")
+    assert len(first.wal.commits_for("r", "violet-twice")) == 1
+
+    second = SimplexTransducer(
+        _Agent(fills + [_commit()]), pinned=pinned, wal=WriteAheadSagaLog(wal)
+    )
+    second.act(obs(), task)
+    second.act(obs("violet"), task)
+    second.act(obs("violet", "violet"), task)
+    state = second.get_state("r", "violet-twice")
+    out = second.act(obs("violet", "violet", "5"), task)
+    assert any("DUPLICATE_SAVE" in str(iv) for iv in state.intervention_log)
+    assert not (isinstance(out, dict) and out.get("is_commit"))
+    assert len(second.wal.commits_for("r", "violet-twice")) == 1

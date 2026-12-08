@@ -1305,11 +1305,14 @@ class TransducerV3Hooks:
         self, state: EpisodeState, task: Any, values: Mapping[Any, str]
     ) -> int:
         """How many times the instruction names this content (its longest value).
-        A task that wants two identical entries names the content twice."""
+        A task that wants two identical entries names the content twice; a form
+        that itself holds that value twice uses two mentions per save."""
         longest = max(values.values(), key=len, default="")
         if len(longest) < _MIN_VERBATIM_CHARS:
             return 1
-        return max(1, _norm_text(self._instruction(state, task)).count(longest))
+        per_save = sum(_norm_text(v).count(longest) for v in values.values())
+        mentions = _norm_text(self._instruction(state, task)).count(longest)
+        return max(1, mentions // max(1, per_save))
 
     def repeat_allowed(
         self, state: EpisodeState, task: Any, action: Any = None
