@@ -29,6 +29,8 @@ let tabs = scenario.tabs.slice();
 let lastFocusedWindowId = scenario.lastFocusedWindowId;
 let hostState = scenario.hostState || null;
 let hostFails = false;
+// The host replies this many ms late, so steps can run while a poll waits.
+let hostDelayMs = 0;
 // chrome.storage.session survives a worker restart: a scenario may start from
 // the store a previous worker left behind, read back after a delay.
 const sessionStore = Object.assign({}, scenario.sessionStore || {});
@@ -64,7 +66,7 @@ function makePort() {
         const reply = hostFails
           ? { request_id: msg.request_id, type: 'COPILOT_STATE', ok: false, error: 'host_unreachable' }
           : { request_id: msg.request_id, type: 'COPILOT_STATE', ok: true, state: hostState };
-        setTimeout(() => msgListeners.forEach((fn) => fn(reply)), 0);
+        setTimeout(() => msgListeners.forEach((fn) => fn(reply)), hostDelayMs);
       }
     },
   };
@@ -248,6 +250,7 @@ async function evidence(tabId, frameId) {
       await tick();
     } else if (step.op === 'host') hostState = step.state;
     else if (step.op === 'hostFails') hostFails = step.fails;
+    else if (step.op === 'hostDelay') hostDelayMs = step.ms;
     else if (step.op === 'storageSetRejects') storageSetRejects = step.rejects;
     else if (step.op === 'activate') {
       const target = tabs.find((t) => t.id === step.tabId);
@@ -3918,6 +3921,132 @@ def test_a_poll_overtaken_while_tabs_acknowledge_its_captions_is_superseded() ->
     assert r[6]["reply"]["state"]["outcome"] == "verified_done"
     assert r[7]["reply"]["superseded"] is True
     assert r[7]["lastRunConfirmedTerminal"] is True
+
+
+def test_an_unrelated_tab_closed_during_a_run_change_never_restores_the_old_binding() -> (
+    None
+):
+    # Run A is on tab 30. Run B is polled from window 2, which has no web tab,
+    # while B's write is slow; unrelated tab 31 closes meanwhile. Storage ends
+    # with B unbound, never A on 30, so a restarted worker never binds B there.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-a", None, 1),
+            "tabs": [_RUN_TAB, _OTHER_RUN_TAB],
+            "steps": [
+                _sync(tabId=30),
+                {"op": "storageSetDelay", "ms": 80},
+                {"op": "host", "state": _captions("run-b", None, 1)},
+                _begin_poll("b", windowId=2),
+                {"op": "tick"},
+                {"op": "close", "tabId": 31},
+                {"op": "await", "id": "b"},
+                {"op": "sleep", "ms": 200},
+            ],
+        }
+    )
+    store = out["sessionStore"]
+    assert out["results"][6]["activeRunTabId"] is None
+    assert store[_BOUND_KEY] == {"runId": "run-b", "tabId": None}
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-b", None, 1),
+            "sessionStore": store,
+            "storageGetDelayMs": 40,
+            "tabs": [_RUN_TAB],
+            "steps": [_sync(windowId=2), _sync(windowId=2)],
+        }
+    )
+    r = out["results"]
+    assert r[0]["activeRunTabId"] is None and r[1]["activeRunTabId"] is None
+    assert not any(
+        m["tabId"] == 30 and m["type"] == "SET_RUN_ACTIVE" and m["active"]
+        for m in out["tabMessages"]
+    )
+    assert out["sessionStore"][_BOUND_KEY]["tabId"] is None
+
+
+def test_a_rebind_never_lands_once_a_newer_poll_has_started() -> None:
+    # Run A on tab 30: poll 1's rebind to 31 is slow to write. Poll 2 starts
+    # and waits for the host past that write. Poll 1 never makes 31 the run
+    # tab, and storage is put back to 30.
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-a", None, 1),
+            "tabs": [_RUN_TAB, _OTHER_RUN_TAB],
+            "steps": [
+                _sync(tabId=30),
+                {"op": "storageSetDelay", "ms": 80},
+                _begin_poll("p1", tabId=31),
+                {"op": "tick"},
+                {"op": "storageSetDelay", "ms": 0},
+                {"op": "hostDelay", "ms": 160},
+                _begin_poll("p2", tabId=30),
+                {"op": "await", "id": "p1"},
+                {"op": "await", "id": "p2"},
+                {"op": "sleep", "ms": 100},
+            ],
+        }
+    )
+    r = out["results"]
+    store = out["sessionStore"]
+    assert r[7]["reply"]["superseded"] is True
+    assert r[7]["activeRunTabId"] == 30 and r[8]["activeRunTabId"] == 30
+    assert not any(
+        m["tabId"] == 31 and m["type"] == "SET_RUN_ACTIVE" and m["active"]
+        for m in out["tabMessages"]
+    )
+    assert store[_BOUND_KEY] == {"runId": "run-a", "tabId": 30}
+    assert store[_LAST_RUN_KEY]["tabId"] == 30
+
+
+def test_a_run_popup_that_loads_a_browser_page_clears_its_recorded_childs_captions() -> (
+    None
+):
+    # Popup 41, opened for the run on tab 30, starts a recording and opens
+    # popup 42. Both show the run's two captions. 41 goes to a browser page:
+    # both lose them, and 42 stays tracked for the recording.
+    popup = {
+        "id": 41,
+        "windowId": 3,
+        "active": True,
+        "openerTabId": 30,
+        "url": "https://sso.example.com/login",
+    }
+    child = {
+        "id": 42,
+        "windowId": 4,
+        "active": True,
+        "openerTabId": 41,
+        "url": "https://sso.example.com/mfa",
+    }
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-1", None, 2),
+            "tabs": [_RUN_TAB],
+            "steps": [
+                _sync(tabId=30),
+                {"op": "open", "tab": popup},
+                _start(window_id=3),
+                {"op": "open", "tab": child},
+                _sync(windowId=1),
+                _update(41, url="chrome://settings/"),
+                {"op": "evidence", "tabId": 42},
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[2]["recordingTabId"] == 41
+    assert _highlight_counts(out, 4, 41) == [2]
+    assert _highlight_counts(out, 4, 42) == [2]
+    assert _clears(out, 41) == [5]
+    assert _clears(out, 42) == [5]
+    assert 42 in r[5]["popups"]
+    assert r[6]["captured"] is True
 
 
 CONTENT_HARNESS = r"""

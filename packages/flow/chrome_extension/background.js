@@ -520,12 +520,20 @@ function setBoundRun(runId, tabId) {
 // after a failed write would otherwise not know the run already has a tab, and
 // could bind it to another. Resolves to the run tab, or null when unbound.
 // `generation` is the run change the caller's run was current for, and
-// `syncSeq` (if given) the poll that asked for this binding.
+// `syncSeq` (if given) the poll that asked for this binding: once any newer
+// poll starts, that poll decides the run tab and this binding lands nowhere,
+// unless that poll left the run tab to this binding (see below).
 async function bindRunTab(runId, tabId, generation, syncSeq) {
   const currentTabId = () => (Number.isInteger(activeRunTabId) ? activeRunTabId : null);
-  const superseded = () => generation !== runChangeGeneration || isOlderRunTabPoll(syncSeq);
+  const pending = { runId, tabId, closed: false, generation, syncSeq };
+  const superseded = () =>
+    generation !== runChangeGeneration ||
+    isOlderRunTabPoll(pending.syncSeq) ||
+    (pending.syncSeq !== undefined && pending.syncSeq !== copilotSyncSeq);
   const decided = () => {
-    if (syncSeq !== undefined) runTabDecisionSeq = Math.max(runTabDecisionSeq, syncSeq);
+    if (pending.syncSeq !== undefined) {
+      runTabDecisionSeq = Math.max(runTabDecisionSeq, pending.syncSeq);
+    }
   };
   if (superseded()) return currentTabId();
   if (boundRunId === runId && boundRunTabId === tabId) {
@@ -534,7 +542,8 @@ async function bindRunTab(runId, tabId, generation, syncSeq) {
     return tabId;
   }
   // One binding per run at a time: a second window polling the same run while
-  // its first binding is in flight never binds another tab.
+  // its first binding is in flight never binds another tab. That poll leaves
+  // the run tab to the binding in flight, which may still land.
   for (const other of pendingBinds) {
     if (
       other.runId === runId &&
@@ -542,12 +551,15 @@ async function bindRunTab(runId, tabId, generation, syncSeq) {
       !other.closed &&
       other.generation === runChangeGeneration
     ) {
+      if (syncSeq !== undefined && other.syncSeq !== undefined) {
+        other.syncSeq = Math.max(other.syncSeq, syncSeq);
+      }
       return currentTabId();
     }
   }
   const prevTabId = activeRunTabId;
-  const pending = { runId, tabId, closed: false, generation };
   pendingBinds.add(pending);
+  const seqBefore = sessionWriteSeq;
   let stored;
   try {
     // The tab is stored as the run's last-run tab in the same write.
@@ -575,12 +587,22 @@ async function bindRunTab(runId, tabId, generation, syncSeq) {
     if (stored) void persistRunSnapshot();
     return currentTabId();
   }
+  const interleaved = writesIssuedSince(seqBefore);
   decided();
   withRunOwnershipChange(() => {
     boundRunTabId = tabId;
     setActiveRunTab(tabId);
   });
+  if (interleaved) void persistRunSnapshot();
   return tabId;
+}
+
+// Whether a run state write besides the caller's own was issued since
+// `seqBefore`. A run change or binding is written before memory takes it, so
+// such a write stored the state from before it and may land after it: once
+// memory takes the change, the caller writes the whole state again.
+function writesIssuedSince(seqBefore) {
+  return sessionWriteSeq !== seqBefore + 1;
 }
 
 function isOlderRunTabPoll(syncSeq) {
@@ -605,6 +627,7 @@ async function resolveAndSetActiveRunTab(explicitTabId, windowId, runId, syncSeq
     pruneOrphanedPopups();
     const nextRunId = typeof runId === 'string' && runId ? runId : null;
     const generation = ++runChangeGeneration;
+    const seqBefore = sessionWriteSeq;
     const stored = await persistRunSnapshot({
       [SESSION_BOUND_RUN_KEY]: nextRunId ? { runId: nextRunId, tabId: null } : null,
     });
@@ -616,6 +639,7 @@ async function resolveAndSetActiveRunTab(explicitTabId, windowId, runId, syncSeq
       if (stored) void persistRunSnapshot();
       return null;
     }
+    const interleaved = writesIssuedSince(seqBefore);
     // Whatever tab the previous run activated meanwhile is not the new run's.
     if (Number.isInteger(activeRunTabId)) setActiveRunTab(null);
     if (boundRunId !== nextRunId) {
@@ -623,6 +647,7 @@ async function resolveAndSetActiveRunTab(explicitTabId, windowId, runId, syncSeq
       boundRunTabId = null;
       pruneOrphanedPopups();
     }
+    if (interleaved) void persistRunSnapshot();
     if (boundRunId !== runId) return null;
   }
   const generation = runChangeGeneration;
@@ -1171,12 +1196,17 @@ function handleContentReady(sender, sendResponse) {
   });
 }
 
+// Popups it opened that a recording keeps lose the run's captions with it,
+// the same as when it closes.
 function evictTrackedPopup(tabId) {
   const entry = trackedPopups.get(tabId);
-  if (!trackedPopups.delete(tabId)) return false;
-  void persistRunSnapshot();
-  pruneOrphanedPopups();
-  revokeLeftPopup(tabId, entry);
+  if (!entry) return false;
+  withRunOwnershipChange(() => {
+    trackedPopups.delete(tabId);
+    void persistRunSnapshot();
+    pruneOrphanedPopups();
+    revokeLeftPopup(tabId, entry);
+  });
   return true;
 }
 
@@ -1319,9 +1349,10 @@ function closeTabState(tabId) {
     recordingTabId = null;
     recordingEpoch += 1;
   }
+  // An unrelated tab changes no stored state, so it writes none: a snapshot
+  // taken while a run change is being written would store the state before it.
   const entry = trackedPopups.get(tabId);
-  trackedPopups.delete(tabId);
-  void persistRunSnapshot();
+  if (trackedPopups.delete(tabId)) void persistRunSnapshot();
   pruneOrphanedPopups();
   return entry;
 }
@@ -1329,13 +1360,15 @@ function closeTabState(tabId) {
 async function handleClosedChildWindow(windowId) {
   await ensureSessionHydrated();
   let returned = false;
+  let removed = false;
   for (const [childTabId, entry] of Array.from(trackedPopups.entries())) {
     if (entry.childWindowId === windowId) {
       trackedPopups.delete(childTabId);
+      removed = true;
       if (await focusParentTab(entry)) returned = true;
     }
   }
-  void persistRunSnapshot();
+  if (removed) void persistRunSnapshot();
   pruneOrphanedPopups();
   return returned;
 }
