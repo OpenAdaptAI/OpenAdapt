@@ -8,7 +8,7 @@ and JavaScript, rendered by Playwright's Chromium.
 The app has patient search (no match, one match, three patients with the
 same name and different encounter dates, and "Too many patients found"),
 three kinds of pop-up dialog ("Close Chart", "Assign a Relationship" and
-"Discern: Sepsis"), an Advanced Filters dialog that takes MM/DD/YYYY dates,
+"Clinical Alert: Sepsis"), an Advanced Filters dialog that takes MM/DD/YYYY dates,
 and a note viewer with one note per page, a Next button that is disabled on
 the last page, notes marked "In Error", a slow repaint after Next, and a
 Copy button that sometimes does nothing on its first click.
@@ -20,7 +20,7 @@ the teacher's code. Then five gates run:
 1. Zero-PHI egress: every byte sent to the synthesizer is scanned.
 2. AST firewall: the program passes, and known-bad programs are refused.
 3. Leave-one-out: the program reproduces the held-out third demonstration.
-4. 30-row batch: "Discern: Sepsis" never appeared in the demonstrations and
+4. 30-row batch: "Clinical Alert: Sepsis" never appeared in the demonstrations and
    first appears on row 4. The row halts without clicking, the teacher
    answers once, the branch table is patched and re-checked, and rows 5-30
    (six more sepsis dialogs) finish with no model calls.
@@ -111,7 +111,7 @@ OUTPUT_SCHEMA = {
     "mrn": "identifier",
     "notes": [{"date": "date", "title": "label", "text": "free_text"}],
 }
-DISCERN_ROWS = (4, 7, 11, 15, 19, 23, 27)
+SEPSIS_ALERT_ROWS = (4, 7, 11, 15, 19, 23, 27)
 CRASH_ROW = 15
 F = "%m/%d/%Y"
 
@@ -142,7 +142,7 @@ class Patient:
     notes: list[Note] = field(default_factory=list)
     assign_rel: bool = False
     close_confirm: bool = False
-    discern: bool = False
+    sepsis_alert: bool = False
 
 
 @dataclass
@@ -322,7 +322,7 @@ class World:
             flags = {
                 "assign_rel": self.rng.random() < 0.5,
                 "close_confirm": self.rng.random() < 0.6,
-                "discern": i in DISCERN_ROWS,
+                "sepsis_alert": i in SEPSIS_ALERT_ROWS,
             }
             last, first = self._name()
             rid = f"R{i:02d}"
@@ -521,7 +521,7 @@ class ChartApp:
             self.blocked_actions = 0
             self.copy_noops = 0
             self.events: list[tuple[str, str]] = []
-            self.discern_enabled = True
+            self.sepsis_alert_enabled = True
             self.sticky_assign = 0
             self.kill_target: str | None = None
             self.kill_triggered = threading.Event()
@@ -598,8 +598,8 @@ class ChartApp:
                 "prompt": f"Assign a relationship to {name} before opening the chart.",
                 "options": ["QA/Chart Review", "Attending Physician", "Cancel"],
             },
-            "discern": {
-                "title": "Discern: Sepsis",
+            "sepsis_alert": {
+                "title": "Clinical Alert: Sepsis",
                 "prompt": "Sepsis screening criteria met. Review the sepsis bundle before continuing.",
                 "options": ["Acknowledge", "Open Order Set"],
             },
@@ -647,8 +647,8 @@ class ChartApp:
                     0,
                 )
                 self.chart_opens[pid] += 1
-                if p.discern and self.discern_enabled:
-                    self._push("discern", p)
+                if p.sepsis_alert and self.sepsis_alert_enabled:
+                    self._push("sepsis_alert", p)
                 if p.assign_rel:
                     self._push("assign", p)
             elif kind == "tab":
@@ -685,7 +685,7 @@ class ChartApp:
                 self.modal_clicks.append((modal["kind"], option, self.chart or ""))
                 if modal["kind"] == "close" and option == "Yes":
                     self._close_chart()
-                elif modal["kind"] == "discern" and option == "Open Order Set":
+                elif modal["kind"] == "sepsis_alert" and option == "Open Order Set":
                     self.screen = "order_set"
                 elif modal["kind"] == "assign" and self.sticky_assign > 0:
                     self.sticky_assign -= 1
@@ -977,7 +977,9 @@ class Demos:
 @pytest.fixture(scope="module")
 def demos(env: Env) -> Demos:
     env.app.reset()
-    env.app.discern_enabled = False  # the sepsis dialog is withheld from demonstrations
+    env.app.sepsis_alert_enabled = (
+        False  # the sepsis dialog is withheld from demonstrations
+    )
     state = InterruptState(table=LivingBranchTable(), portal_origin=PORTAL)
     answers = {"n": 0}
 
@@ -1016,7 +1018,7 @@ def demos(env: Env) -> Demos:
     assert kinds == {"assign", "close"}, (
         "demonstrations must show both everyday dialogs"
     )
-    assert env.app.modal_shown["discern"] == 0
+    assert env.app.modal_shown["sepsis_alert"] == 0
     env.metrics["demo_teacher_dialog_answers"] = answers["n"]
     env.metrics["demo_branches"] = len(state.table)
     return Demos(traces, state.table, list(state.history), answers["n"])
@@ -1075,7 +1077,7 @@ class Synth:
 @pytest.fixture(scope="module")
 def synth(env: Env, demos: Demos) -> Synth:
     env.app.reset()
-    env.app.discern_enabled = False
+    env.app.sepsis_alert_enabled = False
     if LIVE_LLM:
         transport: Any = LocalClaudeTransport()
         if not transport.available():
@@ -1227,6 +1229,95 @@ def test_egress_guard_blocks_a_real_name_in_a_payload(tmp_path: Path) -> None:
     assert guard.read_ledger()[0]["allowed"] is False
 
 
+_NAME_ONLY_PROGRAM = """
+def process_record(record, ctx):
+    key = record.name.last.lower() + "-" + record.name.first.lower()
+    ctx.fill("search", key)
+    ctx.click("go")
+    items = ctx.collect_paginated(
+        item_anchor="item",
+        next_anchor="next",
+        copy_anchor="copy",
+        body_anchor="body",
+        identity_anchor="header",
+        fields={"status": "status"},
+        identity={"last": record.name.last, "first": record.name.first},
+        skip_statuses=["Draft"],
+    )
+    return {"status": "OK", "items": items}
+"""
+
+
+def test_name_known_only_from_the_worklist_is_replaced_before_egress(
+    tmp_path: Path,
+) -> None:
+    """A name no screen table ever shows is still replaced on the wire.
+
+    Traces hold worklist names as ``{"last", "first"}`` mappings. Typed into a
+    search box (here as ``last-first``) and passed as identity, they must
+    leave shifted, and a ``skip_statuses`` argument must pass the guard.
+    """
+    ids = ("search", "go", "item", "next", "copy", "body", "header", "status")
+    catalog = AnchorCatalog(
+        portal_origin="records.example",
+        anchors={i: AnchorSpec(i, f"#{i}") for i in ids},
+        modal_selector=".modal",
+        modal_text_selector=".title",
+        modal_option_selector=".option",
+        home_anchor="search",
+    )
+    schema = {"row_id": "label", "name": "name"}
+    out_schema = {"status": "label", "items": [{"text": "free_text"}]}
+    people = [("Tanaka", "Tomas"), ("Zielinski", "Zara"), ("Haddad", "Viktor")]
+    traces = []
+    for i, (last, first) in enumerate(people, start=1):
+        record = parse_record({"row_id": f"D{i}", "name": f"{last}, {first}"}, schema)
+        body = f"Visit for {first} {last}."
+        args = {
+            "item_anchor": "item",
+            "next_anchor": "next",
+            "copy_anchor": "copy",
+            "body_anchor": "body",
+            "identity_anchor": "header",
+            "fields": {"status": "status"},
+            "identity": {"last": last, "first": first},
+            "skip_statuses": ["Draft"],
+        }
+        events = [
+            {"op": "fill", "anchor": "search", "value": f"{last}-{first}".lower()},
+            {"op": "click", "anchor": "go"},
+            {"op": "collect_paginated", "args": args, "result": [{"text": body}]},
+        ]
+        output = {"status": "OK", "items": [{"text": body}]}
+        traces.append(DemoTrace(record_to_json(record, schema), events, output))
+    transport = StubTransport([_NAME_ONLY_PROGRAM])
+    synthesizer = TraceSynthesizer(
+        transport=transport,
+        egress_ledger=tmp_path / "ledger.jsonl",
+        shifter=FormatPreservingPhiShifter(SHIFT_SECRET, today_ref=TODAY),
+        catalog=catalog,
+        input_schema=schema,
+        output_schema=out_schema,
+        narration="Search for the person, copy every item, skip Draft items.",
+    )
+    result = synthesizer.synthesize(
+        traces,
+        replay=lambda code, trace: trace.output,
+        held_out_index=2,
+        allowed_literals=("OK",),
+    )
+    assert result.firewall.ok and result.lodo_passed
+    wire = transport.sent[0].decode("utf-8")
+    for last, first in people:
+        assert last.casefold() not in wire.casefold()
+        assert first.casefold() not in wire.casefold()
+    sent = json.loads(wire)["demonstrations"]
+    names = [d["record"]["name"] for d in sent]
+    assert all(n["last"].isalpha() and n["first"].isalpha() for n in names)
+    fills = [e["value"] for d in sent for e in d["events"] if e["op"] == "fill"]
+    assert fills == [f"{n['last']}-{n['first']}".lower() for n in names]
+
+
 # ---------------------------------------------------------------------------
 # Gates 1-3: egress, firewall, leave-one-out
 # ---------------------------------------------------------------------------
@@ -1352,7 +1443,7 @@ def test_synthesizer_retries_after_firewall_feedback(
         narration=NARRATION,
     )
     env.app.reset()
-    env.app.discern_enabled = False
+    env.app.sepsis_alert_enabled = False
     result = synthesizer.synthesize(
         demos.traces,
         replay=make_replay(env, demos),
@@ -1366,7 +1457,7 @@ def test_synthesizer_retries_after_firewall_feedback(
 
 def test_interrupt_loop_cap_escalates(env: Env, demos: Demos) -> None:
     env.app.reset()
-    env.app.discern_enabled = False
+    env.app.sepsis_alert_enabled = False
     env.app.sticky_assign = 5
     state = InterruptState(table=demos.table, portal_origin=PORTAL)
     kernel = env.new_kernel(state)
@@ -1382,6 +1473,77 @@ def test_interrupt_loop_cap_escalates(env: Env, demos: Demos) -> None:
     finally:
         kernel.page.context.close()
         env.app.reset()
+
+
+_PAGED_NOTES = ("First visit note.", "Second visit note.")
+
+
+class _PagedSiteHandler(BaseHTTPRequestHandler):
+    """A server-rendered list: every click on a link loads a new page."""
+
+    def log_message(self, *args: Any) -> None:
+        pass
+
+    def do_GET(self) -> None:  # noqa: N802 - stdlib name
+        if self.path == "/":
+            html = '<a id="open" href="/notes?page=1">Open notes</a>'
+        else:
+            time.sleep(0.3)  # a slow server: the click returns before the new page
+            n = int(self.path.rsplit("=", 1)[1])
+            if n < len(_PAGED_NOTES):
+                nxt = f'<a id="next" href="/notes?page={n + 1}">Next</a>'
+            else:
+                nxt = '<button id="next" disabled>Next</button>'
+            # The copy button shows only while the pointer is over the note.
+            html = (
+                "<style>#copy{visibility:hidden}.wrap:hover #copy{visibility:visible}"
+                '</style><h1 id="header">Rivera, Ana</h1><div id="item">'
+                f'<span id="status">Final</span><div class="wrap"><pre id="body">'
+                f'{_PAGED_NOTES[n - 1]}</pre><button id="copy" onclick="'
+                "navigator.clipboard.writeText(document.getElementById('body')"
+                f'.innerText)">Copy</button></div></div>{nxt}'
+            )
+        data = f"<!doctype html><html><body>{html}</body></html>".encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def test_kernel_reads_a_server_rendered_list_with_hover_only_copy(env: Env) -> None:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _PagedSiteHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    ids = ("open", "item", "next", "copy", "body", "header", "status")
+    catalog = AnchorCatalog(
+        portal_origin="paged.example",
+        anchors={i: AnchorSpec(i, f"#{i}") for i in ids},
+        modal_selector=".modal",
+        modal_text_selector=".title",
+        modal_option_selector=".option",
+        home_anchor="open",
+    )
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        state = InterruptState(table=LivingBranchTable(), portal_origin="paged.example")
+        kernel = PlaywrightAnchorKernel(
+            context.new_page(), catalog, state, today=DateParam(TODAY)
+        )
+        kernel.goto(f"http://127.0.0.1:{server.server_port}/")
+        kernel.click("open")  # a link: the click starts a full page load
+        notes = kernel.collect_paginated(
+            item_anchor="item",
+            next_anchor="next",
+            copy_anchor="copy",
+            body_anchor="body",
+            identity_anchor="header",
+            fields={"status": "status"},
+            identity={"last": "Rivera", "first": "Ana"},
+        )
+        assert notes == [{"text": t} for t in _PAGED_NOTES]
+    finally:
+        context.close()
+        server.shutdown()
 
 
 # ---------------------------------------------------------------------------
@@ -1445,10 +1607,14 @@ def batch_run(env: Env, demos: Demos, synth: Synth) -> BatchRun:
     def resolver(card: dict[str, Any]) -> Resolution:
         # What was true at the moment the row halted, before anyone answered.
         halt_view.update(
-            discern_clicks=sum(1 for m in app.modal_clicks if m[0] == "discern"),
+            sepsis_alert_clicks=sum(
+                1 for m in app.modal_clicks if m[0] == "sepsis_alert"
+            ),
             blocked_actions=app.blocked_actions,
             results_written=len(list((out_dir / "results").glob("*.json"))),
-            discern_on_screen=bool(app.modals and app.modals[0]["kind"] == "discern"),
+            sepsis_alert_on_screen=bool(
+                app.modals and app.modals[0]["kind"] == "sepsis_alert"
+            ),
             card_reason=card["unresolved_slots"][0]["reason"],
         )
         halt_view["answers"] = halt_view.get("answers", 0) + 1
@@ -1509,11 +1675,11 @@ def batch_run(env: Env, demos: Demos, synth: Synth) -> BatchRun:
         "branches_after": len(table),
         "regression_failures_after": crystallizer.regression_failures(),
         "at_halt": {k: v for k, v in halt_view.items() if k != "answers"},
-        "discern_dialogs_shown": app.modal_shown["discern"],
-        "discern_answered_by_branch": sum(
-            1 for m in app.modal_clicks if m[0] == "discern"
+        "sepsis_alert_dialogs_shown": app.modal_shown["sepsis_alert"],
+        "sepsis_alert_answered_by_branch": sum(
+            1 for m in app.modal_clicks if m[0] == "sepsis_alert"
         ),
-        "discern_rows_after_first": len([r for r in DISCERN_ROWS if r > 4]),
+        "sepsis_alert_rows_after_first": len([r for r in SEPSIS_ALERT_ROWS if r > 4]),
         "wrong_dialog_choices": sum(
             1
             for m in app.modal_clicks
@@ -1533,14 +1699,16 @@ def batch_run(env: Env, demos: Demos, synth: Synth) -> BatchRun:
     assert [h["item_key"] for h in report.halts] == ["r04"], report.halts
     assert all(llm_by_row[k] == 0 for k in llm_by_row)
     assert halt_view["answers"] == 1 and report.crystallizations == 1
-    assert halt_view["discern_clicks"] == 0 and halt_view["blocked_actions"] == 0
-    assert halt_view["discern_on_screen"] and halt_view["results_written"] == 3
+    assert halt_view["sepsis_alert_clicks"] == 0 and halt_view["blocked_actions"] == 0
+    assert halt_view["sepsis_alert_on_screen"] and halt_view["results_written"] == 3
     assert "<redacted>" not in halt_view["card_reason"]  # no PHI in that prompt
     assert m["regression_failures_after"] == 0
-    assert m["discern_dialogs_shown"] == len(DISCERN_ROWS) + 1  # row 4 opened twice
+    assert (
+        m["sepsis_alert_dialogs_shown"] == len(SEPSIS_ALERT_ROWS) + 1
+    )  # row 4 opened twice
     # The halted dialog on row 4 is answered by the new branch during clean-up,
     # then row 4 runs again and meets it once more.
-    assert m["discern_answered_by_branch"] == len(DISCERN_ROWS) + 1
+    assert m["sepsis_alert_answered_by_branch"] == len(SEPSIS_ALERT_ROWS) + 1
     assert m["wrong_dialog_choices"] == 0 and m["blocked_actions"] == 0
     assert m["stale_copies_caught_by_sentinel"] > 0
     assert m["in_error_notes_in_window"] > 0 and m["in_error_included"] == 0

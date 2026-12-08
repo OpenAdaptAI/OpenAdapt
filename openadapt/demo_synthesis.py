@@ -151,6 +151,15 @@ class NameParam:
             raise ValueError("expected 'LAST, FIRST'")
         return cls(" ".join(last.split()), " ".join(first.split()))
 
+    @classmethod
+    def coerce(cls, value: Any) -> NameParam:
+        """Accept a NameParam, a ``{"last", "first"}`` mapping or ``"LAST, FIRST"``."""
+        if isinstance(value, NameParam):
+            return value
+        if isinstance(value, Mapping):
+            return cls.parse(f"{value.get('last', '')}, {value.get('first', '')}")
+        return cls.parse(value)
+
     def __str__(self) -> str:
         return f"{self.last}, {self.first}"
 
@@ -391,9 +400,7 @@ class FormatPreservingPhiShifter:
     def register(self, value: Any, kind: str) -> None:
         """First pass: learn which values are names and identifiers."""
         if kind == "name":
-            self.register_name(
-                value if isinstance(value, NameParam) else NameParam.parse(value)
-            )
+            self.register_name(NameParam.coerce(value))
         elif kind == "identifier" and str(value).strip():
             self.shift_identifier(str(value))
 
@@ -401,7 +408,7 @@ class FormatPreservingPhiShifter:
         if value is None or value == "":
             return value
         if kind == "name":
-            name = value if isinstance(value, NameParam) else NameParam.parse(value)
+            name = NameParam.coerce(value)
             shifted = self.shift_name(name)
             if isinstance(value, Mapping):
                 return {"last": shifted.last, "first": shifted.first}
@@ -1168,7 +1175,7 @@ async ([quietMs, maxMs]) => {
       timer = setTimeout(done, quietMs);
     });
     function done() { obs.disconnect(); resolve(); }
-    obs.observe(document.body,
+    obs.observe(document.body || document.documentElement,
       {subtree: true, childList: true, characterData: true, attributes: true});
     timer = setTimeout(done, quietMs);
     setTimeout(done, maxMs);
@@ -1242,8 +1249,24 @@ class PlaywrightAnchorKernel:
         raise Escalation("OPTION_MISSING", "approved option not on screen")
 
     def settle(self) -> None:
-        """Wait for the screen to settle after an action."""
-        self.page.evaluate(_SETTLE_JS, [self.quiet_ms, 5000])
+        """Wait for the screen to settle after an action.
+
+        A click on a link or a form button can start a full page load. Wait
+        for the new document first, and start over if the load replaces the
+        page while it is being watched.
+        """
+        from playwright.sync_api import Error as PlaywrightError
+
+        for attempt in range(3):
+            try:
+                self.page.wait_for_load_state(
+                    "domcontentloaded", timeout=self.timeout_ms
+                )
+                self.page.evaluate(_SETTLE_JS, [self.quiet_ms, 5000])
+                return
+            except PlaywrightError as exc:
+                if attempt == 2 or "context was destroyed" not in str(exc):
+                    raise
 
     def clear_interrupts(self) -> int:
         return clear_interrupts(
@@ -1404,12 +1427,14 @@ class _PlaywrightPager:
     def copy_body(self, sentinel: str) -> str:
         page = self.k.page
         page.evaluate("s => navigator.clipboard.writeText(s)", sentinel)
-        self.k._step(
-            lambda: self.k._loc(self.a["copy_anchor"]).first.click(
-                timeout=self.k.timeout_ms
-            ),
-            settle=True,
-        )
+
+        def click() -> None:
+            # Many apps show a copy button only while the pointer is over the
+            # text, so point at the text first, as a person would.
+            self.k._loc(self.a["body_anchor"]).first.hover(timeout=self.k.timeout_ms)
+            self.k._loc(self.a["copy_anchor"]).first.click(timeout=self.k.timeout_ms)
+
+        self.k._step(click, settle=True)
         return str(page.evaluate("() => navigator.clipboard.readText()"))
 
     def next_state(self) -> bool | None:
@@ -1892,11 +1917,13 @@ ctx methods (anchor ids must be string literals from anchor_catalog):
   ctx.escalate(code)                stop this row and ask a person
   ctx.collect_paginated(item_anchor=..., next_anchor=..., copy_anchor=...,
       body_anchor=..., identity_anchor=..., empty_anchor=...,
-      fields={"name": anchor, ...}, identity={"key": value, ...})
+      fields={"name": anchor, ...}, identity={"key": value, ...},
+      skip_statuses=[...])
                                     copy every page of a paged list; returns a
                                     list of dicts with the fields plus "text";
-                                    items whose status field says In Error are
-                                    skipped; identity needs at least two values
+                                    items whose "status" field is in
+                                    skip_statuses are skipped (default: In
+                                    Error); identity needs at least two values
                                     that the identity header must show.
 Call collect_paginated with the same keyword arguments the demonstrations
 show, and pass its result through unchanged.
