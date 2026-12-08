@@ -210,6 +210,27 @@ def test_ci_guard_resolves_the_launcher_by_name():
         assert spec in guard[guard.index("for spec in") : resolve]
 
 
+def test_docs_say_apple_silicon_python_3_14_needs_macos_14():
+    """onnxruntime's cp314 Apple Silicon wheels need macOS 14; markers can't say so.
+
+    On macOS 13, pip skips 1.28.0 and installs launcher 1.27.0 with no engine,
+    so 1.28.0's CLI never runs there. The docs are the only place to say it.
+    """
+    for path in (
+        "CHANGELOG.md",
+        "docs/getting-started/installation.md",
+        "docs/cli.md",
+        "docs/python-313-314-install-evidence.md",
+    ):
+        text = (ROOT / path).read_text()
+        assert "Apple Silicon" in text, path
+        assert "macOS 14 or newer" in text, path
+        assert "macOS 13" in text, path
+    evidence = (ROOT / "docs" / "python-313-314-install-evidence.md").read_text()
+    assert "MACOSX_DEPLOYMENT_TARGET=13.0" in evidence
+    assert "| macOS 13 | 3.14 | `aarch64-apple-darwin` | openadapt 1.27.0" in evidence
+
+
 # ---------------------------------------------------------------------------
 # Runtime: every engine command explains the fix on an unsupported Python.
 # ---------------------------------------------------------------------------

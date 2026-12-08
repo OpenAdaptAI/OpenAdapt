@@ -207,3 +207,48 @@ PyPI as the only index, and `MACOSX_DEPLOYMENT_TARGET=14.0`:
 
 On an Intel Mac with 3.14, `openadapt[browser]`, `openadapt[capture]`,
 `openadapt[macos]` and `openadapt[agent,flow,wrap,a2a]` also resolve to 1.28.0.
+
+## Update, 2026-12-08: Python 3.14 on Apple Silicon needs macOS 14
+
+The table above used `MACOSX_DEPLOYMENT_TARGET=14.0`. onnxruntime's
+Python 3.14 wheels for Apple Silicon are tagged `macosx_14_0_arm64`, and no
+onnxruntime release on PyPI has a Python 3.14 Apple Silicon wheel for
+macOS 13. PEP 508 markers can't name a macOS version, so the launcher can't
+leave the engine out there the way it does on Intel Macs. On Apple Silicon
+with macOS 13 and Python 3.14, pip and uv skip 1.28.0 and install launcher
+1.27.0, which has no engine on 3.14, the same outcome as before this release.
+Python 3.14 on Apple Silicon needs macOS 14 or newer; on macOS 13, use
+Python 3.11 to 3.13.
+
+Checked with uv 0.11.29, the 1.28.0 wheel in `--find-links`, PyPI as the
+only index, and `uv pip compile` of `openadapt<=1.28.0`:
+
+| Target | Python | `--python-platform` | Resolved |
+|---|---|---|---|
+| macOS 13 | 3.12 | `x86_64-apple-darwin` | openadapt 1.28.0, openadapt-flow 4.2.0, openadapt-agent 2.3.0, onnxruntime 1.23.2 |
+| macOS 13 | 3.13 | `x86_64-apple-darwin` | openadapt 1.28.0, openadapt-flow 4.2.0, openadapt-agent 2.3.0, onnxruntime 1.23.2 |
+| macOS 13 | 3.14 | `x86_64-apple-darwin` | openadapt 1.28.0, no openadapt-flow or openadapt-agent |
+| macOS 13 | 3.12 | `aarch64-apple-darwin` | openadapt 1.28.0, openadapt-flow 4.2.0, openadapt-agent 2.3.0, onnxruntime 1.23.2 |
+| macOS 13 | 3.13 | `aarch64-apple-darwin` | openadapt 1.28.0, openadapt-flow 4.2.0, openadapt-agent 2.3.0, onnxruntime 1.23.2 |
+| macOS 13 | 3.14 | `aarch64-apple-darwin` | openadapt 1.27.0, no engine |
+| macOS 14 | 3.12 | `x86_64-apple-darwin` | openadapt 1.28.0, openadapt-flow 4.2.0, openadapt-agent 2.3.0, onnxruntime 1.23.2 |
+| macOS 14 | 3.13 | `x86_64-apple-darwin` | openadapt 1.28.0, openadapt-flow 4.2.0, openadapt-agent 2.3.0, onnxruntime 1.23.2 |
+| macOS 14 | 3.14 | `x86_64-apple-darwin` | openadapt 1.28.0, no openadapt-flow or openadapt-agent |
+| macOS 14 | 3.12 | `aarch64-apple-darwin` | openadapt 1.28.0, openadapt-flow 4.2.0, openadapt-agent 2.3.0, onnxruntime 1.32.0 |
+| macOS 14 | 3.13 | `aarch64-apple-darwin` | openadapt 1.28.0, openadapt-flow 4.2.0, openadapt-agent 2.3.0, onnxruntime 1.32.0 |
+| macOS 14 | 3.14 | `aarch64-apple-darwin` | openadapt 1.28.0, openadapt-flow 4.2.0, openadapt-agent 2.3.0, onnxruntime 1.32.0 |
+
+The target is set with `MACOSX_DEPLOYMENT_TARGET=13.0` or `14.0`.
+
+Locked installs differ. The release lock pins onnxruntime 1.27.0 for Apple
+Silicon on every Python, and 1.27.0 ships only `macosx_14_0_arm64` wheels for
+macOS. Resolving `uv export --locked --no-dev` with `--no-deps` gave:
+
+| Target | `x86_64-apple-darwin`, 3.12 to 3.14 | `aarch64-apple-darwin`, 3.12 to 3.14 |
+|---|---|---|
+| macOS 13 | resolves (onnxruntime 1.23.2 on 3.12 and 3.13, no engine on 3.14) | fails: no onnxruntime 1.27.0 wheel |
+| macOS 14 | resolves (onnxruntime 1.23.2 on 3.12 and 3.13, no engine on 3.14) | resolves with onnxruntime 1.27.0 |
+
+So `uv sync --locked` on Apple Silicon needs macOS 14 on every Python. That
+is not new in 1.28.0: the lock on `main` before this release also pinned
+onnxruntime 1.27.0 with only `macosx_14_0_arm64` wheels for macOS.
