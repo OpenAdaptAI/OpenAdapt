@@ -42,8 +42,12 @@ jobs:
         with:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-      - name: Install the launcher, Flow with its browser extra, and types
-        run: uv pip install --system ./packages/types "./packages/flow[browser]" .
+      - name: Install the launcher, Flow with its browser extra, and types from the locks
+        # Root's lock first (for dependencies only `--editable .` declares,
+        # such as Flow's hosted extra), then Flow's with its browser extra.
+        run: >-
+          python scripts/ci/locked_install.py --lock . --lock 'packages/flow[browser]'
+          --editable packages/types --editable packages/flow --editable .
       - name: Provision headless Chromium
         run: python -m playwright install --with-deps chromium
       - name: Run the quickstart twice
