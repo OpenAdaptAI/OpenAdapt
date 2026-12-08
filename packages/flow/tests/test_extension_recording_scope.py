@@ -33,8 +33,12 @@ let hostFails = false;
 const sessionStore = Object.assign({}, scenario.sessionStore || {});
 // The first `storageGetFailures` reads reject; every write is logged per step.
 let storageGetFailures = scenario.storageGetFailures || 0;
-// A write whose value for `key` names `tabId` rejects and stores nothing.
+// A write whose value for `key` names `tabId` rejects and stores nothing; a
+// rule with no `tabId` rejects every write that includes `key`.
 let storageSetRejects = scenario.storageSetRejects || [];
+// Writes resolve (and land) this many ms late, so steps can run mid-write.
+let storageSetDelayMs = scenario.storageSetDelayMs || 0;
+const inFlight = {};
 const sessionSets = [];
 let stepIndex = -1;
 const delivered = [];
@@ -90,12 +94,23 @@ const chromeMock = {
         return new Promise((r) => setTimeout(() => r(out), scenario.storageGetDelayMs));
       },
       set: (obj) => {
-        if (storageSetRejects.some((r) => obj[r.key] && obj[r.key].tabId === r.tabId)) {
+        const rejected = storageSetRejects.some((r) =>
+          'tabId' in r ? obj[r.key] && obj[r.key].tabId === r.tabId : r.key in obj
+        );
+        if (rejected) {
           return Promise.reject(new Error('session write failed'));
         }
-        sessionSets.push({ step: stepIndex, keys: Object.keys(obj).sort(), values: JSON.parse(JSON.stringify(obj)) });
-        Object.assign(sessionStore, JSON.parse(JSON.stringify(obj)));
-        return Promise.resolve();
+        const step = stepIndex;
+        const copy = JSON.parse(JSON.stringify(obj));
+        const land = () => {
+          sessionSets.push({ step, keys: Object.keys(copy).sort(), values: copy });
+          Object.assign(sessionStore, JSON.parse(JSON.stringify(copy)));
+        };
+        if (!storageSetDelayMs) {
+          land();
+          return Promise.resolve();
+        }
+        return new Promise((r) => setTimeout(() => { land(); r(); }, storageSetDelayMs));
       },
     },
   },
@@ -163,6 +178,12 @@ async function evidence(tabId, frameId) {
       // Messages sent back to back, before any reply arrives.
       r.replies = await Promise.all(step.msgs.map((m) => send(m, step.sender)));
     }
+    else if (step.op === 'begin') {
+      // Sent now; its reply is collected by a later 'await' step.
+      inFlight[step.id] = send(step.msg, step.sender);
+    }
+    else if (step.op === 'await') r.reply = await inFlight[step.id];
+    else if (step.op === 'storageSetDelay') storageSetDelayMs = step.ms;
     else if (step.op === 'evidence') Object.assign(r, await evidence(step.tabId, step.frameId));
     else if (step.op === 'open') {
       const tab = Object.assign({ active: true }, step.tab);
@@ -1510,3 +1531,200 @@ def test_recording_never_starts_while_session_state_is_unknown() -> None:
     # The next Start reads storage again and finds tab 10 paused.
     assert started["reply"]["ok"] is True and started["recordingTabId"] == 10
     assert after["captured"] is False
+
+
+def test_a_tab_closed_during_its_binding_write_never_becomes_the_run_tab() -> None:
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "tabs": [_EMR_TAB, _MAIL_TAB],
+            "steps": [
+                # Run 1 is stored with no tab yet.
+                _sync(),
+                {"op": "storageSetDelay", "ms": 60},
+                # Tab 10 closes while the write binding it is in flight.
+                {
+                    "op": "begin",
+                    "id": "bind",
+                    "msg": {"type": "COPILOT_SYNC_STATE", "windowId": 1, "tabId": 10},
+                    "sender": SIDE_PANEL,
+                },
+                {"op": "sleep", "ms": 15},
+                {"op": "close", "tabId": 10},
+                {"op": "await", "id": "bind"},
+                {"op": "sleep", "ms": 150},
+                {"op": "storageSetDelay", "ms": 0},
+                _sync(windowId=1, tabId=40),
+                {"op": "evidence", "tabId": 10},
+                {"op": "evidence", "tabId": 40},
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[5]["activeRunTabId"] is None
+    assert not any(
+        m["tabId"] == 10 and m["type"] == "SET_RUN_ACTIVE" and m["active"]
+        for m in out["tabMessages"]
+    )
+    # The revoked run never binds another tab either.
+    assert r[8]["activeRunTabId"] is None
+    assert r[9]["captured"] is False
+    assert r[10]["captured"] is False
+    # The bind write landed after the close: storage still ends revoked.
+    assert out["sessionStore"][_BOUND_KEY] == {"runId": "run-1", "tabId": None}
+    assert out["sessionStore"]["openadapt_copilot_revoked_run"] == "run-1"
+
+
+def test_a_failed_run_change_write_is_retried_with_its_popup_cleanup() -> None:
+    run_2 = {"run_id": "run-2", "outcome": None, "halts": []}
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "tabs": [_EMR_TAB],
+            "steps": [
+                _sync(windowId=1),
+                {"op": "open", "tab": _POPUP_TAB},
+                {"op": "host", "state": run_2},
+                # Every write clearing run 1's popups fails on this poll.
+                {"op": "storageSetRejects", "rejects": [{"key": _POPUPS_KEY}]},
+                _sync(windowId=1),
+                {"op": "storageSetRejects", "rejects": []},
+                _sync(windowId=1),
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[1]["popups"] == [11]
+    assert r[4]["activeRunTabId"] is None
+    assert r[6]["activeRunTabId"] == 10
+    store = out["sessionStore"]
+    assert store[_POPUPS_KEY] == []
+    assert store[_BOUND_KEY] == {"runId": "run-2", "tabId": 10}
+    # The retry wrote the cleanup and the new run together.
+    retry = [
+        s for s in out["sessionSets"] if s["step"] == 6 and _BOUND_KEY in s["keys"]
+    ]
+    assert retry[0]["values"] == {
+        _BOUND_KEY: {"runId": "run-2", "tabId": None},
+        _POPUPS_KEY: [],
+    }
+    # After a worker restart, run 1's popup is not restored for run 2.
+    restarted = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": run_2,
+            "sessionStore": store,
+            "storageGetDelayMs": 40,
+            "tabs": [_EMR_TAB, _POPUP_TAB],
+            "steps": [
+                _start(window_id=1),
+                _sync(windowId=1),
+                {"op": "evidence", "tabId": 11},
+            ],
+        }
+    )["results"]
+    assert restarted[1]["activeRunTabId"] == 10
+    assert restarted[1]["popups"] == []
+    assert restarted[2]["captured"] is False
+
+
+def test_a_new_recording_never_adopts_a_restored_popup_of_a_previous_run() -> None:
+    first = _session_after([_sync(windowId=1), {"op": "open", "tab": _POPUP_TAB}])
+    assert [p["childTabId"] for p in first[_POPUPS_KEY]] == [11]
+    stored_shapes = {
+        # As an older version stored it: no owner, so it belongs to run 1.
+        "legacy": {
+            **first,
+            _POPUPS_KEY: [
+                {k: v for k, v in p.items() if k not in ("runId", "openedByRun")}
+                for p in first[_POPUPS_KEY]
+            ],
+        },
+        # As this version stores it: owned by run 1.
+        "owned": first,
+    }
+    for shape, store in stored_shapes.items():
+        # A restarted worker restores popup 11; a recording starts on tab 10,
+        # the tab that opened it for run 1; then run 2 starts.
+        out = _run(
+            {
+                "lastFocusedWindowId": 1,
+                "hostState": {"run_id": "run-2", "outcome": None, "halts": []},
+                "sessionStore": store,
+                "storageGetDelayMs": 40,
+                "tabs": [_EMR_TAB, _POPUP_TAB],
+                "steps": [
+                    _start(window_id=1),
+                    {"op": "evidence", "tabId": 11},
+                    _sync(windowId=1),
+                    {"op": "evidence", "tabId": 11},
+                ],
+            }
+        )
+        start, before, sync, after = out["results"]
+        assert start["recordingTabId"] == 10, shape
+        assert before["captured"] is False, shape
+        assert sync["activeRunTabId"] == 10, shape
+        assert sync["popups"] == [], shape
+        assert after["captured"] is False, shape
+        assert out["sessionStore"][_POPUPS_KEY] == [], shape
+        assert not any(
+            m["tabId"] == 11 and m["type"] == "SET_RECORDING" and m["active"]
+            for m in out["tabMessages"]
+        ), shape
+    # The popup's owner is stored with it.
+    assert first[_POPUPS_KEY][0]["openedByRun"] is True
+    assert first[_POPUPS_KEY][0]["runId"] == "run-1"
+
+
+def test_a_popup_the_live_recording_opened_survives_a_run_change() -> None:
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": None,
+            "tabs": [_EMR_TAB],
+            "steps": [
+                _start(window_id=1),
+                {"op": "open", "tab": _POPUP_TAB},
+                {"op": "host", "state": RUNNING},
+                _sync(windowId=1),
+                {"op": "evidence", "tabId": 11},
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[3]["popups"] == [11]
+    assert r[4]["captured"] is True
+    # The recording token never reaches storage.
+    assert all("recordingToken" not in p for p in out["sessionStore"][_POPUPS_KEY])
+
+
+def test_a_run_tab_bound_after_recording_starts_gets_the_recording_state() -> None:
+    billing_here = {**_BILLING_TAB, "windowId": 1, "active": False}
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "tabs": [_EMR_TAB, billing_here],
+            "steps": [
+                _start(window_id=1),
+                _sync(windowId=1, tabId=30),
+                {"op": "evidence", "tabId": 30},
+                {"op": "host", "state": None},
+                _sync(windowId=1),
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[0]["recordingTabId"] == 10
+    assert r[1]["activeRunTabId"] == 30
+    assert r[2]["captured"] is True
+    on_bind = [m for m in out["tabMessages"] if m["step"] == 1 and m["tabId"] == 30]
+    assert {"step": 1, "tabId": 30, "type": "SET_RUN_ACTIVE", "active": True} in on_bind
+    # The page's DOM listeners attach now, not after a reload.
+    assert {"step": 1, "tabId": 30, "type": "SET_RECORDING", "active": True} in on_bind
+    # Once the run ends, tab 30 (not the recording's tab) stops recording.
+    on_end = [m for m in out["tabMessages"] if m["step"] == 4 and m["tabId"] == 30]
+    assert {"step": 4, "tabId": 30, "type": "SET_RECORDING", "active": False} in on_end
