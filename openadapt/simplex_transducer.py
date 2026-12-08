@@ -352,6 +352,13 @@ def _extract_attr_or_key(obj: Any, name: str, default: Any = None) -> Any:
     return getattr(obj, name, default)
 
 
+def _has_attr_or_key(obj: Any, name: str) -> bool:
+    """``obj`` carries ``name`` at all, even as ``None``."""
+    if isinstance(obj, Mapping):
+        return name in obj
+    return hasattr(obj, name)
+
+
 def _readback_text(result: Any) -> str:
     """A verifier result's or frame's read-back text, or ``""``."""
     if result is None or isinstance(result, (bool, str)):
@@ -378,15 +385,15 @@ def _named_commits(
     ``verified_commit_indices``, else by idempotency key in ``verified_keys``
     (the keys of ``commits`` it names, none when it names no logged key), or
     ``None`` when it names none either way. A malformed scope (a bare string,
-    a float index ``1.9``) names no commit: it is never read as unscoped, nor
-    rounded to another commit."""
+    a float index ``1.9``, an explicit ``null``) names no commit: it is never
+    read as unscoped, nor rounded to another commit."""
     if result is None or isinstance(result, (bool, str)):
         return None
-    named = _extract_attr_or_key(result, "verified_commit_indices", None)
-    if named is not None:
+    if _has_attr_or_key(result, "verified_commit_indices"):
+        named = _extract_attr_or_key(result, "verified_commit_indices", None)
         return _scope_items(named, int) or []
-    keys = _extract_attr_or_key(result, "verified_keys", None)
-    if keys is not None:
+    if _has_attr_or_key(result, "verified_keys"):
+        keys = _extract_attr_or_key(result, "verified_keys", None)
         wanted = set(_scope_items(keys, str) or [])
         return [
             c.commit_index
@@ -1496,11 +1503,11 @@ class WriteAheadSagaLog:
         matched.sort(key=lambda item: item.commit_index)
         return matched
 
-    def resume_point(self, run_id: str, task_id: str) -> int:
-        """Return the first commit index ``k >= 1`` not yet ``VERIFIED``."""
+    def resume_point(self, run_id: str, task_id: str, start: int = 1) -> int:
+        """Return the first commit index ``k >= start`` not yet ``VERIFIED``."""
         commits = self.commits_for(run_id, task_id)
         by_idx = {rec.commit_index: rec for rec in commits}
-        k = 1
+        k = max(1, start)
         while k in by_idx and by_idx[k].state is SagaState.VERIFIED:
             k += 1
         return k
@@ -3126,7 +3133,10 @@ class SimplexTransducer:
             frame = {
                 "is_editable": _extract_attr_or_key(frame, "is_editable", None),
                 "editable": _extract_attr_or_key(frame, "editable", None),
-                "is_toast": _extract_attr_or_key(frame, "is_toast", False),
+                "is_toast": bool(
+                    _extract_attr_or_key(frame, "is_toast", False)
+                    or _extract_attr_or_key(frame, "toast", False)
+                ),
                 "has_delta": _extract_attr_or_key(frame, "has_delta", None),
                 "delta": _extract_attr_or_key(frame, "delta", None),
                 "record_status": _extract_attr_or_key(frame, "record_status", None),
@@ -3140,7 +3150,7 @@ class SimplexTransducer:
             # Carried in the observation, not returned by a timed check: no
             # observed separate session, so the screen's flags always apply.
             frame = with_screen_flags(frame, observation)
-        is_toast = bool(frame.get("is_toast", False))
+        is_toast = bool(frame.get("is_toast") or frame.get("toast"))
         if is_toast:
             return (
                 False,
@@ -3191,8 +3201,10 @@ class SimplexTransducer:
             ):
                 if key not in evidence:
                     value = _extract_attr_or_key(original, key, None)
-                    if value is not None:
-                        evidence[key] = value
+                    if value is not None or (
+                        key.startswith("verified_") and _has_attr_or_key(original, key)
+                    ):
+                        evidence[key] = value  # an explicit null scope names none
             self._relink_check(state, original, evidence)
             verdict = self._admit_save_evidence(state, evidence)
             if not verdict.ok:
@@ -3695,8 +3707,10 @@ class SimplexTransducer:
                 )
                 transitioned = True
                 state.saga_commits = self.wal.commits_for(state.run_id, state.task_id)
+                # Never back: verifying commit 2 before commit 1 must not send
+                # the next distinct save onto commit 1's record.
                 state.next_commit_index = self.wal.resume_point(
-                    state.run_id, state.task_id
+                    state.run_id, state.task_id, start=state.next_commit_index
                 )
         self._lease.on_verified(state)
         return transitioned
@@ -4203,7 +4217,9 @@ class SimplexTransducer:
                     else commit_index
                 )
                 with state._lock:
-                    state.next_commit_index = self.wal.resume_point(run_id, task_id)
+                    state.next_commit_index = self.wal.resume_point(
+                        run_id, task_id, start=state.next_commit_index
+                    )
                 if skip_attempts >= max(1, self.config.max_repairs_per_commit):
                     return self._abstain_action(
                         state,

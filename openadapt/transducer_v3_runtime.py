@@ -230,8 +230,13 @@ def _container_of(el: Mapping[str, Any]) -> str:
     return str(el.get("container") or el.get("form") or el.get("frame") or "")
 
 
-#: The start of a line or field, where a label counts.
-_FIELD_START = r"(?:^|[\n\r|;,])[^\S\n]*"
+#: The start of a line or field, where a label counts, after any list
+#: bullet (``• Name: Echo Co``).
+_FIELD_START = r"(?:^|[\n\r|;,])[^\S\n]*(?:[-*•·–—][^\S\n]+)?"
+
+#: A comma that starts another field: a ``Label:`` beginning with a letter
+#: and followed by a space (``, Dose: 5``), not a time (``, 24:7 Services``).
+_NEXT_FIELD = r",(?=[^\S\n]*[a-z][a-z0-9 _-]{0,30}[:=](?:\s|$))"
 
 
 def _label_pattern(label: str) -> str:
@@ -258,11 +263,12 @@ def _shows_pins(text: str, pins: Mapping[str, str]) -> bool:
             continue
         # The value ends at the end of the line or field; a comma ends it only
         # before another ``Label:`` (``Name: Delta Co, Dose: 5``), so
-        # ``Name: Delta Co, West`` is one value, and every occurrence of the
-        # label is read (``Name: Delta Co, Name: Echo Co``).
+        # ``Name: Delta Co, West`` and ``Name: Delta Co, 24:7 Services`` are
+        # one value each, and every occurrence of the label is read
+        # (``Name: Delta Co, Name: Echo Co``).
         shown = re.findall(
             rf"{_FIELD_START}{_label_pattern(label)}[^\S\n]*[:=][^\S\n]*"
-            r"((?:[^\n\r|;,]|,(?![^\n\r|;,:=]*[:=]))*)",
+            rf"((?:[^\n\r|;,]|(?!{_NEXT_FIELD}),)*)",
             lines,
         )
         # The whole value, ending a sentence (``MRN: 12.``); a pin with a
@@ -455,6 +461,8 @@ class V3EpisodeState:
     # container (frame or form, when the read-back provider reports one) tells
     # which fields a save button submits.
     screen_map: dict[str, tuple[str, str]] = field(default_factory=dict)
+    # The current screen's controls by DOM id: id -> container.
+    screen_ids: dict[str, str] = field(default_factory=dict)
     # selector -> field label a fill-and-submit plan named, for a control the
     # screen shows with no label of its own.
     plan_labels: dict[str, str] = field(default_factory=dict)
@@ -1370,6 +1378,17 @@ class TransducerV3Hooks:
                 out[selector] = (key, _container_of(el))
         return out
 
+    @staticmethod
+    def _screen_ids(observation: Any) -> dict[str, str]:
+        """DOM id -> container for the screen's controls that have an id."""
+        raw_obs = _get(observation, "raw_observation")
+        dom = raw_obs.get("dom_elements") if isinstance(raw_obs, Mapping) else None
+        return {
+            str(el["id"]): _container_of(el)
+            for el in dom or []
+            if isinstance(el, Mapping) and el.get("id")
+        }
+
     def _form_of(self, ep: V3EpisodeState, action: Any) -> set[Control]:
         """Draft fields that a save submits: still on screen when the save is
         clicked and, when the provider reports containers, in the save
@@ -1377,16 +1396,32 @@ class TransducerV3Hooks:
         of the save; a click inside the form (a date picker, the next field)
         does not take a field out of it."""
         target_container = self._submit_container(ep, action)
-        on_screen = {key: cont for key, cont in ep.screen_map.values()}
         form: set[Control] = set()
         for draft in ep.drafts:
-            if draft[0] not in on_screen:
+            shown = self._draft_on_screen(ep, draft)
+            if shown is None:
                 continue
-            cont = draft[3] or on_screen[draft[0]]
+            cont = draft[3] or shown
             if target_container and cont and cont != target_container:
                 continue
             form.add(draft)
         return form
+
+    @staticmethod
+    def _draft_on_screen(ep: V3EpisodeState, draft: Control) -> str | None:
+        """The container of the screen control a draft was typed into, ``""``
+        when it reports none, or ``None`` when that control is not on screen.
+        A draft with a DOM id or selector is found by it, so a control whose
+        label appeared after the typing (an unlabelled ``#n`` now ``Notes``)
+        is still the same control; one whose locator the screen no longer
+        shows (a selector that shifted) or that has none is found by field key."""
+        key, dom_id, selector, _cont = draft
+        if selector and selector in ep.screen_map:
+            return ep.screen_map[selector][1]
+        if dom_id and dom_id in ep.screen_ids:
+            return ep.screen_ids[dom_id]
+        on_screen = {k: cont for k, cont in ep.screen_map.values()}
+        return on_screen.get(key)
 
     @staticmethod
     def _submit_container(ep: V3EpisodeState, action: Any) -> str:
@@ -1413,12 +1448,12 @@ class TransducerV3Hooks:
         target_container = self._submit_container(ep, action)
         if not target_container:
             return set()
-        on_screen = {key: cont for key, cont in ep.screen_map.values()}
         return {
             draft
             for draft in ep.drafts
             if draft not in form
-            and (draft[3] or on_screen.get(draft[0], "")) not in ("", target_container)
+            and (draft[3] or self._draft_on_screen(ep, draft) or "")
+            not in ("", target_container)
         }
 
     # -- crash resume -------------------------------------------------------
@@ -1512,8 +1547,14 @@ class TransducerV3Hooks:
                 and w.value.strip()
             ]
             if group and all(w.confirmed for w in group):
-                ep.reconciled_notified.add(idx)
                 self.owner._mark_verified(state, idx, tier=1)
+                if not self.owner.wal.is_commit_verified(
+                    state.run_id, state.task_id, idx
+                ):
+                    # Refused (a value not yet read back here): not announced,
+                    # so a later screen that shows it all verifies it.
+                    continue
+                ep.reconciled_notified.add(idx)
                 self.owner._deliver_intervention(
                     state,
                     kind="COMMIT_ALREADY_SAVED",
@@ -1533,7 +1574,7 @@ class TransducerV3Hooks:
             # A fill-and-submit types its own fields as part of the save: judge
             # the form with them in, without noting them before the save runs.
             ep = copy.copy(ep)
-            for name in ("drafts", "plan_labels", "screen_map"):
+            for name in ("drafts", "plan_labels", "screen_map", "screen_ids"):
                 setattr(ep, name, dict(getattr(ep, name)))
             ep.typed_keys_since_commit = set(ep.typed_keys_since_commit)
             self._note_drafts(ep, observation, action)
@@ -1661,6 +1702,7 @@ class TransducerV3Hooks:
         """
         ep = self.ep(state)
         ep.screen_map = self._screen_map(observation, ep.plan_labels)
+        ep.screen_ids = self._screen_ids(observation)
         self._restore_writes(state, ep)
         pins = self._pins()
         if not pins:
@@ -1690,8 +1732,10 @@ class TransducerV3Hooks:
         dom = raw_obs.get("dom_elements") if isinstance(raw_obs, Mapping) else None
         # field key -> [(control, value)]: controls may share a field key.
         reopened: dict[str, list[tuple[Control, str]]] = {}
-        # Controls with no label of their own, found by DOM id or selector.
-        unlabeled: list[tuple[Control, str]] = []
+        # Every reopened control with a DOM id or selector, labelled or not: a
+        # write is found by its locator even when the control's label changed
+        # since the save (an unlabelled ``#n`` that now reads ``Notes``).
+        located: list[tuple[Control, str]] = []
         for el in dom or []:
             if isinstance(el, Mapping) and el.get("reopened") is True:
                 key = _field_key(el)
@@ -1704,8 +1748,8 @@ class TransducerV3Hooks:
                 shown_value = _norm_text(el.get("value") or "")
                 if key:
                     reopened.setdefault(key, []).append((control, shown_value))
-                elif control[1] or control[2]:
-                    unlabeled.append((control, shown_value))
+                if control[1] or control[2]:
+                    located.append((control, shown_value))
         for w in ep.writes:
             if w.confirmed or w.superseded or not w.value.strip():
                 continue
@@ -1714,9 +1758,12 @@ class TransducerV3Hooks:
             value = _norm_text(w.value)
             controls = reopened.get(w.field_key, []) + [
                 ((w.field_key, c[1], c[2], c[3]), v)
-                for c, v in unlabeled
-                if (w.dom_id and c[1] == w.dom_id)
-                or (w.selector and c[2] == w.selector)
+                for c, v in located
+                if c[0] != w.field_key
+                and (
+                    (w.dom_id and c[1] == w.dom_id)
+                    or (w.selector and c[2] == w.selector)
+                )
             ]
             if controls:
                 # The field itself is on screen in a reopened form: only an exact
