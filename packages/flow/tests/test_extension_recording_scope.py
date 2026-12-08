@@ -1292,6 +1292,48 @@ def test_a_failed_session_read_keeps_the_run_unbound_until_a_read_succeeds() -> 
     assert on_revoked[2]["activeRunTabId"] is None
 
 
+def test_a_tab_closed_in_a_failed_read_revokes_its_own_run() -> None:
+    # An older run was revoked earlier; run-1 is bound to tab 20.
+    store = {
+        "openadapt_copilot_revoked_run": "run-0",
+        "openadapt_copilot_bound_run": {"runId": "run-1", "tabId": 20},
+    }
+    run_tab = {
+        "id": 20,
+        "windowId": 1,
+        "active": False,
+        "url": "https://emr.example.com/",
+    }
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": RUNNING,
+            "sessionStore": store,
+            # The worker-start read fails, and fails again as tab 20 closes;
+            # the next poll's read succeeds.
+            "storageGetFailures": 2,
+            "tabs": [run_tab, _MAIL_ACTIVE],
+            "steps": [
+                _sync(windowId=1),
+                {"op": "close", "tabId": 20},
+                _sync(windowId=1),
+                {"op": "evidence", "tabId": 40},
+                _sync(windowId=1, tabId=40),
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[0]["activeRunTabId"] is None
+    assert r[2]["activeRunTabId"] is None
+    assert r[3]["captured"] is False
+    assert r[4]["activeRunTabId"] is None
+    assert out["sessionStore"]["openadapt_copilot_revoked_run"] == "run-1"
+    assert out["sessionStore"]["openadapt_copilot_bound_run"] == {
+        "runId": "run-1",
+        "tabId": None,
+    }
+
+
 def test_closing_the_run_tab_writes_revocation_and_cleared_tab_in_one_set() -> None:
     out = _run(
         {

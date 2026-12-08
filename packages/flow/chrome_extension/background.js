@@ -348,7 +348,7 @@ function hydrateSessionState() {
             // Its tab closed while the stored state was unknown.
             if (Number.isInteger(boundRunTabId) && tabsClosedBeforeHydration.has(boundRunTabId)) {
               boundRunTabId = null;
-              if (revokedRunId === null) revokedRunId = boundRunId;
+              revokedRunId = boundRunId;
               persistSessionValues({
                 [SESSION_BOUND_RUN_KEY]: { runId: boundRunId, tabId: null },
                 [SESSION_REVOKED_RUN_KEY]: revokedRunId,
