@@ -197,6 +197,22 @@ def _same_control(field_key: str, dom_id: str, w: SavedWrite) -> bool:
     )
 
 
+def _by_field_key(form: Mapping[tuple[str, str], str]) -> dict[str, str]:
+    """``form`` with one value per field key: the last one written."""
+    return {key: value for (key, _id), value in form.items()}
+
+
+def _same_form(
+    saved: Mapping[tuple[str, str], str], current: Mapping[tuple[str, str], str]
+) -> bool:
+    """Two forms hold the same values. When every control in both has a DOM id
+    they compare control by control; otherwise (a legacy WAL has no ids) they
+    compare the latest value per field key."""
+    if all(i for _k, i in saved) and all(i for _k, i in current):
+        return dict(saved) == dict(current)
+    return _by_field_key(saved) == _by_field_key(current)
+
+
 def _current_confirmed(writes: Sequence[SavedWrite]) -> list[str]:
     """Confirmed values of the latest write to each control: a value a later
     commit overwrote (``5`` saved, then ``50``) is no longer on the record."""
@@ -1230,16 +1246,17 @@ class TransducerV3Hooks:
     @staticmethod
     def _form_groups(
         ep: V3EpisodeState, *, on_record_only: bool = False
-    ) -> dict[tuple[int, bool], dict[str, str]]:
-        """(commit index, restored) -> {field key: value} of what that commit's form saved."""
-        groups: dict[tuple[int, bool], dict[str, str]] = {}
+    ) -> dict[tuple[int, bool], dict[tuple[str, str], str]]:
+        """(commit index, restored) -> {(field key, DOM id): value} of what that
+        commit's form saved, in write order."""
+        groups: dict[tuple[int, bool], dict[tuple[str, str], str]] = {}
         for w in ep.writes:
             if on_record_only and not w.on_record:
                 continue
             if w.in_form and w.value.strip():
-                groups.setdefault((w.commit_index, w.restored), {})[w.field_key] = (
-                    _norm_text(w.value)
-                )
+                group = groups.setdefault((w.commit_index, w.restored), {})
+                group.pop((w.field_key, w.dom_id), None)
+                group[(w.field_key, w.dom_id)] = _norm_text(w.value)
         return groups
 
     def _reconcile_restored(
@@ -1273,17 +1290,19 @@ class TransducerV3Hooks:
                     fast_forward_obs=observation,
                 )
 
-    def _current_form(self, ep: V3EpisodeState, action: Any) -> dict[str, str]:
+    def _current_form(
+        self, ep: V3EpisodeState, action: Any
+    ) -> dict[tuple[str, str], str]:
         form = self._form_of(ep, action)
-        # Keyed by field key, as :meth:`_form_groups` is (a legacy WAL has no ids).
+        # Keyed as :meth:`_form_groups` is, in most-recent-write order.
         return {
-            k[0]: _norm_text(v)
+            k: _norm_text(v)
             for k, v in ep.drafts.items()
             if k in form and str(v).strip()
         }
 
     def _times_task_names(
-        self, state: EpisodeState, task: Any, values: Mapping[str, str]
+        self, state: EpisodeState, task: Any, values: Mapping[Any, str]
     ) -> int:
         """How many times the instruction names this content (its longest value).
         A task that wants two identical entries names the content twice."""
@@ -1300,7 +1319,7 @@ class TransducerV3Hooks:
         current = self._current_form(ep, action)
         if not current:
             return False
-        same = sum(1 for v in self._form_groups(ep).values() if v == current)
+        same = sum(1 for v in self._form_groups(ep).values() if _same_form(v, current))
         return 0 < same < self._times_task_names(state, task, current)
 
     def duplicate_of(
@@ -1327,7 +1346,7 @@ class TransducerV3Hooks:
         same = [
             idx
             for (idx, _r), values in self._form_groups(ep, on_record_only=True).items()
-            if values == current
+            if _same_form(values, current)
         ]
         if not same or len(same) < self._times_task_names(state, task, current):
             return None
@@ -1354,7 +1373,7 @@ class TransducerV3Hooks:
             if was_restored
         }
         for idx, values in restored.items():
-            if values == current:
+            if _same_form(values, current):
                 return idx
         return None
 
@@ -1363,7 +1382,7 @@ class TransducerV3Hooks:
         ep = self.ep(state)
         groups = [v for v in self._form_groups(ep, on_record_only=True).values() if v]
         for g in groups:
-            if sum(1 for h in groups if h == g) > self._times_task_names(
+            if sum(1 for h in groups if _same_form(h, g)) > self._times_task_names(
                 state, task, g
             ):
                 return True

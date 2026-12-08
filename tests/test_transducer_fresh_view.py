@@ -1495,3 +1495,48 @@ def test_legacy_write_blocks_a_retried_save_after_same_label_refills(
     assert any("DUPLICATE_SAVE" in str(iv) for iv in state.intervention_log)
     assert not (isinstance(out, dict) and out.get("is_commit"))
     assert len(second.wal.commits_for("r", "legacy-refill")) == 1
+
+
+def test_retried_save_of_same_label_controls_with_ids_is_blocked(
+    tmp_path: Path,
+) -> None:
+    """A saved A=5, B=50 on two same-label controls with ids; a retry replays
+    A=0, B=50, A=5. The form is the same control by control, so Save is not
+    resent, though the last write to ``input|dose`` differs."""
+    from openadapt.simplex_transducer import WriteAheadSagaLog
+
+    def obs(a: str = "", b: str = "") -> dict[str, Any]:
+        dom = [
+            {"selector": "#a", "id": "A", "tag": "input", "text": "Dose", "value": a},
+            {"selector": "#b", "id": "B", "tag": "input", "text": "Dose", "value": b},
+            {"selector": "Save", "tag": "button", "text": "Save"},
+        ]
+        raw = {"dom_elements": dom, "readback_text": "Name: Delta Co"}
+        return {"url": "https://app.test", "raw_observation": raw}
+
+    wal = tmp_path / "wal.jsonl"
+    pinned = {"name": "Delta Co"}
+    task = _task("id-refill")
+    first = SimplexTransducer(
+        _Agent([_fill("#a", "5"), _fill("#b", "50"), _commit()]),
+        pinned=pinned,
+        wal=WriteAheadSagaLog(wal),
+    )
+    first.act(obs(), task)
+    first.act(obs("5"), task)
+    first.act(obs("5", "50"), task)  # save, then the crash
+    assert len(first.wal.commits_for("r", "id-refill")) == 1
+
+    second = SimplexTransducer(
+        _Agent([_fill("#a", "0"), _fill("#b", "50"), _fill("#a", "5")] + [_commit()]),
+        pinned=pinned,
+        wal=WriteAheadSagaLog(wal),
+    )
+    second.act(obs(), task)
+    second.act(obs("0"), task)
+    second.act(obs("0", "50"), task)
+    state = second.get_state("r", "id-refill")
+    out = second.act(obs("5", "50"), task)
+    assert any("DUPLICATE_SAVE" in str(iv) for iv in state.intervention_log)
+    assert not (isinstance(out, dict) and out.get("is_commit"))
+    assert len(second.wal.commits_for("r", "id-refill")) == 1
