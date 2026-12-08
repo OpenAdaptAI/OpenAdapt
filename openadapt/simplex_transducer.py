@@ -358,14 +358,26 @@ def _readback_text(result: Any) -> str:
     return str(_extract_attr_or_key(result, "readback_text", "") or "")
 
 
-def _named_commits(result: Any) -> list[int] | None:
+def _named_commits(
+    result: Any, commits: Sequence[SagaCommitRecord] = ()
+) -> list[int] | None:
     """The commits a verifier result or frame names in
-    ``verified_commit_indices``, or ``None`` when it names none."""
+    ``verified_commit_indices``, else by idempotency key in ``verified_keys``
+    (the keys of ``commits`` it names, none when it names no logged key), or
+    ``None`` when it names none either way."""
     if result is None or isinstance(result, (bool, str)):
         return None
     named = _extract_attr_or_key(result, "verified_commit_indices", None)
     if isinstance(named, Sequence) and not isinstance(named, (str, bytes)):
         return [int(i) for i in named if not isinstance(i, bool)]
+    keys = _extract_attr_or_key(result, "verified_keys", None)
+    if isinstance(keys, Sequence) and not isinstance(keys, (str, bytes)):
+        wanted = {str(k) for k in keys}
+        return [
+            c.commit_index
+            for c in commits
+            if c.idempotency_key and c.idempotency_key in wanted
+        ]
     return None
 
 
@@ -3250,29 +3262,35 @@ class SimplexTransducer:
         evidence: the highest of the result's ``verified_commit_indices`` when
         it names them, else the latest."""
 
+        if self._v3.names_another_record(result):
+            # Another record's read-back is never fresh evidence of this save,
+            # so it covers no commit for a later screen either.
+            verdict = SaveEvidenceVerdict(
+                False, "the read-back does not show the pinned record"
+            )
+            self._record_save_evidence(state, verdict)
+            return verdict
         verdict = evaluate_save_evidence(
             self._v3.ep(state).obligations,
             result,
             self._observed_fetches(state, result),
             agent_session=self._agent_session(),
         )
-        named = (
-            result.get("verified_commit_indices")
-            if isinstance(result, Mapping)
-            else None
-        )
-        known = {c.commit_index for c in state.saga_commits}
-        indices = (
-            [i for i in named if not isinstance(i, bool) and i in known]
-            if isinstance(named, Sequence) and not isinstance(named, (str, bytes))
-            else []
-        )
-        if isinstance(named, Sequence) and not isinstance(named, (str, bytes)):
+        named = self._named_commit_ids(state, result)
+        if named is not None:
             # Named commits only, never one the log doesn't have.
+            known = {c.commit_index for c in state.saga_commits}
+            indices = [i for i in named if i in known]
             self._record_save_evidence(state, verdict, max(indices, default=0))
         else:
             self._record_save_evidence(state, verdict)
         return verdict
+
+    @staticmethod
+    def _named_commit_ids(state: EpisodeState, result: Any) -> list[int] | None:
+        """The logged commits ``result`` names, by index or idempotency key,
+        or ``None`` when it names none (:func:`_named_commits`)."""
+        return _named_commits(result, state.saga_commits)
 
     def _record_save_evidence(
         self,
@@ -3308,7 +3326,7 @@ class SimplexTransducer:
             ok = self._admit_save_evidence(state, result).ok
         if ok:
             self._v3.mark_read_back(
-                state, _readback_text(result), _named_commits(result)
+                state, _readback_text(result), self._named_commit_ids(state, result)
             )
         return ok
 
@@ -3410,7 +3428,7 @@ class SimplexTransducer:
             if ok:
                 typed = self._v3._typed_values_gate(
                     state, observation, task, history, budget, commit_idx, action,
-                    _readback_text(res), _named_commits(res),
+                    _readback_text(res), self._named_commit_ids(state, res),
                 )  # fmt: skip
                 if typed is not None:
                     return typed
@@ -3439,7 +3457,7 @@ class SimplexTransducer:
             if ok:
                 typed = self._v3._typed_values_gate(
                     state, observation, task, history, budget, commit_idx, action,
-                    _readback_text(res), _named_commits(res),
+                    _readback_text(res), self._named_commit_ids(state, res),
                 )  # fmt: skip
                 if typed is not None:
                     return typed
@@ -3622,7 +3640,7 @@ class SimplexTransducer:
         that does not show the pinned record never verifies."""
         return self._v3._typed_values_gate(
             state, observation, task, history, budget, commit_idx, action,
-            _readback_text(frame), _named_commits(frame),
+            _readback_text(frame), self._named_commit_ids(state, frame),
         )  # fmt: skip
 
     def _mark_verified(
@@ -3752,11 +3770,11 @@ class SimplexTransducer:
     @staticmethod
     def _frame_indices(frame: Any, pending: list[SagaCommitRecord]) -> list[int]:
         """The pending commits a verification frame covers: those it names in
-        ``verified_commit_indices``, or every pending one when it names none."""
-        named = _extract_attr_or_key(frame, "verified_commit_indices", None)
-        if isinstance(named, Sequence) and not isinstance(named, (str, bytes)):
-            wanted = {i for i in named if not isinstance(i, bool)}
-            return [rec.commit_index for rec in pending if rec.commit_index in wanted]
+        ``verified_commit_indices`` or ``verified_keys``, or every pending one
+        when it names none."""
+        named = _named_commits(frame, pending)
+        if named is not None:
+            return [rec.commit_index for rec in pending if rec.commit_index in named]
         return [rec.commit_index for rec in pending]
 
     def _typed_values_read_back(

@@ -198,14 +198,17 @@ def _same_control(a: Control, b: Control) -> bool:
     the same DOM id when both have one, else the same selector when both have
     one; and the same container (form or frame) when both report one. Two
     forms may each hold a ``Notes`` input with no id. Writes restored from a
-    legacy WAL have no id, selector or container, so they match the key alone."""
+    legacy WAL have no id, selector or container, so they match the key alone;
+    a control with any of them needs an id or a selector both share."""
     (key_a, id_a, sel_a, cont_a), (key_b, id_b, sel_b, cont_b) = a, b
     if key_a != key_b:
         return False
+    if not (id_a or sel_a or cont_a) or not (id_b or sel_b or cont_b):
+        return True
     if id_a and id_b:
         if id_a != id_b:
             return False
-    elif sel_a and sel_b and sel_a != sel_b:
+    elif not (sel_a and sel_b and sel_a == sel_b):
         return False
     return not cont_a or not cont_b or cont_a == cont_b
 
@@ -234,8 +237,10 @@ def _label_pattern(label: str) -> str:
 def _shows_pins(text: str, pins: Mapping[str, str]) -> bool:
     """``text`` shows every pinned identity value whole, and wherever it shows
     a pinned field's own label (``Name: Echo Co``) it shows the pinned value
-    there: it reads the pinned record, not another one that shares its other
-    values or names the pinned one under another label (``Referred by``)."""
+    there, as the whole value up to the end of the line or field
+    (``Name: Delta Co West`` is another record): it reads the pinned record,
+    not another one that shares its other values or names the pinned one
+    under another label (``Referred by``)."""
     saved = _norm_text(text)
     if not saved:
         return False
@@ -252,8 +257,10 @@ def _shows_pins(text: str, pins: Mapping[str, str]) -> bool:
             r"([^\n\r|;]*)",
             lines,
         )
+        # The whole value, ending a sentence (``MRN: 12.``) or before a comma
+        # (``Name: Delta Co, Dose: 5``); a pin with a comma still matches whole.
         if any(
-            not re.match(rf"{re.escape(pin)}(?![\w-]|\.\w)", _norm_text(v))
+            not re.fullmatch(rf"{re.escape(pin)}\.?(?:,.*)?", _norm_text(v))
             for v in shown
         ):
             return False
@@ -1282,10 +1289,12 @@ class TransducerV3Hooks:
         elif kind == "fill_form":
             for write in _plan_fields(raw):
                 pairs.append((write.get("selector"), write.get("value")))
+                # A field with no name of its own is keyed by its selector.
                 label = _norm_text(
                     write.get("field_name")
                     or write.get("name")
                     or write.get("label")
+                    or write.get("selector")
                     or ""
                 )
                 if write.get("selector") and label:
@@ -1298,7 +1307,8 @@ class TransducerV3Hooks:
             # A plan field the observation omits is still typed, by its plan name.
             smap.setdefault(selector, (_field_key({"tag": "input", "text": label}), ""))
         for selector, hit in smap.items():  # an unlabelled control, now named
-            ep.screen_map.setdefault(selector, hit)
+            if not ep.screen_map.get(selector, ("", ""))[0]:
+                ep.screen_map[selector] = hit
         raw_obs = _get(observation, "raw_observation")
         dom = raw_obs.get("dom_elements") if isinstance(raw_obs, Mapping) else None
         ids = {
@@ -1308,12 +1318,18 @@ class TransducerV3Hooks:
         }
         for target, value in pairs:
             hit = smap.get(str(target or ""))
-            if hit is None or value is None:
+            if hit is None or not hit[0] or value is None:
                 continue
             key, container = hit
-            draft = (key, ids.get(str(target or ""), ""), str(target or ""), container)
-            # Reinsert, so the drafts iterate in most-recent-write order.
+            dom_id = ids.get(str(target or ""), "")
+            draft = (key, dom_id, str(target or ""), container)
+            # Reinsert, so the drafts iterate in most-recent-write order. A
+            # control with a DOM id is one control whatever selector reached it.
             ep.drafts.pop(draft, None)
+            if dom_id:
+                for old in [d for d in ep.drafts if d[:2] == draft[:2]]:
+                    if old[3] == container:
+                        del ep.drafts[old]
             ep.drafts[draft] = str(value)
             ep.typed_keys_since_commit.add(key)
 
@@ -1323,7 +1339,9 @@ class TransducerV3Hooks:
     ) -> dict[str, tuple[str, str]]:
         """selector -> (field key, container) for the screen's controls. A
         control the screen shows with no label of its own takes the label a
-        fill-and-submit plan named for its selector (``labels``)."""
+        fill-and-submit plan named for its selector (``labels``); one with
+        neither (a ``Save`` submit input) is still kept, with no field key,
+        so a click on it finds its container."""
         raw_obs = _get(observation, "raw_observation")
         dom = raw_obs.get("dom_elements") if isinstance(raw_obs, Mapping) else None
         out: dict[str, tuple[str, str]] = {}
@@ -1334,7 +1352,7 @@ class TransducerV3Hooks:
             key = _field_key(el)
             if not key and selector in (labels or {}):
                 key = _field_key({"tag": el.get("tag"), "text": labels[selector]})
-            if selector and key:
+            if selector:
                 out[selector] = (key, _container_of(el))
         return out
 
@@ -2127,6 +2145,7 @@ class TransducerV3Hooks:
                             commit_idx,
                             action,
                             self.admitted_readback_text(state, observation, back),
+                            owner._named_commit_ids(state, back),
                             record_text=str(back["readback_text"]),
                         )
                         if gated is not None:
@@ -2161,6 +2180,7 @@ class TransducerV3Hooks:
                 gated = self._typed_values_gate(
                     state, observation, task, history, budget, commit_idx, action,
                     self.admitted_readback_text(state, observation, back),
+                    owner._named_commit_ids(state, back),
                     record_text=str(back["readback_text"]),
                 )  # fmt: skip
                 if gated is not None:
