@@ -108,6 +108,10 @@ class PixelScreen(Protocol):
 
     def click(self, x: int, y: int) -> None: ...
 
+    def move(self, x: int, y: int) -> None:
+        """Bring the pointer to ``(x, y)`` without pressing it."""
+        ...
+
     def type_text(self, text: str) -> None: ...
 
     def press(self, key: str) -> None: ...
@@ -1039,9 +1043,9 @@ class PixelAnchorKernel:
     def _send_move(self, point: tuple[int, int], doc: tuple[str, int]) -> None:
         """Move the pointer to ``point`` on document ``doc``; see :meth:`_send_click`."""
         if self._move_takes_generation:
-            self.screen.move(*point, expected_generation=doc[1])  # type: ignore[attr-defined]
+            self.screen.move(*point, expected_generation=doc[1])  # type: ignore[call-arg]
         else:
-            self.screen.move(*point)  # type: ignore[attr-defined]
+            self.screen.move(*point)
 
     def settle(self) -> None:
         """Wait until two screenshots in a row are the same, of one document.
@@ -1538,10 +1542,13 @@ class _PixelPager:
 
         The caller checks the item again before :meth:`advance` presses it,
         so a page that changes the item as the pointer arrives is caught. A
-        screen that cannot move the pointer alone has nothing to do here.
+        screen that cannot move the pointer alone halts ``STALE_PAGE``: its
+        click would bring the pointer and press Next in one, unchecked.
         """
         if not callable(getattr(self.k.screen, "move", None)):
-            return
+            raise Escalation(
+                "STALE_PAGE", "the screen cannot point at Next before pressing it"
+            )
         self.k._step(
             lambda: self.k._point_at_anchor(self.a["next_anchor"]), settle=True
         )

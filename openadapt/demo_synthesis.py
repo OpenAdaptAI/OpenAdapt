@@ -2083,6 +2083,7 @@ def _point_at_next(
     state: bool | None,
     expected: Mapping[str, str],
     require_same: Callable[[str], None],
+    item_text: str = "",
 ) -> None:
     """Bring the pointer onto Next, then check the page is still the one read.
 
@@ -2092,18 +2093,18 @@ def _point_at_next(
     pressed and that item skipped: it halts ``WRONG_RECORD`` or
     ``STALE_PAGE`` (``require_same``) before anything is pressed.
 
-    A pager with no snapshot has its page digest compared across the hover
-    as well: two items alike in fields and body differ only there. A
-    snapshot's item text already tells them apart, while its page digest
-    may count a hover-only copy control the pointer just left.
+    Unless the item was read with its own text (``item_text``), its page
+    digest is compared across the hover as well: two items alike in fields
+    and body differ only there. Item text already tells them apart, while
+    the page digest may count a hover-only copy control the pointer just
+    left. A snapshot of four values gives no item text, so it is no reason
+    to skip the page digest.
     """
     point = getattr(pager, "point_at_next", None)
     if state is not True or not callable(point):
         return
     page_digest = getattr(pager, "page_digest", None)
-    if callable(getattr(pager, "read_page_snapshot", None)) or not callable(
-        page_digest
-    ):
+    if item_text or not callable(page_digest):
         page_digest = None
     before = page_digest() if page_digest else None
     point()
@@ -2229,6 +2230,11 @@ def collect_paginated(
             raise Escalation("STALE_PAGE", "page changed during the read")
         require_same_item("item changed during the read")
         if wanted:
+            # Without item text, two items alike in fields and body differ
+            # only in the page digest: a copy that brought up the next one
+            # shows only there. Item text tells them apart instead, and a
+            # hover-only copy control may change the page digest.
+            before_copy = None if item_text else pager.page_digest()
             text = None
             for _attempt in range(copy_retries + 1):
                 copied = pager.copy_body(CLIPBOARD_SENTINEL)
@@ -2246,6 +2252,8 @@ def collect_paginated(
                 raise Escalation(
                     "WRONG_RECORD", "identity header changed during the copy"
                 )
+            if before_copy is not None and pager.page_digest() != before_copy:
+                raise Escalation("STALE_PAGE", "page changed during the copy")
             items.append({**fields, "text": text})
         # A copy that brought up the next item must not have its Next state
         # end the list: the item on screen must still be the one read.
@@ -2266,7 +2274,7 @@ def collect_paginated(
         require_same_item("item changed during the Next lookup")
         if state is False:
             break
-        _point_at_next(pager, state, expected, require_same_item)
+        _point_at_next(pager, state, expected, require_same_item, item_text)
         pager.advance()
         if not _poll(
             pager, lambda: _next_page_loaded(pager, digest), settle_polls, settle_s
@@ -3313,7 +3321,8 @@ class PlaywrightAnchorKernel:
 #: an element shows: its rendered text nodes through open shadow roots and
 #: ``display: contents`` elements, the values of fields shown (a password's
 #: never), and ``::before``/``::after`` content. ``enabled`` takes the
-#: nearest ``aria-disabled`` up the tree, so ``aria-disabled="false"`` on a
+#: nearest ``aria-disabled`` up the flat tree (through the slot an element
+#: renders in), so ``aria-disabled="false"`` on a
 #: button overrides a ``"true"`` above it. ``matching`` finds a CSS selector
 #: (a ``css=`` prefix is allowed) through open shadow roots: ``#item #title``
 #: and ``:is(#item #title)`` match a title in the item's shadow root. It
@@ -3333,7 +3342,7 @@ _LOOK_JS = (
   };
   const boxed = el => {
     let e = el;
-    while (e && getComputedStyle(e).display === 'contents') e = parentOf(e);
+    while (e && getComputedStyle(e).display === 'contents') e = flatParent(e);
     return e;
   };
   const visibleBox = el => !el || !el.checkVisibility
@@ -3358,7 +3367,7 @@ _LOOK_JS = (
   };
   const enabled = el => {
     if (el.matches(':disabled')) return false;
-    for (let e = el; e; e = parentOf(e)) {
+    for (let e = el; e; e = flatParent(e)) {
       if (e.hasAttribute('aria-disabled')) {
         return e.getAttribute('aria-disabled').trim().toLowerCase() !== 'true';
       }
@@ -3375,8 +3384,10 @@ _LOOK_JS = (
     if (!c || c === 'none' || c === 'normal' || s.display === 'none'
         || s.visibility !== 'visible' || parseFloat(s.opacity) <= 0) return '';
     let out = '';
-    const re = /"((?:[^"\\]|\\[\s\S])*)"|'((?:[^'\\]|\\[\s\S])*)'|attr\(\s*([-\w]+)\s*\)/g;
+    // An unquoted "/" starts the alternative text, which is not shown.
+    const re = /"((?:[^"\\]|\\[\s\S])*)"|'((?:[^'\\]|\\[\s\S])*)'|attr\(\s*([-\w]+)\s*\)|(\/)/g;
     for (const m of c.matchAll(re)) {
+      if (m[4] !== undefined) break;
       if (m[3] !== undefined) out += el.getAttribute(m[3]) || '';
       else out += unescapeCss(m[1] !== undefined ? m[1] : m[2]);
     }
@@ -3386,22 +3397,29 @@ _LOOK_JS = (
     'image', 'range', 'color']);
   const fieldText = el => {
     const tag = el.localName;
-    if (tag === 'select') return [...el.selectedOptions].map(o => o.text).join(' ');
+    if (tag === 'select') return [...el.selectedOptions].map(o => o.label || o.text).join(' ');
     if (tag === 'textarea') return el.value;
     if (tag === 'input') return NO_VALUE.has(el.type) ? '' : el.value;
     return null;
   };
   const renderedText = (root, skip) => {
     const out = [];
+    // In the order shown: a shadow host renders its shadow root, never its
+    // own children, which show only where a slot takes them (a slot with
+    // none assigned shows its own children).
     const kids = node => {
-      for (const c of node.childNodes) {
+      let nodes = node.shadowRoot ? node.shadowRoot.childNodes : node.childNodes;
+      if (node.localName === 'slot') {
+        const assigned = node.assignedNodes({flatten: true});
+        if (assigned.length) nodes = assigned;
+      }
+      for (const c of nodes) {
         if (c.nodeType === 3) {
           if (textShown(c)) out.push(c.data);
         } else if (c.nodeType === 1) {
           visit(c);
         }
       }
-      if (node.shadowRoot) kids(node.shadowRoot);
     };
     const visit = el => {
       if (skip && skip.has(el)) return;
@@ -3432,6 +3450,12 @@ _LOOK_JS = (
     });
     return out;
   };
+  // Index just past the CSS escape at text[i] (a backslash): up to six hex
+  // digits and the one space that ends them, or else the next character.
+  const escapeEnd = (text, i) => {
+    const m = /^[0-9a-fA-F]{1,6}[ \t\r\n\f]?/.exec(text.slice(i + 1, i + 8));
+    return m ? i + 1 + m[0].length : i + 2;
+  };
   const probe = document.createDocumentFragment();
   const PSEUDO = /^:(is|where|matches|-webkit-any|not|has)\(/i;
   // A compound selector as [selector the browser matches, :is()/:where()
@@ -3440,7 +3464,12 @@ _LOOK_JS = (
     let native = '', subs = [], quote = null, depth = 0;
     for (let i = 0; i < text.length; i++) {
       const ch = text[i];
-      if (ch === '\\') { native += ch + (text[++i] || ''); continue; }
+      if (ch === '\\') {
+        const end = escapeEnd(text, i);
+        native += text.slice(i, end);
+        i = end - 1;
+        continue;
+      }
       if (quote) { native += ch; if (ch === quote) quote = null; continue; }
       if (ch === '"' || ch === "'") { quote = ch; native += ch; continue; }
       if (ch === '[') depth++;
@@ -3451,7 +3480,7 @@ _LOOK_JS = (
       let j = i + m[0].length, level = 1, q = null;
       for (; j < text.length && level; j++) {
         const c = text[j];
-        if (c === '\\') { j++; continue; }
+        if (c === '\\') { j = escapeEnd(text, j) - 1; continue; }
         if (q) { if (c === q) q = null; continue; }
         if (c === '"' || c === "'") q = c;
         else if (c === '(') level++;
@@ -3488,9 +3517,19 @@ _LOOK_JS = (
     };
     for (let i = 0; i < sel.length; i++) {
       const ch = sel[i];
-      if (ch === '\\') { cur += ch + (sel[++i] || ''); continue; }
+      if (ch === '\\') {
+        const end = escapeEnd(sel, i);
+        cur += sel.slice(i, end);
+        i = end - 1;
+        continue;
+      }
       if (quote) { cur += ch; if (ch === quote) quote = null; continue; }
       if (ch === '"' || ch === "'") { quote = ch; cur += ch; continue; }
+      // :scope is the element a match starts from, which differs here from
+      // Playwright's own match: refused, never read as another element.
+      if (ch === ':' && /^:scope(?![-\w\\(])/i.test(sel.slice(i))) {
+        throw new SyntaxError('openadapt: :scope is not matched here');
+      }
       if (ch === '(' || ch === '[') depth++;
       if (ch === ')' || ch === ']') depth--;
       if (depth === 0 && /\s/.test(ch)) { if (cur) { flush(); pending = ' '; } continue; }
@@ -3544,8 +3583,7 @@ _LOOK_JS = (
 #: What :data:`_SHOWN_JS` returns for a selector only Playwright can parse.
 _NOT_CSS = "openadapt:not-css"
 
-#: The shown elements of one anchor, each as ``[rendered text, enabled,
-#: innerText]``, or with ``pick`` the first shown one itself (null for
+#: The shown elements of one anchor, each as ``[rendered text, enabled]``, or with ``pick`` the first shown one itself (null for
 #: none). The selector is matched in the same task (:data:`_LOOK_JS`); one
 #: :data:`_LOOK_JS` cannot match takes the elements Playwright found for it
 #: (``null`` when it has none: then :data:`_NOT_CSS` comes back and the
@@ -3562,7 +3600,7 @@ _SHOWN_JS = (
   }
   els = els.filter(shown);
   if (pick) return els[0] || null;
-  return els.map(el => [renderedText(el), enabled(el), el.innerText]);
+  return els.map(el => [renderedText(el), enabled(el)]);
 }
 """
 )
@@ -3570,11 +3608,25 @@ _SHOWN_JS = (
 #: The rendered text (:data:`_LOOK_JS`) of one element.
 _RENDERED_JS = "el => {" + _LOOK_JS + "return renderedText(el);\n}"
 
+#: Whether one list row is on screen (:data:`_LOOK_JS`) with a box of some
+#: size (a ``display: contents`` row has none: its children show it).
+_ROW_SHOWN_JS = (
+    "el => {"
+    + _LOOK_JS
+    + """
+  if (!shown(el)) return false;
+  if (getComputedStyle(el).display === 'contents') return true;
+  return [...el.getClientRects()].some(r => r.width > 0 && r.height > 0);
+}
+"""
+)
+
 #: In one task: the rendered text of every shown match of the identity
 #: anchor, that of the first shown match of each field anchor ('' for none),
-#: the body's ``innerText`` (what a copy of it holds), and the rendered text
-#: of the item anchor outside its copy control, so an "Item 1 of 2" label
-#: in a shadow root, a read-only field or ``::before`` content counts. Every
+#: the body's rendered text (text at opacity 0 is no part of it, so a copy
+#: holding it does not match), and the rendered text of the item anchor
+#: outside its copy control, so an "Item 1 of 2" label in a shadow root, a
+#: read-only field or ``::before`` content counts. Every
 #: selector is matched in the same task (:data:`_LOOK_JS`); one it cannot
 #: match returns ``null``: elements found by Playwright in another call
 #: could be another item's by now.
@@ -3590,7 +3642,7 @@ _SNAPSHOT_JS = (
       return el ? renderedText(el) : '';
     });
     const b = matching(body).find(shown);
-    bodyText = b ? b.innerText : '';
+    bodyText = b ? renderedText(b) : '';
     host = matching(item).find(shown) || null;
     skip = new Set(host ? matching(copy) : []);
   } catch (e) {
@@ -3638,7 +3690,7 @@ class _PlaywrightPager:
         """
         return [
             (" ".join(str(text).split()), bool(enabled))
-            for text, enabled, _inner in self._look(anchor_id, pick=False)
+            for text, enabled in self._look(anchor_id, pick=False)
         ]
 
     def _shown_element(self, anchor_id: str) -> Any:
@@ -3689,9 +3741,8 @@ class _PlaywrightPager:
         return {name: self._text(anchor) for name, anchor in self.a["fields"].items()}
 
     def visible_body(self) -> str:
-        # The body as a copy of it holds it: its innerText.
-        shown = self._look(self.a["body_anchor"], pick=False)
-        return " ".join(str(shown[0][2]).split()) if shown else ""
+        # The body as it is shown: a copy holding hidden text does not match.
+        return self._text(self.a["body_anchor"])
 
     def read_page_snapshot(self) -> tuple[str, dict[str, str], str, str, str]:
         """Identity, fields, body and item text, all found and read in one
@@ -3785,6 +3836,13 @@ class _PlaywrightPager:
             handle = self._shown_element(anchor)
             if handle is None:
                 raise Escalation("STALE_PAGE", "Next is not on screen")
+            # Playwright takes aria-disabled from the DOM parent, not the slot
+            # Next renders in: a Next read enabled it will not press halts.
+            if not handle.is_enabled():
+                raise Escalation(
+                    "NEXT_UNKNOWN",
+                    "Next reads enabled but the browser will not press it",
+                )
             return k._click_now(handle, anchor)
 
         k._step(click, settle=True, anchor_id=anchor)
@@ -3795,12 +3853,17 @@ class _PlaywrightPager:
 
 class _PlaywrightListDetailPager(_PlaywrightPager):
     def _items(self) -> list[Any]:
-        """The list's item elements, each bound to the authorized origin."""
+        """The list's shown item elements, each bound to the authorized origin.
+
+        A row kept attached but hidden (opacity 0, ``visibility: hidden``,
+        no box) is never counted or opened.
+        """
         k = self.k
         selector = k.catalog.spec(self.a["item_anchor"]).selector
         k.require_origin()
         left = k._left_origin
-        return [k._bind(h, left) for h in k.page.query_selector_all(selector)]
+        handles = [k._bind(h, left) for h in k.page.query_selector_all(selector)]
+        return [h for h in handles if h.evaluate(_ROW_SHOWN_JS)]
 
     def detail_identity_text(self) -> str:
         return self._identity_of(self.a["detail_identity_anchor"])

@@ -1219,6 +1219,9 @@ class _FakeScreen:
         self.clicks.append((x, y))
         self.gen += self.gen_per_click
 
+    def move(self, x: int, y: int) -> None:
+        pass
+
     def press(self, key: str) -> None:
         self.keys.append(key)
 
@@ -2186,6 +2189,50 @@ def test_an_ocr_note_that_changes_as_the_pointer_reaches_next_is_never_skipped(
             )
         assert exc.value.code == "STALE_PAGE"
         assert page.inner_text("#body") == "Wound dressing changed."
+    finally:
+        context.close()
+
+
+class _ClickOnlyScreen(pixel.PlaywrightPixelScreen):
+    """A screen that can click but never move the pointer alone."""
+
+    move = None  # type: ignore[assignment]
+
+
+def test_an_ocr_note_on_a_screen_that_cannot_hover_never_presses_next(
+    env: Env,
+) -> None:
+    context = env.browser.new_context(
+        viewport=VIEWPORT, permissions=["clipboard-read", "clipboard-write"]
+    )
+    try:
+        context.route(
+            "https://pixel-notes.example/",
+            lambda route: route.fulfill(
+                content_type="text/html", body=_HOVER_NOTES_PAGE
+            ),
+        )
+        page = context.new_page()
+        kernel = PixelAnchorKernel(
+            _ClickOnlyScreen(page),
+            pixel_catalog(),
+            InterruptState(table=LivingBranchTable(), portal_origin=PORTAL),
+        )
+        kernel.goto("https://pixel-notes.example/")
+        # Its click brings the pointer and presses Next in one: note 2 shows
+        # and turns into note 3 unchecked, and notes 1 and 3 come back.
+        with pytest.raises(Escalation) as exc:
+            kernel.collect_paginated(
+                item_anchor="note_item",
+                next_anchor="note_next",
+                copy_anchor="note_copy",
+                body_anchor="note_body",
+                identity_anchor="chart_header",
+                fields={"date": "note_date", "status": "note_status"},
+                identity={"last": "Hartwell", "mrn": "123"},
+            )
+        assert exc.value.code == "STALE_PAGE"
+        assert page.inner_text("#body") == "Pressure ulcer reviewed."
     finally:
         context.close()
 

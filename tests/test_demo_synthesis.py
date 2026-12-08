@@ -46,6 +46,7 @@ from openadapt.demo_synthesis import (  # noqa: E402
     canonical_json,
     collect_paginated,
     compile_record_program,
+    item_digest_of,
     item_file_name,
     load_synthesized_program,
     parse_record,
@@ -2393,6 +2394,64 @@ def test_a_page_change_as_the_pointer_reaches_next_halts_without_a_snapshot() ->
     # Fields, body and header read again after the hover are item 1's: only
     # the page digest shows item 2. Pressing Next would skip it.
     pager = _DigestMovesOnHoverPager()
+    with pytest.raises(Escalation) as exc:
+        collect_paginated(
+            pager,  # type: ignore[arg-type]
+            identity={"last": "Long", "mrn": "123"},
+            settle_s=0,
+        )
+    assert exc.value.code == "STALE_PAGE"
+    assert pager.at == 2
+
+
+class _FourValueSnapshotHoverPager(_DigestMovesOnHoverPager):
+    """:class:`_DigestMovesOnHoverPager` read from a four-value snapshot,
+    which gives no item text to tell items 1 and 2 apart."""
+
+    def read_page_snapshot(self) -> tuple[str, dict[str, str], str, str]:
+        body = self.visible_body()
+        return self.identity_text(), {}, body, item_digest_of({}, body)
+
+
+def test_a_four_value_snapshot_still_has_its_page_digest_checked_on_hover() -> None:
+    # The snapshot read again after the hover is item 1's: only the page
+    # digest shows item 2. Pressing Next would skip it.
+    pager = _FourValueSnapshotHoverPager()
+    with pytest.raises(Escalation) as exc:
+        collect_paginated(
+            pager,  # type: ignore[arg-type]
+            identity={"last": "Long", "mrn": "123"},
+            settle_s=0,
+        )
+    assert exc.value.code == "STALE_PAGE"
+    assert pager.at == 2
+
+
+class _CopyBringsUpTwinPager(_CopyPager):
+    """Two items alike in fields and body; the copy copies item 1 and shows
+    item 2, whose Next is disabled. Only the page digest tells them apart."""
+
+    def __init__(self) -> None:
+        super().__init__("Same note.", "Same note.")
+        self.at = 1
+
+    def empty_shown(self) -> bool:
+        return False
+
+    def page_digest(self) -> str:
+        return f"page {self.at}"
+
+    def copy_body(self, sentinel: str) -> str:
+        self.at = 2
+        return self.copied
+
+    def next_state(self) -> bool:
+        return self.at < 2
+
+
+def test_a_copy_that_brings_up_a_twin_item_halts_without_item_text() -> None:
+    # Ending on item 2's disabled Next would return one item of two.
+    pager = _CopyBringsUpTwinPager()
     with pytest.raises(Escalation) as exc:
         collect_paginated(
             pager,  # type: ignore[arg-type]

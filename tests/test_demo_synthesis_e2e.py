@@ -2297,6 +2297,207 @@ def test_a_page_change_inside_an_open_shadow_root_turns_the_page(env: Env) -> No
         context.close()
 
 
+# --- Codex R11: flat-tree walk, CSS escapes, labels, alt text, hidden rows --------
+
+
+def _status_site(status: str, script: str = "", body: str = "Body A") -> str:
+    """One note whose status is ``status``; Next is disabled."""
+    return (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        f'<div id="item">{status}<div class="wrap"><pre id="body">{body}</pre>'
+        '<button id="copy">Copy</button></div></div>'
+        '<button id="next" disabled>Next</button><script>'
+        "document.getElementById('copy').onclick = () => navigator.clipboard"
+        f".writeText(document.getElementById('body').innerText);{script}"
+        "</script></body></html>"
+    )
+
+
+def _status_kernel(env: Env, site: str, status: str) -> tuple[Any, Any]:
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    kernel = _site_kernel(
+        context,
+        site,
+        ("item", "next", "copy", "body", "header", "status"),
+        {"status": status},
+    )
+    return context, kernel
+
+
+@pytest.mark.parametrize(
+    "site",
+    [
+        _status_site(
+            '<select id="status"><option>Final</option>'
+            '<option selected label="In Error">Final</option></select>'
+        ),
+        _status_site(
+            '<span id="status">Error</span>',
+            "document.getElementById('status').attachShadow({mode: 'open'})"
+            ".innerHTML = 'In <slot></slot>';",
+        ),
+        _status_site(
+            '<style>#status::before{content:"In Error" / "Error status"}</style>'
+            '<span id="status"></span>'
+        ),
+    ],
+    ids=["option-label", "slotted-text", "pseudo-alt-text"],
+)
+def test_a_status_is_read_as_it_renders(env: Env, site: str) -> None:
+    # A selected option shows its label, a host shows its shadow root with
+    # its text where the slot is, and the text after "/" is alternative
+    # text no one sees: each status reads "In Error", and the note is
+    # skipped, never copied under another status.
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        assert _collect_with_status(kernel) == []
+    finally:
+        context.close()
+
+
+def test_a_css_escape_ending_in_a_space_is_one_selector(env: Env) -> None:
+    site = _status_site(
+        '<span id="1status">In Error</span><span class="status">Final</span>'
+    )
+    context, kernel = _status_kernel(env, site, r"#\31 status")
+    try:
+        # The space ends the escape: it is no descendant combinator.
+        assert kernel.page.inner_text(r"#\31 status") == "In Error"
+        assert _collect_with_status(kernel) == []
+    finally:
+        context.close()
+
+
+def test_a_scope_selector_is_refused_rather_than_read_as_another_element(
+    env: Env,
+) -> None:
+    sel = ":is(:scope > .status, #actual)"
+    site = _status_site(
+        '<span class="status">Final</span><span id="actual">In Error</span>'
+    )
+    context, kernel = _status_kernel(env, site, sel)
+    try:
+        # Playwright reads "In Error" here, where :scope as each element
+        # itself would read "Final" and copy the note.
+        assert kernel.page.inner_text(sel) == "In Error"
+        with pytest.raises(Escalation) as exc:
+            _collect_with_status(kernel)
+        assert exc.value.code == "STALE_PAGE"
+    finally:
+        context.close()
+
+
+def test_a_copy_holding_text_at_opacity_zero_never_matches(env: Env) -> None:
+    site = _status_site(
+        '<span id="status">Final</span>',
+        body='Current<span style="opacity:0"> obsolete</span>',
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        # The copy holds "Current obsolete"; the screen shows "Current".
+        with pytest.raises(Escalation) as exc:
+            _collect_with_status(kernel)
+        assert exc.value.code == "STALE_CLIPBOARD"
+    finally:
+        context.close()
+
+
+def _slotted_next_site(host: str, group: str) -> str:
+    """Three notes; Next is slotted into a group in its host's shadow root."""
+    return _THREE_NOTES_SITE.replace(
+        '<button id="next">Next</button>',
+        f'<div id="nhost" aria-disabled="{host}"><button id="next">Next</button></div>',
+    ).replace(
+        "show(1);</script>",
+        "document.getElementById('nhost').attachShadow({mode: 'open'}).innerHTML"
+        f" = '<div aria-disabled=\"{group}\"><slot></slot></div>';"
+        "show(1);</script>",
+    )
+
+
+@pytest.mark.parametrize(
+    ("host", "group", "enabled"),
+    [("true", "false", True), ("false", "true", False)],
+    ids=["group-enables", "group-disables"],
+)
+def test_a_slotted_next_takes_aria_disabled_from_the_group_it_renders_in(
+    env: Env, host: str, group: str, enabled: bool
+) -> None:
+    from openadapt.demo_synthesis import _PlaywrightPager
+
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        kernel = _site_kernel(
+            context,
+            _slotted_next_site(host, group),
+            ("item", "next", "copy", "body", "header", "title"),
+            {},
+        )
+        # The slot's group is nearer Next than the host, as the browser's
+        # accessibility tree has it.
+        pager = _PlaywrightPager(kernel, next_anchor="next")
+        assert pager.next_state() is enabled
+        if enabled:
+            # Playwright takes the host's "true" and will not press it: the
+            # list halts rather than end on one note of three.
+            with pytest.raises(Escalation) as exc:
+                _collect_notes(kernel)
+            assert exc.value.code == "NEXT_UNKNOWN"
+            assert kernel.page.inner_text("#title") == "Title 1"
+        else:
+            assert _collect_notes(kernel) == [{"title": "Title 1", "text": "Body 1"}]
+    finally:
+        context.close()
+
+
+#: One shown row and, at opacity 0, a stale row that opens another note.
+_FADED_ROW_SITE = (
+    '<!doctype html><html><body><h1 class="hdr">Rivera, Ana Unit A12</h1>'
+    '<div id="list"><a class="item" href="#" onclick="show(1); return false">'
+    'Note 1</a><a class="item" style="opacity:0" href="#" onclick="show(2);'
+    ' return false">Note 1</a></div><div id="detail" hidden>'
+    '<h1 class="dhdr">Rivera, Ana Unit A12</h1><span id="title"></span>'
+    '<button id="back" onclick="'
+    "document.getElementById('detail').hidden = true\">Back</button></div>"
+    '<button id="next" disabled>Next</button><script>'
+    "window.show = n => { document.getElementById('title').textContent ="
+    " n === 1 ? 'Current note' : 'Stale note';"
+    " document.getElementById('detail').hidden = false; };"
+    "</script></body></html>"
+)
+
+
+def test_a_list_row_at_opacity_zero_is_never_counted_or_opened(env: Env) -> None:
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(
+            context,
+            _FADED_ROW_SITE,
+            ("item", "next", "next_off", "header", "dheader", "title", "back"),
+            {
+                "item": "#list .item",
+                "next": "#next:not([disabled])",
+                "next_off": "#next[disabled]",
+                "dheader": ".dhdr",
+                "header": ".hdr",
+            },
+        )
+        items = kernel.collect_list_and_detail(
+            item_anchor="item",
+            next_anchor="next",
+            next_disabled_anchor="next_off",
+            identity_anchor="header",
+            detail_identity_anchor="dheader",
+            detail_ready_anchor="title",
+            back_anchor="back",
+            fields={"title": "title"},
+            identity={"last": "Rivera", "unit": "A12"},
+        )
+        assert items == [{"title": "Current note"}]
+    finally:
+        context.close()
+
+
 # ---------------------------------------------------------------------------
 # Gate 4: 30-row batch with crystallization
 # ---------------------------------------------------------------------------
