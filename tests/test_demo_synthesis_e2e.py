@@ -1,0 +1,1882 @@
+"""Demonstration synthesis end to end, on a real app in headless Chromium.
+
+A stdlib HTTP server runs a small chart-review app. Its state lives on the
+server, like a remote desktop session: a browser that crashes and reconnects
+finds the same open chart and the same open dialog. The page is real HTML
+and JavaScript, rendered by Playwright's Chromium.
+
+The app has patient search (no match, one match, three patients with the
+same name and different encounter dates, and "Too many patients found"),
+three kinds of pop-up dialog ("Close Chart", "Assign a Relationship" and
+"Clinical Alert: Sepsis"), an Advanced Filters dialog that takes MM/DD/YYYY dates,
+and a note viewer with one note per page, a Next button that is disabled on
+the last page, notes marked "In Error", a slow repaint after Next, and a
+Copy button that sometimes does nothing on its first click.
+
+A scripted teacher records three demonstrations. The synthesizer sees only
+shifted, zero-PHI copies of two of them plus the narration; it never sees
+the teacher's code. Then five gates run:
+
+1. Zero-PHI egress: every byte sent to the synthesizer is scanned.
+2. AST firewall: the program passes, and known-bad programs are refused.
+3. Leave-one-out: the program reproduces the held-out third demonstration.
+4. 30-row batch: "Clinical Alert: Sepsis" never appeared in the demonstrations and
+   first appears on row 4. The row halts without clicking, the teacher
+   answers once, the branch table is patched and re-checked, and rows 5-30
+   (six more sepsis dialogs) finish with no model calls.
+5. SIGKILL: a batch subprocess is killed on row 15 with the chart and a
+   dialog open, restarted, cleans up the screen, skips rows 1-14 through the
+   shared lease and finishes rows 15-30.
+
+By default a deterministic stub stands in for the model, so CI is fast. Set
+``OPENADAPT_DEMO_SYNTH_LIVE_LLM=1`` to synthesize with the local ``claude``
+command line instead (paid API key variables are removed before it starts).
+``OPENADAPT_DEMO_SYNTH_METRICS=<path>`` writes the measured numbers as JSON.
+
+Skips when Playwright, its Chromium build, openadapt-flow or openadapt-kernel
+is not installed.
+"""
+
+from __future__ import annotations
+
+import csv
+import datetime as dt
+import json
+import os
+import random
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+from collections import Counter
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+sync_api = pytest.importorskip("playwright.sync_api")
+pytest.importorskip("openadapt_flow.compiler.living_program")
+pytest.importorskip("openadapt_kernel.egress_guard")
+
+from cryptography.hazmat.primitives import serialization  # noqa: E402
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (  # noqa: E402
+    Ed25519PrivateKey,
+)
+from openadapt_flow.compiler.living_program import LivingBranchTable  # noqa: E402
+from openadapt_kernel.egress_guard import (  # noqa: E402
+    EgressBlockedError,
+    LocalEgressGuard,
+)
+
+from openadapt.demo_synthesis import (  # noqa: E402
+    DATE_RE,
+    AnchorCatalog,
+    AnchorSpec,
+    BatchQueueRunner,
+    CrystallizationLoop,
+    DateParam,
+    DemoTrace,
+    Escalation,
+    FormatPreservingPhiShifter,
+    InterruptState,
+    LocalClaudeTransport,
+    NameParam,
+    PlaywrightAnchorKernel,
+    RecordingKernel,
+    Resolution,
+    TraceSynthesizer,
+    assemble_output,
+    canonical_json,
+    compile_record_program,
+    parse_record,
+    read_worklist,
+    record_to_json,
+    recover_home_state,
+    save_program,
+    verify_record_program_ast,
+)
+from openadapt.transducer_concurrency import SharedWorkLease  # noqa: E402
+from openadapt.wrap_sdk import verify_wrap_receipt  # noqa: E402
+
+LIVE_LLM = os.environ.get("OPENADAPT_DEMO_SYNTH_LIVE_LLM") == "1"
+PORTAL = "chart-review.example"
+TODAY = dt.date(2026, 12, 1)
+STATUSES = ("OK", "TOO_MANY", "NO_MATCH", "NO_ENCOUNTER")
+INPUT_SCHEMA = {"row_id": "label", "name": "name", "service_dates": "date_list"}
+OUTPUT_SCHEMA = {
+    "status": "label",
+    "mrn": "identifier",
+    "notes": [{"date": "date", "title": "label", "text": "free_text"}],
+}
+SEPSIS_ALERT_ROWS = (4, 7, 11, 15, 19, 23, 27)
+CRASH_ROW = 15
+F = "%m/%d/%Y"
+
+# ---------------------------------------------------------------------------
+# Synthetic world
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Note:
+    nid: str
+    date: dt.date
+    title: str
+    status: str
+    body: str
+    flaky_copy: bool
+
+
+@dataclass
+class Patient:
+    pid: str
+    last: str
+    first: str
+    dob: dt.date
+    mrn: str
+    admit: dt.date
+    disch: dt.date
+    notes: list[Note] = field(default_factory=list)
+    assign_rel: bool = False
+    close_confirm: bool = False
+    sepsis_alert: bool = False
+
+
+@dataclass
+class Row:
+    row_id: str
+    last: str
+    first: str
+    service_dates: list[dt.date]
+    kind: str
+    target: str | None = None
+
+    def csv_row(self) -> dict[str, str]:
+        return {
+            "row_id": self.row_id,
+            "name": f"{self.last}, {self.first}",
+            "service_dates": ";".join(d.strftime(F) for d in self.service_dates),
+        }
+
+
+_LAST = (
+    "OKAFOR BERGSTROM PETROVA MENDOZA HALVORSEN ADEYEMI KOWALSKI DUBOIS "
+    "FITZGERALD RAMANATHAN OYELARAN VASQUEZ MORETTI ACHTERBERG SORENSEN "
+    "BALOGUN IVANOVA QUINTERO HADDAD NWOSU ESPINOZA YAMAMOTO KRISTIANSEN "
+    "MUELLER SANTOS NGUYEN ABARA FERREIRA ZIELINSKI CHEN-WATANABE "
+    "AZIKIWE BOROWSKI CASTELLANOS DRAGOMIR EKWUEME FONTAINE"
+).split()
+_FIRST = (
+    "ADA KOFI YUKI INGRID MILA DIEGO SOLVEIG TUNDE PIOTR AMARA LUCIA "
+    "HAKON NIKHIL FATIMA OSKAR RENATA SIDDHARTH TEMPERANCE ULLA VIKTOR "
+    "WANJIRU XIOMARA YEVGENY ZAINAB ANIKA BRAULIO CHIOMA DMITRI ELIF FARAH"
+).split()
+_TITLES = ("Progress Note", "Discharge Summary", "Consult Note", "History and Physical")
+_COMPLAINTS = (
+    "follow-up of hypertension",
+    "shortness of breath on exertion",
+    "post-operative wound check",
+    "management of type 2 diabetes",
+    "evaluation of chest pain",
+    "community acquired pneumonia",
+)
+
+
+class World:
+    """Every patient, the three demonstration rows and the 30-row worklist."""
+
+    def __init__(self, seed: int = 20261206) -> None:
+        self.rng = random.Random(seed)
+        self.patients: dict[str, Patient] = {}
+        self._note_counter = 0
+        self._mrns: set[str] = set()
+        self._names = [(last, first) for last in _LAST for first in _FIRST]
+        self.rng.shuffle(self._names)
+        self.demos = self._build_demos()
+        self.batch = self._build_batch()
+
+    # -- builders ---------------------------------------------------------
+    def _mrn(self) -> str:
+        while True:
+            mrn = str(self.rng.randint(1000000, 9999999))
+            if mrn not in self._mrns:
+                self._mrns.add(mrn)
+                return mrn
+
+    def _name(self) -> tuple[str, str]:
+        return self._names.pop()
+
+    def _encounter(self, start: dt.date | None = None) -> tuple[dt.date, dt.date]:
+        if start is None:
+            start = dt.date(2025, 6, 1) + dt.timedelta(days=self.rng.randint(0, 480))
+        return start, start + dt.timedelta(days=self.rng.randint(1, 9))
+
+    def _note(self, date: dt.date) -> Note:
+        self._note_counter += 1
+        k = self._note_counter
+        title = _TITLES[k % len(_TITLES)]
+        complaint = _COMPLAINTS[(k * 7) % len(_COMPLAINTS)]
+        body = (
+            f"{title} written for {complaint}. Temperature {36 + k % 3}.{k % 10} C, "
+            f"heart rate {60 + (k * 13) % 40}. Plan item {k}: continue current care "
+            f"and review labs in clinic."
+        )
+        return Note(
+            nid=f"n{k}",
+            date=date,
+            title=title,
+            status="In Error" if k % 5 == 3 else "Signed",
+            body=body,
+            flaky_copy=k % 4 == 1,
+        )
+
+    def _patient(
+        self, last: str, first: str, admit: dt.date, disch: dt.date, **flags: Any
+    ) -> Patient:
+        pid = f"p{len(self.patients) + 1}"
+        dob = dt.date(1940, 1, 1) + dt.timedelta(days=self.rng.randint(0, 23000))
+        p = Patient(pid, last, first, dob, self._mrn(), admit, disch, **flags)
+        self.patients[pid] = p
+        return p
+
+    def _add_notes(self, p: Patient, lo: dt.date, hi: dt.date, n_in: int) -> None:
+        span = (hi - lo).days + 14
+        for i in range(n_in):
+            if i == 0 and n_in >= 3:
+                offset = 0  # exactly min - 7 days: the filter is inclusive
+            else:
+                offset = self.rng.randint(0, span)
+            p.notes.append(self._note(lo - dt.timedelta(days=7 - offset)))
+        for _ in range(self.rng.randint(0, 2)):
+            if self.rng.random() < 0.5:
+                d = lo - dt.timedelta(days=self.rng.randint(9, 40))
+            else:
+                d = hi + dt.timedelta(days=self.rng.randint(9, 40))
+            p.notes.append(self._note(d))
+        p.notes.sort(key=lambda n: (n.date, n.nid))
+
+    def _service_dates(self, admit: dt.date, disch: dt.date) -> list[dt.date]:
+        days = (disch - admit).days
+        picks = sorted(
+            {admit + dt.timedelta(days=self.rng.randint(0, days)) for _ in range(3)}
+        )
+        return picks[: self.rng.randint(1, len(picks))]
+
+    def _homonyms(
+        self, last: str, first: str, target_idx: int, **flags: Any
+    ) -> tuple[Patient, list[dt.date]]:
+        base = dt.date(2025, 3, 1) + dt.timedelta(days=self.rng.randint(0, 200))
+        target = None
+        sdates: list[dt.date] = []
+        for i in range(3):
+            admit, disch = self._encounter(base + dt.timedelta(days=90 * i))
+            if i == target_idx:
+                target = self._patient(last, first, admit, disch, **flags)
+                sdates = self._service_dates(admit, disch)
+            else:
+                sib = self._patient(last, first, admit, disch)
+                self._add_notes(sib, admit, disch, 2)
+        assert target is not None
+        return target, sdates
+
+    def _build_demos(self) -> list[Row]:
+        flags = {"assign_rel": True, "close_confirm": True}
+        # Demo 1: three patients share a long hyphenated, two-word name.
+        p1, s1 = self._homonyms("GARCIA-LOPEZ", "MARY ANN", 1, **flags)
+        self._add_notes(p1, min(s1), max(s1), 3)
+        # Demo 2: one match, two notes.
+        a, d = self._encounter()
+        p2 = self._patient("NAKAMURA", "KENJI", a, d, **flags)
+        s2 = self._service_dates(a, d)
+        self._add_notes(p2, min(s2), max(s2), 2)
+        # Demo 3 (held out): one match, four notes over four pages.
+        a, d = self._encounter()
+        p3 = self._patient(
+            "OKONKWO", "CHIDI", a, d, assign_rel=True, close_confirm=False
+        )
+        s3 = self._service_dates(a, d)
+        self._add_notes(p3, min(s3), max(s3), 4)
+        return [
+            Row("D1", p1.last, p1.first, s1, "homonym", p1.pid),
+            Row("D2", p2.last, p2.first, s2, "single", p2.pid),
+            Row("D3", p3.last, p3.first, s3, "single", p3.pid),
+        ]
+
+    def _build_batch(self) -> list[Row]:
+        kinds = {
+            2: "homonym",
+            9: "homonym",
+            16: "homonym",
+            22: "homonym",
+            28: "homonym",
+        }
+        kinds.update(
+            {6: "no_match", 20: "no_match", 13: "too_many", 25: "no_encounter"}
+        )
+        rows: list[Row] = []
+        for i in range(1, 31):
+            kind = kinds.get(i, "single")
+            flags = {
+                "assign_rel": self.rng.random() < 0.5,
+                "close_confirm": self.rng.random() < 0.6,
+                "sepsis_alert": i in SEPSIS_ALERT_ROWS,
+            }
+            last, first = self._name()
+            rid = f"R{i:02d}"
+            if kind == "single":
+                a, d = self._encounter()
+                p = self._patient(last, first, a, d, **flags)
+                s = self._service_dates(a, d)
+                self._add_notes(p, min(s), max(s), self.rng.randint(0, 4))
+                rows.append(Row(rid, last, first, s, kind, p.pid))
+            elif kind == "homonym":
+                p, s = self._homonyms(last, first, self.rng.randint(0, 2), **flags)
+                self._add_notes(p, min(s), max(s), self.rng.randint(1, 4))
+                rows.append(Row(rid, last, first, s, kind, p.pid))
+            elif kind == "too_many":
+                for _ in range(6):
+                    a, d = self._encounter()
+                    self._patient(last, first, a, d)
+                a, d = self._encounter()
+                rows.append(Row(rid, last, first, self._service_dates(a, d), kind))
+            elif kind == "no_match":
+                a, d = self._encounter()
+                rows.append(Row(rid, last, first, self._service_dates(a, d), kind))
+            else:  # no_encounter
+                a, d = self._encounter()
+                p = self._patient(last, first, a, d, **flags)
+                self._add_notes(p, a, d, 2)
+                later = d + dt.timedelta(days=120)
+                rows.append(Row(rid, last, first, [later], kind, p.pid))
+        return rows
+
+    # -- ground truth -----------------------------------------------------
+    def expected(self, row: Row) -> dict[str, Any]:
+        status = {
+            "single": "OK",
+            "homonym": "OK",
+            "too_many": "TOO_MANY",
+            "no_match": "NO_MATCH",
+            "no_encounter": "NO_ENCOUNTER",
+        }[row.kind]
+        if status != "OK":
+            return {"row_id": row.row_id, "status": status, "mrn": "", "notes": []}
+        p = self.patients[row.target]
+        lo = min(row.service_dates) - dt.timedelta(days=7)
+        hi = max(row.service_dates) + dt.timedelta(days=7)
+        notes = [
+            {"date": n.date.strftime(F), "title": n.title, "text": n.body}
+            for n in p.notes
+            if lo <= n.date <= hi and n.status != "In Error"
+        ]
+        return {"row_id": row.row_id, "status": "OK", "mrn": p.mrn, "notes": notes}
+
+    def expected_jsonl(self, rows: list[Row]) -> str:
+        return "".join(canonical_json(self.expected(r)) + "\n" for r in rows)
+
+    def in_error_in_window(self, rows: list[Row]) -> int:
+        count = 0
+        for r in rows:
+            if r.target and r.kind in ("single", "homonym"):
+                p = self.patients[r.target]
+                lo = min(r.service_dates) - dt.timedelta(days=7)
+                hi = max(r.service_dates) + dt.timedelta(days=7)
+                count += sum(
+                    1 for n in p.notes if lo <= n.date <= hi and n.status == "In Error"
+                )
+        return count
+
+
+# ---------------------------------------------------------------------------
+# The app: server-side session state plus an HTML/JS page
+# ---------------------------------------------------------------------------
+
+PAGE = r"""<!doctype html>
+<html><head><meta charset="utf-8"><title>Chart Review</title>
+<style>
+body { font-family: Arial, sans-serif; margin: 16px; }
+.overlay { position: fixed; inset: 0; background: rgba(0,0,0,.35); }
+.oa-modal { position: fixed; top: 120px; left: 120px; width: 820px; background: #fff;
+  border: 2px solid #333; padding: 16px; }
+.modal-title { font-weight: bold; font-size: 18px; margin-bottom: 12px; }
+.modal-prompt { margin-bottom: 28px; }
+.modal-option { margin-right: 60px; padding: 6px 12px; }
+.banner { color: #a00; margin: 8px 0; }
+table { border-collapse: collapse; margin-top: 8px; }
+td, th { border: 1px solid #999; padding: 4px 8px; }
+tbody tr { cursor: pointer; }
+.filter-dialog { border: 1px solid #555; padding: 8px; margin: 8px 0; }
+.note { border: 1px solid #ccc; padding: 8px; margin: 8px 0; }
+</style></head>
+<body><div id="app">Loading</div>
+<script>
+let S = null;
+const copied = {};
+function esc(t) { const d = document.createElement('div'); d.innerText = t; return d.innerHTML; }
+async function call(path, body) {
+  document.body.setAttribute('aria-busy', 'true');
+  try {
+    const r = await fetch(path, {method: body ? 'POST' : 'GET',
+      headers: {'Content-Type': 'application/json'},
+      body: body ? JSON.stringify(body) : undefined});
+    if (r.status === 200) { S = await r.json(); }
+  } finally { document.body.removeAttribute('aria-busy'); }
+}
+async function act(body, delayMs) {
+  await call('/api/action', body);
+  if (delayMs) { setTimeout(render, delayMs); } else { render(); }
+}
+function val(sel) { const e = document.querySelector(sel); return e ? e.value : ''; }
+function copyNote() {
+  const n = S.note; if (!n) return;
+  if (n.flaky && !copied[n.nid]) { copied[n.nid] = true;
+    fetch('/api/log', {method: 'POST', body: JSON.stringify({event: 'copy_noop'})}); return; }
+  navigator.clipboard.writeText(n.body);
+}
+function render() {
+  const a = document.getElementById('app');
+  let h = '';
+  if (S.screen === 'home') {
+    h += '<h2>Patient Search</h2>';
+    h += 'Last name <input data-anchor="search_last" value="' + esc(S.search.last) + '"> ';
+    h += 'First name <input data-anchor="search_first" value="' + esc(S.search.first) + '"> ';
+    h += '<button data-anchor="search_button" onclick="act({type:\'search\', last: val(\'[data-anchor=search_last]\'), first: val(\'[data-anchor=search_first]\')})">Search</button>';
+    if (S.results === 'too_many') h += '<div class="banner" data-anchor="too_many_banner">Too many patients found. Refine your search.</div>';
+    if (S.results === 'none') h += '<div class="banner" data-anchor="no_results_banner">No patients found.</div>';
+    if (Array.isArray(S.results)) {
+      h += '<table data-anchor="results_table"><thead><tr><th>Name</th><th>DOB</th><th>MRN</th><th>Admit</th><th>Disch</th></tr></thead><tbody>';
+      S.results.forEach((r, i) => {
+        h += '<tr onclick="act({type:\'open_row\', index:' + i + '})"><td>' + esc(r.name) + '</td><td>' + r.dob + '</td><td>' + r.mrn + '</td><td>' + r.admit + '</td><td>' + r.disch + '</td></tr>';
+      });
+      h += '</tbody></table>';
+    }
+  } else if (S.screen === 'chart') {
+    h += '<div data-anchor="chart_header"><b>' + esc(S.chart.name) + '</b> | DOB: ' + S.chart.dob + ' | MRN: ' + S.chart.mrn + '</div>';
+    h += '<button data-anchor="close_chart" onclick="act({type:\'close_chart\'})">Close Chart</button> ';
+    h += '<button data-anchor="notes_tab" onclick="act({type:\'tab\', name:\'notes\'})">Notes</button>';
+    if (S.tab === 'notes') {
+      h += ' <button data-anchor="advanced_filters" onclick="act({type:\'open_filter\'})">Advanced Filters</button>';
+      if (S.filter_open) {
+        h += '<div class="filter-dialog" data-anchor="filter_dialog">From <input data-anchor="filter_from"> To <input data-anchor="filter_to"> ';
+        h += '<button data-anchor="filter_apply" onclick="act({type:\'filter_apply\', from: val(\'[data-anchor=filter_from]\'), to: val(\'[data-anchor=filter_to]\')})">Apply</button> ';
+        h += '<button data-anchor="filter_cancel" onclick="act({type:\'filter_cancel\'})">Cancel</button></div>';
+      }
+      if (S.filter_error) h += '<div class="banner">' + esc(S.filter_error) + '</div>';
+      if (!S.note) {
+        h += '<div data-anchor="no_notes">No notes found.</div>';
+      } else {
+        const n = S.note;
+        h += '<div class="note" data-anchor="note_item"><div>Note ' + (n.index + 1) + ' of ' + n.count + '</div>';
+        h += '<span data-anchor="note_date">' + n.date + '</span> | <span data-anchor="note_title">' + esc(n.title) + '</span> | <span data-anchor="note_status">' + esc(n.status) + '</span>';
+        h += '<div data-anchor="note_body">' + esc(n.body) + '</div></div>';
+      }
+      h += '<button data-anchor="note_copy" onclick="copyNote()">Copy</button> ';
+      h += '<button data-anchor="note_next" ' + (S.next_enabled ? '' : 'disabled') + ' onclick="act({type:\'next\'}, 150)">Next</button>';
+    }
+  } else if (S.screen === 'order_set') {
+    h += '<h2>Sepsis Order Set</h2>';
+  }
+  if (S.modal) {
+    const m = S.modal;
+    h += '<div class="overlay"></div><div class="oa-modal" role="dialog">';
+    h += '<div class="modal-title">' + esc(m.title) + '</div><div class="modal-prompt">' + esc(m.prompt) + '</div><div>';
+    m.options.forEach(o => { h += '<button class="modal-option" onclick="act({type:\'modal_option\', option:' + JSON.stringify(o).replace(/"/g, '&quot;') + '})">' + esc(o) + '</button>'; });
+    h += '</div></div>';
+  }
+  a.innerHTML = h;
+}
+call('/api/state').then(render);
+</script></body></html>
+"""
+
+_DATE_INPUT = re.compile(r"^\d{2}/\d{2}/\d{4}$")
+
+
+class ChartApp:
+    """One remote session's state, shared by every browser that connects."""
+
+    def __init__(self, world: World) -> None:
+        self.world = world
+        self.lock = threading.RLock()
+        self.reset()
+
+    def reset(self) -> None:
+        with self.lock:
+            self.screen = "home"
+            self.search = {"last": "", "first": ""}
+            self.results: Any = None
+            self.chart: str | None = None
+            self.tab = "summary"
+            self.filter_open = False
+            self.filter: tuple[dt.date, dt.date] | None = None
+            self.filter_error = ""
+            self.note_idx = 0
+            self.modals: list[dict[str, Any]] = []
+            self.chart_opens: Counter[str] = Counter()
+            self.modal_shown: Counter[str] = Counter()
+            self.modal_clicks: list[tuple[str, str, str]] = []
+            self.blocked_actions = 0
+            self.copy_noops = 0
+            self.events: list[tuple[str, str]] = []
+            self.sepsis_alert_enabled = True
+            self.sticky_assign = 0
+            self.kill_target: str | None = None
+            self.kill_triggered = threading.Event()
+            self.kill_release = threading.Event()
+
+    # -- views --------------------------------------------------------------
+    def _notes(self) -> list[Note]:
+        p = self.world.patients[self.chart]
+        if self.filter is None:
+            return list(p.notes)
+        lo, hi = self.filter
+        return [n for n in p.notes if lo <= n.date <= hi]
+
+    def state(self) -> dict[str, Any]:
+        with self.lock:
+            out: dict[str, Any] = {
+                "screen": self.screen,
+                "search": self.search,
+                "results": self.results,
+                "tab": self.tab,
+                "filter_open": self.filter_open,
+                "filter_error": self.filter_error,
+                "modal": self.modals[0] if self.modals else None,
+                "note": None,
+                "next_enabled": False,
+            }
+            if isinstance(self.results, list):
+                out["results"] = [self._row_view(pid) for pid in self.results]
+            if self.chart:
+                p = self.world.patients[self.chart]
+                out["chart"] = {
+                    "name": f"{p.last}, {p.first}",
+                    "dob": p.dob.strftime(F),
+                    "mrn": p.mrn,
+                }
+                if self.tab == "notes" and not self.filter_error:
+                    notes = self._notes()
+                    if notes:
+                        n = notes[self.note_idx]
+                        out["note"] = {
+                            "nid": n.nid,
+                            "index": self.note_idx,
+                            "count": len(notes),
+                            "date": n.date.strftime(F),
+                            "title": n.title,
+                            "status": n.status,
+                            "body": n.body,
+                            "flaky": n.flaky_copy,
+                        }
+                        out["next_enabled"] = self.note_idx < len(notes) - 1
+            return out
+
+    def _row_view(self, pid: str) -> dict[str, str]:
+        p = self.world.patients[pid]
+        return {
+            "name": f"{p.last}, {p.first}",
+            "dob": p.dob.strftime(F),
+            "mrn": p.mrn,
+            "admit": p.admit.strftime(F),
+            "disch": p.disch.strftime(F),
+        }
+
+    # -- actions --------------------------------------------------------------
+    def _push(self, kind: str, p: Patient) -> None:
+        name = f"{p.last}, {p.first}"
+        modal = {
+            "close": {
+                "title": "Close Chart",
+                "prompt": f"Close the chart for {name}?",
+                "options": ["Yes", "No"],
+            },
+            "assign": {
+                "title": "Assign a Relationship",
+                "prompt": f"Assign a relationship to {name} before opening the chart.",
+                "options": ["QA/Chart Review", "Attending Physician", "Cancel"],
+            },
+            "sepsis_alert": {
+                "title": "Clinical Alert: Sepsis",
+                "prompt": "Sepsis screening criteria met. Review the sepsis bundle before continuing.",
+                "options": ["Acknowledge", "Open Order Set"],
+            },
+        }[kind]
+        self.modals.append({"kind": kind, **modal})
+        self.modal_shown[kind] += 1
+
+    def _close_chart(self) -> None:
+        self.screen = "home"
+        self.chart = None
+        self.results = None
+        self.tab = "summary"
+        self.filter_open = False
+        self.filter = None
+        self.filter_error = ""
+
+    def act(self, body: dict[str, Any]) -> int:
+        with self.lock:
+            kind = body.get("type", "")
+            self.events.append((kind, self.chart or ""))
+            if self.modals and kind != "modal_option":
+                self.blocked_actions += 1
+                return 409
+            if kind == "search":
+                self.search = {
+                    "last": body.get("last", ""),
+                    "first": body.get("first", ""),
+                }
+                last = self.search["last"].strip().casefold()
+                first = self.search["first"].strip().casefold()
+                hits = [
+                    p.pid
+                    for p in self.world.patients.values()
+                    if p.last.casefold() == last and p.first.casefold() == first
+                ]
+                self.results = "too_many" if len(hits) > 5 else (hits or "none")
+            elif kind == "open_row":
+                pid = self.results[int(body["index"])]
+                p = self.world.patients[pid]
+                self.screen, self.chart, self.tab = "chart", pid, "summary"
+                self.filter, self.filter_open, self.filter_error, self.note_idx = (
+                    None,
+                    False,
+                    "",
+                    0,
+                )
+                self.chart_opens[pid] += 1
+                if p.sepsis_alert and self.sepsis_alert_enabled:
+                    self._push("sepsis_alert", p)
+                if p.assign_rel:
+                    self._push("assign", p)
+            elif kind == "tab":
+                self.tab = body.get("name", "summary")
+                self.note_idx = 0
+            elif kind == "open_filter":
+                self.filter_open = True
+            elif kind == "filter_cancel":
+                self.filter_open = False
+            elif kind == "filter_apply":
+                raw_from, raw_to = body.get("from", ""), body.get("to", "")
+                self.filter_open = False
+                self.note_idx = 0
+                if not (_DATE_INPUT.match(raw_from) and _DATE_INPUT.match(raw_to)):
+                    self.filter_error = "Invalid date. Use MM/DD/YYYY."
+                else:
+                    self.filter_error = ""
+                    self.filter = (
+                        dt.datetime.strptime(raw_from, F).date(),
+                        dt.datetime.strptime(raw_to, F).date(),
+                    )
+            elif kind == "next":
+                if self.note_idx < len(self._notes()) - 1:
+                    self.note_idx += 1
+            elif kind == "close_chart":
+                p = self.world.patients[self.chart]
+                if p.close_confirm:
+                    self._push("close", p)
+                else:
+                    self._close_chart()
+            elif kind == "modal_option":
+                modal = self.modals.pop(0)
+                option = body.get("option", "")
+                self.modal_clicks.append((modal["kind"], option, self.chart or ""))
+                if modal["kind"] == "close" and option == "Yes":
+                    self._close_chart()
+                elif modal["kind"] == "sepsis_alert" and option == "Open Order Set":
+                    self.screen = "order_set"
+                elif modal["kind"] == "assign" and self.sticky_assign > 0:
+                    self.sticky_assign -= 1
+                    self._push("assign", self.world.patients[self.chart])
+            return 200
+
+    def gate(self, body: dict[str, Any]) -> bool:
+        """True when this request must hang until the test kills the runner."""
+        with self.lock:
+            if self.kill_triggered.is_set():
+                return True
+            if (
+                self.kill_target is not None
+                and self.chart == self.kill_target
+                and body.get("type") == "modal_option"
+                and self.modals
+            ):
+                self.kill_triggered.set()
+                return True
+            return False
+
+
+def _handler(app: ChartApp) -> type[BaseHTTPRequestHandler]:
+    class Handler(BaseHTTPRequestHandler):
+        def _send(self, code: int, body: bytes, ctype: str) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/":
+                self._send(200, PAGE.encode("utf-8"), "text/html; charset=utf-8")
+            elif self.path == "/api/state":
+                self._send(200, json.dumps(app.state()).encode(), "application/json")
+            else:
+                self._send(404, b"", "text/plain")
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length) or b"{}")
+            if self.path == "/api/log":
+                with app.lock:
+                    app.copy_noops += 1
+                self._send(200, b"{}", "application/json")
+                return
+            if app.gate(body):
+                app.kill_release.wait(timeout=120)
+                self._send(503, b"{}", "application/json")
+                return
+            code = app.act(body)
+            self._send(code, json.dumps(app.state()).encode(), "application/json")
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    return Handler
+
+
+def chart_catalog() -> AnchorCatalog:
+    def a(anchor: str, kind: str = "control", desc: str = "", **kw: Any) -> AnchorSpec:
+        return AnchorSpec(anchor, f'[data-anchor="{anchor}"]', kind, desc, **kw)
+
+    specs = [
+        a("search_last", "input", "Patient search last name field"),
+        a("search_first", "input", "Patient search first name field"),
+        a("search_button", "button", "Runs the patient search"),
+        a(
+            "too_many_banner",
+            "text",
+            "Shown instead of results when too many patients match",
+        ),
+        a("no_results_banner", "text", "Shown when no patient matches"),
+        a(
+            "results_table",
+            "table",
+            "Search results, one row per patient encounter",
+            columns={
+                "Name": "name",
+                "DOB": "date",
+                "MRN": "identifier",
+                "Admit": "date",
+                "Disch": "date",
+            },
+        ),
+        a(
+            "chart_header",
+            "text",
+            "Open chart header with name, DOB and MRN",
+            value_type="free_text",
+        ),
+        a("close_chart", "button", "Closes the open chart"),
+        a("notes_tab", "button", "Opens the notes tab of the chart"),
+        a("advanced_filters", "button", "Opens the note date filter dialog"),
+        a("filter_from", "input", "Filter start date, MM/DD/YYYY"),
+        a("filter_to", "input", "Filter end date, MM/DD/YYYY"),
+        a("filter_apply", "button", "Applies the note date filter"),
+        a("filter_cancel", "button", "Closes the filter dialog"),
+        a("note_item", "region", "The note shown on the current page"),
+        a("note_date", "text", "Date of the current note", value_type="date"),
+        a("note_title", "text", "Title of the current note"),
+        a("note_status", "text", "Status of the current note"),
+        a("note_body", "text", "Body text of the current note", value_type="free_text"),
+        a("note_copy", "button", "Copies the current note body to the clipboard"),
+        a("note_next", "button", "Shows the next note; disabled on the last one"),
+        a("no_notes", "text", "Shown when the filtered note list is empty"),
+    ]
+    return AnchorCatalog(
+        portal_origin=PORTAL,
+        anchors={s.anchor_id: s for s in specs},
+        modal_selector=".oa-modal",
+        modal_text_selector=".modal-title, .modal-prompt",
+        modal_option_selector=".modal-option",
+        home_anchor="search_last",
+        close_anchors=("close_chart",),
+    )
+
+
+# ---------------------------------------------------------------------------
+# The teacher (a person in production). The synthesizer never sees this.
+# ---------------------------------------------------------------------------
+
+TEACHER_PROGRAM = """
+def process_record(record, ctx):
+    ctx.fill("search_last", record.name.last)
+    ctx.fill("search_first", record.name.first)
+    ctx.click("search_button")
+    if ctx.is_visible("too_many_banner"):
+        return {"status": "TOO_MANY", "mrn": "", "notes": []}
+    rows = ctx.read_table("results_table")
+    if len(rows) == 0:
+        return {"status": "NO_MATCH", "mrn": "", "notes": []}
+    first_day = min(record.service_dates)
+    last_day = max(record.service_dates)
+    chosen = -1
+    for i in range(len(rows)):
+        admit = ctx.date(rows[i]["Admit"])
+        disch = ctx.date(rows[i]["Disch"])
+        if chosen < 0 and admit <= first_day and last_day <= disch:
+            chosen = i
+    if chosen < 0:
+        return {"status": "NO_ENCOUNTER", "mrn": "", "notes": []}
+    mrn = rows[chosen]["MRN"]
+    ctx.click_row("results_table", chosen)
+    ctx.click("notes_tab")
+    ctx.click("advanced_filters")
+    ctx.fill("filter_from", first_day.shift_days(-7).strftime("%m/%d/%Y"))
+    ctx.fill("filter_to", last_day.shift_days(7).strftime("%m/%d/%Y"))
+    ctx.click("filter_apply")
+    notes = ctx.collect_paginated(
+        item_anchor="note_item",
+        next_anchor="note_next",
+        copy_anchor="note_copy",
+        body_anchor="note_body",
+        identity_anchor="chart_header",
+        empty_anchor="no_notes",
+        fields={"date": "note_date", "title": "note_title", "status": "note_status"},
+        identity={"last": record.name.last, "first": record.name.first, "mrn": mrn},
+    )
+    ctx.click("close_chart")
+    return {"status": "OK", "mrn": mrn, "notes": notes}
+"""
+
+NARRATION = (
+    "For each worklist row, type the last name and first name into patient "
+    "search and click Search. If the too many patients banner shows, the row "
+    "is TOO_MANY. If the results table has no rows, the row is NO_MATCH. "
+    "Otherwise pick the result row whose Admit date is on or before the "
+    "earliest service date and whose Disch date is on or after the latest "
+    "service date; if no row fits, the row is NO_ENCOUNTER. For TOO_MANY, "
+    "NO_MATCH and NO_ENCOUNTER return an empty mrn and an empty notes list. "
+    "Otherwise remember that row's MRN, open the row, click Notes, open "
+    "Advanced Filters, set From to the earliest service date minus 7 days "
+    "and To to the latest service date plus 7 days in MM/DD/YYYY, and click "
+    "Apply. Copy every note page by page, checking that the chart header "
+    "shows the same last name, first name and MRN; notes marked In Error are "
+    "skipped. Close the chart and return status OK with the MRN and notes."
+)
+
+
+def teacher_resolve(card: dict[str, Any]) -> Resolution:
+    """The teacher reads the zero-PHI card and picks what a person would."""
+    slot = card["unresolved_slots"][0]
+    reason = slot["reason"].casefold()
+    options = slot["allowed_enum_options"]
+    if "sepsis" in reason:
+        pick = "Acknowledge"
+    elif "relationship" in reason:
+        pick = "QA/Chart Review"
+    elif "close the chart" in reason:
+        pick = "Yes"
+    else:
+        raise AssertionError("teacher does not know this dialog")
+    assert pick in options
+    return Resolution(chosen_option=pick, operator_id="teacher")
+
+
+def phi_values(record: Any) -> list[str]:
+    n = record.name
+    return [f"{n.last}, {n.first}", f"{n.first} {n.last}", n.last, n.first]
+
+
+# ---------------------------------------------------------------------------
+# Fixtures
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Env:
+    world: World
+    app: ChartApp
+    url: str
+    catalog: AnchorCatalog
+    browser: Any
+    tmp: Path
+    metrics: dict[str, Any]
+
+    def new_kernel(self, state: InterruptState) -> PlaywrightAnchorKernel:
+        context = self.browser.new_context(
+            permissions=["clipboard-read", "clipboard-write"]
+        )
+        page = context.new_page()
+        kernel = PlaywrightAnchorKernel(
+            page, self.catalog, state, today=DateParam(TODAY)
+        )
+        kernel.goto(self.url)
+        return kernel
+
+
+@pytest.fixture(scope="module")
+def env(tmp_path_factory: pytest.TempPathFactory) -> Any:
+    world = World()
+    app = ChartApp(world)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _handler(app))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    metrics: dict[str, Any] = {"live_llm": LIVE_LLM}
+    try:
+        with sync_api.sync_playwright() as pw:
+            try:
+                browser = pw.chromium.launch(headless=True)
+            except Exception as exc:  # noqa: BLE001 - missing browser build
+                pytest.skip(f"Chromium is not installed for Playwright: {exc}")
+            yield Env(
+                world,
+                app,
+                f"http://127.0.0.1:{server.server_port}/",
+                chart_catalog(),
+                browser,
+                tmp_path_factory.mktemp("demo_synthesis"),
+                metrics,
+            )
+            browser.close()
+    finally:
+        app.kill_release.set()
+        server.shutdown()
+        out = os.environ.get("OPENADAPT_DEMO_SYNTH_METRICS")
+        if out:
+            Path(out).write_text(
+                json.dumps(metrics, indent=2, sort_keys=True, default=str)
+            )
+
+
+def run_with_teacher(
+    kernel: Any, run: Any, crystallizer: CrystallizationLoop, record: Any, url: str
+) -> Any:
+    """Run one record; on an unseen dialog the teacher answers and it reruns."""
+    for _ in range(6):
+        try:
+            return run()
+        except Escalation as esc:
+            if esc.code != "UNSEEN_MODAL":
+                raise
+            esc.snapshot.screenshot_png = kernel.screenshot()
+            crystallizer.crystallize(esc.snapshot, known_phi_values=phi_values(record))
+    raise AssertionError("demonstration did not finish")
+
+
+@dataclass
+class Demos:
+    traces: list[DemoTrace]
+    table: LivingBranchTable
+    history: list[Any]
+    teacher_answers: int
+
+
+@pytest.fixture(scope="module")
+def demos(env: Env) -> Demos:
+    env.app.reset()
+    env.app.sepsis_alert_enabled = (
+        False  # the sepsis dialog is withheld from demonstrations
+    )
+    state = InterruptState(table=LivingBranchTable(), portal_origin=PORTAL)
+    answers = {"n": 0}
+
+    def resolver(card: dict[str, Any]) -> Resolution:
+        answers["n"] += 1
+        return teacher_resolve(card)
+
+    crystallizer = CrystallizationLoop(state, resolver=resolver)
+    kernel = env.new_kernel(state)
+    teacher = compile_record_program(
+        TEACHER_PROGRAM, catalog=env.catalog, input_fields=INPUT_SCHEMA
+    )
+    traces = []
+    for row in env.world.demos:
+        record = parse_record(row.csv_row(), INPUT_SCHEMA)
+        holder: dict[str, Any] = {}
+
+        def run(record: Any = record, holder: dict[str, Any] = holder) -> Any:
+            recover_home_state(kernel, home_url=env.url)
+            state.reset_counts()
+            rec = RecordingKernel(kernel)
+            holder["rec"] = rec
+            return teacher(record, rec)
+
+        output = run_with_teacher(kernel, run, crystallizer, record, env.url)
+        recover_home_state(kernel, home_url=env.url)
+        traces.append(
+            DemoTrace(
+                record_to_json(record, INPUT_SCHEMA), holder["rec"].events, output
+            )
+        )
+        expected = env.world.expected(row)
+        assert {"row_id": row.row_id, **output} == expected
+    kernel.page.context.close()
+    kinds = {m[0] for m in env.app.modal_clicks}
+    assert kinds == {"assign", "close"}, (
+        "demonstrations must show both everyday dialogs"
+    )
+    assert env.app.modal_shown["sepsis_alert"] == 0
+    env.metrics["demo_teacher_dialog_answers"] = answers["n"]
+    env.metrics["demo_branches"] = len(state.table)
+    return Demos(traces, state.table, list(state.history), answers["n"])
+
+
+class StubTransport:
+    """Deterministic stand-in for the model: returns scripted replies in order."""
+
+    def __init__(self, replies: list[str]) -> None:
+        self.replies = list(replies)
+        self.calls = 0
+        self.sent: list[bytes] = []
+
+    def __call__(self, prompt: str) -> str:
+        self.calls += 1
+        self.sent.append(prompt.encode("utf-8"))
+        return self.replies[min(self.calls - 1, len(self.replies) - 1)]
+
+
+SHIFT_SECRET = b"demo-synthesis-test-secret-0001"
+
+
+def make_replay(env: Env, demos: Demos) -> Any:
+    def replay(code: str, trace: DemoTrace) -> dict[str, Any]:
+        state = InterruptState(table=demos.table, portal_origin=PORTAL)
+        kernel = env.new_kernel(state)
+        try:
+            program = compile_record_program(
+                code, catalog=env.catalog, input_fields=INPUT_SCHEMA
+            )
+            row = {
+                "row_id": trace.record["row_id"],
+                "name": f"{trace.record['name']['last']}, {trace.record['name']['first']}",
+                "service_dates": ";".join(trace.record["service_dates"]),
+            }
+            recover_home_state(kernel, home_url=env.url)
+            out = program(parse_record(row, INPUT_SCHEMA), kernel)
+            recover_home_state(kernel, home_url=env.url)
+            return out
+        finally:
+            kernel.page.context.close()
+
+    return replay
+
+
+@dataclass
+class Synth:
+    code: str
+    transport: Any
+    synthesizer: TraceSynthesizer
+    result: Any
+    ledger: Path
+    shifter: FormatPreservingPhiShifter
+
+
+@pytest.fixture(scope="module")
+def synth(env: Env, demos: Demos) -> Synth:
+    env.app.reset()
+    env.app.sepsis_alert_enabled = False
+    if LIVE_LLM:
+        transport: Any = LocalClaudeTransport()
+        if not transport.available():
+            pytest.skip("claude command line not found on PATH")
+    else:
+        transport = StubTransport([TEACHER_PROGRAM])
+    shifter = FormatPreservingPhiShifter(SHIFT_SECRET, today_ref=TODAY)
+    ledger = env.tmp / "egress-ledger.jsonl"
+    synthesizer = TraceSynthesizer(
+        transport=transport,
+        egress_ledger=ledger,
+        shifter=shifter,
+        catalog=env.catalog,
+        input_schema=INPUT_SCHEMA,
+        output_schema=OUTPUT_SCHEMA,
+        narration=NARRATION,
+    )
+    started = time.monotonic()
+    result = synthesizer.synthesize(
+        demos.traces,
+        replay=make_replay(env, demos),
+        held_out_index=2,
+        allowed_literals=STATUSES,
+    )
+    env.metrics["synthesis"] = {
+        "attempts": result.attempts,
+        "llm_calls": result.llm_calls,
+        "lodo_passed": result.lodo_passed,
+        "held_out": "D3",
+        "feedback": result.feedback,
+        "seconds": round(time.monotonic() - started, 1),
+        "transport_responses": getattr(transport, "responses", []),
+    }
+    (env.tmp / "synthesized_program.py").write_text(result.code)
+    env.metrics["synthesized_program"] = result.code
+    return Synth(result.code, transport, synthesizer, result, ledger, shifter)
+
+
+# ---------------------------------------------------------------------------
+# Unit-level checks (no browser)
+# ---------------------------------------------------------------------------
+
+
+def test_shifter_moves_dates_by_whole_weeks_and_keeps_name_shapes() -> None:
+    shifter = FormatPreservingPhiShifter(SHIFT_SECRET, today_ref=TODAY)
+    assert shifter.offset_days < 0 and shifter.offset_days % 7 == 0
+    d = DateParam.parse("03/15/2026")
+    s = shifter.shift_date(d)
+    assert (d.value - s.value).days == -shifter.offset_days
+    assert s.value.weekday() == d.value.weekday()
+    assert shifter.shifted_today.value == TODAY + dt.timedelta(days=shifter.offset_days)
+    # OCR read zeros as the letter O; the date is still found and shifted.
+    text = shifter.shift_text("Seen O3/15/2O26 in clinic")
+    assert "2O26" not in text and str(s) in text
+
+    name = NameParam("GARCIA-LOPEZ", "MARY ANN")
+    fake = shifter.shift_name(name)
+    assert re.fullmatch(r"[A-Z]+-[A-Z]+", fake.last)
+    assert re.fullmatch(r"[A-Z]+ [A-Z]+", fake.first)
+    assert fake.last != name.last and fake.first != name.first
+    assert shifter.shift_name(name) == fake  # stable
+
+    # A real first name that is also an everyday word is not replaced when it
+    # stands alone, but the full name still is.
+    may = NameParam("WARD", "MAY")
+    shifter.register_name(may)
+    out = shifter.shift_text(
+        "Follow up in May. Ward round done. Patient WARD, MAY seen."
+    )
+    assert "Follow up in May." in out and "Ward round done." in out
+    assert "WARD, MAY" not in out
+    fake_may = shifter.shift_name(may)
+    for token in (fake_may.last, fake_may.first, fake.last, fake.first):
+        for part in re.split(r"[- ]", token):
+            assert part.casefold() not in {"may", "ward", "long"}
+
+    assert shifter.shift_identifier("1234567") != "1234567"
+    assert len(shifter.shift_identifier("1234567")) == 7
+    assert shifter.opaque("free text") == shifter.opaque("free text")
+
+
+def _fw(
+    code: str, catalog: AnchorCatalog, tainted: tuple[str, ...] = ()
+) -> tuple[str, ...]:
+    return verify_record_program_ast(
+        code, catalog=catalog, input_fields=INPUT_SCHEMA, tainted_literals=tainted
+    ).violations
+
+
+def test_ast_firewall_rejects_known_bad_programs() -> None:
+    cat = chart_catalog()
+    assert _fw(TEACHER_PROGRAM, cat) == ()
+    head = "def process_record(record, ctx):\n"
+    cases = {
+        "format": head + "    x = '{}'.format(record.row_id)\n    return {}\n",
+        "fstring": head + "    x = f'{record.row_id}'\n    return {}\n",
+        "dunder": head + "    x = record.__class__\n    return {}\n",
+        "underscore_name": head + "    _x = 1\n    return {}\n",
+        "while_true": head + "    while True:\n        ctx.click('search_button')\n",
+        "import": "import os\n" + head + "    return {}\n",
+        "unknown_anchor": head + "    ctx.click('delete_patient')\n    return {}\n",
+        "dynamic_anchor": head
+        + "    a = 'search_button'\n    ctx.click(a)\n    return {}\n",
+        "demo_literal": head
+        + "    ctx.fill('search_last', 'NAKAMURA')\n    return {}\n",
+        "date_literal": head
+        + "    ctx.fill('filter_from', '01/02/2026')\n    return {}\n",
+        "eval": head + "    eval('1')\n    return {}\n",
+        "getattr": head + "    getattr(ctx, 'page')\n    return {}\n",
+        "ctx_private": head + "    ctx.page.goto('x')\n    return {}\n",
+        "try": head
+        + "    try:\n        pass\n    except Exception:\n        pass\n    return {}\n",
+        "huge_guard": head
+        + "    for i in loop_guard(max_iters=100000):\n        pass\n    return {}\n",
+    }
+    expect = {
+        "format": "forbidden_call:format",
+        "fstring": "forbidden_syntax:JoinedStr",
+        "dunder": "underscore_attribute",
+        "underscore_name": "underscore_identifier",
+        "while_true": "unbounded_while:use_for_i_in_loop_guard(max_iters=N)",
+        "import": "forbidden_syntax:Import",
+        "unknown_anchor": "unknown_anchor_id:click",
+        "dynamic_anchor": "dynamic_anchor_id:click",
+        "demo_literal": "tainted_demo_literal",
+        "date_literal": "hardcoded_date_literal",
+        "eval": "forbidden_call:eval",
+        "getattr": "forbidden_call:getattr",
+        "ctx_private": "unknown_ctx_attribute:page",
+        "try": "forbidden_syntax:Try",
+        "huge_guard": "loop_guard_needs_constant_max_iters",
+    }
+    for name, code in cases.items():
+        violations = _fw(code, cat, tainted=("NAKAMURA",))
+        assert expect[name] in violations, (name, violations)
+    bounded = (
+        head
+        + "    for i in loop_guard(max_iters=5):\n        ctx.click('note_next')\n    return {}\n"
+    )
+    assert _fw(bounded, cat) == ()
+    with pytest.raises(Escalation, match="PROGRAM_REJECTED"):
+        compile_record_program(cases["format"], catalog=cat, input_fields=INPUT_SCHEMA)
+
+
+def test_egress_guard_blocks_a_real_name_in_a_payload(tmp_path: Path) -> None:
+    guard = LocalEgressGuard(tmp_path / "ledger.jsonl")
+    with pytest.raises(EgressBlockedError):
+        guard.call_guarded(lambda p: p, {"value": "NAKAMURA KENJI 03/04/2026"})
+    assert guard.read_ledger()[0]["allowed"] is False
+
+
+_NAME_ONLY_PROGRAM = """
+def process_record(record, ctx):
+    key = record.name.last.lower() + "-" + record.name.first.lower()
+    ctx.fill("search", key)
+    ctx.click("go")
+    items = ctx.collect_paginated(
+        item_anchor="item",
+        next_anchor="next",
+        copy_anchor="copy",
+        body_anchor="body",
+        identity_anchor="header",
+        fields={"status": "status"},
+        identity={"last": record.name.last, "first": record.name.first},
+        skip_statuses=["Draft"],
+    )
+    return {"status": "OK", "items": items}
+"""
+
+
+def test_name_known_only_from_the_worklist_is_replaced_before_egress(
+    tmp_path: Path,
+) -> None:
+    """A name no screen table ever shows is still replaced on the wire.
+
+    Traces hold worklist names as ``{"last", "first"}`` mappings. Typed into a
+    search box (here as ``last-first``) and passed as identity, they must
+    leave shifted, and a ``skip_statuses`` argument must pass the guard.
+    """
+    ids = ("search", "go", "item", "next", "copy", "body", "header", "status")
+    catalog = AnchorCatalog(
+        portal_origin="records.example",
+        anchors={i: AnchorSpec(i, f"#{i}") for i in ids},
+        modal_selector=".modal",
+        modal_text_selector=".title",
+        modal_option_selector=".option",
+        home_anchor="search",
+    )
+    schema = {"row_id": "label", "name": "name"}
+    out_schema = {"status": "label", "items": [{"text": "free_text"}]}
+    people = [("Tanaka", "Tomas"), ("Zielinski", "Zara"), ("Haddad", "Viktor")]
+    traces = []
+    for i, (last, first) in enumerate(people, start=1):
+        record = parse_record({"row_id": f"D{i}", "name": f"{last}, {first}"}, schema)
+        body = f"Visit for {first} {last}."
+        args = {
+            "item_anchor": "item",
+            "next_anchor": "next",
+            "copy_anchor": "copy",
+            "body_anchor": "body",
+            "identity_anchor": "header",
+            "fields": {"status": "status"},
+            "identity": {"last": last, "first": first},
+            "skip_statuses": ["Draft"],
+        }
+        events = [
+            {"op": "fill", "anchor": "search", "value": f"{last}-{first}".lower()},
+            {"op": "click", "anchor": "go"},
+            {"op": "collect_paginated", "args": args, "result": [{"text": body}]},
+        ]
+        output = {"status": "OK", "items": [{"text": body}]}
+        traces.append(DemoTrace(record_to_json(record, schema), events, output))
+    transport = StubTransport([_NAME_ONLY_PROGRAM])
+    synthesizer = TraceSynthesizer(
+        transport=transport,
+        egress_ledger=tmp_path / "ledger.jsonl",
+        shifter=FormatPreservingPhiShifter(SHIFT_SECRET, today_ref=TODAY),
+        catalog=catalog,
+        input_schema=schema,
+        output_schema=out_schema,
+        narration="Search for the person, copy every item, skip Draft items.",
+    )
+    result = synthesizer.synthesize(
+        traces,
+        replay=lambda code, trace: trace.output,
+        held_out_index=2,
+        allowed_literals=("OK",),
+    )
+    assert result.firewall.ok and result.lodo_passed
+    wire = transport.sent[0].decode("utf-8")
+    for last, first in people:
+        assert last.casefold() not in wire.casefold()
+        assert first.casefold() not in wire.casefold()
+    sent = json.loads(wire)["demonstrations"]
+    names = [d["record"]["name"] for d in sent]
+    assert all(n["last"].isalpha() and n["first"].isalpha() for n in names)
+    fills = [e["value"] for d in sent for e in d["events"] if e["op"] == "fill"]
+    assert fills == [f"{n['last']}-{n['first']}".lower() for n in names]
+
+
+# ---------------------------------------------------------------------------
+# Gates 1-3: egress, firewall, leave-one-out
+# ---------------------------------------------------------------------------
+
+
+def _demo_phi(env: Env, demos: Demos) -> dict[str, set[str]]:
+    names: set[str] = set()
+    dates: set[str] = set()
+    texts: set[str] = set()
+    mrns: set[str] = set()
+    for row in env.world.demos:
+        for p in env.world.patients.values():
+            if p.last == row.last and p.first == row.first:
+                names |= {
+                    f"{p.last}, {p.first}",
+                    f"{p.first} {p.last}",
+                    p.last,
+                    p.first,
+                }
+                names |= set(re.split(r"[- ]", p.last)) | set(p.first.split())
+                mrns.add(p.mrn)
+                dates |= {p.dob.strftime(F), p.admit.strftime(F), p.disch.strftime(F)}
+                for n in p.notes:
+                    dates.add(n.date.strftime(F))
+                    texts.add(n.body)
+                    texts |= {
+                        s.strip() for s in n.body.split(".") if len(s.strip()) > 12
+                    }
+        dates |= {d.strftime(F) for d in row.service_dates}
+    dates.add(TODAY.strftime(F))
+    return {"names": names, "dates": dates, "texts": texts, "mrns": mrns}
+
+
+def test_gate1_zero_phi_egress(env: Env, demos: Demos, synth: Synth) -> None:
+    phi = _demo_phi(env, demos)
+    wire = [b.decode("utf-8") for b in synth.transport.sent]
+    ledger = LocalEgressGuard(synth.ledger).read_ledger()
+    assert ledger and all(e["allowed"] for e in ledger)
+    assert LocalEgressGuard(synth.ledger).verify_ledger_integrity()
+    # The ledger holds exactly what went over the wire.
+    assert [e["payload_verbatim"] for e in ledger] == wire
+
+    # Dates the teacher derived (service date minus 7 days, and so on) are
+    # real too: take every date string in the real traces.
+    for trace in demos.traces:
+        phi["dates"] |= {
+            m.group(0) for m in DATE_RE.finditer(json.dumps(trace.to_json()))
+        }
+    leaks = {"names": 0, "dates": 0, "texts": 0, "mrns": 0}
+    leaked_bytes = 0
+    shifted_dates = {
+        str(synth.shifter.shift_date(DateParam.parse(d))) for d in phi["dates"]
+    }
+    for text in wire:
+        for name in phi["names"]:
+            if len(name) >= 3 and re.search(
+                rf"(?<![A-Za-z]){re.escape(name)}(?![A-Za-z])", text, re.I
+            ):
+                leaks["names"] += 1
+                leaked_bytes += len(name)
+        for t in phi["texts"]:
+            if t in text:
+                leaks["texts"] += 1
+                leaked_bytes += len(t)
+        for mrn in phi["mrns"]:
+            if mrn in text:
+                leaks["mrns"] += 1
+                leaked_bytes += len(mrn)
+        # Every date on the wire must be the shifted image of a real date.
+        for m in DATE_RE.finditer(text):
+            if m.group(0) not in shifted_dates:
+                leaks["dates"] += 1
+                leaked_bytes += len(m.group(0))
+        for d in phi["dates"]:
+            if d in text and d not in shifted_dates:
+                leaks["dates"] += 1
+                leaked_bytes += len(d)
+    # The held-out demonstration's record never left the machine at all.
+    d3 = env.world.demos[2]
+    assert all(d3.last not in t for t in wire)
+    env.metrics["gate1"] = {
+        "payloads": len(wire),
+        "bytes_sent": sum(len(b) for b in synth.transport.sent),
+        "leaks": leaks,
+        "phi_bytes_leaked": leaked_bytes,
+        "dates_on_wire": sum(len(DATE_RE.findall(t)) for t in wire),
+    }
+    assert leaks == {"names": 0, "dates": 0, "texts": 0, "mrns": 0}
+    assert leaked_bytes == 0
+
+
+def test_gate2_program_passes_firewall(env: Env, demos: Demos, synth: Synth) -> None:
+    assert synth.result.firewall.ok, synth.result.firewall.violations
+    used: set[str] = set()
+    for t in demos.traces:
+        used |= t.anchors_used()
+    # Checked again here against only the anchors the demonstrations used.
+    result = verify_record_program_ast(
+        synth.code, catalog=env.catalog.restricted_to(used), input_fields=INPUT_SCHEMA
+    )
+    assert result.ok
+    env.metrics["gate2"] = {"violations": list(result.violations)}
+
+
+def test_gate3_leave_one_out(env: Env, synth: Synth) -> None:
+    assert synth.result.lodo_passed, synth.result.feedback
+    assert synth.result.held_out_index == 2
+    env.metrics["gate3"] = {"lodo_passed": True, "attempts": synth.result.attempts}
+
+
+def test_synthesizer_retries_after_firewall_feedback(
+    env: Env, demos: Demos, tmp_path: Path
+) -> None:
+    bad = "```python\ndef process_record(record, ctx):\n    x = '{}'.format(1)\n    return {}\n```"
+    transport = StubTransport([bad, f"```python\n{TEACHER_PROGRAM}```"])
+    synthesizer = TraceSynthesizer(
+        transport=transport,
+        egress_ledger=tmp_path / "ledger.jsonl",
+        shifter=FormatPreservingPhiShifter(SHIFT_SECRET, today_ref=TODAY),
+        catalog=env.catalog,
+        input_schema=INPUT_SCHEMA,
+        output_schema=OUTPUT_SCHEMA,
+        narration=NARRATION,
+    )
+    env.app.reset()
+    env.app.sepsis_alert_enabled = False
+    result = synthesizer.synthesize(
+        demos.traces,
+        replay=make_replay(env, demos),
+        held_out_index=2,
+        allowed_literals=STATUSES,
+    )
+    assert result.lodo_passed and result.attempts == 2 and transport.calls == 2
+    second = json.loads(transport.sent[1])
+    assert second["checker_feedback"] == ["firewall:forbidden_call"]
+
+
+def test_interrupt_loop_cap_escalates(env: Env, demos: Demos) -> None:
+    env.app.reset()
+    env.app.sepsis_alert_enabled = False
+    env.app.sticky_assign = 5
+    state = InterruptState(table=demos.table, portal_origin=PORTAL)
+    kernel = env.new_kernel(state)
+    try:
+        program = compile_record_program(
+            TEACHER_PROGRAM, catalog=env.catalog, input_fields=INPUT_SCHEMA
+        )
+        row = env.world.demos[1]
+        with pytest.raises(Escalation) as info:
+            program(parse_record(row.csv_row(), INPUT_SCHEMA), kernel)
+        assert info.value.code == "INTERRUPT_LOOP"
+        assert sum(1 for m in env.app.modal_clicks if m[0] == "assign") == 2
+    finally:
+        kernel.page.context.close()
+        env.app.reset()
+
+
+_PAGED_NOTES = ("First visit note.", "Second visit note.")
+
+
+class _PagedSiteHandler(BaseHTTPRequestHandler):
+    """A server-rendered list: every click on a link loads a new page."""
+
+    def log_message(self, *args: Any) -> None:
+        pass
+
+    def do_GET(self) -> None:  # noqa: N802 - stdlib name
+        if self.path == "/":
+            html = '<a id="open" href="/notes?page=1">Open notes</a>'
+        else:
+            time.sleep(0.3)  # a slow server: the click returns before the new page
+            n = int(self.path.rsplit("=", 1)[1])
+            if n < len(_PAGED_NOTES):
+                nxt = f'<a id="next" href="/notes?page={n + 1}">Next</a>'
+            else:
+                nxt = '<button id="next" disabled>Next</button>'
+            # The copy button shows only while the pointer is over the note.
+            html = (
+                "<style>#copy{visibility:hidden}.wrap:hover #copy{visibility:visible}"
+                '</style><h1 id="header">Rivera, Ana</h1><div id="item">'
+                f'<span id="status">Final</span><div class="wrap"><pre id="body">'
+                f'{_PAGED_NOTES[n - 1]}</pre><button id="copy" onclick="'
+                "navigator.clipboard.writeText(document.getElementById('body')"
+                f'.innerText)">Copy</button></div></div>{nxt}'
+            )
+        data = f"<!doctype html><html><body>{html}</body></html>".encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def test_kernel_reads_a_server_rendered_list_with_hover_only_copy(env: Env) -> None:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _PagedSiteHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    ids = ("open", "item", "next", "copy", "body", "header", "status")
+    catalog = AnchorCatalog(
+        portal_origin="paged.example",
+        anchors={i: AnchorSpec(i, f"#{i}") for i in ids},
+        modal_selector=".modal",
+        modal_text_selector=".title",
+        modal_option_selector=".option",
+        home_anchor="open",
+    )
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        state = InterruptState(table=LivingBranchTable(), portal_origin="paged.example")
+        kernel = PlaywrightAnchorKernel(
+            context.new_page(), catalog, state, today=DateParam(TODAY)
+        )
+        kernel.goto(f"http://127.0.0.1:{server.server_port}/")
+        kernel.click("open")  # a link: the click starts a full page load
+        notes = kernel.collect_paginated(
+            item_anchor="item",
+            next_anchor="next",
+            copy_anchor="copy",
+            body_anchor="body",
+            identity_anchor="header",
+            fields={"status": "status"},
+            identity={"last": "Rivera", "first": "Ana"},
+        )
+        assert notes == [{"text": t} for t in _PAGED_NOTES]
+    finally:
+        context.close()
+        server.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# Gate 4: 30-row batch with crystallization
+# ---------------------------------------------------------------------------
+
+
+def write_worklist(path: Path, rows: list[Row]) -> None:
+    with path.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=["row_id", "name", "service_dates"])
+        writer.writeheader()
+        for r in rows:
+            writer.writerow(r.csv_row())
+
+
+def note_metrics(world: World, rows: list[Row], produced: str) -> dict[str, Any]:
+    got = [json.loads(line) for line in produced.splitlines() if line.strip()]
+    by_id = {g["row_id"]: g for g in got}
+    expected_notes = matched = in_error = wrong = 0
+    error_bodies = {
+        n.body
+        for p in world.patients.values()
+        for n in p.notes
+        if n.status == "In Error"
+    }
+    for r in rows:
+        exp = world.expected(r)
+        out = by_id.get(r.row_id, {"notes": [], "mrn": ""})
+        expected_notes += len(exp["notes"])
+        matched += sum(1 for n in exp["notes"] if n in out["notes"])
+        in_error += sum(1 for n in out["notes"] if n["text"] in error_bodies)
+        if out.get("mrn") != exp["mrn"]:
+            wrong += 1
+    return {
+        "expected_notes": expected_notes,
+        "recalled_notes": matched,
+        "note_recall": matched / expected_notes if expected_notes else 1.0,
+        "in_error_included": in_error,
+        "wrong_patient_rows": wrong,
+    }
+
+
+@dataclass
+class BatchRun:
+    table: LivingBranchTable
+    signer: Ed25519PrivateKey
+
+
+@pytest.fixture(scope="module")
+def batch_run(env: Env, demos: Demos, synth: Synth) -> BatchRun:
+    world, app = env.world, env.app
+    app.reset()
+    rows = world.batch
+    out_dir = env.tmp / "batch"
+    table = LivingBranchTable.model_validate(demos.table.model_dump())
+    state = InterruptState(
+        table=table, portal_origin=PORTAL, history=list(demos.history)
+    )
+    halt_view: dict[str, Any] = {}
+
+    def resolver(card: dict[str, Any]) -> Resolution:
+        # What was true at the moment the row halted, before anyone answered.
+        halt_view.update(
+            sepsis_alert_clicks=sum(
+                1 for m in app.modal_clicks if m[0] == "sepsis_alert"
+            ),
+            blocked_actions=app.blocked_actions,
+            results_written=len(list((out_dir / "results").glob("*.json"))),
+            sepsis_alert_on_screen=bool(
+                app.modals and app.modals[0]["kind"] == "sepsis_alert"
+            ),
+            card_reason=card["unresolved_slots"][0]["reason"],
+        )
+        halt_view["answers"] = halt_view.get("answers", 0) + 1
+        return teacher_resolve(card)
+
+    crystallizer = CrystallizationLoop(state, resolver=resolver)
+    kernel = env.new_kernel(state)
+    key = Ed25519PrivateKey.generate()
+    llm_before = synth.transport.calls
+    program = compile_record_program(
+        synth.code, catalog=env.catalog, input_fields=INPUT_SCHEMA
+    )
+    runner = BatchQueueRunner(
+        program=program,
+        kernel=kernel,
+        input_schema=INPUT_SCHEMA,
+        key_field="row_id",
+        lease=SharedWorkLease(env.tmp / "batch-lease.sqlite", ttl_s=10.0),
+        app=PORTAL,
+        output_dir=out_dir,
+        signing_key=key,
+        home_url=env.url,
+        crystallizer=crystallizer,
+        llm_call_counter=lambda: synth.transport.calls,
+        known_phi_values=phi_values,
+    )
+    llm_by_row: dict[str, int] = {}
+    last = {"key": None, "calls": synth.transport.calls}
+
+    def on_start(item_key: str) -> None:
+        last["key"] = item_key
+        llm_by_row[item_key] = synth.transport.calls - llm_before
+
+    started = time.monotonic()
+    worklist = env.tmp / "worklist.csv"
+    write_worklist(worklist, rows)
+    report = runner.run(read_worklist(worklist), on_item_start=on_start)
+    seconds = time.monotonic() - started
+    kernel.page.context.close()
+
+    produced = assemble_output(out_dir, [r.row_id for r in rows])
+    (env.tmp / "batch-output.jsonl").write_text(produced)
+    expected = world.expected_jsonl(rows)
+    pub = key.public_key()
+    receipts = [
+        json.loads(p.read_text()) for p in sorted((out_dir / "receipts").glob("*.json"))
+    ]
+    verified = sum(1 for r in receipts if verify_wrap_receipt(r, public_key=pub))
+    metrics = note_metrics(world, rows, produced)
+    first_halt = report.halts[0] if report.halts else {}
+    env.metrics["gate4"] = {
+        "rows": len(rows),
+        "llm_calls_during_batch": report.llm_calls,
+        "halts": report.halts,
+        "first_halt_row": first_halt.get("item_key"),
+        "teacher_answers": halt_view.get("answers", 0),
+        "crystallizations": report.crystallizations,
+        "branches_after": len(table),
+        "regression_failures_after": crystallizer.regression_failures(),
+        "at_halt": {k: v for k, v in halt_view.items() if k != "answers"},
+        "sepsis_alert_dialogs_shown": app.modal_shown["sepsis_alert"],
+        "sepsis_alert_answered_by_branch": sum(
+            1 for m in app.modal_clicks if m[0] == "sepsis_alert"
+        ),
+        "sepsis_alert_rows_after_first": len([r for r in SEPSIS_ALERT_ROWS if r > 4]),
+        "wrong_dialog_choices": sum(
+            1
+            for m in app.modal_clicks
+            if m[1] in ("Open Order Set", "Attending Physician", "Cancel", "No")
+        ),
+        "blocked_actions": app.blocked_actions,
+        "stale_copies_caught_by_sentinel": app.copy_noops,
+        "in_error_notes_in_window": world.in_error_in_window(rows),
+        "receipts": len(receipts),
+        "receipts_verified": verified,
+        "output_matches_ground_truth_bytes": produced == expected,
+        "seconds": round(seconds, 1),
+        **metrics,
+    }
+    m = env.metrics["gate4"]
+    assert report.llm_calls == 0
+    assert [h["item_key"] for h in report.halts] == ["r04"], report.halts
+    assert all(llm_by_row[k] == 0 for k in llm_by_row)
+    assert halt_view["answers"] == 1 and report.crystallizations == 1
+    assert halt_view["sepsis_alert_clicks"] == 0 and halt_view["blocked_actions"] == 0
+    assert halt_view["sepsis_alert_on_screen"] and halt_view["results_written"] == 3
+    assert "<redacted>" not in halt_view["card_reason"]  # no PHI in that prompt
+    assert m["regression_failures_after"] == 0
+    assert (
+        m["sepsis_alert_dialogs_shown"] == len(SEPSIS_ALERT_ROWS) + 1
+    )  # row 4 opened twice
+    # The halted dialog on row 4 is answered by the new branch during clean-up,
+    # then row 4 runs again and meets it once more.
+    assert m["sepsis_alert_answered_by_branch"] == len(SEPSIS_ALERT_ROWS) + 1
+    assert m["wrong_dialog_choices"] == 0 and m["blocked_actions"] == 0
+    assert m["stale_copies_caught_by_sentinel"] > 0
+    assert m["in_error_notes_in_window"] > 0 and m["in_error_included"] == 0
+    assert m["note_recall"] == 1.0 and m["wrong_patient_rows"] == 0
+    assert m["receipts"] == 30 and m["receipts_verified"] == 30
+    assert produced == expected
+    return BatchRun(table, key)
+
+
+def test_gate4_batch_crystallizes_once_and_finishes_without_llm(
+    env: Env, batch_run: BatchRun
+) -> None:
+    m = env.metrics["gate4"]
+    assert m["output_matches_ground_truth_bytes"]
+    assert m["llm_calls_during_batch"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Gate 5: SIGKILL and resume
+# ---------------------------------------------------------------------------
+
+
+def _group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="uses POSIX signals and process groups"
+)
+def test_gate5_sigkill_mid_row_then_resume(
+    env: Env, synth: Synth, batch_run: BatchRun
+) -> None:
+    world, app = env.world, env.app
+    app.reset()
+    rows = world.batch
+    work = env.tmp / "crash"
+    work.mkdir()
+    write_worklist(work / "worklist.csv", rows)
+    # The program goes with the anchors and taint set it was synthesized
+    # under; the batch command refuses a program without them.
+    save_program(synth.result, work / "program.py")
+    (work / "branch_table.json").write_text(batch_run.table.model_dump_json())
+    (work / "catalog.json").write_text(json.dumps(env.catalog.to_json()))
+    key = Ed25519PrivateKey.generate()
+    (work / "key.pem").write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    config = {
+        "catalog": str(work / "catalog.json"),
+        "branch_table": str(work / "branch_table.json"),
+        "program": str(work / "program.py"),
+        "input_schema": INPUT_SCHEMA,
+        "key_field": "row_id",
+        "lease_db": str(work / "lease.sqlite"),
+        "lease_ttl_s": 4.0,
+        "worklist": str(work / "worklist.csv"),
+        "output_dir": str(work / "out"),
+        "signing_key_pem": str(work / "key.pem"),
+        "home_url": env.url,
+        "app": PORTAL,
+    }
+    (work / "config.json").write_text(json.dumps(config))
+    cmd = [
+        sys.executable,
+        "-m",
+        "openadapt.demo_synthesis",
+        "run-batch",
+        "--config",
+        str(work / "config.json"),
+    ]
+    crash_pid = world.batch[CRASH_ROW - 1].target
+    app.kill_target = crash_pid
+
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True
+    )
+    pgid = os.getpgid(proc.pid)
+    try:
+        assert app.kill_triggered.wait(timeout=600), "runner never reached row 15"
+        results_dir = work / "out" / "results"
+        committed_before_kill = sorted(
+            p.stem.rsplit("_", 1)[0] for p in results_dir.glob("*.json")
+        )
+        dirty = app.state()
+        os.kill(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=30)
+        first_output = (
+            proc.stdout.read().decode("utf-8", "replace") if proc.stdout else ""
+        )
+    finally:
+        if _group_alive(pgid):
+            os.killpg(pgid, signal.SIGKILL)
+        app.kill_target = None
+        app.kill_release.set()
+    for _ in range(50):
+        if not _group_alive(pgid):
+            break
+        time.sleep(0.1)
+    orphans_left = _group_alive(pgid)
+    assert proc.returncode == -signal.SIGKILL
+    assert committed_before_kill == [f"r{i:02d}" for i in range(1, CRASH_ROW)]
+    assert dirty["screen"] == "chart" and dirty["modal"] is not None
+    assert dirty["chart"]["mrn"] == world.patients[crash_pid].mrn
+
+    opens_before = Counter(app.chart_opens)
+    events_before = len(app.events)
+    app.kill_triggered.clear()
+    app.kill_release.clear()
+    resumed = subprocess.run(cmd, capture_output=True, timeout=900, check=False)
+    second_output = resumed.stdout.decode("utf-8", "replace")
+    assert resumed.returncode == 0, second_output[-2000:]
+    done = json.loads(second_output.split("BATCH_DONE ", 1)[1].splitlines()[0])
+
+    first_rows = [world.batch[i] for i in range(CRASH_ROW - 1)]
+    duplicate_opens = sum(
+        app.chart_opens[r.target] - opens_before[r.target]
+        for r in first_rows
+        if r.target
+    )
+    after = app.events[events_before:]
+    first_search = next(i for i, e in enumerate(after) if e[0] == "search")
+    cleanup = after[:first_search]
+    produced = assemble_output(work / "out", [r.row_id for r in rows])
+    expected = world.expected_jsonl(rows)
+    pub = key.public_key()
+    receipts = [
+        json.loads(p.read_text()) for p in (work / "out" / "receipts").glob("*.json")
+    ]
+    env.metrics["gate5"] = {
+        "committed_before_kill": len(committed_before_kill),
+        "killed_with_chart_open": dirty["screen"] == "chart",
+        "killed_with_dialog_open": dirty["modal"]["title"] if dirty["modal"] else None,
+        "runner_exit_signal": -proc.returncode,
+        "orphan_processes_left": orphans_left,
+        "cleanup_actions_before_first_search": cleanup,
+        "skipped_committed": done["skipped_committed"],
+        "resumed_rows": [o[0] for o in done["outcomes"]],
+        "duplicate_chart_opens_rows_1_14": duplicate_opens,
+        "output_lines": len(produced.splitlines()),
+        "output_matches_ground_truth_bytes": produced == expected,
+        "receipts_verified": sum(
+            1 for r in receipts if verify_wrap_receipt(r, public_key=pub)
+        ),
+        "first_run_tail": first_output[-300:],
+        **note_metrics(world, rows, produced),
+    }
+    assert not orphans_left
+    assert done["skipped_committed"] == [f"r{i:02d}" for i in range(1, CRASH_ROW)]
+    assert [o[0] for o in done["outcomes"]] == [
+        f"r{i:02d}" for i in range(CRASH_ROW, 31)
+    ]
+    assert all(o[1] in STATUSES for o in done["outcomes"])
+    assert duplicate_opens == 0
+    assert ("modal_option", crash_pid) in cleanup and (
+        "close_chart",
+        crash_pid,
+    ) in cleanup
+    assert produced == expected
+    assert len(receipts) == 30
+    assert env.metrics["gate5"]["receipts_verified"] == 30

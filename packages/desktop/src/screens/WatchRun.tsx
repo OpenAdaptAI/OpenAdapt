@@ -656,7 +656,7 @@ export function WatchRun({
           <div className="evidence-head">
             <CardHead
               title="What was checked"
-              sub="Signed receipt · What this run had to prove, what passed, and anything it reached outside this computer."
+              sub="What this run had to prove, what passed, and anything it reached outside this computer."
             />
             {report.run_id && (
               <span className="receipt-id mono" title="Signed receipt ID">

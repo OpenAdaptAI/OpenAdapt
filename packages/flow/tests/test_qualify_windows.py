@@ -23,6 +23,17 @@ from openadapt_flow.verification import VerificationTier
 from tests.test_qualify_declarative import APP, _config, _context, _workflow
 
 
+@pytest.fixture(autouse=True)
+def _three_equal_frames_settle(monkeypatch):
+    # These tests script exact capture sequences, so the driver signs after
+    # three equal frames, as before the steady-frame wait. The tests below
+    # that exercise the wait set their own clock and window.
+    from openadapt_flow.qualify import windows
+
+    monkeypatch.setattr(windows, "STEADY_FRAME_S", 0.0)
+    monkeypatch.setattr(windows, "STEADY_INTERVAL_S", 0.0)
+
+
 def native_config():
     return _config(
         app={
@@ -481,3 +492,92 @@ def test_a_plain_capture_refusal_is_never_rebound(monkeypatch):
     with pytest.raises(StructuralResolutionRefused):
         host.apply(b"before")
     assert host._qualification_fault_mutations == []
+
+
+class _Clock:
+    """A monotonic clock that moves only when the code under test sleeps."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def _blinking_caret(clock, *, stops_at=None, half_period_s=0.53):
+    """Caret hidden first, toggling each half period; shown once it stops."""
+    caret_on, caret_off = b"overlay, caret on", b"overlay, caret off"
+
+    def capture():
+        if stops_at is not None and clock.now >= stops_at:
+            return caret_on
+        return caret_on if int(clock.now / half_period_s) % 2 else caret_off
+
+    return capture, caret_on, caret_off
+
+
+def _steady_clock(monkeypatch):
+    from openadapt_flow.qualify import windows
+
+    clock = _Clock()
+    monkeypatch.setattr(windows, "time", clock)
+    monkeypatch.setattr(windows, "STEADY_FRAME_S", 1.2)
+    monkeypatch.setattr(windows, "STEADY_INTERVAL_S", 0.1)
+    monkeypatch.setattr(windows, "STEADY_BUDGET_S", 8.0)
+    return clock
+
+
+def test_a_frame_caught_mid_blink_is_never_signed(monkeypatch):
+    # Hosted Windows, fault-ambiguity: the driver signed three equal frames
+    # in the caret's last hidden phase, Windows then stopped the blink with
+    # the caret shown, and the engine never saw the signed bytes again
+    # (receipt_binding_invalid: after_input_sha256, a FAILED trial).
+    from openadapt_flow.qualify.windows import _steady_screenshot
+
+    clock = _steady_clock(monkeypatch)
+    capture, caret_on, _ = _blinking_caret(clock, stops_at=3.0)
+    assert _steady_screenshot(capture) == caret_on
+    # Signed only once the blink stopped, not in any earlier phase.
+    assert clock.now > 3.0
+
+
+def test_the_steady_frame_binds_after_the_blink_stops(monkeypatch):
+    from openadapt_flow.runtime.replay import qualification_faults as faults
+
+    monkeypatch.setattr(faults, "SIGNED_FRAME_INTERVAL_S", 0.0)
+    clock = _steady_clock(monkeypatch)
+    capture, caret_on, _ = _blinking_caret(clock, stops_at=3.0)
+    backend = SimpleNamespace(
+        stage_qualification_fault=lambda kind, locator, **kw: "owned-id",
+        clear_qualification_fault=lambda _id: None,
+        screenshot=capture,
+    )
+    host = _FaultHost(WindowsFaultDriver(_native_save_workflow()), backend)
+    assert host.apply(b"before") == caret_on
+    assert len(host._qualification_fault_mutations) == 1
+
+
+def test_a_caret_that_never_stops_falls_back_to_three_equal_frames(monkeypatch):
+    # A caret set to blink forever never holds still for a whole cycle; the
+    # driver still signs a settled frame, which the engine sees again within
+    # a blink.
+    from openadapt_flow.qualify.windows import _steady_screenshot
+
+    clock = _steady_clock(monkeypatch)
+    capture, caret_on, caret_off = _blinking_caret(clock)
+    assert _steady_screenshot(capture) in {caret_on, caret_off}
+    assert clock.now >= 8.0
+
+
+def test_an_unavailable_capture_signs_nothing(monkeypatch):
+    from openadapt_flow.qualify.windows import _steady_screenshot
+
+    _steady_clock(monkeypatch)
+
+    def capture():
+        raise OSError("no desktop")
+
+    assert _steady_screenshot(capture) is None

@@ -2,19 +2,21 @@
 
 The clean free path is pinned by :mod:`test_free_path_e2e` (golden task).  This
 module covers the OTHER half of the tutorial's demonstration: the SAME
-certified bundle, rerun against a backend that rejects the write AFTER the
-application has painted its success banner (``?fault=optimistic``).  Every
-on-screen check passes; only the independent read of the system of record can
-tell the truth -- and the run must end HALTED because of it.
+certified bundle, rerun against a partial save (``?fault=partial``): the app
+stores the encounter but drops the typed note, and still closes the form with
+its saved message.  Every on-screen check passes; reading the record back shows
+the note is blank -- and the run must end HALTED because of it.
 
 What is asserted, on one real browser run:
 
 * the clean half still terminates ``VERIFIED`` with its receipt;
 * the broken half terminates ``HALTED`` / ``RECONCILIATION_REQUIRED``, not
-  billable, with the declared ``record_written`` effect REFUTED at
-  INDEPENDENT_SYSTEM strength while zero rows exist in the store;
-* the lie was real: the consequential step's on-screen postconditions all
-  PASSED on the broken run -- the halt did not come from the screen;
+  billable, with the declared note effect (``field_equals``) REFUTED at
+  INDEPENDENT_SYSTEM strength while the store holds the encounter row with a
+  blank note;
+* the screen really looked fine: the consequential step's on-screen
+  postconditions all PASSED on the broken run -- the halt did not come from
+  the screen;
 * the caught fault leaves a clearly-labeled LOCAL report
   (``run-broken/REPORT.md`` leads with ``HALTED``) and NO shareable receipt,
   and ``report-run`` still refuses the halted run -- the success rail was not
@@ -66,23 +68,25 @@ def test_the_clean_half_still_verifies(break_it_path: TutorialResult) -> None:
 def test_the_engine_halts_on_the_injected_fault(
     break_it_path: TutorialResult,
 ) -> None:
-    """The aha itself: same bundle, lying backend, HALT -- not success."""
+    """The aha itself: same bundle, note dropped on save, HALT -- not success."""
 
     broken = break_it_path.break_it
     assert broken is not None
-    assert broken.fault == "optimistic"
+    assert broken.fault == "partial"
     assert broken.execution_outcome == "HALTED"
     assert broken.transaction_outcome == "RECONCILIATION_REQUIRED"
     assert broken.transaction_billable is not True
-    # Nothing landed: the write the screen claimed does not exist.
-    assert broken.system_of_record_records == 0
+    # The partial save: the encounter row landed, the typed note did not.
+    assert broken.system_of_record_records == 1
+    assert broken.notes_as_typed == 0
     assert broken.effects_refuted >= 1
     # The engine's own explanation names the refuted contract, not a guess.
-    assert "record_written" in broken.halt_reason
+    assert "field_equals" in broken.halt_reason
     assert "refuted" in broken.halt_reason
+    assert "'note'" in broken.halt_reason
 
 
-def test_the_screen_really_did_lie(break_it_path: TutorialResult) -> None:
+def test_the_screen_looked_like_a_good_save(break_it_path: TutorialResult) -> None:
     """The halt came from the independent verifier, not from the screen.
 
     If the on-screen postconditions had failed, the run would have halted for
@@ -169,4 +173,4 @@ def test_the_demo_proof_page_reads_this_pair(break_it_path: TutorialResult) -> N
     ]
     page = demo_proof.render_demo_page(evidence)
     assert "identical, pixel for pixel" in page
-    assert "Stopped: the note never reached the record" in page
+    assert "Stopped: the record is missing the typed note" in page

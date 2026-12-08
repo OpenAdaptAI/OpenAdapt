@@ -161,9 +161,10 @@ def test_doctor_recommends_uv_tool_install_under_uvx(
     """Under ``uvx``, ``doctor`` recommends ``uv tool install`` instead of ephemeral pip."""
     monkeypatch.setattr(sys, "prefix", prefix)
     monkeypatch.setattr(sys, "executable", executable)
+    oldest, newest = cli._SUPPORTED_PYTHON
     py = (
         f"{sys.version_info[0]}.{sys.version_info[1]}"
-        if sys.version_info[:2] in ((3, 10), (3, 11), (3, 12))
+        if oldest <= sys.version_info[:2] <= newest
         else "3.12"
     )
     assert (

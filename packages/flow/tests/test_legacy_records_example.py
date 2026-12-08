@@ -7,6 +7,7 @@ OPENADAPT_LEGACY_RECORDS_DEMO=1 (see examples/legacy_records/README.md).
 from __future__ import annotations
 
 import importlib
+import io
 import json
 import os
 import re
@@ -27,9 +28,12 @@ import evidence  # noqa: E402
 import make_inbox  # noqa: E402
 import pipeline  # noqa: E402
 import referral_triage  # noqa: E402
+import x11  # noqa: E402
 from x11 import DriverHalt, Frame, OcrLine  # noqa: E402
 
 from openadapt_flow.interchange import check_file, emit_exchange  # noqa: E402
+from openadapt_flow.vision import rapidocr_engine  # noqa: E402
+from tests._ocr_support import require_ocr_engine  # noqa: E402
 
 
 @pytest.fixture()
@@ -157,6 +161,40 @@ def test_grades_follow_the_reading_rule() -> None:
         )["grade"]
         == "system_of_record"
     )
+
+
+def _text_png(text: str) -> bytes:
+    from PIL import Image, ImageDraw, ImageFont
+
+    img = Image.new("RGB", (480, 80), "white")
+    ImageDraw.Draw(img).text(
+        (16, 18), text, fill="black", font=ImageFont.load_default(36)
+    )
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_ocr_uses_the_flow_engine_and_returns_boxes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[bytes] = []
+
+    def engine(png: bytes) -> tuple[list[Any], float]:
+        seen.append(png)
+        return [[[[10, 20], [60, 20], [60, 32], [10, 32]], "MRN: 42", 0.9]], 0.0
+
+    monkeypatch.setattr(x11, "_OCR", None)
+    monkeypatch.setattr(rapidocr_engine, "create_engine", lambda: engine)
+    assert x11.ocr(b"png") == [OcrLine("MRN: 42", (10, 20, 50, 12), 0.9)]
+    assert seen == [b"png"]
+
+
+def test_ocr_reads_text_from_png_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
+    require_ocr_engine()
+    monkeypatch.setattr(x11, "_OCR", None)
+    lines = x11.ocr(_text_png("Patient 12345"))
+    assert any("12345" in line.text for line in lines), lines
 
 
 def test_an_export_from_the_live_session_is_not_system_of_record() -> None:

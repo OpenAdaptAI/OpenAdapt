@@ -6396,6 +6396,7 @@ class Replayer(
             self._egress.drain(result)
             if result is not None:
                 result.timings = timer.result_ms(result.elapsed_ms or None)
+                self._track_post_save_edit(step, result, kwargs)
 
     def _run_step_timed(
         self,

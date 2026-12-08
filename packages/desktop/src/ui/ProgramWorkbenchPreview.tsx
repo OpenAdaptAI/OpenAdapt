@@ -160,7 +160,6 @@ export function ProgramWorkbenchPreview() {
             <span className="brand-product">Desktop</span>
           </div>
           <div className="desktop-shell-spacer" />
-          <div className="desktop-status"><span><i className="status-dot ok" /><strong>Engine ready</strong></span></div>
         </div>
       </header>
       <main>
@@ -174,7 +173,6 @@ export function ProgramWorkbenchPreview() {
           </div>
           <div className="card">
             <div className="card-head">
-              <p className="eyebrow">Program workbench</p>
               <h2>Compiled structure and evidence contract</h2>
               <span className="page-sub">Inspect the exact topology, recorded target evidence, identity gates, independent checks, and stop rules before you qualify this version.</span>
             </div>

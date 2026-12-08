@@ -62,7 +62,7 @@ An unavailable API is unknown and must not be reported as granted. Runtime input
 continues to refuse when the existing process/target checks cannot establish the
 required boundary; a version number never grants access.
 
-No 27.3 machine was available for this change. The relationship between an
+These steps have not been checked on a 27.3 machine. The relationship between an
 override grant and `AXIsProcessTrusted`, read versus posted-input permissions,
 and replay under **Choose Apps** still need beta-machine verification. No
 replacement trust API or blanket bypass is assumed. No general-availability date

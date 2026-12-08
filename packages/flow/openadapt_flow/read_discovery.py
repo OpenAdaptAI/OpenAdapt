@@ -208,6 +208,19 @@ def candidates_for(
     return list(dict.fromkeys(out))
 
 
+def _unseen_write(
+    writes: Sequence[Mapping[str, Any]], search: rcs.ReadSearch
+) -> Optional[str]:
+    """Why the capture doesn't show everything a write sent (its body is
+    unreadable, or fields of it were withheld), for the first such write."""
+
+    for line in writes:
+        why = rcs._write_unseen(line, raw_capture=search.raw_capture)
+        if why:
+            return why
+    return None
+
+
 def _sent_params(line: Mapping[str, Any], params: Mapping[str, str]) -> dict[str, str]:
     """Parameter name -> value, for each parameter value the write sent."""
 
@@ -265,6 +278,12 @@ def discover(
     ]
     if not writes:
         unavailable("the capture holds no accepted create or update request")
+        return None
+    unseen = _unseen_write(writes, search)
+    if unseen:
+        # A read is promoted when it holds the values the write sent; a value
+        # the capture withheld would count as "not sent".
+        unavailable(unseen)
         return None
     if probe_base is not None and not is_local_origin(probe_base):
         unavailable(
@@ -485,9 +504,20 @@ def cover(
     if not is_local_origin(base):
         none(f"{urlsplit(base).hostname} is not the local machine")
         return None
+    unseen = _unseen_write(writes, search)
+    if unseen:
+        # The values a write sent are what a covering read must hold; a
+        # value the capture withheld would count as "not sent" here.
+        none(unseen)
+        return None
     sent = _sent_params(writes[0], params) if writes else {}
     for line in writes[1:]:
         sent.update(_sent_params(line, params))
+    if not sent:
+        # With no written value, any read holds them all and proves nothing
+        # (discover() skips such a write for the same reason).
+        none("the write sent no recorded parameter value")
+        return None
 
     budget = [MAX_COVER_PROBES]
 

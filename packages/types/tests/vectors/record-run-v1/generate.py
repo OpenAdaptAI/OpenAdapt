@@ -242,6 +242,39 @@ def build() -> dict[str, dict]:
         "A run that states what its evidence covered: a separate-session read, VERIFIED with its basis.",
         r.sign_statement(scoped, [signer("this_computer")]),
         {**ok_local, "outcome": "VERIFIED", "disclosed": {}})
+    screen = copy.deepcopy(scoped)
+    screen["predicate"]["evidence_scope"].update(
+        {"check_level": "same_screen", "basis": "post_save_screen"})
+    for line in screen["predicate"]["lines"]:
+        line.update(strength="same_screen", not_checked=[])
+    unread = copy.deepcopy(screen)
+    unread["predicate"]["lines"][1]["not_checked"] = ["field_values"]
+    unchecked = copy.deepcopy(screen)
+    unchecked["predicate"]["lines"][1].update(check="not_checked", strength="none", not_checked=["uncertain"])
+    unchecked["predicate"]["checks"].update(lines_confirmed=1, lines_not_checked=1,
+                                            effects={"required": 2, "confirmed": 1})
+    add("evidence-scope-screen-with-unchecked-write",
+        "A VERIFIED post_save_screen record with a write it did not check: refused.",
+        _signed_raw(unchecked), {"ok": False, "reason": "inconsistent",
+                                 "signer_lines": [r.refusal_line("inconsistent")]})
+    add("evidence-scope-screen-with-unread-fields",
+        "A VERIFIED post_save_screen record whose own line says a field value went unchecked: refused.",
+        _signed_raw(unread), {"ok": False, "reason": "inconsistent",
+                              "signer_lines": [r.refusal_line("inconsistent")]})
+    add("valid-evidence-scope-post-save-screen",
+        "A run checked the way a careful person checks: after the save the form closed, no error "
+        "showed and every value was read on the screen. VERIFIED with basis post_save_screen.",
+        r.sign_statement(screen, [signer("this_computer")]),
+        {**ok_local, "outcome": "VERIFIED", "disclosed": {}})
+    older = statement("UNKNOWN")
+    older["predicate"]["evidence_scope"] = copy.deepcopy(scoped["predicate"]["evidence_scope"])
+    older["predicate"]["evidence_scope"].update({"check_level": "same_screen", "word": "SHOWN"})
+    del older["predicate"]["evidence_scope"]["basis"]
+    add("older-evidence-scope-shown",
+        "An older receipt whose evidence scope says SHOWN (the acting screen re-read, no basis) "
+        "on an UNKNOWN run: still verifies; tools label the word as the older format.",
+        _signed_raw(older),
+        {**ok_local, "outcome": "UNKNOWN", "disclosed": {}})
     shown = copy.deepcopy(scoped)
     shown["predicate"]["evidence_scope"].update(
         {"check_level": "same_screen", "word": "SHOWN"})

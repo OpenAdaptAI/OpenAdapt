@@ -1,0 +1,55 @@
+{
+  "date": "2026-11-30",
+  "server": {
+    "command": "openadapt-agent serve --a2a --sandbox-engine simulated --handoff-keys REGISTRY",
+    "openadapt_flow": "4.0.1"
+  },
+  "client": {
+    "node": "v22.22.0",
+    "packages": {
+      "@a2a-js/sdk": "1.3.0",
+      "canonicalize": "2.1.0",
+      "jose": "6.2.19"
+    }
+  },
+  "results": {
+    "card": {
+      "signed_by_pinned_key": true,
+      "tampered_refused": true,
+      "other_key_refused": true,
+      "spec_example_canonical": true
+    },
+    "JSONRPC": {
+      "run_completed": true,
+      "run_state": 3,
+      "run_artifacts": [
+        "run_result"
+      ],
+      "run_status_text": "Simulated sandbox result (no app was opened): Saved the change and read the record back to confirm it.",
+      "run_outcome": "done",
+      "handoff_integrity": "intact",
+      "handoff_signer_roles": [
+        "customer_key"
+      ],
+      "handoff_outcome": "UNKNOWN",
+      "tampered_integrity": "refused",
+      "tampered_reason": "bad_signature"
+    },
+    "HTTP+JSON": {
+      "run_completed": true,
+      "run_state": 3,
+      "run_artifacts": [
+        "run_result"
+      ],
+      "run_status_text": "Simulated sandbox result (no app was opened): Saved the change and read the record back to confirm it.",
+      "run_outcome": "done",
+      "handoff_integrity": "intact",
+      "handoff_signer_roles": [
+        "customer_key"
+      ],
+      "handoff_outcome": "UNKNOWN",
+      "tampered_integrity": "refused",
+      "tampered_reason": "bad_signature"
+    }
+  }
+}

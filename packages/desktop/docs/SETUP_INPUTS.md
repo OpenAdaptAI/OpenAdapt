@@ -127,8 +127,8 @@ After approval the walk runs one real item from Run it: it types a new note,
 clicks Run 1 item, and approves the save. Flow's report for that run shows the
 right-record check verified on screen and the save confirmed by MockMed's
 store at the strongest tier. Desktop still shows it as **Finished, not
-checked** and sends it to Needs you. That is correct, and it is a decision
-for the founder, not something Check it should infer:
+checked** and sends it to Needs you. That is correct, and it is a product
+decision, not something Check it should infer:
 
 - A run gets Flow's transaction outcome ("done and checked") only under the
   Standard or Regulated profile.

@@ -1,4 +1,4 @@
-# Code Signing Runbook (founder activation)
+# Code Signing Runbook
 
 This guide adds platform trust to OpenAdapt Desktop release candidates. It
 lists which secrets to add and what each public surface can then truthfully
@@ -15,19 +15,19 @@ fails the build.
 
 - `scripts/native_signing.py preflight --platform <macos|windows|linux>` inspects
   the `native-release` environment secrets and emits two values to the workflow:
-  - `mode` — the honest signing label (`adhoc`/`unsigned` for local and CI
+  - `mode`: the signing label (`adhoc`/`unsigned` for local and CI
     builds, or `developer-id-notarized`/`authenticode` for native releases).
-  - `method` — *how* a signed artifact is produced (`signpath` on Windows,
+  - `method`: how a signed artifact is produced (`signpath` on Windows,
     `developer-id` on macOS); `adhoc`/`unsigned` otherwise.
-- The `mode` is baked into every artifact **filename**:
+- The `mode` is baked into every artifact filename:
   `OpenAdapt-Desktop-Candidate-v<version>-<os>-<arch>-<signing>.<ext>`.
-  This is the honesty mechanism — a download page or trust center can read the
-  filename token and never overstate maturity. When you configure macOS
+  A download page or trust center can read the filename token, so it never
+  claims more signing than the artifact has. When you configure macOS
   Developer ID, the macOS asset name flips from `-adhoc-` to
   `-developer-id-notarized-` automatically; no page edit is required beyond the
   claim wording below.
 - The launch-smoke test (`scripts/smoke_test_native_installer.py`) already
-  installs, launches, and **verifies the signature** for the active mode:
+  installs, launches, and verifies the signature for the active mode:
   `codesign`/`spctl`/`stapler` on macOS, `Get-AuthenticodeSignature` on Windows.
   With SignPath, the MSI is checked in full (installer and installed program);
   the NSIS setup is checked as an installer only
@@ -50,20 +50,20 @@ gh secret set SIGNPATH_API_TOKEN --env native-release --repo OpenAdaptAI/OpenAda
 
 ---
 
-## 1. macOS — Developer ID + notarization ($99/yr)
+## 1. macOS: Developer ID + notarization ($99/yr)
 
-**Buy:** [Apple Developer Program](https://developer.apple.com/programs/) —
+**Buy:** [Apple Developer Program](https://developer.apple.com/programs/),
 **US$99 / year** (individual or organization). An organization membership needs
 a D-U-N-S number and takes a few days to verify; the individual tier activates
 immediately.
 
 **Produce the certificate:**
 1. In the Apple Developer portal, create a **Developer ID Application**
-   certificate (not "Apple Distribution" — that is for the App Store).
-2. Download it, open in Keychain Access, and **export** the certificate *with its
+   certificate (not "Apple Distribution", which is for the App Store).
+2. Download it, open in Keychain Access, and export the certificate *with its
    private key* as a `.p12`, setting an export password.
 3. Base64-encode it for the secret:
-   `base64 -i DeveloperID.p12 | pbcopy` (macOS) — the encoded string is
+   `base64 -i DeveloperID.p12 | pbcopy` (macOS). The encoded string is
    `APPLE_CERTIFICATE`.
 4. Create an **app-specific password** at <https://account.apple.com> →
    Sign-In and Security → App-Specific Passwords. This is `APPLE_PASSWORD`
@@ -88,7 +88,7 @@ stapled ticket. Assets ship as `-macos-arm64-developer-id-notarized-*.dmg`.
 
 ---
 
-## 2. Windows — Authenticode through SignPath (free for open source)
+## 2. Windows: Authenticode through SignPath (free for open source)
 
 Apply to the [SignPath Foundation](https://signpath.org/) for an open source
 code signing certificate. Every component OpenAdapt Desktop ships must be under
@@ -174,7 +174,7 @@ installs and its uninstaller are not signed. The MSI is the fully signed
 Windows download. Signing the NSIS payload would need a second request before
 Tauri bundles, with a second approval per release.
 
-## 3. Linux — exact-byte GitHub attestation
+## 3. Linux: exact-byte GitHub attestation
 
 DEB and AppImage do not share one native trust format. A detached GPG signature
 would also require a separate authenticated public-key channel. The production
@@ -184,7 +184,7 @@ runs `gh attestation verify` on the checksummed provenance file and requires the
 signed subjects to equal the complete release inventory before upload.
 
 This state is named `github-attested`. It is not called native-signed. It needs
-no founder-managed signing secret. GitHub issues the short-lived OIDC identity
+no maintainer-managed signing secret. GitHub issues the short-lived OIDC identity
 for the pinned release workflow. The verifier also binds the reviewed main
 commit, run ID, run attempt, and GitHub-hosted runner.
 `SHA256SUMS` and the website manifest bind the same exact bytes for offline hash
@@ -214,8 +214,8 @@ The README Limits, `docs/COMPLIANCE.md`, and
 `docs/RELEASE_CANDIDATE_INSTALLERS.md` describe the signing state. Update their
 per-platform wording when each platform's first **trusted** release ships (not
 when the secrets are merely added). The download page needs no
-code change to detect signing — it reads the `-<signing>-` token in the asset
-name — only the human-readable claim wording changes.
+code change to detect signing (it reads the `-<signing>-` token in the asset
+name); only the human-readable claim wording changes.
 
 ## Verify a signed release locally
 

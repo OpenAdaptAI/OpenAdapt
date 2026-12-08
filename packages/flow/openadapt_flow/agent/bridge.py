@@ -880,6 +880,7 @@ class AgentBridge:
                 "get_run", {"run_id": run_id, "wait_seconds": 0}
             ),
             run_dir_for=self._safe_run_dir,
+            record_for=self.service.store.read,
         )
 
     def _list_workflows(self) -> dict:

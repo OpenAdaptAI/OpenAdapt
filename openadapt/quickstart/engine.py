@@ -2,22 +2,24 @@
 
 Every number the quickstart prints comes from here, and everything here comes
 from the engine's own artifacts: the recorder's ``events.jsonl``, the compiled
-workflow, each run's report, the demo app's database (read out of band, at a
-path the app never calls), and Act 3's write ledger. Nothing is scripted
-output.
+workflow, each run's report, and Act 3's write ledger. Nothing is scripted
+output, and nothing reads the demo app's database.
 
-The stages are the tutorial's own (:mod:`openadapt_flow.tutorial`): record
-against MockMed's database-backed server, compile with mined record checks,
-certify under ``clinical-write``, and run under the Standard profile through
-the unchanged fail-closed run gate. The quickstart adds two things: the
-program runs on a new note (the demonstration typed another), and the record
-checks read that run's note (``bind_effect_params``) so a new note can be checked.
-Act 3 (stop the runner mid-batch, restart it) is :mod:`openadapt.quickstart.restart`.
+The demonstration is the tutorial's own (:mod:`openadapt_flow.tutorial`). It
+is compiled the way a customer without database access gets it
+(:mod:`openadapt.quickstart.screen_check`): each save is checked the way a
+careful person checks it, on the screen after the save and then in the
+record reopened. Runs go through the unchanged fail-closed run gate under the
+``screen-write`` policy and the Standard profile. The program runs on a new
+note (the demonstration typed another), and the check reads that run's note
+(``bind_effect_params``). Act 3 (stop the runner mid-batch, restart it) is
+:mod:`openadapt.quickstart.restart`.
 """
 
 from __future__ import annotations
 
 import contextlib
+import importlib
 import inspect
 import json
 import threading
@@ -27,6 +29,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
 
 from openadapt.quickstart.scene import MOCKMED
+from openadapt.quickstart.screen_check import ScreenCheck
 
 if TYPE_CHECKING:
     from openadapt.quickstart.restart import RestartFacts
@@ -43,6 +46,14 @@ RUN_NOTES = (
 #: How often the step ticker reads the recorder's event log, in seconds.
 _TICK_S = 0.05
 
+#: Seed for a reproducible compile of the bundled tutorial. The tutorial's
+#: data is synthetic, so a public constant is safe here, and it makes every
+#: quickstart compile the same program with the same content digest (OpenAdapt
+#: Cloud pins that digest to list a published tutorial Seal). Never reuse it
+#: for a real recording: anyone who knows it can test guesses against the
+#: bundle's salted hashes.
+TUTORIAL_REPRODUCIBLE_SEED = b"openadapt-quickstart-mockmed-tutorial-v1"
+
 
 @dataclass
 class DemoStep:
@@ -54,7 +65,7 @@ class DemoStep:
 
 @dataclass
 class RunFacts:
-    """One run of the program, read from its own report and the database."""
+    """One run of the program, read from its own report."""
 
     index: int
     note: str
@@ -62,12 +73,16 @@ class RunFacts:
     execution_outcome: str
     transaction_outcome: Optional[str]
     checked: bool
+    #: Records the app holds after the run, when an engine reads them (the
+    #: OpenEMR variant); 0 for MockMed, which is checked on screen only.
     records: int
     model_calls: int
     cost_usd: float
     effects_required: int
     effects_confirmed: int
     seconds: float
+    #: What the save's check read on screen, from the run's report.
+    check: ScreenCheck = field(default_factory=ScreenCheck)
     #: The engine's plain-language result for this run ("Done and checked",
     #: "Stopped before saving", ...), from its transaction outcome.
     plain_label: str = ""
@@ -87,6 +102,24 @@ class RunFacts:
 
 #: The engine's words for a run its readiness gate stopped before step one.
 _NOT_READY_MARK = "starting state not ready"
+
+
+def says_verified(value: object) -> bool:
+    """True when an outcome the engine already settled reads ``VERIFIED``.
+
+    The act only reads verdicts the replayer, the record check and the ledger
+    settled; it never decides one. One comparison, used everywhere.
+    """
+
+    return str(value) == "VERIFIED"
+
+
+def checked_word() -> str:
+    """The engine's own word for a checked run, from its vocabulary."""
+
+    from openadapt_flow.execution_profiles import ExecutionOutcome
+
+    return ExecutionOutcome.VERIFIED.value
 
 
 def starting_state_not_ready(
@@ -157,6 +190,59 @@ class BreakFacts:
     @property
     def stopped(self) -> bool:
         return self.execution_outcome == "HALTED"
+
+    @property
+    def report_md(self) -> Path:
+        return self.run_dir / "REPORT.md"
+
+
+@dataclass
+class CatchFacts:
+    """The save that only looks fine: the app drops the note but says saved.
+
+    Everything comes from the run's own report: how it ended, what the save's
+    screen showed, what the reopened record showed, and whether the run left
+    the decision to a person.
+    """
+
+    run_dir: Path
+    note: str
+    execution_outcome: str
+    transaction_outcome: Optional[str]
+    check: ScreenCheck
+    #: The run left a pending decision for a person.
+    escalated: bool
+    model_calls: int
+    seconds: float
+    #: The screen after the save showed the typed note (read off the screen
+    #: the run stopped on, before the record was reopened).
+    screen_showed_note: bool = False
+    #: That screen said the encounter was saved.
+    screen_said_saved: bool = False
+
+    @property
+    def stopped(self) -> bool:
+        return self.execution_outcome == "HALTED"
+
+    @property
+    def caught(self) -> bool:
+        """Stopped at the reopened record, not for some other reason.
+
+        True only when the save's screen looked right (the form closed, no
+        error) and the reopened record was read and fell short.
+        """
+
+        return (
+            self.stopped
+            and self.check.screen_ok
+            and self.check.reopened
+            and self.check.fields_intended > 0
+            and self.check.fields_matched < self.check.fields_intended
+        )
+
+    @property
+    def verified(self) -> bool:
+        return says_verified(self.execution_outcome)
 
     @property
     def report_md(self) -> Path:
@@ -259,6 +345,21 @@ def _accepts(function: Callable[..., Any], name: str) -> bool:
         return False
 
 
+def _compiler_accepts(name: str) -> bool:
+    """Whether the installed compiler takes keyword ``name``.
+
+    ``compile_recording`` forwards ``**kwargs``, so the check reads the inner
+    compiler's signature. An older openadapt-flow without the keyword compiles
+    as before.
+    """
+    try:
+        _compile = importlib.import_module("openadapt_flow.compiler.compile")
+    except ImportError:
+        return False
+    inner = getattr(_compile, "_compile_recording", None)
+    return inner is not None and _accepts(inner, name)
+
+
 def _effect_counts(report: Any) -> tuple[int, int]:
     envelope = getattr(report, "outcome_envelope", None)
     if envelope is None:
@@ -278,53 +379,53 @@ def run_program(
     note: Optional[str],
     visible: bool,
 ) -> RunFacts:
-    """Run the compiled program once on a fresh copy of the clinic's database.
+    """Run the compiled program once on a fresh copy of the clinic app.
 
-    ``note`` is this run's input when the engine accepts run inputs; None
-    replays the demonstrated note. The facts come from the run's own report
-    and an out-of-band read of the database.
+    ``note`` is this run's input; None replays the demonstrated note. The
+    facts come from the run's own report: its outcome and what the save's
+    check read on the screen and in the reopened record.
     """
 
     from openadapt_flow.plain_outcome import plain_result
-    from openadapt_flow.receipt import _build_tutorial_receipt, write_receipt
     from openadapt_flow.report import render_run_report
-    from openadapt_flow.tutorial import TUTORIAL_NOTE, _records, run_tutorial_workflow
+    from openadapt_flow.tutorial import TUTORIAL_NOTE
 
-    extra: dict[str, Any] = {}
-    if note is not None and _accepts(run_tutorial_workflow, "params"):
-        extra["params"] = {"note": note}
-    else:
+    from openadapt.quickstart.screen_check import (
+        all_saves_reopened,
+        read_report,
+        run_checked,
+        screen_check,
+    )
+
+    if note is None:
         note = str(workflow.params.get("note", TUTORIAL_NOTE))
     started = time.monotonic()
-    report = run_tutorial_workflow(
+    report = run_checked(
         base_url=base_url,
         workflow=workflow,
         bundle_dir=bundle_dir,
         run_dir=run_dir,
-        headed=visible,
-        **extra,
+        params={"note": note},
+        visible=visible,
     )
-    records = _records(base_url)
     seconds = time.monotonic() - started
-    render_run_report(run_dir)
+    try:
+        render_run_report(run_dir)
+    except (ImportError, OSError, ValueError, KeyError, TypeError, RuntimeError):
+        pass  # REPORT.md is a convenience; report.json is the record
     required, confirmed = _effect_counts(report)
+    if says_verified(report.execution_outcome):
+        _write_run_summary(report, run_dir)
+    data = read_report(run_dir)
+    check = screen_check(data)
     checked = (
-        report.execution_outcome == "VERIFIED"
-        and report.transaction_outcome == "VERIFIED"
+        says_verified(report.execution_outcome)
+        and says_verified(report.transaction_outcome)
         and required > 0
         and confirmed == required
-        and any(record.get("note") == note for record in records)
+        and all_saves_reopened(data)
+        and check.reopened_ok
     )
-    if report.execution_outcome == "VERIFIED":
-        receipt_enabled = True
-        try:
-            from openadapt_flow.receipt_record import mode_enabled
-
-            receipt_enabled = mode_enabled()
-        except ImportError:
-            pass
-        if receipt_enabled:
-            write_receipt(_build_tutorial_receipt(report), run_dir)
     facts = RunFacts(
         index=index,
         note=note,
@@ -332,7 +433,7 @@ def run_program(
         execution_outcome=str(report.execution_outcome),
         transaction_outcome=report.transaction_outcome,
         checked=checked,
-        records=len(records),
+        records=0,
         model_calls=int(report.model_calls),
         cost_usd=float(getattr(report, "est_model_cost_usd", 0.0) or 0.0),
         effects_required=required,
@@ -346,10 +447,92 @@ def run_program(
             report.transaction_outcome,
             getattr(getattr(report, "halt", None), "reason", ""),
         ),
+        check=check,
     )
     if facts.not_ready:
         facts.explanation = not_ready_explanation(visible)
     return facts
+
+
+def _write_run_summary(report: Any, run_dir: Path) -> None:
+    """Write the run's summary card (``run-summary.json``) the finale reads."""
+
+    from openadapt_flow.receipt import _build_tutorial_receipt, write_receipt
+
+    enabled = True
+    try:
+        from openadapt_flow.receipt_record import mode_enabled
+
+        enabled = mode_enabled()
+    except ImportError:
+        pass
+    if enabled:
+        try:
+            write_receipt(_build_tutorial_receipt(report), run_dir)
+        except (ImportError, OSError, ValueError, KeyError, TypeError, RuntimeError):
+            pass  # the card is a convenience; report.json stands
+
+
+def _squash(text: str) -> str:
+    """Lower case, no spaces: OCR'd screen text drops some of them."""
+
+    return "".join(str(text).lower().split())
+
+
+def run_looks_fine(
+    *,
+    base_url: str,
+    workflow: Any,
+    bundle_dir: Path,
+    run_dir: Path,
+    note: str,
+    visible: bool,
+) -> CatchFacts:
+    """Run the program once more, on an app that drops the note but says saved.
+
+    The same program, gate and check as every other run; only the app differs
+    (:data:`~openadapt.quickstart.screen_check.LOOKS_FINE_ENTRY`).
+    """
+
+    from openadapt_flow.report import render_run_report
+
+    from openadapt.quickstart.screen_check import (
+        LOOKS_FINE_ENTRY,
+        escalated,
+        read_report,
+        run_checked,
+        screen_check,
+    )
+
+    started = time.monotonic()
+    report = run_checked(
+        base_url=base_url,
+        workflow=workflow,
+        bundle_dir=bundle_dir,
+        run_dir=run_dir,
+        params={"note": note},
+        entry_query=LOOKS_FINE_ENTRY,
+        visible=visible,
+    )
+    seconds = time.monotonic() - started
+    try:
+        render_run_report(run_dir)
+    except (ImportError, OSError, ValueError, KeyError, TypeError, RuntimeError):
+        pass
+    data = read_report(run_dir)
+    seen = _squash(" ".join((data.get("halt") or {}).get("observed_texts") or []))
+    return CatchFacts(
+        run_dir=run_dir,
+        note=note,
+        execution_outcome=str(report.execution_outcome),
+        transaction_outcome=report.transaction_outcome,
+        check=screen_check(data),
+        screen_showed_note=bool(note) and _squash(note) in seen,
+        screen_said_saved="saved" in seen,
+        escalated=escalated(run_dir),
+        model_calls=int(report.model_calls),
+        seconds=seconds,
+    )
 
 
 def _artifact_is_file(path: Path) -> bool:
@@ -439,52 +622,46 @@ class FlowEngine:
     def compile(self) -> int:
         """Compile and certify the recording; return the program's step count."""
 
-        from openadapt_flow.compiler import compile_recording
-        from openadapt_flow.tutorial import (
-            TUTORIAL_WORKFLOW_NAME,
-            certify_tutorial,
-            consequential_step,
-        )
+        from openadapt_flow.tutorial import TUTORIAL_WORKFLOW_NAME
 
-        workflow = compile_recording(
+        from openadapt.quickstart.screen_check import compile_checked
+
+        reproducible: dict[str, Any] = {}
+        if _compiler_accepts("reproducible_seed"):
+            reproducible["reproducible_seed"] = TUTORIAL_REPRODUCIBLE_SEED
+        self.workflow = compile_checked(
             self.recording_dir,
             self.bundle_dir,
-            name=TUTORIAL_WORKFLOW_NAME,
-            mine_effects=True,
-            bind_effect_params=True,
+            TUTORIAL_WORKFLOW_NAME,
+            **reproducible,
         )
-        consequential_step(workflow)
-        certify_tutorial(workflow)
-        self.workflow = workflow
-        return len(workflow.steps)
+        return len(self.workflow.steps)
 
     @property
     def program_name(self) -> str:
         return str(getattr(self.workflow, "name", "") or "")
 
     def readback_fields(self) -> list[tuple[str, Optional[str], Optional[str]]]:
-        """The fields each run's record check reads back, from the compiled bundle.
+        """The fields each run's check reads in the reopened record.
 
-        One ``(field, literal, param)`` per field the save's ``record_written``
-        check matches: a fixed value, or the run input it is bound to. Empty
-        when the bundle has no such check or can't be read.
+        One ``(label, literal, param)`` per field the save's check reads: a
+        fixed value, or the run input it is bound to. Empty when the bundle
+        has no such check or can't be read.
         """
 
         return readback_fields(self.bundle_dir / "workflow.json")
 
     def note_param(self) -> bool:
-        """True when the engine can give each run its own note."""
+        """True: each run is given its own note (the check reads that note)."""
 
-        from openadapt_flow.tutorial import run_tutorial_workflow
-
-        return _accepts(run_tutorial_workflow, "params")
+        return True
 
     # -- act 2 ------------------------------------------------------------
 
     def run(
         self, index: int, note: Optional[str], folder: Optional[str] = None
     ) -> RunFacts:
-        """Run the program once, in this process, on a fresh database."""
+        """Run the program once, in this process, on a fresh copy of the app."""
 
         assert self._base_url is not None and self.workflow is not None
         return run_program(
@@ -547,7 +724,7 @@ class FlowEngine:
         """Run the program once per note, in the worker processes when started.
 
         Each run is a complete checked run in its own browser, against its own
-        copy of the clinic's database. A run a worker can't take (a worker
+        copy of the clinic app. A run a worker can't take (a worker
         that failed to start, or one that stalled) runs here instead, so every
         note still gets its own checked run.
         """
@@ -589,6 +766,24 @@ class FlowEngine:
             run = self.run(index, note, folder)
             run.repeated = True
             on_finish(run)
+
+    # -- the save that only looks fine ------------------------------------
+
+    #: The note of the run whose app drops it but says saved.
+    looks_fine_note = RUN_NOTES[1]
+
+    def looks_fine(self) -> CatchFacts:
+        """Run the program on an app that drops the note but says it saved."""
+
+        assert self._base_url is not None and self.workflow is not None
+        return run_looks_fine(
+            base_url=self._base_url,
+            workflow=self.workflow,
+            bundle_dir=self.bundle_dir,
+            run_dir=self.root / "run-looks-fine",
+            note=self.looks_fine_note,
+            visible=self.visible,
+        )
 
     # -- act 3 ------------------------------------------------------------
 
@@ -765,31 +960,31 @@ def return_focus_to_terminal(
 def readback_fields(
     workflow_json: Path,
 ) -> list[tuple[str, Optional[str], Optional[str]]]:
-    """``(field, literal, param)`` for the first ``record_written`` check in a bundle."""
+    """``(label, literal, param)`` for each field the save's check reads."""
 
     from openadapt_flow import sealed_set
 
     try:
         workflow = json.loads(sealed_set.read_text(workflow_json))
-    except (OSError, ValueError):
+    except (OSError, ValueError, sealed_set.SealedSetError):
         return []
     for step in workflow.get("steps") or []:
         for effect in step.get("effects") or []:
-            if effect.get("kind") != "record_written":
-                continue
+            readback = effect.get("readback") or {}
             fields = []
-            for name, binding in (effect.get("match") or {}).items():
-                binding = binding if isinstance(binding, dict) else {}
-                literal = binding.get("literal")
-                param = binding.get("param")
+            for item in readback.get("fields") or []:
+                value = item.get("value") or {}
+                literal = value.get("literal")
+                param = value.get("param")
                 fields.append(
                     (
-                        str(name),
+                        str(item.get("label") or item.get("name") or ""),
                         None if literal is None else str(literal),
                         None if param is None else str(param),
                     )
                 )
-            return fields
+            if fields:
+                return fields
     return []
 
 
@@ -825,6 +1020,7 @@ def open_page(page: Path) -> bool:
 __all__ = [
     "RUN_NOTES",
     "BreakFacts",
+    "CatchFacts",
     "DemoStep",
     "FlowEngine",
     "RunFacts",
