@@ -28,6 +28,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 
+from openadapt.transducer_concurrency import SharedWorkLease, WorkLeaseHooks
 from openadapt.transducer_fact_ledger import (
     FactLedgerHooks,
     FormCommitLatch,
@@ -48,6 +49,7 @@ from openadapt.transducer_obligations import (
 from openadapt.transducer_v3_runtime import (
     TransducerV3Hooks,
     observation_state_prefix,
+    with_screen_flags,
 )
 
 try:
@@ -899,6 +901,12 @@ class SupervisorConfig:
     #: every value the instruction asked to be written. See
     #: ``openadapt.transducer_fresh_view``.
     require_fresh_view_for_saves: bool = True
+    # When True, built-in DONE checks (container probes, regression tests, a
+    # clean workspace, read-back obligations, SOP rules, egress) can still hold
+    # or halt DONE, but only an attached verifier (rung3_verifier,
+    # rung2_verifier, reopen_executor) or a verification frame from the
+    # environment can issue VERIFIED.
+    attached_verifier_only: bool = False
 
     def __post_init__(self) -> None:
         if self.isolation_mode not in ("iid_ephemeral", "continual_persistent"):
@@ -931,6 +939,9 @@ class SupervisorConfig:
             "minimum_effect_strength": self.minimum_effect_strength,
             "require_fresh_view_for_saves": self.require_fresh_view_for_saves,
         }
+        if self.attached_verifier_only:
+            # Only when set, so existing configuration digests stay the same.
+            payload["attached_verifier_only"] = True
         return _sha256_hex(payload)
 
 
@@ -1776,6 +1787,7 @@ class SimplexTransducer:
         sop_contract: Any = None,
         dual_egress: Any = None,
         compounding_handoff: Any = None,
+        work_lease: SharedWorkLease | None = None,
         fetch_observer: FetchObserver | None = None,
     ) -> None:
         if not callable(getattr(agent, "act", None)):
@@ -1832,6 +1844,8 @@ class SimplexTransducer:
         self.finalize_episode = self._v3.finalize_episode
         self._facts = FactLedgerHooks(self)
         self.finalize_on_step_cap = self._facts.finalize_on_step_cap
+        self.work_lease = work_lease
+        self._lease = WorkLeaseHooks(self, work_lease)
 
     @property
     def last_receipt(self) -> TransducerReceipt | None:
@@ -1875,6 +1889,7 @@ class SimplexTransducer:
         **kwargs: Any,
     ) -> None:
         """Reset episode state and respect ``isolation_mode`` on cartridge store."""
+        self._lease.forget(run_id, task_id)
         with self._states_lock:
             if run_id is not None and task_id is not None:
                 self._states.pop((run_id, task_id), None)
@@ -3030,12 +3045,14 @@ class SimplexTransducer:
         return statuses
 
     def _evaluate_verification_frame(
-        self, frame: Any, state: EpisodeState | None = None
+        self, frame: Any, state: EpisodeState | None = None, observation: Any = None
     ) -> tuple[bool, str, str | None]:
         """Verify non-editable, non-toast persisted delta + frame status.
 
         With ``state`` and a save to verify, the frame must also pass the
-        fresh-view save check (:meth:`_admit_save_evidence`).
+        fresh-view save check (:meth:`_admit_save_evidence`). With
+        ``observation``, the frame is attached to that screen and inherits its
+        editable and toast flags (:func:`with_screen_flags`).
 
         Returns ``(verified, reason, observed_effect_strength)``.
         """
@@ -3055,6 +3072,10 @@ class SimplexTransducer:
                 ),
                 "reopened": _extract_attr_or_key(frame, "reopened", False),
             }
+        if observation is not None:
+            # Carried in the observation, not returned by a timed check: no
+            # observed separate session, so the screen's flags always apply.
+            frame = with_screen_flags(frame, observation)
         is_toast = bool(frame.get("is_toast", False))
         if is_toast:
             return (
@@ -3096,15 +3117,18 @@ class SimplexTransducer:
         )
         if state is not None and self._save_gate_applies(state):
             evidence = dict(original) if isinstance(original, Mapping) else dict(frame)
-            for key in ("readback_text", "fresh_view", "verified", "reason"):
+            for key in (
+                "readback_text",
+                "fresh_view",
+                "verified",
+                "reason",
+                "verified_commit_indices",
+            ):
                 if key not in evidence:
                     value = _extract_attr_or_key(original, key, None)
                     if value is not None:
                         evidence[key] = value
-            last = state.last_check
-            if last is not None and last[2] is original:
-                with state._lock:
-                    state.last_check = (last[0], last[1], evidence)
+            self._relink_check(state, original, evidence)
             verdict = self._admit_save_evidence(state, evidence)
             if not verdict.ok:
                 return False, f"Not verified: {verdict.reason}.", None
@@ -3162,28 +3186,72 @@ class SimplexTransducer:
         # An observer that raises stops the step: nothing is admitted.
         return list(self.fetch_observer.fetches_between(last[0], last[1]))
 
+    def _relink_check(self, state: EpisodeState, result: Any, copy: Any) -> None:
+        """``copy`` (``result`` reshaped) now stands for the timed check that
+        returned ``result``."""
+
+        last = state.last_check
+        if last is not None and last[2] is result:
+            with state._lock:
+                state.last_check = (last[0], last[1], copy)
+
+    def _agent_session(self) -> str:
+        return str(getattr(self.fetch_observer, "agent_session", "") or "")
+
     def _admit_save_evidence(
         self, state: EpisodeState, result: Any
     ) -> SaveEvidenceVerdict:
         """Judge ``result`` with :func:`evaluate_save_evidence` against the
         episode's required obligations and the fetches the runtime observed
-        while it was produced; on success, record that the latest commit has
-        fresh-view evidence."""
+        while it was produced; on success, record which commit has fresh-view
+        evidence: the highest of the result's ``verified_commit_indices`` when
+        it names them, else the latest."""
 
         verdict = evaluate_save_evidence(
             self._v3.ep(state).obligations,
             result,
             self._observed_fetches(state, result),
-            agent_session=str(getattr(self.fetch_observer, "agent_session", "") or ""),
+            agent_session=self._agent_session(),
         )
+        named = (
+            result.get("verified_commit_indices")
+            if isinstance(result, Mapping)
+            else None
+        )
+        known = {c.commit_index for c in state.saga_commits}
+        indices = (
+            [i for i in named if not isinstance(i, bool) and i in known]
+            if isinstance(named, Sequence) and not isinstance(named, (str, bytes))
+            else []
+        )
+        if isinstance(named, Sequence) and not isinstance(named, (str, bytes)):
+            # Named commits only, never one the log doesn't have.
+            self._record_save_evidence(state, verdict, max(indices, default=0))
+        else:
+            self._record_save_evidence(state, verdict)
+        return verdict
+
+    def _record_save_evidence(
+        self,
+        state: EpisodeState,
+        verdict: SaveEvidenceVerdict,
+        commit_index: int | None = None,
+    ) -> None:
+        """Record a fresh-view verdict: a passing one covers ``commit_index``,
+        or the latest commit when none is given (:meth:`_save_evidence_covers`);
+        a refusal is kept as the reason."""
+
         with state._lock:
             if verdict.ok:
-                state.save_evidence_commit = max(1, state.next_commit_index - 1)
+                state.save_evidence_commit = (
+                    self._latest_commit_index(state)
+                    if commit_index is None
+                    else max(state.save_evidence_commit, commit_index)
+                )
                 state.save_evidence = verdict
                 state.save_evidence_refusal = ""
             else:
                 state.save_evidence_refusal = verdict.reason
-        return verdict
 
     def _admit_verifier_result(self, state: EpisodeState, result: Any) -> bool:
         """A Rung 2 / Rung 3 verifier result counts: the verifier passed and,
@@ -3196,7 +3264,17 @@ class SimplexTransducer:
     def _save_evidence_covers(self, state: EpisodeState) -> bool:
         """Fresh-view evidence was admitted after the latest commit."""
 
-        return state.save_evidence_commit >= max(1, state.next_commit_index - 1)
+        return state.save_evidence_commit >= self._latest_commit_index(state)
+
+    @staticmethod
+    def _latest_commit_index(state: EpisodeState) -> int:
+        """The latest commit, from the WAL as well as the counter: after a
+        restart ``next_commit_index`` is the first unverified commit, so a
+        verified commit 1 and a pending commit 2 resume at 2, yet the latest
+        save is commit 2."""
+
+        logged = [c.commit_index for c in state.saga_commits]
+        return max([max(1, state.next_commit_index - 1), *logged])
 
     def _fresh_view_note(self, state: EpisodeState) -> str:
         verdict = state.save_evidence
@@ -3251,7 +3329,7 @@ class SimplexTransducer:
             else:
                 remaining_steps = self.config.min_budget_for_ui_reopen
 
-        commit_idx = max(1, state.next_commit_index - 1)
+        commit_idx = self._latest_commit_index(state)
         has_unverified_work = bool(state.unverified_obligations()) or (
             state.pending_verification
         )
@@ -3265,7 +3343,9 @@ class SimplexTransducer:
 
         # 1. Check Rung 3 / Rung 2 attached verifiers first
         if self.rung3_verifier is not None:
-            res = self.rung3_verifier(observation, task, state)
+            res = self._v3.flag_check(
+                state, self.rung3_verifier(observation, task, state), observation
+            )
             ok = self._admit_verifier_result(state, res)
             if ok:
                 self._mark_verified(state, commit_idx, tier=2)
@@ -3286,7 +3366,9 @@ class SimplexTransducer:
                 return action
 
         if self.rung2_verifier is not None:
-            res = self.rung2_verifier(observation, task, state)
+            res = self._v3.flag_check(
+                state, self.rung2_verifier(observation, task, state), observation
+            )
             ok = self._admit_verifier_result(state, res)
             if ok:
                 self._mark_verified(state, commit_idx, tier=1)
@@ -3338,7 +3420,9 @@ class SimplexTransducer:
         # 3. Check current observation if it already carries a reopened verification frame
         verif_frame = _extract_attr_or_key(observation, "verification_frame", None)
         if verif_frame is not None:
-            ok, reason, strength = self._evaluate_verification_frame(verif_frame, state)
+            ok, reason, strength = self._evaluate_verification_frame(
+                verif_frame, state, observation
+            )
             if ok and strength is not None:
                 tier = 1 if strength == "independent_session" else 0
                 self._mark_verified(state, commit_idx, tier=tier)
@@ -3471,6 +3555,7 @@ class SimplexTransducer:
                 state.next_commit_index = self.wal.resume_point(
                     state.run_id, state.task_id
                 )
+        self._lease.on_verified(state)
 
     def _check_stream_disconnect(
         self, state: EpisodeState, observation: Any
@@ -3504,9 +3589,14 @@ class SimplexTransducer:
         return None
 
     def _build_wait_action(
-        self, state: EpisodeState, observation: Any, reason: str
+        self,
+        state: EpisodeState,
+        observation: Any,
+        reason: str,
+        *,
+        guard: str = "STREAM_DISCONNECTED",
     ) -> Any:
-        meta = {"guard": "STREAM_DISCONNECTED", "reason": reason}
+        meta = {"guard": guard, "reason": reason}
         with state._lock:
             action_cls = state.action_cls
         if action_cls is not None:
@@ -3554,6 +3644,16 @@ class SimplexTransducer:
             return [rec.commit_index for rec in pending_records]
         return []
 
+    @staticmethod
+    def _frame_indices(frame: Any, pending: list[SagaCommitRecord]) -> list[int]:
+        """The pending commits a verification frame covers: those it names in
+        ``verified_commit_indices``, or every pending one when it names none."""
+        named = _extract_attr_or_key(frame, "verified_commit_indices", None)
+        if isinstance(named, Sequence) and not isinstance(named, (str, bytes)):
+            wanted = {i for i in named if not isinstance(i, bool)}
+            return [rec.commit_index for rec in pending if rec.commit_index in wanted]
+        return [rec.commit_index for rec in pending]
+
     def _reconcile_pending_commits(
         self,
         state: EpisodeState,
@@ -3569,7 +3669,9 @@ class SimplexTransducer:
         verified_indices: list[int] = []
 
         if self.rung3_verifier is not None:
-            res = self.rung3_verifier(observation, task, state)
+            res = self._v3.flag_check(
+                state, self.rung3_verifier(observation, task, state), observation
+            )
             matched = self._extract_verified_indices(res, pending)
             if matched and self._save_gate_applies(state):
                 if not self._admit_save_evidence(state, res).ok:
@@ -3580,7 +3682,9 @@ class SimplexTransducer:
             pending = self.wal.pending_reconcile(state.run_id, state.task_id)
 
         if pending and self.rung2_verifier is not None:
-            res = self.rung2_verifier(observation, task, state)
+            res = self._v3.flag_check(
+                state, self.rung2_verifier(observation, task, state), observation
+            )
             matched = self._extract_verified_indices(res, pending)
             if matched and self._save_gate_applies(state):
                 if not self._admit_save_evidence(state, res).ok:
@@ -3602,9 +3706,9 @@ class SimplexTransducer:
                         )
                         if ok and strength is not None:
                             tier = 1 if strength == "independent_session" else 0
-                            for rec in list(pending):
-                                self._mark_verified(state, rec.commit_index, tier=tier)
-                                verified_indices.append(rec.commit_index)
+                            for idx in self._frame_indices(frame, pending):
+                                self._mark_verified(state, idx, tier=tier)
+                                verified_indices.append(idx)
                             pending = self.wal.pending_reconcile(
                                 state.run_id, state.task_id
                             )
@@ -3614,7 +3718,7 @@ class SimplexTransducer:
             verif_frame = _extract_attr_or_key(observation, "verification_frame", None)
             if verif_frame is not None:
                 ok, _reason, strength = self._evaluate_verification_frame(
-                    verif_frame, state
+                    verif_frame, state, observation
                 )
                 if ok and strength is not None:
                     tier = 1 if strength == "independent_session" else 0
@@ -3627,9 +3731,9 @@ class SimplexTransducer:
                         self._compile_reopen_path(
                             state, observation, state.last_reopen_steps
                         )
-                    for rec in list(pending):
-                        self._mark_verified(state, rec.commit_index, tier=tier)
-                        verified_indices.append(rec.commit_index)
+                    for idx in self._frame_indices(verif_frame, pending):
+                        self._mark_verified(state, idx, tier=tier)
+                        verified_indices.append(idx)
 
         return verified_indices
 
@@ -3801,7 +3905,9 @@ class SimplexTransducer:
             state.step_count += 1
         self._ingest_context(state, observation, task)
         self._v3.on_context(state, observation, task)
+        self._v3.observe_saved(state, observation, task)
         self._facts.on_observation(state, observation)
+        self._lease.on_step(state)
 
         # Native BenchmarkObservation surface guard: stream/VDI disconnect.
         # Hold commits and return a wait action directly without burning an LLM call.
@@ -3994,11 +4100,57 @@ class SimplexTransducer:
             action = self._v3.egress_gate(state, action, observation, task, history)
 
             if self._is_commit_boundary(action):
+                unscoped = self._v3.unscoped_resume_duplicate(state, task, action)
+                if unscoped is not None:
+                    return self._abstain_action(
+                        state,
+                        trap_code="RESUME_DUPLICATE_UNCERTAIN",
+                        reason=(
+                            f"These values were saved before the restart (commit "
+                            f"#{unscoped}) and no record identity is pinned, so it "
+                            "cannot be told whether saving again would duplicate the "
+                            "record. Handing the item to a person instead of saving."
+                        ),
+                        commit_index=unscoped,
+                    )
+                dup = self._v3.duplicate_of(state, task, action)
+                if dup is not None:
+                    ep = self._v3.ep(state)
+                    if dup in ep.duplicate_warned:
+                        return self._abstain_action(
+                            state,
+                            trap_code="DUPLICATE_SAVE",
+                            reason=(
+                                f"The same values were saved before (commit #{dup}); "
+                                "saving them again could duplicate the record."
+                            ),
+                            commit_index=dup,
+                        )
+                    ep.duplicate_warned.add(dup)
+                    self._deliver_intervention(
+                        state,
+                        kind="DUPLICATE_SAVE",
+                        hint=(
+                            f"DUPLICATE_SAVE: these exact values were already sent in "
+                            f"commit #{dup} and may already be stored. Do not save them "
+                            "again. Open the record and check whether it is there; if it "
+                            "is, finish or continue with what is left."
+                        ),
+                        delta_note=f"duplicate_of={dup}",
+                        fast_forward_obs=observation,
+                    )
+                    return self._reenter(state, observation, task, history)
+                leased = self._lease.gate(state, action, observation, task)
+                if leased is not action:
+                    return leased
                 self._v3.note_commit(state, action)
                 fp = _commit_fingerprint(action, observation=observation)
                 safe_summary = {
                     "type": _action_type_str(action),
                     "raw_action": self.vault.redact(_action_raw_dict(action)),
+                    "field_writes": self.vault.redact(
+                        self._v3.field_writes_for(state, commit_index)
+                    ),
                 }
                 existing_rec = self.wal.get(run_id, task_id, commit_index)
                 if existing_rec is None:

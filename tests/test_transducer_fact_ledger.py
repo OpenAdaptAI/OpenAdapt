@@ -369,15 +369,121 @@ def test_step_cap_audit_defaults_to_uncertain_when_nothing_holds() -> None:
     assert agent.calls == 1
 
 
-def test_step_cap_audit_accepts_facts_proven_on_the_final_view() -> None:
+def test_step_cap_verifies_when_rung2_holds_and_all_facts_are_proven() -> None:
     agent = _Agent([_Action(type="click", is_commit=True, target_name="Move")])
-    wrapped = SimplexTransducer(agent, config=_LEGACY_SAVE_RULE)
+    calls: list[int] = []
+
+    def rung2(observation: Any, task: Any, state: Any) -> bool:
+        calls.append(state.step_count)
+        return True
+
+    wrapped = SimplexTransducer(agent, config=_LEGACY_SAVE_RULE, rung2_verifier=rung2)
     task = {"run_id": "r", "task_id": "cap3", "required_facts": ["moved"]}
     wrapped.act(_explorer("Documents", ["a.txt"]), task)
     receipt = wrapped.finalize_on_step_cap(
         _explorer("Archive", ["a.txt"], proven_facts=["moved"]), task
     )
     assert receipt.outcome == "VERIFIED"
+    assert receipt.oracle_tier == 1
+    assert len(calls) == 1
+    assert wrapped.wal.is_commit_verified("r", "cap3", 1)
+
+
+def test_step_cap_verifies_when_rung3_holds_and_all_facts_are_proven() -> None:
+    agent = _Agent([_Action(type="click", is_commit=True, target_name="Move")])
+    wrapped = SimplexTransducer(
+        agent,
+        config=_LEGACY_SAVE_RULE,
+        rung3_verifier=lambda o, t, s: {"verified": True},
+        rung2_verifier=lambda o, t, s: False,
+    )
+    task = {"run_id": "r", "task_id": "cap3-r3", "required_facts": ["moved"]}
+    wrapped.act(_explorer("Documents", ["a.txt"]), task)
+    receipt = wrapped.finalize_on_step_cap(
+        _explorer("Archive", ["a.txt"], proven_facts=["moved"]), task
+    )
+    assert receipt.outcome == "VERIFIED"
+    assert receipt.oracle_tier == 2
+
+
+def test_step_cap_facts_proven_without_an_end_state_verifier_are_not_verified() -> None:
+    """Facts seen along the way do not prove the end state of an unfinished run."""
+    agent = _Agent([_Action(type="click", is_commit=True, target_name="Move")])
+    wrapped = SimplexTransducer(agent)
+    task = {"run_id": "r", "task_id": "cap3-noverifier", "required_facts": ["moved"]}
+    wrapped.act(_explorer("Documents", ["a.txt"]), task)
+    receipt = wrapped.finalize_on_step_cap(
+        _explorer("Archive", ["a.txt"], proven_facts=["moved"]), task
+    )
+    assert receipt.outcome == "COMPLETED_UNVERIFIED"
+    assert receipt.delivery_uncertain is True
+    assert "no Rung 2 or Rung 3 verifier attached" in receipt.reason
+    assert not wrapped.wal.is_commit_verified("r", "cap3-noverifier", 1)
+
+
+def test_step_cap_ignores_a_passing_verification_frame_without_a_verifier() -> None:
+    agent = _Agent([_Action(type="click", is_commit=True, target_name="Submit")])
+    wrapped = SimplexTransducer(agent)
+    task = {"run_id": "r", "task_id": "cap-frame"}
+    wrapped.act({"url": "https://a/form"}, task)
+    receipt = wrapped.finalize_on_step_cap(
+        {
+            "url": "https://a/form",
+            "verification_frame": {
+                "is_editable": False,
+                "is_toast": False,
+                "has_delta": True,
+                "record_status": "Submitted",
+                "separate_session": True,
+            },
+        },
+        task,
+    )
+    assert receipt.outcome == "COMPLETED_UNVERIFIED"
+    assert receipt.delivery_uncertain is True
+    assert not wrapped.wal.is_commit_verified("r", "cap-frame", 1)
+
+
+def test_step_cap_after_earlier_saves_with_unproven_facts_is_not_verified() -> None:
+    """HealthAdminBench Wave 2.1 shape: the agent saved twice and each save was
+    verified mid-run, then it ran out of steps before DONE. A required fact is
+    still unproven, so the step-cap receipt must not be VERIFIED, and the
+    end-state check is not consulted again."""
+    agent = _Agent(
+        [
+            _Action(type="type", text="CO-50 triage note"),
+            _Action(type="click", is_commit=True, target_name="Submit disposition"),
+            _Action(type="click", target_name="Next denial"),
+            _Action(type="click", is_commit=True, target_name="Save note"),
+            _Action(type="click", target_name="Fax queue"),
+        ]
+    )
+    calls: list[int] = []
+
+    def rung2(observation: Any, task: Any, state: Any) -> bool:
+        calls.append(state.step_count)
+        return True
+
+    wrapped = SimplexTransducer(agent, config=_LEGACY_SAVE_RULE, rung2_verifier=rung2)
+    task = {
+        "run_id": "r",
+        "task_id": "hab-stepcap",
+        "max_steps": 5,
+        "required_facts": ["disposition_saved", "fax_sent"],
+    }
+    for i in range(5):
+        wrapped.act({"url": f"https://emr/denied/{i}", "dom_elements": [i]}, task)
+    state = wrapped.get_state("r", "hab-stepcap")
+    assert state.next_commit_index > 2, "the agent made two saves"
+    assert wrapped.wal.is_commit_verified("r", "hab-stepcap", 1)
+    calls.clear()
+    receipt = wrapped.finalize_on_step_cap(
+        {"url": "https://emr/fax", "proven_facts": ["disposition_saved"]}, task
+    )
+    assert receipt.outcome == "COMPLETED_UNVERIFIED"
+    assert receipt.delivery_uncertain is True
+    assert "unproven facts: fax_sent" in receipt.reason
+    assert calls == []
 
 
 # -- Non-GUI modality -----------------------------------------------------

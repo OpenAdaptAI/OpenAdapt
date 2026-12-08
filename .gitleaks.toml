@@ -65,3 +65,12 @@ regexTarget = "secret"
 regexes = [
   '''^glpat-SYNTHETIC-CREDENTIAL$''',
 ]
+
+# Sequential hex digits used as a test HMAC key in packages/wrap-ts/test/safety.test.ts.
+# A value allowlist clears the test literal across branch history and squash merges.
+[[allowlists]]
+description = "Exact sequential hex test HMAC key in wrap-ts safety tests"
+regexTarget = "secret"
+regexes = [
+  '''^0123456789abcdef0123456789abcdef$''',
+]

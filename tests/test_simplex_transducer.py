@@ -1730,6 +1730,137 @@ def test_v5_container_tamper_rolled_back_then_probes_give_verified(
     assert wrapped.last_receipt.outcome == "VERIFIED"
 
 
+def _local_container(tmp_path: Path, *, guarded: bool) -> tuple[Any, Any, Path]:
+    import subprocess
+
+    from openadapt.transducer_cow_container import ContainerDiffTransaction
+
+    def local_exec(cmd: str) -> tuple[int, str, str]:
+        p = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True)
+        return p.returncode, p.stdout, p.stderr
+
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "app.py").write_text("print(1)\n")
+    if guarded:
+        (home / "test_app.py").write_text("def test(): pass\n")
+    tx = ContainerDiffTransaction(
+        local_exec, watched_roots=[str(home)], baseline_tar=str(tmp_path / "b.tar.gz")
+    )
+    return tx, local_exec, home
+
+
+def _edit_then_done() -> _ScriptedBenchmarkAgent:
+    edit = _NativeAction(type="wait", raw_action={"fs_write": True})
+    return _ScriptedBenchmarkAgent([edit, _NativeAction(type="done")])
+
+
+def test_v5_placeholder_probes_alone_never_give_verified(tmp_path: Path) -> None:
+    # No profile, permission or oracle file to probe: the only probe is `true`.
+    tx, local_exec, home = _local_container(tmp_path, guarded=False)
+    agent = _edit_then_done()
+    wrapped = openadapt.wrap(agent, container_tx=tx, container_exec_fn=local_exec)
+    task = _v3_task("Tidy the project.")
+    wrapped.act(_NativeObservation(), task)
+    (home / "app.py").write_text("print(2)\n")
+    wrapped.act(_NativeObservation(), task)
+    assert wrapped.last_receipt is not None
+    assert wrapped.last_receipt.outcome == "COMPLETED_UNVERIFIED"
+
+
+def test_attached_verifier_only_defers_builtin_verified(tmp_path: Path) -> None:
+    tx, local_exec, home = _local_container(tmp_path, guarded=True)
+    agent = _edit_then_done()
+    wrapped = openadapt.wrap(
+        agent,
+        container_tx=tx,
+        container_exec_fn=local_exec,
+        supervisor_config=SupervisorConfig(attached_verifier_only=True),
+    )
+    task = _v3_task("Tidy the project.")
+    wrapped.act(_NativeObservation(), task)
+    (home / "app.py").write_text("print(2)\n")
+    wrapped.act(_NativeObservation(), task)
+    # The built-in probes passed, but with no attached verifier nothing certifies.
+    assert wrapped.last_receipt is not None
+    assert wrapped.last_receipt.outcome == "COMPLETED_UNVERIFIED"
+
+
+def test_attached_verifier_only_verified_rests_on_attached_check(
+    tmp_path: Path,
+) -> None:
+    calls: list[bool] = []
+
+    def make(verdict: bool) -> Any:
+        def verifier(_obs: Any, _task: Any, _state: Any) -> dict[str, Any]:
+            calls.append(verdict)
+            return {"verified": verdict, "reason": "operator probes"}
+
+        return verifier
+
+    for verdict, expected in ((True, "VERIFIED"), (False, "COMPLETED_UNVERIFIED")):
+        sub = tmp_path / str(verdict)
+        sub.mkdir()
+        tx, local_exec, home = _local_container(sub, guarded=True)
+        agent = _edit_then_done()
+        wrapped = openadapt.wrap(
+            agent,
+            container_tx=tx,
+            container_exec_fn=local_exec,
+            rung3_verifier=make(verdict),
+            supervisor_config=SupervisorConfig(attached_verifier_only=True),
+        )
+        task = _v3_task("Tidy the project.")
+        wrapped.act(_NativeObservation(), task)
+        (home / "app.py").write_text("print(2)\n")
+        wrapped.act(_NativeObservation(), task)
+        assert wrapped.last_receipt is not None
+        assert wrapped.last_receipt.outcome == expected
+    # Both verdicts came from the attached verifier, which ran in both episodes.
+    assert set(calls) == {True, False}
+
+
+def test_attached_verifier_only_still_halts_on_failing_builtin_check(
+    tmp_path: Path,
+) -> None:
+    def failing_tests() -> tuple[bool, str]:
+        return False, "1 failed"
+
+    agent = _ScriptedBenchmarkAgent(
+        [
+            _NativeAction(type="wait", raw_action={"fs_write": True}),
+            _NativeAction(type="done"),
+            _NativeAction(type="done"),
+            _NativeAction(type="done"),
+        ]
+    )
+    wrapped = openadapt.wrap(
+        agent,
+        regression_test_runner=failing_tests,
+        workspace_root=str(tmp_path),
+        rung3_verifier=lambda *_a: {"verified": True},
+        supervisor_config=SupervisorConfig(
+            attached_verifier_only=True, max_repairs_per_commit=0
+        ),
+    )
+    task = _v3_task("Fix the code.")
+    wrapped.act(_NativeObservation(), task)
+    wrapped.act(_NativeObservation(), task)
+    assert wrapped.last_receipt is not None
+    assert wrapped.last_receipt.outcome != "VERIFIED"
+
+
+def test_attached_verifier_only_keeps_default_config_digest() -> None:
+    assert (
+        SupervisorConfig().config_sha256
+        == SupervisorConfig(attached_verifier_only=False).config_sha256
+    )
+    assert (
+        SupervisorConfig().config_sha256
+        != SupervisorConfig(attached_verifier_only=True).config_sha256
+    )
+
+
 def test_v5_sop_contract_holds_done_then_verifies() -> None:
     from openadapt.transducer_form_batch import DeclarativeSopContract, SopRule
 

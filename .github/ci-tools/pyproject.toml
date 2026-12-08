@@ -17,6 +17,9 @@ build = ["build>=1.6.1", "pip>=25.3"]
 pip = ["pip>=25.3"]
 lint = ["ruff==0.17.0"]
 claims = ["pyyaml>=6.0"]
+# The wrap-ts job runs openadapt.wrap_sdk from the checkout to sign and
+# verify receipts across Python and TypeScript.
+wrap-ts = ["cryptography>=50.0"]
 # Combines the flow-unit shards' coverage data (flow-coverage in packages.yml);
 # keep it at the version packages/flow/uv.lock pins, so the data format matches.
 coverage = ["coverage[toml]==7.15.1"]

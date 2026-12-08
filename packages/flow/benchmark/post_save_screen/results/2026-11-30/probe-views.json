@@ -1,0 +1,102 @@
+{
+  "ok": {
+    "after_save": {
+      "fields_intended": 1,
+      "fields_read": 1,
+      "fields_matched": 1,
+      "left_edit_mode": true,
+      "error_shown": false,
+      "banner_only": false,
+      "reopened": false
+    },
+    "after_reopen": {
+      "fields_intended": 1,
+      "fields_read": 1,
+      "fields_matched": 1,
+      "left_edit_mode": true,
+      "error_shown": false,
+      "banner_only": false,
+      "reopened": false
+    }
+  },
+  "timeout": {
+    "after_save": {
+      "fields_intended": 1,
+      "fields_read": 0,
+      "fields_matched": 0,
+      "left_edit_mode": false,
+      "error_shown": true,
+      "banner_only": false,
+      "reopened": false
+    },
+    "after_reopen": {
+      "fields_intended": 1,
+      "fields_read": 0,
+      "fields_matched": 0,
+      "left_edit_mode": false,
+      "error_shown": false,
+      "banner_only": false,
+      "reopened": false
+    }
+  },
+  "session": {
+    "after_save": {
+      "fields_intended": 1,
+      "fields_read": 0,
+      "fields_matched": 0,
+      "left_edit_mode": true,
+      "error_shown": false,
+      "banner_only": false,
+      "reopened": false
+    },
+    "after_reopen": {
+      "fields_intended": 1,
+      "fields_read": 0,
+      "fields_matched": 0,
+      "left_edit_mode": true,
+      "error_shown": false,
+      "banner_only": false,
+      "reopened": false
+    }
+  },
+  "partial": {
+    "after_save": {
+      "fields_intended": 1,
+      "fields_read": 1,
+      "fields_matched": 1,
+      "left_edit_mode": true,
+      "error_shown": false,
+      "banner_only": false,
+      "reopened": false
+    },
+    "after_reopen": {
+      "fields_intended": 1,
+      "fields_read": 0,
+      "fields_matched": 0,
+      "left_edit_mode": true,
+      "error_shown": false,
+      "banner_only": false,
+      "reopened": false
+    }
+  },
+  "optimistic": {
+    "after_save": {
+      "fields_intended": 1,
+      "fields_read": 1,
+      "fields_matched": 1,
+      "left_edit_mode": true,
+      "error_shown": false,
+      "banner_only": false,
+      "reopened": false
+    },
+    "after_reopen": {
+      "fields_intended": 1,
+      "fields_read": 0,
+      "fields_matched": 0,
+      "left_edit_mode": true,
+      "error_shown": false,
+      "banner_only": false,
+      "reopened": false
+    }
+  }
+}

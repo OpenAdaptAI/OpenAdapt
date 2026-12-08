@@ -58,6 +58,7 @@ __all__ = [
     "check_wrap_receipt",
     "verify_wrap_receipt",
     "wrap",
+    "wrap_receipt_word",
 ]
 
 F = TypeVar("F", bound=Callable[..., Any])
@@ -215,18 +216,27 @@ def _load_signing_key(signing_key: Any) -> Any:
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+    def ed25519(pem: bytes) -> Any:
+        # A valid PEM of another key type (EC, RSA) loads but can't sign a
+        # receipt, so it is refused here, before any run touches a form.
+        key = serialization.load_pem_private_key(pem, password=None)
+        if not isinstance(key, Ed25519PrivateKey):
+            raise TypeError(
+                f"signing_key must be an Ed25519 key, not {type(key).__name__}"
+            )
+        return key
+
     if isinstance(signing_key, Ed25519PrivateKey):
         return signing_key
     if isinstance(signing_key, (bytes, bytearray)):
         raw = bytes(signing_key)
         if len(raw) == 32:
             return Ed25519PrivateKey.from_private_bytes(raw)
-        return serialization.load_pem_private_key(raw, password=None)
+        return ed25519(raw)
     if isinstance(signing_key, Path) or (
         isinstance(signing_key, str) and Path(signing_key).is_file()
     ):
-        pem = Path(signing_key).read_bytes()
-        return serialization.load_pem_private_key(pem, password=None)
+        return ed25519(Path(signing_key).read_bytes())
     if isinstance(signing_key, str):
         stripped = signing_key.strip()
         if len(stripped) == 64:
@@ -234,9 +244,7 @@ def _load_signing_key(signing_key: Any) -> Any:
                 return Ed25519PrivateKey.from_private_bytes(bytes.fromhex(stripped))
             except ValueError:
                 pass
-        return serialization.load_pem_private_key(
-            stripped.encode("utf-8"), password=None
-        )
+        return ed25519(stripped.encode("utf-8"))
     raise TypeError(
         "signing_key must be an Ed25519PrivateKey, 32-byte seed, 64-char hex seed, or PEM path"
     )
@@ -625,6 +633,71 @@ def _receipt_names(data: Mapping[str, Any]) -> set[str]:
         except ValueError:
             pass
     return names
+
+
+def wrap_receipt_word(
+    receipt: WrapReceipt | Mapping[str, Any],
+    contract_receipt: Mapping[str, Any] | None = None,
+) -> str:
+    """The receipt word for a wrap receipt, the same word every path uses.
+
+    A wrap receipt carries no evidence of its own: ``checked_how`` is what the
+    caller declared for its check, not what was read. So only a Contract's
+    read-back can earn a word stronger than ``RECORDED``. Pass that read-back's
+    receipt (``contract_receipt``, a ``verify-run`` receipt whose digest is the
+    wrap receipt's ``contract_receipt_sha256``) and the word is the one its
+    evidence-scope block states, for example ``VERIFIED`` with basis
+    ``system_api``. Anything else is ``RECORDED``: a wrap receipt whose own
+    digest does not match its fields, an outcome other than confirmed, no
+    contract receipt, a contract digest that does not match, a contract
+    receipt that fails ``verify-run``'s own checks or whose outcome is not
+    ``verified``, or a block that does not validate. This checks integrity, not who signed: use
+    :func:`check_wrap_receipt` for that.
+
+    The word is derived, never signed, so receipts keep their exact bytes.
+    """
+
+    data = receipt.to_dict() if isinstance(receipt, WrapReceipt) else receipt
+    if (
+        not isinstance(data, Mapping)
+        or data.get("schema") != RECEIPT_SCHEMA
+        or data.get("outcome") != WrapOutcome.CONFIRMED.value
+    ):
+        return "RECORDED"
+    try:
+        if _sha256_hex(_digest_payload(data)) != data.get("sha256"):
+            return "RECORDED"
+    except (TypeError, ValueError):
+        return "RECORDED"
+    digest = data.get("contract_receipt_sha256")
+    if not isinstance(contract_receipt, Mapping) or not isinstance(digest, str):
+        return "RECORDED"
+    try:
+        from openadapt_flow.verifier import Outcome, classify
+        from openadapt_flow.verify_run import receipt_problem, receipt_sha256
+        from openadapt_types.evidence_scope import evidence_scope_problem
+    except ImportError:  # pragma: no cover - the flow extra is not installed
+        return "RECORDED"
+    try:
+        if receipt_sha256(contract_receipt) != digest:
+            return "RECORDED"
+        if receipt_problem(contract_receipt) is not None:
+            return "RECORDED"
+        # Only an outcome verify-run classifies as confirmed supports the
+        # wrapper's "confirmed" (a verified rollback, for one, does not).
+        confirmed, _retry = classify(
+            str(contract_receipt.get("outcome")),
+            contract_receipt.get("checked") or {},
+            {},
+        )
+        if confirmed is not Outcome.CONFIRMED:
+            return "RECORDED"
+    except (TypeError, ValueError, KeyError, AttributeError):
+        return "RECORDED"
+    block = contract_receipt.get("evidence_scope")
+    if evidence_scope_problem(block) is not None:
+        return "RECORDED"
+    return str(block["word"])  # type: ignore[index]
 
 
 def check_wrap_receipt(
@@ -2396,6 +2469,42 @@ class WrappedAgentProxy:
         return f"WrappedAgentProxy({inner!r})"
 
 
+def _auto_compile_bridge(
+    target: Any,
+    spec: Mapping[str, Any] | str,
+    *,
+    signing_key: Any,
+    work_lease: Any,
+) -> Any:
+    from openadapt.auto_compile import AutoCompiler
+
+    if isinstance(spec, str):
+        options: dict[str, Any] = {"workflow_id": spec}
+    elif isinstance(spec, Mapping):
+        options = dict(spec)
+    else:
+        raise TypeError("auto_compile must be a workflow id or a mapping of options")
+    if "workflow_id" not in options:
+        raise TypeError("auto_compile needs a workflow_id")
+    # An outer value fills a nested option that is missing or None; two
+    # different explicit values are a mistake, not a silent choice.
+    for name, outer in (("signing_key", signing_key), ("lease", work_lease)):
+        if outer is None:
+            continue
+        inner = options.get(name)
+        if inner is not None and inner is not outer:
+            raise TypeError(
+                f"auto_compile[{name!r}] and wrap({'work_lease' if name == 'lease' else name}=) "
+                "are both set; pass one"
+            )
+        options[name] = outer
+    # Built now, so a bad option or signing key fails before any form is touched.
+    AutoCompiler(object(), **options)
+    if target is None:
+        return lambda agent: AutoCompiler(agent, **options)
+    return AutoCompiler(target, **options)
+
+
 def wrap(
     target: Any = None,
     *,
@@ -2437,6 +2546,8 @@ def wrap(
     sop_contract: Any = None,
     dual_egress: Any = None,
     compounding_handoff: Any = None,
+    work_lease: Any = None,
+    auto_compile: Mapping[str, Any] | str | None = None,
     fetch_observer: Any = None,
 ) -> Any:
     """Wrap a Python function, coroutine, tool, or agent with commit-boundary checks.
@@ -2456,7 +2567,35 @@ def wrap(
     ``checked_how`` declares how ``check`` reads the result. Without it a
     ``check`` is recorded as ``caller_check``; a value the check returns in a
     mapping is ignored, so a check can't claim ``system_of_record`` for itself.
+
+    ``work_lease`` (a ``SharedWorkLease``) lets several workers share one queue
+    of items. It applies to ``.act`` agents only: an episode claims the task's
+    ``work_item_key`` before its first commit, waits while another worker holds
+    it, and stops instead of saving an item another worker already committed.
+
+    ``auto_compile`` turns a browser agent into one that runs once and is then
+    replayed with no agent: ``openadapt.wrap(agent, auto_compile="new-member")``
+    (the workflow id) or ``auto_compile={"workflow_id": ..., **options}``
+    returns an ``openadapt.auto_compile.AutoCompiler``; call
+    ``.run(driver, params)`` on it. ``signing_key`` and ``work_lease`` carry
+    over; the other ``wrap`` options don't apply there and raise ``TypeError``.
     """
+    if auto_compile is not None:
+        bound = dict(locals())
+        unused = sorted(
+            name
+            for name, param in inspect.signature(wrap).parameters.items()
+            if name not in ("target", "auto_compile", "signing_key", "work_lease")
+            and bound[name] is not param.default
+        )
+        if unused:
+            raise TypeError(
+                "these wrap() options don't apply with auto_compile: "
+                + ", ".join(unused)
+            )
+        return _auto_compile_bridge(
+            target, auto_compile, signing_key=signing_key, work_lease=work_lease
+        )
     if check is not None and expect is not None:
         raise ValueError("pass either check= or expect=, not both")
     resolved_check = check if check is not None else expect
@@ -2554,6 +2693,12 @@ def wrap(
                 sop_contract=sop_contract,
                 dual_egress=dual_egress,
                 compounding_handoff=compounding_handoff,
+                work_lease=work_lease,
+            )
+        if work_lease is not None:
+            raise TypeError(
+                "work_lease applies to agents exposing .act; use "
+                "BoundedSettleAndReconcile(...).run(submit, lease=...) for a function"
             )
         if callable(obj) and not inspect.isclass(obj):
             action_name = (

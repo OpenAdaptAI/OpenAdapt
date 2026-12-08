@@ -26,7 +26,7 @@ from typing import Any, Mapping, Optional, Protocol
 
 from openadapt_flow.agent.approval import report_approval, waiting_for_person
 from openadapt_flow.agent.cards import WorkflowCard, coerce_inputs, input_problems
-from openadapt_flow.agent.contract import REASONS, build_result, reason_for_run
+from openadapt_flow.agent.contract import MODES, REASONS, build_result, reason_for_run
 from openadapt_flow.agent.runner import FlowRunner, is_safe_run_id
 from openadapt_flow.agent.runs import RunStore, pid_alive
 from openadapt_flow.readback_ladder import checked_how_from_report
@@ -295,12 +295,19 @@ class RunService:
     def _result(
         self, reason: str, record: Mapping[str, Any], **extra: Any
     ) -> dict[str, Any]:
+        # A result says the mode its run was recorded under, never this
+        # server's: a runs folder reopened under another mode (an interrupted
+        # run rebuilt on restart, a reviewed run refreshed) keeps its sandbox
+        # provenance. Only a record with no recognized mode falls back to this
+        # server's mode for display; get_handoff decides from the stored
+        # record and refuses one whose mode is missing or unknown.
+        stored_mode = record.get("mode")
         return build_result(
             reason,
             workflow=record.get("workflow"),
             run_id=record.get("run_id"),
             request_id=record.get("request_id"),
-            mode=self.mode,
+            mode=stored_mode if stored_mode in MODES else self.mode,
             **extra,
         )
 

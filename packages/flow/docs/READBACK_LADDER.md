@@ -23,6 +23,8 @@ Each production execution profile sets a floor for `VERIFIED`:
 
 When a run's saves are all confirmed, but at least one was checked below the active floor (for example `same_screen` or `reopened` under `Regulated`, or below a workflow's `minimum_readback`), the run ends `COMPLETED_UNVERIFIED`. The report sets `readback.below_minimum`, and the agent says `not_sure_if_saved` with reason `checked_below_minimum`: a person checks the record.
 
+The run receipt's word follows `openadapt_types.check_level`. A run checked on the acting screen is `VERIFIED` on its receipt only with basis `post_save_screen` (or `reopened_record` after a reopen), which needs each save's post-save screen check (`readback.saves[].screen_check`) to say the form left edit mode, no error was shown, and every typed value was read under its label and matched. The runtime records that check in a browser; without it the receipt says `RECORDED` ([RECEIPTS.md](RECEIPTS.md)). When the runtime could also reopen the record on a fresh page load and read every value again, a save confirmed on the screen counts as `reopened` (level 2) in `readback.saves[].checked_how`, and a reopen that doesn't show every value stops the run.
+
 A workflow or `verify.yaml` can declare `minimum_readback` (`same_screen`, `reopened`, `separate_session`, or `system_of_record`) to raise a profile's floor; it never lowers `Regulated` below `separate_session`. `qualify` enforces the same minimum before the workflow ships (`minimum_readback` in `verify.yaml`, or the older `minimum_effect_strength`), and a workflow that sets a stricter minimum refuses to run with a weaker verifier.
 
 ## How Flow reopens a record without configuration

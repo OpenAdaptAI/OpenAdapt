@@ -279,6 +279,11 @@ class OsPostconditionProbe:
     expect_stdout_contains: str = ""
     expect_stdout_absent: str = ""
 
+    @property
+    def trivial(self) -> bool:
+        """True for a placeholder probe that can't fail, such as ``true``."""
+        return self.shell_cmd.strip() in ("", "true", ":") and self.expect_exit_zero
+
 
 class ProbeStatus(enum.Enum):
     PASSED = "passed"

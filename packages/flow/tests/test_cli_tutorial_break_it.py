@@ -5,9 +5,9 @@ behavior (record, run, halt) is owned by ``tests/e2e/test_tutorial_break_it_e2e.
 What is proven here, cheaply and on every unit run:
 
 * the flag reaches :func:`openadapt_flow.tutorial.run_tutorial` and its result
-  drives the printed narrative -- screen claim, refuted verifier read, HALTED
-  outcome, evidence path, and the no-receipt rule -- from run evidence, not
-  from a script;
+  drives the printed narrative -- saved message on screen, the record read back
+  with its note blank, HALTED outcome, evidence path, and the no-receipt rule --
+  from run evidence, not from a script;
 * the plain tutorial ends with a pointer at ``--break-it`` as the next step;
 * :func:`openadapt_flow.tutorial._run_break_it` raises loudly when the engine
   does NOT halt on the injected fault, and extracts the narrative facts from a
@@ -67,7 +67,7 @@ def _broken_result(root: Path) -> BreakItResult:
     return BreakItResult(
         run_dir=root / "run-broken",
         report_path=root / "run-broken" / "REPORT.md",
-        fault="optimistic",
+        fault="partial",
         execution_outcome="HALTED",
         transaction_outcome="RECONCILIATION_REQUIRED",
         transaction_billable=False,
@@ -75,8 +75,9 @@ def _broken_result(root: Path) -> BreakItResult:
         screen_claim_text="Encounter saved",
         effects_required=2,
         effects_refuted=1,
-        halt_reason="record_written refuted against the rest system of record",
-        system_of_record_records=0,
+        halt_reason="field_equals refuted against the rest system of record",
+        system_of_record_records=1,
+        notes_as_typed=0,
     )
 
 
@@ -103,11 +104,15 @@ def test_break_it_flag_reaches_run_tutorial_and_drives_the_narrative(
     assert "every on-screen check passed" in out
     assert '"Encounter saved"' in out
     assert "1/2 declared effect(s) REFUTED" in out
-    assert "0 record(s)" in out
+    assert "1 encounter(s), 0 with the note as typed" in out
+    assert "the encounter with its note blank" in out
+    # No language from the retired fault: nothing on screen is called a lie.
+    assert "rejects the write" not in out
+    assert "believ" not in out
     assert "HALTED at the consequential step" in out
     assert "RECONCILIATION_REQUIRED" in out
     # The engine's own halt reason is quoted, not paraphrased.
-    assert "record_written refuted" in out
+    assert "field_equals refuted" in out
     # Where the evidence lives, and what may NOT be claimed.
     assert str(tmp_path / "t" / "run-broken" / "REPORT.md") in out
     assert "NOT a success receipt" in out
@@ -160,7 +165,12 @@ def _wire_break_it_fakes(
         "serve",
         lambda: ("http://127.0.0.1:9/", None, lambda: None),
     )
-    monkeypatch.setattr(tutorial_module, "_records", lambda base_url: [])
+    # The partial save: the encounter row landed, its note did not.
+    monkeypatch.setattr(
+        tutorial_module,
+        "_records",
+        lambda base_url: [{"id": 1, "patient_id": "P-1001", "note": ""}],
+    )
     monkeypatch.setattr(
         tutorial_module, "run_tutorial_workflow", lambda **kwargs: report
     )
@@ -203,7 +213,7 @@ def test_run_break_it_extracts_the_narrative_from_the_halted_report(
         results=[save_result],
         halt=SimpleNamespace(
             observed_texts=["MockMed", "Encountersaved-"],
-            reason="record_written refuted -- nothing landed",
+            reason="field_equals refuted -- field 'note' is ''",
         ),
         outcome_envelope=SimpleNamespace(required_contracts=SimpleNamespace(effect=2)),
     )
@@ -217,11 +227,45 @@ def test_run_break_it_extracts_the_narrative_from_the_halted_report(
         say=lambda message: None,
     )
     assert broken.execution_outcome == "HALTED"
-    assert broken.fault == "optimistic"
+    assert broken.fault == "partial"
     assert broken.screen_claimed_success is True
     assert broken.screen_claim_text == "Encountersaved-"
     assert broken.effects_required == 2
     assert broken.effects_refuted == 1
-    assert broken.system_of_record_records == 0
-    assert broken.halt_reason == "record_written refuted -- nothing landed"
+    assert broken.system_of_record_records == 1
+    assert broken.notes_as_typed == 0
+    assert broken.halt_reason == "field_equals refuted -- field 'note' is ''"
     assert broken.report_path == tmp_path / "run-broken" / "REPORT.md"
+
+
+def test_run_break_it_counts_only_notes_stored_as_typed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The note count is read from the store, not assumed from the fault."""
+
+    report = SimpleNamespace(
+        execution_outcome="HALTED",
+        transaction_outcome="RECONCILIATION_REQUIRED",
+        transaction_billable=False,
+        results=[],
+        halt=None,
+        outcome_envelope=None,
+    )
+    _wire_break_it_fakes(monkeypatch, tmp_path, report)
+    monkeypatch.setattr(
+        tutorial_module,
+        "_records",
+        lambda base_url: [
+            {"id": 1, "note": tutorial_module.TUTORIAL_NOTE},
+            {"id": 2, "note": tutorial_module.TUTORIAL_NOTE[:10]},
+        ],
+    )
+    broken = _run_break_it(
+        workflow=_fake_workflow(),
+        bundle_dir=tmp_path / "bundle",
+        run_dir=tmp_path / "run-broken",
+        headed=False,
+        say=lambda message: None,
+    )
+    assert broken.system_of_record_records == 2
+    assert broken.notes_as_typed == 1

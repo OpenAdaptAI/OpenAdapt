@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import difflib
 import hashlib
-import os
 import threading
 from collections import OrderedDict
 from typing import Any, Callable, Iterable, Sequence
@@ -61,16 +60,13 @@ def _get_engine() -> Any:
                 if active_backend_name() == "native":
                     _engine = create_native_engine()
                 else:
-                    from rapidocr_onnxruntime import RapidOCR
+                    from openadapt_flow.vision import rapidocr_engine
 
                     # Parallel worklist workers share this engine; capping its
                     # threads stops N concurrent calls from each claiming
                     # every core. Unset keeps onnxruntime's default.
-                    threads = os.environ.get("OPENADAPT_FLOW_OCR_THREADS")
-                    _engine = (
-                        RapidOCR(intra_op_num_threads=int(threads))
-                        if threads
-                        else RapidOCR()
+                    _engine = rapidocr_engine.create_engine(
+                        rapidocr_engine.threads_from_env()
                     )
     return _engine
 

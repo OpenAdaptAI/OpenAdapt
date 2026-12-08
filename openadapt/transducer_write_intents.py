@@ -14,7 +14,9 @@ with no per-app vocabulary:
   ``from <value> to <value>`` is not a write), and a following ``and <Label>
   to <value>`` in the same sentence;
 - ``<Label> should be / must be / needs to be / is set to <value>``;
-- ``enter/type/put/write/input/fill in/add <value> in/into/as/for <Label>``;
+- ``enter/type/put/write/input/fill in/add <value> in/into/as/for <Label>``
+  and ``enter/... <Label> (exactly) as <value>``, and a following ``and
+  <Label> <value>`` in the same sentence;
 - ``select/choose/pick <value> as/for/in <Label>``;
 - ``with <Label> <value>, <Label> <value> and <Label> <value>``;
 - numbered or bulleted ``<Label>: <value>`` lines right under a line that asks
@@ -23,8 +25,9 @@ with no per-app vocabulary:
 - ``check``/``tick`` (value ``1``) and ``uncheck``/``untick`` (value ``0``)
   ``<Label>``.
 
-Values must be quoted (``'x'`` or ``"x"``) or a plain number, except in the
-numbered or bulleted lines, where the rest of the line is the value. An
+Values must be quoted (``'x'`` or ``"x"``), a date (``2026-12-16``,
+``12/16/2026``) or a plain number, except in the numbered or bulleted lines,
+where the rest of the line is the value. An
 apostrophe inside a word (``customer's``) never opens a quote.
 
 The record a write targets is compiled too, as a ``record_identity``
@@ -51,6 +54,15 @@ __all__ = ["compile_write_obligations"]
 _WRITE_VERBS = r"(?:set|change|update|make|switch|move|correct|amend)"
 _ENTER_VERBS = r"(?:enter|type|put|write|input|fill\s+in|add)"
 _SELECT_VERBS = r"(?:select|choose|pick)"
+# "and the balance exceeds 500" or "and the balance over 500" compares a value;
+# it is not a field to write. A comparison word right before the value counts
+# ("over 500"), but not one that starts a label ("the Over Limit Fee 25").
+_PREDICATE = re.compile(
+    r"\b(?:is|are|was|were|equals|exceeds?|totals|matches|contains|includes"
+    r"|reaches|remains|stays|than|at\s+(?:least|most))\b"
+    r"|\b(?:over|under|above|below)\s*$",
+    re.I,
+)
 _LIST_CUE = re.compile(
     r"\b(?:create|fill|set|enter|update|add|record|register|use|new|following|values?|fields?)\b",
     re.I,
@@ -61,12 +73,13 @@ _QUOTED = re.compile(
     r"""(?:(?<=^)|(?<=[\s(\[{:,]))(?P<q>['"])(?P<v>[^'"\n]{1,240}?)(?P=q)(?![\w])"""
 )
 _PH = r"⟦(?P<{name}>\d+)⟧"
+_DATE = r"(?P<{name}>\d{{4}}-\d{{2}}-\d{{2}}|\d{{1,2}}/\d{{1,2}}/\d{{4}})(?![\w/-])"
 _NUM = r"(?P<{name}>[-+]?\d[\d,]*(?:\.\d+)?)(?=\s*(?:[.,;:!?)]|$|\band\b|\bthen\b))"
 _LIST_LINE = re.compile(
     r"^\s*(?:\d{1,2}[.)]|[-*•])\s*(?P<label>[^:\n]{1,60}?)\s*:\s*(?P<v>.+?)\s*$"
 )
 _CLAUSE_SPLIT = re.compile(
-    r"(?:(?<!\bto)(?<!\bbe):\s+|;\s*|,\s+and\s+|,\s+then\s+|\s+and\s+|\s+then\s+|\s+\(|\)\s*)",
+    r"(?:(?<!\bto)(?<!\bbe)(?<!\bas):\s+|;\s*|,\s+and\s+|,\s+then\s+|\s+and\s+|\s+then\s+|\s+\(|\)\s*)",
     re.I,
 )
 _SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+|\n+")
@@ -108,20 +121,27 @@ def _value(m: re.Match[str], values: list[str], name: str = "v") -> str | None:
     ph = m.groupdict().get(f"{name}_ph")
     if ph is not None:
         return values[int(ph)]
+    date = m.groupdict().get(f"{name}_date")
+    if date is not None:
+        return date
     num = m.groupdict().get(f"{name}_num")
     return num.replace(",", "") if num and "," in num and "." not in num else num
 
 
 def _val_rx(name: str = "v") -> str:
-    return f"(?:{_PH.format(name=name + '_ph')}|{_NUM.format(name=name + '_num')})"
+    return (
+        f"(?:{_PH.format(name=name + '_ph')}|{_DATE.format(name=name + '_date')}"
+        f"|{_NUM.format(name=name + '_num')})"
+    )
 
 
 def _clean_label(raw: str, values: list[str] | None = None) -> str | None:
     label = raw.strip().strip(",:;.-").strip()
-    from_tail = re.search(r"\bfrom\s+(?:the\s+)?⟦\d+⟧\s+(?P<l>.+)$", label, re.I)
+    old_value = r"(?:⟦\d+⟧|\d[\d/.,-]*)"
+    from_tail = re.search(rf"\bfrom\s+(?:the\s+)?{old_value}\s+(?P<l>.+)$", label, re.I)
     if from_tail:
         label = from_tail.group("l")
-    label = re.sub(r"\s+from\s+(?:the\s+)?⟦\d+⟧.*$", "", label, flags=re.I)
+    label = re.sub(rf"\s+from\s+(?:the\s+)?{old_value}.*$", "", label, flags=re.I)
     label = _OWNER.sub("", label)
     label = _OF_RECORD.sub("", label)
     label = _LEADING.sub("", label)
@@ -216,6 +236,20 @@ def compile_write_obligations(
         rf"\b{_ENTER_VERBS}\s+{_val_rx()}\s+(?:in|into|as|for|under)\s+(?P<label>.+)$",
         re.I,
     )
+    # "enter the comments exactly as: 'x'": the label follows the verb. A
+    # leading "two entries, each with" is not part of the label.
+    enter_as_rx = re.compile(
+        rf"\b{_ENTER_VERBS}\s+(?P<label>.+?)\s+(?:exactly\s+)?as\s*:?\s+{_val_rx()}$",
+        re.I,
+    )
+    # "... and the start date 2026-12-16" right after a write in the sentence.
+    # The label must open with "the"/"its"/...: "and call extension 4421" is
+    # another step, not a field.
+    continued_rx = re.compile(
+        rf"^(?:the|its|their|his|her|a|an)\s+(?P<label>[^\W\d_][\w /&.-]{{0,60}}?)"
+        rf"\s+(?:as\s*:?\s+|of\s+)?{_val_rx()}$",
+        re.I,
+    )
     select_rx = re.compile(
         rf"\b{_SELECT_VERBS}\s+{_val_rx()}\s+(?:as|for|in)\s+(?P<label>.+)$", re.I
     )
@@ -249,6 +283,14 @@ def compile_write_obligations(
                         add("write", label, _value(m, values))
                         hit = True
             if not hit:
+                m = enter_as_rx.search(clause)
+                if m:
+                    raw = re.split(r",|\bwith\b", m.group("label"), flags=re.I)[-1]
+                    label = _clean_label(raw, values)
+                    if label:
+                        add("write", label, _value(m, values))
+                        hit = True
+            if not hit:
                 # "set A to x, B to y": the first label follows the verb, each
                 # later one follows the previous value.
                 start = 0
@@ -267,6 +309,13 @@ def compile_write_obligations(
                         hit = True
                     elif not hit:
                         break
+            if not hit and writing:
+                m = continued_rx.search(clause)
+                if m and not _PREDICATE.search(m.group("label")):
+                    label = _clean_label(m.group("label"), values)
+                    if label:
+                        add("write", label, _value(m, values))
+                        hit = True
             if not hit:
                 m = check_rx.search(clause)
                 if m:

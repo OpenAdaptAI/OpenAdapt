@@ -1339,6 +1339,7 @@ def test_induce_generality_and_import_boundaries() -> None:
         "numpy",
         "cv2",
         "PIL",
+        "rapidocr",
         "rapidocr_onnxruntime",
         "onnxruntime",
         "playwright",

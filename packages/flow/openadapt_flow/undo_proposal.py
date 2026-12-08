@@ -64,6 +64,7 @@ from openadapt_flow.after_stop import (
     steps_from_demonstration,
     undo_workflow,
 )
+from openadapt_flow.capture_bodies import request_hidden, response_hidden
 from openadapt_flow.ir import (
     ActionKind,
     ApiBinding,
@@ -373,24 +374,39 @@ def _selector_values(effect: Effect, params: Mapping[str, Any]) -> dict[str, str
     return out
 
 
-def _request_items(line: dict[str, Any]) -> tuple[Optional[str], dict[str, set[str]]]:
-    """``(kind, items)``: ``json``, ``form`` or None, and the request's
-    ``key -> values`` (body, form and query)."""
+def _request_items(
+    line: dict[str, Any],
+) -> tuple[Optional[str], dict[str, set[str]], frozenset[str]]:
+    """``(kind, items, withheld)``: ``json``, ``form`` or None; the request's
+    ``key -> values`` (body, form and query); and the leaf names of the body
+    fields the capture withheld.
+
+    A minimized capture's body is rebuilt from its kept fields
+    (:mod:`openadapt_flow.capture_bodies`); one it kept nothing of raises
+    :class:`~openadapt_flow.capture_bodies.CaptureBodyRefused`.
+    """
+    from openadapt_flow.capture_bodies import json_document, request_body
+    from openadapt_flow.capture_bodies import withheld_leaves as leaves
+
     items: dict[str, set[str]] = {}
     for key, value in up.parse_qsl(up.urlsplit(line.get("url", "")).query):
         items.setdefault(key, set()).add(value)
-    if "form" in line:
-        for pair in line["form"]:
+    seen = request_body(line, what=f"{line.get('method')} request")
+    withheld = leaves(seen)
+    if seen.form is not None:
+        for pair in seen.form:
             if len(pair) == 2:
                 items.setdefault(str(pair[0]), set()).add(str(pair[1]))
-        return "form", items
-    body = line.get("body")
-    if isinstance(body, str):
+        return "form", items, withheld
+    if seen.kind == "json":
+        # Minimized: the kept fields, rebuilt (none kept is still JSON).
+        return "json", _flat_items(json_document(seen) or {}, items), withheld
+    if seen.text is not None:
         try:
-            return "json", _flat_items(json.loads(body), items)
+            return "json", _flat_items(json.loads(seen.text), items), withheld
         except json.JSONDecodeError:
-            return None, items
-    return None, items
+            return None, items, withheld
+    return None, items, withheld
 
 
 def _explains(items: dict[str, set[str]], wanted: dict[str, str]) -> bool:
@@ -407,36 +423,82 @@ def _explains(items: dict[str, set[str]], wanted: dict[str, str]) -> bool:
 
 def _save_request(
     lines: Sequence[dict[str, Any]], wanted: dict[str, str]
-) -> Optional[int]:
+) -> tuple[Optional[int], list[tuple[int, str]]]:
     """Index of the last successful write whose request carries the save's
-    record selector values."""
+    record selector values, and the later writes whose body the capture
+    withheld (``(index, why)``): any of those could be the save instead, so
+    the caller refuses rather than pick an earlier request."""
+    from openadapt_flow.capture_bodies import (
+        RECORD_HINT,
+        CaptureBodyRefused,
+        is_withheld_name,
+    )
+
     found = None
+    unseen: list[tuple[int, str]] = []
     for index, line in enumerate(lines):
         if str(line.get("method", "")).upper() not in _WRITE_METHODS:
             continue
         status = line.get("status")
         if not isinstance(status, int) or not 200 <= status < 300:
             continue
-        _kind, items = _request_items(line)
+        try:
+            _kind, items, withheld = _request_items(line)
+        except CaptureBodyRefused as exc:
+            # A binary body a raw capture can't read either carries no
+            # selector value; one the capture minimized away might.
+            if request_hidden(line):
+                unseen.append((index, exc.why))
+            continue
+        hidden = sorted(key for key in wanted if key in withheld)
+        if hidden:
+            # A selector field withheld: whether this request names the
+            # save's record can't be told from the capture.
+            unseen.append(
+                (
+                    index,
+                    f"the capture withheld the {line.get('method')} request's "
+                    f"{', '.join(hidden)}; {RECORD_HINT}",
+                )
+            )
+            continue
         if _explains(items, wanted):
             found = index
-    return found
+            continue
+        # A form names its fields its own way (``form_lname`` for
+        # ``lname``), so the match falls back to the values; a withheld value
+        # (not a session token or secret) may be one of the selector's.
+        values = sorted(w for w in withheld if not is_withheld_name(w))
+        if values and wanted and not any(key in items for key in wanted):
+            unseen.append(
+                (
+                    index,
+                    f"the capture withheld the {line.get('method')} request's "
+                    f"{', '.join(values)}, which may hold the save's record "
+                    f"values; {RECORD_HINT}",
+                )
+            )
+    return found, [u for u in unseen if found is None or u[0] > found]
 
 
 def _response_id(line: dict[str, Any], id_field: str) -> Optional[str]:
-    text = line.get("response_text")
-    if isinstance(text, str):
-        try:
-            body = json.loads(text)
-        except json.JSONDecodeError:
-            body = None
-        if isinstance(body, dict):
-            for key in (id_field, "id"):
-                if body.get(key) not in (None, ""):
-                    return str(body[key])
-            data = body.get("data")
-            if isinstance(data, dict) and data.get(id_field) not in (None, ""):
-                return str(data[id_field])
+    from openadapt_flow.capture_bodies import (
+        CaptureBodyRefused,
+        json_document,
+        response_body,
+    )
+
+    try:
+        body = json_document(response_body(line))
+    except CaptureBodyRefused:
+        body = None
+    if isinstance(body, dict):
+        for key in (id_field, "id"):
+            if body.get(key) not in (None, ""):
+                return str(body[key])
+        data = body.get("data")
+        if isinstance(data, dict) and data.get(id_field) not in (None, ""):
+            return str(data[id_field])
     location = line.get("location")
     if isinstance(location, str) and location.rstrip("/"):
         return location.rstrip("/").rsplit("/", 1)[-1]
@@ -494,7 +556,14 @@ def network_candidates(
     if not lines:
         return [], "the recording has no network capture (record --capture-network)"
     wanted = _selector_values(effect, params)
-    index = _save_request(lines, wanted)
+    index, unseen = _save_request(lines, wanted)
+    if unseen:
+        # Fail closed: a write the capture withheld may be the save.
+        at, why = unseen[-1]
+        return [], (
+            f"the save's request can't be told from {lines[at].get('method')} "
+            f"{_path(str(lines[at].get('url', '')))}: {why}"
+        )
     if index is None:
         return [], (
             "no captured request carries the save's record values, so the "
@@ -502,7 +571,7 @@ def network_candidates(
         )
     save = lines[index]
     method = str(save.get("method", "")).upper()
-    kind, _items = _request_items(save)
+    kind, _items, _withheld = _request_items(save)
     path = _path(str(save.get("url", "")))
     if "graphql" in path.lower():
         return [], (
@@ -518,6 +587,14 @@ def network_candidates(
     inverse, extra = _inverse_effect(step, effect)
     if method == "POST" and effect.kind is EffectKind.RECORD_WRITTEN:
         record_id = _response_id(save, effect.identity_field or "id")
+        if record_id is None and response_hidden(save):
+            from openadapt_flow.capture_bodies import RECORD_HINT
+
+            return [], (
+                f"the capture withheld the save's response ({method} {path}), "
+                f"so its record id ({effect.identity_field or 'id'}) can't be "
+                f"read; {RECORD_HINT}"
+            )
         if record_id is None:
             return [], (
                 f"the save's response ({method} {path}) carried no record id, "
@@ -747,7 +824,7 @@ def find_candidates(
         notes.append(note)
     if sources.network_lines:
         wanted = _selector_values(effect, params)
-        at = _save_request(sources.network_lines, wanted)
+        at, _unseen = _save_request(sources.network_lines, wanted)
         labels = app_ui_controls(sources.network_lines, at if at is not None else -1)
         if labels:
             named = ", ".join(repr(label) for label in labels)

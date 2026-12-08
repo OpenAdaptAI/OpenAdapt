@@ -11,7 +11,7 @@ from __future__ import annotations
 import pytest
 
 from openadapt_flow.validation import dense_surface as ds
-
+from tests._ocr_support import require_ocr_engine
 
 # ---------------------------------------------------------------------------
 # Fixture
@@ -243,7 +243,7 @@ def test_bleed_aggregation() -> None:
 
 def test_end_to_end_record_and_replay_faithful() -> None:
     pytest.importorskip("playwright.sync_api")
-    pytest.importorskip("rapidocr_onnxruntime")
+    require_ocr_engine()
 
     table = ds.build_dense_table(seed=1, n_rows=30)
     rec = ds.render_frame(table, ds.RECORD_CONDITION, top_offset_px=0)
