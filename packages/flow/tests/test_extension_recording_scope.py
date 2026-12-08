@@ -4886,6 +4886,167 @@ def test_a_restart_drops_a_popup_that_loaded_a_browser_page() -> None:
     assert out["sessionStore"][_POPUPS_KEY] == []
 
 
+def test_a_restart_drops_a_popup_on_a_page_chrome_hides() -> None:
+    # Run tab 30, while recording, opens popup 41, which opens popup 42. 41
+    # loads a page Chrome names neither as url nor as pendingUrl (a browser
+    # page, with host access to web pages only), which takes both out of
+    # scope, but the write fails, so storage still holds both. The worker
+    # restarts with all three tabs open and 41 still on that page: neither
+    # popup comes back into run scope.
+    popup = {
+        "id": 41,
+        "windowId": 3,
+        "active": True,
+        "openerTabId": 30,
+        "url": "https://sso.example.com/login",
+    }
+    child = {
+        "id": 42,
+        "windowId": 4,
+        "active": True,
+        "openerTabId": 41,
+        "url": "https://sso.example.com/mfa",
+    }
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-a", None, 1),
+            "tabs": [_RUN_TAB],
+            "steps": [
+                _sync(tabId=30),
+                _start(window_id=1),
+                {"op": "open", "tab": popup},
+                {"op": "open", "tab": child},
+                {"op": "storageSetRejects", "rejects": [{"key": _POPUPS_KEY}]},
+                _update(41, hidden=True, status="loading"),
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[3]["popups"] == [41, 42]
+    assert r[5]["popups"] == []
+    store = out["sessionStore"]
+    assert [p["childTabId"] for p in store[_POPUPS_KEY]] == [41, 42]
+    hidden = {k: v for k, v in popup.items() if k != "url"}
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-a", None, 1),
+            "sessionStore": store,
+            "storageGetDelayMs": 40,
+            "tabs": [_RUN_TAB, {**hidden, "active": False}, {**child, "active": False}],
+            "steps": [
+                _sync(windowId=1),
+                _caption_ready(42),
+                {"op": "evidence", "tabId": 42},
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[0]["activeRunTabId"] == 30
+    assert 30 in r[0]["highlightedTabs"]
+    for tab_id in (41, 42):
+        assert all(tab_id not in step["highlightedTabs"] for step in r)
+        assert all(tab_id not in step["popups"] for step in r)
+        assert not any(
+            m["tabId"] == tab_id and m["type"] == "SET_RUN_ACTIVE" and m["active"]
+            for m in out["tabMessages"]
+        )
+    assert r[2]["captured"] is False
+    assert out["sessionStore"][_POPUPS_KEY] == []
+
+
+def test_a_popup_write_during_a_rebind_keeps_the_proposal_for_a_restart() -> None:
+    # Run A on tab 30 is rebound to 31. While the proposal (31 proposed, 30
+    # in force) is being written, tab 30 opens a popup, whose write queues
+    # ahead of the commit. Tab 31 closes while the popup's write is in
+    # flight, and every later write fails: the live worker revokes A, and
+    # the popup's write still stores the proposal beside 30, so a worker
+    # restarted with 30 open revokes A too, never reviving it on 30.
+    popup = {
+        "id": 41,
+        "windowId": 3,
+        "active": True,
+        "openerTabId": 30,
+        "url": "https://sso.example.com/login",
+    }
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-a", None, 1),
+            "tabs": [_RUN_TAB, _OTHER_RUN_TAB],
+            "steps": [
+                _sync(tabId=30),
+                {"op": "storageSetDelay", "ms": 80},
+                _begin_poll("p1", tabId=31),
+                {"op": "tick"},
+                {"op": "open", "tab": popup, "wait": False},
+                # The proposal lands; the popup's write is in flight, and the
+                # commit waits behind it.
+                {"op": "sleep", "ms": 100},
+                {"op": "close", "tabId": 31},
+                {"op": "storageSetRejects", "rejects": [{"key": _BOUND_KEY}]},
+                {"op": "await", "id": "p1"},
+                {"op": "sleep", "ms": 300},
+            ],
+        }
+    )
+    r = out["results"]
+    store = out["sessionStore"]
+    popup_writes = [
+        s["values"]
+        for s in out["sessionSets"]
+        if any(p["childTabId"] == 41 for p in s["values"].get(_POPUPS_KEY) or [])
+    ]
+    assert popup_writes
+    assert all(
+        v[_BOUND_KEY] == {"runId": "run-a", "tabId": 31}
+        and v[_COMMITTED_KEY] == {"runId": "run-a", "tabId": 30}
+        for v in popup_writes
+    )
+    assert store[_BOUND_KEY] == {"runId": "run-a", "tabId": 31}
+    assert store[_COMMITTED_KEY] == {"runId": "run-a", "tabId": 30}
+    assert r[7]["activeRunTabId"] is None and r[8]["activeRunTabId"] is None
+    tab, messages = _restarted_run_tab(
+        store, tabs=[_RUN_TAB, {**popup, "active": False}]
+    )
+    assert tab is None
+    assert not any(
+        m["tabId"] in (30, 41) and m["type"] == "SET_RUN_ACTIVE" and m["active"]
+        for m in messages
+    )
+
+
+def test_a_popup_write_after_a_rebind_commits_stores_only_the_new_tab() -> None:
+    # Once the rebind to 31 is committed, a popup's write stores 31 as the
+    # binding in force, with no proposal beside it.
+    popup = {
+        "id": 41,
+        "windowId": 3,
+        "active": True,
+        "openerTabId": 31,
+        "url": "https://sso.example.com/login",
+    }
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-a", None, 1),
+            "tabs": [_RUN_TAB, _OTHER_RUN_TAB],
+            "steps": [
+                _sync(tabId=30),
+                _sync(tabId=31),
+                {"op": "open", "tab": popup},
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[1]["activeRunTabId"] == 31 and r[2]["popups"] == [41]
+    store = out["sessionStore"]
+    assert store[_BOUND_KEY] == {"runId": "run-a", "tabId": 31}
+    assert store[_COMMITTED_KEY] is None
+    assert [p["childTabId"] for p in store[_POPUPS_KEY]] == [41]
+
+
 CONTENT_HARNESS = r"""
 const fs = require('fs');
 const vm = require('vm');

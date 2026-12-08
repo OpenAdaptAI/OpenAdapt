@@ -270,16 +270,45 @@ function serializeLastRun() {
 }
 
 // The whole run state as stored: the bound run, the last-run tab, the popups
-// and, once a run was revoked, the revoked run.
+// and, once a run was revoked, the revoked run. While a binding's proposal
+// may be in storage and still can land (see bindRunTab), every write stores
+// it as that proposal did, beside the binding in force: a write that lands
+// after the proposed tab closed and the revocation failed to store then still
+// lets a restarted worker revoke the run, as this one did.
 function runSessionSnapshot() {
+  const proposal = unresolvedProposal();
   const values = {
-    [SESSION_BOUND_RUN_KEY]: boundRunId ? { runId: boundRunId, tabId: boundRunTabId } : null,
-    [SESSION_LAST_RUN_KEY]: serializeLastRun(),
+    [SESSION_BOUND_RUN_KEY]: proposal
+      ? { runId: proposal.runId, tabId: proposal.tabId }
+      : boundRunId
+        ? { runId: boundRunId, tabId: boundRunTabId }
+        : null,
+    [SESSION_LAST_RUN_KEY]: proposal
+      ? { runId: proposal.runId, tabId: proposal.tabId, confirmedTerminal: false }
+      : serializeLastRun(),
     [SESSION_POPUPS_KEY]: serializePopups(),
-    [SESSION_COMMITTED_RUN_KEY]: null,
+    [SESSION_COMMITTED_RUN_KEY]: proposal ? { runId: boundRunId, tabId: boundRunTabId } : null,
   };
   if (revokedRunId) values[SESSION_REVOKED_RUN_KEY] = revokedRunId;
   return values;
+}
+
+// The binding whose proposal was written (or is being written) and which can
+// still land: not yet committed, cancelled, closed or revoked. Null when none.
+function unresolvedProposal() {
+  for (const pending of pendingBinds) {
+    if (
+      pending.proposed &&
+      !pending.closed &&
+      pending.runId === boundRunId &&
+      pending.runId !== revokedRunId &&
+      pending.tabId !== boundRunTabId &&
+      pendingBindCanLand(pending)
+    ) {
+      return pending;
+    }
+  }
+  return null;
 }
 
 // The binding in force, stored with a run change written before memory takes
@@ -608,13 +637,15 @@ async function bindRunTab(runId, tabId, generation, syncSeq) {
   let stored;
   try {
     // Dropped, never written, if superseded while earlier writes settle.
-    stored = await persistRunSnapshot(() =>
-      canLand()
-        ? Object.assign({}, binding, {
-            [SESSION_COMMITTED_RUN_KEY]: { runId: boundRunId, tabId: boundRunTabId },
-          })
-        : null
-    );
+    stored = await persistRunSnapshot(() => {
+      if (!canLand()) return null;
+      pending.proposed = true;
+      return Object.assign({}, binding, {
+        [SESSION_COMMITTED_RUN_KEY]: { runId: boundRunId, tabId: boundRunTabId },
+      });
+    });
+    // A proposal that failed to store leaves the binding in force there.
+    if (!stored) pending.proposed = false;
     if (stored && canLand()) return await commitBinding(pending, binding, prevTabId);
   } finally {
     pendingBinds.delete(pending);
@@ -654,6 +685,8 @@ function commitBinding(pending, binding, prevTabId) {
       return Object.assign({}, binding, { [SESSION_COMMITTED_RUN_KEY]: null });
     });
     if (!committed || !holds()) {
+      // The write correcting storage stores the binding in force, not the proposal.
+      pending.proposed = false;
       if (pending.oldTabClosed && boundRunId === runId && runId !== revokedRunId) {
         revokeRun(runId, prevTabId);
       } else if (!committed && !pending.closed && runId !== revokedRunId) {
@@ -1035,16 +1068,27 @@ async function storedTabsState(ids) {
   for (const id of ids) {
     const tab = open ? open.get(id) : await openTab(id);
     if (!tab) closed.push(id);
-    else if (isBrowserPageUrl(tab.url, tab.pendingUrl)) browserPage.push(id);
+    else if (tab !== UNKNOWN_TAB && isHiddenOrBrowserPage(tab)) browserPage.push(id);
   }
   return { closed, browserPage };
 }
+
+// Whether an open tab is on a browser page: one Chrome names, or one whose
+// page it hides altogether (with host access to web pages only, it names
+// neither url nor pendingUrl of a browser page), as handleTabUpdated reads a
+// live tab.
+function isHiddenOrBrowserPage(tab) {
+  const url = [tab.url, tab.pendingUrl].find((u) => typeof u === 'string' && u);
+  return !url || isBrowserPageUrl(url);
+}
+
+const UNKNOWN_TAB = Object.freeze({});
 
 // The tab, if still open. Chrome rejects (or reports no tab) for one that
 // closed; with no way to ask, the tab is assumed open, on no known page.
 async function openTab(tabId) {
   try {
-    if (!(chrome && chrome.tabs && typeof chrome.tabs.get === 'function')) return {};
+    if (!(chrome && chrome.tabs && typeof chrome.tabs.get === 'function')) return UNKNOWN_TAB;
     return (await chrome.tabs.get(tabId)) || null;
   } catch (e) {
     return null;
