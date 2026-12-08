@@ -4003,6 +4003,92 @@ def test_a_rebind_never_lands_once_a_newer_poll_has_started() -> None:
     assert store[_LAST_RUN_KEY]["tabId"] == 30
 
 
+def test_a_superseded_rebind_never_takes_over_from_a_newer_polls_rebind() -> None:
+    # Run A on tab 30: poll 1's rebind to 31 is slow to write. Poll 2 asks
+    # for tab 32 and finishes first. Poll 1 is superseded: 31 never becomes
+    # the run tab, and A stays on 32 in memory and in storage.
+    third = {
+        "id": 32,
+        "windowId": 1,
+        "active": False,
+        "url": "https://emr.example.com/",
+    }
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-a", None, 1),
+            "tabs": [_RUN_TAB, _OTHER_RUN_TAB, third],
+            "steps": [
+                _sync(tabId=30),
+                {"op": "storageSetDelay", "ms": 80},
+                _begin_poll("p1", tabId=31),
+                {"op": "tick"},
+                {"op": "storageSetDelay", "ms": 0},
+                _begin_poll("p2", tabId=32),
+                {"op": "await", "id": "p2"},
+                {"op": "await", "id": "p1"},
+                {"op": "sleep", "ms": 100},
+            ],
+        }
+    )
+    r = out["results"]
+    store = out["sessionStore"]
+    assert r[6]["reply"].get("superseded") is not True
+    assert r[6]["activeRunTabId"] == 32
+    assert r[7]["reply"]["superseded"] is True
+    assert r[7]["activeRunTabId"] == 32 and r[8]["activeRunTabId"] == 32
+    assert not any(
+        m["tabId"] == 31 and m["type"] == "SET_RUN_ACTIVE" and m["active"]
+        for m in out["tabMessages"]
+    )
+    assert store[_BOUND_KEY] == {"runId": "run-a", "tabId": 32}
+    assert store[_LAST_RUN_KEY]["tabId"] == 32
+
+
+def test_a_late_run_change_never_erases_a_binding_a_newer_poll_confirmed() -> None:
+    # Run A on tab 30. A poll from window 2 sees run B, but B's write is slow.
+    # Meanwhile the host reports A again and a newer poll from window 3 keeps
+    # A on 30. B's write landing late changes nothing: A stays on 30, and the
+    # next poll from window 3 never binds A to tab 32 there.
+    window3 = {
+        "id": 32,
+        "windowId": 3,
+        "active": True,
+        "url": "https://emr.example.com/",
+    }
+    out = _run(
+        {
+            "lastFocusedWindowId": 1,
+            "hostState": _captions("run-a", None, 1),
+            "tabs": [_RUN_TAB, window3],
+            "steps": [
+                _sync(tabId=30),
+                {"op": "storageSetDelay", "ms": 100},
+                {"op": "host", "state": _captions("run-b", None, 1)},
+                _begin_poll("old", windowId=2),
+                {"op": "sleep", "ms": 20},
+                {"op": "storageSetDelay", "ms": 0},
+                {"op": "host", "state": _captions("run-a", None, 1)},
+                _sync(windowId=3),
+                {"op": "await", "id": "old"},
+                {"op": "sleep", "ms": 30},
+                _sync(windowId=3),
+            ],
+        }
+    )
+    r = out["results"]
+    assert r[7]["activeRunTabId"] == 30 and 30 in r[7]["highlightedTabs"]
+    assert r[8]["reply"]["superseded"] is True
+    assert r[9]["activeRunTabId"] == 30
+    assert out["sessionStore"][_BOUND_KEY] == {"runId": "run-a", "tabId": 30}
+    assert r[10]["activeRunTabId"] == 30
+    assert not any(
+        m["tabId"] == 32 and m["type"] == "SET_RUN_ACTIVE" and m["active"]
+        for m in out["tabMessages"]
+    )
+    assert out["sessionStore"][_BOUND_KEY] == {"runId": "run-a", "tabId": 30}
+
+
 def test_a_run_popup_that_loads_a_browser_page_clears_its_recorded_childs_captions() -> (
     None
 ):

@@ -541,11 +541,14 @@ async function bindRunTab(runId, tabId, generation, syncSeq) {
     setActiveRunTab(tabId);
     return tabId;
   }
-  // One binding per run at a time: a second window polling the same run while
-  // its first binding is in flight never binds another tab. That poll leaves
-  // the run tab to the binding in flight, which may still land.
+  // One first binding per run at a time: a second window polling the same
+  // unbound run while its first binding is in flight never binds another tab.
+  // That poll leaves the run tab to the binding in flight, which may still
+  // land. A run that already has a tab is never handed to an older rebind: the
+  // newer poll decides its tab, and the older rebind is superseded.
   for (const other of pendingBinds) {
     if (
+      boundRunTabId === null &&
       other.runId === runId &&
       other.tabId !== tabId &&
       !other.closed &&
@@ -633,9 +636,15 @@ async function resolveAndSetActiveRunTab(explicitTabId, windowId, runId, syncSeq
     });
     // Until the new run and the revoked popups are stored, the previous run
     // stays bound (with no active tab), so every later poll retries the
-    // cleanup and the combined write. A newer change supersedes this one, and
-    // a write it no longer holds is overwritten with the state in force.
-    if (!stored || generation !== runChangeGeneration || !copilotRunActive) {
+    // cleanup and the combined write. A newer change or poll supersedes this
+    // one (a newer poll may have confirmed the previous run on its tab), and a
+    // write it no longer holds is overwritten with the state in force.
+    if (
+      !stored ||
+      generation !== runChangeGeneration ||
+      (syncSeq !== undefined && syncSeq !== copilotSyncSeq) ||
+      !copilotRunActive
+    ) {
       if (stored) void persistRunSnapshot();
       return null;
     }
