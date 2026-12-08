@@ -2480,3 +2480,42 @@ def test_aliased_keywords_beside_a_base_dict_pass_the_firewall() -> None:
 
     record = parse_record({"row_id": "r1", "name": "LONG, JANE"}, SCHEMA)
     assert program(record, Ctx()) == {"status": "OK", "May Day": "r1"}
+
+
+def test_aliased_keywords_beside_a_pair_list_and_canonical_keys() -> None:
+    from openadapt.demo_synthesis import _unalias_code
+
+    code = (
+        "def process_record(record, ctx):\n"
+        "    base = [('status', 'OK')]\n"
+        "    return dict(base, field_1=record.row_id)\n"
+    )
+    out = _unalias_code(code, {"field_1": "May Day"})
+    assert verify_record_program_ast(out, catalog=_catalog(), input_fields=SCHEMA).ok, (
+        out
+    )
+    program = compile_record_program(out, catalog=_catalog(), input_fields=SCHEMA)
+    record = parse_record({"row_id": "r1", "name": "LONG, JANE"}, SCHEMA)
+    assert program(record, object()) == {"status": "OK", "May Day": "r1"}
+
+    # Output key checks match _result_for_key: None cannot overwrite "None",
+    # while "R1" and "r1" share the same canonical key.
+    from types import SimpleNamespace
+
+    runner = object.__new__(BatchQueueRunner)
+    runner.kernel = SimpleNamespace(
+        rejections=0, commits_sent=0, catalog=SimpleNamespace(has_commits=False)
+    )
+    runner.key_field = "row_id"
+    runner.signing_key = None
+    runner.output_dir = Path(".")
+
+    runner.program = lambda rec, ctx: {"row_id": None, "status": "OK"}
+    with pytest.raises(Escalation) as exc:
+        runner._wrapped(SimpleNamespace(row_id="None"), {})("none", 1, 1)
+    assert exc.value.code == "CONFLICTING_OUTPUT_KEY"
+
+    runner.program = lambda rec, ctx: {"row_id": "r1", "status": "OK"}
+    holder: dict[str, object] = {}
+    runner._wrapped(SimpleNamespace(row_id="R1"), holder)("r1", 1, 1)
+    assert holder["output"]["row_id"] == "r1"

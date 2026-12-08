@@ -3138,12 +3138,20 @@ class BatchQueueRunner:
             if not isinstance(output, Mapping):
                 raise Escalation("BAD_OUTPUT", "program must return a dict")
             key = getattr(record, self.key_field)
-            if self.key_field in output and str(output[self.key_field]) != str(key):
-                # The stored key must be this row's: a result naming another
-                # row beside this row's key could be read back as either.
-                raise Escalation(
-                    "CONFLICTING_OUTPUT_KEY", "the program returned another row's key"
-                )
+            if self.key_field in output:
+                out_key = output[self.key_field]
+                if (
+                    not isinstance(out_key, (str, int, float))
+                    or isinstance(out_key, bool)
+                    or canonical_item_key(out_key) != canonical_item_key(key)
+                ):
+                    # The stored key must match the reader's type and canonical
+                    # key checks: None must not overwrite "None", and another
+                    # row's key must not be written beside this row's record.
+                    raise Escalation(
+                        "CONFLICTING_OUTPUT_KEY",
+                        "the program returned another row's key",
+                    )
             holder["output"] = {
                 self.key_field: key,
                 **dict(output),
@@ -3746,11 +3754,20 @@ class _UnaliasKeywords(ast.NodeTransformer):
             and len(node.args) <= 1
             and all(r is not None for r in reals)
         ):
-            # ``{**base, ...}`` keeps the base's items first, as dict() does.
+            # ``{**dict(base), ...}`` keeps the base's items first, accepts
+            # pair sequences just like dict(), and stays metered via dict().
+            base_values = [
+                ast.Call(
+                    func=ast.Name(id="dict", ctx=ast.Load()),
+                    args=[arg],
+                    keywords=[],
+                )
+                for arg in node.args
+            ]
             return ast.copy_location(
                 ast.Dict(
-                    keys=[None] * len(node.args) + [ast.Constant(r) for r in reals],
-                    values=[*node.args, *(kw.value for kw in node.keywords)],
+                    keys=[None] * len(base_values) + [ast.Constant(r) for r in reals],
+                    values=[*base_values, *(kw.value for kw in node.keywords)],
                 ),
                 node,
             )
