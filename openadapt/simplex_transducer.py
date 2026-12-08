@@ -44,6 +44,7 @@ from openadapt.transducer_obligations import (
 from openadapt.transducer_v3_runtime import (
     TransducerV3Hooks,
     observation_state_prefix,
+    with_screen_flags,
 )
 
 try:
@@ -3568,6 +3569,16 @@ class SimplexTransducer:
             return [rec.commit_index for rec in pending_records]
         return []
 
+    @staticmethod
+    def _frame_indices(frame: Any, pending: list[SagaCommitRecord]) -> list[int]:
+        """The pending commits a verification frame covers: those it names in
+        ``verified_commit_indices``, or every pending one when it names none."""
+        named = _extract_attr_or_key(frame, "verified_commit_indices", None)
+        if isinstance(named, Sequence) and not isinstance(named, (str, bytes)):
+            wanted = {i for i in named if not isinstance(i, bool)}
+            return [rec.commit_index for rec in pending if rec.commit_index in wanted]
+        return [rec.commit_index for rec in pending]
+
     def _reconcile_pending_commits(
         self,
         state: EpisodeState,
@@ -3583,7 +3594,9 @@ class SimplexTransducer:
         verified_indices: list[int] = []
 
         if self.rung3_verifier is not None:
-            res = self.rung3_verifier(observation, task, state)
+            res = with_screen_flags(
+                self.rung3_verifier(observation, task, state), observation
+            )
             matched = self._extract_verified_indices(res, pending)
             if matched and self._save_gate_applies(state):
                 if not self._admit_save_evidence(state, res).ok:
@@ -3594,7 +3607,9 @@ class SimplexTransducer:
             pending = self.wal.pending_reconcile(state.run_id, state.task_id)
 
         if pending and self.rung2_verifier is not None:
-            res = self.rung2_verifier(observation, task, state)
+            res = with_screen_flags(
+                self.rung2_verifier(observation, task, state), observation
+            )
             matched = self._extract_verified_indices(res, pending)
             if matched and self._save_gate_applies(state):
                 if not self._admit_save_evidence(state, res).ok:
@@ -3616,9 +3631,9 @@ class SimplexTransducer:
                         )
                         if ok and strength is not None:
                             tier = 1 if strength == "independent_session" else 0
-                            for rec in list(pending):
-                                self._mark_verified(state, rec.commit_index, tier=tier)
-                                verified_indices.append(rec.commit_index)
+                            for idx in self._frame_indices(frame, pending):
+                                self._mark_verified(state, idx, tier=tier)
+                                verified_indices.append(idx)
                             pending = self.wal.pending_reconcile(
                                 state.run_id, state.task_id
                             )
@@ -3641,9 +3656,9 @@ class SimplexTransducer:
                         self._compile_reopen_path(
                             state, observation, state.last_reopen_steps
                         )
-                    for rec in list(pending):
-                        self._mark_verified(state, rec.commit_index, tier=tier)
-                        verified_indices.append(rec.commit_index)
+                    for idx in self._frame_indices(verif_frame, pending):
+                        self._mark_verified(state, idx, tier=tier)
+                        verified_indices.append(idx)
 
         return verified_indices
 

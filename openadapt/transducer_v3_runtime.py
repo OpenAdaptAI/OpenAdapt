@@ -188,16 +188,30 @@ def _whole_token(value: str, text: str) -> bool:
     return re.search(rf"(?<![\w.-]){re.escape(value)}(?![\w-]|\.\w)", text) is not None
 
 
+def _same_control(field_key: str, dom_id: str, w: SavedWrite) -> bool:
+    """``w`` was written to the control ``(field_key, dom_id)``: same field
+    key, and the same DOM id when both have one. Writes restored from a
+    legacy WAL have no id, so they match the key alone."""
+    return w.field_key == field_key and (
+        not dom_id or not w.dom_id or w.dom_id == dom_id
+    )
+
+
 def _current_confirmed(writes: Sequence[SavedWrite]) -> list[str]:
-    """Confirmed values of the latest write to each field: a value a later
+    """Confirmed values of the latest write to each control: a value a later
     commit overwrote (``5`` saved, then ``50``) is no longer on the record."""
-    latest: dict[str, SavedWrite] = {}
-    for n, w in enumerate(writes):
-        key = w.field_key or f"\0{n}"  # writes with no field key never collapse
-        prev = latest.get(key)
-        if prev is None or w.commit_index >= prev.commit_index:
-            latest[key] = w
-    return [w.value for w in latest.values() if w.confirmed and not w.superseded]
+    latest: list[SavedWrite] = []
+    for w in writes:
+        if w.field_key:  # writes with no field key never collapse
+            if any(
+                _same_control(w.field_key, w.dom_id, p)
+                and p.commit_index > w.commit_index
+                for p in latest
+            ):
+                continue
+            latest = [p for p in latest if not _same_control(w.field_key, w.dom_id, p)]
+        latest.append(w)
+    return [w.value for w in latest if w.confirmed and not w.superseded]
 
 
 def _field_key(el: Mapping[str, Any]) -> str:
@@ -211,6 +225,25 @@ def _field_key(el: Mapping[str, Any]) -> str:
 
 #: Raw-observation flags that say the current screen is not a saved record.
 _SCREEN_FLAGS = ("is_editable", "editable", "is_toast", "toast")
+
+
+def with_screen_flags(result: Any, observation: Any) -> Any:
+    """``result`` with this screen's editable and toast flags added, unless a
+    separate session read it: a verifier that read this screen inherits its
+    flags even when its own result doesn't repeat them."""
+    raw_obs = _get(observation, "raw_observation")
+    if not isinstance(result, Mapping) or not isinstance(raw_obs, Mapping):
+        return result
+    view = fresh_view_of(result)
+    if view is not None and view.kind == "separate_session":
+        return result
+    out = dict(result)
+    if raw_obs.get("is_editable") or raw_obs.get("editable"):
+        out["is_editable"] = True
+    if raw_obs.get("is_toast") or raw_obs.get("toast"):
+        out["is_toast"] = True
+    return out
+
 
 #: A saved value shorter than this is too easy to find by chance on a page,
 #: so it confirms a write only in its own reopened field.
@@ -266,9 +299,10 @@ class V3EpisodeState:
     # to: shell or file writes in the workspace, versus GUI / remote commits.
     workspace_commits: int = 0
     non_workspace_commits: int = 0
-    # Field-bound read-back: field key -> value typed since the latest commit;
-    # each commit turns them into writes that must reappear after the save.
-    drafts: dict[str, str] = field(default_factory=dict)
+    # Field-bound read-back: (field key, DOM id) -> value typed since the
+    # latest commit; each commit turns them into writes that must reappear
+    # after the save. Two controls may share a field key, so the id is kept.
+    drafts: dict[tuple[str, str], str] = field(default_factory=dict)
     writes: list[SavedWrite] = field(default_factory=list)
     typed_keys_since_commit: set[str] = field(default_factory=set)
     identity_seen: bool = False
@@ -277,8 +311,7 @@ class V3EpisodeState:
     # container (frame or form, when the read-back provider reports one) tells
     # which fields a save button submits.
     screen_map: dict[str, tuple[str, str]] = field(default_factory=dict)
-    draft_containers: dict[str, str] = field(default_factory=dict)
-    draft_dom_ids: dict[str, str] = field(default_factory=dict)
+    draft_containers: dict[tuple[str, str], str] = field(default_factory=dict)
     writes_restored: bool = False
     screen_on_record: bool = False
     duplicate_warned: set[int] = field(default_factory=set)
@@ -637,22 +670,21 @@ class TransducerV3Hooks:
         ep = self.ep(state)
         form = self._form_of(ep, action)
         for w in ep.writes:
-            if w.field_key in ep.drafts:
+            if any(_same_control(key, dom_id, w) for key, dom_id in ep.drafts):
                 w.superseded, w.confirmed = True, False
-        for key, value in ep.drafts.items():
+        for (key, dom_id), value in ep.drafts.items():
             ep.writes.append(
                 SavedWrite(
                     key,
                     value,
                     state.next_commit_index,
-                    in_form=key in form,
+                    in_form=(key, dom_id) in form,
                     on_record=ep.screen_on_record,
-                    dom_id=ep.draft_dom_ids.get(key, ""),
+                    dom_id=dom_id,
                 )
             )
         ep.drafts.clear()
         ep.draft_containers.clear()
-        ep.draft_dom_ids.clear()
         ep.typed_keys_since_commit.clear()
         raw = _raw(action) or {}
         remote = (
@@ -1088,9 +1120,9 @@ class TransducerV3Hooks:
             if hit is None or value is None:
                 continue
             key, container = hit
-            ep.drafts[key] = str(value)
-            ep.draft_containers[key] = container
-            ep.draft_dom_ids[key] = ids.get(str(target or ""), "")
+            draft = (key, ids.get(str(target or ""), ""))
+            ep.drafts[draft] = str(value)
+            ep.draft_containers[draft] = container
             ep.typed_keys_since_commit.add(key)
 
     @staticmethod
@@ -1111,7 +1143,7 @@ class TransducerV3Hooks:
                 out[selector] = (key, container)
         return out
 
-    def _form_of(self, ep: V3EpisodeState, action: Any) -> set[str]:
+    def _form_of(self, ep: V3EpisodeState, action: Any) -> set[tuple[str, str]]:
         """Draft fields that a save submits: still on screen when the save is
         clicked and, when the provider reports containers, in the save
         control's container. A search box in another frame or form is not part
@@ -1127,14 +1159,14 @@ class TransducerV3Hooks:
         )
         target_container = ep.screen_map.get(target, ("", ""))[1]
         on_screen = {key: cont for key, cont in ep.screen_map.values()}
-        form: set[str] = set()
-        for key in ep.drafts:
-            if key not in on_screen:
+        form: set[tuple[str, str]] = set()
+        for draft in ep.drafts:
+            if draft[0] not in on_screen:
                 continue
-            cont = ep.draft_containers.get(key, "") or on_screen[key]
+            cont = ep.draft_containers.get(draft, "") or on_screen[draft[0]]
             if target_container and cont and cont != target_container:
                 continue
-            form.add(key)
+            form.add(draft)
         return form
 
     # -- crash resume -------------------------------------------------------
@@ -1168,7 +1200,9 @@ class TransducerV3Hooks:
                 if isinstance(fw, Mapping) and fw.get("field_key"):
                     for w in ep.writes:  # a later commit overwrote it (note_commit)
                         if (
-                            w.field_key == fw["field_key"]
+                            _same_control(
+                                str(fw["field_key"]), str(fw.get("dom_id") or ""), w
+                            )
                             and w.commit_index < rec.commit_index
                         ):
                             w.superseded, w.confirmed = True, False
@@ -1232,8 +1266,9 @@ class TransducerV3Hooks:
 
     def _current_form(self, ep: V3EpisodeState, action: Any) -> dict[str, str]:
         form = self._form_of(ep, action)
+        # Keyed by field key, as :meth:`_form_groups` is (a legacy WAL has no ids).
         return {
-            k: _norm_text(v)
+            k[0]: _norm_text(v)
             for k, v in ep.drafts.items()
             if k in form and str(v).strip()
         }
@@ -1352,6 +1387,11 @@ class TransducerV3Hooks:
             ep.screen_on_record = False
             return
         if back is None or readback_refusal(back) is not None:
+            ep.screen_on_record = False
+            return
+        view = fresh_view_of(back)
+        if view is not None and view.kind == "separate_session":
+            # Another session's text never vouches for this screen's fields.
             ep.screen_on_record = False
             return
         saved = _norm_text(back.get("readback_text") or "")
@@ -1502,18 +1542,7 @@ class TransducerV3Hooks:
         if text is None and self.owner.rung2_verifier is not None:
             res = self.owner.rung2_verifier(observation, task, state)
             if isinstance(res, Mapping) and res.get("readback_text") is not None:
-                out = dict(res)
-                view = fresh_view_of(res)
-                if isinstance(raw_obs, Mapping) and (
-                    view is None or view.kind != "separate_session"
-                ):
-                    # Read on this screen: its own flags count even when the
-                    # verifier's text doesn't repeat them.
-                    if raw_obs.get("is_editable") or raw_obs.get("editable"):
-                        out["is_editable"] = True
-                    if raw_obs.get("is_toast") or raw_obs.get("toast"):
-                        out["is_toast"] = True
-                return out
+                return dict(with_screen_flags(res, observation))
         if text is None:
             return None
         out = {

@@ -1232,3 +1232,131 @@ def test_comparison_words_only_drop_a_label_where_they_compare(
     status = ("write", "Status", "Closed")
     expected = [status] + ([extra] if extra else [])
     assert _writes(f"Set Status to 'Closed' and {tail}.") == expected
+
+
+def test_object_frame_naming_commit_2_does_not_verify_pending_commit_1(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    from openadapt.simplex_transducer import SagaState, WriteAheadSagaLog
+
+    wal = tmp_path / "wal.jsonl"
+    task = _task("named-2")
+    first = SimplexTransducer(
+        _Agent(
+            [_fill("#d", "5"), _commit(), {"type": "click"}]
+            + [_fill("#n", "Ships Monday"), {**_commit(), "text": "second"}]
+        ),
+        wal=WriteAheadSagaLog(wal),
+    )
+    first.act(_rec_obs(), task)
+    first.act(_rec_obs(dose="5"), task)  # save 1
+    first.act(_rec_obs(), task)
+    first.act(_rec_obs(), task)
+    first.act(_rec_obs(note="Ships Monday"), task)  # save 2, then the crash
+
+    frame = SimpleNamespace(
+        is_editable=False, is_toast=False, has_delta=True, record_status="Saved",
+        readback_text=MATCH, fresh_view=FRESH, verified_commit_indices=[2],
+    )  # fmt: skip
+    second = SimplexTransducer(
+        _Agent([{"type": "done"}] * 4), wal=WriteAheadSagaLog(wal)
+    )
+    obs = _rec_obs(MATCH, dose="5")
+    obs["verification_frame"] = frame
+    second.act(obs, task)
+    one, two = second.wal.commits_for("r", "named-2")
+    assert one.state is SagaState.PENDING_EFFECT
+    assert two.state is SagaState.VERIFIED
+
+
+@pytest.mark.parametrize("flag", ["is_editable", "is_toast"])
+def test_pending_commit_reconciliation_keeps_this_screens_flags(
+    tmp_path: Path, flag: str
+) -> None:
+    from openadapt.simplex_transducer import SagaState, WriteAheadSagaLog
+
+    wal = tmp_path / "wal.jsonl"
+    task = _task("reconcile-flags")
+    first = SimplexTransducer(
+        _Agent([_fill("#d", "5"), _commit()]), wal=WriteAheadSagaLog(wal)
+    )
+    first.act(_rec_obs(), task)
+    first.act(_rec_obs(dose="5"), task)  # save, then the crash
+
+    second = SimplexTransducer(
+        _Agent([{"type": "done"}] * 4),
+        wal=WriteAheadSagaLog(wal),
+        rung2_verifier=lambda _o, _t, _s: {
+            "verified": True,
+            "readback_text": MATCH,
+            "fresh_view": FRESH,
+        },
+    )
+    second.act(_rec_obs(dose="5", **{flag: True}), task)
+    (commit,) = second.wal.commits_for("r", "reconcile-flags")
+    assert commit.state is not SagaState.VERIFIED
+    state = second.get_state("r", "reconcile-flags")
+    assert _claim(second, state) == "COMPLETED_UNVERIFIED"
+
+
+def test_separate_session_text_never_confirms_local_reopened_fields() -> None:
+    """No flag on this screen, a reopened Dose=5 here, and another session
+    that shows only the name: the two are never combined into VERIFIED."""
+    session = {"kind": "separate_session", "session": "s2"}
+    tr = SimplexTransducer(
+        _Agent([_fill("#d", "5"), _commit()] + [{"type": "done"}] * 4),
+        pinned={"name": "Delta Co"},
+        rung2_verifier=lambda _o, _t, _s: {
+            "readback_text": "Name: Delta Co",
+            "fresh_view": session,
+        },
+    )
+    task = _task("separate-local")
+    tr.act(_rec_obs(), task)
+    tr.act(_rec_obs(dose="5"), task)
+    for _ in range(3):
+        tr.act(_rec_obs(dose="5", reopened=True), task)
+    state = tr.get_state("r", "separate-local")
+    ep = tr._v3.ep(state)
+    assert not ep.screen_on_record
+    assert not any(w.confirmed for w in ep.writes)
+    assert state.save_evidence_commit == 0
+    assert "VERIFIED" not in _outcomes(state)
+    assert _claim(tr, state) == "COMPLETED_UNVERIFIED"
+
+
+def test_same_label_controls_filled_before_one_save_are_both_checked() -> None:
+    def obs(a: str, b: str, *, reopened: bool = False) -> dict[str, Any]:
+        dom = [
+            {"selector": "#a", "id": "a", "tag": "input", "text": "Dose",
+             "value": a, "reopened": reopened},
+            {"selector": "#b", "id": "b", "tag": "input", "text": "Dose",
+             "value": b, "reopened": reopened},
+            {"selector": "Save", "tag": "button", "text": "Save"},
+        ]  # fmt: skip
+        raw = {"dom_elements": dom, "readback_text": "Name: Delta Co"}
+        return {"url": "https://app.test", "raw_observation": raw}
+
+    tr = SimplexTransducer(
+        _Agent(
+            [_fill("#a", "50"), _fill("#b", "5"), _commit()] + [{"type": "done"}] * 4
+        ),
+        pinned={"name": "Delta Co"},
+    )
+    task = _task("same-label-two")
+    tr.act(obs("", ""), task)
+    tr.act(obs("50", ""), task)
+    tr.act(obs("50", "5"), task)  # save
+    for _ in range(3):
+        tr.act(obs("", "5", reopened=True), task)  # id=a lost 50; id=b shows 5
+    state = tr.get_state("r", "same-label-two")
+    writes = {w.dom_id: w for w in tr._v3.ep(state).writes}
+    assert {k: (w.field_key, w.value) for k, w in writes.items()} == {
+        "a": ("input|dose", "50"),
+        "b": ("input|dose", "5"),
+    }
+    assert not writes["a"].confirmed and writes["b"].confirmed
+    assert "VERIFIED" not in _outcomes(state)
+    assert _claim(tr, state) == "COMPLETED_UNVERIFIED"
