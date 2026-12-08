@@ -579,8 +579,15 @@ function hydrateSessionState() {
           ) {
             boundRunId = bound.runId;
             boundRunTabId = Number.isInteger(bound.tabId) ? bound.tabId : null;
-            // Its tab closed while the stored state was unknown.
-            if (Number.isInteger(boundRunTabId) && tabsClosedBeforeHydration.has(boundRunTabId)) {
+            if (!Number.isInteger(boundRunTabId)) {
+              // A run stored with no tab may have lost a tab whose binding and
+              // revocation writes both failed, which storage cannot tell from
+              // a run not yet bound. It is revoked: a run that was still
+              // unbound when the worker stopped binds no tab until a new run
+              // ID starts.
+              revokeRun(boundRunId);
+            } else if (tabsClosedBeforeHydration.has(boundRunTabId)) {
+              // Its tab closed while the stored state was unknown.
               revokeRun(boundRunId);
             }
           }
@@ -692,10 +699,24 @@ function sameOpenerScope(a, b) {
   );
 }
 
+function isPageOpenedTabUrl(url) {
+  if (typeof url !== 'string' || !url || url === 'about:blank') return true;
+  try {
+    const protocol = new URL(url).protocol;
+    return protocol === 'http:' || protocol === 'https:';
+  } catch (e) {
+    return false;
+  }
+}
+
 async function trackOpenedChildTab(tab) {
   // Never track popups or steal focus outside an active OpenAdapt run or recording.
   if (!hasActiveRun()) return null;
   if (!tab || !Number.isInteger(tab.id) || !Number.isInteger(tab.openerTabId)) return null;
+  // Chrome also gives a tab the user opens with + or Ctrl+T the active tab as
+  // its opener. Only a page-opened tab (blank, about:blank or http(s)) is a
+  // popup; a new-tab or other browser page is the user's own tab.
+  if (!isPageOpenedTabUrl(tab.pendingUrl) || !isPageOpenedTabUrl(tab.url)) return null;
   // Only popups opened by the run tab or the recording's tab (or, while
   // recording, by a popup already tracked) join the capture scope.
   const opener = tab.openerTabId;
