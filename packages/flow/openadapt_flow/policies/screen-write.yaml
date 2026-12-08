@@ -1,0 +1,29 @@
+name: screen-write
+description: >-
+  Strict gate for irreversible writes, for systems the runner can't read
+  except through their screens: no unarmed clicks, no vacuous steps, identity
+  required on every record-navigation and write step, a declared effect check
+  on every write (it may read the screen after the save and then the reopened
+  record, instead of a database or API), no unconfirmed effect bindings, and
+  human sign-off for any thinly-evidenced step. It is record-write without
+  the idempotency-key rule; repeated saves are held off by the run's
+  at-most-once ledger instead.
+prohibit_unarmed_clicks: true
+prohibit_vacuous_postconditions: true
+require_identity_for:
+  - entity_navigation
+  - write
+require_system_effects_for:
+  - write
+prohibit_unconfirmed_effect_bindings: true
+require_screen_postconditions_for:
+  - write
+  - save
+  - submit
+  - create
+  - update
+  - delete
+  - confirm
+  - send
+max_unverified_steps: 0
+require_human_approval_below_confidence: 0.8

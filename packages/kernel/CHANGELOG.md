@@ -27,6 +27,16 @@
   does not list `fields_not_read`, the same rule as the types and JavaScript
   verifiers (checked on the shared signed vectors). With `minimum_level`
   above 1, a run with no proof is not `VERIFIED`.
+- Fix: the non-DOM executor no longer signs `VERIFIED` without a reload.
+  Its read-back proof names a reload channel (`fresh_reload` or
+  `cross_tab`), which the receipt bridge grades as level 3, but it used that
+  channel by default even when no `post_commit_refresh` ran. Then OCR read
+  the editor the commit left on screen, so a save that never persisted could
+  get a `VERIFIED` receipt with basis `fresh_reload`. Now a commit with no
+  `post_commit_refresh` ends `ESCALATED` (`readback_without_reload`) and a
+  person checks it. Callers that reload after the commit pass the reload as
+  `post_commit_refresh`. An async `post_commit_refresh` (which the executor
+  can't await) counts as no reload.
 
 - `token_boundary_check`, and through it `verify_sqlite_ro`,
   `verify_pdf_readback`, `verify_cross_tab_dom` and the non-DOM adapter, uses

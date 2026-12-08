@@ -133,6 +133,8 @@ def run_own(
         _ending(result, say=say, hint=hint, quote=quote, app_url=url)
         return result
 
+    from openadapt.quickstart import view
+
     say("Your own task, in the sample app (synthetic data, on this computer).")
     with sample_factory(root, visible=visible) as app:
         say("")
@@ -154,8 +156,9 @@ def run_own(
             run = app.run(index, note)
             runs.append(run)
             say(f'   "{note}"')
+            label = run.plain_label if run.checked else view.stopped_status(run)
             say(
-                f"     {run.plain_label}: {run.effects_confirmed} of "
+                f"     {label}: {run.effects_confirmed} of "
                 f"{run.effects_required} record checks, {run.model_calls} model calls"
             )
         app.seal(runs)
