@@ -53,6 +53,7 @@ from typing import TYPE_CHECKING, Any, Iterable, Mapping, Optional
 from urllib.parse import parse_qsl, quote, urlsplit
 
 from openadapt_flow import sealed_set as _sealed
+from openadapt_flow.capture_bodies import response_hidden
 from openadapt_flow.runtime.effects._common import judge_records
 from openadapt_flow.runtime.effects.effect import (
     Effect,
@@ -245,6 +246,8 @@ class ReadSearch:
     uncovered: list[str] = field(default_factory=list)
     #: Reads that would not work as generated. Any entry keeps it a draft.
     problems: list[str] = field(default_factory=list)
+    #: The capture header says raw bodies: no write or read is minimized.
+    raw_capture: bool = False
     #: True when every table the save could touch is read (a database path),
     #: or a person declared the read complete (``--complete-read``).
     closed_world: bool = False
@@ -533,13 +536,24 @@ def _templated(url: str, lookup: Mapping[str, str]) -> _Templated:
 def _write_values(
     line: Mapping[str, Any], *, excluded_values: Iterable[str] = ()
 ) -> dict[str, str]:
-    """Field -> value the write sent (form or JSON body)."""
+    """Field -> value the write sent (form or JSON body).
+
+    A minimized capture's body gives its kept fields only
+    (:mod:`openadapt_flow.capture_bodies`); :func:`_write_unseen` says what
+    it withheld. Callers must not read a missing field as "not sent".
+    """
+
+    from openadapt_flow.capture_bodies import CaptureBodyRefused, request_body
 
     values: dict[str, str] = {}
-    for pair in line.get("form") or []:
+    try:
+        seen = request_body(line)
+    except CaptureBodyRefused:
+        seen = None
+    for pair in (seen.form if seen is not None else None) or []:
         if isinstance(pair, (list, tuple)) and len(pair) == 2:
             values[str(pair[0])] = str(pair[1])
-    body = line.get("body")
+    body = seen.text if seen is not None else None
     if isinstance(body, str) and body.strip():
         try:
             parsed = json.loads(body)
@@ -551,6 +565,56 @@ def _write_values(
     for key, value in parse_qsl(urlsplit(str(line.get("url") or "")).query):
         values.setdefault(key, value)
     return values
+
+
+def _write_unreadable(
+    line: Mapping[str, Any], *, raw_capture: bool = False
+) -> Optional[str]:
+    """Why the capture kept nothing of this write's body to read, or None.
+
+    None for a raw capture, and for a binary body no raw capture reads
+    either.
+    """
+
+    from openadapt_flow.capture_bodies import (
+        CaptureBodyRefused,
+        request_body,
+        request_hidden,
+    )
+
+    if not request_hidden(line, raw_capture=raw_capture):
+        return None
+    try:
+        request_body(line, what=f"{line.get('method')} request")
+    except CaptureBodyRefused as exc:
+        return f"{exc.why}; record with --capture-network-bodies raw"
+    return None
+
+
+def _write_unseen(
+    line: Mapping[str, Any], *, raw_capture: bool = False
+) -> Optional[str]:
+    """Why the capture doesn't show everything this write sent, or None:
+    its body is unreadable (:func:`_write_unreadable`) or fields of it were
+    withheld."""
+
+    from openadapt_flow.capture_bodies import (
+        RECORD_HINT,
+        request_body,
+        request_hidden,
+    )
+
+    unreadable = _write_unreadable(line, raw_capture=raw_capture)
+    if unreadable or not request_hidden(line, raw_capture=raw_capture):
+        return unreadable
+    what = f"{line.get('method')} request"
+    seen = request_body(line, what=what)
+    if seen.withheld_all:
+        return (
+            f"the capture withheld the {what}'s "
+            f"{', '.join(seen.withheld_all)}; {RECORD_HINT}"
+        )
+    return None
 
 
 def _save_event_times(recording_dir: Path) -> tuple[Optional[float], Optional[float]]:
@@ -1080,6 +1144,9 @@ def reads_from_network(
     network = load_network(recording_dir)
     if not network:
         return
+    from openadapt_flow.network_capture import bodies_mode
+
+    search.raw_capture = bodies_mode(recording_dir) == "raw"
     lookup, _ = param_lookup(params)
     first, last, writes = save_window(recording_dir, network)
     search.save_t = last
@@ -1095,6 +1162,19 @@ def reads_from_network(
         if str(line.get("method") or "").upper() == "GET" and _ok(line)
     ]
     after_gets = [line for line in gets if last is None or _t(line) > last]
+    hidden = [
+        line
+        for line in after_gets
+        if response_hidden(line, raw_capture=search.raw_capture)
+    ]
+    if hidden:
+        # A record check compares whole records; a minimized response holds
+        # only declared fields (or, for a page, nothing), so it is not read.
+        search.notes.append(
+            f"{len(hidden)} read(s) after the save have responses the capture "
+            "kept only declared fields of; a record check from the capture "
+            "reads whole records, so record with --capture-network-bodies raw"
+        )
     candidates: list[tuple[tuple[Any, ...], Surface]] = []
     rejected: list[str] = []
     seen_urls: set[str] = set()
@@ -1150,11 +1230,14 @@ def reads_from_network(
     for line in writes:
         sent = set(_write_values(line, excluded_values=params.values()).values())
         if not sent & read_back:
+            # A withheld value may be the one read back, or not: say which
+            # the capture can't show instead of "no read returns it".
             tpl = _templated(str(line.get("url") or ""), lookup)
-            search.uncovered.append(
-                f"{line.get('method')} {tpl.safe}: no read returns what this "
-                "request sent"
+            why = (
+                _write_unseen(line, raw_capture=search.raw_capture)
+                or "no read returns what this request sent"
             )
+            search.uncovered.append(f"{line.get('method')} {tpl.safe}: {why}")
 
 
 # -- database read path --------------------------------------------------------
@@ -1381,6 +1464,11 @@ def _apply_sent_constants(search: ReadSearch, params: Mapping[str, str]) -> None
         _write_values(line, excluded_values=params.values())
         for line in search.write_requests
     ]
+    for line in search.write_requests:
+        why = _write_unseen(line, raw_capture=search.raw_capture)
+        if why:
+            # Fewer sent constants to tell the saved record apart: say so.
+            search.notes.append(f"the check can't match on every sent value: {why}")
     for surface in search.surfaces:
         if not surface.is_target:
             continue

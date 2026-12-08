@@ -131,7 +131,9 @@ class ActingScreenVerifier:
         patient = found.group(1).lower()
         rows = []
         for item in items:
-            kind, _, note = item.partition(" — ")
+            # "Type: <type> | Note: <note>" (the record view's labelled fields).
+            kind, _, note = item.partition(" | Note: ")
+            kind = kind.removeprefix("Type: ")
             rows.append(
                 {"patient_id": patient, "type": kind.strip(), "note": note.strip()}
             )

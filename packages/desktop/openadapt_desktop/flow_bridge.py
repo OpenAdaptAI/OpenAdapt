@@ -808,8 +808,9 @@ class FlowBridge:
 
         Flow serves its own synthetic clinic app with made-up patients on this
         computer, records the sample task, builds it, runs it with the record
-        check on, and (with ``break_it``) runs it again against a backend that
-        drops the save after the screen says "saved". Nothing here needs an
+        check on, and (with ``break_it``) runs it again against a save that
+        keeps the encounter but drops the typed note while the screen says
+        "saved". Nothing here needs an
         operating-system permission, an account, or the operator's apps.
         """
 

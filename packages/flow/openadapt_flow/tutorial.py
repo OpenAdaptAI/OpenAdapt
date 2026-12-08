@@ -83,12 +83,13 @@ TUTORIAL_POLICY = "clinical-write"
 #: key so the mined contract can assert at-most-once honestly.
 TUTORIAL_ENTRY_QUERY = "?fault=ok&idempotency=demo#tasks"
 
-#: The fault mode ``--break-it`` injects.  ``optimistic`` is the sharpest
-#: demonstration of the product's claim: the backend REJECTS the write AFTER
-#: the application has already painted its success banner, so every on-screen
-#: check passes while nothing landed in the system of record.  Only an
-#: independent read of that system can catch it -- which is the point.
-TUTORIAL_BREAK_FAULT = "optimistic"
+#: The fault mode ``--break-it`` injects.  ``partial`` is a partial save: the
+#: backend stores the encounter but drops the typed note, as real apps do when
+#: a field fails a length, encoding or mapping rule without an error.  The app
+#: shows its usual saved message and the note it just sent.  Reopening the
+#: record shows the encounter with a blank note -- what a careful person sees
+#: when they check their work, and what the record check reads.
+TUTORIAL_BREAK_FAULT = "partial"
 
 #: The entry query for the ``--break-it`` rerun.  Identical to the clean
 #: query except for the fault mode; the bundle, the policy, the gate, and the
@@ -114,19 +115,21 @@ class BreakItResult:
     execution_outcome: str
     transaction_outcome: Optional[str]
     transaction_billable: Optional[bool]
-    #: The lie, observed: the consequential step's on-screen postconditions
-    #: all passed (the application painted its success banner) even though the
-    #: write never landed.
+    #: The consequential step's on-screen postconditions all passed: the app
+    #: showed its saved message, so the screen alone looked like a good save.
     screen_claimed_success: bool
-    #: The success banner's text as observed on screen at the halt, if any.
+    #: The saved message's text as observed on screen at the halt, if any.
     screen_claim_text: Optional[str]
     effects_required: int
     effects_refuted: int
     #: The engine's own explanation of the halt, verbatim from the report.
     halt_reason: str
-    #: Rows in the independent system of record after the run (0: the write
-    #: the screen claimed was never persisted).
+    #: Rows in the independent system of record after the run.  On the
+    #: partial save the encounter row exists, so this is 1.
     system_of_record_records: int
+    #: Of those rows, how many hold the note exactly as it was typed (0: the
+    #: save kept the encounter and dropped the note).
+    notes_as_typed: int
 
 
 @dataclass
@@ -151,8 +154,8 @@ class TutorialResult:
     reported_to_metering: bool = False
     receipt_paths: dict[str, Path] = field(default_factory=dict)
     #: Present only when the tutorial ran with ``break_it=True``: the same
-    #: certified bundle, rerun against a backend that lies, and the engine's
-    #: halt that caught it.
+    #: certified bundle, rerun against a backend that drops the typed note,
+    #: and the engine's halt that caught it.
     break_it: Optional[BreakItResult] = None
 
 
@@ -512,7 +515,7 @@ def run_tutorial_workflow(
     entry_url = f"{base_url.rstrip('/')}/{entry_query}"
 
     # The independent oracle: it reads the backend store over HTTP, never the
-    # screen, so an optimistic banner cannot make it confirm anything.
+    # screen, so a saved message cannot make it confirm anything.
     verifier = _build_demo_effect_verifier(base_url)
     gate = evaluate_run_gate(
         workflow,
@@ -578,10 +581,10 @@ def run_tutorial(
     independent effect verification) -> receipt.
 
     With ``break_it=True`` the SAME certified bundle is then rerun against a
-    backend that injects the :data:`TUTORIAL_BREAK_FAULT` fault -- the server
-    rejects the write after the application has already painted its success
-    banner -- and the engine is expected to HALT rather than believe the
-    screen.  The rerun's evidence lands in ``<work_dir>/run-broken`` and on
+    backend that injects the :data:`TUTORIAL_BREAK_FAULT` fault -- the save
+    keeps the encounter but drops the typed note, while the app still shows
+    it as saved -- and the engine is expected to HALT when the record it
+    reads back has a blank note.  The rerun's evidence lands in ``<work_dir>/run-broken`` and on
     :attr:`TutorialResult.break_it`.  If the engine does NOT halt, this
     function raises: an uncaught injected fault is a product failure, never a
     tutorial variant.
@@ -771,22 +774,21 @@ def _run_break_it(
     headed: bool,
     say: Callable[[str], None],
 ) -> BreakItResult:
-    """Rerun the certified bundle against a lying backend and prove the halt.
+    """Rerun the certified bundle against a partial save and prove the halt.
 
-    The backend now runs in ``optimistic`` fault mode: it REJECTS the write,
-    but only after the application has already painted its success banner.
-    Every on-screen check therefore passes.  The engine's independent read of
-    the system of record is the only thing standing between that screen and a
-    claimed success -- and the run must end HALTED because of it.
+    The backend now runs in ``partial`` fault mode: it stores the encounter
+    but drops the typed note.  The app still closes the form and shows its
+    saved message, so every on-screen check passes.  Reading the record back
+    shows the note is blank, and the run must end HALTED because of it.
     """
 
     from openadapt_flow.mockmed.fault_server import serve
     from openadapt_flow.report import render_run_report
 
     say("")
-    say("[break-it] Rerun the SAME certified bundle, but this time the backend")
-    say(f"[break-it] runs fault mode {TUTORIAL_BREAK_FAULT!r}: it rejects the write,")
-    say("[break-it] so the save never reaches the record.")
+    say("[break-it] Rerun the SAME certified bundle, but this time the app")
+    say(f"[break-it] runs fault mode {TUTORIAL_BREAK_FAULT!r}: it saves the encounter")
+    say("[break-it] and drops the typed note.")
     base_url, _db, stop = serve()
     try:
         report = run_tutorial_workflow(
@@ -797,7 +799,7 @@ def _run_break_it(
             headed=headed,
             entry_query=TUTORIAL_BREAK_ENTRY_QUERY,
         )
-        record_count = len(_records(base_url))
+        records = _records(base_url)
     finally:
         stop()
     report_path = render_run_report(run_dir)
@@ -826,10 +828,15 @@ def _run_break_it(
             (text for text in report.halt.observed_texts if "saved" in text.lower()),
             None,
         )
+    typed_note = TUTORIAL_NOTE
+    params = getattr(workflow, "params", None)
+    if isinstance(params, dict):
+        typed_note = str(params.get("note", TUTORIAL_NOTE))
+    notes_as_typed = sum(1 for record in records if record.get("note") == typed_note)
     envelope = report.outcome_envelope
     say(
-        f"[break-it] {report.execution_outcome}: the system of record holds "
-        f"{record_count} record(s); the screen said otherwise."
+        f"[break-it] {report.execution_outcome}: the record holds "
+        f"{len(records)} encounter(s), {notes_as_typed} with the note as typed."
     )
     return BreakItResult(
         run_dir=run_dir,
@@ -845,7 +852,8 @@ def _run_break_it(
         ),
         effects_refuted=refuted,
         halt_reason=(report.halt.reason if report.halt is not None else ""),
-        system_of_record_records=record_count,
+        system_of_record_records=len(records),
+        notes_as_typed=notes_as_typed,
     )
 
 

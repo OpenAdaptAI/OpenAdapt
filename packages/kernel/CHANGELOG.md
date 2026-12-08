@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- Receipt bridge: a `post_save_screen` proof channel. Its line is confirmed,
+  and the evidence scope says `VERIFIED` with basis `post_save_screen`
+  (level 1, or `reopened_record` at level 2 after a reopen), only when the
+  proof's `screen_check` says every intended value was read on the screen
+  and matched, the form left edit mode, no error is shown, and the sign of
+  the save is not only a banner. Otherwise the line is not checked and the
+  receipt is not `VERIFIED`. The same rule as
+  `openadapt_types.check_level.post_save_screen_basis`, tested on the shared
+  cases. `ReadBackProof` gains an optional `screen_check`, and `is_valid`
+  refuses a `post_save_screen` proof whose check is incomplete.
+- Receipt bridge: a proof channel the bridge does not know no longer counts
+  as a level 3 `fresh_reload` read. Its line is not checked, so the receipt
+  is not `VERIFIED`. `ReadBackProof.is_valid()` refuses such a channel too,
+  so the native kernel receipt and the bridge agree.
+- Receipt bridge: `minimum_level` (default 1) sets the weakest check level
+  the caller's policy accepts. A regulated caller passes 3; a run whose
+  weakest read is below it is `UNKNOWN` (`below_verified_level`).
+- A redacted receipt carries only the screen check's counts and flags. A
+  check with any other key does not count, and `mint_receipt` refuses to
+  sign a result whose accepted proof no longer validates.
+- `verify_unified_dsse_receipt` refuses a receipt with a screen basis
+  unless every line is confirmed, no line lists `field_values` and the block
+  does not list `fields_not_read`, the same rule as the types and JavaScript
+  verifiers (checked on the shared signed vectors). With `minimum_level`
+  above 1, a run with no proof is not `VERIFIED`.
 - Fix: the non-DOM executor no longer signs `VERIFIED` without a reload.
   Its read-back proof names a reload channel (`fresh_reload` or
   `cross_tab`), which the receipt bridge grades as level 3, but it used that
@@ -12,9 +37,6 @@
   person checks it. Callers that reload after the commit pass the reload as
   `post_commit_refresh`. An async `post_commit_refresh` (which the executor
   can't await) counts as no reload.
-- Fix: the receipt bridge no longer grades a proof channel it does not know
-  as a level 3 `fresh_reload` read. That line is not checked, so the receipt
-  is not `VERIFIED`.
 
 - `token_boundary_check`, and through it `verify_sqlite_ro`,
   `verify_pdf_readback`, `verify_cross_tab_dom` and the non-DOM adapter, uses

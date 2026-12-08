@@ -116,13 +116,6 @@ const NAV: {
   { route: "results", label: "Results", shortcut: "⌘3" },
 ];
 
-const LIFECYCLE_STAGES = [
-  { step: "01", label: "Demonstrate", detail: "Capture once" },
-  { step: "02", label: "Compile", detail: "$0.00 / run" },
-  { step: "03", label: "Verify & heal", detail: "Deterministic" },
-  { step: "04", label: "Signed receipt", detail: "Audit proof" },
-] as const;
-
 function NavIcon({ route }: { route: "tasks" | "needs" | "results" }) {
   const common = {
     width: 16,
@@ -1097,24 +1090,6 @@ export default function App() {
               ))}
             </nav>
 
-            <section className="sidebar-lifecycle" aria-label="Execution lifecycle">
-              <div className="sidebar-section-label">Runtime pipeline</div>
-              <ol className="lifecycle-list">
-                {LIFECYCLE_STAGES.map((stage) => (
-                  <li key={stage.step}>
-                    <span className="lifecycle-num tnum">{stage.step}</span>
-                    <span className="lifecycle-name">{stage.label}</span>
-                    <span className="lifecycle-meta tnum">{stage.detail}</span>
-                  </li>
-                ))}
-              </ol>
-              <div className="sidebar-provenance">
-                <span className="prov-chip">compiled-plan</span>
-                <span className="prov-chip">deterministic</span>
-                <span className="prov-chip prov-chip-accent">Veto-4B-r6</span>
-              </div>
-            </section>
-
             <div className="desktop-shell-spacer" />
 
             <div className="sidebar-footer">
@@ -1167,23 +1142,7 @@ export default function App() {
         <div className="desktop-workspace">
           <div className="workspace-topbar">
             <div className="workspace-crumb">
-              <span className="workspace-crumb-root">Workspace</span>
-              <span className="workspace-crumb-sep" aria-hidden="true">/</span>
               <span className="workspace-crumb-current">{routeBreadcrumb(route)}</span>
-            </div>
-            <div className="workspace-topbar-meta">
-              <span className="prov-badge">
-                <span className="prov-badge-key">Agent</span>
-                <span className="prov-badge-val mono">compiled-plan</span>
-              </span>
-              <span className="prov-badge">
-                <span className="prov-badge-key">Verifier</span>
-                <span className="prov-badge-val mono">deterministic · Veto-4B-r6</span>
-              </span>
-              <span className="prov-badge prov-badge-ok">
-                <StatusDot tone={cloudConnected ? "ok" : "run"} />
-                <span className="prov-badge-val">{cloudConnected ? "Synced" : "Local"}</span>
-              </span>
             </div>
           </div>
 

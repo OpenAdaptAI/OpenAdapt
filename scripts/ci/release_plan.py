@@ -6,7 +6,8 @@ Merging a reviewed version bump is the authorization to publish. Each run
 every package and publishes a package when all of these hold:
 
 - the newest commit on main's first-parent history that changed the package
-  has a successful push run with the package's own jobs run and passed
+  has a successful push run with the package's own jobs run and passed, or
+  a later first-parent commit with the identical package tree does
   (scripts/ci/newest_green.py, the rule desktop-release.yml set);
 - the version in its pyproject.toml is not on PyPI, is higher than every
   version PyPI has, and has no tag yet;

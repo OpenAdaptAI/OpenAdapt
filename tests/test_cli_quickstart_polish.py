@@ -80,10 +80,11 @@ def test_explicit_out_is_honored_verbatim(story_calls):
 @pytest.mark.parametrize(
     ("argv", "expected"),
     [
-        ([], {"break_it": True, "verbose": False}),
-        (["--no-break"], {"break_it": False}),
+        ([], {"last_act": True, "verbose": False}),
+        (["--no-restart"], {"last_act": False}),
+        # The old name still works.
+        (["--no-break"], {"last_act": False}),
         (["--verbose"], {"verbose": True}),
-        (["--break-it"], {"break_it": True}),
     ],
 )
 def test_quickstart_options_reach_the_story(story_calls, monkeypatch, argv, expected):
