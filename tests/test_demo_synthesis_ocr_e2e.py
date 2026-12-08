@@ -1,0 +1,1039 @@
+"""End-to-end demo synthesis on a screen read only through pixels and OCR.
+
+The app is a small server-rendered patient chart (lookup, encounter table,
+paged notes with a copy button, a paged order list with order detail pages,
+and pop-up dialogs that dim the page). The kernel under test,
+``PixelAnchorKernel``, gets a screen object that can only take screenshots,
+click, type and use the clipboard. Its Playwright page is wrapped so that
+any DOM text read (locators, ``inner_text``, page content, scripts other
+than the two clipboard calls) raises. Every value the program sees comes from
+local OCR of rendered PNG screenshots, the way a remote desktop client sees
+an app.
+
+What is checked:
+
+* Dialogs are found from pixels (a dimmed page with a bright panel), taught
+  once from a zero-PHI card built from OCR words, and matched again by the
+  ``LivingBranchTable`` from OCR words. Both dialogs have two buttons whose
+  borders are 10 px apart, and the card lists them as two options.
+* The encounter table is parsed from OCR. To exercise the date parser's
+  tolerance for a zero read as the letter O, the OCR layer is wrapped to
+  replace the leading zero of every date-shaped word with the letter O. The
+  program's dates come out right and no real date reaches the synthesizer in
+  either form.
+* ``collect_paginated`` and ``collect_list_and_detail``, the shifter, the
+  egress guard, the AST firewall, leave-one-out replay, the batch runner and
+  its Ed25519 receipts all run on this surface.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import html
+import json
+import re
+import threading
+import urllib.parse
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+sync_api = pytest.importorskip("playwright.sync_api")
+pytest.importorskip("openadapt_flow.compiler.living_program")
+pytest.importorskip("openadapt_flow.vision.ocr")
+pytest.importorskip("openadapt_kernel.egress_guard")
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (  # noqa: E402
+    Ed25519PrivateKey,
+)
+from openadapt_flow.compiler.living_program import LivingBranchTable  # noqa: E402
+
+from openadapt.demo_synthesis import (  # noqa: E402
+    DATE_RE,
+    AnchorCatalog,
+    AnchorSpec,
+    BatchQueueRunner,
+    CrystallizationLoop,
+    DateParam,
+    DemoTrace,
+    Escalation,
+    FormatPreservingPhiShifter,
+    InterruptState,
+    RecordingKernel,
+    Resolution,
+    TraceSynthesizer,
+    assemble_output,
+    compile_record_program,
+    parse_record,
+    read_worklist,
+    record_to_json,
+    recover_home_state,
+    verify_record_program_ast,
+)
+from openadapt.demo_synthesis_pixel import PixelAnchorKernel, local_ocr  # noqa: E402
+from openadapt.transducer_concurrency import SharedWorkLease  # noqa: E402
+from openadapt.wrap_sdk import verify_wrap_receipt  # noqa: E402
+
+PORTAL = "chart-pixels.example"
+TODAY = dt.date(2026, 12, 1)
+F = "%m/%d/%Y"
+VIEWPORT = {"width": 900, "height": 600}
+INPUT_SCHEMA = {
+    "row_id": "label",
+    "name": "name",
+    "mrn": "identifier",
+    "visit_date": "date",
+}
+OUTPUT_SCHEMA = {
+    "status": "label",
+    "admit": "date",
+    "notes": [{"date": "date", "text": "free_text"}],
+    "orders": [{"title": "label", "text": "free_text"}],
+}
+SKIP = ("In Error", "Discontinued", "OK", "NO_ENCOUNTER")
+SHIFT_SECRET = b"demo-synthesis-ocr-test-secret-1"
+
+# --- world -----------------------------------------------------------------------
+
+
+@dataclass
+class Note:
+    date: dt.date
+    status: str  # Signed or In Error
+    text: str
+
+
+@dataclass
+class Order:
+    title: str
+    status: str  # Active or Discontinued
+    text: str
+
+
+@dataclass
+class Patient:
+    last: str
+    first: str
+    mrn: str
+    encounters: list[tuple[dt.date, dt.date, str]]
+    notes: list[Note]
+    orders: list[Order]
+    dialog: str | None = None
+    visit: dt.date = TODAY
+
+    def row(self, row_id: str) -> dict[str, str]:
+        return {
+            "row_id": row_id,
+            "name": f"{self.last}, {self.first}",
+            "mrn": self.mrn,
+            "visit_date": self.visit.strftime(F),
+        }
+
+
+def _d(text: str) -> dt.date:
+    return dt.datetime.strptime(text, F).date()
+
+
+def _patient(
+    last: str,
+    first: str,
+    mrn: str,
+    admit: str,
+    discharge: str,
+    notes: list[tuple[str, str, str]],
+    orders: list[tuple[str, str, str]],
+    dialog: str | None = None,
+) -> Patient:
+    a, b = _d(admit), _d(discharge)
+    return Patient(
+        last,
+        first,
+        mrn,
+        [
+            (a, b, "Medicine"),
+            (a - dt.timedelta(days=200), a - dt.timedelta(days=196), "Cardiology"),
+        ],
+        [Note(_d(day), status, text) for day, status, text in notes],
+        [Order(title, status, text) for title, status, text in orders],
+        dialog,
+        a + dt.timedelta(days=1),
+    )
+
+
+PATIENTS = [
+    _patient(
+        "HARTWELL",
+        "MAREN",
+        "4471029",
+        "04/14/2025",
+        "04/18/2025",
+        [
+            ("04/15/2025", "Signed", "Patient walked the hall twice today."),
+            ("04/16/2025", "In Error", "Wrong chart entry please ignore."),
+            ("04/17/2025", "Signed", "Plan discharge home tomorrow morning."),
+            ("09/20/2024", "Signed", "Clinic visit before the stay."),
+        ],
+        [
+            ("Basic metabolic panel", "Active", "Draw with morning labs."),
+            ("Chest film", "Discontinued", "Cancelled by the team."),
+            ("Physical therapy consult", "Active", "Evaluate gait and balance."),
+        ],
+        dialog="reminder",
+    ),
+    _patient(
+        "QUENNEL",
+        "ODETTE",
+        "5820316",
+        "02/03/2025",
+        "02/09/2025",
+        [
+            ("02/04/2025", "Signed", "Fever resolved after the first dose."),
+            ("02/08/2025", "Signed", "Tolerating a regular diet now."),
+        ],
+        [("Blood culture", "Active", "Two sets from two sites.")],
+    ),
+    _patient(
+        "VANTERPOOL",
+        "ISIDORE",
+        "6093471",
+        "06/10/2025",
+        "06/16/2025",
+        [
+            ("06/11/2025", "Signed", "Pain is controlled on oral medicine."),
+            ("06/12/2025", "In Error", "Duplicate note entered by mistake."),
+            ("06/15/2025", "Signed", "Wound edges are clean and dry."),
+        ],
+        [
+            ("Wound care", "Active", "Change the dressing every day."),
+            ("Complete blood count", "Active", "Repeat in two days."),
+            ("Urine culture", "Discontinued", "Not needed after review."),
+        ],
+    ),
+    # Batch rows: the second one shows a dialog the demonstrations never saw.
+    _patient(
+        "BRANDVOLD",
+        "TEODORA",
+        "7314852",
+        "03/02/2025",
+        "03/06/2025",
+        [("03/03/2025", "Signed", "Breathing is easier this morning.")],
+        [("Oxygen titration", "Active", "Keep saturation above ninety.")],
+    ),
+    _patient(
+        "MUIRHEAD",
+        "CASIMIR",
+        "8250637",
+        "07/21/2025",
+        "07/27/2025",
+        [
+            ("07/22/2025", "Signed", "Swelling in the left leg is better."),
+            ("07/26/2025", "In Error", "Entered on the wrong day."),
+        ],
+        [
+            ("Leg ultrasound", "Active", "Look for a clot in the left leg."),
+            ("Heparin drip", "Discontinued", "Switched to tablets."),
+        ],
+        dialog="alert",
+    ),
+    _patient(
+        "SELLWOOD",
+        "PRISCA",
+        "9146205",
+        "10/05/2025",
+        "10/08/2025",
+        [
+            ("10/06/2025", "Signed", "Ate a full breakfast and lunch."),
+            ("10/07/2025", "Signed", "Ready for discharge with home care."),
+        ],
+        [
+            ("Dietitian consult", "Active", "Review salt intake at home."),
+            ("Home care referral", "Active", "Nurse visit within two days."),
+        ],
+    ),
+]
+DEMOS = PATIENTS[:3]
+BATCH = PATIENTS[3:]
+BY_MRN = {p.mrn: p for p in PATIENTS}
+
+DIALOGS = {
+    "reminder": (
+        "Visit reminder: confirm the visit reason today.",
+        "Continue",
+        "Dismiss",
+    ),
+    "alert": (
+        "Clinical alert: review the care plan before charting.",
+        "Acknowledge",
+        "Dismiss",
+    ),
+}
+CHOICE = {"reminder": "Continue", "alert": "Acknowledge"}
+
+
+def expected(p: Patient, row_id: str) -> dict[str, Any]:
+    admit, discharge, _ = p.encounters[0]
+    return {
+        "row_id": row_id,
+        "status": "OK",
+        "admit": admit.strftime(F),
+        "notes": [
+            {"date": n.date.strftime(F), "text": n.text}
+            for n in p.notes
+            if n.status == "Signed" and admit <= n.date <= discharge
+        ],
+        "orders": [
+            {"title": o.title, "text": o.text} for o in p.orders if o.status == "Active"
+        ],
+    }
+
+
+# --- the app ----------------------------------------------------------------------
+
+_CSS = """
+*{box-sizing:border-box}
+body{margin:0;font-family:Arial,Helvetica,sans-serif;font-size:18px;color:#1a1a1a;
+     background:#fff}
+.a{position:absolute;white-space:nowrap}
+a.btn,button.btn{position:absolute;display:inline-block;padding:6px 14px;
+     border:1px solid #777;border-radius:4px;background:#f2f2f2;color:#1a1a1a;
+     text-decoration:none;font-size:18px;font-family:inherit;cursor:pointer}
+.off{position:absolute;padding:6px 14px;color:#b5b5b5;border:1px solid #e6e6e6;
+     border-radius:4px}
+table{position:absolute;left:20px;top:64px;border-collapse:collapse}
+td,th{width:200px;text-align:left;padding:6px 0;font-weight:normal}
+#dim{position:fixed;inset:0;background:rgba(0,0,0,.6)}
+#panel{position:absolute;left:220px;top:180px;width:460px;background:#fff;
+     padding:24px;border-radius:6px}
+#panel .actions{margin-top:28px;text-align:right}
+#panel button{font-size:18px;font-family:inherit;padding:8px 16px;margin:0;
+     border:1px solid #777;border-radius:4px;background:#f2f2f2}
+#panel button + button{margin-left:10px}
+"""
+
+PER_ORDER_PAGE = 2
+
+
+class ChartApp:
+    def __init__(self) -> None:
+        self.dialog_on: set[str] = set()
+        self.dialogs_shown: list[str] = []
+        self.lock = threading.Lock()
+
+    def page(self, path: str, query: dict[str, str]) -> str:
+        if path == "/":
+            return (
+                '<div class="a" style="left:20px;top:16px">Patient Lookup</div>'
+                '<form action="/chart"><div class="a" style="left:20px;top:80px">'
+                'MRN</div><input name="mrn" autocomplete="off" style="position:'
+                'absolute;left:90px;top:72px;width:260px;height:38px;font-size:18px">'
+                '<button class="btn" style="left:380px;top:72px">Open Chart</button>'
+                "</form>"
+            )
+        p = BY_MRN[query["mrn"]]
+        head = (
+            f'<div class="a" style="left:20px;top:16px">{p.last}, {p.first}'
+            f"&nbsp;&nbsp;&nbsp;&nbsp;MRN {p.mrn}</div>"
+        )
+        mrn = urllib.parse.quote(p.mrn)
+        if path == "/chart":
+            rows = "".join(
+                f"<tr><td>{a.strftime(F)}</td><td>{b.strftime(F)}</td><td>{u}</td></tr>"
+                for a, b, u in p.encounters
+            )
+            body = (
+                f"<table><tr><th>Admit</th><th>Discharge</th><th>Unit</th></tr>{rows}"
+                "</table>"
+                f'<a class="btn" style="left:20px;top:220px" href="/notes?mrn={mrn}'
+                '&page=1">Notes</a>'
+                f'<a class="btn" style="left:140px;top:220px" href="/orders?mrn={mrn}'
+                '&page=1">Orders</a>'
+                '<a class="btn" style="left:270px;top:220px" href="/">Close</a>'
+            )
+            with self.lock:
+                if p.dialog and p.mrn in self.dialog_on:
+                    self.dialog_on.discard(p.mrn)
+                    self.dialogs_shown.append(p.dialog)
+                    prompt, yes, no = DIALOGS[p.dialog]
+                    body += (
+                        f'<div id="dim"><div id="panel"><div>{prompt}</div>'
+                        '<div class="actions">'
+                        f"<button onclick=\"document.getElementById('dim').remove()\">"
+                        f'{yes}</button><button onclick="document.getElementById('
+                        f"'dim').remove()\">{no}</button></div></div></div>"
+                    )
+            return head + body
+        if path == "/notes":
+            n = int(query["page"])
+            note = p.notes[n - 1]
+            last = n == len(p.notes)
+            nxt = (
+                '<span class="off" style="left:130px;top:250px">Next</span>'
+                if last
+                else f'<a class="btn" style="left:130px;top:250px" '
+                f'href="/notes?mrn={mrn}&page={n + 1}">Next</a>'
+            )
+            return head + (
+                f'<div class="a" style="left:20px;top:70px">{note.date.strftime(F)}'
+                "</div>"
+                f'<div class="a" style="left:340px;top:70px">{note.status}</div>'
+                f'<div class="a" id="body" style="left:20px;top:120px">'
+                f"{html.escape(note.text)}</div>"
+                '<button class="btn" style="left:20px;top:250px" onclick="navigator.'
+                "clipboard.writeText(document.getElementById('body').innerText)\">"
+                "Copy</button>"
+                f"{nxt}"
+                f'<a class="btn" style="left:240px;top:250px" href="/chart?mrn={mrn}">'
+                "Chart</a>"
+            )
+        if path == "/orders":
+            n = int(query["page"])
+            chunk = list(enumerate(p.orders))[
+                (n - 1) * PER_ORDER_PAGE : n * PER_ORDER_PAGE
+            ]
+            links = "".join(
+                f'<a class="a" style="left:20px;top:{70 + 44 * j}px;color:#1a1a1a" '
+                f'href="/order?mrn={mrn}&id={i}&page={n}">{html.escape(o.title)}</a>'
+                for j, (i, o) in enumerate(chunk)
+            )
+            last = n * PER_ORDER_PAGE >= len(p.orders)
+            nxt = (
+                '<span class="off" style="left:20px;top:180px">Next</span>'
+                if last
+                else f'<a class="btn" style="left:20px;top:180px" '
+                f'href="/orders?mrn={mrn}&page={n + 1}">Next</a>'
+            )
+            return head + links + nxt
+        if path == "/order":
+            o = p.orders[int(query["id"])]
+            return head + (
+                f'<div class="a" style="left:20px;top:70px">{html.escape(o.title)}'
+                "</div>"
+                f'<div class="a" style="left:20px;top:114px">{o.status}</div>'
+                f'<div class="a" style="left:20px;top:158px">{html.escape(o.text)}'
+                "</div>"
+                f'<a class="btn" style="left:20px;top:230px" href="/orders?mrn={mrn}'
+                f'&page={query["page"]}">Back</a>'
+            )
+        raise KeyError(path)
+
+
+def _handler(app: ChartApp) -> type[BaseHTTPRequestHandler]:
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args: Any) -> None:
+            pass
+
+        def do_GET(self) -> None:  # noqa: N802 - stdlib name
+            url = urllib.parse.urlsplit(self.path)
+            query = {k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()}
+            try:
+                inner = app.page(url.path, query)
+                code = 200
+            except KeyError:
+                inner, code = "Not found", 404
+            data = (
+                f"<!doctype html><html><head><style>{_CSS}</style></head>"
+                f"<body>{inner}</body></html>"
+            ).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    return Handler
+
+
+# --- the pixel-only screen ----------------------------------------------------------
+
+_CLIPBOARD_WRITE = "s => navigator.clipboard.writeText(s)"
+_CLIPBOARD_READ = "() => navigator.clipboard.readText()"
+
+
+class NoDomPage:
+    """A Playwright page with every way to read text from the DOM removed."""
+
+    _ALLOWED = frozenset(
+        {"screenshot", "mouse", "keyboard", "goto", "wait_for_timeout"}
+    )
+
+    def __init__(self, page: Any) -> None:
+        object.__setattr__(self, "_page", page)
+        object.__setattr__(self, "blocked", [])
+
+    def evaluate(self, script: str, *args: Any) -> Any:
+        if script not in (_CLIPBOARD_WRITE, _CLIPBOARD_READ):
+            self.blocked.append("evaluate")
+            raise PermissionError("DOM scripts are disabled on the pixel surface")
+        return self._page.evaluate(script, *args)
+
+    def __getattr__(self, name: str) -> Any:
+        if name not in self._ALLOWED:
+            self.blocked.append(name)
+            raise PermissionError(f"{name} is disabled on the pixel surface")
+        return getattr(self._page, name)
+
+
+class PlaywrightPixelScreen:
+    """Screenshots, clicks, keys and the clipboard. Nothing else."""
+
+    def __init__(self, page: Any, base: str) -> None:
+        self._page = NoDomPage(page)
+        self._base = base
+        self.screenshots = 0
+
+    def screenshot(self) -> bytes:
+        self.screenshots += 1
+        # A screenshot taken while a click's page load commits can stall in
+        # Chromium; the next one returns at once.
+        for attempt in range(5):
+            try:
+                return self._page.screenshot(timeout=2000)
+            except sync_api.TimeoutError:
+                if attempt == 4:
+                    raise
+        raise AssertionError("unreachable")
+
+    def click(self, x: int, y: int) -> None:
+        self._page.mouse.click(x, y)
+
+    def type_text(self, text: str) -> None:
+        self._page.keyboard.type(text)
+
+    def press(self, key: str) -> None:
+        self._page.keyboard.press(key)
+
+    def clipboard_write(self, text: str) -> None:
+        self._page.evaluate(_CLIPBOARD_WRITE, text)
+
+    def clipboard_read(self) -> str:
+        return str(self._page.evaluate(_CLIPBOARD_READ))
+
+    def wait(self, seconds: float) -> None:
+        self._page.wait_for_timeout(int(seconds * 1000))
+
+    def open(self, target: str) -> None:
+        self._page.goto(self._base + target)
+
+
+_LEADING_ZERO_DATE = re.compile(r"^0(\d/\d{2}/\d{4})$")
+
+
+def ocr_reading_zero_as_o(png: bytes) -> list[Any]:
+    """Local OCR, then read the leading zero of every date as the letter O."""
+    words = local_ocr(png)
+    for i, word in enumerate(words):
+        m = _LEADING_ZERO_DATE.match(word.text)
+        if m:
+            words[i] = type(word)(**{**word.__dict__, "text": "O" + m.group(1)})
+    return words
+
+
+# --- catalog, teacher, narration --------------------------------------------------
+
+
+def pixel_catalog() -> AnchorCatalog:
+    def a(anchor: str, selector: str, desc: str, **kw: Any) -> AnchorSpec:
+        return AnchorSpec(anchor, selector, "control", desc, **kw)
+
+    specs = [
+        a("lookup_title", "text:Patient Lookup", "Title of the lookup screen"),
+        a("mrn_field", "region:90,72,260,38", "MRN input on the lookup screen"),
+        a("open_chart", "text:Open Chart", "Opens the chart for the typed MRN"),
+        a(
+            "chart_header",
+            "region:10,8,880,40",
+            "Name and MRN of the open chart",
+            value_type="free_text",
+        ),
+        a(
+            "encounters",
+            "table:10,60,640,140",
+            "Encounter table",
+            columns={"Admit": "date", "Discharge": "date", "Unit": "label"},
+        ),
+        a("notes_tab", "text:Notes@10,210,880,50", "Opens the notes"),
+        a("orders_tab", "text:Orders@10,210,880,50", "Opens the orders"),
+        a("close_chart", "text:Close@10,210,880,50", "Closes the chart"),
+        a("note_item", "region:10,60,880,100", "Date, status and text of the note"),
+        a("note_date", "region:10,62,320,34", "Date of the note", value_type="date"),
+        a("note_status", "region:330,62,300,34", "Status of the note"),
+        a(
+            "note_body",
+            "region:10,110,880,40",
+            "Text of the note",
+            value_type="free_text",
+        ),
+        a("note_copy", "text:Copy@10,240,880,50", "Copies the note text"),
+        a("note_next", "text:Next@10,240,880,50", "Next note"),
+        a("chart_link", "text:Chart@10,240,880,50", "Back to the chart"),
+        a("order_rows", "rows:10,60,880,100", "Orders on this page"),
+        a("order_next", "text:Next@10,170,880,50#enabled", "Next order page"),
+        a(
+            "order_next_disabled",
+            "text:Next@10,170,880,50#disabled",
+            "Next order page, shown disabled",
+        ),
+        a("order_title", "region:10,62,880,34", "Order detail title"),
+        a("order_status", "region:10,106,880,34", "Order detail status"),
+        a(
+            "order_body",
+            "region:10,150,880,34",
+            "Order detail text",
+            value_type="free_text",
+        ),
+        a("order_back", "text:Back@10,220,880,50", "Back to the order list"),
+    ]
+    return AnchorCatalog(
+        portal_origin=PORTAL,
+        anchors={s.anchor_id: s for s in specs},
+        modal_selector="dim:160",
+        modal_text_selector="",
+        modal_option_selector="",
+        home_anchor="lookup_title",
+        close_anchors=("close_chart", "chart_link", "order_back"),
+    )
+
+
+TEACHER_PROGRAM = """
+def process_record(record, ctx):
+    ctx.fill("mrn_field", record.mrn)
+    ctx.click("open_chart")
+    found = False
+    admit = record.visit_date
+    discharge = record.visit_date
+    for row in ctx.read_table("encounters"):
+        start = ctx.date(row["Admit"])
+        end = ctx.date(row["Discharge"])
+        if start <= record.visit_date and record.visit_date <= end:
+            found = True
+            admit = start
+            discharge = end
+    if not found:
+        return {"status": "NO_ENCOUNTER", "admit": "", "notes": [], "orders": []}
+    ctx.click("notes_tab")
+    notes = ctx.collect_paginated(
+        item_anchor="note_item",
+        next_anchor="note_next",
+        copy_anchor="note_copy",
+        body_anchor="note_body",
+        identity_anchor="chart_header",
+        fields={"date": "note_date", "status": "note_status"},
+        identity={"last": record.name.last, "mrn": record.mrn},
+        skip_statuses=["In Error"],
+    )
+    kept = []
+    for note in notes:
+        day = ctx.date(note["date"])
+        if admit <= day and day <= discharge:
+            kept.append({"date": day.strftime("%m/%d/%Y"), "text": note["text"]})
+    ctx.click("chart_link")
+    ctx.click("orders_tab")
+    orders = ctx.collect_list_and_detail(
+        item_anchor="order_rows",
+        next_anchor="order_next",
+        next_disabled_anchor="order_next_disabled",
+        identity_anchor="chart_header",
+        detail_identity_anchor="chart_header",
+        detail_ready_anchor="order_title",
+        back_anchor="order_back",
+        fields={"title": "order_title", "status": "order_status", "text": "order_body"},
+        identity={"last": record.name.last, "mrn": record.mrn},
+        skip_statuses=["Discontinued"],
+        status_fields=["status"],
+    )
+    return {
+        "status": "OK",
+        "admit": admit.strftime("%m/%d/%Y"),
+        "notes": kept,
+        "orders": orders,
+    }
+"""
+
+NARRATION = (
+    "Type the MRN into the lookup box and open the chart. Find the encounter "
+    "whose admit and discharge dates contain the visit date; if none does, "
+    "return NO_ENCOUNTER. Open Notes and copy every note page by page, "
+    "checking that the header shows the last name and MRN; skip notes marked "
+    "In Error and keep notes dated inside the encounter. Go back to the chart, "
+    "open Orders, open each order, skip Discontinued ones, and keep the title "
+    "and text of the rest. Return OK with the admit date, the notes and the "
+    "orders."
+)
+
+
+def teacher_resolve(card: dict[str, Any]) -> Resolution:
+    slot = card["unresolved_slots"][0]
+    reason = re.sub(r"\W", "", slot["reason"].casefold())
+    for kind, (prompt, _yes, _no) in DIALOGS.items():
+        if re.sub(r"\W", "", prompt.casefold()) in reason:
+            pick = CHOICE[kind]
+            break
+    else:
+        raise AssertionError(f"teacher does not know this dialog: {slot}")
+    options = slot["allowed_enum_options"]
+    assert pick in options, options
+    return Resolution(chosen_option=pick, operator_id="teacher")
+
+
+def phi_values(record: Any) -> list[str]:
+    n = record.name
+    return [f"{n.last}, {n.first}", f"{n.last},{n.first}", n.last, n.first, record.mrn]
+
+
+def _compact(text: str) -> str:
+    return re.sub(r"[\W_]+", "", str(text).casefold())
+
+
+def _same(got: dict[str, Any], want: dict[str, Any]) -> bool:
+    """Equal, with OCR-read titles and texts compared on letters and digits."""
+    return json.dumps(_norm(got), sort_keys=True) == json.dumps(
+        _norm(want), sort_keys=True
+    )
+
+
+def _norm(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {k: _norm(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_norm(v) for v in value]
+    return _compact(value) if isinstance(value, str) else value
+
+
+# --- fixtures -----------------------------------------------------------------------
+
+
+@dataclass
+class Env:
+    app: ChartApp
+    base: str
+    browser: Any
+    screens: list[PlaywrightPixelScreen] = field(default_factory=list)
+    contexts: list[Any] = field(default_factory=list)
+
+    def kernel(self, state: InterruptState) -> PixelAnchorKernel:
+        # One live screen at a time, like one remote session.
+        while self.contexts:
+            self.contexts.pop().close()
+        context = self.browser.new_context(
+            viewport=VIEWPORT, permissions=["clipboard-read", "clipboard-write"]
+        )
+        self.contexts.append(context)
+        screen = PlaywrightPixelScreen(context.new_page(), self.base)
+        self.screens.append(screen)
+        kernel = PixelAnchorKernel(
+            screen,
+            pixel_catalog(),
+            state,
+            today=DateParam(TODAY),
+            ocr_fn=ocr_reading_zero_as_o,
+        )
+        kernel.goto("/")
+        return kernel
+
+
+@pytest.fixture(scope="module")
+def env() -> Any:
+    app = ChartApp()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _handler(app))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    with sync_api.sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        yield Env(app, base, browser)
+        browser.close()
+    server.shutdown()
+
+
+def _run_with_teacher(
+    kernel: PixelAnchorKernel,
+    program: Any,
+    record: Any,
+    crystallizer: CrystallizationLoop,
+) -> tuple[dict[str, Any], RecordingKernel]:
+    for _ in range(4):
+        recover_home_state(kernel, home_url="/")
+        kernel.interrupts.reset_counts()
+        rec = RecordingKernel(kernel)  # type: ignore[arg-type]
+        try:
+            return program(record, rec), rec
+        except Escalation as esc:
+            if esc.code != "UNSEEN_MODAL":
+                raise
+            esc.snapshot.screenshot_png = kernel.screenshot()
+            crystallizer.crystallize(esc.snapshot, known_phi_values=phi_values(record))
+    raise AssertionError("demonstration did not finish")
+
+
+@dataclass
+class Demos:
+    traces: list[DemoTrace]
+    state: InterruptState
+    cards: list[dict[str, Any]]
+    ok: list[bool]
+
+
+@pytest.fixture(scope="module")
+def demos(env: Env) -> Demos:
+    state = InterruptState(table=LivingBranchTable(), portal_origin=PORTAL)
+    crystallizer = CrystallizationLoop(state, resolver=teacher_resolve)
+    kernel = env.kernel(state)
+    teacher = compile_record_program(
+        TEACHER_PROGRAM, catalog=pixel_catalog(), input_fields=INPUT_SCHEMA
+    )
+    env.app.dialog_on = {p.mrn for p in DEMOS if p.dialog}
+    traces, ok = [], []
+    for i, p in enumerate(DEMOS, start=1):
+        record = parse_record(p.row(f"D{i}"), INPUT_SCHEMA)
+        out, rec = _run_with_teacher(kernel, teacher, record, crystallizer)
+        traces.append(DemoTrace(record_to_json(record, INPUT_SCHEMA), rec.events, out))
+        ok.append(_same({"row_id": f"D{i}", **out}, expected(p, f"D{i}")))
+    return Demos(traces, state, crystallizer.cards, ok)
+
+
+class StubTransport:
+    def __init__(self, reply: str) -> None:
+        self.reply = reply
+        self.calls = 0
+        self.sent: list[bytes] = []
+
+    def __call__(self, prompt: str) -> str:
+        self.calls += 1
+        self.sent.append(prompt.encode("utf-8"))
+        return f"```python\n{self.reply}```"
+
+
+@dataclass
+class Synth:
+    result: Any
+    transport: StubTransport
+    shifter: FormatPreservingPhiShifter
+    ledger: Path
+
+
+@pytest.fixture(scope="module")
+def synth(env: Env, demos: Demos, tmp_path_factory: pytest.TempPathFactory) -> Synth:
+    ledger = tmp_path_factory.mktemp("ocr-synth") / "egress.jsonl"
+    shifter = FormatPreservingPhiShifter(SHIFT_SECRET, today_ref=TODAY)
+    transport = StubTransport(TEACHER_PROGRAM)
+    synthesizer = TraceSynthesizer(
+        transport=transport,
+        egress_ledger=ledger,
+        shifter=shifter,
+        catalog=pixel_catalog(),
+        input_schema=INPUT_SCHEMA,
+        output_schema=OUTPUT_SCHEMA,
+        narration=NARRATION,
+    )
+
+    def replay(code: str, trace: DemoTrace) -> dict[str, Any]:
+        st = InterruptState(table=demos.state.table, portal_origin=PORTAL)
+        kernel = env.kernel(st)
+        program = compile_record_program(
+            code, catalog=pixel_catalog(), input_fields=INPUT_SCHEMA
+        )
+        name = trace.record["name"]
+        row = {
+            "row_id": trace.record["row_id"],
+            "name": f"{name['last']}, {name['first']}",
+            "mrn": trace.record["mrn"],
+            "visit_date": trace.record["visit_date"],
+        }
+        return program(parse_record(row, INPUT_SCHEMA), kernel)
+
+    result = synthesizer.synthesize(
+        demos.traces, replay=replay, held_out_index=2, allowed_literals=SKIP
+    )
+    return Synth(result, transport, shifter, ledger)
+
+
+# --- tests ------------------------------------------------------------------------
+
+
+def test_dialog_buttons_are_10px_apart_and_read_as_two_options(
+    env: Env, demos: Demos
+) -> None:
+    # Layout check of the fixture itself, from the browser (not the kernel).
+    page = env.browser.new_page()
+    env.app.dialog_on.add(DEMOS[0].mrn)
+    page.goto(f"{env.base}/chart?mrn={DEMOS[0].mrn}")
+    boxes = [b.bounding_box() for b in page.locator("#panel button").all()]
+    page.close()
+    gap = boxes[1]["x"] - boxes[0]["x"] - boxes[0]["width"]
+    assert round(gap) == 10
+    # The card the person saw was built from OCR words only.
+    assert len(demos.cards) == 1
+    assert demos.cards[0]["unresolved_slots"][0]["allowed_enum_options"] == [
+        "Continue",
+        "Dismiss",
+    ]
+    assert env.app.dialogs_shown.count("reminder") >= 1
+    # The branch table matches the dialog again from OCR words.
+    kernel = env.kernel(InterruptState(table=demos.state.table, portal_origin=PORTAL))
+    env.app.dialog_on.add(DEMOS[0].mrn)
+    kernel.goto(f"/chart?mrn={DEMOS[0].mrn}")
+    snap = kernel.probe_modal()
+    assert snap is not None and snap.options == ["Continue", "Dismiss"]
+    assert kernel.clear_interrupts() == 1
+    assert kernel.probe_modal() is None
+
+
+def test_demonstrations_run_on_pixels_only(env: Env, demos: Demos) -> None:
+    assert demos.ok == [True, True, True]
+    assert all(s.screenshots > 0 for s in env.screens)
+    assert all(not s._page.blocked for s in env.screens)
+
+
+def test_encounter_dates_read_as_letter_o_are_recovered(demos: Demos) -> None:
+    reads = [
+        ev["result"]
+        for t in demos.traces
+        for ev in t.events
+        if ev["op"] == "read_table"
+    ]
+    cells = [row["Admit"] for rows in reads for row in rows]
+    assert any(c.startswith("O") for c in cells), cells
+    assert demos.traces[0].output["admit"] == "04/14/2025"
+    assert demos.traces[1].output["admit"] == "02/03/2025"
+
+
+def test_zero_phi_egress_on_pixel_traces(demos: Demos, synth: Synth) -> None:
+    from openadapt_kernel.egress_guard import LocalEgressGuard
+
+    wire = [b.decode("utf-8") for b in synth.transport.sent]
+    assert wire
+    entries = LocalEgressGuard(synth.ledger).read_ledger()
+    assert [e["payload_verbatim"] for e in entries] == wire
+    assert all(e["allowed"] for e in entries)
+    secrets = set()
+    dates = set()
+    for p in DEMOS:
+        secrets |= {p.last, p.first, p.mrn, f"{p.last},{p.first}"}
+        secrets |= {n.text for n in p.notes} | {o.text for o in p.orders}
+        days = [n.date for n in p.notes] + [d for e in p.encounters for d in e[:2]]
+        days.append(p.visit)
+        for d in days:
+            text = d.strftime(F)
+            dates |= {text, "O" + text[1:] if text.startswith("0") else text}
+    leaks = [s for s in secrets | dates for t in wire if s.casefold() in t.casefold()]
+    assert leaks == []
+    shifted = {str(synth.shifter.shift_date(DateParam.parse(d))) for d in dates}
+    for t in wire:
+        for m in DATE_RE.finditer(t):
+            assert m.group(0) in shifted or m.group(0) == str(
+                synth.shifter.shifted_today
+            )
+
+
+def test_firewall_and_leave_one_out_on_pixel_surface(
+    demos: Demos, synth: Synth
+) -> None:
+    assert synth.result.firewall.ok
+    assert synth.result.lodo_passed
+    assert synth.result.held_out_index == 2
+    bad = TEACHER_PROGRAM.replace("record.mrn)", f'"{DEMOS[0].mrn}")', 1)
+    res = verify_record_program_ast(
+        bad,
+        catalog=pixel_catalog(),
+        input_fields=INPUT_SCHEMA,
+        tainted_literals=[DEMOS[0].mrn],
+    )
+    assert "tainted_demo_literal" in res.violations
+
+
+def test_batch_crystallizes_once_and_signs_every_row(
+    env: Env, demos: Demos, synth: Synth, tmp_path: Path
+) -> None:
+    table = LivingBranchTable.model_validate(demos.state.table.model_dump())
+    state = InterruptState(
+        table=table, portal_origin=PORTAL, history=list(demos.state.history)
+    )
+    halts: list[dict[str, Any]] = []
+
+    def resolver(card: dict[str, Any]) -> Resolution:
+        halts.append(card)
+        return teacher_resolve(card)
+
+    crystallizer = CrystallizationLoop(state, resolver=resolver)
+    kernel = env.kernel(state)
+    env.app.dialog_on = {p.mrn for p in BATCH if p.dialog}
+    shown_before = list(env.app.dialogs_shown)
+    key = Ed25519PrivateKey.generate()
+    program = compile_record_program(
+        synth.result.code, catalog=pixel_catalog(), input_fields=INPUT_SCHEMA
+    )
+    calls_before = synth.transport.calls
+    runner = BatchQueueRunner(
+        program=program,
+        kernel=kernel,  # type: ignore[arg-type]
+        input_schema=INPUT_SCHEMA,
+        key_field="row_id",
+        lease=SharedWorkLease(tmp_path / "lease.sqlite", ttl_s=10.0),
+        app=PORTAL,
+        output_dir=tmp_path / "out",
+        signing_key=key,
+        home_url="/",
+        crystallizer=crystallizer,
+        llm_call_counter=lambda: synth.transport.calls,
+        known_phi_values=phi_values,
+    )
+    worklist = tmp_path / "worklist.csv"
+    rows = [p.row(f"R{i}") for i, p in enumerate(BATCH, start=1)]
+    worklist.write_text(
+        "row_id,name,mrn,visit_date\n"
+        + "".join(
+            f'{r["row_id"]},"{r["name"]}",{r["mrn"]},{r["visit_date"]}\n' for r in rows
+        )
+    )
+    report = runner.run(read_worklist(worklist))
+    produced = assemble_output(tmp_path / "out", [r["row_id"] for r in rows])
+    got = [json.loads(line) for line in produced.splitlines()]
+    want = [expected(p, f"R{i}") for i, p in enumerate(BATCH, start=1)]
+    assert [o.status for o in report.outcomes] == ["OK"] * len(BATCH)
+    assert all(_same(g, w) for g, w in zip(got, want, strict=True)), got
+    assert report.crystallizations == 1
+    assert len(halts) == 1
+    assert halts[0]["unresolved_slots"][0]["allowed_enum_options"] == [
+        "Acknowledge",
+        "Dismiss",
+    ]
+    assert env.app.dialogs_shown[len(shown_before) :] == ["alert"]
+    assert synth.transport.calls == calls_before
+    assert crystallizer.regression_failures() == 0
+    receipts = [
+        json.loads(p.read_text()) for p in sorted((tmp_path / "out/receipts").iterdir())
+    ]
+    assert len(receipts) == len(BATCH)
+    assert all(verify_wrap_receipt(r, public_key=key.public_key()) for r in receipts)
+    assert all(not s._page.blocked for s in env.screens)
+
+
+def test_one_ocr_box_over_two_buttons_is_cut_at_their_borders() -> None:
+    import io
+
+    from openadapt_flow.pixel_prepare_card import OcrWord
+    from PIL import Image, ImageDraw
+
+    from openadapt.demo_synthesis_pixel import control_pieces, inside_control
+
+    img = Image.new("RGB", (320, 120), "white")
+    draw = ImageDraw.Draw(img)
+    # Two bordered buttons whose borders are 10 px apart, and plain text.
+    draw.rectangle((40, 60, 120, 96), fill=(242, 242, 242), outline=(119, 119, 119))
+    draw.rectangle((131, 60, 211, 96), fill=(242, 242, 242), outline=(119, 119, 119))
+    draw.text((62, 70), "Yes", fill=(20, 20, 20))
+    draw.text((156, 70), "No", fill=(20, 20, 20))
+    draw.text((40, 20), "Save the changes?", fill=(20, 20, 20))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    png = buf.getvalue()
+    merged = OcrWord(text="Yes No", x=58, y=68, width=120, height=16)
+    pieces = control_pieces(png, merged)
+    assert len(pieces) == 2
+    assert pieces[0][1] <= 121 and pieces[1][0] >= 130
+    assert inside_control(png, OcrWord(text="Yes", x=60, y=70, width=24, height=14))
+    assert not inside_control(
+        png, OcrWord(text="Save the changes?", x=40, y=20, width=110, height=14)
+    )

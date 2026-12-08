@@ -187,7 +187,7 @@ class RecordView:
 
 
 #: Field types an input schema may use.
-INPUT_TYPES = ("label", "name", "date", "date_list")
+INPUT_TYPES = ("label", "identifier", "name", "date", "date_list")
 
 
 def parse_record(row: Mapping[str, str], input_schema: Mapping[str, str]) -> RecordView:
@@ -195,7 +195,7 @@ def parse_record(row: Mapping[str, str], input_schema: Mapping[str, str]) -> Rec
     fields: dict[str, Any] = {}
     for key, kind in input_schema.items():
         raw = str(row.get(key, "")).strip()
-        if kind == "label":
+        if kind in ("label", "identifier"):
             fields[key] = raw
         elif kind == "name":
             fields[key] = NameParam.parse(raw)
@@ -1464,7 +1464,7 @@ def collect_paginated(
     expected = {k: str(v) for k, v in identity.items() if str(v).strip()}
     if len(expected) < 2:
         raise Escalation("WEAK_IDENTITY", "need at least two identity fields")
-    skip = {s.casefold() for s in skip_statuses}
+    skip = {_compact(s) for s in skip_statuses}
     items: list[dict[str, str]] = []
     prev_digest: str | None = None
     for _page in loop_guard(max_iters=max_pages + 1):
@@ -1477,7 +1477,7 @@ def collect_paginated(
             raise Escalation("STALE_PAGE", "page did not change")
         fields = pager.read_fields()
         status = fields.pop(status_field, "")
-        if status.strip().casefold() not in skip:
+        if _compact(status) not in skip:
             body = _compact(pager.visible_body())
             text = None
             for _attempt in range(copy_retries + 1):
@@ -1553,8 +1553,11 @@ class ListDetailPager(Protocol):
 
 
 def _has_phrase(text: str, phrase: str) -> bool:
-    phrase = re.escape(" ".join(phrase.casefold().split()))
-    pattern = r"(?<![\w-])" + phrase + r"(?![\w-])"
+    """True when ``phrase`` is a whole phrase of ``text``, or all of it."""
+    if _compact(text) == _compact(phrase):
+        return True  # OCR text may have lost its spaces
+    escaped = re.escape(" ".join(phrase.casefold().split()))
+    pattern = r"(?<![\w-])" + escaped + r"(?![\w-])"
     return re.search(pattern, " ".join(text.casefold().split())) is not None
 
 
