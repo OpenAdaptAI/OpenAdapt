@@ -106,7 +106,7 @@ let sessionPersistDirty = false;
 // the memory of that moment, and is dropped if it has nothing left to store
 // (a proposal superseded while it waited).
 let sessionWriteQueue = Promise.resolve();
-// Settles once the run change or rebind whose commit write is in flight has
+// Settles once the run change or binding whose commit write is in flight has
 // landed or failed. A poll waits for it before deciding the run tab.
 let runCommitSettled = null;
 // While hydration merges the stored state, writes wait for it to finish: a
@@ -120,9 +120,10 @@ const SESSION_REVOKED_RUN_KEY = 'openadapt_copilot_revoked_run';
 const SESSION_BOUND_RUN_KEY = 'openadapt_copilot_bound_run';
 const SESSION_LAST_RUN_KEY = 'openadapt_copilot_last_run';
 // The binding still in force while the stored bound run is one memory has not
-// taken yet (a run change or rebind away from a run's tab, written first);
-// null once the stored bound run is the one in force. A worker restarted after
-// such a write was superseded, and its corrective write failed, restores this
+// taken yet (a run change away from a run's tab, or any binding of a run to a
+// tab, written first; a run not yet on a tab is stored with no tab); null
+// once the stored bound run is the one in force. A worker restarted after such
+// a write was superseded, and its corrective write failed, restores this
 // binding, never the one that was only proposed.
 const SESSION_COMMITTED_RUN_KEY = 'openadapt_copilot_committed_run';
 const VALID_AUTH_KINDS = new Set(['mfa', 'signin', 'sso']);
@@ -281,8 +282,8 @@ function runSessionSnapshot() {
   return values;
 }
 
-// The binding in force, stored with a run change or rebind written before
-// memory takes it, when that write replaces a run's tab. Writes that replace
+// The binding in force, stored with a run change written before memory takes
+// it, when that write replaces a run's tab (bindRunTab stores its own). Writes that replace
 // no tab store none: a restarted worker treats their bound run as it always
 // has.
 function committedRunOverride() {
@@ -584,11 +585,11 @@ async function bindRunTab(runId, tabId, generation, syncSeq) {
     }
   }
   const prevTabId = activeRunTabId;
-  // A rebind away from the run's tab is written twice: first proposed, with
-  // that tab stored as the binding in force, then committed. The run takes
-  // the new tab only once the commit is stored, so a restarted worker always
-  // restores the tab the run is on.
-  const rebind = boundRunId === runId && Number.isInteger(boundRunTabId);
+  // Every binding, a run's first tab or a rebind away from its tab, is written
+  // twice: first proposed, with the binding in force (the run's tab, or no
+  // tab) stored beside it, then committed. The run takes the new tab only
+  // once the commit is stored, so a restarted worker always restores the
+  // binding the run is on, never a proposal this worker abandoned.
   // The tab is stored as the run's last-run tab in the same writes.
   const binding = {
     [SESSION_BOUND_RUN_KEY]: { runId, tabId },
@@ -608,33 +609,34 @@ async function bindRunTab(runId, tabId, generation, syncSeq) {
   try {
     // Dropped, never written, if superseded while earlier writes settle.
     stored = await persistRunSnapshot(() =>
-      canLand() ? Object.assign({}, binding, committedRunOverride()) : null
+      canLand()
+        ? Object.assign({}, binding, {
+            [SESSION_COMMITTED_RUN_KEY]: { runId: boundRunId, tabId: boundRunTabId },
+          })
+        : null
     );
-    if (stored && canLand() && rebind) return await commitRebind(pending, binding, prevTabId);
+    if (stored && canLand()) return await commitBinding(pending, binding, prevTabId);
   } finally {
     pendingBinds.delete(pending);
   }
-  if (!stored || !canLand()) {
-    // A write that landed after the run moved on is overwritten with the
-    // whole state still in force.
-    if (stored) void persistRunSnapshot();
-    return currentTabId();
-  }
-  decided();
-  withRunOwnershipChange(() => {
-    boundRunTabId = tabId;
-    setActiveRunTab(tabId);
-  });
-  return tabId;
+  // A proposal that landed after the run moved on is overwritten with the
+  // whole state still in force; until then the binding in force stored
+  // beside it is what a restarted worker restores.
+  if (stored) void persistRunSnapshot();
+  return currentTabId();
 }
 
-// The second write of a rebind (see bindRunTab): the new tab, stored as the
-// binding in force. From here on the rebind is committed: polls that start
+// The second write of a binding (see bindRunTab): the new tab, stored as the
+// binding in force. From here on the binding is committed: polls that start
 // meanwhile wait for it (runCommitSettled) instead of superseding it, and it
-// lands unless the run is revoked, changes or loses the tab. The run takes
-// the tab only once this write is stored; if it fails, the run stays on its
-// tab, as a restarted worker would read it.
-function commitRebind(pending, binding, prevTabId) {
+// lands unless the run is revoked, changes or loses the new tab. The run
+// takes the tab only once this write is stored; if it fails, the run stays
+// on its tab (or unbound), as a restarted worker would read it.
+// The run's old tab closing meanwhile defers to this write (closeTabState):
+// once it is stored, the run is on its new tab, as a restarted worker would
+// read it; if it fails, storage still holds the closed tab, and the run is
+// revoked here as a restarted worker would revoke it.
+function commitBinding(pending, binding, prevTabId) {
   const { runId, tabId } = pending;
   pending.committing = true;
   const holds = () =>
@@ -648,13 +650,19 @@ function commitRebind(pending, binding, prevTabId) {
       holds() ? Object.assign({}, binding, { [SESSION_COMMITTED_RUN_KEY]: null }) : null
     );
     if (!committed || !holds()) {
-      // A revoked run's revocation is already being written.
-      if (!committed && !pending.closed && runId !== revokedRunId) void persistRunSnapshot();
+      if (pending.oldTabClosed && boundRunId === runId && runId !== revokedRunId) {
+        revokeRun(runId, prevTabId);
+      } else if (!committed && !pending.closed && runId !== revokedRunId) {
+        // A revoked run's revocation is already being written.
+        void persistRunSnapshot();
+      }
       return currentTabId();
     }
+    // The run's old tab closed meanwhile and left it with no active tab.
+    const tabLeft = pending.oldTabClosed && activeRunTabId === null;
     // A run that stopped meanwhile still keeps the tab storage now holds;
     // the next poll that finds it running activates it.
-    if (!copilotRunActive || activeRunTabId !== prevTabId) {
+    if (!copilotRunActive || (activeRunTabId !== prevTabId && !tabLeft)) {
       boundRunTabId = tabId;
       setLastRun(runId, tabId, false);
       return currentTabId();
@@ -674,7 +682,7 @@ function commitRebind(pending, binding, prevTabId) {
 // and no newer poll took over the run tab (a poll that left it to this
 // binding moved its syncSeq forward), unless its commit is in flight.
 function pendingBindCanLand(pending) {
-  // A committed rebind lands whatever polls started since: they wait for it.
+  // A committed binding lands whatever polls started since: they wait for it.
   if (pending.committing) return pending.generation === runChangeGeneration;
   return !(
     pending.generation !== runChangeGeneration ||
@@ -687,7 +695,7 @@ function isOlderRunTabPoll(syncSeq) {
   return syncSeq !== undefined && syncSeq < runTabDecisionSeq;
 }
 
-// Run `commit`, the second write of a run change or rebind, as the commit in
+// Run `commit`, the second write of a run change or binding, as the commit in
 // flight: polls that start meanwhile wait for it (runCommitSettled), so none
 // decides the run tab from memory that storage is about to contradict.
 async function holdingRunCommit(commit) {
@@ -920,12 +928,12 @@ function hydrateSessionState() {
       ]);
       if (p && typeof p.then === 'function') {
         return p.then(async (data) => {
-          // A stored run tab closed before this worker started sent it no
-          // close event: it counts as closed while the stored state was
-          // unknown, so its run is revoked and its popups stay out of scope.
-          const tabId = storedBinding(data).tabId;
-          if (Number.isInteger(tabId) && !(await tabExists(tabId))) {
-            tabsClosedBeforeHydration.add(tabId);
+          // A stored run tab or popup (or a popup's opener) closed before
+          // this worker started sent it no close event: it counts as closed
+          // while the stored state was unknown, so its run is revoked and its
+          // popups, and every popup they opened, stay out of scope.
+          for (const id of await closedTabsAmong(storedTabIds(data))) {
+            tabsClosedBeforeHydration.add(id);
           }
           sessionHydrating = true;
           hydrationWriteWaiters = [];
@@ -961,6 +969,46 @@ function storedBinding(data) {
       ? committed
       : data && data[SESSION_BOUND_RUN_KEY];
   return bound && typeof bound === 'object' ? bound : {};
+}
+
+// The tabs the stored state names: the bound run's tab, and each restored
+// popup and its opener.
+function storedTabIds(data) {
+  const ids = new Set();
+  const tabId = storedBinding(data).tabId;
+  if (Number.isInteger(tabId)) ids.add(tabId);
+  if (data && Array.isArray(data[SESSION_POPUPS_KEY])) {
+    for (const e of data[SESSION_POPUPS_KEY]) {
+      if (!e) continue;
+      if (Number.isInteger(e.childTabId)) ids.add(e.childTabId);
+      if (Number.isInteger(e.parentTabId)) ids.add(e.parentTabId);
+    }
+  }
+  return Array.from(ids);
+}
+
+// The given tabs that are no longer open: one query for every open tab, or,
+// if that query fails, each tab looked up in turn.
+async function closedTabsAmong(ids) {
+  if (!ids.length) return [];
+  const open = await new Promise((resolve) => {
+    try {
+      if (!(chrome && chrome.tabs && typeof chrome.tabs.query === 'function')) {
+        resolve(null);
+        return;
+      }
+      chrome.tabs.query({}, (tabs) => {
+        const failed = chrome.runtime && chrome.runtime.lastError;
+        resolve(!failed && Array.isArray(tabs) ? new Set(tabs.map((t) => t && t.id)) : null);
+      });
+    } catch (e) {
+      resolve(null);
+    }
+  });
+  if (open) return ids.filter((id) => !open.has(id));
+  const closed = [];
+  for (const id of ids) if (!(await tabExists(id))) closed.push(id);
+  return closed;
 }
 
 // Whether the tab is still open. Chrome rejects (or reports no tab) for one
@@ -1020,6 +1068,16 @@ function mergeStoredSession(data) {
         (id) => trackedPopups.has(id) && id !== runRootTabId
       )
     );
+    // A popup that closed, or whose opener closed, is gone from scope with
+    // every popup it opened.
+    for (const entry of trackedPopups.values()) {
+      if (
+        tabsClosedBeforeHydration.has(entry.childTabId) ||
+        tabsClosedBeforeHydration.has(entry.parentTabId)
+      ) {
+        dropped.add(entry.childTabId);
+      }
+    }
     for (let grew = dropped.size > 0; grew; ) {
       grew = false;
       for (const entry of trackedPopups.values()) {
@@ -1037,7 +1095,9 @@ function mergeStoredSession(data) {
     if (dropped.size || staleRoot) {
       for (const id of dropped) trackedPopups.delete(id);
       void persistRunSnapshot();
-      for (const id of dropped) revokeCaptureInTab(id);
+      for (const id of dropped) {
+        if (!tabsClosedBeforeHydration.has(id)) revokeCaptureInTab(id);
+      }
     }
   }
   tabsEvictedBeforeHydration.clear();
@@ -1489,15 +1549,30 @@ function closeTabState(tabId) {
   // A binding a newer run change or poll superseded lands nowhere, so its tab
   // closing never revokes the run's newer tab. One being committed still
   // lands (see pendingBindCanLand).
+  // The run's own tab closed while a rebind away from it is being committed
+  // to a tab still open: that commit decides (see commitBinding).
+  let committingAway = null;
   for (const pending of pendingBinds) {
+    if (
+      pending.committing &&
+      !pending.closed &&
+      pending.tabId !== tabId &&
+      pending.runId === boundRunId &&
+      boundRunTabId === tabId &&
+      pendingBindCanLand(pending)
+    ) {
+      committingAway = pending;
+    }
     if (pending.tabId !== tabId) continue;
     pending.closed = true;
     if (pending.runId === boundRunId && pendingBindCanLand(pending)) closedPendingBind = true;
   }
+  const deferred = Boolean(committingAway) && !closedPendingBind;
+  if (deferred) committingAway.oldTabClosed = true;
   // The run's own tab closed, even while sync is down or the worker restarted,
   // or a tab it was being bound to closed: the whole run is revoked, including
   // any other tab it already has, and keeps no tab until a new run ID starts.
-  if (Number.isInteger(tabId) && (boundRunTabId === tabId || closedPendingBind)) {
+  if (Number.isInteger(tabId) && ((boundRunTabId === tabId && !deferred) || closedPendingBind)) {
     if (boundRunId) {
       revokeRun(boundRunId, tabId);
     } else {
