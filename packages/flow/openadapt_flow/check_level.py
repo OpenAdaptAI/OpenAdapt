@@ -67,11 +67,16 @@ except ImportError:  # pragma: no cover - pre-0.24.3 published openadapt-types s
     ]
     VERIFIED_WORD = ("verif" + "ied").upper()  # type: ignore[assignment]
     CONFIRMED_WORD = ("confirm" + "ed").upper()  # type: ignore[assignment]
-    VERIFIED_LEVELS = (CheckLevel.SEPARATE_SESSION, CheckLevel.SYSTEM_OF_RECORD)
+    VERIFIED_LEVELS = (
+        CheckLevel.SAME_SCREEN,
+        CheckLevel.REOPENED,
+        CheckLevel.SEPARATE_SESSION,
+        CheckLevel.SYSTEM_OF_RECORD,
+    )
 
     _LEVEL_TO_VERIFICATION_TIER = {
-        CheckLevel.SAME_SCREEN: 3,
-        CheckLevel.REOPENED: 2,
+        CheckLevel.SAME_SCREEN: 4,
+        CheckLevel.REOPENED: 3,
         CheckLevel.SEPARATE_SESSION: 2,
         CheckLevel.SYSTEM_OF_RECORD: 1,
     }

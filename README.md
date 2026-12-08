@@ -65,7 +65,7 @@ safe_agent = openadapt.wrap(your_agent, wal=WriteAheadSagaLog("session.wal"))
 
 ### Try It in 30 Seconds
 
-Run the quickstart against a bundled demo app (no account or API key required). A script records a task in a demo clinic app, OpenAdapt compiles it into a program, and the program runs three ways. A normal save is VERIFIED after OpenAdapt checks the screen and reopens the record. A save to a faulty server, which drops the note but reports success, is STOPPED for a person to check. In a batch whose runner is killed after note 1 and restarted, note 1 is skipped and each note is saved once.
+Run the quickstart against a bundled demo app (no account or API key required). A script records a task in a demo clinic app, OpenAdapt compiles it into a program, and the program runs three ways. A normal save is VERIFIED after OpenAdapt checks the screen and reopens the record. A save to a demo server whose saved record is missing the typed note is STOPPED for a person to check. In a batch whose runner is killed after note 1 and restarted, note 1 is skipped and each note is saved once.
 
 ```bash
 uvx --python 3.12 openadapt@latest quickstart
@@ -99,7 +99,7 @@ openadapt flow replay bundle --url https://staging.your-app.example --run-dir ru
 - **Commit-Boundary Verification:** Checks active record identity before consequential clicks, checks observable evidence after each action (on the current screen by default, including in-place edits and non-idempotent portals that cannot reload, or via a reopened view, separate read-only session, or direct API/database/file check when available), and stamps how each action was checked (`same_screen`, `reopened`, `separate_session`, `system_of_record`, or `caller_check` for a plain `check=` function) on a signed Ed25519 receipt ([inspect a live receipt](https://openadapt.ai/receipts/3fb27257dbc65e58), [receipt reference](https://docs.openadapt.ai/reference/receipts/)).
 - **Compiled Replay Without Model Calls:** Compiles repeated GUI workflows into deterministic programs and direct HTTP or MCP tools, so warm replays make no model calls and hit no model rate limits (`219 -> 10` calls on Gemini 3.1 Pro).
 - **Stage-Only Review and Human Sign-Off in Your Browser:** Runs inside existing authenticated Chrome sessions via [OpenAdapt Co-Pilot](https://chromewebstore.google.com/detail/openadapt-co-pilot/bcpliibliddclnibacbjbmbpgffkjefd) or local and VPC runners. Screens, typed values, and recordings stay on your machine, and uncertain writes pause for a human to review and approve.
-- **Local 4B Verifier (`OpenAdapt-Veto-4B-r6`):** Open-weights 4B local safety verifier on [Hugging Face](https://huggingface.co/OpenAdapt/openadapt-veto-4b-r6) that checks screenshots locally in 3.15 GB VRAM (`357 ms` latency) before clicks land.
+- **Local 4B Verifier (`OpenAdapt-Veto-4B-r6`):** Open-weights 4B local safety verifier on [Hugging Face](https://huggingface.co/OpenAdapt/openadapt-veto-4b-r6) that checks screenshots locally in 3.15 GB VRAM (`357 ms` latency). Accuracy is reported on [4 unseen desktop apps](benchmarks/public-runs/README.md).
 
 ## Verified Results
 

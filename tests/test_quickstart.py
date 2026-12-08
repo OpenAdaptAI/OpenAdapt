@@ -1708,7 +1708,7 @@ def test_the_save_that_only_looks_fine_is_stopped_at_the_reopened_record(root):
     output, outcome = _plain(FakeEngine(root))
     act = output[output.index("[5/6] ") : output.index("[6/6] ")]
     assert act.startswith("[5/6] Run it against a faulty server\n")
-    assert "drops the note but still reports success" in act
+    assert "saved record is missing the typed note" in act
     assert '"Recheck blood pressure next month"' in act
     assert 'form closed · no error shown · "saved" message · note shown' in act
     assert "✗ Note: typed value not found" in act
