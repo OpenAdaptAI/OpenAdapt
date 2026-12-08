@@ -17,6 +17,11 @@
   instead of pip falling back to launcher 1.27.0. The release lock pins
   onnxruntime 1.23.2 and opencv-python 4.12 for Intel Macs, the newest
   with Intel Mac builds, so locked installs there work on 3.11 to 3.13.
+  Python 3.14 on Apple Silicon needs macOS 14 or newer: onnxruntime's
+  Python 3.14 builds for Apple Silicon need macOS 14, and PEP 508 markers
+  can't name a macOS version, so on macOS 13 pip falls back to launcher
+  1.27.0 with no engine. On macOS 13, use Python 3.11 to 3.13 with pip or
+  `uv tool install --python 3.12 openadapt`.
 - `openadapt.demo_synthesis` writes a single-record program from a few
   demonstrations and a plain-words narration, then runs it over a CSV
   worklist with no model calls: every row gets a lease, a fresh home state

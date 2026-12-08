@@ -10,7 +10,7 @@ uvx --python 3.12 openadapt flow tutorial
 ```
 
 uv fetches Python 3.12 for the run. On Python 3.11 to 3.14 (3.11 to 3.13
-on an Intel Mac),
+on an Intel Mac, or on Apple Silicon with macOS 13),
 `python -m pip install --upgrade openadapt` and then `openadapt flow tutorial`
 do the same.
 
