@@ -78,7 +78,7 @@ jobs:
 
       - name: Install uv
         if: steps.scope.outputs.run == 'true'
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: |
@@ -137,9 +137,10 @@ jobs:
   # pip on Python 3.13 and 3.14 used to skip every current launcher (all
   # capped below 3.13) and silently install openadapt 1.3.0, an unrelated
   # pre-compiler CLI. The launcher now installs on any Python >=3.11 and keeps
-  # the engine behind a version marker. This job proves, on the first
-  # unsupported interpreters, that the built wheel installs without the engine
-  # and that each engine command prints the Python 3.12 install fix.
+  # the engine behind a version marker (<3.15 since Flow runs on 3.13 and
+  # 3.14). This job proves, on the first unsupported interpreter, that the
+  # built wheel installs without the engine and that each engine command
+  # prints the Python 3.12 install fix.
   unsupported-python-guard:
     # Post-merge tier (main and dispatch); a pull request and the queue run
     # one lane. tests/test_python_support.py runs in that lane on every tier.
@@ -152,7 +153,7 @@ jobs:
         shell: bash
     strategy:
       matrix:
-        python-version: ['3.13', '3.14']
+        python-version: ['3.15']
 
     steps:
       - name: Checkout code
@@ -162,9 +163,10 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
+          allow-prereleases: true
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: .github/ci-tools/uv.lock

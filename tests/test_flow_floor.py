@@ -27,8 +27,10 @@ ROOT = Path(__file__).resolve().parents[1]
 # Launcher 1.22 requires Flow 3.2 (public Seals, the at-rest key derived once
 # per store); 1.23 requires Flow 3.3 (the OpenEMR quickstart's clock-relative
 # date-picker check); 1.24 requires Flow 4.0 (encryption at rest by default,
-# receipts/handoffs, `openadapt wrap`, and `openadapt flight`). Keep every
-# earlier rejection case, including the former 2.7 and 3.4 floors.
+# receipts/handoffs, `openadapt wrap`, and `openadapt flight`); 1.27 requires
+# Flow 4.1 (the reproducible tutorial compile seed); 1.28 requires Flow 4.2
+# (Python 3.13 and 3.14). Keep every earlier rejection case, including the
+# former 2.7 and 3.4 floors.
 BELOW_FLOOR = [
     "1.29.0",
     "1.35.1",
@@ -47,8 +49,10 @@ BELOW_FLOOR = [
     "3.3.0",
     "3.4.0",
     "4.0.0",
+    "4.0.1",
+    "4.1.0",
 ]
-ACCEPTED = "4.0.1"
+ACCEPTED = "4.2.0"
 
 
 def _flow_requirements() -> list[Requirement]:
@@ -93,6 +97,6 @@ def test_doctor_and_deploy_accept_the_fixed_release() -> None:
         ACCEPTED
     )
     # Later Flow 4 releases are accepted; 5 is unknown.
-    assert _supported_flow_version("4.1.0")
+    assert _supported_flow_version("4.2.1")
     assert _supported_flow_version("4.99.0")
     assert not _supported_flow_version("5.0.0")

@@ -2,6 +2,86 @@
 
 <!-- version list -->
 
+## v1.28.0 (2026-12-08)
+
+### Features
+
+- The launcher installs the engine on Python 3.11, 3.12, 3.13 and 3.14.
+  Every openadapt-flow and openadapt-agent requirement now carries
+  `python_version < '3.15'`, the classifiers list 3.13 and 3.14, and
+  `openadapt doctor`, `deploy` and the quickstart run on all four. On
+  Python 3.15 or newer the launcher installs alone and prints how to
+  install with Python 3.12 (#2908). Intel Macs keep the engine on 3.11 to
+  3.13: onnxruntime has no Intel Mac build for Python 3.14, so there pip
+  installs the launcher alone and the CLI prints the Python 3.12 command
+  instead of pip falling back to launcher 1.27.0. The release lock pins
+  onnxruntime 1.23.2 and opencv-python 4.12 for Intel Macs, the newest
+  with Intel Mac builds, so locked installs there work on 3.11 to 3.13.
+  Python 3.14 on Apple Silicon needs macOS 14 or newer: onnxruntime's
+  Python 3.14 builds for Apple Silicon need macOS 14, and PEP 508 markers
+  can't name a macOS version, so on macOS 13 pip falls back to launcher
+  1.27.0 with no engine. On macOS 13, use Python 3.11 to 3.13 with pip or
+  `uv tool install --python 3.12 openadapt`.
+- `openadapt.demo_synthesis` writes a single-record program from a few
+  demonstrations and a plain-words narration, then runs it over a CSV
+  worklist with no model calls: every row gets a lease, a fresh home state
+  and a receipt, and a row that meets an unseen dialog asks a person once
+  and the batch continues (#2916).
+- `SharedWorkLease` lets several local workers share one queue of work
+  without doing an item twice: a claim is fenced, renewed by heartbeat and
+  taken over only after its holder stops renewing.
+  `BoundedSettleAndReconcile` handles a save whose response may be lost or
+  that the app finishes in a background job: it sends once, never
+  re-submits on an uncertain outcome, and reopens the record with bounded
+  backoff until the saved value shows up or the budget runs out (#2902).
+- `openadapt quickstart` checks each MockMed save the way a person would:
+  the run is `VERIFIED` only when the screen after the save shows the form
+  closed with no error and the reopened record shows every typed value
+  under its label. A save that drops a value is not shown as done and is
+  left for a person (#2883).
+
+### Bug fixes
+
+- The quickstart never shows an unconfirmed run as done and checked.
+
+### Dependencies
+
+- Requires openadapt-flow 4.2.0 or later and openadapt-agent 2.3.0 or
+  later, the first releases that install on Python 3.13 and 3.14.
+
+## v1.27.0 (2026-12-01)
+
+### Features
+
+- `openadapt quickstart` compiles the MockMed tutorial bundle reproducibly:
+  the same Flow version on the same platform gives the same bundle digest on
+  every run. A tutorial receipt can therefore be recognised as the sample, and
+  OpenAdapt Cloud lists it in the receipt gallery as a sample card (#2881).
+- A save checked field by field on the screen after it was made now earns
+  `VERIFIED`, with the basis `post_save_screen`; reopening the record earns
+  `reopened_record`. A check that misses a field stays `RECORDED` and names
+  the field in `fields_not_read` (#2849).
+
+### Bug fixes
+
+- `openadapt.wrap` confirms a saved value where it reappears, including a
+  record spread over several screens or reopened in its own form, bound to
+  the pinned record (#2867).
+- After a crash, `openadapt.wrap` resumes from the write-ahead log without
+  losing or repeating a save made before the restart (#2871).
+- A placeholder probe no longer earns `VERIFIED`, and
+  `attached_verifier_only` lets only the integrator's own verifier certify
+  (#2876).
+- A run that reaches its step cap while compiled obligations are still open
+  is no longer marked `VERIFIED` (#2852).
+- The hold hint lists which values are confirmed, which are not, and the
+  screen wrap looked at, and never suggests redoing a correct form (#2872).
+- A form fill that does not save may clear a field (#2853).
+
+### Dependencies
+
+- Requires openadapt-flow 4.1.0 or later.
+
 ## v1.26.0 (2026-11-30)
 
 ### Features

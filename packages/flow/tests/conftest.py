@@ -145,6 +145,8 @@ def _isolation_env(root: Path) -> dict[str, str | None]:
         # The uncertain-write ledger is owned by this fixture, not the user.
         "OPENADAPT_LEDGER_DIR": str(root / ".write-ledger"),
         "OPENADAPT_LEDGER_AUTHORITY_CONFIG": None,
+        # A receipt reads the counterparty handoff ledgers this names.
+        "OPENADAPT_HANDOFF_LEDGERS": None,
         # Preserve the suite's recorded synthetic-data opt-out. The default
         # encryption and strict modes are covered by test_at_rest_default.py.
         # OPENADAPT_TEST_DEFAULT_AT_REST=1 runs the suite under the real
@@ -201,6 +203,23 @@ def _isolate_durable_authority(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
             monkeypatch.delenv(name, raising=False)
         else:
             monkeypatch.setenv(name, value)
+
+
+@pytest.fixture(autouse=True)
+def _forget_noted_handoff_ledgers():
+    """Start and end each test with no handoff ledgers noted in this process.
+
+    Creating a ``HandoffLedger`` notes its directory in a process-wide list,
+    and every later receipt in the process reads handoffs from it. A ledger
+    left by one test put counterparty lines, with fresh salts, on another
+    test's receipt whenever the two shared a run id and a worker.
+    """
+
+    from openadapt_flow.handoffs import registry
+
+    registry.forget()
+    yield
+    registry.forget()
 
 
 @pytest.hookimpl(hookwrapper=True)

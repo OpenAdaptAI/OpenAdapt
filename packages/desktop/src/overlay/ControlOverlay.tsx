@@ -34,7 +34,6 @@ import {
   overlayPlainStatus,
   overlaySafetyLabel,
   overlaySecondaryItems,
-  overlayShowsExecutionRail,
   reduceControlOverlay,
   type ControlOverlayInput,
 } from "./state";
@@ -303,6 +302,7 @@ export function ControlOverlay() {
       coach?.pause_reason === "skip" ||
       coach?.pause_reason === "done");
   const target = stage ? coach?.target : null;
+  const safetyLabel = overlaySafetyLabel(state.phase);
   const continueLabel = coachPaused
     ? "Continue"
     : showResume
@@ -337,28 +337,16 @@ export function ControlOverlay() {
                 {state.pausePrompt || overlayPlainStatus(state.phase)}
               </strong>
               <span className="overlay-step">{stepLabel}</span>
-              {state.profile && (
-                <span className="overlay-profile">{state.profile}</span>
-              )}
               {coach?.turn === "your_turn" && !interactive && (
                 <span className="overlay-turn">Your turn</span>
               )}
-              <span className="overlay-safety">
-                {overlaySafetyLabel(state.phase)}
-              </span>
+              {safetyLabel && (
+                <span className="overlay-safety">{safetyLabel}</span>
+              )}
             </div>
             {coach?.hint && !interactive && (
               <div className="overlay-hint" data-tauri-drag-region>
                 {coach.hint}
-              </div>
-            )}
-            {overlayShowsExecutionRail(state.phase) && (
-              <div className="overlay-rail" aria-label="Resolve, act, verify">
-                <span>Resolve</span>
-                <i aria-hidden="true" />
-                <span>Act</span>
-                <i aria-hidden="true" />
-                <span>Verify</span>
               </div>
             )}
             {secondaryItems.length > 0 && (

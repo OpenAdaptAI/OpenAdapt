@@ -58,6 +58,11 @@
 # its size budget, then opens the quickstart fixture's Seal pages from file://
 # in Chromium (tests/test_seal_view.py): valid, tampered, and no requests.
 #
+# @openadapt/wrap (packages/wrap-ts), the TypeScript autoCompile SDK, runs
+# its typecheck, its node:test suite and the package build, with headless
+# Chromium for its browser test and Python (cryptography from the ci-tools
+# lock) for the receipt tests that sign and verify across both languages.
+#
 # OpenAdapt Desktop (packages/desktop) runs two reusable workflows:
 # desktop-test.yml (the Python engine on Linux for a PR and in the queue, plus
 # macOS and Windows on main, and the bundled-Flow qualification contract) and
@@ -135,6 +140,7 @@ jobs:
       tray: ${{ steps.classify.outputs.tray }}
       program_graph: ${{ steps.classify.outputs.program_graph }}
       seal_view: ${{ steps.classify.outputs.seal_view }}
+      wrap_ts: ${{ steps.classify.outputs.wrap_ts }}
       weight: ${{ steps.classify.outputs.weight }}
       fast_checks: ${{ steps.classify.outputs.fast_checks }}
     steps:
@@ -156,7 +162,7 @@ jobs:
           if [ "$EVENT_NAME" = pull_request ]; then unit_shards=4; else unit_shards=2; fi
           echo "flow_unit_shards=$unit_shards" >> "$GITHUB_OUTPUT"
           all() {
-            for pkg in flow flow_at_rest flow_onprem flow_agent_frameworks types agent eligibility verify kernel capture privacy desktop tray program_graph seal_view weight fast_checks; do echo "$pkg=true" >> "$GITHUB_OUTPUT"; done
+            for pkg in flow flow_at_rest flow_onprem flow_agent_frameworks types agent eligibility verify kernel capture privacy desktop tray program_graph seal_view wrap_ts weight fast_checks; do echo "$pkg=true" >> "$GITHUB_OUTPUT"; done
             exit 0
           }
           case "$EVENT_NAME" in
@@ -220,7 +226,9 @@ jobs:
           # The optional eligibility connector is tested against the in-tree core.
           eligibility="$(hit "^packages/(connectors/eligibility|flow|types)/|$wf")"
           verify="$(hit "^packages/(verify|flow|types)/|$wf")"
-          kernel="$(hit "^packages/kernel/|$wf")"
+          # The kernel job also runs demo synthesis, which sends through the
+          # kernel's egress guard, against the modules it imports.
+          kernel="$(hit "^packages/kernel/|^openadapt/(demo_synthesis|wrap_sdk|transducer_concurrency)\.py$|^tests/test_demo_synthesis(_e2e)?\.py$|^packages/flow/openadapt_flow/(compiler/living_program|pixel_prepare_card|cloud_prepare_bridge)\.py$|$wf")"
           capture="$(hit "^packages/capture/|$wf")"
           privacy="$(hit "^packages/privacy/|$wf")"
           # Desktop bundles the program map from packages/program-graph.
@@ -230,6 +238,7 @@ jobs:
           program_graph="$(hit "^packages/program-graph/|^packages/flow/schemas/program-graph-v2\.json$|^\.github/workflows/release-program-graph\.yml$|$wf")"
           # The Seal viewer inlines the program map's source.
           seal_view="$(hit "^packages/(seal-view|program-graph)/|^openadapt/seal_view/|^tests/test_seal_view\.py$|^tests/fixtures/seal_view/|$browser_support|$wf")"
+          wrap_ts="$(hit "^packages/wrap-ts/|^openadapt/wrap_sdk\.py$|^\.github/ci-tools/|$wf")"
           # Any package's metadata, or the launcher's, can change what an
           # install pulls in.
           weight="$(hit "^packages/|^pyproject\.toml$|^openadapt/|^hatch_build\.py$|^scripts/install_weight/|$wf")"
@@ -256,6 +265,7 @@ jobs:
             echo "tray=$tray"
             echo "program_graph=$program_graph"
             echo "seal_view=$seal_view"
+            echo "wrap_ts=$wrap_ts"
             echo "weight=$weight"
             echo "fast_checks=$fast_checks"
           } | tee -a "$GITHUB_OUTPUT"
@@ -281,7 +291,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: |
@@ -306,7 +316,7 @@ jobs:
         run: ruff check openadapt_types tests scripts
       - name: Install uv (for the oldest-Python syntax check)
         if: matrix.python-version == '3.12'
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Syntax at the oldest supported Python (3.11)
         if: matrix.python-version == '3.12'
         # The PR lane runs Python 3.12 only, so syntax that needs a newer
@@ -336,8 +346,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # PR and queue tiers: one Python; main adds the oldest.
-        python-version: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'merge_group') && '["3.12"]' || '["3.11", "3.12"]') }}
+        # PR and queue tiers: one Python; main adds the oldest and 3.13 and
+        # 3.14, which Flow supports since #2907.
+        python-version: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'merge_group') && '["3.12"]' || '["3.11", "3.12", "3.13", "3.14"]') }}
     defaults:
       run:
         working-directory: packages/agent
@@ -350,7 +361,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
       # uv installs the locked requirements into the setup-python interpreter,
       # in seconds instead of minutes, from a cache keyed on the locks.
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: |
@@ -375,7 +386,7 @@ jobs:
         run: ruff check src tests scripts
       - name: Install uv (for the oldest-Python syntax check)
         if: matrix.python-version == '3.12'
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Syntax at the oldest supported Python (3.11)
         if: matrix.python-version == '3.12'
         # The PR lane runs Python 3.12 only, so syntax that needs a newer
@@ -411,7 +422,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: |
@@ -456,7 +467,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: |
@@ -575,7 +586,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: false
       - name: Build the in-tree types, Flow and Verify wheels
@@ -643,7 +654,7 @@ jobs:
           python-version: "3.12"
       # uv installs the locked requirements into the setup-python interpreter,
       # in seconds instead of minutes, from a cache keyed on the locks.
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: packages/flow/uv.lock
@@ -663,7 +674,7 @@ jobs:
         # "App knowledge lives in data"); the denylist is scripts/generality.toml.
         run: python scripts/check_engine_generality.py
       - name: Install uv (for the oldest-Python syntax check)
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Syntax at the oldest supported Python (3.11)
         # The PR lane runs Python 3.12 only, so syntax that needs a newer
         # Python than requires-python allows (a 3.12 f-string, say) passed it
@@ -761,7 +772,7 @@ jobs:
           python-version: "3.12"
       # uv installs the locked requirements into the setup-python interpreter,
       # in seconds instead of minutes, from a cache keyed on the locks.
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: |
@@ -936,7 +947,7 @@ jobs:
           python-version: "3.12"
       # uv installs the locked requirements into the setup-python interpreter,
       # in seconds instead of minutes, from a cache keyed on the locks.
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: |
@@ -1182,7 +1193,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: .github/ci-tools/uv.lock
@@ -1233,7 +1244,7 @@ jobs:
           python-version: "3.12"
       # uv installs the locked requirements into the setup-python interpreter,
       # in seconds instead of minutes, from a cache keyed on the locks.
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: packages/flow/uv.lock
@@ -1374,7 +1385,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: "packages/flow/uv.lock"
@@ -1412,7 +1423,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: "packages/flow/uv.lock"
@@ -1490,7 +1501,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: packages/flow/uv.lock
@@ -1537,6 +1548,71 @@ jobs:
           sys.exit(1 if not cases or skipped else 0)
           PY
 
+  # Python 3.13 and 3.14 read the screen with rapidocr 3.8.4 instead of
+  # rapidocr-onnxruntime 1.4.4, which stops at 3.12. Both ship the same
+  # PP-OCRv4 models (openadapt_flow/vision/rapidocr_engine.py checks their
+  # SHA-256). This lane runs the OCR, vision and identity tests on those
+  # interpreters, then the browser tutorial: one verified save and one halt.
+  flow-new-python:
+    name: flow OCR and tutorial (py${{ matrix.python-version }})
+    needs: scope
+    # Post-merge tier (main and nightly); a pull request runs Python 3.12.
+    if: needs.scope.outputs.flow == 'true' && github.event_name != 'pull_request' && github.event_name != 'merge_group'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.13", "3.14"]
+    defaults:
+      run:
+        working-directory: packages/flow
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: packages/flow/uv.lock
+          cache-suffix: flow-new-python-py${{ matrix.python-version }}
+      - name: Install from the lock
+        run: >-
+          python ../../scripts/ci/locked_install.py --lock 'packages/flow[dev]'
+          --editable packages/types --editable packages/flow
+      - name: The 3.13+ OCR engine is installed and the 1.x one is not
+        run: |
+          python - <<'PY'
+          from importlib.metadata import PackageNotFoundError, version
+
+          print("rapidocr", version("rapidocr"))
+          try:
+              found = version("rapidocr-onnxruntime")
+          except PackageNotFoundError:
+              found = None
+          assert found is None, f"rapidocr-onnxruntime {found} installed"
+          PY
+      - name: Install Chromium
+        run: python -m playwright install --with-deps chromium
+      - name: OCR, vision and identity tests
+        run: >-
+          pytest -q -n auto --dist loadfile
+          tests/test_rapidocr_engine.py tests/test_ocr_backends.py
+          tests/test_ocr_resolution_safety.py tests/test_vision.py
+          tests/test_dense_surface.py tests/test_lookup_detect.py
+          tests/test_identity*.py
+      - name: Browser tutorial, verified save and halt
+        # bash -eo pipefail: a failing tutorial fails the step through tee.
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/tutorial" && cd "$RUNNER_TEMP/tutorial"
+          openadapt-flow tutorial --break-it | tee tutorial.log
+          grep -q "transaction     VERIFIED" tutorial.log
+          grep -q "RECONCILIATION_REQUIRED" tutorial.log
+
   # Native Linux on a real AT-SPI registry: an isolated Xvfb display, session
   # D-Bus and GTK3 apps. qualify_linux_atspi.py drives LinuxBackend on its
   # fixture (three clean, three ambiguous and three stale-target trials, each
@@ -1570,7 +1646,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: packages/flow/uv.lock
@@ -1626,7 +1702,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: "packages/capture/uv.lock"
@@ -1679,7 +1755,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: "packages/capture/uv.lock"
@@ -1713,7 +1789,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: "packages/capture/uv.lock"
@@ -1752,7 +1828,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: "packages/privacy/uv.lock"
@@ -1776,7 +1852,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: "packages/privacy/uv.lock"
@@ -1809,7 +1885,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: "packages/kernel/uv.lock"
@@ -1826,6 +1902,28 @@ jobs:
         run: uv run --no-sync mypy --ignore-missing-imports src
       - name: Test (unit, boundary, CLI and headless Chromium)
         run: uv run --no-sync pytest tests -q
+      - name: Demo synthesis (egress guard, sandbox, batch runner, headless Chromium)
+        # openadapt.demo_synthesis sends every payload through this package's
+        # egress guard. Its tests import the launcher, Flow and Types from the
+        # tree; pydantic (Flow's living program) comes from the Types lock.
+        # Runs last: the Types lock pins typing-extensions differently.
+        env:
+          PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/packages/flow:${{ github.workspace }}/packages/types:${{ github.workspace }}/packages/privacy:${{ github.workspace }}/packages/kernel/src
+        run: |
+          uv run --no-sync python ../../scripts/ci/locked_install.py --lock packages/types
+          set +e
+          uv run --no-sync pytest ../../tests/test_demo_synthesis.py ../../tests/test_demo_synthesis_e2e.py -v -rs 2>&1 | tee "$RUNNER_TEMP/demo-synthesis.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          if [ "$status" -ne 0 ]; then
+            echo "::error::demo synthesis tests failed (pytest exit $status; 5 means none ran)"
+            exit "$status"
+          fi
+          if grep -Eq '(^SKIPPED|[0-9]+ skipped)' "$RUNNER_TEMP/demo-synthesis.log"; then
+            echo "::error::demo synthesis tests were skipped; every test must run"
+            exit 1
+          fi
+          grep -Eq '[1-9][0-9]* passed' "$RUNNER_TEMP/demo-synthesis.log"
 
   desktop-test:
     name: desktop test
@@ -1858,7 +1956,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: "packages/tray/uv.lock"
@@ -1888,7 +1986,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: "packages/desktop/uv.lock"
@@ -1914,7 +2012,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: npm
@@ -1931,6 +2029,44 @@ jobs:
           node scripts/vendor.mjs --out "$RUNNER_TEMP/program-graph"
           node "$RUNNER_TEMP/program-graph/check.mjs"
 
+  wrap-ts:
+    name: wrap-ts (typecheck, test, build)
+    needs: scope
+    if: github.event.pull_request.draft != true && (needs.scope.outputs.wrap_ts == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: packages/wrap-ts
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: packages/wrap-ts/package-lock.json
+      # The receipt tests run openadapt.wrap_sdk from the checkout, which needs cryptography.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: .github/ci-tools/uv.lock
+          cache-suffix: wrap-ts
+      - name: Install the locked Python dependency
+        run: python ../../scripts/ci/locked_install.py --lock .github/ci-tools:wrap-ts
+      - name: Install locked dependencies
+        run: npm ci --ignore-scripts
+      - name: Install headless Chromium for the browser test
+        run: npx playwright-core install --with-deps chromium-headless-shell
+      - name: Typecheck and test
+        run: npm test
+      - name: Build
+        run: npm run build
+
   seal-view:
     name: seal-view (test, viewer build, browser)
     needs: scope
@@ -1943,7 +2079,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: npm
@@ -1960,7 +2096,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: uv.lock
@@ -2004,7 +2140,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: "**/uv.lock"
@@ -2059,7 +2195,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: |
@@ -2136,6 +2272,7 @@ jobs:
       - flow-agent-frameworks
       - flow-native-census
       - flow-linux-atspi
+      - flow-new-python
       - capture-linux
       - capture-macos
       - capture-windows
@@ -2147,6 +2284,7 @@ jobs:
       - tray-desktop-ipc
       - program-graph
       - seal-view
+      - wrap-ts
       - install-weight
       - capture-core-record
       - fast-checks
@@ -2192,6 +2330,7 @@ jobs:
               "flow-agent-frameworks": "flow_agent_frameworks",
               "flow-native-census": "flow",
               "flow-linux-atspi": "flow",
+              "flow-new-python": "flow",
               "capture-linux": "capture",
               "capture-macos": "capture",
               "capture-windows": "capture",
@@ -2203,6 +2342,7 @@ jobs:
               "tray": "tray",
               "tray-desktop-ipc": "tray",
               "program-graph": "program_graph",
+              "wrap-ts": "wrap_ts",
               "install-weight": "weight",
               "fast-checks": "fast_checks",
           }
@@ -2213,6 +2353,7 @@ jobs:
               "capture-windows",
               "flow-native-census",
               "flow-linux-atspi",
+              "flow-new-python",
           }
           # Merge queue runs flow-unit too so semantic merge conflicts across
           # concurrent PRs touching flow/types/verify cannot land on main.
@@ -2260,7 +2401,7 @@ jobs:
         if: needs.scope.outputs.flow == 'true' || (github.event_name == 'merge_group' && needs.scope.outputs.verify == 'true')
         with:
           python-version: "3.12"
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         if: needs.scope.outputs.flow == 'true' || (github.event_name == 'merge_group' && needs.scope.outputs.verify == 'true')
         with:
           enable-cache: true

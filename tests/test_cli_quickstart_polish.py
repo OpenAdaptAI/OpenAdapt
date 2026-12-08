@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
+from openadapt import cli
 from openadapt.cli import main as cli_main
 from openadapt.quickstart.story import Outcome
 
@@ -193,7 +194,7 @@ def test_a_stopped_stage_names_where_its_files_are(monkeypatch, story_calls):
     assert "Anything it wrote is in" in result.output
 
 
-@pytest.mark.parametrize("version_info", [(3, 13), (3, 14)])
+@pytest.mark.parametrize("version_info", [(3, 15), (3, 16)])
 def test_unsupported_python_preflight_prints_remedy_before_delegation(
     monkeypatch, engine_calls, version_info
 ):
@@ -204,7 +205,7 @@ def test_unsupported_python_preflight_prints_remedy_before_delegation(
         result = runner.invoke(cli_main, ["quickstart"])
 
     assert result.exit_code != 0
-    assert "OpenAdapt needs Python 3.11\u20133.12" in result.output
+    assert f"OpenAdapt needs Python {cli._supported_range()}" in result.output
     assert f"This is Python {version_info[0]}.{version_info[1]}" in result.output
     assert "uv tool install --python 3.12 openadapt" in result.output
     assert (
@@ -228,7 +229,7 @@ def test_pep668_error_prints_the_same_remedy(monkeypatch, story_calls):
         result = runner.invoke(cli_main, ["quickstart", "--out", "pep-run"])
 
     assert result.exit_code != 0
-    assert "OpenAdapt needs Python 3.11\u20133.12" in result.output
+    assert f"OpenAdapt needs Python {cli._supported_range()}" in result.output
     assert "managed by your operating system" in result.output
     assert "uv tool install --python 3.12 openadapt" in result.output
 

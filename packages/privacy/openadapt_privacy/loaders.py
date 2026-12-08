@@ -161,6 +161,36 @@ class Screenshot:
             path=None,
         )
 
+    def scrub_with_review(self, scrubber: ScrubbingProvider) -> tuple["Screenshot", bool]:
+        """Scrub like :meth:`scrub` and say whether a person must check the result.
+
+        The flag is true when the provider cannot vouch for the scrubbed image,
+        for example because its text detection read no words. See
+        :mod:`openadapt_privacy.image_review`.
+
+        Returns:
+            The scrubbed Screenshot and its needs-review flag.
+        """
+        if self.image is None:
+            # Raises for an unloaded file; otherwise there is nothing to check.
+            return self.scrub(scrubber), False
+
+        from openadapt_privacy.image_review import unreported
+
+        report_image = getattr(scrubber, "scrub_image_report", None)
+        if callable(report_image):
+            report = report_image(self.image)
+        else:
+            report = unreported(scrubber.scrub_image(self.image))
+        scrubbed = Screenshot(
+            id=self.id,
+            action_id=self.action_id,
+            timestamp=self.timestamp,
+            image=report.image,
+            path=None,
+        )
+        return scrubbed, bool(report.needs_review)
+
 
 @dataclass
 class Recording:
@@ -194,7 +224,11 @@ class Recording:
             scrub_images: Whether to scrub screenshots (can be slow).
 
         Returns:
-            New Recording instance with all content scrubbed.
+            New Recording instance with all content scrubbed. When screenshots
+            were scrubbed, ``metadata["_openadapt_privacy"]`` lists the
+            positions (indexes into ``screenshots``) of those the provider
+            could not vouch for in ``screenshots_needing_review``; if any are listed, its ``status`` is
+            ``"needs_review"`` rather than ``"completed"``.
         """
         with privacy_operation() as policy:
             policy_sha256 = policy.policy_digest()
@@ -207,10 +241,18 @@ class Recording:
                 scrubber.scrub_text(self.task_description) if self.task_description else None
             )
             scrubbed_actions = [action.scrub(scrubber) for action in self.actions]
-            scrubbed_screenshots = (
-                [screenshot.scrub(scrubber) for screenshot in self.screenshots]
-                if scrub_images
-                else [
+            needs_review: list[int] = []
+            if scrub_images:
+                scrubbed_screenshots = []
+                for position, screenshot in enumerate(self.screenshots):
+                    scrubbed, review = screenshot.scrub_with_review(scrubber)
+                    scrubbed_screenshots.append(scrubbed)
+                    if review:
+                        # The position in ``screenshots``, never the id: an
+                        # imported id can be a descriptive string.
+                        needs_review.append(position)
+            else:
+                scrubbed_screenshots = [
                     Screenshot(
                         id=screenshot.id,
                         action_id=screenshot.action_id,
@@ -218,13 +260,20 @@ class Recording:
                     )
                     for screenshot in self.screenshots
                 ]
-            )
 
             scrubbed_metadata = scrubber.scrub_dict(self.metadata) if self.metadata else {}
-            scrubbed_metadata["_openadapt_privacy"] = {
+            evidence = {
                 **scrubber.evidence(required_modalities, policy_sha256=policy_sha256),
                 "omitted_modalities": [] if scrub_images else ["PIL_IMAGE"],
             }
+            if scrub_images and self.screenshots:
+                # A screenshot the provider cannot vouch for (for example, OCR
+                # read no words) is listed here, and the scrub as a whole is
+                # not reported as completed until a person has checked them.
+                evidence["screenshots_needing_review"] = needs_review
+                if needs_review:
+                    evidence["status"] = "needs_review"
+            scrubbed_metadata["_openadapt_privacy"] = evidence
 
         return Recording(
             id=self.id,
