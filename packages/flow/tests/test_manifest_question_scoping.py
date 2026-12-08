@@ -185,3 +185,20 @@ def test_a_question_key_given_twice_blocks_every_kind() -> None:
     )
     for kind in ALL_KINDS:
         assert gen.open_questions_for_kind(manifest, kind) == ["q.dup"], kind
+
+
+# -- a malformed explicit scope never falls back to the key prefix (#2823) -------------
+
+
+@pytest.mark.parametrize(
+    "kinds",
+    ["update_order", "create_order", None, 3, [], {}, ("create_order",)],
+)
+def test_a_malformed_kinds_field_blocks_every_kind(kinds: object) -> None:
+    # The key alone would scope to create_order; an explicit but malformed
+    # `kinds` must not narrow the question through that prefix.
+    manifest = _scoped(kinds, key="locations.create_order")  # type: ignore[arg-type]
+    for kind in ALL_KINDS:
+        assert gen.open_questions_for_kind(manifest, kind) == [
+            "locations.create_order"
+        ], kind

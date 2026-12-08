@@ -19,7 +19,9 @@ shadow mode); ``shadow`` keeps every contract in shadow. The log lives under
 ``OPENADAPT_GATE_DIR`` (default ``<OPENADAPT_LEDGER_DIR>/gates``, else
 ``~/.openadapt/gates``), one JSON line per
 check, names and outcomes only, never values. A log that can't be written
-never changes a verdict; it only leaves the contract in shadow.
+never changes a verdict; it only leaves the contract where it was. A log
+that can't be read gates (unless the environment forces a mode), since it
+can't show the contract is still in shadow.
 """
 
 from __future__ import annotations
@@ -167,9 +169,10 @@ _LOG_ERRORS = (OSError, TypeError, ValueError, sqlite3.Error)
 
 
 def observe(digest: str, result: Any) -> str:
-    """Record one check and return the contract's mode for it. A log failure
-    (unreadable, unwritable or locked) leaves the contract where it was
-    (``shadow`` unless gating was on, or forced by the environment)."""
+    """Record one check and return the contract's mode for it. A log that
+    can't be written leaves the contract where it was. A log that can't be
+    read can't show the contract is still in shadow, so it gates unless the
+    environment forces a mode."""
 
     try:
         _append(
@@ -188,7 +191,9 @@ def observe(digest: str, result: Any) -> str:
         return status(digest).mode
     except _LOG_ERRORS:
         forced = os.environ.get("OPENADAPT_ENFORCEMENT", "").strip().lower()
-        return forced if forced in MODES else "shadow"
+        # Gating may have been turned on in the log just read: stop rather
+        # than let a REFUTED write through as shadow.
+        return forced if forced in MODES else "gating"
 
 
 def label(digest: str, write_id: str, verdict: str) -> None:

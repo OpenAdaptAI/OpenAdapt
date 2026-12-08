@@ -290,15 +290,18 @@ class WrappedTask:
         return result
 
 
-#: Skill-path statuses where no program ran, so no producer is named.
-_NOTHING_RAN = frozenset({"NO_ADMITTED_PROGRAM", "CACHE_HALTED"})
+#: Skill-path statuses where no program ran, so no producer is named: no
+#: admitted program, a held attempt, or no baseline to check against.
+_NOTHING_RAN = frozenset(
+    {"NO_ADMITTED_PROGRAM", "CACHE_HALTED", "BASELINE_UNAVAILABLE"}
+)
 
 
 def _agent_used(run: SkillRun, agent: Any) -> str | None:
     """Identify the agent or compiled plan that produced this wrapped run."""
     if run.path == "skill":
         # The cached path never runs the agent: either the compiled program
-        # replayed, or nothing ran (no admitted program, or a held attempt).
+        # replayed, or nothing ran (see ``_NOTHING_RAN``).
         if run.status in _NOTHING_RAN:
             return None
         replay = run.replay if isinstance(run.replay, dict) else {}

@@ -301,7 +301,9 @@ def open_questions_for_kind(manifest: Mapping[str, Any], kind: str) -> list[str]
 
     Scoping fails closed: a ``kinds`` scope narrows a question only when
     every entry names a declared kind and the question's key appears once.
-    A misspelled or undeclared kind, or a key given twice, blocks every kind.
+    A misspelled or undeclared kind, a ``kinds`` field that is not a
+    non-empty list, or a key given twice, blocks every kind. The
+    ``locations.<kind>`` key prefix scopes only questions with no ``kinds``.
     """
     open_keys = list(manifest.get("questions_open") or [])
     if not open_keys:
@@ -322,10 +324,18 @@ def open_questions_for_kind(manifest: Mapping[str, Any], kind: str) -> list[str]
             blocking.append(key)
             continue
         meta = meta_by_key.get(key)
-        scoped_kinds = meta.get("kinds") if isinstance(meta, Mapping) else None
-        if isinstance(scoped_kinds, list) and scoped_kinds:
-            if kind in scoped_kinds or not all(
-                isinstance(k, str) and k in declared_kinds for k in scoped_kinds
+        if isinstance(meta, Mapping) and "kinds" in meta:
+            # An explicit scope narrows only when it is a non-empty list of
+            # declared kinds; any other value blocks every kind, never
+            # falling back to the key's prefix.
+            scoped_kinds = meta["kinds"]
+            if (
+                not isinstance(scoped_kinds, list)
+                or not scoped_kinds
+                or kind in scoped_kinds
+                or not all(
+                    isinstance(k, str) and k in declared_kinds for k in scoped_kinds
+                )
             ):
                 blocking.append(key)
             continue

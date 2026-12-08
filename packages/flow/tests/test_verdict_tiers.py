@@ -585,6 +585,46 @@ def test_the_enforcement_log_never_raises_on_a_database_error(
     monkeypatch.delenv("OPENADAPT_ENFORCEMENT", raising=False)
     monkeypatch.setattr(enforcement, "_append", locked)
     monkeypatch.setattr(enforcement, "status", locked)
+    # An unreadable log can't show the contract is still in shadow (#2825).
+    assert enforcement.observe("sha256:" + "1" * 64, R()) == "gating"
+    monkeypatch.setenv("OPENADAPT_ENFORCEMENT", "shadow")
     assert enforcement.observe("sha256:" + "1" * 64, R()) == "shadow"
     monkeypatch.setenv("OPENADAPT_ENFORCEMENT", "gating")
     assert enforcement.observe("sha256:" + "1" * 64, R()) == "gating"
+
+
+def test_a_gating_contract_whose_log_becomes_unreadable_still_blocks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#2825: gating turned on in the log, then the log read fails on
+    observe: a REFUTED write must block, not pass as shadow."""
+
+    import dataclasses
+
+    from openadapt_flow.verifier import Outcome, Scope, Window, WriteResult
+
+    monkeypatch.delenv("OPENADAPT_ENFORCEMENT", raising=False)
+    monkeypatch.setenv("OPENADAPT_GATE_CLEAN_RUNS", "20")
+    digest = "sha256:" + "2" * 64
+    for i in range(20):
+        enforcement.observe(
+            digest,
+            type(
+                "R",
+                (),
+                {"write_id": f"w{i}", "outcome": Outcome.CONFIRMED, "tier": "clean"},
+            )(),
+        )
+    enforcement.enable(digest, "A. Reviewer")
+    assert enforcement.status(digest).mode == "gating"
+
+    def locked(*args: Any, **kwargs: Any) -> Any:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(enforcement, "_entries", locked)
+    scope = Scope((), (), (), Window(None, None, None), "unchecked", ())
+    refuted = WriteResult(outcome=Outcome.REFUTED, scope=scope)
+    mode = enforcement.observe(digest, refuted)
+    assert mode == "gating"
+    result = dataclasses.replace(refuted, enforcement=mode)
+    assert result.blocks is True
