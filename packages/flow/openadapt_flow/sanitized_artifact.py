@@ -255,14 +255,18 @@ def _source_files(src: Path) -> list[Path]:
     return files
 
 
-def source_tree_sha256(source: Path) -> str:
-    """Hash an exact source inventory without exposing its names in a manifest."""
+def _source_inventory(source: Path) -> list[tuple[str, str]]:
+    """Each source file's relative path and SHA-256, from one read."""
     source = Path(source)
-    rows = [
+    return [
         (str(path.relative_to(source)), _sha256_file(path))
         for path in _source_files(source)
     ]
-    return _canonical_hash(rows)
+
+
+def source_tree_sha256(source: Path) -> str:
+    """Hash an exact source inventory without exposing its names in a manifest."""
+    return _canonical_hash(_source_inventory(source))
 
 
 def ensure_current_derivative(
@@ -312,14 +316,21 @@ def ensure_current_derivative(
     return candidate, manifest
 
 
-def _verify_original_source(source: Path, manifest: dict[str, Any]) -> None:
+def _verify_original_source(
+    source: Path, manifest: dict[str, Any]
+) -> list[tuple[str, str]]:
+    """Return the source inventory the manifest's tree hash was checked
+    against, so later checks use these hashes and never read the source
+    again (a file swapped between two reads would pass both)."""
     source = Path(source)
-    if source_tree_sha256(source) != manifest.get("source_tree_sha256"):
+    inventory = _source_inventory(source)
+    if _canonical_hash(inventory) != manifest.get("source_tree_sha256"):
         raise SanitizationError(
             "Original source changed after sanitization; create a new derivative"
         )
     if _sha256_bytes(source.name.encode("utf-8")) != manifest.get("source_name_sha256"):
         raise SanitizationError("Original source name changed after sanitization")
+    return inventory
 
 
 def _execution_semantics(kind: str, changed: bool) -> str:
@@ -336,7 +347,9 @@ def _execution_semantics(kind: str, changed: bool) -> str:
     return "preserved"
 
 
-def _require_recorded_semantics(source: Path, manifest: dict[str, Any]) -> None:
+def _require_recorded_semantics(
+    inventory: list[tuple[str, str]], manifest: dict[str, Any]
+) -> None:
     """Refuse unless the manifest's per-file ``changed``/``renamed`` flags and
     ``execution_semantics`` are what the verified original inventory and the
     verified derivative hashes say they are.
@@ -344,17 +357,16 @@ def _require_recorded_semantics(source: Path, manifest: dict[str, Any]) -> None:
     The manifest's own claims are never trusted: a derivative whose member
     was edited and re-hashed, with ``execution_semantics`` left
     ``preserved``, would otherwise be approved as running exactly like the
-    original. Call only after ``_verify_original_source`` and with a manifest
-    whose derivative hashes were checked against the files."""
-    source = Path(source)
+    original. ``inventory`` is the one ``_verify_original_source`` returned,
+    so no source file is read twice, and the manifest's derivative hashes
+    must have been checked against the files."""
     originals = {
-        _sha256_bytes(path.relative_to(source).as_posix().encode("utf-8")): (
-            path.relative_to(source).as_posix(),
-            _sha256_file(path),
-        )
-        for path in _source_files(source)
+        _sha256_bytes(Path(rel).as_posix().encode("utf-8")): (Path(rel).as_posix(), sha)
+        for rel, sha in inventory
     }
     entries = manifest["files"]
+    if len({entry["path"] for entry in entries}) != len(entries):
+        raise SanitizationError("Derivative inventory names a file more than once")
     if len(originals) != len(entries) or {
         entry["source_path_sha256"] for entry in entries
     } != set(originals):
@@ -508,11 +520,17 @@ def _apply_text_redactions(
     return text, applied
 
 
+#: Only the forms Flow generates: a hex digest or UUID, a compiler step id
+#: (``step_007``) and its lifted program state (``s::step_007``). Never free
+#: text after a prefix: ``step:MRN-123`` is scrubbed.
 _OPAQUE_MACHINE_ID = re.compile(
     r"(?:[0-9a-f]{16,}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|"
-    r"(?:step|state|s)::?[A-Za-z0-9_.:-]+|step_[0-9]+)",
+    r"(?:s::)?step_[0-9]+)",
     re.IGNORECASE,
 )
+#: A salted identity token hash: exactly ``identity_template._DIGEST_HEX``
+#: lowercase hex characters, so a longer decimal identifier is scrubbed.
+_TOKEN_HASH = re.compile(r"[0-9a-f]{16}")
 _RECORDING_STRUCTURAL_JSON_KEYS = frozenset(
     {
         "app_url",
@@ -581,7 +599,11 @@ def _bundle_structural_json_keys() -> frozenset[str]:
 
 
 def _json_key_is_structural(
-    kind: str, key: str, parent: tuple[str | int, ...] = ()
+    kind: str,
+    key: str,
+    parent: tuple[str | int, ...] = (),
+    *,
+    rel: str = "workflow.json",
 ) -> bool:
     if kind == "recording":
         return key in _RECORDING_STRUCTURAL_JSON_KEYS
@@ -590,6 +612,19 @@ def _json_key_is_structural(
             # Identity signal slots are named by identity_signals.signal_hash_key
             # from a fixed grammar; the captured text is only ever hashed.
             return bool(_signal_hash_key_shape().fullmatch(key))
+        if _bundle_json_schema(rel) is not None:
+            # Only a field the object at ``parent`` declares: a key under
+            # ``params`` or another data container is application data even
+            # when it shares a schema field's name.
+            return any(
+                isinstance(branch.get("properties"), dict)
+                and key in branch["properties"]
+                for branch, _ in _declared_bundle_leaves(rel, parent)
+            )
+        if any(
+            isinstance(step, str) and step in _DATA_CONTAINER_KEYS for step in parent
+        ):
+            return False
         return key in _bundle_structural_json_keys()
     return False
 
@@ -717,17 +752,29 @@ def _schema_child(
     return None
 
 
+def _declared_child(
+    branch: dict[str, Any], step: str | int
+) -> Optional[tuple[dict[str, Any], str]]:
+    """``_schema_child``, except that a declared field named for a data
+    container (``_DATA_CONTAINER_KEYS``) has no declared children. A typed
+    mapping's keys (a program state named ``inputs``) are names, not fields,
+    and are never matched against that list."""
+    child = _schema_child(branch, step)
+    if child is not None and child[1] == "property" and step in _DATA_CONTAINER_KEYS:
+        return None
+    return child
+
+
 def _declared_bundle_leaves(
     rel: str, path: tuple[str | int, ...]
 ) -> list[tuple[dict[str, Any], str]]:
     """Every schema alternative ``path`` (keys and indices from the document
     root) names in the declared layout of bundle file ``rel``, with how its
     last step was declared. Empty when ``rel`` has no declared layout, the
-    path leaves the declared fields, or it passes through a data container."""
+    path leaves the declared fields, or it passes through a data container.
+    The empty path names the document root."""
     schema = _bundle_json_schema(rel)
-    if schema is None or not path:
-        return []
-    if any(isinstance(step, str) and step in _DATA_CONTAINER_KEYS for step in path):
+    if schema is None:
         return []
     defs = schema.get("$defs", {})
     current: list[tuple[dict[str, Any], str]] = [(schema, "root")]
@@ -735,7 +782,7 @@ def _declared_bundle_leaves(
         following: list[tuple[dict[str, Any], str]] = []
         for node, _ in current:
             for _, branch in _schema_branches(node, defs):
-                child = _schema_child(branch, step)
+                child = _declared_child(branch, step)
                 if child is not None:
                     following.append(child)
         if not following:
@@ -767,10 +814,8 @@ def _iter_schema_instances(
             if any(name == definition for name, _ in branches):
                 yield node
             for key, child in node.items():
-                if key in _DATA_CONTAINER_KEYS:
-                    continue
                 for _, branch in branches:
-                    declared = _schema_child(branch, key)
+                    declared = _declared_child(branch, key)
                     if declared is not None:
                         pending.append((child, declared[0]))
         elif isinstance(node, list):
@@ -865,9 +910,9 @@ def _bundle_string_is_structural(
     ):
         # The compiler's own degrade taxonomy, never app text.
         return True
-    if key in {"c", "r", "phash", "salt", "structured"} and re.fullmatch(
-        r"[0-9a-f]{16,}", value
-    ):
+    if key in {"c", "r"}:
+        return bool(_TOKEN_HASH.fullmatch(value))
+    if key in {"phash", "salt", "structured"} and re.fullmatch(r"[0-9a-f]{16,}", value):
         return True
     return False
 
@@ -882,7 +927,7 @@ def _digest_map_value_is_structural(path: tuple[str | int, ...], value: str) -> 
     return (
         isinstance(key, str)
         and bool(re.fullmatch(r"[0-9]+", key))
-        and bool(re.fullmatch(r"[0-9a-f]{16,}", value))
+        and bool(_TOKEN_HASH.fullmatch(value))
     )
 
 
@@ -1621,7 +1666,7 @@ def _scrub_json_value(
                 keep_key = fields.keeps_key(path, safe_key)
             else:
                 keep_key = safe_key in known_paths or _json_key_is_structural(
-                    kind, safe_key, path
+                    kind, safe_key, path, rel=rel
                 )
             if not keep_key:
                 safe_key = scrubber.scrub_text(safe_key)
@@ -2746,6 +2791,11 @@ def _require_manifest_schema(manifest: dict[str, Any]) -> None:
         and type(manifest["limitations"]) is list
         and manifest["limitations"] == list(_LIMITATIONS)
         and all(_valid_entry(entry) for entry in files)
+        # Each derivative path and each source file appears once: entries
+        # sharing a path would collapse in the inventory set and write one
+        # name twice into the archive.
+        and len({entry["path"] for entry in files}) == len(files)
+        and len({entry["source_path_sha256"] for entry in files}) == len(files)
         and (
             "approval_verification" not in manifest
             or (
@@ -3088,8 +3138,8 @@ def approve_derivative(
         raise SanitizationError("Reviewer identity must not be empty")
     destination = Path(destination)
     manifest, members = _rescan_derivative_members(destination)
-    _verify_original_source(Path(source), manifest)
-    _require_recorded_semantics(Path(source), manifest)
+    inventory = _verify_original_source(Path(source), manifest)
+    _require_recorded_semantics(inventory, manifest)
     if automatic and not manifest.get("coverage_complete"):
         raise SanitizationError("Automatic approval requires complete type coverage")
     existing_verification = manifest.get("approval_verification")
@@ -3221,6 +3271,11 @@ def _extract_approved_archive(archive: Path, destination: Path) -> None:
         raise SanitizationError(f"Approved archive is unreadable: {exc}") from exc
     with handle as zf:
         for info in zf.infolist():
+            # Never name a member in an error: its name is unvalidated and
+            # may itself be an identifier. A symlink is refused before any
+            # check on its name.
+            if (info.external_attr >> 16) & 0o170000 == 0o120000:
+                raise SanitizationError("Approved archive holds a symlink")
             name = info.filename
             rel = PurePosixPath(name)
             if (
@@ -3230,12 +3285,7 @@ def _extract_approved_archive(archive: Path, destination: Path) -> None:
                 or not rel.parts
                 or any(part in {"", ".", ".."} for part in rel.parts)
             ):
-                raise SanitizationError(
-                    f"Approved archive holds an unsafe path: {name!r}"
-                )
-            if (info.external_attr >> 16) & 0o170000 == 0o120000:
-                # Never name the member: its name may itself be an identifier.
-                raise SanitizationError("Approved archive holds a symlink")
+                raise SanitizationError("Approved archive holds an unsafe path")
             # Only the root approval is metadata; a nested file of that name
             # is inventoried content, archived like any other (_tree_rows).
             if rel == PurePosixPath(APPROVAL_NAME):
@@ -3244,9 +3294,7 @@ def _extract_approved_archive(archive: Path, destination: Path) -> None:
                 )
             target = root.joinpath(*rel.parts)
             if os.path.commonpath([str(root), str(target)]) != str(root):
-                raise SanitizationError(
-                    f"Approved archive holds an unsafe path: {name!r}"
-                )
+                raise SanitizationError("Approved archive holds an unsafe path")
             target.parent.mkdir(parents=True, exist_ok=True)
             with zf.open(info) as src, open(target, "wb") as dst:
                 shutil.copyfileobj(src, dst)

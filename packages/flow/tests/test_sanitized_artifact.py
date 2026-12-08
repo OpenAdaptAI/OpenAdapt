@@ -4218,3 +4218,198 @@ def test_a_phi_named_symlink_in_an_approved_archive_is_refused_without_its_name(
         _extract_approved_archive(archive, target)
     assert "Jane_Doe" not in str(exc.value)
     assert "999" not in str(exc.value)
+
+
+def test_approval_hashes_each_source_file_exactly_once(tmp_path, monkeypatch):
+    """The tree check and the per-file semantics check read the source
+    separately, so a file swapped between the reads passed both."""
+    from openadapt_flow import sanitized_artifact
+
+    source = _recording(tmp_path)
+    dest = tmp_path / "sanitized"
+    sanitize_artifact(source, dest, kind="recording")
+    hashed: list[Path] = []
+    real = sanitized_artifact._sha256_file
+
+    def counting(path):
+        if Path(path).is_relative_to(source):
+            hashed.append(Path(path))
+        return real(path)
+
+    monkeypatch.setattr(sanitized_artifact, "_sha256_file", counting)
+    approve_derivative(dest, source=source, reviewer="alice")
+    assert sorted(hashed) == sorted(p for p in source.rglob("*") if p.is_file())
+
+
+def test_approval_semantics_use_the_verified_source_inventory(tmp_path, monkeypatch):
+    """A source file changed after the tree hash was checked never reaches
+    the per-file semantics check: that check uses the verified hashes."""
+    from openadapt_flow import sanitized_artifact
+
+    source = _recording(tmp_path)
+    dest = tmp_path / "sanitized"
+    sanitize_artifact(source, dest, kind="recording")
+    real = sanitized_artifact._source_files
+    calls = 0
+
+    def mutating(src):
+        nonlocal calls
+        files = real(src)
+        if Path(src) == source:
+            calls += 1
+            if calls == 2:
+                (source / "events.jsonl").write_text('{"text":"swapped"}\n')
+        return files
+
+    monkeypatch.setattr(sanitized_artifact, "_source_files", mutating)
+    approve_derivative(dest, source=source, reviewer="alice")
+    assert calls == 1
+
+
+def test_approval_refuses_two_entries_sharing_a_derivative_path(tmp_path):
+    from openadapt_flow.sanitized_artifact import _canonical_hash, _tree_rows
+
+    source = _recording(tmp_path)
+    (source / "a.txt").write_text("synthetic a", encoding="utf-8")
+    (source / "b.txt").write_text("synthetic b", encoding="utf-8")
+    dest = tmp_path / "sanitized"
+    sanitize_artifact(source, dest, kind="recording")
+    (dest / "b.txt").unlink()
+
+    def point_b_at_a(manifest):
+        by_path = {entry["path"]: entry for entry in manifest["files"]}
+        by_path["b.txt"].update(
+            path="a.txt",
+            derivative_sha256=by_path["a.txt"]["derivative_sha256"],
+            renamed=True,
+            changed=True,
+        )
+        manifest["execution_semantics"] = "requires-parameterization-validation"
+        manifest["derivative_tree_sha256"] = _canonical_hash(_tree_rows(dest))
+
+    _edit_manifest(dest, point_b_at_a)
+    with pytest.raises(SanitizationError):
+        approve_derivative(dest, source=source, reviewer="alice")
+    assert not approved_archive_path(dest).exists()
+
+
+class _RedactingScrubber(FakeScrubber):
+    def __init__(self, replacements: dict[str, str]):
+        self.replacements = replacements
+
+    def scrub_text(self, text: str, is_separated: bool = False) -> str:
+        for old, new in self.replacements.items():
+            text = text.replace(old, new)
+        return text
+
+
+@pytest.mark.parametrize("value", ["step:MRN-123", "step::MRN-123", "state:MRN-123"])
+def test_free_text_after_a_step_id_prefix_is_scrubbed(tmp_path, value):
+    assert not _bundle_string_is_structural(("steps", 0, "id"), value)
+    privacy.set_text_scrubber(_RedactingScrubber({"MRN-123": "[MRN]"}))
+    bundle = _template_bundle(tmp_path)
+    (bundle / "workflow.json").write_text(
+        json.dumps({"steps": [{"id": "step_000"}, {"id": value}]}), encoding="utf-8"
+    )
+    destination = tmp_path / "sanitized"
+    sanitize_artifact(bundle, destination, kind="bundle")
+    steps = json.loads((destination / "workflow.json").read_text())["steps"]
+    assert steps[0]["id"] == "step_000"
+    assert steps[1]["id"] == value.replace("MRN-123", "[MRN]")
+
+
+@pytest.mark.parametrize("value", ["step_007", "s::step_007"])
+def test_generated_step_and_state_ids_stay_exempt(value):
+    assert _bundle_string_is_structural(("steps", 0, "id"), value)
+
+
+_TOKEN = ("steps", 0, "anchor", "identity_template")
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        (*_TOKEN, "tokens", 0, "c"),
+        (*_TOKEN, "tokens", 0, "r"),
+        (*_TOKEN, "punctuation_body_keys", "0"),
+    ],
+)
+@pytest.mark.parametrize("digits", [15, 17, 31, 32])
+def test_token_hashes_must_be_exactly_sixteen_hex(path, digits):
+    """The writer emits 16 hex characters; a longer decimal identifier in a
+    token hash slot reaches the scrubber."""
+    assert not _bundle_string_is_structural(path, "9" * digits)
+    assert _bundle_string_is_structural(path, "c8f8346efd9dd8de")
+    assert not _bundle_string_is_structural(path, "C8F8346EFD9DD8DE")
+
+
+def test_a_data_container_key_named_like_a_schema_field_is_scrubbed(tmp_path):
+    from openadapt_flow.sanitized_artifact import _json_key_is_structural
+
+    assert not _json_key_is_structural("bundle", "steps", ("params",))
+    assert _json_key_is_structural("bundle", "steps", ())
+    privacy.set_text_scrubber(_RedactingScrubber({"steps": "<KEY>"}))
+    bundle = _template_bundle(tmp_path)
+    (bundle / "workflow.json").write_text(
+        json.dumps({"steps": [{"id": "step_000"}], "params": {"steps": "example"}}),
+        encoding="utf-8",
+    )
+    destination = tmp_path / "sanitized"
+    sanitize_artifact(bundle, destination, kind="bundle")
+    workflow = json.loads((destination / "workflow.json").read_text())
+    assert workflow["steps"] == [{"id": "step_000"}]
+    assert workflow["params"] == {"<KEY>": "example"}
+
+
+def test_a_program_state_named_like_a_data_container_binds_its_template(tmp_path):
+    """State names are map keys, not fields: a state named ``inputs`` still
+    owns its step's template."""
+    from openadapt_flow.sanitized_artifact import _verified_generated_paths
+
+    workflow = {
+        "steps": [{"id": "step_000"}],
+        "program": {
+            "entry": "inputs",
+            "states": {"inputs": {"step": {"id": "step_007"}}},
+        },
+    }
+    raw = json.dumps(workflow).encode("utf-8")
+    generated = _verified_generated_paths(
+        "bundle", lambda name: raw if name == "workflow.json" else None
+    )
+    assert generated is not None
+    assert "templates/step_007.png" in generated
+
+    bundle = _template_bundle(tmp_path)
+    (bundle / "templates" / "step_007.png").write_bytes(_png())
+    (bundle / "workflow.json").write_text(json.dumps(workflow), encoding="utf-8")
+    destination = tmp_path / "sanitized"
+    sanitize_artifact(bundle, destination, kind="bundle")
+    assert (destination / "templates" / "step_007.png").is_file()
+    approve_derivative(destination, source=bundle, reviewer="privacy-reviewer")
+
+
+@pytest.mark.parametrize(
+    ("name", "symlink"),
+    [
+        ("Jane_Doe_MRN_999/", True),
+        ("Jane_Doe_MRN_999", True),
+        ("../Jane_Doe_MRN_999.json", False),
+        ("Jane_Doe_MRN_999/", False),
+    ],
+)
+def test_archive_extraction_never_names_an_unsafe_member(tmp_path, name, symlink):
+    from openadapt_flow.sanitized_artifact import _extract_approved_archive
+
+    hostile = tmp_path / "hostile.zip"
+    with zipfile.ZipFile(hostile, "w") as zf:
+        info = zipfile.ZipInfo(name)
+        if symlink:
+            info.external_attr = (0o120777 << 16) | 0x20
+        zf.writestr(info, "target")
+    with pytest.raises(SanitizationError) as exc:
+        _extract_approved_archive(hostile, tmp_path / "out")
+    if symlink:
+        assert "symlink" in str(exc.value)
+    assert "Jane_Doe" not in str(exc.value)
+    assert "999" not in str(exc.value)
