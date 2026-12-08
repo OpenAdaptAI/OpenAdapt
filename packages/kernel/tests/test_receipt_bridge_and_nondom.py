@@ -967,7 +967,7 @@ def test_a_reload_shows_a_save_that_did_not_persist() -> None:
 
 
 def test_an_async_reload_that_never_ran_is_not_a_reload() -> None:
-    priv_pem, _ = generate_ephemeral_ed25519_keypair()
+    priv_pem, pub_pem = generate_ephemeral_ed25519_keypair()
     backend = MockCanvasBrowserBackend(commit_persists=False)
 
     async def refresh() -> None:  # never awaited by the executor
@@ -977,6 +977,29 @@ def test_an_async_reload_that_never_ran_is_not_a_reload() -> None:
     assert res.outcome == "ESCALATED"
     assert res.reason == "readback_without_reload"
     assert ("refresh", None) not in backend.actions
+    assert res.dsse_receipt is not None
+    ok, stmt, _ = verify_unified_dsse_receipt(res.dsse_receipt, pub_pem)
+    assert ok is True
+    assert stmt["predicate"]["outcome"] != "VERIFIED"
+
+
+def test_an_async_generator_reload_that_never_ran_is_not_a_reload() -> None:
+    priv_pem, pub_pem = generate_ephemeral_ed25519_keypair()
+    backend = MockCanvasBrowserBackend(commit_persists=False)
+
+    async def refresh():  # async generator: not awaitable, body never runs
+        backend.refresh()
+        yield None
+
+    res = _commit(_commit_executor(backend, priv_pem), post_commit_refresh=refresh)
+    assert res.outcome == "ESCALATED"
+    assert res.reason == "readback_without_reload"
+    assert ("refresh", None) not in backend.actions
+    assert res.dsse_receipt is not None
+    ok, stmt, _ = verify_unified_dsse_receipt(res.dsse_receipt, pub_pem)
+    assert ok is True
+    assert stmt["predicate"]["outcome"] != "VERIFIED"
+    assert stmt["predicate"]["evidence_scope"]["word"] == "RECORDED"
 
 
 def test_an_unknown_proof_channel_is_never_promoted_to_a_reload() -> None:

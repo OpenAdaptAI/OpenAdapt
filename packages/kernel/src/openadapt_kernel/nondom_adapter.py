@@ -682,12 +682,14 @@ class NonDomKernelExecutor:
                 commit_executed=True,
             )
         refreshed = post_commit_refresh()
-        if inspect.isawaitable(refreshed):
-            # An async reload that was never awaited did not run: the screen
-            # still shows the editor.
-            close = getattr(refreshed, "close", None)
-            if callable(close):
-                close()
+        if refreshed is not None:
+            # A synchronous refresh hook must complete inline and return None.
+            # Unawaited coroutines, async generators, generators, or other
+            # unconsumed return values cannot prove that the screen reloaded.
+            if inspect.isawaitable(refreshed) or inspect.isgenerator(refreshed):
+                close = getattr(refreshed, "close", None)
+                if callable(close):
+                    close()
             return _halt(
                 "ESCALATED",
                 "readback_without_reload",
