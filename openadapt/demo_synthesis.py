@@ -3708,9 +3708,12 @@ class TraceSynthesizer:
         collect(list(allowed))
         collect(list(_SCHEMA_TYPES))
         for name in aliases.wire_names():
-            # The alias or structural name itself and each of its words.
+            # The alias or structural name itself and each of its words; the
+            # number of an alias ("12" in "field_12") is not a word.
             declared.add(name.lower())
-            declared.update(p.lower() for p in re.split(r"[_\W]+", name) if p)
+            declared.update(
+                p.lower() for p in re.split(r"[_\W]+", name) if p and not p.isdigit()
+            )
         return frozenset(
             EgressPolicy().effective_tokens() | _INSTRUCTION_VOCAB | declared
         )

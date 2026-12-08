@@ -1461,9 +1461,28 @@ def test_multiword_header_of_common_words_never_leaves(tmp_path: Path) -> None:
         "grid", "#grid", "table", columns={"May Day": "label"}
     )
     event = {"op": "read_table", "anchor": "grid", "result": [{"May Day": "OK"}]}
-    wire, _ = _synthesize(tmp_path, catalog=catalog, traces=_traces([event]))
+    transport = StubTransport(PROGRAM)
+    synth = TraceSynthesizer(
+        transport=transport,
+        egress_ledger=tmp_path / "ledger.jsonl",
+        shifter=FormatPreservingPhiShifter(SECRET, today_ref=TODAY),
+        catalog=catalog,
+        input_schema=SCHEMA,
+        output_schema=OUT_SCHEMA,
+        narration="Search for the person and click go.",
+    )
+    synth.synthesize(
+        _traces([event]),
+        replay=lambda code, trace: trace.output,
+        held_out_index=2,
+        allowed_literals=("OK",),
+    )
+    wire = transport.sent[0]
     assert "may day" not in wire.casefold()
     assert "col_1" in wire
+    # Alias numbers are not allowlisted words: a bare "1" still needs a type.
+    vocabulary = synth.shifter.vocabulary or frozenset()
+    assert "col_1" in vocabulary and "1" not in vocabulary
 
 
 def test_replay_feedback_never_carries_runtime_text(tmp_path: Path) -> None:
@@ -1763,7 +1782,10 @@ def test_write_confirmation_needs_new_evidence(
     try:
         kernel.read_text("header")  # the operator looked at the chart first
         kernel.click("save")
-        kernel.page.wait_for_timeout(100)
+        if acknowledged:
+            kernel.page.wait_for_selector("#status:not(:empty)", timeout=3000)
+        else:
+            kernel.page.wait_for_timeout(100)
         kernel.read_text(read)
         assert kernel.settle_writes()
         assert kernel.row_acknowledged(["Long", "LONG, JANE"]) is acknowledged
