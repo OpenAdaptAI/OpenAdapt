@@ -35,6 +35,7 @@ from openadapt.transducer_form_batch import (
 )
 from openadapt.transducer_fresh_view import (
     evaluate_reopened_record,
+    evaluate_save_evidence,
     fresh_view_from_observed,
     readback_refusal,
     value_in_confirmed_writes,
@@ -197,6 +198,22 @@ def _same_control(field_key: str, dom_id: str, w: SavedWrite) -> bool:
     )
 
 
+def _read_back_in(w: SavedWrite, text: str) -> bool:
+    """``w``'s value is in a verifier's read-back ``text``: whole, when it is
+    long enough to stand alone, else right after its own field label
+    (``Dose: 5``), so a short value is not found by chance elsewhere."""
+    value, text = _norm_text(w.value), _norm_text(text)
+    if not value or not text:
+        return False
+    if len(value) >= _MIN_VERBATIM_CHARS:
+        return _whole_token(value, text)
+    label = w.field_key.split("|", 1)[-1].rstrip(" :")
+    if not label:
+        return False
+    pattern = rf"(?<!\w){re.escape(label)}\s*[:=]?\s*{re.escape(value)}(?![\w-]|\.\w)"
+    return re.search(pattern, text) is not None
+
+
 def _by_field_key(form: Mapping[tuple[str, str], str]) -> dict[str, str]:
     """``form`` with one value per field key: the last one written."""
     return {key: value for (key, _id), value in form.items()}
@@ -341,6 +358,8 @@ class V3EpisodeState:
     screen_on_record: bool = False
     duplicate_warned: set[int] = field(default_factory=set)
     reconciled_notified: set[int] = field(default_factory=set)
+    # The step whose fill-and-submit fields the commit already noted as drafts.
+    drafts_noted_step: int = -1
     # The action chosen on the previous screen: the one whose effect the
     # current screen shows (for the no-progress detector).
     prev_step_action: dict[str, str] | None = None
@@ -717,12 +736,21 @@ class TransducerV3Hooks:
             commit_index=state.next_commit_index,
         )
 
-    def note_commit(self, state: EpisodeState, action: Any) -> None:
+    def note_commit(
+        self, state: EpisodeState, action: Any, observation: Any = None
+    ) -> None:
         """Count a routed commit as a workspace write or a GUI/remote commit."""
         ep = self.ep(state)
+        if _type(action) == "fill_form" and observation is not None:
+            # A fill-and-submit types its own fields: they are part of the form
+            # it saves, so they go in before the writes are taken.
+            self._note_drafts(ep, observation, action)
+            ep.drafts_noted_step = state.step_count
         form = self._form_of(ep, action)
         for w in ep.writes:
-            if any(_same_control(key, dom_id, w) for key, dom_id in ep.drafts):
+            # Only a control this save submitted overwrites an earlier value; a
+            # value typed elsewhere and not submitted leaves it the saved one.
+            if any(_same_control(key, dom_id, w) for key, dom_id in form):
                 w.superseded, w.confirmed = True, False
         for (key, dom_id), value in ep.drafts.items():
             ep.writes.append(
@@ -793,7 +821,8 @@ class TransducerV3Hooks:
         raw = _raw(action)
         if kind in _EDIT_ACTION_TYPES or raw.get("fs_write") is True:
             ep.mutated = True
-        self._note_drafts(ep, observation, action)
+        if ep.drafts_noted_step != state.step_count:  # not already at the commit
+            self._note_drafts(ep, observation, action)
         if ep.obligations and kind in ("fill", "type", "input", "set_value"):
             text = _get(action, "text") or raw.get("value") or raw.get("text") or ""
             mark_drafted_from_action(ep.obligations, str(text))
@@ -1207,11 +1236,14 @@ class TransducerV3Hooks:
         of the save; a click inside the form (a date picker, the next field)
         does not take a field out of it."""
         raw = _raw(action) or {}
+        spec = raw.get("form_plan") if isinstance(raw.get("form_plan"), Mapping) else {}
         target = str(
             _get(action, "target_name")
             or raw.get("target_name")
             or raw.get("selector")
             or (raw.get("parsed_json") or {}).get("target_name")
+            or spec.get("submit_selector")
+            or raw.get("submit_selector")
             or ""
         )
         target_container = ep.screen_map.get(target, ("", ""))[1]
@@ -1255,9 +1287,12 @@ class TransducerV3Hooks:
             )
             for fw in summary.get("field_writes") or []:
                 if isinstance(fw, Mapping) and fw.get("field_key"):
-                    for w in ep.writes:  # a later commit overwrote it (note_commit)
+                    # A later commit that submitted the control overwrote it
+                    # (note_commit); one typed there but not submitted did not.
+                    for w in ep.writes:
                         if (
-                            _same_control(
+                            fw.get("in_form", True)
+                            and _same_control(
                                 str(fw["field_key"]), str(fw.get("dom_id") or ""), w
                             )
                             and w.commit_index < rec.commit_index
@@ -1509,9 +1544,12 @@ class TransducerV3Hooks:
         budget: bool,
         commit_idx: int,
         action: Any,
+        readback_text: str = "",
     ) -> Any | None:
-        """Hold, then release unverified, while a typed value is not read back."""
-        unseen = self._unseen_writes(self.ep(state))
+        """Hold, then release unverified, while a typed value is not read back,
+        on a saved screen or in ``readback_text``, an admitted verifier's or
+        fresh view's read-back."""
+        unseen = self.unseen_writes(state, readback_text)
         if not unseen:
             return None
         hint = self._unseen_writes_hint(unseen)
@@ -1524,7 +1562,9 @@ class TransducerV3Hooks:
         self._release_unverified(state, commit_idx, hint)
         return action
 
-    def _unseen_writes(self, ep: V3EpisodeState) -> list[SavedWrite]:
+    def unseen_writes(
+        self, state: EpisodeState, readback_text: str = ""
+    ) -> list[SavedWrite]:
         """Values typed into a saved form that were never read back as saved.
 
         Only with a pinned record identity (field-bound read-back). Every value
@@ -1532,15 +1572,45 @@ class TransducerV3Hooks:
         screen of the record, whatever the field is called, before the run can
         be verified. A value that was dropped, cut, or rewritten on save is
         caught here even when no instruction obligation names it. A value a
-        later commit overwrote (superseded) is no longer the saved one.
+        later commit overwrote (superseded) is no longer the saved one. A value
+        in ``readback_text`` (an admitted verifier's or fresh view's read-back)
+        counts as read back without being marked confirmed on this screen.
         """
         if not [v for v in self.owner.pinned.values() if str(v).strip()]:
             return []
         return [
             w
-            for w in ep.writes
-            if w.in_form and w.value.strip() and not w.confirmed and not w.superseded
+            for w in self.ep(state).writes
+            if w.in_form
+            and w.value.strip()
+            and not w.confirmed
+            and not w.superseded
+            and not _read_back_in(w, readback_text)
         ]
+
+    def admitted_readback_text(
+        self, state: EpisodeState, observation: Any, back: Any
+    ) -> str:
+        """The text of ``back`` when it is a verifier's read-back that counts as
+        evidence of the save: a fresh view (server reload or separate session)
+        when the fresh-view rule applies, else a passing verifier result. This
+        screen's own read-back is judged by :meth:`observe_saved` instead."""
+        if not isinstance(back, Mapping) or self.screen_readback(observation):
+            return ""
+        owner = self.owner
+        if owner._save_gate_applies(state):
+            verdict = evaluate_save_evidence(
+                self.ep(state).obligations,
+                back,
+                owner._observed_fetches(state, back),
+                agent_session=owner._agent_session(),
+            )
+            ok = verdict.ok and verdict.fresh_view is not None
+        else:
+            from openadapt.transducer_fact_ledger import verifier_passed
+
+            ok = verifier_passed(back)
+        return str(back.get("readback_text") or "") if ok else ""
 
     @staticmethod
     def _unseen_writes_hint(unseen: Sequence[SavedWrite]) -> str:
@@ -1827,6 +1897,7 @@ class TransducerV3Hooks:
                             budget,
                             commit_idx,
                             action,
+                            self.admitted_readback_text(state, observation, back),
                         )
                         if gated is not None:
                             return gated
@@ -1858,8 +1929,9 @@ class TransducerV3Hooks:
                     )
                     return action
                 gated = self._typed_values_gate(
-                    state, observation, task, history, budget, commit_idx, action
-                )
+                    state, observation, task, history, budget, commit_idx, action,
+                    self.admitted_readback_text(state, observation, back),
+                )  # fmt: skip
                 if gated is not None:
                     return gated
                 strength = "persisted_state_reacquisition"

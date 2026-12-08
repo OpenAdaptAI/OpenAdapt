@@ -351,6 +351,13 @@ def _extract_attr_or_key(obj: Any, name: str, default: Any = None) -> Any:
     return getattr(obj, name, default)
 
 
+def _readback_text(result: Any) -> str:
+    """A verifier result's read-back text, or ``""``."""
+    if isinstance(result, Mapping):
+        return str(result.get("readback_text") or "")
+    return ""
+
+
 def _action_type_str(action: Any) -> str:
     raw = _extract_attr_or_key(action, "type", "")
     if isinstance(raw, enum.Enum):
@@ -3336,6 +3343,7 @@ class SimplexTransducer:
                 remaining_steps = self.config.min_budget_for_ui_reopen
 
         commit_idx = self._latest_commit_index(state)
+        budget = int(remaining_steps) >= self.config.min_budget_for_ui_reopen
         has_unverified_work = bool(state.unverified_obligations()) or (
             state.pending_verification
         )
@@ -3354,6 +3362,12 @@ class SimplexTransducer:
             )
             ok = self._admit_verifier_result(state, res)
             if ok:
+                typed = self._v3._typed_values_gate(
+                    state, observation, task, history, budget, commit_idx, action,
+                    _readback_text(res),
+                )  # fmt: skip
+                if typed is not None:
+                    return typed
                 self._mark_verified(state, commit_idx, tier=2)
                 self._emit_receipt(
                     state=state,
@@ -3377,6 +3391,12 @@ class SimplexTransducer:
             )
             ok = self._admit_verifier_result(state, res)
             if ok:
+                typed = self._v3._typed_values_gate(
+                    state, observation, task, history, budget, commit_idx, action,
+                    _readback_text(res),
+                )  # fmt: skip
+                if typed is not None:
+                    return typed
                 self._mark_verified(state, commit_idx, tier=1)
                 self._emit_receipt(
                     state=state,
@@ -3660,6 +3680,16 @@ class SimplexTransducer:
             return [rec.commit_index for rec in pending if rec.commit_index in wanted]
         return [rec.commit_index for rec in pending]
 
+    def _typed_values_read_back(
+        self, state: EpisodeState, res: Any, matched: list[int]
+    ) -> list[int]:
+        """The commits in ``matched`` whose saved form values are all read
+        back, on a saved screen or in the verifier's own read-back ``res``."""
+        unseen = {
+            w.commit_index for w in self._v3.unseen_writes(state, _readback_text(res))
+        }
+        return [idx for idx in matched if idx not in unseen]
+
     def _reconcile_pending_commits(
         self,
         state: EpisodeState,
@@ -3682,6 +3712,7 @@ class SimplexTransducer:
             if matched and self._save_gate_applies(state):
                 if not self._admit_save_evidence(state, res).ok:
                     matched = []
+            matched = self._typed_values_read_back(state, res, matched)
             for idx in matched:
                 self._mark_verified(state, idx, tier=2)
                 verified_indices.append(idx)
@@ -3695,6 +3726,7 @@ class SimplexTransducer:
             if matched and self._save_gate_applies(state):
                 if not self._admit_save_evidence(state, res).ok:
                     matched = []
+            matched = self._typed_values_read_back(state, res, matched)
             for idx in matched:
                 self._mark_verified(state, idx, tier=1)
                 verified_indices.append(idx)
@@ -4149,7 +4181,7 @@ class SimplexTransducer:
                 leased = self._lease.gate(state, action, observation, task)
                 if leased is not action:
                     return leased
-                self._v3.note_commit(state, action)
+                self._v3.note_commit(state, action, observation)
                 fp = _commit_fingerprint(action, observation=observation)
                 safe_summary = {
                     "type": _action_type_str(action),

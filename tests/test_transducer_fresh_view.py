@@ -1854,3 +1854,211 @@ def test_step_cap_rejects_static_asset_only_fetch(asset_url: str) -> None:
     receipt = tr.finalize_on_step_cap(_rec_obs(dose="5"), task)
     assert str(receipt.outcome) == "COMPLETED_UNVERIFIED"
     assert "VERIFIED" not in _outcomes(tr.get_state("r", "cap-asset"))
+
+
+# -- every value typed into a saved form is read back -------------------------
+
+NOTE_TASK = (
+    "Open the record named 'Delta Co' and set Dose to '5'. Add a reference note. "
+    "Save it."
+)
+
+
+def _two_forms(
+    readback: str | None = None,
+    *,
+    dose: str = "",
+    note: str = "",
+    reopened: bool = False,
+) -> dict[str, Any]:
+    """A Notes form and a Dose form, each with its own Save button."""
+    dom = [
+        {"selector": "#n", "tag": "input", "text": "Notes", "value": note,
+         "container": "notes", "reopened": reopened},
+        {"selector": "SaveN", "tag": "button", "text": "Save notes",
+         "container": "notes"},
+        {"selector": "#d", "tag": "input", "text": "Dose", "value": dose,
+         "container": "dose", "reopened": reopened},
+        {"selector": "SaveD", "tag": "button", "text": "Save dose",
+         "container": "dose"},
+    ]  # fmt: skip
+    raw: dict[str, Any] = {"dom_elements": dom}
+    if readback is not None:
+        raw["readback_text"] = readback
+    return {"url": "https://app.test", "raw_observation": raw}
+
+
+_UNRELATED_SAVE = [
+    _fill("#n", "Reference-41"),
+    {"type": "click", "target_name": "SaveN", "is_commit": True},
+    _fill("#n", "Reference-42"),  # typed again, never submitted
+    _fill("#d", "5"),
+    {"type": "click", "target_name": "SaveD", "is_commit": True},
+]
+
+
+def _unrelated_save_steps(tr: SimplexTransducer, task: dict[str, Any]) -> None:
+    tr.act(_two_forms("Name: Delta Co"), task)
+    tr.act(_two_forms("Name: Delta Co", note="Reference-41"), task)  # save 1
+    tr.act(_two_forms("Name: Delta Co"), task)  # the app dropped the note
+    tr.act(_two_forms("Name: Delta Co", note="Reference-42"), task)
+    tr.act(_two_forms("Name: Delta Co", note="Reference-42", dose="5"), task)
+
+
+def _reopened_dose_only() -> dict[str, Any]:
+    return _two_forms("Name: Delta Co\nDose: 5", dose="5", reopened=True)
+
+
+def test_an_unrelated_save_does_not_supersede_an_unread_value() -> None:
+    tr = SimplexTransducer(
+        _Agent(_UNRELATED_SAVE + [{"type": "done"}] * 6),
+        pinned={"name": "Delta Co"},
+    )
+    task = {**_task("unrelated"), "instruction": NOTE_TASK}
+    _unrelated_save_steps(tr, task)  # save 2 submits only the dose
+    for _ in range(6):
+        tr.act(_reopened_dose_only(), task)
+    state = tr.get_state("r", "unrelated")
+    notes = {w.value: w for w in tr._v3.ep(state).writes if "Reference" in w.value}
+    assert not notes["Reference-41"].superseded
+    assert not notes["Reference-42"].in_form
+    assert "VERIFIED" not in _outcomes(state)
+    assert _claim(tr, state) == "COMPLETED_UNVERIFIED"
+
+
+def test_an_unrelated_save_does_not_supersede_an_unread_value_after_a_restart(
+    tmp_path: Path,
+) -> None:
+    from openadapt.simplex_transducer import WriteAheadSagaLog
+
+    wal = tmp_path / "wal.jsonl"
+    pinned = {"name": "Delta Co"}
+    task = {**_task("unrelated-wal"), "instruction": NOTE_TASK}
+    first = SimplexTransducer(
+        _Agent(list(_UNRELATED_SAVE)), pinned=pinned, wal=WriteAheadSagaLog(wal)
+    )
+    _unrelated_save_steps(first, task)  # then the crash
+    second = SimplexTransducer(
+        _Agent([{"type": "done"}] * 6), pinned=pinned, wal=WriteAheadSagaLog(wal)
+    )
+    for _ in range(6):
+        second.act(_reopened_dose_only(), task)
+    state = second.get_state("r", "unrelated-wal")
+    notes = {w.value: w for w in second._v3.ep(state).writes if "Reference" in w.value}
+    assert notes["Reference-41"].restored and not notes["Reference-41"].superseded
+    assert "VERIFIED" not in _outcomes(state)
+    assert _claim(second, state) == "COMPLETED_UNVERIFIED"
+
+
+def _dose_and_note_run(
+    text: str, *, rung3: bool, steps: list[dict[str, Any]], name: str
+) -> tuple[SimplexTransducer, Any]:
+    observer = _Observer()
+    check = _observed({"readback_text": text, "verified": True}, observer)
+    tr = SimplexTransducer(
+        _Agent(steps + [{"type": "done"}] * 6),
+        pinned={"name": "Delta Co"},
+        fetch_observer=observer,
+        **({"rung3_verifier": check} if rung3 else {"rung2_verifier": check}),
+    )
+    task = _task(name)
+    return tr, task
+
+
+@pytest.mark.parametrize(
+    "text, verified",
+    [
+        ("Name: Delta Co\nDose: 5", False),
+        ("Name: Delta Co\nDose: 5\nNotes: PA-77", True),
+    ],
+)
+def test_a_rung3_verifier_at_done_must_read_back_every_typed_value(
+    text: str, verified: bool
+) -> None:
+    tr, task = _dose_and_note_run(
+        text,
+        rung3=True,
+        steps=[_fill("#d", "5"), _fill("#n", "PA-77"), _commit()],
+        name="rung3-done",
+    )
+    tr.act(_rec_obs(), task)
+    tr.act(_rec_obs(dose="5"), task)
+    tr.act(_rec_obs(dose="5", note="PA-77"), task)  # save
+    for _ in range(6):  # no read-back on this screen: only the verifier's
+        tr.act(_rec_obs(dose="5", note="PA-77"), task)
+    state = tr.get_state("r", "rung3-done")
+    assert ("VERIFIED" in _outcomes(state)) is verified
+    if not verified:
+        assert any("PA-77" in iv.hint for iv in state.intervention_log)
+
+
+@pytest.mark.parametrize(
+    "text, verified",
+    [
+        ("Name: Delta Co\nDose: 5", False),
+        ("Name: Delta Co\nDose: 5\nNotes: PA-77", True),
+    ],
+)
+def test_reconciling_a_pending_commit_must_read_back_every_typed_value(
+    text: str, verified: bool
+) -> None:
+    from openadapt.simplex_transducer import SagaState
+
+    tr, task = _dose_and_note_run(
+        text,
+        rung3=True,
+        steps=[_fill("#d", "5"), _fill("#n", "PA-77"), _commit(), {"type": "click"}],
+        name="rung3-reconcile",
+    )
+    tr.act(_rec_obs(), task)
+    tr.act(_rec_obs(dose="5"), task)
+    tr.act(_rec_obs(dose="5", note="PA-77"), task)  # save
+    tr.act(_rec_obs(dose="5", note="PA-77"), task)  # reconciles the pending save
+    [commit] = tr.wal.commits_for("r", "rung3-reconcile")
+    assert (commit.state is SagaState.VERIFIED) is verified
+
+
+@pytest.mark.parametrize(
+    "text, verified",
+    [
+        ("Name: Delta Co\nDose: 5", False),
+        ("Name: Delta Co\nDose: 5\nNotes: PA-77", True),
+    ],
+)
+def test_a_fill_and_submit_records_its_own_fields(text: str, verified: bool) -> None:
+    submit = {
+        "type": "fill_form",
+        "is_commit": True,
+        "raw_action": {
+            "form_plan": {
+                "fields": [
+                    {"selector": "#d", "value": "5"},
+                    {"selector": "#n", "value": "PA-77"},
+                ],
+                "submit_selector": "Save",
+            }
+        },
+    }
+    tr, task = _dose_and_note_run(text, rung3=False, steps=[submit], name="submit")
+    tr.act(_rec_obs(), task)  # fill and save in one action
+    for _ in range(6):
+        tr.act(_rec_obs(dose="5", note="PA-77"), task)
+    state = tr.get_state("r", "submit")
+    [commit] = tr.wal.commits_for("r", "submit")
+    writes = commit.action_summary["field_writes"]
+    assert sorted(fw["value"] for fw in writes if fw["in_form"]) == ["5", "PA-77"]
+    assert tr._v3.ep(state).drafts == {}
+    assert len(tr._v3.ep(state).writes) == 2  # not collected again after the step
+    assert ("VERIFIED" in _outcomes(state)) is verified
+
+
+def test_a_short_value_reads_back_only_next_to_its_own_label() -> None:
+    from openadapt.transducer_v3_runtime import SavedWrite, _read_back_in
+
+    dose = SavedWrite("input|dose", "5", 1)
+    assert _read_back_in(dose, "Name: Delta Co\nDose: 5")
+    assert not _read_back_in(dose, "MRN 5\nDose: 50")
+    assert not _read_back_in(dose, "Name: Delta Co\nRoom 5")
+    note = SavedWrite("textarea|comments", "Ships Monday", 1)
+    assert _read_back_in(note, "Remarks: ships monday")
+    assert not _read_back_in(note, "Remarks: Ships Mondays")
