@@ -189,39 +189,75 @@ def _whole_token(value: str, text: str) -> bool:
     return re.search(rf"(?<![\w.-]){re.escape(value)}(?![\w-]|\.\w)", text) is not None
 
 
-def _same_control(
-    field_key: str,
-    dom_id: str,
-    w: SavedWrite,
-    selector: str = "",
-    container: str = "",
-) -> bool:
-    """``w`` was written to the control ``(field_key, dom_id)`` in the same
-    form: same field key; the same DOM id when both have one, else the same
-    selector when both have one; and the same container (form or frame) when
-    both report one. Two forms may each hold a ``Notes`` input with no id.
-    Writes restored from a legacy WAL have no id, selector or container, so
-    they match the key alone."""
-    if w.field_key != field_key:
+#: A control a value was typed into: (field key, DOM id, selector, container).
+Control = tuple[str, str, str, str]
+
+
+def _same_control(a: Control, b: Control) -> bool:
+    """``a`` and ``b`` are the same control of the same form: same field key;
+    the same DOM id when both have one, else the same selector when both have
+    one; and the same container (form or frame) when both report one. Two
+    forms may each hold a ``Notes`` input with no id. Writes restored from a
+    legacy WAL have no id, selector or container, so they match the key alone."""
+    (key_a, id_a, sel_a, cont_a), (key_b, id_b, sel_b, cont_b) = a, b
+    if key_a != key_b:
         return False
-    if dom_id and w.dom_id:
-        if w.dom_id != dom_id:
+    if id_a and id_b:
+        if id_a != id_b:
             return False
-    elif selector and w.selector and w.selector != selector:
+    elif sel_a and sel_b and sel_a != sel_b:
         return False
-    return not container or not w.container or w.container == container
+    return not cont_a or not cont_b or cont_a == cont_b
+
+
+def _control_of(w: SavedWrite) -> Control:
+    return (w.field_key, w.dom_id, w.selector, w.container)
 
 
 def _same_write(a: SavedWrite, b: SavedWrite) -> bool:
     """``a`` and ``b`` were written to the same control of the same form."""
-    return _same_control(a.field_key, a.dom_id, b, a.selector, a.container)
+    return _same_control(_control_of(a), _control_of(b))
 
 
-def _shows_pins(text: str, pins: Sequence[str]) -> bool:
-    """``text`` shows every pinned identity value whole: it reads the pinned
-    record, not another one that shares its other values."""
+def _container_of(el: Mapping[str, Any]) -> str:
+    return str(el.get("container") or el.get("form") or el.get("frame") or "")
+
+
+#: The start of a line or field, where a label counts.
+_FIELD_START = r"(?:^|[\n\r|;,])[^\S\n]*"
+
+
+def _label_pattern(label: str) -> str:
+    return r"\s+".join(re.escape(part) for part in label.split(" "))
+
+
+def _shows_pins(text: str, pins: Mapping[str, str]) -> bool:
+    """``text`` shows every pinned identity value whole, and wherever it shows
+    a pinned field's own label (``Name: Echo Co``) it shows the pinned value
+    there: it reads the pinned record, not another one that shares its other
+    values or names the pinned one under another label (``Referred by``)."""
     saved = _norm_text(text)
-    return bool(saved) and all(_whole_token(_norm_text(p), saved) for p in pins)
+    if not saved:
+        return False
+    lines = re.sub(r"[^\S\n]+", " ", str(text)).lower()
+    for key, value in pins.items():
+        pin = _norm_text(value)
+        if not _whole_token(pin, saved):
+            return False
+        label = _norm_text(str(key).replace("_", " "))
+        if not label:
+            continue
+        shown = re.findall(
+            rf"{_FIELD_START}{_label_pattern(label)}[^\S\n]*[:=][^\S\n]*"
+            r"([^\n\r|;]*)",
+            lines,
+        )
+        if any(
+            not re.match(rf"{re.escape(pin)}(?![\w-]|\.\w)", _norm_text(v))
+            for v in shown
+        ):
+            return False
+    return True
 
 
 def _read_back_in(w: SavedWrite, text: str) -> bool:
@@ -238,12 +274,14 @@ def _read_back_in(w: SavedWrite, text: str) -> bool:
     label = _norm_text(w.field_key.split("|", 1)[-1].rstrip(" :"))
     if not label:
         return False
-    # Lines are kept: a label counts only where a line or field begins.
+    # Lines are kept: a label counts only where a line or field begins. A
+    # separator follows it (``Notes2`` is another label), and a "value" that
+    # is followed by one is itself a label (``Notes 2: empty``).
     lines = re.sub(r"[^\S\n]+", " ", str(text)).lower()
-    spaced = r"\s+".join(re.escape(part) for part in label.split(" "))
     pattern = (
-        rf"(?:^|[\n\r|;,])[^\S\n]*{spaced}[^\S\n]*[:=]?[^\S\n]*"
-        rf"{re.escape(value)}(?![\w-]|\.\w)"
+        rf"{_FIELD_START}{_label_pattern(label)}"
+        rf"(?:[^\S\n]*[:=][^\S\n]*|[^\S\n]+){re.escape(value)}"
+        r"(?![\w-]|\.\w|[^\S\n]*[:=])"
     )
     return re.search(pattern, lines) is not None
 
@@ -256,20 +294,22 @@ def _plan_fields(raw: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     ]
 
 
-def _by_field_key(form: Mapping[tuple[str, str], str]) -> dict[str, str]:
+def _by_field_key(form: Mapping[Control, str]) -> dict[str, str]:
     """``form`` with one value per field key: the last one written."""
-    return {key: value for (key, _id), value in form.items()}
+    return {control[0]: value for control, value in form.items()}
 
 
-def _same_form(
-    saved: Mapping[tuple[str, str], str], current: Mapping[tuple[str, str], str]
-) -> bool:
+def _same_form(saved: Mapping[Control, str], current: Mapping[Control, str]) -> bool:
     """Two forms hold the same values. When every control in both has a DOM id
-    they compare control by control; otherwise (a legacy WAL has no ids) they
-    compare the latest value per field key."""
-    if all(i for _k, i in saved) and all(i for _k, i in current):
-        return dict(saved) == dict(current)
-    return _by_field_key(saved) == _by_field_key(current)
+    or a selector they compare control by control (:func:`_same_control`), so
+    the same value saved to another form is not the same form; otherwise (a
+    legacy WAL has neither) they compare the latest value per field key."""
+    if not all(i or sel for _k, i, sel, _c in [*saved, *current]):
+        return _by_field_key(saved) == _by_field_key(current)
+    return len(saved) == len(current) and all(
+        any(_same_control(a, b) and va == vb for b, vb in current.items())
+        for a, va in saved.items()
+    )
 
 
 def _current_confirmed(writes: Sequence[SavedWrite]) -> list[str]:
@@ -390,10 +430,11 @@ class V3EpisodeState:
     # to: shell or file writes in the workspace, versus GUI / remote commits.
     workspace_commits: int = 0
     non_workspace_commits: int = 0
-    # Field-bound read-back: (field key, DOM id) -> value typed since the
-    # latest commit; each commit turns them into writes that must reappear
-    # after the save. Two controls may share a field key, so the id is kept.
-    drafts: dict[tuple[str, str], str] = field(default_factory=dict)
+    # Field-bound read-back: control -> value typed since the latest commit;
+    # each commit turns them into writes that must reappear after the save.
+    # Two controls may share a field key, so the id, selector and container
+    # (form or frame) are kept.
+    drafts: dict[Control, str] = field(default_factory=dict)
     writes: list[SavedWrite] = field(default_factory=list)
     typed_keys_since_commit: set[str] = field(default_factory=set)
     identity_seen: bool = False
@@ -402,8 +443,6 @@ class V3EpisodeState:
     # container (frame or form, when the read-back provider reports one) tells
     # which fields a save button submits.
     screen_map: dict[str, tuple[str, str]] = field(default_factory=dict)
-    draft_containers: dict[tuple[str, str], str] = field(default_factory=dict)
-    draft_selectors: dict[tuple[str, str], str] = field(default_factory=dict)
     # selector -> field label a fill-and-submit plan named, for a control the
     # screen shows with no label of its own.
     plan_labels: dict[str, str] = field(default_factory=dict)
@@ -805,13 +844,13 @@ class TransducerV3Hooks:
                 key,
                 value,
                 state.next_commit_index,
-                in_form=(key, dom_id) in form,
+                in_form=(key, dom_id, selector, container) in form,
                 on_record=ep.screen_on_record,
                 dom_id=dom_id,
-                selector=ep.draft_selectors.get((key, dom_id), ""),
-                container=ep.draft_containers.get((key, dom_id), ""),
+                selector=selector,
+                container=container,
             )
-            for (key, dom_id), value in ep.drafts.items()
+            for (key, dom_id, selector, container), value in ep.drafts.items()
         ]
         for w in ep.writes:
             # Only a control this save submitted, in the form it submitted,
@@ -820,15 +859,11 @@ class TransducerV3Hooks:
             if any(n.in_form and _same_write(n, w) for n in new):
                 w.superseded, w.confirmed = True, False
         ep.writes.extend(new)
-        # Drafts typed into another form on this screen were not submitted:
-        # they stay drafts, for the save of their own form.
+        # Drafts typed into another form were not submitted: they stay
+        # drafts, for the save of their own form.
         kept = self._other_form_drafts(ep, action, form)
-        for draft in list(ep.drafts):
-            if draft not in kept:
-                ep.drafts.pop(draft)
-                ep.draft_containers.pop(draft, None)
-                ep.draft_selectors.pop(draft, None)
-        ep.typed_keys_since_commit = {key for key, _id in ep.drafts}
+        ep.drafts = {d: v for d, v in ep.drafts.items() if d in kept}
+        ep.typed_keys_since_commit = {draft[0] for draft in ep.drafts}
         raw = _raw(action) or {}
         remote = (
             raw.get("wire_mutation") is True
@@ -1224,10 +1259,11 @@ class TransducerV3Hooks:
 
     # -- field-bound read-back ---------------------------------------------
     def _note_drafts(self, ep: V3EpisodeState, observation: Any, action: Any) -> None:
-        """Remember which field each typed or selected value went into."""
+        """Remember which control each typed or selected value went into."""
         kind = _type(action)
         raw = _raw(action) or {}
-        pairs: list[tuple[str, Any]] = []
+        pairs: list[tuple[Any, Any]] = []
+        labels: dict[str, str] = {}
         if kind in ("fill", "type", "input", "set_value", "select"):
             target = (
                 _get(action, "target_name")
@@ -1246,12 +1282,21 @@ class TransducerV3Hooks:
         elif kind == "fill_form":
             for write in _plan_fields(raw):
                 pairs.append((write.get("selector"), write.get("value")))
-                label = _norm_text(write.get("name") or write.get("label") or "")
+                label = _norm_text(
+                    write.get("field_name")
+                    or write.get("name")
+                    or write.get("label")
+                    or ""
+                )
                 if write.get("selector") and label:
-                    ep.plan_labels[str(write["selector"])] = label
+                    labels[str(write["selector"])] = label
         if not pairs:
             return
+        ep.plan_labels.update(labels)
         smap = self._screen_map(observation, ep.plan_labels)
+        for selector, label in labels.items():
+            # A plan field the observation omits is still typed, by its plan name.
+            smap.setdefault(selector, (_field_key({"tag": "input", "text": label}), ""))
         for selector, hit in smap.items():  # an unlabelled control, now named
             ep.screen_map.setdefault(selector, hit)
         raw_obs = _get(observation, "raw_observation")
@@ -1266,12 +1311,10 @@ class TransducerV3Hooks:
             if hit is None or value is None:
                 continue
             key, container = hit
-            draft = (key, ids.get(str(target or ""), ""))
+            draft = (key, ids.get(str(target or ""), ""), str(target or ""), container)
             # Reinsert, so the drafts iterate in most-recent-write order.
             ep.drafts.pop(draft, None)
             ep.drafts[draft] = str(value)
-            ep.draft_containers[draft] = container
-            ep.draft_selectors[draft] = str(target or "")
             ep.typed_keys_since_commit.add(key)
 
     @staticmethod
@@ -1292,13 +1335,10 @@ class TransducerV3Hooks:
             if not key and selector in (labels or {}):
                 key = _field_key({"tag": el.get("tag"), "text": labels[selector]})
             if selector and key:
-                container = str(
-                    el.get("container") or el.get("form") or el.get("frame") or ""
-                )
-                out[selector] = (key, container)
+                out[selector] = (key, _container_of(el))
         return out
 
-    def _form_of(self, ep: V3EpisodeState, action: Any) -> set[tuple[str, str]]:
+    def _form_of(self, ep: V3EpisodeState, action: Any) -> set[Control]:
         """Draft fields that a save submits: still on screen when the save is
         clicked and, when the provider reports containers, in the save
         control's container. A search box in another frame or form is not part
@@ -1306,11 +1346,11 @@ class TransducerV3Hooks:
         does not take a field out of it."""
         target_container = self._submit_container(ep, action)
         on_screen = {key: cont for key, cont in ep.screen_map.values()}
-        form: set[tuple[str, str]] = set()
+        form: set[Control] = set()
         for draft in ep.drafts:
             if draft[0] not in on_screen:
                 continue
-            cont = ep.draft_containers.get(draft, "") or on_screen[draft[0]]
+            cont = draft[3] or on_screen[draft[0]]
             if target_container and cont and cont != target_container:
                 continue
             form.add(draft)
@@ -1334,10 +1374,10 @@ class TransducerV3Hooks:
         return ep.screen_map.get(target, ("", ""))[1]
 
     def _other_form_drafts(
-        self, ep: V3EpisodeState, action: Any, form: set[tuple[str, str]]
-    ) -> set[tuple[str, str]]:
-        """Drafts a save did not submit because they sit, on this screen, in
-        another form than the save control's."""
+        self, ep: V3EpisodeState, action: Any, form: set[Control]
+    ) -> set[Control]:
+        """Drafts a save did not submit because they sit in another form than
+        the save control's, whether or not that form is still on screen."""
         target_container = self._submit_container(ep, action)
         if not target_container:
             return set()
@@ -1346,9 +1386,7 @@ class TransducerV3Hooks:
             draft
             for draft in ep.drafts
             if draft not in form
-            and draft[0] in on_screen
-            and (ep.draft_containers.get(draft, "") or on_screen[draft[0]])
-            not in ("", target_container)
+            and (draft[3] or on_screen.get(draft[0], "")) not in ("", target_container)
         }
 
     # -- crash resume -------------------------------------------------------
@@ -1412,17 +1450,17 @@ class TransducerV3Hooks:
     @staticmethod
     def _form_groups(
         ep: V3EpisodeState, *, on_record_only: bool = False
-    ) -> dict[tuple[int, bool], dict[tuple[str, str], str]]:
-        """(commit index, restored) -> {(field key, DOM id): value} of what that
-        commit's form saved, in write order."""
-        groups: dict[tuple[int, bool], dict[tuple[str, str], str]] = {}
+    ) -> dict[tuple[int, bool], dict[Control, str]]:
+        """(commit index, restored) -> {control: value} of what that commit's
+        form saved, in write order."""
+        groups: dict[tuple[int, bool], dict[Control, str]] = {}
         for w in ep.writes:
             if on_record_only and not w.on_record:
                 continue
             if w.in_form and w.value.strip():
                 group = groups.setdefault((w.commit_index, w.restored), {})
-                group.pop((w.field_key, w.dom_id), None)
-                group[(w.field_key, w.dom_id)] = _norm_text(w.value)
+                group.pop(_control_of(w), None)
+                group[_control_of(w)] = _norm_text(w.value)
         return groups
 
     def _reconcile_restored(
@@ -1458,17 +1496,12 @@ class TransducerV3Hooks:
 
     def _current_form(
         self, ep: V3EpisodeState, action: Any, observation: Any = None
-    ) -> dict[tuple[str, str], str]:
+    ) -> dict[Control, str]:
         if _type(action) == "fill_form" and observation is not None:
             # A fill-and-submit types its own fields as part of the save: judge
             # the form with them in, without noting them before the save runs.
             ep = copy.copy(ep)
-            for name in (
-                "drafts",
-                "draft_containers",
-                "draft_selectors",
-                "plan_labels",
-            ):
+            for name in ("drafts", "plan_labels", "screen_map"):
                 setattr(ep, name, dict(getattr(ep, name)))
             ep.typed_keys_since_commit = set(ep.typed_keys_since_commit)
             self._note_drafts(ep, observation, action)
@@ -1597,7 +1630,7 @@ class TransducerV3Hooks:
         ep = self.ep(state)
         ep.screen_map = self._screen_map(observation, ep.plan_labels)
         self._restore_writes(state, ep)
-        pins = [_norm_text(v) for v in self.owner.pinned.values() if str(v).strip()]
+        pins = self._pins()
         if not pins:
             return
         # Only this screen's own text: a verifier's answer is judged at DONE
@@ -1618,19 +1651,25 @@ class TransducerV3Hooks:
             ep.screen_on_record = False
             return
         saved = _norm_text(back.get("readback_text") or "")
-        ep.screen_on_record = bool(saved) and all(_whole_token(p, saved) for p in pins)
+        ep.screen_on_record = _shows_pins(str(back.get("readback_text") or ""), pins)
         if not ep.screen_on_record or not ep.writes:
             return
         ep.identity_seen = True
         dom = raw_obs.get("dom_elements") if isinstance(raw_obs, Mapping) else None
-        # field key -> [(DOM id, value)]: controls may share a field key.
-        reopened: dict[str, list[tuple[str, str]]] = {}
+        # field key -> [(control, value)]: controls may share a field key.
+        reopened: dict[str, list[tuple[Control, str]]] = {}
         for el in dom or []:
             if isinstance(el, Mapping) and el.get("reopened") is True:
                 key = _field_key(el)
                 if key:
+                    control = (
+                        key,
+                        str(el.get("id") or ""),
+                        str(el.get("selector") or ""),
+                        _container_of(el),
+                    )
                     reopened.setdefault(key, []).append(
-                        (str(el.get("id") or ""), _norm_text(el.get("value") or ""))
+                        (control, _norm_text(el.get("value") or ""))
                     )
         for w in ep.writes:
             if w.confirmed or w.superseded or not w.value.strip():
@@ -1642,13 +1681,11 @@ class TransducerV3Hooks:
             if controls:
                 # The field itself is on screen in a reopened form: only an exact
                 # match there confirms it, and a different value there is never
-                # overruled by page text elsewhere. A write with a DOM id reads
-                # only its own control; one without reads a field key whose
-                # controls all agree, never an ambiguous one.
-                if w.dom_id:
-                    shown = {v for i, v in controls if i == w.dom_id}
-                else:
-                    shown = {v for _i, v in controls}
+                # overruled by page text elsewhere. A write reads only its own
+                # control (DOM id, else selector, in its own form); one with
+                # neither reads a field key whose controls all agree, never an
+                # ambiguous one. Another form's control never confirms it.
+                shown = {v for c, v in controls if _same_control(_control_of(w), c)}
                 w.confirmed = shown == {value}
             elif len(value) >= _MIN_VERBATIM_CHARS and _whole_token(value, saved):
                 # The read-back is not an editable form and shows the pinned
@@ -1669,13 +1706,35 @@ class TransducerV3Hooks:
         commit_idx: int,
         action: Any,
         readback_text: str = "",
+        commit_ids: Collection[int] | None = None,
+        record_text: str | None = None,
     ) -> Any | None:
         """Hold, then release unverified, while a typed value is not read back,
         on a saved screen or in ``readback_text``, an admitted verifier's or
-        fresh view's read-back. Callers pass only admitted read-back text, so
-        the values it shows are remembered as read back (:meth:`mark_read_back`)."""
-        self.mark_read_back(state, readback_text)
-        unseen = self.unseen_writes(state, readback_text)
+        fresh view's read-back (of the commits ``commit_ids`` when it names
+        them). Callers pass only admitted read-back text, so the values it
+        shows are remembered as read back (:meth:`mark_read_back`). A read-back
+        (``record_text``, else ``readback_text``) that does not show the pinned
+        record never verifies, even when nothing typed is left to read back."""
+        pins = self._pins()
+        record_text = readback_text if record_text is None else record_text
+        if pins and record_text.strip() and not _shows_pins(record_text, pins):
+            hint = (
+                "HOLD_DONE: the read-back does not show the pinned record ("
+                + ", ".join(f"{k}: {v}" for k, v in pins.items())
+                + "); it may be another record. Open the pinned record and read "
+                "it, without changing or saving anything, then finish."
+            )
+            held = self._hold(
+                state, observation, task, history, budget,
+                commit_idx + 50_000, "READ_BACK_NAMES_ANOTHER_RECORD", hint,
+            )  # fmt: skip
+            if held is not None:
+                return held
+            self._release_unverified(state, commit_idx, hint)
+            return action
+        self.mark_read_back(state, readback_text, commit_ids)
+        unseen = self.unseen_writes(state, readback_text, commit_ids)
         if not unseen:
             return None
         hint = self._unseen_writes_hint(unseen)
@@ -1688,8 +1747,15 @@ class TransducerV3Hooks:
         self._release_unverified(state, commit_idx, hint)
         return action
 
+    def _pins(self) -> dict[str, str]:
+        """The pinned record identity: field -> value."""
+        return {str(k): str(v) for k, v in self.owner.pinned.items() if str(v).strip()}
+
     def unseen_writes(
-        self, state: EpisodeState, readback_text: str = ""
+        self,
+        state: EpisodeState,
+        readback_text: str = "",
+        commit_ids: Collection[int] | None = None,
     ) -> list[SavedWrite]:
         """Values typed into a saved form that were never read back as saved.
 
@@ -1700,9 +1766,10 @@ class TransducerV3Hooks:
         caught here even when no instruction obligation names it. A value a
         later commit overwrote (superseded) is no longer the saved one. A value
         in ``readback_text`` (an admitted verifier's or fresh view's read-back)
-        counts as read back without being marked confirmed on this screen.
+        counts as read back without being marked confirmed on this screen,
+        only for the commits ``commit_ids`` when that read-back names them.
         """
-        pins = [str(v) for v in self.owner.pinned.values() if str(v).strip()]
+        pins = self._pins()
         if not pins:
             return []
         if not _shows_pins(readback_text, pins):
@@ -1715,25 +1782,36 @@ class TransducerV3Hooks:
             and not w.confirmed
             and not w.read_back
             and not w.superseded
-            and not _read_back_in(w, readback_text)
+            and not (
+                (commit_ids is None or w.commit_index in commit_ids)
+                and _read_back_in(w, readback_text)
+            )
         ]
 
-    def mark_read_back(self, state: EpisodeState, readback_text: str) -> None:
+    def mark_read_back(
+        self,
+        state: EpisodeState,
+        readback_text: str,
+        commit_ids: Collection[int] | None = None,
+    ) -> None:
         """Remember the typed values an admitted verifier's or fresh view's
         read-back of the pinned record shows, so a later screen that omits
         them does not make them unseen again. Not ``confirmed``: this screen's
-        fields did not show them."""
-        pins = [str(v) for v in self.owner.pinned.values() if str(v).strip()]
+        fields did not show them. A read-back scoped to ``commit_ids`` speaks
+        only for the writes of those commits."""
+        pins = self._pins()
         if not pins or not _shows_pins(readback_text, pins):
             return
         for w in self.ep(state).writes:
+            if commit_ids is not None and w.commit_index not in commit_ids:
+                continue
             if not w.superseded and _read_back_in(w, readback_text):
                 w.read_back = True
 
     def names_another_record(self, result: Any) -> bool:
         """``result``'s read-back text does not show the pinned record identity:
         it may read another record (``Echo Co``) that holds the same values."""
-        pins = [str(v) for v in self.owner.pinned.values() if str(v).strip()]
+        pins = self._pins()
         text = _get(result, "readback_text") if result is not None else None
         if not pins or not isinstance(text, str) or not text.strip():
             return False
@@ -2049,6 +2127,7 @@ class TransducerV3Hooks:
                             commit_idx,
                             action,
                             self.admitted_readback_text(state, observation, back),
+                            record_text=str(back["readback_text"]),
                         )
                         if gated is not None:
                             return gated
@@ -2082,6 +2161,7 @@ class TransducerV3Hooks:
                 gated = self._typed_values_gate(
                     state, observation, task, history, budget, commit_idx, action,
                     self.admitted_readback_text(state, observation, back),
+                    record_text=str(back["readback_text"]),
                 )  # fmt: skip
                 if gated is not None:
                     return gated

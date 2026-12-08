@@ -358,6 +358,17 @@ def _readback_text(result: Any) -> str:
     return str(_extract_attr_or_key(result, "readback_text", "") or "")
 
 
+def _named_commits(result: Any) -> list[int] | None:
+    """The commits a verifier result or frame names in
+    ``verified_commit_indices``, or ``None`` when it names none."""
+    if result is None or isinstance(result, (bool, str)):
+        return None
+    named = _extract_attr_or_key(result, "verified_commit_indices", None)
+    if isinstance(named, Sequence) and not isinstance(named, (str, bytes)):
+        return [int(i) for i in named if not isinstance(i, bool)]
+    return None
+
+
 def _action_type_str(action: Any) -> str:
     raw = _extract_attr_or_key(action, "type", "")
     if isinstance(raw, enum.Enum):
@@ -2422,6 +2433,12 @@ class SimplexTransducer:
             return True
         if raw.get("is_commit") is True:
             return True
+        # A fill-and-submit with a submit control saves the form it fills.
+        spec = raw.get("form_plan") if isinstance(raw.get("form_plan"), Mapping) else {}
+        if _action_type_str(action) == "fill_form" and (
+            spec.get("submit_selector") or raw.get("submit_selector")
+        ):
+            return True
         # 2. Attached wire / OS mutation signals
         if _extract_attr_or_key(action, "wire_mutation", False) is True:
             return True
@@ -3290,7 +3307,9 @@ class SimplexTransducer:
         else:
             ok = self._admit_save_evidence(state, result).ok
         if ok:
-            self._v3.mark_read_back(state, _readback_text(result))
+            self._v3.mark_read_back(
+                state, _readback_text(result), _named_commits(result)
+            )
         return ok
 
     def _save_evidence_covers(self, state: EpisodeState) -> bool:
@@ -3391,7 +3410,7 @@ class SimplexTransducer:
             if ok:
                 typed = self._v3._typed_values_gate(
                     state, observation, task, history, budget, commit_idx, action,
-                    _readback_text(res),
+                    _readback_text(res), _named_commits(res),
                 )  # fmt: skip
                 if typed is not None:
                     return typed
@@ -3420,7 +3439,7 @@ class SimplexTransducer:
             if ok:
                 typed = self._v3._typed_values_gate(
                     state, observation, task, history, budget, commit_idx, action,
-                    _readback_text(res),
+                    _readback_text(res), _named_commits(res),
                 )  # fmt: skip
                 if typed is not None:
                     return typed
@@ -3599,15 +3618,12 @@ class SimplexTransducer:
         action: Any,
     ) -> Any | None:
         """The typed-values gate for an admitted verification frame: its own
-        read-back of the pinned record counts, another record's never does."""
-        if self._v3.names_another_record(frame):
-            text = ""
-        else:
-            text = _readback_text(frame)
-            self._v3.mark_read_back(state, text)
+        read-back of the pinned record counts, for the commits it names; one
+        that does not show the pinned record never verifies."""
         return self._v3._typed_values_gate(
-            state, observation, task, history, budget, commit_idx, action, text
-        )
+            state, observation, task, history, budget, commit_idx, action,
+            _readback_text(frame), _named_commits(frame),
+        )  # fmt: skip
 
     def _mark_verified(
         self, state: EpisodeState, commit_index: int, *, tier: int
@@ -3751,7 +3767,7 @@ class SimplexTransducer:
         read-back of the pinned record; none when ``res`` reads another one."""
         if not matched or self._v3.names_another_record(res):
             return []
-        self._v3.mark_read_back(state, _readback_text(res))
+        self._v3.mark_read_back(state, _readback_text(res), matched)
         unseen = {w.commit_index for w in self._v3.unseen_writes(state)}
         return [idx for idx in matched if idx not in unseen]
 
