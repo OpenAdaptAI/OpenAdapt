@@ -38,6 +38,8 @@ from openadapt_flow.reward.models import (
     FORBIDDEN_EFFECTS_FILE,
     ORACLE_FILE,
     REQUIRED_EFFECTS_FILE,
+    SYNTHETIC_APP_FILE,
+    SYNTHETIC_ENVIRONMENT_ID,
     RewardBundle,
 )
 from openadapt_flow.runtime.effects.effect import Effect
@@ -45,7 +47,6 @@ from openadapt_flow.runtime.effects.effect import Effect
 #: Default task and environment IDs for a synthetic reward bundle when the
 #: caller does not supply its own.
 SYNTHETIC_TASK_ID = "task_synthetic_record_write"
-SYNTHETIC_ENVIRONMENT_ID = "environment_synthetic"
 DEFAULT_CERTIFICATE_ID = "reward_certificate_synthetic"
 CERTIFICATE_EXPIRY_UPDATES = 1000
 CALIBRATION_FILE = "calibration.json"
@@ -168,6 +169,10 @@ def write_bundle(
     _write(directory / REQUIRED_EFFECTS_FILE, required)
     _write(directory / FORBIDDEN_EFFECTS_FILE, forbidden)
     _write(directory / ORACLE_FILE, oracle_doc)
+    if environment_id == SYNTHETIC_ENVIRONMENT_ID:
+        # About the synthetic environment: a worker serving it signs with its
+        # demo key, never its own.
+        _write(directory / SYNTHETIC_APP_FILE, {"synthetic_app": True})
     if certify:
         calibration = calibrate_bundle(directory)
         certificate = self_signed_certificate(

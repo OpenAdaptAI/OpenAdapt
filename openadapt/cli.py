@@ -1178,6 +1178,7 @@ def quickstart(
             "TutorialError",
             "DurableAuthorityBusy",
             "FixtureError",
+            "ScreenCheckError",  # e.g. a Flow that can't mark its run synthetic
         ):
             raise click.ClickException(
                 f"The quickstart stopped: {error}\nAnything it wrote is in {root}"

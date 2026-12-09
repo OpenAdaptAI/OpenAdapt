@@ -54,6 +54,9 @@ SYNTHETIC_APP_FILE = "synthetic_app.json"
 SYNTHETIC_ENVIRONMENT_DIGESTS = frozenset(
     {"sha256:92ca5bf4c29cf3c6f1745153641ea2d38d0813f071e4d26dacc9615094290ffa"}
 )
+#: ``environment_id`` of a synthetic reward bundle (``write_bundle``'s
+#: default). A contract naming it is about a synthetic app, marker or not.
+SYNTHETIC_ENVIRONMENT_ID = "environment_synthetic"
 
 _OPAQUE_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$"
 
@@ -519,6 +522,7 @@ class RewardBundle(_Strict):
         # the same way, so its worker can't sign with the ordinary key.
         if not self.synthetic_app and (
             self.contract.environment_digest in SYNTHETIC_ENVIRONMENT_DIGESTS
+            or self.contract.environment_id == SYNTHETIC_ENVIRONMENT_ID
             or (Path(self.directory) / SYNTHETIC_APP_FILE).is_file()
         ):
             object.__setattr__(self, "synthetic_app", True)  # frozen model

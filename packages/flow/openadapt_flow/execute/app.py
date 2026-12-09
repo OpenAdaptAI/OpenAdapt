@@ -96,7 +96,18 @@ def create_app(
         _require_bearer(store, authorization)
         receipt = store.get_receipt(execution_id)
         body = receipt.model_dump(mode="json")
-        fingerprint, demo = store.seal_issuer(execution_id)
+        try:
+            fingerprint, demo = store.seal_issuer(execution_id)
+        except (OSError, ValueError):
+            fingerprint, demo = None, False
+        if fingerprint is None:
+            # No readable seal, so no issuer to name: never this worker's key,
+            # which a demo receipt was not signed with.
+            raise ExecuteServiceError(
+                409,
+                "seal_unavailable",
+                "the receipt's seal is missing or unreadable, so its issuer is unknown",
+            )
         return JSONResponse(
             content=body,
             headers=_issuer_headers(store, demo=demo, fingerprint=fingerprint),

@@ -198,6 +198,22 @@ def test_a_stopped_stage_names_where_its_files_are(monkeypatch, story_calls):
     assert "Anything it wrote is in" in result.output
 
 
+def test_a_flow_that_cannot_mark_its_run_synthetic_stops_cleanly(
+    monkeypatch, story_calls
+):
+    from openadapt.quickstart.screen_check import ScreenCheckError
+
+    def stop(root, **kwargs):
+        raise ScreenCheckError("this quickstart needs a newer openadapt-flow")
+
+    monkeypatch.setattr("openadapt.quickstart.run_quickstart", stop)
+    with CliRunner().isolated_filesystem():
+        result = CliRunner().invoke(cli_main, ["quickstart", "--out", "qs"])
+    assert result.exit_code == 1
+    assert "The quickstart stopped: this quickstart needs a newer" in result.output
+    assert "Traceback" not in result.output
+
+
 @pytest.mark.parametrize("version_info", [(3, 15), (3, 16)])
 def test_unsupported_python_preflight_prints_remedy_before_delegation(
     monkeypatch, engine_calls, version_info

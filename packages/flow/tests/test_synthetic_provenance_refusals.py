@@ -66,12 +66,33 @@ def _corrupt_manifest(run: Path, how: str) -> None:
         (checkpoints / MANIFEST_FILENAME).write_text("null")
     elif how == "directory":
         (checkpoints / MANIFEST_FILENAME).mkdir()
+    elif how in NOT_BOOLEAN:  # a valid manifest but for a non-boolean flag
+        (checkpoints / MANIFEST_FILENAME).write_text(
+            json.dumps(
+                {
+                    "workflow_name": "w",
+                    "bundle_dir": "b",
+                    "synthetic_app": NOT_BOOLEAN[how],
+                }
+            )
+        )
     else:  # a link to nowhere
         assert how == "dangling"
         (checkpoints / MANIFEST_FILENAME).symlink_to(checkpoints / "gone.json")
 
 
-HOWS = ["json", "invalid", "encrypted", "null", "directory", "dangling"]
+#: ``synthetic_app`` values that are not ``true`` or ``false``: lax parsing
+#: would read "false" or 0 as a real run and pick the machine key.
+NOT_BOOLEAN = {"string_false": "false", "string_true": "true", "zero": 0, "one": 1}
+HOWS = [
+    "json",
+    "invalid",
+    "encrypted",
+    "null",
+    "directory",
+    "dangling",
+    *NOT_BOOLEAN,
+]
 
 
 @pytest.mark.parametrize("how", HOWS)

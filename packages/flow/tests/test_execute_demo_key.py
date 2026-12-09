@@ -359,3 +359,79 @@ def test_a_pre_marker_bundle_validated_in_memory_still_uses_the_demo_key(
     worker = RewardWorker(validated, data)
     demo = load_or_create_private_key(data / "demo")
     assert worker.fingerprint == fingerprint_of(demo.public_key())
+
+
+def test_a_default_write_bundle_contract_is_synthetic(tmp_path: Path):
+    """write_bundle's default environment is synthetic: marked, demo-signed."""
+    from openadapt_flow.execute.keys import fingerprint_of
+    from openadapt_flow.reward.bundle import SYNTHETIC_ENVIRONMENT_ID, write_bundle
+    from openadapt_flow.reward.models import SYNTHETIC_APP_FILE, RewardBundle
+    from openadapt_flow.reward.worker import RewardWorker
+
+    data = tmp_path / "reward"
+    key = load_or_create_private_key(data)
+    contract = tmp_path / "contract"
+    write_bundle(
+        contract,
+        contract_id="reward_contract_default_env",
+        oracle={"kind": "screen_dump", "path": str(tmp_path / "screen.txt")},
+        channel="ocr",
+        key=key,
+        issuer_key_id="self_signed:" + fingerprint_of(key.public_key()),
+        certify=False,
+    )
+    assert (contract / SYNTHETIC_APP_FILE).is_file()
+    worker = RewardWorker(contract, data)
+    assert worker.bundle.contract.environment_id == SYNTHETIC_ENVIRONMENT_ID
+    assert worker.synthetic_app is True
+    demo = load_or_create_private_key(data / "demo")
+    assert worker.fingerprint == fingerprint_of(demo.public_key())
+    assert worker.fingerprint != fingerprint_of(key.public_key())
+    # Without the marker the environment ID alone still says synthetic.
+    (contract / SYNTHETIC_APP_FILE).unlink()
+    assert RewardBundle.load(contract).synthetic_app is True
+
+
+def test_concurrent_first_use_of_the_demo_key_yields_one_key(tmp_path: Path):
+    """Racing callers on an empty Seal home get the one key on disk."""
+    import threading
+
+    from openadapt_flow.offline_seal import DEMO_KEY_DIR, demo_signer_for
+
+    for trial in range(10):
+        home = tmp_path / f"home-{trial}"
+        barrier = threading.Barrier(8)
+        ids: list[str] = []
+        errors: list[BaseException] = []
+
+        def take(home: Path = home, barrier: threading.Barrier = barrier) -> None:
+            barrier.wait()
+            try:
+                ids.append(demo_signer_for(home).key_id)
+            except BaseException as exc:  # noqa: BLE001 - counted below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=take) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert errors == []
+        assert len(set(ids)) == 1 and len(ids) == 8
+        assert ids[0] == demo_signer_for(home).key_id
+        assert not list((home / DEMO_KEY_DIR / "keys").glob("*.tmp"))
+
+
+def test_a_receipt_without_its_seal_never_names_the_worker_key(tmp_path: Path):
+    """A demo run's receipt whose seal.json is gone is refused, not re-issued."""
+    client, store = _client(tmp_path)
+    seal = _seal(client, "caller_key_noseal0001")
+    assert seal.issuer_key_fingerprint == store.demo_fingerprint
+    execution_id = seal.receipt["execution_id"]
+    directory = tmp_path / "executions" / execution_id
+    assert client.get(f"/v1/executions/{execution_id}/receipt").status_code == 200
+    (directory / "seal.json").rename(directory / "seal.json.aside")
+    response = client.get(f"/v1/executions/{execution_id}/receipt")
+    assert response.status_code == 409
+    assert response.json()["error"] == "seal_unavailable"
+    assert store.fingerprint not in response.headers.values()

@@ -1110,6 +1110,53 @@ def test_the_quickstart_page_checks_a_demo_receipt_as_demo(tmp_path, synthetic):
 
 
 @_REQUIRES_SYNTHETIC_FLOW
+def test_a_demo_receipt_page_never_opens_the_machine_key(tmp_path, monkeypatch):
+    """A broken OPENADAPT_SEAL_KEY doesn't stop the demo page: it isn't used."""
+    from openadapt.seal_view import write_seal_page
+
+    monkeypatch.setenv("OPENADAPT_SEAL_KEY", f"file:{tmp_path / 'no-such-key'}")
+    run = _run(tmp_path, "VERIFIED")
+    assert receipt_after_run(run, synthetic=True)
+    page = write_seal_page(
+        run,
+        program={"bundle": {"provenance": {"content_digest": BUNDLE}}},
+        synthetic=True,
+    )
+    html = page.read_text(encoding="utf-8")
+    start = html.index(">", html.index('id="seal-data"')) + 1
+    data = json.loads(html[start : html.index("</script>", start)])
+    registry = r.parse_registry(data["receipt_keys"])
+    checked = r.verify_receipt(json.loads(data["receipt_text"]), registry)
+    assert checked.ok and checked.demo
+    assert [k["role"] for k in data["receipt_keys"]["keys"]] == ["demo"]
+
+
+def test_the_quickstart_run_refuses_a_flow_that_cannot_mark_it_synthetic(
+    tmp_path, monkeypatch
+):
+    """On a Flow without synthetic runs (4.2.0) nothing runs, no report is saved."""
+    from openadapt_flow import receipt_record
+
+    from openadapt.quickstart import screen_check
+
+    if screen_check.flow_marks_synthetic_runs():
+        # Stand in a Flow whose receipt writer has no ``synthetic`` flag.
+        monkeypatch.setattr(receipt_record, "receipt_after_run", lambda run_dir: None)
+    assert not screen_check.flow_marks_synthetic_runs()
+    run_dir = tmp_path / "run"
+    with pytest.raises(screen_check.ScreenCheckError, match="newer openadapt-flow"):
+        screen_check.run_checked(
+            base_url="http://127.0.0.1:9",
+            workflow=object(),
+            bundle_dir=tmp_path / "bundle",
+            run_dir=run_dir,
+            params=None,
+            reset=False,
+        )
+    assert not run_dir.exists()
+
+
+@_REQUIRES_SYNTHETIC_FLOW
 def test_the_mockmed_quickstart_writes_no_legacy_seal_and_still_gets_its_page(
     tmp_path, monkeypatch
 ):

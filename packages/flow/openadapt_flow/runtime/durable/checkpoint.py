@@ -47,7 +47,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal, Optional
 
-from pydantic import BaseModel, Field, model_serializer, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    StrictBool,
+    model_serializer,
+    model_validator,
+)
 
 from openadapt_flow.ir import (
     ActionDeliveryReceipt,
@@ -191,7 +197,8 @@ class RunManifest(BaseModel):
     #: A run on a bundled synthetic app, written when the run starts so a
     #: resume keeps it even when the report was never saved: only the demo key
     #: signs it. Present only when true, so every other manifest is unchanged.
-    synthetic_app: bool = False
+    #: Strict: ``"false"`` or ``0`` is a corrupt manifest, not a real run.
+    synthetic_app: StrictBool = False
     #: Cumulative calls made across every executed leg of this logical run.
     #: Checkpoint reconstruction must not erase calls made by a step that
     #: halted before it could produce a verified checkpoint.
