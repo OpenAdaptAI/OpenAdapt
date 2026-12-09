@@ -764,12 +764,13 @@ def _part_entries(
         done = m.end() if m else len(part)
         value = m.group(2) if m else ""
         if alone:
-            # A label alone on its line holds the value the next non-empty
-            # line holds (:func:`~openadapt.transducer_fields.value_below`:
+            # A label alone on its line holds the value the line right below
+            # it holds (:func:`~openadapt.transducer_fields.value_below`:
             # ``Start`` then ``2026-12-11T08:45:00Z``), as the obligation
-            # matcher reads it; with none there, it is a heading.
-            nxt = next((r for r in below if r.strip()), "")
-            span = value_below(nxt)
+            # matcher reads it; with none there, or a blank line first, it
+            # is a heading (``Zone``, a blank line, then prose).
+            span = value_below(below[0]) if below else None
+            nxt = below[0] if below else ""
             if span:
                 value = nxt[span[0] : span[1]]
                 out.append((unquoted_label(part[at:end]), _squash(value)))

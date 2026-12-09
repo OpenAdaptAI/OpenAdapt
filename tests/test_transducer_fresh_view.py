@@ -15063,6 +15063,9 @@ def test_r61_a_next_line_iso_timestamp_is_its_bare_labels_value() -> None:
     assert not _read_back_in(w, text)
     assert not _r44_ok(compile_write_obligations(f"Set Start to '{want}'."), text)
     assert _read_back_in(w, f"Start\n{want}\nEnd: 2026-12-11T08:45:00Z")
+    heading = f"Start\n\nIntro paragraph about starts.\nStart: {want}"
+    assert _read_back_in(w, heading)
+    assert _r44_ok(compile_write_obligations(f"Set Start to '{want}'."), heading)
 
 
 @pytest.mark.parametrize(
