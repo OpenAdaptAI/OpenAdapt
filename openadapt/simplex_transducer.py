@@ -325,7 +325,8 @@ _LEGACY_REOPENED = "reopened_fields"
 def _casefold_spans(text: str, secret: str) -> list[tuple[int, int]]:
     """``(start, end)`` of each whole-character span of ``text`` that is
     ``secret`` by Unicode case folding (``SYNTHΣ9`` for ``Synthσ9``,
-    ``STRASSE9`` for ``Straße9``), left to right, none overlapping."""
+    ``STRASSE9`` for ``Straße9``), left to right, overlapping ones too
+    (``aba`` twice in ``ababa``)."""
     want = secret.casefold()
     if not want:
         return []
@@ -346,9 +347,7 @@ def _casefold_spans(text: str, secret: str) -> list[tuple[int, int]]:
         end = at + len(want)
         if at in starts and end in ends:
             spans.append((starts[at], ends[end]))
-            at = hay.find(want, end)
-        else:
-            at = hay.find(want, at + 1)
+        at = hay.find(want, at + 1)
     return spans
 
 
@@ -1318,6 +1317,16 @@ class OpaqueCredentialVault:
             # is built from slices, never a ``re.sub`` template a key could
             # break (``region\\west``).
             spans: list[tuple[int, int, str]] = []
+            # A handle already in the text (``form-vault://demo-code``,
+            # redacted once on screen, again for the WAL) stays as it is: no
+            # secret is ever found inside one (``code`` in ``demo-code``).
+            handles = [
+                (m.start(), m.end())
+                for key_name in sorted((k for k, _s in items), key=len, reverse=True)
+                for m in re.finditer(
+                    re.escape(f"{self.HANDLE_PREFIX}{key_name}"), value
+                )
+            ]
             for key_name, secret in items:
                 # In any case: a screen may show a secret upper- or lowercased,
                 # by Unicode case folding (``SYNTHΣ9`` for ``Synthσ9``,
@@ -1327,11 +1336,20 @@ class OpaqueCredentialVault:
                 for form in dict.fromkeys((secret, secret.upper(), secret.lower())):
                     spans += [(a, b, handle) for a, b in _casefold_spans(value, form)]
                 if secret:
+                    # Every occurrence, overlapping ones too (``aba`` twice in
+                    # ``ababa``): their union is redacted below.
                     spans += [
-                        (m.start(), m.end(), handle)
-                        for m in re.finditer(re.escape(secret), value, re.IGNORECASE)
-                        if m.end() > m.start()
+                        (m.start(1), m.end(1), handle)
+                        for m in re.finditer(
+                            f"(?=({re.escape(secret)}))", value, re.IGNORECASE
+                        )
+                        if m.end(1) > m.start(1)
                     ]
+            spans = [
+                (a, b, h)
+                for a, b, h in spans
+                if not any(a < he and hs < b for hs, he in handles)
+            ]
             out, at = [], 0
             # Leftmost first, the longest of those. Overlapping spans (``abc``
             # and ``cdefghij`` in ``abcdefghij``) are one: the whole of their
