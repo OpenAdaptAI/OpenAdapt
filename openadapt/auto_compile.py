@@ -199,6 +199,7 @@ from openadapt.transducer_concurrency import (
     canonical_item_key,
     no_redirect_opener,
 )
+from openadapt.write_lens import LensSnapshot, WriteLens
 
 __all__ = [
     "AutoCompiler",
@@ -1926,6 +1927,13 @@ class AutoCompiler:
     a renamed field, and ``repair_labels`` lists the words it may read on
     the masked page besides form-control words. The module docstring
     explains each.
+
+    ``watch_fields`` lists selectors of fields on the record that the run
+    must leave as they were. Each is read on the reopened record before
+    anything is typed and again after the save (``openadapt.write_lens``); a
+    watched field the run didn't write that changed, or that can't be read
+    again, stops the run as refuted. A driver that can't reopen the record
+    can't watch fields, so the run stops before anything is typed.
     """
 
     agent: Any
@@ -1949,6 +1957,7 @@ class AutoCompiler:
     constants: tuple[str, ...] = ()
     repair_labels: tuple[str, ...] = ()
     reusable_targets: tuple[str, ...] = ()
+    watch_fields: tuple[str, ...] = ()
     _key: list[Any] = field(default_factory=list, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -1971,6 +1980,7 @@ class AutoCompiler:
             "constants",
             "repair_labels",
             "reusable_targets",
+            "watch_fields",
         ):
             value = getattr(self, name)
             if isinstance(value, str):
@@ -2193,6 +2203,16 @@ class AutoCompiler:
         if self.require_reopen and reopen is None:
             _quietly(lambda: lease.release(claim, note="cannot_reopen"))
             return self._cannot_reopen("cold", item_key, params, detail=reopen_detail)
+        lens_before, lens_why = self._lens_before(reopen)
+        if lens_why:
+            _quietly(lambda: lease.release(claim, note="watch_fields_unreadable"))
+            return self._result(
+                AutoRunOutcome.STOPPED,
+                "cold",
+                item_key=item_key,
+                reason=f"{lens_why}; nothing was done",
+                params=params,
+            )
 
         run_id = uuid.uuid4().hex
         state: dict[str, Any] = {}
@@ -2348,6 +2368,11 @@ class AutoCompiler:
         if not self._confirmed(settled, check):
             return self._unconfirmed(
                 settled, check, "cold", item_key, params, agent_calls=calls["n"]
+            )
+        lens_why = self._lens_after(reopen, lens_before, check.expected)
+        if lens_why:
+            return self._lens_refuted(
+                settled, lens_why, "cold", item_key, params, agent_calls=calls["n"]
             )
         if recorder.rejected or isinstance(outcome, Errored):
             # The save landed and was checked, but the agent tried more after
@@ -2646,6 +2671,17 @@ class AutoCompiler:
             return self._cannot_reopen(
                 "warm", item_key, params, program, detail=reopen_detail
             )
+        lens_before, lens_why = self._lens_before(reopen)
+        if lens_why:
+            _quietly(lambda: lease.release(claim, note="watch_fields_unreadable"))
+            return self._result(
+                AutoRunOutcome.STOPPED,
+                "warm",
+                item_key=item_key,
+                reason=f"{lens_why}; nothing was done",
+                params=params,
+                program=program,
+            )
 
         steps = list(program.steps)
         repaired: list[tuple[str, str]] = []
@@ -2774,6 +2810,11 @@ class AutoCompiler:
             # A repaired selector that didn't verify is never kept.
             return self._unconfirmed(
                 settled, check, "warm", item_key, params, program=program
+            )
+        lens_why = self._lens_after(reopen, lens_before, expected)
+        if lens_why:
+            return self._lens_refuted(
+                settled, lens_why, "warm", item_key, params, program=program
             )
         used = program
         path: Path | None = self.program_path
@@ -2943,6 +2984,86 @@ class AutoCompiler:
             if isinstance(role, Observed) and role.value is not False:
                 return None, "; drift repair proposed a control that submits the form"
         return proposed, ""
+
+    # -- watched fields -------------------------------------------------------
+    def _read_watched(
+        self, reopen: Callable[[Mapping[str, str | None]], Any]
+    ) -> dict[str, str] | None:
+        from openadapt_flow.verdict import Observed, observe
+
+        seen = observe(lambda: reopen({t: None for t in self.watch_fields}))
+        if not isinstance(seen, Observed):
+            return None
+        value = seen.value
+        if isinstance(value, ReopenedRecord):
+            value = value.fields
+        if not isinstance(value, Mapping):
+            return None
+        return {str(k): str(v) for k, v in value.items()}
+
+    def _lens_before(
+        self, reopen: Callable[[Mapping[str, str | None]], Any] | None
+    ) -> tuple[LensSnapshot | None, str]:
+        """Snapshot the watched fields before anything is typed, or say why
+        they can't be watched."""
+        if not self.watch_fields:
+            return None, ""
+        if reopen is None:
+            return None, "watch_fields needs a driver that can reopen the record"
+        fields = self._read_watched(reopen)
+        if fields is None:
+            return None, "the watched fields could not be read before the save"
+        missing = sorted(set(self.watch_fields) - set(fields))
+        if missing:
+            return None, (
+                f"{len(missing)} watched field(s) could not be read before the save"
+            )
+        watched = {t: fields[t] for t in self.watch_fields}
+        return WriteLens().capture_before(watched, intended_keys=()), ""
+
+    def _lens_after(
+        self,
+        reopen: Callable[[Mapping[str, str | None]], Any] | None,
+        before: LensSnapshot | None,
+        expected: Mapping[str, str],
+    ) -> str:
+        """Why the watched fields show the save touched more than it meant
+        to, or "" when every watched field it didn't write is unchanged."""
+        if before is None or reopen is None:
+            return ""
+        fields = self._read_watched(reopen)
+        if fields is None:
+            return "the watched fields could not be read after the save"
+        writes = {k: v for k, v in expected.items() if k in before.sibling_keys}
+        verdict = WriteLens().verify_after(fields, writes, before)
+        if verdict.ok:
+            return ""
+        return f"watched fields {verdict.code.value}: {verdict.reason}"
+
+    def _lens_refuted(
+        self,
+        settled: SettleResult,
+        why: str,
+        mode: str,
+        item_key: str,
+        params: Mapping[str, Any],
+        *,
+        agent_calls: int = 0,
+        program: CompiledProgram | None = None,
+    ) -> AutoRunResult:
+        return self._result(
+            AutoRunOutcome.STOPPED,
+            mode,
+            item_key=item_key,
+            reason=f"saved, but {why}; a person should check the record",
+            params=params,
+            agent_calls=agent_calls,
+            submits=settled.submits,
+            refuted=True,
+            checked_how="reopened",
+            settle=settled,
+            program=program,
+        )
 
     # -- outcomes -----------------------------------------------------------
     @staticmethod
