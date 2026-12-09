@@ -1003,15 +1003,18 @@ def _shows_pins(text: str, pins: Mapping[str, str]) -> bool:
     a field its own label names history (``Previous URL:``,
     :func:`~openadapt.transducer_fields.without_history_fields`). A pinned
     value shows in a field's value or in text no field holds, never in a
-    label (``Batch ID: B`` shows no ``Batch``), but one heading another
-    pinned value (``Ada Quill DOB: 1959-08-03``): :func:`~openadapt.
-    transducer_obligations.field_values_only`."""
+    label (``Batch ID: B`` shows no ``Batch``, nor ``Batch ID\tB``), nor
+    across two fields (``Carrier: Copper`` then ``Region: Bay`` shows no
+    ``Copper Bay``), but in a heading before a label naming the key its
+    value is pinned under (``Ada Quill DOB: 1959-08-03`` for ``patient`` and
+    ``date_of_birth``): :func:`~openadapt.transducer_obligations.
+    field_values_only`. A URL pin ending in its own ``.`` shows only with
+    it (``https://q.test/AX.``: :func:`~openadapt.transducer_fields.
+    shows_whole_uri`)."""
     text = without_history_fields(current_fields(text))
     if not _norm_text(text):
         return False
-    values = field_values_only(
-        text, lambda v: any(_is_pin(v, str(p)) for p in pins.values())
-    )
+    values = field_values_only(text, pins, lambda v, p: _is_pin(v, str(p)))
     masked = _norm_text(mask_uris(values))
     for key, value in pins.items():
         pin = _norm_text(value)
@@ -1022,10 +1025,11 @@ def _shows_pins(text: str, pins: Mapping[str, str]) -> bool:
             # own case (``https://a.test/Case`` is not ``https://a.test/case``,
             # nor inside ``?next=https://a.test/Case``), wherever its label
             # shows it too.
-            if not urls_shown(str(value), values):
+            if not (urls_shown(str(value), values) and shows_whole_uri(value, values)):
                 return False
             if label and any(
-                url_key(v) != url for _l, v in _field_entries(text, label)
+                url_key(v) != url or not shows_whole_uri(str(value), v)
+                for _l, v in _field_entries(text, label)
             ):
                 return False
             continue
@@ -4261,7 +4265,7 @@ class TransducerV3Hooks:
             ep.obligations,
             text,
             _current_confirmed(ep.writes),
-            [str(v) for v in owner.pinned.values()],
+            {str(k): str(v) for k, v in owner.pinned.items()},
         )
         if verdict.ok:
             owner._record_save_evidence(state, verdict)

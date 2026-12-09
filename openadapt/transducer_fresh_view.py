@@ -355,7 +355,7 @@ def evaluate_reopened_record(
     obligations: Sequence[CompiledFieldObligation],
     readback_text: str,
     confirmed: Sequence[str],
-    pinned: Sequence[str],
+    pinned: Sequence[str] | Mapping[str, str],
 ) -> SaveEvidenceVerdict:
     """Whether the pinned record, reopened on screen after the save, verifies it.
 
@@ -370,22 +370,31 @@ def evaluate_reopened_record(
     read-back that :func:`readback_refusal` accepts; a form still
     holding typed values, a value typed after the save, or a fact only
     mentioned in a document never counts. Without a pinned identity there is
-    no record to reopen, so this never verifies.
+    no record to reopen, so this never verifies. ``pinned`` given by key
+    (``{"patient": "Ada Quill", "date_of_birth": "1959-08-03"}``) lets a
+    label naming one key head the record with another pinned value
+    (``Ada Quill DOB: 1959-08-03``: :func:`~openadapt.
+    transducer_obligations.field_values_only`); a list of values never.
     """
 
-    pins = [str(p).strip() for p in pinned if str(p).strip()]
+    keyed = (
+        {str(k): str(v) for k, v in pinned.items()}
+        if isinstance(pinned, Mapping)
+        else {}
+    )
+    values = keyed.values() if isinstance(pinned, Mapping) else pinned
+    pins = [str(p).strip() for p in values if str(p).strip()]
     if not pins:
         return SaveEvidenceVerdict(False, "no record identity was pinned to reopen")
     saved = _norm(readback_text or "")
     # The text as shown, a unit's case kept (:func:`has_whole_token`), but
     # for its past fields (``Previous Ref = urn:example:ABC``), which name
     # no record now. A pin shows in a field's value or in text no field
-    # holds, never in a label (``Batch ID: B`` shows no ``Batch``), but one
-    # heading a pinned value (``Ada Quill DOB: 1959-08-03``):
-    # :func:`~openadapt.transducer_obligations.field_values_only`.
+    # holds, never in a label (``Batch ID: B`` shows no ``Batch``), but a
+    # heading before a label naming its value's key (``Ada Quill DOB:
+    # 1959-08-03``): :func:`~openadapt.transducer_obligations.field_values_only`.
     current = without_history_fields(current_fields(readback_text or ""))
-    norms = {_norm(p) for p in pins}
-    shown = field_values_only(current, lambda v: _norm(v) in norms)
+    shown = field_values_only(current, keyed, lambda v, p: _norm(v) == _norm(p))
     if not saved or not all(has_whole_token(p, shown) for p in pins):
         return SaveEvidenceVerdict(False, "the screen doesn't show the pinned record")
     view = FreshView("reopened_record", tuple(pins))

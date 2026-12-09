@@ -14,16 +14,19 @@ case.
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from fractions import Fraction
 from itertools import accumulate
 from typing import Any
 
 from openadapt.transducer_fields import (
     _KNOWN_SCHEME,
+    LINE_BREAKS,
     _own_uri_end,
     _uri_as_compared,
     iter_uri_spans,
+    shows_whole_uri,
+    wrapper_closes,
 )
 
 
@@ -633,11 +636,16 @@ def _norm_parts(text: str) -> list[tuple[str, str, bool]]:
     read on ``text``'s own lines before they are joined into one
     (:func:`~openadapt.transducer_fields.iter_uri_spans`): a line's end
     ends a value there, so ``urn:example:file,`` of ``Ref:
-    urn:example:file,`` then ``Status: Ready`` keeps its own ``,``."""
+    urn:example:file,`` then ``Status: Ready`` keeps its own ``,``, after
+    any line break ``str.splitlines`` knows (``\r``, ``\u2028``, ``\x85``)."""
     # ``text`` squashed as :func:`_squash` does, but each run of space
     # holding a line break one ``\n``: one length, so a URI's place in one
     # is its place in the other.
-    lined = re.sub(r"\s+", lambda m: "\n" if "\n" in m.group() else " ", str(text))
+    lined = re.sub(
+        r"\s+",
+        lambda m: "\n" if set(LINE_BREAKS).intersection(m.group()) else " ",
+        str(text),
+    )
     lined = lined.strip()
     squashed, out, at = lined.replace("\n", " "), [], 0
     for a, b in iter_uri_spans(lined):
@@ -682,10 +690,10 @@ def _folded_index(pieces: Sequence[tuple[str, str]]) -> list[int]:
 #: path, query and fragment.
 _URL = re.compile(r"(?<![\w.+-])([a-z][a-z0-9+.-]*://)([^/?#\s]*)(\S*)", re.I)
 
-#: A URL that stands alone in running text: at its start, or after a space,
-#: an opening bracket or quote or a separator, never inside another URL
-#: (``?next=https://other.test``, ``/https://other.test``).
-_STANDALONE_URL = re.compile(r"(?<![^\s(\[{<\"'`:|,;])[a-z][a-z0-9+.-]*://\S+", re.I)
+#: What a URL that stands alone in running text may follow: a space, an
+#: opening bracket or quote or a separator, never a path's ``/``
+#: (``/https://other.test``).
+_STANDS_AFTER = frozenset(" ([{<\"'`:|,;")
 
 
 def url_as_compared(url: str) -> str:
@@ -737,27 +745,34 @@ def url_key(value: str) -> str:
 
 
 def urls_shown(value: str, text: str) -> bool:
-    """Each URL in ``value`` stands alone in ``text`` (:data:`_STANDALONE_URL`)
-    as URLs compare (:func:`url_as_compared`), read whole as every check
-    reads a URI (:func:`~openadapt.transducer_fields.iter_uri_spans`):
-    ``https://a.test/Case`` is not ``https://a.test/case``, nor inside
-    ``?next=https://a.test/Case`` or another URI
+    """Each URL in ``value`` stands alone in ``text``, each URI of it read
+    whole as every check reads one (:func:`~openadapt.transducer_fields.
+    iter_uri_spans`), after a space, an opening bracket or quote or a
+    separator (:data:`_STANDS_AFTER`), as URLs compare
+    (:func:`url_as_compared`): ``https://a.test/Case`` is not
+    ``https://a.test/case``, nor inside ``?next=https://a.test/Case``,
+    ``/https://a.test/Case`` or another URI
     (``data:text/plain,https://a.test/Case``), nor ``"https://a.test/P,"``,
-    whose quotes make the ``,`` its own. A ``!`` or ``?`` ending running
-    prose ends its sentence (``See https://a.test/Case!``), never a query's
-    own value (``?op=!`` is not ``?op=``)."""
+    whose quotes make the ``,`` its own; each of a compact row too
+    (``Site:https://a.test/P|Ref:https://b.test/A,``). A ``!`` or ``?``
+    ending running prose ends its sentence (``See https://a.test/Case!``),
+    never a query's own value (``?op=!`` is not ``?op=``). A URL ``value``
+    is all of with its own last ``.`` (:func:`~openadapt.transducer_fields.
+    _own_uri_end`: ``https://q.test/File.``) shows with it, quoted
+    (``'https://q.test/File.'``) or not (:func:`~openadapt.
+    transducer_fields.shows_whole_uri`)."""
     shown = set()
     # Each line read apart, as a field's value shows a URL whole (``Ref:
     # https://a.test/P,`` holds ``https://a.test/P,``: :func:`~openadapt.
     # transducer_fields.iter_uri_spans`).
     lines = [line for line in map(_squash, str(text).splitlines()) if line]
     for i, squashed in enumerate(lines):
-        enclosing = iter_uri_spans(squashed)
-        for m in _STANDALONE_URL.finditer(squashed):
-            if any(a < m.start() < b for a, b in enclosing):
-                continue  # inside another URI token, never one alone
-            end = next((b for a, b in enclosing if a == m.start()), m.end())
-            token = squashed[m.start() : end]
+        for start, end in iter_uri_spans(squashed):
+            token = squashed[start:end]
+            if start and squashed[start - 1] not in _STANDS_AFTER:
+                continue  # inside a path, never one alone
+            if not _URL.match(token) or "://" not in token:
+                continue
             shown.add(url_as_compared(token))
             last = i == len(lines) - 1 and end == len(squashed)
             if last and _ends_prose_line(text, token):
@@ -767,11 +782,14 @@ def urls_shown(value: str, text: str) -> bool:
                 bare = token.rstrip("!?")
                 if not bare.endswith(_QUERY_ENDS):
                     shown.add(url_as_compared(bare))
+    own = _own_uri_end(value)
+    if own and url_as_compared(own) in shown:
+        return True  # shown whole with its own end (``'https://q.test/File.'``)
     core = _bare(value)
     nested = iter_uri_spans(core)
     # Only its top-level URLs: one inside another URI of it
     # (``data:text/plain,https://a.test/Case``) is part of that one.
-    return all(
+    return shows_whole_uri(value, text) and all(
         url_as_compared(m.group()) in shown
         for m in _URL.finditer(core)
         if not any(a < m.start() < b for a, b in nested)
@@ -799,8 +817,10 @@ def url_text_count(value: str, text: str) -> int:
     is another query. A URI ``value`` is all of with its own last ``.`` or
     ``)`` (:func:`~openadapt.transducer_fields._own_uri_end`:
     ``https://a.test/file.``) shows only with that end, never as
-    ``https://a.test/file`` nor ``https://a.test/file.csv``. Each URI of
-    ``text`` is read on its own line (:func:`_norm_parts`)."""
+    ``https://a.test/file`` nor ``https://a.test/file.csv``, nor with the
+    quote or bracket closing what wraps it for that end (:func:`_owns_end`:
+    ``'urn:example:AX'`` is no ``urn:example:AX'``). Each URI of ``text``
+    is read on its own line (:func:`_norm_parts`)."""
     own = _own_uri_end(value)
     core = own or _bare(value)
     ncore = _norm_value(core)
@@ -869,14 +889,11 @@ def url_text_count(value: str, text: str) -> int:
         # A value's own last ``.`` (``https://a.test/file.``) its URI's there
         # too, quoted or not, but never with more after it.
         if not all(
-            (m.start() + a, m.start() + b) in tokens
+            _owns_end(normed, m, a, b, ends_at)
+            if own and b == uris[-1][1]
+            else (m.start() + a, m.start() + b) in tokens
             or (
                 prose_end and b == len(ncore) and (m.start() + a, len(normed)) in tokens
-            )
-            or (
-                own
-                and b == uris[-1][1]
-                and m.start() + b <= ends_at.get(m.start() + a, -1) <= m.end()
             )
             for a, b in uris
         ):
@@ -895,6 +912,23 @@ def url_text_count(value: str, text: str) -> int:
         ):
             count += 1
     return count
+
+
+def _owns_end(
+    normed: str, m: re.Match[str], a: int, b: int, ends_at: Mapping[int, int]
+) -> bool:
+    """The URI token of ``normed`` at ``m.start() + a`` ends between the
+    value's URI ``(a, b)`` and the end of its match ``m``: what ``m`` reads
+    past it is the value's own last ``.`` or ``)``
+    (:func:`~openadapt.transducer_fields._own_uri_end`), never the quote or
+    bracket closing what wraps the token (:func:`~openadapt.
+    transducer_fields.wrapper_closes`: ``'urn:example:AX'`` holds no
+    ``urn:example:AX'``)."""
+    at = m.start() + a
+    end = ends_at.get(at, -1)
+    if not m.start() + b <= end <= m.end():
+        return False
+    return end == m.end() or not wrapper_closes(normed, at, end)
 
 
 def _whole_quantities(text: str) -> list[tuple[re.Pattern[str], int, int]]:

@@ -174,24 +174,39 @@ _URI_TRAIL = re.compile(r"[.,;:)\]}>'\"]+$")
 #: Each closing bracket a URI may hold, and the one that opens it.
 _URI_OPENERS = {")": "(", "]": "[", "}": "{"}
 
+#: Every character ``str.splitlines`` ends a line at (``\r``, ``\u2028``,
+#: ``\x85`` too): one ends a field's value wherever it is.
+LINE_BREAKS = "\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
+
 #: What may stand before a URI that is all of its line's value: nothing, or
 #: a ``Label:`` after any list mark (``Ref: https://a.test/P,``, ``- Link:
 #: https://a.test/P;``), as :data:`FIELD_PART` reads one.
-_VALUE_HEAD = re.compile(rf"[ \t]*{_LIST_MARK}(?:[^:=\n]{{1,80}}?[ \t]*[:=][ \t]*)?")
+_VALUE_HEAD = re.compile(
+    rf"[ \t]*{_LIST_MARK}(?:(?P<label>[^:=\n]{{1,80}}?)[ \t]*[:=][ \t]*)?"
+)
 
 
 def _whole_value_end(text: str, start: int) -> int | None:
     """Where the URI at ``start`` ends when it is all of a value: all of
     ``text`` or of its field's value, a field being a line or a part of one
-    between ``|`` bars (:data:`_VALUE_HEAD`), nothing but space after it in
-    that field and no space inside it; else ``None``. Such a URI was put
-    there whole, so a ``,`` or ``;`` ending it is its own
-    (``https://a.test/P,``, ``Ref: https://a.test/P,``, ``Status: Ready |
-    Ref: https://a.test/P,``): no list or clause goes on after it."""
-    head = max(text.rfind(c, 0, start) for c in "\n\r|") + 1
+    between ``|`` bars (any line break :data:`LINE_BREAKS` ends a line),
+    or after a ``;`` that starts a ``Label:``
+    (:data:`_VALUE_HEAD`), nothing but space after it in that field and no
+    space inside it; else ``None``. Such a URI was put there whole, so a
+    ``,`` or ``;`` ending it is its own (``https://a.test/P,``, ``Ref:
+    https://a.test/P,``, ``Status: Ready | Ref: https://a.test/P,``,
+    ``Status: Done; Ref: urn:example:AX,``): no list or clause goes on
+    after it. A ``;`` before no label is a clause's (``Ships Monday; see
+    https://a.test/P,``): the comma after it is that sentence's."""
+    head = max(text.rfind(c, 0, start) for c in LINE_BREAKS + "|") + 1
+    semi = text.rfind(";", head, start) + 1
+    if semi:
+        field = _VALUE_HEAD.fullmatch(text, semi, start)
+        if field and field.group("label"):
+            head = semi
     if not _VALUE_HEAD.fullmatch(text, head, start):
         return None
-    rest = re.compile(r"[^\n\r|]*").match(text, start).group().rstrip()
+    rest = re.compile(rf"[^{LINE_BREAKS}|]*").match(text, start).group().rstrip()
     return None if re.search(r"\s", rest) else start + len(rest)
 
 
@@ -271,13 +286,27 @@ def _own_uri_end(value: str) -> str:
     return token if cut else ""
 
 
+def wrapper_closes(text: str, a: int, b: int) -> bool:
+    """``text[b]``, right after the URI ``text[a:b]`` (:func:`iter_uri_spans`),
+    closes what wraps it: the quote it opens with (``'urn:example:AX'``), or
+    the bracket before it, one the URI does not open itself
+    (``(urn:example:AX)``). Such a closer is never the URI's own."""
+    before, after = text[a - 1 : a] if a else "", text[b : b + 1]
+    if before in ("'", '"'):
+        return after == before
+    closer = {"(": ")", "[": "]", "{": "}"}.get(before)
+    return bool(closer) and after == closer
+
+
 def shows_whole_uri(value: str, text: str) -> bool:
     """``text`` shows the URI ``value`` is all of with the end it asks for
     (:func:`_own_uri_end`) on one URI of it, never cut short nor running
     on past that end: ``https://kb.test/file`` and ``https://kb.test/file.csv``
     are not ``https://kb.test/file.``, nor together (``https://kb.test/file
-    and https://kb.test/file.csv``). A value that asks for no such end holds
-    nothing this checks."""
+    and https://kb.test/file.csv``), nor a quote or bracket closing what
+    wraps one (:func:`wrapper_closes`: ``'urn:example:AX'`` is not
+    ``urn:example:AX'``, ``(urn:example:AX)`` not ``urn:example:AX)``). A
+    value that asks for no such end holds nothing this checks."""
     uri = _own_uri_end(value)
     if not uri:
         return True
@@ -285,9 +314,11 @@ def shows_whole_uri(value: str, text: str) -> bool:
     # One URI of ``text``, its span ``(a, b)`` ending at that end or before
     # it, short of only what running text never keeps (the ``.`` of
     # ``See https://kb.test/file.``), never running on past it
-    # (``https://kb.test/file.csv``, ``'https://kb.test/file.,'``).
+    # (``https://kb.test/file.csv``, ``'https://kb.test/file.,'``), nor
+    # what it is short of the closer of its quotes or brackets.
     return any(
-        b <= a + len(uri) and _uri_as_compared(text[a : a + len(uri)]) == want
+        (b == a + len(uri) or (b < a + len(uri) and not wrapper_closes(text, a, b)))
+        and _uri_as_compared(text[a : a + len(uri)]) == want
         for a, b in iter_uri_spans(text)
     )
 
@@ -373,6 +404,13 @@ def split_fields(line: str) -> list[str]:
 FIELD_PART = re.compile(
     rf"^[ \t]*{_LIST_MARK}(?P<label>[^:=\n]{{1,80}}?)[ \t]*[:=][ \t]*"
     r"(?P<value>.*?)[ \t]*$"
+)
+
+#: A ``Label<tab>value`` field (``Note\tAlbion``, ``Note\turn:example:AX``),
+#: after any list mark: read before :data:`FIELD_PART`, as its label holds
+#: no ``:`` or ``=`` and a colon in its value (a URI's) is no separator.
+TAB_FIELD = re.compile(
+    rf"^[ \t]*{_LIST_MARK}(?P<label>[^\t:=\n]{{1,80}}?)[ ]*\t[ \t]*(?P<value>.*?)[ \t]*$"
 )
 
 #: Words that mark a field's history (``Previous Weight``, ``Old Dose``,
@@ -490,7 +528,8 @@ def without_history_fields(text: str) -> str:
     value on the next non-empty line of one shown with none on its own
     (``Previous URL:`` then ``https://a.test/Case``, as
     :data:`_NEXT_LINE_VALUE` reads it), unless that line starts another
-    field: a value shown only there names no record now."""
+    field: a value shown only there names no record now. A tab field is
+    read as a field too (:data:`TAB_FIELD`: ``Previous Ref\tN8``)."""
     lines = []
     below = False  # a history field above left its value to this line
     for line in str(text).splitlines():
@@ -500,6 +539,14 @@ def without_history_fields(text: str) -> str:
             if span:
                 a, b = span
                 line = line[:a] + " " * (b - a) + line[b:]
+        tab = TAB_FIELD.match(line)
+        if tab and tab["label"].strip():
+            words = set(re.findall(r"[a-z0-9]+", tab["label"].lower()))
+            if words & _HISTORY_LABEL_WORDS:
+                below = not tab["value"]
+                line = " " * len(line)
+            lines.append(line)
+            continue
         for a, b in _field_spans(line):
             m = FIELD_PART.match(line[a:b])
             words = set(re.findall(r"[a-z0-9]+", m["label"].lower())) if m else set()

@@ -13376,13 +13376,12 @@ def test_r49_a_caller_pin_never_shows_in_a_field_label() -> None:
     for shown in ("ID: Batch\nStatus: Processed", "Batch\nStatus: Processed"):
         assert evaluate_reopened_record([write], shown, ["Processed"], ["Batch"]).ok
         assert _shows_pins(shown, {"id": "Batch"})
-    # A line heading another pinned value is the pinned record's own.
+    # A heading before a label naming its pinned value's key is the
+    # pinned record's own.
     header = "Ada Quill DOB: 1959-08-03\nStatus: Processed"
     pins = {"patient": "Ada Quill", "date_of_birth": "1959-08-03"}
     assert _shows_pins(header, pins)
-    assert evaluate_reopened_record(
-        [write], header, ["Processed"], list(pins.values())
-    ).ok
+    assert evaluate_reopened_record([write], header, ["Processed"], pins).ok
 
 
 def test_r49_a_longer_field_value_never_proves_a_shorter_identity() -> None:
@@ -13519,3 +13518,162 @@ def test_r49_a_following_field_line_keeps_a_urns_last_comma() -> None:
     assert has_whole_token(pin, "Ref: urn:example:file,")
     assert not has_whole_token(pin, "Ref: urn:example:file\nStatus: Ready")
     assert not has_whole_token(pin, "See urn:example:file, then go")
+
+
+def test_r50_a_write_label_inside_a_longer_field_never_proves_a_fallback() -> None:
+    obs = compile_write_obligations(
+        "Open the record named 'Albion'. Set Note to 'Albion'."
+    )
+    text = "Name: Beta\nDelivery Note: Albion"
+    assert not _r44_ok(obs, text)
+    assert not evaluate_reopened_record(obs, text, ["Albion"], ["Albion"]).ok
+    both = "Name: Albion\nDelivery Note: Albion"
+    assert _r44_ok(obs, both)
+    assert evaluate_reopened_record(obs, both, ["Albion"], ["Albion"]).ok
+
+
+def test_r50_two_fields_values_never_join_into_one_pin() -> None:
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    assert not _shows_pins("Carrier: Copper\nRegion: Bay", {"account": "Copper Bay"})
+    assert _shows_pins("Account: Copper Bay", {"account": "Copper Bay"})
+    write = CompiledFieldObligation("w", "write", "Status", "Ready")
+    split = "Carrier: Copper\nRegion: Bay\nStatus: Ready"
+    assert not evaluate_reopened_record([write], split, ["Ready"], ["Copper Bay"]).ok
+    whole = "Account: Copper Bay\nStatus: Ready"
+    assert evaluate_reopened_record([write], whole, ["Ready"], ["Copper Bay"]).ok
+
+
+def test_r50_a_label_never_shows_a_pin_beside_another_pinned_value() -> None:
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    assert not _shows_pins("Batch ID\tB", {"record": "Batch"})
+    assert _shows_pins("ID\tBatch", {"record": "Batch"})
+    pins = {"name": "Batch", "code": "B"}
+    assert not _shows_pins("Batch ID: B", pins)
+    write = CompiledFieldObligation("w", "write", "Status", "Ready")
+    label = "Batch ID: B\nStatus: Ready"
+    assert not evaluate_reopened_record([write], label, ["Ready"], pins).ok
+    # The pin's own key labels its value after a heading naming the other.
+    header = "Ada Quill DOB: 1959-08-03\nStatus: Ready"
+    pinned = {"patient": "Ada Quill", "date_of_birth": "1959-08-03"}
+    assert _shows_pins(header, pinned)
+    assert evaluate_reopened_record([write], header, ["Ready"], pinned).ok
+    assert not evaluate_reopened_record(
+        [write], header, ["Ready"], list(pinned.values())
+    ).ok
+
+
+def test_r50_a_tab_field_is_a_field_fresh_and_reopened() -> None:
+    from openadapt.transducer_obligations import _field_parts, field_values_only
+
+    obs = compile_write_obligations(
+        "Open the record with Ref 'N7'. Set Status to 'Processed'."
+    )
+    for text in (
+        "Customer Ref\tN7 West\nStatus: Processed",
+        "Note\tN7\nStatus: Processed",
+    ):
+        assert not _r44_ok(obs, text)
+        assert not evaluate_reopened_record(obs, text, ["Processed"], ["N7"]).ok
+    whole = "Customer Ref\tN7\nStatus: Processed"
+    assert _r44_ok(obs, whole)
+    assert evaluate_reopened_record(obs, whole, ["Processed"], ["N7"]).ok
+    assert _field_parts("Note\turn:example:AX") == [("Note", "urn:example:AX")]
+    assert _field_parts("See urn:example:AX") == []
+    assert field_values_only("Note\turn:example:AX").strip(" |") == "urn:example:AX"
+
+
+@pytest.mark.parametrize("own, other", [("α", "β"), ("β", "α"), ("é", "è")])
+def test_r50_a_unicode_one_character_qualifier_names_another_identity(
+    own: str, other: str
+) -> None:
+    obs = compile_write_obligations(
+        f"Open the record whose Zone {own} Code is 'N7'. Set Status to 'Processed'."
+    )
+    wrong = f"Zone {other} Code: N7\nStatus: Processed"
+    assert not _r44_ok(obs, wrong)
+    assert not evaluate_reopened_record(obs, wrong, ["Processed"], ["N7"]).ok
+    right = f"Zone {own} Code: N7\nStatus: Processed"
+    assert _r44_ok(obs, right)
+    assert evaluate_reopened_record(obs, right, ["Processed"], ["N7"]).ok
+
+
+def test_r50_a_url_pin_keeps_its_literal_last_period() -> None:
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    pin = "https://q.test/AX."
+    assert not _shows_pins("Ref: https://q.test/AX", {"ref": pin})
+    assert not _shows_pins("https://q.test/AX\nRef: https://q.test/AX", {"ref": pin})
+    assert _shows_pins(f"Ref: {pin}", {"ref": pin})
+    assert _shows_pins("Ref: https://q.test/AX", {"ref": "https://q.test/AX"})
+
+
+@pytest.mark.parametrize("uri", ["urn:example:AX", "https://q.test/AX"])
+def test_r50_a_semicolon_parted_field_uri_keeps_its_last_comma(uri: str) -> None:
+    from openadapt.transducer_fields import uris_of
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    text = f"Status: Done; Ref: {uri},"
+    assert uri + "," in uris_of(text)
+    assert not _shows_pins(text, {"record": uri})
+    assert _shows_pins(text, {"record": uri + ","})
+    assert _shows_pins(f"Status: Done; Ref: {uri}", {"record": uri})
+    # A clause in a value is no field: its comma ends the sentence.
+    assert uri in uris_of(f"Notes: Ships Monday; see {uri}, then call")
+
+
+@pytest.mark.parametrize("close", ["'", ")"])
+def test_r50_a_closing_quote_or_bracket_is_never_a_uris_own(close: str) -> None:
+    from openadapt.transducer_fields import shows_whole_uri
+    from openadapt.transducer_quantity import url_text_count
+
+    open_ = "(" if close == ")" else close
+    v = f"urn:example:AX{close}"
+    wrapped = f"{open_}urn:example:AX{close}"
+    assert not shows_whole_uri(v, f"See {wrapped}")
+    assert url_text_count(v, f"See {wrapped} then {wrapped}") == 0
+    assert not _r23_repeat(v, f"See {wrapped} then {wrapped}")
+    url = "https://kb.test/file."
+    assert shows_whole_uri(url, f"See {url}")
+    assert url_text_count(url, f"Save {url} then {url} again") == 2
+
+
+def test_r50_a_quoted_url_keeps_its_literal_last_period() -> None:
+    from openadapt.transducer_fresh_view import (
+        has_whole_token,
+        value_in_confirmed_writes,
+    )
+
+    v = "https://q.test/File."
+    assert has_whole_token(v, f"Ref: '{v}'")
+    assert has_whole_token(v, f"Ref: {v}")
+    assert not has_whole_token(v, "Ref: 'https://q.test/File'")
+    assert value_in_confirmed_writes(
+        "https://kb.test/file.", ["See 'https://kb.test/file.' ok"]
+    )
+    assert not value_in_confirmed_writes(
+        "https://kb.test/file.", ["See 'https://kb.test/file' ok"]
+    )
+
+
+@pytest.mark.parametrize("brk", ["\r", "\r\n", "\u2028", "\x0b", "\x85"])
+def test_r50_any_line_break_keeps_a_urns_last_comma(brk: str) -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    pin = "urn:example:file,"
+    assert value_in_confirmed_writes(pin, [f"Ref: {pin}{brk}Status: Ready"])
+    assert not value_in_confirmed_writes(
+        pin, [f"Ref: urn:example:file{brk}Status: Ready"]
+    )
+
+
+def test_r50_a_compact_bar_row_shows_each_url() -> None:
+    from openadapt.transducer_quantity import urls_shown
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    row = "Site:https://left.test/P|Ref:https://right.test/A,"
+    assert _shows_pins(row, {"ref": "https://right.test/A,"})
+    assert urls_shown("https://left.test/P", row)
+    assert not _shows_pins(row, {"ref": "https://right.test/A"})
+    assert not urls_shown("https://other.test", "see /https://other.test")
