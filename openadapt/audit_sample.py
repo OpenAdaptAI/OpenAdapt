@@ -9,6 +9,10 @@ Zero per-app logic lives here. The loader reads standard OpenAdapt record
 formats (DSSE ``record/run/v1`` receipts, ``openadapt.run-ledger/v1`` JSONL
 ledgers, ``openadapt.run-receipt/v2`` summaries, and generic JSON/JSONL run
 records).
+
+Once reviewers return verdicts on the sample, :mod:`openadapt.audit_rla`
+(re-exported here) turns them into an anytime-valid bound on the silent
+error rate and decides whether the workflow may keep auto-signing.
 """
 
 from __future__ import annotations
@@ -24,6 +28,29 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Optional, Sequence
+
+# Risk-limiting audit over the sampled verdicts: confidence sequences for the
+# silent error rate and the autonomy governor they drive.
+from openadapt.audit_rla import (  # noqa: F401
+    AutonomyGovernor,
+    BoundMethod,
+    ConfidenceInterval,
+    GovernorDecision,
+    GovernorMode,
+    PendingAudit,
+    ResolvedAudit,
+    ReviewerNoiseModel,
+    RiskLimitingAuditor,
+    beta_binomial_log_evalue,
+    betting_mixture_cs,
+    clopper_pearson_ci,
+    empirical_bernstein_cs,
+    one_sided_certify_evalue_mixture,
+    one_sided_halt_evalue_mixture,
+    predictable_betting_cs,
+    predictable_betting_wealth,
+    simulate_stream_replay,
+)
 
 AUDIT_SAMPLE_SCHEMA = "audit_sample_v1"
 DEFAULT_RECEIPTS_DIR = Path.home() / ".openadapt" / "verify"
