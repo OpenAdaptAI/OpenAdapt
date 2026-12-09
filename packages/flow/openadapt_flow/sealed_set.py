@@ -522,10 +522,32 @@ def is_sealed(root: Path | str) -> bool:
 
 def read_header(root: Path | str) -> dict[str, object]:
     try:
-        header = json.loads((Path(root) / HEADER).read_text(encoding="utf-8"))
-    except (OSError, ValueError, RecursionError) as exc:
+        raw = (Path(root) / HEADER).read_bytes()
+    except OSError as exc:
         raise SealedSetError(f"unreadable sealed-set header: {exc}") from exc
-    return validate_header(header)
+    return parse_header_bytes(raw)
+
+
+def parse_header_bytes(raw: bytes) -> dict[str, object]:
+    """``raw`` as a header :func:`read_header` accepts: decoded by
+    :func:`decode_header_bytes`, then :func:`validate_header`."""
+    return validate_header(decode_header_bytes(raw))
+
+
+def decode_header_bytes(raw: bytes) -> dict[str, object]:
+    """``raw`` as one JSON object in strict UTF-8 (no byte-order mark, no
+    UTF-16), the only encoding a header is read in. Raises
+    :class:`SealedSetError`."""
+    try:
+        text = raw.decode("utf-8")
+        if text.startswith("\ufeff"):
+            raise ValueError("header starts with a UTF-8 byte-order mark")
+        header = json.loads(text)
+    except (ValueError, RecursionError) as exc:
+        raise SealedSetError(f"unreadable sealed-set header: {exc}") from exc
+    if not isinstance(header, dict):
+        raise SealedSetError("not an openadapt-flow sealed set")
+    return header
 
 
 def validate_header(header: object) -> dict[str, object]:
@@ -904,6 +926,8 @@ class SealedSet:
         # Those dropped entries: a writer reopened on this set keeps them in
         # the index it seals, so no later write erases that they were here.
         self._gone = {rel: e for rel, e in indexed.items() if rel not in files}
+        # The hash of the header bytes :meth:`open` read (set there).
+        self._header_revision = ""
 
     @property
     def set_digest(self) -> str:
@@ -918,7 +942,11 @@ class SealedSet:
         expect: Optional[Kind] = None,
     ) -> "SealedSet":
         base = Path(root)
-        header = read_header(base)
+        try:
+            raw = (base / HEADER).read_bytes()
+        except OSError as exc:
+            raise SealedSetError(f"unreadable sealed-set header: {exc}") from exc
+        header = parse_header_bytes(raw)
         kind: Kind = header["kind"]  # type: ignore[assignment]
         if expect is not None and kind != expect:
             raise SealedSetError(f"{base} is a sealed {kind}, not a {expect}")
@@ -941,7 +969,10 @@ class SealedSet:
             raise SealedSetError(
                 f"{base} does not match its sealed index ({'; '.join(detail)})"
             )
-        return cls(base, kind, set_key, files, header, indexed)
+        opened = cls(base, kind, set_key, files, header, indexed)
+        # The revision of the very header bytes this set was opened from.
+        opened._header_revision = _sha256(raw)
+        return opened
 
     def is_file(self, rel: str) -> bool:
         return rel in self._files
@@ -1169,7 +1200,7 @@ class SealedSetWriter:
             opened = SealedSet.open(self.root, passphrase, expect=kind)
             self._header: dict[str, object] = dict(opened._header)
             self._key = opened._key
-            self._header_revision = _sha256((self.root / HEADER).read_bytes())
+            self._header_revision = opened._header_revision
             self._indexed = opened.indexed
             self._gone = dict(opened._gone)
             for rel, entry in opened._files.items():
@@ -1209,7 +1240,11 @@ class SealedSetWriter:
         structural file the inventory names and another store's ciphertext
         are adopted as on open. Anything else refuses. False for a finalized
         set (the ordinary path) or any other kind."""
-        header = read_header(self.root)
+        try:
+            raw_header = (self.root / HEADER).read_bytes()
+        except OSError as exc:
+            raise SealedSetError(f"unreadable sealed-set header: {exc}") from exc
+        header = parse_header_bytes(raw_header)
         if (
             self.kind != "run"
             or header.get("kind") != "run"
@@ -1246,7 +1281,7 @@ class SealedSetWriter:
             hashes[rel] = _sha256(raw)
         self._header = dict(header)
         self._key = key  # type: ignore[assignment]
-        self._header_revision = _sha256((self.root / HEADER).read_bytes())
+        self._header_revision = _sha256(raw_header)
         self._codecs.update(files)
         self._hashes.update(hashes)
         return True
@@ -1604,6 +1639,18 @@ def is_sealed_path(path: Path | str) -> bool:
         if full in _WRITERS:
             return True
     return is_sealed(full) or sealed_root(full) is not None
+
+
+def resolve(
+    path: Path | str,
+) -> tuple[Optional[Path], str, Optional[SealedSetWriter]]:
+    """``path``'s sealed root, its path within it, and the writer registered
+    on that root, all from one registry lookup, so a caller checks and reads
+    through the one handle (None when no writer is active)."""
+    with _STATE_LOCK:
+        root, rel = _locate(path)
+        writer = _WRITERS.get(root) if root is not None else None
+    return (Path(root) if root is not None else None), rel, writer
 
 
 def read_bytes(path: Path | str) -> bytes:

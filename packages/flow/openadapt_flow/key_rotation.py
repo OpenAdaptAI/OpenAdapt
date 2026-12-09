@@ -186,7 +186,12 @@ def rewrap(
             != plan.replacement_header_sha256
         ):
             raise RotationError("replacement_changed")
-        replacement = json.loads(plan.replacement)
+        # Decoded exactly as read_header reads it back from disk (and
+        # validated as it does by _readable, below, before any write).
+        try:
+            replacement = sealed_set.decode_header_bytes(plan.replacement)
+        except sealed_set.SealedSetError as exc:
+            raise RotationError("replacement_header_invalid") from exc
         if replacement.get("version") != 2 or replacement.get("key_id") != plan.key_id:
             raise RotationError("replacement_changed")
         new_data_key = sealed_set._data_key(replacement, new_key)

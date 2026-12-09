@@ -597,10 +597,9 @@ def seal_run(
     ``signer_factory`` opens the key only once the run is known to be
     sealable by it (``signer`` given wins), so a refused run never opens or
     makes one. A durable manifest that can't be read refuses
-    (``manifest_unreadable``).
+    (``manifest_unreadable``); a run with no report, ``report_missing``.
     """
-    from openadapt_flow import crypto, sealed_set
-    from openadapt_flow.crypto import CryptoError
+    from openadapt_flow.receipt_record import report_bytes_or_refuse
 
     run_dir = Path(run_dir)
     report_path = run_dir / "report.json"
@@ -610,14 +609,17 @@ def seal_run(
         raise LocalSealError(exc.code, str(exc)) from exc
     try:
         # The receipt covers the plaintext report bytes, in an encrypted run
-        # directory too (docs/phi_at_rest.md, "Receipts").
-        raw = sealed_set.read_bytes(report_path)
-        if crypto.is_encrypted(raw):
-            # Another store's ciphertext, returned as stored: its JSON
-            # envelope is never the report, so never signed as one.
-            raise ValueError("report.json is still encrypted")
+        # directory too (docs/phi_at_rest.md, "Receipts"), read only through
+        # a writer whose header is still the one on disk; another store's
+        # ciphertext is never the report, so never signed as one.
+        raw = report_bytes_or_refuse(run_dir)
+    except ManifestUnreadable as exc:
+        raise LocalSealError("report_unreadable", str(report_path)) from exc
+    if raw is None:
+        raise LocalSealError("report_missing", str(report_path))
+    try:
         report = parse_report(raw)
-    except (OSError, ValueError, CryptoError) as exc:
+    except ValueError as exc:
         raise LocalSealError("report_unreadable", str(report_path)) from exc
     digest = hashlib.sha256(raw).hexdigest()
     if expected_report_sha256 is not None and digest != expected_report_sha256:

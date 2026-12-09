@@ -1097,15 +1097,26 @@ def report_bytes_or_refuse(
     sealed = Path(f"{path}{sealed_set.SEALED_SUFFIX}")
     refuse_two_reports(path)  # plaintext beside ciphertext: no one report
     unreadable = (OSError, ValueError, CryptoError, at_rest.AtRestRefused)
-    _writer_header_intact(path, unreadable)
+    # One registry lookup: the writer checked is the one read through.
+    root, rel, writer = sealed_set.resolve(path)
+    if writer is not None:
+        _writer_header_intact(writer, path, unreadable)
     try:
-        return _plaintext_report(sealed_set.read_bytes(path), path)
+        if writer is not None:
+            raw = writer.read_bytes(rel)
+        elif root is not None:
+            raw = sealed_set.open_set(root).read_bytes(rel)
+        else:
+            raw = path.read_bytes()
+        return _plaintext_report(raw, path)
     except unreadable as exc:
         error = exc
     # A finished set's authenticated index (or the writer reopened on it)
     # says whether it recorded a report; one it recorded that can't be read,
     # for any reason, gone included, is never "none".
-    opened, rel = _finished_set(path, key, unreadable)
+    opened = (
+        writer if writer is not None else _finished_set(root, path, key, unreadable)
+    )
     if opened is not None and opened.recorded(rel):
         try:
             raw = opened.read_bytes(rel)
@@ -1121,44 +1132,37 @@ def report_bytes_or_refuse(
     raise ManifestUnreadable(str(path)) from error
 
 
-def _writer_header_intact(path: Path, unreadable: tuple) -> None:
+def _writer_header_intact(writer: Any, path: Path, unreadable: tuple) -> None:
     """Refuse, as :class:`~.offline_seal.ManifestUnreadable`, a read through
-    the writer this process has open on ``path``'s set once the header on
+    ``writer``, open in this process on ``path``'s set, once the header on
     disk is no longer the one that writer holds (corrupted, or stripped of
     its index after a reopen): a fresh open would refuse it too."""
     from openadapt_flow import sealed_set
     from openadapt_flow.offline_seal import ManifestUnreadable
 
-    root = sealed_set.sealed_root(path)
-    writer = sealed_set.active_writer(root) if root is not None else None
-    if writer is None:
-        return
     try:
-        sealed_set.read_header(root)
-        raw = (root / sealed_set.HEADER).read_bytes()
+        raw = (writer.root / sealed_set.HEADER).read_bytes()
+        sealed_set.parse_header_bytes(raw)
     except unreadable as exc:
         raise ManifestUnreadable(str(path)) from exc
     if hashlib.sha256(raw).hexdigest() != writer._header_revision:
         raise ManifestUnreadable(str(path))
 
 
-def _finished_set(path: Path, key: Optional[str], unreadable: tuple) -> tuple[Any, str]:
-    """The finished sealed set holding ``path``, opened and authenticated
-    with the configured key or then with ``key`` (or the writer this process
-    has open on it), and ``path`` within it; None when ``path`` is in no set,
+def _finished_set(
+    root: Optional[Path], path: Path, key: Optional[str], unreadable: tuple
+) -> Any:
+    """The finished sealed set at ``root`` (which holds ``path`` and has no
+    writer open in this process), opened and authenticated with the
+    configured key or then with ``key``; None when ``path`` is in no set,
     or one never finished. Raises :class:`~.offline_seal.ManifestUnreadable`
     when no key opens it, or its header says finished but holds no index:
     whether it recorded a report is unknown."""
     from openadapt_flow import sealed_set
     from openadapt_flow.offline_seal import ManifestUnreadable
 
-    root = sealed_set.sealed_root(path)
     if root is None:
-        return None, ""
-    rel = Path(os.path.abspath(path)).relative_to(root).as_posix()
-    writer = sealed_set.active_writer(root)
-    if writer is not None:
-        return writer, rel
+        return None
     try:  # one authenticated header snapshot, classified as read
         header = sealed_set.authenticate_header(root)
     except unreadable as exc:
@@ -1168,10 +1172,10 @@ def _finished_set(path: Path, key: Optional[str], unreadable: tuple) -> tuple[An
     if not isinstance(header.get("index"), str):
         if "index" in header or "set_digest" in header:
             raise ManifestUnreadable(str(path))  # finished, but no index
-        return None, rel
+        return None
     for candidate in (None, key) if key else (None,):
         try:
-            return sealed_set.open_set(root, candidate), rel
+            return sealed_set.open_set(root, candidate)
         except unreadable as exc:
             error = exc
     raise ManifestUnreadable(str(path)) from error
