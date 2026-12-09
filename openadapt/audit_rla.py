@@ -46,7 +46,9 @@ Assumptions:
 - Reviewer error rates lie in the box given to :class:`ReviewerNoiseModel`.
 
 Thresholds use a slightly stricter tested rate (``_MARGIN``) so float
-rounding never loosens a test. Standard library only; no per-app logic. :mod:`openadapt.audit_sample`
+rounding never loosens a test; factors are computed in log space, and the
+interval search allows for rounding of the log wealth. Sample rates must be
+at least ``MIN_SAMPLE_RATE`` (1e-9). Standard library only; no per-app logic. :mod:`openadapt.audit_sample`
 re-exports the public names.
 """
 
@@ -54,6 +56,7 @@ from __future__ import annotations
 
 import math
 import random
+import sys
 from dataclasses import dataclass
 from enum import Enum
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -72,9 +75,17 @@ __all__ = [
 
 # Bet fractions mixed into every wealth, below 1 so no factor is zero.
 BET_FRACTIONS = (0.01, 0.02, 0.05, 0.1, 0.2, 0.35, 0.5, 0.75, 0.95)
-_LOG_CAP = 700.0
 # Absolute margin larger than the rounding error of the tested rates.
 _MARGIN = 1e-12
+# Smallest sample rate accepted anywhere. It keeps ``1 / q`` far from float
+# overflow and the governor's coin many steps above the ``random()`` grid.
+MIN_SAMPLE_RATE = 1e-9
+# ``random()`` returns a multiple of ``2**-53``.
+_COIN_GRID = 2.0**53
+# Per-verdict bound on the rounding error of a computed log wealth, so the
+# interval search never rejects a mean that exact arithmetic accepts.
+_LOG_SLACK = 1e-12
+_LOG_MAX = math.log(sys.float_info.max)
 
 
 def _unit(name: str, value: object, low_ok: bool, high_ok: bool) -> float:
@@ -87,6 +98,33 @@ def _unit(name: str, value: object, low_ok: bool, high_ok: bool) -> float:
     if not (v <= 1 if high_ok else v < 1):
         raise ValueError(f"{name} out of range: {value!r}")
     return v
+
+
+def _rate(name: str, value: object) -> float:
+    """A sample rate in ``[MIN_SAMPLE_RATE, 1]``."""
+    q = _unit(name, value, False, True)
+    if q < MIN_SAMPLE_RATE:
+        raise ValueError(f"{name} {value!r} is below {MIN_SAMPLE_RATE}")
+    return q
+
+
+def _coin_rate(q: float) -> float:
+    """``q`` rounded up to the ``random()`` grid: ``random() < result`` then
+    holds with probability exactly ``result``."""
+    return math.ceil(q * _COIN_GRID) / _COIN_GRID
+
+
+def _exp(log_value: float) -> float:
+    """``exp`` that returns ``inf`` instead of raising on overflow."""
+    return math.exp(log_value) if log_value < _LOG_MAX else math.inf
+
+
+def _log1p_ratio(a: float, num: float, den: float) -> float:
+    """``log(1 + a * num / den)`` for ``den > 0`` and ``a * num > -den``,
+    without forming a ratio that could overflow."""
+    if a * num <= den:
+        return math.log1p(a * num / den)
+    return math.log(den + a * num) - math.log(den)
 
 
 def _check_id(commit_id: object, seen: set) -> str:
@@ -126,10 +164,9 @@ def log_wealth(n: int, k: int, m: float, side: str) -> float:
         return 0.0
     if edge <= 0.0:
         return math.inf if hits else 0.0
-    gain = (1.0 - edge) / edge
     return _log_mean_exp(
         [
-            (hits * math.log1p(a * gain) if hits else 0.0)
+            (hits * _log1p_ratio(a, 1.0 - edge, edge) if hits else 0.0)
             + (misses * math.log1p(-a) if misses else 0.0)
             for a in BET_FRACTIONS
         ]
@@ -138,7 +175,10 @@ def log_wealth(n: int, k: int, m: float, side: str) -> float:
 
 def _boundary(n: int, k: int, side: str, thresh: float) -> float:
     """Bisect for where the ``side`` wealth crosses ``thresh``; keep the
-    rejected end, so no accepted mean falls outside."""
+    rejected end, so no accepted mean falls outside. A mean counts as
+    rejected only if its computed log wealth clears ``thresh`` by more than
+    its rounding error, so rounding never drops an accepted mean."""
+    thresh += _LOG_SLACK * (n + 1 + abs(thresh))
     lo, hi = 0.0, 1.0
     for _ in range(60):
         mid = 0.5 * (lo + hi)
@@ -205,7 +245,8 @@ class AuditBounds:
     """The auditor's evidence. ``e_halt`` and ``e_cert`` are latched maxima;
     ``e_halt_now`` is the halt wealth of the whole sample now (pending as
     clean); unlike the latched values it can fall, as more clean verdicts are
-    sampled. When the one-sided
+    sampled. Decisions compare the ``log_*`` fields with ``-log(delta)``; the
+    plain fields are their ``exp``, ``inf`` past float range. When the one-sided
     bounds cross (no single rate fits, as after a drift) ``consistent`` is
     False and the interval is (0, 1)."""
 
@@ -221,6 +262,9 @@ class AuditBounds:
     e_halt: float
     e_cert: float
     e_halt_now: float
+    log_e_halt: float
+    log_e_cert: float
+    log_e_halt_now: float
 
 
 class RiskLimitingAuditor:
@@ -258,7 +302,7 @@ class RiskLimitingAuditor:
         _check_id(commit_id, self._seen)
         if sampled is not None and not isinstance(sampled, bool):
             raise TypeError(f"sampled must be a bool or None, got {sampled!r}")
-        return _unit("sample_rate", sample_rate, False, True)
+        return _rate("sample_rate", sample_rate)
 
     def check_verdict(self, commit_id: object, flagged: object) -> int:
         """Validate a verdict without changing state; return it as 0 or 1."""
@@ -275,7 +319,7 @@ class RiskLimitingAuditor:
         """Record a signed commit; return whether it is sampled for review."""
         rate = self.check_new(commit_id, sample_rate, sampled)
         if sampled is None:
-            sampled = self._rng.random() < rate
+            sampled = self._rng.random() < _coin_rate(rate)
         self._seen.add(commit_id)
         self.total_commits += 1
         if sampled:
@@ -327,6 +371,11 @@ class RiskLimitingAuditor:
         self._lower, self._upper = max(self._lower, lo), min(self._upper, hi)
 
     @property
+    def log_halt_now(self) -> float:
+        """Log halt wealth of the whole sample now, pending as clean."""
+        return log_wealth(len(self._flags), self._n_flagged, self.p_halt, "up")
+
+    @property
     def halted(self) -> bool:
         return self._log_halt >= -math.log(self.delta)
 
@@ -337,6 +386,7 @@ class RiskLimitingAuditor:
     def bounds(self) -> AuditBounds:
         consistent = self._lower <= self._upper
         lower, upper = (self._lower, self._upper) if consistent else (0.0, 1.0)
+        log_now = self.log_halt_now
         return AuditBounds(
             n_sampled=len(self._flags),
             n_resolved=self._n_resolved,
@@ -347,14 +397,12 @@ class RiskLimitingAuditor:
             true_lower=self.reviewer.true_lower(lower),
             true_upper=self.reviewer.true_upper(upper),
             consistent=consistent,
-            e_halt=math.exp(min(self._log_halt, _LOG_CAP)),
-            e_cert=math.exp(min(self._log_cert, _LOG_CAP)),
-            e_halt_now=math.exp(
-                min(
-                    log_wealth(len(self._flags), self._n_flagged, self.p_halt, "up"),
-                    _LOG_CAP,
-                )
-            ),
+            e_halt=_exp(self._log_halt),
+            e_cert=_exp(self._log_cert),
+            e_halt_now=_exp(log_now),
+            log_e_halt=self._log_halt,
+            log_e_cert=self._log_cert,
+            log_e_halt_now=log_now,
         )
 
 
@@ -381,7 +429,7 @@ class RegressionMonitor:
             raise TypeError(f"arl must be a number, got {arl!r}")
         if not (1.0 < arl < math.inf) or weighting not in ("uniform", "ht"):
             raise ValueError(f"bad arl={arl!r} or weighting={weighting!r}")
-        self.q_min = _unit("q_min", q_min, False, True)
+        self.q_min = _rate("q_min", q_min)
         self.arl, self.weighting = float(arl), weighting
         m0 = (reviewer or ReviewerNoiseModel()).null_obs_upper(alpha)
         self.m0 = min(1.0, m0 + _MARGIN)
@@ -401,7 +449,7 @@ class RegressionMonitor:
         _check_id(commit_id, self._seen)
         if not isinstance(sampled, bool):
             raise TypeError(f"sampled must be a bool, got {sampled!r}")
-        q = _unit("sample_rate", sample_rate, False, True)
+        q = _rate("sample_rate", sample_rate)
         if self.weighting == "ht" and q < self.q_min:
             raise ValueError(f"sample_rate {q} is below q_min {self.q_min}")
         if self.weighting == "uniform" and self._uniform_q not in (None, q):
@@ -433,9 +481,9 @@ class RegressionMonitor:
         self._refresh()
 
     def _step(self, logs: List[float], value: float) -> List[float]:
-        # Per bet fraction: C_t = f_t * max(C_{t-1}, 1).
+        # Per bet fraction: C_t = f_t * max(C_{t-1}, 1), in log space.
         return [
-            math.log1p(a * (value - self.m0) / self.m0) + max(c, 0.0)
+            _log1p_ratio(a, value - self.m0, self.m0) + max(c, 0.0)
             for a, c in zip(BET_FRACTIONS, logs)
         ]
 
@@ -454,13 +502,22 @@ class RegressionMonitor:
         self._log_now = _log_mean_exp(logs)
 
     @property
+    def log_statistic(self) -> float:
+        """Log of the latched alarm statistic; the alarm compares it."""
+        return self._log_stat
+
+    @property
+    def log_current(self) -> float:
+        return self._log_now
+
+    @property
     def statistic(self) -> float:
-        return math.exp(min(self._log_stat, _LOG_CAP))
+        return _exp(self._log_stat)
 
     @property
     def current(self) -> float:
         """The CUSUM at the newest commit (pending as clean); it can fall."""
-        return math.exp(min(self._log_now, _LOG_CAP))
+        return _exp(self._log_now)
 
     @property
     def alarmed(self) -> bool:
@@ -497,7 +554,10 @@ class AutonomyGovernor:
     transitions, never the interval. The halt test's false-halt chance is at
     most ``delta``; the alarm's mean run length under the null is at least
     ``regression_arl`` commits. A caller passing ``sampled`` must draw it
-    with probability :attr:`audit_sample_rate`.
+    with probability :attr:`audit_sample_rate`. Sample rates are rounded up
+    to the ``random()`` grid, so the governor's own coin has exactly that
+    probability. A commit ID counts once for the governor's whole life,
+    across :meth:`requalify`.
     """
 
     def __init__(
@@ -520,7 +580,7 @@ class AutonomyGovernor:
         rate = {"base": base_sample_rate, "certified": certified_sample_rate}
         rate["throttled"] = throttled_sample_rate
         auto = {k: _unit(f"{k}_auto_sign_rate", v, True, True) for k, v in auto.items()}
-        rate = {k: _unit(f"{k}_sample_rate", v, False, True) for k, v in rate.items()}
+        rate = {k: _coin_rate(_rate(f"{k}_sample_rate", v)) for k, v in rate.items()}
         self._rates = {
             GovernorMode.PROBATION: (auto["probation"], rate["base"]),
             GovernorMode.THROTTLED: (auto["throttled"], rate["throttled"]),
@@ -535,10 +595,16 @@ class AutonomyGovernor:
             min(rate.values()),
         )
         self._rng = random.Random(seed)
+        # IDs from earlier qualification periods; they can never count again.
+        self._retired: set = set()
+        self.auditor: Optional[RiskLimitingAuditor] = None
         self.requalify()
 
     def requalify(self) -> None:
-        """Start over after the workflow is fixed and re-qualified."""
+        """Start over after the workflow is fixed and re-qualified. Commit IDs
+        seen before stay rejected, so replaying them cannot re-certify."""
+        if self.auditor is not None:
+            self._retired |= self.auditor._seen
         alpha_max, delta, reviewer, arl, q_min = self._settings
         self.auditor = RiskLimitingAuditor(alpha_max, delta, reviewer)
         self.monitor = RegressionMonitor(alpha_max, arl, reviewer, "ht", q_min)
@@ -558,6 +624,7 @@ class AutonomyGovernor:
     ) -> Tuple[bool, GovernorDecision]:
         """Register a signed commit; return (sampled for review, decision)."""
         q = self.audit_sample_rate
+        _check_id(commit_id, self._retired)
         self.auditor.check_new(commit_id, q, sampled)
         self.monitor.check_new(commit_id, q, bool(sampled))
         if sampled is None:
@@ -581,7 +648,9 @@ class AutonomyGovernor:
                 GovernorMode.HALTED_REQUALIFY,
                 "halted until re-qualified",
             )
-        elif b.e_halt_now >= a.delta**-0.5 or m.current >= m.arl**0.5:
+        elif b.log_e_halt_now >= -0.5 * math.log(
+            a.delta
+        ) or m.log_current >= 0.5 * math.log(m.arl):
             self.mode, reason = GovernorMode.THROTTLED, "rate may be above alpha_max"
         elif a.certified:
             self.mode, reason = GovernorMode.CERTIFIED_AUTO, "rate shown <= alpha_max"

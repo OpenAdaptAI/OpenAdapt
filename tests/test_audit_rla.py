@@ -9,6 +9,7 @@ import random
 import pytest
 
 from openadapt.audit_rla import (
+    BET_FRACTIONS,
     AutonomyGovernor,
     GovernorMode,
     RegressionMonitor,
@@ -362,3 +363,138 @@ def test_audit_sample_reexports_the_public_names():
 
     for name in rla.__all__:
         assert getattr(sample, name) is getattr(rla, name)
+
+
+def test_requalify_rejects_replayed_commit_ids():
+    rates = dict(base_sample_rate=1, certified_sample_rate=1, throttled_sample_rate=1)
+    gov = AutonomyGovernor(seed=0, **rates)
+    clean = [f"clean-{i}" for i in range(97)]
+    for cid in clean:
+        gov.observe_signed_commit(cid, sampled=True)
+        gov.ingest_human_audit(cid, False)
+    assert gov.mode is GovernorMode.CERTIFIED_AUTO
+    for i in range(10):
+        gov.observe_signed_commit(f"flagged-{i}", sampled=True)
+        gov.ingest_human_audit(f"flagged-{i}", True)
+    assert gov.mode is GovernorMode.HALTED_REQUALIFY
+    gov.requalify()
+    before = _gov_snap(gov)
+    state = gov._rng.getstate()
+    for cid in clean + ["flagged-0"]:
+        for sampled in (True, False, None):
+            with pytest.raises(ValueError, match="duplicate"):
+                gov.observe_signed_commit(cid, sampled=sampled)
+    assert _gov_snap(gov) == before and gov._rng.getstate() == state
+    assert gov.evaluate().mode is GovernorMode.PROBATION
+    # IDs from every earlier period stay retired after a second requalify.
+    gov.observe_signed_commit("new", sampled=True)
+    gov.requalify()
+    for cid in ("new", "clean-0"):
+        with pytest.raises(ValueError, match="duplicate"):
+            gov.observe_signed_commit(cid, sampled=True)
+
+
+@pytest.mark.parametrize(
+    "rate", [math.nextafter(1e-9, 0.0), 1e-10, 1e-300, 5e-324, 2.0**-60]
+)
+def test_sample_rates_below_the_floor_are_rejected_before_any_change(rate):
+    a = RiskLimitingAuditor(seed=5)
+    before, state = _snap(a), a._rng.getstate()
+    for sampled in (None, True, False):
+        with pytest.raises(ValueError, match="below"):
+            a.register_commit("c", rate, sampled=sampled)
+    assert _snap(a) == before and a._rng.getstate() == state
+    for weighting in ("ht", "uniform"):
+        mon = RegressionMonitor(weighting=weighting, q_min=1e-9)
+        before = _snap(mon)
+        with pytest.raises(ValueError, match="below"):
+            mon.observe_commit("c", rate, True)
+        assert _snap(mon) == before
+    with pytest.raises(ValueError, match="below"):
+        RegressionMonitor(q_min=rate)
+    for name in ("base", "certified", "throttled"):
+        with pytest.raises(ValueError, match="below"):
+            AutonomyGovernor(**{f"{name}_sample_rate": rate})
+
+
+def test_floor_rate_is_accepted_and_the_coin_matches_it_exactly():
+    a = RiskLimitingAuditor(seed=5)
+    a.register_commit("c", 1e-9)
+    mon = RegressionMonitor(q_min=1e-9)
+    mon.observe_commit("c", 1e-9, False)
+    gov = AutonomyGovernor(
+        base_sample_rate=1e-9, certified_sample_rate=0.1, throttled_sample_rate=0.2
+    )
+    # random() returns j / 2**53, so random() < q has chance exactly q only
+    # when q is on that grid; the governor rounds its rates up onto it.
+    for q in (gov.audit_sample_rate, *(r for _, r in gov._rates.values())):
+        steps = q * 2.0**53
+        assert steps == int(steps)
+    assert 1e-9 <= gov.audit_sample_rate <= 1e-9 + 2.0**-53
+    assert gov.monitor.q_min == gov.audit_sample_rate
+
+
+def test_ht_factor_is_computed_in_log_space_without_overflow():
+    from decimal import Decimal, localcontext
+
+    # A tiny alpha_max and the floor rate: a flag weighs 1e9 against a null
+    # of about 1e-12, a factor near 1e21 per bet fraction.
+    mon = RegressionMonitor(alpha_max=1e-300, arl=1e300, q_min=1e-9)
+    mon.observe_commit("c", 1e-9, True)
+    mon.record_verdict("c", True)
+    assert math.isfinite(mon.log_statistic) and not mon.alarmed
+    with localcontext() as ctx:
+        ctx.prec = 60
+        m0, z = Decimal(mon.m0), 1 / Decimal(1e-9)
+        exact = sum(1 + Decimal(a) * (z - m0) / m0 for a in BET_FRACTIONS) / len(
+            BET_FRACTIONS
+        )
+    assert mon.log_statistic == pytest.approx(float(exact.ln()), rel=1e-12)
+    # Log wealth stays finite at a subnormal tested mean.
+    assert math.isfinite(log_wealth(3, 3, 5e-324, "up"))
+    assert math.isfinite(log_wealth(3, 0, 1 - 2**-53, "down"))
+
+
+def _exact_mixture(n, hits, edge):
+    from decimal import Decimal
+
+    e = Decimal(edge)
+    return sum(
+        (1 + Decimal(a) * (1 - e) / e) ** hits * (1 - Decimal(a)) ** (n - hits)
+        for a in BET_FRACTIONS
+    ) / len(BET_FRACTIONS)
+
+
+@pytest.mark.parametrize("n, k", [(574, 12), (4, 1), (1, 0), (37, 37), (200, 9)])
+def test_interval_keeps_means_accepted_in_exact_arithmetic(n, k):
+    from decimal import Decimal, localcontext
+
+    delta = 0.05
+    lower, upper = interval_endpoints(n, k, k, delta)
+    with localcontext() as ctx:
+        ctx.prec = 70
+        cutoff = 2 / Decimal(delta)
+        # The next float outside each end is rejected in exact arithmetic.
+        if k > 0:
+            m = math.nextafter(lower, 0.0)
+            assert _exact_mixture(n, k, m) >= cutoff
+        if k < n:
+            m = math.nextafter(upper, 1.0)
+            assert _exact_mixture(n, n - k, 1 - Decimal(m)) >= cutoff
+
+
+def test_delta_next_to_one_does_not_throttle_an_empty_governor():
+    gov = AutonomyGovernor(delta=math.nextafter(1.0, 0.0), seed=1)
+    assert gov.evaluate().mode is GovernorMode.PROBATION
+
+
+def test_reported_halt_wealth_agrees_with_the_decision():
+    a = RiskLimitingAuditor(delta=1e-306)
+    _feed(a, [True] * 250)
+    b = a.bounds()
+    assert a.halted and b.log_e_halt >= -math.log(a.delta)
+    assert b.e_halt >= 1 / a.delta
+    big = RiskLimitingAuditor(delta=1e-306)
+    _feed(big, [True] * 400)
+    assert big.bounds().e_halt == math.inf
+    assert math.isfinite(big.bounds().log_e_halt)
