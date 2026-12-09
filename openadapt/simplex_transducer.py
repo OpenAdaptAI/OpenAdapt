@@ -1316,10 +1316,14 @@ class OpaqueCredentialVault:
             for key_name, secret in items:
                 # In any case: a screen may show a secret upper- or lowercased,
                 # by Unicode case folding (``SYNTHΣ9`` for ``Synthσ9``,
-                # ``STRASSE9`` for ``Straße9``).
+                # ``STRASSE9`` for ``Straße9``), or as its upper or lower case
+                # does (``SYNTHI9`` for ``Synthı9``, whose ``ı`` folds to itself).
                 handle = f"{self.HANDLE_PREFIX}{key_name}"
-                for start, end in reversed(_casefold_spans(out, secret)):
-                    out = out[:start] + handle + out[end:]
+                for form in dict.fromkeys((secret, secret.upper(), secret.lower())):
+                    for start, end in reversed(_casefold_spans(out, form)):
+                        out = out[:start] + handle + out[end:]
+                if secret:
+                    out = re.sub(re.escape(secret), handle, out, flags=re.IGNORECASE)
             return out
         if isinstance(value, dict):
             return {
