@@ -26,6 +26,7 @@ from openadapt.transducer_fields import (
     _uri_as_compared,
     iter_uri_spans,
     shows_whole_uri,
+    stands_alone,
     uri_ends_as_asked,
     wrapper_closes,
 )
@@ -691,11 +692,6 @@ def _folded_index(pieces: Sequence[tuple[str, str]]) -> list[int]:
 #: path, query and fragment.
 _URL = re.compile(r"(?<![\w.+-])([a-z][a-z0-9+.-]*://)([^/?#\s]*)(\S*)", re.I)
 
-#: What a URL that stands alone in running text may follow: a space, an
-#: opening bracket or quote or a separator, never a path's ``/``
-#: (``/https://other.test``).
-_STANDS_AFTER = frozenset(" ([{<\"'`:|,;")
-
 
 def url_as_compared(url: str) -> str:
     """``url`` as URLs compare (RFC 3986): its scheme and host in one case,
@@ -749,7 +745,7 @@ def urls_shown(value: str, text: str) -> bool:
     """Each URL in ``value`` stands alone in ``text``, each URI of it read
     whole as every check reads one (:func:`~openadapt.transducer_fields.
     iter_uri_spans`), after a space, an opening bracket or quote or a
-    separator (:data:`_STANDS_AFTER`), as URLs compare
+    separator (:func:`~openadapt.transducer_fields.stands_alone`), as URLs compare
     (:func:`url_as_compared`): ``https://a.test/Case`` is not
     ``https://a.test/case``, nor inside ``?next=https://a.test/Case``,
     ``/https://a.test/Case`` or another URI
@@ -774,7 +770,7 @@ def urls_shown(value: str, text: str) -> bool:
     for i, squashed in enumerate(lines):
         for start, end in iter_uri_spans(squashed):
             token = squashed[start:end]
-            if start and squashed[start - 1] not in _STANDS_AFTER:
+            if not stands_alone(squashed, start):
                 continue  # inside a path, never one alone
             if not _URL.match(token) or "://" not in token:
                 continue
@@ -795,13 +791,14 @@ def urls_shown(value: str, text: str) -> bool:
         # https://q.test/File.``) on that same standalone URL.
         return own_shown
     core = _bare(value)
-    nested = iter_uri_spans(core)
-    # Only its top-level URLs: one inside another URI of it
-    # (``data:text/plain,https://a.test/Case``) is part of that one.
+    # Only its top-level URLs, each read whole as in ``text``
+    # (:func:`~openadapt.transducer_fields.iter_uri_spans`): one inside
+    # another URI of it (``data:text/plain,https://a.test/Case``) is part of
+    # that one, and a compact pair two (``https://a.test/A|https://b.test/B``).
     return shows_whole_uri(value, text) and all(
-        url_as_compared(m.group()) in shown
-        for m in _URL.finditer(core)
-        if not any(a < m.start() < b for a, b in nested)
+        url_as_compared(core[a:b]) in shown
+        for a, b in iter_uri_spans(core)
+        if _URL.fullmatch(core[a:b]) and "://" in core[a:b]
     )
 
 

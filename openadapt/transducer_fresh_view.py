@@ -394,7 +394,13 @@ def evaluate_reopened_record(
     # heading before a label naming its value's key (``Ada Quill DOB:
     # 1959-08-03``): :func:`~openadapt.transducer_obligations.field_values_only`.
     current = without_history_fields(current_fields(readback_text or ""))
-    shown = field_values_only(current, keyed, lambda v, p: _norm(v) == _norm(p))
+    # Values as they compare, a URI in its own case (:func:`_norm_value`):
+    # ``Batch ID: urn:demo:x`` is another record than ``urn:demo:X``.
+    shown = field_values_only(
+        current,
+        keyed,
+        lambda v, p: _norm_value(_squash(v)) == _norm_value(_squash(p)),
+    )
     if not saved or not all(has_whole_token(p, shown) for p in pins):
         return SaveEvidenceVerdict(False, "the screen doesn't show the pinned record")
     view = FreshView("reopened_record", tuple(pins))

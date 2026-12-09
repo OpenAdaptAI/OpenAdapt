@@ -48,6 +48,7 @@ import unicodedata
 from collections.abc import Mapping
 from typing import Any
 
+from openadapt.transducer_fields import COMBINING_MARKS
 from openadapt.transducer_obligations import CompiledFieldObligation
 from openadapt.transducer_quantity import _norm_value, _squash, unit_label_key
 
@@ -186,6 +187,9 @@ def compile_write_obligations(
         value = str(value).strip()
         if not value:
             return
+        # A label in one spelling of each character (NFC), its value never:
+        # ``Zone e\u0301 Code`` is ``Zone \u00e9 Code``.
+        label = unicodedata.normalize("NFC", label)
         # Labels and values as each compares: a unit's case kept in both
         # (``Weight (Mg)`` is not ``Weight (mg)``, ``5 Mg`` not ``5 mg``), a
         # URI's too, the rest in any case (``status`` is ``Status``).
@@ -209,9 +213,9 @@ def compile_write_obligations(
             continue
         add("write", str(key), str(val))
 
-    # One spelling of each character (NFC): a decomposed ``e\u0301`` reads
-    # as ``\u00e9`` does (``whose Zone e\u0301 Code is 'N7'``).
-    text = unicodedata.normalize("NFC", task_instruction or "")
+    # The instruction as typed: a quoted value is never respelled
+    # (``'https://r.test/Cafe\u0301'`` is not ``'https://r.test/Caf\u00e9'``).
+    text = task_instruction or ""
     protected, values = _protect(text)
 
     # Numbered or bulleted "Label: value" lines under a write request.
@@ -374,7 +378,8 @@ def compile_write_obligations(
             rf"\bfor\s+(?!(?:{_UI_NOUNS})\b)[a-z]+\s+{_PH.format(name='v_ph')}", re.I
         ),
         re.compile(
-            rf"\bwhose\s+(?P<id_label>[\w ]{{1,40}}?)\s+is\s+{_PH.format(name='v_ph')}",
+            rf"\bwhose\s+(?P<id_label>[\w{COMBINING_MARKS} ]{{1,40}}?)\s+is\s+"
+            rf"{_PH.format(name='v_ph')}",
             re.I,
         ),
         re.compile(

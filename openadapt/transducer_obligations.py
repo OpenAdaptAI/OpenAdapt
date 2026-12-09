@@ -26,6 +26,7 @@ from openadapt._evidence import (
 from openadapt.transducer_fields import (
     _LIST_MARK,
     _NEXT_LINE_VALUE,
+    COMBINING_MARKS,
     FIELD_BARRIER,
     HISTORY_WORDS,
     _field_spans,
@@ -851,22 +852,45 @@ def field_values_only(
     is pinned under, whole or by their initials, and the words before them
     are another pinned value (``Ada Quill DOB: 1959-08-03`` for ``patient``
     ``Ada Quill`` and ``date_of_birth`` ``1959-08-03``), those words are
-    text no field holds (:func:`_pinned_heading`), unless that label shows
-    another value too (``Batch ID: B`` and ``Batch ID: C``). A shown value
-    is a pin as ``same`` compares them, else in one case and spacing."""
+    text no field holds (:func:`_pinned_heading`). A label naming the key
+    of a pin (``Batch ID`` for ``id``) shown again with another value, as
+    ``same`` compares them (``Batch ID: B`` and ``Batch ID: C``, ``Batch
+    ID: urn:demo:X`` and ``Batch ID: urn:demo:x``), names no one record:
+    each such field is blanked whole, its value shows no pin, whatever else
+    shows one (``Name: Batch``). A shown value is a pin as ``same`` compares
+    them, else in one case and spacing."""
     keyed = {str(k): str(v) for k, v in (pins or {}).items()}
     alike = same or (lambda shown, pin: _squash(shown).lower() == _squash(pin).lower())
-    fields = _field_parts(text) if keyed else []
+    shown: dict[str, list[str]] = {}
+    for lb, v in _field_parts(text) if keyed else []:
+        shown.setdefault(lb.lower(), []).append(v)
+    conflicting = {
+        name
+        for name, vals in shown.items()
+        if _names_pinned_key(name, keyed)
+        and any(not alike(v, vals[0]) for v in vals[1:])
+    }
+
+    def conflicts(label: str, _value: str | None) -> bool:
+        return _squash(label).lower() in conflicting
 
     def heading(label: str, value: str) -> int:
-        # A label shown again with another value heads no record: ``Batch
-        # ID: B`` beside ``Batch ID: C`` names no ``Batch`` with ``B``.
-        name = _squash(label).lower()
-        if any(lb.lower() == name and not alike(v, value) for lb, v in fields):
-            return 0
         return _pinned_heading(label, value, keyed, alike)
 
-    return _unlabeled(text, lambda _label, _value: False, values=True, heading=heading)
+    return _unlabeled(text, conflicts, values=True, heading=heading)
+
+
+def _names_pinned_key(label: str, pins: Mapping[str, str]) -> bool:
+    """``label`` ends with the words naming the key of one of ``pins``, whole
+    or by their initials (``Batch ID`` for ``id``, ``Ada Quill DOB`` for
+    ``date_of_birth``), as :func:`_pinned_heading` reads a key."""
+    words = re.findall(r"[^\W_]+", label.lower())
+    for key in pins:
+        names = re.findall(r"[^\W_]+", key.lower())
+        initials = ["".join(n[0] for n in names)] if len(names) > 1 else None
+        if names and (words[-len(names) :] == names or words[-1:] == initials):
+            return True
+    return False
 
 
 def _pinned_heading(
@@ -999,10 +1023,11 @@ def _identity_label_tokens(label: str) -> set[str]:
     digit (``A`` of ``Zone A Code``, ``x`` of ``Zone x Code``, ``\u03b1`` of
     ``Zone \u03b1 Code``, ``2`` of ``Line 2 Ref``): ``Zone B Code``, ``Zone
     Y Code`` and ``Zone \u03b2 Code`` are other fields; ``e\u0301`` reads
-    ``\u00e9`` (NFC)."""
+    ``\u00e9`` (NFC), and a letter keeps the marks NFC leaves on it
+    (``\u0915\u093c`` of ``Zone \u0958 Code`` is not ``\u0915``)."""
     label = unicodedata.normalize("NFC", label)
     words = set(re.findall(r"[^\W_]+", label.lower()))
-    one = re.findall(r"(?<![^\W_])[^\W_](?![^\W_])", label)
+    one = re.findall(rf"(?<![^\W_])[^\W_][{COMBINING_MARKS}]*(?![^\W_])", label)
     return _label_tokens(label) | (words & {"id"}) | {c.lower() for c in one}
 
 
