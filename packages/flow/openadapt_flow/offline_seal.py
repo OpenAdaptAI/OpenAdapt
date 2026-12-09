@@ -331,13 +331,6 @@ def run_is_synthetic(
     caller's parse and this one can't disagree. Both manifest names are
     looked at: two at once, or one that isn't a regular file, is unreadable.
     """
-    run = Path(run_dir)
-    if report is not None and report.get("synthetic_app") is True:
-        return True
-    if report_bytes is not None and is_synthetic_run_report(report_bytes):
-        return True
-    if os.path.lexists(run / LEGACY_SYNTHETIC_MARKER):
-        return True
     from openadapt_flow.crypto import CryptoError
     from openadapt_flow.runtime.durable.checkpoint import (
         ENC_SUFFIX,
@@ -345,13 +338,21 @@ def run_is_synthetic(
         CheckpointStore,
     )
 
+    run = Path(run_dir)
     store = CheckpointStore(run)
     path = store.checkpoints_dir / MANIFEST_FILENAME
     present = [p for p in (path, Path(f"{path}{ENC_SUFFIX}")) if _manifest_entry(p)]
     if len(present) > 1:
         # The reader prefers one; the other may be the record that says so.
-        # A manifest the caller read is one of them, so this holds for it too.
+        # A manifest the caller read is one of them, so this holds for it too,
+        # and it comes first: a run that reads as synthetic still has one.
         raise ManifestUnreadable(str(path))
+    if report is not None and report.get("synthetic_app") is True:
+        return True
+    if report_bytes is not None and is_synthetic_run_report(report_bytes):
+        return True
+    if os.path.lexists(run / LEGACY_SYNTHETIC_MARKER):
+        return True
     if manifest is not None:
         return bool(getattr(manifest, "synthetic_app", False))
     if not present:
@@ -601,6 +602,10 @@ def seal_run(
                 "already_sealed", "seal.json covers different report bytes"
             )
         if same_ref:
+            if authorization is not None and signer is None and signer_factory:
+                # A retry under an authorization still opens the key it would
+                # sign with, so one out of the authorization's scope refuses.
+                signer_factory()
             return existing
         if not replace_unanchored:
             raise LocalSealError(
@@ -692,32 +697,31 @@ def _check_receipt_provenance(
 def _check_receipt_shape(envelope: Mapping[str, Any], report_bytes: bytes) -> None:
     """The receipt checks no key is needed for; refuse like the keyed ones would.
 
-    No signature is a broken receipt (``receipt_unreadable``); more than one
-    is not this key's alone (``receipt_signed_elsewhere``); a payload that is
-    not a statement with a subject list is ``receipt_unreadable``; one whose
-    ``report.json`` subject is other bytes is ``receipt_report_mismatch``.
-    The signature itself is verified later, under the key.
+    More than one signature is not this key's alone (``receipt_signed_elsewhere``);
+    any refusal of :func:`openadapt_types.receipt.receipt_structure` (the same
+    checks :func:`~openadapt_types.receipt.verify_receipt` makes around the
+    signatures) is ``receipt_unreadable``; a statement whose ``report.json`` subject
+    is other bytes is ``receipt_report_mismatch``. The signature itself is
+    verified later, under the key.
     """
-    from openadapt_types.receipt import PAYLOAD_TYPE, report_subject_match
+    from openadapt_types.receipt import (
+        ReceiptVerification,
+        receipt_structure,
+        report_subject_match,
+    )
 
     signatures = envelope["signatures"]
-    if envelope["payloadType"] != PAYLOAD_TYPE or not signatures:
-        raise LocalSealError("receipt_unreadable", "receipt.json is not a run receipt")
-    if len(signatures) > 1:
+    if isinstance(signatures, list) and len(signatures) > 1:
         raise LocalSealError(
             "receipt_signed_elsewhere", "receipt.json is not signed by this key alone"
         )
-    try:
-        statement = loads_strict(base64.b64decode(envelope["payload"], validate=True))
-    except ValueError as exc:
+    statement = receipt_structure(envelope)
+    if isinstance(statement, ReceiptVerification):
         raise LocalSealError(
-            "receipt_unreadable", "receipt.json's payload is not a statement"
-        ) from exc
-    if not (isinstance(statement, dict) and isinstance(statement.get("subject"), list)):
-        raise LocalSealError(
-            "receipt_unreadable", "receipt.json's payload is not a statement"
+            "receipt_unreadable",
+            f"receipt.json is not a run receipt: {statement.reason} {statement.detail}",
         )
-    if report_subject_match(statement, file_bytes=report_bytes) != "report.json":
+    if report_subject_match(statement.wire(), file_bytes=report_bytes) != "report.json":
         raise LocalSealError(
             "receipt_report_mismatch", "receipt.json covers other report bytes"
         )

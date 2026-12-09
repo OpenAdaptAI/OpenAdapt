@@ -124,12 +124,10 @@ def _envelope(subject_sha256: str, signatures: list) -> str:
 
 
 def _bad_receipt(run, how: str) -> str:
-    import base64
     import hashlib
 
     path = run / "receipt.json"
     digest = hashlib.sha256((run / "report.json").read_bytes()).hexdigest()
-    forged = [{"keyid": "k", "sig": base64.b64encode(b"x" * 64).decode()}]
     if how == "json":
         path.write_text("{not json")
     elif how == "dangling":
@@ -139,8 +137,13 @@ def _bad_receipt(run, how: str) -> str:
     elif how == "unsigned":
         path.write_text(_envelope(digest, []))
     else:
-        assert how == "mismatch"
-        path.write_text(_envelope("0" * 64, forged))
+        assert how == "mismatch"  # a well-formed receipt over other report bytes
+        from openadapt_flow.receipt_record import write_receipt_record
+
+        report = {**json.loads((run / "report.json").read_text()), "results": []}
+        (run / "report.json").write_text(json.dumps(report))
+        write_receipt_record(run, signer=signer_for(run.parent / "other-home"))
+        (run / "report.json").write_text(json.dumps(report, indent=2))
         return "receipt_report_mismatch"
     return "receipt_unreadable"
 

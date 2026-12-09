@@ -1044,6 +1044,42 @@ def _report_bytes(run_dir: Optional[str | Path]) -> Optional[bytes]:
         return None  # unreadable: nothing to sign
 
 
+def report_bytes_or_refuse(
+    run_dir: Path | str, key: Optional[str] = None
+) -> Optional[bytes]:
+    """``run_dir/report.json``'s bytes; None only when there is none.
+
+    A report whose bytes are on disk but can't be read or decrypted, with the
+    configured key or then with ``key``, raises
+    :class:`~.offline_seal.ManifestUnreadable`: it may be the only record that
+    the run was synthetic, so it never stands for "no report".
+    """
+    from openadapt_flow import at_rest, sealed_set
+    from openadapt_flow.crypto import CryptoError
+    from openadapt_flow.offline_seal import ManifestUnreadable
+
+    path = Path(run_dir) / "report.json"
+    unreadable = (OSError, ValueError, CryptoError, at_rest.AtRestRefused)
+    try:
+        return sealed_set.read_bytes(path)
+    except FileNotFoundError:
+        return None
+    except unreadable as exc:
+        on_disk = (path, Path(f"{path}{sealed_set.SEALED_SUFFIX}"))
+        if not any(os.path.lexists(p) for p in on_disk):
+            return None  # e.g. a paused run's set, not finished, with no report
+        root = sealed_set.sealed_root(path)
+        if key and root is not None:
+            rel = Path(os.path.abspath(path)).relative_to(root).as_posix()
+            try:
+                return sealed_set.open_set(root, key).read_bytes(rel)
+            except FileNotFoundError:
+                return None
+            except unreadable:
+                pass
+        raise ManifestUnreadable(str(path)) from exc
+
+
 def report_is_synthetic(run_dir: Optional[str | Path]) -> bool:
     """Whether ``run_dir`` was a run on a synthetic app: its report, durable
     manifest or legacy marker says so (:func:`~.offline_seal.run_is_synthetic`).
