@@ -197,12 +197,16 @@ class WebApp:
     environment_id: Optional[str | Callable[[], str]] = None
 
     def open(
-        self, *, before_goto: Optional[Callable[[Any], None]] = None
+        self,
+        *,
+        before_goto: Optional[Callable[[Any], None]] = None,
+        context_options: Optional[dict[str, Any]] = None,
     ) -> tuple[Any, Callable[[], None]]:
         """Open the browser at ``url`` and run :attr:`setup`; returns ``(backend, close)``.
 
         ``before_goto`` gets the page before it loads ``url`` (a teach
-        scope's request filter).
+        scope's request filter). ``context_options`` are added to the
+        browser context's options (a teach scope's refused downloads).
         """
 
         from openadapt_flow.backends.playwright_backend import PlaywrightBackend
@@ -212,6 +216,7 @@ class WebApp:
             headless=self.headless,
             record_video_dir=self.record_video_dir,
             before_goto=before_goto,
+            context_options=context_options,
         )
         if self.setup is not None:
             try:
@@ -543,15 +548,21 @@ class Recording:
         plaintext by design: the draft lifecycle re-seals and signs the
         bundle's files directly. Under the default (encryption on), this
         capture is named on stderr and in the plaintext ledger, and strict
-        mode refuses it before anything is recorded. The opt-out lasts for
-        this capture only."""
+        mode refuses it before anything is recorded. The plaintext choice
+        lasts for this capture only, on this thread only, and covers only the
+        program directory (:func:`~openadapt_flow.at_rest.plaintext_draft`):
+        it changes no environment variable, so another thread, a child
+        process, an overlapping capture, a write outside the program
+        directory and everything after this one keep the default."""
         from openadapt_flow import at_rest
 
         at_rest.unsealed_write(
             "a JIT draft (its recording and bundle are plaintext by design)",
             self._owner.program_dir,
         )
-        self._plaintext.enter_context(at_rest.opted_out("a JIT draft"))
+        self._plaintext.enter_context(
+            at_rest.plaintext_draft("a JIT draft", root=self._owner.program_dir)
+        )
         try:
             return self._enter_capture()
         except BaseException:
@@ -612,7 +623,10 @@ class Recording:
         if capture_settle is not None:
             settle["settle_timeout_s"] = capture_settle
         if self.guard is not None and isinstance(owner.app, WebApp):
-            backend, self._close = owner.app.open(before_goto=self.guard.install)
+            backend, self._close = owner.app.open(
+                before_goto=self.guard.install,
+                context_options=self.guard.context_options(),
+            )
         else:
             backend, self._close = owner.app.open()
         try:

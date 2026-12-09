@@ -131,6 +131,28 @@ def test_a_secret_value_is_never_written(tmp_path: Path) -> None:
     assert authority_.verify(purpose="teach", task_id="skill-0123456789abcdef").ok
 
 
+def test_the_statement_forbids_a_delete_request_and_reaches_the_guard(
+    tmp_path: Path,
+) -> None:
+    authority_ = _sign(tmp_path, "y")
+    st = authority_.verify(purpose="teach", task_id="skill-0123456789abcdef").statement
+    assert set(st.forbidden.actions) == {
+        "paste",
+        "right_click",
+        "download",
+        "file_upload",
+        "delete_request",
+    }
+    assert set(st.forbidden.actions) <= set(ta.FORBIDDEN_ACTIONS)
+    scope = authority_.scope(
+        purpose="teach", task_id="skill-0123456789abcdef", params={"note": "hello"}
+    )
+    # The first save the gate allows can't be a delete of the consented record.
+    url = "https://notes.example.test/app/notes/42"
+    assert scope.request_refusal("DELETE", url, None) == "forbidden_action"
+    assert scope.request_refusal("GET", url, None) is None
+
+
 def test_declining_creates_and_signs_nothing(tmp_path: Path) -> None:
     with pytest.raises(PersonAuthorizationError) as exc:
         _sign(tmp_path, "n")
@@ -159,6 +181,10 @@ def test_one_question_is_asked_and_it_is_plain(tmp_path: Path) -> None:
     text = "\n".join(shown)
     assert "save  one record where list = demo" in text
     assert "type  the values you passed for note" in text
+    assert (
+        "It may never paste, right-click, download files, upload files or send "
+        "a delete request." in text
+    )
     assert "hello" not in text
     assert "sha256" not in text
 
@@ -218,6 +244,41 @@ def test_a_kept_statement_that_no_longer_verifies_says_what_to_remove(
     with pytest.raises(PersonAuthorizationError) as exc:
         _sign(tmp_path, kept_dir=kept)
     assert exc.value.code == "teach_auth_pending_draft"
+    assert str(tmp_path / "program") in exc.value.message
+
+
+def test_a_kept_statement_missing_a_required_forbidden_action_is_not_reused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A statement signed before downloads and HTTP DELETE joined the
+    forbidden list still verified, for the same task and inputs, and was
+    reused: the retry ran with the older, broader permission."""
+    from openadapt_flow.wrap import person_authorization as pa
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            pa,
+            "FORBIDDEN_ACTIONS",
+            tuple(
+                a
+                for a in pa.FORBIDDEN_ACTIONS
+                if a not in ("download", "delete_request")
+            ),
+        )
+        first = _sign(tmp_path, "y")
+    kept = tmp_path / "program" / "teach-authorization"
+    ta.copy_into(first.statement, kept)
+    check = ta.TeachAuthority(
+        kept / ta.STATEMENT_FILE,
+        key_dir=tmp_path / "keys",
+        approver_root=first.approver_root,
+    ).verify(purpose="teach", task_id="skill-0123456789abcdef")
+    assert check.ok and "download" not in check.statement.forbidden.actions
+    # Nothing is asked: the kept statement is refused, not replaced.
+    with pytest.raises(PersonAuthorizationError) as exc:
+        _sign(tmp_path, kept_dir=kept)
+    assert exc.value.code == "teach_auth_pending_draft"
+    assert "delete_request, download" in exc.value.message
     assert str(tmp_path / "program") in exc.value.message
 
 

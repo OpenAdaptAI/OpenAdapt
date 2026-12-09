@@ -6364,25 +6364,18 @@ class PlaywrightBackend:
         *,
         record_video_dir: Optional[str] = None,
         before_goto: Optional[Callable[[Any], None]] = None,
+        context_options: Optional[dict[str, Any]] = None,
     ) -> tuple["PlaywrightBackend", Callable[[], None]]:
-        """Start Playwright + chromium, open ``url``, and return a backend.
+        """Start Playwright + chromium, open ``url``, and return ``(backend, close)``.
 
         Args:
             url: URL to navigate the new page to.
             headless: Whether to launch chromium headless.
-            record_video_dir: OPT-IN. When set, the page is created inside a
-                browser context that records a WebM video of the session into
-                this directory (one file per page, Playwright-named). ``None``
-                (default) records nothing. Each launch owns a fresh context
-                and page, including when it shares a browser process. The
-                finished video is only flushed to disk after ``close()`` (which
-                closes the context); read its path from ``backend.page.video``.
-            before_goto: Called with the new page before it opens ``url``, so
-                a request filter (a teach scope's egress guard) sees the first
-                load too.
-        Returns:
-            ``(backend, close)`` where ``close()`` shuts down the browser and
-            the Playwright driver (flushing the video first, when recording).
+            record_video_dir: Optional directory for WebM recording (flushed on
+                ``close()``; read path from ``backend.page.video``).
+            before_goto: Called on the new page before ``url`` loads (e.g. egress guard).
+            context_options: Extra ``new_context`` options (e.g. ``accept_downloads=False``);
+                never overrides viewport, scale, or blocked service workers.
         """
         shared = _SHARED_BROWSER.get(headless)
         if shared is not None:
@@ -6424,6 +6417,7 @@ class PlaywrightBackend:
                 options.update(
                     record_video_dir=record_video_dir, record_video_size=viewport
                 )
+            options = {**(context_options or {}), **options}
             # Acquire the context explicitly, so page-acquisition failures
             # can close this invocation without closing a shared browser.
             context = browser.new_context(**options)

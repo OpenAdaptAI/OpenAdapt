@@ -1237,8 +1237,9 @@ def test_push_recording_scrubs_before_upload(tmp_path, monkeypatch):
     """Cloud lane with a scrubber: the recording's text artifacts + frames are
     de-identified on a temp copy BEFORE the upload (the original is untouched)."""
     rec = _make_recording(tmp_path, "rec")
-    # PHI in an artifact + a frame that must be image-scrubbed.
+    # PHI in an artifact + a frame tied to event 0 that must be image-scrubbed.
     (rec / "meta.json").write_text('{"params": {"patient": "Jane Doe"}}')
+    (rec / "events.jsonl").write_text('{"i": 0}\n')
     frames = rec / "frames"
     frames.mkdir()
     from PIL import Image

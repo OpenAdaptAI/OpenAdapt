@@ -52,6 +52,7 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final, Iterator, Optional
 
@@ -802,39 +803,69 @@ def key_location() -> Optional[str]:
 DEFAULT_SEALS_ARTIFACTS: Final[bool] = True
 
 
-#: Set by :func:`plaintext_draft` for one block on one thread (or task).
-_PLAINTEXT_DRAFT: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
-    "openadapt_plaintext_draft", default=None
+@dataclass
+class _PlaintextDraft:
+    """One :func:`plaintext_draft` block: the source to record, the resolved
+    directory the exception covers, whether the block is still open, and the
+    process that opened it. ``fork()`` copies ``active`` into the child, where
+    the parent closing the block can never clear it, so the exception holds
+    only in the opening process."""
+
+    source: str
+    root: Path
+    active: bool = True
+    pid: int = field(default_factory=os.getpid)
+
+
+#: Set by :func:`plaintext_draft` for one block on one thread (or task). A
+#: task or worker started inside the block inherits the same handle, so
+#: closing the block (``active = False``) ends the exception for it too.
+_PLAINTEXT_DRAFT: contextvars.ContextVar[Optional[_PlaintextDraft]] = (
+    contextvars.ContextVar("openadapt_plaintext_draft", default=None)
 )
 
 
 @contextmanager
-def plaintext_draft(source: str) -> Iterator[None]:
-    """Write new bundles in plaintext inside this block, on this thread only.
+def plaintext_draft(source: str, *, root: Path | str) -> Iterator[None]:
+    """Write new bundles under ``root`` in plaintext inside this block.
 
     For an artifact that is plaintext by design, such as a JIT draft
-    recompiled in place. Unlike :func:`opted_out`, it changes no environment
-    variable, so another thread, a child process and everything after the
-    block keep the default. Strict mode still seals (and the caller refuses
-    first, through :func:`unsealed_write`).
+    recompiled in place. The exception covers only paths inside ``root``:
+    a write anywhere else keeps the default, including from an asyncio task
+    or worker that inherits this context. It ends when the block exits, also
+    for such a task that runs on after it. Unlike :func:`opted_out`, it
+    changes no environment variable, so another thread, a child process and
+    everything after the block keep the default. Strict mode still seals
+    (and the caller refuses first, through :func:`unsealed_write`).
     """
-    token = _PLAINTEXT_DRAFT.set(source)
+    handle = _PlaintextDraft(source, Path(root).resolve())
+    token = _PLAINTEXT_DRAFT.set(handle)
     try:
         yield
     finally:
+        handle.active = False
         _PLAINTEXT_DRAFT.reset(token)
+
+
+def _inside_plaintext_draft(path: Path | str) -> Optional[str]:
+    """The :func:`plaintext_draft` source when ``path`` is inside the root of
+    a block that is still open."""
+    draft = _PLAINTEXT_DRAFT.get()
+    if draft is None or not draft.active or draft.pid != os.getpid():
+        return None
+    return draft.source if Path(path).resolve().is_relative_to(draft.root) else None
 
 
 def seal_new(artifact: str, path: Path | str) -> bool:
     """Whether a new bundle or recording at ``path`` is written sealed.
 
-    True in strict mode, and by default. Otherwise (the opt-out, a
-    :func:`plaintext_draft` block, or a default mode that doesn't seal it) the
-    plaintext write is named and recorded.
+    True in strict mode, and by default. Otherwise (the opt-out, ``path``
+    inside a :func:`plaintext_draft` root, or a default mode that doesn't
+    seal it) the plaintext write is named and recorded.
     """
     if strict():
         return True
-    draft = _PLAINTEXT_DRAFT.get()
+    draft = _inside_plaintext_draft(path)
     if draft is not None:
         record_plaintext(artifact, draft)
         return False

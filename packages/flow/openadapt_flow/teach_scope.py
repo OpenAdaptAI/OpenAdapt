@@ -446,6 +446,18 @@ class TeachScope:
     def allows_origin(self, url: Optional[str]) -> bool:
         return origin_of(url) in self.origins
 
+    def context_options(self) -> dict[str, Any]:
+        """Browser context options this scope requires.
+
+        A forbidden download is refused by the browser itself
+        (``accept_downloads=False``): a violation recorded once the download
+        has started comes after the file is already being written.
+        """
+
+        if "download" in self.forbidden_actions:
+            return {"accept_downloads": False}
+        return {}
+
     def to_dict(self) -> dict[str, Any]:
         """The scope without its values: names, origins and value digests."""
 
@@ -856,6 +868,13 @@ class TeachGuard:
 
     # -- browser ------------------------------------------------------------------
 
+    def context_options(self) -> dict[str, Any]:
+        """Options for the browser context :meth:`install` will guard (see
+        :meth:`TeachScope.context_options`). The ``download`` handler
+        :meth:`install` adds still records a refused download."""
+
+        return self.scope.context_options()
+
     def install(self, page: Any) -> None:
         """Route every request of ``page``'s browser context through the guard."""
 
@@ -869,16 +888,26 @@ class TeachGuard:
                     "forbidden_action", "the page opened a new window or tab"
                 ),
             )
-        if "download" in forbidden:
-            page.on(
-                "download",
-                lambda _d: self._violate("forbidden_action", "a download started"),
-            )
-        if "file_upload" in forbidden:
-            page.on(
-                "filechooser",
-                lambda _f: self._violate("forbidden_action", "a file chooser opened"),
-            )
+
+        def watch(target: Any) -> None:
+            if "download" in forbidden:
+                target.on(
+                    "download",
+                    lambda _d: self._violate("forbidden_action", "a download started"),
+                )
+            if "file_upload" in forbidden:
+                target.on(
+                    "filechooser",
+                    lambda _f: self._violate(
+                        "forbidden_action", "a file chooser opened"
+                    ),
+                )
+
+        watch(page)
+        if "download" in forbidden or "file_upload" in forbidden:
+            # A window the page opens (allowed unless new_window is forbidden)
+            # is held to the same limits.
+            page.context.on("page", watch)
 
     def _route(self, route: Any) -> None:
         request = route.request
