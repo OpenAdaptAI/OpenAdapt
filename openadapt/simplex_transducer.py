@@ -3380,11 +3380,17 @@ class SimplexTransducer:
 
     @staticmethod
     def _latest_commit_index(state: EpisodeState) -> int:
-        """The latest commit, from the WAL as well as the counter: after a
-        restart ``next_commit_index`` is the first unverified commit, so a
-        verified commit 1 and a pending commit 2 resume at 2, yet the latest
-        save is commit 2."""
+        """The latest save: the commit the last save this process ran as, a
+        retry included (as at the step cap), so DONE and the fresh-view check
+        speak for the same commit; a retry of commit 1 leaves the WAL's
+        highest index at a later commit already verified. With no save run
+        here yet, from the WAL as well as the counter: after a restart
+        ``next_commit_index`` is the first unverified commit, so a verified
+        commit 1 and a pending commit 2 resume at 2, yet the latest save is
+        commit 2."""
 
+        if state.last_executed_commit_index:
+            return state.last_executed_commit_index
         logged = [c.commit_index for c in state.saga_commits]
         return max([max(1, state.next_commit_index - 1), *logged])
 
@@ -3441,12 +3447,7 @@ class SimplexTransducer:
             else:
                 remaining_steps = self.config.min_budget_for_ui_reopen
 
-        # The save that ran last, a retry included (as at the step cap); not
-        # the latest WAL index, which a retry of commit 1 leaves at a later
-        # commit already verified.
-        commit_idx = state.last_executed_commit_index or self._latest_commit_index(
-            state
-        )
+        commit_idx = self._latest_commit_index(state)
         budget = int(remaining_steps) >= self.config.min_budget_for_ui_reopen
         has_unverified_work = bool(state.unverified_obligations()) or (
             state.pending_verification
@@ -4402,6 +4403,11 @@ class SimplexTransducer:
                     state.pending_verification = True
                     state.verification_subgoal_issued = False
                     state.last_executed_commit_index = commit_index
+                    # A read admitted before this save (of a later commit,
+                    # before a retry of this one) does not cover it.
+                    state.save_evidence_commit = min(
+                        state.save_evidence_commit, commit_index - 1
+                    )
                     # Past any later commit already verified (before a
                     # restart), so the next distinct save is not refused as it.
                     state.next_commit_index = self.wal.resume_point(

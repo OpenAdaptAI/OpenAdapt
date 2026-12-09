@@ -4145,3 +4145,77 @@ def test_r9_a_short_value_on_the_line_below_its_label_is_read_back() -> None:
     w = SavedWrite("input|notes", "PA-77", 1)
     assert _read_back_in(w, "Name: Delta Co\nNotes:\nPA-77")
     assert not _read_back_in(w, "Name: Delta Co\nPrevious Notes:\nPA-77")
+
+
+def test_r9_a_retried_commit_verifies_in_the_receipt_and_the_wal(
+    tmp_path: Path,
+) -> None:
+    from openadapt.simplex_transducer import SagaState, WriteAheadSagaLog
+
+    wal = tmp_path / "wal.jsonl"
+    saves = [
+        {"type": "click", "target_name": f"Save{n}", "is_commit": True}
+        for n in ("A", "B", "A")
+    ]
+    obs = {"url": "https://app.test", "raw_observation": {"dom_elements": []}}
+    task = {"run_id": "r", "task_id": "r9-retry-fresh", "instruction": INSTRUCTION}
+    first = SimplexTransducer(_Agent(saves[:2]), wal=WriteAheadSagaLog(wal))
+    first.act(obs, task)
+    first.act(obs, task)
+    first_state = first.get_state("r", "r9-retry-fresh")
+    first_state.save_evidence_commit = 2  # a fresh view verified commit 2
+    assert first._mark_verified(first_state, 2, tier=1)
+    observer = _Observer()
+    passing = {"on": False}
+    second = SimplexTransducer(
+        _Agent([saves[2], {"type": "done"}]),
+        wal=WriteAheadSagaLog(wal),
+        fetch_observer=observer,
+        rung2_verifier=lambda *_a: (
+            observer.see(),
+            {
+                "verified": passing["on"],
+                "readback_text": MATCH,
+                "verified_commit_indices": [1],
+            },
+        )[1],
+    )
+    second.act(obs, task)  # SaveA retried onto commit 1
+    passing["on"] = True
+    second.act(obs, task)  # DONE: a fresh view scoped to the retried commit
+    state = second.get_state("r", "r9-retry-fresh")
+    commits = {c.commit_index: c for c in second.wal.commits_for("r", "r9-retry-fresh")}
+    verified = [r.commit_index for r in state.receipts if str(r.outcome) == "VERIFIED"]
+    # The retried commit verifies, in the receipt and the WAL alike.
+    assert verified == [1]
+    assert commits[1].state is SagaState.VERIFIED
+
+
+def test_r9_a_restart_never_verifies_a_commit_saved_on_another_record(
+    tmp_path: Path,
+) -> None:
+    from openadapt.simplex_transducer import WriteAheadSagaLog
+
+    wal = tmp_path / "wal.jsonl"
+    config = SupervisorConfig(require_fresh_view_for_saves=False)
+    pinned = {"name": "Delta Co"}
+    task = _task("r9-off-record-restart")
+    first = SimplexTransducer(
+        _Agent([_commit()]), pinned=pinned, config=config, wal=WriteAheadSagaLog(wal)
+    )
+    first.act(_screen(_input("#d", "Dose", "5"), text="Name: Echo Co"), task)
+    second = SimplexTransducer(
+        _Agent([{"type": "click"}, {"type": "done"}]),
+        pinned=pinned,
+        config=config,
+        wal=WriteAheadSagaLog(wal),
+        rung2_verifier=lambda *_a: {
+            "verified": True,
+            "readback_text": "Name: Delta Co\nDose: 5",
+        },
+    )
+    for _ in range(3):
+        second.act(_screen(_input("#d", "Dose", "5", reopened=True)), task)
+    state = second.get_state("r", "r9-off-record-restart")
+    assert "VERIFIED" not in _outcomes(state)
+    assert not second.wal.is_commit_verified("r", "r9-off-record-restart", 1)
