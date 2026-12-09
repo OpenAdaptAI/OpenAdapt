@@ -189,6 +189,30 @@ class ExecuteService:
         ExecuteEvidenceReceiptV1.model_validate(payload)
         return cast(dict[str, Any], payload)
 
+    def sealed_receipt(self, execution_id: str) -> tuple[dict[str, Any], str, bool]:
+        """The stored receipt with its seal's issuer fingerprint and demo
+        flag, refused unless that seal holds exactly this receipt for this
+        execution. One status snapshot judges both the body and its seal."""
+        status = self.get_status(execution_id)
+        body = self.receipt_body(execution_id, status=status)
+        try:
+            fingerprint, demo = self.seal_issuer(
+                execution_id,
+                expected_receipt=body,
+                expected_receipt_id=status.evidence_receipt_id,
+            )
+        except (OSError, ValueError):
+            fingerprint, demo = None, False
+        if fingerprint is None or body.get("execution_id") != execution_id:
+            # No readable seal, so no issuer to name: never this worker's key,
+            # which a demo receipt was not signed with.
+            raise ExecuteServiceError(
+                409,
+                "seal_unavailable",
+                "the receipt's seal is missing or unreadable, so its issuer is unknown",
+            )
+        return body, fingerprint, demo
+
     def seal_issuer(
         self,
         execution_id: str,
@@ -260,13 +284,22 @@ class ExecuteService:
             )
         except (OSError, ValueError):
             stored = None
-        status_path = self._execution_path(execution_id) / "status.json"
-        named = receipt.get("receipt_id")
-        if status_path.is_file():
-            try:
-                named = self.get_status(execution_id).evidence_receipt_id
-            except (OSError, ValueError):
-                named = None
+        # The terminal status, never the seal itself, names the receipt.
+        try:
+            status: Optional[ExecuteStatusV1] = self.get_status(execution_id)
+        except (OSError, ValueError, ExecuteServiceError):
+            status = None
+        named = (
+            status.evidence_receipt_id
+            if status is not None and status.state is ExecuteLifecycleStateV1.TERMINAL
+            else None
+        )
+        try:
+            ExecuteEvidenceReceiptV1.model_validate(receipt)
+        except ValueError as exc:
+            raise ExecuteServiceError(
+                409, "seal_unavailable", "the sealed receipt is not a valid receipt"
+            ) from exc
         # Only a seal over this execution's own stored receipt, the one its
         # terminal status names, is this seal.
         if (

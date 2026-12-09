@@ -187,12 +187,14 @@ def _acquire_owned_dir(lock_dir: Path) -> str | None:
         try:
             os.rename(staging, lock_dir)
         except OSError as exc:
+            if lock_dir.exists() and not lock_dir.is_dir():
+                raise  # a non-directory no holder will ever release
             if isinstance(exc, FileExistsError) or exc.errno in (
                 errno.EEXIST,
                 errno.ENOTEMPTY,
             ):
                 return None
-            if lock_dir.exists():
+            if lock_dir.is_dir():
                 return None  # Windows: renaming onto a held lock is denied
             raise  # nobody holds it, so retrying would never succeed
         return token
@@ -227,7 +229,7 @@ def _break_stale_lock(lock_dir: Path) -> None:
             with contextlib.suppress(OSError):
                 os.rmdir(lock_dir)  # fails if a holder filled it meanwhile
         return
-    if _LEGACY_PID in entries:
+    if _LEGACY_PID in entries or entries == [f"{_LEGACY_PID}.tmp"]:
         _break_legacy_lock(lock_dir)
         return
     for name in entries:
@@ -244,11 +246,14 @@ def _break_stale_lock(lock_dir: Path) -> None:
 
 def _break_legacy_lock(lock_dir: Path) -> None:
     """Clear a lock an older version left holding ``pid``, once that PID is
-    dead, or unreadable past the stale window."""
+    dead, or unreadable (or never published past ``pid.tmp``) past the stale
+    window."""
     try:
         pid: int | None = int((lock_dir / _LEGACY_PID).read_text(encoding="ascii"))
     except FileNotFoundError:
-        return  # released meanwhile
+        if not (lock_dir / f"{_LEGACY_PID}.tmp").exists():
+            return  # released meanwhile
+        pid = None  # died before publishing its pid: judged by age alone
     except (OSError, ValueError):
         pid = None
     if pid is not None and _pid_alive(pid):

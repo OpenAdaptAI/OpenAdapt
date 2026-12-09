@@ -636,3 +636,87 @@ def test_a_permanent_rename_failure_is_raised_not_retried(tmp_path, monkeypatch)
         keys._acquire_owned_dir(lock)
     assert not lock.exists()
     assert not list(tmp_path.glob("*.tmp.*"))
+
+
+def _mcp_receipt(client, execution_id: str) -> dict[str, Any]:
+    return client.post(
+        "/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "get_execution_receipt",
+                "arguments": {"execution_id": execution_id},
+            },
+        },
+    ).json()
+
+
+def test_mcp_refuses_another_runs_receipt_like_http(tmp_path: Path):
+    """B's receipt.json over A's: MCP refuses it, exactly like /receipt."""
+    client, _ = _client(tmp_path)
+    a = _seal(client, "caller_key_mcpbinda1")
+    b = _seal(client, "caller_key_mcpbindb1")
+    a_dir = tmp_path / "executions" / a.receipt["execution_id"]
+    b_dir = tmp_path / "executions" / b.receipt["execution_id"]
+    shutil.copyfile(b_dir / "receipt.json", a_dir / "receipt.json")
+    http = client.get(f"/v1/executions/{a.receipt['execution_id']}/receipt")
+    assert http.status_code == 409
+    result = _mcp_receipt(client, a.receipt["execution_id"])["result"]
+    assert result["isError"] is True
+    assert json.loads(result["content"][0]["text"])["error"] == "seal_unavailable"
+    assert b.receipt["execution_id"] not in json.dumps(result)
+
+
+def test_a_seal_page_without_status_is_refused(tmp_path: Path):
+    client, _ = _client(tmp_path)
+    seal = _seal(client, "caller_key_nostatus1")
+    (tmp_path / "executions" / seal.receipt["execution_id"] / "status.json").unlink()
+    for query in ("?format=json", ""):
+        page = client.get(f"/seals/{seal.receipt['execution_id']}{query}")
+        assert page.status_code == 409
+        assert page.json()["error"] == "seal_unavailable"
+
+
+def test_a_seal_page_over_a_schema_invalid_receipt_is_refused(tmp_path: Path):
+    client, _ = _client(tmp_path)
+    seal = _seal(client, "caller_key_nocontract")
+    directory = tmp_path / "executions" / seal.receipt["execution_id"]
+    for name in ("receipt.json", "seal.json"):
+        stored = json.loads((directory / name).read_text(encoding="utf-8"))
+        receipt = stored["receipt"] if name == "seal.json" else stored
+        del receipt["contracts"]
+        (directory / name).write_text(json.dumps(stored), encoding="utf-8")
+    for query in ("?format=json", ""):
+        page = client.get(f"/seals/{seal.receipt['receipt_id']}{query}")
+        assert page.status_code == 409
+        assert page.json()["error"] == "seal_unavailable"
+
+
+def test_a_legacy_lock_holding_only_pid_tmp_is_recovered(tmp_path: Path):
+    """An older publisher that died before renaming pid.tmp never blocks."""
+    lock = tmp_path / "ed25519.pem.publish.lock"
+    lock.mkdir()
+    (lock / "pid.tmp").write_text("123", encoding="ascii")
+    stale = time.time() - 3600
+    os.utime(lock, (stale, stale))
+    keys._break_stale_lock(lock)
+    assert not lock.exists()
+
+
+def test_a_fresh_legacy_pid_tmp_lock_is_kept(tmp_path: Path):
+    lock = tmp_path / "ed25519.pem.publish.lock"
+    lock.mkdir()
+    (lock / "pid.tmp").write_text("123", encoding="ascii")
+    keys._break_stale_lock(lock)
+    assert (lock / "pid.tmp").is_file()
+
+
+def test_a_regular_file_at_the_lock_path_is_raised_not_retried(tmp_path: Path):
+    lock = tmp_path / "ed25519.pem.publish.lock"
+    lock.touch()
+    with pytest.raises(OSError):
+        keys._acquire_owned_dir(lock)
+    assert lock.is_file()
+    assert not list(tmp_path.glob("*.tmp.*"))
