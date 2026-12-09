@@ -22,9 +22,16 @@ from openadapt._evidence import (
     has_negation_or_modal,
     occurrences,
 )
-from openadapt.transducer_fields import _FIELD_BREAK
+from openadapt.transducer_fields import (
+    FIELD_PART,
+    HISTORY_WORDS,
+    history_header,
+    split_fields,
+)
 from openadapt.transducer_quantity import (
+    _bare,
     _is_unit,
+    _norm_value,
     _unit_as_compared,
     _unit_case_differs,
     _value_unit,
@@ -250,17 +257,6 @@ _OTHER_RECORD_MODIFIERS = frozenset(
 )  # fmt: skip
 _FREE_TEXT_KINDS = frozenset({"phrase", "narrative_criterion"})
 
-#: Words that mark a field's history (``Previous Weight``, ``Old Dose``,
-#: ``Original Notes``, ``Weight (Mg) history``): such a field never proves
-#: the value saved now. ``Last`` is none (``Last Name`` is a name).
-_HISTORY_WORDS = frozenset(
-    {
-        "previous", "prior", "old", "older", "original", "former", "earlier",
-        "past", "history", "historical", "archived", "baseline", "initial",
-        "before",
-    }
-)  # fmt: skip
-
 
 def _label_names_obligation(ob: CompiledFieldObligation, label: str) -> bool:
     """Every word of the page label names the obligation: a word of its kind
@@ -424,28 +420,26 @@ _LABEL_STOPWORDS = frozenset(
 )
 
 
-_FIELD_PART_RE = re.compile(
-    r"^[ \t]*(?P<label>[^:=\n]{1,80}?)[ \t]*[:=][ \t]*(?P<value>.*?)[ \t]*$"
-)
-
-
 def _field_parts(text: str) -> list[tuple[str, str]]:
     """``(label, value)`` for every ``Label: value`` or ``Label = value``
     field of a read-back, each of several on one line apart where the
-    runtime's field reader parts them (:data:`_FIELD_BREAK`: ``Weight (Mg):
-    5 | Tag: X, Weight (Mg): 9``, ``Notes: X; Tag: Y``), a value whole up to
-    the next field (``Notes: Ships Monday; call at 10:30``). A history
-    header on a line (``Previous: | Status: Active``, ``Prior values |
-    Status: Active``) makes every field after it on that line its history,
-    never the record's current state."""
+    runtime's field reader parts them
+    (:func:`~openadapt.transducer_fields.split_fields`: ``Weight (Mg): 5 |
+    Tag: X, Weight (Mg): 9``, ``Notes: X; Tag: Y``), a value whole up to the
+    next field (``Notes: Ships Monday; call at 10:30``, ``Notes: Ready | on
+    hold``, ``Notes: Open https://example.test/item;version=2``), a label
+    without its list mark (``1. Total: 9`` is ``Total``'s). A history header
+    on a line (``Previous: | Status: Active``, ``Prior values | Status:
+    Active``, :func:`~openadapt.transducer_fields.history_header`) makes
+    every field after it on that line its history, never the record's
+    current state."""
 
     out: list[tuple[str, str]] = []
     for line in text.splitlines():
-        for part in _FIELD_BREAK.split(line):
-            m = _FIELD_PART_RE.match(part)
-            header = part if m is None else "" if m.group("value") else m["label"]
-            if _label_tokens(header) & _HISTORY_WORDS:
+        for part in split_fields(line):
+            if history_header(part):
                 break  # the rest of the line is history
+            m = FIELD_PART.match(part)
             if m:
                 out.append((m.group("label"), m.group("value")))
     return out
@@ -524,7 +518,7 @@ def _write_value_proven(ob: CompiledFieldObligation, text: str) -> bool:
     for label, value in lines:
         if not (wanted & _label_tokens(label) and value.strip()):
             continue
-        if (_label_tokens(label) - own_words) & _HISTORY_WORDS:
+        if (_label_tokens(label) - own_words) & HISTORY_WORDS:
             continue  # ``Previous Weight (Mg)`` is its history, never the field
         if notes and _label_notes(label) not in (set(), notes):
             # Another unit or note anywhere in it, in any case (``Weight
@@ -567,6 +561,10 @@ def _whole_line_value_matches(
         return False
     if _other_unit(expected, value, units):
         return False  # ``5 mg``, ``5 kg`` or ``5 mmol`` under ``Weight (Mg)``
+    if _norm_value(_bare(value)) == _norm_value(_bare(expected)):
+        return True  # one quantity spaced or not: ``123Mg`` is ``123 Mg``
+    if "|" in value and "|" not in expected:
+        return False  # ``Ready | on hold`` is one value, never ``Ready``
     if evaluate_field(expected, value).verdict is Verdict.MATCH:
         return True
     if strict:

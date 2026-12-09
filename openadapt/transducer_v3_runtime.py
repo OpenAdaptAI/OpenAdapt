@@ -33,8 +33,10 @@ from openadapt.transducer_fields import (
     _FIELD_START,
     _IN_LABEL,
     _LABEL_AHEAD,
+    _LABEL_HEAD,
     _LABEL_SEP,
     _VALUE,
+    current_fields,
 )
 from openadapt.transducer_form_batch import (
     FormFieldWrite,
@@ -146,6 +148,21 @@ def _form_plan(action: Any) -> dict[str, Any]:
     return {k: spec[k] if k in spec else raw.get(k) or flat.get(k) for k in _PLAN_KEYS}
 
 
+def canonical_plan(action: Any) -> dict[str, Any]:
+    """The one plan a fill-and-submit carries (:func:`_form_plan`), one way
+    however the caller gave it (flat, as the action's ``form_plan`` or its
+    ``raw_action``'s, as ``fill_form`` or ``form_plan``): its fields (those
+    that are mappings) and its submit selector and DOM id as text. The WAL
+    keys a plan's commit by it."""
+    plan = _form_plan(action)
+    return {
+        "type": "fill_form",
+        "fields": [dict(f) for f in _plan_fields(action)],
+        "submit_selector": str(plan["submit_selector"] or ""),
+        "submit_dom_id": str(plan["submit_dom_id"] or ""),
+    }
+
+
 def _plan_submit(action: Any) -> tuple[str, str]:
     """(selector, DOM id) of the submit control a fill-and-submit plan names
     (:func:`_form_plan`), else ``("", "")``: an ordinary click never has
@@ -154,6 +171,29 @@ def _plan_submit(action: Any) -> tuple[str, str]:
         return "", ""
     plan = _form_plan(action)
     return str(plan["submit_selector"] or ""), str(plan["submit_dom_id"] or "")
+
+
+def _submit_control(action: Any) -> tuple[str, str]:
+    """(selector, DOM id) of the control a save submits on: the one its plan
+    names (:func:`_plan_submit`), else the one a click names (its selector
+    or target), else ``("", "")``."""
+    selector, dom_id = _plan_submit(action)
+    if selector or dom_id or _type(action) not in _UI_SUBMIT_TYPES:
+        return selector, dom_id
+    raw = _get(action, "raw_action")
+    raw = raw if isinstance(raw, Mapping) else {}
+
+    def named(*names: str) -> str:
+        found = (_get(action, n) or raw.get(n) for n in names)
+        return str(next((v for v in found if v), ""))
+
+    return named("selector", "target_name", "target_node_id"), named("dom_id")
+
+
+def _other_submit(a: tuple[str, str], b: tuple[str, str]) -> bool:
+    """Two saves' submit controls (:func:`_submit_control`) are two: each
+    names a selector, or each a DOM id, and those differ."""
+    return any(x and y and x != y for x, y in zip(a, b))
 
 
 def _ui_submit(action: Any) -> bool:
@@ -770,7 +810,7 @@ _CONTRADICTED = "\x00contradicted"
 #: A ``Label:`` at the start of a line or field, for the label it shows,
 #: with or without a space after its separator (``Status:Cancelled``).
 _SHOWN_LABEL = re.compile(
-    rf"{_FIELD_START}({_IN_LABEL}[a-z](?:{_IN_LABEL}[\w ()/%#.+-]){{0,40}}?)"
+    rf"{_FIELD_START}({_IN_LABEL}{_LABEL_HEAD}(?:{_IN_LABEL}[\w ()/%#.+-]){{0,40}}?)"
     rf"[^\S\n]*{_LABEL_SEP}",
     re.I,
 )
@@ -944,8 +984,11 @@ def _read_back_in(w: SavedWrite, text: str, siblings: Collection[str] = ()) -> b
     field shows must be it (``Dose: 50`` beside ``Dose: 5`` is not). A field
     shown under a saved unit-case sibling's exact label (``siblings``) is
     the sibling's (:func:`_own_entries`), and one shown only there is not
-    this write's field at all."""
+    this write's field at all. What a history header shows on its line
+    (``Previous: | Status: Active``,
+    :func:`~openadapt.transducer_fields.current_fields`) is never read."""
     value = _norm_text(w.value)
+    text = current_fields(text)
     if not value or not _norm_text(text):
         return False
     label = _norm_text(w.field_key.split("|", 1)[-1].rstrip(" :"))
@@ -1354,6 +1397,10 @@ class V3EpisodeState:
     # Commits saved on a screen of another record (this process's, or the
     # WAL's after a restart), with or without a typed value.
     off_record_commits: set[int] = field(default_factory=set)
+    # Commit index -> the submit control it ran on (:func:`_submit_control`):
+    # the same values sent to ``#save-draft`` and then ``#publish`` are two
+    # saves, never one saved again.
+    commit_submits: dict[int, tuple[str, str]] = field(default_factory=dict)
     duplicate_warned: set[int] = field(default_factory=set)
     reconciled_notified: set[int] = field(default_factory=set)
     # The step whose fill-and-submit fields the commit already noted as drafts.
@@ -1789,6 +1836,7 @@ class TransducerV3Hooks:
             if any(n.in_form and _overwrites(n, w) for n in new):
                 w.superseded, w.confirmed = True, False
         ep.writes.extend(new)
+        ep.commit_submits[state.next_commit_index] = _submit_control(action)
         ep.submitted_form = submit
         # What a screen showed before this save is not what is saved now.
         ep.reopened_fields = []
@@ -3125,6 +3173,12 @@ class TransducerV3Hooks:
             )
             if summary.get("off_record") is True:
                 ep.off_record_commits.add(rec.commit_index)
+            # The control it submitted on, read as a live save reads it.
+            logged = {
+                "type": summary.get("type"),
+                "raw_action": summary.get("raw_action"),
+            }
+            ep.commit_submits[rec.commit_index] = _submit_control(logged)
             for fw in summary.get("field_writes") or []:
                 if isinstance(fw, Mapping) and fw.get("field_key"):
                     seq = (
@@ -3408,10 +3462,14 @@ class TransducerV3Hooks:
         current = self._current_form(ep, action, observation)
         if not current:
             return None
+        # The same values sent through another submit control (``#publish``
+        # after ``#save-draft``) are another save, never this one again.
+        submit = _submit_control(action)
         same = [
             idx
             for (idx, _r), values in self._form_groups(ep, on_record_only=True).items()
             if _same_form(values, current)
+            and not _other_submit(ep.commit_submits.get(idx, ("", "")), submit)
         ]
         if not same or len(same) < self._times_task_names(state, task, current):
             return None

@@ -50,10 +50,11 @@ from openadapt.transducer_obligations import (
     MicroHandoffTicket,
 )
 from openadapt.transducer_v3_runtime import (
+    _PLAN_KEYS,
     _PLAN_SUBMIT_TYPES,
     TransducerV3Hooks,
-    _form_plan,
     _plan_submit,
+    canonical_plan,
     observation_state_prefix,
     with_screen_flags,
 )
@@ -485,9 +486,14 @@ def _commit_fingerprint(action: Any, observation: Any = None) -> str:
     if isinstance(explicit, str) and explicit.strip():
         return explicit.strip()
 
+    is_plan = _action_type_str(action) in _PLAN_SUBMIT_TYPES
+    # A plan's parts are read once, from its one plan (:func:`canonical_plan`),
+    # never as ``raw_action`` happens to hold them; any other action's
+    # ``form_plan``, empty or not, never stands for its target (``x``/``y``).
+    plan_keys = {"form_plan", *(("type", *_PLAN_KEYS) if is_plan else ())}
     filtered_raw: dict[str, Any] = {}
     for k, v in raw.items():
-        if k in _VOLATILE_FINGERPRINT_KEYS:
+        if k in _VOLATILE_FINGERPRINT_KEYS or k in plan_keys:
             continue
         if k in ("x", "y"):
             filtered_raw[k] = _quantize_coord(v)
@@ -500,7 +506,9 @@ def _commit_fingerprint(action: Any, observation: Any = None) -> str:
     answer = _extract_attr_or_key(action, "answer", None)
     entities = _extract_attr_or_key(action, "entities", None)
 
-    canonical: dict[str, Any] = {"type": _action_type_str(action)}
+    canonical: dict[str, Any] = {
+        "type": "fill_form" if is_plan else _action_type_str(action)
+    }
     state_prefix = observation_state_prefix(observation)
     if state_prefix:
         canonical["state"] = state_prefix
@@ -518,13 +526,12 @@ def _commit_fingerprint(action: Any, observation: Any = None) -> str:
         canonical["entities"] = entities
     if filtered_raw:
         canonical["raw"] = filtered_raw
-    if _action_type_str(action) in _PLAN_SUBMIT_TYPES:
+    if is_plan:
         # The plan a fill-and-submit carries, nested on its ``raw_action`` or
-        # the action itself, or flat on either (one reading,
-        # :func:`_form_plan`): two plans saving other values are two
-        # commits, whatever ``raw_action`` holds. Any other action's plan,
-        # empty or not, never stands for its target (``x``/``y``).
-        canonical["form_plan"] = _form_plan(action)
+        # the action itself, or flat on either, one way
+        # (:func:`canonical_plan`): two plans saving other values are two
+        # commits, one plan given two ways one.
+        canonical["form_plan"] = canonical_plan(action)
 
     has_semantic_payload = any(
         k in canonical

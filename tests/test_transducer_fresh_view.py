@@ -10884,3 +10884,251 @@ def test_r32_a_comma_field_on_a_line_is_read_too(line: str) -> None:
 def test_r32_a_field_after_a_bar_keeps_a_long_or_symbol_label(label: str) -> None:
     assert _r32_proven(label, "5", f"Dose: 7 | {label}: 5")
     assert not _r32_proven(label, "5", f"Dose: 7 | {label}: 9")
+
+
+# -- case-kept ``mA``/``MA``, each wrong unit spelling a conflict, a currency
+# sign as a unit, prefix-amount, separated-sign and unit-product boundaries,
+# compact spacing on every path, one field-line reading (history headers, URL
+# parameters, signed values, symbol labels, list marks, literal bars) and one
+# plan, submit control and field reading for the WAL, latch and duplicate
+# check (Codex R33) --
+
+
+def test_r33_milliampere_and_megaampere_keep_their_case() -> None:
+    from openadapt.transducer_fact_ledger import FormCommitLatch, submit_text
+    from openadapt.transducer_quantity import _norm_value
+
+    assert _norm_value("5 mA") != _norm_value("5 MA")
+    assert not _r32_proven("Current", "5 mA", "Current: 5 MA")
+    assert _r32_proven("Current", "5 mA", "Current: 5 mA")
+    assert not _r32_read_back("Current", "5 mA", "Current: 5 MA")
+    assert _r32_read_back("Current", "5 mA", "Current: 5 mA")
+
+    def plan(value: str) -> str:
+        field = {"selector": "#c", "name": "Current", "value": value}
+        return submit_text({"type": "fill_form", "form_plan": {"fields": [field]}})
+
+    latch = FormCommitLatch()
+    latch.latch_now("k", plan("5 mA"), step_index=1, commit_index=1)
+    assert latch.match("k", plan("5 MA")) is None
+    assert latch.match("k", plan("5 mA")) is not None
+
+
+def test_r33_any_wrong_unit_spelling_beside_the_value_conflicts() -> None:
+    from openadapt.transducer_quantity import unit_case_conflict
+
+    line = 'Dose: "5 Mg" instead of 5 mg'
+    assert unit_case_conflict("5 mg", '"5 Mg" instead of 5 mg')
+    assert not _r32_proven("Dose", "5 mg", line)
+    note = "Load 5 Mg; unload 5 mg"
+    assert not unit_case_conflict(note, note)
+    assert unit_case_conflict(note, "Load 5 Mg; unload 5 Mg")
+    assert _r32_proven("Dose", "5 mg", "Dose: 5 mg")
+
+
+@pytest.mark.parametrize("shown", ["€5", "$5", "£5", "¥5"])
+def test_r33_a_currency_amount_is_no_measurement(shown: str) -> None:
+    from openadapt.transducer_quantity import _value_unit
+
+    assert _value_unit(shown) == ("5", shown[0])
+    assert not _r32_proven("Weight (Mg)", "5", f"Weight: {shown}")
+    assert not _r32_proven("Weight (Mg)", "5", f"Weight (Mg): {shown}")
+    assert _r32_proven("Weight (Mg)", "5", "Weight: 5 Mg")
+
+
+@pytest.mark.parametrize("shown", ["€123.00k", "€123.00/kg", "€123.00M",
+                                   "€123.00·kg", "€123.00%"])  # fmt: skip
+def test_r33_a_prefix_amount_ends_at_its_number(shown: str) -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    assert not value_in_confirmed_writes("€123.00", [shown])
+    assert not _r32_read_back("Total", "€123.00", f"Rate: {shown}")
+    assert value_in_confirmed_writes("€123.00", ["€123.00."])
+    assert _r32_read_back("Total", "€123.00", "Rate: €123.00")
+
+
+@pytest.mark.parametrize("shown", ["− 123.00 €", "- 123.00 €", "+ 123.00 €"])
+def test_r33_a_sign_apart_from_its_number_is_still_its_sign(shown: str) -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    assert not value_in_confirmed_writes("123.00 €", [shown])
+    assert not _r32_read_back("Total", "123.00 €", f"Other: {shown}")
+    assert value_in_confirmed_writes("123.00 €", ["123.00 €"])
+    assert _r32_read_back("Total", "123.00 €", "Other: 123.00 €")
+
+
+@pytest.mark.parametrize("product", ["N·m", "N⋅m", "N•m", "N*m", "N×m"])
+def test_r33_a_unit_product_never_verifies_its_first_factor(product: str) -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+    from openadapt.transducer_quantity import _norm_value
+
+    assert not value_in_confirmed_writes("125.0 N", [f"125.0 {product}"])
+    assert not _r32_read_back("Torque", "125.0 N", f"Other: 125.0 {product}")
+    assert not _r32_proven("Torque", "125.0 N", f"Torque: 125.0 {product}")
+    assert value_in_confirmed_writes(f"125.0 {product}", [f"125.0 {product}"])
+    assert _r32_read_back("Torque", "125.0 N", "Other: 125.0 N")
+    assert _norm_value(f"125.0 {product}") != _norm_value(f"125.0 {product.lower()}")
+
+
+def test_r33_a_compact_quantity_matches_on_every_path() -> None:
+    from openadapt.transducer_fact_ledger import FormCommitLatch, submit_text
+
+    assert _r32_proven("Dose", "123 Mg", "Dose: 123Mg")
+    assert not _r32_proven("Dose", "123 Mg", "Dose: 123mg")
+    assert _r32_read_back("Dose", "123 Mg", "Dose: 123Mg")
+
+    def plan(value: str) -> str:
+        field = {"selector": "#d", "name": "Dose", "value": value}
+        return submit_text({"type": "fill_form", "form_plan": {"fields": [field]}})
+
+    latch = FormCommitLatch()
+    latch.latch_now("k", plan("123 Mg"), step_index=1, commit_index=1)
+    assert latch.match("k", plan("123Mg")) is not None
+    assert latch.match("k", plan("123mg")) is None
+
+
+@pytest.mark.parametrize("header", ["Previous: | ", "Prior values | ", "History: | "])
+def test_r33_the_runtime_reads_no_history_header_as_current(header: str) -> None:
+    assert not _r32_read_back("Status", "Active", f"{header}Status: Active")
+    assert _r32_read_back("Status", "Active", "Status: Active | Previous Status: Old")
+
+
+def test_r33_a_urls_semicolon_parameter_stays_in_its_value() -> None:
+    from openadapt.transducer_obligations import _field_parts
+
+    url = "https://example.test/item;version=2"
+    line = f"Notes: Open {url}"
+    assert _field_parts(line) == [("Notes", f"Open {url}")]
+    short = "Open https://example.test/item"
+    assert not _r32_proven("Notes", short, line)
+    assert not _r32_read_back("Notes", short, line)
+    assert _r32_proven("Notes", f"Open {url}", line)
+    assert _r32_read_back("Notes", f"Open {url}", line)
+    assert _r32_proven("Notes", short, f"Notes: {short}; Tag: X")
+
+
+@pytest.mark.parametrize(
+    ("label", "line"),
+    [("Total", "Total: 5 | Total:-1"), ("Total", "Total: 5 | Total:−1"),
+     ("% Complete", "% Complete: 5 | % Complete: 9"),
+     ("# Units", "# Units: 5 | # Units: 9")],
+)  # fmt: skip
+def test_r33_a_signed_value_or_symbol_label_is_another_field(
+    label: str, line: str
+) -> None:
+    assert not _r32_proven(label, "5", line)
+    assert not _r32_read_back(label, "5", line)
+    assert _r32_proven(label, "5", f"{label}: 5 | Tag: call at 10:30")
+    assert _r32_read_back(label, "5", f"{label}: 5")
+
+
+@pytest.mark.parametrize("mark", ["1. ", "2) ", "- ", "• "])
+def test_r33_a_list_mark_never_hides_a_field(mark: str) -> None:
+    from openadapt.transducer_obligations import _field_parts
+
+    line = f"Total: 5 | {mark}Total: 9"
+    assert ("Total", "9") in _field_parts(line)
+    assert not _r32_proven("Total", "5", line)
+    assert not _r32_read_back("Total", "5", line)
+
+
+def test_r33_a_literal_bar_stays_in_its_value() -> None:
+    from openadapt.transducer_obligations import _field_parts
+
+    line = "Notes: Ready | on hold"
+    assert _field_parts(line) == [("Notes", "Ready | on hold")]
+    assert not _r32_proven("Notes", "Ready", line)
+    assert not _r32_read_back("Notes", "Ready", line)
+    assert _r32_proven("Notes", "Ready | on hold", line)
+    assert _r32_read_back("Notes", "Ready | on hold", line)
+    assert _r32_proven("Notes", "Ready", "Notes: Ready | Tag: X")
+
+
+def _r33_plan(where: str, submit: str = "Save", value: str = "5") -> dict[str, Any]:
+    plan = {"fields": [{"selector": "#a", "name": "Dose", "value": value}],
+            "submit_selector": submit}  # fmt: skip
+    action: dict[str, Any] = {"type": "fill_form", "is_commit": True}
+    if where == "flat":
+        return {**action, "raw_action": {}, **plan}
+    if where == "outer":
+        return {**action, "raw_action": {}, "form_plan": plan}
+    return {**action, "raw_action": {"form_plan": plan}}
+
+
+def test_r33_one_plan_has_one_wal_fingerprint_however_given() -> None:
+    from openadapt.simplex_transducer import _commit_fingerprint
+
+    prints = {_commit_fingerprint(_r33_plan(w)) for w in ("flat", "outer", "raw")}
+    assert len(prints) == 1
+    as_kind = {**_r33_plan("raw"), "type": "form_plan"}
+    assert _commit_fingerprint(as_kind) in prints
+    assert _commit_fingerprint(_r33_plan("raw", value="7")) not in prints
+    assert _commit_fingerprint(_r33_plan("raw", submit="#publish")) not in prints
+
+
+def test_r33_an_empty_raw_plan_on_a_click_keeps_its_point() -> None:
+    from openadapt.simplex_transducer import _commit_fingerprint
+
+    def click(x: int) -> dict[str, Any]:
+        return {"type": "click", "raw_action": {"is_commit": True, "form_plan": {}},
+                "x": x, "y": 120}  # fmt: skip
+
+    assert _commit_fingerprint(click(120)) != _commit_fingerprint(click(800))
+    assert _commit_fingerprint(click(120)) == _commit_fingerprint(click(125))
+
+
+def test_r33_a_draft_save_never_blocks_publishing() -> None:
+    def plan(submit: str) -> dict[str, Any]:
+        field = {"selector": "#d", "name": "A", "value": "5"}
+        return {"type": "fill_form", "is_commit": True,
+                "raw_action": {"form_plan": {"fields": [field],
+                                             "submit_selector": submit}}}  # fmt: skip
+
+    def screen(value: str) -> dict[str, Any]:
+        buttons = [{"selector": s, "tag": "button", "text": t}
+                   for s, t in (("#save-draft", "Save draft"), ("#publish", "Publish"))]  # fmt: skip
+        return _screen(_input("#d", "A", value), *buttons)
+
+    for second, duplicate in (("#publish", False), ("#save-draft", True)):
+        tr = SimplexTransducer(
+            _Agent([plan("#save-draft")] + [{"type": "click"}] * 3),
+            pinned={"name": "Delta Co"},
+            config=SupervisorConfig(require_fresh_view_for_saves=False),
+        )
+        name = f"r33-draft-{second}"
+        tr.act(screen(""), _task(name))  # save to #save-draft
+        tr.act(screen("5"), _task(name))
+        found = tr._v3.duplicate_of(
+            tr.get_state("r", name), _task(name), plan(second), screen("5")
+        )
+        assert (found is not None) is duplicate, second
+
+
+def test_r33_a_submit_control_keeps_its_case_and_one_plan_kind() -> None:
+    from openadapt.transducer_fact_ledger import submit_control_key
+
+    def key(kind: str, submit: str) -> str:
+        return submit_control_key({**_r33_plan("raw", submit=submit), "type": kind})
+
+    assert key("fill_form", "#save") != key("fill_form", "#SAVE")
+    assert key("fill_form", "#save") == key("form_plan", "#save")
+    click = {"type": "click", "target_name": "#Save"}
+    assert submit_control_key(click) != submit_control_key(
+        {"type": "click", "target_name": "#save"}
+    )
+
+
+def test_r33_a_shadowed_flat_field_is_never_submitted_text() -> None:
+    from openadapt.transducer_fact_ledger import FormCommitLatch, submit_text
+
+    def plan(value: str) -> str:
+        flat = [{"selector": "#a", "name": "A", "value": "0"}]
+        nested = {"fields": [{"selector": "#a", "name": "A", "value": value}]}
+        return submit_text({"type": "fill_form", "fields": flat,
+                            "raw_action": {"form_plan": nested}})  # fmt: skip
+
+    assert "0" not in plan("-5").split()
+    latch = FormCommitLatch()
+    latch.latch_now("k", plan("-5"), step_index=1, commit_index=1)
+    assert latch.match("k", plan("+5")) is None
+    assert latch.match("k", plan("-5")) is not None

@@ -34,11 +34,12 @@ from openadapt.transducer_quantity import (
     _UNIT,
     _is_unit,
     _quantities,
-    _squash,
     _unit_as_compared,
+    spaced_quantities,
 )
 from openadapt.transducer_shell_and_egress import ImmutableOracleGuard
 from openadapt.transducer_v3_runtime import (
+    _plan_fields,
     _plan_submit,
     _unit_label,
     observation_state_prefix,
@@ -544,8 +545,10 @@ def _field_value(source: Any, value: Any) -> str:
         bare(f"{_unit_label(label)}|{dom_id}|{at}") if label or at or dom_id else ""
     )
     # Its case kept, a unit's anywhere in it (``Arrived, 5 Mg``): words
-    # compare in any case (:func:`_same_field_value`), a unit never.
-    shown = bare(_squash(str(value)))
+    # compare in any case (:func:`_same_field_value`), a unit never. Each
+    # quantity spaced one way (``123Mg`` reads ``123 Mg``), as every check
+    # reads it.
+    shown = bare(spaced_quantities(str(value)))
     return f"{_FIELD_MARK}{field_key}{_VALUE_MARK}{shown}{_FIELD_MARK}"
 
 
@@ -557,20 +560,22 @@ def submit_control_key(action: Any) -> str:
     """Stable identity of the control a submit acts on, without screen state:
     for a fill-and-submit, the submit control its plan names
     (:func:`~openadapt.transducer_v3_runtime._plan_submit`), so a plan sent
-    to ``#save-draft`` and one sent to ``#publish`` are two controls."""
+    to ``#save-draft`` and one sent to ``#publish`` are two controls,
+    whichever plan kind sends it (``fill_form`` or ``form_plan``). A
+    selector or DOM id keeps its case (``#save`` is not ``#SAVE``)."""
     kind = _get(action, "type", "")
-    kind = getattr(kind, "value", kind)
+    kind = str(getattr(kind, "value", kind) or "").strip().lower()
     selector, dom_id = _plan_submit(action)
     if selector or dom_id:
-        return f"submit={selector}|dom_id={dom_id}|type={kind}".lower()
+        return f"submit={selector}|dom_id={dom_id}|type=fill_form"
     raw = _get(action, "raw_action")
     raw = raw if isinstance(raw, Mapping) else {}
     for name in ("target_node_id", "selector", "target_name", "control", "field"):
         value = _get(action, name) or raw.get(name)
         if _has_value(value):
             role = _get(action, "target_role") or raw.get("target_role") or ""
-            return f"{name}={value}|role={role}".lower()
-    return f"type={kind}".lower()
+            return f"{name}={value}|role={str(role).lower()}"
+    return f"type={kind}"
 
 
 def submit_text(action: Any, dirty_fields: Mapping[str, Any] | None = None) -> str:
@@ -585,21 +590,18 @@ def submit_text(action: Any, dirty_fields: Mapping[str, Any] | None = None) -> s
         if value is None:
             value = raw.get(name)
         if _has_value(value):
-            parts += [str(value), _field_value(action, value)]
-    # A fill-and-submit plan's own field values (``5 mg``) are what it types,
-    # its plan given on the action or in its ``raw_action``. A ``fields``
+            parts += [spaced_quantities(value), _field_value(action, value)]
+    # A fill-and-submit plan's own field values (``5 mg``) are what it types:
+    # the one plan it carries (:func:`~openadapt.transducer_v3_runtime.
+    # _plan_fields`), never flat fields a nested plan shadows. A ``fields``
     # that is no list (``3`` on a click) holds none.
-    for source in (raw, action if isinstance(action, Mapping) else {}):
-        plan = _get(source, "form_plan")
-        spec = plan if isinstance(plan, Mapping) else {}
-        fields = spec.get("fields", source.get("fields"))
-        for f in fields if isinstance(fields, (list, tuple)) else ():
-            if isinstance(f, Mapping) and _has_value(f.get("value")):
-                parts += [str(f["value"]), _field_value(f, f["value"])]
+    for f in _plan_fields(action):
+        if _has_value(f.get("value")):
+            parts += [spaced_quantities(f["value"]), _field_value(f, f["value"])]
     for key in sorted(dirty_fields or {}):
         value = (dirty_fields or {})[key]
         if _has_value(value):
-            parts += [str(value), _field_value({"name": key}, value)]
+            parts += [spaced_quantities(value), _field_value({"name": key}, value)]
     return " ".join(p for p in parts if p)
 
 

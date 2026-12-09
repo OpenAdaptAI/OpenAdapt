@@ -62,6 +62,14 @@ _URI = (
 )
 _LABEL_SEP = r"[:=](?!//)"
 
+#: What may follow a label's separator: a space, the end of the line, a
+#: letter or digit, or a signed number (``Total:-1``, ``Total:\u22121``).
+_AFTER_SEP = r"(?=\s|$|[^\W_]|[-+\u2212][\d.])"
+
+#: How a label starts: a letter, perhaps after a ``%`` or ``#`` (``%
+#: Complete``, ``# Units``).
+_LABEL_HEAD = r"(?:[%#][^\S\n]*)?[a-z]"
+
 #: A time (``10:30``, ``24:7``): never the end of a label.
 _TIME = r"(?<![\w.])\d{1,2}[:=]\d{1,2}(?!\d)"
 
@@ -75,15 +83,16 @@ def _label_ahead(in_label: str = _IN_LABEL) -> str:
     start of a line is read (``Discount (%)``, ``Weight (Mg) per shipment
     in bins (kg)``)."""
     return (
-        rf"[^\S\n]*{_LIST_MARK}{in_label}[a-z](?:{in_label}[\w ()/%#.+-]){{0,40}}?"
-        rf"[^\S\n]*{_LABEL_SEP}(?=\s|$|[^\W_])"
+        rf"[^\S\n]*{_LIST_MARK}{in_label}{_LABEL_HEAD}"
+        rf"(?:{in_label}[\w ()/%#.+-]){{0,40}}?[^\S\n]*{_LABEL_SEP}{_AFTER_SEP}"
     )
 
 
-#: A ``Label:`` beginning with a letter, its separator followed by a space,
-#: the end of the line, a letter or a digit (``Dose: 5``, ``2. Dose: 5``,
+#: A ``Label:`` beginning with a letter (or ``%``/``#`` and a letter: ``%
+#: Complete``), its separator followed by a space, the end of the line, a
+#: letter, a digit or a signed number (``Dose: 5``, ``2. Dose: 5``,
 #: ``Description:Ships Monday``, ``Order 2:12345``, ``order
-#: status:Cancelled``), never a time (``24:7 Services``, ``call at 10:30``)
+#: status:Cancelled``, ``Total:-1``), never a time (``24:7 Services``, ``call at 10:30``)
 #: nor one holding a URI (:data:`_URI`: ``https://right.test``, ``contact
 #: mailto:team@example.test``, ``Contact XMPP:room``).
 _LABEL_AHEAD = _label_ahead()
@@ -101,8 +110,19 @@ _NEXT_FIELD = (
     rf"(?=[^\s:=]))|[,;](?={_LABEL_AHEAD}))"
 )
 
-#: A field value: up to the end of the line, a ``|``, or the next field.
-_VALUE = rf"((?:[^\n\r|;,]|(?!{_NEXT_FIELD})[;,])*)"
+#: A URI token whole (:data:`_URI`), a ``;`` or ``,`` with no space after it
+#: part of it (``https://example.test/item;version=2``), one with a space
+#: after it not (``see https://example.test, Dose: 5``): nothing inside one
+#: ever starts a field.
+_URI_TOKEN = r"(?:" + _URI + r")(?:[^\s|;,]|[;,](?=[^\s|;,]))*"
+
+#: A ``|`` that starts another field: one before a ``Label:`` or ``Label =``.
+_BAR_FIELD = rf"\|(?={_LABEL_AHEAD})"
+
+#: A field value: up to the end of the line or the next field, a URI whole
+#: (:data:`_URI_TOKEN`) and a ``|`` before no label part of it (``Notes:
+#: Ready | on hold``).
+_VALUE = rf"((?i:{_URI_TOKEN}|[^\n\r|;,]|(?!{_NEXT_FIELD})[;,]|(?!{_BAR_FIELD})\|)*)"
 
 #: Where one field on a line ends and the next begins, for a reader that
 #: parts a line into its fields: a ``|`` before a ``Label:`` or ``Label =``
@@ -110,6 +130,72 @@ _VALUE = rf"((?:[^\n\r|;,]|(?!{_NEXT_FIELD})[;,])*)"
 #: (:data:`_NEXT_FIELD`): ``Weight (Mg): 5 | Tag: X, Weight (Mg): 9`` is
 #: three fields, ``Notes: a | b``, ``Notes: Ships Monday; call at 10:30``
 #: and ``Notes: Ships Monday; see https://example.test`` one each.
-_FIELD_BREAK = re.compile(
-    rf"[^\S\n]*(?:\|(?={_LABEL_AHEAD})|{_NEXT_FIELD})[^\S\n]*", re.I
+_FIELD_BREAK = re.compile(rf"[^\S\n]*(?:{_BAR_FIELD}|{_NEXT_FIELD})[^\S\n]*", re.I)
+
+#: :data:`_URI_TOKEN`, to find each one on a line.
+_URI_SPAN = re.compile(_URI_TOKEN, re.I)
+
+
+def _field_spans(line: str) -> list[tuple[int, int]]:
+    """Where each field of ``line`` starts and ends (:func:`split_fields`)."""
+    uris = [m.span() for m in _URI_SPAN.finditer(line)]
+    spans, at = [], 0
+    for m in _FIELD_BREAK.finditer(line):
+        if m.start() < at or any(a <= m.start() < b for a, b in uris):
+            continue
+        spans.append((at, m.start()))
+        at = m.end()
+    return [*spans, (at, len(line))]
+
+
+def split_fields(line: str) -> list[str]:
+    """``line`` parted into its fields where :data:`_FIELD_BREAK` parts
+    it, never inside a URI (:data:`_URI_TOKEN`: ``Notes: Open
+    https://example.test/item;version=2`` is one field), as :data:`_VALUE`
+    reads a value."""
+    return [line[a:b] for a, b in _field_spans(line)]
+
+
+#: A ``Label: value`` or ``Label = value`` field, after any list mark (``1.
+#: Total: 9`` is ``Total``'s).
+FIELD_PART = re.compile(
+    rf"^[ \t]*{_LIST_MARK}(?P<label>[^:=\n]{{1,80}}?)[ \t]*[:=][ \t]*"
+    r"(?P<value>.*?)[ \t]*$"
 )
+
+#: Words that mark a field's history (``Previous Weight``, ``Old Dose``,
+#: ``Original Notes``, ``Weight (Mg) history``): such a field never proves
+#: the value saved now. ``Last`` is none (``Last Name`` is a name).
+HISTORY_WORDS = frozenset(
+    {
+        "previous", "prior", "old", "older", "original", "former", "earlier",
+        "past", "history", "historical", "archived", "baseline", "initial",
+        "before",
+    }
+)  # fmt: skip
+
+
+def history_header(part: str) -> bool:
+    """``part``, one field of a line (:func:`split_fields`), is a history
+    header: a label alone, or with no value (``Previous:``, ``Prior
+    values``), naming history (:data:`HISTORY_WORDS`). Every field after one
+    on its line is that history, never the record's current state."""
+    m = FIELD_PART.match(part)
+    header = part if m is None else "" if m.group("value") else m["label"]
+    return bool(set(re.findall(r"[a-z0-9]+", header.lower())) & HISTORY_WORDS)
+
+
+def current_fields(text: str) -> str:
+    """``text`` without the fields after a history header on each line
+    (:func:`history_header`: ``Previous: | Status: Active`` reads
+    ``Previous:``), the header kept, so a reader that drops a history
+    field's lines below it still does: the runtime's read-back and the
+    obligation matcher read the record's current state alike."""
+    lines = []
+    for line in str(text).splitlines():
+        spans = _field_spans(line)
+        cut = next(
+            (i for i, (a, b) in enumerate(spans) if history_header(line[a:b])), None
+        )
+        lines.append(line if cut is None else line[: spans[cut][1]])
+    return "\n".join(lines)
