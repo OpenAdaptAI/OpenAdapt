@@ -221,7 +221,7 @@ Running recordings continuously requires solving several problems that do not ex
 - Add a memory monitoring thread that tracks RSS every 30 seconds. If RSS exceeds a threshold (e.g., 500 MB), trigger a graceful restart of the recording process (finish current chunk, start new process).
 - Use `psutil.Process().memory_info().rss` for monitoring (already a dependency).
 - Explicitly `del` and `gc.collect()` PIL Image objects after encoding each video frame.
-- Use `pympler.tracker.SummaryTracker` (already a dependency) in debug mode to detect leak sources.
+- Use `pympler.tracker.SummaryTracker` (an optional openadapt-capture extra, not in the frozen engine) in debug mode to detect leak sources.
 
 #### 4.3 Adaptive Frame Rate
 
@@ -1436,7 +1436,7 @@ The Python sidecar bundles a complete Python runtime and all dependencies into a
 |----------|-------------|-------------|
 | **Core** | pynput, mss, Pillow, pydantic | ~10 MB |
 | **Video** | PyAV (bundles ffmpeg/libx264) | ~30 MB |
-| **Storage** | SQLAlchemy, alembic | ~5 MB |
+| **Storage** | SQLAlchemy | ~5 MB |
 | **Privacy (basic)** | regex (stdlib) | 0 MB |
 | **Privacy (standard)** | spacy + `en_core_web_sm` | ~50 MB |
 | **Privacy (enhanced)** | spacy + `en_core_web_trf` + spacy-transformers | ~500 MB |
