@@ -41,6 +41,7 @@ from openadapt_flow.reward.models import (
     SYNTHETIC_APP_FILE,
     SYNTHETIC_ENVIRONMENT_ID,
     RewardBundle,
+    is_synthetic_environment_id,
 )
 from openadapt_flow.runtime.effects.effect import Effect
 
@@ -169,7 +170,7 @@ def write_bundle(
     _write(directory / REQUIRED_EFFECTS_FILE, required)
     _write(directory / FORBIDDEN_EFFECTS_FILE, forbidden)
     _write(directory / ORACLE_FILE, oracle_doc)
-    if environment_id == SYNTHETIC_ENVIRONMENT_ID:
+    if is_synthetic_environment_id(environment_id):
         # About the synthetic environment: a worker serving it signs with its
         # demo key, never its own.
         _write(directory / SYNTHETIC_APP_FILE, {"synthetic_app": True})

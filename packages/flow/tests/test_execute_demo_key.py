@@ -308,13 +308,15 @@ def test_a_reward_bundle_seeded_before_the_marker_still_uses_the_demo_key(
     assert worker.fingerprint != fingerprint_of(key.public_key())
 
 
-def test_the_seeded_environment_digest_is_recognized_as_synthetic():
-    """A typo in the digest constant can't silently drop the recognition."""
+def test_the_seeded_environment_id_is_recognized_as_synthetic():
+    """The engine names no app: the seeded id's suffix says it is synthetic."""
     from openadapt_flow.mockmed.reward_seed import MOCKMED_ENVIRONMENT_ID
     from openadapt_flow.reward import models
 
-    seeded = models._digest_payload({"environment": MOCKMED_ENVIRONMENT_ID})
-    assert seeded in models.SYNTHETIC_ENVIRONMENT_DIGESTS
+    assert models.is_synthetic_environment_id(MOCKMED_ENVIRONMENT_ID)
+    assert models.is_synthetic_environment_id(models.SYNTHETIC_ENVIRONMENT_ID)
+    assert not models.is_synthetic_environment_id("environment_real_app")
+    assert not hasattr(models, "SYNTHETIC_ENVIRONMENT_DIGESTS")
 
 
 def test_a_synthetic_reward_contract_refuses_a_caller_key_dir(tmp_path: Path):

@@ -11,6 +11,7 @@ import hashlib
 import os
 import stat
 import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -55,24 +56,36 @@ def load_or_create_private_key(data_dir: Path) -> Ed25519PrivateKey:
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / _KEY_NAME
     if path.is_file():
-        return _load(path)
+        return _with_public_half(directory, _load(path))
     with _first_use_lock(directory):
         if path.is_file():  # another caller generated it while this one waited
-            return _load(path)
+            return _with_public_half(directory, _load(path))
         key = Ed25519PrivateKey.generate()
         pem = key.private_bytes(
             encoding=serialization.Encoding.PEM,
             format=serialization.PrivateFormat.PKCS8,
             encryption_algorithm=serialization.NoEncryption(),
         )
-        # The public half first: the private key's name is what readers test.
-        _atomic_write(directory / _PUB_NAME, _pub_line(key), mode=0o644)
-        # Published by exclusive create, so one key wins even where no
-        # cross-process lock exists; a loser adopts the winner's key.
+        # The private key first, published by exclusive create, so one key
+        # wins even where no cross-process lock exists; a loser adopts the
+        # winner's key. Only then the public half, always derived from the
+        # key on disk, so a caller stopped mid-race never leaves its own.
         if not _publish_exclusive(path, pem, mode=0o600):
             key = _load(path)
-            _atomic_write(directory / _PUB_NAME, _pub_line(key), mode=0o644)
-        return key
+        return _with_public_half(directory, key)
+
+
+def _with_public_half(directory: Path, key: Ed25519PrivateKey) -> Ed25519PrivateKey:
+    """Write ``ed25519.pub`` from ``key`` when it is missing or another key's."""
+    pub = directory / _PUB_NAME
+    line = _pub_line(key)
+    try:
+        current = pub.read_bytes()
+    except OSError:
+        current = None
+    if current != line:
+        _atomic_write(pub, line, mode=0o644)
+    return key
 
 
 def _pub_line(key: Ed25519PrivateKey) -> bytes:
@@ -83,33 +96,71 @@ def _pub_line(key: Ed25519PrivateKey) -> bytes:
     return raw.hex().encode("ascii") + b"\n"
 
 
+def _write_new(path: Path, data: bytes, *, mode: int) -> None:
+    """Write ``data`` to a new file created with ``mode`` (never wider under
+    the umask), so it is not readable by others even for a moment."""
+    path.unlink(missing_ok=True)  # a temp a crashed caller left behind
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
 def _publish_exclusive(path: Path, data: bytes, *, mode: int) -> bool:
     """Create ``path`` holding ``data`` only if it does not exist yet.
 
     The bytes are written to a temporary file first and hard-linked into
-    place, so a reader never sees a partial key. False when another caller
-    already published ``path``.
+    place, so a reader never sees a partial key. Where hard links are
+    unsupported, a lock directory serializes the publishers and the full
+    temporary file is renamed into place: ``path`` never exists empty.
+    False when another caller already published ``path``.
     """
 
     tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    tmp.write_bytes(data)
     try:
-        os.chmod(tmp, mode | stat.S_IRUSR | stat.S_IWUSR)
+        _write_new(tmp, data, mode=mode | stat.S_IRUSR | stat.S_IWUSR)
         try:
             os.link(tmp, path)
         except FileExistsError:
             return False
-        except OSError:  # no hard links here: exclusive create instead
-            try:
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
-            except FileExistsError:
-                return False
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(data)
+        except OSError:  # no hard links here: rename under a lock directory
+            with _publish_dir_lock(path):
+                if path.exists():
+                    return False
+                os.replace(tmp, path)
         os.chmod(path, mode)
         return True
     finally:
         tmp.unlink(missing_ok=True)
+
+
+#: A publish lock directory older than this was left by a crashed caller.
+_STALE_PUBLISH_LOCK_S = 30.0
+
+
+@contextlib.contextmanager
+def _publish_dir_lock(path: Path) -> Iterator[None]:
+    """Hold ``<path>.publish.lock``: ``mkdir`` is atomic on every filesystem."""
+    lock_dir = path.with_name(f"{path.name}.publish.lock")
+    while True:
+        try:
+            os.mkdir(lock_dir)
+            break
+        except FileExistsError:
+            try:
+                age = time.time() - lock_dir.stat().st_mtime
+            except FileNotFoundError:
+                continue  # released between mkdir and stat
+            if age > _STALE_PUBLISH_LOCK_S:
+                with contextlib.suppress(OSError):
+                    os.rmdir(lock_dir)
+                continue
+            time.sleep(0.01)
+    try:
+        yield
+    finally:
+        os.rmdir(lock_dir)
 
 
 def _load(path: Path) -> Ed25519PrivateKey:
@@ -192,7 +243,9 @@ def load_or_create_token(data_dir: Path, explicit: str | None = None) -> str:
 
 def _atomic_write(path: Path, data: bytes, *, mode: int) -> None:
     tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    tmp.write_bytes(data)
-    os.chmod(tmp, mode | stat.S_IRUSR | stat.S_IWUSR)
-    tmp.replace(path)
+    try:
+        _write_new(tmp, data, mode=mode | stat.S_IRUSR | stat.S_IWUSR)
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
     os.chmod(path, mode)

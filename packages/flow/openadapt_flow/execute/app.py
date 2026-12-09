@@ -97,7 +97,7 @@ def create_app(
         receipt = store.get_receipt(execution_id)
         body = receipt.model_dump(mode="json")
         try:
-            fingerprint, demo = store.seal_issuer(execution_id)
+            fingerprint, demo = store.seal_issuer(execution_id, match_receipt=True)
         except (OSError, ValueError):
             fingerprint, demo = None, False
         if fingerprint is None:

@@ -1015,6 +1015,16 @@ class SealedSet:
             self.read_bytes(rel)
 
 
+def _is_lock_file(rel: str) -> bool:
+    """A run's structural lock file (``*.lock``): empty, never data."""
+    entry = classify("run", rel)
+    return (
+        entry is not None
+        and entry.classification == "structural"
+        and rel.rsplit("/", 1)[-1].endswith(".lock")
+    )
+
+
 def _adoptable(kind: str, rel: str, raw: bytes) -> Optional[Codec]:
     """How a file another component wrote directly, read once as ``raw``
     (the bytes that are then hashed), may join a run set: ``plain`` for a
@@ -1396,15 +1406,18 @@ class SealedSetWriter:
         }
         for rel in list(self._codecs):
             if self._codecs[rel] != "set" and not (self.root / rel).is_file():
-                # A lock or checkpoint its owner removed; one the reopened
-                # index listed stays listed, like those gone at reopen.
-                if rel in self._indexed:
+                # A lock or checkpoint its owner removed; a checkpoint the
+                # reopened index listed stays listed, like those gone at
+                # reopen. A removed lock file held nothing: it leaves the index.
+                if rel in self._indexed and not _is_lock_file(rel):
                     self._gone[rel] = {
                         "codec": self._codecs[rel],
                         "sha256": self._hashes[rel],
                     }
                 del self._codecs[rel]
                 self._hashes.pop(rel, None)
+        for rel in [r for r in self._gone if _is_lock_file(r)]:
+            del self._gone[rel]  # one the reopened index listed, gone since
         for rel in _disk_files(self.root):
             if rel in sealed_physical:
                 continue

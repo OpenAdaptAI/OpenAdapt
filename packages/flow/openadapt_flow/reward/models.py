@@ -48,15 +48,21 @@ CERTIFICATE_FILE = "certificate.json"
 #: worker serving it signs with its demo key, never its own key. Absent means
 #: real; a marker on a real contract only moves it to the key nobody pins.
 SYNTHETIC_APP_FILE = "synthetic_app.json"
-#: ``environment_digest`` values of the bundled synthetic app's seeded
-#: contracts. A bundle seeded before :data:`SYNTHETIC_APP_FILE` existed has no
-#: marker; its environment digest still says it is about that synthetic app.
-SYNTHETIC_ENVIRONMENT_DIGESTS = frozenset(
-    {"sha256:92ca5bf4c29cf3c6f1745153641ea2d38d0813f071e4d26dacc9615094290ffa"}
-)
 #: ``environment_id`` of a synthetic reward bundle (``write_bundle``'s
 #: default). A contract naming it is about a synthetic app, marker or not.
 SYNTHETIC_ENVIRONMENT_ID = "environment_synthetic"
+#: Any ``environment_id`` ending in this names a synthetic environment, so a
+#: bundle seeded before :data:`SYNTHETIC_APP_FILE` existed (no marker) still
+#: says it is about a synthetic app.
+SYNTHETIC_ENVIRONMENT_SUFFIX = "_synthetic"
+
+
+def is_synthetic_environment_id(environment_id: str) -> bool:
+    """Whether ``environment_id`` names a synthetic environment."""
+    return environment_id == SYNTHETIC_ENVIRONMENT_ID or environment_id.endswith(
+        SYNTHETIC_ENVIRONMENT_SUFFIX
+    )
+
 
 _OPAQUE_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$"
 
@@ -424,7 +430,7 @@ class RewardBundle(_Strict):
     oracle: OracleRecipeV1
     certificate: Optional[RewardCertificateV1] = None
     #: The contract is about a bundled synthetic app (:data:`SYNTHETIC_APP_FILE`
-    #: or :data:`SYNTHETIC_ENVIRONMENT_DIGESTS`).
+    #: or :func:`is_synthetic_environment_id`).
     synthetic_app: bool = False
 
     @classmethod
@@ -521,8 +527,7 @@ class RewardBundle(_Strict):
         # Here, not in load(): a bundle built with model_validate is classified
         # the same way, so its worker can't sign with the ordinary key.
         if not self.synthetic_app and (
-            self.contract.environment_digest in SYNTHETIC_ENVIRONMENT_DIGESTS
-            or self.contract.environment_id == SYNTHETIC_ENVIRONMENT_ID
+            is_synthetic_environment_id(self.contract.environment_id)
             or (Path(self.directory) / SYNTHETIC_APP_FILE).is_file()
         ):
             object.__setattr__(self, "synthetic_app", True)  # frozen model
