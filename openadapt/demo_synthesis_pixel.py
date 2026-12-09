@@ -2293,7 +2293,8 @@ class _PixelListDetailPager(_PixelPager):
         (``back()``), else the Back keys of the platform the screen shows.
         One that says none (a remote or simulated Windows screen driven
         from a Mac) is sent ``Alt+Left`` first, and only from a Mac, the
-        screen unchanged by it, ``Cmd+[`` after."""
+        screen still reading as it did (:meth:`_screen_read`: one pixel
+        that flickered meanwhile is no Back), ``Cmd+[`` after."""
         back = self.a.get("back_anchor")
         if back:
             self.k._step(lambda: self.k._click_anchor(back), settle=True)
@@ -2308,10 +2309,16 @@ class _PixelListDetailPager(_PixelPager):
             key = _BACK_KEYS[said]
             self.k._step(lambda: screen.press(key), settle=True)
             return
-        before = self.k.screenshot()
+        before = self._screen_read()
         self.k._step(lambda: screen.press(_BACK_KEYS["other"]), settle=True)
-        if sys.platform == "darwin" and self.k.screenshot() == before:
+        if sys.platform == "darwin" and self._screen_read() == before:
             self.k._step(lambda: screen.press(_BACK_KEYS["darwin"]), settle=True)
+
+    def _screen_read(self) -> str:
+        """Digest of the words the whole screen reads, row by row: what a
+        person tells one page from another by, never a pixel of it."""
+        rows = _rows(self.k._words(self.k.screenshot()))
+        return _ordered_digest([" ".join(w.text for w in row) for row in rows])
 
     def next_state(self) -> bool | None:
         return self._next_state_on(self.k.screenshot())

@@ -4725,6 +4725,32 @@ def test_a_card_builder_without_the_mark_keeps_a_line_whose_middles_drift() -> N
     assert got == ("Archive Draft now?", ["Cancel", "OK"], True)
 
 
+def test_a_card_builder_without_the_mark_keeps_fragments_set_at_one_x_in_order() -> (
+    None
+):
+    # Codex R40: "Sync" (8 px tall) and "now?" (10 px, 8 px lower) start at
+    # one x on one line: centered on their line's band, "now?" would sit
+    # higher, and 4.2.0 (the launcher's lock), which takes a row's words by
+    # x then y, would read "now? Sync". Read as shown, on either builder.
+    import openadapt_flow.pixel_prepare_card as card
+
+    from openadapt.demo_synthesis import card_ocr_words, ocr_word
+
+    words = [
+        ("Sync", 10, 0, 30, 8, False),
+        ("now?", 10, 8, 34, 10, False),
+        ("Cancel", 10, 60, 52, 20, True),
+        ("OK", 80, 60, 52, 20, True),
+    ]
+    shown = [
+        ocr_word(text=t, x=x, y=y, width=w, height=h, interactive=on)
+        for t, x, y, w, h, on in words
+    ]
+    built = [card._normalize_ocr_word(w) for w in card_ocr_words(shown)]
+    got = card._split_prompt_and_options(card._group_ocr_rows(built), field_label="x")
+    assert got == ("Sync now?", ["Cancel", "OK"], True)
+
+
 def test_a_list_and_detail_screen_goes_back_with_no_back_control(env: Env) -> None:
     # Codex R38: with no back_anchor, the pager goes back as the browser's
     # Back button does: no key Playwright sends (Alt+ArrowLeft, or Cmd+[ on
@@ -4742,31 +4768,39 @@ def test_a_list_and_detail_screen_goes_back_with_no_back_control(env: Env) -> No
 
 
 @pytest.mark.parametrize(
-    ("platform", "changing", "keys"),
+    ("platform", "change", "keys"),
     [
-        ("darwin", False, ["Alt+ArrowLeft", "Meta+BracketLeft"]),
-        ("darwin", True, ["Alt+ArrowLeft"]),
-        ("linux", False, ["Alt+ArrowLeft"]),
+        ("darwin", "", ["Alt+ArrowLeft", "Meta+BracketLeft"]),
+        ("darwin", "list", ["Alt+ArrowLeft"]),
+        ("darwin", "flicker", ["Alt+ArrowLeft", "Meta+BracketLeft"]),
+        ("linux", "", ["Alt+ArrowLeft"]),
     ],
-    ids=["mac-unmoved", "mac-moved", "linux"],
+    ids=["mac-unmoved", "mac-moved", "mac-flicker", "linux"],
 )
 def test_a_screen_with_no_back_of_its_own_is_sent_the_platform_back_key(
-    monkeypatch: pytest.MonkeyPatch, platform: str, changing: bool, keys: list[str]
+    monkeypatch: pytest.MonkeyPatch, platform: str, change: str, keys: list[str]
 ) -> None:
     # Codex R39: a screen that names no platform is sent Alt+Left first, the
     # Back of Windows and Linux; only from a Mac, the screen unmoved by it,
-    # Cmd+[ after.
+    # Cmd+[ after. Codex R40: unmoved as read, its words alike: one pixel
+    # that flickers meanwhile is no Back.
+    from openadapt_flow.pixel_prepare_card import OcrWord
+
     from openadapt.demo_synthesis_pixel import _PixelListDetailPager
 
     screen = _FakeScreen()
-    if changing:
-        # The screen Alt+Left goes back to: the list.
+    words = [OcrWord(text="Order 7 detail", x=20, y=16, width=140, height=22)]
+    if change:
+        # The screen Alt+Left leaves: the list read in place of the detail,
+        # or the detail still, one pixel of it changed.
         def press(key: str) -> None:
             screen.keys.append(key)
-            screen.png += b"list"
+            screen.png += b"\x01"
+            if change == "list":
+                words[:] = [OcrWord(text="Orders", x=20, y=16, width=80, height=22)]
 
         screen.press = press  # type: ignore[method-assign]
-    kernel = _fake_kernel(screen, pixel_catalog())
+    kernel = _fake_kernel(screen, pixel_catalog(), words=words)
     monkeypatch.setattr(pixel.sys, "platform", platform)
     _PixelListDetailPager(kernel, item_anchor="order_rows", fields={}).back()
     assert screen.keys == keys

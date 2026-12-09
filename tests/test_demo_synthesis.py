@@ -3412,15 +3412,76 @@ def test_aliased_keywords_beside_a_pair_list_and_canonical_keys(
         ('text="say \\"hi\\""', ["runs", 'say "hi"', ""]),
         ("text='it\\'s'", ["runs", "it's", ""]),
         ('internal:text="No\\trows"i', ["contains", "No rows", ""]),
+        ('text="Caf\\u00e9"', ["runs", "Cafu00e9", ""]),
+        ('"Caf\\u00e9"', ["runs", "Cafu00e9", ""]),
+        ('text="a\\\\b"', ["runs", "a\\b", ""]),
     ],
-    ids=["unicode-escape", "escaped-quote", "single-quoted", "tab-escape"],
+    ids=[
+        "unicode-escape",
+        "escaped-quote",
+        "single-quoted",
+        "tab-escape",
+        "public-unicode-kept",
+        "bare-unicode-kept",
+        "public-backslash",
+    ],
 )
 def test_a_quoted_text_query_is_read_with_its_escapes_undone(
     selector: str, want: list[str]
 ) -> None:
-    # Codex R39: Playwright reads a double-quoted text as JSON reads it, so
-    # "Café" is "Café", never "Cafu00e9".
+    # Codex R39: Playwright reads a double-quoted internal:text as JSON
+    # reads it, so "Caf\\u00e9" is "Café". Codex R40: a public text= (or a
+    # bare quoted string) only drops each backslash, keeping the character
+    # after it: "Caf\\u00e9" is "Cafu00e9".
     from openadapt.demo_synthesis import _selector_text, _text_engine
 
     assert _text_engine(selector) == want
     assert _selector_text(selector) == want
+
+
+def test_an_argument_named_after_a_record_id_is_no_anchor_parameter() -> None:
+    # Codex R40: "R123_anchor" ends like an anchor parameter but is none of
+    # the ops': its name is screen text, shifted with the record's ID, while
+    # item_anchor, a real parameter, is kept.
+    shifter = FormatPreservingPhiShifter(SECRET, today_ref=TODAY)
+    trace = DemoTrace(
+        {"row_id": "R123"},
+        [
+            {
+                "op": "collect_paginated",
+                "args": {"item_anchor": "go", "R123_anchor": "go"},
+                "result": [],
+            }
+        ],
+        {"status": "OK"},
+    )
+    out = shift_trace(
+        trace,
+        shifter,
+        input_schema={"row_id": "identifier"},
+        output_schema=OUT_SCHEMA,
+        catalog=_catalog(),
+    )
+    args = out["events"][0]["args"]
+    assert "item_anchor" in args
+    assert "R123" not in canonical_json(out["events"])
+
+
+def test_the_kernel_argument_names_are_the_collectors_parameters() -> None:
+    # Codex R40: the names kept as parameters are exactly those the kernels'
+    # collect_paginated and collect_list_and_detail take, so a new one is
+    # never shifted as text, nor an unknown "*_anchor" kept.
+    import inspect
+
+    from openadapt.demo_synthesis import _KERNEL_ARG_NAMES, PlaywrightAnchorKernel
+    from openadapt.demo_synthesis_pixel import PixelAnchorKernel
+
+    taken = {
+        name
+        for kernel in (PlaywrightAnchorKernel, PixelAnchorKernel)
+        for op in ("collect_paginated", "collect_list_and_detail")
+        for name, p in inspect.signature(getattr(kernel, op)).parameters.items()
+        if p.kind is inspect.Parameter.KEYWORD_ONLY
+    }
+    assert taken <= _KERNEL_ARG_NAMES
+    assert {n for n in _KERNEL_ARG_NAMES if n.endswith("_anchor")} <= taken

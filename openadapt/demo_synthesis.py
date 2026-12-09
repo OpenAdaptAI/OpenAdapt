@@ -798,7 +798,7 @@ class DemoTrace:
             if ev.get("anchor"):
                 used.add(ev["anchor"])
             for key, val in (ev.get("args") or {}).items():
-                if key.endswith("_anchor") and isinstance(val, str):
+                if key in _KERNEL_ANCHOR_ARGS and isinstance(val, str):
                     used.add(val)
                 if key == "fields" and isinstance(val, Mapping):
                     used.update(v for v in val.values() if isinstance(v, str))
@@ -813,12 +813,32 @@ class DemoTrace:
 #: field.
 _FIELD_NAME_LISTS = ("status_fields",)
 
-#: Keyword names of kernel calls (with any ``*_anchor`` name); any other
-#: argument name is screen text. Each is a parameter of the op, never text
-#: on the screen: an identifier "st" shifted inside "status_fields" would
-#: leave the collector's field list unaliased.
+#: The anchor parameters of the kernels' collectors (``collect_paginated``,
+#: ``collect_list_and_detail``): each names a catalog anchor. Only these:
+#: an argument "R123_anchor" ends like one but is screen text, the record
+#: ID in it shifted.
+_KERNEL_ANCHOR_ARGS = frozenset(
+    {
+        "item_anchor",
+        "next_anchor",
+        "next_disabled_anchor",
+        "copy_anchor",
+        "body_anchor",
+        "identity_anchor",
+        "empty_anchor",
+        "detail_identity_anchor",
+        "detail_ready_anchor",
+        "back_anchor",
+    }
+)
+
+#: Keyword names of kernel calls (:data:`_KERNEL_ANCHOR_ARGS` among them);
+#: any other argument name is screen text. Each is a parameter of the op,
+#: never text on the screen: an identifier "st" shifted inside
+#: "status_fields" would leave the collector's field list unaliased.
 _KERNEL_ARG_NAMES = frozenset(
     {
+        *_KERNEL_ANCHOR_ARGS,
         "fields",
         "identity",
         "skip_statuses",
@@ -831,10 +851,8 @@ _KERNEL_ARG_NAMES = frozenset(
 
 def _kernel_arg_name(key: Any) -> bool:
     """Whether ``key`` names a parameter of a kernel call
-    (:data:`_KERNEL_ARG_NAMES`, or an anchor's)."""
-    return isinstance(key, str) and (
-        key in _KERNEL_ARG_NAMES or key.endswith("_anchor")
-    )
+    (:data:`_KERNEL_ARG_NAMES`)."""
+    return isinstance(key, str) and key in _KERNEL_ARG_NAMES
 
 
 #: Output field types the runner and shifter understand.
@@ -903,7 +921,7 @@ def shift_trace(
                 out[key] = {fn(f, "arg_name"): anchor_arg(a, fn) for f, a in v.items()}
             elif k in _FIELD_NAME_LISTS and isinstance(v, (list, tuple)):
                 out[key] = [fn(f, "arg_name") for f in v]
-            elif isinstance(k, str) and k.endswith("_anchor"):
+            elif k in _KERNEL_ANCHOR_ARGS:
                 out[key] = anchor_arg(v, fn)
             else:
                 out[key] = any_value(v, fn)
@@ -1856,7 +1874,9 @@ def card_ocr_words(words: Sequence[Any]) -> list[Any]:
     first; and no control is near enough to join a neighbor, a control or a
     word, on whatever row Flow puts them (Flow takes x for that alone).
     Each line is centered on a band of its own, the lines as far apart, so
-    Flow's running middle never moves a word to another line."""
+    Flow's running middle never moves a word to another line, and each word
+    on it set right of the one before, so two read at one x keep their
+    order."""
     from openadapt_flow.pixel_prepare_card import OcrWord
 
     if (
@@ -1911,9 +1931,16 @@ def card_ocr_words(words: Sequence[Any]) -> list[Any]:
         # word on an edge's near side is given one.
         width = max(w.width, 1) if i + 1 < len(ordered) and edges[i + 1] else w.width
         h = w.height if w.height > 0 else 16
+        x = w.x + band * _CONTROL_APART
+        # Each word of a line right of the one before it: 4.2.0 takes a
+        # row's words by x, ties as it found them (by y), so "now?" set at
+        # the x of "Sync" before it, and centered higher for being taller,
+        # would read first.
+        if i and line_of[id(ordered[i - 1])] == line_of[id(w)]:
+            x = max(x, moved[id(ordered[i - 1])].x + 1)
         moved[id(w)] = dataclasses.replace(
             w,
-            x=w.x + band * _CONTROL_APART,
+            x=x,
             y=(line_of[id(w)] + 1) * _CONTROL_APART - h // 2,
             width=width,
         )
@@ -5543,9 +5570,10 @@ _TEXT_SELECTOR = re.compile(
 )
 
 
-def _unquote(raw: str) -> tuple[str, str] | None:
+def _unquote(raw: str, *, json_escapes: bool = True) -> tuple[str, str] | None:
     """A quoted string and what follows it (``"No rows"i`` is ``No rows``,
-    ``i``), escapes undone; None when ``raw`` is not one."""
+    ``i``), escapes undone (:func:`_unescape`); None when ``raw`` is not
+    one."""
     raw = raw.strip()
     if len(raw) < 2 or raw[0] not in "\"'":
         return None
@@ -5556,16 +5584,21 @@ def _unquote(raw: str) -> tuple[str, str] | None:
             i += 2
             continue
         if c == q:
-            return _unescape(raw[1:i], q), raw[i + 1 :].strip()
+            return _unescape(raw[1:i], q, json_escapes), raw[i + 1 :].strip()
         i += 1
     return None
 
 
-def _unescape(body: str, quote: str) -> str:
-    """A quoted string's ``body`` with its escapes undone as Playwright's
-    selector parser undoes them, JSON's (``"Caf\\u00e9"`` is "Café"), a
-    single-quoted one's ``\\'`` too; where JSON reads none, a backslash
-    keeps the character after it."""
+def _unescape(body: str, quote: str, json_escapes: bool = True) -> str:
+    """A quoted string's ``body`` with its escapes undone as Playwright
+    undoes them. An ``internal:text`` one is read as JSON
+    (``"Caf\\u00e9"`` is "Café"), a single-quoted one's ``\\'`` too; where
+    JSON reads none, a backslash keeps the character after it. A public
+    ``text=`` one (``json_escapes`` false) only drops each backslash and
+    keeps the character after it, as Playwright's text engine unquotes it:
+    ``"Caf\\u00e9"`` is "Cafu00e9"."""
+    if not json_escapes:
+        return re.sub(r"\\(.)", r"\1", body, flags=re.S)
     if quote == "'":
         # As the same string double-quoted: \' is ', " needs its escape.
         out, i = [], 0
@@ -5600,7 +5633,7 @@ def _selector_text(selector: str) -> list[str] | None:
     ``:has-text``, ``regex`` for a ``/.../`` one or ``:text-matches``; None
     for a selector that asks nothing of its text, or one not read here."""
     last = selector.split(">>")[-1].strip()
-    quoted = _unquote(last)
+    quoted = _unquote(last, json_escapes=False)
     if quoted is not None and not quoted[1]:
         return ["runs", _pw_spaces(quoted[0]), ""]
     m = _TEXT_SELECTOR.search(last)
@@ -5611,11 +5644,11 @@ def _selector_text(selector: str) -> list[str] | None:
         rx = re.fullmatch(r"/(.*)/([a-z]*)", body, re.S)
         if rx:
             return ["regex", rx.group(1), rx.group(2)]
-        quoted = _unquote(body)
+        internal = m.group("engine").startswith("internal:")
+        quoted = _unquote(body, json_escapes=internal)
         if quoted is None:
             return ["contains", _pw_spaces(body), ""]
         text, suffix = quoted
-        internal = m.group("engine").startswith("internal:")
         how = "contains" if suffix == "i" else "exact" if internal else "runs"
         return [how, _pw_spaces(text), ""]
     pseudo, arg = m.group("pseudo"), m.group("arg").strip()
@@ -5651,7 +5684,7 @@ def _text_engine(selector: str) -> list[str] | None:
     if body[:1] == "/" and body.rfind("/") > 0:
         cut = body.rfind("/")
         return ["regex", body[1:cut], body[cut + 1 :]]
-    quoted = _unquote(body)
+    quoted = _unquote(body, json_escapes=internal)
     if quoted is not None and internal and quoted[1] in ("", "i", "s"):
         how = "contains" if quoted[1] == "i" else "exact"
         return [how, _pw_spaces(quoted[0]), ""]
@@ -5709,14 +5742,17 @@ _EMPTY_ALONE_JS = (
   // it; nothing of a script, style or noscript, or of the head; a button
   // or submit input's value. Read as shown (seen), as a person reads it: a
   // reset input's value too, and nothing of an element not rendered
-  // (hidden, display: none, a template) nor text set visibility: hidden:
-  // "No rows" in two hidden spans beside a shown "Loading" is none of it.
+  // (hidden, display: none, a template) or painted at opacity 0 (its own,
+  // or an opacity(0) filter), nor text set visibility: hidden: "No rows"
+  // in two hidden or faded spans beside a shown "Loading" is none of it.
   const caches = [new Map(), new Map()];
   const skipped = e => ['SCRIPT', 'NOSCRIPT', 'STYLE', 'TEMPLATE'].includes(e.nodeName)
     || !!(e.ownerDocument.head && e.ownerDocument.head.contains(e));
   const unseen = e => {
     const s = getComputedStyle(e);
-    return s.display === 'none' || s.contentVisibility === 'hidden';
+    return s.display === 'none' || s.contentVisibility === 'hidden'
+      || (s.display !== 'contents'
+        && (parseFloat(s.opacity) <= 0 || filterZero(s.filter)));
   };
   const seenText = c => {
     const p = c.parentElement;
@@ -5755,11 +5791,16 @@ _EMPTY_ALONE_JS = (
     return v;
   };
   // Whether text t asks (how, want, flags) holds, as Playwright's matches:
-  // a regex with no state kept from one test to the next (its g or y flag
-  // would skip a match after a hidden one).
+  // a regex with its flags as given, each test from the start of the text
+  // (a g or y flag would skip a match after a hidden one), so a sticky y
+  // still matches only there.
   const asks = ([how, want, flags]) => {
-    const rx = how === 'regex' ? new RegExp(want, flags.replace(/[gy]/g, '')) : null;
-    return t => how === 'regex' ? rx.test(t.full)
+    const rx = how === 'regex' ? new RegExp(want, flags) : null;
+    const test = t => {
+      rx.lastIndex = 0;
+      return rx.test(t);
+    };
+    return t => how === 'regex' ? test(t.full)
       : how === 'runs' ? (!want && !t.runs.length) || t.runs.some(r => spaces(r) === want)
       : how === 'exact' ? t.spaced === want
       : t.spaced.toLowerCase().includes(want.toLowerCase());
@@ -5951,19 +5992,26 @@ _MODAL_READ_JS = (
         .reduce((n, k) => n + (parseFloat(ps[k]) || 0), 0));
   };
   const textWidth = (text, ps) => setWidth(ps) ?? measured(text, ps);
-  // How far right of its content box's left edge the text is drawn: in a
-  // box wider than the text, as its text-align sets it (a "From" set right
-  // in a 150px ::before is drawn at its right end), then its text-indent.
+  // How far right of its content box's left edge the text is drawn, as
+  // CSS sets its one line: its text-indent narrows the line at its start,
+  // and its alignment (text-align-last, the line being the last, else
+  // text-align; justify is start) places it in what is left, start-aligned
+  // when it overflows: a "From" set right in a 150px ::before indented
+  // 90px still ends at the box's right end.
   const inset = (text, ps) => {
     const rtl = ps.direction === 'rtl';
     const indent = parseFloat(ps.textIndent) || 0;
-    const cw = setWidth(ps);
-    const free = cw === null ? 0 : Math.max(0, cw - measured(text, ps));
-    const align = ps.textAlign.replace(/^-webkit-/, '');
-    const right = align === 'right' || (align === 'end' && !rtl)
-      || (align === 'start' && rtl);
-    const off = align === 'center' ? free / 2 : right ? free : 0;
-    return rtl ? off - indent : off + indent;
+    const tw = measured(text, ps);
+    // A box sized by its text is as wide as the text and its indent.
+    const cw = setWidth(ps) ?? Math.max(0, tw + indent);
+    const last = ps.textAlignLast.replace(/^-webkit-/, '');
+    let align = last !== 'auto' ? last : ps.textAlign.replace(/^-webkit-/, '');
+    if (align === 'justify' || align === 'match-parent') align = 'start';
+    // How much of the free room is put before the text, from its start.
+    const share = align === 'center' ? 0.5
+      : align === 'end' || align === (rtl ? 'left' : 'right') ? 1 : 0;
+    const free = Math.max(0, cw - indent - tw);
+    return rtl ? cw - indent - tw - share * free : indent + share * free;
   };
   // Where an element's ::before or ::after text (which) is drawn, as a
   // piece: no Range places it, but pseudoText() reads only such text laid
@@ -6818,10 +6866,11 @@ _TEXT_SHOWN_JS = (
 #: 4ch button, "Save" to "Drop" on show, moves by that offset, the pseudo
 #: itself or any box between it and the button moved (a span sliding in
 #: the button carries its ::before with it), while a page scrolled under
-#: an unchanged button moves both alike. Last, how its text is set in its
-#: box and the element's (text-indent, alignment, spacing, font size,
-#: padding, transform...): "SaveDrop" slid 4ch left by a text-indent on
-#: hover, its box held, shows "Drop".
+#: an unchanged button moves both alike. Last, a digest of how its text
+#: is set in its box and the element's: every computed style but those
+#: that only paint where the text is (a hover's colors, shadows, outline,
+#: cursor): "SaveDrop" slid 4ch left by a text-indent on hover, or "Save"
+#: set right by a text-align-last, its box held, shows other text.
 _PSEUDO_PLACE_JS = (
     "function (which, quads, origin) {"
     + _LOOK_JS
@@ -6846,15 +6895,43 @@ _PSEUDO_PLACE_JS = (
     }
   }
   if (x0 === Infinity) return null;
-  // How its text is set in its box, and the element's: a text-indent
-  // sliding "SaveDrop" 4ch left in its own clipped box draws "Drop" where
-  // "Save" was, its quads and clip unchanged.
-  const setting = ['textIndent', 'textAlign', 'letterSpacing', 'wordSpacing',
-    'direction', 'whiteSpace', 'fontSize', 'fontWeight', 'lineHeight',
-    'textTransform', 'overflow', 'clipPath', 'transform', 'paddingLeft',
-    'paddingTop', 'paddingRight', 'paddingBottom', 'marginLeft', 'marginTop'];
-  const set = [getComputedStyle(this, which), getComputedStyle(this)]
-    .map(st => setting.map(k => st[k]).join(';')).join('|');
+  // How its text is set in its box, and the element's: every computed
+  // style, but those that only paint where the text already is (a hover's
+  // highlight: any color, which many follow, shadows, outline, underline,
+  // cursor, and the transitions that ease them in). A text-indent or a
+  // text-align-last sliding "Save" out of its own clipped box leaves the
+  // button blank, its quads and clip unchanged. The text's own color and
+  // the box's opacity count only as clear or not: a label turned clear,
+  // or faded to opacity 0, is hidden; one dimmed to 0.8 still reads.
+  const PAINT_ONLY = new RegExp('(^|-)color$|^(cursor|outline(-.*)?'
+    + '|box-shadow|text-shadow|text-decoration(-(line|style|thickness))?'
+    + '|-webkit-text-decorations-in-effect|text-underline-(offset|position)'
+    + '|transition(-.*)?|animation(-.*)?)$');
+  const clearInk = v => v === 'transparent'
+    || /^rgba\\((?:[^,]*,){3}\\s*0(\\.0*)?\\)$|\\/\\s*0(\\.0*)?%?\\s*\\)$/.test(v);
+  const CLEAR = {color: clearInk, '-webkit-text-fill-color': clearInk,
+    opacity: v => parseFloat(v) <= 0};
+  const setting = st => {
+    const out = [];
+    for (let i = 0; i < st.length; i++) {
+      const k = st.item(i), v = st.getPropertyValue(k);
+      if (CLEAR[k]) out.push(`${k}:${CLEAR[k](v)}`);
+      else if (!k.startsWith('--') && !PAINT_ONLY.test(k)) out.push(`${k}:${v}`);
+    }
+    return out.join(';');
+  };
+  // Kept short, as two 32-bit hashes of it.
+  const digest = s => {
+    let a = 0x811c9dc5, b = 0x01000193;
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      a = Math.imul(a ^ c, 0x01000193) >>> 0;
+      b = (Math.imul(b, 31) + c) >>> 0;
+    }
+    return a.toString(16) + b.toString(16);
+  };
+  const set = digest([getComputedStyle(this, which), getComputedStyle(this)]
+    .map(setting).join('|'));
   return [x0, y0, y1 - y0, Math.round(x0 - own.left), Math.round(y0 - own.top),
     Math.round(l - own.left), Math.round(t - own.top), Math.round(r - l),
     Math.round(b - t), set];
@@ -7444,13 +7521,26 @@ class _PlaywrightPager:
                 for sel, _none, text in looks
             ]
             got = k.page.evaluate(_EMPTY_ALONE_JS, [*found, says, True])
-            if got is True and found[1][1] is not None:
-                # The rows queried again after that task: a state no node
-                # records (a checkbox's checked set by script, a value, the
-                # focus) shows a row the watch never saw come.
-                rows = [k._bind(h, left) for h in k.page.query_selector_all(sels[1])]
-                shows = k.page.evaluate(_SHOWN_JS, [sels[1], rows, "any"])
-                got = shows if shows == _UNREADABLE else got and shows is False
+            if got is True and (found[0][1] is not None or found[1][1] is not None):
+                # Each queried again after that task, the rows then the
+                # marker: a state no node records (a checkbox's checked set
+                # by script, a value, the focus) shows a row the watch never
+                # saw come, or clears the marker with the last row in one
+                # task, so the marker found shows only with none queried
+                # after it is still found, after the rows, shown and saying
+                # what it asks.
+                rows = found[1][1]
+                if rows is not None:
+                    rows = [
+                        k._bind(h, left) for h in k.page.query_selector_all(sels[1])
+                    ]
+                marker = found[0][1]
+                if marker is not None:
+                    marker = [
+                        k._bind(h, left) for h in k.page.query_selector_all(sels[0])
+                    ]
+                again = [[sels[0], marker, looks[0][2]], [sels[1], rows, looks[1][2]]]
+                got = k.page.evaluate(_EMPTY_ALONE_JS, [*again, says, False])
         k._still_home(left)
         if got == _UNREADABLE:
             raise Escalation("STALE_PAGE", "the page shows text that cannot be read")

@@ -8581,6 +8581,250 @@ def test_a_row_shown_by_a_state_no_node_records_is_no_empty_list(
         context.close()
 
 
+# --- Codex R40: indented aligned text, any style on hover, text= unquoting --
+
+
+@pytest.mark.parametrize(
+    "align",
+    ["text-align:right", "text-align:left;text-align-last:right"],
+    ids=["right", "last-right"],
+)
+def test_generated_text_set_right_past_its_indent_reads_where_it_is_drawn(
+    env: Env, align: str
+) -> None:
+    # Codex R40: each button's ::before is a 150px inline-block, its text
+    # set right with a 90px text-indent: the indent only narrows the line,
+    # so "From" still ends at the box's right edge (from 112px), left of
+    # the span after it, drawn 30px right of its place (180px): "From",
+    # then "To", in the order laid out.
+    site = _modal_site(
+        "<style>button{font:16px monospace;padding:0;text-align:left}"
+        "button::before{display:inline-block;width:150px;text-indent:90px;"
+        f'{align}}}#a::before{{content:"From"}}#b::before{{content:"To"}}'
+        ".m{position:relative;left:30px}</style>"
+        '<span class="modal-title">Copy which way?</span>'
+        '<button id="a" class="option"><span class="m">To</span></button> '
+        '<button id="b" class="option"><span class="m">From</span></button>'
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header",), {})
+        snap = kernel.probe_modal()
+        assert snap is not None and snap.options == ["FromTo", "ToFrom"]
+        kernel.choose_modal_option("ToFrom")
+        assert kernel.page.evaluate("window.presses") == ["b"]
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    ("hover", "presses"),
+    [
+        ("text-align-last:right", False),
+        ("writing-mode:vertical-lr", False),
+        ("color:red;background-color:#eef;cursor:pointer;outline:1px solid", True),
+        ("text-decoration:underline;opacity:0.8", True),
+        ("color:transparent", False),
+        ("opacity:0", False),
+        ("", True),
+    ],
+    ids=[
+        "text-align-last",
+        "writing-mode",
+        "highlight-only",
+        "underline-dim",
+        "clear-ink",
+        "faded",
+        "held",
+    ],
+)
+def test_a_closed_button_whose_generated_label_any_style_moves_is_not_pressed(
+    env: Env, hover: str, presses: bool
+) -> None:
+    # Codex R40: "Save" is set left in a 9ch ::before that a 4ch span clips.
+    # The pointer's arrival sets another style on it: text-align-last right
+    # moves "Save" out of the clip, the button blank, its box and clip held.
+    # A highlight (color, background, cursor, outline, underline, a dimming)
+    # moves nothing; a text color turned clear, or opacity 0, blanks it.
+    site = (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        '<div id="open" style="display:inline-block"></div><script>'
+        "window.opens = 0;"
+        "const host = document.getElementById('open');"
+        "const root = host.attachShadow({mode: 'closed'});"
+        "root.innerHTML = '<style>button{padding:0;border:0;font:16px monospace;"
+        "height:30px}span{display:inline-block;width:4ch;height:20px;"
+        'overflow:hidden;white-space:nowrap;vertical-align:top}span::before{content:"Save";'
+        f"display:inline-block;width:9ch;text-align-last:left}}span.on::before{{{hover}}}"
+        "</style><button><span></span></button>';"
+        "const b = root.querySelector('button'); b.onclick = () => window.opens++;"
+        "host.addEventListener('pointerenter', () => {"
+        " root.querySelector('span').className = 'on'; }, {once: true});"
+        "</script></body></html>"
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "open"), {})
+        if presses:
+            kernel.click("open")
+            assert kernel.page.evaluate("window.opens") == 1
+        else:
+            with pytest.raises(Escalation) as exc:
+                kernel.click("open")
+            assert exc.value.code == "STALE_PAGE"
+            assert kernel.page.evaluate("window.opens") == 0
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    ("item", "rows"),
+    [
+        ('text="Caf\\u00e9"', '<div id="row">Cafu00e9</div>'),
+        ('internal:text="Caf\\u00e9"s', '<div id="row">Caf&eacute;</div>'),
+        ("text=/^Data row/y", '<p id="row">Data row summary</p>'),
+    ],
+    ids=["public-literal-escape", "internal-json-escape", "sticky-at-start"],
+)
+def test_a_row_its_text_query_names_as_playwright_reads_it_is_found(
+    env: Env, item: str, rows: str
+) -> None:
+    # Codex R40: a public text="Café" keeps the u ("Cafu00e9", as
+    # Playwright's CSS-style unquoting reads it), an internal: one is JSON
+    # ("Café"); a sticky /y regex matches at the start of the text. Each
+    # row shows, so "No rows" beside it is no empty list.
+    from openadapt.demo_synthesis import _PlaywrightPager
+
+    site = _scroll_site("", f'<p id="empty">No rows</p>{rows}')
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        kernel = _site_kernel(
+            context,
+            site,
+            ("item", "next", "copy", "body", "header", "empty"),
+            {"item": item},
+        )
+        assert len(kernel.page.query_selector_all(item)) == 1
+        pager = _PlaywrightPager(
+            kernel, item_anchor="item", identity_anchor="header", empty_anchor="empty"
+        )
+        assert pager.empty_without_items() is False
+        kernel.page.evaluate("() => document.getElementById('row').remove()")
+        assert pager.empty_without_items() is True
+    finally:
+        context.close()
+
+
+def test_a_sticky_regex_matching_only_mid_text_finds_no_row(env: Env) -> None:
+    # Codex R40: /Data row/y is anchored where matching starts: "Loading
+    # Data row summary" is no row to Playwright, so "No rows" shown is an
+    # empty list, never a row read past the y flag.
+    from openadapt.demo_synthesis import _PlaywrightPager
+
+    item = "text=/Data row/y"
+    site = _scroll_site("", '<p id="empty">No rows</p><p>Loading Data row summary</p>')
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        kernel = _site_kernel(
+            context,
+            site,
+            ("item", "next", "copy", "body", "header", "empty"),
+            {"item": item},
+        )
+        assert kernel.page.query_selector_all(item) == []
+        pager = _PlaywrightPager(
+            kernel, item_anchor="item", identity_anchor="header", empty_anchor="empty"
+        )
+        assert pager.empty_without_items() is True
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "fade",
+    ["opacity:0", "filter:opacity(0)"],
+    ids=["opacity", "filter"],
+)
+def test_an_empty_marker_only_faded_text_spells_is_no_end(env: Env, fade: str) -> None:
+    # Codex R40: "No " and "rows" are spans at opacity 0 beside a shown
+    # "Loading": a person reads "Loading", no empty list. Shown, they are
+    # the marker.
+    from openadapt.demo_synthesis import _PlaywrightPager
+
+    site = _scroll_site(
+        "",
+        f'<div id="empty"><span style="{fade}">No </span>'
+        f'<span style="{fade}">rows</span><strong>Loading</strong></div>',
+    )
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        kernel = _site_kernel(
+            context,
+            site,
+            ("item", "next", "copy", "body", "header", "empty"),
+            {"empty": "text=No rows", "item": ".row"},
+        )
+        pager = _PlaywrightPager(
+            kernel, item_anchor="item", identity_anchor="header", empty_anchor="empty"
+        )
+        assert pager.empty_without_items() is False
+        kernel.page.evaluate(
+            "() => { document.getElementById('empty').innerHTML = 'No rows'; }"
+        )
+        assert pager.empty_without_items() is True
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("clears", [True, False], ids=["both-cleared", "never"])
+def test_a_marker_cleared_with_the_last_row_is_no_empty_list(
+    env: Env, clears: bool
+) -> None:
+    # Codex R40: the marker is a checked box, the rows checked boxes. Right
+    # after the marker is queried, both are unchecked in one task (no
+    # mutation): the marker never showed without a row, so no empty list.
+    from openadapt.demo_synthesis import _PlaywrightPager
+
+    site = _scroll_site(
+        "",
+        '<input id="empty" type="checkbox" checked>'
+        '<input class="row" type="checkbox" checked>',
+    )
+    marker = "#empty:checked >> visible=true"
+    item = "input.row:checked >> visible=true"
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        kernel = _site_kernel(
+            context,
+            site,
+            ("item", "next", "copy", "body", "header", "empty"),
+            {"empty": marker, "item": item},
+        )
+        pager = _PlaywrightPager(
+            kernel, item_anchor="item", identity_anchor="header", empty_anchor="empty"
+        )
+        page = kernel.page
+        if not clears:
+            page.evaluate("() => { document.querySelector('.row').checked = false; }")
+        query = page.query_selector_all
+        queried: list[str] = []
+
+        def clearing(sel: str) -> Any:
+            found = query(sel)
+            if sel == marker and not queried and clears:
+                page.evaluate(
+                    "() => { document.getElementById('empty').checked = false;"
+                    " document.querySelector('.row').checked = false; }"
+                )
+            queried.append(sel)
+            return found
+
+        page.query_selector_all = clearing  # type: ignore[method-assign]
+        assert pager.empty_without_items() is (not clears)
+    finally:
+        context.close()
+
+
 def test_a_still_dialog_with_no_box_in_a_fixed_overlay_is_answered(
     env: Env,
 ) -> None:
