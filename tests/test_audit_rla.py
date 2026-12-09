@@ -498,3 +498,11 @@ def test_reported_halt_wealth_agrees_with_the_decision():
     _feed(big, [True] * 400)
     assert big.bounds().e_halt == math.inf
     assert math.isfinite(big.bounds().log_e_halt)
+
+
+def test_requalify_also_retires_ids_seen_only_by_the_monitor():
+    gov = AutonomyGovernor(seed=9)
+    gov.monitor.observe_commit("x", gov.audit_sample_rate, False)
+    gov.requalify()
+    with pytest.raises(ValueError, match="duplicate"):
+        gov.observe_signed_commit("x", sampled=False)

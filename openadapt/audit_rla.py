@@ -316,7 +316,11 @@ class RiskLimitingAuditor:
     def register_commit(
         self, commit_id: str, sample_rate: float, sampled: Optional[bool] = None
     ) -> bool:
-        """Record a signed commit; return whether it is sampled for review."""
+        """Record a signed commit; return whether it is sampled for review.
+
+        With ``sampled=None`` the coin's chance is ``sample_rate`` rounded up
+        to the ``random()`` grid (a step of ``2**-53``); an ``ht`` monitor fed
+        the same commit should be given that rounded rate."""
         rate = self.check_new(commit_id, sample_rate, sampled)
         if sampled is None:
             sampled = self._rng.random() < _coin_rate(rate)
@@ -604,7 +608,7 @@ class AutonomyGovernor:
         """Start over after the workflow is fixed and re-qualified. Commit IDs
         seen before stay rejected, so replaying them cannot re-certify."""
         if self.auditor is not None:
-            self._retired |= self.auditor._seen
+            self._retired |= self.auditor._seen | self.monitor._seen
         alpha_max, delta, reviewer, arl, q_min = self._settings
         self.auditor = RiskLimitingAuditor(alpha_max, delta, reviewer)
         self.monitor = RegressionMonitor(alpha_max, arl, reviewer, "ht", q_min)
@@ -643,14 +647,15 @@ class AutonomyGovernor:
 
     def evaluate(self) -> GovernorDecision:
         a, m, b = self.auditor, self.monitor, self.auditor.bounds()
+        # Past the square root of each threshold, compared in log space.
+        near_halt = b.log_e_halt_now >= -0.5 * math.log(a.delta)
+        near_alarm = m.log_current >= 0.5 * math.log(m.arl)
         if self.mode is GovernorMode.HALTED_REQUALIFY or a.halted or m.alarmed:
             self.mode, reason = (
                 GovernorMode.HALTED_REQUALIFY,
                 "halted until re-qualified",
             )
-        elif b.log_e_halt_now >= -0.5 * math.log(
-            a.delta
-        ) or m.log_current >= 0.5 * math.log(m.arl):
+        elif near_halt or near_alarm:
             self.mode, reason = GovernorMode.THROTTLED, "rate may be above alpha_max"
         elif a.certified:
             self.mode, reason = GovernorMode.CERTIFIED_AUTO, "rate shown <= alpha_max"
