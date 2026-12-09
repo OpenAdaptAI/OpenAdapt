@@ -1463,7 +1463,8 @@ class PixelAnchorKernel:
             if not 0 <= index < len(rows):
                 raise Escalation("UNKNOWN_ANCHOR", "row is not on screen")
             row = rows[index]
-            return row[0], _spaced(" ".join(w.text for w in row))
+            # Case kept: a row whose "aB12" turns "Ab12" is another record.
+            return row[0], _spacing(" ".join(w.text for w in row))
         if not found:
             raise Escalation("UNKNOWN_ANCHOR", "control is not on screen")
         if len(found) > 1:
@@ -2062,7 +2063,12 @@ class _PixelPager:
         found = self.k._find(self.a["next_anchor"], png)
         if not found:
             return None
-        return ink_contrast(png, found[0]) >= self.k.disabled_contrast
+        states = {ink_contrast(png, w) >= self.k.disabled_contrast for w in found}
+        if len(states) > 1:
+            # One Next looks disabled and another enabled: ending the list
+            # on the first would silently drop the items after it.
+            raise Escalation("STALE_PAGE", "Next shows both enabled and disabled")
+        return states.pop()
 
     def point_at_next(self) -> None:
         """Move the pointer onto Next, without pressing it.

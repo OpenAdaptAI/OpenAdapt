@@ -4156,3 +4156,94 @@ def test_a_row_whose_text_changes_as_the_pointer_comes_is_not_pressed(
     else:
         kernel.click_row("order_rows", 0)
         assert len(screen.clicks) == 1
+
+
+# --- Codex R28: case kept in a row's recheck, conflicting Next controls ----
+
+
+def test_a_row_whose_identifier_changes_case_as_the_pointer_comes_is_not_pressed() -> (
+    None
+):
+    from openadapt_flow.pixel_prepare_card import OcrWord
+    from PIL import Image
+
+    # "Note aB12" reads "Note Ab12" once the pointer is on "Note": another
+    # record, though alike but for case.
+    screen = _FakeScreen()
+    first = screen.png
+    buf = io.BytesIO()
+    Image.new("RGB", (400, 200), "#fefefe").save(buf, format="PNG")
+    hovered = buf.getvalue()
+    screen.move = lambda x, y: setattr(screen, "png", hovered)  # type: ignore[method-assign]
+
+    def ocr(png: bytes) -> list[Any]:
+        return [
+            OcrWord(text="Note", x=20, y=70, width=50, height=20),
+            OcrWord(
+                text="aB12" if png == first else "Ab12", x=80, y=70, width=60, height=20
+            ),
+        ]
+
+    kernel = PixelAnchorKernel(
+        screen,  # type: ignore[arg-type]
+        pixel_catalog(),
+        InterruptState(table=LivingBranchTable(), portal_origin=PORTAL),
+        ocr_fn=ocr,
+        origin="http://127.0.0.1:1",
+    )
+    with pytest.raises(Escalation) as exc:
+        kernel.click_row("order_rows", 0)
+    assert exc.value.code == "STALE_PAGE"
+    assert screen.clicks == []
+
+
+@pytest.mark.parametrize(
+    ("inks", "state"),
+    [
+        (("#cccccc", "#000000"), None),
+        (("#000000", "#cccccc"), None),
+        (("#000000", "#000000"), True),
+        (("#cccccc", "#cccccc"), False),
+        (("#000000",), True),
+        (("#cccccc",), False),
+    ],
+    ids=["dim-then-dark", "dark-then-dim", "both-dark", "both-dim", "dark", "dim"],
+)
+def test_next_shown_both_enabled_and_disabled_halts(
+    inks: tuple[str, ...], state: bool | None
+) -> None:
+    from openadapt_flow.pixel_prepare_card import OcrWord
+    from PIL import Image, ImageDraw
+
+    from openadapt.demo_synthesis_pixel import _PixelPager
+
+    # Each Next's box half inked: #cccccc on white measures 51, black 255,
+    # either side of the 140 threshold.
+    image = Image.new("RGB", (900, 400), "white")
+    draw = ImageDraw.Draw(image)
+    words = []
+    for i, ink in enumerate(inks):
+        x = 100 + 300 * i
+        draw.rectangle((x, 255, x + 29, 274), fill=ink)
+        words.append(OcrWord(text="Next", x=x, y=255, width=60, height=20))
+    buf = io.BytesIO()
+    image.save(buf, format="PNG")
+    screen = _FakeScreen()
+    screen.png = buf.getvalue()
+    kernel = PixelAnchorKernel(
+        screen,  # type: ignore[arg-type]
+        pixel_catalog(),
+        InterruptState(table=LivingBranchTable(), portal_origin=PORTAL),
+        ocr_fn=lambda png: list(words),
+        origin="http://127.0.0.1:1",
+    )
+    pager = _PixelPager(kernel, next_anchor="note_next")
+    if state is None:
+        # Ending the list on the dim one would drop the items after the
+        # enabled one, unread.
+        with pytest.raises(Escalation) as exc:
+            pager.next_state()
+        assert exc.value.code == "STALE_PAGE"
+    else:
+        assert pager.next_state() is state
+    assert screen.clicks == []
