@@ -854,6 +854,15 @@
       setRunActive(Boolean(msg.active));
       return;
     }
+    // The tab left the run: drop its captions, including any queued for
+    // DOMContentLoaded.
+    if (msg.type === 'COPILOT_CLEAR_HIGHLIGHTS') {
+      pendingDomReadyHighlights = null;
+      clearCopilotHighlights();
+      lastAttentionScrollKey = '';
+      if (typeof sendResponse === 'function') sendResponse({ ok: true });
+      return;
+    }
     if (msg.type === 'COPILOT_APPLY_HIGHLIGHTS') {
       const applied = applyCopilotHighlights(msg.highlights, {
         forceScroll: Boolean(msg.forceScroll),

@@ -99,6 +99,19 @@ def _tab_id(worker, url: str) -> int:
     )
 
 
+def _bind_run_to(worker, url: str) -> int:
+    """Bind the Co-Pilot run to the tab showing ``url`` and return its id.
+
+    A run binds to the active web tab beside the side panel. Here the side
+    panel is itself the active tab, so the test names the run's tab.
+    """
+    tab_id = _tab_id(worker, url)
+    worker.evaluate(
+        "(tabId) => __openadaptExtensionBackground.setActiveRunTab(tabId)", tab_id
+    )
+    return tab_id
+
+
 def _frame(message: object) -> bytes:
     raw = json.dumps(message).encode("utf-8")
     return struct.pack("<I", len(raw)) + raw
@@ -407,6 +420,23 @@ _PORTAL_HTML = """<!doctype html>
 """
 
 
+# The page a run is bound to. It is the same form without the password field:
+# on the run's own tab a password field is a sign-in wall, and the run pauses
+# there for sign-in (as it does on main). The password page stays open as a
+# second tab that must never receive the run's highlights.
+_RUN_FORM_HTML = _PORTAL_HTML.replace(
+    """  <div class="field-group">
+    <label for="portal-password">Session Password</label>
+    <input id="portal-password" name="password" type="password" value="">
+  </div>
+""",
+    "",
+)
+assert _RUN_FORM_HTML != _PORTAL_HTML
+PORTAL_URL = "http://portal.local/form"
+RUN_FORM_URL = "http://portal.local/run-form"
+
+
 @pytest.fixture
 def chrome_copilot(tmp_path: Path):
     """Headless Chromium with unpacked extension, routed portal, and native host."""
@@ -456,7 +486,11 @@ def chrome_copilot(tmp_path: Path):
             lambda route: route.fulfill(
                 status=200,
                 content_type="text/html; charset=utf-8",
-                body=_PORTAL_HTML,
+                body=(
+                    _RUN_FORM_HTML
+                    if route.request.url.startswith(RUN_FORM_URL)
+                    else _PORTAL_HTML
+                ),
             ),
         )
 
@@ -473,9 +507,12 @@ def test_sidepanel_copilot_end_to_end_native_messaging_and_highlights(chrome_cop
 
     # 1. Open routed portal page and populate a live secret in its password field.
     portal_page = context.new_page()
-    quiescence = PageQuiescence(portal_page)
-    portal_page.goto("http://portal.local/form")
+    portal_page.goto(PORTAL_URL)
     portal_page.fill("#portal-password", LIVE_PORTAL_PASSWORD)
+    # The run's own tab: the same form, without the password field.
+    run_page = context.new_page()
+    quiescence = PageQuiescence(run_page)
+    run_page.goto(RUN_FORM_URL)
 
     # 2. Publish CopilotViewState with PREFILL_ENTITY_CONFLICT + UNGROUNDED_REQUIRED_FIELD.
     initial_state = CopilotViewState(
@@ -557,6 +594,8 @@ def test_sidepanel_copilot_end_to_end_native_messaging_and_highlights(chrome_cop
     panel_page.locator('#status-pill[data-status="action_needed"]').wait_for(
         timeout=10000
     )
+    _bind_run_to(worker, RUN_FORM_URL)
+    panel_page.locator("#refresh-btn").click()
     assert panel_page.locator("#status-pill").inner_text() == "Action Needed"
     assert panel_page.locator("#progress-counter").inner_text() == "4 / 6"
     assert (
@@ -596,9 +635,10 @@ def test_sidepanel_copilot_end_to_end_native_messaging_and_highlights(chrome_cop
         "Abort",
     ]
 
-    # 4. Verify content.js applied data-openadapt-copilot-state highlights on portal DOM
-    #    and scrolled attention target into view without disturbing PageQuiescence.
-    portal_page.wait_for_function(
+    # 4. Verify content.js applied data-openadapt-copilot-state highlights on the
+    #    run's page and scrolled attention target into view without disturbing
+    #    PageQuiescence.
+    run_page.wait_for_function(
         """() => (
             document.querySelector('#applicant-name')?.getAttribute('data-openadapt-copilot-state') === 'filled' &&
             document.querySelector('#entity-row-2')?.getAttribute('data-openadapt-copilot-state') === 'conflict' &&
@@ -608,21 +648,38 @@ def test_sidepanel_copilot_end_to_end_native_messaging_and_highlights(chrome_cop
         timeout=10000,
     )
     assert (
-        portal_page.locator("#entity-row-2").get_attribute(
+        run_page.locator("#entity-row-2").get_attribute(
             "data-openadapt-copilot-caption"
         )
         == "Prefilled row absent from dossier"
     )
     assert (
-        portal_page.locator("#coverage-tier").get_attribute(
+        run_page.locator("#coverage-tier").get_attribute(
             "data-openadapt-copilot-caption"
         )
         == "Operator input required"
     )
 
     # Wait briefly for settle window and verify PageQuiescence treats co-pilot highlights as quiet.
-    portal_page.wait_for_timeout(250)
+    run_page.wait_for_timeout(250)
     assert quiescence.probe(0.15) is True, quiescence.last_reason
+
+    # The other tab has the same fields, but the run's highlights never reach
+    # it: not from the sync broadcast, and not when it reloads.
+    assert (
+        portal_page.evaluate(
+            "() => document.querySelectorAll('[data-openadapt-copilot-state]').length"
+        )
+        == 0
+    )
+    portal_page.reload()
+    portal_page.wait_for_timeout(500)
+    assert (
+        portal_page.evaluate(
+            "() => document.querySelectorAll('[data-openadapt-copilot-state]').length"
+        )
+        == 0
+    )
 
     # 5. Click resolution controls inside sidepanel.html -> Native Messaging -> JSONL.
     ungrounded_card.locator('select[data-role="operator-input"]').select_option("plus")
@@ -720,14 +777,20 @@ def test_sidepanel_copilot_end_to_end_native_messaging_and_highlights(chrome_cop
     assert REDACTED_SECRET in outputs_text
     assert LIVE_PORTAL_PASSWORD not in outputs_text
 
-    # Stale conflict/halt highlights on the portal page are cleared on sync.
-    portal_page.wait_for_function(
+    # Stale conflict/halt highlights on the run's page are cleared on sync.
+    run_page.wait_for_function(
         """() => (
             document.querySelector('#applicant-name')?.getAttribute('data-openadapt-copilot-state') === 'filled' &&
             document.querySelector('#entity-row-2')?.getAttribute('data-openadapt-copilot-state') === null &&
             document.querySelector('#coverage-tier')?.getAttribute('data-openadapt-copilot-state') === null
         )""",
         timeout=10000,
+    )
+    assert (
+        portal_page.evaluate(
+            "() => document.querySelectorAll('[data-openadapt-copilot-state]').length"
+        )
+        == 0
     )
 
     # Confirm zero live secret exposure across all session files on disk.
@@ -743,8 +806,10 @@ def test_sidepanel_idle_running_text_input_badge_and_scroll(chrome_copilot):
     bridge = CopilotSessionBridge(session_dir)
 
     portal_page = context.new_page()
-    portal_page.goto("http://portal.local/form")
-    assert portal_page.evaluate("() => window.scrollY") == 0
+    portal_page.goto(PORTAL_URL)
+    run_page = context.new_page()
+    run_page.goto(RUN_FORM_URL)
+    assert run_page.evaluate("() => window.scrollY") == 0
 
     # 1. Before any state is published, sidepanel renders Idle.
     panel_page = context.new_page()
@@ -767,7 +832,8 @@ def test_sidepanel_idle_running_text_input_badge_and_scroll(chrome_copilot):
     )
     panel_page.locator("#refresh-btn").click()
     panel_page.locator('#status-pill[data-status="running"]').wait_for(timeout=10000)
-    portal_tab_id = _tab_id(worker, "http://portal.local/form")
+    portal_tab_id = _tab_id(worker, PORTAL_URL)
+    _bind_run_to(worker, RUN_FORM_URL)
     assert panel_page.locator("#status-pill").inner_text() == "Running"
     assert panel_page.locator("#progress-counter").inner_text() == "2 / 5"
 
@@ -854,6 +920,10 @@ def test_sidepanel_idle_running_text_input_badge_and_scroll(chrome_copilot):
     panel_page.locator('#status-pill[data-status="action_needed"]').wait_for(
         timeout=10000
     )
+    # The read-back outcome above ended the binding. The halted run is live
+    # again, so bind it to the form tab and sync once more to send the captions.
+    _bind_run_to(worker, RUN_FORM_URL)
+    panel_page.locator("#refresh-btn").click()
 
     # Verify Chrome action badge shows HALT while not recording, REC takes
     # precedence when recording, and clearing any password-field auth pause
@@ -870,7 +940,7 @@ def test_sidepanel_idle_running_text_input_badge_and_scroll(chrome_copilot):
     assert worker.evaluate("() => chrome.action.getBadgeText({})") == "HALT"
 
     # Verify first attention element (#coverage-tier below 1400px spacer) scrolled into view.
-    portal_page.wait_for_function("() => window.scrollY > 200", timeout=10000)
+    run_page.wait_for_function("() => window.scrollY > 200", timeout=10000)
 
     # Empty text input submission is blocked client-side before sending to native host.
     text_card = panel_page.locator('.halt-card[data-halt-id="halt-text-field"]')
