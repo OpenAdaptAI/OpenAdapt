@@ -505,9 +505,13 @@ def run_tutorial_workflow(
         ExecutionProfile,
         execution_profile_contract,
     )
+    from openadapt_flow.offline_seal import mark_synthetic_run
     from openadapt_flow.run_gate import build_runtime_authorization, evaluate_run_gate
     from openadapt_flow.runtime import Replayer
 
+    # MockMed is synthetic: marked before report.json exists, so no Seal with
+    # this computer's key is written over the run, receipts on or off.
+    mark_synthetic_run(run_dir)
     if entry_query is None:
         entry_query = TUTORIAL_ENTRY_QUERY
     delay = _validated_presentation_delay(presentation_delay_s)

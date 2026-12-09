@@ -1266,7 +1266,7 @@ def _last_quickstart_root(cwd: Optional[Path] = None) -> Optional[Path]:
 def _quickstart_more(out: Optional[Path], app: str) -> None:
     """``openadapt quickstart --more``: every next step, then exit."""
     from openadapt.quickstart import next_steps
-    from openadapt.quickstart.engine import SealFacts, is_signed_run
+    from openadapt.quickstart.engine import DEMO_KEYS_FILE, SealFacts, is_signed_run
     from openadapt.quickstart.story import Outcome
     from openadapt.quickstart.view import more_lines
 
@@ -1275,7 +1275,11 @@ def _quickstart_more(out: Optional[Path], app: str) -> None:
         root = Path(_DEFAULT_QUICKSTART_DIR).resolve()
     seal_page = root / "run-1" / "seal.html"
     sealed = is_signed_run(root / "run-1")
-    outcome = Outcome(root=root, seal=SealFacts("", 1) if sealed else None)
+    # MockMed runs are demo-signed: the printed verify command names the
+    # demo key registry the quickstart wrote beside them.
+    keys = root / DEMO_KEYS_FILE
+    facts = SealFacts("", 1, keys=keys if keys.is_file() else None)
+    outcome = Outcome(root=root, seal=facts if sealed else None)
     steps = next_steps(
         _hint,
         _shell_quote,

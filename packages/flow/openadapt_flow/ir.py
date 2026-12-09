@@ -6764,18 +6764,16 @@ class RunReport(BaseModel):
             raise ValueError("report filename must be one local file name")
         path = run / filename
         payload = self.report_bytes()
+        from openadapt_flow import report_writes
         from openadapt_flow import sealed_set as _sealed
 
+        report_writes.note(run, payload)  # signed after the command only if it's ours
         if _sealed.is_sealed_path(path):
             # The run of a sealed bundle: the report is encrypted in memory.
             _sealed.write_bytes(path, payload)
             return path
         temporary = run / (f".{filename}.{os.getpid()}.{secrets.token_hex(8)}.tmp")
-        descriptor = os.open(
-            temporary,
-            os.O_CREAT | os.O_EXCL | os.O_WRONLY,
-            0o600,
-        )
+        descriptor = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         try:
             with os.fdopen(descriptor, "wb") as handle:
                 handle.write(payload)

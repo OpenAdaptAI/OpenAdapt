@@ -2946,7 +2946,9 @@ def _cmd_replay(args: argparse.Namespace) -> int:
     if getattr(args, "demo_app", False):
         from openadapt_flow.cli_replay_setup import demo_app_refusal
 
-        refused = demo_app_refusal(args, cfg, backend_cfg, _normalize_kind)
+        refused = demo_app_refusal(
+            args, cfg, backend_cfg, _normalize_kind, api_actuator
+        )
         if refused is not None:
             return refused
     refused = _enforce_surface_binding(args, workflow, backend_cfg, operation=operation)
@@ -3155,12 +3157,13 @@ def _cmd_replay(args: argparse.Namespace) -> int:
 
     stop = None
     if url is None and demo_app:
+        from openadapt_flow.cli_replay_setup import demo_app_dispatched
         from openadapt_flow.tutorial import start_demo_app_for_replay
 
         url, stop, demo_effect_verifier = start_demo_app_for_replay(
             workflow=workflow, drift=args.drift
         )
-        args._demo_app_dispatched = True  # the receipt signer reads this
+        demo_app_dispatched(args, run_dir)  # the receipt signer reads this
         if effect_verifier is None and demo_effect_verifier is not None:
             effect_verifier = demo_effect_verifier
         drift_note = f" (drift: {args.drift})" if args.drift else ""
@@ -10299,13 +10302,11 @@ def main(
             # object is not a CLI flag, path exemption or serialized capability.
             if record_check_proof_source is not None:
                 args._record_check_proof_source = record_check_proof_source
-            from openadapt_flow.receipt_record import post_command_notes, report_digest
+            from openadapt_flow.receipt_record import post_command_notes
 
-            # A report.json with the same bytes after the command is not its own.
-            before = report_digest(getattr(args, "run_dir", None))
             code = args.func(args)
             # Terminal handlers sign receipts. Keep the old Seal here for one release.
-            for note in post_command_notes(args, report_before=before):
+            for note in post_command_notes(args):
                 print(note, file=sys.stderr)
             return code
         except (sealed_set.SealedSetError, at_rest.AtRestRefused) as exc:

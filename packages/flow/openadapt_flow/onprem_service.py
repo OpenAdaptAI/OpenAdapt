@@ -157,12 +157,21 @@ def audit_allow(root: Path, env: Mapping[str, str]) -> tuple[Any, ...]:
 
 def seal_unsealed_runs(runs_dir: Path, seal_home: Path) -> "tuple[int, list[str]]":
     """Seal every finished run that has a report and no Seal yet."""
-    from openadapt_flow.offline_seal import SEAL_FILE, LocalSealError, seal_run
+    from openadapt_flow.offline_seal import (
+        SEAL_FILE,
+        LocalSealError,
+        is_synthetic_run,
+        seal_run,
+    )
 
     sealed, errors = 0, []
     if not runs_dir.is_dir():
         return 0, []
     for run in sorted(p for p in runs_dir.iterdir() if p.is_dir()):
+        if is_synthetic_run(run):
+            # A run on a synthetic app, marked before its report was written:
+            # the demo key's, never this key's, receipt or not.
+            continue
         if (run / "report.json").is_file() and not (run / SEAL_FILE).exists():
             try:
                 seal_run(run, home=seal_home)
@@ -170,7 +179,7 @@ def seal_unsealed_runs(runs_dir: Path, seal_home: Path) -> "tuple[int, list[str]
             except LocalSealError as exc:
                 # Another key signed its receipt (a run on a synthetic app):
                 # never this key's run, and not an error to repeat every cycle.
-                if exc.code != "receipt_signed_elsewhere":
+                if exc.code not in ("receipt_signed_elsewhere", "synthetic_run"):
                     errors.append(f"{run.name}: {exc.code}")
     return sealed, errors
 

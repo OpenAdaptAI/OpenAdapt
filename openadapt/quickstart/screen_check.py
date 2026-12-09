@@ -170,10 +170,14 @@ def run_checked(
         ExecutionProfile,
         execution_profile_contract,
     )
+    from openadapt_flow.offline_seal import mark_synthetic_run
     from openadapt_flow.run_gate import build_runtime_authorization, evaluate_run_gate
     from openadapt_flow.runtime import Replayer
     from openadapt_flow.runtime.effects.onscreen import OnScreenReadbackVerifier
 
+    # The clinic app is synthetic: marked before report.json exists, so no
+    # Seal with this computer's key is written over the run, receipts on or off.
+    mark_synthetic_run(run_dir)
     base = base_url.rstrip("/")
     if reset:
         from openadapt_flow.tutorial import _http_json

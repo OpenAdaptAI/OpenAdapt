@@ -1180,3 +1180,68 @@ def test_a_quickstart_with_receipts_off_counts_no_demo_run(tmp_path, monkeypatch
     run = _quickstart_facts(_run(tmp_path, "VERIFIED", "run-1"))
     assert engine.FlowEngine(tmp_path, visible=False).seal([run]) is None
     assert not (tmp_path / engine.DEMO_KEYS_FILE).exists()
+
+
+def test_quickstart_more_prints_a_verify_command_that_passes(tmp_path):
+    """The public ``quickstart --more`` names the demo key registry it wrote."""
+    import shlex
+
+    from openadapt.quickstart import engine
+
+    root = tmp_path / "quickstart"
+    root.mkdir()
+    run = _quickstart_facts(_run(root, "VERIFIED", "run-1"))
+    assert engine.FlowEngine(root, visible=False).seal([run]) is not None
+    assert (root / engine.DEMO_KEYS_FILE).is_file()
+    more = CliRunner().invoke(
+        main, ["quickstart", "--more", "--out", str(root)], catch_exceptions=False
+    )
+    assert more.exit_code == 0, more.output
+    (line,) = [
+        line for line in more.output.splitlines() if "Check every receipt" in line
+    ]
+    words = shlex.split(line[line.index(" verify ") + 1 :])
+    assert "--keys" in words, line
+    checked = _verify(*words[1:])
+    assert checked.exit_code == 0, checked.output
+    assert "Demo key" in checked.output
+    plain = _verify(str(root))
+    assert plain.exit_code == 1
+    assert "unknown" in plain.output.lower()
+
+
+def test_a_synthetic_quickstart_with_receipts_off_never_opens_key_storage(
+    tmp_path, monkeypatch
+):
+    from openadapt.quickstart import engine
+
+    blocker = tmp_path / "seal-home-is-a-file"
+    blocker.write_text("")
+    monkeypatch.setenv("OPENADAPT_SEAL_HOME", str(blocker))
+    monkeypatch.setenv("OPENADAPT_RECEIPT", "off")
+    run = _quickstart_facts(_run(tmp_path, "VERIFIED", "run-1"))
+    assert engine.seal_runs([run], synthetic=True) is None
+    graph = {"bundle": {"provenance": {"content_digest": BUNDLE}}}
+    monkeypatch.setattr("openadapt.seal_view.bundle_graph", lambda _d: graph)
+    assert engine.FlowEngine(tmp_path, visible=False).seal_pages([run]).verified is None
+    assert blocker.is_file()
+
+
+def test_the_seal_page_is_a_run_the_demo_key_signed(tmp_path, monkeypatch):
+    """In a mixed set the page is never a machine-signed run left out of the count."""
+    import dataclasses
+
+    from openadapt.quickstart import engine
+
+    machine = _quickstart_facts(_run(tmp_path, "VERIFIED", "run-1"))
+    demo = dataclasses.replace(
+        _quickstart_facts(_run(tmp_path, "VERIFIED", "run-2")), index=2
+    )
+    assert receipt_after_run(machine.run_dir)  # this computer's Seal key
+    sealed = engine.seal_runs([machine, demo], synthetic=True)
+    assert sealed is not None and sealed.sealed == 1
+    graph = {"bundle": {"provenance": {"content_digest": BUNDLE}}}
+    monkeypatch.setattr("openadapt.seal_view.bundle_graph", lambda _d: graph)
+    pages = engine.FlowEngine(tmp_path, visible=False).seal_pages([machine, demo])
+    assert pages.verified == demo.run_dir / "seal.html"
+    assert not (machine.run_dir / "seal.html").exists()

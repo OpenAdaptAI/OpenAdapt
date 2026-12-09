@@ -344,6 +344,10 @@ def test_no_caller_of_seal_run_machine_signs_a_demo_signed_run(home, tmp_path):
     assert (real / "seal.json").is_file()
     with pytest.raises(LocalSealError) as refused:
         seal_run(demo, home=home)
+    assert refused.value.code == "synthetic_run"
+    (demo / ".synthetic_app").unlink()  # the receipt alone still refuses
+    with pytest.raises(LocalSealError) as refused:
+        seal_run(demo, home=home)
     assert refused.value.code == "receipt_signed_elsewhere"
     assert not (demo / "seal.json").exists()
 
@@ -375,3 +379,201 @@ def test_demo_app_refuses_a_secondary_surface(tmp_path, monkeypatch, capsys, whe
         argv += ["--config", str(config)]
     assert cli._cmd_replay(cli.build_parser().parse_args(argv)) == 2
     assert "REFUSED: --demo-app" in capsys.readouterr().out
+
+
+def _drop_marker(run: Path) -> Path:
+    """A run from before the synthetic marker: only its receipt says demo."""
+    (run / ".synthetic_app").unlink(missing_ok=True)
+    return run
+
+
+def test_an_existing_seal_is_not_returned_over_a_demo_signed_receipt(home, tmp_path):
+    """The idempotent return checks the receipt's signer first."""
+    from openadapt_flow.offline_seal import LocalSealError, seal_run
+
+    run = _run(tmp_path, "sealed-then-demo")
+    seal_run(run, home=home)
+    assert receipt_after_run(run, synthetic=True)
+    _drop_marker(run)
+    with pytest.raises(LocalSealError) as refused:
+        seal_run(run, home=home)
+    assert refused.value.code == "receipt_signed_elsewhere"
+
+
+@pytest.mark.parametrize("content", ["{not json", "[]", '{"payload": 1}'])
+def test_an_unreadable_receipt_is_never_read_as_unsigned(home, tmp_path, content):
+    from openadapt_flow.offline_seal import LocalSealError, seal_run
+    from openadapt_flow.onprem_service import seal_unsealed_runs
+
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    run = _run(runs, "corrupt-receipt")
+    (run / "receipt.json").write_text(content)
+    with pytest.raises(LocalSealError) as refused:
+        seal_run(run, home=home)
+    assert refused.value.code == "receipt_unreadable"
+    assert seal_unsealed_runs(runs, home) == (
+        0,
+        ["corrupt-receipt: receipt_unreadable"],
+    )
+    assert not (run / "seal.json").exists()
+
+
+def test_a_mixed_or_forged_receipt_is_signed_elsewhere(home, tmp_path):
+    """The keyid strings are not trusted: each signature is checked."""
+    from openadapt_flow.offline_seal import LocalSealError, seal_run
+
+    seal = signer_for(home)
+    mixed = _drop_marker(_run(tmp_path, "mixed"))
+    receipt_after_run(mixed, synthetic=True)
+    _drop_marker(mixed)
+    envelope = json.loads((mixed / "receipt.json").read_text())
+    both = r.add_signature(envelope, seal.key_id, seal.sign)
+    (mixed / "receipt.json").write_text(json.dumps(both))
+
+    forged = _run(tmp_path, "forged")
+    receipt_after_run(forged, synthetic=True)
+    _drop_marker(forged)
+    envelope = json.loads((forged / "receipt.json").read_text())
+    envelope["signatures"][0]["keyid"] = seal.key_id  # the demo key's signature
+    (forged / "receipt.json").write_text(json.dumps(envelope))
+
+    for run in (mixed, forged):
+        with pytest.raises(LocalSealError) as refused:
+            seal_run(run, home=home)
+        assert refused.value.code == "receipt_signed_elsewhere"
+        assert not (run / "seal.json").exists()
+
+
+def test_a_demo_run_with_receipts_off_is_never_machine_signed(
+    home, tmp_path, monkeypatch
+):
+    """The synthetic marker, not receipt.json, keeps the sweep off a demo run."""
+    from openadapt_flow.offline_seal import LocalSealError, seal_run
+    from openadapt_flow.onprem_service import seal_unsealed_runs
+
+    monkeypatch.setenv("OPENADAPT_RECEIPT", "off")
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    demo = _run(runs, "demo-receipt-off")
+    assert receipt_after_run(demo, synthetic=True) is None
+    assert not (demo / "receipt.json").exists()
+    assert seal_unsealed_runs(runs, home) == (0, [])
+    with pytest.raises(LocalSealError) as refused:
+        seal_run(demo, home=home)
+    assert refused.value.code == "synthetic_run"
+    assert not (demo / "seal.json").exists()
+
+
+def test_demo_app_marks_the_run_synthetic_before_the_replay_starts(
+    home, tmp_path, monkeypatch
+):
+    """The sweep can see the mark before report.json or receipt.json exists."""
+    import openadapt_flow.__main__ as cli
+
+    run = tmp_path / "demo-run"
+    seen: list[bool] = []
+
+    def demo_app(**_k):
+        return "http://127.0.0.1:9/", lambda: None, None
+
+    def no_browser():
+        seen.append((run / ".synthetic_app").exists())
+        raise RuntimeError("no browser in this test")
+
+    monkeypatch.setattr("openadapt_flow.tutorial.start_demo_app_for_replay", demo_app)
+    monkeypatch.setattr("playwright.sync_api.sync_playwright", no_browser)
+    bundle = _empty_bundle(tmp_path, monkeypatch)
+    argv = ["replay", str(bundle), "--demo-app", "--run-dir", str(run)]
+    with pytest.raises(RuntimeError, match="no browser"):
+        cli._cmd_replay(cli.build_parser().parse_args(argv))
+    assert seen == [True]
+    assert not (run / "report.json").exists()
+
+
+def test_a_refused_replay_never_seals_a_concurrent_writers_report(
+    home, tmp_path, monkeypatch
+):
+    """report.json that appears during a refused command is not this command's."""
+    import openadapt_flow.__main__ as cli
+
+    run = tmp_path / "shared"
+    run.mkdir()
+
+    def refused_while_another_writes(args):
+        (run / "report.json").write_text(json.dumps(REPORT, indent=2))
+        return 2
+
+    monkeypatch.setattr(cli, "_cmd_replay", refused_while_another_writes)
+    bundle = _empty_bundle(tmp_path, monkeypatch)
+    assert cli.main(["replay", str(bundle), "--run-dir", str(run)]) == 2
+    assert not (run / "seal.json").exists()
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--api-base-url", "http://127.0.0.1:9/"],
+        ["--api-actuator"],
+        ["--config", "{config}"],
+    ],
+)
+def test_demo_app_refuses_a_configured_api_actuator(
+    tmp_path, monkeypatch, capsys, flags
+):
+    """An API actuator would write to a real endpoint under a demo receipt."""
+    import openadapt_flow.__main__ as cli
+
+    def never(*_a, **_k):
+        raise AssertionError("started the demo app with an API actuator")
+
+    monkeypatch.setattr("openadapt_flow.tutorial.start_demo_app_for_replay", never)
+    config = tmp_path / "deploy.yaml"
+    config.write_text("actuation:\n  api: true\n  base_url: http://127.0.0.1:9/\n")
+    bundle = _empty_bundle(tmp_path, monkeypatch)
+    argv = ["replay", str(bundle), "--demo-app", "--run-dir", str(tmp_path / "r")]
+    argv += [f.format(config=config) for f in flags]
+    assert cli._cmd_replay(cli.build_parser().parse_args(argv)) == 2
+    assert "REFUSED: --demo-app" in capsys.readouterr().out
+
+
+def test_triage_plan_with_run_dirs_reaches_its_handler(home, tmp_path):
+    """--run-dir is repeatable on triage plan; the receipt hook leaves it alone."""
+    import openadapt_flow.__main__ as cli
+    from openadapt_flow.ir import RunReport
+
+    run = tmp_path / "run"
+    RunReport(
+        workflow_name="w",
+        started_at="2026-12-09T00:00:00Z",
+        execution_outcome="VERIFIED",
+        results=[],
+    ).save(run)
+    out = tmp_path / "plan.json"
+    argv = ["triage", "plan", "--run-dir", str(run), "--mode", "not_gated"]
+    assert cli.main(argv + ["--out", str(out)]) == 0
+    assert out.is_file()
+    assert not (run / "seal.json").exists()
+
+
+def test_disabled_signing_never_opens_key_storage(tmp_path, monkeypatch):
+    """With signing off, the post-command hook never touches the Seal home."""
+    from openadapt_flow.ir import RunReport
+    from openadapt_flow.receipt_record import after_run_notes
+
+    blocker = tmp_path / "seal-home-is-a-file"
+    blocker.write_text("")
+    monkeypatch.setenv("OPENADAPT_SEAL_HOME", str(blocker))
+    monkeypatch.setenv("OPENADAPT_LOCAL_SEAL", "off")
+    monkeypatch.setenv("OPENADAPT_RECEIPT", "off")
+    run = tmp_path / "run"
+    RunReport(
+        workflow_name="w",
+        started_at="2026-12-09T00:00:00Z",
+        execution_outcome="VERIFIED",
+        results=[],
+    ).save(run)
+    (run / "receipt.json").write_text("{}")
+    for run_dir in (run, tmp_path / "no-report"):
+        assert after_run_notes(str(run_dir), include_receipt=False) == []
+    assert blocker.is_file()

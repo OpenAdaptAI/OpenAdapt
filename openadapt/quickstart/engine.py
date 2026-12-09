@@ -897,12 +897,12 @@ class FlowEngine:
             )
 
         pages = SealPages()
-        # Runs finish in any order; the page is run 1's when it checked.
-        first = min(
-            (run for run in runs if run.checked), key=lambda r: r.index, default=None
-        )
-        # A MockMed run has only its demo-signed receipt.json, no seal.json.
-        if first is not None and is_signed_run(first.run_dir):
+        # Runs finish in any order; the page is the first checked run's that
+        # the demo key signed, the same runs ``seal`` counted. A MockMed run
+        # has only its demo-signed receipt.json, no seal.json.
+        signed = demo_signed_runs([run for run in runs if run.checked])
+        first = min(signed, key=lambda r: r.index, default=None)
+        if first is not None:
             pages.verified = page(first.run_dir, f"Run {first.index} of {len(runs)}")
         return pages
 
@@ -916,8 +916,6 @@ def seal_runs(runs: list[RunFacts], *, synthetic: bool = False) -> Optional[Seal
 
     try:
         from openadapt_flow.offline_seal import demo_signer_for, seal_home, seal_run
-        from openadapt_flow.receipt_record import verify_run_receipt
-        from openadapt_types.receipt import parse_registry
     except ImportError:
         return None
     # Every run gets a receipt, whatever its outcome; signing isn't grading.
@@ -928,8 +926,7 @@ def seal_runs(runs: list[RunFacts], *, synthetic: bool = False) -> Optional[Seal
         # on a synthetic app is never signed with that key. The receipt is it,
         # counted only when the demo key signed it: a receipt another key
         # signed earlier was kept, not replaced.
-        demo = parse_registry(demo_key_registry())
-        checked = [r for r in checked if verify_run_receipt(r.run_dir, demo).ok]
+        checked = demo_signed_runs(checked)
         if not checked:
             return None
         return SealFacts(
@@ -957,6 +954,25 @@ def demo_key_registry() -> dict[str, Any]:
 
     entry = demo_signer_for(seal_home()).registry_entry()
     return {"schema": REGISTRY_SCHEMA, "keys": [{**entry, "role": "demo"}]}
+
+
+def demo_signed_runs(runs: list[RunFacts]) -> list[RunFacts]:
+    """The runs whose ``receipt.json`` verifies under this computer's demo key.
+
+    With no receipt to check (receipts off), no key is opened or created.
+    """
+    with_receipts = [
+        run for run in runs if (Path(run.run_dir) / "receipt.json").is_file()
+    ]
+    if not with_receipts:
+        return []
+    try:
+        from openadapt_flow.receipt_record import verify_run_receipt
+        from openadapt_types.receipt import parse_registry
+    except ImportError:
+        return []
+    demo = parse_registry(demo_key_registry())
+    return [r for r in with_receipts if verify_run_receipt(r.run_dir, demo).ok]
 
 
 def is_signed_run(run_dir: Path) -> bool:

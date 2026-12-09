@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import argparse
-from typing import TYPE_CHECKING, Callable, Mapping
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Callable, Mapping
 
 if TYPE_CHECKING:
     from openadapt_flow.deployment import (
@@ -130,11 +131,14 @@ def demo_app_refusal(
     cfg: DeploymentConfig,
     backend_cfg: BackendConfig,
     normalize_kind: Callable[[str], str],
+    api_actuator: Any = None,
 ) -> int | None:
     """Refuse ``--demo-app`` with anything but one local web session, or None.
 
     Checked before any worker, browser or demo app starts: the demo app is
-    one synthetic web session, never a worker pool's configured targets.
+    one synthetic web session, never a worker pool's configured targets, and
+    never an API actuator's endpoint (``actuation.api``, ``--api-base-url``,
+    ``--api-actuator``), which would be written to under a synthetic receipt.
     """
     from openadapt_flow.cli_worklist_pool import requested_pool
 
@@ -164,4 +168,24 @@ def demo_app_refusal(
             "app with --surface or the config's surfaces:. Nothing was executed."
         )
         return 2
+    if api_actuator is not None or cfg.actuation.api:
+        print(
+            "REFUSED: --demo-app is one synthetic app; it can't write through an "
+            "API actuator (actuation.api, --api-base-url or --api-actuator). "
+            "Nothing was executed."
+        )
+        return 2
     return None
+
+
+def demo_app_dispatched(args: argparse.Namespace, run_dir: Path) -> None:
+    """The replay goes to the bundled demo app: say so before it starts.
+
+    The receipt signer reads the flag; the run folder's synthetic marker is
+    there before report.json, so no Seal with this computer's key (the CLI's
+    or the on-prem sweep's) is written over it, receipts on or off.
+    """
+    from openadapt_flow.offline_seal import mark_synthetic_run
+
+    args._demo_app_dispatched = True
+    mark_synthetic_run(run_dir)
