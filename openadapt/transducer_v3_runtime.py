@@ -355,16 +355,21 @@ def _norm_text(text: str) -> str:
     return re.sub(r"\s+", " ", str(text)).strip().lower()
 
 
-def _whole_token(value: str, text: str, uris: bool = False) -> bool:
+def _whole_token(
+    value: str, text: str, uris: bool = False, lined: str | None = None
+) -> bool:
     """``value`` appears in ``text`` as a whole token: ``units 1`` is not found
     inside ``units 12``, nor ``PA1468922`` inside ``PA14689226``. With
     ``uris``, each URI ``value`` holds is a whole URI of ``text`` there
     (:func:`~openadapt.transducer_fields.uri_spans`), starting and
     ending where it does: ``urn:demo:A/1 to urn:demo:A`` is never the start
-    of ``urn:demo:A/1 to urn:demo:A/1``, nor of ``... urn:demo:A?x``."""
+    of ``urn:demo:A/1 to urn:demo:A/1``, nor of ``... urn:demo:A?x``. Its
+    URIs are read on ``lined``, ``text`` with its line breaks where they
+    stand (:func:`~openadapt.transducer_fields.fold_outside_uris`), when
+    given: a line break after a URI ends it as its line's own."""
     rx = rf"(?=(?<![\w.-]){re.escape(value)}(?![\w-]|\.\w))"
     want = uri_spans(value) if uris else []
-    shown = set(uri_spans(text)) if want else set()
+    shown = set(uri_spans(text if lined is None else lined)) if want else set()
     return any(
         all((m.start() + a, m.start() + b) in shown for a, b in want)
         for m in re.finditer(rx, text)
@@ -1158,11 +1163,15 @@ def _shows_pins(text: str, pins: Mapping[str, str]) -> bool:
         # longer one (``urn:demo:A`` of ``urn:demo:A/1``: :func:`_whole_token`).
         if uri_spans(value):
             raw = mask_uris_but(values, uris_of(value))
-            pin, shown = fold_outside_uris(str(value)), fold_outside_uris(raw)
+            # Its URIs read on the lines as shown, each space one character
+            # on both, so a ``,`` ending a line (``Ref: urn:demo:A,`` then
+            # ``Phase: Done``) stays its URI's own.
+            lined = fold_outside_uris(raw, lines=True)
+            pin, shown = fold_outside_uris(str(value)), lined.replace("\n", " ")
         else:
             raw = mask_uris(values)
-            shown = _norm_text(raw)
-        whole = _whole_token(pin, shown, uris=bool(uri_spans(value)))
+            shown, lined = _norm_text(raw), None
+        whole = _whole_token(pin, shown, uris=bool(uri_spans(value)), lined=lined)
         if not (whole and shows_whole_uri(str(value), values)):
             return False
         if has_quantity(str(value)) and not quantity_count(str(value), raw):

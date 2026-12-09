@@ -104,7 +104,9 @@ _URI = (
     r"(?<![\w.+-])(?:[A-Za-z][A-Za-z0-9+.-]*:(?=//)"
     rf"|{_KNOWN_SCHEME}:(?=[^\s:=]))"
 )
-_LABEL_SEP = r"[:=](?!//)"
+#: A label's separator: a ``:`` that starts no ``://`` (``http://``), or any
+#: ``=``, whatever follows it (``Location=//other.test``).
+_LABEL_SEP = r"(?::(?!//)|=)"
 
 #: How a label starts: a letter in any script or a digit, perhaps after a
 #: ``%`` or ``#`` (``% Complete``, ``# Units``, ``\u00c9tage Code``, ``2nd
@@ -168,11 +170,10 @@ _NEXT_FIELD = (
 #: field.
 _URI_TOKEN = r"(?:" + _URI + r")(?:[^\s|;,]|[;,]+(?=[^\s|;,]))*"
 
-#: A ``Label<tab>`` ahead, as :data:`TAB_FIELD` reads one (``Previous
-#: Ref\tN7``), never a tab that only aligns a separator (``Ref\t: N7``).
-_TAB_AHEAD = (
-    rf"[^\S\n]*{_LIST_MARK}{_LABEL_HEAD}[^\t|;,:=\n]{{0,79}}?[ ]*\t(?![ \t]*[:=])"
-)
+#: A ``Label<tab>`` ahead, as :data:`TAB_FIELD` reads one, a label of any
+#: length (``Previous Ref\tN7``), never a tab that only aligns a separator
+#: (``Ref\t: N7``).
+_TAB_AHEAD = rf"[^\S\n]*{_LIST_MARK}{_LABEL_HEAD}[^\t|;,:=\n]*?[ ]*\t(?![ \t]*[:=])"
 
 #: A ``|`` that starts another field: one before a ``Label:`` or ``Label =``,
 #: or a ``Label<tab>value`` (``Carrier\tCopper | Previous Ref\tN7`` is two).
@@ -204,8 +205,10 @@ _NEXT_LINE_VALUE = re.compile(
 #: (:data:`_LABEL_AHEAD`), or a ``,`` or ``;`` that starts another field
 #: (:data:`_NEXT_FIELD`): ``Weight (Mg): 5 | Tag: X, Weight (Mg): 9`` is
 #: three fields, ``Notes: a | b``, ``Notes: Ships Monday; call at 10:30``
-#: and ``Notes: Ships Monday; see https://example.test`` one each.
-_FIELD_BREAK = re.compile(rf"[^\S\n]*(?:{_BAR_FIELD}|{_NEXT_FIELD})[^\S\n]*", re.I)
+#: and ``Notes: Ships Monday; see https://example.test`` one each. Only
+#: spaces before one are trimmed: a tab ending a field is its separator
+#: (``Zone\t| Note: x`` shows ``Zone`` empty).
+_FIELD_BREAK = re.compile(rf"[ ]*(?:{_BAR_FIELD}|{_NEXT_FIELD})[^\S\n]*", re.I)
 
 
 def uri_spans(text: str) -> list[tuple[int, int]]:
@@ -256,8 +259,8 @@ _VALUE_STOP = re.compile(
 def _tab_label(name: str) -> str:
     """A ``Label<tab>`` before its value, the label in group ``name``, as
     :data:`TAB_FIELD` and :data:`_VALUE_HEAD` both read one: never a tab
-    that only aligns a separator (``Ref\t: N7``)."""
-    return rf"(?P<{name}>[^\t:=\n]{{1,80}}?)[ ]*\t(?![ \t]*[:=])[ \t]*"
+    that only aligns a separator (``Ref\t: N7``), a label of any length."""
+    return rf"(?P<{name}>[^\t:=\n]+?)[ ]*\t(?![ \t]*[:=])[ \t]*"
 
 
 #: What may stand before a URI that is all of its line's value: nothing, or
@@ -265,7 +268,7 @@ def _tab_label(name: str) -> str:
 #: https://a.test/P,``, ``- Link: https://a.test/P;``, ``Ref\turn:demo:Z,``),
 #: as :func:`field_match` reads one.
 _VALUE_HEAD = re.compile(
-    rf"[ \t]*{_LIST_MARK}(?:(?P<label>[^:=\n]{{1,80}}?)[ \t]*[:=][ \t]*"
+    rf"[ \t]*{_LIST_MARK}(?:(?P<label>[^:=\n]+?)[ \t]*[:=][ \t]*"
     rf"|{_tab_label('tab')})?"
 )
 
@@ -423,30 +426,34 @@ def _open_quotes(text: str) -> set[str]:
     :data:`_QUOTE_OPENS_AFTER` holds (``'See ``, ``Note: "See ``) and closes
     before no letter or digit; one inside a word is an apostrophe
     (``Bob's Ref: ``, ``'Don't see ``), opening nothing nor closing, and so
-    is a plural's possessive one before more words (``'See users' guide
-    at ``: :func:`_possessive`)."""
-    open_: set[str] = set()
+    is a plural's possessive one before more words inside a quote of
+    several (``'See users' guide at ``: :func:`_possessive`)."""
+    opened: dict[str, int] = {}  # each open quote and where it opened
     for i, ch in enumerate(text):
         if ch not in "'\"":
             continue
         prev, nxt = text[i - 1 : i], text[i + 1 : i + 2]
-        if ch in open_:
-            if not (nxt.isalnum() or nxt == "_" or _possessive(text, i)):
-                open_.discard(ch)
+        if ch in opened:
+            if not (nxt.isalnum() or nxt == "_" or _possessive(text, opened[ch], i)):
+                del opened[ch]
         elif not prev or prev.isspace() or prev in _QUOTE_OPENS_AFTER:
-            open_.add(ch)
-    return open_
+            opened[ch] = i
+    return set(opened)
 
 
-def _possessive(text: str, i: int) -> bool:
-    """The ``'`` at ``i`` of ``text`` is a plural's possessive apostrophe:
-    right after a word ending in ``s`` and before a space and more of its
-    line, whatever that starts with (``users' guide``, ``users' (revised)
-    guide``), never a quote closing what it opened (``'tag' Ref``, ``'See
-    users'``)."""
+def _possessive(text: str, opened: int, i: int) -> bool:
+    """The ``'`` at ``i`` of ``text``, inside the quote opened at
+    ``opened``, is a plural's possessive apostrophe: right after a word
+    ending in ``s`` (``users'``, ``MP3s'``, ``1990s'``), a space already
+    inside that quote, and before a space and more of its line, whatever
+    that starts with (``'See users' guide``, ``'The MP3s' metadata``,
+    ``'See the users' (revised) guide``), never a quote closing a word it
+    opened (``'Settings' (current)``, ``'tag' Ref``) nor one ending its
+    line (``'See users'``)."""
     return (
         text[i] == "'"
-        and re.search(r"[^\W\d_][sS]\Z", text[:i]) is not None
+        and re.search(r"\w[sS]\Z", text[:i]) is not None
+        and re.search(r"\s", text[opened + 1 : i]) is not None
         and re.match(r"[^\S\n]+\S", text[i + 1 :]) is not None
     )
 
@@ -523,11 +530,18 @@ _CLAUSE_SEPARATOR = re.compile(
 )
 
 
+#: What a masked URI shows for each of its characters (:func:`mask_uris`):
+#: a control character no value, label or punctuation holds, never a ``_``
+#: a value may hold itself (``urn:demo:A to __________``).
+URI_MASK = "\x01"
+
+
 def mask_uris(text: str) -> str:
     """``text`` with each URI in it (:func:`iter_uri_spans`) masked, one
-    ``_`` for each character, so a label scan finds no field inside one:
-    ``Link: https://example.test/item;version=2`` shows ``Link`` alone."""
-    return _replace_uris(text, lambda uri: "_" * len(uri))
+    :data:`URI_MASK` for each character, so a label scan finds no field
+    inside one (``Link: https://example.test/item;version=2`` shows ``Link``
+    alone) and no value reads one as text it holds."""
+    return _replace_uris(text, lambda uri: URI_MASK * len(uri))
 
 
 def _replace_uris(text: str, sub: Callable[[str], str]) -> str:
@@ -563,16 +577,25 @@ def _uri_as_compared(token: str) -> str:
     return f"{scheme.lower()}:{rest}"
 
 
-def fold_outside_uris(text: str) -> str:
+def fold_outside_uris(text: str, lines: bool = False) -> str:
     """``text`` in one case, its space squashed, but for each URI in it
     (:func:`iter_uri_spans`), kept as URIs compare (:func:`_uri_as_compared`):
     ``Route: urn:demo:a to urn:demo:A`` reads ``route: urn:demo:a to
-    urn:demo:A``, never two of one URN."""
+    urn:demo:A``, never two of one URN. With ``lines``, a run of space
+    holding a line break (:data:`LINE_BREAKS`) is one ``\n``, not one
+    space, every other character where it is without: a URI ending its
+    line still does (``Ref: urn:demo:A,`` then ``Phase: Done``)."""
     out, at = [], 0
     for a, b in iter_uri_spans(text):
         out += [text[at:a].lower(), _uri_as_compared(text[a:b])]
         at = b
-    return " ".join("".join([*out, text[at:].lower()]).split())
+    folded = "".join([*out, text[at:].lower()])
+    if not lines:
+        return " ".join(folded.split())
+    breaks = re.compile(rf"[{LINE_BREAKS}]")
+    return re.sub(
+        r"\s+", lambda m: "\n" if breaks.search(m.group()) else " ", folded
+    ).strip()
 
 
 def uris_of(text: str) -> set[str]:
@@ -605,7 +628,7 @@ def mask_uris_but(text: str, keep: set[str]) -> str:
     for a, b in iter_uri_spans(text):
         uri = text[a:b]
         kept = _uri_as_compared(uri) in keep and stands_alone(text, a)
-        out += [text[at:a], uri if kept else "_" * len(uri)]
+        out += [text[at:a], uri if kept else URI_MASK * len(uri)]
         at = b
     return "".join([*out, text[at:]])
 
@@ -631,9 +654,10 @@ def split_fields(line: str) -> list[str]:
 
 
 #: A ``Label: value`` or ``Label = value`` field, after any list mark (``1.
-#: Total: 9`` is ``Total``'s).
+#: Total: 9`` is ``Total``'s), a label of any length, as a line is parted
+#: into its fields (:data:`_LABEL_AHEAD`).
 FIELD_PART = re.compile(
-    rf"^[ \t]*{_LIST_MARK}(?P<label>[^:=\n]{{1,80}}?)[ \t]*[:=][ \t]*"
+    rf"^[ \t]*{_LIST_MARK}(?P<label>[^:=\n]+?)[ \t]*[:=][ \t]*"
     r"(?P<value>.*?)[ \t]*$"
 )
 

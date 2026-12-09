@@ -27,8 +27,9 @@ from openadapt.transducer_fields import (
     _LIST_MARK,
     COMBINING_MARKS,
     FIELD_BARRIER,
+    FIELD_PART,
     HISTORY_WORDS,
-    TAB_FIELD,
+    URI_MASK,
     _field_spans,
     _own_uri_end,
     _replace_uris,
@@ -416,31 +417,46 @@ def _bound_field(
 ) -> FieldEvidence:
     """The shared matcher's reading of ``expected`` in ``text`` under
     ``label``, each line read as its fields (:func:`~openadapt.
-    transducer_fields.field_match`): a ``Label<tab>value`` field under
-    another label is blanked whole (:func:`_blank`), so ``label`` never
-    binds inside its value (``Carrier\t\tZone ID: 7`` is ``Carrier``'s,
-    ``Zone\tCode: 7`` is ``Zone``'s, never ``Zone Code``'s), as every field
-    reader reads it. Every other character stays as shown: a tab inside a
-    value is that value's (``"Zone Code": Ready Zone\tCode``)."""
+    transducer_fields.field_match`), as every field reader reads it: a
+    field under another label, ``Label<tab>value`` or ``Label: value``, is
+    blanked whole (:func:`_blank`), so ``label`` never binds inside its
+    value (``Carrier\t\tZone ID: 7`` and ``Carrier: Copper\tZone ID: 7``
+    are ``Carrier``'s, ``Zone\tCode: 7`` is ``Zone``'s, never ``Zone
+    Code``'s), and a ``Label: value`` field under ``label`` is read whole,
+    a tab inside its value that value's own (``"Zone Code": Ready
+    Zone\tCode`` reads ``Ready Zone Code``)."""
 
     def key(shown: str) -> str:
-        return label_key(shown.strip().rstrip(":=#"))  # ``Claim #`` is ``Claim``'s
+        # ``Claim #`` is ``Claim``'s, ``"Zone Code"`` and ``{"Dose"`` their
+        # label's: what wraps a label is no part of it.
+        return re.sub(r"^\W+|\W+$", "", label_key(shown))
 
     if label:
         lines = []
         for line in text.split("\n"):
+            out, at = [], 0
             for a, b in _field_spans(line):
-                tab = TAB_FIELD.match(line[a:b])
-                if tab and tab["label"].strip() and key(tab["label"]) != key(label):
-                    line = _blank(line, a, b)
-            lines.append(line)
+                m = field_match(line[a:b])
+                if m is None or not m["label"].strip():
+                    continue
+                if key(m["label"]) != key(label):
+                    part = _blank(line[a:b], 0, b - a)
+                elif m.re is FIELD_PART:
+                    v, w = m.span("value")
+                    tabbed = re.sub(r"[ \t]*\t[ \t]*", " ", m["value"])
+                    part = line[a : a + v] + tabbed + line[a + w : b]
+                else:
+                    continue
+                out += [line[at:a], part]
+                at = b
+            lines.append("".join([*out, line[at:]]))
         text = "\n".join(lines)
     return evaluate_field(expected, text, label=label, kind=kind)
 
 
 def _label_scan_text(expected: str, text: str) -> str:
-    """``text`` as a label scan reads it: each URL masked, one ``_`` for each
-    character (:func:`~openadapt.transducer_fields.mask_uris`), so a label
+    """``text`` as a label scan reads it: each URL masked, one
+    :data:`~openadapt.transducer_fields.URI_MASK` for each character (:func:`~openadapt.transducer_fields.mask_uris`), so a label
     shown only inside one (``Link: https://example.test/item;version=2``,
     ``...;next=https://other.test``) is no field of its own, even when a URL
     is expected. Only a URL that is ``expected`` itself stays, so the field
@@ -453,7 +469,7 @@ def _label_scan_text(expected: str, text: str) -> str:
         return mask_uris(text)
     want = _norm_value(_bare(expected))
     return _replace_uris(
-        text, lambda uri: uri if _norm_value(uri) == want else "_" * len(uri)
+        text, lambda uri: uri if _norm_value(uri) == want else URI_MASK * len(uri)
     )
 
 
@@ -1005,7 +1021,7 @@ def _blank(line: str, a: int, b: int) -> str:
 
 #: A label alone on its line (``Note``), after any list mark: its value is
 #: the next non-empty line, where ``blank`` names it a field.
-_BARE_LABEL = re.compile(rf"^[ \t]*{_LIST_MARK}(?P<label>[^\t:=\n]{{1,80}}?)[ \t]*$")
+_BARE_LABEL = re.compile(rf"^[ \t]*{_LIST_MARK}(?P<label>[^\t:=\n]+?)[ \t]*$")
 
 
 def _unlabeled(

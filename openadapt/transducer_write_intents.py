@@ -138,11 +138,24 @@ def _protect(text: str) -> tuple[str, list[str]]:
 #: ``(v2)``).
 _BOX_WORD = r"[^\s,;⟦]*[^\s,;⟦.!?]"
 
-#: A checkbox named before its ``box`` (``check the Option (v2) box``).
+#: The noun a checkbox's label may end at (``the Terms and Conditions
+#: box``, ``... field``), one set for every pattern that reads one.
+_BOX_NOUN = r"(?:checkbox|check\s+box|box|field)"
+
+#: An ``and`` before another command (``and uncheck``, ``and set``): never
+#: inside one checkbox's label (``Check Alerts and uncheck Sync box`` is two).
+_AND_COMMAND = (
+    rf"and[^\S\n]+(?:(?:un)?(?:check|tick|mark)|toggle|clear|enable|disable"
+    rf"|{_WRITE_VERBS}|{_ENTER_VERBS}|{_SELECT_VERBS}|fill)\b"
+)
+
+#: A checkbox named before its ``box`` (``check the Option (v2) box``), no
+#: second command inside its label (:data:`_AND_COMMAND`).
 _BOX_LABEL = re.compile(
     rf"\b((?:un)?(?:check|tick)(?:ing)?\s+(?:the\s+)?)"
-    rf"(?P<label>(?={_LABEL_LEAD}){_BOX_WORD}(?:[^\S\n]+{_BOX_WORD})*?)"
-    r"(?=[^\S\n]+(?:checkbox|check\s+box|box)\b)",
+    rf"(?P<label>(?={_LABEL_LEAD}){_BOX_WORD}"
+    rf"(?:[^\S\n]+(?!{_AND_COMMAND}){_BOX_WORD})*?)"
+    rf"(?=[^\S\n]+{_BOX_NOUN}\b)",
     re.I,
 )
 
@@ -323,7 +336,7 @@ def compile_write_obligations(
     check_rx = re.compile(
         r"\b(?P<un>un)?(?:check|tick)(?:ing)?\s+(?:the\s+)?"
         rf"(?:⟦(?P<ph>\d+)⟧|(?P<label>{_LABEL_LEAD}\S*(?:\s+\S+)*?))"
-        r"(?:\s+(?:checkbox|check\s+box|box|field))?\s*$",
+        rf"(?:\s+{_BOX_NOUN})?\s*$",
         re.I,
     )
     with_pair_rx = re.compile(

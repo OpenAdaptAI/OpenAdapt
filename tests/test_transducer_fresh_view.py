@@ -14578,3 +14578,110 @@ def test_r57_a_reopened_control_label_holding_a_bar_stays_whole() -> None:
     assert _norm_key("input|Location | Code:") == "input|location | code"
     assert _norm_key("Record_ID") == "record id"
     assert "VERIFIED" in _r56_reopen_relabelled("Location | Code", "Location | Code")
+
+
+def _r58_writes(prompt: str) -> list[tuple[str, str]]:
+    obs = compile_write_obligations(prompt)
+    return [(o.label, o.expected_value) for o in obs if o.kind == "write"]
+
+
+def test_r58_two_checkbox_commands_never_merge_into_one_label() -> None:
+    assert _r58_writes("Check Alerts and uncheck Sync box.") == [
+        ("Alerts", "1"),
+        ("Sync", "0"),
+    ]
+    assert _r58_writes("Check Alerts and uncheck Terms and Conditions box.") == [
+        ("Alerts", "1"),
+        ("Terms and Conditions", "0"),
+    ]
+
+
+@pytest.mark.parametrize("noun", ["field", "box", "checkbox", "check box"])
+def test_r58_a_compound_checkbox_label_before_any_noun_stays_whole(noun: str) -> None:
+    assert _r58_writes(f"Check the Terms and Conditions {noun}.") == [
+        ("Terms and Conditions", "1")
+    ]
+
+
+def test_r58_a_label_inside_a_colon_fields_value_binds_nothing() -> None:
+    zone = compile_write_obligations("Set Zone Code to 'Ready Zone'.")
+    assert not _r44_ok(zone, '"Zone Code": Ready Zone\tCode')
+    blank = compile_write_obligations("Set Zone Code to 'Ready _________'.")
+    assert not _r44_ok(blank, '"Zone Code": Ready Zone\tCode')
+    whole = compile_write_obligations("Set Zone Code to 'Ready Zone Code'.")
+    assert _r44_ok(whole, '"Zone Code": Ready Zone\tCode')
+    zid = compile_write_obligations("Set Zone ID to '7'.")
+    assert not _r44_ok(zid, "Carrier: Copper\tZone ID: 7")
+    assert not _r44_ok(zid, "Carrier\t\tZone ID: 7")
+    assert _r44_ok(zid, "Carrier: Copper | Zone ID: 7")
+
+
+def test_r58_an_empty_tab_field_before_a_bar_is_its_own_empty_value() -> None:
+    from openadapt.transducer_v3_runtime import (
+        SavedWrite,
+        _field_entries,
+        _read_back_in,
+    )
+
+    w = SavedWrite("input|zone", "abcdef", 1, confirmed=True)
+    assert ("Zone", "") in _field_entries("Zone\t| Note: abcdef", "Zone")
+    assert not _read_back_in(w, "Zone\t| Note: abcdef")
+    assert _read_back_in(w, "Zone\tabcdef | Note: x")
+
+
+def test_r58_a_label_of_any_length_still_contradicts() -> None:
+    obs = compile_write_obligations("Set Zone Code to '1'.")
+    text = "Zone Code: 1\nCarrier: Copper | Zone" + " " * 73 + "Code: 0"
+    assert not _r44_ok(obs, text)
+    tab = "Zone Code: 1\nCarrier: Copper | Zone" + " " * 90 + "Code\t0"
+    assert not _r44_ok(obs, tab)
+
+
+def test_r58_an_equals_value_starting_with_slashes_parts_the_field() -> None:
+    obs = compile_write_obligations("Set Location to 'East'.")
+    assert not _r44_ok(obs, "Location: East\nCarrier: Copper | Location=//other.test")
+    assert _r44_ok(obs, "Location: East\nLink: https://other.test")
+
+
+def test_r58_a_masked_uri_never_reads_as_underscores() -> None:
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    pins = {"ref": "urn:demo:A to __________"}
+    text = "Note: urn:demo:A to urn:demo:B"
+    write = CompiledFieldObligation("w", "write", "Phase", "Done")
+    assert not _shows_pins(text, pins)
+    assert not evaluate_reopened_record(
+        [write], f"{text}\nPhase: Done", ["Done"], pins
+    ).ok
+    assert _shows_pins("Note: urn:demo:A to __________", pins)
+
+
+@pytest.mark.parametrize(
+    ("row", "shown"),
+    [
+        ("'The MP3s' metadata lists urn:demo:X'", False),
+        ("'See the users' (revised) guide at urn:demo:X'", False),
+        ("'See users' guide at urn:demo:X'", False),
+        ("Use 'Settings' (current) for urn:demo:X'", True),
+        ("'tag' Ref: urn:demo:X'", True),
+        ("Bob's Ref: urn:demo:X'", True),
+    ],
+)
+def test_r58_a_possessive_keeps_only_a_multi_word_quote_open(
+    row: str, shown: bool
+) -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    uri = "urn:demo:X'"
+    assert value_in_confirmed_writes(uri, [row]) is shown
+    assert _shows_pins(row, {"record": uri}) is shown
+
+
+def test_r58_a_following_line_never_moves_a_uri_pins_own_comma() -> None:
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    pins = {"ref": "urn:demo:A,"}
+    assert _shows_pins("Ref: urn:demo:A,", pins)
+    assert _shows_pins("Ref: urn:demo:A,\nPhase: Done", pins)
+    assert not _shows_pins("Ref: urn:demo:A, Phase Done", pins)
