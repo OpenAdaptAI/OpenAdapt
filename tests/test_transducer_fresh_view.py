@@ -8106,3 +8106,27 @@ def test_r22_a_unit_case_correction_is_no_duplicate() -> None:
     state = tr.get_state("r", name)
     obs = _screen(_input("#d", "Dose", "5 mg"))
     assert tr._v3.duplicate_of(state, task, _commit(), obs) is None
+
+
+def test_r22_a_seen_label_survives_a_cold_restart(tmp_path: Path) -> None:
+    from openadapt.simplex_transducer import WriteAheadSagaLog
+
+    wal = tmp_path / "wal.jsonl"
+    name = "r22-seen-restart"
+    task = _r18_task(name)
+    first = SimplexTransducer(
+        _Agent([_fill("notes", "Ready"), _commit()]),
+        pinned={"name": "Delta Co"},
+        config=_R15_CONFIG,
+        wal=WriteAheadSagaLog(wal),
+    )
+    first.act(_screen(_input("notes", "Notes")), task)
+    first.act(_screen(_input("notes", "Notes", "Ready")), task)  # save
+    second = SimplexTransducer(
+        _Agent([{"type": "click"}]),
+        pinned={"name": "Delta Co"},
+        config=_R15_CONFIG,
+        wal=WriteAheadSagaLog(wal),
+    )
+    second.act(_screen(_input("notes", "", "Ready", reopened=True)), task)
+    assert [w.confirmed for w in _r8_writes(second, name)] == [False]
