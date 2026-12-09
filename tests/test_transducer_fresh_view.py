@@ -10758,3 +10758,129 @@ def test_r31_a_reset_or_shared_locator_is_no_submit_button(
     screens = [_r29_form_a("5", *controls), _r29_form_a("6", *controls)]
     got = _r28_ambiguity_after(tmp_path, f"r31-{kind}", [fill, click], screens)
     assert got == (1, 1)
+
+
+# -- one quantity reading (fractions, SI prefixes, currency signs before an
+# amount, each quantity paired with its own), one field-line reading (times,
+# URLs, ``,`` fields, history headers) and label units on every path (Codex
+# R32) --
+
+
+def _r32_proven(label: str, value: str, line: str) -> bool:
+    from openadapt.transducer_obligations import _write_value_proven
+
+    ob = CompiledFieldObligation("write:x", "write", label, value)
+    return _write_value_proven(ob, f"Name: Delta Co\n{line}")
+
+
+def _r32_read_back(label: str, value: str, line: str) -> bool:
+    from openadapt.transducer_v3_runtime import SavedWrite, _read_back_in
+
+    key = f"input|{label.lower()}"
+    w = SavedWrite(field_key=key, value=value, commit_index=1, label=label)
+    return _read_back_in(w, f"Name: Delta Co\n{line}")
+
+
+@pytest.mark.parametrize(
+    ("label", "value", "wrong"),
+    [("Dose", "1/2 mg", "1/2 Mg"), ("Power", "5 mW", "5 MW"),
+     ("Rate", "5 mmol/L/day", "5 Mmol/L/day"), ("Load", "5 kPa", "5 KPa")],
+)  # fmt: skip
+def test_r32_fractions_and_si_prefixes_keep_their_units_case(
+    label: str, value: str, wrong: str
+) -> None:
+    from openadapt.transducer_quantity import _norm_value
+
+    assert _norm_value(value) != _norm_value(wrong)
+    assert not _r32_proven(label, value, f"{label}: {wrong}")
+    assert _r32_proven(label, value, f"{label}: {value}")
+    assert not _r32_read_back(label, value, f"{label}: {wrong}")
+    assert _r32_read_back(label, value, f"{label}: {value}")
+    long = f"{value} per shipment"  # long enough to be found off its label
+    assert not _r32_read_back(label, long, f"Other: {wrong} per shipment")
+    assert _r32_read_back(label, long, f"Other: {long}")
+
+
+@pytest.mark.parametrize("shown", ["−€123.00", "-€123.00", "+€123.00", "€1,123.00",
+                                   "€123.005", "- €123.00"])  # fmt: skip
+def test_r32_a_currency_sign_before_an_amount_is_read_whole(shown: str) -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    assert not value_in_confirmed_writes("€123.00", [shown])
+    assert not _r32_read_back("Total", "€123.00", f"Other: {shown}")
+    assert not _r23_repeat("€123.00", f"Save Total €123.00, then save {shown}.")
+    assert value_in_confirmed_writes("€123.00", ["€123.00"])
+    assert _r32_read_back("Total", "€123.00", "Other: €123.00")
+    assert _r23_repeat("€123.00", "Save Total €123.00, then save €123.00 again.")
+
+
+def test_r32_a_unit_case_check_pairs_each_quantity_with_its_own() -> None:
+    from openadapt.transducer_quantity import unit_case_conflict
+
+    assert not _r32_proven("Dose", "5 mg", 'Dose: "5 Mg" instead of 1 mg')
+    assert unit_case_conflict("5 mg", '"5 Mg" instead of 1 mg')
+    note = "Load 5 Mg; unload 5 mg"
+    assert not unit_case_conflict(note, note)
+    assert unit_case_conflict(note, "Load 5 Mg; unload 5 Mg")
+    assert _r32_proven("Notes", note, f"Notes: {note}")
+
+
+@pytest.mark.parametrize("line", ["Weight (Mg): 5 mmol", "Weight: 5 kg",
+                                  "Weight (Mg): 5 mW", "Weight: 5 Mg/kg/day"])  # fmt: skip
+def test_r32_a_label_unit_holds_under_an_exact_or_bare_label(line: str) -> None:
+    assert not _r32_proven("Weight (Mg)", "5", line)
+    assert _r32_proven("Weight (Mg)", "5", "Weight (Mg): 5 Mg")
+    assert _r32_proven("Weight (Mg)", "5", "Weight: 5 Mg")
+
+
+def test_r32_a_compound_label_unit_reads_its_own_value() -> None:
+    from openadapt.transducer_v3_runtime import _contradicts
+
+    label = "Rate (Mg/kg/day)"
+    good = f"Name: Delta Co\n{label}: 5 Mg/kg/day"
+    assert _r32_read_back(label, "5", f"{label}: 5 Mg/kg/day")
+    assert not _contradicts(good, label, "5")
+    for shown in ("5 mg/kg/day", "5 kg"):
+        assert not _r32_read_back(label, "5", f"{label}: {shown}")
+        assert _contradicts(f"Name: Delta Co\n{label}: {shown}", label, "5")
+
+
+def test_r32_a_compact_quantity_reads_back_on_its_own_label() -> None:
+    assert _r32_read_back("Dose", "123 Mg", "Dose: 123Mg")
+    assert _r32_read_back("Dose", "123 Mg", "Other: 123Mg")
+    assert not _r32_read_back("Dose", "123 Mg", "Dose: 123mg")
+
+
+@pytest.mark.parametrize("rest", ["call at 10:30", "see https://example.test",
+                                  "mailto:team@example.test"])  # fmt: skip
+def test_r32_a_time_or_url_never_ends_a_field(rest: str) -> None:
+    from openadapt.transducer_obligations import _field_parts
+
+    line = f"Notes: Ships Monday; {rest}"
+    assert _field_parts(line) == [("Notes", f"Ships Monday; {rest}")]
+    assert not _r32_proven("Notes", "Ships Monday", line)
+    assert _r32_proven("Notes", "Ships Monday", "Notes: Ships Monday; Tag: X")
+
+
+@pytest.mark.parametrize("header", ["Previous: | ", "Prior values | ", "History: | "])
+def test_r32_a_history_header_never_verifies_current_state(header: str) -> None:
+    assert not _r32_proven("Status", "Active", f"{header}Status: Active")
+    assert _r32_proven("Status", "Active", "Status: Active | Previous Status: Old")
+
+
+@pytest.mark.parametrize("line", ["Weight (Mg): 5 | Tag: X, Weight (Mg): 9",
+                                  "Weight (Mg): 5, Weight (Mg): 9"])  # fmt: skip
+def test_r32_a_comma_field_on_a_line_is_read_too(line: str) -> None:
+    from openadapt.transducer_obligations import _field_parts
+
+    assert ("Weight (Mg)", "9") in _field_parts(line)
+    assert not _r32_proven("Weight (Mg)", "5", line)
+    assert _r32_proven("Weight (Mg)", "5", "Weight (Mg): 5 | Tag: X, Note: 1,123")
+
+
+@pytest.mark.parametrize(
+    "label", ["Discount (%)", "Weight (Mg) per shipment in bins (kg)", "Bed #"]
+)
+def test_r32_a_field_after_a_bar_keeps_a_long_or_symbol_label(label: str) -> None:
+    assert _r32_proven(label, "5", f"Dose: 7 | {label}: 5")
+    assert not _r32_proven(label, "5", f"Dose: 7 | {label}: 9")

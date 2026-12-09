@@ -28,6 +28,14 @@ from typing import TYPE_CHECKING, Any
 from openadapt._evidence import Verdict, evaluate_field, infer_kind
 from openadapt.transducer_cow_container import run_probes, synthesize_probes
 from openadapt.transducer_dual_egress import EgressDecision
+from openadapt.transducer_fields import (
+    _BULLET,
+    _FIELD_START,
+    _IN_LABEL,
+    _LABEL_AHEAD,
+    _LABEL_SEP,
+    _VALUE,
+)
 from openadapt.transducer_form_batch import (
     FormFieldWrite,
     FormSubmitPlan,
@@ -64,15 +72,17 @@ from openadapt.transducer_obligations import (
 )
 from openadapt.transducer_quantity import (
     _NUMBER,
-    _UNITS,
+    _bare,
     _is_unit,
     _norm_value,
     _squash,
     _unit_case_differs,
     _unquoted,
+    _value_unit,
     has_quantity,
     quantity_count,
     unit_label_key,
+    usual_unit,
 )
 from openadapt.transducer_shell_and_egress import (
     ImmutableOracleGuard,
@@ -503,96 +513,6 @@ def _container_of(el: Mapping[str, Any]) -> str:
     return str(el.get("form") or el.get("container") or el.get("frame") or "")
 
 
-#: A list bullet, one class for every pattern that reads one.
-_BULLET = r"[-*•·▪◦–—]"
-
-#: A list bullet or number before a field (``• Name:``, ``1. Name:``, ``2) Name:``).
-_LIST_MARK = rf"(?:(?:{_BULLET}|\d{{1,3}}[.)])[^\S\n]+)?"
-
-#: The start of a line or field, where a label counts, after any list mark.
-_FIELD_START = rf"(?:^|[\n\r|;,])[^\S\n]*{_LIST_MARK}"
-
-#: Registered and widely used URI schemes (``sms:5550101``, ``xmpp:room``,
-#: ``Matrix:room``, ``im:team@example.test``), in any case: every permanent
-#: IANA scheme and the common provisional ones apps link with. A
-#: ``scheme:rest`` token is a URI only for one of these or a ``://``, so any
-#: other word before a colon (``Order Number:12345``, ``status:Cancelled``,
-#: ``priority:High``) is a label's.
-_URI_SCHEME_NAMES = (
-    # Permanent (IANA, 2026-12; ``info``, historical since, kept).
-    "aaa aaas about acap acct cap cid coap coap+tcp coap+ws coaps coaps+tcp "
-    "coaps+ws crid data dav dict dns doi dtn example file ftp geo go gopher "
-    "h323 http https iax icap im imap info ipn ipp ipps iris iris.beep "
-    "iris.lwz iris.xpc iris.xpcs jabber ldap leaptofrogans mailto mid msrp "
-    "msrps mt mtqp mupdate news nfs ni nih nntp opaquelocktoken pkcs11 pop "
-    "pres reload rtsp rtsps rtspu service session shttp sieve sip sips sms "
-    "snmp soap.beep soap.beeps stun stuns tag tel telnet tftp thismessage tip "
-    "tn3270 turn turns tv urn vemmi vnc ws wss xcon xcon-userid xmlrpc.beep "
-    "xmlrpc.beeps xmpp z39.50r z39.50s "
-    # Provisional and widely used.
-    "blob discord facetime ftps git irc ircs ldaps magnet matrix sftp signal "
-    "skype slack ssh teams tg whatsapp zoommtg"
-).split()
-
-#: :data:`_URI_SCHEME_NAMES` as one alternation, longest first.
-_URI_SCHEMES = "|".join(
-    re.escape(s) for s in sorted(set(_URI_SCHEME_NAMES), key=lambda s: (-len(s), s))
-)
-
-#: A known scheme (:data:`_URI_SCHEMES`) as a whole word right before its colon.
-_KNOWN_SCHEME = rf"(?i:{_URI_SCHEMES})(?![A-Za-z0-9+.-])"
-
-#: A URI token (``https://x.test``, ``custom://x``, ``xmpp:12345``,
-#: ``XMPP:room``, ``mailto:team@example.test``), the one rule that tells a
-#: value from a ``Label:``: a scheme, its rest right after its colon, that is
-#: a ``://`` or a known scheme (:data:`_KNOWN_SCHEME`). Any other word is a
-#: label's (``ID:12345``, ``Order Number:12345``, ``status:Cancelled``).
-_URI = (
-    r"(?<![\w.+-])(?:[A-Za-z][A-Za-z0-9+.-]*:(?=//)"
-    rf"|{_KNOWN_SCHEME}:(?=[^\s:=]))"
-)
-_LABEL_SEP = r"[:=](?!//)"
-
-#: A time (``10:30``, ``24:7``): never the end of a label.
-_TIME = r"(?<![\w.])\d{1,2}[:=]\d{1,2}(?!\d)"
-
-#: What each character of a label is not the start of: a URI or a time.
-_IN_LABEL = rf"(?!{_URI}|{_TIME})"
-
-
-def _label_ahead(in_label: str = _IN_LABEL) -> str:
-    """:data:`_LABEL_AHEAD`, each of its characters not the start of what
-    ``in_label`` refuses."""
-    return (
-        rf"[^\S\n]*{_LIST_MARK}{in_label}[a-z](?:{in_label}[\w ()/.+-]){{0,30}}?"
-        rf"[^\S\n]*{_LABEL_SEP}(?=\s|$|[^\W_])"
-    )
-
-
-#: A ``Label:`` beginning with a letter, its separator followed by a space,
-#: the end of the line, a letter or a digit (``Dose: 5``, ``2. Dose: 5``,
-#: ``Description:Ships Monday``, ``Order 2:12345``, ``order
-#: status:Cancelled``), never a time (``24:7 Services``, ``call at 10:30``)
-#: nor one holding a URI (:data:`_URI`: ``https://right.test``, ``contact
-#: mailto:team@example.test``, ``Contact XMPP:room``).
-_LABEL_AHEAD = _label_ahead()
-
-#: A comma or semicolon that starts another field (``, Dose: 5``, ``; Status:
-#: Active``, ``; order status:Cancelled``), not one inside a free-text value
-#: (``Ships Monday; call first.``, ``Ships Monday; contact mailto:a@b.test``,
-#: ``Ships Monday; Contact XMPP:room``). After a semicolon, one word alone
-#: before its separator always starts a field (``; priority:High``, ``;
-#: route:oral``), but for a URI scheme (``; sms:5550101``, ``; xmpp:room``)
-#: or a ``://``; a longer clause starts one only where its last word is no
-#: URI (``; Contact XMPP:room`` stays in the value).
-_NEXT_FIELD = (
-    rf"(?:;(?=[^\S\n]*(?!{_KNOWN_SCHEME}:)[A-Za-z][\w-]*[^\S\n]*{_LABEL_SEP}"
-    rf"(?=[^\s:=]))|[,;](?={_LABEL_AHEAD}))"
-)
-
-#: A field value: up to the end of the line, a ``|``, or the next field.
-_VALUE = rf"((?:[^\n\r|;,]|(?!{_NEXT_FIELD})[;,])*)"
-
 #: The value of a label alone on its line: the next non-empty line, after any
 #: list bullet (``• Ships Monday``; a number, ``5.``, is a value), unless that
 #: line is another ``Label:``.
@@ -692,14 +612,11 @@ def _is_value(shown: str, value: str) -> bool:
 
 def _label_unit(label: str) -> str:
     """The unit a field label names for its value in parentheses, wherever
-    it is, as the label spells it (``Dose (mg)`` and ``Weight (Mg) per
-    shipment`` read ``mg`` and ``Mg``; of two, the last), or ``""`` when it
-    names none."""
-    units = [
-        _squash(n)
-        for n in re.findall(r"\(([^()]+)\)", label)
-        if _squash(n).lower() in _UNITS
-    ]
+    it is, as the label spells it, a compound one whole (``Dose (mg)``,
+    ``Weight (Mg) per shipment`` and ``Rate (Mg/kg/day)`` read ``mg``,
+    ``Mg`` and ``Mg/kg/day``; of two, the last: :func:`_label_units`), or
+    ``""`` when it names none."""
+    units = _label_units(label)
     return units[-1] if units else ""
 
 
@@ -719,8 +636,8 @@ def _with_unit(want: str, observed: str, label: str) -> bool:
     unit = _label_unit(label)
     if not unit or not _NUMBER.fullmatch(want):
         return False
-    m = re.fullmatch(rf"{re.escape(want)} (\S+)", _unquoted(_squash(observed)))
-    return bool(m) and m.group(1) == unit
+    number, shown = _value_unit(observed)
+    return bool(shown) and shown == unit and _norm_value(number) == _norm_value(want)
 
 
 def _usual_units(label: str) -> str:
@@ -730,7 +647,7 @@ def _usual_units(label: str) -> str:
     unit = _label_unit(label)
     if not unit:
         return label
-    usual = _UNITS[unit.lower()]
+    usual = usual_unit(unit)
     return re.sub(
         rf"\({re.escape(unit)}\)", lambda _m: f"({usual})", label.strip().rstrip(" :")
     )
@@ -764,6 +681,8 @@ def _values_equal_or_same_date(expected: str, observed: str, label: str = "") ->
         return False
     if seen == want or _with_unit(want, observed, label):
         return True
+    if _norm_value(_bare(observed)) == _norm_value(_bare(expected)):
+        return True  # one quantity spaced or not: ``123Mg`` is ``123 Mg``
     return (
         infer_kind(want) == "date" == infer_kind(seen)
         and evaluate_field(want, seen, kind="date").verdict is Verdict.MATCH

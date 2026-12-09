@@ -2018,3 +2018,21 @@ def test_r31_outer_plans_fingerprint_their_own_values() -> None:
 
     assert _commit_fingerprint(plan("5")) != _commit_fingerprint(plan("7"))
     assert _commit_fingerprint(plan("5")) == _commit_fingerprint(plan("5"))
+
+
+def test_r32_flat_plans_and_plain_clicks_fingerprint_their_own_target() -> None:
+    from openadapt.simplex_transducer import _commit_fingerprint
+
+    def flat(value: str) -> dict:
+        field = {"selector": "#a", "name": "Dose", "value": value}
+        return {"type": "fill_form", "raw_action": {}, "is_commit": True,
+                "fields": [field], "submit_selector": "Save"}  # fmt: skip
+
+    def click(x: int) -> dict:
+        return {"type": "click", "raw_action": {"is_commit": True}, "form_plan": {},
+                "x": x, "y": 120}  # fmt: skip
+
+    assert _commit_fingerprint(flat("5")) != _commit_fingerprint(flat("7"))
+    assert _commit_fingerprint(flat("5")) == _commit_fingerprint(flat("5"))
+    assert _commit_fingerprint(click(120)) != _commit_fingerprint(click(800))
+    assert _commit_fingerprint(click(120)) == _commit_fingerprint(click(125))

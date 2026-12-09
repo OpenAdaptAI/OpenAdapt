@@ -1,4 +1,5 @@
-"""Quantities in field values: a number and the unit after it.
+"""Quantities in field values: a number (a fraction too) and the unit after
+it, or a currency sign and the amount after it.
 
 One reading for every check that compares a typed or saved value with what a
 page shows or a task asks for (the runtime's read-back, its count of the
@@ -13,6 +14,7 @@ case.
 from __future__ import annotations
 
 import re
+from fractions import Fraction
 from itertools import accumulate
 from typing import Any
 
@@ -48,6 +50,49 @@ _UNITS: dict[str, str] = {
     ).split()},
 }  # fmt: skip
 
+#: SI prefixes (``M`` mega, ``m`` milli, ``\u00b5``/``\u03bc``/``u`` micro).
+_SI_PREFIXES = "Y Z E P T G M k h da d c m \u00b5 \u03bc u n p f a z y".split()
+
+#: SI base, derived and common scientific units a prefix may go before.
+_SI_BASES = (
+    "g L l m s A K mol cd Hz N Pa J W C V F \u03a9 ohm S Wb T H lm lx Bq Gy Sv "
+    "kat bar eV b B eq Eq U IU cal Wh Ah"
+).split()
+
+#: Spellings a prefix and a unit make that are words or abbreviations in
+#: running text (``5 as needed``, ``5 ea``, ``5 pt font``, ASCII ``um``):
+#: no unit. ``\u00b5m`` and ``\u03bcm`` still are.
+_NOT_SI_UNITS = frozenset(
+    "a aa ab ac ad ah al am an as at ca ct da dab dam dan das dat ea eh en es "
+    "et ha hm ma na pc pt th tv uh um un us ya yt".split()
+)
+
+#: Every SI unit, prefixed or not (``mW``, ``MW``, ``mmol``, ``kPa``,
+#: ``MeV``, ``\u00b5L``), lowercase: one is a unit in any case, its case
+#: compared apart (``mW`` is not ``MW``, :func:`_unit_as_compared`).
+_SI_UNITS = (
+    frozenset(
+        unit.lower()
+        for base in _SI_BASES
+        for unit in (base, *(prefix + base for prefix in _SI_PREFIXES))
+    )
+    - _NOT_SI_UNITS
+)
+
+
+def _is_unit_part(part: str) -> bool:
+    """``part`` is one unit (:data:`_UNITS`, :data:`_SI_UNITS`), in any case."""
+    return part.lower() in _UNITS or part.lower() in _SI_UNITS
+
+
+def usual_unit(unit: str) -> str:
+    """``unit`` spelled the usual way (``mL`` for ``ml``, ``mg/dL`` for
+    ``mg/dl``), each part of a compound one apart; one with no usual
+    spelling (``mw``: ``mW`` or ``MW``) as it is."""
+    whole = _UNITS.get(unit.lower())
+    return whole or "/".join(_UNITS.get(p.lower(), p) for p in unit.split("/"))
+
+
 #: Words :data:`_UNITS` holds that are no unit in prose, or whose case never
 #: tells one unit from another (``5 in stock``, ``5 IN STOCK``; ``5 min``,
 #: ``5 MIN``): they compare in any case. Every other unit keeps its case
@@ -70,13 +115,14 @@ _SIGN = "[-+\u2212\u2013\u2014\u00b1]"
 
 #: A whole quantity's number: its sign, thousands groups, decimals and
 #: exponent with it (``\u2212123``, ``1,123``, ``1,234,567.89``, ``.5``,
-#: ``1.5e3``, ``1.5e\u22123``), one decimal point at most (``1.2.3`` is
-#: none). The runtime's values and the form latch read a number the same
+#: ``1.5e3``, ``1.5e\u22123``), or a fraction (``1/2``, never a date's
+#: ``12/16/2026``), one decimal point at most (``1.2.3`` is none). The runtime's values and the form latch read a number the same
 #: way, so ``\u2212123 Mg`` and ``1.5e3 Mg`` keep their unit's case
 #: wherever they are compared.
 _QUANTITY_NUMBER = (
-    rf"{_SIGN}?(?:(?:\d{{1,3}}(?:,\d{{3}})+(?!\d)|\d+)(?:\.\d+)?|\.\d+)"
-    r"(?:[eE][-+\u2212]?\d+)?"
+    rf"{_SIGN}?(?:\d+/\d+(?!\d|/\d)"
+    r"|(?:(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?|\.\d+)"
+    r"(?:[eE][-+\u2212]?\d+)?)"
 )
 
 #: A whole number (:data:`_QUANTITY_NUMBER`): the only value a unit may follow.
@@ -101,21 +147,41 @@ _QUANTITY_END = r"(?![\w/-]|\.\w)"
 #: per shipment``, ``1,123 Mg``, ``5 mg/dL``, ``123 Mg/kg/day``, ``123 \u20ac
 #: per shipment``), bounded as :data:`_QUANTITY_START` and
 #: :data:`_QUANTITY_END` bound it.
-_UNIT_CHAR = r"(?:[^\W\d_]|[%\u00b0$\u20ac\u00a3\u00a5])"
+_CURRENCY = "$\u20ac\u00a3\u00a5"
+_UNIT_CHAR = rf"(?:[^\W\d_]|[%\u00b0{_CURRENCY}])"
+
+#: A whole unit, a compound one whole however many parts it has.
+_UNIT = rf"{_UNIT_CHAR}+(?:/{_UNIT_CHAR}+)*"
+
 _EMBEDDED_QUANTITY = re.compile(
-    rf"{_QUANTITY_START}({_QUANTITY_NUMBER})[^\S\n]*"
-    rf"({_UNIT_CHAR}+(?:/{_UNIT_CHAR}+)*)"
-    rf"{_QUANTITY_END}"
+    rf"{_QUANTITY_START}({_QUANTITY_NUMBER})[^\S\n]*({_UNIT}){_QUANTITY_END}"
+)
+
+#: An amount with its currency sign before it (``\u20ac123.00``,
+#: ``\u2212\u20ac123.00``, ``-$5``), its sign before or after the currency
+#: sign part of it and its number read whole (``$1,123.00``, ``\u20ac123.005``):
+#: ``\u20ac123.00`` is never inside ``\u2212\u20ac123.00`` or ``$1,123.00``.
+_PREFIX_QUANTITY = re.compile(
+    rf"{_QUANTITY_START}({_SIGN}?)[^\S\n]?([{_CURRENCY}])[^\S\n]*"
+    rf"({_QUANTITY_NUMBER})(?!\d|[.,]\d)"
 )
 
 
 def _is_unit(unit: str) -> bool:
-    """``unit`` is a unit (:data:`_UNITS`), in any case, or a compound one
-    of which a leading run or any part is (``mg/dL``, ``mmol/L/day``,
-    ``Mmol/L/day``): its case is compared apart (:func:`_norm_value`)."""
+    """``unit`` is a unit (:data:`_UNITS`, an SI unit with or without its
+    prefix: :data:`_SI_UNITS`), in any case, or a compound one of which a
+    leading run or any part is (``mg/dL``, ``mmol/L/day``, ``Mg/kg/day``):
+    its case is compared apart (:func:`_norm_value`)."""
     parts = unit.lower().split("/")
     runs = accumulate(parts, lambda run, part: f"{run}/{part}")
-    return any(p in _UNITS for p in (*runs, *parts))
+    return any(map(_is_unit_part, (*runs, *parts)))
+
+
+def _prefix_amount(match: re.Match[str]) -> str:
+    """A currency amount (:data:`_PREFIX_QUANTITY`) as amounts compare: its
+    sign, its currency sign and its number (``\u2212\u20ac123.00``)."""
+    sign, currency, number = match.groups()
+    return f"{sign}{currency}{_number_as_compared(number)}"
 
 
 def _number_as_compared(number: str) -> str:
@@ -141,10 +207,40 @@ def _unit_case_differs(shown: str, value: str) -> bool:
 
 def _value_unit(text: str) -> tuple[str, str]:
     """``(number, unit)`` of a value that is a number and a unit, with or
-    without a space between (``5 mg``, ``5Mg``), perhaps ending a sentence,
-    the unit's case kept; else ``("", "")``."""
-    m = re.fullmatch(rf"({_NUMBER.pattern})[^\S\n]*(\S+?)\.?", _unquoted(_squash(text)))
+    without a space between (``5 mg``, ``5Mg``, ``5 Mg/kg/day``), perhaps
+    ending a sentence, the unit's case kept; else ``("", "")``."""
+    m = re.fullmatch(
+        rf"({_NUMBER.pattern})[^\S\n]*({_UNIT})\.?", _unquoted(_squash(text))
+    )
     return (m.group(1), m.group(2)) if m and _is_unit(m.group(2)) else ("", "")
+
+
+def _amount(text: str) -> str:
+    """A value that is a currency amount alone (``\u20ac123.00``,
+    ``\u2212\u20ac123.00.``), as amounts compare (:func:`_prefix_amount`); else
+    ``""``."""
+    m = _PREFIX_QUANTITY.fullmatch(re.sub(r"\.$", "", _unquoted(_squash(text))))
+    return _prefix_amount(m) if m else ""
+
+
+def _quantities(text: str) -> list[tuple[str, str]]:
+    """``(number, unit)`` of each quantity in ``text`` (:func:`_value_unit`
+    for a value that is one, else each one in it: :data:`_EMBEDDED_QUANTITY`,
+    a currency amount's sign first: :data:`_PREFIX_QUANTITY`), the unit's
+    case kept, the number as numbers compare."""
+    number, unit = _value_unit(text)
+    if unit:
+        return [(_number_as_compared(number), unit)]
+    squashed = _squash(text)
+    found = [
+        (m.start(), _number_as_compared(m.group(1)), m.group(2))
+        for m in _EMBEDDED_QUANTITY.finditer(squashed)
+        if _is_unit(m.group(2))
+    ] + [
+        (m.start(), f"{m.group(1)}{_number_as_compared(m.group(3))}", m.group(2))
+        for m in _PREFIX_QUANTITY.finditer(squashed)
+    ]
+    return [(n, u) for _at, n, u in sorted(found)]
 
 
 def _norm_value(text: str) -> str:
@@ -175,16 +271,11 @@ def _bare(text: str) -> str:
 
 
 def _units(text: str) -> list[str]:
-    """Each unit after a number in ``text``, a word that is no unit in prose
-    (``min``, ``in`` of ``5 in stock``) included, its case kept."""
-    _number, unit = _value_unit(text)
-    if unit:
-        return [unit]
-    return [
-        m.group(2)
-        for m in _EMBEDDED_QUANTITY.finditer(_squash(text))
-        if _is_unit(m.group(2))
-    ]
+    """Each unit of a quantity in ``text`` (:func:`_quantities`), a word
+    that is no unit in prose (``min``, ``in`` of ``5 in stock``) and a
+    currency sign before its amount (``\u20ac123.00``) included, its case
+    kept."""
+    return [unit for _number, unit in _quantities(text)]
 
 
 def _cased_units(text: str) -> list[str]:
@@ -217,6 +308,13 @@ def quantity_count(value: str, text: str) -> int:
     task's mentions and the obligation matcher all read it here."""
     core = _bare(value)
     squashed = _squash(text)
+    amount = _amount(core)
+    if amount:
+        # A currency amount alone, its sign part of it: ``\u20ac123.00`` is
+        # never ``\u2212\u20ac123.00``, ``$1,123.00`` or ``\u20ac123.005``.
+        return sum(
+            _prefix_amount(m) == amount for m in _PREFIX_QUANTITY.finditer(squashed)
+        )
     number, unit = _value_unit(core)
     if unit:
         # With or without a space: ``12345Mg`` is ``12345 Mg``.
@@ -241,25 +339,43 @@ def has_quantity(value: str) -> bool:
     return bool(_units(_bare(value)))
 
 
+def _amount_of(number: str) -> Fraction | str:
+    """``number`` as amounts compare (``5.0`` is ``5``, ``1,000`` is
+    ``1000``, ``1/2`` is ``0.5``, ``\u22125`` is ``-5``), or as it is
+    when it is none (``\u00b15``)."""
+    text = re.sub("[\u2212\u2013\u2014]", "-", number).replace(",", "")
+    try:
+        return Fraction(text)
+    except (ValueError, ZeroDivisionError):
+        return number
+
+
+def _cased_quantities(text: str) -> set[tuple[Fraction | str, str]]:
+    """``(amount, unit)`` of each quantity in ``text`` (:func:`_quantities`)
+    whose unit's case is part of it, never a word that is no unit in prose
+    (``5 in stock``, :data:`_PROSE_UNITS`)."""
+    return {
+        (_amount_of(n), u)
+        for n, u in _quantities(text)
+        if u.lower() not in _PROSE_UNITS
+    }
+
+
 def unit_case_conflict(value: str, text: str) -> bool:
-    """A part of ``text`` (each field of it, parted by ``|`` or ``;``) shows
-    a unit of ``value`` (:func:`_cased_units`) only in another case
-    (``\u2212123 Mg per shipment | Tag: X`` for ``\u2212123 mg per
-    shipment``), and never ``value`` itself (:func:`quantity_count`):
-    whatever part of ``text`` a matcher takes for the value, it is another,
-    and a unit in its own case in another field (``| Tag: 1 mg``) never
-    stands for it."""
-    want = _cased_units(_bare(value))
+    """``text`` shows a quantity of ``value`` (:func:`_cased_quantities`)
+    with its amount but its unit only in another case (``Dose: "5 Mg"
+    instead of 1 mg`` for ``5 mg``, ``\u2212123 Mg per shipment | Tag: 1 mg``
+    for ``\u2212123 mg per shipment``): whatever part of ``text`` a matcher
+    takes for the value, it is another. Each quantity is paired with its
+    own: another amount in the unit's own case (``1 mg``) never stands for
+    it, and a value holding one amount in two cases (``Load 5 Mg; unload 5
+    mg``) shown as it is never conflicts with itself."""
+    want = _cased_quantities(_bare(value))
     if not want:
         return False
-    for part in re.split(r"[|;\n]", str(text)):
-        if quantity_count(value, part):
-            continue
-        shown = _cased_units(_squash(part))
-        lowered = {u.lower() for u in shown}
-        if any(u not in shown and u.lower() in lowered for u in want):
-            return True
-    return False
+    shown = _cased_quantities(_squash(text))
+    folded = {(n, u.lower()) for n, u in shown}
+    return any(q not in shown and (q[0], q[1].lower()) in folded for q in want)
 
 
 def unit_label_key(label: str) -> str:

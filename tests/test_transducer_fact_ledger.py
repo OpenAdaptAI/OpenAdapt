@@ -6,6 +6,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+import pytest
+
 from openadapt.simplex_transducer import (
     Obligation,
     ObligationKind,
@@ -705,3 +707,47 @@ def test_step_cap_is_not_verified_while_compiled_obligations_are_open() -> None:
     assert receipt.outcome == "COMPLETED_UNVERIFIED"
     assert "unverified obligation" in receipt.reason
     assert calls == []
+
+
+def _r32_plan(submit: str, value: str) -> dict[str, Any]:
+    field = {"selector": "#r", "name": "Rate", "value": value}
+    plan = {"fields": [field], "submit_selector": submit}
+    return {"type": "fill_form", "is_commit": True, "raw_action": {"form_plan": plan}}
+
+
+def _r32_latched(first: dict[str, Any], again: dict[str, Any]) -> bool:
+    from openadapt.transducer_fact_ledger import submit_control_key, submit_text
+
+    latch = FormCommitLatch()
+    latch.observe_submit(
+        submit_control_key(first),
+        submit_text(first),
+        step_index=1,
+        commit_index=1,
+        frame_digest="/form#1",
+    )
+    assert len(latch.confirm("/saved#2")) == 1
+    return latch.match(submit_control_key(again), submit_text(again)) is not None
+
+
+@pytest.mark.parametrize(
+    ("first", "again"),
+    [("123 mmol/L/day", "123 Mmol/L/day"), ("123 €", "123 £"), ("€123", "£123"),
+     ("1/2 mg", "1/2 Mg"), ("5 mW", "5 MW")],
+)  # fmt: skip
+def test_r32_the_form_latch_reads_quantities_as_every_check_does(
+    first: str, again: str
+) -> None:
+    assert not _r32_latched(_r32_plan("#save", first), _r32_plan("#save", again))
+    assert _r32_latched(_r32_plan("#save", first), _r32_plan("#save", first))
+
+
+def test_r32_a_plans_submit_control_is_part_of_its_key() -> None:
+    from openadapt.transducer_fact_ledger import submit_control_key
+
+    draft, publish = _r32_plan("#save-draft", "5"), _r32_plan("#publish", "5")
+    assert submit_control_key(draft) != submit_control_key(publish)
+    assert not _r32_latched(draft, publish)
+    assert _r32_latched(_r32_plan("#save", "5"), _r32_plan("#save", "5"))
+    by_id = {"type": "fill_form", "submit_dom_id": "publish", "fields": []}
+    assert "publish" in submit_control_key(by_id)

@@ -22,6 +22,7 @@ from openadapt._evidence import (
     has_negation_or_modal,
     occurrences,
 )
+from openadapt.transducer_fields import _FIELD_BREAK
 from openadapt.transducer_quantity import (
     _is_unit,
     _unit_as_compared,
@@ -418,24 +419,11 @@ def _value_in_text(ob: CompiledFieldObligation, text: str) -> bool:
     return results[0].verdict is Verdict.MATCH
 
 
-_FIELD_LINE_RE = re.compile(
-    r"^[ \t]*(?P<label>[^:\n]{1,80}?)[ \t]*:[ \t]*(?P<value>.*?)[ \t]*$", re.M
-)
 _LABEL_STOPWORDS = frozenset(
     {"the", "of", "for", "and", "in", "on", "to", "a", "an", "no", "id"}
 )
 
 
-def _field_lines(text: str) -> list[tuple[str, str]]:
-    """``(label, value)`` for every ``Label: value`` line of a read-back."""
-
-    return [(m.group("label"), m.group("value")) for m in _FIELD_LINE_RE.finditer(text)]
-
-
-#: Where one field on a line ends and the next begins: a ``|`` or ``;``
-#: before a ``Label:`` or ``Label =`` (``Notes: 5 | Tag: 1``), never one
-#: inside a value (``Notes: Ships Monday; canceled``, ``Notes: a | b``).
-_NEXT_FIELD_RE = re.compile(r"[ \t]*[|;][ \t]*(?=[^\W\d_][^:=|;\n]{0,79}?[ \t]*[:=])")
 _FIELD_PART_RE = re.compile(
     r"^[ \t]*(?P<label>[^:=\n]{1,80}?)[ \t]*[:=][ \t]*(?P<value>.*?)[ \t]*$"
 )
@@ -443,17 +431,24 @@ _FIELD_PART_RE = re.compile(
 
 def _field_parts(text: str) -> list[tuple[str, str]]:
     """``(label, value)`` for every ``Label: value`` or ``Label = value``
-    field of a read-back, each of several on one line apart (``Weight (Mg):
-    5 | Weight (Mg): 9``, ``Notes: X; Tag: Y``), a value whole up to the
-    next field."""
+    field of a read-back, each of several on one line apart where the
+    runtime's field reader parts them (:data:`_FIELD_BREAK`: ``Weight (Mg):
+    5 | Tag: X, Weight (Mg): 9``, ``Notes: X; Tag: Y``), a value whole up to
+    the next field (``Notes: Ships Monday; call at 10:30``). A history
+    header on a line (``Previous: | Status: Active``, ``Prior values |
+    Status: Active``) makes every field after it on that line its history,
+    never the record's current state."""
 
-    return [
-        (m.group("label"), m.group("value"))
-        for line in text.splitlines()
-        for part in _NEXT_FIELD_RE.split(line)
-        for m in [_FIELD_PART_RE.match(part)]
-        if m
-    ]
+    out: list[tuple[str, str]] = []
+    for line in text.splitlines():
+        for part in _FIELD_BREAK.split(line):
+            m = _FIELD_PART_RE.match(part)
+            header = part if m is None else "" if m.group("value") else m["label"]
+            if _label_tokens(header) & _HISTORY_WORDS:
+                break  # the rest of the line is history
+            if m:
+                out.append((m.group("label"), m.group("value")))
+    return out
 
 
 def _label_units(label: str) -> set[str]:
@@ -485,6 +480,9 @@ def _write_value_proven(ob: CompiledFieldObligation, text: str) -> bool:
     """
 
     lines = _field_parts(text)
+    # The units the obligation's own label names (``Mg`` of ``Weight
+    # (Mg)``), which a field matched by a shorter label must show too.
+    own_units = _label_units(ob.label or "")
     # Labels as labels compare, each unit in parentheses in its own case
     # wherever it is (``weight (Mg) per shipment``): ``Weight (mg) per
     # shipment`` is another field's.
@@ -496,7 +494,9 @@ def _write_value_proven(ob: CompiledFieldObligation, text: str) -> bool:
         # after ``Weight (Mg): 5`` is not), a unit it shows the one its
         # label names (``5 mg`` is never ``Weight (Mg)``'s ``5``).
         for label, value in exact:
-            units = _label_units(label)
+            # The units its label shows, else the obligation's (``Weight:
+            # 5 kg`` matched as ``Weight`` is still ``Weight (Mg)``'s).
+            units = _label_units(label) or own_units
             if not _whole_line_value_matches(ob.expected_value, value, units=units):
                 return False
         return True
@@ -506,10 +506,14 @@ def _write_value_proven(ob: CompiledFieldObligation, text: str) -> bool:
         result = evaluate_field(ob.expected_value, text, label=label)
         if result.basis == "label":
             # Each value bound to the label, a unit's case kept (``\u2212123
-            # Mg per shipment`` is not ``\u2212123 mg per shipment``).
+            # Mg per shipment`` is not ``\u2212123 mg per shipment``), a unit
+            # it shows one the obligation's label names (``Weight: 5 kg`` is
+            # never ``Weight (Mg)``'s ``5``).
             bound = result.bound_values
             return result.verdict is Verdict.MATCH and not any(
-                _unit_case_differs(v, ob.expected_value) for v in bound
+                _unit_case_differs(v, ob.expected_value)
+                or _other_unit(ob.expected_value, v, own_units)
+                for v in bound
             )
     wanted = set().union(*(_label_tokens(lb) for lb in _bind_labels(ob))) or set()
     own_words = _label_tokens(ob.label or "")
@@ -530,7 +534,9 @@ def _write_value_proven(ob: CompiledFieldObligation, text: str) -> bool:
         by_label.setdefault(unit_label_key(label), []).append(value)
     for values in by_label.values():
         for value in values:
-            if not _whole_line_value_matches(ob.expected_value, value, strict=True):
+            if not _whole_line_value_matches(
+                ob.expected_value, value, strict=True, units=own_units
+            ):
                 break
         else:
             return True
@@ -559,10 +565,8 @@ def _whole_line_value_matches(
         # it a match below takes for the value (``\u2212123 Mg per shipment |
         # Tag: X``, ``"\u2212123 Mg per shipment" but expired``).
         return False
-    _number, unit = _value_unit(value)
-    if units and unit and not _value_unit(expected)[1]:
-        if _unit_as_compared(unit) not in units:
-            return False  # ``5 mg`` or ``5 kg`` under ``Weight (Mg)``
+    if _other_unit(expected, value, units):
+        return False  # ``5 mg``, ``5 kg`` or ``5 mmol`` under ``Weight (Mg)``
     if evaluate_field(expected, value).verdict is Verdict.MATCH:
         return True
     if strict:
@@ -572,6 +576,16 @@ def _whole_line_value_matches(
     return (
         evaluate_field(expected, f"Field: {value}", label="Field").verdict
         is Verdict.MATCH
+    )
+
+
+def _other_unit(expected: str, value: str, units: Collection[str]) -> bool:
+    """``value`` shows a unit after its number (``5 mmol``, ``5 Mg/kg/day``)
+    that is none of ``units``, those a label names, for an ``expected`` that
+    names none: ``5 kg`` is never ``Weight (Mg)``'s ``5``."""
+    _number, unit = _value_unit(value)
+    return bool(units and unit and not _value_unit(expected)[1]) and (
+        _unit_as_compared(unit) not in units
     )
 
 
@@ -588,7 +602,7 @@ def _identity_proven(ob: CompiledFieldObligation, text: str) -> bool:
 
     if evaluate_field(ob.expected_value, text).verdict is Verdict.MATCH:
         return True
-    for _label, value in _field_lines(text):
+    for _label, value in _field_parts(text):
         if (
             value.strip()
             and evaluate_field(ob.expected_value, value).verdict is Verdict.MATCH

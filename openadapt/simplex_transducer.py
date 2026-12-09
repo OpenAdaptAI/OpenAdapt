@@ -53,7 +53,6 @@ from openadapt.transducer_v3_runtime import (
     _PLAN_SUBMIT_TYPES,
     TransducerV3Hooks,
     _form_plan,
-    _nested_plans,
     _plan_submit,
     observation_state_prefix,
     with_screen_flags,
@@ -519,10 +518,12 @@ def _commit_fingerprint(action: Any, observation: Any = None) -> str:
         canonical["entities"] = entities
     if filtered_raw:
         canonical["raw"] = filtered_raw
-    if _nested_plans(action):
-        # The plan a fill-and-submit carries, on its ``raw_action`` or on the
-        # action itself (one reading, :func:`_form_plan`): two plans saving
-        # other values are two commits, whatever ``raw_action`` holds.
+    if _action_type_str(action) in _PLAN_SUBMIT_TYPES:
+        # The plan a fill-and-submit carries, nested on its ``raw_action`` or
+        # the action itself, or flat on either (one reading,
+        # :func:`_form_plan`): two plans saving other values are two
+        # commits, whatever ``raw_action`` holds. Any other action's plan,
+        # empty or not, never stands for its target (``x``/``y``).
         canonical["form_plan"] = _form_plan(action)
 
     has_semantic_payload = any(

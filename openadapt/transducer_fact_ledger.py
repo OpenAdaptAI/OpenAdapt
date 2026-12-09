@@ -30,15 +30,19 @@ from typing import TYPE_CHECKING, Any
 
 from openadapt.transducer_quantity import (
     _PROSE_UNITS,
-    _QUANTITY_NUMBER,
-    _QUANTITY_START,
     _SIGN,
-    _UNITS,
+    _UNIT,
+    _is_unit,
+    _quantities,
     _squash,
     _unit_as_compared,
 )
 from openadapt.transducer_shell_and_egress import ImmutableOracleGuard
-from openadapt.transducer_v3_runtime import _unit_label, observation_state_prefix
+from openadapt.transducer_v3_runtime import (
+    _plan_submit,
+    _unit_label,
+    observation_state_prefix,
+)
 
 if TYPE_CHECKING:  # pragma: no cover
     from openadapt.simplex_transducer import (
@@ -413,16 +417,16 @@ def _semantic_tokens(text: str) -> frozenset[str]:
             continue
         glued = re.fullmatch(r"\d+(\D+)", tok)
         unit = glued.group(1) if glued else tok if i and raw[i - 1].isdigit() else ""
-        cased = unit.lower() in _UNITS and unit.lower() not in _PROSE_UNITS
+        cased = _is_unit(unit) and unit.lower() not in _PROSE_UNITS
         out.add(tok if unit and cased else low)
     # Each number and its whole unit, compound ones too, its case kept
     # (``5 mg/dL`` is not ``5 mg/dl``): see :meth:`FormCommitLatch.match`.
-    out.update(_QUANTITY_TOKEN + q for q in _quantities(text))
+    out.update(_QUANTITY_TOKEN + q for q in _quantity_list(text))
     out.update(f"{_FIELD_TOKEN}{f}{_VALUE_MARK}{v}" for f, v in pairs.items())
     return frozenset(out)
 
 
-#: The mark of a quantity token (:func:`_quantities`), never a word's start.
+#: The mark of a quantity token (:func:`_quantity_list`), never a word's start.
 _QUANTITY_TOKEN = "\x1d"
 
 #: The mark of a field's value token (:func:`_field_value`).
@@ -432,38 +436,16 @@ _FIELD_TOKEN = "\x1c"
 _FIELD_MARK, _VALUE_MARK = "\x1e", "\x1f"
 _FIELD_VALUE_RE = re.compile("\x1e([^\x1e\x1f]*)\x1f([^\x1e]*)\x1e")
 
-#: One character of a unit: a letter, or a symbol a unit is spelled with
-#: (``%``, ``°C``, ``µg``).
-_UNIT_CHAR = r"(?:[^\W\d_]|[%°])"
-
-#: A whole quantity's number (:data:`_QUANTITY_NUMBER`), never a part of
-#: one (``123`` of ``1,123``), starting where a quantity may
-#: (:data:`_QUANTITY_START`); a comma after a word is a list's (``123
-#: Mg,123 Mg``).
-_LATCH_NUMBER = rf"{_QUANTITY_START}({_QUANTITY_NUMBER})"
-
-#: A whole quantity, its number (:data:`_LATCH_NUMBER`) and the unit after
-#: it, with or without a space, a compound unit whole (``5 mg/dL``,
-#: ``12345Mg``, ``5 %``, ``37 °C``, ``\u2212123 Mg``, ``1,123 Mg``).
-_QUANTITY_RE = re.compile(
-    rf"{_LATCH_NUMBER}[^\S\n]*({_UNIT_CHAR}+(?:/{_UNIT_CHAR}+)?)(?![\w/%°])"
-)
-
 
 def _quantity_list(text: str) -> list[str]:
-    """Every ``number unit`` in ``text``, each time it is there, the
-    number's sign and thousands groups and the unit's case kept: ``\u2212123
-    Mg`` is neither ``\u2212123 mg`` nor ``123 Mg``."""
-    return [
-        f"{m.group(1)} {_unit_as_compared(m.group(2))}"
-        for m in _QUANTITY_RE.finditer(text)
-        if m.group(2).lower() in _UNITS or m.group(2).split("/")[0].lower() in _UNITS
-    ]
-
-
-def _quantities(text: str) -> set[str]:
-    """Every ``number unit`` in ``text`` (:func:`_quantity_list`)."""
-    return set(_quantity_list(text))
+    """Every ``number unit`` in ``text``, each time it is there, read as
+    every check reads one (:func:`~openadapt.transducer_quantity._quantities`:
+    a compound unit whole, ``123 mmol/L/day``; a currency sign before or
+    after its amount, ``123 \u20ac``, ``\u20ac123``; a fraction, ``1/2 mg``),
+    the number's sign and thousands groups and the unit's case kept:
+    ``\u2212123 Mg`` is neither ``\u2212123 mg`` nor ``123 Mg``, and ``123
+    Mmol/L/day`` is not ``123 mmol/L/day``."""
+    return [f"{n} {_unit_as_compared(u)}" for n, u in _quantities(text)]
 
 
 def _quantity_tokens(tokens: frozenset[str]) -> frozenset[str]:
@@ -497,7 +479,7 @@ def _jaccard(a: frozenset[str], b: frozenset[str]) -> float:
 _STRUCTURED_RE = re.compile(
     rf"(?:(?<![\w.])|(?<=[^\W\d_])(?={_SIGN}[\d.]))"
     rf"({_SIGN}?(?:\d+(?:[-/.:,]\d+)*|\.\d+))"
-    rf"(?:[^\S\n]*({_UNIT_CHAR}+(?:/{_UNIT_CHAR}+)?)(?![\w/%\u00b0]))?"
+    rf"(?:[^\S\n]*({_UNIT})(?![\w/%\u00b0]))?"
 )
 
 
@@ -508,7 +490,7 @@ def _structured(text: str) -> tuple[str, ...]:
     out = []
     for m in _STRUCTURED_RE.finditer(text):
         unit = m.group(2) or ""
-        known = unit.lower() in _UNITS or unit.split("/")[0].lower() in _UNITS
+        known = _is_unit(unit)
         shown = _unit_as_compared(unit)
         out.append(f"{m.group(1)} {shown}" if unit and known else m.group(1))
     return tuple(out)
@@ -572,7 +554,15 @@ def _token_hash(tokens: frozenset[str]) -> str:
 
 
 def submit_control_key(action: Any) -> str:
-    """Stable identity of the control a submit acts on, without screen state."""
+    """Stable identity of the control a submit acts on, without screen state:
+    for a fill-and-submit, the submit control its plan names
+    (:func:`~openadapt.transducer_v3_runtime._plan_submit`), so a plan sent
+    to ``#save-draft`` and one sent to ``#publish`` are two controls."""
+    kind = _get(action, "type", "")
+    kind = getattr(kind, "value", kind)
+    selector, dom_id = _plan_submit(action)
+    if selector or dom_id:
+        return f"submit={selector}|dom_id={dom_id}|type={kind}".lower()
     raw = _get(action, "raw_action")
     raw = raw if isinstance(raw, Mapping) else {}
     for name in ("target_node_id", "selector", "target_name", "control", "field"):
@@ -580,8 +570,6 @@ def submit_control_key(action: Any) -> str:
         if _has_value(value):
             role = _get(action, "target_role") or raw.get("target_role") or ""
             return f"{name}={value}|role={role}".lower()
-    kind = _get(action, "type", "")
-    kind = getattr(kind, "value", kind)
     return f"type={kind}".lower()
 
 
