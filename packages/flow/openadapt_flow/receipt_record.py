@@ -1006,11 +1006,20 @@ def receipt_after_run(
     from openadapt_flow import sealed_set
 
     try:
+        from openadapt_flow.offline_seal import (
+            ManifestUnreadable,
+            refuse_two_reports,
+            seal_home,
+        )
+
+        try:  # both report names on disk refuse, whatever either one is
+            refuse_two_reports(Path(run_dir) / "report.json")
+        except ManifestUnreadable as exc:
+            raise ReceiptRecordError(exc.code, str(exc)) from exc
         # Inside the boundary: an unfinished encrypted set refuses here too.
         if not sealed_set.is_file(Path(run_dir) / "report.json"):
             return None
         from openadapt_flow.handoffs.registry import ledgers_for
-        from openadapt_flow.offline_seal import seal_home
 
         _, demo_signed = _signed_receipt(
             Path(run_dir),
@@ -1075,10 +1084,11 @@ def report_bytes_or_refuse(
         return sealed_set.read_bytes(path)
     except unreadable as exc:
         error = exc
-    # A finished set's authenticated index says whether it recorded a report;
-    # one it recorded that can't be read, for any reason, is never "none".
+    # A finished set's authenticated index (or the writer reopened on it)
+    # says whether it recorded a report; one it recorded that can't be read,
+    # for any reason, gone included, is never "none".
     opened, rel = _finished_set(path, key, unreadable)
-    if opened is not None and opened.is_file(rel):
+    if opened is not None and opened.recorded(rel):
         try:
             return opened.read_bytes(rel)
         except unreadable as exc:
@@ -1094,10 +1104,11 @@ def report_bytes_or_refuse(
 
 def _finished_set(path: Path, key: Optional[str], unreadable: tuple) -> tuple[Any, str]:
     """The finished sealed set holding ``path``, opened and authenticated
-    with the configured key or then with ``key``, and ``path`` within it;
-    None when ``path`` is in no finished set (or one this process is still
-    writing). Raises :class:`~.offline_seal.ManifestUnreadable` when no key
-    opens it: whether it recorded a report is unknown."""
+    with the configured key or then with ``key`` (or the writer this process
+    has open on it), and ``path`` within it; None when ``path`` is in no set,
+    or one never finished. Raises :class:`~.offline_seal.ManifestUnreadable`
+    when no key opens it, or its header says finished but holds no index:
+    whether it recorded a report is unknown."""
     from openadapt_flow import sealed_set
     from openadapt_flow.offline_seal import ManifestUnreadable
 
@@ -1105,13 +1116,16 @@ def _finished_set(path: Path, key: Optional[str], unreadable: tuple) -> tuple[An
     if root is None:
         return None, ""
     rel = Path(os.path.abspath(path)).relative_to(root).as_posix()
-    if sealed_set.active_writer(root) is not None:
-        return None, rel
+    writer = sealed_set.active_writer(root)
+    if writer is not None:
+        return writer, rel
     try:
         header = sealed_set.read_header(root)
     except (OSError, ValueError) as exc:
         raise ManifestUnreadable(str(path)) from exc
     if not isinstance(header.get("index"), str):
+        if "index" in header or "set_digest" in header:
+            raise ManifestUnreadable(str(path))  # finished, but no index
         return None, rel
     for candidate in (None, key) if key else (None,):
         try:

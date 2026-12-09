@@ -30,6 +30,8 @@ workflow to the SAME deterministic replayer, never to a free-form agent.
 
 from __future__ import annotations
 
+import sys as _sys
+import types as _types
 from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
@@ -1806,3 +1808,21 @@ def _resume_program(
             manifest.external_network_calls if manifest is not None else "unknown"
         ),
     )
+
+
+class _CallableModule(_types.ModuleType):
+    """This module, callable as :func:`resume`. The package exports its
+    submodule and its ``resume`` function under one name, so whichever one
+    an import order binds there, ``from openadapt_flow.runtime.durable import
+    resume`` calls ``resume()`` and ``import ...durable.resume as m`` keeps
+    ``m.resume_point`` and ``m.was_compensated``."""
+
+    @property
+    def __wrapped__(self) -> Any:  # inspect.signature reads resume()'s
+        return self.__dict__["resume"]
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self.__dict__["resume"](*args, **kwargs)
+
+
+_sys.modules[__name__].__class__ = _CallableModule

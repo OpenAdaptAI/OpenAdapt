@@ -528,3 +528,131 @@ def test_durable_resume_is_callable_after_the_resume_command_imported_it():
         text=True,
     )
     assert out.returncode == 0, out.stderr
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [
+        "import openadapt_flow.runtime.durable.resume as m\n",
+        "import argparse\n"
+        "from openadapt_flow.__main__ import _cmd_resume\n"
+        "_cmd_resume(argparse.Namespace(run_dir='/nonexistent-run'))\n"
+        "import openadapt_flow.runtime.durable.resume as m\n",
+        "from openadapt_flow.runtime.durable import resume\n"
+        "import openadapt_flow.runtime.durable.resume as m\n",
+    ],
+    ids=["module_first", "after_command", "after_export"],
+)
+def test_the_resume_module_keeps_its_names_in_any_import_order(steps):
+    """``import ...durable.resume as m`` is the module, with ``resume_point``
+    and ``was_compensated``; the package's ``resume`` still calls ``resume()``."""
+    import subprocess
+    import sys
+
+    code = steps + (
+        "assert callable(m.resume) and callable(m.resume_point)\n"
+        "assert callable(m.was_compensated)\n"
+        "from openadapt_flow.runtime.durable import resume\n"
+        "import inspect\n"
+        "assert 'replayer' in inspect.signature(resume).parameters\n"
+        "m.resume = lambda *a, **k: ('called', a, k)\n"
+        "assert resume(1, key=2) == ('called', (1,), {'key': 2}), resume(1, key=2)\n"
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        text=True,
+    )
+    assert out.returncode == 0, out.stderr
+
+
+# -- 16. a finished set's recorded report is never "none" ----------------------
+
+
+def test_a_writer_reopened_on_a_finished_set_keeps_its_recorded_report(
+    tmp_path, monkeypatch
+):
+    """A writer reopened on a finished set holds its authenticated file list:
+    the report it lists, gone, is not "no report"."""
+    from openadapt_flow import at_rest, crypto, sealed_set
+    from openadapt_flow.receipt_record import report_bytes_or_refuse
+
+    from .test_synthetic_receipts import _encrypted_env, _encrypted_run
+
+    _encrypted_env(tmp_path, monkeypatch)
+    try:
+        run = _encrypted_run(tmp_path, "finished", synthetic=True)
+        writer = sealed_set.SealedSetWriter(
+            run, "run", crypto.resolve_key(None), resume=True
+        )
+        sealed_set.register_writer(writer)
+        try:
+            (run / "report.json.enc").unlink()
+            with pytest.raises(ManifestUnreadable):
+                report_bytes_or_refuse(run)
+        finally:
+            sealed_set.unregister_writer(writer)
+    finally:
+        at_rest._reset_for_tests()
+
+
+def test_an_adopted_report_the_index_lists_gone_refuses(tmp_path, monkeypatch):
+    """Another store's ciphertext adopted as ``report.json`` and listed in the
+    authenticated index, then gone: open drops it, but it was recorded."""
+    from openadapt_flow import at_rest, crypto, sealed_set
+    from openadapt_flow.receipt_record import report_bytes_or_refuse
+
+    from .test_synthetic_receipts import _encrypted_env
+
+    _encrypted_env(tmp_path, monkeypatch)
+    try:
+        run = tmp_path / "adopted"
+        key = crypto.resolve_key(None)
+        writer = sealed_set.SealedSetWriter(run, "run", key)
+        (run / "report.json").write_bytes(
+            crypto.encrypt_bytes(b"{}", "another-store", aad=b"another-store")
+        )
+        writer.finalize(adopt_external=True)
+        assert sealed_set.open_set(run).codec("report.json") == "external"
+        (run / "report.json").unlink()
+        with pytest.raises(ManifestUnreadable):
+            report_bytes_or_refuse(run)
+    finally:
+        at_rest._reset_for_tests()
+
+
+def test_a_finished_header_with_no_index_refuses(tmp_path, monkeypatch):
+    """A header with a finalization digest but ``index: null`` is a damaged
+    finished set, not one never finished."""
+    from openadapt_flow import at_rest, sealed_set
+    from openadapt_flow.receipt_record import report_bytes_or_refuse
+
+    from .test_synthetic_receipts import _encrypted_env, _encrypted_run
+
+    _encrypted_env(tmp_path, monkeypatch)
+    try:
+        run = _encrypted_run(tmp_path, "finished", synthetic=True)
+        header_path = run / sealed_set.HEADER
+        header = json.loads(header_path.read_text())
+        assert header["set_digest"]
+        header["index"] = None
+        header_path.write_text(json.dumps(header))
+        (run / "report.json.enc").unlink()
+        with pytest.raises(ManifestUnreadable):
+            report_bytes_or_refuse(run)
+    finally:
+        at_rest._reset_for_tests()
+
+
+def test_a_receipt_refuses_a_report_directory_beside_ciphertext(seal_home, tmp_path):
+    from openadapt_flow.receipt_record import receipt_after_run
+
+    run = _plain_run(tmp_path, "run")
+    (run / "report.json").unlink()
+    (run / "report.json").mkdir()
+    (run / "report.json.enc").write_bytes(b"\x00ciphertext")
+    note = receipt_after_run(run, {"OPENADAPT_RECEIPT": "on"})
+    assert note == "receipt not written: manifest_unreadable"
+    assert not (run / "receipt.json").exists()
+    assert not seal_home.exists()  # no key opened or made

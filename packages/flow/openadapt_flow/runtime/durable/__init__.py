@@ -27,8 +27,6 @@ model call.
 
 from __future__ import annotations
 
-import sys as _sys
-import types as _types
 from typing import Any
 
 _LAZY_EXPORTS = {
@@ -447,7 +445,10 @@ def __getattr__(name: str) -> Any:
         ).control_frames_hash
         return control_frames_hash
     if name == "resume":
-        resume = import_module("openadapt_flow.runtime.durable.resume").resume
+        # The submodule is callable as resume() (and keeps its own names), so
+        # the export is the same object importing the submodule binds here.
+        module = import_module("openadapt_flow.runtime.durable.resume")
+        resume = module if callable(module) else module.resume
         return resume
     if name == "resume_point":
         resume_point = import_module(
@@ -504,21 +505,3 @@ __all__ = [
     "resume",
     "resume_point",
 ]
-
-
-class _DurablePackage(_types.ModuleType):
-    """Importing the ``durable.resume`` submodule binds it on this package
-    under the name of the ``resume`` export; keep the export the function, so
-    ``from openadapt_flow.runtime.durable import resume`` is callable in any
-    import order. So ``import openadapt_flow.runtime.durable.resume as m``
-    (or dotted access through the package) gives the function too; reach the
-    module itself with ``importlib.import_module`` or ``sys.modules``."""
-
-    def __setattr__(self, name: str, value: Any) -> None:
-        if name == "resume" and isinstance(value, _types.ModuleType):
-            value = getattr(value, "resume", value)
-        super().__setattr__(name, value)
-
-
-if _sys.modules.get(__name__) is not None:
-    _sys.modules[__name__].__class__ = _DurablePackage

@@ -811,12 +811,16 @@ class SealedSet:
         key: crypto.SetKey,
         files: dict[str, dict[str, str]],
         header: dict[str, object],
+        indexed: Optional[frozenset[str]] = None,
     ) -> None:
         self.root = root
         self.kind: Kind = kind
         self._key = key
         self._files = files
         self._header = header
+        # The authenticated index's names, before a run's reconciliation
+        # drops another store's files that are gone.
+        self.indexed = frozenset(files) if indexed is None else indexed
 
     @property
     def set_digest(self) -> str:
@@ -837,10 +841,11 @@ class SealedSet:
             raise SealedSetError(f"{base} is a sealed {kind}, not a {expect}")
         passphrase = _require_passphrase(base, kind, key)
         set_key = _derive(header, passphrase)
-        files = _open_index(base, header, set_key)
+        indexed = _open_index(base, header, set_key)
         present = _disk_files(base)
+        files = indexed
         if kind == "run":
-            files = _reconcile_run_files(base, files, present)
+            files = _reconcile_run_files(base, indexed, present)
         expected = sorted(_physical(rel, e["codec"]) for rel, e in files.items())  # type: ignore[arg-type]
         if present != expected:
             added = sorted(set(present) - set(expected))
@@ -853,10 +858,14 @@ class SealedSet:
             raise SealedSetError(
                 f"{base} does not match its sealed index ({'; '.join(detail)})"
             )
-        return cls(base, kind, set_key, files, header)
+        return cls(base, kind, set_key, files, header, frozenset(indexed))
 
     def is_file(self, rel: str) -> bool:
         return rel in self._files
+
+    def recorded(self, rel: str) -> bool:
+        """Whether the authenticated index lists ``rel``, present or not."""
+        return rel in self._files or rel in self.indexed
 
     def codec(self, rel: str) -> Codec:
         entry = self._files.get(rel)
@@ -1052,6 +1061,7 @@ class SealedSetWriter:
         self.root = Path(root)
         self.kind: Kind = kind
         self._codecs: dict[str, Codec] = {}
+        self._indexed: frozenset[str] = frozenset()
         self._new = False
         self._hashes: dict[str, str] = {}
         self._lines: dict[str, list[bytes]] = {}
@@ -1069,6 +1079,7 @@ class SealedSetWriter:
             self._header: dict[str, object] = dict(opened._header)
             self._key = opened._key
             self._header_revision = _sha256((self.root / HEADER).read_bytes())
+            self._indexed = opened.indexed
             for rel, entry in opened._files.items():
                 self._codecs[rel] = entry["codec"]  # type: ignore[assignment]
                 self._hashes[rel] = entry["sha256"]
@@ -1239,6 +1250,11 @@ class SealedSetWriter:
 
     def is_file(self, rel: str) -> bool:
         return rel in self._codecs
+
+    def recorded(self, rel: str) -> bool:
+        """Whether this writer holds ``rel``, or the finished set's
+        authenticated index it reopened listed it."""
+        return rel in self._codecs or rel in self._indexed
 
     def is_dir(self, rel: str) -> bool:
         prefix = rel.rstrip("/") + "/"
