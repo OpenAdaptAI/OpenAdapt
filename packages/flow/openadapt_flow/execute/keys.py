@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import os
+import shutil
 import stat
 import threading
 import time
@@ -135,8 +136,101 @@ def _publish_exclusive(path: Path, data: bytes, *, mode: int) -> bool:
         tmp.unlink(missing_ok=True)
 
 
-#: A publish lock directory older than this was left by a crashed caller.
+#: A publish lock directory that recorded no PID and is older than this was
+#: left by a caller that crashed between creating it and recording its PID.
 _STALE_PUBLISH_LOCK_S = 30.0
+_LOCK_PID = "pid"
+
+
+def _pid_alive(pid: int) -> bool:
+    """Whether process ``pid`` still runs; unknown counts as alive."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFO
+        if not handle:
+            return ctypes.get_last_error() != 87  # ERROR_INVALID_PARAMETER: gone
+        try:
+            code = ctypes.c_ulong()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return True
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _make_owned_dir(path: Path) -> None:
+    """``mkdir`` ``path`` (FileExistsError when held) and record our PID."""
+    os.mkdir(path)
+    tmp = path / f"{_LOCK_PID}.tmp"
+    try:
+        tmp.write_text(str(os.getpid()), encoding="ascii")
+        os.replace(tmp, path / _LOCK_PID)
+    except BaseException:
+        shutil.rmtree(path, ignore_errors=True)
+        raise
+
+
+def _remove_owned_dir(path: Path) -> None:
+    """Release ``path``; a lock somebody already cleaned up is released."""
+    with contextlib.suppress(FileNotFoundError):
+        (path / _LOCK_PID).unlink()
+    with contextlib.suppress(FileNotFoundError):
+        os.rmdir(path)
+
+
+def _owner_exited(path: Path) -> bool:
+    """True only on evidence the holder of ``path`` is gone: its recorded PID
+    is dead, or it recorded none within the grace window. Age alone never
+    evicts a holder whose PID is alive."""
+    try:
+        pid = int((path / _LOCK_PID).read_text(encoding="ascii"))
+    except FileNotFoundError:
+        pid = None
+    except (OSError, ValueError):
+        return False
+    if pid is not None:
+        return not _pid_alive(pid)
+    try:
+        age = time.time() - path.stat().st_mtime
+    except FileNotFoundError:
+        return False  # released meanwhile
+    return age > _STALE_PUBLISH_LOCK_S
+
+
+def _break_stale_lock(lock_dir: Path) -> None:
+    """Remove ``lock_dir`` if its owner exited, under a break lock so two
+    waiters never both clear it (the second would clear a new live lock)."""
+    guard = lock_dir.with_name(f"{lock_dir.name}.break")
+    try:
+        _make_owned_dir(guard)
+    except FileExistsError:
+        if _owner_exited(guard):
+            shutil.rmtree(guard, ignore_errors=True)
+        return
+    try:
+        if _owner_exited(lock_dir):
+            # Rename first: only this exact stale directory is deleted.
+            tomb = lock_dir.with_name(
+                f"{lock_dir.name}.{os.getpid()}.{threading.get_ident()}.stale"
+            )
+            try:
+                os.rename(lock_dir, tomb)
+            except FileNotFoundError:
+                return
+            shutil.rmtree(tomb, ignore_errors=True)
+    finally:
+        _remove_owned_dir(guard)
 
 
 @contextlib.contextmanager
@@ -145,22 +239,15 @@ def _publish_dir_lock(path: Path) -> Iterator[None]:
     lock_dir = path.with_name(f"{path.name}.publish.lock")
     while True:
         try:
-            os.mkdir(lock_dir)
+            _make_owned_dir(lock_dir)
             break
         except FileExistsError:
-            try:
-                age = time.time() - lock_dir.stat().st_mtime
-            except FileNotFoundError:
-                continue  # released between mkdir and stat
-            if age > _STALE_PUBLISH_LOCK_S:
-                with contextlib.suppress(OSError):
-                    os.rmdir(lock_dir)
-                continue
+            _break_stale_lock(lock_dir)
             time.sleep(0.01)
     try:
         yield
     finally:
-        os.rmdir(lock_dir)
+        _remove_owned_dir(lock_dir)
 
 
 def _load(path: Path) -> Ed25519PrivateKey:

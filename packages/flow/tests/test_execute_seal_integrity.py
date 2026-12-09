@@ -194,3 +194,107 @@ def test_a_stale_publish_lock_is_cleared(tmp_path: Path, monkeypatch):
     assert keys._publish_exclusive(final, b"key", mode=0o600)
     assert final.read_bytes() == b"key"
     assert not lock.exists()
+
+
+def test_receipt_is_checked_against_the_body_it_serves(tmp_path: Path, monkeypatch):
+    """A swap between reads never pairs A's body with B's seal and issuer."""
+    client, store = _client(tmp_path)
+    a = _seal(client, "caller_key_snapshot0a")
+    b = _seal(client, "caller_key_snapshot0b")
+    a_dir = tmp_path / "executions" / a.receipt["execution_id"]
+    b_dir = tmp_path / "executions" / b.receipt["execution_id"]
+    real_get_receipt = store.get_receipt
+
+    def read_then_swap(execution_id: str):
+        receipt = real_get_receipt(execution_id)
+        for name in ("receipt.json", "seal.json"):
+            shutil.copyfile(b_dir / name, a_dir / name)
+        return receipt
+
+    monkeypatch.setattr(store, "get_receipt", read_then_swap)
+    response = client.get(f"/v1/executions/{a.receipt['execution_id']}/receipt")
+    assert response.status_code == 409
+    assert response.json()["error"] == "seal_unavailable"
+
+
+def test_a_seal_receipt_equal_only_in_python_is_refused(tmp_path: Path):
+    """``1`` is not ``true`` in the signed canonical bytes."""
+    client, _ = _client(tmp_path)
+    seal = _seal(client, "caller_key_canonical1")
+    path = tmp_path / "executions" / seal.receipt["execution_id"] / "seal.json"
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    assert stored["receipt"]["contracts"]["effect_passed"] is True
+    stored["receipt"]["contracts"]["effect_passed"] = 1
+    path.write_text(json.dumps(stored), encoding="utf-8")
+    url = f"/v1/executions/{seal.receipt['execution_id']}/receipt"
+    response = client.get(url)
+    assert response.status_code == 409
+    assert response.json()["error"] == "seal_unavailable"
+    for query in ("?format=json", ""):
+        page = client.get(f"/seals/{seal.receipt['receipt_id']}{query}")
+        assert page.status_code == 409
+
+
+@pytest.mark.parametrize("swap", ["another-run", "empty-receipt"])
+def test_a_seal_page_serves_only_this_executions_seal(tmp_path: Path, swap: str):
+    client, _ = _client(tmp_path)
+    a = _seal(client, "caller_key_sealbind0a")
+    b = _seal(client, "caller_key_sealbind0b")
+    a_dir = tmp_path / "executions" / a.receipt["execution_id"]
+    b_dir = tmp_path / "executions" / b.receipt["execution_id"]
+    if swap == "another-run":
+        shutil.copyfile(b_dir / "seal.json", a_dir / "seal.json")
+    else:
+        stored = json.loads((a_dir / "seal.json").read_text(encoding="utf-8"))
+        stored["receipt"] = {}
+        (a_dir / "seal.json").write_text(json.dumps(stored), encoding="utf-8")
+    for query in ("?format=json", ""):
+        page = client.get(f"/seals/{a.receipt['receipt_id']}{query}")
+        assert page.status_code == 409
+        assert page.json()["error"] == "seal_unavailable"
+        assert "X-OpenAdapt-Issuer-Fingerprint" not in page.headers
+    assert (
+        client.get(f"/seals/{b.receipt['receipt_id']}?format=json").status_code == 200
+    )
+
+
+def _try_lock(path: Path, acquired: threading.Event, release: threading.Event):
+    with keys._publish_dir_lock(path):
+        acquired.set()
+        release.wait(10)
+
+
+def test_a_live_publish_lock_is_never_stolen_by_age(tmp_path: Path, monkeypatch):
+    final = tmp_path / "ed25519.pem"
+    real_time = time.time
+    with keys._publish_dir_lock(final):
+        monkeypatch.setattr(keys.time, "time", lambda: real_time() + 31)
+        acquired, release = threading.Event(), threading.Event()
+        waiter = threading.Thread(target=_try_lock, args=(final, acquired, release))
+        waiter.start()
+        assert not acquired.wait(0.5)  # the live holder keeps it
+    assert acquired.wait(5)  # released cleanly, then the waiter gets it
+    release.set()
+    waiter.join(5)
+    assert not (tmp_path / "ed25519.pem.publish.lock").exists()
+
+
+def test_a_dead_holders_publish_lock_is_recovered(tmp_path: Path):
+    import subprocess
+    import sys
+
+    child = subprocess.Popen([sys.executable, "-c", "pass"])
+    child.wait()
+    lock = tmp_path / "ed25519.pem.publish.lock"
+    lock.mkdir()
+    (lock / "pid").write_text(str(child.pid), encoding="ascii")  # fresh mtime
+    acquired, release = threading.Event(), threading.Event()
+    release.set()
+    waiter = threading.Thread(
+        target=_try_lock, args=(tmp_path / "ed25519.pem", acquired, release)
+    )
+    waiter.start()
+    assert acquired.wait(5)
+    waiter.join(5)
+    assert not lock.exists()
+    assert not list(tmp_path.glob("*.stale"))

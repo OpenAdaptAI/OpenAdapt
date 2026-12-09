@@ -187,32 +187,32 @@ class ExecuteService:
         return self.seal_issuer(self._execution_id_for_seal(seal_id))[1]
 
     def seal_issuer(
-        self, execution_id: str, *, match_receipt: bool = False
+        self,
+        execution_id: str,
+        *,
+        expected_receipt: Optional[dict[str, Any]] = None,
     ) -> tuple[Optional[str], bool]:
         """The stored seal's own issuer fingerprint, and whether the demo key
         signed it; ``(None, False)`` while there is no seal.
 
         Demo is what was recorded when it was sealed, so a seal stays a demo
         seal after the demo key changes. A seal recorded before that says
-        demo only when the current demo key signed it. ``match_receipt``
-        refuses a seal that does not hold the stored receipt.json: another
-        run's seal names its own issuer, not this receipt's.
+        demo only when the current demo key signed it. ``expected_receipt``
+        is the receipt the caller already read and serves: a seal that does
+        not hold exactly those canonical bytes is refused, since another
+        run's seal names its own issuer, not this receipt's. receipt.json is
+        never read again here, so a swap between reads cannot pair them.
         """
         directory = self._execution_path(execution_id)
         seal = self._stored_seal(execution_id)
         if seal is None:
             return None, False
-        if match_receipt:
-            try:
-                stored = json.loads(
-                    (directory / "receipt.json").read_text(encoding="utf-8")
-                )
-            except (OSError, ValueError):
-                stored = None
-            if stored != seal.receipt:
-                raise ExecuteServiceError(
-                    409, "seal_unavailable", "the stored seal is for another receipt"
-                )
+        if expected_receipt is not None and not _same_receipt(
+            expected_receipt, seal.receipt
+        ):
+            raise ExecuteServiceError(
+                409, "seal_unavailable", "the stored seal is for another receipt"
+            )
         fingerprint = seal.issuer_key_fingerprint
         try:
             index = json.loads(
@@ -225,10 +225,31 @@ class ExecuteService:
         return fingerprint, demo
 
     def get_seal(self, seal_id: str) -> SelfSignedSealV1:
-        seal = self._stored_seal(self._execution_id_for_seal(seal_id))
+        execution_id = self._execution_id_for_seal(seal_id)
+        seal = self._stored_seal(execution_id)
         if seal is None:
             raise ExecuteServiceError(404, "not_found", "no such seal")
-        assert_no_forbidden_keys(seal.receipt)
+        receipt = seal.receipt
+        try:
+            stored = json.loads(
+                (self._execution_path(execution_id) / "receipt.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+        except (OSError, ValueError):
+            stored = None
+        # Only a seal over this execution's own stored receipt is this seal.
+        if (
+            not receipt
+            or seal_id not in (receipt.get("receipt_id"), receipt.get("execution_id"))
+            or receipt.get("execution_id", execution_id) != execution_id
+            or not isinstance(stored, dict)
+            or not _same_receipt(stored, receipt)
+        ):
+            raise ExecuteServiceError(
+                409, "seal_unavailable", "the stored seal is for another receipt"
+            )
+        assert_no_forbidden_keys(receipt)
         return seal
 
     def _stored_seal(self, execution_id: str) -> Optional[SelfSignedSealV1]:
@@ -484,6 +505,14 @@ def _now() -> str:
 
 def _canonical_request(request: ExecuteRequestV1) -> bytes:
     return _canonical_json(request.model_dump(mode="json"))
+
+
+def _same_receipt(a: Any, b: Any) -> bool:
+    """Equal as signed canonical JSON bytes: ``True`` is not ``1`` here."""
+    try:
+        return _canonical_json(a) == _canonical_json(b)
+    except (TypeError, ValueError):
+        return False
 
 
 def _canonical_json(payload: dict[str, Any]) -> bytes:
