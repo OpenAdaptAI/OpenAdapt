@@ -170,14 +170,10 @@ def run_checked(
         ExecutionProfile,
         execution_profile_contract,
     )
-    from openadapt_flow.offline_seal import mark_synthetic_run
     from openadapt_flow.run_gate import build_runtime_authorization, evaluate_run_gate
     from openadapt_flow.runtime import Replayer
     from openadapt_flow.runtime.effects.onscreen import OnScreenReadbackVerifier
 
-    # The clinic app is synthetic: marked before report.json exists, so no
-    # Seal with this computer's key is written over the run, receipts on or off.
-    mark_synthetic_run(run_dir)
     base = base_url.rstrip("/")
     if reset:
         from openadapt_flow.tutorial import _http_json
@@ -212,14 +208,19 @@ def run_checked(
     backend, close = PlaywrightBackend.launch(entry_url, headless=not visible)
     verifier.bind_backend(backend)
     try:
-        return Replayer(
+        replayer = Replayer(
             backend,
             effect_verifier=verifier,
             governed_authorization=authorization,
             durable=True,
             require_settled=True,
             **({"idempotency_ledger": ledger} if ledger is not None else {}),
-        ).run(
+        )
+        # The clinic app is synthetic: the report says so (``synthetic_app``),
+        # so only the demo key ever signs it. A plain attribute, so a Flow
+        # without the field ignores it rather than failing to import.
+        replayer.synthetic_app = True
+        return replayer.run(
             workflow.model_copy(deep=True),
             params=replay_params,
             bundle_dir=bundle_dir,

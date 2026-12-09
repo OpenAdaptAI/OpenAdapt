@@ -35723,6 +35723,11 @@
       "default": null,
       "description": "The admitted variant the router chose for this run."
      },
+     "synthetic_app": {
+      "default": false,
+      "title": "Synthetic App",
+      "type": "boolean"
+     },
      "redactions": {
       "description": "Each value replaced with <redacted> before the report was written or sealed: a JSON pointer and a reason, never the value.",
       "items": {

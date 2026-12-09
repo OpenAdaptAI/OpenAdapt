@@ -737,6 +737,7 @@ def _build_and_run_replayer(
     rollback_plan=None,
     fresh_session=None,
     gui_undo_counts: Optional[bool] = None,
+    synthetic_app: bool = False,
 ):
     """Build the shared Replayer configuration and execute one workflow.
 
@@ -774,6 +775,7 @@ def _build_and_run_replayer(
     # and per-account secret sources. Both default to the serial behavior.
     replayer.readback_pipeline = readback_pipeline
     replayer.secret_env_overrides = dict(secret_env_overrides or {})
+    replayer.synthetic_app = synthetic_app  # the report says the app is synthetic
     if api_steps_off_reason is not None:
         replayer.api_steps = False
         replayer.api_steps_off_reason = api_steps_off_reason
@@ -1116,12 +1118,12 @@ def _undo_run_target_problem(args: argparse.Namespace, workflow) -> Optional[str
 
 
 def _print_terminal_receipt(
-    run_dir: Path, report, *, require_opt_in: bool = False, demo: bool = False
+    run_dir: Path, report, *, require_opt_in: bool = False
 ) -> None:
     from openadapt_flow.receipt_record import receipt_after_run
 
     note = receipt_after_run(
-        run_dir, require_opt_in=require_opt_in, expected_report=report, synthetic=demo
+        run_dir, require_opt_in=require_opt_in, expected_report=report
     )
     if note:
         print(note, file=sys.stderr)
@@ -1174,9 +1176,7 @@ def _finish_replay(
     _maybe_report_break(run_dir, report)
     _maybe_report_run(run_dir, report, args, backend_kind=backend_kind)
     if args is not None:
-        # A replay that ran on the bundled synthetic app is signed by the demo key.
-        demo = bool(getattr(args, "_demo_app_dispatched", False))
-        _print_terminal_receipt(run_dir, report, demo=demo)
+        _print_terminal_receipt(run_dir, report)
     _maybe_attest_run(run_dir, report, args)
     if getattr(report, "execution_profile", None) in {"standard", "regulated"}:
         return 0 if outcome == "VERIFIED" else 1
@@ -2888,6 +2888,7 @@ def _cmd_replay(args: argparse.Namespace) -> int:
 
     refuse_unadmitted_draft(bundle)
     run_dir = Path(args.run_dir) if args.run_dir else _default_run_dir()
+    args.run_dir = str(run_dir)  # the Seal after the command reads it, as in run
     workflow = Workflow.load(bundle)
     # Replay reloads the bundle: it must still be the intake-admitted bytes,
     # and the authorization `run` built must name them (#1890).
@@ -3127,6 +3128,7 @@ def _cmd_replay(args: argparse.Namespace) -> int:
             surface_backends=surface_backends,
             deployment_surface=backend_cfg.deployment_surface,
             rollback_plan=rollback_plan,
+            synthetic_app=demo_app,  # --demo-app: the bundled synthetic app
             # Never reset the operator's own attached browser: that would
             # sign them out. Only API-only compensations run there.
             fresh_session=(
@@ -3157,13 +3159,11 @@ def _cmd_replay(args: argparse.Namespace) -> int:
 
     stop = None
     if url is None and demo_app:
-        from openadapt_flow.cli_replay_setup import demo_app_dispatched
         from openadapt_flow.tutorial import start_demo_app_for_replay
 
         url, stop, demo_effect_verifier = start_demo_app_for_replay(
             workflow=workflow, drift=args.drift
         )
-        demo_app_dispatched(args, run_dir)  # the receipt signer reads this
         if effect_verifier is None and demo_effect_verifier is not None:
             effect_verifier = demo_effect_verifier
         drift_note = f" (drift: {args.drift})" if args.drift else ""
@@ -10289,9 +10289,9 @@ def main(
     if refusal is not None:
         print(f"REFUSED: {safe_errors.message(refusal)}", file=sys.stderr)
         return 2
-    from openadapt_flow import at_rest
+    from openadapt_flow import at_rest, report_writes
 
-    with _at_rest_cli.no_encrypt_scope(args, _cmd_record):  # this command only
+    with _at_rest_cli.no_encrypt_scope(args, _cmd_record), report_writes.invocation():
         try:
             _unsealed_output_check(args)
         except (at_rest.AtRestRefused, ValueError) as exc:

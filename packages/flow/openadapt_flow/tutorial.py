@@ -505,13 +505,9 @@ def run_tutorial_workflow(
         ExecutionProfile,
         execution_profile_contract,
     )
-    from openadapt_flow.offline_seal import mark_synthetic_run
     from openadapt_flow.run_gate import build_runtime_authorization, evaluate_run_gate
     from openadapt_flow.runtime import Replayer
 
-    # MockMed is synthetic: marked before report.json exists, so no Seal with
-    # this computer's key is written over the run, receipts on or off.
-    mark_synthetic_run(run_dir)
     if entry_query is None:
         entry_query = TUTORIAL_ENTRY_QUERY
     delay = _validated_presentation_delay(presentation_delay_s)
@@ -549,13 +545,17 @@ def run_tutorial_workflow(
     backend, close = PlaywrightBackend.launch(entry_url, headless=not headed)
     try:
         replayer_type = _presentation_replayer_type(Replayer, delay)
-        return replayer_type(
+        replayer = replayer_type(
             backend,
             effect_verifier=verifier,
             governed_authorization=authorization,
             durable=True,
             require_settled=True,
-        ).run(
+        )
+        # MockMed is synthetic: the report says so (``synthetic_app``) from its
+        # first write, so only the demo key ever signs it, receipts on or off.
+        replayer.synthetic_app = True
+        return replayer.run(
             workflow.model_copy(deep=True),
             params=replay_params,
             bundle_dir=bundle_dir,
@@ -739,8 +739,8 @@ def _run_tutorial_stages(
     from openadapt_flow.receipt_record import receipt_after_run
 
     # The signed receipt, for any outcome; the run summary below is separate.
-    # MockMed is synthetic, so the demo key signs it, never the Seal key.
-    receipt_after_run(run_dir, synthetic=True)
+    # The report says MockMed is synthetic, so the demo key signs it.
+    receipt_after_run(run_dir)
 
     if emit_receipt:
         # One rail, one rule: the shareable artifact is the SUCCESS rail, and

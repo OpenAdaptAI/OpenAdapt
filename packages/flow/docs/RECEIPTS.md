@@ -141,6 +141,10 @@ signed with this computer's key would read like proof about a real system.
 - `replay --demo-app` writes no legacy `seal.json`: that format has only the
   Seal key. `--demo-app` with a non-web backend is refused before anything
   runs.
+- The run's own `report.json` says so (`"synthetic_app": true`), in an
+  encrypted run folder too, and a resumed run keeps it. `seal` and the
+  on-prem sweep refuse such a report (`synthetic_run`) without opening the
+  Seal key.
 
 ## Check one
 

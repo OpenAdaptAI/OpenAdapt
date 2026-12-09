@@ -522,10 +522,11 @@ def test_completed_unverified_no_write_uses_actual_report_serialization(
             receipt_record, "receipt_after_run", wraps=receipt_record.receipt_after_run
         ) as sign:
             cli.main(["replay", str(tmp_path / "unused"), "--run-dir", str(tmp_path)])
-        # A real run (no bundled demo app was dispatched): never the demo key.
         sign.assert_called_once_with(
-            tmp_path, require_opt_in=False, expected_report=report, synthetic=False
+            tmp_path, require_opt_in=False, expected_report=report
         )
+        # A real run (its report doesn't say synthetic_app): never the demo key.
+        assert report.synthetic_app is False
     else:
         from openadapt_flow.cli_worklist_pool import _item_run
 
@@ -1022,7 +1023,11 @@ def test_quickstart_mockmed_receipts_use_the_demo_key(tmp_path, monkeypatch):
 
 
 def test_the_post_save_screen_benchmark_signs_its_synthetic_run_with_the_demo_key():
-    """The benchmark replays MockMed; its receipt must say so (synthetic=True)."""
+    """The benchmark replays MockMed; its report and receipt must say so.
+
+    The replayer is told before it runs (``synthetic_app``), so every report it
+    writes carries it; the receipt call says ``synthetic=True`` as well.
+    """
     import ast
 
     script = (
@@ -1040,6 +1045,16 @@ def test_the_post_save_screen_benchmark_signs_its_synthetic_run_with_the_demo_ke
         flags = {k.arg: k.value for k in call.keywords}
         assert isinstance(flags.get("synthetic"), ast.Constant)
         assert flags["synthetic"].value is True
+    tree = ast.parse(script.read_text(encoding="utf-8"))
+    marks = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign)
+        and any(getattr(t, "attr", None) == "synthetic_app" for t in node.targets)
+        and isinstance(node.value, ast.Constant)
+        and node.value.value is True
+    ]
+    assert marks, "the benchmark's replayer is never told the app is synthetic"
 
 
 @pytest.mark.parametrize("synthetic", [True, False])
@@ -1092,12 +1107,14 @@ def test_the_mockmed_quickstart_writes_no_legacy_seal_and_still_gets_its_page(
         )
 
     mock = facts(_run(tmp_path, "VERIFIED", "mock"))
-    sealed = engine.seal_runs([mock], synthetic=True)
+    quickstart = engine.FlowEngine(tmp_path, visible=False)
+    sealed = quickstart.seal([mock])
     assert not (mock.run_dir / "seal.json").exists()
-    assert sealed == engine.SealFacts(demo_signer_for(seal_home()).key_id, 1)
+    assert sealed is not None
+    assert (sealed.key_id, sealed.sealed) == (demo_signer_for(seal_home()).key_id, 1)
     graph = {"bundle": {"provenance": {"content_digest": BUNDLE}}}
     monkeypatch.setattr("openadapt.seal_view.bundle_graph", lambda _d: graph)
-    pages = engine.FlowEngine(tmp_path, visible=False).seal_pages([mock])
+    pages = quickstart.seal_pages([mock])
     assert pages.verified == mock.run_dir / "seal.html"
     assert pages.verified.is_file()
     outcome = Outcome(root=tmp_path, seal=sealed, seal_pages=pages)
@@ -1238,10 +1255,70 @@ def test_the_seal_page_is_a_run_the_demo_key_signed(tmp_path, monkeypatch):
         _quickstart_facts(_run(tmp_path, "VERIFIED", "run-2")), index=2
     )
     assert receipt_after_run(machine.run_dir)  # this computer's Seal key
-    sealed = engine.seal_runs([machine, demo], synthetic=True)
+    quickstart = engine.FlowEngine(tmp_path, visible=False)
+    sealed = quickstart.seal([machine, demo])
     assert sealed is not None and sealed.sealed == 1
+    assert sealed.verified_runs == (demo.run_dir,)
     graph = {"bundle": {"provenance": {"content_digest": BUNDLE}}}
     monkeypatch.setattr("openadapt.seal_view.bundle_graph", lambda _d: graph)
-    pages = engine.FlowEngine(tmp_path, visible=False).seal_pages([machine, demo])
+    pages = quickstart.seal_pages([machine, demo])
     assert pages.verified == demo.run_dir / "seal.html"
     assert not (machine.run_dir / "seal.html").exists()
+
+
+def test_quickstart_more_finds_a_signed_retried_run(tmp_path):
+    """Run 1 retried: its signed receipt is in run-1-retry, not run-1."""
+    from openadapt.quickstart import engine
+
+    root = tmp_path / "quickstart"
+    root.mkdir()
+    (root / "run-1").mkdir()  # the first attempt, never signed
+    retry = _quickstart_facts(_run(root, "VERIFIED", "run-1-retry"))
+    assert engine.FlowEngine(root, visible=False).seal([retry]) is not None
+    more = CliRunner().invoke(
+        main, ["quickstart", "--more", "--out", str(root)], catch_exceptions=False
+    )
+    assert more.exit_code == 0, more.output
+    assert any("Check every receipt" in line for line in more.output.splitlines())
+
+
+def test_receipts_off_never_opens_key_storage_beside_an_old_receipt(
+    tmp_path, monkeypatch
+):
+    """A receipt.json left from an earlier run doesn't open the demo key store."""
+    from openadapt.quickstart import engine
+
+    run = _quickstart_facts(_run(tmp_path, "VERIFIED", "run-1"))
+    assert receipt_after_run(run.run_dir, synthetic=True)  # an earlier receipt
+    blocker = tmp_path / "seal-home-is-a-file"
+    blocker.write_text("")
+    monkeypatch.setenv("OPENADAPT_SEAL_HOME", str(blocker))
+    monkeypatch.setenv("OPENADAPT_RECEIPT", "off")
+    assert engine.seal_runs([run], synthetic=True) is None
+    assert engine.FlowEngine(tmp_path, visible=False).seal([run]) is None
+    assert blocker.is_file()
+
+
+def test_the_seal_page_is_only_a_run_seal_counted(tmp_path, monkeypatch):
+    """A receipt that arrives after seal() never picks the page."""
+    import dataclasses
+
+    from openadapt.quickstart import engine
+
+    first = _quickstart_facts(_run(tmp_path, "VERIFIED", "run-1"))
+    late = dataclasses.replace(
+        _quickstart_facts(_run(tmp_path, "VERIFIED", "run-2")), index=0
+    )
+    quickstart = engine.FlowEngine(tmp_path, visible=False)
+    sealed = quickstart.seal([first])
+    assert sealed is not None and sealed.verified_runs == (first.run_dir,)
+    # Signed after seal() counted, and with a lower index: still not the page.
+    assert receipt_after_run(late.run_dir, synthetic=True)
+    graph = {"bundle": {"provenance": {"content_digest": BUNDLE}}}
+    monkeypatch.setattr("openadapt.seal_view.bundle_graph", lambda _d: graph)
+    pages = quickstart.seal_pages([first, late])
+    assert pages.verified == first.run_dir / "seal.html"
+    assert not (late.run_dir / "seal.html").exists()
+    # A fresh engine that never sealed writes no page at all.
+    fresh = engine.FlowEngine(tmp_path, visible=False).seal_pages([first, late])
+    assert fresh.verified is None

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Mapping
 
 if TYPE_CHECKING:
@@ -176,16 +175,3 @@ def demo_app_refusal(
         )
         return 2
     return None
-
-
-def demo_app_dispatched(args: argparse.Namespace, run_dir: Path) -> None:
-    """The replay goes to the bundled demo app: say so before it starts.
-
-    The receipt signer reads the flag; the run folder's synthetic marker is
-    there before report.json, so no Seal with this computer's key (the CLI's
-    or the on-prem sweep's) is written over it, receipts on or off.
-    """
-    from openadapt_flow.offline_seal import mark_synthetic_run
-
-    args._demo_app_dispatched = True
-    mark_synthetic_run(run_dir)

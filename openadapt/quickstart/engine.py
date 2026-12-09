@@ -259,6 +259,9 @@ class SealFacts:
     #: The key registry that pins the demo key, for runs on the synthetic app:
     #: ``openadapt verify --keys`` trusts the demo key only when it is named.
     keys: Optional[Path] = None
+    #: The run folders counted in ``sealed``, as checked when they were
+    #: counted: the Seal page is one of these, never a run re-checked later.
+    verified_runs: tuple[Path, ...] = field(default=(), compare=False)
 
 
 @dataclass
@@ -571,6 +574,7 @@ class FlowEngine:
         self._starter: Any = None
         self._restart_worker: Any = None
         self._progress: Callable[[str, bool], None] = lambda _text, _milestone: None
+        self._sealed: Optional[SealFacts] = None  # the last seal(), for seal_pages
 
     # -- lifetime ---------------------------------------------------------
 
@@ -852,12 +856,14 @@ class FlowEngine:
         """
 
         # MockMed is the bundled synthetic app: its receipts get the demo key.
+        self._sealed = None
         sealed = seal_runs(runs, synthetic=True)
         if sealed is None:
             return None
         keys = self.root / DEMO_KEYS_FILE
         keys.write_text(json.dumps(demo_key_registry(), indent=2) + "\n")
-        return dataclasses.replace(sealed, keys=keys)
+        self._sealed = dataclasses.replace(sealed, keys=keys)
+        return self._sealed
 
     def seal_pages(
         self,
@@ -866,7 +872,7 @@ class FlowEngine:
     ) -> SealPages:
         """Write the Seal page of the first checked run.
 
-        Only a sealed run gets a page. Each page is the offline viewer with
+        Only a run the last :meth:`seal` counted gets a page; without one, none. Each page is the offline viewer with
         that run's files in it (:mod:`openadapt.seal_view`); nothing leaves
         this computer. Engines without offline Seals get no pages.
         """
@@ -897,10 +903,12 @@ class FlowEngine:
             )
 
         pages = SealPages()
-        # Runs finish in any order; the page is the first checked run's that
-        # the demo key signed, the same runs ``seal`` counted. A MockMed run
-        # has only its demo-signed receipt.json, no seal.json.
-        signed = demo_signed_runs([run for run in runs if run.checked])
+        # Runs finish in any order; the page is the first checked run of the
+        # exact runs ``seal`` counted, not re-checked here: a receipt that
+        # arrived since never picks the page. A MockMed run has only its
+        # demo-signed receipt.json, no seal.json.
+        counted = set(self._sealed.verified_runs) if self._sealed else set()
+        signed = [run for run in runs if run.checked and run.run_dir in counted]
         first = min(signed, key=lambda r: r.index, default=None)
         if first is not None:
             pages.verified = page(first.run_dir, f"Run {first.index} of {len(runs)}")
@@ -916,12 +924,17 @@ def seal_runs(runs: list[RunFacts], *, synthetic: bool = False) -> Optional[Seal
 
     try:
         from openadapt_flow.offline_seal import demo_signer_for, seal_home, seal_run
+        from openadapt_flow.receipt_record import mode_enabled
     except ImportError:
         return None
     # Every run gets a receipt, whatever its outcome; signing isn't grading.
     write_run_receipts([run.run_dir for run in runs], synthetic=synthetic)
     checked = [run for run in runs if run.checked]
     if synthetic:
+        if not mode_enabled():
+            # Receipts off: nothing signed now, and no key storage is opened
+            # or created, even beside a receipt left from an earlier run.
+            return None
         # No legacy seal.json: it has only this computer's Seal key, and a run
         # on a synthetic app is never signed with that key. The receipt is it,
         # counted only when the demo key signed it: a receipt another key
@@ -930,7 +943,9 @@ def seal_runs(runs: list[RunFacts], *, synthetic: bool = False) -> Optional[Seal
         if not checked:
             return None
         return SealFacts(
-            key_id=demo_signer_for(seal_home()).key_id, sealed=len(checked)
+            key_id=demo_signer_for(seal_home()).key_id,
+            sealed=len(checked),
+            verified_runs=tuple(run.run_dir for run in checked),
         )
     if not checked:
         return None
@@ -940,7 +955,11 @@ def seal_runs(runs: list[RunFacts], *, synthetic: bool = False) -> Optional[Seal
         # first use (the offline-Seal default).
         seal = seal_run(run.run_dir, home=seal_home(), enqueue=False)
         key_id = str(seal.key_id)
-    return SealFacts(key_id=key_id, sealed=len(checked))
+    return SealFacts(
+        key_id=key_id,
+        sealed=len(checked),
+        verified_runs=tuple(run.run_dir for run in checked),
+    )
 
 
 #: Written beside the quickstart's runs: the demo key, pinned with role ``demo``.

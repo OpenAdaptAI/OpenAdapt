@@ -243,27 +243,17 @@ def demo_signer_for(home: Optional[Path] = None) -> "SealSigner":
     return SoftwareSigner(load_or_create_private_key(root), "generated", "demo")
 
 
-#: Written in a run folder before a run on a synthetic app starts, so it is
-#: there before report.json, with receipts off too. ``seal_run`` and the
-#: on-prem sweep never sign a folder that has it with this computer's key.
-SYNTHETIC_MARKER = ".synthetic_app"
+def is_synthetic_run_report(report_bytes: bytes) -> bool:
+    """Whether a ``report.json``'s bytes say the run was on a synthetic app.
 
-
-def mark_synthetic_run(run_dir: Path) -> None:
-    """Mark ``run_dir`` as a run on a synthetic app (the demo key's, not ours)."""
-    from openadapt_flow import sealed_set
-
-    run_dir = Path(run_dir)
-    run_dir.mkdir(parents=True, exist_ok=True)
-    if not sealed_set.exists(run_dir / SYNTHETIC_MARKER):
-        sealed_set.write_bytes(run_dir / SYNTHETIC_MARKER, b"synthetic app\n")
-
-
-def is_synthetic_run(run_dir: Path) -> bool:
-    """Whether ``run_dir`` was marked by :func:`mark_synthetic_run`."""
-    from openadapt_flow import sealed_set
-
-    return sealed_set.exists(Path(run_dir) / SYNTHETIC_MARKER)
+    The report carries it (``synthetic_app``), written with the report itself,
+    so it holds in an encrypted run folder too. Unreadable bytes say no.
+    """
+    try:
+        report = loads_strict(report_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return False
+    return isinstance(report, dict) and report.get("synthetic_app") is True
 
 
 def public_key_entry(
@@ -432,6 +422,7 @@ def seal_run(
     authorization: Optional[tuple[str, str]] = None,
     replace_unanchored: bool = False,
     allow_unredacted: bool = False,
+    expected_report_sha256: Optional[str] = None,
 ) -> LocalSealV1:
     """Write ``run_dir/seal.json`` over the exact bytes of ``report.json``.
 
@@ -447,6 +438,11 @@ def seal_run(
     Refuses (``unredacted``) a report that still holds a session token or
     credential (:mod:`openadapt_flow.report_redaction`), unless
     ``allow_unredacted``: a Seal makes a report shareable.
+
+    Refuses (``synthetic_run``) a report that says it was a run on a synthetic
+    app: only the demo key signs those. ``expected_report_sha256``: the bytes
+    read here must be exactly those (``report_changed`` otherwise), so a report
+    another process replaced after the caller checked it is never sealed.
     """
     from openadapt_flow import sealed_set
 
@@ -461,14 +457,18 @@ def seal_run(
         raise LocalSealError("report_unreadable", str(report_path)) from exc
     if not isinstance(report, dict):
         raise LocalSealError("report_unreadable", "report.json is not an object")
-    if is_synthetic_run(run_dir):
+    digest = hashlib.sha256(raw).hexdigest()
+    if expected_report_sha256 is not None and digest != expected_report_sha256:
+        raise LocalSealError(
+            "report_changed", "report.json is not the report this run wrote"
+        )
+    if report.get("synthetic_app") is True:
         raise LocalSealError("synthetic_run", "a run on a synthetic app")
     # Before the idempotent return too: a Seal already here never vouches for
-    # a run whose receipt another key signed.
-    signer = _check_receipt_provenance(run_dir, signer, home)
+    # a run whose receipt another key signed, or that covers other bytes.
+    signer = _check_receipt_provenance(run_dir, raw, signer, home)
     if not allow_unredacted:
         _refuse_unredacted(report)
-    digest = hashlib.sha256(raw).hexdigest()
     seal_path = run_dir / SEAL_FILE
     if seal_path.exists():
         try:
@@ -518,19 +518,28 @@ def seal_run(
 
 
 def _check_receipt_provenance(
-    run_dir: Path, signer: Optional["SealSigner"], home: Optional[Path]
+    run_dir: Path,
+    report_bytes: bytes,
+    signer: Optional["SealSigner"],
+    home: Optional[Path],
 ) -> Optional["SealSigner"]:
     """Refuse a run whose ``receipt.json`` is not this key's alone; return the signer.
 
-    No receipt: nothing to compare, and no key is opened. A receipt that is
-    unreadable or not an envelope refuses (``receipt_unreadable``); one signed
-    by any other key, by more than one key, or whose signature doesn't verify
-    under this key refuses (``receipt_signed_elsewhere``).
+    No receipt: nothing to compare, and no key is opened. A dangling
+    ``receipt.json`` link, or a receipt that is unreadable, not an envelope or
+    not a valid run receipt, refuses (``receipt_unreadable``); one signed by
+    any other key, by more than one key, or whose signature doesn't verify
+    under this key refuses (``receipt_signed_elsewhere``); one this key signed
+    over other report bytes than ``report_bytes`` refuses
+    (``receipt_report_mismatch``).
     """
     from openadapt_flow import sealed_set
 
     path = Path(run_dir) / "receipt.json"
     if not sealed_set.exists(path):
+        if os.path.lexists(path):
+            # A link to nowhere is not "no receipt": something was put there.
+            raise LocalSealError("receipt_unreadable", f"{path} is a dangling link")
         return signer
     try:
         envelope = loads_strict(sealed_set.read_text(path))
@@ -544,49 +553,78 @@ def _check_receipt_provenance(
     ):
         raise LocalSealError("receipt_unreadable", "receipt.json is not an envelope")
     signer = signer or signer_for(home)
-    if receipt_signed_elsewhere(envelope, signer):
-        # A receipt another key signed (the demo key of a run on a synthetic
-        # app) is not this key's run: a Seal would vouch for it.
+    statement = receipt_statement_by(envelope, signer)
+    from openadapt_types.receipt import report_subject_match
+
+    if report_subject_match(statement, file_bytes=report_bytes) != "report.json":
+        # This key's receipt, but over another report: a stale receipt never
+        # stands in for the bytes sealed here.
         raise LocalSealError(
-            "receipt_signed_elsewhere", "receipt.json is not signed by this key alone"
+            "receipt_report_mismatch", "receipt.json covers other report bytes"
         )
     return signer
 
 
-def receipt_signed_elsewhere(envelope: Mapping[str, Any], signer: "SealSigner") -> bool:
-    """The envelope is not signed by ``signer`` alone, verified, not by keyid."""
-    from cryptography.exceptions import InvalidSignature
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-    from openadapt_types.receipt import pae
+#: ``verify_receipt`` refusals that mean another key signed (or co-signed)
+#: the receipt. Any other refusal is a receipt this key can't read as one.
+_SIGNED_ELSEWHERE = frozenset(
+    {
+        "unsigned",
+        "unknown_signer",
+        "unknown_role",
+        "revoked_key",
+        "bad_signature",
+        "mixed_demo",
+    }
+)
+
+
+def receipt_statement_by(
+    envelope: Mapping[str, Any], signer: "SealSigner"
+) -> dict[str, Any]:
+    """The envelope's run-receipt statement, verified as ``signer``'s alone.
+
+    Verified as a record/run/v1 receipt under that one key (signature,
+    statement type and shape), never trusted by keyid. Another key's or a
+    second signature refuses ``receipt_signed_elsewhere`` (the demo key of a
+    run on a synthetic app: a Seal would vouch for it); a receipt that doesn't
+    verify as a run receipt for any other reason refuses ``receipt_unreadable``.
+    """
+    from openadapt_types.receipt import RoleKey, verify_receipt
 
     from openadapt_flow.seal_keys import KeyUnavailable
 
-    signatures = envelope.get("signatures") or []
-    if len(signatures) != 1 or not isinstance(signatures[0], Mapping):
-        return True
-    (sig,) = signatures
-    try:
-        if sig.get("keyid") != signer.key_id:
-            return True
-        public = Ed25519PublicKey.from_public_bytes(signer.public_raw())
-        payload = base64.b64decode(str(envelope["payload"]), validate=True)
-        public.verify(
-            base64.b64decode(str(sig.get("sig")), validate=True),
-            pae(str(envelope["payloadType"]), payload),
+    signatures = envelope.get("signatures")
+    if isinstance(signatures, list) and len(signatures) > 1:
+        raise LocalSealError(
+            "receipt_signed_elsewhere", "receipt.json is not signed by this key alone"
         )
+    try:
+        public = base64.b64encode(signer.public_raw()).decode("ascii")
     except KeyUnavailable as exc:
         raise LocalSealError(exc.code, str(exc)) from exc
-    except (InvalidSignature, ValueError, TypeError):
-        return True
-    return False
+    result = verify_receipt(envelope, [RoleKey(signer.key_id, public, "this_computer")])
+    if result.ok and result.statement is not None:
+        return result.statement
+    if result.reason in _SIGNED_ELSEWHERE:
+        raise LocalSealError(
+            "receipt_signed_elsewhere", "receipt.json is not signed by this key alone"
+        )
+    raise LocalSealError(
+        "receipt_unreadable", f"receipt.json is not a run receipt ({result.reason})"
+    )
 
 
 def seal_after_run(
-    run_dir: Optional[Path], env: Optional[Mapping[str, str]] = None
+    run_dir: Optional[Path],
+    env: Optional[Mapping[str, str]] = None,
+    *,
+    expected_report_sha256: Optional[str] = None,
 ) -> Optional[str]:
     """CLI hook: seal a finished run by default. Never raises, never changes the exit code.
 
     Returns a one-line status for stderr, or ``None`` when there is nothing to do.
+    ``expected_report_sha256`` goes to :func:`seal_run`.
     """
     if run_dir is None or not mode_enabled(env):
         return None
@@ -596,7 +634,12 @@ def seal_after_run(
         return None
     try:
         home = seal_home(env)
-        seal = seal_run(Path(run_dir), home=home, signer=signer_for(home, env=env))
+        seal = seal_run(
+            Path(run_dir),
+            home=home,
+            signer=signer_for(home, env=env),
+            expected_report_sha256=expected_report_sha256,
+        )
     except LocalSealError as exc:
         if exc.code in ("synthetic_run", "receipt_signed_elsewhere"):
             return None  # the demo key's run, not this key's: nothing to say

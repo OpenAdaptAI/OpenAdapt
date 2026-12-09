@@ -291,10 +291,14 @@ def test_replay_and_run_seal_by_default_without_changing_the_exit_code(
     import openadapt_flow.__main__ as cli
 
     def fake(args):
+        from openadapt_flow import report_writes
+
         Path(args.run_dir).mkdir(parents=True, exist_ok=True)
-        (Path(args.run_dir) / "report.json").write_text(
-            json.dumps({"run_id": "r", "execution_outcome": "HALTED"})
-        )
+        payload = json.dumps({"run_id": "r", "execution_outcome": "HALTED"}).encode()
+        (Path(args.run_dir) / "report.json").write_bytes(payload)
+        # This invocation's own report, as RunReport.save records it: the
+        # Seal after the command covers only reports the command wrote.
+        report_writes.note(args.run_dir, payload)
         return 2
 
     monkeypatch.setenv("OPENADAPT_SEAL_HOME", str(tmp_path / "home"))

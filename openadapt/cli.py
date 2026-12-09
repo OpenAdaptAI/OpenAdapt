@@ -1273,8 +1273,12 @@ def _quickstart_more(out: Optional[Path], app: str) -> None:
     root = out.expanduser().resolve() if out is not None else _last_quickstart_root()
     if root is None:
         root = Path(_DEFAULT_QUICKSTART_DIR).resolve()
-    seal_page = root / "run-1" / "seal.html"
-    sealed = is_signed_run(root / "run-1")
+    # Any run folder: run 1 may have retried (run-1-retry) or not been checked.
+    runs = sorted(p for p in root.glob("run-*") if p.is_dir())
+    sealed = any(is_signed_run(p) for p in runs)
+    seal_page = next(
+        (p / "seal.html" for p in runs if (p / "seal.html").is_file()), None
+    )
     # MockMed runs are demo-signed: the printed verify command names the
     # demo key registry the quickstart wrote beside them.
     keys = root / DEMO_KEYS_FILE
@@ -1289,7 +1293,7 @@ def _quickstart_more(out: Optional[Path], app: str) -> None:
     )(outcome)
     if not root.is_dir():
         click.echo(f"No quickstart folder here yet. Run: {_hint('quickstart')}")
-    for line in more_lines(steps, root, seal_page if seal_page.is_file() else None):
+    for line in more_lines(steps, root, seal_page):
         click.echo(line)
 
 

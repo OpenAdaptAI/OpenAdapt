@@ -47,10 +47,12 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return home
 
 
-def _run(tmp_path: Path, name: str) -> Path:
+def _run(tmp_path: Path, name: str, *, synthetic: bool = False) -> Path:
+    """A run folder; ``synthetic``: its report says it ran on a synthetic app."""
     run = tmp_path / name
     run.mkdir()
-    (run / "report.json").write_text(json.dumps(REPORT, indent=2))
+    report = {**REPORT, "synthetic_app": True} if synthetic else REPORT
+    (run / "report.json").write_text(json.dumps(report, indent=2))
     return run
 
 
@@ -172,12 +174,11 @@ def _replay(tmp_path: Path, monkeypatch, *, dispatched: bool) -> Path:
         started_at="2026-12-09T00:00:00Z",
         execution_outcome="VERIFIED",
         results=[],
+        synthetic_app=dispatched,  # what the replayer writes when it served it
     )
-    report.save(run)
 
     def fake_replay(args):
-        if dispatched:
-            args._demo_app_dispatched = True
+        report.save(run)
         return cli._finish_replay(run, report, args)
 
     monkeypatch.setattr(cli, "_cmd_replay", fake_replay)
@@ -335,19 +336,22 @@ def test_no_caller_of_seal_run_machine_signs_a_demo_signed_run(home, tmp_path):
 
     runs = tmp_path / "runs"
     runs.mkdir()
-    demo = _run(runs, "demo-run")
+    demo = _run(runs, "demo-run", synthetic=True)
+    older = _run(runs, "older-demo-run")  # its report predates the field
     real = _run(runs, "real-run")
-    assert receipt_after_run(demo, synthetic=True)
+    assert receipt_after_run(demo)  # the report alone picks the demo key
+    assert _signer_ids(demo) == [demo_signer_for(home).key_id]
+    assert receipt_after_run(older, synthetic=True)
     assert receipt_after_run(real)
     assert seal_unsealed_runs(runs, home) == (1, [])
     assert not (demo / "seal.json").exists()
+    assert not (older / "seal.json").exists()
     assert (real / "seal.json").is_file()
     with pytest.raises(LocalSealError) as refused:
         seal_run(demo, home=home)
     assert refused.value.code == "synthetic_run"
-    (demo / ".synthetic_app").unlink()  # the receipt alone still refuses
     with pytest.raises(LocalSealError) as refused:
-        seal_run(demo, home=home)
+        seal_run(older, home=home)  # the demo-signed receipt alone refuses
     assert refused.value.code == "receipt_signed_elsewhere"
     assert not (demo / "seal.json").exists()
 
@@ -381,12 +385,6 @@ def test_demo_app_refuses_a_secondary_surface(tmp_path, monkeypatch, capsys, whe
     assert "REFUSED: --demo-app" in capsys.readouterr().out
 
 
-def _drop_marker(run: Path) -> Path:
-    """A run from before the synthetic marker: only its receipt says demo."""
-    (run / ".synthetic_app").unlink(missing_ok=True)
-    return run
-
-
 def test_an_existing_seal_is_not_returned_over_a_demo_signed_receipt(home, tmp_path):
     """The idempotent return checks the receipt's signer first."""
     from openadapt_flow.offline_seal import LocalSealError, seal_run
@@ -394,7 +392,6 @@ def test_an_existing_seal_is_not_returned_over_a_demo_signed_receipt(home, tmp_p
     run = _run(tmp_path, "sealed-then-demo")
     seal_run(run, home=home)
     assert receipt_after_run(run, synthetic=True)
-    _drop_marker(run)
     with pytest.raises(LocalSealError) as refused:
         seal_run(run, home=home)
     assert refused.value.code == "receipt_signed_elsewhere"
@@ -424,16 +421,14 @@ def test_a_mixed_or_forged_receipt_is_signed_elsewhere(home, tmp_path):
     from openadapt_flow.offline_seal import LocalSealError, seal_run
 
     seal = signer_for(home)
-    mixed = _drop_marker(_run(tmp_path, "mixed"))
+    mixed = _run(tmp_path, "mixed")
     receipt_after_run(mixed, synthetic=True)
-    _drop_marker(mixed)
     envelope = json.loads((mixed / "receipt.json").read_text())
     both = r.add_signature(envelope, seal.key_id, seal.sign)
     (mixed / "receipt.json").write_text(json.dumps(both))
 
     forged = _run(tmp_path, "forged")
     receipt_after_run(forged, synthetic=True)
-    _drop_marker(forged)
     envelope = json.loads((forged / "receipt.json").read_text())
     envelope["signatures"][0]["keyid"] = seal.key_id  # the demo key's signature
     (forged / "receipt.json").write_text(json.dumps(envelope))
@@ -448,15 +443,15 @@ def test_a_mixed_or_forged_receipt_is_signed_elsewhere(home, tmp_path):
 def test_a_demo_run_with_receipts_off_is_never_machine_signed(
     home, tmp_path, monkeypatch
 ):
-    """The synthetic marker, not receipt.json, keeps the sweep off a demo run."""
+    """The report's synthetic_app, not receipt.json, keeps the sweep off a demo run."""
     from openadapt_flow.offline_seal import LocalSealError, seal_run
     from openadapt_flow.onprem_service import seal_unsealed_runs
 
     monkeypatch.setenv("OPENADAPT_RECEIPT", "off")
     runs = tmp_path / "runs"
     runs.mkdir()
-    demo = _run(runs, "demo-receipt-off")
-    assert receipt_after_run(demo, synthetic=True) is None
+    demo = _run(runs, "demo-receipt-off", synthetic=True)
+    assert receipt_after_run(demo) is None
     assert not (demo / "receipt.json").exists()
     assert seal_unsealed_runs(runs, home) == (0, [])
     with pytest.raises(LocalSealError) as refused:
@@ -465,10 +460,10 @@ def test_a_demo_run_with_receipts_off_is_never_machine_signed(
     assert not (demo / "seal.json").exists()
 
 
-def test_demo_app_marks_the_run_synthetic_before_the_replay_starts(
-    home, tmp_path, monkeypatch
-):
-    """The sweep can see the mark before report.json or receipt.json exists."""
+def test_demo_app_tells_the_replayer_the_app_is_synthetic(home, tmp_path, monkeypatch):
+    """The report says synthetic_app from its first write: no file beside it."""
+    from unittest import mock
+
     import openadapt_flow.__main__ as cli
 
     run = tmp_path / "demo-run"
@@ -477,18 +472,109 @@ def test_demo_app_marks_the_run_synthetic_before_the_replay_starts(
     def demo_app(**_k):
         return "http://127.0.0.1:9/", lambda: None, None
 
-    def no_browser():
-        seen.append((run / ".synthetic_app").exists())
-        raise RuntimeError("no browser in this test")
+    def build_and_run(*_a, **kwargs):
+        seen.append(kwargs["synthetic_app"])
+        raise RuntimeError("no replay in this test")
 
     monkeypatch.setattr("openadapt_flow.tutorial.start_demo_app_for_replay", demo_app)
-    monkeypatch.setattr("playwright.sync_api.sync_playwright", no_browser)
+    monkeypatch.setattr("playwright.sync_api.sync_playwright", mock.MagicMock())
+    browser = mock.MagicMock()
+    browser.new_page.return_value.url = "http://127.0.0.1:9/"
+    monkeypatch.setattr(
+        "openadapt_flow._browser_setup.launch_chromium", lambda *_a, **_k: browser
+    )
+    monkeypatch.setattr(
+        "openadapt_flow.backends.playwright_backend.prepare_ws_guard", lambda _p: None
+    )
+    monkeypatch.setattr(
+        "openadapt_flow.backends.factory.build_backend", lambda *_a, **_k: object()
+    )
+    monkeypatch.setattr(cli, "_build_and_run_replayer", build_and_run)
     bundle = _empty_bundle(tmp_path, monkeypatch)
     argv = ["replay", str(bundle), "--demo-app", "--run-dir", str(run)]
-    with pytest.raises(RuntimeError, match="no browser"):
+    with pytest.raises(RuntimeError, match="no replay"):
         cli._cmd_replay(cli.build_parser().parse_args(argv))
     assert seen == [True]
-    assert not (run / "report.json").exists()
+    assert not (run / ".synthetic_app").exists()  # no out-of-band file
+
+
+def test_the_replayer_flag_reaches_the_report(tmp_path):
+    """initial_run_report copies the replayer's synthetic_app into the report."""
+    from types import SimpleNamespace
+
+    from openadapt_flow.ir import RunReport, Workflow
+    from openadapt_flow.run_invocation import initial_run_report
+
+    workflow = Workflow(name="w", steps=[])
+    replayer = SimpleNamespace(governed_authorization=None, _run_id="r1")
+    plain = initial_run_report(replayer, workflow)
+    assert plain.synthetic_app is False
+    assert b"synthetic_app" not in plain.report_bytes()  # serialized as before
+    replayer.synthetic_app = True
+    report = initial_run_report(replayer, workflow)
+    assert report.synthetic_app is True
+    assert json.loads(report.report_bytes())["synthetic_app"] is True
+    assert RunReport.model_validate_json(report.report_bytes()).synthetic_app
+
+
+def test_a_settled_receipt_of_a_synthetic_report_uses_the_demo_key(
+    home, tmp_path, monkeypatch
+):
+    """Settled resume and the pooled settle path read the report's own word."""
+    from openadapt_flow.ir import RunReport
+    from openadapt_flow.receipt_record import report_is_synthetic, save_settled_report
+
+    monkeypatch.setenv("OPENADAPT_RECEIPT", "on")
+    report = RunReport(
+        workflow_name="w",
+        started_at="2026-12-09T00:00:00Z",
+        execution_outcome="VERIFIED",
+        results=[],
+        synthetic_app=True,
+    )
+    run = tmp_path / "settled"
+    save_settled_report(run, report)
+    assert report_is_synthetic(run)
+    assert _signer_ids(run) == [demo_signer_for(home).key_id]
+    other = SoftwareSigner(Ed25519PrivateKey.generate(), "generated")
+    (run / "receipt.json").unlink()
+    with pytest.raises(ReceiptRecordError, match="demo key"):
+        write_receipt_record(run, signer=other)
+    assert not (run / "receipt.json").exists()
+
+
+def test_resume_keeps_a_synthetic_runs_provenance(tmp_path, monkeypatch):
+    """A resumed run's replayer is told the app is synthetic before it runs."""
+    import importlib
+    from types import SimpleNamespace
+
+    # The package exports resume(), which shadows the module's name.
+    resume_mod = importlib.import_module("openadapt_flow.runtime.durable.resume")
+
+    class Store:
+        def read_pending(self):
+            return SimpleNamespace(status="pending")
+
+        def read_manifest(self):
+            return SimpleNamespace(delivery_authority_kind="customer_local")
+
+    class Coordinator:
+        def __init__(self, *_a, **_k):
+            self.store = Store()
+
+    monkeypatch.setattr(
+        "openadapt_flow.runtime.durable.continuation.ContinuationCoordinator",
+        Coordinator,
+    )
+    monkeypatch.setattr(resume_mod, "was_compensated", lambda _r: False)
+    for synthetic in (True, False):
+        replayer = SimpleNamespace()
+        run = _run(tmp_path, f"paused-{synthetic}", synthetic=synthetic)
+        try:
+            resume_mod.resume(run, replayer)
+        except Exception:  # noqa: BLE001 - only the flag set before the run matters
+            pass
+        assert getattr(replayer, "synthetic_app", False) is synthetic
 
 
 def test_a_refused_replay_never_seals_a_concurrent_writers_report(
@@ -577,3 +663,172 @@ def test_disabled_signing_never_opens_key_storage(tmp_path, monkeypatch):
     for run_dir in (run, tmp_path / "no-report"):
         assert after_run_notes(str(run_dir), include_receipt=False) == []
     assert blocker.is_file()
+
+
+def test_a_dangling_receipt_link_is_never_read_as_no_receipt(home, tmp_path):
+    from openadapt_flow.offline_seal import LocalSealError, seal_run
+
+    run = _run(tmp_path, "dangling")
+    (run / "receipt.json").symlink_to(tmp_path / "nowhere.json")
+    with pytest.raises(LocalSealError) as refused:
+        seal_run(run, home=home)
+    assert refused.value.code == "receipt_unreadable"
+    assert not (run / "seal.json").exists()
+
+
+def test_a_stale_own_receipt_for_another_report_refuses(home, tmp_path):
+    """This key's receipt over other report bytes never stands for these bytes."""
+    from openadapt_flow.offline_seal import LocalSealError, seal_run
+    from openadapt_flow.onprem_service import seal_unsealed_runs
+
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    run = _run(runs, "stale")
+    assert receipt_after_run(run)  # this computer's key, over the first bytes
+    (run / "report.json").write_text(json.dumps({**REPORT, "run_id": "other"}))
+    with pytest.raises(LocalSealError) as refused:
+        seal_run(run, home=home)
+    assert refused.value.code == "receipt_report_mismatch"
+    # Not the demo key's run: the sweep says so instead of hiding it.
+    assert seal_unsealed_runs(runs, home) == (0, ["stale: receipt_report_mismatch"])
+    assert not (run / "seal.json").exists()
+
+
+def test_a_receipt_of_ours_that_is_not_a_run_statement_is_reported(home, tmp_path):
+    """A valid signature by this key over a non-receipt payload is not a receipt.
+
+    Not another key's run, so the sweep reports it rather than staying quiet.
+    """
+    from openadapt_flow.offline_seal import LocalSealError, seal_run
+    from openadapt_flow.onprem_service import seal_unsealed_runs
+
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    run = _run(runs, "not-a-statement")
+    seal = signer_for(home)
+    payload = json.dumps({"_type": "something-else"}).encode()
+    envelope = {
+        "payloadType": r.PAYLOAD_TYPE,
+        "payload": base64.b64encode(payload).decode(),
+        "signatures": [
+            {
+                "keyid": seal.key_id,
+                "sig": base64.b64encode(
+                    seal.sign(r.pae(r.PAYLOAD_TYPE, payload))
+                ).decode(),
+            }
+        ],
+    }
+    (run / "receipt.json").write_text(json.dumps(envelope))
+    with pytest.raises(LocalSealError) as refused:
+        seal_run(run, home=home)
+    assert refused.value.code == "receipt_unreadable"
+    assert seal_unsealed_runs(runs, home) == (
+        0,
+        ["not-a-statement: receipt_unreadable"],
+    )
+
+
+def test_seal_run_seals_only_the_digest_it_was_given(home, tmp_path):
+    import hashlib
+
+    from openadapt_flow.offline_seal import LocalSealError, seal_run
+
+    run = _run(tmp_path, "toctou")
+    raw = (run / "report.json").read_bytes()
+    with pytest.raises(LocalSealError) as refused:
+        seal_run(run, home=home, expected_report_sha256="0" * 64)
+    assert refused.value.code == "report_changed"
+    assert not (run / "seal.json").exists()
+    seal = seal_run(
+        run, home=home, expected_report_sha256=hashlib.sha256(raw).hexdigest()
+    )
+    assert seal.subject_sha256 == hashlib.sha256(raw).hexdigest()
+
+
+def test_report_ownership_never_outlives_one_invocation(home, tmp_path, monkeypatch):
+    """A second main() in the same process doesn't inherit the first one's writes."""
+    import openadapt_flow.__main__ as cli
+    from openadapt_flow import report_writes
+    from openadapt_flow.ir import RunReport
+
+    run = tmp_path / "run"
+    report = RunReport(
+        workflow_name="w",
+        started_at="2026-12-09T00:00:00Z",
+        execution_outcome="VERIFIED",
+        results=[],
+    )
+    writes = [True]
+
+    def replay(_args):
+        if writes.pop() if writes else False:
+            report.save(run)
+        return 0
+
+    monkeypatch.setattr(cli, "_cmd_replay", replay)
+    bundle = _empty_bundle(tmp_path, monkeypatch)
+    argv = ["replay", str(bundle), "--run-dir", str(run)]
+    assert cli.main(argv) == 0
+    assert (run / "seal.json").is_file()  # its own report
+    (run / "seal.json").unlink()
+    assert cli.main(argv) == 0  # wrote nothing this time
+    assert not (run / "seal.json").exists()
+    assert not report_writes.written_here(run, report.report_bytes())
+
+
+def test_a_report_that_failed_to_write_is_not_owned(tmp_path, monkeypatch):
+    from openadapt_flow import report_writes
+    from openadapt_flow.ir import RunReport
+
+    report = RunReport(
+        workflow_name="w",
+        started_at="2026-12-09T00:00:00Z",
+        execution_outcome="VERIFIED",
+        results=[],
+    )
+
+    def fails(*_a, **_k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(report_writes, "write_atomically", fails)
+    with report_writes.invocation():
+        with pytest.raises(OSError, match="disk full"):
+            report.save(tmp_path / "run")
+        assert not report_writes.written_here(tmp_path / "run", report.report_bytes())
+
+
+def test_replay_without_run_dir_records_the_default_folder(tmp_path, monkeypatch):
+    """The post-command Seal reads args.run_dir, so replay fills in the default."""
+    import openadapt_flow.__main__ as cli
+
+    default = tmp_path / "runs" / "default"
+    monkeypatch.setattr(cli, "_default_run_dir", lambda: default)
+    bundle = _empty_bundle(tmp_path, monkeypatch)
+    args = cli.build_parser().parse_args(["replay", str(bundle), "--workers", "1"])
+    assert args.run_dir is None
+    cli._cmd_replay(args)
+    assert args.run_dir == str(default)
+
+
+def test_one_unreadable_encrypted_run_never_stops_the_sweep(
+    home, tmp_path, monkeypatch
+):
+    from openadapt_flow import offline_seal, sealed_set
+    from openadapt_flow.onprem_service import seal_unsealed_runs
+
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    broken = _run(runs, "a-unfinished-encrypted")
+    real = _run(runs, "b-real")
+    original = offline_seal.seal_run
+
+    def seal_run(run, **kwargs):
+        if Path(run) == broken:
+            raise sealed_set.SealedSetError("the encrypted run is not finished")
+        return original(run, **kwargs)
+
+    monkeypatch.setattr(offline_seal, "seal_run", seal_run)
+    sealed, errors = seal_unsealed_runs(runs, home)
+    assert sealed == 1 and errors == ["a-unfinished-encrypted: SealedSetError"]
+    assert (real / "seal.json").is_file()

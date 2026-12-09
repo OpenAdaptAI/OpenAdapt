@@ -1480,7 +1480,8 @@ def test_the_seal_page_is_run_ones(tmp_path, monkeypatch):
     """Runs finish in any order; the page the finale opens is the first run's."""
 
     from openadapt import seal_view
-    from openadapt.quickstart.engine import FlowEngine
+    from openadapt.quickstart import engine
+    from openadapt.quickstart.engine import FlowEngine, SealFacts
 
     written = []
     monkeypatch.setattr(seal_view, "bundle_graph", lambda bundle: {"nodes": []})
@@ -1495,8 +1496,18 @@ def test_the_seal_page_is_run_ones(tmp_path, monkeypatch):
     runs = [_run(tmp_path, index) for index in (3, 2, 1, 5, 4)]
     for run in runs:
         run.run_dir.mkdir(parents=True)
-        (run.run_dir / "seal.json").write_text("{}")
-    pages = FlowEngine(tmp_path, visible=False).seal_pages(runs)
+    # The page is one of the runs seal() counted, here all five.
+    monkeypatch.setattr(
+        engine,
+        "seal_runs",
+        lambda runs, **_kw: SealFacts(
+            "k", len(runs), verified_runs=tuple(run.run_dir for run in runs)
+        ),
+    )
+    monkeypatch.setattr(engine, "demo_key_registry", lambda: {})
+    quickstart = FlowEngine(tmp_path, visible=False)
+    assert quickstart.seal(runs) is not None
+    pages = quickstart.seal_pages(runs)
     assert pages.verified == tmp_path / "run-1" / "seal.html"
     assert written == [("run-1", "Run 1 of 5")]
 

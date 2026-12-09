@@ -656,8 +656,9 @@ def write_receipt_record(
     ``handoff_ledgers`` (``openadapt_flow.handoffs.HandoffLedger``): the run's
     handoffs in them go on the receipt as counterparty confirmation lines.
 
-    ``synthetic``: the run was on a synthetic app (the tutorial, ``replay
-    --demo-app``). The receipt is signed with the demo key
+    A run on a synthetic app (the tutorial, ``replay --demo-app``) says so in
+    its own report (``synthetic_app``); ``synthetic`` says it too. Either way
+    the receipt is signed with the demo key
     (:func:`openadapt_flow.offline_seal.demo_signer_for`), never this
     computer's Seal key, so it can't pass for proof about a real system. A
     ``signer`` can't be combined with it.
@@ -675,10 +676,6 @@ def write_receipt_record(
         if sealed_set.is_sealed(run_dir)
         else mutation_lock(run_dir)
     )
-    if synthetic and signer is not None:
-        raise ReceiptRecordError(
-            "synthetic_signer", "a synthetic run is signed only with the demo key"
-        )
     with lock:
         return _write_locked(
             Path(run_dir),
@@ -732,6 +729,12 @@ def _write_locked(
         )
     if not isinstance(report, dict):
         raise ReceiptRecordError("report_unreadable", "report.json is not an object")
+    # The report's own word, in an encrypted run too, and on a settled resume.
+    synthetic = synthetic or report.get("synthetic_app") is True
+    if synthetic and signer is not None:
+        raise ReceiptRecordError(
+            "synthetic_signer", "a synthetic run is signed only with the demo key"
+        )
     awaiting = report.get("transaction_outcome") == "SAVED_AWAITING_CHECK"
     if awaiting and not handoff_ledgers:
         raise ReceiptRecordError("readback_pending")
@@ -970,26 +973,21 @@ def receipt_after_run(
 ) -> Optional[str]:
     """CLI hook: write the run's receipt. Never raises, never changes the exit code.
 
-    ``synthetic`` signs with the demo key (see :func:`write_receipt_record`)
-    and marks the run folder synthetic, receipts on or off, so no Seal with
-    this computer's key is ever written over it.
+    ``synthetic`` signs with the demo key (see :func:`write_receipt_record`),
+    as a report that says ``synthetic_app`` does on its own.
     """
     env = os.environ if env is None else env
     off = not mode_enabled(env) or (
         require_opt_in
         and env.get(ENV_MODE, "").strip().lower() not in {"1", "on", "true", "yes"}
     )
-    if run_dir is None or (off and not synthetic):
+    if run_dir is None or off:
         return None
     from openadapt_flow import sealed_set
 
+    if not sealed_set.is_file(Path(run_dir) / "report.json"):
+        return None
     try:
-        if synthetic:
-            from openadapt_flow.offline_seal import mark_synthetic_run
-
-            mark_synthetic_run(Path(run_dir))
-        if off or not sealed_set.is_file(Path(run_dir) / "report.json"):
-            return None
         from openadapt_flow.handoffs.registry import ledgers_for
         from openadapt_flow.offline_seal import seal_home
 
@@ -1007,7 +1005,7 @@ def receipt_after_run(
         return f"receipt not written: {exc.code}"
     except Exception as exc:  # a receipt failure must never change the run's result
         return f"receipt not written: {type(exc).__name__}"
-    if synthetic:
+    if synthetic or report_is_synthetic(run_dir):
         return (
             f"receipt (demo key, synthetic app; it proves nothing about a real "
             f"system): {Path(run_dir) / RECEIPT_FILE}"
@@ -1027,23 +1025,39 @@ def _report_bytes(run_dir: Optional[str | Path]) -> Optional[bytes]:
         return None  # unreadable: nothing to sign
 
 
+def report_is_synthetic(run_dir: Optional[str | Path]) -> bool:
+    """Whether ``run_dir/report.json`` says the run was on a synthetic app."""
+    from openadapt_flow.offline_seal import is_synthetic_run_report
+
+    raw = _report_bytes(run_dir)
+    return raw is not None and is_synthetic_run_report(raw)
+
+
 def after_run_notes(
     run_dir: Optional[str | Path],
     *,
     include_receipt: bool = True,
     demo: bool = False,
+    expected_report_sha256: Optional[str] = None,
 ) -> list[str]:
     """Return the legacy Seal note and, when requested, the signed receipt note.
 
-    ``demo``: the run was on a synthetic app. The legacy Seal has only this
-    computer's Seal key, so it is not written; the receipt carries the demo key.
-    Nor does :func:`openadapt_flow.offline_seal.seal_run` write it over a run
-    marked synthetic or whose receipt another key signed.
+    ``demo``, or a report that says ``synthetic_app``: the run was on a
+    synthetic app. The legacy Seal has only this computer's Seal key, so it is
+    not written (nor opened); the receipt carries the demo key. Nor does
+    :func:`openadapt_flow.offline_seal.seal_run` write it over such a report
+    or one whose receipt another key signed. ``expected_report_sha256``: the
+    Seal covers only those exact report bytes (see ``seal_run``).
     """
     from openadapt_flow.offline_seal import seal_after_run
 
     folder = Path(run_dir) if isinstance(run_dir, (str, Path)) and run_dir else None
-    notes = [seal_after_run(folder) if not demo else None]
+    demo = demo or report_is_synthetic(folder)
+    notes = []
+    if not demo:
+        notes.append(
+            seal_after_run(folder, expected_report_sha256=expected_report_sha256)
+        )
     if include_receipt:
         notes.append(receipt_after_run(folder, synthetic=demo))
     return [note for note in notes if note]
@@ -1054,10 +1068,12 @@ def post_command_notes(args: Any) -> list[str]:
 
     Only over report bytes this process wrote (:mod:`openadapt_flow.report_writes`):
     a command refused before it dispatched anything wrote none, so it never
-    signs a report another process wrote into the same folder meanwhile.
-    ``--demo-app`` never gets the Seal key, refused or not.
+    signs a report another process wrote into the same folder meanwhile. The
+    Seal is bound to the digest checked here, so a report replaced after this
+    check is never sealed. ``--demo-app`` never gets the Seal key, refused or not.
     """
     from openadapt_flow import report_writes
+    from openadapt_flow.offline_seal import is_synthetic_run_report
 
     if getattr(args, "command", None) not in ("run", "replay"):
         return []
@@ -1067,8 +1083,12 @@ def post_command_notes(args: Any) -> list[str]:
         return []  # triage plan's --run-dir is a list: not a run folder
     if not report_writes.written_here(run_dir, raw):
         return []
+    demo = bool(getattr(args, "demo_app", False)) or is_synthetic_run_report(raw)
     return after_run_notes(
-        run_dir, include_receipt=False, demo=bool(getattr(args, "demo_app", False))
+        run_dir,
+        include_receipt=False,
+        demo=demo,
+        expected_report_sha256=hashlib.sha256(raw).hexdigest(),
     )
 
 

@@ -161,6 +161,10 @@ def test_tutorial_then_demo_app_replay_verifies_effects_in_empty_home(
     demo, seal = demo_signer_for(home), signer_for(home)
     assert demo.key_id != seal.key_id
     for run in (tut_dir / "run", run_dir):
+        # The report itself says so, encrypted at rest or not: no file beside it.
+        report_json = json.loads(sealed_set.read_bytes(run / "report.json"))
+        assert report_json["synthetic_app"] is True, run
+        assert not (run / ".synthetic_app").exists(), run
         envelope = json.loads(sealed_set.read_text(run / "receipt.json"))
         assert [s["keyid"] for s in envelope["signatures"]] == [demo.key_id], run
         checked = verify_run_receipt(run, local_registry(home))
