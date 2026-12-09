@@ -359,7 +359,10 @@ def compile_write_obligations(
         re.compile(
             rf"\bfor\s+(?!(?:{_UI_NOUNS})\b)[a-z]+\s+{_PH.format(name='v_ph')}", re.I
         ),
-        re.compile(rf"\bwhose\s+[\w ]{{1,40}}?\s+is\s+{_PH.format(name='v_ph')}", re.I),
+        re.compile(
+            rf"\bwhose\s+(?P<id_label>[\w ]{{1,40}}?)\s+is\s+{_PH.format(name='v_ph')}",
+            re.I,
+        ),
         re.compile(
             rf"\bfor\s+(?:company|organization|organisation)\s+{_PH.format(name='v_ph')}",
             re.I,
@@ -369,9 +372,18 @@ def compile_write_obligations(
         ),
     )
     written = {o.expected_value.lower() for o in out if o.kind == "write"}
+    # Each identity once, under the field the instruction names for it
+    # (``Ref`` of ``whose Ref is 'urn:example:ABC'``), so a read-back's
+    # ``Ref`` showing another record refutes it; else ``record``.
+    identities: dict[str, tuple[str, str]] = {}
     for rx in ident_rxs:
         for m in rx.finditer(protected):
             value = values[int(m.group("v_ph"))]
-            if value.lower() not in written:
-                add("record_identity", "record", value)
+            named = m.groupdict().get("id_label")
+            label = (_clean_label(named) if named else None) or "record"
+            key = value.lower()
+            if key not in written and identities.get(key, ("record",))[0] == "record":
+                identities[key] = (label, value)
+    for label, value in identities.values():
+        add("record_identity", label, value)
     return out

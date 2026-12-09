@@ -53,6 +53,7 @@ from openadapt.transducer_quantity import (
     suffixed_amount,
     unit_case_conflict,
     unit_label_key,
+    uri_list,
 )
 
 __all__ = [
@@ -67,6 +68,7 @@ __all__ = [
     "compile_obligations_from_spec",
     "diff_readback_against_obligations",
     "evaluate_readback_with_completeness",
+    "identity_contradicted",
     "is_multi_record_list_view",
     "label_names_obligation",
     "mark_drafted_from_action",
@@ -699,20 +701,60 @@ def _identity_proven(ob: CompiledFieldObligation, text: str) -> bool:
 
     want = ob.expected_value
     text = without_history_fields(current_fields(text))
-
-    def shows(value: str) -> bool:
-        return evaluate_field(
-            want, value
-        ).verdict is Verdict.MATCH and not _unit_case_differs(value, want)
-
-    own = _label_tokens(ob.label or "")
-    parts = _field_parts(text)
-    if own and any(
-        _label_tokens(label) == own and value.strip() and not shows(value)
-        for label, value in parts
-    ):
+    if identity_contradicted(ob, text):
         return False
-    return shows(text) or any(value.strip() and shows(value) for _l, value in parts)
+    parts = _field_parts(text)
+    return _shows_identity(want, text) or any(
+        value.strip() and _shows_identity(want, value) for _l, value in parts
+    )
+
+
+def _shows_identity(want: str, value: str) -> bool:
+    return evaluate_field(
+        want, value
+    ).verdict is Verdict.MATCH and not _unit_case_differs(value, want)
+
+
+#: Words a label names a record's identity with (``Ref``, ``Record ID``,
+#: ``URN``).
+_IDENTITY_WORDS = frozenset(
+    {"id", "ref", "reference", "record", "key", "code", "number", "uri", "urn", "mrn"}
+)
+
+
+def _identity_label_tokens(label: str) -> set[str]:
+    """:func:`_label_tokens`, but ``id`` kept: an ``ID`` label names a field."""
+    words = set(re.findall(r"[a-z0-9]+", label.lower()))
+    return _label_tokens(label) | (words & {"id"})
+
+
+def identity_contradicted(ob: CompiledFieldObligation, text: str) -> bool:
+    """A current field of the read-back (never a past one: ``Previous Ref =
+    urn:example:ABC``, :func:`~openadapt.transducer_fields.
+    without_history_fields`) names another record than ``ob``'s identity:
+    its own field (``Ref``, ``ID``) showing another value, or, for an
+    identity the instruction gave no field for (``record``), any field, and
+    for one it did any identity-bearing field (:data:`_IDENTITY_WORDS`),
+    showing one of its URIs in another case (``Ref: urn:example:abc`` beside
+    ``Note: urn:example:ABC``)."""
+
+    want = ob.expected_value
+    if not want:
+        return False
+    own = _identity_label_tokens(ob.label or "")
+    generic = own <= {"record"}
+    wanted = uri_list(want)
+    for label, value in _field_parts(without_history_fields(current_fields(text))):
+        if not value.strip():
+            continue
+        tokens = _identity_label_tokens(label)
+        if not generic and tokens == own and not _shows_identity(want, value):
+            return True
+        if (generic or tokens & _IDENTITY_WORDS) and any(
+            u != w and u.lower() == w.lower() for u in uri_list(value) for w in wanted
+        ):
+            return True
+    return False
 
 
 def _value_located(ob: CompiledFieldObligation, text: str) -> bool:

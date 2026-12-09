@@ -33,10 +33,16 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
-from openadapt.transducer_fields import mask_uris_but, uris_of
+from openadapt.transducer_fields import (
+    current_fields,
+    mask_uris_but,
+    uris_of,
+    without_history_fields,
+)
 from openadapt.transducer_obligations import (
     CompiledFieldObligation,
     diff_readback_against_obligations,
+    identity_contradicted,
 )
 from openadapt.transducer_quantity import (
     _norm_value,
@@ -44,8 +50,8 @@ from openadapt.transducer_quantity import (
     _unquoted,
     has_own_url,
     has_quantity,
+    money_count,
     quantity_count,
-    same_money,
     url_key,
     url_text_count,
     urls_shown,
@@ -286,12 +292,13 @@ def has_whole_token(value: str, text: str) -> bool:
             return False
         text = mask_uris_but(text, wanted)
         if wanted and not has_quantity(value):
-            # Each URI compared in place in its own case (:func:`_norm_value`):
-            # ``Move urn:example:ABC to urn:example:abc`` is never ``Move
-            # urn:example:abc to urn:example:ABC``.
-            core = re.escape(_norm_value(_squash(value)))
-            token = re.compile(rf"(?<![\w.-]){core}(?![\w-]|\.\w)")
-            return token.search(_norm_value(text)) is not None
+            # Each URI compared in place in its own case, read whole
+            # (:func:`~openadapt.transducer_quantity.url_text_count`): ``Move
+            # urn:example:ABC to urn:example:abc`` is never ``Move
+            # urn:example:abc to urn:example:ABC``, nor ``Move
+            # urn:example:ABC! to urn:example:ABC`` the start of ``Move
+            # urn:example:ABC! to urn:example:ABC! then see urn:example:ABC``.
+            return url_text_count(value, text) > 0
     if has_quantity(value):
         # A unit after a number, in its own case, read whole: ``\u2212123 mg
         # per shipment`` is not ``\u2212123 Mg per shipment``, nor ``123 Mg``
@@ -320,14 +327,14 @@ def value_in_confirmed_writes(
         core = _unquoted(_squash(expected))
         return any(_unquoted(_squash(v)) == core for v in confirmed)
     # ``expected`` as written, a unit's case kept (:func:`has_whole_token`),
-    # or one amount spelled two ways (``\u20ac5.00`` for ``5.00 EUR``), as
+    # or one amount spelled two ways, alone or in running text (``\u20ac5.00``
+    # and ``Paid \u20ac5.00`` for ``5.00 EUR``), as
     # :func:`~openadapt.transducer_obligations.field_value_matches` reads it.
-    # A ``+`` written is part of the value (``+\u20ac123.00`` is not
-    # ``\u20ac123.00``).
+    # A ``+`` written before the number is part of the value (``+\u20ac123.00``
+    # is not ``\u20ac123.00``), one in an exponent never (``1e+2 EUR``):
+    # :func:`~openadapt.transducer_quantity.money_count`.
     return any(
-        has_whole_token(expected, v)
-        or (same_money(v, expected) and ("+" in v) == ("+" in expected))
-        for v in confirmed
+        has_whole_token(expected, v) or money_count(expected, v) for v in confirmed
     )
 
 
@@ -357,8 +364,11 @@ def evaluate_reopened_record(
     if not pins:
         return SaveEvidenceVerdict(False, "no record identity was pinned to reopen")
     saved = _norm(readback_text or "")
-    # The text as shown, a unit's case kept (:func:`has_whole_token`).
-    if not saved or not all(has_whole_token(p, readback_text) for p in pins):
+    # The text as shown, a unit's case kept (:func:`has_whole_token`), but
+    # for its past fields (``Previous Ref = urn:example:ABC``), which name
+    # no record now.
+    current = without_history_fields(current_fields(readback_text or ""))
+    if not saved or not all(has_whole_token(p, current) for p in pins):
         return SaveEvidenceVerdict(False, "the screen doesn't show the pinned record")
     view = FreshView("reopened_record", tuple(pins))
     required = [o for o in obligations if o.required]
@@ -376,9 +386,14 @@ def evaluate_reopened_record(
             # MRN ``5`` never stands for ``Dose = 5``.
             ok = value_in_confirmed_writes(ob.expected_value, confirmed)
         else:
+            # Never where a current field names another record (``Ref:
+            # urn:example:abc`` for a pinned ``urn:example:ABC``).
             ok = (
                 value_in_confirmed_writes(ob.expected_value, (), pins)
                 or diff_readback_against_obligations([ob], readback_text).all_verified
+            ) and not (
+                ob.kind == "record_identity"
+                and identity_contradicted(ob, readback_text)
             )
         if ok:
             verified.append(ob.field_id)

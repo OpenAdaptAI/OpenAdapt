@@ -1100,6 +1100,11 @@ def _read_back_in(w: SavedWrite, text: str, siblings: Collection[str] = ()) -> b
         # signed, grouped or compound quantity (``-123 Mg``, ``\u2212123
         # Mg``, ``1,123 Mg``, ``1,123 min``, ``123Mg/kg``, ``1/123 Mg``).
         return quantity_count(w.value, rest) > 0
+    if uris_of(w.value):
+        # Each URI compared in place in its own case (:func:`_norm_value`):
+        # ``Move urn:example:ABC to urn:example:abc`` is never ``Move
+        # urn:example:abc to urn:example:ABC``.
+        return _whole_token(_norm_value(_squash(w.value)), _norm_value(rest))
     return _whole_token(value, _norm_text(rest))
 
 

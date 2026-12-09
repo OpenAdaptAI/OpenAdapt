@@ -12588,3 +12588,106 @@ def test_r42_a_sentence_end_outside_a_quote_is_not_the_query() -> None:
     for text in (f"URL: {u}.", f'URL: "{u}."', f"URL: {u}!"):
         assert not urls_shown(u, text) and url_text_count(u, text) == 0
         assert not _shows_pins(text, {"url": u})
+
+
+R43_A, R43_B = "urn:example:ABC", "urn:example:abc"
+R43_MOVE, R43_REVERSE = f"Move {R43_A} to {R43_B}", f"Move {R43_B} to {R43_A}"
+
+
+def test_r43_a_named_identity_field_refutes_another_record() -> None:
+    obs = compile_write_obligations(
+        f"Open the record whose Ref is '{R43_A}'. Set Status to 'Ready'."
+    )
+    assert ("record_identity", "Ref", R43_A) in [
+        (o.kind, o.label, o.expected_value) for o in obs
+    ]
+    wrong = f"Ref: {R43_B}\nNote: {R43_A}\nStatus: Ready"
+    assert not evaluate_save_evidence(obs, {"readback_text": wrong}, _seen()).ok
+    right = f"Ref: {R43_A}\nStatus: Ready"
+    assert evaluate_save_evidence(obs, {"readback_text": right}, _seen()).ok
+    write = CompiledFieldObligation("w", "write", "Status", "Ready")
+    for label in ("ID", "record"):
+        ident = CompiledFieldObligation("id", "record_identity", label, R43_A)
+        for text in (
+            f"ID: {R43_B}\nNote: {R43_A}\nStatus: Ready",
+            f"Ref: {R43_B}\nNote: {R43_A}\nStatus: Ready",
+        ):
+            assert not evaluate_save_evidence(
+                [ident, write], {"readback_text": text}, _seen()
+            ).ok
+        text = f"ID: {R43_A}\nStatus: Ready"
+        assert evaluate_save_evidence(
+            [ident, write], {"readback_text": text}, _seen()
+        ).ok
+
+
+def test_r43_runtime_read_back_keeps_uri_order() -> None:
+    from openadapt.transducer_v3_runtime import SavedWrite, _read_back_in
+
+    w = SavedWrite("input|route", R43_MOVE, 1)
+    assert not _read_back_in(w, f"Summary: {R43_REVERSE}")
+    assert _read_back_in(w, f"Summary: {R43_MOVE}")
+
+
+def test_r43_a_quoted_uris_bang_is_its_own() -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+    from openadapt.transducer_quantity import url_text_count
+
+    assert url_text_count(R43_A, f'Save "{R43_A}" then "{R43_A}!".') == 1
+    assert not _r23_repeat(R43_A, f'Save "{R43_A}" then "{R43_A}!".')
+    u = "https://a.test/?op=read"
+    assert not value_in_confirmed_writes(u, [f'"{u}!"'])
+    assert value_in_confirmed_writes(u, [f'"{u}"'])
+    assert value_in_confirmed_writes(u, [f"See {u}!"])
+
+
+def test_r43_a_confirmed_uri_ends_whole() -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    want = f"Move {R43_A}! to {R43_A}"
+    assert not value_in_confirmed_writes(want, [f"{want}! then see {R43_A}"])
+    assert value_in_confirmed_writes(want, [f"{want} then see {R43_A}"])
+    assert value_in_confirmed_writes(want, [f"{want}."])
+
+
+@pytest.mark.parametrize("denominator", ["-100 USD", "−100 USD", "+100 USD"])
+def test_r43_a_signed_coded_denominator_makes_a_rate(denominator: str) -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+    from openadapt.transducer_obligations import field_value_matches
+
+    shown = f"12.00 EUR / {denominator}"
+    assert not field_value_matches("12.00 EUR", shown)
+    assert not value_in_confirmed_writes("12.00 EUR", [shown])
+
+
+def test_r43_a_reopened_pin_in_history_is_no_record() -> None:
+    ident = CompiledFieldObligation("id", "record_identity", "Ref", R43_A)
+    write = CompiledFieldObligation("w", "write", "Status", "Ready")
+    for text in (
+        f"Ref: {R43_B}\nPrevious Ref = {R43_A}\nStatus: Ready",
+        f"Previous Ref = {R43_A}\nStatus: Ready",
+        f"Ref: {R43_B}\nNote: {R43_A}\nStatus: Ready",
+    ):
+        assert not evaluate_reopened_record([ident, write], text, ["Ready"], [R43_A]).ok
+    text = f"Ref: {R43_A}\nPrevious Ref = {R43_B}\nStatus: Ready"
+    assert evaluate_reopened_record([ident, write], text, ["Ready"], [R43_A]).ok
+
+
+def test_r43_latch_keeps_uri_order() -> None:
+    from openadapt.transducer_fact_ledger import _same_field_value
+
+    assert not _same_field_value(R43_MOVE, R43_REVERSE, 0.8)
+    assert _same_field_value(R43_MOVE, R43_MOVE + ".", 0.8)
+
+
+@pytest.mark.parametrize(
+    ("value", "shown", "ok"),
+    [("5.00 EUR", "Paid €5.00", True), ("5.00 GBP", "Paid £5", True),
+     ("100 EUR", "€1e+2", True), ("+€100", "1e+2 EUR", False),
+     ("+€100", "+1e2 EUR", True), ("5.00 EUR", "Paid $5.00", False),
+     ("5.00 EUR", "Paid -€5.00", False), ("5.00 EUR", "12 mg / €5.00", False)],
+)  # fmt: skip
+def test_r43_embedded_and_exponent_currency(value: str, shown: str, ok: bool) -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    assert value_in_confirmed_writes(value, [shown]) is ok

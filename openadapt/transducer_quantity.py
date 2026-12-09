@@ -211,11 +211,12 @@ def _unit_alternation() -> str:
 #: 1,000,000 L``), perhaps with an exponent (``123 mg / 1e3 L``), its unit
 #: any ISO 4217 code too (``5 EUR / 100 KWD``), or an amount after its
 #: currency sign, signed or not (``12.00 EUR / $100``, ``12.00 EUR /
-#: -$100``, ``12.00 EUR / $-100``). Prose after a bar or a bullet
+#: -$100``, ``12.00 EUR / $-100``), a number before a code or unit signed or
+#: not too (``12.00 EUR / -100 USD``, ``5 mg / -100 mL``). Prose after a bar or a bullet
 #: (``125.0 N / next line``, ``5 mg \u2022 Route: oral``, ``5 mg / 100
 #: patients``) is none.
 _SPACED_JOIN = (
-    rf"[^\S\n]*{_UNIT_JOIN}[^\S\n]*(?:(?:(?:\d+/\d+|\d{{1,3}}(?:,\d{{3}})+(?:\.\d+)?"
+    rf"[^\S\n]*{_UNIT_JOIN}[^\S\n]*(?:(?:[+\-\u2212\u2013]?[^\S\n]*(?:\d+/\d+|\d{{1,3}}(?:,\d{{3}})+(?:\.\d+)?"
     r"|\d+(?:[.,]\d+)?|\.\d+)"
     rf"(?:[eE][-+\u2212]?\d+)?[^\S\n]*)?(?:{_unit_alternation()}"
     rf"|{_CODES}(?![^\W\d_]))"
@@ -488,6 +489,37 @@ def same_money(shown: str, value: str) -> bool:
     )
 
 
+def money_count(value: str, text: str) -> int:
+    """How many times running ``text`` shows ``value``, an amount alone of one
+    currency (:func:`currency_of`), at its worth however each spells it, its
+    sign or code before or after its number (``Paid \u20ac5.00`` for ``5.00
+    EUR``, ``\u20ac1e+2`` for ``100 EUR``), never a concentration's
+    denominator (:func:`_denominator`). A ``+`` before the number is part
+    of it, one in an exponent never (``+\u20ac100`` is not ``1e+2 EUR``)."""
+    core = _bare(value)
+    want = currency_of(core)
+    if not want:
+        return 0
+    number = _value_unit(core)[0]
+    worth, plus = _amount_of(number), number.startswith("+")
+    squashed = _squash(text)
+    found = [
+        (m.start(), m.group(1), m.group(2))
+        for m in _EMBEDDED_QUANTITY.finditer(squashed)
+    ] + [
+        (m.start(), "".join(_amount_parts(m)[::2]), m.group(2))
+        for pattern in (_PREFIX_QUANTITY, _CODE_QUANTITY)
+        for m in pattern.finditer(squashed)
+    ]
+    return sum(
+        _currency_code(unit) == want
+        and _amount_of(n) == worth
+        and n.startswith("+") == plus
+        and not _denominator(squashed, at)
+        for at, n, unit in found
+    )
+
+
 def _amount(text: str) -> str:
     """A value that is a currency amount alone (``\u20ac123.00``,
     ``\u2212\u20ac123.00.``), as amounts compare (:func:`_prefix_amount`); else
@@ -616,9 +648,14 @@ def urls_shown(value: str, text: str) -> bool:
     for m in _STANDALONE_URL.finditer(squashed):
         if any(a < m.start() < b for a, b in enclosing):
             continue  # inside another URI token, never one alone
-        token = m.group()
-        bare = _URL_TAIL.sub("", token)
-        if token[len(bare) : len(bare) + 1] == "." and bare.endswith(_QUERY_ENDS):
+        token = tail = m.group()
+        if m.end() == len(squashed):
+            # Unquoted, ending the text, a ``!`` or ``?`` ends its sentence
+            # (``See https://a.test/Case!``); anywhere else it is the URL's
+            # own (``"https://a.test/?op=read!"``, :data:`_URL_TAIL`).
+            tail = token.rstrip("!?")
+        bare = _URL_TAIL.sub("", tail)
+        if tail[len(bare) : len(bare) + 1] == "." and bare.endswith(_QUERY_ENDS):
             bare += "."  # a query's own value (``?op=.``), no sentence's end
         shown.add(url_as_compared(token))
         # A closing quote, bracket or separator after it is never its own
@@ -641,8 +678,10 @@ def urls_shown(value: str, text: str) -> bool:
     )
 
 
-#: What may close a sentence or bracket right after a URL (``(https://a.test).``).
-_URL_TAIL = re.compile(r"[.,;:!?)\]}>'\"]+$")
+#: What may close a sentence or bracket right after a URL (``(https://a.test).``):
+#: never a ``!`` or ``?`` right after it, quoted or not, which is its own
+#: (``"https://a.test/?op=read!"`` is not ``https://a.test/?op=read``).
+_URL_TAIL = re.compile(r"[.,;:)\]}>'\"]+$")
 
 #: What closes a quote, bracket or list right after a URL, at the very end
 #: of its token (``"https://a.test/?op="``, ``(https://a.test/?op=),``):
@@ -684,7 +723,11 @@ def url_text_count(value: str, text: str) -> int:
         # (``"https://a.test/?op=".``).
         end = r"(?=(?:[\"')\]}>,;]*|[\"')\]}>]+[.,;:!?]+)(?:\s|$))"
     elif ends:
-        end = r"(?=[.,;:!?)\]}>'\"]*(?:\s|$))"
+        # A ``!`` or ``?`` right after the URI is its own (``"urn:example:ABC!".``
+        # and ``urn:example:ABC! then`` are not ``urn:example:ABC``), as
+        # :func:`_bare` reads one, but unquoted at the text's very end
+        # (``See urn:example:ABC!``); a sentence's end after a quote is not.
+        end = r"(?=(?:[.,;:)\]}>'\"][.,;:!?)\]}>'\"]*)?(?:\s|$)|[!?]+$)"
     else:
         end = r"(?![\w-]|\.\w)"
     normed = _norm_value(text)

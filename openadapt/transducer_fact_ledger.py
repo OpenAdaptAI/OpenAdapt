@@ -529,9 +529,11 @@ def _same_field_value(old: str, new: str, similarity: float) -> bool:
         return False
     if Counter(_quantity_list(old)) != Counter(_quantity_list(new)):
         return False
-    if Counter(uri_list(old)) != Counter(uri_list(new)):
+    if uri_list(old) != uri_list(new):
         # ``https://a.test/Case`` is not ``https://a.test/case``, nor
-        # ``urn:example:ABC`` ``urn:example:abc``.
+        # ``urn:example:ABC`` ``urn:example:abc``, and their order is kept:
+        # ``Move urn:example:ABC to urn:example:abc`` is not ``Move
+        # urn:example:abc to urn:example:ABC``.
         return False
     return _jaccard(_semantic_tokens(old), _semantic_tokens(new)) >= similarity
 
