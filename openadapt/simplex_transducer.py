@@ -499,6 +499,30 @@ def _names_target(value: Any) -> bool:
     return value not in (None, {}, [])
 
 
+#: The locators an action may carry outside its ``raw_action`` that name the
+#: control a click hits (``selector``, ``dom_id``): never what may differ per
+#: step or page (``id``, ``url``, ``value``), which would make every save a
+#: new commit, nor what the fingerprint reads anyway (``target_name``).
+_OUTER_TARGET_KEYS = (
+    frozenset(
+        "selector dom_id node_id element_id xpath css locator ref aria_label "
+        "target".split()
+    )
+    - _VOLATILE_FINGERPRINT_KEYS
+)
+
+
+#: :data:`_RAW_TARGET_KEYS` and a target's role: one left empty (``""``,
+#: ``None``) is read as one never given.
+_TARGET_KEYS = _RAW_TARGET_KEYS | {"target_role", "role"}
+
+
+def _blank_none(value: Any) -> Any:
+    """``value``, or ``None`` for a blank string: an empty target
+    (``target_name: ""``) is one never given."""
+    return None if isinstance(value, str) and not value.strip() else value
+
+
 def _commit_fingerprint(action: Any, observation: Any = None) -> str:
     """Compute a deterministic content fingerprint for a commit action."""
     raw = _action_raw_dict(action)
@@ -520,13 +544,25 @@ def _commit_fingerprint(action: Any, observation: Any = None) -> str:
     for k, v in ({} if is_plan else raw).items():
         if k in _VOLATILE_FINGERPRINT_KEYS or k in plan_keys:
             continue
+        if k in _TARGET_KEYS and not _names_target(v):
+            continue  # an empty target (``selector: ""``) is no target at all
         if k in ("x", "y"):
             filtered_raw[k] = _quantize_coord(v)
         else:
             filtered_raw[k] = v
-    target_node_id = _extract_attr_or_key(action, "target_node_id", None)
-    target_name = _extract_attr_or_key(action, "target_name", None)
-    target_role = _extract_attr_or_key(action, "target_role", None)
+    if not is_plan and isinstance(
+        _extract_attr_or_key(action, "raw_action", None), Mapping
+    ):
+        # A locator on the action itself (``selector: "#save"``) where its
+        # ``raw_action`` names none (``{}``): ``#save`` and ``#publish`` are
+        # two controls, never one commit.
+        for k in sorted(_OUTER_TARGET_KEYS - filtered_raw.keys()):
+            v = _extract_attr_or_key(action, k, None)
+            if _names_target(v):
+                filtered_raw[k] = v
+    target_node_id = _blank_none(_extract_attr_or_key(action, "target_node_id", None))
+    target_name = _blank_none(_extract_attr_or_key(action, "target_name", None))
+    target_role = _blank_none(_extract_attr_or_key(action, "target_role", None))
     text = _extract_attr_or_key(action, "text", None)
     answer = _extract_attr_or_key(action, "answer", None)
     entities = _extract_attr_or_key(action, "entities", None)

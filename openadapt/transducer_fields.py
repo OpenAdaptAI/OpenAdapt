@@ -166,6 +166,34 @@ def mask_uris(text: str) -> str:
     return _URI_SPAN.sub(lambda m: "_" * len(m.group()), text)
 
 
+def _uri_as_compared(token: str) -> str:
+    """A URI token as URIs compare: without a sentence's end or closing
+    bracket after it, its scheme in one case, the rest as it is
+    (``MAILTO:help@example.test.`` reads ``mailto:help@example.test``)."""
+    token = re.sub(r"[.,;:!?)\]}>'\"]+$", "", token)
+    scheme, _colon, rest = token.partition(":")
+    return f"{scheme.lower()}:{rest}"
+
+
+def uris_of(text: str) -> set[str]:
+    """Each URI token in ``text`` (:func:`uri_spans`, ``mailto:``, ``tel:``,
+    ``urn:`` and ``https://`` alike) as URIs compare."""
+    return {_uri_as_compared(m.group()) for m in _URI_SPAN.finditer(text)}
+
+
+def mask_uris_but(text: str, keep: set[str]) -> str:
+    """``text`` with each URI token masked (:func:`mask_uris`) but those in
+    ``keep`` (:func:`uris_of`): a value that is a URI (``mailto:help@
+    example.test``) is still found whole where it shows, never a parameter
+    inside another."""
+    return _URI_SPAN.sub(
+        lambda m: (
+            m.group() if _uri_as_compared(m.group()) in keep else "_" * len(m.group())
+        ),
+        text,
+    )
+
+
 def _field_spans(line: str) -> list[tuple[int, int]]:
     """Where each field of ``line`` starts and ends (:func:`split_fields`)."""
     uris = uri_spans(line)
@@ -246,21 +274,27 @@ def current_fields(text: str) -> str:
     ``Previous:``), the header kept, nor the lines a history heading alone
     on its line holds below it (:func:`_history_heading`: ``History:`` then
     ``  Status: Inactive`` or ``- Status: Inactive``), each indented past it
-    or listed, up to a blank line or a line that is neither, each left
-    blank. So a reader that drops a history field's lines below it still
+    or listed at its indent, up to a blank line or a line that is neither
+    (``- Status: Inactive`` back out of ``  History:``), each left blank. So a reader that drops a history field's lines below it still
     does: the runtime's read-back and the obligation matcher read the
     record's current state alike."""
     lines: list[str] = []
     heading: int | None = None  # the indent of the history heading above
+    listed = False  # that heading starts with a list mark of its own
     for line in str(text).splitlines():
         m = _INDENTED.match(line)
         if heading is not None and line.strip():
-            if len(m.group(1).expandtabs()) > heading or m.group(2):
+            indent = len(m.group(1).expandtabs())
+            # Indented past it, or listed at its own indent below a heading
+            # that is no list item itself; one back at its indent or out
+            # (``- Status: Inactive`` after ``  History:``) is the record's.
+            if indent > heading or (m.group(2) and indent == heading and not listed):
                 lines.append("")
                 continue
         heading = None
         if _history_heading(line):
             heading = len(m.group(1).expandtabs())
+            listed = bool(m.group(2))
         spans = _field_spans(line)
         cut = next(
             (i for i, (a, b) in enumerate(spans) if history_header(line[a:b])), None

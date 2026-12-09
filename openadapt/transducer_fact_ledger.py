@@ -432,6 +432,14 @@ def _semantic_tokens(text: str) -> frozenset[str]:
     return frozenset(out)
 
 
+def _punctuation_literal(text: str) -> str:
+    """``text`` on one line when it holds no letter or digit (``/``, ``/!``),
+    else ``""``: such a submit has no word to compare, so it is read exactly
+    (:meth:`FormCommitLatch.match`)."""
+    squashed = " ".join(str(text or "").split())
+    return "" if any(ch.isalnum() for ch in squashed) else squashed
+
+
 #: The mark of a quantity token (:func:`_quantity_list`), never a word's start.
 _QUANTITY_TOKEN = "\x1d"
 
@@ -630,6 +638,8 @@ class LatchedSubmit:
     tokens: frozenset[str]
     step_index: int
     commit_index: int
+    #: The submit's text when it holds no letter or digit (``/``), else ``""``.
+    literal: str = ""
 
 
 @dataclass
@@ -682,6 +692,7 @@ class FormCommitLatch:
             tokens=tokens,
             step_index=int(step_index),
             commit_index=int(commit_index),
+            literal=_punctuation_literal(text),
         )
         with self._lock:
             self._pending.append((entry, frame_digest))
@@ -717,6 +728,7 @@ class FormCommitLatch:
             tokens=tokens,
             step_index=int(step_index),
             commit_index=int(commit_index),
+            literal=_punctuation_literal(text),
         )
         with self._lock:
             self._latched.setdefault(control_key, []).append(entry)
@@ -725,8 +737,13 @@ class FormCommitLatch:
     def match(self, control_key: str, text: str) -> LatchedSubmit | None:
         tokens = _semantic_tokens(text)
         digest = _token_hash(tokens)
+        literal = _punctuation_literal(text)
         with self._lock:
             for entry in self._latched.get(control_key, ()):
+                if entry.literal != literal:
+                    # Punctuation alone holds no word to compare (``/``
+                    # then ``/!``): it is that text exactly, or other.
+                    continue
                 if _quantity_tokens(entry.tokens) != _quantity_tokens(tokens):
                     # Another number or unit (``5 Mg`` now ``5 mg``) is other
                     # content, however long the text unchanged beside it.

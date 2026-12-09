@@ -89,6 +89,7 @@ from openadapt.transducer_quantity import (
     same_amount,
     unit_label_key,
     url_key,
+    url_text_count,
     urls_shown,
     usual_unit,
 )
@@ -966,7 +967,10 @@ def _shows_pins(text: str, pins: Mapping[str, str]) -> bool:
     there, as the whole value up to the end of the line or field
     (``Name: Delta Co West`` is another record): it reads the pinned record,
     not another one that shares its other values or names the pinned one
-    under another label (``Referred by``)."""
+    under another label (``Referred by``). What a history section holds
+    (``History:`` then ``  URL: https://a.test/Case``,
+    :func:`~openadapt.transducer_fields.current_fields`) is never read."""
+    text = current_fields(text)
     if not _norm_text(text):
         return False
     masked = _norm_text(mask_uris(text))
@@ -1046,6 +1050,12 @@ def _read_back_in(w: SavedWrite, text: str, siblings: Collection[str] = ()) -> b
             return False
         if url_key(w.value):
             return True
+        if not has_quantity(w.value):
+            # The text around it too, each URL compared in place in its own
+            # case (:func:`~openadapt.transducer_quantity.url_text_count`):
+            # ``Open https://a.test/Case`` is never ``Open
+            # https://a.test/case (see https://a.test/Case)``.
+            return url_text_count(w.value, rest) > 0
     if has_quantity(w.value):
         # A unit after a number in it, in the case it was saved in (a word
         # that is no unit in prose, ``min``, in any), the rest in any case,
@@ -3457,12 +3467,10 @@ class TransducerV3Hooks:
         def count(text: str) -> int:
             if has_url(raw):
                 # Each URL in its own case (``https://a.test/Case`` is not
-                # ``https://a.test/case``), never the start of a longer one.
-                found = (
-                    rf"(?<![\w.-]){re.escape(_norm_value(raw))}"
-                    r"(?=[.,;:!?)\]}>'\"]*(?:\s|$))"
-                )
-                return len(re.findall(found, _norm_value(text)))
+                # ``https://a.test/case``), never the start of a longer one
+                # nor nested in another's query (``?next=https://a.test/Case``):
+                # :func:`~openadapt.transducer_quantity.url_text_count`.
+                return url_text_count(raw, text)
             if has_quantity(raw):
                 # A unit after a number in it, in its own case, read whole as
                 # the page's read-back reads it (:func:`quantity_count`),

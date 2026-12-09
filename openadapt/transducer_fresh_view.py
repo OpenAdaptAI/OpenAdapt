@@ -33,21 +33,19 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
-from openadapt.transducer_fields import mask_uris
+from openadapt.transducer_fields import mask_uris_but, uris_of
 from openadapt.transducer_obligations import (
     CompiledFieldObligation,
     diff_readback_against_obligations,
 )
 from openadapt.transducer_quantity import (
-    _URL,
-    _bare,
-    _norm_value,
     _squash,
     _unquoted,
     has_quantity,
     has_url,
     quantity_count,
     url_key,
+    url_text_count,
     urls_shown,
 )
 
@@ -270,19 +268,20 @@ def has_whole_token(value: str, text: str) -> bool:
             return True
         if not has_quantity(value):
             # The text around it too, each URL compared in place in its own
-            # case (:func:`~openadapt.transducer_quantity._norm_value`):
+            # case (:func:`~openadapt.transducer_quantity.url_text_count`):
             # ``Open https://a.test/Case`` is never ``Open
             # https://a.test/case (see https://a.test/Case)``, nor the start
             # of ``Open https://a.test/Case/x``.
-            core = _bare(value)
-            ends_in_url = any(m.end() == len(core) for m in _URL.finditer(core))
-            end = r"(?=[.,;:!?)\]}>'\"]*(?:\s|$))" if ends_in_url else r"(?![\w-]|\.\w)"
-            found = rf"(?<![\w.-]){re.escape(_norm_value(core))}{end}"
-            return re.search(found, _norm_value(text)) is not None
+            return url_text_count(value, text) > 0
     else:
         # Never inside a URL (``https://a.test/?id=123456``): a link's
-        # parameter is no value written.
-        text = mask_uris(text)
+        # parameter is no value written. A URI the value is or holds
+        # (``mailto:help@example.test``, ``tel:123456``, ``urn:example:ABC``)
+        # shows whole, in its own case, but for its scheme.
+        wanted = uris_of(value)
+        if not wanted <= uris_of(text):
+            return False
+        text = mask_uris_but(text, wanted)
     if has_quantity(value):
         # A unit after a number, in its own case, read whole: ``\u2212123 mg
         # per shipment`` is not ``\u2212123 Mg per shipment``, nor ``123 Mg``

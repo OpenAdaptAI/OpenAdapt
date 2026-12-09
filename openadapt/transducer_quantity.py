@@ -79,10 +79,20 @@ _SI_UNITS = frozenset(
 )
 
 
+#: ISO 4217 currency codes, a unit only in capitals (``5.00 EUR``, ``EUR
+#: 5.00``): ``5 try`` or ``5 pen`` is prose.
+_CURRENCY_CODES = frozenset(
+    "USD EUR GBP JPY CAD AUD CHF CNY INR MXN BRL KRW SEK NOK DKK NZD SGD HKD "
+    "ZAR PLN CZK HUF TRY ILS AED SAR THB MYR IDR PHP VND TWD CLP COP PEN ARS "
+    "RUB UAH BGN RON ISK NGN KES EGP PKR BDT LKR NPR".split()
+)
+
+
 def _is_unit_part(part: str) -> bool:
     """``part`` is one unit (:data:`_UNITS`, :data:`_SI_UNITS`), in any case
-    but a word's own spelling (:data:`_NOT_SI_UNITS`: ``ma``, never ``mA``)."""
-    if part.lower() in _UNITS:
+    but a word's own spelling (:data:`_NOT_SI_UNITS`: ``ma``, never ``mA``),
+    or a currency code in capitals (:data:`_CURRENCY_CODES`)."""
+    if part in _CURRENCY_CODES or part.lower() in _UNITS:
         return True
     return part.lower() in _SI_UNITS and part not in _NOT_SI_UNITS
 
@@ -182,11 +192,12 @@ def _unit_alternation() -> str:
 #: (``125.0 N \u00b7 m``, ``\u20ac123.00 / kg``, ``5 mg / day``, ``5 mg /
 #: 100 mL``): the quantity before it is part of a compound one or a
 #: concentration, its denominator a leading decimal, a fraction or neither
-#: (``5 mg / .5 L``, ``123 mg / 1/2 L``). Prose after a bar or a bullet (``125.0 N / next line``,
+#: (``5 mg / .5 L``, ``123 mg / 1/2 L``), perhaps with an exponent (``123
+#: mg / 1e3 L``). Prose after a bar or a bullet (``125.0 N / next line``,
 #: ``5 mg \u2022 Route: oral``, ``5 mg / 100 patients``) is none.
 _SPACED_JOIN = (
-    rf"[^\S\n]*{_UNIT_JOIN}[^\S\n]*(?:(?:\d+/\d+|\d+(?:[.,]\d+)?|\.\d+)[^\S\n]*)?"
-    rf"{_unit_alternation()}"
+    rf"[^\S\n]*{_UNIT_JOIN}[^\S\n]*(?:(?:\d+/\d+|\d+(?:[.,]\d+)?|\.\d+)"
+    rf"(?:[eE][-+\u2212]?\d+)?[^\S\n]*)?{_unit_alternation()}"
 )
 
 #: Where a quantity found in running text ends, after its unit: never inside
@@ -265,6 +276,17 @@ def _denominator(text: str, start: int) -> bool:
 _PREFIX_QUANTITY = re.compile(
     rf"{_QUANTITY_START}({_SPACED_SIGN}?)[^\S\n]?([{_CURRENCY}])[^\S\n]*"
     rf"({_AMOUNT_NUMBER})"
+    rf"(?![\w/%\u00b5\u03bc\u03a9]|{_PRODUCT}{_UNIT_CHAR}|[.,]\d|{_SPACED_JOIN}"
+    r"|[^\S\n]*%)"
+)
+
+#: An amount with a currency code in capitals before it (``EUR 5.00``,
+#: ``-EUR 5``, ``EUR \u22125``, :data:`_CURRENCY_CODES`), bounded as
+#: :data:`_PREFIX_QUANTITY` bounds one: its code is its unit, so ``EUR
+#: 5.00`` is never ``$5.00``.
+_CODE_QUANTITY = re.compile(
+    rf"{_QUANTITY_START}({_SPACED_SIGN}?)[^\S\n]?"
+    rf"({'|'.join(sorted(_CURRENCY_CODES))})(?![^\W\d_])[^\S\n]*({_AMOUNT_NUMBER})"
     rf"(?![\w/%\u00b5\u03bc\u03a9]|{_PRODUCT}{_UNIT_CHAR}|[.,]\d|{_SPACED_JOIN}"
     r"|[^\S\n]*%)"
 )
@@ -390,6 +412,10 @@ def _value_unit(text: str) -> tuple[str, str]:
     if amount:
         sign, currency, number = amount.groups()
         return f"{sign}{number}", currency
+    coded = _CODE_QUANTITY.fullmatch(re.sub(r"\.$", "", value))
+    if coded:
+        sign, code, number = coded.groups()
+        return f"{sign}{number}", code
     return "", ""
 
 
@@ -416,7 +442,8 @@ def _quantities(text: str) -> list[tuple[str, str]]:
         if _is_unit(m.group(2))
     ] + [
         (m.start(), f"{m.group(1)}{_number_as_compared(m.group(3))}", m.group(2))
-        for m in _PREFIX_QUANTITY.finditer(squashed)
+        for pattern in (_PREFIX_QUANTITY, _CODE_QUANTITY)
+        for m in pattern.finditer(squashed)
     ]
     return [(n, u) for _at, n, u in sorted(found)]
 
@@ -497,14 +524,36 @@ def urls_shown(value: str, text: str) -> bool:
     for m in _STANDALONE_URL.finditer(_squash(text)):
         token = m.group()
         bare = _URL_TAIL.sub("", token)
+        if token[len(bare) : len(bare) + 1] == "." and bare.endswith(_QUERY_ENDS):
+            bare += "."  # a query's own value (``?op=.``), no sentence's end
         shown.add(url_as_compared(token))
-        if not bare.endswith(("=", "&", "?", "#")):
+        if not bare.endswith(_QUERY_ENDS):
             shown.add(url_as_compared(bare))
     return all(url_as_compared(m.group()) in shown for m in _URL.finditer(_bare(value)))
 
 
 #: What may close a sentence or bracket right after a URL (``(https://a.test).``).
 _URL_TAIL = re.compile(r"[.,;:!?)\]}>'\"]+$")
+
+#: Where a URL's query or fragment leaves a value empty: punctuation right
+#: after one is that value (``?op=.``, ``?op=!``), never a sentence's end.
+_QUERY_ENDS = ("=", "&", "?", "#")
+
+
+def url_text_count(value: str, text: str) -> int:
+    """How many times ``text`` shows ``value``, which holds a URL in running
+    text (``Open https://a.test/Case``), each URL compared in place in its
+    own case (:func:`_norm_value`), the rest in any case: never ``Open
+    https://a.test/case (see https://a.test/Case)``, nor the start of ``Open
+    https://a.test/Case/x``, nor one nested inside another URL's path or
+    query (``https://b.test/?next=https://a.test/Case``)."""
+    core = _bare(value)
+    starts = _URL.match(core) is not None
+    ends = any(m.end() == len(core) for m in _URL.finditer(core))
+    start = r"(?<![^\s(\[{<\"'`:|,;])" if starts else r"(?<![\w.-])"
+    end = r"(?=[.,;:!?)\]}>'\"]*(?:\s|$))" if ends else r"(?![\w-]|\.\w)"
+    found = rf"{start}{re.escape(_norm_value(core))}{end}"
+    return len(re.findall(found, _norm_value(text)))
 
 
 def url_list(text: str) -> list[str]:
@@ -522,8 +571,11 @@ def _bare(text: str) -> str:
     """``text`` on one line (:func:`_squash`) without the quotes around all
     of it or the sentence end after it (``"\u2212123 Mg per shipment."``
     reads ``\u2212123 Mg per shipment``), its case kept. A URL ending it
-    loses only a period: a ``!`` or ``?`` is its own (``?op=!``)."""
+    loses only a period: a ``!`` or ``?`` is its own (``?op=!``), and so is
+    a period right after a query's ``=``, ``&``, ``?`` or ``#`` (``?op=.``)."""
     once = _unquoted(_squash(text))
+    if re.search(r"://\S*[=&?#]\.$", once):
+        return once
     end = r"\.$" if re.search(r"://\S*[!?]$", once) else r"[.!?]$"
     return _unquoted(re.sub(end, "", once).rstrip())
 
@@ -602,6 +654,15 @@ def quantity_count(value: str, text: str) -> int:
             _amount_key(m) == want and not _denominator(squashed, m.start())
             for m in _PREFIX_QUANTITY.finditer(squashed)
         )
+    coded = _CODE_QUANTITY.fullmatch(re.sub(r"\.$", "", _unquoted(core)))
+    if coded:
+        # An amount after its currency code (``EUR 5.00``), read as an amount
+        # after its currency sign is.
+        want = _amount_key(coded)
+        return sum(
+            _amount_key(m) == want and not _denominator(squashed, m.start())
+            for m in _CODE_QUANTITY.finditer(squashed)
+        )
     number, unit = _value_unit(core)
     if unit:
         # With or without a space: ``12345Mg`` is ``12345 Mg``.
@@ -626,8 +687,13 @@ def has_quantity(value: str) -> bool:
     """``value`` holds a unit after a number, in whatever case it compares
     (``123 min``, ``5 in stock``, ``5 Mg``, :func:`_units`): it is found in
     running text only whole, as :func:`quantity_count` reads it, never
-    inside a signed, grouped or compound quantity (``1,123 min``)."""
-    return bool(_units(_bare(value)))
+    inside a signed, grouped or compound quantity (``1,123 min``), nor a
+    part of a concentration, spaced or tight (``5 mg/100 mL``,
+    :data:`_QUANTITY_PART`), in another case."""
+    core = _bare(value)
+    return bool(_units(core)) or any(
+        _is_unit(m.group(2)) for m in _QUANTITY_PART.finditer(_squash(core))
+    )
 
 
 def _amount_of(number: str) -> Fraction | str:

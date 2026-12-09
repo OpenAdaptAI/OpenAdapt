@@ -399,7 +399,11 @@ def _label_scan_text(expected: str, text: str) -> str:
     shown only inside one (``Link: https://example.test/item;version=2``,
     ``...;next=https://other.test``) is no field of its own, even when a URL
     is expected. Only a URL that is ``expected`` itself stays, so the field
-    showing it reads it whole."""
+    showing it reads it whole. What a history section holds (``History:``
+    then ``  Status: Inactive``,
+    :func:`~openadapt.transducer_fields.current_fields`) is never scanned:
+    a past value never verifies a write."""
+    text = current_fields(text)
     if not _URI_SPAN.search(expected):
         return mask_uris(text)
     want = _norm_value(_bare(expected))

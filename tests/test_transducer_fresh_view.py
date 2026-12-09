@@ -11848,3 +11848,153 @@ def test_r37_a_value_below_its_label_is_the_fields() -> None:
     assert _r32_proven("Notes", "Ships Monday", "Notes:\n• Ships Monday")
     assert ("Dose", "") in _field_parts("Dose:\nStatus: Active")
     assert not _r32_proven("Status", "Active", "Status:\nInactive")
+
+
+# R38) --
+
+
+def test_r38_a_history_block_alone_never_verifies_a_write() -> None:
+    ob = CompiledFieldObligation("write:x", "write", "Status", "Inactive")
+    old = "Name: Delta Co\nHistory:\n  Status: Inactive"
+    assert not diff_readback_against_obligations([ob], old).all_verified
+    assert not _r32_proven("Status", "Inactive", "History:\n  Status: Inactive")
+    now = "Name: Delta Co\nStatus: Inactive"
+    assert diff_readback_against_obligations([ob], now).all_verified
+
+
+@pytest.mark.parametrize("wrong", ["5 Mg/100 mL", "5 mg/100 ML"])
+def test_r38_a_tight_concentration_keeps_its_units_case(wrong: str) -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+    from openadapt.transducer_quantity import has_quantity
+
+    assert has_quantity("5 mg/100 mL")
+    assert not value_in_confirmed_writes("5 mg/100 mL", [wrong])
+    assert value_in_confirmed_writes("5 mg/100 mL", ["5 mg/100 mL"])
+    ob = CompiledFieldObligation("write:x", "write", "Dose", "5 mg/100 mL")
+    seen = evaluate_reopened_record([ob], "Name: Delta Co", [wrong], ["Delta Co"])
+    assert not seen.ok
+
+
+@pytest.mark.parametrize("shown", ["EUR 5.00", "5.00 EUR", "CHF 5", "5.00 JPY"])
+def test_r38_a_currency_code_is_another_currency(shown: str) -> None:
+    from openadapt.transducer_obligations import field_value_matches
+
+    assert not field_value_matches("$5.00", shown)
+    assert not _r32_proven("Total", "$5.00", f"Total: {shown}")
+    assert not _r32_read_back("Total", "$5.00", f"Total: {shown}")
+    assert field_value_matches(shown, shown)
+    assert _r32_proven("Total", shown, f"Total: {shown}")
+    assert field_value_matches("$5.00", "$5.00")
+
+
+def test_r38_a_currency_code_amount_is_read_whole() -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    assert value_in_confirmed_writes("EUR 5.00", ["Paid EUR 5.00 today"])
+    assert not value_in_confirmed_writes("EUR 5.00", ["Paid $5.00 today"])
+    assert not value_in_confirmed_writes("EUR 5.00", ["Paid EUR 15.00 today"])
+    # A word in lowercase is prose, never a currency code.
+    assert value_in_confirmed_writes("5 pens", ["Bought 5 pens"])
+
+
+def test_r38_a_scientific_denominator_makes_a_concentration() -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    assert not value_in_confirmed_writes("123 mg", ["123 mg / 1e3 L"])
+    assert not value_in_confirmed_writes("123 mg", ["123 mg / 1.5E-3 L"])
+    assert not value_in_confirmed_writes("123 mg", ["123 mg / day noted"])
+    assert value_in_confirmed_writes("123 mg", ["Gave 123 mg today"])
+
+
+def test_r38_runtime_read_back_compares_urls_in_prose_in_place() -> None:
+    value = "Open https://a.test/Case"
+    wrong = "Other: Open https://a.test/case (see https://a.test/Case)"
+    assert not _r32_read_back("Notes", value, wrong)
+    assert _r32_read_back("Notes", value, "Other: Open https://a.test/Case now")
+
+
+def test_r38_a_period_that_is_a_querys_value_is_kept() -> None:
+    from openadapt.transducer_quantity import urls_shown
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    u = "https://a.test/filter?op=."
+    assert _shows_pins("URL: " + u, {"url": u})
+    assert not _shows_pins("URL: " + u[:-1], {"url": u})
+    assert urls_shown(u, f"see ({u})")
+    # A sentence's period after a path still ends the sentence.
+    assert _shows_pins("see https://a.test/.", {"url": "https://a.test/"})
+
+
+def test_r38_a_nested_url_never_counts_as_a_repeat() -> None:
+    u = "https://a.test/Case"
+    assert not _r23_repeat(u, f"Save {u} and https://b.test/?next={u}")
+    assert _r23_repeat(u, f"Save {u} and then {u} again.")
+
+
+def test_r38_a_history_block_ends_where_its_bullet_list_resumes() -> None:
+    from openadapt.transducer_fields import current_fields
+
+    text = "- Status: Active\n  History:\n    Status: Closed\n- Status: Inactive"
+    kept = current_fields(text)
+    assert "Inactive" in kept and "Closed" not in kept
+    assert not _r32_proven("Status", "Active", text)
+    assert not _r32_read_back("Status", "Active", text)
+    # A list at the heading's own indent is still its history.
+    listed = "Status: Active\nAudit log:\n- Status: Inactive"
+    assert "Inactive" not in current_fields(listed)
+
+
+def test_r38_a_historical_url_never_pins_the_record() -> None:
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    u = "https://a.test/Case"
+    assert not _shows_pins("History:\n  URL: " + u, {"url": u})
+    assert _shows_pins("URL: " + u, {"url": u})
+
+
+def test_r38_an_outer_selector_names_the_commit() -> None:
+    from openadapt.simplex_transducer import _commit_fingerprint
+
+    a = {"type": "click", "is_commit": True, "raw_action": {}, "selector": "#save"}
+    assert _commit_fingerprint(a) != _commit_fingerprint({**a, "selector": "#publish"})
+    assert _commit_fingerprint(a) != _commit_fingerprint({**a, "dom_id": "save"})
+    raw = {**a, "raw_action": {"selector": "#save"}}
+    assert _commit_fingerprint(raw) == _commit_fingerprint({**raw, "selector": ""})
+
+
+@pytest.mark.parametrize("field", ["target_name", "selector", "dom_id", "target_role"])
+@pytest.mark.parametrize("empty", ["", "  ", None])
+def test_r38_an_empty_target_is_one_never_given(field: str, empty: Any) -> None:
+    from openadapt.simplex_transducer import _commit_fingerprint
+
+    a = {"type": "click", "x": 120, "y": 120}
+    assert _commit_fingerprint(a) == _commit_fingerprint({**a, field: empty})
+    nested = {**a, "raw_action": {"role": "button"}}
+    assert _commit_fingerprint(nested) == _commit_fingerprint({**nested, field: empty})
+
+
+def test_r38_the_latch_reads_plain_punctuation_exactly() -> None:
+    from openadapt.transducer_fact_ledger import FormCommitLatch
+
+    latch = FormCommitLatch()
+    latch.latch_now("k", "/", step_index=0, commit_index=0)
+    assert latch.match("k", "/!") is None
+    assert latch.match("k", "") is None
+    assert latch.match("k", " / ")
+    words = FormCommitLatch()
+    words.latch_now("k", "Ships Monday", step_index=0, commit_index=0)
+    assert words.match("k", "/") is None
+    assert words.match("k", "Ships Monday")
+
+
+@pytest.mark.parametrize(
+    "uri", ["mailto:help@example.test", "tel:123456", "urn:example:ABC"]
+)
+def test_r38_a_uri_value_is_found_whole(uri: str) -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    assert value_in_confirmed_writes(uri, [uri])
+    assert value_in_confirmed_writes(uri, [f"Contact {uri}."])
+    assert not value_in_confirmed_writes(uri, [f"{uri}9"])
+    assert not value_in_confirmed_writes(uri, ["https://a.test/?to=" + uri])
+    assert not value_in_confirmed_writes("123456", ["Call tel:123456"])
