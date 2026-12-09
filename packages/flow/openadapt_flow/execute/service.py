@@ -180,11 +180,35 @@ class ExecuteService:
 
     def is_demo_execution(self, execution_id: str) -> bool:
         """Whether this execution's seal was signed with the demo key."""
-        path = self._execution_path(execution_id) / "seal.json"
+        return self.seal_issuer(execution_id)[1]
+
+    def is_demo_seal(self, seal_id: str) -> bool:
+        """Whether the seal ``seal_id`` was signed with the demo key."""
+        return self.seal_issuer(self._execution_id_for_seal(seal_id))[1]
+
+    def seal_issuer(self, execution_id: str) -> tuple[Optional[str], bool]:
+        """The stored seal's own issuer fingerprint, and whether the demo key
+        signed it; ``(None, False)`` while there is no seal.
+
+        Demo is what was recorded when it was sealed, so a seal stays a demo
+        seal after the demo key changes. A seal recorded before that says
+        demo only when the current demo key signed it.
+        """
+        directory = self._execution_path(execution_id)
+        path = directory / "seal.json"
         if not path.is_file():
-            return False
+            return None, False
         payload = json.loads(path.read_text(encoding="utf-8"))
-        return payload.get("issuer_key_fingerprint") == self.demo_fingerprint
+        fingerprint = payload.get("issuer_key_fingerprint")
+        try:
+            index = json.loads(
+                (directory / "seal-index.json").read_text(encoding="utf-8")
+            )
+        except (OSError, ValueError):
+            index = {}
+        recorded = isinstance(index, dict) and index.get("demo") is True
+        demo = recorded or fingerprint == self.demo_fingerprint
+        return (fingerprint if isinstance(fingerprint, str) else None), demo
 
     def get_seal(self, seal_id: str) -> SelfSignedSealV1:
         execution_id = self._execution_id_for_seal(seal_id)
@@ -353,7 +377,7 @@ class ExecuteService:
         self._write_json(directory / "seal.json", seal.model_dump(mode="json"))
         self._write_json(
             directory / "seal-index.json",
-            {"receipt_id": receipt_id, "execution_id": execution_id},
+            {"receipt_id": receipt_id, "execution_id": execution_id, "demo": demo},
         )
         self._write_status(
             ExecuteStatusV1(

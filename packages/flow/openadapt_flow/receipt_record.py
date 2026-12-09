@@ -736,7 +736,11 @@ def _write_locked(
     except ManifestUnreadable as exc:
         raise ReceiptRecordError(exc.code, str(exc)) from exc
     try:
-        raw = _plaintext_report(sealed_set.read_bytes(path), path)
+        # Read only through a writer whose header is still the one on disk,
+        # before any key is opened.
+        raw = report_bytes_or_refuse(run_dir)
+        if raw is None:
+            raise ValueError("no report.json")
         report = parse_report(raw)  # the one parse the signer choice reads
     except (OSError, ValueError, ManifestUnreadable) as exc:
         raise ReceiptRecordError("report_unreadable", str(path)) from exc

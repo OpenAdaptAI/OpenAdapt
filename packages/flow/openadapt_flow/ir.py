@@ -6618,10 +6618,10 @@ class RunReport(BaseModel):
         exclude_if=lambda value: value is None,
         description="The admitted variant the router chose for this run.",
     )
-    # A run on a bundled synthetic app (the tutorial, ``replay --demo-app``,
-    # the quickstart): only the demo key signs it, never this computer's Seal
-    # key. Present only when true, so every other report serializes as before.
-    synthetic_app: bool = False
+    # A run on a bundled synthetic app (tutorial, ``replay --demo-app``): only the
+    # demo key signs it. Strict, as is_synthetic_run_report reads it ("true" refuses).
+    # Present only when true, so every other report serializes as before.
+    synthetic_app: bool = Field(default=False, strict=True)
     # Session tokens and credentials removed when the report was written
     # (openadapt_flow.report_redaction). Present only when something was
     # redacted, so every other report serializes exactly as before.

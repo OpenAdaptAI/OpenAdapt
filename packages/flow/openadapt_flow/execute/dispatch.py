@@ -407,7 +407,7 @@ def project_run_report(report: Any, *, workflow_digest: str) -> DispatchResult:
         effect_ok = False
         observed = None
         delivery_uncertain = True
-    return _result(
+    result = _result(
         outcome=outcome,
         authorization_passed=auth_ok,
         identity_passed=ident_ok,
@@ -422,6 +422,11 @@ def project_run_report(report: Any, *, workflow_digest: str) -> DispatchResult:
         workflow_digest=workflow_digest,
         evidence_tag=str(getattr(report, "bundle_content_digest", "") or "run"),
     )
+    # A report that says it ran on a synthetic app is signed with the demo
+    # key, whichever admission the runner was handling.
+    if getattr(report, "synthetic_app", False) is True:
+        result = replace(result, demo_app=True)
+    return result
 
 
 def _request_break_it(request: ExecuteRequestV1) -> bool:

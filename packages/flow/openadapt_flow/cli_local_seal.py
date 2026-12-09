@@ -176,17 +176,21 @@ def _cmd_run(args: argparse.Namespace) -> int:
         return 2
     # Before any key is opened or made: a report that can't be read, a run on
     # a synthetic app (only the demo key signs it) and a manifest that can't
-    # be read all refuse here.
+    # be read all refuse here. No report bytes to check: the seal call below
+    # names why (``report_missing``, ``report_unreadable``) before any key.
     raw = _report_bytes(args.run_dir)
-    try:
-        report = parse_report(raw if raw is not None else b"")
-    except ValueError:
-        return _refused(LocalSealError("report_unreadable", str(args.run_dir)))
-    try:
-        if run_is_synthetic(Path(args.run_dir), raw, report=report):
-            return _refused(LocalSealError("synthetic_run", "a run on a synthetic app"))
-    except ManifestUnreadable as exc:
-        return _refused(LocalSealError(exc.code, str(exc)))
+    if raw is not None:
+        try:
+            report = parse_report(raw)
+        except ValueError:
+            return _refused(LocalSealError("report_unreadable", str(args.run_dir)))
+        try:
+            if run_is_synthetic(Path(args.run_dir), raw, report=report):
+                return _refused(
+                    LocalSealError("synthetic_run", "a run on a synthetic app")
+                )
+        except ManifestUnreadable as exc:
+            return _refused(LocalSealError(exc.code, str(exc)))
     try:
         if args.authorization:
             seal = seal_authorized(

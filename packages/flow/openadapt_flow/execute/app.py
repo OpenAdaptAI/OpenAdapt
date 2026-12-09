@@ -96,9 +96,10 @@ def create_app(
         _require_bearer(store, authorization)
         receipt = store.get_receipt(execution_id)
         body = receipt.model_dump(mode="json")
+        fingerprint, demo = store.seal_issuer(execution_id)
         return JSONResponse(
             content=body,
-            headers=_issuer_headers(store, demo=store.is_demo_execution(execution_id)),
+            headers=_issuer_headers(store, demo=demo, fingerprint=fingerprint),
         )
 
     @app.get("/seals/{seal_id}", response_model=None)
@@ -110,7 +111,9 @@ def create_app(
         # Local analog of a public verify page: the seal has no PHI.
         del authorization
         seal = store.get_seal(seal_id)
-        demo = seal.issuer_key_fingerprint == store.demo_fingerprint
+        # The stored seal's own issuer, never the key this worker holds now.
+        demo = store.is_demo_seal(seal_id)
+        fingerprint = seal.issuer_key_fingerprint
         accept = request.headers.get("accept", "")
         want_json = request.query_params.get("format") == "json" or (
             _JSON in accept and "text/html" not in accept
@@ -118,11 +121,11 @@ def create_app(
         if want_json:
             return JSONResponse(
                 content=seal.model_dump(mode="json"),
-                headers=_issuer_headers(store, demo=demo),
+                headers=_issuer_headers(store, demo=demo, fingerprint=fingerprint),
             )
         return HTMLResponse(
             _render_seal_html(seal, demo=demo),
-            headers=_issuer_headers(store, demo=demo),
+            headers=_issuer_headers(store, demo=demo, fingerprint=fingerprint),
         )
 
     @app.post("/mcp", response_model=None)
@@ -207,12 +210,15 @@ def _require_bearer(store: ExecuteService, authorization: Optional[str]) -> None
         raise HTTPException(status_code=401, detail="invalid bearer token")
 
 
-def _issuer_headers(store: ExecuteService, *, demo: bool = False) -> dict[str, str]:
+def _issuer_headers(
+    store: ExecuteService, *, demo: bool = False, fingerprint: Optional[str] = None
+) -> dict[str, str]:
+    """``fingerprint``: the stored seal's own issuer, when there is one."""
+    if fingerprint is None:
+        fingerprint = store.demo_fingerprint if demo else store.fingerprint
     headers = {
         "X-OpenAdapt-Issuer": "self_signed",
-        "X-OpenAdapt-Issuer-Fingerprint": (
-            store.demo_fingerprint if demo else store.fingerprint
-        ),
+        "X-OpenAdapt-Issuer-Fingerprint": fingerprint,
         "X-OpenAdapt-Production-Seal": "false",
     }
     if demo:

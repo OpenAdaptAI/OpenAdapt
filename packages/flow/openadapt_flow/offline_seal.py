@@ -289,7 +289,9 @@ def parse_report(raw: bytes) -> dict[str, Any]:
     Strict UTF-8 (a byte-order mark refuses), no repeated key, an object:
     every reader that signs, or picks a signer, parses a report this one way.
     Nested deeper than the parser goes is a ``ValueError`` too, and so is
-    ``NaN``, ``Infinity`` or ``-Infinity``, which JSON doesn't have.
+    ``NaN``, ``Infinity`` or ``-Infinity``, which JSON doesn't have, and so
+    is a ``synthetic_app`` that isn't ``true`` or ``false``: ``RunReport``
+    refuses it too, so no reader guesses which key it means.
     """
     try:
         report = json.loads(
@@ -301,6 +303,8 @@ def parse_report(raw: bytes) -> dict[str, Any]:
         raise ValueError("report.json is nested too deeply") from None
     if not isinstance(report, dict):
         raise ValueError("report.json is not an object")
+    if not isinstance(report.get("synthetic_app", False), bool):
+        raise ValueError("report.json's synthetic_app is not true or false")
     return report
 
 
