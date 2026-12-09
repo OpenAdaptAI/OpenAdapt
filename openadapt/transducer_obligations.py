@@ -422,13 +422,16 @@ def _bound_field(
     ``Zone\tCode: 7`` is ``Zone``'s, never ``Zone Code``'s), as every field
     reader reads it. Every other character stays as shown: a tab inside a
     value is that value's (``"Zone Code": Ready Zone\tCode``)."""
+
+    def key(shown: str) -> str:
+        return label_key(shown.strip().rstrip(":=#"))  # ``Claim #`` is ``Claim``'s
+
     if label:
-        want = label_key(label.strip().rstrip(":=#"))
         lines = []
         for line in text.split("\n"):
             for a, b in _field_spans(line):
                 tab = TAB_FIELD.match(line[a:b])
-                if tab and tab["label"].strip() and label_key(tab["label"]) != want:
+                if tab and tab["label"].strip() and key(tab["label"]) != key(label):
                     line = _blank(line, a, b)
             lines.append(line)
         text = "\n".join(lines)

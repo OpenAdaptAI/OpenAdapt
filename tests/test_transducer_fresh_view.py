@@ -14499,6 +14499,8 @@ def test_r57_a_tab_inside_a_value_is_never_masked_into_it() -> None:
 
 @pytest.mark.parametrize("row", ["Carrier\t\tZone ID: 7", "Carrier\tZone ID: 7"])
 def test_r57_a_label_inside_a_tab_fields_value_binds_nothing(row: str) -> None:
+    from openadapt.transducer_obligations import _value_in_text
+
     obs = compile_write_obligations("Set Zone ID to '7'.")
     assert not _r44_ok(obs, row)
     assert not _r44_ok(
@@ -14507,6 +14509,10 @@ def test_r57_a_label_inside_a_tab_fields_value_binds_nothing(row: str) -> None:
     assert _r44_ok(obs, "Zone ID: 7")
     assert _r44_ok(obs, "Zone ID\t7")
     assert _r44_ok(obs, "Carrier\tCopper | Zone ID\t7")
+    for label in ("Claim #", "Claim"):
+        ob = CompiledFieldObligation("i", "identifier", label, "CLM-1234")
+        assert _value_in_text(ob, "Claim #\tCLM-1234")
+        assert not _value_in_text(ob, "Carrier\t\tClaim #: CLM-1234")
 
 
 def test_r57_an_empty_tab_field_is_its_own_empty_value() -> None:
