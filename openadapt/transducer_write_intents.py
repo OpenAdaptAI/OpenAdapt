@@ -177,7 +177,7 @@ def compile_write_obligations(
     out: list[CompiledFieldObligation] = []
     seen: set[tuple[str, str, str]] = set()
 
-    def add(kind: str, label: str, value: str | None) -> None:
+    def add(kind: str, label: str, value: str | None, fallback: bool = False) -> None:
         if value is None:
             return
         value = (
@@ -196,6 +196,7 @@ def compile_write_obligations(
                 label=label,
                 expected_value=value,
                 exact_match=True,
+                fallback=fallback,
             )
         )
 
@@ -377,22 +378,48 @@ def compile_write_obligations(
         ),
     )
     # Values as they compare, a URI in its own case (``urn:example:ABC`` is
-    # never a written ``urn:example:abc``): only the same value written is
-    # the identity's own write.
-    written = {_norm_value(_squash(o.expected_value)) for o in out if o.kind == "write"}
-    # Each identity once, under the field the instruction names for it
-    # (``Ref`` of ``whose Ref is 'urn:example:ABC'``, ``ID`` of ``with ID
-    # 'urn:example:ABC'``), so a read-back's own field showing another record
-    # refutes it; else ``record``.
-    identities: dict[str, tuple[str, str, bool]] = {}
+    # never a written ``urn:example:abc``), each under the field written.
+    written = {
+        (_label_key(o.label), _norm_value(_squash(o.expected_value)))
+        for o in out
+        if o.kind == "write"
+    }
+    # Each identity once per field the instruction names for it (``Ref`` of
+    # ``whose Ref is 'urn:example:ABC'``, ``Record ID`` of ``with Record ID
+    # 'A'``), so a read-back's own field showing another record refutes it,
+    # and ``Ref`` and ``Key`` both of ``with Ref 'A' whose Key is 'A'``. Only
+    # that field's own write of the value stands for it: ``Set Note to
+    # 'Alpha'`` never does for ``with Ref 'Alpha'``. A value the instruction
+    # gives no field for is the ``record``'s, a fallback, never an own field
+    # (``Record: 123`` names no other record than ``named 'Alpha'``), and
+    # stands for nothing a write or a named field already holds.
+    identities: dict[tuple[str, str], tuple[str, str]] = {}
     for rx in ident_rxs:
         for m in rx.finditer(protected):
             value = values[int(m.group("v_ph"))]
             named = m.groupdict().get("id_label")
-            label = _clean_label(named) if named else None
+            label = _identity_label(named) if named else None
             key = _norm_value(_squash(value))
-            if key not in written and not identities.get(key, ("", "", False))[2]:
-                identities[key] = (label or "record", value, bool(label))
-    for label, value, _named in identities.values():
-        add("record_identity", label, value)
+            if label:
+                if (_label_key(label), key) not in written:
+                    identities.pop(("", key), None)
+                    identities.setdefault((_label_key(label), key), (label, value))
+            elif not any(k == key for _l, k in (*written, *identities)):
+                identities[("", key)] = ("record", value)
+    for (field, _key), (label, value) in identities.items():
+        add("record_identity", label, value, fallback=not field)
     return out
+
+
+def _label_key(label: str) -> str:
+    return " ".join(label.lower().split())
+
+
+def _identity_label(raw: str) -> str | None:
+    """The field an identity is named by (:func:`_clean_label`), ``Record`` of
+    ``Record ID`` or ``Record Number`` kept: that is the field's name, never
+    only ``ID``."""
+    whole = " ".join(raw.split())
+    if re.fullmatch(rf"record\s+(?:{_ID_NOUNS})", whole, re.I):
+        return whole
+    return _clean_label(raw)

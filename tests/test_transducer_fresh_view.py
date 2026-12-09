@@ -12818,3 +12818,129 @@ def test_r44_same_money_keeps_a_leading_plus(value: str, shown: str, ok: bool) -
     assert value_in_confirmed_writes(value, [shown]) is ok
     obs = compile_write_obligations(f"Set Amount to '{value}'.")
     assert _r44_ok(obs, f"Amount: {shown}") is ok
+
+
+R45_A, R45_LOWER = "urn:example:A", "urn:example:a"
+
+
+def test_r45_a_multi_word_identity_field_keeps_its_qualifier() -> None:
+    obs = compile_write_obligations(
+        "Open the record with Record ID 'A'. Set Status to 'Ready'."
+    )
+    assert ("record_identity", "Record ID", "A") in [
+        (o.kind, o.label, o.expected_value) for o in obs
+    ]
+    assert not _r44_ok(obs, "Record ID: B\nNote: A\nStatus: Ready")
+    assert _r44_ok(obs, "Record ID: A\nStatus: Ready")
+
+
+def test_r45_an_identity_written_to_another_field_is_kept() -> None:
+    obs = compile_write_obligations(
+        "Open the record with Ref 'Alpha'. Set Note to 'Alpha'."
+    )
+    assert ("record_identity", "Ref", "Alpha") in [
+        (o.kind, o.label, o.expected_value) for o in obs
+    ]
+    assert not _r44_ok(obs, "Ref: Beta\nNote: Alpha")
+    assert _r44_ok(obs, "Ref: Alpha\nNote: Alpha")
+
+
+def test_r45_two_fields_naming_one_value_are_two_identities() -> None:
+    obs = compile_write_obligations(
+        "Open the record with Ref 'A' whose Key is 'A'. Set Status to 'Ready'."
+    )
+    idents = [(o.label, o.expected_value) for o in obs if o.kind == "record_identity"]
+    assert idents == [("Ref", "A"), ("Key", "A")]
+    assert not _r44_ok(obs, "Ref: A\nKey: B\nStatus: Ready")
+    assert _r44_ok(obs, "Ref: A\nKey: A\nStatus: Ready")
+
+
+def test_r45_a_fallback_identity_has_no_own_record_field() -> None:
+    obs = compile_write_obligations(
+        f"Open the record named '{R45_A}'. Set Status to 'Ready'."
+    )
+    assert not _r44_ok(obs, f"Name: {R45_LOWER}\nRecord: {R45_A}\nStatus: Ready")
+    obs = compile_write_obligations(
+        "Open the record named 'Alpha'. Set Status to 'Ready'."
+    )
+    assert _r44_ok(obs, "Record: 123\nName: Alpha\nStatus: Ready")
+    explicit = compile_write_obligations(
+        "Open the record whose Record is 'Alpha'. Set Status to 'Ready'."
+    )
+    assert not _r44_ok(explicit, "Record: 123\nName: Alpha\nStatus: Ready")
+
+
+def test_r45_a_quantity_beside_a_url_is_matched_in_place() -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    want = "Send 5 kg to https://a.test/Path"
+    wrong = f"{want}?x=1 then see https://a.test/Path"
+    assert not value_in_confirmed_writes(want, [wrong])
+    assert value_in_confirmed_writes(want, [f"{want}."])
+    assert value_in_confirmed_writes(want, ["Send 5kg to https://a.test/Path"])
+    ident = CompiledFieldObligation("id", "record_identity", "Ref", R45_A)
+    write = CompiledFieldObligation("w", "write", "Summary", want)
+    text = f"Ref: {R45_A}\nSummary: {wrong}"
+    assert not evaluate_reopened_record([ident, write], text, [wrong], [R45_A]).ok
+    text = f"Ref: {R45_A}\nSummary: {want}"
+    assert evaluate_reopened_record([ident, write], text, [want], [R45_A]).ok
+
+
+def test_r45_punctuation_inside_a_uris_quotes_is_its_own() -> None:
+    from openadapt.transducer_quantity import url_text_count
+
+    text = f"Save '{R45_A}' and '{R45_A},!'"
+    assert url_text_count(R45_A, text) == 1
+    assert url_text_count(f"{R45_A},!", text) == 1
+    assert not _r23_repeat(R45_A, text)
+    assert _r23_repeat(R45_A, f"Save '{R45_A}' and '{R45_A}' again.")
+
+
+def test_r45_a_url_alone_on_its_line_keeps_its_bang() -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    u = "https://a.test/?op=read"
+    assert not value_in_confirmed_writes(u, [f"URL\n{u}!"])
+    assert value_in_confirmed_writes(f"{u}!", [f"URL\n{u}!"])
+    assert value_in_confirmed_writes(u, [f"See {u}!"])
+
+
+def test_r45_a_quote_after_a_uri_is_never_its_own() -> None:
+    from openadapt.transducer_fact_ledger import _same_field_value
+    from openadapt.transducer_quantity import uri_list
+
+    assert uri_list(f'Save "{R45_A}"!') == [R45_A]
+    assert uri_list(f'Save "{R45_A}!"') == [f"{R45_A}!"]
+    assert _same_field_value(f'Save "{R45_A}"', f'Save "{R45_A}"!', 0.8)
+
+
+def test_r45_an_amount_never_joins_across_a_masked_url() -> None:
+    from openadapt.transducer_quantity import money_count, quantity_count
+
+    assert money_count("5 EUR", "5 https://a.test/ EUR") == 0
+    assert money_count("5 EUR", "Paid 5 EUR at https://a.test/") == 1
+    assert quantity_count("5 kg", "5 https://a.test/ kg") == 0
+
+
+def test_r45_an_amount_inside_a_url_authorizes_no_repeat() -> None:
+    v = "€1234.00"
+    assert not _r23_repeat(v, f"Save {v}. See https://a.test/?price={v}")
+    assert _r23_repeat(v, f"Save {v}, then save {v} again.")
+
+
+@pytest.mark.parametrize("denominator", ["±GBP 10", "GBP ±10", "±10 GBP", "±$10"])
+def test_r45_a_plus_minus_denominator_makes_a_rate(denominator: str) -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    assert not value_in_confirmed_writes("12 EUR", [f"12 EUR / {denominator}"])
+
+
+def test_r45_same_money_is_authoritative_for_two_amounts() -> None:
+    from openadapt.transducer_obligations import field_value_matches
+
+    assert not field_value_matches("5 EUR", "EUR +5")
+    assert field_value_matches("5 EUR", "EUR 5")
+    assert field_value_matches("5.00 EUR", "€5")
+    obs = compile_write_obligations("Set Amount to '5 EUR'.")
+    assert not _r44_ok(obs, "Amount: EUR +5")
+    assert _r44_ok(obs, "Amount: €5.00")

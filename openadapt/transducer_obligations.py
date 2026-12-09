@@ -94,6 +94,9 @@ class CompiledFieldObligation:
     required: bool = True
     status: ObligationStatus = ObligationStatus.PENDING
     observed_value: str = ""
+    #: A ``record_identity`` the instruction named no field for (``named
+    #: 'Alpha'``), labelled ``record``: no field on a read-back is its own.
+    fallback: bool = False
 
 
 @dataclass
@@ -632,8 +635,11 @@ def _whole_line_value_matches(
         return False  # ``USD 5.00`` or ``$5.00`` is never ``5.00 EUR``
     if want and not seen and _value_unit(_bare(value))[1]:
         return False  # ``5.00%`` or ``5.00 kg`` is never ``5.00 EUR``
-    if same_money(value, expected):
-        return True  # one currency spelled two ways: ``\u20ac5.00`` is ``5.00 EUR``
+    if want and seen:
+        # Each an amount alone: one currency spelled two ways (``\u20ac5.00``
+        # is ``5.00 EUR``), its ``+`` part of it (``EUR +5`` is never ``5
+        # EUR``), never anything looser below.
+        return same_money(value, expected)
     if _norm_value(_bare(value)) == _norm_value(_bare(expected)):
         return True  # one quantity spaced or not: ``123Mg`` is ``123 Mg``
     if "|" in value and "|" not in expected:
@@ -735,8 +741,10 @@ def identity_contradicted(ob: CompiledFieldObligation, text: str) -> bool:
     its own field, the one its label names (``Ref``, ``ID``, ``Record``),
     empty or showing another value (``Ref:``, ``Record: Beta``). Where its
     own field shows it, that field is the record's, whatever another field
-    holds (``Parent ID: urn:example:abc``). With no own field shown, any
-    field for an identity the instruction gave no field for (``record``),
+    holds (``Parent ID: urn:example:abc``). A fallback identity, one the
+    instruction gave no field for (``record``), has no own field (``Record:
+    123`` beside ``Name: Alpha`` names no other record). With no own field
+    shown, any field for a fallback identity,
     and any identity-bearing field (:data:`_IDENTITY_WORDS`) for one it did,
     showing one of its URIs in another case (``ID: urn:example:abc`` beside
     ``Note: urn:example:ABC``) names another record."""
@@ -744,7 +752,7 @@ def identity_contradicted(ob: CompiledFieldObligation, text: str) -> bool:
     want = ob.expected_value
     if not want:
         return False
-    own = _identity_label_tokens(ob.label or "")
+    own = set() if ob.fallback else _identity_label_tokens(ob.label or "")
     parts = _field_parts(without_history_fields(current_fields(text)))
     mine = [v for label, v in parts if own and _identity_label_tokens(label) == own]
     if mine:

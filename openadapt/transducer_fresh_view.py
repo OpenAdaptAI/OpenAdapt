@@ -274,13 +274,17 @@ def has_whole_token(value: str, text: str) -> bool:
             return False
         if url_key(value):
             return True
+        # The text around it too, each URL compared in place in its own
+        # case (:func:`~openadapt.transducer_quantity.url_text_count`):
+        # ``Open https://a.test/Case`` is never ``Open https://a.test/case
+        # (see https://a.test/Case)``, nor the start of ``Open
+        # https://a.test/Case/x``; a quantity beside it too, never ``Send 5
+        # kg to https://a.test/Path`` in ``Send 5 kg to
+        # https://a.test/Path?x=1 then see https://a.test/Path``.
+        if not url_text_count(value, text):
+            return False
         if not has_quantity(value):
-            # The text around it too, each URL compared in place in its own
-            # case (:func:`~openadapt.transducer_quantity.url_text_count`):
-            # ``Open https://a.test/Case`` is never ``Open
-            # https://a.test/case (see https://a.test/Case)``, nor the start
-            # of ``Open https://a.test/Case/x``.
-            return url_text_count(value, text) > 0
+            return True
     else:
         # Never inside a URL (``https://a.test/?id=123456``): a link's
         # parameter is no value written. A URI the value is or holds
@@ -291,14 +295,18 @@ def has_whole_token(value: str, text: str) -> bool:
         if not wanted <= uris_of(text):
             return False
         text = mask_uris_but(text, wanted)
-        if wanted and not has_quantity(value):
+        if wanted:
             # Each URI compared in place in its own case, read whole
             # (:func:`~openadapt.transducer_quantity.url_text_count`): ``Move
             # urn:example:ABC to urn:example:abc`` is never ``Move
             # urn:example:abc to urn:example:ABC``, nor ``Move
             # urn:example:ABC! to urn:example:ABC`` the start of ``Move
-            # urn:example:ABC! to urn:example:ABC! then see urn:example:ABC``.
-            return url_text_count(value, text) > 0
+            # urn:example:ABC! to urn:example:ABC! then see urn:example:ABC``,
+            # with a quantity beside it or not.
+            if not url_text_count(value, text):
+                return False
+            if not has_quantity(value):
+                return True
     if has_quantity(value):
         # A unit after a number, in its own case, read whole: ``\u2212123 mg
         # per shipment`` is not ``\u2212123 Mg per shipment``, nor ``123 Mg``

@@ -212,17 +212,17 @@ def _unit_alternation() -> str:
 #: any ISO 4217 code too (``5 EUR / 100 KWD``), or an amount after its
 #: currency sign or code, signed or not (``12.00 EUR / $100``, ``12.00 EUR /
 #: -$100``, ``12.00 EUR / $-100``, ``12 EUR / -USD 100``, ``12 EUR / USD
-#: -100``), a number before a code or unit signed or
+#: -100``, ``12 EUR / \u00b1GBP 10``: :data:`_SPACED_SIGN`), a number before a code or unit signed or
 #: not too (``12.00 EUR / -100 USD``, ``5 mg / -100 mL``). Prose after a bar or a bullet
 #: (``125.0 N / next line``, ``5 mg \u2022 Route: oral``, ``5 mg / 100
 #: patients``) is none.
 _SPACED_JOIN = (
-    rf"[^\S\n]*{_UNIT_JOIN}[^\S\n]*(?:(?:[+\-\u2212\u2013]?[^\S\n]*(?:\d+/\d+|\d{{1,3}}(?:,\d{{3}})+(?:\.\d+)?"
+    rf"[^\S\n]*{_UNIT_JOIN}[^\S\n]*(?:(?:{_SPACED_SIGN}?[^\S\n]*(?:\d+/\d+|\d{{1,3}}(?:,\d{{3}})+(?:\.\d+)?"
     r"|\d+(?:[.,]\d+)?|\.\d+)"
     rf"(?:[eE][-+\u2212]?\d+)?[^\S\n]*)?(?:{_unit_alternation()}"
     rf"|{_CODES}(?![^\W\d_]))"
-    rf"|[+\-\u2212\u2013]?[^\S\n]*(?:[{_CURRENCY}]|{_CODES}(?![^\W\d_]))[^\S\n]*"
-    r"[+\-\u2212\u2013]?[^\S\n]*\.?\d)"
+    rf"|{_SPACED_SIGN}?[^\S\n]*(?:[{_CURRENCY}]|{_CODES}(?![^\W\d_]))[^\S\n]*"
+    rf"{_SPACED_SIGN}?[^\S\n]*\.?\d)"
 )
 
 #: Where a quantity found in running text ends, after its unit: never inside
@@ -627,10 +627,15 @@ def url_as_compared(url: str) -> str:
 #: period, separator or closing bracket after it not part of it. A ``!`` or
 #: ``?`` is its own, as :func:`~openadapt.transducer_fields.uris_of` reads
 #: it (``urn:example:ABC!``, ``urn:example:ABC!/extra``); only one ending
-#: running prose is a sentence's (:func:`_ends_prose`).
+#: running prose is a sentence's (:func:`_ends_prose`). Quotes around it
+#: are never its own (``"urn:example:ABC"!`` holds ``urn:example:ABC``),
+#: and punctuation inside them always is (``'urn:example:ABC,!'``).
 _ANY_URI = re.compile(
     r"(?<![\w.+-])(?:[a-z][a-z0-9+.-]*://\S*"
-    rf"|{_KNOWN_SCHEME}:(?=[^\s:=])\S*?(?=[.,;:)\]}}>'\"]*(?:\s|$)))",
+    rf"|(?<=')(?:{_KNOWN_SCHEME}):(?=[^\s:=])[^\s']*(?=')"
+    rf"|(?<=\")(?:{_KNOWN_SCHEME}):(?=[^\s:=])[^\s\"]*(?=\")"
+    rf"|{_KNOWN_SCHEME}:(?=[^\s:=])\S*?"
+    r"(?=[.,;:)\]}>]*(?:\s|$)|[.,;:)\]}>]*['\"](?!\w)))",
     re.I,
 )
 
@@ -643,6 +648,14 @@ def _ends_prose(text: str, start: int) -> bool:
     ``!`` or ``?`` is its own."""
     before = text[:start].rstrip()
     return bool(before) and re.search(r"[\w)\]}]$", before) is not None
+
+
+def _ends_prose_line(text: str, token: str) -> bool:
+    """:func:`_ends_prose` for ``token``, a URI token ending ``text``, read on
+    its own line, never on ``text`` flattened: ``URL\nhttps://a.test/?op=read!``
+    shows the URL alone, its ``!`` its own."""
+    line = _squash(re.split(r"[\r\n]", str(text).strip())[-1])
+    return _ends_prose(line, len(line) - len(token))
 
 
 def uri_as_compared(uri: str) -> str:
@@ -675,7 +688,7 @@ def urls_shown(value: str, text: str) -> bool:
         if any(a < m.start() < b for a, b in enclosing):
             continue  # inside another URI token, never one alone
         token = tail = m.group()
-        if m.end() == len(squashed) and _ends_prose(squashed, m.start()):
+        if m.end() == len(squashed) and _ends_prose_line(text, token):
             # Unquoted, ending running prose, a ``!`` or ``?`` ends its
             # sentence (``See https://a.test/Case!``); anywhere else it is the
             # URL's own (``"https://a.test/?op=read!"``,
@@ -754,7 +767,12 @@ def url_text_count(value: str, text: str) -> int:
         # and ``urn:example:ABC! then`` are not ``urn:example:ABC``), as
         # :func:`_bare` reads one, but unquoted at the text's very end
         # (``See urn:example:ABC!``); a sentence's end after a quote is not.
-        end = r"(?=(?:[.,;:)\]}>'\"][.,;:!?)\]}>'\"]*)?(?:\s|$)|[!?]+$)"
+        # A ``!`` or ``?`` after a sentence's ``,`` is no end either
+        # (``urn:example:ABC,!`` is another URI): only after a closer.
+        end = (
+            r"(?=(?:[.,;:]*[)\]}>'\"][.,;:!?)\]}>'\"]*|[.,;:]+)?(?:\s|$)"
+            r"|[!?]+$)"
+        )
     else:
         end = r"(?![\w-]|\.\w)"
     normed = _norm_value(text)
@@ -778,7 +796,18 @@ def url_text_count(value: str, text: str) -> int:
             last = m.start() + max(
                 (u.start() for u in _ANY_URI.finditer(m.group())), default=0
             )
-            if not _ends_prose(normed, last):
+            if not _ends_prose_line(text, normed[last:]):
+                continue
+        if ends:
+            # Punctuation inside the quotes around the URI is its own
+            # (``'urn:example:ABC,!'`` is not ``urn:example:ABC``).
+            last = m.start() + max(
+                (u.start() for u in _ANY_URI.finditer(m.group())), default=0
+            )
+            quote = normed[last - 1 : last]
+            if quote in ("'", '"') and re.match(
+                rf"[.,;:!?]+{quote}", normed[m.end() :]
+            ):
                 continue
         if not any(a < p < b for p in at for a, b in tokens):
             count += 1
@@ -854,9 +883,11 @@ def _cased_units(text: str) -> list[str]:
 
 
 def _without_uris(text: str) -> str:
-    """``text`` with each URI token in it (:data:`_ANY_URI`) a run of spaces
-    as long: nothing in one is a quantity (``?price=\u20ac5``)."""
-    return _ANY_URI.sub(lambda m: " " * len(m.group()), text)
+    """``text`` with each URI token in it (:data:`_ANY_URI`) a run of NULs as
+    long, never spaces: nothing in one is a quantity (``?price=\u20ac5``),
+    nor does an amount join across it (``5 https://a.test/ EUR`` is no ``5
+    EUR``)."""
+    return _ANY_URI.sub(lambda m: "\x00" * len(m.group()), text)
 
 
 def spaced_quantities(text: str) -> str:
@@ -908,6 +939,10 @@ def quantity_count(value: str, text: str) -> int:
     task's mentions and the obligation matcher all read it here."""
     core = _bare(value)
     squashed = _squash(text)
+    if not _ANY_URI.search(core):
+        # Never inside a URI (``https://a.test/?price=\u20ac5``), nor across
+        # one (``5 https://a.test/ EUR``), as :func:`money_count` reads it.
+        squashed = _without_uris(squashed)
     amount = _PREFIX_QUANTITY.fullmatch(re.sub(r"\.$", "", _unquoted(core)))
     if amount:
         # A currency amount alone, its sign part of it: ``\u20ac123.00`` is
