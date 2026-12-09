@@ -45,6 +45,7 @@ from openadapt.transducer_quantity import (
     _unquoted,
     _value_unit,
     amount_in_other_unit,
+    currency_of,
     quantity_count,
     suffixed_amount,
     unit_case_conflict,
@@ -618,6 +619,9 @@ def _whole_line_value_matches(
         return False
     if _other_unit(expected, value, units):
         return False  # ``5 mg``, ``5 kg`` or ``5 mmol`` under ``Weight (Mg)``
+    want, seen = currency_of(_bare(expected)), currency_of(_bare(value))
+    if want and seen and want != seen:
+        return False  # ``USD 5.00`` or ``$5.00`` is never ``5.00 EUR``
     if _norm_value(_bare(value)) == _norm_value(_bare(expected)):
         return True  # one quantity spaced or not: ``123Mg`` is ``123 Mg``
     if "|" in value and "|" not in expected:

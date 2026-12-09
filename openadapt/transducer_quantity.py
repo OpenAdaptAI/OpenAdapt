@@ -18,6 +18,8 @@ from fractions import Fraction
 from itertools import accumulate
 from typing import Any
 
+from openadapt.transducer_fields import _KNOWN_SCHEME, _uri_as_compared
+
 
 def _squash(text: Any) -> str:
     """``text`` on one line, its case kept: a unit's case is part of it."""
@@ -79,13 +81,26 @@ _SI_UNITS = frozenset(
 )
 
 
-#: ISO 4217 currency codes, a unit only in capitals (``5.00 EUR``, ``EUR
-#: 5.00``): ``5 try`` or ``5 pen`` is prose.
+#: ISO 4217 currency codes, every active one (funds and precious metals
+#: included, ``XTS`` and ``XXX`` not: no currency), a unit only in capitals
+#: (``5.00 EUR``, ``EUR 5.00``, ``KWD 5.000``): ``5 try`` or ``5 pen`` is
+#: prose.
 _CURRENCY_CODES = frozenset(
-    "USD EUR GBP JPY CAD AUD CHF CNY INR MXN BRL KRW SEK NOK DKK NZD SGD HKD "
-    "ZAR PLN CZK HUF TRY ILS AED SAR THB MYR IDR PHP VND TWD CLP COP PEN ARS "
-    "RUB UAH BGN RON ISK NGN KES EGP PKR BDT LKR NPR".split()
+    "AED AFN ALL AMD AOA ARS AUD AWG AZN BAM BBD BDT BGN BHD BIF BMD BND BOB "
+    "BOV BRL BSD BTN BWP BYN BZD CAD CDF CHE CHF CHW CLF CLP CNY COP COU CRC "
+    "CUP CVE CZK DJF DKK DOP DZD EGP ERN ETB EUR FJD FKP GBP GEL GHS GIP GMD "
+    "GNF GTQ GYD HKD HNL HTG HUF IDR ILS INR IQD IRR ISK JMD JOD JPY KES KGS "
+    "KHR KMF KPW KRW KWD KYD KZT LAK LBP LKR LRD LSL LYD MAD MDL MGA MKD MMK "
+    "MNT MOP MRU MUR MVR MWK MXN MXV MYR MZN NAD NGN NIO NOK NPR NZD OMR PAB "
+    "PEN PGK PHP PKR PLN PYG QAR RON RSD RUB RWF SAR SBD SCR SDG SEK SGD SHP "
+    "SLE SOS SRD SSP STN SVC SYP SZL THB TJS TMT TND TOP TRY TTD TWD TZS UAH "
+    "UGX USD USN UYI UYU UYW UZS VED VES VND VUV WST XAF XAG XAU XBA XBB XBC "
+    "XBD XCD XCG XDR XOF XPD XPF XPT XSU XUA YER ZAR ZMW ZWG".split()
 )
+
+
+#: :data:`_CURRENCY_CODES` as one alternation, in capitals.
+_CODES = "(?-i:" + "|".join(sorted(_CURRENCY_CODES)) + ")"
 
 
 def _is_unit_part(part: str) -> bool:
@@ -192,11 +207,12 @@ def _unit_alternation() -> str:
 #: (``125.0 N \u00b7 m``, ``\u20ac123.00 / kg``, ``5 mg / day``, ``5 mg /
 #: 100 mL``): the quantity before it is part of a compound one or a
 #: concentration, its denominator a leading decimal, a fraction or neither
-#: (``5 mg / .5 L``, ``123 mg / 1/2 L``), perhaps with an exponent (``123
-#: mg / 1e3 L``). Prose after a bar or a bullet (``125.0 N / next line``,
+#: (``5 mg / .5 L``, ``123 mg / 1/2 L``), in thousands groups (``123 mg /
+#: 1,000,000 L``), perhaps with an exponent (``123 mg / 1e3 L``). Prose after a bar or a bullet (``125.0 N / next line``,
 #: ``5 mg \u2022 Route: oral``, ``5 mg / 100 patients``) is none.
 _SPACED_JOIN = (
-    rf"[^\S\n]*{_UNIT_JOIN}[^\S\n]*(?:(?:\d+/\d+|\d+(?:[.,]\d+)?|\.\d+)"
+    rf"[^\S\n]*{_UNIT_JOIN}[^\S\n]*(?:(?:\d+/\d+|\d{{1,3}}(?:,\d{{3}})+(?:\.\d+)?"
+    r"|\d+(?:[.,]\d+)?|\.\d+)"
     rf"(?:[eE][-+\u2212]?\d+)?[^\S\n]*)?{_unit_alternation()}"
 )
 
@@ -242,21 +258,26 @@ _EMBEDDED_QUANTITY = re.compile(
 #: mL`` of ``5 mg / 100 mL``, and of ``5 mg/100 mL``), each part's unit in
 #: its own case: bounded as :data:`_QUANTITY_END` bounds one, but for a bar
 #: and another quantity after it, a space apart or not; the denominator may
-#: start right after its numerator's unit and bar.
+#: start right after its numerator's unit or currency sign and bar (``5
+#: mg/100 mL``, ``5 \u20ac/100 mL``).
 _QUANTITY_PART = re.compile(
-    rf"(?:{_QUANTITY_START}|(?<=[^\W\d_]/))({_QUANTITY_NUMBER})[^\S\n]*({_UNIT})"
+    rf"(?:{_QUANTITY_START}|(?<=[^\W\d_]/|[{_CURRENCY}]/))"
+    rf"({_QUANTITY_NUMBER})[^\S\n]*({_UNIT})"
     rf"(?![\w-]|/(?![^\S\n]*\.?\d)|{_PRODUCT}{_UNIT_CHAR}|\.\w)"
 )
 
 #: A concentration's numerator, a number and its unit, a compound one whole
-#: (``5 kg\u00b7m / ``, ``5 N * m / ``), or a currency amount, then its bar a
-#: space apart (``5 mg / ``, ``$5 /``), ending where a quantity starts: that
+#: (``5 kg\u00b7m / ``, ``5 N * m / ``), or a currency amount, its sign or
+#: code before or after it, then its bar a space apart (``5 mg / ``, ``$5
+#: /``, ``EUR 5 / ``, ``5 \u20ac / ``), ending where a quantity starts: that
 #: quantity is the denominator (``100 mL`` of ``5 mg / 100 mL``), never one
 #: alone.
 _NUMERATOR_BAR = re.compile(
     rf"(?:{_QUANTITY_NUMBER}[^\S\n]*{_unit_alternation()}"
     rf"(?:[^\S\n]*{_UNIT_JOIN}[^\S\n]*{_unit_alternation()})*"
-    rf"|[{_CURRENCY}][^\S\n]*{_AMOUNT_NUMBER})[^\S\n]*/[^\S\n]*$"
+    rf"|(?:[{_CURRENCY}]|{_CODES}(?![^\W\d_]))[^\S\n]*{_AMOUNT_NUMBER}"
+    rf"|{_QUANTITY_NUMBER}[^\S\n]*(?:[{_CURRENCY}]|{_CODES}(?![^\W\d_])))"
+    r"[^\S\n]*/[^\S\n]*$"
 )
 
 
@@ -286,7 +307,7 @@ _PREFIX_QUANTITY = re.compile(
 #: 5.00`` is never ``$5.00``.
 _CODE_QUANTITY = re.compile(
     rf"{_QUANTITY_START}({_SPACED_SIGN}?)[^\S\n]?"
-    rf"({'|'.join(sorted(_CURRENCY_CODES))})(?![^\W\d_])[^\S\n]*({_AMOUNT_NUMBER})"
+    rf"({_CODES})(?![^\W\d_])[^\S\n]*({_AMOUNT_NUMBER})"
     rf"(?![\w/%\u00b5\u03bc\u03a9]|{_PRODUCT}{_UNIT_CHAR}|[.,]\d|{_SPACED_JOIN}"
     r"|[^\S\n]*%)"
 )
@@ -419,6 +440,15 @@ def _value_unit(text: str) -> tuple[str, str]:
     return "", ""
 
 
+def currency_of(text: str) -> str:
+    """The currency of a value that is an amount alone, its sign or ISO 4217
+    code before or after its number (``$`` of ``$5.00``, ``EUR`` of ``5.00
+    EUR`` and ``EUR 5.00``, ``\u20ac`` of ``5 \u20ac``), as it is spelled;
+    else ``""``."""
+    unit = _value_unit(text)[1]
+    return unit if unit in _CURRENCY_CODES or (unit and unit in _CURRENCY) else ""
+
+
 def _amount(text: str) -> str:
     """A value that is a currency amount alone (``\u20ac123.00``,
     ``\u2212\u20ac123.00.``), as amounts compare (:func:`_prefix_amount`); else
@@ -455,9 +485,10 @@ def _norm_value(text: str) -> str:
     ``5 Mg`` is another value, never a duplicate. A word that is no unit in
     prose (``5 in stock``, :data:`_PROSE_UNITS`) compares in any case. A
     currency amount alone reads as amounts compare, its sign first
-    (``\u2212\u20ac123.00``: :func:`_amount`). Each URL is one token, read
-    first (:func:`url_as_compared`): nothing in its query (``?size=5MB&Mode=A``)
-    is a quantity, and its path, query and fragment keep their case."""
+    (``\u2212\u20ac123.00``: :func:`_amount`). Each URI is one token, read
+    first (:func:`uri_as_compared`): nothing in its query (``?size=5MB&Mode=A``)
+    is a quantity, and all after its scheme keeps its case (``urn:example:ABC``
+    is not ``urn:example:abc``) but a host's or mail domain's."""
     amount = _amount(text)
     if amount:
         return amount
@@ -465,8 +496,8 @@ def _norm_value(text: str) -> str:
     if unit:
         return f"{_number_as_compared(number)} {_unit_as_compared(unit)}"
     squashed, out, at = _squash(text), [], 0
-    for m in _URL.finditer(squashed):
-        out += [_norm_quantities(squashed[at : m.start()]), url_as_compared(m.group())]
+    for m in _ANY_URI.finditer(squashed):
+        out += [_norm_quantities(squashed[at : m.start()]), uri_as_compared(m.group())]
         at = m.end()
     return "".join([*out, _norm_quantities(squashed[at:])])
 
@@ -504,6 +535,26 @@ def url_as_compared(url: str) -> str:
         return url
     user, at, host = m.group(2).rpartition("@")
     return f"{m.group(1).lower()}{user}{at}{host.lower()}{m.group(3)}"
+
+
+#: A URI token whole: a URL (:data:`_URL`), or a known scheme's
+#: (:data:`~openadapt.transducer_fields._KNOWN_SCHEME`: ``urn:example:ABC``,
+#: ``mailto:Help@example.test``, ``tel:123456``) up to the next space, a
+#: sentence's end or closing bracket after it not part of it.
+_ANY_URI = re.compile(
+    r"(?<![\w.+-])(?:[a-z][a-z0-9+.-]*://\S*"
+    rf"|{_KNOWN_SCHEME}:(?=[^\s:=])\S*?(?=[.,;:!?)\]}}>'\"]*(?:\s|$)))",
+    re.I,
+)
+
+
+def uri_as_compared(uri: str) -> str:
+    """``uri`` as URIs compare (RFC 3986, RFC 8141): a URL as
+    :func:`url_as_compared` reads it; any other its scheme in one case and a
+    ``mailto`` address's domain too, the rest as it is (``URN:example:ABC``
+    reads ``urn:example:ABC``, ``mailto:Help@EXAMPLE.test`` reads
+    ``mailto:Help@example.test``)."""
+    return url_as_compared(uri) if _URL.fullmatch(uri) else _uri_as_compared(uri)
 
 
 def url_key(value: str) -> str:
@@ -546,14 +597,29 @@ def url_text_count(value: str, text: str) -> int:
     own case (:func:`_norm_value`), the rest in any case: never ``Open
     https://a.test/case (see https://a.test/Case)``, nor the start of ``Open
     https://a.test/Case/x``, nor one nested inside another URL's path or
-    query (``https://b.test/?next=https://a.test/Case``)."""
+    query (``https://b.test/?next=https://a.test/Case``,
+    ``https://b.test/?refs=first,https://a.test/Case``): each URL is read
+    as a whole token first. A query left empty keeps the punctuation after
+    it (``?op=.`` is not ``?op=``)."""
     core = _bare(value)
     starts = _URL.match(core) is not None
-    ends = any(m.end() == len(core) for m in _URL.finditer(core))
+    ends = [m for m in _URL.finditer(core) if m.end() == len(core)]
     start = r"(?<![^\s(\[{<\"'`:|,;])" if starts else r"(?<![\w.-])"
-    end = r"(?=[.,;:!?)\]}>'\"]*(?:\s|$))" if ends else r"(?![\w-]|\.\w)"
-    found = rf"{start}{re.escape(_norm_value(core))}{end}"
-    return len(re.findall(found, _norm_value(text)))
+    if ends and ends[0].group().endswith(_QUERY_ENDS):
+        end = r"(?=\s|$)"  # ``?op=`` then ``.`` is ``?op=.``, another URL
+    elif ends:
+        end = r"(?=[.,;:!?)\]}>'\"]*(?:\s|$))"
+    else:
+        end = r"(?![\w-]|\.\w)"
+    normed = _norm_value(text)
+    tokens = [m.span() for m in _URL.finditer(normed)]
+    count = 0
+    for m in re.finditer(rf"{start}{re.escape(_norm_value(core))}{end}", normed):
+        # Never a URL that starts inside another URL token.
+        at = [m.start() + u.start() for u in _URL.finditer(m.group())]
+        if not any(a < p < b for p in at for a, b in tokens):
+            count += 1
+    return count
 
 
 def url_list(text: str) -> list[str]:

@@ -11998,3 +11998,158 @@ def test_r38_a_uri_value_is_found_whole(uri: str) -> None:
     assert not value_in_confirmed_writes(uri, [f"{uri}9"])
     assert not value_in_confirmed_writes(uri, ["https://a.test/?to=" + uri])
     assert not value_in_confirmed_writes("123456", ["Call tel:123456"])
+
+
+# R39) --
+
+
+def test_r39_a_blank_line_never_ends_an_indented_history_block() -> None:
+    from openadapt.transducer_fields import current_fields
+
+    old = "History:\n  - Event: Archived\n\n  - Status: Inactive"
+    ob = CompiledFieldObligation("write:x", "write", "Status", "Inactive")
+    assert not diff_readback_against_obligations(
+        [ob], f"Name: Delta Co\n{old}"
+    ).all_verified
+    assert not _r32_proven("Status", "Inactive", old)
+    assert not _r32_read_back("Status", "Inactive", old)
+    assert "Inactive" not in current_fields(old)
+    # A line back at the heading's indent, past a blank line, is the record's.
+    now = "History:\n  - Event: Archived\n\nStatus: Inactive"
+    assert _r32_proven("Status", "Inactive", now)
+    assert _r32_read_back("Status", "Inactive", now)
+
+
+@pytest.mark.parametrize(
+    ("value", "wrong"),
+    [("urn:example:ABC", "urn:example:abc"), ("doi:10.1000/ABC", "doi:10.1000/abc"),
+     ("mailto:Help@example.test", "mailto:help@example.test")],
+)  # fmt: skip
+def test_r39_a_uri_keeps_its_case_after_its_scheme(value: str, wrong: str) -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+    from openadapt.transducer_quantity import _norm_value
+
+    assert _norm_value(value) != _norm_value(wrong)
+    assert not _r32_proven("Contact", value, f"Contact: {wrong}")
+    assert not _r32_read_back("Contact", value, f"Contact: {wrong}")
+    assert not value_in_confirmed_writes(value, [wrong])
+    assert _r32_proven("Contact", value, f"Contact: {value}")
+    # Its scheme compares in any case, and so does a mailto's domain.
+    assert _norm_value(value.upper().split(":")[0] + ":" + value.split(":", 1)[1]) == (
+        _norm_value(value)
+    )
+    assert _norm_value("mailto:Help@EXAMPLE.test") == _norm_value(
+        "mailto:Help@example.test"
+    )
+
+
+def test_r39_a_tight_rate_after_a_currency_sign_keeps_its_units_case() -> None:
+    assert not _r32_proven("Rate", "5 €/100 mL", "Rate: 5 €/100 ML")
+    assert not _r32_read_back("Rate", "5 €/100 mL", "Rate: 5 €/100 ML")
+    assert _r32_proven("Rate", "5 €/100 mL", "Rate: 5 €/100 mL")
+
+
+@pytest.mark.parametrize(
+    "uri", ["tel:123456", "mailto:help@example.test", "urn:example:ABC",
+            "https://c.test/Case"],
+)  # fmt: skip
+def test_r39_a_uri_inside_a_link_neither_pins_nor_reads_back(uri: str) -> None:
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    link = f"Link: https://a.test/?to={uri}"
+    assert not _shows_pins(link, {"phone": uri})
+    assert not _r32_read_back("Phone", uri, link)
+    assert _shows_pins(f"Phone: {uri}", {"phone": uri})
+    assert _r32_read_back("Phone", uri, f"Phone: {uri}")
+
+
+@pytest.mark.parametrize("label", ["Previous", "Prior", "Old", "Former", "Original"])
+def test_r39_a_historical_labeled_url_never_pins_the_record(label: str) -> None:
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    u = "https://a.test/Case"
+    assert not _shows_pins(f"{label} URL: {u}", {"url": u})
+    assert not _shows_pins(f"{label} Name: Delta Co", {"name": "Delta Co"})
+    assert _shows_pins(f"{label} URL: https://a.test/Old\nURL: {u}", {"url": u})
+
+
+def test_r39_a_url_is_counted_only_as_a_whole_standalone_token() -> None:
+    from openadapt.transducer_quantity import url_text_count
+
+    u = "https://a.test/Case"
+    assert url_text_count(u, f"Save {u} and https://b.test/?refs=first,{u}") == 1
+    q = "https://a.test/filter?op="
+    assert url_text_count(q, f"Save {q} and {q}.") == 1
+    assert url_text_count(u, f"Save {u} and then {u}.") == 2
+    assert url_text_count(u, f"Save ({u}), then {u}") == 2
+
+
+@pytest.mark.parametrize(
+    ("value", "shown"),
+    [("5.00 EUR", "USD 5.00"), ("EUR 5.00", "5.00 USD"), ("5.00 EUR", "$5.00"),
+     ("€5.00", "5.00 GBP"), ("5.00 KWD", "5.00 BHD")],
+)  # fmt: skip
+def test_r39_currencies_that_disagree_never_match(value: str, shown: str) -> None:
+    from openadapt.transducer_obligations import field_value_matches
+
+    assert not field_value_matches(value, shown)
+    ob = CompiledFieldObligation("write:x", "write", "Total", value)
+    verdict = evaluate_save_evidence(
+        [ob], {"readback_text": f"Name: Delta Co\nTotal: {shown}"}, _seen()
+    )
+    assert not verdict.ok
+    assert field_value_matches(value, value)
+
+
+def test_r39_a_querys_period_is_part_of_a_named_fields_url() -> None:
+    from openadapt.transducer_v3_runtime import _value_is
+
+    u = "https://a.test/filter?op="
+    assert not _value_is(u + ".", u)
+    assert not _value_is(u, u + ".")
+    assert not _r32_read_back("URL", u, f"URL: {u}.")
+    assert _value_is(u + ".", u + ".")
+    assert _value_is("https://a.test/Case.", "https://a.test/Case")
+
+
+def test_r39_an_outer_selector_over_a_raw_one_names_the_commit() -> None:
+    from openadapt.simplex_transducer import _commit_fingerprint, _submit_control
+
+    a = {"type": "click", "is_commit": True, "selector": "#draft",
+         "raw_action": {"selector": "button.primary"}}  # fmt: skip
+    b = {**a, "selector": "#publish"}
+    assert _submit_control(a) != _submit_control(b)
+    assert _commit_fingerprint(a) != _commit_fingerprint(b)
+    c = {**a, "dom_id": "draft"}
+    assert _commit_fingerprint(a) != _commit_fingerprint(c)
+    assert _commit_fingerprint(a) == _commit_fingerprint(dict(a))
+
+
+@pytest.mark.parametrize("code", ["KWD", "BHD", "OMR", "QAR", "JOD", "XAF", "XOF"])
+def test_r39_every_iso_4217_code_is_a_currency(code: str) -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+    from openadapt.transducer_obligations import field_value_matches
+    from openadapt.transducer_quantity import _value_unit
+
+    assert _value_unit(f"{code} 5.000") == ("5.000", code)
+    assert _value_unit(f"5.000 {code}") == ("5.000", code)
+    assert not value_in_confirmed_writes("100 kg", [f"{code} 5 / 100 kg"])
+    assert not field_value_matches("$5.00", f"{code} 5.00")
+    assert not field_value_matches("$5.00", f"5.00 {code}")
+    assert field_value_matches(f"{code} 5.00", f"{code} 5.00")
+
+
+def test_r39_a_rate_with_a_currency_code_numerator_is_a_concentration() -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    assert not value_in_confirmed_writes("100 kg", ["EUR 5 / 100 kg"])
+    assert not value_in_confirmed_writes("100 kg", ["Rate KWD 5 / 100 kg"])
+    assert value_in_confirmed_writes("100 kg", ["Shipped 100 kg"])
+
+
+def test_r39_a_multi_comma_denominator_makes_a_concentration() -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    assert not value_in_confirmed_writes("123 mg", ["123 mg / 1,000,000 L"])
+    assert not value_in_confirmed_writes("123 mg", ["123 mg / 1,000 L"])
+    assert value_in_confirmed_writes("123 mg", ["Gave 123 mg, then 1,000,000 L"])

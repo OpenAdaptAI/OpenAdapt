@@ -167,11 +167,21 @@ def mask_uris(text: str) -> str:
 
 
 def _uri_as_compared(token: str) -> str:
-    """A URI token as URIs compare: without a sentence's end or closing
-    bracket after it, its scheme in one case, the rest as it is
-    (``MAILTO:help@example.test.`` reads ``mailto:help@example.test``)."""
+    """A URI token as URIs compare (RFC 3986): without a sentence's end or
+    closing bracket after it, its scheme in one case and so its host or a
+    ``mailto`` address's domain, the rest as it is
+    (``MAILTO:help@EXAMPLE.test.`` reads ``mailto:help@example.test``,
+    ``HTTPS://A.TEST/Case`` reads ``https://a.test/Case``)."""
     token = re.sub(r"[.,;:!?)\]}>'\"]+$", "", token)
     scheme, _colon, rest = token.partition(":")
+    if rest.startswith("//"):
+        authority, path = re.match(r"//([^/?#]*)(.*)", rest, re.S).groups()
+        user, at, host = authority.rpartition("@")
+        rest = f"//{user}{at}{host.lower()}{path}"
+    elif scheme.lower() == "mailto":
+        address, query = re.match(r"([^?]*)(.*)", rest, re.S).groups()
+        local, at, domain = address.rpartition("@")
+        rest = f"{local}{at}{domain.lower()}{query}"
     return f"{scheme.lower()}:{rest}"
 
 
@@ -274,8 +284,9 @@ def current_fields(text: str) -> str:
     ``Previous:``), the header kept, nor the lines a history heading alone
     on its line holds below it (:func:`_history_heading`: ``History:`` then
     ``  Status: Inactive`` or ``- Status: Inactive``), each indented past it
-    or listed at its indent, up to a blank line or a line that is neither
-    (``- Status: Inactive`` back out of ``  History:``), each left blank. So a reader that drops a history field's lines below it still
+    or listed at its indent, across blank lines, up to a line that is
+    neither (``- Status: Inactive`` back out of ``  History:``), each left
+    blank. So a reader that drops a history field's lines below it still
     does: the runtime's read-back and the obligation matcher read the
     record's current state alike."""
     lines: list[str] = []
@@ -283,7 +294,12 @@ def current_fields(text: str) -> str:
     listed = False  # that heading starts with a list mark of its own
     for line in str(text).splitlines():
         m = _INDENTED.match(line)
-        if heading is not None and line.strip():
+        if heading is not None and not line.strip():
+            # A blank line inside the block keeps it: the next line's
+            # indent decides whether it is still the history's.
+            lines.append(line)
+            continue
+        if heading is not None:
             indent = len(m.group(1).expandtabs())
             # Indented past it, or listed at its own indent below a heading
             # that is no list item itself; one back at its indent or out
@@ -300,4 +316,25 @@ def current_fields(text: str) -> str:
             (i for i, (a, b) in enumerate(spans) if history_header(line[a:b])), None
         )
         lines.append(line if cut is None else line[: spans[cut][1]])
+    return "\n".join(lines)
+
+
+#: Words a field's own label names its history by (:data:`HISTORY_WORDS`,
+#: and ``Was``: ``Was URL: https://a.test/Case``).
+_HISTORY_LABEL_WORDS = HISTORY_WORDS | {"was"}
+
+
+def without_history_fields(text: str) -> str:
+    """``text`` with each field whose own label names history blanked
+    (:data:`_HISTORY_LABEL_WORDS`: ``Previous URL: https://a.test/Case``,
+    ``Former Name: Delta Co``), one space for each character: a value shown
+    only there names no record now."""
+    lines = []
+    for line in str(text).splitlines():
+        for a, b in _field_spans(line):
+            m = FIELD_PART.match(line[a:b])
+            words = set(re.findall(r"[a-z0-9]+", m["label"].lower())) if m else set()
+            if words & _HISTORY_LABEL_WORDS:
+                line = line[:a] + " " * (b - a) + line[b:]
+        lines.append(line)
     return "\n".join(lines)

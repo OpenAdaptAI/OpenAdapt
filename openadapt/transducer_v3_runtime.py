@@ -38,7 +38,10 @@ from openadapt.transducer_fields import (
     _VALUE,
     current_fields,
     mask_uris,
+    mask_uris_but,
     uri_spans,
+    uris_of,
+    without_history_fields,
 )
 from openadapt.transducer_form_batch import (
     FormFieldWrite,
@@ -743,6 +746,11 @@ def _value_is(shown: str, value: str, label: str = "") -> bool:
     sentence, or the same value another way (:func:`_values_equal_or_same_date`)."""
     if _unit_case_differs(shown, value):
         return False  # ``5 mg`` is not ``5 Mg``, though the text compares in any case
+    if url_key(value) or url_key(shown):
+        # A URL alone, as URLs compare (:func:`url_key`): a query's own
+        # punctuation is part of it (``?op=.`` is not ``?op=``), a
+        # sentence's end after a path is not (``https://a.test/Case.``).
+        return url_key(shown) == url_key(value)
     if value.strip() and not any(ch.isalnum() for ch in value):
         # Punctuation alone (``.``, ``-``, ``/``): that, never ``!``, ``/!``
         # or ``""``.
@@ -969,8 +977,10 @@ def _shows_pins(text: str, pins: Mapping[str, str]) -> bool:
     not another one that shares its other values or names the pinned one
     under another label (``Referred by``). What a history section holds
     (``History:`` then ``  URL: https://a.test/Case``,
-    :func:`~openadapt.transducer_fields.current_fields`) is never read."""
-    text = current_fields(text)
+    :func:`~openadapt.transducer_fields.current_fields`) is never read, nor
+    a field its own label names history (``Previous URL:``,
+    :func:`~openadapt.transducer_fields.without_history_fields`)."""
+    text = without_history_fields(current_fields(text))
     if not _norm_text(text):
         return False
     masked = _norm_text(mask_uris(text))
@@ -991,8 +1001,14 @@ def _shows_pins(text: str, pins: Mapping[str, str]) -> bool:
                 return False
             continue
         # Never only inside a URL (``https://records.test/view?id=123456``):
-        # a link's parameter names no record, unless the pin is a URL.
-        if not _whole_token(pin, _norm_text(text) if uri_spans(value) else masked):
+        # a link's parameter names no record; a URI pin (``tel:123456``)
+        # only as a URI token whole, never inside another
+        # (``https://a.test/?to=tel:123456``).
+        if uri_spans(value):
+            shown = _norm_text(mask_uris_but(text, uris_of(value)))
+        else:
+            shown = masked
+        if not _whole_token(pin, shown):
             return False
         # Every occurrence of the label is read (``Name: Delta Co, Name: Echo
         # Co``); a pin with a comma still matches whole.
@@ -1036,10 +1052,12 @@ def _read_back_in(w: SavedWrite, text: str, siblings: Collection[str] = ()) -> b
     # Never its field's history (``Previous Notes: Ships Monday``, ``Notes
     # history: Ships Monday``): a field whose label holds its own is not it.
     rest = _without_fields_naming(text, label) if label else text
-    if not uri_spans(w.value):
-        # Never inside a URL (``https://example.test/item?version=123456``):
-        # a parameter of a link is no field's value.
-        rest = mask_uris(rest)
+    # Never inside a URL (``https://example.test/item?version=123456``): a
+    # parameter of a link is no field's value; a URI in the value only as a
+    # URI token whole, never inside another (``https://a.test/?to=tel:123456``).
+    rest = (
+        mask_uris_but(rest, uris_of(w.value)) if uri_spans(w.value) else mask_uris(rest)
+    )
     if len(value) < _MIN_VERBATIM_CHARS:
         return False
     if has_url(w.value):
