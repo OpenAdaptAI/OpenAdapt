@@ -317,6 +317,41 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+#: The ``action_summary`` key an older WAL logged reopened values under: read
+#: once on restore, never merged into a row written since.
+_LEGACY_REOPENED = "reopened_fields"
+
+
+def _casefold_spans(text: str, secret: str) -> list[tuple[int, int]]:
+    """``(start, end)`` of each whole-character span of ``text`` that is
+    ``secret`` by Unicode case folding (``SYNTHΣ9`` for ``Synthσ9``,
+    ``STRASSE9`` for ``Straße9``), left to right, none overlapping."""
+    want = secret.casefold()
+    if not want:
+        return []
+    starts: dict[int, int] = {}
+    ends: dict[int, int] = {}
+    folded: list[str] = []
+    pos = 0
+    for i, ch in enumerate(text):
+        f = ch.casefold()
+        starts[pos] = i
+        pos += len(f)
+        ends[pos] = i + 1
+        folded.append(f)
+    hay = "".join(folded)
+    spans: list[tuple[int, int]] = []
+    at = hay.find(want)
+    while at != -1:
+        end = at + len(want)
+        if at in starts and end in ends:
+            spans.append((starts[at], ends[end]))
+            at = hay.find(want, end)
+        else:
+            at = hay.find(want, at + 1)
+    return spans
+
+
 def _canonical_json_bytes(payload: Any) -> bytes:
     return json.dumps(
         payload,
@@ -1279,10 +1314,12 @@ class OpaqueCredentialVault:
         if isinstance(value, str):
             out = value
             for key_name, secret in items:
-                # In any case: a screen may show a secret upper- or lowercased.
-                if secret and secret.lower() in out.lower():
-                    handle = f"{self.HANDLE_PREFIX}{key_name}"
-                    out = re.sub(re.escape(secret), lambda _m: handle, out, flags=re.I)
+                # In any case: a screen may show a secret upper- or lowercased,
+                # by Unicode case folding (``SYNTHΣ9`` for ``Synthσ9``,
+                # ``STRASSE9`` for ``Straße9``).
+                handle = f"{self.HANDLE_PREFIX}{key_name}"
+                for start, end in reversed(_casefold_spans(out, secret)):
+                    out = out[:start] + handle + out[end:]
             return out
         if isinstance(value, dict):
             return {
@@ -1404,6 +1441,8 @@ class WriteAheadSagaLog:
             merged_summary = dict(existing.action_summary if existing else {})
             if action_summary:
                 merged_summary.update(action_summary)
+            # An older WAL's raw reopened values are never written again.
+            merged_summary.pop(_LEGACY_REOPENED, None)
             merged_evidence = dict(existing.evidence if existing else {})
             if evidence:
                 merged_evidence.update(evidence)
@@ -1510,7 +1549,12 @@ class WriteAheadSagaLog:
                 task_id=task_id,
                 commit_index=commit_index,
                 state=existing.state,
-                action_summary={**existing.action_summary, **action_summary},
+                action_summary={
+                    k: v
+                    for k, v in {**existing.action_summary, **action_summary}.items()
+                    # An older WAL's raw reopened values are never written again.
+                    if k != _LEGACY_REOPENED
+                },
                 evidence=dict(existing.evidence),
                 updated_at=_utc_now_iso(),
                 idempotency_key=existing.idempotency_key,

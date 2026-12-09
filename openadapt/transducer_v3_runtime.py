@@ -269,11 +269,10 @@ def _reopened_writes(saved: Sequence[SavedWrite], control: Control) -> list[Save
         for w in saved
         if _same_control(_control_of(w), control)
         and not (w.selector and control[2] and w.selector != control[2])
-        # A field a plan named is never a control with another label.
+        # A field a plan named is never a control with another label, even
+        # one that reads as its selector (``Search`` at ``search``).
         and not (
-            w.named
-            and _label_of(control)
-            and _norm_key(control[0]) != (_norm_key(w.field_key))
+            w.named and control[0] and _norm_key(control[0]) != (_norm_key(w.field_key))
         )
     ]
     if len({(_write_label(w).rstrip(" :"), w.container, w.dom_id) for w in own}) > 1:
@@ -348,9 +347,21 @@ def _label_pattern(label: str) -> str:
     )
 
 
+def _norm_label(label: str) -> str:
+    """A field label as labels compare: ``Order_Status:`` is ``order status``."""
+    return _norm_text(label.replace("_", " ")).rstrip(" :")
+
+
 def _squash(text: Any) -> str:
     """``text`` on one line, its case kept: a unit's case is part of it."""
     return re.sub(r"\s+", " ", str(text)).strip()
+
+
+#: The rest of a longer label after a label shown with no separator: words,
+#: then perhaps one note in parentheses, then the separator (``2:``,
+#: ``Count: 7``, ``(mg): 5``), never a value with a note in it (``50 (note:
+#: provisional)``).
+_LABEL_REST = re.compile(r"[\w \-]{0,30}(?:\([^()\n]*\))?[^\S\n]*[:=](?:\s|$)")
 
 
 def _field_entries(text: str, label: str, bare: bool = True) -> list[tuple[str, str]]:
@@ -378,8 +389,10 @@ def _field_entries(text: str, label: str, bare: bool = True) -> list[tuple[str, 
     for m in re.finditer(pattern, lines, re.I):
         value = m.group(3)
         if ":" not in m.group(2) and "=" not in m.group(2):
-            # No separator: a value at all, not another label (``Notes 2:``).
-            if not bare or not value.strip() or re.search(r"[:=](?:\s|$)", value):
+            # No separator: a value at all, not the rest of a longer label
+            # (``Notes 2:``, ``Dose (mg):``). A note inside the value
+            # (``50 (note: provisional)``) is part of it.
+            if not bare or not value.strip() or _LABEL_REST.match(value):
                 continue
         elif not value.strip():
             below = _NEXT_LINE_VALUE.match(lines, m.end())
@@ -426,8 +439,9 @@ _UNITS: dict[str, str] = {
     ).split()},
 }  # fmt: skip
 
-#: A whole number or decimal: the only value a unit may follow.
-_NUMBER = re.compile(r"[-+]?\d+(?:[.,]\d+)*")
+#: A whole number or decimal, with one decimal point at most (``1.2.3`` is
+#: none): the only value a unit may follow.
+_NUMBER = re.compile(r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)")
 
 
 def _label_unit(label: str) -> str:
@@ -478,10 +492,24 @@ def _value_is(shown: str, value: str, label: str = "") -> bool:
     )
 
 
-def _all_are(entries: Sequence[tuple[str, str]], value: str) -> bool:
+def _all_are(entries: Sequence[tuple[str, str]], value: str, label: str = "") -> bool:
     """Every ``(label as shown, value)`` entry is ``value`` (:func:`_value_is`),
-    a unit judged by the label it is shown under."""
-    return all(_value_is(v, value, shown) for shown, v in entries)
+    a unit judged by the saved or asked-for field ``label`` when given, never
+    by the label as shown (``Weight (Mg)`` reads no ``mg``): a label shown
+    with another unit than ``label`` names is another field."""
+    return all(
+        _value_is(v, value, label or shown) and _same_unit(shown, label)
+        for shown, v in entries
+    )
+
+
+def _same_unit(shown: str, label: str) -> bool:
+    """A field shown as ``shown`` names the unit ``label`` names, if any:
+    spelled as ``label`` spells it or in its usual case (``Volume (mL)``
+    for ``volume (ml)``), never another (``Weight (Mg)`` for ``Weight
+    (mg)``)."""
+    want, seen = _label_unit(label), _label_unit(shown)
+    return not (want and seen) or seen in {want, _UNITS[want.lower()]}
 
 
 def _contradicts(text: str, label: str, value: str) -> bool:
@@ -490,7 +518,7 @@ def _contradicts(text: str, label: str, value: str) -> bool:
     (``Notes:`` then ``Previous Notes: Ships Monday``) reads ``""``, not its
     history, and ``Dose: 50`` beside ``Dose: 5`` is another value."""
     own = _field_entries(text, label) if label else []
-    return bool(own) and not _all_are(own, value)
+    return bool(own) and not _all_are(own, value, label)
 
 
 #: Where :attr:`V3EpisodeState.reopened_fields` keeps a field the record's
@@ -502,16 +530,38 @@ _TEXT = "\x00text"
 _CONTRADICTED = "\x00contradicted"
 
 
+#: A ``Label:`` at the start of a line or field, for the label it shows.
+_SHOWN_LABEL = re.compile(
+    rf"{_FIELD_START}([a-z][\w ()/%#.-]{{0,40}}?)[^\S\n]*[:=](?:\s|$)", re.I
+)
+
+
 def _text_fields(
     ep: V3EpisodeState, text: str, view: int = 0
 ) -> list[tuple[str, str, str, int]]:
     """``(label, _TEXT, value, view)`` for each value ``text`` (seen in
-    ``view``) shows under the label of a field ``ep``'s obligations name."""
+    ``view``) shows under the label of a field ``ep``'s obligations name, or
+    under a shorter label that names one of them (``Status:`` for ``Order
+    Status``): :meth:`TransducerV3Hooks._contradicting` judges that one
+    beside the exact labels its own view showed."""
+    exact = {_norm_label(ob.label) for ob in ep.obligations}
+    shorter = {
+        label
+        for m in _SHOWN_LABEL.finditer(str(text))
+        for label in [_norm_text(m.group(1).replace("_", " ")).rstrip(" :")]
+        if label not in exact
+        and any(
+            set(label.split()) < set(_norm_text(ob.label.replace("_", " ")).split())
+            and label_names_obligation(ob, label)
+            for ob in ep.obligations
+            if ob.kind == "write"
+        )
+    }
     return [
         (label, _TEXT, v, view)
-        for label in {_norm_text(ob.label.replace("_", " ")) for ob in ep.obligations}
+        for label in exact | shorter
         if label
-        for _shown, v in _field_entries(text, label)
+        for _shown, v in _field_entries(text, label, bare=label in exact)
     ]
 
 
@@ -531,7 +581,7 @@ def _names_other_record(text: str, pins: Mapping[str, str]) -> bool:
     return any(
         v and not _is_value(v, value)
         for key, value in pins.items()
-        for v in _field_values(text, str(key), bare=False)
+        for v in _field_values(text, str(key))
     )
 
 
@@ -552,9 +602,7 @@ def _shows_pins(text: str, pins: Mapping[str, str]) -> bool:
         label = _norm_text(str(key).replace("_", " "))
         # Every occurrence of the label is read (``Name: Delta Co, Name: Echo
         # Co``); a pin with a comma still matches whole.
-        if label and any(
-            not _is_value(v, pin) for v in _field_values(text, label, bare=False)
-        ):
+        if label and any(not _is_value(v, pin) for v in _field_values(text, label)):
             return False
     return True
 
@@ -579,8 +627,25 @@ def _read_back_in(w: SavedWrite, text: str) -> bool:
     if own:
         # Its own field, with or without a separator, perhaps in another
         # format (``12/16/2026``): every value it shows must be it.
-        return _all_are(own, value)
-    return len(value) >= _MIN_VERBATIM_CHARS and _whole_token(value, _norm_text(text))
+        return _all_are(own, value, label)
+    # Never its field's history (``Previous Notes: Ships Monday``, ``Notes
+    # history: Ships Monday``): a field whose label holds its own is not it.
+    rest = _without_fields_naming(text, label) if label else text
+    return len(value) >= _MIN_VERBATIM_CHARS and _whole_token(value, _norm_text(rest))
+
+
+def _read_back_own(w: SavedWrite, text: str) -> bool:
+    """``w``'s own field, by its label, shows its value in ``text``
+    (:func:`_read_back_in`), not a value found elsewhere on the page."""
+    label = _norm_text(w.field_key.split("|", 1)[-1].rstrip(" :"))
+    return bool(label and _field_entries(text, label)) and _read_back_in(w, text)
+
+
+def _without_fields_naming(text: str, label: str) -> str:
+    """``text`` without any field whose label holds ``label`` among other
+    words (``Previous Notes:``, ``Notes history:``), value and all."""
+    words = rf"[^\S\n]*[^\n\r|;,:=]*?\b{_label_pattern(label)}\b[^\n\r|;,:=]*?"
+    return re.sub(rf"{_FIELD_START}{words}[^\S\n]*[:=]{_VALUE}", "\n", text, flags=re.I)
 
 
 #: Where :attr:`V3EpisodeState.plan_labels` keeps a plan field's name by its
@@ -821,6 +886,11 @@ class V3EpisodeState:
     # is judged beside what the same view showed, never an older one's.
     reopened_fields: list[tuple[str, str, str, int]] = field(default_factory=list)
     views: int = 0
+    # view -> every label it showed (its controls' and its text's), kept when
+    # a later view replaces what it showed for one of them: a shorter label
+    # (``Status``) is judged beside the exact one (``Order Status``) its own
+    # view showed, even after a later view showed that exact one alone.
+    view_labels: dict[int, set[str]] = field(default_factory=dict)
     # Commits saved on a screen of another record (this process's, or the
     # WAL's after a restart), with or without a typed value.
     off_record_commits: set[int] = field(default_factory=set)
@@ -1247,6 +1317,7 @@ class TransducerV3Hooks:
         ep.writes.extend(new)
         # What a screen showed before this save is not what is saved now.
         ep.reopened_fields = []
+        ep.view_labels = {}
         # Drafts typed into another form were not submitted: they stay
         # drafts, for the save of their own form.
         kept = self._other_form_drafts(ep, action, form)
@@ -1991,6 +2062,16 @@ class TransducerV3Hooks:
             at = next(
                 (c for c in ep.screen_ids.get(draft[1], []) if c[2] == draft[2]), None
             )
+        if at is None and (draft[0], draft[2]) in ep.plan_named:
+            # A field a plan named is its element: by its DOM id wherever its
+            # selector moved, else (with none) at its selector, relabelled or
+            # not, still in the form, under the plan's name.
+            found = (
+                ep.screen_ids.get(draft[1], [])
+                if draft[1]
+                else ep.screen_selectors.get(draft[2], [])
+            )
+            at = next(iter(found), None)
         return None if at is None else at[3]
 
     def _saved_control(
@@ -2008,11 +2089,14 @@ class TransducerV3Hooks:
         if at is None:
             return draft
         key, dom_id, selector, container = draft
+        # A field a plan named keeps the plan's name, whatever label or
+        # selector the save screen shows for its element.
+        named = (key, draft[2]) in ep.plan_named
         if at[2] and at[2] != selector:
             selector = at[2]
-            if key and not _label_of(draft):
+            if key and not (_label_of(draft) or named):
                 key = f"{key.split('|', 1)[0]}|{_norm_text(selector)}"
-        if not (_label_of(draft) or (key, draft[2]) in ep.plan_named) and _label_of(at):
+        if not (_label_of(draft) or named) and _label_of(at):
             key = at[0]
         return key, dom_id or at[1], selector, container or at[3]
 
@@ -2176,6 +2260,28 @@ class TransducerV3Hooks:
             for m in summary.get("contradicted_fields") or []
             if isinstance(m, list) and len(m) == 2
         ]
+        # An older WAL logged what the record showed, values and all
+        # (``reopened_fields``): what it holds still stands, judged here as a
+        # screen is, and is logged again only as markers
+        # (:meth:`_persist_reopened`), never as the values.
+        legacy = [
+            (str(f[0]), str(f[1]), str(f[2]), 0)
+            for f in summary.get("reopened_fields") or []
+            if isinstance(f, (list, tuple)) and len(f) in (3, 4)
+        ]
+        ep.reopened_fields += legacy
+        for w in ep.writes:
+            if w.superseded or not w.in_form or not w.value.strip():
+                continue
+            label = _norm_label(_write_label(w))
+            if any(
+                label
+                and _norm_label(f_label) == label
+                and (place == _TEXT or not w.container or place in ("", w.container))
+                and not _value_is(v, w.value, _write_label(w))
+                for f_label, place, v, _view in legacy
+            ):
+                w.contradicted, w.read_back, w.confirmed = True, False, False
 
     def _persist_reopened(self, state: EpisodeState, ep: V3EpisodeState) -> None:
         """Log what stands against verification (:meth:`contradiction_markers`)
@@ -2406,6 +2512,14 @@ class TransducerV3Hooks:
         # on its observed fetches, never here as a reopened record.
         back = self.screen_readback(observation)
         raw_text = str((back or {}).get("readback_text") or "")
+        raw_obs = _get(observation, "raw_observation")
+        # A screen with no read-back text still speaks only for the commits
+        # its own scope names: an explicit ``[]`` or ``null`` names none.
+        scope = {
+            k: raw_obs[k]
+            for k in ("verified_commit_indices", "verified_keys")
+            if isinstance(raw_obs, Mapping) and k in raw_obs
+        }
         if pins:
             # Which record this screen shows: even an editable form names its
             # record. A save made on a screen of another record went to that
@@ -2415,19 +2529,18 @@ class TransducerV3Hooks:
             names = back is not None and not _declares_separate_session(back)
             ep.screen_off_record = names and _names_other_record(raw_text, pins)
             ep.screen_on_record = names and _shows_pins(raw_text, pins)
-        raw_obs = _get(observation, "raw_observation")
         if isinstance(raw_obs, Mapping) and any(raw_obs.get(k) for k in _SCREEN_FLAGS):
             # This screen's own fields are read below, so an editable form or
             # a toast here never confirms a write.
             return
         if back is not None and readback_refusal(back) is not None:
             return
-        if pins and (back is None or not ep.screen_on_record or not ep.writes):
+        if pins and (back is None or not ep.screen_on_record):
             return
         # With no pinned identity there is no record to confirm a write on,
         # but a reopened screen that shows a field with another value still
         # stands against it: what it shows is remembered and checked below.
-        back = back or {}
+        back = back or scope
         ep.identity_seen = ep.identity_seen or bool(pins)
         ep.views += 1
         dom = raw_obs.get("dom_elements") if isinstance(raw_obs, Mapping) else None
@@ -2494,6 +2607,9 @@ class TransducerV3Hooks:
         # A screen whose scope does not name the latest save only adds what
         # was not seen: it clears nothing.
         text_fields = _text_fields(ep, raw_text, ep.views)
+        ep.view_labels[ep.views] = {
+            _norm_label(f[0]) for f in shown_fields + text_fields
+        }
         if self.owner._scope_names(state, back, self.owner._latest_commit_index(state)):
             controls_now = {f[:2] for f in shown_fields}
             text_now = {f[0] for f in text_fields}
@@ -2510,8 +2626,8 @@ class TransducerV3Hooks:
             text_fields = [f for f in text_fields if f[:2] not in seen]
         ep.reopened_fields = kept + shown_fields + text_fields
         for w in ep.writes:
-            if w.superseded or not w.value.strip():
-                continue
+            if w.superseded or not w.in_form or not w.value.strip():
+                continue  # a draft in a form not saved stands for nothing
             if w.off_record:
                 continue  # saved on another record: the pinned one never shows it
             if any(_same_either(_control_of(w), d) for d in ep.drafts):
@@ -2535,15 +2651,14 @@ class TransducerV3Hooks:
             # equivalent value (``12/16/2026`` for ``2026-12-16``) is it.
             shown = shows.get(id(w), set())
             label = _write_label(w)
-            if shown and not all(_value_is(v, w.value, label) for v in shown):
-                # Its own control, reopened, shows another value: whatever an
-                # earlier view or read-back showed is no longer what is saved.
-                w.confirmed = w.read_back = False
-                w.contradicted = True
-            elif not shown and _contradicts(raw_text, label, value):
-                # Its own control is not here, but the record's text shows its
-                # own field with another value (``Notes: Rejected``): that is
-                # what is saved now, whatever an earlier view showed.
+            if (shown and not all(_value_is(v, w.value, label) for v in shown)) or (
+                _contradicts(raw_text, label, value)
+            ):
+                # Its own control, reopened, shows another value, or the
+                # record's text on this same screen shows its own field with
+                # another value (``Notes: Rejected``) beside a control that
+                # matches: whatever an earlier view or read-back showed is no
+                # longer what is saved.
                 w.confirmed = w.read_back = False
                 w.contradicted = True
             elif (shown or _field_entries(raw_text, label)) and (
@@ -2718,6 +2833,7 @@ class TransducerV3Hooks:
         # seen.
         ep.views += 1
         shown = _text_fields(ep, readback_text, ep.views)
+        ep.view_labels[ep.views] = {_norm_label(f[0]) for f in shown}
         now = {f[0] for f in shown}
         latest = self.owner._latest_commit_index(state)
         if commit_ids is None or latest in commit_ids:
@@ -2727,8 +2843,8 @@ class TransducerV3Hooks:
             shown = [f for f in shown if f[:2] not in {k[:2] for k in kept}]
         ep.reopened_fields = kept + shown
         for w in ep.writes:
-            if w.superseded or w.off_record or not w.value.strip():
-                continue
+            if w.superseded or w.off_record or not w.in_form or not w.value.strip():
+                continue  # a draft in a form not saved stands for nothing
             label = _write_label(w)
             scoped = commit_ids is None or w.commit_index in commit_ids
             if _contradicts(readback_text, label, w.value):
@@ -2737,6 +2853,10 @@ class TransducerV3Hooks:
                 # names and whatever an earlier screen confirmed.
                 w.confirmed = w.read_back = False
                 w.contradicted = True
+            elif w.contradicted and not (scoped and _read_back_own(w, readback_text)):
+                # Only its own field showing it again clears what its own
+                # field showed; a value elsewhere on the page never does.
+                continue
             elif scoped and _read_back_in(w, readback_text):
                 # Read back: by a pinned record's read-back, as saved; by any,
                 # as no longer contradicted.
@@ -2933,10 +3053,12 @@ class TransducerV3Hooks:
             if o is not ob
         }
 
-        def norm(label: str) -> str:
-            return _norm_text(label.replace("_", " ")).rstrip(" :")
-
-        exact_views = {f[3] for f in ep.reopened_fields if norm(f[0]) == exact}
+        norm = _norm_label
+        # Every view that showed the exact label, even one whose entry for
+        # it a later view replaced (:attr:`V3EpisodeState.view_labels`).
+        exact_views = {f[3] for f in ep.reopened_fields if norm(f[0]) == exact} | {
+            v for v, labels in ep.view_labels.items() if exact in labels
+        }
 
         def names(label: str, view: int = -1) -> bool:
             label = norm(label)
@@ -2973,7 +3095,9 @@ class TransducerV3Hooks:
         # ``Dose: 5`` is another value), or an equivalent (``12/16/2026`` for
         # ``2026-12-16``), as it meets the obligation.
         return [
-            at for at, shown in groups.items() if shown and not _all_are(shown, want)
+            at
+            for at, shown in groups.items()
+            if shown and not _all_are(shown, want, ob.label)
         ]
 
     def contradiction_markers(self, state: EpisodeState) -> dict[str, Any]:
@@ -2993,7 +3117,7 @@ class TransducerV3Hooks:
             "contradicted_writes": [
                 [w.commit_index, w.field_key, w.dom_id, w.selector, w.container]
                 for w in ep.writes
-                if w.contradicted and not w.superseded
+                if w.contradicted and w.in_form and not w.superseded
             ],
             "contradicted_fields": sorted([label, place] for label, place in fields),
         }
@@ -3005,7 +3129,7 @@ class TransducerV3Hooks:
         ep = self.ep(state)
         self._restore_writes(state, ep)
         return self.has_contradicted_obligation(state, text) or any(
-            w.contradicted and not w.superseded for w in ep.writes
+            w.contradicted and w.in_form and not w.superseded for w in ep.writes
         )
 
     def has_contradicted_obligation(self, state: EpisodeState, text: str = "") -> bool:
