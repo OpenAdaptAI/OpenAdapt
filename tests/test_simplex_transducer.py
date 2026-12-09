@@ -1872,7 +1872,7 @@ def test_v5_sop_contract_holds_done_then_verifies() -> None:
     )
     agent = _ScriptedBenchmarkAgent([_NativeAction(type="done")] * 3)
     wrapped = openadapt.wrap(agent, sop_contract=sop)
-    task = _NativeTask(task_id="sop", instruction="Submit the appeal.")
+    task = _NativeTask(task_id="sop", instruction="Write the appeal note.")
     wrapped.act(_NativeObservation(raw_observation={"readback_text": "Saved."}), task)
     assert any("SOP_RULES_MISSING" in i["hint"] for i in agent.interventions)
     assert wrapped.last_receipt.outcome != "VERIFIED"
@@ -1883,6 +1883,15 @@ def test_v5_sop_contract_holds_done_then_verifies() -> None:
         task,
     )
     assert ok.last_receipt.outcome == "VERIFIED"
+    # Submitting the appeal is an action the SOP read-back can't show: with
+    # no recorded commit and no confirmation proof it is never VERIFIED.
+    agent3 = _ScriptedBenchmarkAgent([_NativeAction(type="done")] * 3)
+    submit = openadapt.wrap(agent3, sop_contract=sop)
+    submit.act(
+        _NativeObservation(raw_observation={"readback_text": "Saved per policy 12."}),
+        _NativeTask(task_id="sop2", instruction="Submit the appeal."),
+    )
+    assert submit.last_receipt.outcome != "VERIFIED"
 
 
 def test_v5_fill_form_plan_validated_atomically() -> None:

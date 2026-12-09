@@ -969,7 +969,13 @@ class FactLedgerHooks:
             result = verifier(observation, task, state)
             if v3 is not None:
                 result = v3.flag_check(state, result, observation)
-            if owner._admit_verifier_result(state, result):
+            # Value-less actions (send, submit, clear ...) compile no
+            # obligation, so the checks above can't see them: admitting the
+            # result also requires a confirmation proof for each, and a
+            # commit no proof names is never marked verified.
+            if owner._admit_verifier_result(state, result) and owner._effects_cover(
+                state, commit_idx
+            ):
                 owner._mark_verified(state, commit_idx, tier=tier)
                 return self._emit_verified(
                     state,
@@ -989,7 +995,9 @@ class FactLedgerHooks:
             delivery_uncertain=True,
             commit_index=commit_idx,
             reason=(
-                "Step cap reached with no read-only check holding."
+                f"Step cap reached; {state.effect_evidence_refusal}."
+                if state.effect_evidence_refusal
+                else "Step cap reached with no read-only check holding."
                 if attached
                 else "Step cap reached with no Rung 2 or Rung 3 verifier attached."
             ),
