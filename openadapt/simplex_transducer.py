@@ -1315,8 +1315,11 @@ class OpaqueCredentialVault:
             # begins (``vault://key`` then ``ZZ``, where ``keyZZ`` is
             # another secret), and the next pass redacts that rest, so the
             # text written live and again for the WAL is the same and no
-            # secret is left whole in it.
-            for _ in range(len(items) + 1):
+            # secret is left whole in it. Each pass that changes the text
+            # consumes at least one raw character outside a handle, so the
+            # text's length (plus the secrets) bounds the passes, however
+            # often a boundary repeats (``aZ`` across ``aZZZZZZZZZZ``).
+            for _ in range(len(value) + len(items) + 2):
                 out = self._redact_once(value, items)
                 if out == value:
                     break

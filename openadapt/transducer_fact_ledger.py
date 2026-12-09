@@ -28,7 +28,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from openadapt.transducer_shell_and_egress import ImmutableOracleGuard
-from openadapt.transducer_v3_runtime import _UNITS, observation_state_prefix
+from openadapt.transducer_v3_runtime import (
+    _NUMBER,
+    _QUANTITY_START,
+    _UNITS,
+    _norm_value,
+    _unit_label,
+    observation_state_prefix,
+)
 
 if TYPE_CHECKING:  # pragma: no cover
     from openadapt.simplex_transducer import (
@@ -371,8 +378,12 @@ class MonotoneFactLedger:
 def _semantic_tokens(text: str) -> frozenset[str]:
     """``text``'s words, lowercased but for a unit after a number (``5 Mg``,
     ``5Mg``), whose case is kept as :func:`~openadapt.transducer_v3_runtime.
-    _norm_value` keeps it: ``5 mg`` after ``5 Mg`` is other content."""
-    raw = _TOKEN_RE.findall(text or "")
+    _norm_value` keeps it: ``5 mg`` after ``5 Mg`` is other content. Each
+    field's value (:func:`_field_value`) is one token of its own, the last
+    value typed into each field: see :meth:`FormCommitLatch.match`."""
+    pairs = {f: v for f, v in _FIELD_VALUE_RE.findall(text or "")}
+    text = _FIELD_VALUE_RE.sub(" ", text or "")
+    raw = _TOKEN_RE.findall(text)
     out = set()
     for i, tok in enumerate(raw):
         low = tok.lower()
@@ -383,17 +394,32 @@ def _semantic_tokens(text: str) -> frozenset[str]:
         out.add(tok if unit and unit.lower() in _UNITS else low)
     # Each number and its whole unit, compound ones too, its case kept
     # (``5 mg/dL`` is not ``5 mg/dl``): see :meth:`FormCommitLatch.match`.
-    out.update(_QUANTITY_TOKEN + q for q in _quantities(text or ""))
+    out.update(_QUANTITY_TOKEN + q for q in _quantities(text))
+    out.update(f"{_FIELD_TOKEN}{f}{_VALUE_MARK}{v}" for f, v in pairs.items())
     return frozenset(out)
 
 
 #: The mark of a quantity token (:func:`_quantities`), never a word's start.
 _QUANTITY_TOKEN = "\x1d"
 
-#: A number and the unit after it, with or without a space, a compound unit
-#: whole (``5 mg/dL``, ``12345Mg``).
+#: The mark of a field's value token (:func:`_field_value`).
+_FIELD_TOKEN = "\x1c"
+
+#: What :func:`_field_value` wraps a field and its value in.
+_FIELD_MARK, _VALUE_MARK = "\x1e", "\x1f"
+_FIELD_VALUE_RE = re.compile("\x1e([^\x1e\x1f]*)\x1f([^\x1e]*)\x1e")
+
+#: One character of a unit: a letter, or a symbol a unit is spelled with
+#: (``%``, ``°C``, ``µg``).
+_UNIT_CHAR = r"(?:[^\W\d_]|[%°])"
+
+#: A number, a leading-dot decimal or signed one too (``.5``, ``-5``), and
+#: the unit after it, with or without a space, a compound unit whole (``5
+#: mg/dL``, ``12345Mg``, ``5 %``, ``37 °C``), never part of a longer, signed
+#: or thousands-separated quantity (``1,123 Mg``, ``\u2212123 Mg``).
 _QUANTITY_RE = re.compile(
-    r"(?<![\w./+-])([+-]?\d+(?:\.\d+)?)[^\S\n]*([^\W\d_]+(?:/[^\W\d_]+)?)(?![\w/])"
+    rf"{_QUANTITY_START}({_NUMBER.pattern})[^\S\n]*"
+    rf"({_UNIT_CHAR}+(?:/{_UNIT_CHAR}+)?)(?![\w/%°])"
 )
 
 
@@ -408,6 +434,40 @@ def _quantities(text: str) -> set[str]:
 
 def _quantity_tokens(tokens: frozenset[str]) -> frozenset[str]:
     return frozenset(t for t in tokens if t.startswith(_QUANTITY_TOKEN))
+
+
+def _field_tokens(tokens: frozenset[str]) -> frozenset[str]:
+    return frozenset(t for t in tokens if t.startswith(_FIELD_TOKEN))
+
+
+def _field_value(source: Any, value: Any) -> str:
+    """The value typed into the field ``source`` names (its label, else its
+    selector), bound to that field: ``""`` for a source that names no field
+    (a bare ``type``). The label as labels compare, its unit's case kept
+    (``weight (Mg)``), and the value as values compare (``5 Mg``), so
+    swapping two fields' values, or a unit's case, is other content."""
+    raw = _get(source, "raw_action")
+    raw = raw if isinstance(raw, Mapping) else {}
+
+    def first(*names: str) -> str:
+        for name in names:
+            got = _get(source, name)
+            got = raw.get(name) if not _has_value(got) else got
+            if _has_value(got):
+                return str(got)
+        return ""
+
+    label = first("label", "field_name", "name")
+    at = first("selector", "target_name", "dom_id")
+    if not (label or at):
+        return ""
+
+    def bare(text: str) -> str:
+        return re.sub("[\x1e\x1f]", " ", text)
+
+    field_key = bare(f"{_unit_label(label)}|{at}")
+    shown = bare(_norm_value(str(value)))
+    return f"{_FIELD_MARK}{field_key}{_VALUE_MARK}{shown}{_FIELD_MARK}"
 
 
 def _token_hash(tokens: frozenset[str]) -> str:
@@ -433,12 +493,14 @@ def submit_text(action: Any, dirty_fields: Mapping[str, Any] | None = None) -> s
     raw = _get(action, "raw_action")
     raw = raw if isinstance(raw, Mapping) else {}
     parts: list[str] = []
+    # Each value bound to the field it went into (:func:`_field_value`), so
+    # two fields' values swapped are never the same content.
     for name in ("text", "value", "answer"):
         value = _get(action, name)
         if value is None:
             value = raw.get(name)
         if _has_value(value):
-            parts.append(str(value))
+            parts += [str(value), _field_value(action, value)]
     # A fill-and-submit plan's own field values (``5 mg``) are what it types,
     # its plan given on the action or in its ``raw_action``. A ``fields``
     # that is no list (``3`` on a click) holds none.
@@ -448,12 +510,12 @@ def submit_text(action: Any, dirty_fields: Mapping[str, Any] | None = None) -> s
         fields = spec.get("fields", source.get("fields"))
         for f in fields if isinstance(fields, (list, tuple)) else ():
             if isinstance(f, Mapping) and _has_value(f.get("value")):
-                parts.append(str(f["value"]))
+                parts += [str(f["value"]), _field_value(f, f["value"])]
     for key in sorted(dirty_fields or {}):
         value = (dirty_fields or {})[key]
         if _has_value(value):
-            parts.append(str(value))
-    return " ".join(parts)
+            parts += [str(value), _field_value({"name": key}, value)]
+    return " ".join(p for p in parts if p)
 
 
 @dataclass(frozen=True)
@@ -565,6 +627,10 @@ class FormCommitLatch:
                 if _quantity_tokens(entry.tokens) != _quantity_tokens(tokens):
                     # Another number or unit (``5 Mg`` now ``5 mg``) is other
                     # content, however long the text unchanged beside it.
+                    continue
+                if _field_tokens(entry.tokens) != _field_tokens(tokens):
+                    # Any field holding another value (two siblings' values
+                    # swapped) is another form, whatever the words share.
                     continue
                 if entry.semantic_hash == digest:
                     return entry
@@ -746,7 +812,9 @@ class FactLedgerHooks:
         earlier = state.form_latch.drain_typed()
         state.form_latch.observe_submit(
             submit_control_key(action),
-            " ".join([submit_text(action), *earlier]),
+            # Typed first, the submit's own values last: the last value
+            # typed into a field is the one it submits (:func:`_semantic_tokens`).
+            " ".join([*earlier, submit_text(action)]),
             step_index=state.step_count,
             commit_index=commit_idx,
             frame_digest=digest,
@@ -772,7 +840,7 @@ class FactLedgerHooks:
             if v3 is not None and v3.repeat_allowed(state, task, action, observation):
                 return action  # the task names this content again: not a re-submit
             key = submit_control_key(action)
-            text = " ".join([submit_text(action), *state.form_latch.typed()])
+            text = " ".join([*state.form_latch.typed(), submit_text(action)])
             hit = state.form_latch.match(key, text)
             if hit is None:
                 return action
