@@ -220,6 +220,12 @@ _OTHER_RECORD_MODIFIERS = frozenset(
 )  # fmt: skip
 _FREE_TEXT_KINDS = frozenset({"phrase", "narrative_criterion"})
 
+#: Words that mark a field's history (``Previous Weight``, ``Old Dose``,
+#: ``Original Notes``): such a field never proves the value saved now.
+_HISTORY_WORDS = frozenset(
+    {"previous", "prior", "old", "older", "original", "former", "earlier", "past"}
+)
+
 
 def _label_names_obligation(ob: CompiledFieldObligation, label: str) -> bool:
     """Every word of the page label names the obligation: a word of its kind
@@ -435,7 +441,7 @@ def _write_value_proven(ob: CompiledFieldObligation, text: str) -> bool:
     for label, value in lines:
         if not (wanted & _label_tokens(label) and value.strip()):
             continue
-        if (_label_tokens(label) - own_words) & _OTHER_RECORD_MODIFIERS:
+        if (_label_tokens(label) - own_words) & _HISTORY_WORDS:
             continue  # ``Previous Weight (Mg)`` is its history, never the field
         if note and _label_note(label) not in ("", note):
             # Another unit or note, in any case (``Weight (mg)`` for ``Weight

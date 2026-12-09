@@ -9847,6 +9847,9 @@ def test_r28_a_historical_label_never_proves_a_unit_case_sibling() -> None:
         assert not _write_value_proven(big, f"Name: Delta Co\n{old} Weight (Mg): 5")
     weight = CompiledFieldObligation("write:w", "write", "Weight", "5")
     assert not _write_value_proven(weight, "Name: Delta Co\nPrevious Weight: 5")
+    # Only history words: another label sharing a word is judged as before.
+    name = CompiledFieldObligation("write:n", "write", "Name", "Smith")
+    assert _write_value_proven(name, "Last Name: Smith")
     assert not _write_value_proven(big, "Name: Delta Co\nTotal Weight (mg): 5")
 
 
@@ -9879,6 +9882,41 @@ def test_r28_reopening_one_sibling_keeps_the_others_contradiction() -> None:
     ep.reopened_fields = [(str(m[0]), str(m[1]), _CONTRADICTED, 0) for m in markers]
     assert TransducerV3Hooks._field_contradicted(big, ep, "")
     assert not TransducerV3Hooks._field_contradicted(small, ep, "")
+
+
+def test_r28_a_siblings_contradiction_survives_a_cold_restart(tmp_path: Path) -> None:
+    from openadapt.simplex_transducer import WriteAheadSagaLog
+
+    big = CompiledFieldObligation("write:big", "write", "Weight (Mg)", "5")
+    small = CompiledFieldObligation("write:small", "write", "Weight (mg)", "7")
+    wal = tmp_path / "wal.jsonl"
+    name = "r28-sibling-restart"
+    tr = SimplexTransducer(
+        _Agent([*_r24_sibling_fills("5", "7"), _commit()] + [{"type": "click"}] * 3),
+        pinned={"name": "Delta Co"},
+        config=SupervisorConfig(require_fresh_view_for_saves=False),
+        wal=WriteAheadSagaLog(wal),
+    )
+    tr.act(_r24_weights("", ""), _task(name))
+    tr.act(_r24_weights("5", ""), _task(name))
+    tr.act(_r24_weights("5", "7"), _task(name))  # save
+    tr._v3.ep(tr.get_state("r", name)).obligations = [big, small]
+    for shown, value in (("Weight (Mg)", "99"), ("Weight (mg)", "7")):
+        obs = _screen(_input(".input", shown, value, form="A", reopened=True))
+        tr.act(obs, _task(name))
+    again = SimplexTransducer(
+        _Agent([{"type": "click"}]),
+        pinned={"name": "Delta Co"},
+        config=SupervisorConfig(require_fresh_view_for_saves=False),
+        wal=WriteAheadSagaLog(wal),
+    )
+    again.act(_r14_blank(), _task(name))
+    state = again.get_state("r", name)
+    again._v3.ep(state).obligations = [big, small]
+    assert again._v3.contradiction_markers(state)["contradicted_fields"] == [
+        ["weight (Mg)", "A"]
+    ]
+    assert again._v3.has_contradicted_obligation(state)
 
 
 @pytest.mark.parametrize("scheme", ["im", "acct", "jabber", "xmlrpc.beep", "z39.50r"])
