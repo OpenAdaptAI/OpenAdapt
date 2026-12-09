@@ -109,6 +109,13 @@ let sessionRetryQueued = false;
 // read at startup) named. A failed write that lets one of them go removes the
 // stored popups instead, when it can (see persistSessionValues).
 let storedPopupIds = new Set();
+// The unresolved proposal storage holds, { runId, tabId }, or null: the tab a
+// rebind of the stored run proposed, stored beside the binding in force (see
+// storedProposedTabId). Set from the state read at startup and from every
+// write of the bound run that is stored. While storage names a tab here, a
+// restarted worker revokes the run if that tab is closed, so this worker
+// revokes it too once it knows the tab closed (closeTabState, bindRunTab).
+let storedProposedBinding = null;
 // Every session write waits for the one before it to settle, so storage
 // always ends with the last write issued: a slow write never lands over a
 // newer one. A run state write builds its values when its turn comes, from
@@ -655,17 +662,12 @@ async function bindRunTab(runId, tabId, generation, syncSeq) {
     });
     // A proposal that failed to store leaves the binding in force there.
     if (!stored) pending.proposed = false;
-    else pending.proposalStored = true;
     // The proposed tab closed while its proposal was being written, and it
-    // is stored: a restarted worker reads the run on a closed tab and revokes
-    // it, so this worker does too (see closeTabState). Had it failed, the run
-    // would stay on its tab here, as storage holds it.
-    if (
-      stored &&
-      pending.closedBeforeProposalStored &&
-      boundRunId === runId &&
-      runId !== revokedRunId
-    ) {
+    // is stored: a restarted worker reads the run proposed for a closed tab
+    // and revokes it, so this worker does too, even if a newer poll
+    // superseded this bind (see closeTabState). Had it failed, the run would
+    // stay on its tab here, as storage holds it.
+    if (stored && pending.closed && boundRunId === runId && runId !== revokedRunId) {
       revokeRun(runId, tabId);
     }
     if (stored && canLand()) return await commitBinding(pending, binding, prevTabId);
@@ -925,6 +927,7 @@ function persistSessionValues(values) {
     if (ok && revokedRunId && built[SESSION_REVOKED_RUN_KEY] === revokedRunId) {
       persistedRevokedRunId = revokedRunId;
     }
+    if (ok) storedProposedBinding = proposedBindingOf(built);
     // Later writes land over this one; a failed write is retried, whole, by
     // the next poll.
     sessionPersistDirty = !ok;
@@ -990,8 +993,23 @@ async function retrySessionPersist() {
 // again, without waiting for it: storage drops a popup this worker let go
 // (or holds whatever else memory changed) as soon as storage takes writes
 // again, not only at the next poll.
+// Before the stored state has loaded (the startup read failed), a write left
+// waiting or a popup evicted meanwhile (tabsEvictedBeforeHydration) reads it
+// again first: that cleanup lives only in memory until the merged state is
+// written, and a second restart would otherwise restore the popup.
 function retryStaleSession() {
-  if (!sessionPersistDirty || !sessionHydrated || sessionHydrating || sessionRetryQueued) return;
+  if (sessionHydrating || sessionRetryQueued) return;
+  if (!sessionHydrated) {
+    if (!sessionPersistDirty && tabsEvictedBeforeHydration.size === 0) return;
+    sessionRetryQueued = true;
+    const loaded = (ok) => {
+      sessionRetryQueued = false;
+      if (ok) retryStaleSession();
+    };
+    ensureSessionHydrated().then(loaded, () => loaded(false));
+    return;
+  }
+  if (!sessionPersistDirty) return;
   sessionRetryQueued = true;
   const done = () => {
     sessionRetryQueued = false;
@@ -1078,12 +1096,19 @@ function storedBinding(data) {
 // beside the binding in force, and the worker that wrote it revoked the run if
 // it closed. Null when there is none.
 function storedProposedTabId(data) {
+  const proposal = proposedBindingOf(data);
+  return proposal ? proposal.tabId : null;
+}
+
+// The unresolved proposal in stored (or written) values, { runId, tabId }, or
+// null.
+function proposedBindingOf(data) {
   const committed = data && data[SESSION_COMMITTED_RUN_KEY];
   const proposed = data && data[SESSION_BOUND_RUN_KEY];
   if (!committed || typeof committed.runId !== 'string' || !committed.runId) return null;
   if (!proposed || proposed.runId !== committed.runId) return null;
   if (!Number.isInteger(proposed.tabId) || proposed.tabId === committed.tabId) return null;
-  return proposed.tabId;
+  return { runId: proposed.runId, tabId: proposed.tabId };
 }
 
 // The tabs the stored state names: the bound run's tab, the tab a rebind of
@@ -1162,6 +1187,7 @@ async function openTab(tabId) {
 // Merge the stored state into memory: the state a previous worker left, unless
 // this worker has already changed it.
 function mergeStoredSession(data) {
+  storedProposedBinding = proposedBindingOf(data);
   const storedBound = storedBinding(data);
   const storedRunId =
     storedBound && typeof storedBound.runId === 'string' && storedBound.runId
@@ -1717,16 +1743,28 @@ function closeTabState(tabId) {
     }
     if (pending.tabId !== tabId) continue;
     pending.closed = true;
-    if (pending.runId !== boundRunId || !pendingBindCanLand(pending)) continue;
-    // A rebind's proposal not yet stored leaves storage with the run on its
-    // tab, where a restarted worker keeps it: the run stays there unless that
-    // proposal is stored after all (bindRunTab revokes it then). A first
-    // binding stored with no tab is revoked on restart either way.
-    if (Number.isInteger(boundRunTabId) && !pending.proposalStored) {
-      pending.closedBeforeProposalStored = true;
-    } else {
+    // A first binding stored with no tab is revoked on restart either way. A
+    // rebind's proposal is revoked only if storage names it (below): one not
+    // yet stored leaves the run on its tab, where a restarted worker keeps it,
+    // unless the proposal is stored after all (bindRunTab revokes it then).
+    if (
+      pending.runId === boundRunId &&
+      pendingBindCanLand(pending) &&
+      !Number.isInteger(boundRunTabId)
+    ) {
       closedPendingBind = true;
     }
+  }
+  // Storage names this tab as the run's proposed tab, whether or not that
+  // bind is still in flight or could still land: a restarted worker revokes
+  // the run, so this one does too.
+  if (
+    storedProposedBinding &&
+    storedProposedBinding.runId === boundRunId &&
+    storedProposedBinding.tabId === tabId &&
+    boundRunId !== revokedRunId
+  ) {
+    closedPendingBind = true;
   }
   const deferred = Boolean(committingAway) && !closedPendingBind;
   if (deferred) committingAway.oldTabClosed = true;
@@ -2993,6 +3031,7 @@ if (typeof globalThis !== 'undefined') {
       sessionPersistDirty = false;
       sessionRetryQueued = false;
       storedPopupIds = new Set();
+      storedProposedBinding = null;
       sessionWriteQueue = Promise.resolve();
       runCommitSettled = null;
       runTabDecisionSeq = 0;
