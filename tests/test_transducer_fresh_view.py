@@ -5833,6 +5833,8 @@ def test_r16_one_idless_control_never_confirms_two_plan_ids() -> None:
     [
         ("input|dose (mg)", "5", "Dose (mg): 5 kg", False),
         ("input|dose (mg)", "5", "Dose (mg): 5", True),
+        ("input|dose (mg)", "5", "Dose (mg): 5 mg", True),
+        ("input|start date", "2026-12-16", "Start Date: 2026-12-16 10:30", False),
         ("input|status", "Active", 'Status: "Active" but expired', False),
         ("input|status", "Active", 'Status: "Active"', True),
         ("input|start date", "2026-12-16", "Start Date: 12/16/2026", True),
