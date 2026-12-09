@@ -381,7 +381,33 @@ def _semantic_tokens(text: str) -> frozenset[str]:
         glued = re.fullmatch(r"\d+(\D+)", tok)
         unit = glued.group(1) if glued else tok if i and raw[i - 1].isdigit() else ""
         out.add(tok if unit and unit.lower() in _UNITS else low)
+    # Each number and its whole unit, compound ones too, its case kept
+    # (``5 mg/dL`` is not ``5 mg/dl``): see :meth:`FormCommitLatch.match`.
+    out.update(_QUANTITY_TOKEN + q for q in _quantities(text or ""))
     return frozenset(out)
+
+
+#: The mark of a quantity token (:func:`_quantities`), never a word's start.
+_QUANTITY_TOKEN = "\x1d"
+
+#: A number and the unit after it, with or without a space, a compound unit
+#: whole (``5 mg/dL``, ``12345Mg``).
+_QUANTITY_RE = re.compile(
+    r"(?<![\w./+-])([+-]?\d+(?:\.\d+)?)[^\S\n]*([^\W\d_]+(?:/[^\W\d_]+)?)(?![\w/])"
+)
+
+
+def _quantities(text: str) -> set[str]:
+    """Every ``number unit`` in ``text``, the unit's case kept."""
+    return {
+        f"{m.group(1)} {m.group(2)}"
+        for m in _QUANTITY_RE.finditer(text)
+        if m.group(2).lower() in _UNITS or m.group(2).split("/")[0].lower() in _UNITS
+    }
+
+
+def _quantity_tokens(tokens: frozenset[str]) -> frozenset[str]:
+    return frozenset(t for t in tokens if t.startswith(_QUANTITY_TOKEN))
 
 
 def _token_hash(tokens: frozenset[str]) -> str:
@@ -413,11 +439,16 @@ def submit_text(action: Any, dirty_fields: Mapping[str, Any] | None = None) -> s
             value = raw.get(name)
         if _has_value(value):
             parts.append(str(value))
-    # A fill-and-submit plan's own field values (``5 mg``) are what it types.
-    spec = raw.get("form_plan") if isinstance(raw.get("form_plan"), Mapping) else {}
-    for f in spec.get("fields", raw.get("fields")) or []:
-        if isinstance(f, Mapping) and _has_value(f.get("value")):
-            parts.append(str(f["value"]))
+    # A fill-and-submit plan's own field values (``5 mg``) are what it types,
+    # its plan given on the action or in its ``raw_action``. A ``fields``
+    # that is no list (``3`` on a click) holds none.
+    for source in (raw, action if isinstance(action, Mapping) else {}):
+        plan = _get(source, "form_plan")
+        spec = plan if isinstance(plan, Mapping) else {}
+        fields = spec.get("fields", source.get("fields"))
+        for f in fields if isinstance(fields, (list, tuple)) else ():
+            if isinstance(f, Mapping) and _has_value(f.get("value")):
+                parts.append(str(f["value"]))
     for key in sorted(dirty_fields or {}):
         value = (dirty_fields or {})[key]
         if _has_value(value):
@@ -531,6 +562,10 @@ class FormCommitLatch:
         digest = _token_hash(tokens)
         with self._lock:
             for entry in self._latched.get(control_key, ()):
+                if _quantity_tokens(entry.tokens) != _quantity_tokens(tokens):
+                    # Another number or unit (``5 Mg`` now ``5 mg``) is other
+                    # content, however long the text unchanged beside it.
+                    continue
                 if entry.semantic_hash == digest:
                     return entry
                 union = entry.tokens | tokens

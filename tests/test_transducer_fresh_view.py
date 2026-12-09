@@ -8553,3 +8553,336 @@ def test_r23_a_lowercase_compact_label_after_a_semicolon_is_a_field() -> None:
         "Notes: Ships Monday; see https://x.test",
     ):
         assert _field_entries(text, "notes") == [("Notes", text.split(": ", 1)[1])]
+
+
+# -- form-only ambiguity clear, sibling keys, URI/quantity bounds, vault (Codex R24) --
+
+
+def test_r24_a_file_write_never_clears_an_ambiguous_save(tmp_path: Path) -> None:
+    from openadapt.simplex_transducer import WriteAheadSagaLog
+
+    save = {"type": "click", "target_name": "Save", "is_commit": True}
+    write = {"type": "write_file", "is_commit": True,
+             "raw_action": {"path": "notes.txt", "content": "x", "is_commit": True}}  # fmt: skip
+    name = "r24-file-write-after-ambiguous"
+    task = {**_task(name), "instruction": R14_TWO + " Save it."}
+    wal = tmp_path / "wal.jsonl"
+    tr = SimplexTransducer(
+        _Agent([save, write, {"type": "click"}] + [{"type": "done"}] * 3),
+        config=_R15_CONFIG,
+        rung2_verifier=_r15_verifier("Name: Delta Co\nDose: 5\nNotes: Ready"),
+        wal=WriteAheadSagaLog(wal),
+    )
+    tr.act(_r21_ambiguous("5", "Ready"), task)  # a Save two forms share
+    tr.act(_r14_blank(), task)  # an unrelated file write
+    state = tr.get_state("r", name)
+    assert state.next_commit_index > 2
+    assert tr._v3.ambiguous_save(state) == 1
+    for _ in range(3):
+        tr.act(_r14_blank(), task)
+    assert "VERIFIED" not in _outcomes(state)
+    again = SimplexTransducer(
+        _Agent([{"type": "click"}]), config=_R15_CONFIG, wal=WriteAheadSagaLog(wal)
+    )
+    again.act(_r14_blank(), task)
+    assert again._v3.ambiguous_save(again.get_state("r", name)) == 1
+
+
+def test_r24_a_draft_in_a_case_sibling_never_hides_a_contradiction() -> None:
+    fill_big = {"type": "fill", "target_name": ".input", "label": "Weight (Mg)",
+                "text": "5"}  # fmt: skip
+    fill_small = {"type": "fill", "target_name": ".input", "label": "Weight (mg)",
+                  "text": "7"}  # fmt: skip
+    tr = SimplexTransducer(
+        _Agent([fill_big, _commit(), fill_small, {"type": "click"}]),
+        pinned={"name": "Delta Co"},
+        config=SupervisorConfig(require_fresh_view_for_saves=False),
+    )
+    name = "r24-case-sibling-draft"
+    tr.act(_r23_siblings("", ""), _task(name))
+    tr.act(_r23_siblings("5", ""), _task(name))  # save Weight (Mg)
+    tr.act(_r23_siblings("5", ""), _task(name))  # draft 7 in Weight (mg)
+    state = tr.get_state("r", name)
+    assert any(d[0] == "input|weight (mg)" for d in tr._v3.ep(state).drafts)
+    tr.act(_r23_siblings("99", "7", reopened=True), _task(name))
+    assert [w.contradicted for w in _r8_writes(tr, name)] == [True]
+    assert tr._v3.has_contradiction(state)
+
+
+def test_r24_any_uri_scheme_is_a_value() -> None:
+    from openadapt.transducer_v3_runtime import _field_entries
+
+    for shown in ("XMPP:beta", "xmpp:beta", "Matrix:room", "SMS:5550101"):
+        assert _field_entries(f"Contact {shown}", "contact") == [("Contact", shown)]
+    text = "Notes: Ships Monday; contact xmpp:room"
+    assert _field_entries(text, "notes") == [
+        ("Notes", "Ships Monday; contact xmpp:room")
+    ]
+    text = "Notes: Ships Monday; contact XMPP:room"
+    assert _field_entries(text, "notes") == [
+        ("Notes", "Ships Monday; contact XMPP:room")
+    ]
+    # A label still ends the value before it.
+    assert _field_entries("Order ID:12345", "order") == []
+    assert _field_entries("Dose: 5; Order 2:12345", "dose") == [("Dose", "5")]
+    assert _field_entries("Dose: 5; order 2:12345", "dose") == [("Dose", "5")]
+    assert _field_entries("Dose: 5; order 12:345", "dose") == [("Dose", "5")]
+    assert _field_entries("Dose: 5; Order ID (local):1", "dose") == [("Dose", "5")]
+    assert _field_entries("Dose: 5; status:Cancelled", "dose") == [("Dose", "5")]
+
+
+def test_r24_a_whole_page_quantity_ends_at_its_unit() -> None:
+    from openadapt.transducer_v3_runtime import SavedWrite, _read_back_in
+
+    w = SavedWrite(field_key="input|dose", value="123 Mg", commit_index=1)
+    assert not _read_back_in(w, "Name: Delta Co\n123Mg/kg")
+    assert not _read_back_in(w, "Name: Delta Co\n123 Mg/kg")
+    assert not _read_back_in(w, "Name: Delta Co\n-123 Mg")
+    assert not _read_back_in(w, "Name: Delta Co\n+123 Mg")
+    assert not _read_back_in(w, "Name: Delta Co\n1/123 Mg")
+    assert _read_back_in(w, "Name: Delta Co\n123 Mg.")
+    assert _read_back_in(w, "Name: Delta Co\n(123Mg)")
+
+
+def test_r24_a_repeat_never_counts_a_compound_or_signed_quantity() -> None:
+    assert not _r23_repeat("12345 Mg", "Save Dose 12345Mg, then save Dose 12345Mg/kg.")
+    assert not _r23_repeat("12345 Mg", "Save Dose 12345 Mg, then save Dose -12345 Mg.")
+    assert _r23_repeat("12345 Mg", "Save Dose 12345 Mg, then Dose 12345 Mg again.")
+
+
+def test_r24_a_plan_name_equal_to_a_shared_selector_finds_its_labelled_form() -> None:
+    from openadapt.transducer_v3_runtime import _in_form
+
+    plan = _r13_plan(_r13_field("notes", "Notes", "", "Ready"))
+    tr = SimplexTransducer(
+        _Agent([plan]),
+        pinned={"name": "Delta Co"},
+        config=SupervisorConfig(require_fresh_view_for_saves=False),
+    )
+    name = "r24-plan-label-equal-selector"
+    dom = [
+        _input("notes", "", form="B"),
+        _input("notes", "Notes", form="A"),
+    ]
+    raw = {"dom_elements": dom, "readback_text": "Name: Delta Co"}
+    tr.act({"url": "https://app.test", "raw_observation": raw}, _task(name))
+    ep = tr._v3.ep(tr.get_state("r", name))
+    assert "notes" not in ep.plan_labels
+    assert ep.plan_labels.get(_in_form("A", "notes")) == "notes"
+    assert [d[3] for d in ep.drafts] == ["A"]
+
+
+def test_r24_an_ordinary_fill_finds_its_own_forms_moved_control_by_id() -> None:
+    fill = {"type": "fill", "target_name": "#old", "text": "5"}
+    save = {"type": "click", "target_name": "Save", "is_commit": True}
+    tr = SimplexTransducer(
+        _Agent([fill, save, {"type": "click"}]),
+        pinned={"name": "Delta Co"},
+        config=SupervisorConfig(require_fresh_view_for_saves=False),
+    )
+    name = "r24-ordinary-known-form-moved"
+    typing = [
+        _input("#old", "Dose", id="d", form="A"),
+        {"selector": "Save", "tag": "button", "text": "Save"},
+    ]
+    saving = [
+        _input("#old", "Dose", id="d"),
+        _input("#new", "Search", "5", id="d", form="A"),
+        {"selector": "Save", "tag": "button", "text": "Save"},
+    ]
+    for dom in (typing, saving):
+        raw = {"dom_elements": dom, "readback_text": "Name: Delta Co"}
+        tr.act({"url": "https://app.test", "raw_observation": raw}, _task(name))
+    writes = [(w.field_key, w.selector, w.container) for w in _r8_writes(tr, name)]
+    assert writes == [("input|dose", "#new", "A")]
+
+
+def test_r24_an_explicit_selector_narrows_a_shared_dom_id_first() -> None:
+    from openadapt.transducer_v3_runtime import TransducerV3Hooks, V3EpisodeState
+
+    ep = V3EpisodeState()
+    controls = [("", "save", "Save", "A"), ("", "save", "#saveB", "B")]
+    ep.screen_ids = TransducerV3Hooks._screen_index(controls, 1)
+    ep.screen_selectors = TransducerV3Hooks._screen_index(controls, 2)
+    click = {"type": "click", "target_name": "Save", "selector": "#saveB",
+             "dom_id": "save"}  # fmt: skip
+    assert TransducerV3Hooks._submit_forms(ep, click) == {"B"}
+    wrapped = {"type": "click", "target_name": "Save",
+               "raw_action": {"selector": "#saveB", "dom_id": "save"}}  # fmt: skip
+    assert TransducerV3Hooks._submit_forms(ep, wrapped) == {"B"}
+    by_name = {"type": "click", "target_name": "Save", "dom_id": "save"}
+    assert TransducerV3Hooks._submit_forms(ep, by_name) == {"A"}
+
+
+def test_r24_vault_redaction_is_a_fixed_point() -> None:
+    from openadapt.simplex_transducer import OpaqueCredentialVault
+
+    vault = OpaqueCredentialVault({"key": "SYNTH111", "other": "keyZZ"})
+    once = vault.redact("SYNTH111ZZ")
+    assert "keyZZ" not in once.replace("vault://", "\x00")
+    assert vault.redact(once) == once
+    assert once == "vault://keyvault://other"
+    nested = vault.redact({"a": ["x SYNTH111ZZ y"]})
+    assert nested == {"a": ["x vault://keyvault://other y"]}
+
+
+def test_r24_every_new_wal_write_logs_seen(tmp_path: Path) -> None:
+    import json
+
+    from openadapt.simplex_transducer import WriteAheadSagaLog
+
+    wal = tmp_path / "wal.jsonl"
+    tr = SimplexTransducer(
+        _Agent([_fill("#n", "Ready"), _commit()]),
+        pinned={"name": "Delta Co"},
+        config=SupervisorConfig(require_fresh_view_for_saves=False),
+        wal=WriteAheadSagaLog(wal),
+    )
+    name = "r24-wal-seen"
+    tr.act(_screen(_input("#n")), _task(name))
+    tr.act(_screen(_input("#n", "", "Ready")), _task(name))  # save
+    rows = [json.loads(line) for line in wal.read_text().splitlines() if line]
+    fws = [
+        fw
+        for r in rows
+        for fw in (r.get("action_summary") or {}).get("field_writes") or []
+    ]
+    assert fws and all(fw["seen"] is False for fw in fws)
+    assert all(fw["named"] is False and fw["label"] == "" for fw in fws)
+
+
+def test_r24_an_unambiguous_retry_clears_a_logged_ambiguous_save(
+    tmp_path: Path,
+) -> None:
+    from openadapt.simplex_transducer import WriteAheadSagaLog
+
+    wal = WriteAheadSagaLog(tmp_path / "wal.jsonl")
+    wal.record_intent("r", "t", 1, {"ambiguous_save": True}, idempotency_key="k")
+    rec = wal.record_pending_effect("r", "t", 1, {"ambiguous_save": False})
+    assert rec.action_summary["ambiguous_save"] is False
+    name = "r24-wal-ambiguous-flag"
+    task = {**_task(name), "instruction": R14_TWO + " Save it."}
+    fill = {"type": "fill", "target_name": "#d", "text": "5"}
+    tr = SimplexTransducer(
+        _Agent([fill, _commit()]),
+        config=_R15_CONFIG,
+        wal=WriteAheadSagaLog(tmp_path / "clear.jsonl"),
+    )
+    tr.act(_screen(_input("#d", "Dose")), task)
+    tr.act(_screen(_input("#d", "Dose", "5")), task)  # one form's own Save
+    rows = (tmp_path / "clear.jsonl").read_text().splitlines()
+    import json
+
+    assert json.loads(rows[-1])["action_summary"]["ambiguous_save"] is False
+
+
+def _r24_weights(big: str, small: str, ids: tuple[str, str] = ("", "")) -> Any:
+    return _screen(
+        _input(".input", "Weight (Mg)", big, form="A", id=ids[0]),
+        _input(".input", "Weight (mg)", small, form="A", id=ids[1]),
+    )
+
+
+def _r24_sibling_fills(big: str, small: str) -> list[dict[str, Any]]:
+    return [
+        {"type": "fill", "target_name": ".input", "label": "Weight (Mg)", "text": big},
+        {"type": "fill", "target_name": ".input", "label": "Weight (mg)",
+         "text": small},
+    ]  # fmt: skip
+
+
+def test_r24_swapped_case_sibling_values_are_no_duplicate() -> None:
+    tr = SimplexTransducer(
+        _Agent(
+            [
+                *_r24_sibling_fills("5", "7"),
+                _commit(),
+                *_r24_sibling_fills("7", "5"),
+                _commit(),
+            ]
+        ),
+        pinned={"name": "Delta Co"},
+        config=SupervisorConfig(require_fresh_view_for_saves=False),
+    )
+    name = "r24-swapped-siblings"
+    task = _task(name)
+    tr.act(_r24_weights("", ""), task)
+    tr.act(_r24_weights("5", ""), task)
+    tr.act(_r24_weights("5", "7"), task)  # save 1
+    tr.act(_r24_weights("5", "7"), task)
+    tr.act(_r24_weights("7", "7"), task)
+    state = tr.get_state("r", name)
+    obs = _r24_weights("7", "5")
+    assert tr._v3.duplicate_of(state, task, _commit(), obs) is None
+
+
+def test_r24_case_siblings_each_take_their_own_save_dom_id() -> None:
+    tr = SimplexTransducer(
+        _Agent([*_r24_sibling_fills("5", "7"), _commit()]),
+        pinned={"name": "Delta Co"},
+        config=SupervisorConfig(require_fresh_view_for_saves=False),
+    )
+    name = "r24-sibling-save-ids"
+    tr.act(_r24_weights("", ""), _task(name))
+    tr.act(_r24_weights("5", ""), _task(name))
+    tr.act(_r24_weights("5", "7", ids=("wbig", "wsmall")), _task(name))  # save
+    got = sorted((w.label, w.dom_id) for w in _r8_writes(tr, name))
+    assert got == [("Weight (Mg)", "wbig"), ("Weight (mg)", "wsmall")]
+
+
+def test_r24_reopening_one_case_sibling_never_contradicts_its_twin() -> None:
+    tr = SimplexTransducer(
+        _Agent([*_r24_sibling_fills("5", "7"), _commit(), {"type": "click"}]),
+        pinned={"name": "Delta Co"},
+        config=SupervisorConfig(require_fresh_view_for_saves=False),
+    )
+    name = "r24-sibling-partial-reopen"
+    tr.act(_r24_weights("", ""), _task(name))
+    tr.act(_r24_weights("5", ""), _task(name))
+    tr.act(_r24_weights("5", "7"), _task(name))  # save
+    alone = _screen(_input(".input", "Weight (Mg)", "5", form="A", reopened=True))
+    tr.act(alone, _task(name))
+    got = sorted((w.label, w.contradicted, w.confirmed) for w in _r8_writes(tr, name))
+    assert got == [("Weight (Mg)", False, True), ("Weight (mg)", False, False)]
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "wrapped"),
+    [
+        ("5 Mg", "5 mg", False),
+        ("5 Mg", "5 mg", True),
+        ("5 mg/dL", "5 mg/dl", True),
+        ("5 mg/dL", "5 mg/dl", False),
+    ],
+)
+def test_r24_a_unit_change_is_never_a_latched_resubmit(
+    first: str, second: str, wrapped: bool
+) -> None:
+    from openadapt.transducer_fact_ledger import FormCommitLatch, submit_text
+
+    def plan(value: str) -> dict[str, Any]:
+        fields = [{"selector": "#d", "value": value}]
+        if wrapped:
+            return {
+                "type": "fill_form",
+                "raw_action": {"form_plan": {"fields": fields}},
+            }
+        return {"type": "fill_form", "form_plan": {"fields": fields}}
+
+    assert first in submit_text(plan(first))
+    latch = FormCommitLatch()
+    latch.latch_now("k", submit_text(plan(first)), step_index=1, commit_index=1)
+    assert latch.match("k", submit_text(plan(second))) is None
+    notes = " ".join(f"word{i}" for i in range(60))
+    latch.latch_now("n", f"{notes} {first}", step_index=1, commit_index=1)
+    assert latch.match("n", f"{notes} {second}") is None
+    assert latch.match("n", f"{notes} {first}") is not None
+
+
+def test_r24_a_click_with_scalar_fields_never_raises() -> None:
+    from openadapt.transducer_fact_ledger import submit_text
+
+    click = {"type": "click", "target_name": "Save", "raw_action": {"fields": 3}}
+    assert submit_text(click) == ""
+    assert submit_text({"type": "click", "raw_action": {"fields": ["a", 3]}}) == ""
+    assert submit_text({"type": "fill_form", "form_plan": 3}) == ""

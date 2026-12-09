@@ -1311,63 +1311,17 @@ class OpaqueCredentialVault:
 
     def _redact_inner(self, value: Any, items: list[tuple[str, str]]) -> Any:
         if isinstance(value, str):
-            # One pass over the original text: every span any secret covers,
-            # in any case, is found there first, so a handle already emitted
-            # (``vault://demo-code``) is never searched again, and the output
-            # is built from slices, never a ``re.sub`` template a key could
-            # break (``region\\west``).
-            spans: list[tuple[int, int, str]] = []
-            # A handle already in the text (``form-vault://demo-code``,
-            # redacted once on screen, again for the WAL) stays as it is: no
-            # secret is ever found inside one (``code`` in ``demo-code``).
-            handles = [
-                (m.start(), m.end())
-                for key_name in sorted((k for k, _s in items), key=len, reverse=True)
-                for m in re.finditer(
-                    re.escape(f"{self.HANDLE_PREFIX}{key_name}"), value
-                )
-            ]
-            for key_name, secret in items:
-                # In any case: a screen may show a secret upper- or lowercased,
-                # by Unicode case folding (``SYNTHΣ9`` for ``Synthσ9``,
-                # ``STRASSE9`` for ``Straße9``), or as its upper or lower case
-                # does (``SYNTHI9`` for ``Synthı9``, whose ``ı`` folds to itself).
-                handle = f"{self.HANDLE_PREFIX}{key_name}"
-                for form in dict.fromkeys((secret, secret.upper(), secret.lower())):
-                    spans += [(a, b, handle) for a, b in _casefold_spans(value, form)]
-                if secret:
-                    # Every occurrence, overlapping ones too (``aba`` twice in
-                    # ``ababa``): their union is redacted below.
-                    spans += [
-                        (m.start(1), m.end(1), handle)
-                        for m in re.finditer(
-                            f"(?=({re.escape(secret)}))", value, re.IGNORECASE
-                        )
-                        if m.end(1) > m.start(1)
-                    ]
-            # A secret reaching into or past a handle (``vault://k`` then
-            # ``XYZ`` of the secret ``kXYZ``) keeps the handle whole and is
-            # redacted outside it: none of its characters is left behind.
-            spans = [(x, y, h) for a, b, h in spans for x, y in _outside(a, b, handles)]
-            out, at = [], 0
-            # Leftmost first, the longest of those. Overlapping spans (``abc``
-            # and ``cdefghij`` in ``abcdefghij``) are one: the whole of their
-            # union becomes the handle of each secret that reaches past the
-            # rest, so no character of any secret is ever left in the text.
-            ordered = sorted(spans, key=lambda s: (s[0], s[0] - s[1]))
-            i = 0
-            while i < len(ordered):
-                start, end, handle = ordered[i]
-                handles = [handle]
-                i += 1
-                while i < len(ordered) and ordered[i][0] < end:
-                    if ordered[i][1] > end:
-                        end = ordered[i][1]
-                        handles.append(ordered[i][2])
-                    i += 1
-                out += [value[at:start], *dict.fromkeys(handles)]
-                at = end
-            return "".join(out) + value[at:]
+            # To a fixed point: a handle may end where a secret's rest
+            # begins (``vault://key`` then ``ZZ``, where ``keyZZ`` is
+            # another secret), and the next pass redacts that rest, so the
+            # text written live and again for the WAL is the same and no
+            # secret is left whole in it.
+            for _ in range(len(items) + 1):
+                out = self._redact_once(value, items)
+                if out == value:
+                    break
+                value = out
+            return value
         if isinstance(value, dict):
             return {
                 self._redact_inner(k, items): self._redact_inner(v, items)
@@ -1378,6 +1332,63 @@ class OpaqueCredentialVault:
         if isinstance(value, tuple):
             return tuple(self._redact_inner(v, items) for v in value)
         return value
+
+    def _redact_once(self, value: str, items: list[tuple[str, str]]) -> str:
+        # One pass over the original text: every span any secret covers,
+        # in any case, is found there first, so a handle already emitted
+        # (``vault://demo-code``) is never searched again, and the output
+        # is built from slices, never a ``re.sub`` template a key could
+        # break (``region\\west``).
+        spans: list[tuple[int, int, str]] = []
+        # A handle already in the text (``form-vault://demo-code``,
+        # redacted once on screen, again for the WAL) stays as it is: no
+        # secret is ever found inside one (``code`` in ``demo-code``).
+        handles = [
+            (m.start(), m.end())
+            for key_name in sorted((k for k, _s in items), key=len, reverse=True)
+            for m in re.finditer(re.escape(f"{self.HANDLE_PREFIX}{key_name}"), value)
+        ]
+        for key_name, secret in items:
+            # In any case: a screen may show a secret upper- or lowercased,
+            # by Unicode case folding (``SYNTHΣ9`` for ``Synthσ9``,
+            # ``STRASSE9`` for ``Straße9``), or as its upper or lower case
+            # does (``SYNTHI9`` for ``Synthı9``, whose ``ı`` folds to itself).
+            handle = f"{self.HANDLE_PREFIX}{key_name}"
+            for form in dict.fromkeys((secret, secret.upper(), secret.lower())):
+                spans += [(a, b, handle) for a, b in _casefold_spans(value, form)]
+            if secret:
+                # Every occurrence, overlapping ones too (``aba`` twice in
+                # ``ababa``): their union is redacted below.
+                spans += [
+                    (m.start(1), m.end(1), handle)
+                    for m in re.finditer(
+                        f"(?=({re.escape(secret)}))", value, re.IGNORECASE
+                    )
+                    if m.end(1) > m.start(1)
+                ]
+        # A secret reaching into or past a handle (``vault://k`` then
+        # ``XYZ`` of the secret ``kXYZ``) keeps the handle whole and is
+        # redacted outside it: none of its characters is left behind.
+        spans = [(x, y, h) for a, b, h in spans for x, y in _outside(a, b, handles)]
+        out, at = [], 0
+        # Leftmost first, the longest of those. Overlapping spans (``abc``
+        # and ``cdefghij`` in ``abcdefghij``) are one: the whole of their
+        # union becomes the handle of each secret that reaches past the
+        # rest, so no character of any secret is ever left in the text.
+        ordered = sorted(spans, key=lambda s: (s[0], s[0] - s[1]))
+        i = 0
+        while i < len(ordered):
+            start, end, handle = ordered[i]
+            handles = [handle]
+            i += 1
+            while i < len(ordered) and ordered[i][0] < end:
+                if ordered[i][1] > end:
+                    end = ordered[i][1]
+                    handles.append(ordered[i][2])
+                i += 1
+            out += [value[at:start], *dict.fromkeys(handles)]
+            at = end
+        return "".join(out) + value[at:]
 
     def __repr__(self) -> str:
         with self._lock:
@@ -4647,10 +4658,16 @@ class SimplexTransducer:
                 safe_summary["submitted_form"] = self.vault.redact(
                     self._v3.submitted_form(state)
                 )
-                if self._v3.ambiguous_save(state) == commit_index:
-                    # A Save two forms share, typed values or not: a restart
-                    # never verifies it either, until another save runs.
-                    safe_summary["ambiguous_save"] = True
+                # A Save two forms share, typed values or not: a restart
+                # never verifies it either, until another form's own Save
+                # runs. Logged ``False`` too, so a retry that is no longer
+                # ambiguous replaces what an earlier run of it logged; an
+                # earlier one still standing (a file write since) is named.
+                bare = self._v3.ambiguous_save(state)
+                safe_summary["ambiguous_save"] = bare == commit_index
+                safe_summary["ambiguous_save_commit"] = (
+                    bare if bare != commit_index else 0
+                )
                 # The order saves ran in, a retry included, so a restart knows
                 # which commit ran last (:func:`_last_executed_commit`).
                 safe_summary["executed_seq"] = 1 + max(
