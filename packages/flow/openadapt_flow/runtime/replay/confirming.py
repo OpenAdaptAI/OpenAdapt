@@ -9,6 +9,7 @@ Replayer it is mixed into.
 
 from __future__ import annotations
 
+import re
 import time
 from collections import Counter
 from datetime import datetime, timezone
@@ -16,9 +17,15 @@ from typing import TYPE_CHECKING, Any, Optional  # noqa: F401
 
 from openadapt_flow.backend import NativeSelectBackend, StructuralBackend
 from openadapt_flow.ir import ActionDeliveryUncertainty, ActionKind, Region
+from openadapt_flow.run_gate import is_consequential
 from openadapt_flow.runtime import clinic_hooks as _clinic_hooks
+from openadapt_flow.runtime import clock_checks as _clock_checks
 from openadapt_flow.runtime import identity as identity_mod
-from openadapt_flow.runtime.authorization import runtime_params_for_gui
+from openadapt_flow.runtime import semantic_gates as _semantic_gates
+from openadapt_flow.runtime.authorization import (
+    runtime_param_text,
+    runtime_params_for_gui,
+)
 from openadapt_flow.runtime.program_predicates import evaluate_program_predicate
 from openadapt_flow.runtime.replay._shared import (
     _PAGE_SCALE_BAND,
@@ -35,6 +42,7 @@ from openadapt_flow.runtime.replay._shared import (
     _uniform_page_scale,
 )
 from openadapt_flow.runtime.resolver import pad_region
+from openadapt_flow.runtime.row_dates import _row_dates
 from openadapt_flow.runtime.step_timing import timed_span
 from openadapt_flow.runtime.typed_echo import read_typed_echo
 
@@ -55,6 +63,7 @@ if TYPE_CHECKING:
         GovernedRunAuthorization,
         RuntimeParamScalar,
     )
+    from openadapt_flow.runtime.effects import EffectVerifier
     from openadapt_flow.runtime.replay._shared import _DeliveryResultT
 
 #: Words that, directly before a recorded ``region_stable`` text run, flip
@@ -130,43 +139,22 @@ class _ConfirmingHost:
         interstitial: bool = False,
         api_delivery: bool = False,
     ) -> Optional[str]: ...
-    def _describe_postcondition(self, pc: Any) -> str: ...
     @staticmethod
     def _describe_predicate(pred: Predicate) -> str: ...
-    def _exact_text_holds(self, text: str, frame_png: bytes) -> bool: ...
     def _fresh_actuation_authorization_refusal(
         self, workflow: Workflow, params: Mapping[str, RuntimeParamScalar], step: Step
     ) -> Optional[str]: ...
 
     _governed_asset_mutation: Optional[str]
     _handle_interstitials: Any
+    _last_duplicate_check: Optional[Any]
+    _last_duplicate_outcome: Optional[str]
     _mapped_selection_readback_region: Any
     _pc_page_scale: Any
     _pc_scaled_match: Any
 
-    def _poll_postconditions(
-        self,
-        step: Step,
-        frame_png: bytes,
-        bundle_dir: Path,
-        start_state: dict[str, Any],
-    ) -> tuple[bool, bytes]: ...
-    @staticmethod
-    def _postcondition_confirms_a_write(
-        step: Step, workflow: Optional[Workflow]
-    ) -> bool: ...
-    def _postcondition_passes(
-        self,
-        pc: Any,
-        frame_png: bytes,
-        bundle_dir: Path,
-        start_state: Optional[dict[str, Any]] = None,
-    ) -> bool: ...
     def _profile_runtime_refusal(self, workflow: Workflow) -> Optional[str]: ...
     def _record_dry_run_preconditions(self, step: Step, result: StepResult) -> None: ...
-    def _require_locale_invariants_before_keyboard(
-        self, workflow: Workflow
-    ) -> Optional[str]: ...
 
     _require_qualification_environment_current: Any
 
@@ -200,17 +188,17 @@ class _ConfirmingHost:
     def _save_step_png(
         self, run_dir: Path, step_id: str, suffix: str, png: bytes
     ) -> str: ...
-    def _stamp_duplicate_check(self, result: Any, failed_pcs: Any) -> None: ...
     def _step_needs_consequential_revalidation(
         self, step: Step, workflow: Workflow
     ) -> bool: ...
-    def _wait_starting_state_settled(
-        self, before_png: bytes
-    ) -> tuple[bytes, Optional[str], Optional[bool]]: ...
 
     backend: Backend
+    clock: Optional[Callable[[], datetime]]
+    effect_verifier: Optional[EffectVerifier]
     governed_authorization: Optional[GovernedRunAuthorization]
     poll_interval_s: float
+    require_settled: bool
+    settle_readiness_timeout_s: float
     state_verifier: Optional[Any]
     vision: Any
 
@@ -1520,3 +1508,595 @@ class Confirming(_Base):
                 run_dir, evidence_step_id, "before", fresh_png
             )
         return resolution, region, fresh_png, err
+
+    @timed_span("settle")
+    def _wait_starting_state_settled(
+        self, before_png: bytes
+    ) -> tuple[bytes, Optional[str], Optional[bool]]:
+        """Readiness gate: refuse to act on a frame that never settled.
+
+        When ``require_settled`` is on, invoke exactly ONE readiness-aware settle
+        operation bounded by ``settle_readiness_timeout_s``. A screen that never
+        settles (slow load, perpetual spinner), a facade that cannot report
+        settledness, or an invalid/erroring settle result HALTs gracefully rather
+        than acting on an arbitrary mid-transition frame.
+
+        Returns ``(frame, None)`` when ready (or when the gate is off), else
+        ``(frame, halt_reason)``.
+        """
+        if not self.require_settled:
+            return before_png, None, None
+        fn = getattr(self.vision, "wait_settled_result", None)
+        if not callable(fn):
+            return (
+                before_png,
+                (
+                    "The configured vision facade cannot report whether the screen "
+                    "settled (wait_settled_result is unavailable) - refusing to "
+                    "act while require_settled=True; run aborted (starting state "
+                    "not ready)."
+                ),
+                False,
+            )
+        try:
+            result = fn(
+                self.backend,
+                interval_s=self.poll_interval_s,
+                timeout_s=self.settle_readiness_timeout_s,
+            )
+            frame = result.png
+            settled = result.settled
+            if not isinstance(frame, bytes) or not isinstance(settled, bool):
+                raise TypeError("invalid settle result")
+        except Exception as exc:
+            return (
+                before_png,
+                (
+                    "The screen readiness check failed "
+                    f"({type(exc).__name__}) - refusing to act while "
+                    "require_settled=True; run aborted (starting state not ready)."
+                ),
+                False,
+            )
+        if not settled:
+            return (
+                frame,
+                (
+                    "The screen never stopped changing (still loading or animating) "
+                    f"within {self.settle_readiness_timeout_s:.1f}s - refusing to act "
+                    "on a mid-transition frame; run aborted (starting state not "
+                    "ready). If this UI animates continuously, qualify the workflow "
+                    "with a bounded per-step wait_until readiness predicate over a "
+                    "stable observation region before retrying; otherwise keep the "
+                    "readiness gate enabled and halt."
+                ),
+                False,
+            )
+        return frame, None, True
+
+    def _require_locale_invariants_before_keyboard(
+        self, workflow: Workflow
+    ) -> Optional[str]:
+        """Recheck locale/layout after focus, before keystroke delivery (#1897).
+
+        The run-start gate is not enough: a focusing click can change the
+        active input layout before TYPE/KEY/HOTKEY. Re-observe the target
+        facts now and refuse when they disagree with the recording or when
+        a needed fact cannot be read. A workflow with no binding (pre-#1897)
+        is unchecked.
+        """
+
+        if getattr(workflow, "locale_invariants", None) is None:
+            return None
+        from openadapt_flow.locale_invariants import (
+            LocaleInvariantMismatch,
+            enforce_workflow_locale_invariants,
+        )
+
+        try:
+            enforce_workflow_locale_invariants(workflow)
+        except LocaleInvariantMismatch as exc:
+            return exc.reason
+        return None
+
+    @staticmethod
+    def _postcondition_confirms_a_write(
+        step: Step, workflow: Optional[Workflow]
+    ) -> bool:
+        """Whether ``step``'s postcondition is the screen's check on a write.
+
+        True for any step that can leave a business effect behind: the shared
+        fail-closed classifier :func:`run_gate.is_consequential` (the compiled
+        ``risk`` label, the write-shaped heuristic, and any declared
+        system-of-record effect), plus an unresolved risk review, which the
+        transaction outcome also treats as consequential.
+
+        On such a step the drift oracle is never asked, so a failed
+        postcondition stays failed. A model "yes" is not evidence that a write
+        did what was intended. The step fails exactly as it would with no
+        verifier configured: the run halts unless the program declares its
+        own exception handler for that state. The action was already
+        delivered and nothing has proven the write absent, so
+        :func:`transaction.classify_transaction_outcome` reports
+        ``RECONCILIATION_REQUIRED`` for the halted run.
+
+        On read-only and navigation steps the drift oracle is asked, but its
+        "yes" is only a hint for the person who reviews the halt (see
+        :meth:`_drift_oracle_rescue`): the postcondition stays failed.
+        """
+        if step.risk_review_required:
+            return True
+        return is_consequential(step, workflow)
+
+    def _local_edit_held(self, pc: Any, start_state: dict[str, Any]) -> bool:
+        """A compiler-classified local edit stayed local (fail closed).
+
+        URL, title and page count must be observable and unchanged from the
+        step's start, and focus must still be in ``pc.field_selector`` when
+        one is set. Anything unobservable fails the check: the classification
+        rests on this evidence (docs/design/LOCAL_EDIT_CLASSIFICATION.md).
+        """
+
+        for key in ("url", "page_title", "page_count"):
+            if self._structural_changed(key, start_state) is not False:
+                return False
+        if pc.field_selector:
+            reader = getattr(self.backend, "focused_element_matches", None)
+            if not callable(reader):
+                return False
+            try:
+                return reader(pc.field_selector) is True
+            except Exception:  # noqa: BLE001 - unobservable is a failure
+                return False
+        return True
+
+    def _focus_on_held(self, pc: Any) -> bool:
+        """The focused element has the recorded identity, and only it does.
+
+        Fail closed: a postcondition with no specific identity, a backend
+        that can't read the focus, nothing focused, a different element, or
+        a second element with the same identity all fail. With
+        ``focus_active_option`` an option of the focused control must also
+        be active.
+        """
+
+        from openadapt_flow.ir import focus_identity_is_specific
+
+        if not focus_identity_is_specific(pc):
+            return False
+        reader = getattr(self.backend, "focus_identity", None)
+        if not callable(reader):
+            return False
+        try:
+            seen = reader()
+        except Exception:  # noqa: BLE001 - unobservable is a failure
+            return False
+        if not isinstance(seen, dict) or seen.get("none") is not False:
+            return False
+        if tuple(seen.get("frame_path") or ()) != tuple(pc.focus_frame_path or ()):
+            return False
+        if pc.focus_by in ("testid", "id"):
+            held = (
+                seen.get(pc.focus_by) == pc.focus_value
+                and seen.get(f"{pc.focus_by}_count") == 1
+            )
+            if held and pc.focus_role and pc.focus_name:
+                # Recorded with a role and name too: both must still hold.
+                held = (
+                    seen.get("role") == pc.focus_role
+                    and seen.get("name") == pc.focus_name
+                )
+        else:
+            held = (
+                seen.get("role") == pc.focus_role
+                and seen.get("name") == pc.focus_name
+                and seen.get("role_name_count") == 1
+            )
+        if held and pc.focus_active_option:
+            held = seen.get("active_option") is True
+        return bool(held)
+
+    def _no_duplicate_candidate(self, pc: Any, frame_png: bytes) -> bool:
+        """The duplicate check passes: no chart is, or may be, this patient.
+
+        Records why it failed in ``self._last_duplicate_outcome`` (``exact``,
+        ``close``, ``candidate`` or ``unreadable``; None when it passed), which
+        the halted step's ``StepResult.duplicate_check`` carries.
+        """
+
+        outcome = self._duplicate_outcome(pc, frame_png)
+        self._last_duplicate_outcome = outcome
+        return outcome is None
+
+    def _duplicate_outcome(self, pc: Any, frame_png: bytes) -> Optional[str]:
+        """None when the check passes, else why it failed.
+
+        With a record source (``runtime/checks/duplicate_record.py``): the
+        decision, ``exact``, ``close`` or ``unreadable``. On the screen: the
+        app's possible-duplicate list has loaded and names no candidate. A
+        row is a candidate when its words include every word of this run's
+        value of any ``pc.candidate_params`` parameter (case-insensitive). A
+        value that is an ISO date is also compared as a date: every date the
+        row shows, in any format intake reads (``Apr 20, 1944``,
+        ``20.04.1944``, ``04/20/1944``), is normalized and compared, and a
+        row date that reads either way counts when either reading matches.
+        A listed candidate is ``candidate``. Fails closed as ``unreadable``:
+        an unreadable list, a missing or empty parameter, or an empty list
+        without its "no matches" marker.
+        """
+
+        params = (
+            getattr(self, "_current_params", None)
+            or getattr(self, "_run_params", None)
+            or {}
+        )
+        self._last_duplicate_check = None
+        pinned = getattr(pc, "candidate_source", None)
+        source = (
+            None
+            if pinned == "screen"
+            else self._duplicate_source(
+                pinned == "record", getattr(pc, "candidate_channel", None)
+            )
+        )
+        if pinned == "record" and source is None:
+            # The program was qualified with the record check; without a
+            # record channel it must not fall back to the screen.
+            from openadapt_flow.runtime.checks.duplicate_record import (
+                DuplicateCheckResult,
+            )
+
+            self._last_duplicate_check = DuplicateCheckResult(
+                "unreadable",
+                channel="none",
+                reason="the program requires the record check and this run has "
+                "no record channel",
+            )
+            return "unreadable"
+        if source is not None:
+            if self._no_duplicate_record(source, params, pc):
+                return None
+            checked = self._last_duplicate_check
+            decision = getattr(checked, "decision", "unreadable")
+            return decision if decision in ("exact", "close") else "unreadable"
+        names = tuple(pc.candidate_params or ())
+        if not pc.candidate_rows or not names or not pc.text:
+            return "unreadable"
+        reader = getattr(self.backend, "element_texts", None)
+        if not callable(reader):
+            return "unreadable"
+        rows = reader(pc.candidate_rows, tuple(pc.candidate_frame_path or ()))
+        if rows is None:
+            return "unreadable"
+
+        def words(value: str) -> list[str]:
+            return re.findall(r"[0-9a-z]+", value.casefold())
+
+        wanted = []
+        wanted_dates: set[str] = set()
+        for name in names:
+            text = runtime_param_text(params[name]) if name in params else ""
+            value = words(text)
+            if not value:
+                return "unreadable"
+            wanted.append(value)
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text.strip()):
+                wanted_dates.add(text.strip())
+        if not rows:
+            # Nothing listed: only the list's own "no matches" marker shows
+            # the search finished.
+            if self._dom_text_visible(pc.text):
+                return None
+            if self.vision.text_present(frame_png, pc.text):
+                return None
+            return "unreadable"  # the list never loaded
+        for row in rows:
+            row_words = set(words(row))
+            if any(all(w in row_words for w in value) for value in wanted):
+                return "candidate"
+            if wanted_dates and wanted_dates & _row_dates(row):
+                return "candidate"
+        return None
+
+    def _stamp_duplicate_check(self, result: Any, failed_pcs: Any) -> None:
+        """Put the duplicate check's failure on the halted step's result."""
+
+        if result is None or not any(
+            getattr(pc.kind, "value", pc.kind) == "no_duplicate_candidate"
+            for pc in failed_pcs
+        ):
+            return
+        result.duplicate_check = (
+            getattr(self, "_last_duplicate_outcome", None) or "unreadable"
+        )
+
+    def _duplicate_source(
+        self, pinned_record: bool = False, channel: Any = None
+    ) -> Any:
+        """This run's duplicate-check record source, or None (the screen)."""
+
+        from openadapt_flow.runtime.checks.duplicate_record import (
+            resolve_duplicate_source,
+        )
+
+        return resolve_duplicate_source(
+            self.effect_verifier,
+            getattr(self, "_duplicate_requested", "auto"),
+            pinned_record=pinned_record,
+            channel=channel,
+        )
+
+    def _no_duplicate_record(
+        self, source: Any, params: dict[str, Any], pc: Any = None
+    ) -> bool:
+        """The duplicate check with the system of record as its source.
+
+        Proceeds only when the record channel answers completely and no chart
+        is this patient (``decision == "none"``). An exact or close match, or
+        an unreadable channel, fails the check, and the halt names the
+        records found and why (``_describe_postcondition``).
+        """
+
+        from openadapt_flow.runtime.checks.duplicate_record import (
+            RECORD_FIELDS,
+            check_duplicate,
+        )
+
+        # Which run parameter fills each field: RECORD_FIELDS by default,
+        # ``pc.candidate_record_fields`` for any other program.
+        mapped = getattr(pc, "candidate_record_fields", None) or {}
+        names = {**RECORD_FIELDS, **dict(mapped)}
+        want = {
+            field: runtime_param_text(params[name]) if name in params else ""
+            for field, name in names.items()
+        }
+        try:
+            result = check_duplicate(source, want)
+        except Exception as exc:  # noqa: BLE001 - any failure fails closed
+            from openadapt_flow.runtime.checks.duplicate_record import (
+                DuplicateCheckResult,
+            )
+
+            result = DuplicateCheckResult(
+                "unreadable",
+                channel=getattr(source, "channel", ""),
+                reason=f"the record check failed ({type(exc).__name__})",
+            )
+        self._last_duplicate_check = result
+        return result.proceed
+
+    def _field_value_shown(self, pc: Any) -> bool:
+        """The focused field shows this run's value of ``pc.param``.
+
+        A dropdown's selected label matches up to spacing and case; a text
+        field's value must match exactly. Unobservable is a failure.
+        """
+
+        # A program run tracks its parameters per state; a linear run keeps
+        # them in ``_run_params``. Without the fallback, every linear run's
+        # dropdown check failed (closed) because it saw no parameters.
+        params = (
+            getattr(self, "_current_params", None)
+            or getattr(self, "_run_params", None)
+            or {}
+        )
+        if not pc.param or pc.param not in params:
+            return False
+        expected = runtime_param_text(params[pc.param])
+
+        def read(name: str) -> Optional[str]:
+            reader = getattr(self.backend, name, None)
+            if not callable(reader):
+                return None
+            try:
+                value = reader()
+            except Exception:  # noqa: BLE001 - unobservable is a failure
+                return None
+            return value if isinstance(value, str) else None
+
+        def squash(value: str) -> str:
+            return " ".join(value.split()).casefold()
+
+        label = read("focused_select_label")
+        if label is not None:
+            return squash(label) == squash(expected)
+        value = read("focused_text_value")
+        return value is not None and value == expected
+
+    def _describe_postcondition(self, pc: Any) -> str:
+        """Human-readable one-liner for a postcondition (for error messages)."""
+        kind = pc.kind.value if hasattr(pc.kind, "value") else pc.kind
+        checked = getattr(self, "_last_duplicate_check", None)
+        if kind == "no_duplicate_candidate" and checked is not None:
+            found = "; ".join(
+                f"{c.match} record {c.record.record_id} ({c.why})"
+                for c in checked.candidates
+            )
+            return (
+                f"no_duplicate_candidate (record check via {checked.channel}: "
+                f"{checked.decision}, {checked.reason}"
+                + (f": {found}" if found else "")
+                + ")"
+            )
+        if kind == "local_edit":
+            return "local_edit (URL, title, page count and focus unchanged)"
+        if kind == "focus_on":
+            who = (
+                f"{pc.focus_role} {pc.focus_name!r}"
+                if pc.focus_by == "role_name"
+                else f"{pc.focus_by} {pc.focus_value!r}"
+            )
+            option = " with an option active" if pc.focus_active_option else ""
+            return f"focus_on (the focus is on {who}{option})"
+        if kind == "field_value":
+            return f"field_value (the focused field shows {{{pc.param}}})"
+        if kind == "no_duplicate_candidate":
+            names = ", ".join(pc.candidate_params or ())
+            return f"no_duplicate_candidate (no listed row has this run's {names})"
+        if kind in ("text_present", "text_absent"):
+            exact = " (exact)" if getattr(pc, "exact", False) else ""
+            shown = _clock_checks.describe(pc, self.clock)
+            return f"{kind} {shown}" if shown else f"{kind}{exact} {pc.text!r}"
+        if kind in ("url_changed", "title_changed", "new_tab_opened"):
+            return f"{kind} (vs. the step's start state)"
+        return f"{kind} region={tuple(pc.region) if pc.region else None}"
+
+    @timed_span("postcondition")
+    def _poll_postconditions(
+        self,
+        step: Step,
+        frame_png: bytes,
+        bundle_dir: Path,
+        start_state: dict[str, Any],
+    ) -> tuple[bool, bytes]:
+        """First pass: poll each postcondition until pass or timeout."""
+        for pc in step.expect:
+            deadline = time.monotonic() + pc.timeout_s
+            kind = pc.kind.value if hasattr(pc.kind, "value") else pc.kind
+            while True:
+                if self._postcondition_passes(pc, frame_png, bundle_dir, start_state):
+                    break
+                if time.monotonic() >= deadline:
+                    return False, frame_png
+                wait_for_page = getattr(self.backend, "wait_for_page_count_above", None)
+                start_pages = (start_state or {}).get("page_count")
+                if (
+                    kind == "new_tab_opened"
+                    and callable(wait_for_page)
+                    and isinstance(start_pages, int)
+                ):
+                    # Wait on the browser's page event, not a poll.
+                    wait_for_page(start_pages, deadline - time.monotonic())
+                else:
+                    time.sleep(self.poll_interval_s)
+                frame_png = self.backend.screenshot()
+        return True, frame_png
+
+    def _postcondition_passes(
+        self,
+        pc: Any,
+        frame_png: bytes,
+        bundle_dir: Path,
+        start_state: Optional[dict[str, Any]] = None,
+    ) -> bool:
+        """Evaluate a single postcondition against a frame."""
+        kind = pc.kind.value if hasattr(pc.kind, "value") else pc.kind
+        clocked = _clock_checks.clock_text_check(self, pc, kind, frame_png)
+        if clocked is not None:
+            return clocked
+        if kind == "local_edit":
+            return self._local_edit_held(pc, start_state or {})
+        if kind == "focus_on":
+            return self._focus_on_held(pc)
+        if kind == "field_value":
+            return self._field_value_shown(pc)
+        if kind == "no_duplicate_candidate":
+            return self._no_duplicate_candidate(pc, frame_png)
+        if kind in ("url_changed", "title_changed", "new_tab_opened"):
+            key = {
+                "url_changed": "url",
+                "title_changed": "page_title",
+                "new_tab_opened": "page_count",
+            }[kind]
+            changed = self._structural_changed(key, start_state or {})
+            if changed is None:
+                # Unobservable on this backend: pass, honestly unverified
+                # (docs/LIMITS.md "vacuous" caveat).
+                return True
+            if kind == "new_tab_opened":
+                try:
+                    current = getattr(self.backend, "page_count", None)
+                except Exception:
+                    current = None
+                start = (start_state or {}).get("page_count")
+                return current is not None and start is not None and current > start
+            return changed
+        if kind == "text_present":
+            # text_present (not find_text): presence must not depend on
+            # whether the OCR engine merged the target into a longer box
+            # or split it across boxes — see vision.ocr.text_present.
+            if pc.text is None:
+                return False
+            if getattr(pc, "exact", False):
+                return self._exact_text_holds(pc.text, frame_png)
+            # Page-structure first: the DOM can PROVE the text is rendered,
+            # visible and uncovered (exact normalized substring, stricter
+            # than the fuzzy OCR match). It can never prove absence, so a DOM
+            # miss falls through to the OCR check, unchanged.
+            if self._dom_text_visible(pc.text):
+                return True
+            return self.vision.text_present(frame_png, pc.text)
+        if kind == "text_absent":
+            return pc.text is None or not self.vision.text_present(frame_png, pc.text)
+        if kind == "region_stable":
+            if pc.region is None or pc.phash is None:
+                return True
+            region = tuple(pc.region)
+            # Template check first: real apps re-layout by a few pixels
+            # between runs (auto-scrolling panes, variable banner heights),
+            # which the exact-position phash cannot tolerate — accept the
+            # expected content anywhere near the recorded region.
+            template_png = self._postcondition_template(pc, bundle_dir)
+            if template_png is not None:
+                search = pad_region(
+                    region, PC_TEMPLATE_SEARCH_PAD, _frame_viewport(frame_png)
+                )
+                match = self.vision.find_template(
+                    frame_png,
+                    template_png,
+                    search_region=search,
+                    threshold=PC_TEMPLATE_THRESHOLD,
+                )
+                if match is not None:
+                    return True
+                # A region-stability check is about the recorded structure,
+                # not its light/dark palette.  Use the same sealed template
+                # and localized search on edge maps before falling back to the
+                # exact-position structural pHash.  This preserves the
+                # postcondition: a blocking modal or changed layout still
+                # fails; only the representation becomes palette-invariant.
+                structural_matcher = getattr(
+                    self.vision, "find_structural_template", None
+                )
+                if callable(structural_matcher):
+                    match = structural_matcher(
+                        frame_png,
+                        template_png,
+                        search_region=search,
+                        threshold=PC_STRUCTURAL_TEMPLATE_THRESHOLD,
+                    )
+                    if match is not None:
+                        return True
+                if self._scaled_region_match(frame_png, template_png, region):
+                    return True
+            live = self.vision.phash_png(frame_png, region=region)
+            distance = self.vision.phash_distance(live, pc.phash)
+            if distance <= pc.phash_tolerance:
+                return True
+            return (
+                template_png is not None
+                and _semantic_gates.has_semantic_grounder(
+                    _semantic_gates.effective_grounder_for_replayer(self, bundle_dir)
+                )
+                and self._semantic_region_match(frame_png, template_png, region)
+            )
+        return False
+
+    def _exact_text_holds(self, text: str, frame_png: bytes) -> bool:
+        """An exact text check (``Postcondition.exact``, ``Predicate.exact``).
+
+        OCR must read ``text`` exactly once, as a whole line or wrapped lines
+        (``vision.exact_text_count``); a near miss such as "2 matches were
+        found" never passes, and two copies (two result sections) do not
+        either. When OCR reads it nowhere, the DOM may still prove it visibly
+        rendered (an exact normalized substring of one element's text, hit
+        tested). A vision without the exact counter fails closed.
+        """
+
+        counter = getattr(self.vision, "exact_text_count", None)
+        if not callable(counter):
+            return False
+        count = counter(frame_png, text)
+        if count == 1:
+            return True
+        return count == 0 and self._dom_text_visible(text)
