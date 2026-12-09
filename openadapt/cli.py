@@ -1266,7 +1266,7 @@ def _last_quickstart_root(cwd: Optional[Path] = None) -> Optional[Path]:
 def _quickstart_more(out: Optional[Path], app: str) -> None:
     """``openadapt quickstart --more``: every next step, then exit."""
     from openadapt.quickstart import next_steps
-    from openadapt.quickstart.engine import SealFacts
+    from openadapt.quickstart.engine import SealFacts, is_signed_run
     from openadapt.quickstart.story import Outcome
     from openadapt.quickstart.view import more_lines
 
@@ -1274,7 +1274,7 @@ def _quickstart_more(out: Optional[Path], app: str) -> None:
     if root is None:
         root = Path(_DEFAULT_QUICKSTART_DIR).resolve()
     seal_page = root / "run-1" / "seal.html"
-    sealed = (root / "run-1" / "seal.json").is_file()
+    sealed = is_signed_run(root / "run-1")
     outcome = Outcome(root=root, seal=SealFacts("", 1) if sealed else None)
     steps = next_steps(
         _hint,

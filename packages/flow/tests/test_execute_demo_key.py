@@ -254,15 +254,82 @@ def test_serve_reward_restart_without_seed_keeps_the_demo_key(tmp_path, monkeypa
 
 def test_a_real_reward_contract_keeps_the_worker_key(tmp_path: Path):
     from openadapt_flow.execute.keys import fingerprint_of
-    from openadapt_flow.mockmed.reward_seed import seed_mockmed
-    from openadapt_flow.reward.models import SYNTHETIC_APP_FILE
+    from openadapt_flow.mockmed.reward_seed import (
+        _SEED_BUNDLE_IDS,
+        MOCKMED_QUERY,
+        seed_mockmed,
+    )
+    from openadapt_flow.reward.bundle import write_bundle
     from openadapt_flow.reward.worker import RewardWorker
 
     data = tmp_path / "reward"
     key = load_or_create_private_key(data)
     issuer = "self_signed:" + fingerprint_of(key.public_key())
-    contract = seed_mockmed(data, key, issuer)["tier2"]
-    (contract / SYNTHETIC_APP_FILE).unlink()  # as if the contract were real
+    seed_mockmed(data, key, issuer)
+    # The seed's own effects and store, but a real app's environment.
+    contract = tmp_path / "real-contract"
+    ids = {**_SEED_BUNDLE_IDS, "environment_id": REAL_ENVIRONMENT}
+    database = str(data / "mockmed" / "records.db")
+    write_bundle(
+        contract,
+        contract_id="reward_contract_real_app",
+        oracle={"kind": "sqlite", "path": database, "query": MOCKMED_QUERY},
+        channel="db",
+        key=key,
+        issuer_key_id=issuer,
+        certify=False,
+        **ids,
+    )
     worker = RewardWorker(contract, data)
     assert worker.synthetic_app is False
     assert worker.fingerprint == fingerprint_of(key.public_key())
+
+
+@pytest.mark.parametrize("which", ["tier2", "tier0"])
+def test_a_reward_bundle_seeded_before_the_marker_still_uses_the_demo_key(
+    tmp_path: Path, which: str
+):
+    """Bundles seeded before synthetic_app.json existed load as synthetic."""
+    from openadapt_flow.execute.keys import fingerprint_of
+    from openadapt_flow.mockmed.reward_seed import seed_mockmed
+    from openadapt_flow.reward.models import SYNTHETIC_APP_FILE, RewardBundle
+    from openadapt_flow.reward.worker import RewardWorker
+
+    data = tmp_path / "reward"
+    key = load_or_create_private_key(data)
+    contract = seed_mockmed(
+        data, key, "self_signed:" + fingerprint_of(key.public_key())
+    )[which]
+    (contract / SYNTHETIC_APP_FILE).unlink()  # as the bundle was seeded on main
+    assert RewardBundle.load(contract).synthetic_app is True
+    worker = RewardWorker(contract, data)
+    demo = load_or_create_private_key(data / "demo")
+    assert worker.fingerprint == fingerprint_of(demo.public_key())
+    assert worker.fingerprint != fingerprint_of(key.public_key())
+
+
+def test_the_seeded_environment_digest_is_recognized_as_synthetic():
+    """A typo in the digest constant can't silently drop the recognition."""
+    from openadapt_flow.mockmed.reward_seed import MOCKMED_ENVIRONMENT_ID
+    from openadapt_flow.reward import models
+
+    seeded = models._digest_payload({"environment": MOCKMED_ENVIRONMENT_ID})
+    assert seeded in models.SYNTHETIC_ENVIRONMENT_DIGESTS
+
+
+def test_a_synthetic_reward_contract_refuses_a_caller_key_dir(tmp_path: Path):
+    """key_dir can't move a synthetic contract's rewards onto a pinned key."""
+    from openadapt_flow.execute.keys import fingerprint_of
+    from openadapt_flow.mockmed.reward_seed import seed_mockmed
+    from openadapt_flow.reward.worker import RewardWorker
+
+    data = tmp_path / "reward"
+    key = load_or_create_private_key(data)
+    contract = seed_mockmed(
+        data, key, "self_signed:" + fingerprint_of(key.public_key())
+    )["tier2"]
+    for key_dir in (data, tmp_path / "elsewhere"):
+        with pytest.raises(ValueError, match="demo key"):
+            RewardWorker(contract, data, key_dir=key_dir)
+    demo = RewardWorker(contract, data, key_dir=data / "demo")
+    assert demo.fingerprint == RewardWorker(contract, data).fingerprint

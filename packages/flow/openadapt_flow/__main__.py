@@ -2943,8 +2943,12 @@ def _cmd_replay(args: argparse.Namespace) -> int:
     if refused is not None:
         return refused
     backend_cfg = _resolve_backend_config(args, cfg, workflow)
-    if getattr(args, "demo_app", False) and _normalize_kind(backend_cfg.kind) != "web":
-        raise SystemExit("--demo-app is a web app; it can't run on a non-web backend.")
+    if getattr(args, "demo_app", False):
+        from openadapt_flow.cli_replay_setup import demo_app_refusal
+
+        refused = demo_app_refusal(args, cfg, backend_cfg, _normalize_kind)
+        if refused is not None:
+            return refused
     refused = _enforce_surface_binding(args, workflow, backend_cfg, operation=operation)
     if refused is not None:
         return refused
@@ -3049,13 +3053,6 @@ def _cmd_replay(args: argparse.Namespace) -> int:
     headed = args.headed or cfg.backend.headed
     url = args.url or cfg.backend.url
     demo_app = bool(getattr(args, "demo_app", False))
-    if demo_app and (
-        url or backend_cfg.browser_cdp_endpoint or backend_cfg.browser_page_url
-    ):
-        raise SystemExit(
-            "--demo-app serves its own app; drop --url, backend.url or the "
-            "attached browser."
-        )
     if args.drift and not demo_app:
         raise SystemExit(
             "--drift only applies to the bundled demo app (--demo-app); "
@@ -10309,7 +10306,8 @@ def main(
 
                 run_dir = getattr(args, "run_dir", None)
                 folder = Path(run_dir) if run_dir else None
-                demo = bool(getattr(args, "_demo_app_dispatched", False))
+                # --demo-app never gets the Seal key, refused or not.
+                demo = bool(getattr(args, "demo_app", False))
                 for note in after_run_notes(folder, include_receipt=False, demo=demo):
                     print(note, file=sys.stderr)
             return code

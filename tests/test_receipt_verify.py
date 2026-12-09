@@ -1062,3 +1062,48 @@ def test_the_quickstart_page_checks_a_demo_receipt_as_demo(tmp_path, synthetic):
         assert checked.ok and checked.demo
     else:
         assert not checked.ok and checked.reason == "unknown_signer"
+
+
+def test_the_mockmed_quickstart_writes_no_legacy_seal_and_still_gets_its_page(
+    tmp_path, monkeypatch
+):
+    """MockMed runs carry only the demo-signed receipt; OpenEMR keeps seal.json."""
+    from openadapt_flow.offline_seal import demo_signer_for, seal_home, signer_for
+
+    from openadapt.quickstart import engine
+    from openadapt.quickstart.story import Outcome
+    from openadapt.quickstart.view import publish_runs
+
+    def facts(run_dir: Path) -> engine.RunFacts:
+        return engine.RunFacts(
+            index=1,
+            note="Synthetic note",
+            run_dir=run_dir,
+            execution_outcome="VERIFIED",
+            transaction_outcome=None,
+            checked=True,
+            records=0,
+            model_calls=0,
+            cost_usd=0.0,
+            effects_required=1,
+            effects_confirmed=1,
+            seconds=1.0,
+        )
+
+    mock = facts(_run(tmp_path, "VERIFIED", "mock"))
+    sealed = engine.seal_runs([mock], synthetic=True)
+    assert not (mock.run_dir / "seal.json").exists()
+    assert sealed == engine.SealFacts(demo_signer_for(seal_home()).key_id, 1)
+    graph = {"bundle": {"provenance": {"content_digest": BUNDLE}}}
+    monkeypatch.setattr("openadapt.seal_view.bundle_graph", lambda _d: graph)
+    pages = engine.FlowEngine(tmp_path, visible=False).seal_pages([mock])
+    assert pages.verified == mock.run_dir / "seal.html"
+    assert pages.verified.is_file()
+    outcome = Outcome(root=tmp_path, seal=sealed, seal_pages=pages)
+    assert publish_runs(outcome) == []  # no Seal to publish for a demo run
+
+    real = facts(_run(tmp_path, "VERIFIED", "real"))
+    assert engine.seal_runs([real]) == engine.SealFacts(
+        signer_for(seal_home()).key_id, 1
+    )
+    assert (real.run_dir / "seal.json").is_file()

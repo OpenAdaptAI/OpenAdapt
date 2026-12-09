@@ -892,7 +892,8 @@ class FlowEngine:
         first = min(
             (run for run in runs if run.checked), key=lambda r: r.index, default=None
         )
-        if first is not None and (first.run_dir / "seal.json").is_file():
+        # A MockMed run has only its demo-signed receipt.json, no seal.json.
+        if first is not None and is_signed_run(first.run_dir):
             pages.verified = page(first.run_dir, f"Run {first.index} of {len(runs)}")
         return pages
 
@@ -905,12 +906,21 @@ def seal_runs(runs: list[RunFacts], *, synthetic: bool = False) -> Optional[Seal
     """
 
     try:
-        from openadapt_flow.offline_seal import seal_home, seal_run
+        from openadapt_flow.offline_seal import demo_signer_for, seal_home, seal_run
     except ImportError:
         return None
     # Every run gets a receipt, whatever its outcome; signing isn't grading.
     write_run_receipts([run.run_dir for run in runs], synthetic=synthetic)
     checked = [run for run in runs if run.checked]
+    if synthetic:
+        # No legacy seal.json: it has only this computer's Seal key, and a run
+        # on a synthetic app is never signed with that key. The receipt is it.
+        checked = [run for run in checked if is_signed_run(run.run_dir)]
+        if not checked:
+            return None
+        return SealFacts(
+            key_id=demo_signer_for(seal_home()).key_id, sealed=len(checked)
+        )
     if not checked:
         return None
     key_id = ""
@@ -920,6 +930,22 @@ def seal_runs(runs: list[RunFacts], *, synthetic: bool = False) -> Optional[Seal
         seal = seal_run(run.run_dir, home=seal_home(), enqueue=False)
         key_id = str(seal.key_id)
     return SealFacts(key_id=key_id, sealed=len(checked))
+
+
+def is_signed_run(run_dir: Path) -> bool:
+    """The run has a ``seal.json`` or a signed ``receipt.json`` (record/run/v1)."""
+
+    run_dir = Path(run_dir)
+    try:
+        if _artifact_is_file(run_dir / "seal.json"):
+            return True
+    except ImportError:  # the launcher without Flow: plain files only
+        if (run_dir / "seal.json").is_file():
+            return True
+    try:
+        return b'"payloadType"' in (run_dir / "receipt.json").read_bytes()
+    except OSError:
+        return False
 
 
 def write_run_receipts(run_dirs: list[Path], *, synthetic: bool = False) -> int:

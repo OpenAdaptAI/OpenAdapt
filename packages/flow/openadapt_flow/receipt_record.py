@@ -1012,6 +1012,24 @@ def receipt_after_run(
     return f"receipt: {Path(run_dir) / RECEIPT_FILE}"
 
 
+def _receipt_signed_elsewhere(run_dir: Optional[Path]) -> bool:
+    """The run's ``receipt.json`` is signed, but not by this computer's Seal key."""
+    from openadapt_flow import sealed_set
+    from openadapt_flow.offline_seal import LocalSealError, seal_home, signer_for
+    from openadapt_flow.seal_keys import KeyUnavailable
+
+    if run_dir is None:
+        return False
+    try:
+        envelope = json.loads(sealed_set.read_bytes(Path(run_dir) / RECEIPT_FILE))
+        signers = {s.get("keyid") for s in envelope.get("signatures") or []}
+        return bool(signers) and signer_for(seal_home()).key_id not in signers
+    except (OSError, ValueError, AttributeError, TypeError):
+        return False  # no readable receipt: nothing to compare
+    except (LocalSealError, KeyUnavailable):
+        return False  # no Seal key either: seal_after_run says why
+
+
 def after_run_notes(
     run_dir: Optional[Path], *, include_receipt: bool = True, demo: bool = False
 ) -> list[str]:
@@ -1019,10 +1037,13 @@ def after_run_notes(
 
     ``demo``: the run was on a synthetic app. The legacy Seal has only this
     computer's Seal key, so it is not written; the receipt carries the demo key.
+    Nor is it written over a run whose receipt another key signed (the demo
+    key of an earlier ``--demo-app`` run): this invocation didn't produce it.
     """
     from openadapt_flow.offline_seal import seal_after_run
 
-    notes = [None if demo else seal_after_run(run_dir)]
+    legacy = not demo and not _receipt_signed_elsewhere(run_dir)
+    notes = [seal_after_run(run_dir) if legacy else None]
     if include_receipt:
         notes.append(receipt_after_run(run_dir, synthetic=demo))
     return [note for note in notes if note]

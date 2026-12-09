@@ -591,7 +591,12 @@ def publish_runs(outcome: Outcome) -> list[Path]:
     page = outcome.seal_pages.verified
     if outcome.seal is None or page is None:
         return []
-    return [page.parent]
+    # Publishing shares a Seal; a synthetic run signed only by its demo-key
+    # receipt.json has none.
+    run = page.parent
+    if (run / "receipt.json").is_file() and not (run / "seal.json").is_file():
+        return []
+    return [run]
 
 
 def next_step(steps: NextSteps) -> tuple[str, str, str]:

@@ -195,10 +195,15 @@ def test_a_demo_app_replay_writes_no_machine_signed_seal(home, tmp_path, monkeyp
 def test_the_receipt_signer_follows_the_app_actually_dispatched(
     home, tmp_path, monkeypatch
 ):
-    """--demo-app that never served the demo app is not signed as synthetic."""
+    """--demo-app that never served the demo app is not signed as synthetic.
+
+    The receipt follows the app actually dispatched; the legacy Seal hook
+    reads the --demo-app flag as asked, so it writes no seal.json either way.
+    """
     run = _replay(tmp_path, monkeypatch, dispatched=False)
     assert _signer_ids(run) == [signer_for(home).key_id]
-    assert (run / "seal.json").is_file()
+    # --demo-app was asked for, so no legacy Seal with this computer's key.
+    assert not (run / "seal.json").exists()
 
 
 @pytest.mark.parametrize("backend", ["windows", "macos", "linux", "rdp", "citrix"])
@@ -221,4 +226,65 @@ def test_demo_app_is_refused_on_a_non_web_backend(tmp_path, monkeypatch, backend
         + ["--run-dir", str(tmp_path / "run")]
     )
     with pytest.raises(SystemExit, match="non-web backend"):
+        cli._cmd_replay(args)
+
+
+def _empty_bundle(tmp_path: Path, monkeypatch) -> Path:
+    from openadapt_flow.ir import Workflow
+
+    monkeypatch.setattr(
+        "openadapt_flow.ir.Workflow.load", lambda _b: Workflow(name="w", steps=[])
+    )
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    return bundle
+
+
+@pytest.mark.parametrize("demo_app", [True, False])
+def test_a_refused_replay_never_machine_signs_an_earlier_demo_report(
+    home, tmp_path, monkeypatch, demo_app
+):
+    """A replay refused before dispatch leaves a demo-signed run unsealed."""
+    import openadapt_flow.__main__ as cli
+
+    run = _run(tmp_path, "earlier-demo")
+    assert receipt_after_run(run, synthetic=True)
+    bundle = _empty_bundle(tmp_path, monkeypatch)
+    argv = ["replay", str(bundle), "--workers", "1", "--run-dir", str(run)]
+    assert cli.main(argv + (["--demo-app"] if demo_app else [])) == 2
+    assert not (run / "seal.json").exists()
+    assert _signer_ids(run) == [demo_signer_for(home).key_id]
+
+
+@pytest.mark.parametrize("pool", [["--workers", "2"], ["--readback-window", "2"]])
+def test_demo_app_never_reaches_a_worker_pool(tmp_path, monkeypatch, capsys, pool):
+    """--demo-app with a worklist pool is refused before any worker opens."""
+    import openadapt_flow.__main__ as cli
+
+    def never(*_a, **_k):
+        raise AssertionError("dispatched a worklist pool under --demo-app")
+
+    monkeypatch.setattr(cli, "_replay_worklist_pool", never)
+    monkeypatch.setattr(cli, "_maybe_attest_pre_state", never)
+    bundle = _empty_bundle(tmp_path, monkeypatch)
+    args = cli.build_parser().parse_args(
+        ["replay", str(bundle), "--demo-app", *pool, "--run-dir", str(tmp_path / "r")]
+    )
+    assert cli._cmd_replay(args) == 2
+    assert "REFUSED: --demo-app" in capsys.readouterr().out
+
+
+def test_demo_app_with_a_target_is_refused_before_a_worker_pool(tmp_path, monkeypatch):
+    import openadapt_flow.__main__ as cli
+
+    def never(*_a, **_k):
+        raise AssertionError("dispatched a worklist pool under --demo-app")
+
+    monkeypatch.setattr(cli, "_replay_worklist_pool", never)
+    bundle = _empty_bundle(tmp_path, monkeypatch)
+    args = cli.build_parser().parse_args(
+        ["replay", str(bundle), "--demo-app", "--workers", "2"]
+        + ["--url", "http://127.0.0.1:9", "--run-dir", str(tmp_path / "r")]
+    )
+    with pytest.raises(SystemExit, match="serves its own app"):
         cli._cmd_replay(args)

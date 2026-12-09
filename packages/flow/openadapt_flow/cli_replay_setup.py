@@ -123,3 +123,37 @@ def dry_run_replay_refusal(
         )
         return 2
     return None
+
+
+def demo_app_refusal(
+    args: argparse.Namespace,
+    cfg: DeploymentConfig,
+    backend_cfg: BackendConfig,
+    normalize_kind: Callable[[str], str],
+) -> int | None:
+    """Refuse ``--demo-app`` with anything but one local web session, or None.
+
+    Checked before any worker, browser or demo app starts: the demo app is
+    one synthetic web session, never a worker pool's configured targets.
+    """
+    from openadapt_flow.cli_worklist_pool import requested_pool
+
+    if normalize_kind(backend_cfg.kind) != "web":
+        raise SystemExit("--demo-app is a web app; it can't run on a non-web backend.")
+    if (
+        args.url
+        or cfg.backend.url
+        or backend_cfg.browser_cdp_endpoint
+        or backend_cfg.browser_page_url
+    ):
+        raise SystemExit(
+            "--demo-app serves its own app; drop --url, backend.url or the "
+            "attached browser."
+        )
+    if requested_pool(args, cfg) is not None:
+        print(
+            "REFUSED: --demo-app is one synthetic session; it can't run with "
+            "--workers or a read-back window. Nothing was executed."
+        )
+        return 2
+    return None

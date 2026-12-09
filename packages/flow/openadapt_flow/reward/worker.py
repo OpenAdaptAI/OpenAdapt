@@ -331,8 +331,14 @@ class RewardWorker:
         # contract about a bundled synthetic app uses the demo key, so a client
         # that pins this worker's key never accepts a reward about that app.
         self.synthetic_app = self.bundle.synthetic_app
-        if key_dir is None and self.synthetic_app:
-            key_dir = self.data_dir / DEMO_KEY_DIR
+        if self.synthetic_app:
+            demo_dir = self.data_dir / DEMO_KEY_DIR
+            if key_dir is not None and Path(key_dir).expanduser() != demo_dir:
+                raise ValueError(
+                    "a contract about a bundled synthetic app is signed only "
+                    "with the demo key; drop key_dir"
+                )
+            key_dir = demo_dir
         self.key_dir = Path(key_dir).expanduser() if key_dir else self.data_dir
         self._key: Ed25519PrivateKey = load_or_create_private_key(self.key_dir)
         self.token = load_or_create_token(self.data_dir, token)

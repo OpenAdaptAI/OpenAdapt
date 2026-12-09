@@ -48,6 +48,12 @@ CERTIFICATE_FILE = "certificate.json"
 #: worker serving it signs with its demo key, never its own key. Absent means
 #: real; a marker on a real contract only moves it to the key nobody pins.
 SYNTHETIC_APP_FILE = "synthetic_app.json"
+#: ``environment_digest`` values of the bundled synthetic app's seeded
+#: contracts. A bundle seeded before :data:`SYNTHETIC_APP_FILE` existed has no
+#: marker; its environment digest still says it is about that synthetic app.
+SYNTHETIC_ENVIRONMENT_DIGESTS = frozenset(
+    {"sha256:92ca5bf4c29cf3c6f1745153641ea2d38d0813f071e4d26dacc9615094290ffa"}
+)
 
 _OPAQUE_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$"
 
@@ -414,7 +420,8 @@ class RewardBundle(_Strict):
     forbidden_effects: tuple[Effect, ...]
     oracle: OracleRecipeV1
     certificate: Optional[RewardCertificateV1] = None
-    #: The contract is about a bundled synthetic app (:data:`SYNTHETIC_APP_FILE`).
+    #: The contract is about a bundled synthetic app (:data:`SYNTHETIC_APP_FILE`
+    #: or :data:`SYNTHETIC_ENVIRONMENT_DIGESTS`).
     synthetic_app: bool = False
 
     @classmethod
@@ -504,7 +511,8 @@ class RewardBundle(_Strict):
             forbidden_effects=forbidden,
             oracle=oracle,
             certificate=certificate,
-            synthetic_app=(base / SYNTHETIC_APP_FILE).is_file(),
+            synthetic_app=(base / SYNTHETIC_APP_FILE).is_file()
+            or contract.environment_digest in SYNTHETIC_ENVIRONMENT_DIGESTS,
         )
 
     @property
