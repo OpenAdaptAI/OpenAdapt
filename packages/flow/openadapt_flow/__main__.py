@@ -10299,17 +10299,14 @@ def main(
             # object is not a CLI flag, path exemption or serialized capability.
             if record_check_proof_source is not None:
                 args._record_check_proof_source = record_check_proof_source
-            code = args.func(args)
-            if getattr(args, "command", None) in ("run", "replay"):
-                # Terminal handlers sign receipts. Keep the old Seal here for one release.
-                from openadapt_flow.receipt_record import after_run_notes
+            from openadapt_flow.receipt_record import post_command_notes, report_digest
 
-                run_dir = getattr(args, "run_dir", None)
-                folder = Path(run_dir) if run_dir else None
-                # --demo-app never gets the Seal key, refused or not.
-                demo = bool(getattr(args, "demo_app", False))
-                for note in after_run_notes(folder, include_receipt=False, demo=demo):
-                    print(note, file=sys.stderr)
+            # A report.json with the same bytes after the command is not its own.
+            before = report_digest(getattr(args, "run_dir", None))
+            code = args.func(args)
+            # Terminal handlers sign receipts. Keep the old Seal here for one release.
+            for note in post_command_notes(args, report_before=before):
+                print(note, file=sys.stderr)
             return code
         except (sealed_set.SealedSetError, at_rest.AtRestRefused) as exc:
             # A sealed bundle or encrypted recording that is missing its key,

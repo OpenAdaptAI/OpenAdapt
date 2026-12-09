@@ -168,7 +168,10 @@ def seal_unsealed_runs(runs_dir: Path, seal_home: Path) -> "tuple[int, list[str]
                 seal_run(run, home=seal_home)
                 sealed += 1
             except LocalSealError as exc:
-                errors.append(f"{run.name}: {exc.code}")
+                # Another key signed its receipt (a run on a synthetic app):
+                # never this key's run, and not an error to repeat every cycle.
+                if exc.code != "receipt_signed_elsewhere":
+                    errors.append(f"{run.name}: {exc.code}")
     return sealed, errors
 
 

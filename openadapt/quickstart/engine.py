@@ -19,6 +19,7 @@ note (the demonstration typed another), and the check reads that run's note
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import importlib
 import inspect
 import json
@@ -255,6 +256,9 @@ class SealFacts:
 
     key_id: str
     sealed: int
+    #: The key registry that pins the demo key, for runs on the synthetic app:
+    #: ``openadapt verify --keys`` trusts the demo key only when it is named.
+    keys: Optional[Path] = None
 
 
 @dataclass
@@ -848,7 +852,12 @@ class FlowEngine:
         """
 
         # MockMed is the bundled synthetic app: its receipts get the demo key.
-        return seal_runs(runs, synthetic=True)
+        sealed = seal_runs(runs, synthetic=True)
+        if sealed is None:
+            return None
+        keys = self.root / DEMO_KEYS_FILE
+        keys.write_text(json.dumps(demo_key_registry(), indent=2) + "\n")
+        return dataclasses.replace(sealed, keys=keys)
 
     def seal_pages(
         self,
@@ -907,6 +916,8 @@ def seal_runs(runs: list[RunFacts], *, synthetic: bool = False) -> Optional[Seal
 
     try:
         from openadapt_flow.offline_seal import demo_signer_for, seal_home, seal_run
+        from openadapt_flow.receipt_record import verify_run_receipt
+        from openadapt_types.receipt import parse_registry
     except ImportError:
         return None
     # Every run gets a receipt, whatever its outcome; signing isn't grading.
@@ -914,8 +925,11 @@ def seal_runs(runs: list[RunFacts], *, synthetic: bool = False) -> Optional[Seal
     checked = [run for run in runs if run.checked]
     if synthetic:
         # No legacy seal.json: it has only this computer's Seal key, and a run
-        # on a synthetic app is never signed with that key. The receipt is it.
-        checked = [run for run in checked if is_signed_run(run.run_dir)]
+        # on a synthetic app is never signed with that key. The receipt is it,
+        # counted only when the demo key signed it: a receipt another key
+        # signed earlier was kept, not replaced.
+        demo = parse_registry(demo_key_registry())
+        checked = [r for r in checked if verify_run_receipt(r.run_dir, demo).ok]
         if not checked:
             return None
         return SealFacts(
@@ -930,6 +944,19 @@ def seal_runs(runs: list[RunFacts], *, synthetic: bool = False) -> Optional[Seal
         seal = seal_run(run.run_dir, home=seal_home(), enqueue=False)
         key_id = str(seal.key_id)
     return SealFacts(key_id=key_id, sealed=len(checked))
+
+
+#: Written beside the quickstart's runs: the demo key, pinned with role ``demo``.
+DEMO_KEYS_FILE = "demo-keys.json"
+
+
+def demo_key_registry() -> dict[str, Any]:
+    """An ``openadapt.receipt-keys/v1`` registry with this computer's demo key."""
+    from openadapt_flow.offline_seal import demo_signer_for, seal_home
+    from openadapt_types.receipt import REGISTRY_SCHEMA
+
+    entry = demo_signer_for(seal_home()).registry_entry()
+    return {"schema": REGISTRY_SCHEMA, "keys": [{**entry, "role": "demo"}]}
 
 
 def is_signed_run(run_dir: Path) -> bool:

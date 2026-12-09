@@ -156,4 +156,12 @@ def demo_app_refusal(
             "--workers or a read-back window. Nothing was executed."
         )
         return 2
+    if getattr(args, "surface", None) or getattr(cfg, "surfaces", None):
+        # A second app's target would open beside the demo app, under a
+        # receipt that says the whole run was synthetic.
+        print(
+            "REFUSED: --demo-app is one synthetic app; it can't bind a second "
+            "app with --surface or the config's surfaces:. Nothing was executed."
+        )
+        return 2
     return None

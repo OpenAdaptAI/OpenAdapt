@@ -467,6 +467,13 @@ def seal_run(
             raise LocalSealError(
                 "already_anchored", "an anchored Seal is public and is never replaced"
             )
+    signer = signer or signer_for(home)
+    if receipt_signed_elsewhere(run_dir, signer):
+        # A receipt another key signed (the demo key of a run on a synthetic
+        # app) is not this key's run: a Seal would vouch for it.
+        raise LocalSealError(
+            "receipt_signed_elsewhere", "receipt.json is signed by another key"
+        )
     outcome = report.get("execution_outcome")
     if not (isinstance(outcome, str) and re.match(_OUTCOME, outcome)):
         outcome = None
@@ -486,6 +493,22 @@ def seal_run(
     if enqueue:
         enqueue_for_batch(seal, home)
     return seal
+
+
+def receipt_signed_elsewhere(run_dir: Path, signer: "SealSigner") -> bool:
+    """``run_dir/receipt.json`` is signed, and not by ``signer``."""
+    from openadapt_flow import sealed_set
+    from openadapt_flow.seal_keys import KeyUnavailable
+
+    try:
+        envelope = json.loads(sealed_set.read_bytes(Path(run_dir) / "receipt.json"))
+        signers = {s.get("keyid") for s in envelope.get("signatures") or []}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return False  # no readable receipt: nothing to compare
+    try:
+        return bool(signers) and signer.key_id not in signers
+    except KeyUnavailable as exc:
+        raise LocalSealError(exc.code, str(exc)) from exc
 
 
 def seal_after_run(

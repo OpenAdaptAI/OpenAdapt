@@ -288,3 +288,90 @@ def test_demo_app_with_a_target_is_refused_before_a_worker_pool(tmp_path, monkey
     )
     with pytest.raises(SystemExit, match="serves its own app"):
         cli._cmd_replay(args)
+
+
+def test_a_refused_replay_never_seals_an_earlier_report_with_no_receipt(
+    home, tmp_path, monkeypatch
+):
+    """With receipts off the earlier demo run has no receipt.json to point at it."""
+    import openadapt_flow.__main__ as cli
+
+    run = _run(tmp_path, "earlier-demo-receipt-off")
+    bundle = _empty_bundle(tmp_path, monkeypatch)
+    argv = ["replay", str(bundle), "--workers", "1", "--run-dir", str(run)]
+    assert cli.main(argv) == 2
+    assert not (run / "seal.json").exists()
+    assert not (run / "receipt.json").exists()
+
+
+def test_a_replay_that_fails_mid_run_still_seals_its_own_report(
+    home, tmp_path, monkeypatch
+):
+    import openadapt_flow.__main__ as cli
+    from openadapt_flow.ir import RunReport
+
+    run = _run(tmp_path, "earlier")
+    report = RunReport(
+        workflow_name="w",
+        started_at="2026-12-09T00:00:00Z",
+        execution_outcome="HALTED",
+        results=[],
+    )
+
+    def fails_mid_run(args):
+        report.save(run)  # this invocation's own report
+        return 1
+
+    monkeypatch.setattr(cli, "_cmd_replay", fails_mid_run)
+    bundle = _empty_bundle(tmp_path, monkeypatch)
+    assert cli.main(["replay", str(bundle), "--run-dir", str(run)]) == 1
+    seal = json.loads((run / "seal.json").read_text())
+    assert seal["key_id"] == signer_for(home).key_id
+
+
+def test_no_caller_of_seal_run_machine_signs_a_demo_signed_run(home, tmp_path):
+    from openadapt_flow.offline_seal import LocalSealError, seal_run
+    from openadapt_flow.onprem_service import seal_unsealed_runs
+
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    demo = _run(runs, "demo-run")
+    real = _run(runs, "real-run")
+    assert receipt_after_run(demo, synthetic=True)
+    assert receipt_after_run(real)
+    assert seal_unsealed_runs(runs, home) == (1, [])
+    assert not (demo / "seal.json").exists()
+    assert (real / "seal.json").is_file()
+    with pytest.raises(LocalSealError) as refused:
+        seal_run(demo, home=home)
+    assert refused.value.code == "receipt_signed_elsewhere"
+    assert not (demo / "seal.json").exists()
+
+
+@pytest.mark.parametrize("where", ["flag", "config"])
+def test_demo_app_refuses_a_secondary_surface(tmp_path, monkeypatch, capsys, where):
+    """A second app's target would open beside the demo app under a demo receipt."""
+    import openadapt_flow.__main__ as cli
+    from openadapt_flow.ir import SurfaceSpec, Workflow
+
+    def never(*_a, **_k):
+        raise AssertionError("opened a browser under --demo-app with a second app")
+
+    surfaces = [SurfaceSpec(id="main", kind="web"), SurfaceSpec(id="app_2", kind="web")]
+    monkeypatch.setattr(
+        "openadapt_flow.ir.Workflow.load",
+        lambda _b: Workflow(name="w", steps=[], surfaces=surfaces),
+    )
+    monkeypatch.setattr("openadapt_flow.tutorial.start_demo_app_for_replay", never)
+    monkeypatch.setattr(cli, "_build_surface_backends", never)
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    argv = ["replay", str(bundle), "--demo-app", "--run-dir", str(tmp_path / "r")]
+    if where == "flag":
+        argv += ["--surface", "app_2=http://127.0.0.1:9/"]
+    else:
+        config = tmp_path / "deploy.yaml"
+        config.write_text("surfaces:\n  app_2:\n    url: http://127.0.0.1:9/\n")
+        argv += ["--config", str(config)]
+    assert cli._cmd_replay(cli.build_parser().parse_args(argv)) == 2
+    assert "REFUSED: --demo-app" in capsys.readouterr().out

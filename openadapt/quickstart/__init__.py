@@ -46,9 +46,13 @@ def next_steps(
     """
 
     def build(outcome: Outcome) -> NextSteps:
+        # Runs on the synthetic app are signed with the demo key, which verify
+        # trusts only when its registry is named.
+        keys = getattr(outcome.seal, "keys", None)
+        pin = f" --keys {quote(display_path(keys))}" if keys is not None else ""
         verify = None
         if outcome.seal is not None:
-            verify = hint(f"verify {quote(display_path(outcome.root))}")
+            verify = hint(f"verify {quote(display_path(outcome.root))}{pin}")
         if agent_serves_tutorial:
             agent = hint("agent serve --allow-run")
         else:
@@ -57,7 +61,7 @@ def next_steps(
             )
         return NextSteps(
             verify=verify,
-            verify_run=lambda run_dir: hint(f"verify {quote(display_path(run_dir))}"),
+            verify_run=lambda run: hint(f"verify {quote(display_path(run))}{pin}"),
             record=hint(f"record --backend web --url {YOUR_APP_URL} --out my-task"),
             agent=agent,
             keep=keep,

@@ -333,3 +333,29 @@ def test_a_synthetic_reward_contract_refuses_a_caller_key_dir(tmp_path: Path):
             RewardWorker(contract, data, key_dir=key_dir)
     demo = RewardWorker(contract, data, key_dir=data / "demo")
     assert demo.fingerprint == RewardWorker(contract, data).fingerprint
+
+
+def test_a_pre_marker_bundle_validated_in_memory_still_uses_the_demo_key(
+    tmp_path: Path,
+):
+    """RewardBundle.model_validate, not only load(), sees the seeded digest."""
+    from openadapt_flow.execute.keys import fingerprint_of
+    from openadapt_flow.mockmed.reward_seed import seed_mockmed
+    from openadapt_flow.reward.models import SYNTHETIC_APP_FILE, RewardBundle
+    from openadapt_flow.reward.worker import RewardWorker
+
+    data = tmp_path / "reward"
+    key = load_or_create_private_key(data)
+    contract = seed_mockmed(
+        data, key, "self_signed:" + fingerprint_of(key.public_key())
+    )["tier2"]
+    (contract / SYNTHETIC_APP_FILE).unlink()  # as the bundle was seeded on main
+    loaded = RewardBundle.load(contract)
+    fields = ("contract", "required_effects", "forbidden_effects", "oracle")
+    validated = RewardBundle.model_validate(
+        {"directory": tmp_path / "elsewhere", **{f: getattr(loaded, f) for f in fields}}
+    )
+    assert validated.synthetic_app is True
+    worker = RewardWorker(validated, data)
+    demo = load_or_create_private_key(data / "demo")
+    assert worker.fingerprint == fingerprint_of(demo.public_key())

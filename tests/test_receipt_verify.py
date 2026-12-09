@@ -561,7 +561,8 @@ def test_cli_refusal_cannot_sign_a_prior_report(tmp_path, monkeypatch):
     monkeypatch.setattr(offline_seal, "seal_after_run", legacy)
     result = cli.main(["replay", str(tmp_path / "unused"), "--run-dir", str(run)])
     assert result == 2
-    legacy.assert_called_once_with(run)
+    # The report is the earlier run's, byte for byte: neither Seal nor receipt.
+    legacy.assert_not_called()
     assert not (run / r.RECEIPT_FILE).exists()
 
 
@@ -1107,3 +1108,66 @@ def test_the_mockmed_quickstart_writes_no_legacy_seal_and_still_gets_its_page(
         signer_for(seal_home()).key_id, 1
     )
     assert (real.run_dir / "seal.json").is_file()
+
+
+def _quickstart_facts(run_dir: Path):
+    from openadapt.quickstart import engine
+
+    return engine.RunFacts(
+        index=1,
+        note="Synthetic note",
+        run_dir=run_dir,
+        execution_outcome="VERIFIED",
+        transaction_outcome=None,
+        checked=True,
+        records=0,
+        model_calls=0,
+        cost_usd=0.0,
+        effects_required=1,
+        effects_confirmed=1,
+        seconds=1.0,
+    )
+
+
+def test_the_printed_verify_command_checks_a_demo_quickstart_run(tmp_path):
+    """The command quickstart prints exits 0 on its own demo-signed runs.
+
+    Plain ``openadapt verify`` still refuses the demo key: it is never trusted
+    unless the demo key registry is named.
+    """
+    import shlex
+
+    from openadapt import cli
+    from openadapt.quickstart import engine, next_steps
+    from openadapt.quickstart.story import Outcome
+
+    root = tmp_path / "quickstart"
+    root.mkdir()
+    run = _quickstart_facts(_run(root, "VERIFIED", "run-1"))
+    sealed = engine.FlowEngine(root, visible=False).seal([run])
+    steps = next_steps(lambda c: c, cli._shell_quote, True)(
+        Outcome(root=root, seal=sealed)
+    )
+    for command in (steps.verify, steps.verify_run(run.run_dir)):
+        words = shlex.split(command)
+        assert words[0] == "verify"
+        checked = _verify(*words[1:])
+        assert checked.exit_code == 0, checked.output
+        assert "Demo key" in checked.output
+    plain = _verify(str(root))
+    assert plain.exit_code == 1
+    assert "unknown" in plain.output.lower()
+
+
+def test_seal_runs_counts_only_runs_the_demo_key_signed(tmp_path):
+    """A run already machine-signed keeps that receipt and is not counted as demo."""
+    from openadapt_flow.offline_seal import demo_signer_for, seal_home
+
+    from openadapt.quickstart import engine
+
+    machine = _quickstart_facts(_run(tmp_path, "VERIFIED", "machine"))
+    demo = _quickstart_facts(_run(tmp_path, "VERIFIED", "demo"))
+    assert receipt_after_run(machine.run_dir)  # this computer's Seal key
+    sealed = engine.seal_runs([machine, demo], synthetic=True)
+    assert sealed == engine.SealFacts(demo_signer_for(seal_home()).key_id, 1)
+    assert engine.seal_runs([machine], synthetic=True) is None

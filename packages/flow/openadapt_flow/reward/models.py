@@ -511,9 +511,18 @@ class RewardBundle(_Strict):
             forbidden_effects=forbidden,
             oracle=oracle,
             certificate=certificate,
-            synthetic_app=(base / SYNTHETIC_APP_FILE).is_file()
-            or contract.environment_digest in SYNTHETIC_ENVIRONMENT_DIGESTS,
         )
+
+    @model_validator(mode="after")
+    def _about_a_synthetic_app(self) -> "RewardBundle":
+        # Here, not in load(): a bundle built with model_validate is classified
+        # the same way, so its worker can't sign with the ordinary key.
+        if not self.synthetic_app and (
+            self.contract.environment_digest in SYNTHETIC_ENVIRONMENT_DIGESTS
+            or (Path(self.directory) / SYNTHETIC_APP_FILE).is_file()
+        ):
+            object.__setattr__(self, "synthetic_app", True)  # frozen model
+        return self
 
     @property
     def identity_keys(self) -> tuple[str, ...]:
