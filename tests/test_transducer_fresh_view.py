@@ -13216,3 +13216,136 @@ def test_r47_a_quoted_uri_ending_in_a_comma_is_that_uri() -> None:
     urn = compile_write_obligations("Set Ref to 'urn:example:A,'.")
     assert _r44_ok(urn, "Ref: 'urn:example:A,'")
     assert not _r44_ok(urn, "Ref: urn:example:A")
+
+
+def test_r48_a_one_character_qualifier_names_another_identity() -> None:
+    obs = compile_write_obligations(
+        "Open the record whose Zone A Code is 'N7'. Set Status to 'Ready'."
+    )
+    other = "Zone B Code: N7\nStatus: Ready"
+    assert not _r44_ok(obs, other)
+    assert not evaluate_reopened_record(obs, other, ["Ready"], ["N7"]).ok
+    own = "Zone A Code: N7\nStatus: Ready"
+    assert _r44_ok(obs, own)
+    assert evaluate_reopened_record(obs, own, ["Ready"], ["N7"]).ok
+
+
+def test_r48_a_field_label_never_shows_a_pinned_value() -> None:
+    obs = compile_write_obligations(
+        "Open the record with ID 'Batch'. Set Status to 'Ready'."
+    )
+    text = "Batch ID: B\nStatus: Ready"
+    assert not evaluate_reopened_record(obs, text, ["Ready"], ["Batch"]).ok
+    assert not _r44_ok(obs, text)
+    shown = "Batch ID: Batch\nStatus: Ready"
+    assert evaluate_reopened_record(obs, shown, ["Ready"], ["Batch"]).ok
+
+
+def test_r48_a_line_below_an_empty_field_is_its_value_before_a_bar() -> None:
+    obs = compile_write_obligations(
+        "Open the record with Ref 'A'. Set Status to 'Ready'."
+    )
+    text = "Note:\nA | Status: Ready"
+    assert not evaluate_reopened_record(obs, text, ["Ready"], ["A"]).ok
+    assert not _r44_ok(obs, text)
+    shown = "Ref:\nA | Status: Ready"
+    assert evaluate_reopened_record(obs, shown, ["Ready"], ["A"]).ok
+
+
+@pytest.mark.parametrize("label", ["Delivery Note", "ID"])
+def test_r48_a_field_a_write_matches_never_proves_a_fallback_identity(
+    label: str,
+) -> None:
+    obs = compile_write_obligations(
+        f"Open the record named 'Alpha'. Set {label} to 'Alpha'."
+    )
+    shown = "Note" if label == "Delivery Note" else label
+    text = f"Name: Beta\n{shown}: Alpha"
+    assert not _r44_ok(obs, text)
+    assert not evaluate_reopened_record(obs, text, ["Alpha"], ["Alpha"]).ok
+    both = f"Name: Alpha\n{shown}: Alpha"
+    assert _r44_ok(obs, both)
+    assert evaluate_reopened_record(obs, both, ["Alpha"], ["Alpha"]).ok
+
+
+def test_r48_a_spaced_sign_keeps_its_units_case_and_refuses_a_rate() -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+    from openadapt.transducer_quantity import quantity_count
+
+    v = "https://docs.test/Q for + 5 MW"
+    assert not value_in_confirmed_writes(v, [v.replace("MW", "mW")])
+    assert value_in_confirmed_writes(v, [f"Sent {v}."])
+    assert quantity_count("Output + 5 MW", "Output + 5 MW / 10 kg") == 0
+    assert not value_in_confirmed_writes("Output + 5 MW", ["Output + 5 MW / 10 kg"])
+    assert not value_in_confirmed_writes("Output + 5 MW", ["Output + 5 mW"])
+    assert value_in_confirmed_writes("Output + 5 MW", ["Output + 5 MW"])
+
+
+def test_r48_a_spaced_percent_after_a_suffix_amount_makes_it_another() -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    v = "https://w.test/J for + 8 CHF"
+    assert not value_in_confirmed_writes(v, [v + " %"])
+    assert value_in_confirmed_writes(v, [f"Sent {v}."])
+    assert not _r23_repeat(v, f"Save {v} then {v} %")
+    assert _r23_repeat(v, f"Save {v} then {v} again.")
+
+
+def test_r48_a_spaced_sign_amount_said_twice_allows_its_repeat() -> None:
+    from openadapt.transducer_quantity import money_count, quantity_count
+
+    v, said = "+ 24 CHF", "Save + 24 CHF then save + 24 CHF again."
+    assert money_count(v, said) == 2
+    assert quantity_count(v, said) == 2
+    assert _r23_repeat(v, said)
+    assert not _r23_repeat(v, "Save + 24 CHF then save + 24 CHF % again.")
+
+
+def test_r48_a_uris_literal_last_period_or_paren_is_its_own() -> None:
+    from openadapt.transducer_fields import iter_uri_spans, uris_of
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    obs = compile_write_obligations(
+        "Fill in these fields:\n- Link: 'https://kb.test/file.'"
+    )
+    assert [o.expected_value for o in obs if o.kind == "write"] == [
+        "https://kb.test/file."
+    ]
+    assert not _r44_ok(obs, "Link: https://kb.test/file")
+    assert not value_in_confirmed_writes(
+        "https://kb.test/file.", ["https://kb.test/file"]
+    )
+    assert value_in_confirmed_writes("https://kb.test/file.", ["https://kb.test/file."])
+    cut, whole = "https://kb.test/wiki/Item_(draft", "https://kb.test/wiki/Item_(draft)"
+    assert uris_of(f"See {whole} now") == {whole}
+    assert uris_of(f"(see {cut.replace('_(draft', '')})") == {
+        "https://kb.test/wiki/Item"
+    }
+    assert iter_uri_spans("(https://a.test/P)") == [(1, 17)]
+    assert not value_in_confirmed_writes(cut, [whole])
+    assert not value_in_confirmed_writes(cut, [f"See {whole} now"])
+    assert value_in_confirmed_writes(whole, [f"See {whole}."])
+    cut_obs = compile_write_obligations(f"Set Link to '{cut}'.")
+    assert not _r44_ok(cut_obs, f"Link: {whole}")
+    assert _r44_ok(cut_obs, f"Link: '{cut}'")
+
+
+def test_r48_a_field_value_uri_keeps_its_last_comma() -> None:
+    from openadapt.transducer_fields import uris_of
+
+    pin = "https://kb.test/p,"
+    ident = CompiledFieldObligation("id", "record_identity", "Ref", pin)
+    write = CompiledFieldObligation("w", "write", "Status", "Ready")
+    text = f"Ref: {pin}\nStatus: Ready"
+    assert uris_of(f"Ref: {pin}") == {pin}
+    assert _r44_ok([ident, write], text)
+    assert evaluate_reopened_record([ident, write], text, ["Ready"], [pin]).ok
+    assert uris_of(f"See {pin} now") == {"https://kb.test/p"}
+
+
+def test_r48_a_value_is_keeps_a_uris_own_last_period() -> None:
+    from openadapt.transducer_v3_runtime import _value_is
+
+    assert not _value_is("https://kb.test/file", "https://kb.test/file.")
+    assert _value_is("https://kb.test/file.", "https://kb.test/file.")
+    assert _value_is("https://kb.test/Case.", "https://kb.test/Case")

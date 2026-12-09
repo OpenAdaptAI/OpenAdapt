@@ -39,6 +39,7 @@ from openadapt.transducer_fields import (
     current_fields,
     mask_uris,
     mask_uris_but,
+    shows_whole_uri,
     uri_spans,
     uris_of,
     without_history_fields,
@@ -753,8 +754,10 @@ def _value_is(shown: str, value: str, label: str = "") -> bool:
     if url_key(value) or url_key(shown):
         # A URL alone, as URLs compare (:func:`url_key`): a query's own
         # punctuation is part of it (``?op=.`` is not ``?op=``), a
-        # sentence's end after a path is not (``https://a.test/Case.``).
-        return url_key(shown) == url_key(value)
+        # sentence's end after a path is not (``https://a.test/Case.``),
+        # but one the value ends with is its own (``https://a.test/file.``
+        # is never ``https://a.test/file``: :func:`shows_whole_uri`).
+        return url_key(shown) == url_key(value) and shows_whole_uri(value, shown)
     if value.strip() and not any(ch.isalnum() for ch in value):
         # Punctuation alone (``.``, ``-``, ``/``): that, never ``!``, ``/!``
         # or ``""``.

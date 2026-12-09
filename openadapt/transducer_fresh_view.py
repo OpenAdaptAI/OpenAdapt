@@ -36,6 +36,7 @@ from urllib.parse import urlsplit
 from openadapt.transducer_fields import (
     current_fields,
     mask_uris_but,
+    shows_whole_uri,
     uris_of,
     without_history_fields,
 )
@@ -267,6 +268,8 @@ def has_whole_token(value: str, text: str) -> bool:
     want = _norm(value)
     if not want:
         return False
+    if not shows_whole_uri(value, text):
+        return False  # ``https://kb.test/file`` is never ``https://kb.test/file.``
     if has_own_url(value):
         # Each URL in it stands alone, its path, query and fragment in their
         # own case (``https://a.test/Case`` is not ``https://a.test/case``):

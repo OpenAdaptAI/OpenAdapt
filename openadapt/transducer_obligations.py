@@ -32,8 +32,10 @@ from openadapt.transducer_fields import (
     history_header,
     iter_uri_spans,
     mask_uris,
+    shows_whole_uri,
     split_fields,
     uris_of,
+    value_below,
     without_history_fields,
 )
 from openadapt.transducer_quantity import (
@@ -525,6 +527,33 @@ def _label_tokens(label: str) -> set[str]:
     }
 
 
+def _own_write_label(ob: CompiledFieldObligation, label: str) -> bool:
+    """A read-back field ``label`` is ``ob``'s own as labels compare, each
+    unit in parentheses in its own case wherever it is (``weight (Mg) per
+    shipment``; ``Weight (mg) per shipment`` is another field's), as the
+    shared matcher binds a label (``ID`` for ``Set ID``)."""
+    return unit_label_key(label) in {unit_label_key(lb) for lb in _labels(ob)}
+
+
+def _write_field(ob: CompiledFieldObligation, label: str) -> bool:
+    """A read-back field ``label`` is one :func:`_write_value_proven` reads
+    ``ob``'s written value from: its own (:func:`_own_write_label`), or one
+    sharing a word with its label (``Note`` for ``Delivery Note``,
+    ``Billing Currency`` for ``Default Currency``), never its history
+    (``Previous Weight (Mg)``) nor one naming another unit or note anywhere
+    in it, in any case (``Weight (mg)`` or ``Weight (mg) per shipment`` for
+    ``Weight (Mg)``). The same fields never show a fallback identity
+    (:func:`_not_identity_field`): what they show is the value written."""
+    if _own_write_label(ob, label):
+        return True
+    wanted = set().union(*(_label_tokens(lb) for lb in _bind_labels(ob)))
+    words = _label_tokens(label)
+    if not wanted & words or (words - _label_tokens(ob.label or "")) & HISTORY_WORDS:
+        return False
+    notes = _label_notes(ob.label or "")
+    return not notes or _label_notes(label) in (set(), notes)
+
+
 def _write_value_proven(ob: CompiledFieldObligation, text: str) -> bool:
     """A written value is proven by the read-back's field for its label.
 
@@ -545,8 +574,7 @@ def _write_value_proven(ob: CompiledFieldObligation, text: str) -> bool:
     # Labels as labels compare, each unit in parentheses in its own case
     # wherever it is (``weight (Mg) per shipment``): ``Weight (mg) per
     # shipment`` is another field's.
-    names = {unit_label_key(label) for label in _labels(ob)}
-    exact = [(lb, v) for lb, v in lines if unit_label_key(lb) in names]
+    exact = [(lb, v) for lb, v in lines if _own_write_label(ob, lb)]
     if exact:
         # Each field up to the next one on its line (:func:`_field_parts`),
         # and every one of them must be it (``Weight (Mg): 9`` beside or
@@ -573,25 +601,15 @@ def _write_value_proven(ob: CompiledFieldObligation, text: str) -> bool:
             return result.verdict is Verdict.MATCH and not any(
                 _unit_case_differs(v, ob.expected_value)
                 or _other_unit(ob.expected_value, v, own_units)
+                or not shows_whole_uri(ob.expected_value, v)
                 for v in bound
             )
-    wanted = set().union(*(_label_tokens(lb) for lb in _bind_labels(ob))) or set()
-    own_words = _label_tokens(ob.label or "")
-    notes = _label_notes(ob.label or "")
     # Every line of one label must hold the value: ``Weight (Mg): 9`` stands
     # against ``Weight (Mg): 5``, whichever comes first.
     by_label: dict[str, list[str]] = {}
     for label, value in lines:
-        if not (wanted & _label_tokens(label) and value.strip()):
-            continue
-        if (_label_tokens(label) - own_words) & HISTORY_WORDS:
-            continue  # ``Previous Weight (Mg)`` is its history, never the field
-        if notes and _label_notes(label) not in (set(), notes):
-            # Another unit or note anywhere in it, in any case (``Weight
-            # (mg)`` or ``Weight (mg) per shipment`` for ``Weight (Mg)``):
-            # another field's.
-            continue
-        by_label.setdefault(unit_label_key(label), []).append(value)
+        if value.strip() and _write_field(ob, label):
+            by_label.setdefault(unit_label_key(label), []).append(value)
     for values in by_label.values():
         for value in values:
             if not _whole_line_value_matches(
@@ -637,6 +655,8 @@ def _whole_line_value_matches(
     wanted = uris_of(expected)
     if wanted and not wanted <= uris_of(value):
         return False  # ``urn:example:abc`` is never ``urn:example:ABC``
+    if not shows_whole_uri(expected, value):
+        return False  # ``https://kb.test/file`` is never ``https://kb.test/file.``
     want, seen = currency_of(_bare(expected)), currency_of(_bare(value))
     if want and seen and want != seen:
         return False  # ``USD 5.00`` or ``$5.00`` is never ``5.00 EUR``
@@ -744,14 +764,16 @@ def _not_identity_field(
     ``Record ID``) or in text no field holds (a heading, ``Record #A``),
     never in another field (``Note: A``); a ``record`` one in any. A
     fallback one (``named 'Alpha'``) never in a field one of ``written``
-    names (``Note: Alpha`` for ``Set Note to 'Alpha'``)."""
+    names, as the write's own check reads it (:func:`_write_field`: ``Note:
+    Alpha`` for ``Set Note to 'Alpha'`` or ``Set Delivery Note to 'Alpha'``,
+    ``ID: Alpha`` for ``Set ID to 'Alpha'``)."""
     own = set() if ob.fallback else _identity_label_tokens(ob.label or "")
     if not own <= {"record"}:
         return lambda label: not own <= _identity_label_tokens(label)
-    mine = [_label_tokens(w.label or "") for w in written if w.kind == "write"]
-    if not (ob.fallback and any(mine)):
+    mine = [w for w in written if w.kind == "write" and w.label]
+    if not (ob.fallback and mine):
         return None
-    return lambda label: any(w and w <= _label_tokens(label) for w in mine)
+    return lambda label: any(_write_field(w, label) for w in mine)
 
 
 def identity_scope(
@@ -760,38 +782,48 @@ def identity_scope(
     written: Sequence[CompiledFieldObligation] = (),
 ) -> str:
     """``text`` with each field that never shows ``ob``'s identity blanked
-    (:func:`_not_identity_field`): where a pinned value may stand for it."""
-    other = _not_identity_field(ob, written)
-    return _unlabeled(text, other) if other else text
+    (:func:`_not_identity_field`), and every other field's label: where a
+    pinned value may stand for it, a field's value or text no field holds,
+    never a label (``Batch ID: B`` shows no ``Batch``)."""
+    return _unlabeled(text, _not_identity_field(ob, written), values=True)
 
 
-def _unlabeled(text: str, blank: Callable[[str], bool] | None = None) -> str:
+def _unlabeled(
+    text: str, blank: Callable[[str], bool] | None = None, values: bool = False
+) -> str:
     """``text`` with every ``Label: value`` field blanked
     (:data:`~openadapt.transducer_fields.FIELD_PART`), or only those whose
     label ``blank`` takes, one space for each character, and so the value
     on the next non-empty line of one shown with none on its own (``Note:``
-    then ``A``), unless that line starts another field: what is left is
-    text no such field holds."""
+    then ``A``, or ``A | Status: Ready``: :func:`~openadapt.
+    transducer_fields.value_below`): what is left is text no such field
+    holds. With ``values``, every other field keeps only its value, its
+    label blanked too."""
     lines = []
     below = False  # a field above left its value to this line
     for line in str(text).splitlines():
         if below and line.strip():
             below = False
-            if not FIELD_PART.match(line):
-                line = " " * len(line)
+            span = value_below(line)
+            if span:
+                line = line[: span[0]] + " " * (span[1] - span[0]) + line[span[1] :]
         for a, b in _field_spans(line):
             m = FIELD_PART.match(line[a:b])
             if m and (blank is None or blank(m["label"])):
                 line = line[:a] + " " * (b - a) + line[b:]
                 below = not m["value"] and b == len(line)
+            elif m and values:
+                line = line[:a] + " " * m.start("value") + line[a + m.start("value") :]
         lines.append(line)
     return "\n".join(lines)
 
 
 def _shows_identity(want: str, value: str) -> bool:
-    return evaluate_field(
-        want, value
-    ).verdict is Verdict.MATCH and not _unit_case_differs(value, want)
+    return (
+        evaluate_field(want, value).verdict is Verdict.MATCH
+        and not _unit_case_differs(value, want)
+        and shows_whole_uri(want, value)
+    )
 
 
 #: Words a label names a record's identity with (``Ref``, ``Record ID``,
@@ -802,9 +834,13 @@ _IDENTITY_WORDS = frozenset(
 
 
 def _identity_label_tokens(label: str) -> set[str]:
-    """:func:`_label_tokens`, but ``id`` kept: an ``ID`` label names a field."""
+    """:func:`_label_tokens`, but ``id`` kept, an ``ID`` label names a field,
+    and so is a one-character qualifier, a capital or a digit (``A`` of
+    ``Zone A Code``, ``2`` of ``Line 2 Ref``): ``Zone B Code`` is another
+    field."""
     words = set(re.findall(r"[a-z0-9]+", label.lower()))
-    return _label_tokens(label) | (words & {"id"})
+    one = re.findall(r"(?<![A-Za-z0-9])[A-Z0-9](?![A-Za-z0-9])", label)
+    return _label_tokens(label) | (words & {"id"}) | {c.lower() for c in one}
 
 
 def identity_contradicted(ob: CompiledFieldObligation, text: str) -> bool:

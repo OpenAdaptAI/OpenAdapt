@@ -171,20 +171,69 @@ _URI_BODY = re.compile(r"(?:[^\s|;,]|[;,]+(?=[^\s|;,]))*")
 #: ending running prose is a sentence's, as its callers read it.
 _URI_TRAIL = re.compile(r"[.,;:)\]}>'\"]+$")
 
+#: Each closing bracket a URI may hold, and the one that opens it.
+_URI_OPENERS = {")": "(", "]": "[", "}": "{"}
+
+#: What may stand before a URI that is all of its line's value: nothing, or
+#: a ``Label:`` after any list mark (``Ref: https://a.test/P,``, ``- Link:
+#: https://a.test/P;``), as :data:`FIELD_PART` reads one.
+_VALUE_HEAD = re.compile(rf"[ \t]*{_LIST_MARK}(?:[^:=\n]{{1,80}}?[ \t]*[:=][ \t]*)?")
+
+
+def _whole_value_end(text: str, start: int) -> int | None:
+    """Where the URI at ``start`` ends when it is all of a value: all of
+    ``text`` or of its line's value (:data:`_VALUE_HEAD`), nothing but
+    space after it on that line and no space or ``|`` inside it; else
+    ``None``. Such a URI was put there whole, so a ``,`` or ``;`` ending it
+    is its own (``https://a.test/P,``, ``Ref: https://a.test/P,``): no
+    list or clause goes on after it."""
+    head = max(text.rfind("\n", 0, start), text.rfind("\r", 0, start)) + 1
+    if not _VALUE_HEAD.fullmatch(text, head, start):
+        return None
+    rest = re.compile(r"[^\n\r]*").match(text, start).group().rstrip()
+    return None if re.search(r"[\s|]", rest) else start + len(rest)
+
+
+def _trimmed_end(text: str, start: int, end: int) -> int:
+    """``end`` of the URI ``text[start:end]`` without what ends its body
+    but is never its own (:data:`_URI_TRAIL`): a closing bracket only where
+    the URI opens none for it (``(https://a.test/P)`` ends at ``P``,
+    ``https://a.test/wiki/Item_(draft)`` keeps its ``)``), and a period
+    only where no query's ``=``, ``&``, ``?`` or ``#`` leaves it a value
+    (``?op=.``)."""
+    trail = _URI_TRAIL.search(text, start, end)
+    if not trail:
+        return end
+    while end > trail.start():
+        ch = text[end - 1]
+        if ch in _URI_OPENERS:
+            body = text[start : end - 1]
+            if body.count(_URI_OPENERS[ch]) > body.count(ch):
+                break  # the URI opened it: its own
+        elif ch == ".":
+            dots = re.search(r"\.*$", text[start:end]).start() + start
+            if text[dots - 1 : dots] and text[dots - 1] in "=&?#":
+                break  # a query's empty value (``?op=.``)
+        end -= 1
+    return end
+
 
 def iter_uri_spans(text: str) -> list[tuple[int, int]]:
     """Where each URI in ``text`` starts and ends, the one reading every
     check takes a URI by. One right after an opening quote is all up to its
     closing quote, punctuation inside them its own and the quote never
     (``'urn:example:A,'`` holds ``urn:example:A,``, ``"urn:example:A"!``
-    ``urn:example:A``). Any other runs to a space or ``|`` (:data:`_URI_BODY`),
-    quotes inside it its own (``data:text/plain,'$1234.00'``), without the
-    period, separator, closing bracket or quote after it
-    (:data:`_URI_TRAIL`), but for a ``.`` right after a query's ``=``,
-    ``&``, ``?`` or ``#``: that value's own (``?op=.``). One that is all of
-    ``text``, nothing before it and no space or ``|`` in it (a value
-    already unquoted), keeps a ``,`` or ``;`` ending it, which no sentence
-    put there (``https://a.test/P,``)."""
+    ``urn:example:A``). Any other runs to a space or ``|``
+    (:data:`_URI_BODY`), quotes inside it its own
+    (``data:text/plain,'$1234.00'``), without the period, separator,
+    closing bracket or quote after it (:func:`_trimmed_end`), but for a
+    bracket it opens (``https://a.test/wiki/Item_(draft)``) or a ``.``
+    right after a query's ``=``, ``&``, ``?`` or ``#``: that value's own
+    (``?op=.``). One that is all of a value, all of ``text`` or of its line
+    after a ``Label:`` (:func:`_whole_value_end`), keeps a ``,`` or ``;``
+    ending it too (``https://a.test/P,``, ``Ref: https://a.test/P,``); a
+    period after it may still end a sentence (``https://a.test/Case.``),
+    though one a value asks for is its own (:func:`shows_whole_uri`)."""
     spans: list[tuple[int, int]] = []
     at = 0
     for m in _URI_START.finditer(text):
@@ -198,16 +247,43 @@ def iter_uri_spans(text: str) -> list[tuple[int, int]]:
                 spans.append((start, end))
                 at = end
                 continue
-        alone = start == 0 and not re.search(r"[\s|]", text)
-        end = len(text) if alone else _URI_BODY.match(text, start).end()
-        trail = _URI_TRAIL.search(text, start, end)
-        if trail and not (alone and re.fullmatch(r"[,;]+", trail.group())):
-            own = re.match(r"\.*", trail.group()).end()
-            keep = own if text[trail.start() - 1] in "=&?#" else 0
-            end = trail.start() + keep
+        whole = _whole_value_end(text, start)
+        body = _URI_BODY.match(text, start).end() if whole is None else whole
+        end = _trimmed_end(text, start, body)
+        if whole is not None and re.fullmatch(r"[,;]+", text[end:whole]):
+            end = whole  # a value's own ``,`` or ``;``
         spans.append((start, end))
         at = end
     return spans
+
+
+def _own_uri_end(value: str) -> str:
+    """``value``, as typed or asked for, when it is one URI and nothing else,
+    perhaps quoted, ending with what a URI in running text never keeps
+    (:func:`_trimmed_end`: the ``.`` of ``https://kb.test/file.``, the
+    ``)`` of ``'https://kb.test/P)'``): all of it, that end its own; else
+    ``""``."""
+    m = re.fullmatch(r"\s*(['\"]?)(\S+?)\1\s*", str(value))
+    token = m.group(2) if m else ""
+    spans = iter_uri_spans(token)
+    cut = bool(spans) and spans[0][0] == 0 and spans[0][1] < len(token)
+    return token if cut else ""
+
+
+def shows_whole_uri(value: str, text: str) -> bool:
+    """``text`` shows the URI ``value`` is all of with the end it asks for
+    (:func:`_own_uri_end`), never cut short: ``https://kb.test/file`` is
+    not ``https://kb.test/file.``. What the URI must not run on into
+    (``https://kb.test/file.x``) its other checks read (:func:`uris_of`).
+    A value that asks for no such end holds nothing this checks."""
+    uri = _own_uri_end(value)
+    if not uri:
+        return True
+    want = _uri_as_compared(uri)
+    return any(
+        _uri_as_compared(text[a : a + len(uri)]) == want
+        for a, _b in iter_uri_spans(text)
+    )
 
 
 def mask_uris(text: str) -> str:
@@ -390,6 +466,17 @@ _HISTORY_LABEL_WORDS = HISTORY_WORDS | {"was"}
 _STARTS_FIELD = re.compile(_LABEL_AHEAD, re.I)
 
 
+def value_below(line: str) -> tuple[int, int] | None:
+    """Where ``line``, the next non-empty line under a ``Label:`` shown with
+    no value, holds that value, as :data:`_NEXT_LINE_VALUE` reads it: its
+    first field (:func:`_field_spans`), up to a ``|``, ``,`` or ``;`` that
+    starts another (``A`` of ``A | Status: Ready``), unless the line starts
+    a field itself (``Status: Ready``); else ``None``."""
+    if not line.strip() or _STARTS_FIELD.match(line):
+        return None
+    return _field_spans(line)[0]
+
+
 def without_history_fields(text: str) -> str:
     """``text`` with each field whose own label names history blanked
     (:data:`_HISTORY_LABEL_WORDS`: ``Previous URL: https://a.test/Case``,
@@ -403,8 +490,9 @@ def without_history_fields(text: str) -> str:
     for line in str(text).splitlines():
         if below and line.strip():
             below = False
-            if not _STARTS_FIELD.match(line):
-                a, b = _field_spans(line)[0]
+            span = value_below(line)
+            if span:
+                a, b = span
                 line = line[:a] + " " * (b - a) + line[b:]
         for a, b in _field_spans(line):
             m = FIELD_PART.match(line[a:b])

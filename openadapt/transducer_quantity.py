@@ -181,16 +181,28 @@ _SPACED_SIGN = "[-+\u2212\u2013\u00b1]"
 #: (``Total \u2014 \u20ac123.00``, ``\u2014\u20ac123.00``).
 _AMOUNT_NUMBER = _quantity_number(_SPACED_SIGN, spaced=True)
 
-#: :data:`_AMOUNT_NUMBER` alone: a value's number before its unit or code
-#: (``+ 5 EUR``, ``- 5 EUR``).
-_VALUE_NUMBER = re.compile(_AMOUNT_NUMBER)
-
 
 def _tight(number: str) -> str:
     """``number`` with no space between its sign and its digits (``+ 5``
     reads ``+5``): one amount however it is spaced, its ``+`` its own
     (:func:`_plus_signed`)."""
     return re.sub(rf"^({_SPACED_SIGN})[^\S\n]+", r"\1", number)
+
+
+#: A quantity's number, its sign a space apart or not (``+ 5 MW``, ``\u2212
+#: 123 Mg``, ``+5 MW``, :data:`_QUANTITY_NUMBER`), read as one
+#: (:func:`_tight`): ``+ 5 MW`` keeps its unit's case and is never part of a
+#: rate (``+ 5 MW / 10 kg``) as ``+5 MW`` is, nor another quantity's ``5 MW``.
+_SIGNED_NUMBER = _quantity_number(rf"(?:{_SPACED_SIGN}[^\S\n]+|{_SIGN})")
+
+
+def _number_pattern(number: str) -> str:
+    """``number`` (:func:`_tight`) as a pattern, its exponent letter in either
+    case and its sign a space apart or not (``+ 5`` for ``+5``)."""
+    sign = re.match(_SPACED_SIGN, number)
+    head = rf"{re.escape(sign.group())}[^\S\n]*" if sign else ""
+    rest = number[1:] if sign else number
+    return head + re.escape(_number_as_compared(rest)).replace("e", "[eE]")
 
 
 _QUANTITY_START = (
@@ -245,7 +257,7 @@ _SPACED_JOIN = (
 #: Mg-h``, ``123 Mg.m``), though a sentence may end right after it (``123
 #: Mg.``), or a footnote mark (``123 Mg*``). The page's read-back and the
 #: count of the task's mentions both end it here.
-_QUANTITY_END = rf"(?![\w/-]|{_PRODUCT}{_UNIT_CHAR}|\.\w|{_SPACED_JOIN})"
+_QUANTITY_END = rf"(?![\w/-]|{_PRODUCT}{_UNIT_CHAR}|\.\w|{_SPACED_JOIN}|[^\S\n]*%)"
 
 #: A whole unit, a compound one whole however many parts it has, joined by
 #: bars or products, a space apart or not when a unit follows (``Mg/kg/day``,
@@ -275,15 +287,7 @@ def _unit_pattern(unit: str) -> str:
 #: per shipment``), bounded as :data:`_QUANTITY_START` and
 #: :data:`_QUANTITY_END` bound it.
 _EMBEDDED_QUANTITY = re.compile(
-    rf"{_QUANTITY_START}({_QUANTITY_NUMBER})[^\S\n]*({_UNIT}){_QUANTITY_END}"
-)
-
-#: :data:`_EMBEDDED_QUANTITY` with its sign a space before its number (``+ 5
-#: EUR``, ``- 5 EUR``, ``\u2212 5 kg``): the sign is its own (``+5 EUR``,
-#: :func:`_tight`), never another quantity's ``5 EUR``.
-_SPACED_SIGNED_QUANTITY = re.compile(
-    rf"{_QUANTITY_START}({_SPACED_SIGN}[^\S\n]+{_quantity_number('')})"
-    rf"[^\S\n]*({_UNIT}){_QUANTITY_END}"
+    rf"{_QUANTITY_START}({_SIGNED_NUMBER})[^\S\n]*({_UNIT}){_QUANTITY_END}"
 )
 
 #: A quantity read as one part of a concentration may be (``5 mg`` and ``100
@@ -294,7 +298,7 @@ _SPACED_SIGNED_QUANTITY = re.compile(
 #: mg/100 mL``, ``5 \u20ac/100 mL``).
 _QUANTITY_PART = re.compile(
     rf"(?:{_QUANTITY_START}|(?<=[^\W\d_]/|[{_CURRENCY}]/))"
-    rf"({_QUANTITY_NUMBER})[^\S\n]*({_UNIT})"
+    rf"({_SIGNED_NUMBER})[^\S\n]*({_UNIT})"
     rf"(?![\w-]|/(?![^\S\n]*\.?\d)|{_PRODUCT}{_UNIT_CHAR}|\.\w)"
 )
 
@@ -305,10 +309,10 @@ _QUANTITY_PART = re.compile(
 #: quantity is the denominator (``100 mL`` of ``5 mg / 100 mL``), never one
 #: alone.
 _NUMERATOR_BAR = re.compile(
-    rf"(?:{_QUANTITY_NUMBER}[^\S\n]*{_unit_alternation()}"
+    rf"(?:{_SIGNED_NUMBER}[^\S\n]*{_unit_alternation()}"
     rf"(?:[^\S\n]*{_UNIT_JOIN}[^\S\n]*{_unit_alternation()})*"
     rf"|(?:[{_CURRENCY}]|{_CODES}(?![^\W\d_]))[^\S\n]*{_AMOUNT_NUMBER}"
-    rf"|{_QUANTITY_NUMBER}[^\S\n]*(?:[{_CURRENCY}]|{_CODES}(?![^\W\d_])))"
+    rf"|{_SIGNED_NUMBER}[^\S\n]*(?:[{_CURRENCY}]|{_CODES}(?![^\W\d_])))"
     r"[^\S\n]*/[^\S\n]*$"
 )
 
@@ -439,11 +443,6 @@ def _number_as_compared(number: str) -> str:
     return number.replace("E", "e")
 
 
-def _number_pattern(number: str) -> str:
-    """``number`` as a pattern, its exponent letter in either case."""
-    return re.escape(_number_as_compared(number)).replace("e", "[eE]")
-
-
 def _unit_case_differs(shown: str, value: str) -> bool:
     """``shown`` and ``value`` are one text but for the case of a unit after
     a number in it (``5 mg``, ``5 Mg``, ``\u2212123 Mg per shipment``, ``5
@@ -462,14 +461,11 @@ def _value_unit(text: str) -> tuple[str, str]:
     :data:`_PREFIX_QUANTITY`), perhaps ending a sentence, the unit's case
     kept; else ``("", "")``."""
     value = _unquoted(_squash(text))
-    m = re.fullmatch(rf"({_NUMBER.pattern})[^\S\n]*({_UNIT})\.?", value)
+    # Its sign a space before its number its own (``+ 5 MW``, ``+ 5 EUR``):
+    # ``+5``, never ``5`` (:data:`_SIGNED_NUMBER`).
+    m = re.fullmatch(rf"({_SIGNED_NUMBER})[^\S\n]*({_UNIT})\.?", value)
     if m and _is_unit(m.group(2)):
-        return m.group(1), _joined(m.group(2))
-    # An amount's sign a space before its number is its own (``+ 5 EUR``,
-    # ``EUR + 5``, ``\u20ac - 5``): ``+5``, never ``5``.
-    m = re.fullmatch(rf"({_VALUE_NUMBER.pattern})[^\S\n]*({_UNIT})\.?", value)
-    if m and (m.group(2) in _CURRENCY_CODES or m.group(2) in _CURRENCY):
-        return _tight(m.group(1)), m.group(2)
+        return _tight(m.group(1)), _joined(m.group(2))
     amount = _PREFIX_QUANTITY.fullmatch(re.sub(r"\.$", "", value))
     if amount:
         sign, currency, number = amount.groups()
@@ -547,8 +543,7 @@ def money_count(value: str, text: str) -> int:
     squashed = _without_uris(_squash(text))
     found = [
         (m.start(), _tight(m.group(1)), m.group(2))
-        for pattern in (_EMBEDDED_QUANTITY, _SPACED_SIGNED_QUANTITY)
-        for m in pattern.finditer(squashed)
+        for m in _EMBEDDED_QUANTITY.finditer(squashed)
     ] + [
         (m.start(), "".join(_amount_parts(m)[::2]), m.group(2))
         for pattern in (_PREFIX_QUANTITY, _CODE_QUANTITY)
@@ -581,7 +576,7 @@ def _quantities(text: str) -> list[tuple[str, str]]:
         return [(_number_as_compared(number), unit)]
     squashed = _squash(text)
     found = [
-        (m.start(), _number_as_compared(m.group(1)), _joined(m.group(2)))
+        (m.start(), _number_as_compared(_tight(m.group(1))), _joined(m.group(2)))
         for m in _EMBEDDED_QUANTITY.finditer(squashed)
         if _is_unit(m.group(2))
     ] + [
@@ -640,7 +635,7 @@ def _quantity_pieces(text: str) -> list[tuple[str, str]]:
     out, at = [], 0
     for m in _QUANTITY_PART.finditer(text):
         if _is_unit(m.group(2)):
-            number = _number_as_compared(m.group(1))
+            number = _number_as_compared(_tight(m.group(1)))
             unit = _unit_as_compared(m.group(2))
             between, quantity = text[at : m.start()], f"{number} {unit}"
             out += [(between, between.lower()), (quantity, quantity)]
@@ -731,21 +726,27 @@ def urls_shown(value: str, text: str) -> bool:
     whose quotes make the ``,`` its own. A ``!`` or ``?`` ending running
     prose ends its sentence (``See https://a.test/Case!``), never a query's
     own value (``?op=!`` is not ``?op=``)."""
-    shown, squashed = set(), _squash(text)
-    enclosing = iter_uri_spans(squashed)
-    for m in _STANDALONE_URL.finditer(squashed):
-        if any(a < m.start() < b for a, b in enclosing):
-            continue  # inside another URI token, never one alone
-        end = next((b for a, b in enclosing if a == m.start()), m.end())
-        token = squashed[m.start() : end]
-        shown.add(url_as_compared(token))
-        if end == len(squashed) and _ends_prose_line(text, token):
-            # Unquoted, ending running prose, a ``!`` or ``?`` ends its
-            # sentence; anywhere else it is the URL's own
-            # (``"https://a.test/?op=read!"``, ``https://a.test/?op=read!``).
-            bare = token.rstrip("!?")
-            if not bare.endswith(_QUERY_ENDS):
-                shown.add(url_as_compared(bare))
+    shown = set()
+    # Each line read apart, as a field's value shows a URL whole (``Ref:
+    # https://a.test/P,`` holds ``https://a.test/P,``: :func:`~openadapt.
+    # transducer_fields.iter_uri_spans`).
+    lines = [line for line in map(_squash, str(text).splitlines()) if line]
+    for i, squashed in enumerate(lines):
+        enclosing = iter_uri_spans(squashed)
+        for m in _STANDALONE_URL.finditer(squashed):
+            if any(a < m.start() < b for a, b in enclosing):
+                continue  # inside another URI token, never one alone
+            end = next((b for a, b in enclosing if a == m.start()), m.end())
+            token = squashed[m.start() : end]
+            shown.add(url_as_compared(token))
+            last = i == len(lines) - 1 and end == len(squashed)
+            if last and _ends_prose_line(text, token):
+                # Unquoted, ending running prose, a ``!`` or ``?`` ends its
+                # sentence; anywhere else it is the URL's own
+                # (``"https://a.test/?op=read!"``, ``https://a.test/?op=read!``).
+                bare = token.rstrip("!?")
+                if not bare.endswith(_QUERY_ENDS):
+                    shown.add(url_as_compared(bare))
     core = _bare(value)
     nested = iter_uri_spans(core)
     # Only its top-level URLs: one inside another URI of it
@@ -858,16 +859,15 @@ def url_text_count(value: str, text: str) -> int:
 def _whole_quantities(text: str) -> list[tuple[re.Pattern[str], int, int]]:
     """``(pattern, start, end)`` of each quantity ``text`` reads whole: a
     number and its unit (:data:`_EMBEDDED_QUANTITY`), its sign a space
-    before it or not (:data:`_SPACED_SIGNED_QUANTITY`: ``+ 5 EUR``), or an
+    before it or not (:data:`_SIGNED_NUMBER`: ``+ 5 EUR``), or an
     amount after its currency sign or code (:data:`_PREFIX_QUANTITY`,
     :data:`_CODE_QUANTITY`), never a concentration's denominator
     (:func:`_denominator`)."""
-    suffixed = (_EMBEDDED_QUANTITY, _SPACED_SIGNED_QUANTITY)
     return [
         (pattern, m.start(), m.end())
-        for pattern in (*suffixed, _PREFIX_QUANTITY, _CODE_QUANTITY)
+        for pattern in (_EMBEDDED_QUANTITY, _PREFIX_QUANTITY, _CODE_QUANTITY)
         for m in pattern.finditer(text)
-        if (pattern not in suffixed or _is_unit(m.group(2)))
+        if (pattern is not _EMBEDDED_QUANTITY or _is_unit(m.group(2)))
         and not _denominator(text, m.start())
     ]
 
@@ -975,7 +975,8 @@ def _spaced(text: str) -> str:
     out, at = [], 0
     for m in _EMBEDDED_QUANTITY.finditer(text):
         if _is_unit(m.group(2)):
-            out += [text[at : m.start()], f"{m.group(1)} {_joined(m.group(2))}"]
+            number = _tight(m.group(1))
+            out += [text[at : m.start()], f"{number} {_joined(m.group(2))}"]
             at = m.end()
     return "".join([*out, text[at:]])
 
@@ -987,7 +988,8 @@ def _spaced_pattern(core: str) -> str:
     squashed, out, at = _squash(core), [], 0
     for m in _EMBEDDED_QUANTITY.finditer(squashed):
         if _is_unit(m.group(2)):
-            number, unit = _number_pattern(m.group(1)), _unit_pattern(m.group(2))
+            number = _number_pattern(_tight(m.group(1)))
+            unit = _unit_pattern(m.group(2))
             out += [re.escape(squashed[at : m.start()]), rf"{number}[^\S\n]*{unit}"]
             at = m.end()
     return "".join([*out, re.escape(squashed[at:])])
