@@ -4885,6 +4885,61 @@ def test_a_screen_that_moves_on_while_read_again_is_sent_no_second_back(
     assert screen.keys == ["Alt+ArrowLeft"]
 
 
+def test_a_screen_that_moves_on_while_checked_for_errors_is_sent_no_second_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Codex R43: the screen's generation grows while the second step looks
+    # for an error message, after the generation was last asked: Back went
+    # through then, and Cmd+[ sent after that look would go back a second
+    # page. Asked right before the key is sent, it is never sent.
+    from openadapt.demo_synthesis_pixel import _PixelListDetailPager
+
+    screen = _FakeScreen()
+    kernel = _fake_kernel(screen, pixel_catalog())
+    monkeypatch.setattr(pixel.sys, "platform", "darwin")
+    pager = _PixelListDetailPager(kernel, item_anchor="order_rows", fields={})
+    check = kernel.error_banner_visible
+    checks: list[bool] = []
+
+    def checking(*args: Any, **kwargs: Any) -> bool:
+        got = check(*args, **kwargs)
+        checks.append(got)
+        if len(checks) == 2:
+            screen.gen += 1
+        return got
+
+    kernel.error_banner_visible = checking  # type: ignore[method-assign]
+    pager.back()
+    assert len(checks) == 2
+    assert screen.keys == ["Alt+ArrowLeft"]
+
+
+def test_a_back_key_is_sent_with_the_document_it_was_meant_for(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Codex R43: a screen whose press takes expected_generation is given
+    # the document Back was meant for, to check right before it sends the
+    # key: each Back key carries the generation first read.
+    from openadapt.demo_synthesis_pixel import _PixelListDetailPager
+
+    class _Checking(_FakeScreen):
+        def __init__(self) -> None:
+            super().__init__()
+            self.expected: list[int | None] = []
+
+        def press(self, key: str, expected_generation: int | None = None) -> None:
+            self.expected.append(expected_generation)
+            super().press(key)
+
+    screen = _Checking()
+    kernel = _fake_kernel(screen, pixel_catalog())
+    monkeypatch.setattr(pixel.sys, "platform", "darwin")
+    pager = _PixelListDetailPager(kernel, item_anchor="order_rows", fields={})
+    pager.back()
+    assert screen.keys == ["Alt+ArrowLeft", "Meta+BracketLeft"]
+    assert screen.expected == [1, 1]
+
+
 @pytest.mark.parametrize(
     ("said", "keys"),
     [("win32", ["Alt+ArrowLeft"]), ("darwin", ["Meta+BracketLeft"])],

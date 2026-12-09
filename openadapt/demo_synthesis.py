@@ -5694,6 +5694,70 @@ def _text_query(body: str, internal: bool) -> list[str] | None:
     return [how, _pw_spaces(text), ""]
 
 
+#: The characters JavaScript's ``trim()`` strips (:data:`_JS_SPACE`), which
+#: Playwright trims a selector's parts by: U+FEFF too, never U+001C to
+#: U+001F or U+0085, which Python's ``str.strip`` takes.
+_JS_TRIM = (
+    "\t\n\v\f\r \u00a0\u1680"
+    + "".join(map(chr, range(0x2000, 0x200B)))
+    + "\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
+
+
+def _selector_parts(selector: str) -> list[tuple[str, str, int]]:
+    """A Playwright selector's ``>>`` parts as Playwright 1.61's
+    ``parseSelectorString`` splits them, each ``(name, body, start)``,
+    ``start`` where the part's own text begins in ``selector`` (just past
+    its ``>>``): never split on a ``>>`` inside quotes (``main >>
+    text="A >> B"`` is two parts), but a quote after a ``text=`` body has
+    begun (``text= "A >> B"``) opens nothing; each part trimmed as
+    JavaScript trims, its engine name before the first ``=`` (letters,
+    digits, ``_-+:*``) and its body after it verbatim (``text= "Invoice
+    row"`` has the body `` "Invoice row"``), a part wrapped whole in quotes
+    a ``text`` body, ``//`` or ``..`` XPath, the rest CSS."""
+    parts: list[tuple[str, str, int]] = []
+
+    def append(start: int, end: int) -> None:
+        part = selector[start:end].strip(_JS_TRIM)
+        eq = part.find("=")
+        if eq != -1 and re.fullmatch(r"[a-zA-Z_0-9+:*-]+", part[:eq].strip(_JS_TRIM)):
+            name, body = part[:eq].strip(_JS_TRIM), part[eq + 1 :]
+        elif len(part) > 1 and part[0] in "\"'" and part[-1] == part[0]:
+            name, body = "text", part
+        elif re.match(r"\(*//", part) or part.startswith(".."):
+            name, body = "xpath", part
+        else:
+            name, body = "css", part
+        parts.append((name, body, start))
+
+    if ">>" not in selector:
+        append(0, len(selector))
+        return parts
+    text_prefix = re.compile(f"{_JS_SPACE}*text{_JS_SPACE}*=([^\n\r\u2028\u2029]*)")
+    index = start = 0
+    quote: str | None = None
+    while index < len(selector):
+        c = selector[index]
+        if c == "\\" and index + 1 < len(selector):
+            index += 2
+        elif c == quote:
+            quote = None
+            index += 1
+        elif quote is None and c in "\"'`":
+            m = text_prefix.fullmatch(selector[start:index])
+            if not (m and m.group(1)):
+                quote = c
+            index += 1
+        elif quote is None and selector.startswith(">>", index):
+            append(start, index)
+            index += 2
+            start = index
+        else:
+            index += 1
+    append(start, len(selector))
+    return parts
+
+
 def _selector_text(selector: str) -> list[str] | None:
     """What a Playwright selector asks of the text of what it matches, as
     ``[how, text, flags]``: ``runs`` for a quoted ``text=`` (some run of
@@ -5703,16 +5767,16 @@ def _selector_text(selector: str) -> list[str] | None:
     ``contains`` (any case) for an unquoted ``text=``, ``:text`` or
     ``:has-text``, ``regex`` for a ``/.../`` one or ``:text-matches``
     (:func:`_text_query`); None for a selector that asks nothing of its
-    text, or one not read here."""
-    last = _visible_bare(selector).split(">>")[-1].strip()
-    if len(last) > 1 and last[0] in "\"'" and last[-1] == last[0]:
-        return _text_query(last, False)
-    m = _TEXT_SELECTOR.search(last)
-    if not m:
+    text, or one not read here. Its last part (:func:`_selector_parts`) is
+    read, its body as Playwright takes it."""
+    name, body, _start = _selector_parts(_visible_bare(selector))[-1]
+    if name in ("text", "internal:text"):
+        return _text_query(body, name == "internal:text")
+    if name != "css":
         return None
-    if m.group("engine"):
-        internal = m.group("engine").startswith("internal:")
-        return _text_query(m.group("body").strip(), internal)
+    m = _TEXT_SELECTOR.search(body.strip(_JS_TRIM))
+    if not m or not m.group("pseudo"):
+        return None
     pseudo, arg = m.group("pseudo"), m.group("arg").strip()
     if pseudo == "text-matches":
         quoted = _unquote(arg)
@@ -5732,13 +5796,17 @@ def _visible_bare(selector: str) -> str:
     """``selector`` without the ``>> visible=true`` parts it ends with: a
     look in one task (:data:`_EMPTY_ALONE_JS`) takes only what shows, so
     ``#empty:checked >> visible=true`` is the CSS ``#empty:checked``, and
-    ``text=No rows >> visible=true`` the text query, matched there."""
-    bare = selector.strip()
-    while True:
-        cut = re.sub(r"\s*>>\s*visible\s*=\s*true\s*$", "", bare)
-        if cut == bare or not cut:
-            return bare
-        bare = cut
+    ``text=No rows >> visible=true`` the text query, matched there. Only
+    a part Playwright reads as visible=true (:func:`_selector_parts`), its
+    body exactly ``true``: ``visible= true`` asks for what is hidden, left
+    to Playwright."""
+    parts = _selector_parts(selector)
+    keep = len(parts)
+    while keep > 1 and parts[keep - 1][:2] == ("visible", "true"):
+        keep -= 1
+    if keep == len(parts):
+        return selector
+    return selector[: selector.rindex(">>", 0, parts[keep][2])]
 
 
 def _text_engine(selector: str) -> list[str] | None:
@@ -5748,16 +5816,13 @@ def _text_engine(selector: str) -> list[str] | None:
     Playwright does, in the task it looks in: ``runs`` (quoted: some run of
     text right in the element), ``exact`` (``internal:text`` quoted: all of
     it), ``contains`` (any case) or ``regex``. None for any other selector,
-    or one Playwright refuses (left to Playwright, to raise its error)."""
-    raw = selector.strip()
-    if ">>" in raw:
+    or one Playwright refuses (left to Playwright, to raise its error). Its
+    one part and body as Playwright takes them (:func:`_selector_parts`):
+    ``text= "Invoice row"`` asks for the quotes too."""
+    parts = _selector_parts(selector)
+    if len(parts) != 1 or parts[0][0] not in ("text", "internal:text"):
         return None
-    m = re.fullmatch(r"(internal:)?text=(.*)", raw, re.S)
-    if m:
-        return _text_query(m.group(2).strip(), bool(m.group(1)))
-    if len(raw) > 1 and raw[0] in "\"'" and raw[-1] == raw[0]:
-        return _text_query(raw, False)
-    return None
+    return _text_query(parts[0][1], parts[0][0] == "internal:text")
 
 
 #: Where :data:`_WATCH_JS` keeps its watch of the page, on the document.
@@ -5849,12 +5914,33 @@ _EMPTY_ALONE_JS = (
     }
     return false;
   };
+  // Under a clip-path or a clip (which shownText does not cut by), what
+  // shows of text is not known: none of it is taken to show.
+  const shaped = new Map();
+  const cutOut = e => {
+    if (!e || e.nodeType !== 1) return false;
+    if (!shaped.has(e)) {
+      const s = getComputedStyle(e);
+      shaped.set(e, s.clipPath !== 'none' || (!!s.clip && s.clip !== 'auto')
+        || cutOut(flatParent(e)));
+    }
+    return shaped.get(e);
+  };
   const seenText = c => {
     const p = flatParent(c);
     if (!p) return true;
     const s = getComputedStyle(p);
-    return s.visibility === 'visible' && inked(s) && !slotUnseen(c);
+    return s.visibility === 'visible' && inked(s) && !slotUnseen(c) && !cutOut(p);
   };
+  // A node's children as Playwright's text engine walks them (its light
+  // children, its shadow root after them), or, seen, as rendered: the flat
+  // tree (flatKids), a host's shadow root alone, a slot's assigned nodes
+  // alone (its fallback only with none): "No rows" in a host's light DOM
+  // no slot takes, or in a slot's fallback beside an assigned "Loading",
+  // shows nothing; and a text node only the characters of it left inside
+  // every clip around it (shownText): "LoadingNo rows" clipped to 7ch
+  // shows "Loading".
+  const kids = (n, seen) => seen ? flatKids(n) : [...n.childNodes];
   const domText = (root, seen = false) => {
     const cache = caches[seen ? 1 : 0];
     let v = cache.get(root);
@@ -5869,9 +5955,9 @@ _EMPTY_ALONE_JS = (
       v = {full: value, runs: value ? [value] : []};
     } else {
       let run = '';
-      for (let c = root.firstChild; c; c = c.nextSibling) {
+      for (const c of kids(root, seen)) {
         if (c.nodeType === 3) {
-          const t = !seen || seenText(c) ? c.nodeValue || '' : '';
+          const t = !seen ? c.nodeValue || '' : seenText(c) ? shownText(c) : '';
           v.full += t;
           run += t;
         } else if (c.nodeType !== 8) {
@@ -5883,7 +5969,7 @@ _EMPTY_ALONE_JS = (
         }
       }
       if (run) v.runs.push(run);
-      if (root.shadowRoot) v.full += domText(root.shadowRoot, seen).full;
+      if (!seen && root.shadowRoot) v.full += domText(root.shadowRoot).full;
     }
     v.spaced = spaces(v.full);
     cache.set(root, v);
@@ -5914,10 +6000,10 @@ _EMPTY_ALONE_JS = (
     return everything(document, []).filter(el => {
       if (skipped(el) || !holds(read(el))) return false;
       if (text[0] === 'runs') return true;
-      for (let c = el.firstChild; c; c = c.nextSibling) {
+      for (const c of kids(el, seen)) {
         if (c.nodeType === 1 && holds(read(c))) return false;
       }
-      return !(el.shadowRoot && holds(read(el.shadowRoot)));
+      return seen || !(el.shadowRoot && holds(read(el.shadowRoot)));
     });
   };
   // Whether a marker found by a selector only Playwright parses still says
@@ -5976,17 +6062,16 @@ _EMPTY_ALONE_JS = (
     }
     return found.some(el => ok(el) && check(el));
   };
-  // With union, what Playwright found for marker or item at one instant
-  // (one query of both): some shown, and each shown one a marker found
-  // (the elements the marker's query found, else its text query's
-  // matches): a row shown beside it then, or neither shown, is no end,
-  // whatever each query alone found before or after.
+  // With union, what Playwright found visible (its visible=true) of marker
+  // or item at one instant (one query of both, visibility taken in it):
+  // some, and each a marker found (the elements the marker's query found,
+  // else its text query's matches), taken as found, never looked at again
+  // here: a row visible beside it then, hidden since, or neither visible,
+  // is no end, whatever each query alone found before or after.
   const together = () => {
     if (!union) return true;
     const marks = new Set(empty[1] || (empty[2] ? textMatches(empty[2], true) : []));
-    const showing = union.filter(shown);
-    return showing.some(el => marks.has(el) && pwFits(empty[3])(el))
-      && showing.every(el => marks.has(el));
+    return union.length > 0 && union.every(el => marks.has(el));
   };
   const watch = document[watchKey];
   const moved = !watch || watch.seen || watch.obs.takeRecords().length > 0;
@@ -6134,26 +6219,124 @@ _MODAL_READ_JS = (
   // 90px still ends at the box's right end. An indent in percent is of the
   // box's own content width (the one value Chromium leaves in percent):
   // 40% of a 250px ::before is 100px. Chromium gives a computed length and
-  // percent as a sum of the two, each term signed: "8px", "40%",
-  // "calc(40% + 1px)", "calc(40% - 8px)" (lengthPct: [percent, pixels]).
-  const lengthPct = v => {
-    let pct = 0, px = 0;
-    const rx = /([+-])?\s*(\d*\.?\d+(?:e[+-]?\d+)?)(px|%)/gi;
-    for (const [, sign, n, unit] of String(v || '').matchAll(rx)) {
-      const x = (sign === '-' ? -1 : 1) * parseFloat(n);
-      if (unit === '%') pct += x;
-      else px += x;
+  // percent as written in CSS math, simplified: "8px", "40%",
+  // "calc(40% + 1px)", "min(40%, 1px)", "clamp(0px, 1px, 40%)", "min(10%,
+  // 1% + 5px)". cssLength reads one exactly, its percent of basis, or null
+  // for any syntax, unit or function it cannot (round(), a keyword): an
+  // indent past knowing places the text nowhere, Unreadable, never 0.
+  const cssLength = (v, basis) => {
+    const src = String(v || '').trim();
+    const toks = [];
+    const rx = /\s*(?:((?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|%)?|(calc|min|max|clamp)\(|([()+\-*/,]))/giy;
+    let at = 0;
+    while (at < src.length) {
+      rx.lastIndex = at;
+      const m = rx.exec(src);
+      if (!m) return null;
+      at = rx.lastIndex;
+      if (m[1] !== undefined) {
+        const n = parseFloat(m[1]);
+        const unit = (m[2] || '').toLowerCase();
+        toks.push({num: unit === '%' ? n / 100 * basis : n, len: !!unit});
+      } else if (m[3]) {
+        toks.push({fn: m[3].toLowerCase()});
+      } else {
+        toks.push({op: m[4]});
+      }
+      if (/^\s*$/.test(src.slice(at))) break;
     }
-    return [pct / 100, px];
+    let i = 0;
+    const peek = () => toks[i] || {};
+    const fail = () => { throw cssLength; };
+    // A sum of terms of one kind (lengths with lengths, numbers with
+    // numbers); a term a product, a number times either, or over a number.
+    const sum = () => {
+      let a = product();
+      while (peek().op === '+' || peek().op === '-') {
+        const op = toks[i++].op, b = product();
+        if (a.len !== b.len) fail();
+        a = {num: op === '+' ? a.num + b.num : a.num - b.num, len: a.len};
+      }
+      return a;
+    };
+    const product = () => {
+      let a = factor();
+      while (peek().op === '*' || peek().op === '/') {
+        const op = toks[i++].op, b = factor();
+        if (op === '*') {
+          if (a.len && b.len) fail();
+          a = {num: a.num * b.num, len: a.len || b.len};
+        } else {
+          if (b.len || b.num === 0) fail();
+          a = {num: a.num / b.num, len: a.len};
+        }
+      }
+      return a;
+    };
+    const args = () => {
+      const out = [sum()];
+      while (peek().op === ',') {
+        i++;
+        out.push(sum());
+      }
+      if (peek().op !== ')') fail();
+      i++;
+      if (out.some(x => x.len !== out[0].len)) fail();
+      return out;
+    };
+    const factor = () => {
+      const t = toks[i++] || fail();
+      if ('num' in t) return t;
+      if (t.op === '(') {
+        const a = sum();
+        if (peek().op !== ')') fail();
+        i++;
+        return a;
+      }
+      if (t.op === '-' && 'num' in peek()) {
+        const a = factor();
+        return {num: -a.num, len: a.len};
+      }
+      if (!t.fn) fail();
+      if (t.fn === 'calc') {
+        const [a, ...rest] = args();
+        if (rest.length) fail();
+        return a;
+      }
+      const xs = args(), len = xs[0].len, ns = xs.map(x => x.num);
+      if (t.fn === 'min') return {num: Math.min(...ns), len};
+      if (t.fn === 'max') return {num: Math.max(...ns), len};
+      if (ns.length !== 3) fail();
+      return {num: Math.max(ns[0], Math.min(ns[1], ns[2])), len};
+    };
+    try {
+      const out = sum();
+      if (i !== toks.length || (!out.len && out.num !== 0) || !Number.isFinite(out.num)) {
+        return null;
+      }
+      return out.num;
+    } catch (e) {
+      if (e === cssLength) return null;
+      throw e;
+    }
   };
+  // How far in the text starts, or null when past knowing: "hanging"
+  // indents every line but the first, read as no known indent; each-line
+  // indents this one line as the first.
   const inset = (text, ps) => {
     const rtl = ps.direction === 'rtl';
     const tw = measured(text, ps);
-    const [pct, fixed] = lengthPct(ps.textIndent);
-    // A box sized by its text is as wide as the text and the indent's
-    // pixels (its percent counts for nothing as it is sized).
-    const cw = setWidth(ps) ?? Math.max(0, tw + fixed);
-    const indent = pct * cw + fixed;
+    const ti = String(ps.textIndent || '0px').replace(/\s+each-line\s*$/, '');
+    // A box sized by its text is as wide as the text and the indent with
+    // its percent of nothing (as it is sized): one a min(), max() or
+    // clamp() of percent and pixels sets is past knowing there.
+    const set = setWidth(ps);
+    if (set === null && /\b(min|max|clamp)\(/i.test(ti)) return null;
+    const fixed = cssLength(ti, 0);
+    if (fixed === null) return null;
+    const cw = set ?? Math.max(0, tw + fixed);
+    const indent = cssLength(ti, cw);
+    if (indent === null) return null;
     const last = ps.textAlignLast.replace(/^-webkit-/, '');
     let align = last !== 'auto' ? last : ps.textAlign.replace(/^-webkit-/, '');
     if (align === 'justify' || align === 'match-parent') align = 'start';
@@ -6162,6 +6345,11 @@ _MODAL_READ_JS = (
       : align === 'end' || align === (rtl ? 'left' : 'right') ? 1 : 0;
     const free = Math.max(0, cw - indent - tw);
     return rtl ? cw - indent - tw - share * free : indent + share * free;
+  };
+  const placed = (text, ps) => {
+    const x = inset(text, ps);
+    if (x === null) throw new Unreadable('text-indent past reading');
+    return x;
   };
   // Where an element's ::before or ::after text (which) is drawn, as a
   // piece: no Range places it, but pseudoText() reads only such text laid
@@ -6211,7 +6399,7 @@ _MODAL_READ_JS = (
           - pp('paddingRight') - textWidth(text, ps) - 0.01
         : q.right + cm('marginRight') + pp('marginLeft') + pp('borderLeftWidth')
           + pp('paddingLeft') + 0.01;
-      return [text, x + inset(text, ps) - shift[0], q.top - shift[1], q.height];
+      return [text, x + placed(text, ps) - shift[0], q.top - shift[1], q.height];
     }
     const own = [...el.getClientRects()].filter(q => q.width > 0 && q.height > 0);
     if (!own.length) {
@@ -6228,7 +6416,7 @@ _MODAL_READ_JS = (
     // padding, where its text-align puts it in its box.
     const x = left
       ? q.left + px('borderLeftWidth') + px('paddingLeft') + pp('marginLeft')
-        + pp('borderLeftWidth') + pp('paddingLeft') + inset(text, ps)
+        + pp('borderLeftWidth') + pp('paddingLeft') + placed(text, ps)
       : q.right - px('borderRightWidth') - px('paddingRight');
     return [text, x, before ? top : bottom - h, h];
   };
@@ -7028,10 +7216,19 @@ _SETTING_JS = """
     const clear = clearInk(st.webkitTextFillColor || st.color);
     const COLORS = new RegExp('(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)'
       + '\\\\([^)]*\\\\)|transparent', 'g');
+    // Each shadow apart, as where it falls and whether it paints at all
+    // (its color clear or not, its hue not): "SaveDrop" whose shadow at 0
+    // paints and whose one 4ch left is clear shows "Save"; the two
+    // trading which paints shows "Drop", offsets and ink alike.
+    const shadows = v => v.split(/,(?![^(]*\\))/).map(sh => {
+      const c = inkColors(sh)[0];
+      const at = sh.replace(COLORS, '').trim().replace(/\\s+/g, ' ');
+      return `${!!c && !clearInk(c)} ${at}`;
+    }).join(',');
     for (let i = 0; i < st.length; i++) {
       const k = st.item(i), v = st.getPropertyValue(k);
       if (CLEAR[k]) out.push(`${k}:${CLEAR[k](v)}`);
-      else if (clear && k === 'text-shadow') out.push(`${k}:${v.replace(COLORS, '')}`);
+      else if (clear && k === 'text-shadow') out.push(`${k}:${shadows(v)}`);
       else if (!k.startsWith('--') && !PAINT_ONLY.test(k)) out.push(`${k}:${v}`);
     }
     out.push(`ink:${inked(st)}`);
@@ -7106,15 +7303,20 @@ _PSEUDO_PLACE_JS = (
 
 
 #: Run on an element (``this``), in a closed shadow root too: a digest of
-#: how text is set in it (:data:`_SETTING_JS`): ordinary text in a closed
-#: shadow root's 4ch button, "SaveDrop" slid 4ch left by a text-indent on
-#: hover, shows "Drop", its nodes and box held.
+#: how text is set in it (:data:`_SETTING_JS`) and how far it is scrolled:
+#: ordinary text in a closed shadow root's 4ch button, "SaveDrop" slid 4ch
+#: left by a text-indent on hover, or scrolled 4ch, shows "Drop", its nodes
+#: and box held.
 _SETTING_OF_JS = (
     "function () {"
     + _INK_JS
     + _SETTING_JS
     + """
-  return digest(setting(getComputedStyle(this)));
+  // And how far it is scrolled: a "SaveDrop" span scrolled 4ch on hover
+  // shows "Drop" in its clip, every style held. Each element in the
+  // control is digested so, a scrolling box around the text too.
+  return digest(`${setting(getComputedStyle(this))};scroll:${this.scrollLeft},`
+    + `${this.scrollTop}`);
 }"""
 )
 
@@ -7712,7 +7914,7 @@ class _PlaywrightPager:
         sels = [_visible_bare(raw) for raw in raws]
         # A marker that ended ">> visible=true" is held to Playwright's own
         # visible=true there (its box of some size); a row is any shown.
-        strict = [sels[0] != raws[0].strip(), False]
+        strict = [sels[0] != raws[0], False]
         k.require_origin()
         left = k._left_origin
         k._mark_closed_hidden()
@@ -7763,13 +7965,16 @@ class _PlaywrightPager:
                         k._bind(h, left) for h in k.page.query_selector_all(sels[0])
                     ]
                 # Then both at one instant: Playwright queries marker or
-                # item as one (Locator.or_), so a marker and row shown and
-                # cleared together (1,1 then 0,0 then 1,1) are never read as
-                # the marker alone: then either none shows or a row does.
+                # item as one (Locator.or_), each held to its visible=true
+                # in that same query, so a marker and row shown and cleared
+                # together (1,1 then 0,0 then 1,1), or a row hidden right
+                # after, are never read as the marker alone: then either
+                # none is visible or a row is.
                 union = [
                     k._bind(h, left)
                     for h in k.page.locator(sels[0])
-                    .or_(k.page.locator(sels[1]))
+                    .filter(visible=True)
+                    .or_(k.page.locator(sels[1]).filter(visible=True))
                     .element_handles()
                 ]
                 again = [

@@ -3495,6 +3495,73 @@ def test_a_text_query_is_spaced_and_parsed_as_playwright_s_javascript_does(
     assert _selector_text(selector) == want
 
 
+@pytest.mark.parametrize(
+    ("selector", "want"),
+    [
+        ('text= "Invoice row"', ["contains", '"Invoice row"', ""]),
+        ('internal:text= "Invoice row"', ["contains", '"Invoice row"', ""]),
+        ('internal:text="i﻿', None),
+        ('﻿text="No rows"﻿', ["runs", "No rows", ""]),
+    ],
+    ids=["public-space", "internal-space", "bom-unterminated", "bom-trimmed"],
+)
+def test_a_text_query_s_body_is_kept_verbatim_as_playwright_keeps_it(
+    selector: str, want: list[str] | None
+) -> None:
+    # Codex R43: Playwright trims a part as JavaScript's trim() does (U+FEFF
+    # too) and keeps the body after "=" verbatim: text= "Invoice row" asks
+    # for the quotes too, and internal:text="i﻿ is internal:text="i, which
+    # it refuses.
+    from openadapt.demo_synthesis import _selector_text, _text_engine
+
+    assert _text_engine(selector) == want
+    assert _selector_text(selector) == want
+
+
+@pytest.mark.parametrize(
+    ("selector", "parts", "bare", "says"),
+    [
+        (
+            'main >> text="A >> B"',
+            [("css", "main"), ("text", '"A >> B"')],
+            'main >> text="A >> B"',
+            ["runs", "A >> B", ""],
+        ),
+        (
+            "#marker >> visible= true",
+            [("css", "#marker"), ("visible", " true")],
+            "#marker >> visible= true",
+            None,
+        ),
+        (
+            "#marker >> visible=true",
+            [("css", "#marker"), ("visible", "true")],
+            "#marker ",
+            None,
+        ),
+        (
+            'text= "A >> B"',
+            [("text", ' "A'), ("css", 'B"')],
+            'text= "A >> B"',
+            None,
+        ),
+    ],
+    ids=["quoted-chain", "visible-space", "visible", "quote-inside-body"],
+)
+def test_a_selector_is_split_into_parts_as_playwright_splits_it(
+    selector: str, parts: list[tuple[str, str]], bare: str, says: list[str] | None
+) -> None:
+    # Codex R43: Playwright 1.61's parseSelectorString: a >> inside quotes
+    # splits nothing, but a quote after a text= body has begun opens none;
+    # only a visible=true part, its body exactly "true", is Playwright's
+    # visible=true.
+    from openadapt.demo_synthesis import _selector_parts, _selector_text, _visible_bare
+
+    assert [p[:2] for p in _selector_parts(selector)] == parts
+    assert _visible_bare(selector) == bare
+    assert _selector_text(selector) == says
+
+
 def test_an_argument_named_after_a_record_id_is_no_anchor_parameter() -> None:
     # Codex R40: "R123_anchor" ends like an anchor parameter but is none of
     # the ops': its name is screen text, shifted with the record's ID, while
