@@ -1,6 +1,14 @@
 # CHANGELOG
 
 
+## v0.35.6 (2026-12-09)
+
+### Bug Fixes
+
+- **desktop**: update frozen notices, cryptography pin, and metadata for uv-desktop bump
+
+
+
 ## v0.35.5 (2026-12-06)
 
 ### Bug Fixes
