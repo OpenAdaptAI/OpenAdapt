@@ -24,11 +24,13 @@ from openadapt._evidence import (
 )
 from openadapt.transducer_fields import (
     _NEXT_LINE_VALUE,
-    _URI_SPAN,
     FIELD_PART,
     HISTORY_WORDS,
+    _field_spans,
+    _replace_uris,
     current_fields,
     history_header,
+    iter_uri_spans,
     mask_uris,
     split_fields,
     uris_of,
@@ -413,12 +415,11 @@ def _label_scan_text(expected: str, text: str) -> str:
     :func:`~openadapt.transducer_fields.current_fields`) is never scanned:
     a past value never verifies a write."""
     text = current_fields(text)
-    if not _URI_SPAN.search(expected):
+    if not iter_uri_spans(expected):
         return mask_uris(text)
     want = _norm_value(_bare(expected))
-    return _URI_SPAN.sub(
-        lambda m: m.group() if _norm_value(m.group()) == want else "_" * len(m.group()),
-        text,
+    return _replace_uris(
+        text, lambda uri: uri if _norm_value(uri) == want else "_" * len(uri)
     )
 
 
@@ -710,9 +711,40 @@ def _identity_proven(ob: CompiledFieldObligation, text: str) -> bool:
     if identity_contradicted(ob, text):
         return False
     parts = _field_parts(text)
+    own = set() if ob.fallback else _identity_label_tokens(ob.label or "")
+    if not own <= {"record"}:
+        # An identity the instruction names a field for (``with Ref 'A'``)
+        # shows in a field its label names (``Ref``, ``Record ID`` for
+        # ``ID``) or in text no field holds (a heading, ``Record #A``),
+        # never in another field (``Note: A``). A ``record`` one has none.
+        own -= {"record"}
+        parts = [(lb, v) for lb, v in parts if _identity_label_tokens(lb) & own]
+        text = _unlabeled(text)
     return _shows_identity(want, text) or any(
         value.strip() and _shows_identity(want, value) for _l, value in parts
     )
+
+
+def _unlabeled(text: str) -> str:
+    """``text`` with every ``Label: value`` field blanked
+    (:data:`~openadapt.transducer_fields.FIELD_PART`), one space for each
+    character, and so the value on the next non-empty line of one shown
+    with none on its own (``Note:`` then ``A``), unless that line starts
+    another field: what is left is text no field holds."""
+    lines = []
+    below = False  # a field above left its value to this line
+    for line in str(text).splitlines():
+        if below and line.strip():
+            below = False
+            if not FIELD_PART.match(line):
+                line = " " * len(line)
+        for a, b in _field_spans(line):
+            m = FIELD_PART.match(line[a:b])
+            if m:
+                line = line[:a] + " " * (b - a) + line[b:]
+                below = not m["value"] and b == len(line)
+        lines.append(line)
+    return "\n".join(lines)
 
 
 def _shows_identity(want: str, value: str) -> bool:

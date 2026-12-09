@@ -48,7 +48,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from openadapt.transducer_obligations import CompiledFieldObligation
-from openadapt.transducer_quantity import _norm_value, _squash
+from openadapt.transducer_quantity import _norm_value, _squash, unit_label_key
 
 __all__ = ["compile_write_obligations"]
 
@@ -180,12 +180,15 @@ def compile_write_obligations(
     def add(kind: str, label: str, value: str | None, fallback: bool = False) -> None:
         if value is None:
             return
-        value = (
-            str(value).strip().rstrip(".") if kind != "write" else str(value).strip()
-        )
+        # A quoted value is all its own, a trailing ``.`` too (``with Ref
+        # 'https://a.test/?op=.'``): every identity is quoted.
+        value = str(value).strip()
         if not value:
             return
-        key = (kind, label.lower(), value.lower())
+        # Labels and values as each compares: a unit's case kept in both
+        # (``Weight (Mg)`` is not ``Weight (mg)``, ``5 Mg`` not ``5 mg``), a
+        # URI's too, the rest in any case (``status`` is ``Status``).
+        key = (kind, unit_label_key(label), _norm_value(_squash(value)))
         if key in seen:
             return
         seen.add(key)
@@ -391,8 +394,9 @@ def compile_write_obligations(
     # that field's own write of the value stands for it: ``Set Note to
     # 'Alpha'`` never does for ``with Ref 'Alpha'``. A value the instruction
     # gives no field for is the ``record``'s, a fallback, never an own field
-    # (``Record: 123`` names no other record than ``named 'Alpha'``), and
-    # stands for nothing a write or a named field already holds.
+    # (``Record: 123`` names no other record than ``named 'Alpha'``), kept
+    # whatever a write holds (``Set Note to 'urn:example:A'`` never stands
+    # for ``named 'urn:example:A'``), but where a named field holds it.
     identities: dict[tuple[str, str], tuple[str, str]] = {}
     for rx in ident_rxs:
         for m in rx.finditer(protected):
@@ -404,7 +408,7 @@ def compile_write_obligations(
                 if (_label_key(label), key) not in written:
                     identities.pop(("", key), None)
                     identities.setdefault((_label_key(label), key), (label, value))
-            elif not any(k == key for _l, k in (*written, *identities)):
+            elif not any(k == key for _l, k in identities):
                 identities[("", key)] = ("record", value)
     for (field, _key), (label, value) in identities.items():
         add("record_identity", label, value, fallback=not field)
@@ -416,10 +420,13 @@ def _label_key(label: str) -> str:
 
 
 def _identity_label(raw: str) -> str | None:
-    """The field an identity is named by (:func:`_clean_label`), ``Record`` of
-    ``Record ID`` or ``Record Number`` kept: that is the field's name, never
-    only ``ID``."""
-    whole = " ".join(raw.split())
-    if re.fullmatch(rf"record\s+(?:{_ID_NOUNS})", whole, re.I):
-        return whole
-    return _clean_label(raw)
+    """The field an identity is named by (:func:`_clean_label`), a leading
+    ``Record`` kept (``Record ID``, ``Record Locator``, ``Record ID field``
+    reads ``Record ID``): that is the field's name, never only ``ID``."""
+    label = _clean_label(raw)
+    whole = _TRAILING.sub("", " ".join(raw.split())).strip()
+    if label:
+        named = re.search(rf"\brecord\s+{re.escape(label)}$", whole, re.I)
+        if named:
+            return whole[named.start() :]
+    return label

@@ -12944,3 +12944,154 @@ def test_r45_same_money_is_authoritative_for_two_amounts() -> None:
     obs = compile_write_obligations("Set Amount to '5 EUR'.")
     assert not _r44_ok(obs, "Amount: EUR +5")
     assert _r44_ok(obs, "Amount: €5.00")
+
+
+R46_A, R46_LOWER = "urn:example:A", "urn:example:a"
+
+
+@pytest.mark.parametrize(
+    ("phrase", "label"),
+    [
+        ("whose Record ID field is", "Record ID"),
+        ("whose Record Locator is", "Record Locator"),
+    ],
+)
+def test_r46_an_identity_field_keeps_its_record_qualifier(
+    phrase: str, label: str
+) -> None:
+    obs = compile_write_obligations(
+        f"Open the record {phrase} 'A'. Set Status to 'Ready'."
+    )
+    assert ("record_identity", label, "A") in [
+        (o.kind, o.label, o.expected_value) for o in obs
+    ]
+    assert not _r44_ok(obs, f"{label}: B\nNote: A\nStatus: Ready")
+    assert _r44_ok(obs, f"{label}: A\nStatus: Ready")
+
+
+def test_r46_another_field_never_proves_a_named_identity() -> None:
+    obs = compile_write_obligations(
+        "Open the record with Ref 'A' whose Key is 'A'. Set Status to 'Ready'."
+    )
+    assert not _r44_ok(obs, "Note: A\nStatus: Ready")
+    assert not _r44_ok(obs, "Note:\nA\nStatus: Ready")
+    assert _r44_ok(obs, "Ref: A\nKey: A\nStatus: Ready")
+    one = compile_write_obligations(
+        "Open the record with ID 'A'. Set Status to 'Ready'."
+    )
+    assert _r44_ok(one, "Record ID: A\nStatus: Ready")
+    assert not _r44_ok(one, "Note: A\nStatus: Ready")
+
+
+def test_r46_a_write_never_erases_a_fallback_identity() -> None:
+    obs = compile_write_obligations(
+        f"Open the record named '{R46_A}'. Set Note to '{R46_A}'."
+    )
+    assert ("record_identity", "record", R46_A) in [
+        (o.kind, o.label, o.expected_value) for o in obs
+    ]
+    assert not _r44_ok(obs, f"Name: {R46_LOWER}\nNote: {R46_A}")
+    assert _r44_ok(obs, f"Name: {R46_A}\nNote: {R46_A}")
+
+
+def test_r46_structured_labels_differing_in_unit_case_are_two_writes() -> None:
+    obs = compile_write_obligations(
+        "Save the form.", {"Weight (Mg)": "5", "Weight (mg)": "5"}
+    )
+    assert [(o.label, o.expected_value) for o in obs if o.kind == "write"] == [
+        ("Weight (Mg)", "5"),
+        ("Weight (mg)", "5"),
+    ]
+    assert not _r44_ok(obs, "Weight (Mg): 5\nWeight (mg): 9")
+    assert _r44_ok(obs, "Weight (Mg): 5\nWeight (mg): 5")
+    same = compile_write_obligations("Save.", {"status": "Ready", "Status": "Ready"})
+    assert len([o for o in same if o.kind == "write"]) == 1
+
+
+def test_r46_a_quoted_identity_keeps_its_trailing_period() -> None:
+    url = "https://a.test/?op=."
+    obs = compile_write_obligations(
+        f"Open the record with Ref '{url}'. Set Status to 'Ready'."
+    )
+    assert ("record_identity", "Ref", url) in [
+        (o.kind, o.label, o.expected_value) for o in obs
+    ]
+    assert not _r44_ok(obs, "Ref: https://a.test/?op=\nStatus: Ready")
+    assert _r44_ok(obs, f"Ref: {url}\nStatus: Ready")
+
+
+def test_r46_url_and_quantity_must_match_on_one_occurrence() -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    want = "5 kg to https://a.test/P"
+    wrong = "−5 kg to https://a.test/P and 5 kg to https://a.test/P?x=1"
+    assert not value_in_confirmed_writes(want, [wrong])
+    assert value_in_confirmed_writes(want, [f"Sent {want}."])
+    ident = CompiledFieldObligation("id", "record_identity", "Ref", R46_A)
+    write = CompiledFieldObligation("w", "write", "Summary", want)
+    text = f"Ref: {R46_A}\nSummary: {wrong}"
+    assert not evaluate_reopened_record([ident, write], text, [wrong], [R46_A]).ok
+    text = f"Ref: {R46_A}\nSummary: {want}"
+    assert evaluate_reopened_record([ident, write], text, [want], [R46_A]).ok
+
+
+def test_r46_a_rate_authorizes_no_repeat_of_a_url_and_quantity() -> None:
+    v = "https://a.test/P for 5 kg"
+    assert not _r23_repeat(v, f"Save {v} then {v} / 10 mL")
+    assert _r23_repeat(v, f"Save {v} then {v} again.")
+
+
+def test_r46_punctuation_inside_quotes_is_the_uris_own() -> None:
+    from openadapt.transducer_fields import uris_of
+
+    assert uris_of(f"Save '{R46_A},'") == {f"{R46_A},"}
+    assert not _r23_repeat(R46_A, f"Save '{R46_A}' then '{R46_A},'")
+    assert _r23_repeat(R46_A, f"Save '{R46_A}' then '{R46_A}' again.")
+
+
+def test_r46_quoted_data_inside_an_unquoted_uri_is_masked() -> None:
+    from openadapt.transducer_fields import iter_uri_spans
+    from openadapt.transducer_quantity import money_count, quantity_count
+
+    text = "data:text/plain,'$1234.00'"
+    assert iter_uri_spans(text) == [(0, len(text) - 1)]
+    assert money_count("$1234.00", text) == 0
+    assert quantity_count("$1234.00", text) == 0
+    assert money_count("$1234.00", f"Paid $1234.00 via {text}") == 1
+
+
+@pytest.mark.parametrize("brk", [" ", " ", "\x0b", "\x0c", "\x85", "\r"])
+def test_r46_every_unicode_line_break_ends_a_line(brk: str) -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    u = "https://a.test/P"
+    assert not value_in_confirmed_writes(u, [f"URL{brk}{u}!"])
+    assert value_in_confirmed_writes(f"{u}!", [f"URL{brk}{u}!"])
+
+
+def test_r46_a_closing_quote_and_bang_are_never_a_uris_own() -> None:
+    from openadapt.transducer_fields import uris_of
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    assert uris_of(f'Save "{R46_A}"!') == {R46_A}
+    assert value_in_confirmed_writes(R46_A, [f'Save "{R46_A}"!'])
+    assert not value_in_confirmed_writes(R46_A, [f'Save "{R46_A}!"'])
+
+
+@pytest.mark.parametrize("shown", ["EUR + 5", "+ 5 EUR", "€ + 5", "+ €5", "EUR +5"])
+def test_r46_a_spaced_plus_is_part_of_the_amount(shown: str) -> None:
+    from openadapt.transducer_quantity import same_money
+
+    assert not same_money(shown, "5 EUR")
+    assert same_money(shown, "+5 EUR")
+    obs = compile_write_obligations("Set Amount to '5 EUR'.")
+    assert not _r44_ok(obs, f"Amount: {shown}")
+    assert _r44_ok(obs, "Amount: EUR 5")
+
+
+@pytest.mark.parametrize("shown", ["- 5 EUR", "USD - 10", "€ − 5"])
+def test_r46_a_spaced_minus_is_part_of_the_amount(shown: str) -> None:
+    from openadapt.transducer_quantity import same_money
+
+    value = shown.replace(" - ", " ").replace("- ", "").replace(" − ", " ")
+    assert not same_money(shown, value)

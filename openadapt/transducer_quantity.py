@@ -18,7 +18,7 @@ from fractions import Fraction
 from itertools import accumulate
 from typing import Any
 
-from openadapt.transducer_fields import _KNOWN_SCHEME, _uri_as_compared, uri_spans
+from openadapt.transducer_fields import _KNOWN_SCHEME, _uri_as_compared, iter_uri_spans
 
 
 def _squash(text: Any) -> str:
@@ -142,11 +142,12 @@ def _unit_as_compared(unit: str) -> str:
 _SIGN = "[-+\u2212\u2013\u2014\u00b1]"
 
 
-def _quantity_number(sign: str) -> str:
+def _quantity_number(sign: str, spaced: bool = False) -> str:
     """A whole quantity's number (:data:`_QUANTITY_NUMBER`) its ``sign`` may
-    go before."""
+    go before, a space apart too with ``spaced`` (``+ 5``)."""
+    gap = r"[^\S\n]*" if spaced else ""
     return (
-        rf"{sign}?(?:\d+/\d+(?!\d|/\d)"
+        rf"(?:{sign}{gap})?(?:\d+/\d+(?!\d|/\d)"
         r"|(?:(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?|\.\d+)"
         r"(?:[eE][-+\u2212]?\d+)?)"
     )
@@ -174,9 +175,22 @@ _NUMBER = re.compile(_QUANTITY_NUMBER)
 #: (``Total \u2014 123.00 \u20ac``).
 _SPACED_SIGN = "[-+\u2212\u2013\u00b1]"
 
-#: A currency amount's number: its sign never an em dash, which before an
-#: amount is prose's (``Total \u2014 \u20ac123.00``, ``\u2014\u20ac123.00``).
-_AMOUNT_NUMBER = _quantity_number(_SPACED_SIGN)
+#: A currency amount's number, its sign a space apart or not (``EUR + 5``,
+#: ``\u20ac - 5``): never an em dash, which before an amount is prose's
+#: (``Total \u2014 \u20ac123.00``, ``\u2014\u20ac123.00``).
+_AMOUNT_NUMBER = _quantity_number(_SPACED_SIGN, spaced=True)
+
+#: :data:`_AMOUNT_NUMBER` alone: a value's number before its unit or code
+#: (``+ 5 EUR``, ``- 5 EUR``).
+_VALUE_NUMBER = re.compile(_AMOUNT_NUMBER)
+
+
+def _tight(number: str) -> str:
+    """``number`` with no space between its sign and its digits (``+ 5``
+    reads ``+5``): one amount however it is spaced, its ``+`` its own
+    (:func:`_plus_signed`)."""
+    return re.sub(rf"^({_SPACED_SIGN})[^\S\n]+", r"\1", number)
+
 
 _QUANTITY_START = (
     r"(?<![\w./+\-\u2212\u2013\u2014\u00b1])(?<!\d,)"
@@ -355,6 +369,7 @@ def _amount_parts(match: re.Match[str]) -> tuple[str, str, str]:
     """``(sign, currency, number)`` of a currency amount
     (:data:`_PREFIX_QUANTITY`), its sign first and a minus one way."""
     sign, currency, number = match.groups()
+    number = _tight(number)
     if not sign and re.match(_SPACED_SIGN, number):
         sign, number = number[0], number[1:]
     sign = re.sub("[\u2212\u2013]", "-", sign)
@@ -441,14 +456,19 @@ def _value_unit(text: str) -> tuple[str, str]:
     m = re.fullmatch(rf"({_NUMBER.pattern})[^\S\n]*({_UNIT})\.?", value)
     if m and _is_unit(m.group(2)):
         return m.group(1), _joined(m.group(2))
+    # An amount's sign a space before its number is its own (``+ 5 EUR``,
+    # ``EUR + 5``, ``\u20ac - 5``): ``+5``, never ``5``.
+    m = re.fullmatch(rf"({_VALUE_NUMBER.pattern})[^\S\n]*({_UNIT})\.?", value)
+    if m and (m.group(2) in _CURRENCY_CODES or m.group(2) in _CURRENCY):
+        return _tight(m.group(1)), m.group(2)
     amount = _PREFIX_QUANTITY.fullmatch(re.sub(r"\.$", "", value))
     if amount:
         sign, currency, number = amount.groups()
-        return f"{sign}{number}", currency
+        return _tight(f"{sign}{number}"), currency
     coded = _CODE_QUANTITY.fullmatch(re.sub(r"\.$", "", value))
     if coded:
         sign, code, number = coded.groups()
-        return f"{sign}{number}", code
+        return _tight(f"{sign}{number}"), code
     return "", ""
 
 
@@ -579,24 +599,38 @@ def _norm_value(text: str) -> str:
     number, unit = _value_unit(text)
     if unit:
         return f"{_number_as_compared(number)} {_unit_as_compared(unit)}"
+    return _norm_running(text)
+
+
+def _norm_running(text: str, fold: bool = True) -> str:
+    """Running ``text`` as :func:`_norm_value` reads it, each URI
+    (:func:`~openadapt.transducer_fields.iter_uri_spans`) as URIs compare and
+    each quantity spaced one way, the rest in one case, or as it is without
+    ``fold``: one length either way, so a place in one is that place in the
+    other."""
     squashed, out, at = _squash(text), [], 0
-    for m in _ANY_URI.finditer(squashed):
-        out += [_norm_quantities(squashed[at : m.start()]), uri_as_compared(m.group())]
-        at = m.end()
-    return "".join([*out, _norm_quantities(squashed[at:])])
+    for a, b in iter_uri_spans(squashed):
+        out += [_norm_quantities(squashed[at:a], fold), uri_as_compared(squashed[a:b])]
+        at = b
+    return "".join([*out, _norm_quantities(squashed[at:], fold)])
 
 
-def _norm_quantities(text: str) -> str:
-    """``text``, holding no URL, in one case but for each unit after a number
-    (:data:`_QUANTITY_PART`), each part of a concentration too."""
+def _norm_quantities(text: str, fold: bool = True) -> str:
+    """``text``, holding no URL, in one case (or as it is without ``fold``)
+    but for each unit after a number (:data:`_QUANTITY_PART`), each part of
+    a concentration too."""
+
+    def case(part: str) -> str:
+        return part.lower() if fold else part
+
     out, at = [], 0
     for m in _QUANTITY_PART.finditer(text):
         if _is_unit(m.group(2)):
             number = _number_as_compared(m.group(1))
             unit = _unit_as_compared(m.group(2))
-            out += [text[at : m.start()].lower(), f"{number} {unit}"]
+            out += [case(text[at : m.start()]), f"{number} {unit}"]
             at = m.end()
-    return "".join([*out, text[at:].lower()])
+    return "".join([*out, case(text[at:])])
 
 
 #: A URL whole: its scheme, its authority (``user@host:port``), then its
@@ -621,25 +655,6 @@ def url_as_compared(url: str) -> str:
     return f"{m.group(1).lower()}{user}{at}{host.lower()}{m.group(3)}"
 
 
-#: A URI token whole: a URL (:data:`_URL`), or a known scheme's
-#: (:data:`~openadapt.transducer_fields._KNOWN_SCHEME`: ``urn:example:ABC``,
-#: ``mailto:Help@example.test``, ``tel:123456``) up to the next space, a
-#: period, separator or closing bracket after it not part of it. A ``!`` or
-#: ``?`` is its own, as :func:`~openadapt.transducer_fields.uris_of` reads
-#: it (``urn:example:ABC!``, ``urn:example:ABC!/extra``); only one ending
-#: running prose is a sentence's (:func:`_ends_prose`). Quotes around it
-#: are never its own (``"urn:example:ABC"!`` holds ``urn:example:ABC``),
-#: and punctuation inside them always is (``'urn:example:ABC,!'``).
-_ANY_URI = re.compile(
-    r"(?<![\w.+-])(?:[a-z][a-z0-9+.-]*://\S*"
-    rf"|(?<=')(?:{_KNOWN_SCHEME}):(?=[^\s:=])[^\s']*(?=')"
-    rf"|(?<=\")(?:{_KNOWN_SCHEME}):(?=[^\s:=])[^\s\"]*(?=\")"
-    rf"|{_KNOWN_SCHEME}:(?=[^\s:=])\S*?"
-    r"(?=[.,;:)\]}>]*(?:\s|$)|[.,;:)\]}>]*['\"](?!\w)))",
-    re.I,
-)
-
-
 def _ends_prose(text: str, start: int) -> bool:
     """A URI token at ``start`` that ends ``text`` unquoted ends running prose
     (``See https://a.test/Case!``), so a ``!`` or ``?`` after it is that
@@ -654,7 +669,9 @@ def _ends_prose_line(text: str, token: str) -> bool:
     """:func:`_ends_prose` for ``token``, a URI token ending ``text``, read on
     its own line, never on ``text`` flattened: ``URL\nhttps://a.test/?op=read!``
     shows the URL alone, its ``!`` its own."""
-    line = _squash(re.split(r"[\r\n]", str(text).strip())[-1])
+    # Every line break ``str.splitlines`` knows (``\u2028``, ``\u2029``,
+    # ``\x0b``, ``\x0c``, ``\x85`` too) ends a line.
+    line = _squash((str(text).strip().splitlines() or [""])[-1])
     return _ends_prose(line, len(line) - len(token))
 
 
@@ -680,10 +697,10 @@ def urls_shown(value: str, text: str) -> bool:
     end or a closing bracket: ``https://a.test/Case`` is not
     ``https://a.test/case``, nor inside ``?next=https://a.test/Case`` or
     another URI (``data:text/plain,https://a.test/Case``,
-    :func:`~openadapt.transducer_fields.uri_spans`). A query's own
+    :func:`~openadapt.transducer_fields.iter_uri_spans`). A query's own
     punctuation is never a sentence's end (``?op=!`` is not ``?op=``)."""
     shown, squashed = set(), _squash(text)
-    enclosing = uri_spans(squashed)
+    enclosing = iter_uri_spans(squashed)
     for m in _STANDALONE_URL.finditer(squashed):
         if any(a < m.start() < b for a, b in enclosing):
             continue  # inside another URI token, never one alone
@@ -708,7 +725,7 @@ def urls_shown(value: str, text: str) -> bool:
         if not bare.endswith(_QUERY_ENDS):
             shown.add(url_as_compared(bare))
     core = _bare(value)
-    nested = uri_spans(core)
+    nested = iter_uri_spans(core)
     # Only its top-level URLs: one inside another URI of it
     # (``data:text/plain,https://a.test/Case``) is part of that one.
     return all(
@@ -753,10 +770,12 @@ def url_text_count(value: str, text: str) -> int:
     at its token's very end (``"https://a.test/?op="``,
     :data:`_URL_CLOSERS`): ``?op=;active=true`` is another query."""
     core = _bare(value)
-    starts = _ANY_URI.match(core) is not None
-    ends = [m for m in _ANY_URI.finditer(core) if m.end() == len(core)]
+    ncore = _norm_value(core)
+    uris = iter_uri_spans(ncore)
+    starts = bool(uris) and uris[0][0] == 0
+    ends = [ncore[a:b] for a, b in uris if b == len(ncore)]
     start = r"(?<![^\s(\[{<\"'`:|,;])" if starts else r"(?<![\w.-])"
-    if ends and ends[0].group().endswith(_QUERY_ENDS):
+    if ends and ends[0].endswith(_QUERY_ENDS):
         # ``?op=`` then ``.`` is ``?op=.``, another URL; a quote, bracket or
         # separator closes it only where its token ends (``?op=;active=true``
         # is another URL), perhaps before a sentence's end outside it
@@ -776,49 +795,70 @@ def url_text_count(value: str, text: str) -> int:
     else:
         end = r"(?![\w-]|\.\w)"
     normed = _norm_value(text)
-    tokens = [m.span() for m in _ANY_URI.finditer(normed)] + uri_spans(normed)
+    tokens = set(iter_uri_spans(normed))
+    # The quantities of the value, each where it reads whole in it
+    # (:func:`_whole_quantities`), found in the text's own case, so an
+    # amount's code (``/ USD 100``) still reads as one.
+    cased, ccore = _norm_running(text, fold=False), _norm_running(core, fold=False)
+    if len(cased) != len(normed) or len(ccore) != len(ncore):
+        cased, ccore = normed, ncore
+    quantities = _whole_quantities(_without_uris(ccore))
+    masked = _without_uris(cased)
     count = 0
-    for m in re.finditer(rf"{start}{re.escape(_norm_value(core))}{end}", normed):
-        # Never a URI that starts inside another URI token, each of its own
-        # top-level (``data:text/plain,https://a.test/Case`` is one).
-        inner = [
-            *(u.span() for u in _ANY_URI.finditer(m.group())),
-            *uri_spans(m.group()),
-        ]
-        at = [
-            m.start() + u.start()
-            for u in _ANY_URI.finditer(m.group())
-            if not any(a < u.start() < b for a, b in inner)
-        ]
-        if ends and re.fullmatch(r"[!?]+", normed[m.end() :]):
+    for m in re.finditer(rf"{start}{re.escape(ncore)}{end}", normed):
+        rest = normed[m.end() :]
+        prose_end = bool(ends) and re.fullmatch(r"[!?]+", rest) is not None
+        if prose_end and not _ends_prose_line(text, normed[m.start() + uris[-1][0] :]):
             # A ``!`` or ``?`` after it ends the text: a sentence's end only
             # after running prose (:func:`_ends_prose`), else the URI's own.
-            last = m.start() + max(
-                (u.start() for u in _ANY_URI.finditer(m.group())), default=0
+            continue
+        # Each URI of it is a whole URI there (:func:`~openadapt.
+        # transducer_fields.iter_uri_spans`), never the start of a longer
+        # one (``https://a.test/P?x=1``, ``'urn:example:ABC,'``), nor inside
+        # another (``data:text/plain,https://a.test/Case``); a sentence's
+        # ``!`` or ``?`` after the last aside.
+        if not all(
+            (m.start() + a, m.start() + b) in tokens
+            or (
+                prose_end and b == len(ncore) and (m.start() + a, len(normed)) in tokens
             )
-            if not _ends_prose_line(text, normed[last:]):
-                continue
-        if ends:
-            # Punctuation inside the quotes around the URI is its own
-            # (``'urn:example:ABC,!'`` is not ``urn:example:ABC``).
-            last = m.start() + max(
-                (u.start() for u in _ANY_URI.finditer(m.group())), default=0
-            )
-            quote = normed[last - 1 : last]
-            if quote in ("'", '"') and re.match(
-                rf"[.,;:!?]+{quote}", normed[m.end() :]
-            ):
-                continue
-        if not any(a < p < b for p in at for a, b in tokens):
+            for a, b in uris
+        ):
+            continue
+        # And each quantity of it whole on this same occurrence: never after
+        # a sign (``\u22125 kg to https://a.test/P``), nor a rate's numerator
+        # (``https://a.test/P for 5 kg / 10 mL``), nor its denominator.
+        if all(
+            (q := pattern.match(masked, m.start() + a)) is not None
+            and q.end() == m.start() + b
+            and not _denominator(masked, m.start() + a)
+            for pattern, a, b in quantities
+        ):
             count += 1
     return count
 
 
+def _whole_quantities(text: str) -> list[tuple[re.Pattern[str], int, int]]:
+    """``(pattern, start, end)`` of each quantity ``text`` reads whole: a
+    number and its unit (:data:`_EMBEDDED_QUANTITY`) or an amount after its
+    currency sign or code (:data:`_PREFIX_QUANTITY`, :data:`_CODE_QUANTITY`),
+    never a concentration's denominator (:func:`_denominator`)."""
+    return [
+        (pattern, m.start(), m.end())
+        for pattern in (_EMBEDDED_QUANTITY, _PREFIX_QUANTITY, _CODE_QUANTITY)
+        for m in pattern.finditer(text)
+        if (pattern is not _EMBEDDED_QUANTITY or _is_unit(m.group(2)))
+        and not _denominator(text, m.start())
+    ]
+
+
 def uri_list(text: str) -> list[str]:
-    """Every URI in ``text`` (:data:`_ANY_URI`: ``https://a.test/Case``,
-    ``urn:example:ABC``, ``mailto:Help@example.test``), each time it is
-    there, as URIs compare (:func:`uri_as_compared`)."""
-    return [uri_as_compared(m.group()) for m in _ANY_URI.finditer(_squash(text))]
+    """Every URI in ``text`` (:func:`~openadapt.transducer_fields.
+    iter_uri_spans`: ``https://a.test/Case``, ``urn:example:ABC``,
+    ``mailto:Help@example.test``), each time it is there, as URIs compare
+    (:func:`uri_as_compared`)."""
+    squashed = _squash(text)
+    return [uri_as_compared(squashed[a:b]) for a, b in iter_uri_spans(squashed)]
 
 
 def url_list(text: str) -> list[str]:
@@ -836,9 +876,9 @@ def has_own_url(value: str) -> bool:
     """``value`` holds a URL (:data:`_URL`) that is no part of another URI
     token in it (``data:text/plain,https://a.test/Case`` holds none: its
     URI is the ``data:`` one, compared whole,
-    :func:`~openadapt.transducer_fields.uri_spans`)."""
+    :func:`~openadapt.transducer_fields.iter_uri_spans`)."""
     squashed = _squash(value)
-    enclosing = uri_spans(squashed)
+    enclosing = iter_uri_spans(squashed)
     return any(
         not any(a < m.start() < b for a, b in enclosing)
         for m in _URL.finditer(squashed)
@@ -883,11 +923,16 @@ def _cased_units(text: str) -> list[str]:
 
 
 def _without_uris(text: str) -> str:
-    """``text`` with each URI token in it (:data:`_ANY_URI`) a run of NULs as
+    """``text`` with each URI in it (:func:`~openadapt.transducer_fields.
+    iter_uri_spans`, ``data:text/plain,'$1234.00'`` whole) a run of NULs as
     long, never spaces: nothing in one is a quantity (``?price=\u20ac5``),
     nor does an amount join across it (``5 https://a.test/ EUR`` is no ``5
     EUR``)."""
-    return _ANY_URI.sub(lambda m: "\x00" * len(m.group()), text)
+    out, at = [], 0
+    for a, b in iter_uri_spans(text):
+        out += [text[at:a], "\x00" * (b - a)]
+        at = b
+    return "".join([*out, text[at:]])
 
 
 def spaced_quantities(text: str) -> str:
@@ -895,11 +940,12 @@ def spaced_quantities(text: str) -> str:
     space then its unit, each case kept (``Dose 123Mg`` reads ``Dose 123
     Mg``): every check reads ``123Mg`` as ``123 Mg``, never as ``123 mg``.
     A URI stays as it is (``?size=5MB&Mode=A``, ``urn:example:5MB:Alpha``,
-    :data:`_ANY_URI`): nothing in it is a quantity."""
+    :func:`~openadapt.transducer_fields.iter_uri_spans`): nothing in it is
+    a quantity."""
     squashed, out, at = _squash(text), [], 0
-    for m in _ANY_URI.finditer(squashed):
-        out += [_spaced(squashed[at : m.start()]), m.group()]
-        at = m.end()
+    for a, b in iter_uri_spans(squashed):
+        out += [_spaced(squashed[at:a]), squashed[a:b]]
+        at = b
     return "".join([*out, _spaced(squashed[at:])])
 
 
@@ -939,7 +985,7 @@ def quantity_count(value: str, text: str) -> int:
     task's mentions and the obligation matcher all read it here."""
     core = _bare(value)
     squashed = _squash(text)
-    if not _ANY_URI.search(core):
+    if not iter_uri_spans(core):
         # Never inside a URI (``https://a.test/?price=\u20ac5``), nor across
         # one (``5 https://a.test/ EUR``), as :func:`money_count` reads it.
         squashed = _without_uris(squashed)

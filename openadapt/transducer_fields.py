@@ -11,6 +11,7 @@ fields here.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 
 #: A list bullet, one class for every pattern that reads one.
 _BULLET = r"[-*•·▪◦–—]"
@@ -160,22 +161,79 @@ def uri_spans(text: str) -> list[tuple[int, int]]:
     return [m.span() for m in _URI_SPAN.finditer(text)]
 
 
+#: Where a URI starts (:data:`_URI`).
+_URI_START = re.compile(_URI, re.I)
+
+#: A URI's body after its start, unquoted: up to a space or ``|``, ``;`` or
+#: ``,`` with no space after them part of it (:data:`_URI_TOKEN`), and a
+#: quote inside it too (``data:text/plain,'$1234.00'``).
+_URI_BODY = re.compile(r"(?:[^\s|;,]|[;,]+(?=[^\s|;,]))*")
+
+#: A period, separator, closing bracket or quote ending an unquoted URI's
+#: body: never its own. A ``!`` or ``?`` is (``urn:example:ABC!``); one
+#: ending running prose is a sentence's, as its callers read it.
+_URI_TRAIL = re.compile(r"[.,;:)\]}>'\"]+$")
+
+
+def iter_uri_spans(text: str) -> list[tuple[int, int]]:
+    """Where each URI in ``text`` starts and ends, the one reading every
+    check takes a URI by. One right after an opening quote is all up to its
+    closing quote, punctuation inside them its own and the quote never
+    (``'urn:example:A,'`` holds ``urn:example:A,``, ``"urn:example:A"!``
+    ``urn:example:A``). Any other runs to a space or ``|`` (:data:`_URI_BODY`),
+    quotes inside it its own (``data:text/plain,'$1234.00'``), without the
+    period, separator, closing bracket or quote after it
+    (:data:`_URI_TRAIL`), but for a ``.`` right after a query's ``=``,
+    ``&``, ``?`` or ``#``: that value's own (``?op=.``)."""
+    spans: list[tuple[int, int]] = []
+    at = 0
+    for m in _URI_START.finditer(text):
+        start = m.start()
+        if start < at:
+            continue  # inside the URI before it (``?next=https://b.test``)
+        quote = text[start - 1 : start]
+        if quote in ("'", '"'):
+            end = re.compile(rf"[^\s{quote}]*").match(text, start).end()
+            if text[end : end + 1] == quote:
+                spans.append((start, end))
+                at = end
+                continue
+        end = _URI_BODY.match(text, start).end()
+        trail = _URI_TRAIL.search(text, start, end)
+        if trail:
+            own = re.match(r"\.*", trail.group()).end()
+            keep = own if text[trail.start() - 1] in "=&?#" else 0
+            end = trail.start() + keep
+        spans.append((start, end))
+        at = end
+    return spans
+
+
 def mask_uris(text: str) -> str:
-    """``text`` with each URI token in it (:func:`uri_spans`) masked, one
+    """``text`` with each URI in it (:func:`iter_uri_spans`) masked, one
     ``_`` for each character, so a label scan finds no field inside one:
     ``Link: https://example.test/item;version=2`` shows ``Link`` alone."""
-    return _URI_SPAN.sub(lambda m: "_" * len(m.group()), text)
+    return _replace_uris(text, lambda uri: "_" * len(uri))
+
+
+def _replace_uris(text: str, sub: Callable[[str], str]) -> str:
+    """``text`` with each URI in it (:func:`iter_uri_spans`) as ``sub``
+    makes it."""
+    out, at = [], 0
+    for a, b in iter_uri_spans(text):
+        out += [text[at:a], sub(text[a:b])]
+        at = b
+    return "".join([*out, text[at:]])
 
 
 def _uri_as_compared(token: str) -> str:
-    """A URI token as URIs compare (RFC 3986, RFC 8141): without a period,
-    separator or closing bracket after it (a ``!`` or ``?`` is its own:
-    ``urn:example:ABC!`` is not ``urn:example:ABC``), its scheme in one case and so its host,
-    a ``mailto`` address's domain or a URN's namespace, the rest as it is
-    (``MAILTO:help@EXAMPLE.test.`` reads ``mailto:help@example.test``,
+    """A URI (:func:`iter_uri_spans`) as URIs compare (RFC 3986, RFC 8141):
+    its scheme in one case and so its host, a ``mailto`` address's domain
+    or a URN's namespace, the rest as it is, punctuation inside it too
+    (``MAILTO:help@EXAMPLE.test`` reads ``mailto:help@example.test``,
     ``HTTPS://A.TEST/Case`` reads ``https://a.test/Case``,
-    ``URN:EXAMPLE:ABC`` reads ``urn:example:ABC``)."""
-    token = re.sub(r"[.,;:)\]}>'\"]+$", "", token)
+    ``URN:EXAMPLE:ABC`` reads ``urn:example:ABC``, never ``urn:example:ABC,``
+    or ``urn:example:ABC!``)."""
     scheme, _colon, rest = token.partition(":")
     if rest.startswith("//"):
         authority, path = re.match(r"//([^/?#]*)(.*)", rest, re.S).groups()
@@ -192,21 +250,18 @@ def _uri_as_compared(token: str) -> str:
 
 
 def uris_of(text: str) -> set[str]:
-    """Each URI token in ``text`` (:func:`uri_spans`, ``mailto:``, ``tel:``,
+    """Each URI in ``text`` (:func:`iter_uri_spans`, ``mailto:``, ``tel:``,
     ``urn:`` and ``https://`` alike) as URIs compare."""
-    return {_uri_as_compared(m.group()) for m in _URI_SPAN.finditer(text)}
+    return {_uri_as_compared(text[a:b]) for a, b in iter_uri_spans(text)}
 
 
 def mask_uris_but(text: str, keep: set[str]) -> str:
-    """``text`` with each URI token masked (:func:`mask_uris`) but those in
+    """``text`` with each URI masked (:func:`mask_uris`) but those in
     ``keep`` (:func:`uris_of`): a value that is a URI (``mailto:help@
     example.test``) is still found whole where it shows, never a parameter
     inside another."""
-    return _URI_SPAN.sub(
-        lambda m: (
-            m.group() if _uri_as_compared(m.group()) in keep else "_" * len(m.group())
-        ),
-        text,
+    return _replace_uris(
+        text, lambda uri: uri if _uri_as_compared(uri) in keep else "_" * len(uri)
     )
 
 
