@@ -33,13 +33,32 @@ def _write_jsonl(path: Path, rows: list) -> Path:
 
 
 def test_clean_stream_certifies() -> None:
-    rows = _rows(["clean"] * 150) + [_row("u1", rate=0.5, sampled=False)]
+    rows = [_row(f"c{i}", "clean", rate=0.5, sampled=True) for i in range(150)] + [
+        _row("u1", rate=0.5, sampled=False)
+    ]
     summary = evaluate_audit_verdicts(rows)
     assert summary["mode"] == "CERTIFIED_AUTO"
     assert summary["certified"] and not summary["halted"]
     assert summary["next_sample_rate"] == 0.05
     assert summary["true_upper"] < 0.05
     assert summary["n_commits"] == 151 and summary["n_sampled"] == 150
+
+
+def test_varying_sample_rates_cannot_certify_and_still_alarm() -> None:
+    # Codex counterexample: 150 clean at rate=1.0 + 150 unsampled at rate=1e-9
+    rows = [_row(f"c{i}", "clean", rate=1.0, sampled=True) for i in range(150)] + [
+        _row(f"u{i}", None, rate=1e-9, sampled=False) for i in range(150)
+    ]
+    summary = evaluate_audit_verdicts(rows)
+    assert summary["mode"] == "PROBATION"
+    assert not summary["certified"] and not summary["halted"]
+    assert summary["obs_lower"] == 0.0 and summary["obs_upper"] == 1.0
+    assert summary["true_lower"] == 0.0 and summary["true_upper"] == 1.0
+    assert summary["n_commits"] == 300 and summary["n_sampled"] == 150
+    # A flagged low-rate commit still triggers the HT alarm.
+    rows_alarm = rows + [_row("f0", "flagged", rate=0.05, sampled=True)]
+    alarm_summary = evaluate_audit_verdicts(rows_alarm, arl=100.0)
+    assert alarm_summary["alarmed"] and alarm_summary["mode"] == "HALTED_REQUALIFY"
 
 
 def test_high_error_stream_halts() -> None:
@@ -106,7 +125,8 @@ def test_regression_alarm_weights_by_sample_rate() -> None:
         ([_row("a", "clean", reviewed_at="soon")], "ISO"),
         ([_row("a", "clean", reviewed_at="0001-01-01T00:00:00+01:00")], "ISO"),
         (["not an object"], "JSON object"),
-        ([_row("u", "ok", sampled=False)], "not sampled"),
+        ([_row("u", "ok", rate=0.5, sampled=False)], "not sampled"),
+        ([_row("u", None, rate=1.0, sampled=False)], "sample_rate 1.0 must be sampled"),
         ([{"schema": "audit_sample_v1", "run_id": "r"}], "fixed-size draw"),
     ],
 )
@@ -156,10 +176,25 @@ def test_cli_status_rejects_bad_files(tmp_path: Path) -> None:
     twice.write_text('{"commit_id": "a", "commit_id": "b"}\n', encoding="utf-8")
     binary = tmp_path / "binary.jsonl"
     binary.write_bytes(b"\xff\xfe")
+    nan_extra = tmp_path / "nan_extra.jsonl"
+    nan_extra.write_text(
+        '{"commit_id": "a", "sample_rate": 1.0, "sampled": true, "verdict": "clean", "extra": NaN}\n',
+        encoding="utf-8",
+    )
+    deep = tmp_path / "deep.jsonl"
+    deep.write_text(
+        '{"commit_id": "a", "sample_rate": 1.0, "sampled": true, "extra": '
+        + "[" * 20000
+        + "]" * 20000
+        + "}\n",
+        encoding="utf-8",
+    )
     for path, message in (
         (bad, "line 2: malformed JSON"),
         (dup, "duplicate commit_id"),
         (twice, "duplicate key"),
+        (nan_extra, "malformed JSON"),
+        (deep, "malformed JSON"),
         (binary, "cannot read"),
         (tmp_path / "missing.jsonl", "cannot read"),
     ):

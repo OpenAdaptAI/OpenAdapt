@@ -2820,7 +2820,7 @@ def audit_sample(
     default=0.05,
     type=float,
     show_default=True,
-    help="Chance that the halt test or the certify test is wrong, in (0, 1).",
+    help="Upper bound on the chance that the halt or certify test is wrong, in (0, 1).",
 )
 @click.option(
     "--arl",
@@ -2855,7 +2855,10 @@ def audit_status(
 
     VERDICTS_PATH is a JSONL file with one row per signed commit, in signing
     order, with the commit's sample rate, whether it was sampled, and the
-    verdict once reviewed. Fixed-size `audit sample` manifests are refused.
+    verdict once reviewed. Certification and rate bounds require a constant,
+    content-independent sample rate; when recorded rates vary across commits,
+    only the ht regression alarm runs and certification stays off. Fixed-size
+    `audit sample` manifests are refused.
     """
     from openadapt.audit_sample import (
         AuditSampleError,

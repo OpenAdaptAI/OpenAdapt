@@ -799,6 +799,10 @@ def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return dict(pairs)
 
 
+def _reject_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant {token!r}")
+
+
 def load_audit_verdicts(path: Path) -> list[Any]:
     """Read one JSON row per line from a commit and verdict log."""
     try:
@@ -810,8 +814,14 @@ def load_audit_verdicts(path: Path) -> list[Any]:
         if not line.strip():
             continue
         try:
-            rows.append(json.loads(line, object_pairs_hook=_no_duplicate_keys))
-        except ValueError as exc:
+            rows.append(
+                json.loads(
+                    line,
+                    object_pairs_hook=_no_duplicate_keys,
+                    parse_constant=_reject_constant,
+                )
+            )
+        except (ValueError, RecursionError) as exc:
             raise AuditSampleError(f"line {line_no}: malformed JSON: {exc}") from None
     return rows
 
@@ -841,6 +851,8 @@ def _parse_verdict_row(
     sampled = row.get("sampled")
     if not isinstance(sampled, bool):
         raise AuditSampleError(f"sampled must be true or false, got {sampled!r}")
+    if rate == 1.0 and not sampled:
+        raise AuditSampleError("a commit with sample_rate 1.0 must be sampled")
     raw = row.get("verdict")
     if raw is None:
         flagged = None
@@ -879,10 +891,15 @@ def evaluate_audit_verdicts(
     ``sample_rate`` its coin used, ``sampled`` (the coin's result) and
     ``verdict`` (``"clean"``, ``"flagged"`` or null while pending) with
     optional ``reviewed_at``. Verdicts apply in ``reviewed_at`` order, undated
-    ones last, each as soon as its commit is registered. The tests and the
-    ``ht`` alarm are those of :class:`AutonomyGovernor`, and the mode follows
-    :meth:`AutonomyGovernor.evaluate`. ``next_sample_rate`` is
-    ``sample_rate``, at least 0.5 when throttled and 1.0 when halted.
+    ones last, each as soon as its commit is registered; without signing
+    timestamps, verdict placement relative to later signatures is approximated
+    by this earliest-available order. Certification, halting and intervals from
+    :class:`RiskLimitingAuditor` assume content-independent sampling and run
+    only when every commit records the same ``sample_rate``. When recorded
+    rates vary across commits, only the ``ht`` :class:`RegressionMonitor` runs,
+    certification stays false and the interval stays ``[0, 1]``.
+    ``next_sample_rate`` is ``sample_rate``, at least 0.5 when throttled and
+    1.0 when halted.
     """
     parsed = []
     seen: set[str] = set()
@@ -896,7 +913,9 @@ def evaluate_audit_verdicts(
         seen.add(item[0])
         parsed.append(item)
     sample_rate = _check_rate(sample_rate)
-    q_min = min([p[1] for p in parsed] + [1.0])
+    unique_rates = {p[1] for p in parsed}
+    uniform_rates = len(unique_rates) <= 1
+    q_min = min(unique_rates) if unique_rates else 1.0
     try:
         auditor = RiskLimitingAuditor(alpha_max, delta, reviewer)
         monitor = RegressionMonitor(alpha_max, arl, reviewer, "ht", q_min)
@@ -908,36 +927,70 @@ def evaluate_audit_verdicts(
     registered: set[str] = set()
     next_verdict = 0
     for commit_id, rate, sampled, _flag, _at in parsed:
-        auditor.register_commit(commit_id, rate, sampled)
+        if uniform_rates:
+            auditor.register_commit(commit_id, rate, sampled)
         monitor.observe_commit(commit_id, rate, sampled)
         registered.add(commit_id)
         while next_verdict < len(done) and done[next_verdict][0] in registered:
             verdict_id, flagged = done[next_verdict][0], done[next_verdict][3]
-            auditor.record_verdict(verdict_id, flagged)
+            if uniform_rates:
+                auditor.record_verdict(verdict_id, flagged)
             monitor.record_verdict(verdict_id, flagged)
             next_verdict += 1
 
-    b = auditor.bounds()
-    halted, alarmed, certified = auditor.halted, monitor.alarmed, auditor.certified
+    if uniform_rates:
+        b = auditor.bounds()
+        halted, certified = auditor.halted, auditor.certified
+        throttle_auditor = b.log_e_halt_now >= -0.5 * math.log(auditor.delta)
+        count_vals = {
+            "n_sampled": b.n_sampled,
+            "n_resolved": b.n_resolved,
+            "n_flagged": b.n_flagged,
+            "n_pending": b.n_pending,
+        }
+        bound_vals = {
+            "obs_lower": b.obs_lower,
+            "obs_upper": b.obs_upper,
+            "true_lower": b.true_lower,
+            "true_upper": b.true_upper,
+            "consistent": b.consistent,
+        }
+    else:
+        n_sampled = sum(1 for p in parsed if p[2])
+        n_resolved = len(done)
+        n_flagged = sum(1 for p in done if p[3])
+        halted, certified = False, False
+        throttle_auditor = False
+        count_vals = {
+            "n_sampled": n_sampled,
+            "n_resolved": n_resolved,
+            "n_flagged": n_flagged,
+            "n_pending": n_sampled - n_resolved,
+        }
+        bound_vals = {
+            "obs_lower": 0.0,
+            "obs_upper": 1.0,
+            "true_lower": 0.0,
+            "true_upper": 1.0,
+            "consistent": True,
+        }
+    alarmed = monitor.alarmed
     # Same precedence and thresholds as AutonomyGovernor.evaluate().
     if halted or alarmed:
         mode, next_rate = GovernorMode.HALTED_REQUALIFY, 1.0
-    elif b.log_e_halt_now >= -0.5 * math.log(auditor.delta) or (
-        monitor.log_current >= 0.5 * math.log(monitor.arl)
-    ):
+    elif throttle_auditor or monitor.log_current >= 0.5 * math.log(monitor.arl):
         mode = GovernorMode.THROTTLED
         next_rate = max(sample_rate, _THROTTLED_SAMPLE_RATE)
     elif certified:
         mode, next_rate = GovernorMode.CERTIFIED_AUTO, sample_rate
     else:
         mode, next_rate = GovernorMode.PROBATION, sample_rate
-    counts = ("n_sampled", "n_resolved", "n_flagged", "n_pending")
-    bounds = ("obs_lower", "obs_upper", "true_lower", "true_upper", "consistent")
     return {
         "schema": AUDIT_STATUS_SCHEMA,
         "mode": mode.value,
-        "n_commits": auditor.total_commits,
-        **{key: getattr(b, key) for key in counts + bounds},
+        "n_commits": len(parsed),
+        **count_vals,
+        **bound_vals,
         "halted": halted,
         "certified": certified,
         "alarmed": alarmed,
