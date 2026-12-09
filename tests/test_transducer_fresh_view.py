@@ -12153,3 +12153,126 @@ def test_r39_a_multi_comma_denominator_makes_a_concentration() -> None:
     assert not value_in_confirmed_writes("123 mg", ["123 mg / 1,000,000 L"])
     assert not value_in_confirmed_writes("123 mg", ["123 mg / 1,000 L"])
     assert value_in_confirmed_writes("123 mg", ["Gave 123 mg, then 1,000,000 L"])
+
+
+def test_r40_an_outer_selector_shadows_any_raw_one_in_the_commit_key() -> None:
+    from openadapt.simplex_transducer import _commit_fingerprint, _submit_control
+
+    a = {"type": "click", "is_commit": True, "selector": "#publish",
+         "raw_action": {"selector": "button.primary"}}  # fmt: skip
+    b = {**a, "raw_action": {"selector": "button.secondary"}}
+    assert _submit_control(a) == _submit_control(b) == ("#publish", "")
+    assert _commit_fingerprint(a) == _commit_fingerprint(b)
+    c = {**a, "raw_action": {"dom_id": "x"}, "dom_id": "publish"}
+    d = {**c, "raw_action": {"dom_id": "y"}}
+    assert _commit_fingerprint(c) == _commit_fingerprint(d)
+    assert _commit_fingerprint(a) != _commit_fingerprint({**a, "selector": "#draft"})
+
+
+def test_r40_a_history_fields_value_on_the_next_line_is_history() -> None:
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    u = "https://a.test/Case"
+    assert not _shows_pins(f"Previous URL:\n{u}", {"url": u})
+    assert not _shows_pins(f"Previous URL:\n\n  {u}", {"url": u})
+    assert _shows_pins(f"URL:\n{u}", {"url": u})
+    assert _shows_pins(f"Previous URL:\nURL: {u}", {"url": u})
+
+
+def test_r40_any_history_field_is_dropped_before_the_fallback_search() -> None:
+    from openadapt.transducer_v3_runtime import SavedWrite, _read_back_in
+
+    u = "https://a.test/Case"
+    w = SavedWrite("input|destination", u, 1)
+    assert not _read_back_in(w, f"Name: Delta Co\nPrevious URL: {u}")
+    assert not _read_back_in(w, f"Name: Delta Co\nFormer Link:\n{u}")
+    assert _read_back_in(w, f"Name: Delta Co\nLink: {u}")
+
+
+def test_r40_a_uri_inside_another_after_commas_or_in_data_is_none() -> None:
+    from openadapt.transducer_fields import uri_spans
+    from openadapt.transducer_v3_runtime import SavedWrite, _read_back_in, _shows_pins
+
+    t = "Link: https://a.test/?to=first,,tel:123456"
+    assert uri_spans(t) == [(6, len(t))]
+    assert not _shows_pins(t, {"phone": "tel:123456"})
+    assert not _read_back_in(SavedWrite("input|phone", "tel:123456", 1), t)
+    u = "https://a.test/Case"
+    assert not _shows_pins(f"Link: data:text/plain,{u}", {"url": u})
+    assert _shows_pins(f"Link: {u}", {"url": u})
+    assert _shows_pins("Phone: tel:123456", {"phone": "tel:123456"})
+
+
+def test_r40_a_pinned_urns_own_field_compares_its_nss_case() -> None:
+    from openadapt.transducer_v3_runtime import _names_other_record, _shows_pins
+
+    pin = {"url": "urn:example:ABC"}
+    assert not _shows_pins("URL: urn:example:abc\nRef: urn:example:ABC", pin)
+    assert _names_other_record("URL: urn:example:abc", pin)
+    assert _shows_pins("URL: urn:example:ABC\nRef: urn:example:abc", pin)
+    assert _shows_pins("URL: URN:EXAMPLE:ABC", pin)
+
+
+@pytest.mark.parametrize("shown", ["5.00%", "5.00 %", "5.00 kg", "5.00 mg"])
+def test_r40_a_percentage_or_unit_never_verifies_an_amount(shown: str) -> None:
+    from openadapt.transducer_obligations import field_value_matches
+
+    assert not field_value_matches("5.00 EUR", shown)
+    assert not field_value_matches("$5.00", shown)
+    ob = CompiledFieldObligation("write:x", "write", "Total", "5.00 EUR")
+    verdict = evaluate_save_evidence(
+        [ob], {"readback_text": f"Name: Delta Co\nTotal: {shown}"}, _seen()
+    )
+    assert not verdict.ok
+    assert field_value_matches("5.00 EUR", "EUR 5.00")
+
+
+def test_r40_urns_in_another_nss_case_are_another_save() -> None:
+    from openadapt.transducer_fact_ledger import FormCommitLatch, _same_field_value
+
+    assert not _r23_repeat(
+        "urn:example:ABC", "Save urn:example:ABC then urn:example:abc"
+    )
+    assert _r23_repeat("urn:example:ABC", "Save urn:example:ABC then urn:example:ABC")
+    assert not _same_field_value("urn:example:ABC", "urn:example:abc", 1.0)
+    assert _same_field_value("urn:example:ABC", "URN:EXAMPLE:ABC", 1.0)
+    latch = FormCommitLatch()
+    latch.latch_now("k", "Ref: urn:example:ABC", step_index=1, commit_index=1)
+    assert latch.match("k", "Ref: urn:example:abc") is None
+    assert latch.match("k", "Ref: urn:example:ABC") is not None
+
+
+@pytest.mark.parametrize("code", ["KWD", "XAD", "BHD"])
+def test_r40_an_iso_4217_denominator_makes_a_rate(code: str) -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    assert not value_in_confirmed_writes("5 EUR", [f"5 EUR / 100 {code}"])
+    assert value_in_confirmed_writes("5 EUR", [f"Paid 5 EUR, then 100 {code}"])
+
+
+def test_r40_xad_is_a_currency() -> None:
+    from openadapt.transducer_obligations import field_value_matches
+    from openadapt.transducer_quantity import _value_unit, currency_of
+
+    assert _value_unit("XAD 5.00") == ("5.00", "XAD")
+    assert currency_of("5.00 XAD") == "XAD"
+    assert not field_value_matches("5.00 XAD", "5.00 EUR")
+
+
+def test_r40_a_urns_namespace_compares_in_any_case() -> None:
+    from openadapt.transducer_v3_runtime import _value_is
+
+    assert _value_is("URN:EXAMPLE:ABC", "urn:example:ABC")
+    assert _value_is("urn:Example:ABC", "URN:example:ABC")
+    assert not _value_is("URN:EXAMPLE:abc", "urn:example:ABC")
+
+
+def test_r40_a_quoted_empty_query_url_is_counted() -> None:
+    from openadapt.transducer_quantity import url_text_count
+
+    u = "https://a.test/?op="
+    assert url_text_count(u, f'Save "{u}" then "{u}"') == 2
+    assert url_text_count(u, f"Save ({u}) and [{u}], {u}; done") == 3
+    q = "https://a.test/filter?op="
+    assert url_text_count(q, f"Save {q} and {q}.") == 1
+    assert url_text_count(q, f"Save {q}! and {q}?") == 0

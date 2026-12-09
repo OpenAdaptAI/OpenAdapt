@@ -18,7 +18,7 @@ from fractions import Fraction
 from itertools import accumulate
 from typing import Any
 
-from openadapt.transducer_fields import _KNOWN_SCHEME, _uri_as_compared
+from openadapt.transducer_fields import _KNOWN_SCHEME, _uri_as_compared, uri_spans
 
 
 def _squash(text: Any) -> str:
@@ -94,8 +94,8 @@ _CURRENCY_CODES = frozenset(
     "MNT MOP MRU MUR MVR MWK MXN MXV MYR MZN NAD NGN NIO NOK NPR NZD OMR PAB "
     "PEN PGK PHP PKR PLN PYG QAR RON RSD RUB RWF SAR SBD SCR SDG SEK SGD SHP "
     "SLE SOS SRD SSP STN SVC SYP SZL THB TJS TMT TND TOP TRY TTD TWD TZS UAH "
-    "UGX USD USN UYI UYU UYW UZS VED VES VND VUV WST XAF XAG XAU XBA XBB XBC "
-    "XBD XCD XCG XDR XOF XPD XPF XPT XSU XUA YER ZAR ZMW ZWG".split()
+    "UGX USD USN UYI UYU UYW UZS VED VES VND VUV WST XAD XAF XAG XAU XBA XBB "
+    "XBC XBD XCD XCG XDR XOF XPD XPF XPT XSU XUA YER ZAR ZMW ZWG".split()
 )
 
 
@@ -208,12 +208,15 @@ def _unit_alternation() -> str:
 #: 100 mL``): the quantity before it is part of a compound one or a
 #: concentration, its denominator a leading decimal, a fraction or neither
 #: (``5 mg / .5 L``, ``123 mg / 1/2 L``), in thousands groups (``123 mg /
-#: 1,000,000 L``), perhaps with an exponent (``123 mg / 1e3 L``). Prose after a bar or a bullet (``125.0 N / next line``,
-#: ``5 mg \u2022 Route: oral``, ``5 mg / 100 patients``) is none.
+#: 1,000,000 L``), perhaps with an exponent (``123 mg / 1e3 L``), its unit
+#: any ISO 4217 code too (``5 EUR / 100 KWD``). Prose after a bar or a
+#: bullet (``125.0 N / next line``, ``5 mg \u2022 Route: oral``, ``5 mg /
+#: 100 patients``) is none.
 _SPACED_JOIN = (
     rf"[^\S\n]*{_UNIT_JOIN}[^\S\n]*(?:(?:\d+/\d+|\d{{1,3}}(?:,\d{{3}})+(?:\.\d+)?"
     r"|\d+(?:[.,]\d+)?|\.\d+)"
-    rf"(?:[eE][-+\u2212]?\d+)?[^\S\n]*)?{_unit_alternation()}"
+    rf"(?:[eE][-+\u2212]?\d+)?[^\S\n]*)?(?:{_unit_alternation()}"
+    rf"|{_CODES}(?![^\W\d_]))"
 )
 
 #: Where a quantity found in running text ends, after its unit: never inside
@@ -568,11 +571,15 @@ def urls_shown(value: str, text: str) -> bool:
     """Each URL in ``value`` stands alone in ``text`` (:data:`_STANDALONE_URL`)
     as URLs compare (:func:`url_as_compared`), perhaps before a sentence's
     end or a closing bracket: ``https://a.test/Case`` is not
-    ``https://a.test/case``, nor inside ``?next=https://a.test/Case``. A
-    query's own punctuation is never a sentence's end (``?op=!`` is not
-    ``?op=``)."""
-    shown = set()
-    for m in _STANDALONE_URL.finditer(_squash(text)):
+    ``https://a.test/case``, nor inside ``?next=https://a.test/Case`` or
+    another URI (``data:text/plain,https://a.test/Case``,
+    :func:`~openadapt.transducer_fields.uri_spans`). A query's own
+    punctuation is never a sentence's end (``?op=!`` is not ``?op=``)."""
+    shown, squashed = set(), _squash(text)
+    enclosing = uri_spans(squashed)
+    for m in _STANDALONE_URL.finditer(squashed):
+        if any(a < m.start() < b for a, b in enclosing):
+            continue  # inside another URI token, never one alone
         token = m.group()
         bare = _URL_TAIL.sub("", token)
         if token[len(bare) : len(bare) + 1] == "." and bare.endswith(_QUERY_ENDS):
@@ -592,34 +599,46 @@ _QUERY_ENDS = ("=", "&", "?", "#")
 
 
 def url_text_count(value: str, text: str) -> int:
-    """How many times ``text`` shows ``value``, which holds a URL in running
-    text (``Open https://a.test/Case``), each URL compared in place in its
-    own case (:func:`_norm_value`), the rest in any case: never ``Open
-    https://a.test/case (see https://a.test/Case)``, nor the start of ``Open
-    https://a.test/Case/x``, nor one nested inside another URL's path or
-    query (``https://b.test/?next=https://a.test/Case``,
-    ``https://b.test/?refs=first,https://a.test/Case``): each URL is read
-    as a whole token first. A query left empty keeps the punctuation after
-    it (``?op=.`` is not ``?op=``)."""
+    """How many times ``text`` shows ``value``, which holds a URI in running
+    text (``Open https://a.test/Case``, ``Save urn:example:ABC``), each URI
+    compared in place in its own case (:func:`_norm_value`), the rest in
+    any case: never ``Open https://a.test/case (see https://a.test/Case)``
+    nor ``urn:example:abc``, nor the start of ``Open
+    https://a.test/Case/x``, nor one nested inside another URI
+    (``https://b.test/?next=https://a.test/Case``,
+    ``https://b.test/?refs=first,https://a.test/Case``,
+    ``data:text/plain,https://a.test/Case``): each URI is read as a whole
+    token first. A query left empty keeps the punctuation after it
+    (``?op=.`` is not ``?op=``) but no closing quote, bracket or separator
+    (``"https://a.test/?op="``)."""
     core = _bare(value)
-    starts = _URL.match(core) is not None
-    ends = [m for m in _URL.finditer(core) if m.end() == len(core)]
+    starts = _ANY_URI.match(core) is not None
+    ends = [m for m in _ANY_URI.finditer(core) if m.end() == len(core)]
     start = r"(?<![^\s(\[{<\"'`:|,;])" if starts else r"(?<![\w.-])"
     if ends and ends[0].group().endswith(_QUERY_ENDS):
-        end = r"(?=\s|$)"  # ``?op=`` then ``.`` is ``?op=.``, another URL
+        # ``?op=`` then ``.`` is ``?op=.``, another URL; a quote, bracket or
+        # separator closes it.
+        end = r"(?=$|[\s\"')\]}>,;])"
     elif ends:
         end = r"(?=[.,;:!?)\]}>'\"]*(?:\s|$))"
     else:
         end = r"(?![\w-]|\.\w)"
     normed = _norm_value(text)
-    tokens = [m.span() for m in _URL.finditer(normed)]
+    tokens = [m.span() for m in _ANY_URI.finditer(normed)] + uri_spans(normed)
     count = 0
     for m in re.finditer(rf"{start}{re.escape(_norm_value(core))}{end}", normed):
-        # Never a URL that starts inside another URL token.
-        at = [m.start() + u.start() for u in _URL.finditer(m.group())]
+        # Never a URI that starts inside another URI token.
+        at = [m.start() + u.start() for u in _ANY_URI.finditer(m.group())]
         if not any(a < p < b for p in at for a, b in tokens):
             count += 1
     return count
+
+
+def uri_list(text: str) -> list[str]:
+    """Every URI in ``text`` (:data:`_ANY_URI`: ``https://a.test/Case``,
+    ``urn:example:ABC``, ``mailto:Help@example.test``), each time it is
+    there, as URIs compare (:func:`uri_as_compared`)."""
+    return [uri_as_compared(m.group()) for m in _ANY_URI.finditer(_squash(text))]
 
 
 def url_list(text: str) -> list[str]:

@@ -963,10 +963,17 @@ def _names_other_record(text: str, pins: Mapping[str, str]) -> bool:
     pinned record (``Name: Echo Co`` beside ``Name: Delta Co``) still names
     another: which record it saves is not known."""
     return any(
-        v and not _is_value(v, value)
+        _norm_text(v) and not _is_pin(v, str(value))
         for key, value in pins.items()
-        for v in _field_values(text, str(key))
+        for _label, v in _field_entries(text, str(key))
     )
+
+
+def _is_pin(shown: str, value: str) -> bool:
+    """``shown``, a field's whole value, is the pinned ``value``
+    (:func:`_is_value`), a URI pin as URIs compare (:func:`_value_is`):
+    ``urn:example:abc`` is not ``urn:example:ABC``."""
+    return _value_is(shown, value) if uri_spans(value) else _is_value(shown, value)
 
 
 def _shows_pins(text: str, pins: Mapping[str, str]) -> bool:
@@ -1012,7 +1019,9 @@ def _shows_pins(text: str, pins: Mapping[str, str]) -> bool:
             return False
         # Every occurrence of the label is read (``Name: Delta Co, Name: Echo
         # Co``); a pin with a comma still matches whole.
-        if label and any(not _is_value(v, pin) for v in _field_values(text, label)):
+        if label and any(
+            not _is_pin(v, str(value)) for _l, v in _field_entries(text, label)
+        ):
             return False
     return True
 
@@ -1050,8 +1059,11 @@ def _read_back_in(w: SavedWrite, text: str, siblings: Collection[str] = ()) -> b
         unit = w.label if _norm_label(w.label) == _norm_label(label) else ""
         return _all_are(own, _squash(w.value), unit.strip() or _usual_units(label))
     # Never its field's history (``Previous Notes: Ships Monday``, ``Notes
-    # history: Ships Monday``): a field whose label holds its own is not it.
+    # history: Ships Monday``): a field whose label holds its own is not it,
+    # nor any field its own label names history (``Previous URL:`` for a
+    # ``destination``: :func:`~openadapt.transducer_fields.without_history_fields`).
     rest = _without_fields_naming(text, label) if label else text
+    rest = without_history_fields(rest)
     # Never inside a URL (``https://example.test/item?version=123456``): a
     # parameter of a link is no field's value; a URI in the value only as a
     # URI token whole, never inside another (``https://a.test/?to=tel:123456``).
@@ -3483,9 +3495,10 @@ class TransducerV3Hooks:
             return 1
 
         def count(text: str) -> int:
-            if has_url(raw):
-                # Each URL in its own case (``https://a.test/Case`` is not
-                # ``https://a.test/case``), never the start of a longer one
+            if has_url(raw) or uri_spans(raw):
+                # Each URI in its own case (``https://a.test/Case`` is not
+                # ``https://a.test/case``, ``urn:example:ABC`` not
+                # ``urn:example:abc``), never the start of a longer one
                 # nor nested in another's query (``?next=https://a.test/Case``):
                 # :func:`~openadapt.transducer_quantity.url_text_count`.
                 return url_text_count(raw, text)

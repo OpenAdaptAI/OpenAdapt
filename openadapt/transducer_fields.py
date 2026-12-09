@@ -110,11 +110,12 @@ _NEXT_FIELD = (
     rf"(?=[^\s:=]))|[,;](?={_LABEL_AHEAD}))"
 )
 
-#: A URI token whole (:data:`_URI`), a ``;`` or ``,`` with no space after it
-#: part of it (``https://example.test/item;version=2``), one with a space
-#: after it not (``see https://example.test, Dose: 5``): nothing inside one
-#: ever starts a field.
-_URI_TOKEN = r"(?:" + _URI + r")(?:[^\s|;,]|[;,](?=[^\s|;,]))*"
+#: A URI token whole (:data:`_URI`), ``;`` or ``,`` with no space after them
+#: part of it, one or a run (``https://example.test/item;version=2``,
+#: ``https://a.test/?to=first,,tel:123456``), one with a space after it not
+#: (``see https://example.test, Dose: 5``): nothing inside one ever starts a
+#: field.
+_URI_TOKEN = r"(?:" + _URI + r")(?:[^\s|;,]|[;,]+(?=[^\s|;,]))*"
 
 #: A ``|`` that starts another field: one before a ``Label:`` or ``Label =``.
 _BAR_FIELD = rf"\|(?={_LABEL_AHEAD})"
@@ -167,11 +168,12 @@ def mask_uris(text: str) -> str:
 
 
 def _uri_as_compared(token: str) -> str:
-    """A URI token as URIs compare (RFC 3986): without a sentence's end or
-    closing bracket after it, its scheme in one case and so its host or a
-    ``mailto`` address's domain, the rest as it is
+    """A URI token as URIs compare (RFC 3986, RFC 8141): without a sentence's
+    end or closing bracket after it, its scheme in one case and so its host,
+    a ``mailto`` address's domain or a URN's namespace, the rest as it is
     (``MAILTO:help@EXAMPLE.test.`` reads ``mailto:help@example.test``,
-    ``HTTPS://A.TEST/Case`` reads ``https://a.test/Case``)."""
+    ``HTTPS://A.TEST/Case`` reads ``https://a.test/Case``,
+    ``URN:EXAMPLE:ABC`` reads ``urn:example:ABC``)."""
     token = re.sub(r"[.,;:!?)\]}>'\"]+$", "", token)
     scheme, _colon, rest = token.partition(":")
     if rest.startswith("//"):
@@ -182,6 +184,9 @@ def _uri_as_compared(token: str) -> str:
         address, query = re.match(r"([^?]*)(.*)", rest, re.S).groups()
         local, at, domain = address.rpartition("@")
         rest = f"{local}{at}{domain.lower()}{query}"
+    elif scheme.lower() == "urn":
+        nid, colon, nss = rest.partition(":")
+        rest = f"{nid.lower()}{colon}{nss}"
     return f"{scheme.lower()}:{rest}"
 
 
@@ -324,17 +329,31 @@ def current_fields(text: str) -> str:
 _HISTORY_LABEL_WORDS = HISTORY_WORDS | {"was"}
 
 
+#: :data:`_LABEL_AHEAD` at the start of a line: a line that starts a field.
+_STARTS_FIELD = re.compile(_LABEL_AHEAD, re.I)
+
+
 def without_history_fields(text: str) -> str:
     """``text`` with each field whose own label names history blanked
     (:data:`_HISTORY_LABEL_WORDS`: ``Previous URL: https://a.test/Case``,
-    ``Former Name: Delta Co``), one space for each character: a value shown
-    only there names no record now."""
+    ``Former Name: Delta Co``), one space for each character, and so the
+    value on the next non-empty line of one shown with none on its own
+    (``Previous URL:`` then ``https://a.test/Case``, as
+    :data:`_NEXT_LINE_VALUE` reads it), unless that line starts another
+    field: a value shown only there names no record now."""
     lines = []
+    below = False  # a history field above left its value to this line
     for line in str(text).splitlines():
+        if below and line.strip():
+            below = False
+            if not _STARTS_FIELD.match(line):
+                a, b = _field_spans(line)[0]
+                line = line[:a] + " " * (b - a) + line[b:]
         for a, b in _field_spans(line):
             m = FIELD_PART.match(line[a:b])
             words = set(re.findall(r"[a-z0-9]+", m["label"].lower())) if m else set()
             if words & _HISTORY_LABEL_WORDS:
                 line = line[:a] + " " * (b - a) + line[b:]
+                below = not m["value"] and b == len(line)
         lines.append(line)
     return "\n".join(lines)

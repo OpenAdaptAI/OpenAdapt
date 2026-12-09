@@ -622,6 +622,8 @@ def _whole_line_value_matches(
     want, seen = currency_of(_bare(expected)), currency_of(_bare(value))
     if want and seen and want != seen:
         return False  # ``USD 5.00`` or ``$5.00`` is never ``5.00 EUR``
+    if want and not seen and _value_unit(_bare(value))[1]:
+        return False  # ``5.00%`` or ``5.00 kg`` is never ``5.00 EUR``
     if _norm_value(_bare(value)) == _norm_value(_bare(expected)):
         return True  # one quantity spaced or not: ``123Mg`` is ``123 Mg``
     if "|" in value and "|" not in expected:

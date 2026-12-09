@@ -550,21 +550,18 @@ def _commit_fingerprint(action: Any, observation: Any = None) -> str:
             filtered_raw[k] = _quantize_coord(v)
         else:
             filtered_raw[k] = v
-    outer: dict[str, Any] = {}
     if not is_plan and isinstance(
         _extract_attr_or_key(action, "raw_action", None), Mapping
     ):
         # A locator on the action itself (``selector: "#save"``) where its
-        # ``raw_action`` names none (``{}``) or another (``button.primary``,
-        # the one the submit control reads: ``_submit_control``): ``#draft``
-        # and ``#publish`` are two controls, never one commit.
+        # ``raw_action`` names none (``{}``) or another (``button.primary``):
+        # the action's own wins, as the submit control reads it
+        # (``_submit_control``), so ``#draft`` and ``#publish`` are two
+        # controls, and ``#publish`` over ``button.primary`` or
+        # ``button.secondary`` one commit.
         for k in sorted(_OUTER_TARGET_KEYS):
             v = _extract_attr_or_key(action, k, None)
-            if not _names_target(v) or filtered_raw.get(k) == v:
-                continue
-            if k in filtered_raw:
-                outer[k] = v
-            else:
+            if _names_target(v):
                 filtered_raw[k] = v
     target_node_id = _blank_none(_extract_attr_or_key(action, "target_node_id", None))
     target_name = _blank_none(_extract_attr_or_key(action, "target_name", None))
@@ -593,8 +590,6 @@ def _commit_fingerprint(action: Any, observation: Any = None) -> str:
         canonical["entities"] = entities
     if filtered_raw:
         canonical["raw"] = filtered_raw
-    if outer:
-        canonical["outer"] = outer
     if is_plan:
         # The plan a fill-and-submit carries, nested on its ``raw_action`` or
         # the action itself, or flat on either, one way
