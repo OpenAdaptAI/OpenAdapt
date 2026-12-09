@@ -12691,3 +12691,130 @@ def test_r43_embedded_and_exponent_currency(value: str, shown: str, ok: bool) ->
     from openadapt.transducer_fresh_view import value_in_confirmed_writes
 
     assert value_in_confirmed_writes(value, [shown]) is ok
+
+
+R44_A, R44_LOWER, R44_B = "urn:example:A", "urn:example:a", "urn:example:B"
+
+
+def _r44_ok(obs: list[CompiledFieldObligation], text: str) -> bool:
+    return evaluate_save_evidence(obs, {"readback_text": text}, _seen()).ok
+
+
+@pytest.mark.parametrize("label", ["ID", "Ref"])
+def test_r44_a_with_phrased_identity_binds_its_field(label: str) -> None:
+    obs = compile_write_obligations(
+        f"Open the record with {label} '{R44_A}'. Set Status to 'Ready'."
+    )
+    assert ("record_identity", label, R44_A) in [
+        (o.kind, o.label, o.expected_value) for o in obs
+    ]
+    assert not _r44_ok(obs, f"{label}: {R44_B}\nNote: {R44_A}\nStatus: Ready")
+    assert _r44_ok(obs, f"{label}: {R44_A}\nStatus: Ready")
+
+
+def test_r44_a_written_uri_in_another_case_keeps_the_identity() -> None:
+    obs = compile_write_obligations(
+        f"Open the record whose Ref is '{R44_A}'. Set Link to '{R44_LOWER}'."
+    )
+    assert ("record_identity", "Ref", R44_A) in [
+        (o.kind, o.label, o.expected_value) for o in obs
+    ]
+    assert not _r44_ok(obs, f"Ref: {R44_B}\nLink: {R44_LOWER}")
+    assert _r44_ok(obs, f"Ref: {R44_A}\nLink: {R44_LOWER}")
+
+
+def test_r44_a_named_record_field_refutes_another_record() -> None:
+    obs = compile_write_obligations(
+        "Open the record whose Record is 'Alpha'. Set Status to 'Ready'."
+    )
+    assert not _r44_ok(obs, "Record: Beta\nNote: Alpha\nStatus: Ready")
+    assert _r44_ok(obs, "Record: Alpha\nStatus: Ready")
+
+
+def test_r44_an_empty_own_field_refutes_the_identity() -> None:
+    obs = compile_write_obligations(
+        f"Open the record whose Ref is '{R44_A}'. Set Status to 'Ready'."
+    )
+    assert not _r44_ok(obs, f"Ref:\nNote: {R44_A}\nStatus: Ready")
+
+
+def test_r44_an_own_field_showing_the_identity_outranks_a_related_one() -> None:
+    obs = compile_write_obligations(
+        f"Open the record whose Ref is '{R44_A}'. Set Status to 'Ready'."
+    )
+    assert _r44_ok(obs, f"Ref: {R44_A}\nParent ID: {R44_LOWER}\nStatus: Ready")
+    assert not _r44_ok(obs, f"Ref: {R44_LOWER}\nParent ID: {R44_A}\nStatus: Ready")
+
+
+def test_r44_runtime_read_back_ends_the_uri_whole() -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+    from openadapt.transducer_v3_runtime import SavedWrite, _read_back_in
+
+    want = f"Move {R44_A}! to {R44_A}"
+    w = SavedWrite("input|route", want, 1)
+    wrong = f"Summary: {want}! then see {R44_A}"
+    assert not _read_back_in(w, wrong)
+    assert not value_in_confirmed_writes(want, [wrong])
+    assert _read_back_in(w, f"Summary: {want} then see {R44_A}")
+
+
+def test_r44_a_quoted_uri_with_a_longer_path_is_another() -> None:
+    from openadapt.transducer_quantity import url_text_count
+
+    text = f'Save "{R44_A}!" then "{R44_A}!/extra".'
+    assert url_text_count(f"{R44_A}!", text) == 1
+    assert url_text_count(f"{R44_A}!/extra", text) == 1
+
+
+def test_r44_a_literal_urls_bang_is_its_own() -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    u = "https://a.test/?op=read"
+    assert not value_in_confirmed_writes(u, [f"{u}!"])
+    assert value_in_confirmed_writes(f"{u}!", [f"{u}!"])
+    assert value_in_confirmed_writes(
+        "https://a.test/Case", ["See https://a.test/Case!"]
+    )
+
+
+def test_r44_latch_keeps_each_uris_bang_and_question_mark() -> None:
+    from openadapt.transducer_fact_ledger import _same_field_value
+    from openadapt.transducer_quantity import uri_list
+
+    old, new = f"Move {R44_A}! to {R44_A}?", f"Move {R44_A}? to {R44_A}!"
+    assert uri_list(old)[0] == f"{R44_A}!"
+    assert not _same_field_value(old, new, 0.8)
+    assert _same_field_value(old, old, 0.8)
+
+
+def test_r44_an_amount_inside_a_url_is_no_amount() -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    assert not value_in_confirmed_writes("5 EUR", ["https://a.test/?price=€5"])
+    assert value_in_confirmed_writes("5 EUR", ["Paid €5 at https://a.test/"])
+
+
+@pytest.mark.parametrize(
+    "denominator",
+    ["-USD 100", "USD -100", "+EUR 50", "−USD 100", "-$100", "$-100", "-100 USD",
+     "+€50", "-100 mL", "-10 kg"],
+)  # fmt: skip
+def test_r44_a_signed_prefix_code_denominator_makes_a_rate(denominator: str) -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    assert not value_in_confirmed_writes("12 EUR", [f"12 EUR / {denominator}"])
+
+
+@pytest.mark.parametrize(
+    ("value", "shown", "ok"),
+    [("+€100", "1e+2 EUR", False), ("100 EUR", "€1e+2", True),
+     ("+€100", "+1e+2 EUR", True), ("€100", "+1e2 EUR", False)],
+)  # fmt: skip
+def test_r44_same_money_keeps_a_leading_plus(value: str, shown: str, ok: bool) -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+    from openadapt.transducer_obligations import field_value_matches
+
+    assert field_value_matches(value, shown) is ok
+    assert value_in_confirmed_writes(value, [shown]) is ok
+    obs = compile_write_obligations(f"Set Amount to '{value}'.")
+    assert _r44_ok(obs, f"Amount: {shown}") is ok

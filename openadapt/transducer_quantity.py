@@ -210,8 +210,9 @@ def _unit_alternation() -> str:
 #: (``5 mg / .5 L``, ``123 mg / 1/2 L``), in thousands groups (``123 mg /
 #: 1,000,000 L``), perhaps with an exponent (``123 mg / 1e3 L``), its unit
 #: any ISO 4217 code too (``5 EUR / 100 KWD``), or an amount after its
-#: currency sign, signed or not (``12.00 EUR / $100``, ``12.00 EUR /
-#: -$100``, ``12.00 EUR / $-100``), a number before a code or unit signed or
+#: currency sign or code, signed or not (``12.00 EUR / $100``, ``12.00 EUR /
+#: -$100``, ``12.00 EUR / $-100``, ``12 EUR / -USD 100``, ``12 EUR / USD
+#: -100``), a number before a code or unit signed or
 #: not too (``12.00 EUR / -100 USD``, ``5 mg / -100 mL``). Prose after a bar or a bullet
 #: (``125.0 N / next line``, ``5 mg \u2022 Route: oral``, ``5 mg / 100
 #: patients``) is none.
@@ -220,7 +221,7 @@ _SPACED_JOIN = (
     r"|\d+(?:[.,]\d+)?|\.\d+)"
     rf"(?:[eE][-+\u2212]?\d+)?[^\S\n]*)?(?:{_unit_alternation()}"
     rf"|{_CODES}(?![^\W\d_]))"
-    rf"|[+\-\u2212\u2013]?[^\S\n]*[{_CURRENCY}][^\S\n]*"
+    rf"|[+\-\u2212\u2013]?[^\S\n]*(?:[{_CURRENCY}]|{_CODES}(?![^\W\d_]))[^\S\n]*"
     r"[+\-\u2212\u2013]?[^\S\n]*\.?\d)"
 )
 
@@ -476,16 +477,26 @@ def currency_of(text: str) -> str:
     return ""
 
 
+def _plus_signed(number: str) -> bool:
+    """``number`` (an amount's, its sign first: :func:`_value_unit`) has a
+    ``+`` written before it, part of the value as typed (``+\u20ac100``),
+    never one in its exponent (``1e+2``)."""
+    return number.startswith("+")
+
+
 def same_money(shown: str, value: str) -> bool:
     """``shown`` and ``value`` are each an amount alone of one currency
     (:func:`currency_of`) and one worth, however each spells it:
-    ``\u20ac5.00`` is ``5.00 EUR``, never ``$5.00`` or ``USD 5.00``."""
+    ``\u20ac5.00`` is ``5.00 EUR``, never ``$5.00`` or ``USD 5.00``. A
+    ``+`` before either number is part of it (:func:`_plus_signed`):
+    ``+\u20ac100`` is ``+1e+2 EUR``, never ``1e+2 EUR``."""
     (a, unit_a), (b, unit_b) = (_value_unit(_bare(t)) for t in (shown, value))
     want = currency_of(_bare(value))
     return (
         bool(want and unit_a and unit_b)
         and currency_of(_bare(shown)) == want
         and _amount_of(a) == _amount_of(b)
+        and _plus_signed(a) == _plus_signed(b)
     )
 
 
@@ -501,8 +512,10 @@ def money_count(value: str, text: str) -> int:
     if not want:
         return 0
     number = _value_unit(core)[0]
-    worth, plus = _amount_of(number), number.startswith("+")
-    squashed = _squash(text)
+    worth, plus = _amount_of(number), _plus_signed(number)
+    # Never inside a URI (``https://a.test/?price=\u20ac5``): a link's
+    # parameter is no amount shown, as :func:`spaced_quantities` reads one.
+    squashed = _without_uris(_squash(text))
     found = [
         (m.start(), m.group(1), m.group(2))
         for m in _EMBEDDED_QUANTITY.finditer(squashed)
@@ -514,7 +527,7 @@ def money_count(value: str, text: str) -> int:
     return sum(
         _currency_code(unit) == want
         and _amount_of(n) == worth
-        and n.startswith("+") == plus
+        and _plus_signed(n) == plus
         and not _denominator(squashed, at)
         for at, n, unit in found
     )
@@ -611,12 +624,25 @@ def url_as_compared(url: str) -> str:
 #: A URI token whole: a URL (:data:`_URL`), or a known scheme's
 #: (:data:`~openadapt.transducer_fields._KNOWN_SCHEME`: ``urn:example:ABC``,
 #: ``mailto:Help@example.test``, ``tel:123456``) up to the next space, a
-#: sentence's end or closing bracket after it not part of it.
+#: period, separator or closing bracket after it not part of it. A ``!`` or
+#: ``?`` is its own, as :func:`~openadapt.transducer_fields.uris_of` reads
+#: it (``urn:example:ABC!``, ``urn:example:ABC!/extra``); only one ending
+#: running prose is a sentence's (:func:`_ends_prose`).
 _ANY_URI = re.compile(
     r"(?<![\w.+-])(?:[a-z][a-z0-9+.-]*://\S*"
-    rf"|{_KNOWN_SCHEME}:(?=[^\s:=])\S*?(?=[.,;:!?)\]}}>'\"]*(?:\s|$)))",
+    rf"|{_KNOWN_SCHEME}:(?=[^\s:=])\S*?(?=[.,;:)\]}}>'\"]*(?:\s|$)))",
     re.I,
 )
+
+
+def _ends_prose(text: str, start: int) -> bool:
+    """A URI token at ``start`` that ends ``text`` unquoted ends running prose
+    (``See https://a.test/Case!``), so a ``!`` or ``?`` after it is that
+    sentence's end: never where it is all of ``text`` or a field's value
+    (``https://a.test/?op=read!``, ``URL: https://a.test/?op=!``), whose
+    ``!`` or ``?`` is its own."""
+    before = text[:start].rstrip()
+    return bool(before) and re.search(r"[\w)\]}]$", before) is not None
 
 
 def uri_as_compared(uri: str) -> str:
@@ -649,10 +675,11 @@ def urls_shown(value: str, text: str) -> bool:
         if any(a < m.start() < b for a, b in enclosing):
             continue  # inside another URI token, never one alone
         token = tail = m.group()
-        if m.end() == len(squashed):
-            # Unquoted, ending the text, a ``!`` or ``?`` ends its sentence
-            # (``See https://a.test/Case!``); anywhere else it is the URL's
-            # own (``"https://a.test/?op=read!"``, :data:`_URL_TAIL`).
+        if m.end() == len(squashed) and _ends_prose(squashed, m.start()):
+            # Unquoted, ending running prose, a ``!`` or ``?`` ends its
+            # sentence (``See https://a.test/Case!``); anywhere else it is the
+            # URL's own (``"https://a.test/?op=read!"``,
+            # ``https://a.test/?op=read!``, :data:`_URL_TAIL`).
             tail = token.rstrip("!?")
         bare = _URL_TAIL.sub("", tail)
         if tail[len(bare) : len(bare) + 1] == "." and bare.endswith(_QUERY_ENDS):
@@ -745,6 +772,14 @@ def url_text_count(value: str, text: str) -> int:
             for u in _ANY_URI.finditer(m.group())
             if not any(a < u.start() < b for a, b in inner)
         ]
+        if ends and re.fullmatch(r"[!?]+", normed[m.end() :]):
+            # A ``!`` or ``?`` after it ends the text: a sentence's end only
+            # after running prose (:func:`_ends_prose`), else the URI's own.
+            last = m.start() + max(
+                (u.start() for u in _ANY_URI.finditer(m.group())), default=0
+            )
+            if not _ends_prose(normed, last):
+                continue
         if not any(a < p < b for p in at for a, b in tokens):
             count += 1
     return count
@@ -816,6 +851,12 @@ def _cased_units(text: str) -> list[str]:
     (``Mg``, ``mL``, ``%``), never a word that is no unit in prose (``in``
     of ``5 in stock``, :data:`_PROSE_UNITS`)."""
     return [u for u in _units(text) if u.lower() not in _PROSE_UNITS]
+
+
+def _without_uris(text: str) -> str:
+    """``text`` with each URI token in it (:data:`_ANY_URI`) a run of spaces
+    as long: nothing in one is a quantity (``?price=\u20ac5``)."""
+    return _ANY_URI.sub(lambda m: " " * len(m.group()), text)
 
 
 def spaced_quantities(text: str) -> str:

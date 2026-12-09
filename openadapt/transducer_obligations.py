@@ -732,29 +732,32 @@ def identity_contradicted(ob: CompiledFieldObligation, text: str) -> bool:
     """A current field of the read-back (never a past one: ``Previous Ref =
     urn:example:ABC``, :func:`~openadapt.transducer_fields.
     without_history_fields`) names another record than ``ob``'s identity:
-    its own field (``Ref``, ``ID``) showing another value, or, for an
-    identity the instruction gave no field for (``record``), any field, and
-    for one it did any identity-bearing field (:data:`_IDENTITY_WORDS`),
-    showing one of its URIs in another case (``Ref: urn:example:abc`` beside
-    ``Note: urn:example:ABC``)."""
+    its own field, the one its label names (``Ref``, ``ID``, ``Record``),
+    empty or showing another value (``Ref:``, ``Record: Beta``). Where its
+    own field shows it, that field is the record's, whatever another field
+    holds (``Parent ID: urn:example:abc``). With no own field shown, any
+    field for an identity the instruction gave no field for (``record``),
+    and any identity-bearing field (:data:`_IDENTITY_WORDS`) for one it did,
+    showing one of its URIs in another case (``ID: urn:example:abc`` beside
+    ``Note: urn:example:ABC``) names another record."""
 
     want = ob.expected_value
     if not want:
         return False
     own = _identity_label_tokens(ob.label or "")
+    parts = _field_parts(without_history_fields(current_fields(text)))
+    mine = [v for label, v in parts if own and _identity_label_tokens(label) == own]
+    if mine:
+        return not all(v.strip() and _shows_identity(want, v) for v in mine)
     generic = own <= {"record"}
     wanted = uri_list(want)
-    for label, value in _field_parts(without_history_fields(current_fields(text))):
-        if not value.strip():
-            continue
-        tokens = _identity_label_tokens(label)
-        if not generic and tokens == own and not _shows_identity(want, value):
-            return True
-        if (generic or tokens & _IDENTITY_WORDS) and any(
+    return any(
+        (generic or _identity_label_tokens(label) & _IDENTITY_WORDS)
+        and any(
             u != w and u.lower() == w.lower() for u in uri_list(value) for w in wanted
-        ):
-            return True
-    return False
+        )
+        for label, value in parts
+    )
 
 
 def _value_located(ob: CompiledFieldObligation, text: str) -> bool:

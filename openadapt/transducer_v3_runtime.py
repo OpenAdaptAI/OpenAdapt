@@ -1101,10 +1101,13 @@ def _read_back_in(w: SavedWrite, text: str, siblings: Collection[str] = ()) -> b
         # Mg``, ``1,123 Mg``, ``1,123 min``, ``123Mg/kg``, ``1/123 Mg``).
         return quantity_count(w.value, rest) > 0
     if uris_of(w.value):
-        # Each URI compared in place in its own case (:func:`_norm_value`):
-        # ``Move urn:example:ABC to urn:example:abc`` is never ``Move
-        # urn:example:abc to urn:example:ABC``.
-        return _whole_token(_norm_value(_squash(w.value)), _norm_value(rest))
+        # Each URI compared in place in its own case and read whole, as the
+        # obligation matcher reads it (:func:`~openadapt.transducer_quantity.
+        # url_text_count`): ``Move urn:example:ABC to urn:example:abc`` is
+        # never ``Move urn:example:abc to urn:example:ABC``, nor ``Move
+        # urn:example:ABC! to urn:example:ABC`` the start of ``Move
+        # urn:example:ABC! to urn:example:ABC! then see urn:example:ABC``.
+        return url_text_count(w.value, rest) > 0
     return _whole_token(value, _norm_text(rest))
 
 

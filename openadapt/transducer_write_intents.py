@@ -48,6 +48,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from openadapt.transducer_obligations import CompiledFieldObligation
+from openadapt.transducer_quantity import _norm_value, _squash
 
 __all__ = ["compile_write_obligations"]
 
@@ -100,6 +101,9 @@ _CREATE_BEFORE_WITH = re.compile(
 _UI_NOUNS = (
     "value|text|phrase|word|button|tab|link|option|menu|field|label|section|page|list"
 )
+#: Words that name a record's identity field after ``with`` ("with ID 'A'",
+#: "with Ref 'A'", "with record number 'A'").
+_ID_NOUNS = "code|id|number|name|ref|reference|key|uri|urn|mrn"
 _PRONOUN_START = frozenset(
     {"our", "my", "your", "we", "us", "i", "you", "they", "them"}
 )
@@ -353,7 +357,8 @@ def compile_write_obligations(
             rf"\b[a-z]+\s+(?:named|called|titled)\s+{_PH.format(name='v_ph')}", re.I
         ),
         re.compile(
-            rf"\bwith\s+(?:\w+\s+)?(?:code|id|number|name)\s+{_PH.format(name='v_ph')}",
+            rf"\bwith\s+(?P<id_label>(?:\w+\s+)?(?:{_ID_NOUNS}))\s+"
+            rf"{_PH.format(name='v_ph')}",
             re.I,
         ),
         re.compile(
@@ -371,19 +376,23 @@ def compile_write_obligations(
             rf"\bthe\s+(?!(?:{_UI_NOUNS})\b)[a-z]+\s+{_PH.format(name='v_ph')}", re.I
         ),
     )
-    written = {o.expected_value.lower() for o in out if o.kind == "write"}
+    # Values as they compare, a URI in its own case (``urn:example:ABC`` is
+    # never a written ``urn:example:abc``): only the same value written is
+    # the identity's own write.
+    written = {_norm_value(_squash(o.expected_value)) for o in out if o.kind == "write"}
     # Each identity once, under the field the instruction names for it
-    # (``Ref`` of ``whose Ref is 'urn:example:ABC'``), so a read-back's
-    # ``Ref`` showing another record refutes it; else ``record``.
-    identities: dict[str, tuple[str, str]] = {}
+    # (``Ref`` of ``whose Ref is 'urn:example:ABC'``, ``ID`` of ``with ID
+    # 'urn:example:ABC'``), so a read-back's own field showing another record
+    # refutes it; else ``record``.
+    identities: dict[str, tuple[str, str, bool]] = {}
     for rx in ident_rxs:
         for m in rx.finditer(protected):
             value = values[int(m.group("v_ph"))]
             named = m.groupdict().get("id_label")
-            label = (_clean_label(named) if named else None) or "record"
-            key = value.lower()
-            if key not in written and identities.get(key, ("record",))[0] == "record":
-                identities[key] = (label, value)
-    for label, value in identities.values():
+            label = _clean_label(named) if named else None
+            key = _norm_value(_squash(value))
+            if key not in written and not identities.get(key, ("", "", False))[2]:
+                identities[key] = (label or "record", value, bool(label))
+    for label, value, _named in identities.values():
         add("record_identity", label, value)
     return out
