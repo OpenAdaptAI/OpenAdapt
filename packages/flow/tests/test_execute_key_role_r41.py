@@ -16,6 +16,7 @@ import threading
 from pathlib import Path
 
 import pytest
+from cryptography.hazmat.primitives import serialization
 
 pytest.importorskip("fastapi")
 pytest.importorskip("openadapt_types.execute")
@@ -38,8 +39,10 @@ _PERMS = pytest.mark.skipif(
 )
 
 
-def _record_name(pem_name: str) -> str:
-    return keys.role_record_name(pem_name)
+def _record_name(pem: Path) -> str:
+    key = serialization.load_pem_private_key(pem.read_bytes(), password=None)
+    assert isinstance(key, keys.Ed25519PrivateKey)
+    return keys.role_record_name(pem.name, key)
 
 
 def _linked_home(home: Path, target: Path) -> Path:
@@ -69,9 +72,10 @@ def test_a_vault_renamed_during_first_use_is_bound_where_the_key_was_read(
             vault.mkdir()
 
     monkeypatch.setattr(keys.PinnedKeyDir, "check_role", check_then_rename)
+    record = _record_name(pem)
     load_or_create_private_key(home, demo=False)
-    assert (moved / _record_name("x.pem")).exists()
-    assert not (vault / _record_name("x.pem")).exists()
+    assert (moved / record).exists()
+    assert not (vault / record).exists()
 
 
 # 2. P1: a home named ``demo`` and its demo slot share one lock.
@@ -144,7 +148,7 @@ def test_a_file_signer_reads_the_logical_pem_role_record(tmp_path: Path):
     blob = _write_pem(tmp_path / "vault" / "blob.pem", key)
     site = tmp_path / "site"
     site.mkdir()
-    (site / _record_name("a.pem")).write_text(
+    (site / keys.role_record_name("a.pem", key)).write_text(
         json.dumps({"public_key_hex": _hex(key), "demo": True}), "ascii"
     )
     (site / "a.pem").symlink_to(blob)
@@ -197,7 +201,7 @@ def test_a_read_only_slot_leaves_no_record_in_the_vault(tmp_path: Path):
             load_or_create_private_key(service, demo=False)
     finally:
         keys.key_dir(service).chmod(0o755)
-    assert not (pem.parent / _record_name("x.pem")).exists()
+    assert not (pem.parent / _record_name(pem)).exists()
     assert not _role(service).exists()
 
 
@@ -211,7 +215,9 @@ def test_a_same_directory_pem_alias_binds_its_target_record(tmp_path: Path):
     _write_pem(keys.key_dir(home) / "alternate.pem", key)
     _pem(home).symlink_to("alternate.pem")
     load_or_create_private_key(home, demo=False)
-    assert (keys.key_dir(home) / _record_name("alternate.pem")).exists()
+    assert (
+        keys.key_dir(home) / _record_name(keys.key_dir(home) / "alternate.pem")
+    ).exists()
     assert _role(home).exists()
     other = _linked_home(tmp_path / "other", keys.key_dir(home) / "alternate.pem")
     with pytest.raises(ValueError):
@@ -228,8 +234,8 @@ def test_keys_named_ed25519_and_ed25519_pem_keep_separate_records(tmp_path: Path
     named = _write_pem(vault / "ed25519.pem", keys.Ed25519PrivateKey.generate())
     load_or_create_private_key(_linked_home(tmp_path / "one", bare), demo=False)
     load_or_create_private_key(_linked_home(tmp_path / "two", named), demo=True)
-    assert _record_name("ed25519") != _record_name("ed25519.pem")
-    assert _record_name("ed25519.pem") == "ed25519.role.json"
+    assert _record_name(bare) != _record_name(named)
+    assert _record_name(named) == "ed25519.role.json"
 
 
 @_POSIX
@@ -238,6 +244,6 @@ def test_a_long_pem_name_binds_without_exceeding_the_name_limit(tmp_path: Path):
     assert len(name.encode()) == 246
     pem = _write_pem(tmp_path / "vault" / name, keys.Ed25519PrivateKey.generate())
     load_or_create_private_key(_linked_home(tmp_path / "home", pem), demo=False)
-    record = _record_name(name)
+    record = _record_name(pem)
     assert len(record.encode()) <= 64
     assert (pem.parent / record).exists()

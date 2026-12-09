@@ -34,6 +34,7 @@ from openadapt_flow.seal_keys import KeyUnavailable, resolve_signer  # noqa: E40
 
 from .test_execute_key_role_r35 import _role  # noqa: E402
 from .test_execute_key_role_r38 import _hex, _pem, _refused, _write_pem  # noqa: E402
+from .test_execute_key_role_r41 import _record_name  # noqa: E402
 
 _POSIX = pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX files")
 _PERMS = pytest.mark.skipif(
@@ -226,7 +227,7 @@ def test_two_keys_in_one_vault_each_keep_their_own_binding(tmp_path: Path):
         keys.key_dir(home).mkdir(parents=True)
         _pem(home).symlink_to(pem)
         load_or_create_private_key(home, demo=False)
-        assert (vault / keys.role_record_name(name)).exists()
+        assert (vault / _record_name(pem)).exists()
     assert not (vault / "ed25519.role.json").exists()
     other = tmp_path / "other"
     keys.key_dir(other).mkdir(parents=True)
@@ -240,7 +241,7 @@ def test_two_keys_in_one_vault_each_keep_their_own_binding(tmp_path: Path):
 def test_a_file_signer_reads_its_own_pem_role_record(tmp_path: Path):
     key = keys.Ed25519PrivateKey.generate()
     pem = _write_pem(tmp_path / "vault" / "key_a.pem", key)
-    (pem.parent / keys.role_record_name("key_a.pem")).write_text(
+    (pem.parent / keys.role_record_name("key_a.pem", key)).write_text(
         json.dumps({"public_key_hex": _hex(key), "demo": True}), "ascii"
     )
     _refused(f"file:{pem}", tmp_path / "seal")
