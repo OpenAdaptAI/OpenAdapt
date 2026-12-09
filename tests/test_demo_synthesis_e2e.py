@@ -2307,8 +2307,9 @@ def _status_site(status: str, script: str = "", body: str = "Body A") -> str:
         f'<div id="item">{status}<div class="wrap"><pre id="body">{body}</pre>'
         '<button id="copy">Copy</button></div></div>'
         '<button id="next" disabled>Next</button><script>'
-        "document.getElementById('copy').onclick = () => navigator.clipboard"
-        f".writeText(document.getElementById('body').innerText);{script}"
+        "window.copies = 0; document.getElementById('copy').onclick = () => {"
+        " window.copies++; navigator.clipboard"
+        f".writeText(document.getElementById('body').innerText); }};{script}"
         "</script></body></html>"
     )
 
@@ -3112,12 +3113,6 @@ def test_a_body_is_read_in_its_language_and_across_inline_boxes(
         '<span style="display:inline-block;font-family:monospace;width:10ch;'
         "overflow:hidden;white-space:nowrap;text-overflow:ellipsis;"
         'vertical-align:top">Rivera,AnaLong</span>',
-        # Generated text with no box, wholly past the edge of a clip of a
-        # size.
-        '<style>.g::before{content:"Rivera, Ana"}</style><span style="display:'
-        "inline-block;font-family:monospace;width:12ch;overflow:hidden;"
-        'white-space:nowrap;vertical-align:top">Other Record | <span class="g"'
-        ' style="display:contents"></span></span>',
         # Reflected by a wrapper around the clip box.
         '<span style="display:inline-block;transform:scaleX(-1);vertical-align:'
         'top"><span style="display:inline-block;font-family:monospace;width:12ch;'
@@ -3130,15 +3125,6 @@ def test_a_body_is_read_in_its_language_and_across_inline_boxes(
         # An image marker shows in place of the string.
         '<ul style="margin:0"><li style="list-style-type:\\\'Rivera, Ana \\\';'
         'list-style-image:linear-gradient(red, red)">Other Record</li></ul>',
-        # ::before fills the clip and pushes ::after, with no box, past it.
-        '<style>.g::before{content:"Other Record |"}.g::after{content:'
-        '"Rivera, Ana"}</style><span style="display:inline-block;font-family:'
-        "monospace;width:12ch;overflow:hidden;white-space:nowrap;vertical-align:"
-        'top"><span class="g" style="display:contents"></span></span>',
-        # A boxed element's ::after past its own clip.
-        '<style>.h::after{content:" | Rivera, Ana"}</style><span class="h" style="'
-        "display:inline-block;font-family:monospace;width:12ch;overflow:hidden;"
-        'white-space:nowrap;vertical-align:top">Other Record</span>',
         # A plain inline box takes no transform: the clip is not reflected.
         '<span style="transform:scaleX(-1)"><span style="display:inline-block;'
         "font-family:monospace;width:12ch;border-right:14ch solid transparent;"
@@ -3152,12 +3138,9 @@ def test_a_body_is_read_in_its_language_and_across_inline_boxes(
         "reflected-clip",
         "standalone-scale",
         "ellipsis",
-        "generated-text-past-the-clip-edge",
         "reflected-wrapper",
         "ellipsis-before-padding",
         "image-marker",
-        "generated-after-pushed-past-the-clip",
-        "boxed-generated-text-past-its-clip",
         "transform-on-a-plain-inline",
     ],
 )
@@ -3381,11 +3364,6 @@ def test_a_header_change_as_the_pointer_reaches_copy_again_never_presses_it(
 @pytest.mark.parametrize(
     "header",
     [
-        # Generated text with no box, inside its clip.
-        '<style>.g::before{content:"Rivera, Ana"}</style><span style="display:'
-        "inline-block;font-family:monospace;width:30ch;overflow:hidden;"
-        'white-space:nowrap;vertical-align:top">Other Record | <span class="g"'
-        ' style="display:contents"></span></span>',
         # Reflected twice: shown as it is laid out.
         '<span style="display:inline-block;transform:scaleX(-1);vertical-align:'
         'top"><span style="display:inline-block;font-family:monospace;width:12ch;'
@@ -3400,18 +3378,8 @@ def test_a_header_change_as_the_pointer_reaches_copy_again_never_presses_it(
         '<span style="display:inline-block;font-family:monospace;width:11.5ch;'
         "overflow:hidden;white-space:nowrap;text-overflow:ellipsis;"
         'vertical-align:top">Rivera, Ana<br>Other record line</span>',
-        # Generated text of a boxed element, inside its own clip.
-        '<style>.h::after{content:"Rivera, Ana"}</style><span class="h" style="'
-        "display:inline-block;font-family:monospace;width:30ch;overflow:hidden;"
-        'white-space:nowrap;vertical-align:top">Other | </span>',
     ],
-    ids=[
-        "generated-text-inside-its-clip",
-        "reflected-twice",
-        "ellipsis-past-padding",
-        "ellipsis-on-another-line",
-        "boxed-generated-text-inside-its-clip",
-    ],
+    ids=["reflected-twice", "ellipsis-past-padding", "ellipsis-on-another-line"],
 )
 def test_identity_text_inside_its_clip_is_read(env: Env, header: str) -> None:
     site = _status_site(
@@ -3775,54 +3743,8 @@ _PNG_1X1 = (
         '<span style="display:inline-block;font-family:monospace;'
         "width:calc(10ch - .2px);overflow:hidden;white-space:nowrap;"
         'text-overflow:ellipsis;vertical-align:top">Rivera,Ana</span>',
-        # ::after pushes the line past the edge: the ellipsis covers the
-        # last "a", which fits on its own.
-        '<style>.h::after{content:"|"}</style><span class="h" style="'
-        "display:inline-block;font-family:monospace;width:10ch;overflow:hidden;"
-        'white-space:nowrap;text-overflow:ellipsis;vertical-align:top">'
-        "Rivera,Ana</span>",
-        # Generated text moved past its own clip by a relative offset.
-        '<style>.h::after{content:"Rivera, Ana";position:relative;left:30ch}'
-        '</style><span class="h" style="display:inline-block;font-family:'
-        "monospace;width:30ch;overflow:hidden;white-space:nowrap;"
-        'vertical-align:top">Other | </span>',
-        # ... below it.
-        '<style>.h::after{content:"Rivera, Ana";position:relative;top:3em}'
-        '</style><span class="h" style="display:inline-block;font-family:'
-        "monospace;width:30ch;overflow:hidden;white-space:nowrap;"
-        'vertical-align:top">Other | </span>',
-        # ... back before it, from the right.
-        '<style>.h::before{content:"Rivera, Ana ";position:relative;right:40ch}'
-        '</style><span class="h" style="display:inline-block;font-family:'
-        "monospace;width:30ch;overflow:hidden;white-space:nowrap;"
-        'vertical-align:top">Other | </span>',
-        # Generated text with no box, moved past the clip around it.
-        '<style>.g::after{content:"Rivera, Ana";position:relative;left:30ch}'
-        '</style><span style="display:inline-block;font-family:monospace;'
-        'width:30ch;overflow:hidden;white-space:nowrap;vertical-align:top">'
-        'Other | <span class="g" style="display:contents"></span></span>',
-        # ... set past it absolutely.
-        '<style>.g::after{content:"Rivera, Ana";position:absolute;left:30ch;'
-        'top:0}</style><span style="display:inline-block;position:relative;'
-        "font-family:monospace;width:30ch;overflow:hidden;white-space:nowrap;"
-        'vertical-align:top">Other | <span class="g" style="display:contents">'
-        "</span></span>",
-        # A boxed element's generated text set past its clip absolutely.
-        '<style>.h::after{content:"Rivera, Ana";position:absolute;left:30ch;'
-        'top:0}</style><span class="h" style="display:inline-block;position:'
-        "relative;font-family:monospace;width:30ch;overflow:hidden;"
-        'white-space:nowrap;vertical-align:top">Other | </span>',
     ],
-    ids=[
-        "fractional-ellipsis",
-        "ellipsis-pushed-by-generated-text",
-        "relative-left-past-the-clip",
-        "relative-top-below-the-clip",
-        "relative-right-before-the-clip",
-        "relative-past-the-clip-no-box",
-        "absolute-past-the-clip-no-box",
-        "absolute-past-its-own-clip",
-    ],
+    ids=["fractional-ellipsis"],
 )
 def test_identity_text_the_screen_does_not_paint_is_never_read(
     env: Env, header: str
@@ -3836,37 +3758,6 @@ def test_identity_text_the_screen_does_not_paint_is_never_read(
         with pytest.raises(Escalation) as exc:
             _collect_with_status(kernel)
         assert exc.value.code == "WRONG_RECORD"
-    finally:
-        context.close()
-
-
-@pytest.mark.parametrize(
-    "header",
-    [
-        # Moved by a relative offset, still inside its clip.
-        '<style>.h::after{content:"Rivera, Ana";position:relative;left:2ch}'
-        '</style><span class="h" style="display:inline-block;font-family:'
-        "monospace;width:30ch;overflow:hidden;white-space:nowrap;"
-        'vertical-align:top">Other | </span>',
-        # Set absolutely inside the clip around it.
-        '<style>.g::after{content:"Rivera, Ana";position:absolute;left:12ch;'
-        'top:0}</style><span style="display:inline-block;position:relative;'
-        "font-family:monospace;width:30ch;overflow:hidden;white-space:nowrap;"
-        'vertical-align:top">Other | <span class="g" style="display:contents">'
-        "</span></span>",
-    ],
-    ids=["relative-inside-the-clip", "absolute-inside-the-clip-no-box"],
-)
-def test_positioned_identity_text_inside_its_clip_is_read(
-    env: Env, header: str
-) -> None:
-    site = _status_site(
-        '<span id="status">Final</span>',
-        f"document.getElementById('header').innerHTML = '{header}';",
-    )
-    context, kernel = _status_kernel(env, site, "#status")
-    try:
-        assert _collect_with_status(kernel) == [{"text": "Body A"}]
     finally:
         context.close()
 
@@ -3983,17 +3874,42 @@ def test_a_copy_disabled_between_its_press_checks_halts_with_none_sent(
         context.close()
 
 
+def test_a_committing_control_disabled_as_the_pointer_comes_halts_with_none_sent(
+    env: Env,
+) -> None:
+    import dataclasses
+
+    # Copy, clicked through kernel.click, disables itself on pointerenter.
+    site = _status_site(
+        '<span id="status">Final</span>',
+        "window.downs = 0; const copy = document.getElementById('copy');"
+        "copy.addEventListener('pointerdown', () => { window.downs++; });"
+        "copy.onpointerenter = () => { copy.disabled = true; };",
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        anchors = kernel.catalog.anchors
+        anchors["copy"] = dataclasses.replace(anchors["copy"], commits=True)
+        with pytest.raises(Escalation) as exc:
+            kernel.click("copy")
+        assert exc.value.code == "STALE_PAGE"
+        assert kernel.commits_sent == 0
+        assert kernel.page.evaluate("window.downs") == 0
+        assert kernel.page.evaluate("window.copies") == 0
+    finally:
+        context.close()
+
+
 @pytest.mark.parametrize("spaces", [" ", "  "], ids=["one-space", "two-spaces"])
 def test_a_generated_status_whose_spaces_collapse_is_read_as_shown(
     env: Env, spaces: str
 ) -> None:
-    # Layout collapses the two spaces to one, word-spaced once: both show
-    # "In Error" whole, and the note is skipped either way.
+    # Layout collapses the two spaces to one, word-spaced once, in a box
+    # that cuts nothing: both show "In Error" whole, and the note is
+    # skipped either way.
     site = _status_site(
         f'<style>#status::after{{content:"In{spaces}Error";word-spacing:4ch}}'
-        '</style><span id="status" style="display:inline-block;'
-        "font-family:monospace;width:14ch;overflow:hidden;white-space:nowrap;"
-        'vertical-align:top"></span>'
+        '</style><span id="status" style="font-family:monospace"></span>'
     )
     context, kernel = _status_kernel(env, site, "#status")
     try:
@@ -4002,28 +3918,81 @@ def test_a_generated_status_whose_spaces_collapse_is_read_as_shown(
         context.close()
 
 
-def test_skipped_scrolled_notes_whose_body_fills_the_viewport_are_passed(
-    env: Env,
-) -> None:
-    # The pointer rests on the body across the scroll, and every point in
-    # the viewport is on it: it leaves only by leaving the viewport, for
-    # note 2's label to show as it comes back.
-    site = _status_hover_site(["In Error", "In Error", "Final"], "", scroll=True)
-    site = site.replace(
-        "<style>",
-        "<style>#body{position:fixed;inset:0;margin:0}"
-        "#copy{position:relative;z-index:1}",
-    )
-    context, kernel = _status_kernel(env, site, "#status")
-    try:
-        assert _collect_with_status(kernel) == [{"text": "Stable."}]
-    finally:
-        context.close()
-
-
 @pytest.mark.parametrize(
     "header",
     [
+        # Generated text with no box, wholly past the edge of a clip of a
+        # size.
+        '<style>.g::before{content:"Rivera, Ana"}</style><span style="display:'
+        "inline-block;font-family:monospace;width:12ch;overflow:hidden;"
+        'white-space:nowrap;vertical-align:top">Other Record | <span class="g"'
+        ' style="display:contents"></span></span>',
+        # ::before fills the clip and pushes ::after, with no box, past it.
+        '<style>.g::before{content:"Other Record |"}.g::after{content:'
+        '"Rivera, Ana"}</style><span style="display:inline-block;font-family:'
+        "monospace;width:12ch;overflow:hidden;white-space:nowrap;vertical-align:"
+        'top"><span class="g" style="display:contents"></span></span>',
+        # A boxed element's ::after past its own clip.
+        '<style>.h::after{content:" | Rivera, Ana"}</style><span class="h" style="'
+        "display:inline-block;font-family:monospace;width:12ch;overflow:hidden;"
+        'white-space:nowrap;vertical-align:top">Other Record</span>',
+        # Generated text with no box, inside its clip.
+        '<style>.g::before{content:"Rivera, Ana"}</style><span style="display:'
+        "inline-block;font-family:monospace;width:30ch;overflow:hidden;"
+        'white-space:nowrap;vertical-align:top">Other Record | <span class="g"'
+        ' style="display:contents"></span></span>',
+        # Generated text of a boxed element, inside its own clip.
+        '<style>.h::after{content:"Rivera, Ana"}</style><span class="h" style="'
+        "display:inline-block;font-family:monospace;width:30ch;overflow:hidden;"
+        'white-space:nowrap;vertical-align:top">Other | </span>',
+        # ::after pushes the line past the edge: the ellipsis covers the
+        # last "a", which fits on its own.
+        '<style>.h::after{content:"|"}</style><span class="h" style="'
+        "display:inline-block;font-family:monospace;width:10ch;overflow:hidden;"
+        'white-space:nowrap;text-overflow:ellipsis;vertical-align:top">'
+        "Rivera,Ana</span>",
+        # Generated text moved past its own clip by a relative offset.
+        '<style>.h::after{content:"Rivera, Ana";position:relative;left:30ch}'
+        '</style><span class="h" style="display:inline-block;font-family:'
+        "monospace;width:30ch;overflow:hidden;white-space:nowrap;"
+        'vertical-align:top">Other | </span>',
+        # ... below it.
+        '<style>.h::after{content:"Rivera, Ana";position:relative;top:3em}'
+        '</style><span class="h" style="display:inline-block;font-family:'
+        "monospace;width:30ch;overflow:hidden;white-space:nowrap;"
+        'vertical-align:top">Other | </span>',
+        # ... back before it, from the right.
+        '<style>.h::before{content:"Rivera, Ana ";position:relative;right:40ch}'
+        '</style><span class="h" style="display:inline-block;font-family:'
+        "monospace;width:30ch;overflow:hidden;white-space:nowrap;"
+        'vertical-align:top">Other | </span>',
+        # Generated text with no box, moved past the clip around it.
+        '<style>.g::after{content:"Rivera, Ana";position:relative;left:30ch}'
+        '</style><span style="display:inline-block;font-family:monospace;'
+        'width:30ch;overflow:hidden;white-space:nowrap;vertical-align:top">'
+        'Other | <span class="g" style="display:contents"></span></span>',
+        # ... set past it absolutely.
+        '<style>.g::after{content:"Rivera, Ana";position:absolute;left:30ch;'
+        'top:0}</style><span style="display:inline-block;position:relative;'
+        "font-family:monospace;width:30ch;overflow:hidden;white-space:nowrap;"
+        'vertical-align:top">Other | <span class="g" style="display:contents">'
+        "</span></span>",
+        # A boxed element's generated text set past its clip absolutely.
+        '<style>.h::after{content:"Rivera, Ana";position:absolute;left:30ch;'
+        'top:0}</style><span class="h" style="display:inline-block;position:'
+        "relative;font-family:monospace;width:30ch;overflow:hidden;"
+        'white-space:nowrap;vertical-align:top">Other | </span>',
+        # Moved by a relative offset, still inside its clip.
+        '<style>.h::after{content:"Rivera, Ana";position:relative;left:2ch}'
+        '</style><span class="h" style="display:inline-block;font-family:'
+        "monospace;width:30ch;overflow:hidden;white-space:nowrap;"
+        'vertical-align:top">Other | </span>',
+        # Set absolutely inside the clip around it.
+        '<style>.g::after{content:"Rivera, Ana";position:absolute;left:12ch;'
+        'top:0}</style><span style="display:inline-block;position:relative;'
+        "font-family:monospace;width:30ch;overflow:hidden;white-space:nowrap;"
+        'vertical-align:top">Other | <span class="g" style="display:contents">'
+        "</span></span>",
         # Letter-spaced ::after text runs into the ellipsis, which covers its
         # last "a"; unspaced, it would fit.
         '<style>.g::after{content:"Rivera, Ana";letter-spacing:.5ch}</style>'
@@ -4087,41 +4056,6 @@ def test_skipped_scrolled_notes_whose_body_fills_the_viewport_are_passed(
         # An inline-block that clips its own overflow, with no width.
         '<style>.h::after{content:"Rivera, Ana";display:inline-block;'
         'width:0;overflow:hidden}</style><span class="h">Other | </span>',
-    ],
-    ids=[
-        "letter-spaced-generated-text",
-        "word-spaced-generated-text",
-        "letter-spaced-generated-text-after-the-name",
-        "inline-block-translated-past-its-clip",
-        "block-translated-past-its-clip",
-        "absolute-scaled-to-nothing-no-box",
-        "inline-block-flattened",
-        "float-translated-past-its-clip",
-        "box-percent-translate-past-its-clip",
-        "singular-matrix",
-        "flex-item-after-a-wide-sibling",
-        "own-overflow-no-width",
-    ],
-)
-def test_spaced_or_transformed_identity_text_the_screen_hides_is_never_read(
-    env: Env, header: str
-) -> None:
-    site = _status_site(
-        '<span id="status">Final</span>',
-        f"document.getElementById('header').innerHTML = '{header}';",
-    )
-    context, kernel = _status_kernel(env, site, "#status")
-    try:
-        with pytest.raises(Escalation) as exc:
-            _collect_with_status(kernel)
-        assert exc.value.code == "WRONG_RECORD"
-    finally:
-        context.close()
-
-
-@pytest.mark.parametrize(
-    "header",
-    [
         # Letter-spaced ::after text that still fits.
         '<style>.g::after{content:"Rivera, Ana";letter-spacing:.5ch}</style>'
         '<span style="display:inline-block;font-family:monospace;width:30ch;'
@@ -4156,6 +4090,32 @@ def test_spaced_or_transformed_identity_text_the_screen_hides_is_never_read(
         '<span class="h">Other | </span>',
     ],
     ids=[
+        "generated-text-past-the-clip-edge",
+        "generated-after-pushed-past-the-clip",
+        "boxed-generated-text-past-its-clip",
+        "generated-text-inside-its-clip",
+        "boxed-generated-text-inside-its-clip",
+        "ellipsis-pushed-by-generated-text",
+        "relative-left-past-the-clip",
+        "relative-top-below-the-clip",
+        "relative-right-before-the-clip",
+        "relative-past-the-clip-no-box",
+        "absolute-past-the-clip-no-box",
+        "absolute-past-its-own-clip",
+        "relative-inside-the-clip",
+        "absolute-inside-the-clip-no-box",
+        "letter-spaced-generated-text",
+        "word-spaced-generated-text",
+        "letter-spaced-generated-text-after-the-name",
+        "inline-block-translated-past-its-clip",
+        "block-translated-past-its-clip",
+        "absolute-scaled-to-nothing-no-box",
+        "inline-block-flattened",
+        "float-translated-past-its-clip",
+        "box-percent-translate-past-its-clip",
+        "singular-matrix",
+        "flex-item-after-a-wide-sibling",
+        "own-overflow-no-width",
         "letter-spaced-inside",
         "inline-block-translated-inside",
         "block-inside",
@@ -4165,16 +4125,134 @@ def test_spaced_or_transformed_identity_text_the_screen_hides_is_never_read(
         "own-overflow-wide-enough",
     ],
 )
-def test_spaced_or_transformed_identity_text_the_screen_shows_is_read(
+def test_identity_text_generated_where_no_range_measures_it_halts(
     env: Env, header: str
 ) -> None:
+    # ::before/::after text moved, cut or transformed (clipped, positioned,
+    # floated, a flex item, spaced or scaled under a clip, past an ellipsis)
+    # is never placed by hand: the read halts, whether the screen shows the
+    # name or not, and nothing is copied.
     site = _status_site(
         '<span id="status">Final</span>',
         f"document.getElementById('header').innerHTML = '{header}';",
     )
     context, kernel = _status_kernel(env, site, "#status")
     try:
-        assert _collect_with_status(kernel) == [{"text": "Body A"}]
+        with pytest.raises(Escalation) as exc:
+            _collect_with_status(kernel)
+        assert exc.value.code == "STALE_PAGE"
+        assert kernel.commits_sent == 0
+        assert kernel.page.evaluate("window.copies") == 0
+    finally:
+        context.close()
+
+
+_CLIP = (
+    "display:inline-block;font-family:monospace;overflow:hidden;"
+    "white-space:nowrap;vertical-align:top"
+)
+
+
+@pytest.mark.parametrize(
+    ("style", "status"),
+    [
+        # A leading space word-spaced 4ch pushes "Error" past a 13ch clip.
+        (
+            '#status::after{content:" In Error";word-spacing:4ch}',
+            f'<span id="status" style="{_CLIP};width:13ch"></span>',
+        ),
+        # A float with no room beside "Final" drops below a 20px clip.
+        (
+            '#status::after{content:"In Error";float:left}',
+            f'<span id="status" style="{_CLIP};width:20px;height:1lh">Final</span>',
+        ),
+        # An inline-block margin sets it past its host's clip.
+        (
+            '#status::after{content:"In Error";display:inline-block;'
+            "margin-inline-start:30ch}",
+            f'<span id="status" style="{_CLIP};width:20ch"></span>',
+        ),
+        # Translated by its content box's width, past its padding: gone.
+        (
+            '#status::after{content:"In Error";display:inline-block;width:100px;'
+            "padding-right:100px;transform-box:content-box;translate:-100%}",
+            f'<span id="status" style="{_CLIP};width:200px"></span>',
+        ),
+        # scaleZ(0) flattens nothing on screen: "In Error" still shows.
+        (
+            '#status::after{content:"In Error";display:inline-block;'
+            "transform:scaleZ(0)}",
+            '<span id="status"></span>',
+        ),
+        # A flex row, a 50% gap after a 200px ::before item.
+        (
+            "#status{display:flex;gap:50%;width:300px;overflow:hidden}"
+            '#status::before{content:"";width:200px;flex:none}'
+            '#status::after{content:"In Error"}',
+            '<div id="status"></div>',
+        ),
+        (
+            "#status{display:flex;flex-direction:row-reverse;gap:50%;width:300px;"
+            'overflow:hidden}#status::before{content:"";width:200px;flex:none}'
+            '#status::after{content:"In Error"}',
+            '<div id="status"></div>',
+        ),
+        # "Error" wraps to a second line a one-line clip cuts.
+        (
+            '#status::after{content:"In Error";display:inline-block;width:5ch}',
+            f'<span id="status" style="{_CLIP};height:1lh;white-space:normal"></span>',
+        ),
+        # Its own ellipsis covers "Error".
+        (
+            '#status::after{content:"In Error";display:inline-block;width:5ch;'
+            "overflow:hidden;white-space:nowrap;text-overflow:ellipsis}",
+            '<span id="status"></span>',
+        ),
+    ],
+    ids=[
+        "word-spaced-past-the-clip",
+        "float-below-the-clip",
+        "margin-past-the-clip",
+        "content-box-translate",
+        "scale-z-zero",
+        "flex-row-gap",
+        "flex-row-reverse-gap",
+        "wrapped-under-a-one-line-clip",
+        "own-ellipsis",
+    ],
+)
+def test_a_generated_status_layout_may_move_or_cut_halts(
+    env: Env, style: str, status: str
+) -> None:
+    # Whether the screen shows "In Error" is never worked out by hand: the
+    # read halts, and the note is never copied as a status it may not show.
+    site = _status_site(f"<style>{style}</style>{status}")
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        with pytest.raises(Escalation) as exc:
+            _collect_with_status(kernel)
+        assert exc.value.code == "STALE_PAGE"
+        assert kernel.commits_sent == 0
+        assert kernel.page.evaluate("window.copies") == 0
+    finally:
+        context.close()
+
+
+def test_skipped_scrolled_notes_whose_body_fills_the_viewport_are_passed(
+    env: Env,
+) -> None:
+    # The pointer rests on the body across the scroll, and every point in
+    # the viewport is on it: it leaves only by leaving the viewport, for
+    # note 2's label to show as it comes back.
+    site = _status_hover_site(["In Error", "In Error", "Final"], "", scroll=True)
+    site = site.replace(
+        "<style>",
+        "<style>#body{position:fixed;inset:0;margin:0}"
+        "#copy{position:relative;z-index:1}",
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        assert _collect_with_status(kernel) == [{"text": "Stable."}]
     finally:
         context.close()
 

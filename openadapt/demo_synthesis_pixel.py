@@ -1554,10 +1554,15 @@ class PixelAnchorKernel:
 
 #: What a region anchor reads: all its words (spacing and case aside,
 #: punctuation kept), the word nearest the press point, by its text and box
-#: (None for an empty region), and, where no word holds the point, the
-#: shape around it (:func:`_press_shape`).
+#: (None for an empty region), and what is at the point itself, tagged:
+#: ``("word", (text, box))`` for a word whose box holds it (within
+#: :data:`_PRESS_WORD_SLACK`), else ``("patch", shape)`` for the shape
+#: around it (:func:`_press_shape`), else ``("flat", None)``: no word and
+#: no edge there, nothing to tell one control from another by.
 _RegionRead = tuple[
-    str, tuple[str, tuple[float, float, float, float]] | None, Any | None
+    str,
+    tuple[str, tuple[float, float, float, float]] | None,
+    tuple[str, Any],
 ]
 
 #: Where the pointer was brought onto a control: the point, the document,
@@ -1582,22 +1587,24 @@ _PRESS_PATCH = 12
 #: The brightness step (0-255) between neighboring pixels that is an edge.
 _PRESS_EDGE_STEP = 24
 
-#: The share of each patch's edges that must lie within a pixel of the
-#: other's for the two to show the same control.
-_PRESS_EDGE_MATCH = 0.8
+#: How alike (cosine, 0-1) each gradient of two patches must be, at their
+#: best alignment, for the two to show the same control.
+_PRESS_GRADIENT_MATCH = 0.95
 
 
 def _press_shape(png: bytes, at: tuple[int, int]) -> Any | None:
-    """The edges (brightness steps) in the patch around the press point
-    ``at``: the outline and icon of a control OCR reads no word on. A hover
-    that only tints its background keeps them; one that moves it aside,
-    uncovering another control, does not. None for a patch with no edge
-    (or a capture that is no PNG): no shape to check by."""
+    """The signed brightness gradients across (``gx``) and down (``gy``)
+    the patch around the press point ``at``: the outline and icon of a
+    control OCR reads no word on. A hover that only tints its background
+    scales them; one that moves it aside, uncovering another control, or
+    changes its icon (a circled + to a circled -, whose middle bar has no
+    gradient across), does not. None for a patch with no edge (or a capture
+    that is no PNG): no shape to check by."""
     import numpy as np
 
     if not bytes(png).startswith(b"\x89PNG\r\n\x1a\n"):
         return None
-    gray = _gray(png)
+    gray = _gray(png).astype(float)
     x, y = at
     patch = gray[
         max(0, y - _PRESS_PATCH) : max(0, y + _PRESS_PATCH + 1),
@@ -1605,56 +1612,72 @@ def _press_shape(png: bytes, at: tuple[int, int]) -> Any | None:
     ]
     if patch.shape[0] < 3 or patch.shape[1] < 3:
         return None
-    step = np.maximum(
-        np.abs(np.diff(patch, axis=1))[:-1, :], np.abs(np.diff(patch, axis=0))[:, :-1]
-    )
-    edges = step >= _PRESS_EDGE_STEP
-    return edges if edges.any() else None
+    gx = np.diff(patch, axis=1)[:-1, :]
+    gy = np.diff(patch, axis=0)[:, :-1]
+    if max(np.abs(gx).max(), np.abs(gy).max()) < _PRESS_EDGE_STEP:
+        return None
+    return gx, gy
 
 
 def _same_press_shape(before: Any | None, now: Any | None) -> bool:
-    """Whether two patches (:func:`_press_shape`) show the same shape: each
-    one's edges, all but a few, within a pixel of the other's (a hover may
-    restyle a control by a pixel). A patch with no shape never matches."""
+    """Whether two patches (:func:`_press_shape`) show the same shape: at
+    some alignment within a pixel (a hover may restyle a control by one),
+    their gradients across alike and their gradients down alike, each
+    compared on its own. A gradient with no edge in either patch matches;
+    one with an edge in only one does not. A patch with no shape never
+    matches."""
     import numpy as np
 
-    if before is None or now is None or before.shape != now.shape:
+    if before is None or now is None or before[0].shape != now[0].shape:
         return False
+    h, w = before[0].shape
 
-    def near(edges: Any) -> Any:
-        grown = np.pad(edges, 1)
-        h, w = edges.shape
-        return np.logical_or.reduce(
-            [grown[dy : dy + h, dx : dx + w] for dy in range(3) for dx in range(3)]
-        )
+    def alike(a: Any, b: Any) -> bool:
+        edged = np.abs(a).max() >= _PRESS_EDGE_STEP, np.abs(b).max() >= _PRESS_EDGE_STEP
+        if not any(edged):
+            return True
+        if not all(edged):
+            return False
+        cos = float((a * b).sum()) / float(np.sqrt((a * a).sum() * (b * b).sum()))
+        return cos >= _PRESS_GRADIENT_MATCH
 
-    def kept(a: Any, b: Any) -> float:
-        return float((a & near(b)).sum()) / float(a.sum())
-
-    return min(kept(before, now), kept(now, before)) >= _PRESS_EDGE_MATCH
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            ours = (
+                slice(max(0, dy), h + min(0, dy)),
+                slice(max(0, dx), w + min(0, dx)),
+            )
+            theirs = (
+                slice(max(0, -dy), h + min(0, -dy)),
+                slice(max(0, -dx), w + min(0, -dx)),
+            )
+            if all(alike(b[ours], n[theirs]) for b, n in zip(before, now)):
+                return True
+    return False
 
 
 def _same_press_read(before: _RegionRead, now: _RegionRead) -> bool:
     """Whether a region reads now as it did before the pointer came: the
-    same words, and the same word, in the same place, nearest the point,
-    and, where no word holds the point, the same shape around it. Two reads
-    with no word at all match only by that shape: an unlabeled control
-    moved aside, uncovering another, reads as empty as it did."""
-    if before[0] != now[0]:
+    same words, the same word, in the same place, nearest the point, and
+    the same thing at the point: the same word holding it, or the same
+    shape around it. A flat point (no word, no edge) never matches: a
+    control moved off it, or another put there, may look the same."""
+    if before[0] != now[0] or (before[1] is None) != (now[1] is None):
         return False
-    if before[1] is None or now[1] is None:
-        return (
-            before[1] is None
-            and now[1] is None
-            and _same_press_shape(before[2], now[2])
+
+    def same_word(a: Any, b: Any) -> bool:
+        return a[0] == b[0] and all(
+            abs(p - q) <= _PRESS_WORD_SLACK for p, q in zip(a[1], b[1])
         )
-    if before[1][0] != now[1][0]:
+
+    if before[1] is not None and not same_word(before[1], now[1]):
         return False
-    if not all(
-        abs(a - b) <= _PRESS_WORD_SLACK for a, b in zip(before[1][1], now[1][1])
-    ):
+    (kind, at), (kind_now, at_now) = before[2], now[2]
+    if kind != kind_now or kind == "flat":
         return False
-    return before[2] is None or _same_press_shape(before[2], now[2])
+    if kind == "word":
+        return same_word(at, at_now)
+    return _same_press_shape(at, at_now)
 
 
 class _PixelPager:
@@ -1819,12 +1842,19 @@ class _PixelPager:
             dy = max(w.y - at[1], 0, at[1] - (w.y + w.height))
             return float(dx * dx + dy * dy)
 
-        if not words:
-            return text, None, _press_shape(png, at)
-        near = min(words, key=gap)
-        box = (float(near.x), float(near.y), float(near.width), float(near.height))
-        shape = _press_shape(png, at) if gap(near) else None
-        return text, (_spaced(near.text), box), shape
+        nearest = None
+        point: tuple[str, Any] = ("flat", None)
+        if words:
+            near = min(words, key=gap)
+            box = (float(near.x), float(near.y), float(near.width), float(near.height))
+            nearest = (_spaced(near.text), box)
+            if gap(near) <= _PRESS_WORD_SLACK**2:
+                point = ("word", nearest)
+        if point[0] != "word":
+            shape = _press_shape(png, at)
+            if shape is not None:
+                point = ("patch", shape)
+        return text, nearest, point
 
     def _point_at(self, anchor_id: str) -> _Pointed:
         """Move the pointer onto an anchor, pressing nothing: where it

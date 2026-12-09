@@ -3267,22 +3267,46 @@ class PlaywrightAnchorKernel:
         self._watch_writes = True
 
     def _click_now(self, handle: Any, anchor_id: str) -> Any:
-        """Hover, then watch writes only from the click itself.
+        """Click ``handle``; a committing control is hovered first.
 
-        A write the app sends on lookup or hover never confirms the click.
+        Once the pointer is on it, a committing control must still show,
+        take a press and be under the pointer, or this halts
+        (``STALE_PAGE``) with nothing pressed: one that disabled or moved
+        itself as the pointer came is never counted as written. The write
+        is counted, and watched, from the press itself: a write the app
+        sends on lookup or hover never confirms the click.
         """
         self.pointer_at = None
-        if self.catalog.spec(anchor_id).commits:
-            handle.hover(timeout=self.timeout_ms)
-            self._arm_commit_watch()
-        return handle.click(timeout=self.timeout_ms)
+        if not self.catalog.spec(anchor_id).commits:
+            return handle.click(timeout=self.timeout_ms)
+        handle.wait_for_element_state("enabled", timeout=self.timeout_ms)
+        handle.hover(timeout=self.timeout_ms)
+        box = handle.bounding_box()
+        if box is None:
+            raise Escalation("STALE_PAGE", "the control went as the pointer came")
+        x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+        self.page.mouse.move(x, y)
+        if not handle.is_visible() or not handle.evaluate(_UNDER_POINT_JS, [x, y]):
+            raise Escalation(
+                "STALE_PAGE", "the control is no longer where the pointer rests"
+            )
+        # Playwright takes aria-disabled from the DOM parent, not the slot a
+        # control renders in: both are asked.
+        if not handle.is_enabled() or not handle.evaluate(_PRESSABLE_JS):
+            raise Escalation("STALE_PAGE", "the control does not take a press")
+        self._count_commit()
+        self._arm_commit_watch()
+        self.page.mouse.down()
+        self.page.mouse.up()
+        return None
 
     def _click_point(self, x: float, y: float, anchor_id: str) -> None:
         """:meth:`_click_now` at a point on the page (text with no box of its
-        own to click)."""
+        own to click): the write counted once the pointer is there."""
         self.pointer_at = None
         if self.catalog.spec(anchor_id).commits:
             self.page.mouse.move(x, y)
+            self._count_commit()
             self._arm_commit_watch()
         self.page.mouse.click(x, y)
 
@@ -3299,6 +3323,7 @@ class PlaywrightAnchorKernel:
             lambda: self._act(anchor_id, lambda h: self._click_now(h, anchor_id)),
             settle=True,
             anchor_id=anchor_id,
+            count_at_press=True,
         )
 
     def click_row(self, anchor_id: str, index: int) -> None:
@@ -3314,7 +3339,12 @@ class PlaywrightAnchorKernel:
                 raise Escalation("STALE_PAGE", "the table row is not on screen")
             return self._click_now(rows[int(index)], anchor_id)
 
-        self._step(lambda: self._act(anchor_id, row), settle=True, anchor_id=anchor_id)
+        self._step(
+            lambda: self._act(anchor_id, row),
+            settle=True,
+            anchor_id=anchor_id,
+            count_at_press=True,
+        )
 
     def read_text(self, anchor_id: str) -> str:
         # Lines are kept for the write check; the program gets one line.
@@ -3647,19 +3677,19 @@ _LOOK_JS = (
   const within = (rect, [l, t, r, b]) => Math.min(r, rect.right) > Math.max(l, rect.left)
     && Math.min(b, rect.bottom) > Math.max(t, rect.top);
   // Whether an ellipsis of clip covers rect, a character's box: its line
-  // (any box of the ellipsis' box's content level with it, rect included,
-  // its ::before and ::after text too, which no Range measures)
+  // (any box of the ellipsis' box's content level with it, rect included)
   // overflows the content box's end edge by more than layout's 1/64 px,
   // and the character does not end, whole, the ellipsis' width before that
   // edge. A line that fits shows whole: only one that overflows ends in the
-  // ellipsis.
+  // ellipsis. ::before/::after text on a line, which no Range measures,
+  // leaves where it ends unknown: Unreadable.
   const ellipsized = (rect, clip) => clip.ells.some(e => {
     const past = q => (e.leftward ? e.edge - q.left : q.right - e.edge) > 0.02;
     if (!e.lines) {
+      if (generatedIn(e.box)) throw new Unreadable('ellipsis after generated text');
       const range = document.createRange();
       range.selectNodeContents(e.box);
-      e.lines = [...range.getClientRects()].filter(q => q.width || q.height)
-        .concat(generatedLines(e.box));
+      e.lines = [...range.getClientRects()].filter(q => q.width || q.height);
     }
     const mid = (rect.top + rect.bottom) / 2;
     if (!past(rect) && !e.lines.some(q => q.top <= mid && mid <= q.bottom && past(q))) {
@@ -3912,376 +3942,48 @@ _LOOK_JS = (
     return lines ? text.replace(/[ \t]*\n[ \t]*/g, '\n').replace(/[ \t]+/g, ' ')
       : text.replace(/[ \t\n\r\f]+/g, ' ');
   };
-  // Each character's advance on screen (scaled by sx) in style s: as its
-  // font draws it, with s's letter-spacing after every character and its
-  // word-spacing after every space, as layout spaces them.
-  const glyphWidths = (text, s, sx) => {
-    const ctx = document.createElement('canvas').getContext('2d');
-    ctx.font = s.font;
-    const letter = parseFloat(s.letterSpacing) || 0;
-    const word = parseFloat(s.wordSpacing) || 0;
-    return [...text].map(ch => (ctx.measureText(ch).width + letter
-      + (ch === ' ' || ch === '\u00a0' ? word : 0)) * sx);
+  // Whether a box around el (el's own too, with inside) up to the body cuts
+  // what renders in it: clips its overflow, ends its lines in an ellipsis,
+  // or is cut to a clip-path.
+  const clipped = (el, inside) => {
+    for (let a = inside ? el : flatParent(el); a && a !== document.body
+         && a !== document.documentElement; a = flatParent(a)) {
+      const s = getComputedStyle(a);
+      if (s.display === 'contents') continue;
+      if (CLIPS.has(s.overflowX) || CLIPS.has(s.overflowY) || s.clipPath !== 'none'
+          || s.textOverflow === 'ellipsis') return true;
+    }
+    return false;
   };
-  // The width, on screen (scaled by sx), of el's ::before or ::after text,
-  // 0 when none renders.
-  const pseudoWidth = (el, which, sx) => {
-    const s = getComputedStyle(el, which);
-    const c = s.content;
-    if (!c || c === 'none' || c === 'normal' || s.display === 'none') return 0;
-    const text = transformed(collapsed(contentText(el, c), s), s.textTransform, '',
-      langOf(el));
-    return glyphWidths(text, s, sx).reduce((u, v) => u + v, 0);
+  // No Range measures ::before/::after text, so where it renders is never
+  // worked out here: it is read only where nothing can move, cut or hide
+  // part of it. Its box (style ps) is static, in flow, untransformed, cuts
+  // none of its own text, and renders in a box that is no flex or grid
+  // container, under no box that clips. Anything else is Unreadable: the
+  // reader halts rather than guess what layout shows.
+  const plainGenerated = (el, ps) => {
+    const host = getComputedStyle(el).display === 'contents' ? boxed(el) : el;
+    return !host || ([ps.transform, ps.translate, ps.rotate, ps.scale]
+      .every(v => !v || v === 'none')
+      && ps.float === 'none' && ps.position === 'static'
+      && !CLIPS.has(ps.overflowX) && !CLIPS.has(ps.overflowY)
+      && ps.textOverflow !== 'ellipsis' && ps.clipPath === 'none'
+      && !/flex|grid/.test(getComputedStyle(host).display) && !clipped(host, true));
   };
-  // The 2D map from a generated box's own axes (origin at its top left) to
-  // what its transform shows: its translate, rotate and scale properties,
-  // then its transform, about its transform-origin. A percentage translate
-  // is of the box's size (w, h).
-  const generatedTransform = (ps, w, h) => {
-    const len = (v, of) => (/%$/.test(v) ? parseFloat(v) / 100 * of : parseFloat(v) || 0);
-    const [ox = '0', oy = '0'] = ps.transformOrigin.split(/\s+/);
-    let m = new DOMMatrix().translate(len(ox, w), len(oy, h));
-    if (ps.translate && ps.translate !== 'none') {
-      const [tx = '0', ty = '0'] = ps.translate.split(/\s+/);
-      m = m.translate(len(tx, w), len(ty, h));
+  // Whether ::before/::after text is laid out in box's lines (box's own, or
+  // any element's in it): hidden or not, it takes room on its line, and
+  // where that line ends, for an ellipsis, no Range measures.
+  const generatedIn = box => [box, ...box.querySelectorAll('*')].some(el => {
+    for (let e = el; e && e !== box; e = flatParent(e)) {
+      if (getComputedStyle(e).display === 'none') return false;
     }
-    if (ps.rotate && ps.rotate !== 'none') {
-      const r = ps.rotate.split(/\s+/);
-      const fn = r.length === 1 ? `rotate(${r[0]})`
-        : r.length === 2 ? `rotate${r[0].toUpperCase()}(${r[1]})`
-          : `rotate3d(${r.join(',')})`;
-      m = m.multiply(new DOMMatrix(fn));
-    }
-    if (ps.scale && ps.scale !== 'none') {
-      const [x, y = x, z = 1] = ps.scale.split(/\s+/).map(parseFloat);
-      m = m.scale(x, y, z);
-    }
-    if (ps.transform && ps.transform !== 'none') m = m.multiply(new DOMMatrix(ps.transform));
-    return m.translate(-len(ox, w), -len(oy, h));
-  };
-  // Where text, the ::before or ::after (style ps) of el, renders on
-  // screen, as {pos, top, bottom, leftward, widths}: pos is where its first
-  // character starts, going the way the text runs, each character as wide
-  // as its font draws it. Null when el has no box to render it in. It
-  // renders where el's content starts or ends, which no Range measures
-  // there: it is set after the end of the text or box rendered before it,
-  // else before the start of the one after it, else at the start of the
-  // content of the box it renders in. Between it and a text or box outside
-  // el is el's other generated text, if any (an empty el's ::before pushes
-  // its ::after along). Unless flow (where layout set it, as a line's end
-  // is measured), it is then moved as it is positioned: by its relative
-  // offsets, or, set absolutely (or fixed), against its containing block's
-  // padding box, and by any translation of a box it gets.
-  const placeGenerated = (el, which, text, ps, flow = false) => {
-    const own = getComputedStyle(el).display !== 'contents';
-    const box = own ? el : boxed(el);
-    if (!box || !text) return null;
-    // el's content runs from the START marker to the END one.
-    const START = {}, END = {}, order = own ? [START] : [];
-    const walk = node => {
-      for (const c of flatKids(node)) {
-        if (c === el) order.push(START);
-        if (c.nodeType === 3) {
-          order.push(c);
-        } else if (c.nodeType === 1) {
-          const d = getComputedStyle(c).display;
-          if (d === 'contents' || d === 'inline') walk(c);
-          else if (d !== 'none') order.push(c);
-        }
-        if (c === el) order.push(END);
-      }
-    };
-    walk(box);
-    if (own) order.push(END);
-    // The box of n's first (or last) character or line box. A text node's
-    // own rects stop where an ellipsis cuts it; its characters' do not.
-    const rectsOf = (n, last) => {
-      if (n === START || n === END) return [];
-      const some = q => q.width || q.height;
-      if (n.nodeType !== 3) return [...n.getClientRects()].filter(some);
-      const range = document.createRange(), ends = [];
-      for (let i = 0; i < n.data.length;) {
-        const len = n.data.codePointAt(i) > 0xffff ? 2 : 1;
-        ends.push([i, i + len]);
-        i += len;
-      }
-      if (last) ends.reverse();
-      for (const [from, to] of ends) {
-        range.setStart(n, from);
-        range.setEnd(n, to);
-        const qs = [...range.getClientRects()].filter(some);
-        if (qs.length) return qs;
-      }
-      return [];
-    };
-    const bs = getComputedStyle(box), bb = box.getBoundingClientRect();
-    const sx = box.offsetWidth ? bb.width / box.offsetWidth : 1;
-    const [fx, fy] = flipped(box);
-    const leftward = (bs.direction === 'rtl') !== fx;
-    const first = order.indexOf(START), last = order.indexOf(END);
-    const at = which === '::before' ? first : last;
-    // The other generated text's width, where it lies between this one and
-    // the text or box found outside el.
-    const other = pseudoWidth(el, which === '::before' ? '::after' : '::before', sx);
-    let x = null, top = 0, bottom = 0, after = true, shift = 0;
-    for (let k = at - 1; k >= 0 && x === null; k--) {
-      const q = rectsOf(order[k], true).pop();
-      if (q) {
-        [x, top, bottom] = [leftward ? q.left : q.right, q.top, q.bottom];
-        if (which === '::after' && k < first) shift = other;
-      }
-    }
-    for (let k = at + 1; k < order.length && x === null; k++) {
-      const q = rectsOf(order[k], false)[0];
-      if (q) {
-        [x, top, bottom, after] = [leftward ? q.right : q.left, q.top, q.bottom, false];
-        if (which === '::before' && k > last) shift = other;
-      }
-    }
-    if (x === null) {
-      const pad = parseFloat(leftward ? bs.paddingRight : bs.paddingLeft) || 0;
-      x = leftward ? bb.right - (box.offsetWidth - box.clientLeft - box.clientWidth + pad) * sx
-        : bb.left + (box.clientLeft + pad) * sx;
-      top = bb.top + (box.clientTop + (parseFloat(bs.paddingTop) || 0)) * sx;
-      bottom = top + (parseFloat(ps.lineHeight) || 1.2 * parseFloat(ps.fontSize)) * sx;
-      if (which === '::after') shift = other;
-    }
-    // Pushed along the way the text runs when set after what is found, back
-    // against it when set before.
-    x += (after ? 1 : -1) * (leftward ? -shift : shift);
-    const widths = glyphWidths(text, ps, sx);
-    const total = widths.reduce((u, v) => u + v, 0);
-    // A box (any display but inline) has a size of its own: its width and
-    // height as layout resolved them, else its text's, with its padding and
-    // border, which set its text in from its edges. Inline text is its own
-    // extent.
-    const boxy = ps.display !== 'inline';
-    const num = v => parseFloat(v) || 0;
-    const inset = k => (boxy ? num(ps[`padding${k}`]) + num(ps[`border${k}Width`]) : 0) * sx;
-    const [iL, iR, iT, iB] = ['Left', 'Right', 'Top', 'Bottom'].map(inset);
-    const size = (v, inner, a, b) => {
-      if (!boxy || !/px$/.test(v)) return inner + a + b;
-      return ps.boxSizing === 'border-box' ? Math.max(parseFloat(v) * sx, a + b)
-        : parseFloat(v) * sx + a + b;
-    };
-    const BW = size(ps.width, total, iL, iR);
-    // The box's left edge on screen, once it is known.
-    let boxLeft = null;
-    if (!/^inline/.test(ps.display) && !['absolute', 'fixed'].includes(ps.position)) {
-      // A block-level box (block, flex, grid, table, a float...) starts a
-      // line of its own at the content's start edge: before the content for
-      // ::before, below what precedes it for ::after. A float is set at the
-      // edge it floats to, level with what precedes it. In a flex row the
-      // box is the row's first or last item: an ::after is set after the
-      // item before it, the row's gap between (on the next line when a
-      // wrapping row has no room left). Where a grid of more than one
-      // column (or one flowing by columns) sets it, or a reversed column or
-      // wrap, is not worked out: Unreadable.
-      const cl0 = bb.left + (box.clientLeft + num(bs.paddingLeft)) * sx;
-      const cr0 = bb.right
-        - (box.offsetWidth - box.clientLeft - box.clientWidth + num(bs.paddingRight)) * sx;
-      top = bb.top + (box.clientTop + num(bs.paddingTop)) * sx;
-      let prev = null;
-      for (let k = at - 1; which === '::after' && k >= 0 && !prev; k--) {
-        prev = rectsOf(order[k], true).pop() || null;
-      }
-      const flex = /flex$/.test(bs.display), grid = /grid$/.test(bs.display);
-      if ((grid && (/column/.test(bs.gridAutoFlow)
-          || bs.gridTemplateColumns.trim().split(/\s+/).length > 1))
-          || (flex && (bs.flexDirection === 'column-reverse'
-            || bs.flexWrap === 'wrap-reverse'))) {
-        throw new Unreadable('generated box placed by a grid or reversed flex');
-      }
-      const float = {left: 'left', right: 'right', 'inline-start': leftward ? 'right' : 'left',
-        'inline-end': leftward ? 'left' : 'right'}[ps.float];
-      if (flex && /^row/.test(bs.flexDirection)) {
-        const back = leftward !== /reverse$/.test(bs.flexDirection);
-        const gap = num(bs.columnGap) * sx;
-        boxLeft = back ? cr0 - BW : cl0;
-        if (prev) {
-          const next = back ? prev.left - gap - BW : prev.right + gap;
-          if (bs.flexWrap === 'nowrap' || (back ? next >= cl0 : next + BW <= cr0)) {
-            boxLeft = next;
-          } else {
-            top = prev.bottom;
-          }
-        }
-      } else if (float) {
-        boxLeft = float === 'right' ? cr0 - BW : cl0;
-        if (prev) top = prev.top;
-      } else {
-        boxLeft = leftward ? cr0 - BW : cl0;
-        if (prev) top = prev.bottom;
-      }
-      bottom = top + (parseFloat(ps.lineHeight) || 1.2 * parseFloat(ps.fontSize)) * sx;
-    } else {
-      boxLeft = after === leftward ? x - BW : x;
-    }
-    // The text's line, inside the box's top border and padding.
-    const lineH = bottom - top;
-    const BH = size(ps.height, lineH, iT, iB);
-    const textPos = () => (leftward ? boxLeft + BW - iR : boxLeft + iL);
-    if (flow) {
-      return {pos: textPos(), top: top + iT, bottom: top + iT + lineH, leftward, widths};
-    }
-    // Offsets are in el's box's own axes: a reflected box moves them back.
-    const [ux, uy] = [(fx ? -1 : 1) * sx, (fy ? -1 : 1) * sx];
-    const px = v => (v === 'auto' ? null : parseFloat(v) || 0);
-    const [L, R, T, B] = [px(ps.left), px(ps.right), px(ps.top), px(ps.bottom)];
-    let [dx, dy] = [0, 0];
-    if (ps.position === 'relative') {
-      dx = L !== null && (R === null || ps.direction !== 'rtl') ? L : R !== null ? -R : 0;
-      dy = T !== null ? T : B !== null ? -B : 0;
-    } else if (ps.position === 'absolute' || ps.position === 'fixed') {
-      // The containing block: the nearest positioned box around (a fixed
-      // one's, only a transformed or contained box), else the viewport.
-      let cb = null;
-      for (let a = own ? el : flatParent(el); a && a !== document.documentElement;
-           a = flatParent(a)) {
-        const s = getComputedStyle(a);
-        if (s.display === 'contents' || s.display === 'inline') continue;
-        const holdsFixed = [s.transform, s.scale, s.rotate, s.translate,
-          s.perspective, s.filter].some(v => v !== 'none')
-          || /paint|layout|strict|content/.test(s.contain);
-        if (holdsFixed || (ps.position === 'absolute' && s.position !== 'static')) {
-          cb = a;
-          break;
-        }
-      }
-      let [cl, ct, cw, ch] = [0, 0, innerWidth, innerHeight];
-      if (cb) {
-        const cr = cb.getBoundingClientRect();
-        const cs = cb.offsetWidth ? cr.width / cb.offsetWidth : 1;
-        [cl, ct, cw, ch] = [cr.left + (cb.clientLeft - cb.scrollLeft) * cs,
-          cr.top + (cb.clientTop - cb.scrollTop) * cs, cb.clientWidth * cs,
-          cb.clientHeight * cs];
-      } else if (ps.position === 'absolute') {
-        [cl, ct] = [-scrollX, -scrollY];
-      }
-      const margin = side => (parseFloat(ps[`margin${side}`]) || 0) * sx;
-      // Set by an offset, else left where layout put it (its static place).
-      const lx = L !== null ? cl + L * sx + margin('Left')
-        : R !== null ? cl + cw - R * sx - margin('Right') - BW : null;
-      if (lx !== null) boxLeft = lx;
-      const ty = T !== null ? ct + T * sx + margin('Top')
-        : B !== null ? ct + ch - B * sx - margin('Bottom') - BH : null;
-      if (ty !== null) top = ty;
-    }
-    boxLeft += dx * ux;
-    top += dy * uy;
-    const pos = textPos();
-    const [boxRight, boxBottom] = [boxLeft + BW, top + BH];
-    [top, bottom] = [top + iT, top + iT + lineH];
-    // A box that clips its own overflow keeps its text inside its padding
-    // box (width:0 keeps none), checked before its transform, which moves
-    // the clip with the text.
-    let ownClip = null;
-    if (boxy && (CLIPS.has(ps.overflowX) || CLIPS.has(ps.overflowY))) {
-      const b = k => num(ps[`border${k}Width`]) * sx;
-      const [cx, cy] = [CLIPS.has(ps.overflowX), CLIPS.has(ps.overflowY)];
-      ownClip = [cx ? boxLeft + b('Left') : -Infinity, cy ? boxBottom - BH + b('Top') : -Infinity,
-        cx ? boxRight - b('Right') : Infinity, cy ? boxBottom - b('Bottom') : Infinity];
-    }
-    // A box (an inline box takes no transform) shows as its transform maps
-    // it, about its own border box (the reference of a percentage): each
-    // character's box, its corners mapped in the box's own axes (reflected
-    // with its box, scaled as it is), is bounded on screen. One mapped to
-    // no width or height (scale(0)), or onto a line (a singular matrix),
-    // shows nothing: gone.
-    let map = null, gone = false;
-    if (boxy) {
-      const [L0, R0] = leftward ? [pos - total, pos] : [pos, pos + total];
-      const boxTop = boxBottom - BH;
-      const m = generatedTransform(ps, BW / sx, BH / sx);
-      const toOwn = (X, Y) => [fx ? (boxRight - X) / sx : (X - boxLeft) / sx,
-        fy ? (boxBottom - Y) / sx : (Y - boxTop) / sx];
-      const toScreen = (u, v) => [fx ? boxRight - u * sx : boxLeft + u * sx,
-        fy ? boxBottom - v * sx : boxTop + v * sx];
-      const project = (u, v) => {
-        const p = m.transformPoint(new DOMPoint(u, v));
-        return [p.x / (p.w || 1), p.y / (p.w || 1)];
-      };
-      map = q => {
-        const pts = [[q.left, q.top], [q.right, q.top], [q.left, q.bottom],
-          [q.right, q.bottom]].map(([X, Y]) => toScreen(...project(...toOwn(X, Y))));
-        const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
-        return {left: Math.min(...xs), right: Math.max(...xs),
-          top: Math.min(...ys), bottom: Math.max(...ys)};
-      };
-      const [p0, p1, p2] = [project(0, 0), project(1, 0), project(0, 1)];
-      const area = Math.abs((p1[0] - p0[0]) * (p2[1] - p0[1])
-        - (p1[1] - p0[1]) * (p2[0] - p0[0]));
-      const all = map({left: L0, right: R0, top, bottom});
-      gone = area < 1e-6 || !(all.right - all.left > 1e-3 && all.bottom - all.top > 1e-3);
-    }
-    return {pos, top, bottom, leftward, widths, map, gone, ownClip};
-  };
-  // The part of text, the ::before or ::after (style ps) of el, left inside
-  // the clip around it (placeGenerated), as its transform shows it: el's
-  // own clip as well when it has a box, in whose content it renders, but
-  // for generated text set absolutely, which only a positioned box clips.
-  // Any display (inline, inline-block, block, flex, a float...) is clipped,
-  // on a boxed el and on one with no box alike, first by its own box when
-  // it clips its overflow; sticky text is clipped where it sits. A
-  // character is kept as shownText keeps one. Text a transform maps to
-  // nothing (scale(0), a singular matrix) shows none.
-  const clippedGenerated = (el, which, text, ps) => {
-    const own = getComputedStyle(el).display !== 'contents';
-    const placed = ['absolute', 'fixed'].includes(ps.position);
-    const at = placeGenerated(el, which, text, ps);
-    if (at && at.gone) return '';
-    const clip = clipBox(el, own, placed ? ps.position : null);
-    const [l, t, r, b] = clip;
-    if (!(at && at.ownClip) && [l, t, r, b].every(v => Math.abs(v) === Infinity)) {
-      return text;
-    }
-    if (!at) return text;
-    const {leftward, widths, top, bottom, map, ownClip} = at;
-    let pos = at.pos, out = '';
-    [...text].forEach((ch, i) => {
-      const [from, to] = leftward ? [pos - widths[i], pos] : [pos, pos + widths[i]];
-      pos = leftward ? from : to;
-      const q0 = {left: from, right: to, top, bottom};
-      const q = map ? map(q0) : q0;
-      if (/\s/.test(ch) || ((!ownClip || within(q0, ownClip)) && within(q, clip)
-          && !ellipsized(q, clip))) out += ch;
+    return ['::before', '::after'].some(which => {
+      const ps = getComputedStyle(el, which);
+      const c = ps.content;
+      return c && c !== 'none' && c !== 'normal' && ps.display !== 'none'
+        && contentText(el, c).trim() !== '';
     });
-    return out;
-  };
-  // The boxes of the ::before and ::after text set in box's lines (box's
-  // own, and any element's in it that renders in its flow), where layout
-  // set them: a line's end, for an ellipsis, is measured with them.
-  const generatedLines = box => {
-    const out = [];
-    for (const el of [box, ...box.querySelectorAll('*')]) {
-      // Nothing of an element not laid out (display:none on it or around it
-      // inside box) is on a line.
-      let laidOut = true;
-      for (let e = el; e && e !== box; e = flatParent(e)) {
-        if (getComputedStyle(e).display === 'none') { laidOut = false; break; }
-      }
-      if (!laidOut) continue;
-      for (const which of ['::before', '::after']) {
-        const ps = getComputedStyle(el, which);
-        const c = ps.content;
-        if (!c || c === 'none' || c === 'normal' || ps.display === 'none'
-            || ps.float !== 'none' || ['absolute', 'fixed'].includes(ps.position)) continue;
-        let at;
-        try {
-          at = placeGenerated(el, which, collapsed(contentText(el, c), ps), ps, true);
-        } catch (e) {
-          if (e instanceof Unreadable) continue;
-          throw e;
-        }
-        if (!at) continue;
-        const total = at.widths.reduce((u, v) => u + v, 0);
-        const [left, right] = at.leftward ? [at.pos - total, at.pos] : [at.pos, at.pos + total];
-        out.push({left, right, top: at.top, bottom: at.bottom, width: total,
-          height: at.bottom - at.top});
-      }
-    }
-    return out;
-  };
+  });
   const pseudoText = (el, which, before) => {
     const s = getComputedStyle(el, which);
     const c = s.content;
@@ -4289,8 +3991,11 @@ _LOOK_JS = (
         || s.visibility !== 'visible' || parseFloat(s.opacity) <= 0) return '';
     const text = transformed(collapsed(contentText(el, c), s), s.textTransform, before,
       langOf(el));
-    return which === '::before' || which === '::after'
-      ? clippedGenerated(el, which, text, s) : text;
+    if ((which === '::before' || which === '::after') && text.trim()
+        && !plainGenerated(el, s)) {
+      throw new Unreadable('generated text set where no Range measures it');
+    }
+    return text;
   };
   // Text an element with no box shows through ::before/::after; one that
   // cannot be read counts as shown, for the reader to halt on.
@@ -5190,7 +4895,7 @@ class _PlaywrightListDetailPager(_PlaywrightPager):
                 return self.k._click_now(target, anchor)
             return self.k._click_point(float(x), float(y), anchor)
 
-        self.k._step(click, settle=True, anchor_id=anchor)
+        self.k._step(click, settle=True, anchor_id=anchor, count_at_press=True)
 
     def detail_ready(self) -> bool:
         return self._shown(self.a["detail_ready_anchor"])
@@ -5213,6 +4918,7 @@ class _PlaywrightListDetailPager(_PlaywrightPager):
                 lambda: k._act(back, lambda h: k._click_now(h, back)),
                 settle=True,
                 anchor_id=back,
+                count_at_press=True,
             )
         else:
             k._step(lambda: k.page.go_back(), settle=True)

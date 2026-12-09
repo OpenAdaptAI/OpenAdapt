@@ -2756,9 +2756,10 @@ _CIRCLE_ICON = (
 )
 
 
-def _unlabeled_copy_page(hover_js: str, decoy: bool) -> str:
-    """The hover notes page, its Copy an unlabeled icon button; ``decoy``
-    puts another unlabeled button, a circle, under it."""
+def _unlabeled_copy_page(hover_js: str, decoy: bool, icon: str = _TRIANGLE_ICON) -> str:
+    """The hover notes page, its Copy an unlabeled ``icon`` button (presses
+    counted in ``window.copies``); ``decoy`` puts another unlabeled button,
+    a circle, under it."""
     under = (
         '<button class="btn" id="decoy" style="left:20px;top:250px;width:80px;'
         f'height:36px" onclick="window.decoys++">{_CIRCLE_ICON}</button>'
@@ -2772,11 +2773,12 @@ def _unlabeled_copy_page(hover_js: str, decoy: bool) -> str:
             f'{under}<button class="btn" id="copy" style="left:20px;top:250px;'
             'width:80px;height:36px;z-index:1"',
         )
-        .replace(">Copy</button>", f">{_TRIANGLE_ICON}</button>")
+        .replace(">Copy</button>", f">{icon}</button>")
         .replace(
             "document.getElementById('next').onpointerenter = () => {"
             " if (!entered) { entered = true; show(2); } };",
-            f"window.decoys = 0; {hover_js}",
+            "window.decoys = 0; window.copies = 0; document.getElementById('copy')"
+            f".addEventListener('click', () => {{ window.copies++; }}); {hover_js}",
         )
     )
 
@@ -2865,6 +2867,113 @@ def test_the_press_point_shape_survives_a_hover_tint_but_not_another_control() -
     buf = io.BytesIO()
     Image.new("L", (120, 80), 0xFF).save(buf, format="PNG")
     assert _press_shape(buf.getvalue(), at) is None
+
+
+# --- Codex R21: the press point tagged, its shape by gradient across and down
+
+#: A white + and - on a black disc: icons OCR reads no word on.
+_CIRCLED_PLUS = (
+    '<svg width="22" height="22"><circle cx="11" cy="11" r="10" fill="#000"/>'
+    '<path d="M6 11 H16 M11 6 V16" stroke="#fff" stroke-width="2"/></svg>'
+)
+_CIRCLED_MINUS = _CIRCLED_PLUS.replace(" M11 6 V16", "")
+
+
+def test_a_blank_ocr_region_copy_beside_a_word_is_never_pressed(env: Env) -> None:
+    import dataclasses
+
+    # A blank Copy, "Toolbar" elsewhere in its region: no word holds the
+    # point and no edge is around it, so nothing tells Copy from the empty
+    # page left as it moves aside.
+    body = _next_aside(
+        _unlabeled_copy_page(
+            "document.getElementById('copy').onpointerenter ="
+            " e => { e.target.style.top = '320px'; };",
+            decoy=False,
+            icon="",
+        )
+    ).replace(
+        "<script>", '<div class="a" style="left:20px;top:222px">Toolbar</div><script>'
+    )
+    # The region's middle, where the pointer is brought, is Copy's.
+    cat = pixel_catalog()
+    copy = dataclasses.replace(cat.anchors["note_copy"], selector="region:15,220,90,96")
+    cat = dataclasses.replace(cat, anchors={**cat.anchors, "note_copy": copy})
+    context = env.browser.new_context(
+        viewport=VIEWPORT, permissions=["clipboard-read", "clipboard-write"]
+    )
+    try:
+        page, kernel = _ocr_hover_kernel(context, body, cat)
+        with pytest.raises(Escalation) as exc:
+            _collect_ocr_notes(kernel)
+        assert exc.value.code == "STALE_PAGE"
+        assert page.evaluate("window.copies") == 0
+    finally:
+        context.close()
+
+
+def test_an_unlabeled_ocr_region_copy_whose_icon_changes_is_never_pressed(
+    env: Env,
+) -> None:
+    # A circled + turns into a circled - as the pointer reaches it: another
+    # control, though its outline is the same.
+    body = _unlabeled_copy_page(
+        "let swapped = false; document.getElementById('copy').onpointerenter ="
+        " e => { if (!swapped) { swapped = true;"
+        f" e.currentTarget.innerHTML = '{_CIRCLED_MINUS}'; }} }};",
+        decoy=False,
+        icon=_CIRCLED_PLUS,
+    )
+    context = env.browser.new_context(
+        viewport=VIEWPORT, permissions=["clipboard-read", "clipboard-write"]
+    )
+    try:
+        page, kernel = _ocr_hover_kernel(context, body, _unlabeled_copy_catalog())
+        with pytest.raises(Escalation) as exc:
+            _collect_ocr_notes(kernel)
+        assert exc.value.code == "STALE_PAGE"
+        assert page.evaluate("window.copies") == 0
+    finally:
+        context.close()
+
+
+def test_an_unlabeled_ocr_region_circled_plus_that_only_tints_is_pressed(
+    env: Env,
+) -> None:
+    body = _unlabeled_copy_page("", decoy=False, icon=_CIRCLED_PLUS)
+    context = env.browser.new_context(
+        viewport=VIEWPORT, permissions=["clipboard-read", "clipboard-write"]
+    )
+    try:
+        page, kernel = _ocr_hover_kernel(context, body, _unlabeled_copy_catalog())
+        notes = _collect_ocr_notes(kernel)
+        assert [n["text"] for n in notes] == [
+            "Pressure ulcer reviewed.",
+            "Wound dressing changed.",
+            "Discharge plan agreed.",
+        ]
+        assert page.evaluate("window.copies") == 3
+    finally:
+        context.close()
+
+
+def _circled(pen: Any, plus: bool) -> None:
+    pen.ellipse((50, 30, 70, 50), outline=0, width=2)
+    pen.line((54, 40, 66, 40), fill=0, width=2)
+    if plus:
+        pen.line((60, 34, 60, 46), fill=0, width=2)
+
+
+def test_the_press_point_gradients_tell_a_circled_plus_from_a_minus() -> None:
+    from openadapt.demo_synthesis_pixel import _press_shape, _same_press_shape
+
+    at = (60, 40)
+    plus = _press_shape(_icon_png(lambda pen: _circled(pen, True)), at)
+    tinted = _press_shape(_icon_png(lambda pen: _circled(pen, True), 0xE0), at)
+    minus = _press_shape(_icon_png(lambda pen: _circled(pen, False)), at)
+    assert _same_press_shape(plus, tinted)
+    assert not _same_press_shape(plus, minus)
+    assert not _same_press_shape(minus, plus)
 
 
 class _NoInPlaceScreen(pixel.PlaywrightPixelScreen):
