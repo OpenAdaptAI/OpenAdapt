@@ -523,8 +523,15 @@ def is_sealed(root: Path | str) -> bool:
 def read_header(root: Path | str) -> dict[str, object]:
     try:
         header = json.loads((Path(root) / HEADER).read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise SealedSetError(f"unreadable sealed-set header: {exc}") from exc
+    return validate_header(header)
+
+
+def validate_header(header: object) -> dict[str, object]:
+    """``header`` if it is a header :func:`read_header` accepts, so a header
+    about to be written is checked exactly as a reader will check it.
+    Raises :class:`SealedSetError`."""
     if not isinstance(header, dict) or header.get("format") != FORMAT:
         raise SealedSetError("not an openadapt-flow sealed set")
     version = header.get("version")
@@ -552,14 +559,14 @@ def read_header(root: Path | str) -> dict[str, object]:
 
 def _legacy_values_valid(header: dict[str, object]) -> bool:
     """Whether a version 1 or 2 header's key metadata is what its opener
-    accepts: scrypt with a base64 salt and positive integer factors (v1); a
+    accepts: scrypt with a 16-byte base64 salt and positive integer factors (v1); a
     base64 wrapped key, a key id and a 32-hex data key id (v2), and, since
     only rotating a finished set writes v2, its index and set digest."""
     if header.get("version") == FORMAT_VERSION:
         factors = [header.get(name) for name in ("kdf_n", "kdf_r", "kdf_p")]
         return (
             header.get("kdf") == "scrypt"
-            and _b64_bytes(header.get("salt"))
+            and _b64_bytes(header.get("salt"), length=crypto._SALT_LEN)
             and all(type(f) is int and f > 0 for f in factors)
         )
     data_key_id = header.get("data_key_id")
@@ -576,14 +583,16 @@ def _legacy_values_valid(header: dict[str, object]) -> bool:
     )
 
 
-def _b64_bytes(value: object) -> bool:
-    """Whether ``value`` is strict base64 of at least one byte."""
+def _b64_bytes(value: object, *, length: Optional[int] = None) -> bool:
+    """Whether ``value`` is strict base64 of at least one byte (exactly
+    ``length`` bytes when given)."""
     if not isinstance(value, str) or not value:
         return False
     try:
-        return bool(base64.b64decode(value, validate=True))
+        decoded = base64.b64decode(value, validate=True)
     except ValueError:  # binascii.Error
         return False
+    return bool(decoded) and (length is None or len(decoded) == length)
 
 
 def authenticate_header(root: Path | str) -> dict[str, object]:

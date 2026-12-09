@@ -81,6 +81,16 @@ def _verified(
     return opened, files, header
 
 
+def _readable(replacement: dict[str, Any]) -> None:
+    """Refuse a replacement header its readers would refuse (a v1 set missing
+    its informational set digest, say) before anything is written, so dry
+    run and commit agree and disk never holds an unreadable header."""
+    try:
+        sealed_set.validate_header(replacement)
+    except sealed_set.SealedSetError as exc:
+        raise RotationError("replacement_header_invalid") from exc
+
+
 def plan_rewrap(
     root: Path | str, *, old_key: str, new_key: str, key_id: str
 ) -> RewrapPlan:
@@ -126,6 +136,7 @@ def plan_rewrap(
     )
     if sealed_set._canonical(verified) != sealed_set._canonical(opened._files):
         raise RotationError("replacement_index_mismatch")
+    _readable(replacement)
     raw = json.dumps(replacement, indent=2, sort_keys=True).encode("utf-8")
     return RewrapPlan(
         base,
@@ -198,6 +209,7 @@ def rewrap(
         )
         if sealed_set._canonical(new_index) != sealed_set._canonical(opened._files):
             raise RotationError("replacement_index_mismatch")
+        _readable(replacement)
 
     if not commit:
         validate()

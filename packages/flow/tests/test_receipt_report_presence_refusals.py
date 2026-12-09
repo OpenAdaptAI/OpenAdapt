@@ -597,6 +597,42 @@ def test_a_writer_reopened_on_a_finished_set_keeps_its_recorded_report(
         at_rest._reset_for_tests()
 
 
+@pytest.mark.parametrize("damage", ["stripped_index", "corrupted"])
+def test_a_registered_writer_never_vouches_for_a_header_changed_on_disk(
+    tmp_path, monkeypatch, damage
+):
+    """A header corrupted, or stripped of its index, after a writer reopened
+    the set refuses through that writer just as a fresh open refuses it."""
+    from openadapt_flow import at_rest, crypto, sealed_set
+    from openadapt_flow.receipt_record import report_bytes_or_refuse
+
+    from .test_synthetic_receipts import _encrypted_env, _encrypted_run
+
+    _encrypted_env(tmp_path, monkeypatch)
+    try:
+        run = _encrypted_run(tmp_path, "finished", synthetic=True)
+        writer = sealed_set.SealedSetWriter(
+            run, "run", crypto.resolve_key(None), resume=True
+        )
+        sealed_set.register_writer(writer)
+        try:
+            assert report_bytes_or_refuse(run) is not None  # intact: reads
+            header_path = run / sealed_set.HEADER
+            if damage == "corrupted":
+                header_path.write_text("{not json")
+            else:
+                header = json.loads(header_path.read_text())
+                header.pop("index")
+                header.pop("set_digest")
+                header_path.write_text(json.dumps(header))
+            with pytest.raises(ManifestUnreadable):
+                report_bytes_or_refuse(run)
+        finally:
+            sealed_set.unregister_writer(writer)
+    finally:
+        at_rest._reset_for_tests()
+
+
 def test_an_adopted_report_the_index_lists_gone_refuses(tmp_path, monkeypatch):
     """Another store's ciphertext adopted as ``report.json`` and listed in the
     authenticated index, then gone: open drops it, but it was recorded."""
@@ -1029,6 +1065,8 @@ def _legacy_header(run: Path, version: int, /, **changes) -> None:
         (2, "data_key_id", 7),
         (1, "kdf", "pbkdf2"),
         (1, "salt", "not base64!"),
+        (1, "salt", base64.b64encode(b"s" * 8).decode()),
+        (1, "salt", base64.b64encode(b"s" * 17).decode()),
         (2, "data_key_id", "Z" * 32),
         (2, "data_key_id", "0" * 31),
         (2, "wrapped_key", "not base64!"),

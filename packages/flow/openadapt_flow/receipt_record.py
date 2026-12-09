@@ -1097,6 +1097,7 @@ def report_bytes_or_refuse(
     sealed = Path(f"{path}{sealed_set.SEALED_SUFFIX}")
     refuse_two_reports(path)  # plaintext beside ciphertext: no one report
     unreadable = (OSError, ValueError, CryptoError, at_rest.AtRestRefused)
+    _writer_header_intact(path, unreadable)
     try:
         return _plaintext_report(sealed_set.read_bytes(path), path)
     except unreadable as exc:
@@ -1118,6 +1119,27 @@ def report_bytes_or_refuse(
     if _both_absent(path, sealed):
         return None
     raise ManifestUnreadable(str(path)) from error
+
+
+def _writer_header_intact(path: Path, unreadable: tuple) -> None:
+    """Refuse, as :class:`~.offline_seal.ManifestUnreadable`, a read through
+    the writer this process has open on ``path``'s set once the header on
+    disk is no longer the one that writer holds (corrupted, or stripped of
+    its index after a reopen): a fresh open would refuse it too."""
+    from openadapt_flow import sealed_set
+    from openadapt_flow.offline_seal import ManifestUnreadable
+
+    root = sealed_set.sealed_root(path)
+    writer = sealed_set.active_writer(root) if root is not None else None
+    if writer is None:
+        return
+    try:
+        sealed_set.read_header(root)
+        raw = (root / sealed_set.HEADER).read_bytes()
+    except unreadable as exc:
+        raise ManifestUnreadable(str(path)) from exc
+    if hashlib.sha256(raw).hexdigest() != writer._header_revision:
+        raise ManifestUnreadable(str(path))
 
 
 def _finished_set(path: Path, key: Optional[str], unreadable: tuple) -> tuple[Any, str]:
