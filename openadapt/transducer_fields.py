@@ -38,8 +38,8 @@ _URI_SCHEME_NAMES = (
     "snmp soap.beep soap.beeps stun stuns tag tel telnet tftp thismessage tip "
     "tn3270 turn turns tv urn vemmi vnc ws wss xcon xcon-userid xmlrpc.beep "
     "xmlrpc.beeps xmpp z39.50r z39.50s "
-    # Provisional and widely used.
-    "blob discord facetime ftps git irc ircs ldaps magnet matrix sftp signal "
+    # Provisional and widely used (``did``: W3C Decentralized Identifiers).
+    "blob did discord facetime ftps git irc ircs ldaps magnet matrix sftp signal "
     "skype slack ssh teams tg whatsapp zoommtg"
 ).split()
 
@@ -168,13 +168,14 @@ def mask_uris(text: str) -> str:
 
 
 def _uri_as_compared(token: str) -> str:
-    """A URI token as URIs compare (RFC 3986, RFC 8141): without a sentence's
-    end or closing bracket after it, its scheme in one case and so its host,
+    """A URI token as URIs compare (RFC 3986, RFC 8141): without a period,
+    separator or closing bracket after it (a ``!`` or ``?`` is its own:
+    ``urn:example:ABC!`` is not ``urn:example:ABC``), its scheme in one case and so its host,
     a ``mailto`` address's domain or a URN's namespace, the rest as it is
     (``MAILTO:help@EXAMPLE.test.`` reads ``mailto:help@example.test``,
     ``HTTPS://A.TEST/Case`` reads ``https://a.test/Case``,
     ``URN:EXAMPLE:ABC`` reads ``urn:example:ABC``)."""
-    token = re.sub(r"[.,;:!?)\]}>'\"]+$", "", token)
+    token = re.sub(r"[.,;:)\]}>'\"]+$", "", token)
     scheme, _colon, rest = token.partition(":")
     if rest.startswith("//"):
         authority, path = re.match(r"//([^/?#]*)(.*)", rest, re.S).groups()

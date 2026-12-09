@@ -210,14 +210,17 @@ def _unit_alternation() -> str:
 #: (``5 mg / .5 L``, ``123 mg / 1/2 L``), in thousands groups (``123 mg /
 #: 1,000,000 L``), perhaps with an exponent (``123 mg / 1e3 L``), its unit
 #: any ISO 4217 code too (``5 EUR / 100 KWD``), or an amount after its
-#: currency sign (``12.00 EUR / $100``). Prose after a bar or a bullet
+#: currency sign, signed or not (``12.00 EUR / $100``, ``12.00 EUR /
+#: -$100``, ``12.00 EUR / $-100``). Prose after a bar or a bullet
 #: (``125.0 N / next line``, ``5 mg \u2022 Route: oral``, ``5 mg / 100
 #: patients``) is none.
 _SPACED_JOIN = (
     rf"[^\S\n]*{_UNIT_JOIN}[^\S\n]*(?:(?:(?:\d+/\d+|\d{{1,3}}(?:,\d{{3}})+(?:\.\d+)?"
     r"|\d+(?:[.,]\d+)?|\.\d+)"
     rf"(?:[eE][-+\u2212]?\d+)?[^\S\n]*)?(?:{_unit_alternation()}"
-    rf"|{_CODES}(?![^\W\d_]))|[{_CURRENCY}][^\S\n]*\.?\d)"
+    rf"|{_CODES}(?![^\W\d_]))"
+    rf"|[+\-\u2212\u2013]?[^\S\n]*[{_CURRENCY}][^\S\n]*"
+    r"[+\-\u2212\u2013]?[^\S\n]*\.?\d)"
 )
 
 #: Where a quantity found in running text ends, after its unit: never inside
@@ -621,9 +624,21 @@ def urls_shown(value: str, text: str) -> bool:
         # A closing quote, bracket or separator after it is never its own
         # (``"https://a.test/?op="``), as :func:`url_text_count` reads it.
         shown.add(url_as_compared(_URL_CLOSERS.sub("", token)))
+        # A sentence's end outside that quote or bracket is never its own
+        # either (``"https://a.test/?op=".``); one with none before it is
+        # (``?op=.``).
+        shown.add(url_as_compared(_URL_CLOSERS.sub("", _OUTER_END.sub("", token))))
         if not bare.endswith(_QUERY_ENDS):
             shown.add(url_as_compared(bare))
-    return all(url_as_compared(m.group()) in shown for m in _URL.finditer(_bare(value)))
+    core = _bare(value)
+    nested = uri_spans(core)
+    # Only its top-level URLs: one inside another URI of it
+    # (``data:text/plain,https://a.test/Case``) is part of that one.
+    return all(
+        url_as_compared(m.group()) in shown
+        for m in _URL.finditer(core)
+        if not any(a < m.start() < b for a, b in nested)
+    )
 
 
 #: What may close a sentence or bracket right after a URL (``(https://a.test).``).
@@ -633,6 +648,11 @@ _URL_TAIL = re.compile(r"[.,;:!?)\]}>'\"]+$")
 #: of its token (``"https://a.test/?op="``, ``(https://a.test/?op=),``):
 #: never a query's own value, which a ``.``, ``!`` or ``?`` may be.
 _URL_CLOSERS = re.compile(r"[,;)\]}>'\"]+$")
+
+#: A sentence's end right after a closing quote or bracket that ends a URL's
+#: token (the ``.`` of ``"https://a.test/?op=".``): outside it, never a
+#: query's own value.
+_OUTER_END = re.compile(r"(?<=[)\]}>'\"])[.,;:!?]+$")
 
 #: Where a URL's query or fragment leaves a value empty: punctuation right
 #: after one is that value (``?op=.``, ``?op=!``), never a sentence's end.
@@ -660,8 +680,9 @@ def url_text_count(value: str, text: str) -> int:
     if ends and ends[0].group().endswith(_QUERY_ENDS):
         # ``?op=`` then ``.`` is ``?op=.``, another URL; a quote, bracket or
         # separator closes it only where its token ends (``?op=;active=true``
-        # is another URL).
-        end = r"(?=[\"')\]}>,;]*(?:\s|$))"
+        # is another URL), perhaps before a sentence's end outside it
+        # (``"https://a.test/?op=".``).
+        end = r"(?=(?:[\"')\]}>,;]*|[\"')\]}>]+[.,;:!?]+)(?:\s|$))"
     elif ends:
         end = r"(?=[.,;:!?)\]}>'\"]*(?:\s|$))"
     else:
@@ -670,8 +691,17 @@ def url_text_count(value: str, text: str) -> int:
     tokens = [m.span() for m in _ANY_URI.finditer(normed)] + uri_spans(normed)
     count = 0
     for m in re.finditer(rf"{start}{re.escape(_norm_value(core))}{end}", normed):
-        # Never a URI that starts inside another URI token.
-        at = [m.start() + u.start() for u in _ANY_URI.finditer(m.group())]
+        # Never a URI that starts inside another URI token, each of its own
+        # top-level (``data:text/plain,https://a.test/Case`` is one).
+        inner = [
+            *(u.span() for u in _ANY_URI.finditer(m.group())),
+            *uri_spans(m.group()),
+        ]
+        at = [
+            m.start() + u.start()
+            for u in _ANY_URI.finditer(m.group())
+            if not any(a < u.start() < b for a, b in inner)
+        ]
         if not any(a < p < b for p in at for a, b in tokens):
             count += 1
     return count

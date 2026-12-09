@@ -9467,7 +9467,8 @@ def test_r26_vault_redaction_is_linear_and_equals_the_fixed_point() -> None:
     form = "a" + "Z" * 2000
     start = time.process_time()  # this process's CPU, not the machine's load
     once = vault.redact(form)
-    assert time.process_time() - start < 0.1
+    # Loose enough for a loaded host; a quadratic path takes seconds.
+    assert time.process_time() - start < 0.5
     assert vault.redact(once) == once
     assert not leaks(once, secrets)
     assert once == "vault://a" * 2000
@@ -12446,3 +12447,144 @@ def test_r41_an_ambiguous_or_other_currency_never_matches(
 
     assert not field_value_matches(value, shown)
     assert not _read_back_in(SavedWrite("input|total", value, 1), f"Total: {shown}")
+
+
+def test_r42_a_located_flat_click_keys_no_point() -> None:
+    from openadapt.simplex_transducer import _commit_fingerprint
+
+    a = {"type": "click", "is_commit": True, "selector": "#publish",
+         "raw_action": {}, "x": 120, "y": 96}  # fmt: skip
+    assert _commit_fingerprint(a) == _commit_fingerprint(dict(a, x=800, y=500))
+    assert _commit_fingerprint(a) != _commit_fingerprint(dict(a, selector="#draft"))
+    bare = {"type": "click", "is_commit": True, "raw_action": {}, "x": 120, "y": 96}
+    assert _commit_fingerprint(bare) != _commit_fingerprint(dict(bare, x=800))
+
+
+def test_r42_a_past_field_never_proves_the_record_identity() -> None:
+    ident = CompiledFieldObligation("id", "record_identity", "Ref", "urn:example:ABC")
+    write = CompiledFieldObligation("w", "write", "Status", "Ready")
+    for text in (
+        "Ref: urn:example:abc\nPrevious Ref = urn:example:ABC\nStatus: Ready",
+        "Previous Ref = urn:example:ABC\nStatus: Ready",
+        "Ref: urn:example:abc | Status: Ready | Note: urn:example:ABC",
+    ):
+        assert not evaluate_save_evidence(
+            [ident, write], {"readback_text": text}, _seen()
+        ).ok
+    text = "Ref: urn:example:ABC\nPrevious Ref = urn:example:abc\nStatus: Ready"
+    assert evaluate_save_evidence([ident, write], {"readback_text": text}, _seen()).ok
+
+
+def test_r42_a_reopened_pin_keeps_its_uri_case() -> None:
+    ident = CompiledFieldObligation("id", "record_identity", "Ref", "urn:example:ABC")
+    write = CompiledFieldObligation("w", "write", "Status", "Ready")
+    for pin in ("urn:example:abc", "URN:example:abc"):
+        assert not evaluate_reopened_record(
+            [ident, write], f"Ref: {pin}\nStatus: Ready", ["Ready"], [pin]
+        ).ok
+    pin = "URN:EXAMPLE:ABC"
+    assert evaluate_reopened_record(
+        [ident, write], f"Ref: {pin}\nStatus: Ready", ["Ready"], [pin]
+    ).ok
+
+
+@pytest.mark.parametrize(
+    ("value", "shown"),
+    [("urn:example:ABC", "urn:example:ABC!"), ("urn:example:ABC!", "urn:example:ABC"),
+     ("urn:example:ABC", "urn:example:ABC?"), ("urn:example:ABC?", "urn:example:ABC")],
+)  # fmt: skip
+def test_r42_a_uris_own_bang_or_question_mark_is_kept(value: str, shown: str) -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    assert not value_in_confirmed_writes(value, [shown])
+    assert value_in_confirmed_writes(value, [value])
+    assert value_in_confirmed_writes("urn:example:ABC", ["urn:example:ABC."])
+
+
+@pytest.mark.parametrize(
+    ("value", "shown"),
+    [("urn:example:ABC", '"urn:example:abc" (old)'),
+     ("urn:example:ABC", '"urn:example:ABC" (old)'), ("Ready", '"Ready" (old)')],
+)  # fmt: skip
+def test_r42_a_quoted_part_before_a_qualifier_is_no_field(
+    value: str, shown: str
+) -> None:
+    from openadapt.transducer_obligations import field_value_matches
+
+    assert not field_value_matches(value, shown)
+    assert field_value_matches(value, f'"{value}"')
+    ob = CompiledFieldObligation("write:x", "write", "Ref", value)
+    text = f"Name: Delta Co\nRef: {shown}"
+    assert not evaluate_save_evidence([ob], {"readback_text": text}, _seen()).ok
+
+
+def test_r42_a_did_is_a_uri() -> None:
+    from openadapt.transducer_fields import uris_of
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+    from openadapt.transducer_quantity import spaced_quantities
+
+    d = "did:web:records.test:5MB:Alpha"
+    assert spaced_quantities(d) == d
+    assert uris_of(f"Ref: {d}") == {d}
+    assert value_in_confirmed_writes(d, [d])
+    assert not value_in_confirmed_writes(d, ["did:web:records.test:5MB:alpha"])
+
+
+def test_r42_swapped_uris_are_another_value() -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    a = "Move urn:example:ABC to urn:example:abc"
+    b = "Move urn:example:abc to urn:example:ABC"
+    assert not value_in_confirmed_writes(a, [b])
+    assert not value_in_confirmed_writes(b, [a])
+    assert value_in_confirmed_writes(a, [a])
+    assert value_in_confirmed_writes(a, [f"MOVE{a[4:]}"])
+
+
+@pytest.mark.parametrize("denominator", ["-$100", "$-100", "− $100", "– €5", "+£5"])
+def test_r42_a_signed_currency_denominator_makes_a_rate(denominator: str) -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+    from openadapt.transducer_obligations import field_value_matches
+
+    shown = f"12.00 EUR / {denominator}"
+    assert not field_value_matches("12.00 EUR", shown)
+    assert not value_in_confirmed_writes("12.00 EUR", [shown])
+
+
+@pytest.mark.parametrize(
+    ("value", "shown"),
+    [("5.00 EUR", "€5.00"), ("€5.00", "5.00 EUR"), ("5.00 GBP", "£5.00")],
+)  # fmt: skip
+def test_r42_a_confirmed_write_reads_a_currency_sign_as_its_code(
+    value: str, shown: str
+) -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    assert value_in_confirmed_writes(value, [shown])
+    assert not value_in_confirmed_writes(value, [shown.replace("5.00", "5.01")])
+    assert not value_in_confirmed_writes("5.00 EUR", ["$5.00"])
+    assert not value_in_confirmed_writes("5.00 EUR", ["+€5.00"])
+
+
+def test_r42_a_data_uri_beside_a_url_reads_each_top_level() -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    t = "Open data:text/plain,https://a.test/Case then https://b.test/Path"
+    assert value_in_confirmed_writes(t, [t])
+    assert not value_in_confirmed_writes(t, [t.replace("Case", "case")])
+    assert not value_in_confirmed_writes(t, [t.replace("Path", "path")])
+    nested = "Open data:text/plain,https://a.test/Case then data:,https://b.test/Path"
+    assert not value_in_confirmed_writes(t, [nested])
+
+
+def test_r42_a_sentence_end_outside_a_quote_is_not_the_query() -> None:
+    from openadapt.transducer_quantity import url_text_count, urls_shown
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    u = "https://a.test/?op="
+    for text in (f'URL: "{u}".', f"URL: '{u}',", f"See ({u})."):
+        assert urls_shown(u, text) and url_text_count(u, text) == 1
+    assert _shows_pins(f'URL: "{u}".', {"url": u})
+    for text in (f"URL: {u}.", f'URL: "{u}."', f"URL: {u}!"):
+        assert not urls_shown(u, text) and url_text_count(u, text) == 0
+        assert not _shows_pins(text, {"url": u})

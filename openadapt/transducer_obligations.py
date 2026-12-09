@@ -31,6 +31,8 @@ from openadapt.transducer_fields import (
     history_header,
     mask_uris,
     split_fields,
+    uris_of,
+    without_history_fields,
 )
 from openadapt.transducer_quantity import (
     _PRODUCT,
@@ -620,6 +622,9 @@ def _whole_line_value_matches(
         return False
     if _other_unit(expected, value, units):
         return False  # ``5 mg``, ``5 kg`` or ``5 mmol`` under ``Weight (Mg)``
+    wanted = uris_of(expected)
+    if wanted and not wanted <= uris_of(value):
+        return False  # ``urn:example:abc`` is never ``urn:example:ABC``
     want, seen = currency_of(_bare(expected)), currency_of(_bare(value))
     if want and seen and want != seen:
         return False  # ``USD 5.00`` or ``$5.00`` is never ``5.00 EUR``
@@ -637,9 +642,12 @@ def _whole_line_value_matches(
         return False
     if re.search(r";|\s{2,}", value):
         return False
-    return (
-        evaluate_field(expected, f"Field: {value}", label="Field").verdict
-        is Verdict.MATCH
+    found = evaluate_field(expected, f"Field: {value}", label="Field")
+    # The value bound is the whole field, never a quoted part of it before a
+    # qualifier (``"Ready" (old)``, ``"urn:example:ABC" (old)``).
+    whole = _norm_value(_unquoted(_squash(value)))
+    return found.verdict is Verdict.MATCH and all(
+        _norm_value(_unquoted(_squash(b))) == whole for b in found.bound_values
     )
 
 
@@ -684,21 +692,27 @@ def _identity_proven(ob: CompiledFieldObligation, text: str) -> bool:
     """The record's identity is the whole value of some field on the read-back,
     a URI in it as URIs compare and a unit in its own case
     (:func:`~openadapt.transducer_quantity._unit_case_differs`):
-    ``urn:example:abc`` is not ``urn:example:ABC``."""
+    ``urn:example:abc`` is not ``urn:example:ABC``. A past field (``Previous
+    Ref = urn:example:ABC``, :func:`~openadapt.transducer_fields.
+    without_history_fields`) names no record now, and the identity's own
+    field showing another value (``Ref: urn:example:abc``) refutes it."""
 
     want = ob.expected_value
-    if evaluate_field(want, text).verdict is Verdict.MATCH and not _unit_case_differs(
-        text, want
+    text = without_history_fields(current_fields(text))
+
+    def shows(value: str) -> bool:
+        return evaluate_field(
+            want, value
+        ).verdict is Verdict.MATCH and not _unit_case_differs(value, want)
+
+    own = _label_tokens(ob.label or "")
+    parts = _field_parts(text)
+    if own and any(
+        _label_tokens(label) == own and value.strip() and not shows(value)
+        for label, value in parts
     ):
-        return True
-    for _label, value in _field_parts(text):
-        if (
-            value.strip()
-            and evaluate_field(want, value).verdict is Verdict.MATCH
-            and not _unit_case_differs(value, want)
-        ):
-            return True
-    return False
+        return False
+    return shows(text) or any(value.strip() and shows(value) for _l, value in parts)
 
 
 def _value_located(ob: CompiledFieldObligation, text: str) -> bool:

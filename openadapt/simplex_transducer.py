@@ -533,7 +533,8 @@ def _commit_fingerprint(action: Any, observation: Any = None) -> str:
     """Compute a deterministic content fingerprint for a commit action."""
     raw = _action_raw_dict(action)
     nested = _extract_attr_or_key(action, "raw_action", None)
-    if isinstance(action, Mapping) and not (isinstance(nested, Mapping) and nested):
+    flat = isinstance(action, Mapping) and not (isinstance(nested, Mapping) and nested)
+    if flat:
         # A flat action, with ``raw_action={}`` or none, is one action: its
         # own fields but its envelope (``type``, ``is_commit``).
         raw = {k: v for k, v in action.items() if k not in _ENVELOPE_KEYS}
@@ -599,8 +600,6 @@ def _commit_fingerprint(action: Any, observation: Any = None) -> str:
         canonical["answer"] = answer
     if entities is not None:
         canonical["entities"] = entities
-    if filtered_raw:
-        canonical["raw"] = filtered_raw
     if is_plan:
         # The plan a fill-and-submit carries, nested on its ``raw_action`` or
         # the action itself, or flat on either, one way
@@ -624,6 +623,14 @@ def _commit_fingerprint(action: Any, observation: Any = None) -> str:
             for k, v in filtered_raw.items()
         )
     )
+    if flat and has_semantic_payload:
+        # A flat action's own point (``x``/``y``) is where it was clicked,
+        # never which control: a locator (``selector: "#publish"``) names
+        # it, so the button moved is one commit.
+        filtered_raw.pop("x", None)
+        filtered_raw.pop("y", None)
+    if filtered_raw:
+        canonical["raw"] = filtered_raw
     if not has_semantic_payload:
         x = _extract_attr_or_key(action, "x", None)
         y = _extract_attr_or_key(action, "y", None)

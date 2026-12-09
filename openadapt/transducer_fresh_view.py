@@ -39,11 +39,13 @@ from openadapt.transducer_obligations import (
     diff_readback_against_obligations,
 )
 from openadapt.transducer_quantity import (
+    _norm_value,
     _squash,
     _unquoted,
     has_own_url,
     has_quantity,
     quantity_count,
+    same_money,
     url_key,
     url_text_count,
     urls_shown,
@@ -283,6 +285,13 @@ def has_whole_token(value: str, text: str) -> bool:
         if not wanted <= uris_of(text):
             return False
         text = mask_uris_but(text, wanted)
+        if wanted and not has_quantity(value):
+            # Each URI compared in place in its own case (:func:`_norm_value`):
+            # ``Move urn:example:ABC to urn:example:abc`` is never ``Move
+            # urn:example:abc to urn:example:ABC``.
+            core = re.escape(_norm_value(_squash(value)))
+            token = re.compile(rf"(?<![\w.-]){core}(?![\w-]|\.\w)")
+            return token.search(_norm_value(text)) is not None
     if has_quantity(value):
         # A unit after a number, in its own case, read whole: ``\u2212123 mg
         # per shipment`` is not ``\u2212123 Mg per shipment``, nor ``123 Mg``
@@ -302,14 +311,24 @@ def value_in_confirmed_writes(
     want = _norm(expected)
     if not want:
         return False
-    if any(want == _norm(p) for p in pinned):
+    # A pin as values compare, a URI in its own case (:func:`_norm_value`):
+    # ``urn:example:abc`` is never ``urn:example:ABC``.
+    if any(_norm_value(_squash(expected)) == _norm_value(_squash(p)) for p in pinned):
         return True
     if not any(ch.isalnum() for ch in expected):
         # Punctuation alone (``/``): exactly that, never ``/!``.
         core = _unquoted(_squash(expected))
         return any(_unquoted(_squash(v)) == core for v in confirmed)
-    # ``expected`` as written, a unit's case kept (:func:`has_whole_token`).
-    return any(has_whole_token(expected, v) for v in confirmed)
+    # ``expected`` as written, a unit's case kept (:func:`has_whole_token`),
+    # or one amount spelled two ways (``\u20ac5.00`` for ``5.00 EUR``), as
+    # :func:`~openadapt.transducer_obligations.field_value_matches` reads it.
+    # A ``+`` written is part of the value (``+\u20ac123.00`` is not
+    # ``\u20ac123.00``).
+    return any(
+        has_whole_token(expected, v)
+        or (same_money(v, expected) and ("+" in v) == ("+" in expected))
+        for v in confirmed
+    )
 
 
 def evaluate_reopened_record(
