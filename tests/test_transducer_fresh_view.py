@@ -10323,6 +10323,15 @@ def test_r29_a_real_second_save_is_judged_by_its_units_case(
     name = f"r29-dup-{first}-{second}"
     tr.act(_screen(_input("#d", "Dose")), _task(name))
     tr.act(_screen(_input("#d", "Dose", first)), _task(name))  # save
+    # The duplicate check itself, ahead of the form latch that may hold the
+    # same content first.
+    found = tr._v3.duplicate_of(
+        tr.get_state("r", name),
+        _task(name),
+        _fill("#d", second),
+        _screen(_input("#d", "Dose", second)),
+    )
+    assert (found is not None) is duplicate
     tr.act(_screen(_input("#d", "Dose", first)), _task(name))
     tr.act(_screen(_input("#d", "Dose", second)), _task(name))  # second save
     state = tr.get_state("r", name)
