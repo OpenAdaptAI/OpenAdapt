@@ -24,7 +24,7 @@ Synthetic data only. Files go to openadapt-quickstart
       Verdict:              ✓ VERIFIED
 
 [5/6] Run it against a faulty server
-      The demo server drops the note but still reports success.
+      The demo server's saved record is missing the typed note.
       Typed:                "Recheck blood pressure next month"
       After the save:       form closed · no error shown · "saved" message · note shown
       Reopened the record:  ✗ Note: typed value not found

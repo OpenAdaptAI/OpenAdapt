@@ -39,8 +39,8 @@ Source files: [`clean_ui_drift_n60_results.json`](clean_ui_drift_n60_results.jso
 
 | System | Verified Survival | 95% Clopper-Pearson CI | Silent Errors | 95% Clopper-Pearson CI | Amortized Cost / Run (100 runs) | Warm p50 Latency |
 |---|---|---|---|---|---|---|
-| **OpenAdapt (`CommitJIT`, `N = 60`)** | **70.0%** (`42/60`) | `[56.8%, 81.2%]` | **0.0%** (`0/60`) | `[0.0%, 6.0%]` | **$0.000015** | **1.88 s** |
-| **OpenAdapt (`CommitJIT`, paired `N = 20`)** | **70.0%** (`14/20`) | `[45.7%, 88.1%]` | **0.0%** (`0/20`) | `[0.0%, 16.8%]` | **$0.000013** | **1.86 s** |
+| **OpenAdapt (`CommitJIT`, `N = 60`)** | **70.0%** (`42/60`) | `[56.8%, 81.2%]` | not measured | not measured | **$0.000015** | **1.88 s** |
+| **OpenAdapt (`CommitJIT`, paired `N = 20`)** | **70.0%** (`14/20`) | `[45.7%, 88.1%]` | not measured | not measured | **$0.000013** | **1.86 s** |
 | Unwrapped `gpt-5.4` (paired `N = 20`) | 80.0% (`16/20`) | `[56.3%, 94.3%]` | 15.0% (`3/20`) | `[3.2%, 37.9%]` | $0.017824 | 9.53 s |
 | ASI Programmatic Skill Synthesis (`N = 60`) | 70.0% (`42/60`) | `[56.8%, 81.2%]` | 18.3% (`11/60`) | `[9.5%, 30.4%]` | $0.000003 | 1.88 s |
 | Stagehand-style unverified self-heal (`N = 60`) | 71.7% (`43/60`) | `[58.6%, 82.5%]` | 3.3% (`2/60`) | `[0.4%, 11.5%]` | $0.000205 | 4.47 s |
@@ -48,7 +48,9 @@ Source files: [`clean_ui_drift_n60_results.json`](clean_ui_drift_n60_results.jso
 | Static Playwright (`N = 60`) | 6.7% (`4/60`) | `[1.8%, 16.2%]` | 0.0% (`0/60`) | `[0.0%, 6.0%]` | $0.000000 | 2.82 s |
 | Prompt-AWM (`N = 60`) | 1.7% (`1/60`) | `[0.0%, 8.9%]` | 0.0% (`0/60`) | `[0.0%, 6.0%]` | $0.001505 | 10.71 s |
 
-**Completion vs. silent-error tradeoff:** On the paired `N = 20` subset, unwrapped `gpt-5.4` completes 2 more workflows than `CommitJIT` (`80.0%` vs. `70.0%`, McNemar `p = 0.50`), but incurs `15.0%` (`3/20`) silent write errors where the agent reports success after a wrong or missing backend write. `CommitJIT` halts before or after unverified writes, cutting silent errors to `0.0%` (`0/60`, 95% CP CI `[0.0%, 6.0%]`; vs. ASI `11/60 = 18.3%`, McNemar exact `p = 0.000977`).
+**Correction (silent errors for the OpenAdapt rows):** An earlier version of this table showed `0.0%` silent errors for the OpenAdapt (`CommitJIT`) rows, with a confidence interval and a McNemar test against ASI. An audit found those figures were true by construction and invalidated them. The script that ran this arm (unversioned, not in this repository) imports no OpenAdapt code. Its self-healing loop is written inside the benchmark script. It uses the same REST query to confirm a write as the one that scores the run, and it sets `silent_error` to `False` as a constant. So the rows now read *not measured*, and the comparison against ASI is withdrawn. The same applies to the paired `gemini-3.1-pro-preview` `+openadapt-kernel` row below, whose harness has the same read-back construction and whose script we could not find.
+
+**What the data still shows:** Verified survival (the REST check found the record) is `42/60` for the `CommitJIT` arm, the same as ASI. On the paired `N = 20` subset, unwrapped `gpt-5.4` completes 2 more workflows than the `CommitJIT` arm (`80.0%` vs. `70.0%`, McNemar `p = 0.50`) and has `15.0%` (`3/20`) silent write errors, judged by the REST check. The `CommitJIT` arm's own silent-error count cannot be read from this run.
 
 ### Paired `gemini-3.1-pro-preview` (`N = 36` Completed Before API Quota Halt)
 
@@ -57,7 +59,7 @@ Source file: [`exp_proof_gemini31pro_n60_results.json`](exp_proof_gemini31pro_n6
 | Arm (`N = 36` paired) | Verified Completion | 95% Clopper-Pearson CI | Silent Errors | 95% Clopper-Pearson CI | LLM Calls | p50 Latency |
 |---|---|---|---|---|---|---|
 | Unwrapped `gemini-3.1-pro-preview` | 47.2% (`17/36`) | `[30.4%, 64.5%]` | 0.0% (`0/36`) | `[0.0%, 9.7%]` | 219 | 34.09 s |
-| `gemini-3.1-pro-preview` + `openadapt-kernel` | **94.4%** (`34/36`) | `[81.3%, 99.3%]` | **0.0%** (`0/36`) | `[0.0%, 9.7%]` | **10** | **2.68 s** |
+| `gemini-3.1-pro-preview` + `openadapt-kernel` | **94.4%** (`34/36`) | `[81.3%, 99.3%]` | not measured | not measured | **10** | **2.68 s** |
 
 ---
 
