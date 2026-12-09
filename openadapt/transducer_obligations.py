@@ -25,7 +25,6 @@ from openadapt._evidence import (
 )
 from openadapt.transducer_fields import (
     _LIST_MARK,
-    _NEXT_LINE_VALUE,
     COMBINING_MARKS,
     FIELD_BARRIER,
     HISTORY_WORDS,
@@ -504,9 +503,7 @@ def _field_parts(text: str) -> list[tuple[str, str]]:
 
     out: list[tuple[str, str]] = []
     shown = current_fields(text).split("\n")
-    text = re.sub(r"[^\S\n]+", " ", "\n".join(shown))
-    at = 0
-    for n, (raw, line) in enumerate(zip(shown, text.split("\n"))):
+    for n, raw in enumerate(shown):
         spans = _field_spans(raw)
         for i, (a, b) in enumerate(spans):
             part = raw[a:b]
@@ -517,11 +514,14 @@ def _field_parts(text: str) -> list[tuple[str, str]]:
                 continue
             value = _squash(m.group("value"))
             if not value and i == len(spans) - 1:
-                below = _NEXT_LINE_VALUE.match(text, at + len(line))
+                # Only the value the next line holds, isolated as every
+                # reader isolates it (:func:`~openadapt.transducer_fields.
+                # value_below`: ``Albion`` of ``\u2022 Albion | Ref\tN7``),
+                # never that whole line flattened.
                 nxt = next((ln for ln in shown[n + 1 :] if ln.strip()), "")
-                value = _squash(below.group(1)) if below and value_below(nxt) else ""
+                span = value_below(nxt)
+                value = _squash(nxt[span[0] : span[1]]) if span else ""
             out.append((_squash(m.group("label")), value))
-        at += len(line) + 1
     return out
 
 
@@ -866,15 +866,24 @@ def field_values_only(
     ID: urn:demo:X`` and ``Batch ID: urn:demo:x``), in any spelling of it
     (``Caf\u00e9 ID`` and ``Cafe\u0301 ID``: :func:`_label_key`), names no
     one record: nothing then shows a pin (``""``), whatever else would
-    (``Name: Batch``, ``Note: B``). A shown value is a pin as ``same``
-    compares them, else in one case and spacing."""
+    (``Name: Batch``, ``Note: B``). So does a label that is a pinned key
+    itself, as labels compare (``ID`` for ``id``), shown once with another
+    value than that key's pin (``ID: C`` beside ``Note: B`` for ``id``
+    ``B``): the record's own field names another record, as the runtime
+    reads every field under a pinned key's label. A shown value is a pin as
+    ``same`` compares them, else in one case and spacing."""
     keyed = {str(k): str(v) for k, v in (pins or {}).items()}
     alike = same or (lambda shown, pin: _squash(shown).lower() == _squash(pin).lower())
+    own = {_label_key(k.replace("_", " ")): v for k, v in keyed.items()}
     shown: dict[str, list[str]] = {}
     for lb, v in _field_parts(text) if keyed else []:
         shown.setdefault(_label_key(lb), []).append(v)
     if any(
-        _names_pinned_key(name, keyed) and any(not alike(v, vals[0]) for v in vals[1:])
+        (
+            _names_pinned_key(name, keyed)
+            and any(not alike(v, vals[0]) for v in vals[1:])
+        )
+        or (name in own and any(_contradicts_pin(v, own[name], alike) for v in vals))
         for name, vals in shown.items()
     ):
         return ""
@@ -883,6 +892,14 @@ def field_values_only(
         return _pinned_heading(label, value, keyed, alike)
 
     return _unlabeled(text, lambda _l, _v: False, values=True, heading=heading)
+
+
+def _contradicts_pin(shown: str, pin: str, same: Callable[[str, str], bool]) -> bool:
+    """``shown``, a field's value under a pinned key's own label, is another
+    value than ``pin`` as ``same`` compares them, perhaps ending a sentence
+    (``MRN: 12.`` shows ``12``); an empty field contradicts nothing."""
+    value = _squash(shown)
+    return bool(value) and not (same(value, pin) or same(value.removesuffix("."), pin))
 
 
 def _label_key(label: str) -> str:
@@ -895,10 +912,12 @@ def _label_key(label: str) -> str:
 def _names_pinned_key(label: str, pins: Mapping[str, str]) -> bool:
     """``label`` ends with the words naming the key of one of ``pins``, whole
     or by their initials (``Batch ID`` for ``id``, ``Ada Quill DOB`` for
-    ``date_of_birth``), as :func:`_pinned_heading` reads a key."""
-    words = re.findall(r"[^\W_]+", label.lower())
+    ``date_of_birth``), as :func:`_pinned_heading` reads a key, each word in
+    one spelling (:func:`_label_words`: a key ``Cafe\u0301`` names
+    ``Caf\u00e9``)."""
+    words = _label_words(label)
     for key in pins:
-        names = re.findall(r"[^\W_]+", key.lower())
+        names = _label_words(key)
         initials = ["".join(n[0] for n in names)] if len(names) > 1 else None
         if names and (words[-len(names) :] == names or words[-1:] == initials):
             return True
@@ -918,10 +937,10 @@ def _pinned_heading(
     for key, pin in pins.items():
         if not same(value, pin):
             continue
-        names = re.findall(r"[^\W_]+", key.lower())
+        names = _label_words(key)
         initials = "".join(n[0] for n in names) if len(names) > 1 else None
         for gap in re.finditer(r"\s+", label):
-            words = re.findall(r"[^\W_]+", label[gap.end() :].lower())
+            words = _label_words(label[gap.end() :])
             if words != names and words != [initials]:
                 continue
             head = label[: gap.start()]

@@ -20,6 +20,7 @@ import hashlib
 import inspect
 import json
 import re
+import unicodedata
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -34,7 +35,6 @@ from openadapt.transducer_fields import (
     _LABEL_AHEAD,
     _LABEL_HEAD,
     _LABEL_SEP,
-    _NEXT_LINE_VALUE,
     _VALUE,
     current_fields,
     mask_uris,
@@ -42,6 +42,7 @@ from openadapt.transducer_fields import (
     shows_whole_uri,
     uri_spans,
     uris_of,
+    value_below,
     without_history_fields,
 )
 from openadapt.transducer_form_batch import (
@@ -366,9 +367,9 @@ def _label_of(control: Control) -> str:
 
 
 def _bare_label(control: Control) -> str:
-    """A control's own label without its separator: ``Dose:`` reads ``Dose``,
-    as the record's text does."""
-    return _label_of(control).rstrip(" :")
+    """A control's own label without its separator, each character in one
+    spelling (NFC): ``Dose:`` reads ``Dose``, as the record's text does."""
+    return unicodedata.normalize("NFC", _label_of(control)).rstrip(" :")
 
 
 def _norm_key(key: str) -> str:
@@ -573,14 +574,25 @@ def _container_of(el: Mapping[str, Any]) -> str:
 
 def _label_pattern(label: str) -> str:
     """``label`` as the text may show it: its words apart by spaces or
-    underscores (``start date`` is ``start_date``), in any case."""
+    underscores (``start date`` is ``start_date``), in any case, each
+    character in either spelling (``Caf\u00e9`` is ``Cafe\u0301``)."""
+
+    def either(ch: str) -> str:
+        apart = unicodedata.normalize("NFD", ch)
+        return (
+            re.escape(ch) if apart == ch else f"(?:{re.escape(ch)}|{re.escape(apart)})"
+        )
+
+    label = unicodedata.normalize("NFC", label.strip())
     return r"[\s_]+".join(
-        re.escape(part) for part in re.split(r"[\s_]+", label.strip()) if part
+        "".join(map(either, part)) for part in re.split(r"[\s_]+", label) if part
     )
 
 
 def _norm_label(label: str) -> str:
-    """A field label as labels compare: ``Order_Status:`` is ``order status``."""
+    """A field label as labels compare, each character in one spelling (NFC):
+    ``Order_Status:`` is ``order status``, ``Cafe\u0301`` is ``caf\u00e9``."""
+    label = unicodedata.normalize("NFC", label)
     return _norm_text(label.replace("_", " ")).rstrip(" :")
 
 
@@ -624,6 +636,7 @@ def _field_entries(text: str, label: str, bare: bool = True) -> list[tuple[str, 
     if not label:
         return []
     lines = re.sub(r"[^\S\n]+", " ", str(text))
+    rows = str(text).split("\n")
     out: list[tuple[str, str]] = []
     sep = r"[^\S\n]*[:=][^\S\n]*"
     pattern = rf"{_FIELD_START}({_label_pattern(label)})({sep}|[^\S\n]+){_VALUE}"
@@ -646,8 +659,15 @@ def _field_entries(text: str, label: str, bare: bool = True) -> list[tuple[str, 
             ):
                 continue
         elif not value.strip():
-            below = _NEXT_LINE_VALUE.match(lines, m.end())
-            value = below.group(1) if below else ""
+            # Only the value the next non-empty line holds, isolated from
+            # that line as shown, tabs and all (:func:`~openadapt.
+            # transducer_fields.value_below`: ``Albion`` of ``\u2022 Albion
+            # | Ref\tN7``), as the obligation matcher reads it.
+            n = lines.count("\n", 0, m.end())
+            nxt = next((r for r in rows[n + 1 :] if r.strip()), "")
+            alone = not lines[m.end() :].split("\n", 1)[0].strip()
+            span = value_below(nxt) if alone else None
+            value = nxt[span[0] : span[1]] if span else ""
         out.append((m.group(1), _squash(value)))
     return out
 
@@ -987,8 +1007,12 @@ def _names_other_record(text: str, pins: Mapping[str, str]) -> bool:
 def _is_pin(shown: str, value: str) -> bool:
     """``shown``, a field's whole value, is the pinned ``value``
     (:func:`_is_value`), a URI pin as URIs compare (:func:`_value_is`):
-    ``urn:example:abc`` is not ``urn:example:ABC``."""
-    return _value_is(shown, value) if uri_spans(value) else _is_value(shown, value)
+    ``urn:example:abc`` is not ``urn:example:ABC``, nor a unit in another
+    case (``5 mW`` is not ``5 MW``: :func:`~openadapt.transducer_quantity.
+    _unit_case_differs`), as the reopened check compares them."""
+    if uri_spans(value):
+        return _value_is(shown, value)
+    return _is_value(shown, value) and not _unit_case_differs(shown, value)
 
 
 def _shows_pins(text: str, pins: Mapping[str, str]) -> bool:
@@ -2543,7 +2567,7 @@ class TransducerV3Hooks:
                     or ("" if _norm_text(loose) == _norm_text(selector) else loose)
                     or _squash(source.get("label") or "").rstrip(" :")
                 )
-                name = _norm_text(plan_name)
+                name = _norm_text(unicodedata.normalize("NFC", plan_name))
                 # Each plan field takes its own control, never one another
                 # field took, nor one with another label of its own (a toolbar
                 # ``Search`` is not ``Dose``): one with its DOM id, else (at a
@@ -2688,6 +2712,7 @@ class TransducerV3Hooks:
         named = _squash(
             _get(action, "label") or raw.get("label") or raw.get("field_name") or ""
         )
+        named = unicodedata.normalize("NFC", named)
         want_label = _norm_text(named).rstrip(" :")
         # Its exact case first: of siblings ``Weight (Mg)`` and ``Weight (mg)``
         # (:func:`_sibling_keys`), ``Weight (Mg)`` names the first.

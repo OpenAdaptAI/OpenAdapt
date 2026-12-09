@@ -14,6 +14,7 @@ case.
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Mapping, Sequence
 from fractions import Fraction
 from itertools import accumulate
@@ -35,6 +36,12 @@ from openadapt.transducer_fields import (
 def _squash(text: Any) -> str:
     """``text`` on one line, its case kept: a unit's case is part of it."""
     return re.sub(r"\s+", " ", str(text)).strip()
+
+
+def _tabs_kept(text: Any) -> str:
+    """``text`` as :func:`_squash` reads it, but each tab kept, so a
+    ``Label<tab>value`` field still reads as one."""
+    return re.sub(r"[^\S\t]+", " ", str(text)).strip()
 
 
 def _unquoted(value: str) -> str:
@@ -633,6 +640,21 @@ def _norm_pieces(text: str) -> list[tuple[str, str]]:
     return [(c, f) for c, f, _uri in _norm_parts(text)]
 
 
+def _lined(text: str, tabs: bool = False) -> str:
+    """``text`` squashed as :func:`_squash` does, but each run of space
+    holding a line break one ``\n``, and with ``tabs`` one holding a tab one
+    ``\t``: one length, so a place in one is that place in the other, and a
+    ``Label<tab>value`` field still reads as one (``Reaction: :( |
+    Ref\turn:demo:AX)``: :func:`~openadapt.transducer_fields.wrapper_closes`)."""
+
+    def run(m: re.Match[str]) -> str:
+        if set(LINE_BREAKS).intersection(m.group()):
+            return "\n"
+        return "\t" if tabs and "\t" in m.group() else " "
+
+    return re.sub(r"\s+", run, str(text)).strip()
+
+
 def _norm_parts(text: str) -> list[tuple[str, str, bool]]:
     """:func:`_norm_pieces`, each marked whether it is a URI. Each URI is
     read on ``text``'s own lines before they are joined into one
@@ -640,15 +662,7 @@ def _norm_parts(text: str) -> list[tuple[str, str, bool]]:
     ends a value there, so ``urn:example:file,`` of ``Ref:
     urn:example:file,`` then ``Status: Ready`` keeps its own ``,``, after
     any line break ``str.splitlines`` knows (``\r``, ``\u2028``, ``\x85``)."""
-    # ``text`` squashed as :func:`_squash` does, but each run of space
-    # holding a line break one ``\n``: one length, so a URI's place in one
-    # is its place in the other.
-    lined = re.sub(
-        r"\s+",
-        lambda m: "\n" if set(LINE_BREAKS).intersection(m.group()) else " ",
-        str(text),
-    )
-    lined = lined.strip()
+    lined = _lined(text)
     squashed, out, at = lined.replace("\n", " "), [], 0
     for a, b in iter_uri_spans(lined):
         uri = uri_as_compared(squashed[a:b])
@@ -735,10 +749,15 @@ def uri_as_compared(uri: str) -> str:
 
 
 def url_key(value: str) -> str:
-    """``value``, a URL alone, perhaps quoted or ending a sentence, as URLs
-    compare (:func:`url_as_compared`); else ``""``."""
+    """``value``, one URL alone, perhaps quoted or ending a sentence, as URLs
+    compare (:func:`url_as_compared`); else ``""``: never a compact row of
+    two (``https://a.test/A|urn:demo:N7``), each URI of which
+    (:func:`~openadapt.transducer_fields.iter_uri_spans`) shows in its own
+    place and order, as text compares."""
     core = _bare(value)
-    return url_as_compared(core) if _URL.fullmatch(core) else ""
+    spans = iter_uri_spans(core)
+    single = len(spans) == 1 and spans[0][0] == 0
+    return url_as_compared(core) if single and _URL.fullmatch(core) else ""
 
 
 def urls_shown(value: str, text: str) -> bool:
@@ -765,8 +784,11 @@ def urls_shown(value: str, text: str) -> bool:
     own_shown = False  # one standalone URL shows it with its own end
     # Each line read apart, as a field's value shows a URL whole (``Ref:
     # https://a.test/P,`` holds ``https://a.test/P,``: :func:`~openadapt.
-    # transducer_fields.iter_uri_spans`).
-    lines = [line for line in map(_squash, str(text).splitlines()) if line]
+    # transducer_fields.iter_uri_spans`). A tab is kept: it parts a
+    # ``Label<tab>value`` field from the one before it (``Reaction: :( |
+    # Ref\thttps://r.test/AX)``), as :func:`~openadapt.transducer_fields.
+    # wrapper_closes` reads the URI's own field.
+    lines = [line for line in map(_tabs_kept, str(text).splitlines()) if line]
     for i, squashed in enumerate(lines):
         for start, end in iter_uri_spans(squashed):
             token = squashed[start:end]
@@ -859,6 +881,9 @@ def url_text_count(value: str, text: str) -> int:
     pieces = [(c, f) for c, f, _uri in parts]
     cased = "".join(c for c, _f in pieces)
     ccore = "".join(c for c, _f in cpieces)
+    # The text as shown, each line and tab field apart, where a wrapper's
+    # closer is read (:func:`_owns_end`): one place each with ``cased``.
+    shown = _lined(text, tabs=True)
     if "".join(f for _c, f in pieces) == normed:
         at = _folded_index(pieces)
         # Each URI as :func:`_norm_parts` read it, on its own line, where
@@ -870,7 +895,7 @@ def url_text_count(value: str, text: str) -> int:
             masked += "\x00" * len(c) if uri else c
             pos += len(f)
     else:  # not running text (an amount alone): one place each way
-        cased, at = normed, list(range(len(normed) + 1))
+        cased, at, shown = normed, list(range(len(normed) + 1)), normed
         tokens, masked = set(iter_uri_spans(normed)), _without_uris(cased)
     if "".join(f for _c, f in cpieces) != ncore:
         ccore = ncore
@@ -892,7 +917,7 @@ def url_text_count(value: str, text: str) -> int:
         # A value's own last ``.`` (``https://a.test/file.``) its URI's there
         # too, quoted or not, but never with more after it.
         if not all(
-            _owns_end(normed, m, a, b, ends_at)
+            _owns_end(shown, at, m, a, b, ends_at)
             if own and b == uris[-1][1]
             else (m.start() + a, m.start() + b) in tokens
             or (
@@ -918,20 +943,29 @@ def url_text_count(value: str, text: str) -> int:
 
 
 def _owns_end(
-    normed: str, m: re.Match[str], a: int, b: int, ends_at: Mapping[int, int]
+    shown: str,
+    index: Sequence[int],
+    m: re.Match[str],
+    a: int,
+    b: int,
+    ends_at: Mapping[int, int],
 ) -> bool:
-    """The URI token of ``normed`` at ``m.start() + a`` ends between the
-    value's URI ``(a, b)`` and the end of its match ``m``: what ``m`` reads
-    past it is the value's own last ``.`` or ``)``
+    """The URI token at ``m.start() + a`` of the folded text ``m`` matched
+    ends between the value's URI ``(a, b)`` and the end of its match ``m``:
+    what ``m`` reads past it is the value's own last ``.`` or ``)``
     (:func:`~openadapt.transducer_fields._own_uri_end`), never the quote or
     bracket closing what wraps the token (:func:`~openadapt.
     transducer_fields.wrapper_closes`: ``'urn:example:AX'`` holds no
-    ``urn:example:AX'``)."""
+    ``urn:example:AX'``), read on ``shown``, the text with its lines and
+    tab fields apart, each folded place at ``index`` there
+    (:func:`_folded_index`)."""
     at = m.start() + a
     end = ends_at.get(at, -1)
     if not m.start() + b <= end <= m.end():
         return False
-    return end == m.end() or not wrapper_closes(normed, at, end, m.end())
+    return end == m.end() or not wrapper_closes(
+        shown, index[at], index[end], index[m.end()]
+    )
 
 
 def _whole_quantities(text: str) -> list[tuple[re.Pattern[str], int, int]]:
@@ -1186,11 +1220,13 @@ def unit_case_conflict(value: str, text: str) -> bool:
 
 
 def unit_label_key(label: str) -> str:
-    """``label`` as labels compare (one line, in any case, without its
+    """``label`` as labels compare (one line, one spelling of each character,
+    NFC: ``Cafe\u0301`` is ``Caf\u00e9``, in any case, without its
     separator), but for each unit it names in parentheses, wherever it is,
     whose case is kept: ``Weight (Mg) per shipment`` reads ``weight (Mg) per
     shipment``, never the ``Weight (mg) per shipment`` field's key."""
-    text, out, at = _squash(str(label).replace("_", " ")).rstrip(" :="), [], 0
+    label = unicodedata.normalize("NFC", str(label))
+    text, out, at = _squash(label.replace("_", " ")).rstrip(" :="), [], 0
     for m in re.finditer(r"\(([^()]+)\)", text):
         unit = _squash(m.group(1))
         if _is_unit(unit):

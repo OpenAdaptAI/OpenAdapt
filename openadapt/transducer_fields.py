@@ -16,11 +16,13 @@ from collections.abc import Callable
 
 
 def _combining_marks() -> str:
-    """Every combining mark (Unicode ``Mn`` and ``Mc``) as the inside of a
-    regex class, in ranges: the accent of a decomposed ``e\u0301``, the
-    nukta of ``\u0915\u093c``, a vowel sign. None is ``\\w``, yet each is
-    part of the word it marks."""
-    marks = [c for c in range(0x110000) if unicodedata.category(chr(c)) in ("Mn", "Mc")]
+    """Every combining mark (Unicode ``Mn``, ``Mc`` and ``Me``) as the inside
+    of a regex class, in ranges: the accent of a decomposed ``e\u0301``, the
+    nukta of ``\u0915\u093c``, a vowel sign, the keycap of ``1\ufe0f\u20e3``.
+    None is ``\\w``, yet each is part of the word it marks."""
+    marks = [
+        c for c in range(0x110000) if unicodedata.category(chr(c)) in ("Mn", "Mc", "Me")
+    ]
     runs: list[list[int]] = []
     for c in marks:
         if runs and c == runs[-1][1] + 1:
@@ -102,6 +104,13 @@ _TIME = r"(?<![\w.])\d{1,2}[:=]\d{1,2}(?!\d)"
 _IN_LABEL = rf"(?!{_URI}|{_TIME})"
 
 
+#: A character of a label after its first: anything but a line break, a tab
+#: or a separator (``|``, ``;``, ``,``, ``:``, ``=``), as a label at the start
+#: of a line is read (:data:`FIELD_PART`): ``R&D ID``, ``Discount (%)``,
+#: ``Patient's Name`` read alike there and after a ``|``.
+_LABEL_CHAR = r"[^\n\r\t|;,:=]"
+
+
 def _label_ahead(in_label: str = _IN_LABEL) -> str:
     """:data:`_LABEL_AHEAD`, each of its characters not the start of what
     ``in_label`` refuses: up to 41 characters, as a label shown at the
@@ -109,7 +118,7 @@ def _label_ahead(in_label: str = _IN_LABEL) -> str:
     in bins (kg)``)."""
     return (
         rf"[^\S\n]*{_LIST_MARK}{in_label}{_LABEL_HEAD}"
-        rf"(?:{in_label}[\w{COMBINING_MARKS} ()/%#.+-]){{0,40}}?"
+        rf"(?:{in_label}{_LABEL_CHAR}){{0,40}}?"
         rf"[^\S\n]*{_LABEL_SEP}{_AFTER_SEP}"
     )
 
@@ -415,11 +424,26 @@ def uri_ends_as_asked(uri: str, text: str, a: int, b: int) -> bool:
     keeps (the ``.`` of ``See https://kb.test/file.``), never running on
     past it (``https://kb.test/file.csv``, ``'https://kb.test/file.,'``),
     nor what it is short of the closer of its quotes or brackets
-    (:func:`wrapper_closes`)."""
+    (:func:`wrapper_closes`), nor that end going on (``Ref:
+    https://r.test/x/..`` is no ``https://r.test/x/.``): after it comes the
+    end of ``text``, a space, a separator (``|``, ``;``, ``,``) or a quote
+    or bracket closing what wraps it (``(see https://r.test/x/.)``, ``"See
+    https://r.test/x/."``: a quote its line left open before it)."""
     end = a + len(uri)
+    after = text[end : end + 1]
+    head = max(text.rfind(c, 0, a) for c in LINE_BREAKS) + 1
+    ends = (
+        not after
+        or after.isspace()
+        or after in "|;," + FIELD_BARRIER
+        or wrapper_closes(text, a, end, end + 1)
+        or (after in "'\"" and text.count(after, head, a) % 2 == 1)
+    )
     return (
-        b == end or (b < end and not wrapper_closes(text, a, b, end))
-    ) and _uri_as_compared(text[a:end]) == _uri_as_compared(uri)
+        ends
+        and (b == end or (b < end and not wrapper_closes(text, a, b, end)))
+        and _uri_as_compared(text[a:end]) == _uri_as_compared(uri)
+    )
 
 
 def mask_uris(text: str) -> str:

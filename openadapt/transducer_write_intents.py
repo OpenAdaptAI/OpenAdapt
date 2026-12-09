@@ -94,6 +94,10 @@ _LEADING = re.compile(
 #: A word of a label or noun, its combining marks part of it (``Cafe\u0301``,
 #: ``\u0915\u093e``): none is ``\w``, yet each is part of the word it marks.
 _W = rf"[\w{COMBINING_MARKS}]"
+#: The first character of a field's label: a letter or a digit (``2FA``,
+#: ``Option 1\ufe0f\u20e3``), every pattern that reads a label alike; a
+#: label holds a letter somewhere (:func:`_clean_label`), never a number alone.
+_LABEL_LEAD = r"[^\W_]"
 #: A noun before a value (``record``, ``Cafe\u0301``): letters and their marks.
 _NOUN = rf"[^\W\d_](?:[^\W\d_]|[{COMBINING_MARKS}])*"
 _TRAILING = re.compile(r"\s+(?:field|value|box|checkbox|check\s+box|setting)s?$", re.I)
@@ -161,7 +165,12 @@ def _clean_label(raw: str, values: list[str] | None = None) -> str | None:
     only = re.fullmatch(r"⟦(\d+)⟧", label)
     if only and values is not None:
         label = values[int(only.group(1))]  # a quoted label: "the 'Level' value"
-    if not label or "⟦" in label or not re.match(r"[^\W\d_]", label):
+    if (
+        not label
+        or "⟦" in label
+        or not re.match(_LABEL_LEAD, label)
+        or not re.search(r"[^\W\d_]", label)
+    ):
         return None
     words = label.split()
     if len(words) > 5 or words[0].lower() in _PRONOUN_START:
@@ -270,7 +279,7 @@ def compile_write_obligations(
     # another step, not a field.
     continued_rx = re.compile(
         rf"^(?:the|its|their|his|her|a|an)\s+"
-        rf"(?P<label>[^\W\d_][\w{COMBINING_MARKS} /&.-]{{0,60}}?)"
+        rf"(?P<label>{_LABEL_LEAD}[\w{COMBINING_MARKS} /&.-]{{0,60}}?)"
         rf"\s+(?:as\s*:?\s+|of\s+)?{_val_rx()}$",
         re.I,
     )
@@ -279,13 +288,13 @@ def compile_write_obligations(
     )
     check_rx = re.compile(
         r"\b(?P<un>un)?(?:check|tick)(?:ing)?\s+(?:the\s+)?"
-        rf"(?:⟦(?P<ph>\d+)⟧|(?P<label>[^\W\d_][\w{COMBINING_MARKS} ]{{0,40}}?))"
+        rf"(?:⟦(?P<ph>\d+)⟧|(?P<label>{_LABEL_LEAD}[\w{COMBINING_MARKS} ]{{0,40}}?))"
         r"(?:\s+(?:checkbox|check\s+box|box|field))?\s*$",
         re.I,
     )
     with_pair_rx = re.compile(
-        rf"(?P<label>[^\W\d_][\w{COMBINING_MARKS}/&.-]*"
-        rf"(?:\s+[^\W\d_][\w{COMBINING_MARKS}/&.-]*){{0,4}})\s+{_val_rx()}"
+        rf"(?P<label>{_LABEL_LEAD}[\w{COMBINING_MARKS}/&.-]*"
+        rf"(?:\s+{_LABEL_LEAD}[\w{COMBINING_MARKS}/&.-]*){{0,4}})\s+{_val_rx()}"
     )
 
     for sentence in _sentences(protected):

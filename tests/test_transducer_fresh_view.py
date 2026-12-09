@@ -14054,3 +14054,132 @@ def test_r53_an_opener_in_an_earlier_field_never_wraps_the_uri() -> None:
 
     row = "Reaction: :(; Ref: urn:demo:AX)"
     assert value_in_confirmed_writes("urn:demo:AX)", [row])
+
+
+def test_r54_separate_fields_never_prove_a_compact_uri_pair() -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+    from openadapt.transducer_quantity import url_key
+    from openadapt.transducer_v3_runtime import SavedWrite, _read_back_in
+
+    v = "https://a.test/A|urn:demo:N7"
+    assert url_key(v) == ""
+    assert url_key("https://a.test/A") == "https://a.test/A"
+    w = SavedWrite("input|link", v, 1, confirmed=True)
+    split = "Source: https://a.test/A\nRef: urn:demo:N7"
+    assert not _read_back_in(w, split)
+    assert not value_in_confirmed_writes(v, [split])
+    assert not value_in_confirmed_writes(v, ["urn:demo:N7|https://a.test/A"])
+    assert value_in_confirmed_writes(v, [v])
+    assert _read_back_in(w, f"Link: {v}")
+
+
+def test_r54_a_multiline_write_never_borrows_the_next_field() -> None:
+    from openadapt.transducer_v3_runtime import _field_entries
+
+    text = "Name: Batch\nNote:\n• Albion | Ref\tN7"
+    long = compile_write_obligations("Set Note to 'Albion | Ref N7'.")
+    assert not _r44_ok(long, text)
+    short = compile_write_obligations("Set Note to 'Albion'.")
+    assert _r44_ok(short, text)
+    assert evaluate_reopened_record(short, text, ["Albion"], ["Batch"]).ok
+    assert _field_entries(text, "Note") == [("Note", "Albion")]
+
+
+def test_r54_a_canonical_spelling_of_a_checkbox_label_still_contradicts() -> None:
+    from openadapt.transducer_v3_runtime import SavedWrite, _read_back_in
+
+    obs = compile_write_obligations("Check the Café box. Set Phase to 'Done'.")
+    text = "Name: Batch\nPhase: Done\nCafé: 1\nCafé: 0"
+    assert not _r44_ok(obs, text)
+    assert not evaluate_reopened_record(obs, text, ["Done"], ["Batch"]).ok
+    assert _r44_ok(obs, "Name: Batch\nPhase: Done\nCafé: 1")
+    for key in ("input|Café", "input|Cafe\u0301"):
+        w = SavedWrite(key, "1", 1, confirmed=True)
+        assert not _read_back_in(w, "Café: 1\nCafe\u0301: 0")
+        assert _read_back_in(w, "Cafe\u0301: 1")
+
+
+@pytest.mark.parametrize("label", ["2FA", "Option 1️⃣"])
+def test_r54_a_digit_or_keycap_checkbox_label_keeps_its_write(label: str) -> None:
+    obs = compile_write_obligations(f"Check the {label} box. Set Phase to 'Done'.")
+    writes = [o.label for o in obs if o.kind == "write"]
+    assert label in writes and "Phase" in writes
+
+
+def test_r54_a_canonically_equal_pin_key_still_conflicts() -> None:
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    pins = {"Café": "B"}
+    write = CompiledFieldObligation("w", "write", "Phase", "Done")
+    text = "Café: B\nCafé: C\nPhase: Done"
+    assert not _shows_pins(text, pins)
+    assert not evaluate_reopened_record([write], text, ["Done"], pins).ok
+    one = "Café: B\nPhase: Done"
+    assert _shows_pins(one, pins)
+    assert evaluate_reopened_record([write], one, ["Done"], pins).ok
+
+
+def test_r54_an_inline_ampersand_label_is_its_own_field() -> None:
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    pins = {"id": "B"}
+    write = CompiledFieldObligation("w", "write", "Phase", "Done")
+    text = "R&D ID: B\nCarrier: Copper | R&D ID: C\nPhase: Done"
+    assert not _shows_pins(text, pins)
+    assert not evaluate_reopened_record([write], text, ["Done"], pins).ok
+    clean = "R&D ID: B\nCarrier: Copper\nPhase: Done"
+    assert _shows_pins(clean, pins)
+    assert evaluate_reopened_record([write], clean, ["Done"], pins).ok
+
+
+def test_r54_a_reopened_record_showing_another_id_is_rejected() -> None:
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    pins = {"id": "B"}
+    write = CompiledFieldObligation("w", "write", "Phase", "Done")
+    text = "ID: C\nNote: B\nPhase: Done"
+    assert not _shows_pins(text, pins)
+    assert not evaluate_reopened_record([write], text, ["Done"], pins).ok
+    own = "ID: B\nPhase: Done"
+    assert _shows_pins(own, pins)
+    assert evaluate_reopened_record([write], own, ["Done"], pins).ok
+
+
+def test_r54_runtime_pins_keep_a_units_case() -> None:
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    pins = {"capacity": "5 MW"}
+    write = CompiledFieldObligation("w", "write", "Phase", "Done")
+    text = "Capacity: 5 MW\nCapacity: 5 mW"
+    assert not _shows_pins(text, pins)
+    assert not evaluate_reopened_record(
+        [write], text + "\nPhase: Done", ["Done"], pins
+    ).ok
+    assert _shows_pins("Capacity: 5 MW", pins)
+
+
+def test_r54_a_longer_path_never_shows_a_shorter_literal_end() -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    short, long = "https://r.test/x/.", "https://r.test/x/.."
+    row = f"Ref: {long}"
+    assert not value_in_confirmed_writes(short, [row])
+    assert not _shows_pins(row, {"record": short})
+    assert value_in_confirmed_writes(long, [row])
+    assert _shows_pins(row, {"record": long})
+    for shown in (f"See {short}", f"Ref: {short}", f'"See {short}"'):
+        assert value_in_confirmed_writes(short, [shown])
+    assert _shows_pins(f"Ref: {short}", {"record": short})
+
+
+def test_r54_a_tab_field_keeps_its_uri_apart_from_an_earlier_opener() -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+    from openadapt.transducer_v3_runtime import SavedWrite, _read_back_in, _shows_pins
+
+    for uri in ("https://r.test/AX)", "urn:demo:AX)"):
+        row = f"Reaction: :( | Ref\t{uri}"
+        assert value_in_confirmed_writes(uri, [row])
+        assert _shows_pins(row, {"record": uri})
+        assert _read_back_in(SavedWrite("input|ref", uri, 1, confirmed=True), row)
+        assert not value_in_confirmed_writes(uri, [f"(see {uri}"])
