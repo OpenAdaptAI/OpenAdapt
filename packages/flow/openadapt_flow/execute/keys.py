@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import stat
+import sys
 import threading
 import time
 from collections.abc import Iterator
@@ -49,12 +50,23 @@ def fingerprint_of(public_key: Ed25519PublicKey) -> str:
     return "sha256:" + hashlib.sha256(raw).hexdigest()
 
 
-def load_or_create_private_key(data_dir: Path) -> Ed25519PrivateKey:
+def load_or_create_private_key(
+    data_dir: Path, *, demo: bool | None = None
+) -> Ed25519PrivateKey:
     """Return the local signing key, generating it on first start.
 
     First use is serialized per key directory, across threads and processes:
-    every caller racing on an empty directory gets the one key on disk.
+    every caller racing on an empty directory gets the one key on disk. With
+    ``demo``, the key is bound to that role (:func:`bind_key_role`) before it
+    is returned, so it never signs anything under the other role.
     """
+    key = _load_or_create(data_dir)
+    if demo is not None:
+        bind_key_role(data_dir, key, demo=demo)
+    return key
+
+
+def _load_or_create(data_dir: Path) -> Ed25519PrivateKey:
 
     directory = key_dir(data_dir)
     directory.mkdir(parents=True, exist_ok=True)
@@ -147,7 +159,7 @@ def _rename_noreplace(src: Path, dst: Path) -> None:
     rather than replacing an existing ``dst``. Where the platform or file
     system has no such rename it raises ``OSError``: publication stops
     rather than risk replacing another caller's file."""
-    if os.name == "nt":
+    if sys.platform == "win32":
         os.rename(src, dst)  # never replaces on Windows
         return
     import ctypes
@@ -550,20 +562,48 @@ def _issuer_path(data_dir: Path, fingerprint: str) -> Path:
     return data_dir / ISSUERS_DIR / f"{fingerprint.split(':', 1)[-1]}.json"
 
 
+def _no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for name, value in pairs:
+        if name in out:
+            raise ValueError(f"duplicate key {name!r}")
+        out[name] = value
+    return out
+
+
+def _read_record(path: Path) -> object:
+    """``path`` parsed as JSON, refusing a repeated key, whose meaning
+    depends on the parser."""
+    return json.loads(path.read_text("ascii"), object_pairs_hook=_no_duplicate_keys)
+
+
 def _publish_role_record(path: Path, key: Ed25519PrivateKey, *, demo: bool) -> None:
     """Publish ``key``'s public half and role at ``path`` by exclusive
     create, never replacing it. A record already there must name this key
-    with this role; one that names another, or cannot be read, is refused
-    and left in place."""
+    with this role, and then nothing is written; one that names another, or
+    cannot be read, is refused and left in place."""
     public_key_hex = _pub_line(key).decode("ascii").strip()
+    try:
+        _check_role_record(path, public_key_hex, demo=demo)
+        return
+    except FileNotFoundError:
+        pass
     record = {"public_key_hex": public_key_hex, "demo": bool(demo)}
     path.parent.mkdir(parents=True, exist_ok=True)
     data = (json.dumps(record, sort_keys=True) + "\n").encode("ascii")
-    if _publish_exclusive(path, data, mode=0o644):
-        return
-    try:  # another caller (or an earlier start) published first
-        current = json.loads(path.read_text("ascii"))
-        recorded = (current["public_key_hex"], current["demo"])
+    if not _publish_exclusive(path, data, mode=0o644):
+        # another caller published first
+        _check_role_record(path, public_key_hex, demo=demo)
+
+
+def _check_role_record(path: Path, public_key_hex: str, *, demo: bool) -> None:
+    """Refuse the role record at ``path`` unless it names this key with this
+    role. ``FileNotFoundError`` when there is none."""
+    try:
+        current = _read_record(path)
+        recorded = (current["public_key_hex"], current["demo"])  # type: ignore[index]
+    except FileNotFoundError:
+        raise
     except (OSError, ValueError, RecursionError, KeyError, TypeError) as exc:
         raise ValueError(
             f"key role record {path} is unreadable or damaged; refusing to replace it"
@@ -581,7 +621,18 @@ def bind_key_role(directory: Path, key: Ed25519PrivateKey, *, demo: bool) -> Non
     """Bind ``key``, loaded from ``directory`` by
     :func:`load_or_create_private_key`, to one role inside its own key
     directory, so workers with different data dirs sharing it cannot give
-    it opposite roles."""
+    it opposite roles. A key an issuer archive beside or above ``directory``
+    already records with the other role (one used before role records
+    existed) is refused rather than given a new role."""
+    fingerprint = fingerprint_of(key.public_key())
+    for data_dir in dict.fromkeys((directory, directory.parent)):
+        archived = archived_issuer(data_dir, fingerprint)
+        if archived is not None and archived[1] is not bool(demo):
+            raise ValueError(
+                f"{_issuer_path(data_dir, fingerprint)} records this key as a "
+                f"{'demo' if archived[1] else 'non-demo'} key; a key never"
+                " changes role"
+            )
     _publish_role_record(key_dir(directory) / _ROLE_NAME, key, demo=demo)
 
 
@@ -600,10 +651,10 @@ def archived_issuer(
     ``None`` for a key it never recorded, or one archived without a role (a
     bare ``.pub``), whose receipts are ambiguous."""
     try:
-        record = json.loads(_issuer_path(data_dir, fingerprint).read_text("ascii"))
-        demo = record["demo"]
+        record = _read_record(_issuer_path(data_dir, fingerprint))
+        demo = record["demo"]  # type: ignore[index]
         public_key = Ed25519PublicKey.from_public_bytes(
-            bytes.fromhex(record["public_key_hex"])
+            bytes.fromhex(record["public_key_hex"])  # type: ignore[index]
         )
     except (OSError, ValueError, RecursionError, KeyError, TypeError):
         return None

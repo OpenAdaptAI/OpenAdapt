@@ -1013,7 +1013,7 @@ def seed_demo_reward_signed(
         load_or_create_private_key,
     )
 
-    demo_signer = load_or_create_private_key(Path(data_dir) / DEMO_KEY_DIR)
+    demo_signer = load_or_create_private_key(Path(data_dir) / DEMO_KEY_DIR, demo=True)
     issuer = "self_signed:" + fingerprint_of(demo_signer.public_key())
     paths, store_db, store_screen = seed_demo_reward(data_dir, demo_signer, issuer)
     return paths, (store_db, store_screen), contract or str(paths["tier2"])

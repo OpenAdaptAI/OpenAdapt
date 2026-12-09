@@ -151,7 +151,7 @@ def resolve_signer(
     if spec is None or spec == "generated":
         from openadapt_flow.execute.keys import load_or_create_private_key
 
-        return SoftwareSigner(load_or_create_private_key(home), "generated")
+        return SoftwareSigner(load_or_create_private_key(home, demo=False), "generated")
     kind, sep, rest = spec.partition(":")
     if not sep or not rest:
         raise KeyUnavailable(

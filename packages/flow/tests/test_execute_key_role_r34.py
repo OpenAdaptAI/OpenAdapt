@@ -162,8 +162,7 @@ class _NoExclusiveRename:
 def test_an_unsupported_exclusive_rename_raises_rather_than_replaces(
     tmp_path: Path, monkeypatch
 ):
-    if keys.os.name == "nt":
-        pytest.skip("Windows rename never replaces")
+    monkeypatch.setattr(keys.sys, "platform", "linux")  # the libc path, anywhere
     monkeypatch.setattr(ctypes, "CDLL", lambda *a, **k: _NoExclusiveRename())
     monkeypatch.setattr(ctypes, "get_errno", lambda: errno.ENOTSUP)
     src, dst = tmp_path / "src", tmp_path / "dst"
@@ -182,6 +181,7 @@ def test_publication_stops_without_links_or_an_exclusive_rename(
         raise OSError(errno.ENOTSUP, "hard links unsupported")
 
     monkeypatch.setattr(keys.os, "link", no_link)
+    monkeypatch.setattr(keys.sys, "platform", "linux")  # the libc path, anywhere
     monkeypatch.setattr(ctypes, "CDLL", lambda *a, **k: _NoExclusiveRename())
     monkeypatch.setattr(ctypes, "get_errno", lambda: errno.EOPNOTSUPP)
     final = tmp_path / "ed25519.pem"

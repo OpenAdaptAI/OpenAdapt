@@ -258,7 +258,9 @@ def demo_signer_for(home: Optional[Path] = None) -> "SealSigner":
     from openadapt_flow.seal_keys import SoftwareSigner
 
     root = (home or seal_home()) / DEMO_KEY_DIR
-    return SoftwareSigner(load_or_create_private_key(root), "generated", "demo")
+    return SoftwareSigner(
+        load_or_create_private_key(root, demo=True), "generated", "demo"
+    )
 
 
 def _on_disk(path: Path) -> bool:
