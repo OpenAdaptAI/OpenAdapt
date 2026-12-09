@@ -2808,6 +2808,13 @@ def _zero_height_rows_kernel(
             '<span><button style="width:180px" onclick="event.stopPropagation();'
             ' return false">Preview</button> Note 2</span>',
         ),
+        # A row of its own height whose middle is Preview: its text is
+        # clicked, not Preview.
+        (
+            "width:210px;height:40px",
+            '<span><button style="width:180px;height:40px" onclick="'
+            'event.stopPropagation(); return false">Preview</button> Note 2</span>',
+        ),
     ],
     ids=[
         "clip-x-only",
@@ -2817,6 +2824,7 @@ def _zero_height_rows_kernel(
         "preview-in-a-span",
         "bare-text-below-the-viewport",
         "preview-and-text-in-a-span",
+        "ordinary-height-row-preview-and-text",
     ],
 )
 def test_a_zero_height_row_showing_its_label_is_counted_and_opened(
@@ -3043,6 +3051,13 @@ def test_a_body_with_a_css_counter_is_never_verified_without_it(env: Env) -> Non
             " don't micro-gram a_b 123'<span>ab</span> ab'<span>cd</span></span>",
             "123'Ab12 A1'B A''B Don't Micro-Gram A_b 123'Ab Ab'Cd",
         ),
+        # An atomic inline's text starts a word; a plain inline's goes on.
+        (
+            '<span style="text-transform:capitalize">a<span style="display:'
+            'inline-block">\'bc12</span> ab<span style="display:inline-block">'
+            "</span>cd a<span>'bc12</span></span>",
+            "A'Bc12 AbCd A'bc12",
+        ),
     ],
     ids=[
         "turkish-uppercase",
@@ -3050,6 +3065,7 @@ def test_a_body_with_a_css_counter_is_never_verified_without_it(env: Env) -> Non
         "capitalize-word-breaks",
         "capitalize-leading-apostrophe",
         "capitalize-apostrophe-after-a-digit",
+        "capitalize-atomic-inline",
     ],
 )
 def test_a_body_is_read_in_its_language_and_across_inline_boxes(
@@ -3114,6 +3130,20 @@ def test_a_body_is_read_in_its_language_and_across_inline_boxes(
         # An image marker shows in place of the string.
         '<ul style="margin:0"><li style="list-style-type:\\\'Rivera, Ana \\\';'
         'list-style-image:linear-gradient(red, red)">Other Record</li></ul>',
+        # ::before fills the clip and pushes ::after, with no box, past it.
+        '<style>.g::before{content:"Other Record |"}.g::after{content:'
+        '"Rivera, Ana"}</style><span style="display:inline-block;font-family:'
+        "monospace;width:12ch;overflow:hidden;white-space:nowrap;vertical-align:"
+        'top"><span class="g" style="display:contents"></span></span>',
+        # A boxed element's ::after past its own clip.
+        '<style>.h::after{content:" | Rivera, Ana"}</style><span class="h" style="'
+        "display:inline-block;font-family:monospace;width:12ch;overflow:hidden;"
+        'white-space:nowrap;vertical-align:top">Other Record</span>',
+        # A plain inline box takes no transform: the clip is not reflected.
+        '<span style="transform:scaleX(-1)"><span style="display:inline-block;'
+        "font-family:monospace;width:12ch;border-right:14ch solid transparent;"
+        'overflow:hidden;white-space:nowrap;vertical-align:top">Other Record | '
+        "Rivera, Ana</span></span>",
     ],
     ids=[
         "partly-clipped-text",
@@ -3126,6 +3156,9 @@ def test_a_body_is_read_in_its_language_and_across_inline_boxes(
         "reflected-wrapper",
         "ellipsis-before-padding",
         "image-marker",
+        "generated-after-pushed-past-the-clip",
+        "boxed-generated-text-past-its-clip",
+        "transform-on-a-plain-inline",
     ],
 )
 def test_identity_text_past_a_clip_edge_is_never_read(env: Env, header: str) -> None:
@@ -3168,8 +3201,19 @@ def test_a_status_shown_only_as_generated_content_is_read(env: Env) -> None:
             "STALE_CLIPBOARD",
         ),
         ('<ol start="10"><li>mg</li></ol>', "STALE_PAGE"),
+        # An image that fails to load leaves the number shown.
+        (
+            '<ol start="10" style="list-style-image:url(data:image/png;base64,AAAA)">'
+            "<li>mg</li></ol>",
+            "STALE_PAGE",
+        ),
     ],
-    ids=["counter-marker", "string-list-style-type", "numbered-list"],
+    ids=[
+        "counter-marker",
+        "string-list-style-type",
+        "numbered-list",
+        "numbered-list-with-a-broken-image",
+    ],
 )
 def test_a_body_with_a_counter_in_its_list_marker_is_never_verified(
     env: Env, body: str, code: str
@@ -3214,10 +3258,11 @@ def test_a_hover_that_changes_only_the_header_never_presses_copy(env: Env) -> No
 
 
 def test_identity_text_left_whole_by_an_ellipsis_is_read(env: Env) -> None:
-    # Control: one character wider, "Rivera,Ana" shows whole before the
-    # ellipsis.
+    # Control: two characters wider, "Rivera,Ana" shows whole before the
+    # ellipsis. (At 11ch Chromium paints "Rivera,An…": the ellipsis is a
+    # hair wider than 1ch, on Linux and macOS alike.)
     header = (
-        '<span style="display:inline-block;font-family:monospace;width:11ch;'
+        '<span style="display:inline-block;font-family:monospace;width:12ch;'
         "overflow:hidden;white-space:nowrap;text-overflow:ellipsis;"
         'vertical-align:top">Rivera,AnaLong</span>'
     )
@@ -3350,8 +3395,23 @@ def test_a_header_change_as_the_pointer_reaches_copy_again_never_presses_it(
         '<span style="display:inline-block;font-family:monospace;width:13ch;'
         "padding-right:7ch;overflow:hidden;white-space:nowrap;"
         'text-overflow:ellipsis;vertical-align:top">Rivera, Ana | LongSuffix</span>',
+        # Only the second line overflows: the ellipsis ends it, not the
+        # first, which fits with half a character to spare.
+        '<span style="display:inline-block;font-family:monospace;width:11.5ch;'
+        "overflow:hidden;white-space:nowrap;text-overflow:ellipsis;"
+        'vertical-align:top">Rivera, Ana<br>Other record line</span>',
+        # Generated text of a boxed element, inside its own clip.
+        '<style>.h::after{content:"Rivera, Ana"}</style><span class="h" style="'
+        "display:inline-block;font-family:monospace;width:30ch;overflow:hidden;"
+        'white-space:nowrap;vertical-align:top">Other | </span>',
     ],
-    ids=["generated-text-inside-its-clip", "reflected-twice", "ellipsis-past-padding"],
+    ids=[
+        "generated-text-inside-its-clip",
+        "reflected-twice",
+        "ellipsis-past-padding",
+        "ellipsis-on-another-line",
+        "boxed-generated-text-inside-its-clip",
+    ],
 )
 def test_identity_text_inside_its_clip_is_read(env: Env, header: str) -> None:
     site = _status_site(
@@ -3415,6 +3475,182 @@ def test_a_note_shown_again_with_a_hover_only_label_halts(env: Env) -> None:
         with pytest.raises(Escalation) as exc:
             _collect_notes(kernel)
         assert exc.value.code == "STALE_PAGE"
+    finally:
+        context.close()
+
+
+# --- Codex R17: pressed in place, hover-only pages, hidden cached body -------
+
+
+def test_a_copy_that_moves_from_under_the_pointer_is_never_pressed(
+    env: Env,
+) -> None:
+    import dataclasses
+
+    # The pointer reaching Copy moves it aside; reaching it again brings up
+    # another record. Copy is pressed only where the pointer rests on it.
+    site = _status_site(
+        '<span id="status">Final</span>',
+        "let enters = 0; window.copies = 0; const copy ="
+        " document.getElementById('copy');"
+        "copy.addEventListener('click', () => { window.copies++; });"
+        "copy.onpointerenter = () => { if (++enters === 1)"
+        " copy.style.marginLeft = '300px'; else"
+        " document.getElementById('header').innerText = 'Other Record'; };",
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        anchors = kernel.catalog.anchors
+        anchors["copy"] = dataclasses.replace(anchors["copy"], commits=True)
+        with pytest.raises(Escalation) as exc:
+            _collect_with_status(kernel)
+        assert exc.value.code == "STALE_PAGE"
+        assert kernel.commits_sent == 0
+        assert kernel.page.evaluate("window.copies") == 0
+        assert kernel.page.inner_text("#header") == "Rivera, Ana"
+    finally:
+        context.close()
+
+
+def test_a_next_that_moves_from_under_the_pointer_is_never_pressed(
+    env: Env,
+) -> None:
+    # The pointer reaching Next moves it aside; reaching it again shows
+    # note 2, whose Next a press there would land on: note 2 skipped.
+    site = _THREE_NOTES_SITE.replace(
+        "show(1);</script>",
+        "let nexts = 0; const nx = document.getElementById('next');"
+        "nx.onpointerenter = () => { if (++nexts === 1)"
+        " nx.style.marginLeft = '300px'; else if (nexts === 2) show(at + 1); };"
+        "show(1);</script>",
+    )
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        kernel = _site_kernel(
+            context, site, ("item", "next", "copy", "body", "header", "title"), {}
+        )
+        with pytest.raises(Escalation) as exc:
+            _collect_notes(kernel)
+        assert exc.value.code == "STALE_PAGE"
+        assert kernel.page.inner_text("#title") == "Title 1"
+    finally:
+        context.close()
+
+
+def test_a_copy_label_that_changes_as_the_pointer_reaches_copy_never_presses_it(
+    env: Env,
+) -> None:
+    # The pointer on the body shows "Copy note 1"; on Copy itself, the label
+    # turns to "Copy note 2", the note alike in all else.
+    site = (
+        "<!doctype html><html><head><style>#copy{visibility:hidden}"
+        "#copy::after{content:attr(data-label)}</style></head><body>"
+        '<h1 id="header">Rivera, Ana</h1><div id="item"><span id="title">'
+        'Follow-up</span><div class="wrap"><pre id="body">Stable.</pre>'
+        '<button id="copy"></button></div></div>'
+        '<button id="next" disabled>Next</button>'
+        "<script>window.copies = 0; const copy = document.getElementById('copy');"
+        "copy.dataset.label = 'Copy note 1';"
+        "copy.onclick = () => { window.copies++; navigator.clipboard"
+        ".writeText(document.getElementById('body').innerText); };"
+        "document.getElementById('body').onpointerenter = () => {"
+        " copy.style.visibility = 'visible'; };"
+        "copy.onpointerenter = () => { copy.dataset.label = 'Copy note 2'; };"
+        "</script></body></html>"
+    )
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        kernel = _site_kernel(
+            context, site, ("item", "next", "copy", "body", "header", "title"), {}
+        )
+        with pytest.raises(Escalation) as exc:
+            _collect_notes(kernel)
+        assert exc.value.code == "WRONG_RECORD"
+        assert kernel.page.evaluate("window.copies") == 0
+    finally:
+        context.close()
+
+
+def test_the_body_pointed_at_is_the_one_shown_not_a_hidden_cached_pane(
+    env: Env,
+) -> None:
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        # Pane 1 stays attached but hidden, before pane 2, which shows.
+        kernel = _site_kernel(
+            context,
+            _CACHED_PANES_SITE.replace("</script>", "show(2);</script>"),
+            ("item", "next", "copy", "body", "header", "title"),
+            {"title": ".note .title", "body": ".note .body"},
+        )
+        kernel.timeout_ms = 2000
+        assert _collect_notes(kernel) == [{"title": "Title B", "text": "Body B"}]
+    finally:
+        context.close()
+
+
+def _status_hover_site(statuses: list[str], next_page: str, *, scroll: bool) -> str:
+    """Notes alike but for their status and their Copy label, "Copy note n",
+    hidden until the pointer reaches the body. Next shows ``next_page``;
+    with ``scroll``, Next never shows and a scroll turns the page."""
+    count = len(statuses)
+    turn = (
+        "document.getElementById('next').style.display = 'none';"
+        f"window.addEventListener('wheel', () => {{ if (at < {count}) show(at + 1); }});"
+        if scroll
+        else f"document.getElementById('next').onclick = () => show({next_page});"
+    )
+    return (
+        "<!doctype html><html><head><style>#copy::after{content:attr(data-label)}"
+        '</style></head><body><h1 id="header">Rivera, Ana</h1><div id="item">'
+        '<span id="status"></span><div class="wrap"><pre id="body">Stable.</pre>'
+        '<button id="copy"></button></div></div><button id="next">Next</button>'
+        f"<script>const statuses = {json.dumps(statuses)}; let at = 1;"
+        "const copy = document.getElementById('copy');"
+        "window.show = n => { at = n; copy.dataset.label = `Copy note ${n}`;"
+        " copy.style.visibility = 'hidden';"
+        " document.getElementById('status').innerText = statuses[n - 1];"
+        f" document.getElementById('next').disabled = n === {count}; }};"
+        "document.getElementById('body').onpointerenter = () => {"
+        " copy.style.visibility = 'visible'; };"
+        "copy.onclick = () => navigator.clipboard"
+        ".writeText(document.getElementById('body').innerText);"
+        f"{turn}show(1);</script></body></html>"
+    )
+
+
+def test_a_scrolled_page_told_apart_only_by_a_hover_label_is_read(env: Env) -> None:
+    # The scroll brings up note 2, its label hidden: the page looks as if it
+    # stopped moving until the pointer reaches the body again.
+    site = _status_hover_site(["Final", "Final"], "", scroll=True)
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        assert _collect_with_status(kernel) == [{"text": "Stable."}] * 2
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    ("next_page", "expected"),
+    [("at + 1", [{"text": "Stable."}]), ("Math.min(at + 1, 2)", None)],
+    ids=["three-notes", "stuck-on-note-2"],
+)
+def test_skipped_notes_told_apart_only_by_a_hover_label_are_passed(
+    env: Env, next_page: str, expected: list[dict[str, str]] | None
+) -> None:
+    # Two notes in error, alike but for the label a hover shows, then a
+    # final one. A Next that shows note 2 again halts.
+    site = _status_hover_site(
+        ["In Error", "In Error", "Final"], next_page, scroll=False
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        if expected is not None:
+            assert _collect_with_status(kernel) == expected
+        else:
+            with pytest.raises(Escalation) as exc:
+                _collect_with_status(kernel)
+            assert exc.value.code == "STALE_PAGE"
     finally:
         context.close()
 
@@ -3685,8 +3921,8 @@ def test_gate5_sigkill_mid_row_then_resume(
         if _group_alive(pgid):
             try:
                 os.killpg(pgid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass  # the group exited after the check
+            except (ProcessLookupError, PermissionError):
+                pass  # the group exited after the check (macOS may say EPERM)
         app.kill_target = None
         app.kill_release.set()
     for _ in range(50):

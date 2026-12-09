@@ -2443,6 +2443,58 @@ def test_an_ocr_note_on_a_screen_that_cannot_hover_never_presses_next(
         context.close()
 
 
+#: As :data:`_HOVER_NOTES_PAGE`, but the pointer first reaching Copy brings
+#: up note 2; ``window.copies`` counts presses of Copy.
+_COPY_HOVER_NOTES_PAGE = _HOVER_NOTES_PAGE.replace(
+    '<button class="btn" style="left:20px;top:250px" onclick="',
+    '<button class="btn" id="copy" style="left:20px;top:250px" onclick="'
+    "window.copies++;",
+).replace(
+    "document.getElementById('next').onpointerenter",
+    "window.copies = 0; document.getElementById('copy').onpointerenter",
+)
+
+
+def test_an_ocr_note_that_changes_as_the_pointer_reaches_copy_is_never_copied(
+    env: Env,
+) -> None:
+    context = env.browser.new_context(
+        viewport=VIEWPORT, permissions=["clipboard-read", "clipboard-write"]
+    )
+    try:
+        context.route(
+            "https://pixel-notes.example/",
+            lambda route: route.fulfill(
+                content_type="text/html", body=_COPY_HOVER_NOTES_PAGE
+            ),
+        )
+        page = context.new_page()
+        kernel = PixelAnchorKernel(
+            pixel.PlaywrightPixelScreen(page),
+            pixel_catalog(),
+            InterruptState(table=LivingBranchTable(), portal_origin=PORTAL),
+        )
+        kernel.goto("https://pixel-notes.example/")
+        # Pressing Copy as the pointer arrives copies note 2's body, on every
+        # retry: the pointer is brought onto Copy and the note read again
+        # first, so nothing is pressed.
+        with pytest.raises(Escalation) as exc:
+            kernel.collect_paginated(
+                item_anchor="note_item",
+                next_anchor="note_next",
+                copy_anchor="note_copy",
+                body_anchor="note_body",
+                identity_anchor="chart_header",
+                fields={"date": "note_date", "status": "note_status"},
+                identity={"last": "Hartwell", "mrn": "123"},
+            )
+        assert exc.value.code == "STALE_PAGE"
+        assert page.evaluate("window.copies") == 0
+        assert page.inner_text("#body") == "Wound dressing changed."
+    finally:
+        context.close()
+
+
 # --- a click goes only to the document its capture showed --------------------------
 
 

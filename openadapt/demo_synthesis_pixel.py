@@ -1507,6 +1507,10 @@ class _PixelPager:
         #: Where the item's copy control was last read by its label, as
         #: ``(left, top, right, bottom)``; None before it is.
         self._copy_box: tuple[int, int, int, int] | None = None
+        #: Where :meth:`point_at_copy` left the pointer on Copy, and the
+        #: document it was on: Copy is pressed there, nowhere else.
+        self._copy_point: tuple[tuple[int, int], tuple[str, int]] | None = None
+        self._next_point: tuple[tuple[int, int], tuple[str, int]] | None = None
 
     def _identity(self, anchor_id: str) -> str:
         labels = self.k.catalog.spec(anchor_id).identity_labels
@@ -1611,9 +1615,80 @@ class _PixelPager:
         digest = item_digest_of(fields, body, item_text)
         return identity, fields, body, digest, item_text
 
+    def _can_move(self) -> bool:
+        """Whether the screen can move the pointer alone.
+
+        A class declared a PixelScreen that leaves out ``move`` inherits the
+        protocol's empty one, which moves nothing.
+        """
+        screen = self.k.screen
+        return callable(getattr(screen, "move", None)) and (
+            getattr(type(screen), "move", None) is not PixelScreen.move
+        )
+
+    def point_at_copy(self) -> None:
+        """Move the pointer onto Copy, pressing nothing.
+
+        The caller reads the screen again (the identity, the item and the
+        copy label) before :meth:`copy_body` presses Copy where the pointer
+        rests: a screen that brings up another note as the pointer arrives
+        is caught before anything is pressed. A screen that cannot move the
+        pointer alone halts ``STALE_PAGE``: its click would bring the pointer
+        and press Copy in one, unchecked.
+        """
+        if not self._can_move():
+            raise Escalation(
+                "STALE_PAGE", "the screen cannot point at Copy before pressing it"
+            )
+        self._copy_point = None
+        self._copy_point = self._point_at(self.a["copy_anchor"])
+
+    def _point_at(self, anchor_id: str) -> tuple[tuple[int, int], tuple[str, int]]:
+        """Move the pointer onto an anchor, pressing nothing: where it
+        rests, and the document it rests on."""
+
+        def point() -> tuple[tuple[int, int], tuple[str, int]]:
+            at, doc = self.k._anchor_point(anchor_id, 0)
+            self.k.require_same_document(doc, "the screen changed page during OCR")
+            self.k._send_move(at, doc)
+            return at, doc
+
+        return self.k._step(point, settle=True)
+
+    def _press_at(
+        self, anchor_id: str, pointed: tuple[tuple[int, int], tuple[str, int]]
+    ) -> None:
+        """Press where :meth:`_point_at` left the pointer, without moving
+        it: the anchor must still read there, on the same document, or this
+        halts (``STALE_PAGE``, ``NAVIGATED``) with nothing pressed."""
+        at, doc = pointed
+
+        def press() -> None:
+            # Read again where it shows: its label's box (a hover may restyle
+            # it by a pixel) must still hold the point. A region is a point.
+            sel = _parse_selector(self.k.catalog.spec(anchor_id).selector)
+            if sel.kind != "region":
+                found = self.k._find(anchor_id, self.k.screenshot())
+                w = found[0] if len(found) == 1 else None
+                if w is None or not (
+                    w.x <= at[0] <= w.x + w.width and w.y <= at[1] <= w.y + w.height
+                ):
+                    raise Escalation(
+                        "STALE_PAGE", "the control moved from under the pointer"
+                    )
+            self.k.require_same_document(doc, "the screen changed page under it")
+            self.k._send_click(at, doc)
+
+        self.k._step(press, settle=True)
+
     def copy_body(self, sentinel: str) -> str:
         self.k.screen.clipboard_write(sentinel)
-        self.k._step(lambda: self.k._click_anchor(self.a["copy_anchor"]), settle=True)
+        anchor = self.a["copy_anchor"]
+        pointed, self._copy_point = self._copy_point, None
+        if pointed is None:
+            self.k._step(lambda: self.k._click_anchor(anchor), settle=True)
+        else:
+            self._press_at(anchor, pointed)
         return self.k.screen.clipboard_read()
 
     def next_state(self) -> bool | None:
@@ -1632,23 +1707,21 @@ class _PixelPager:
         protocol's empty one) halts ``STALE_PAGE``: its click would bring the
         pointer and press Next in one, unchecked.
         """
-        screen = self.k.screen
-        # A class declared a PixelScreen that leaves out ``move`` inherits
-        # the protocol's empty one, which moves nothing.
-        if (
-            not callable(getattr(screen, "move", None))
-            or getattr(type(screen), "move", None) is PixelScreen.move
-        ):
+        if not self._can_move():
             raise Escalation(
                 "STALE_PAGE", "the screen cannot point at Next before pressing it"
             )
-        self.k._step(
-            lambda: self.k._point_at_anchor(self.a["next_anchor"]), settle=True
-        )
+        self._next_point = None
+        self._next_point = self._point_at(self.a["next_anchor"])
 
     def advance(self) -> None:
         # The next item's copy control is its own, read afresh.
         self._copy_box = None
+        pointed, self._next_point = self._next_point, None
+        if pointed is not None:
+            # Pressed where the pointer was brought onto Next and checked.
+            self._press_at(self.a["next_anchor"], pointed)
+            return
         self.k._step(lambda: self.k._click_anchor(self.a["next_anchor"]), settle=True)
 
     def wait(self, seconds: float) -> None:

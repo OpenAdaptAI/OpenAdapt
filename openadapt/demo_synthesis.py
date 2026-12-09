@@ -1858,7 +1858,11 @@ class Pager(Protocol):
     # still.
     #
     # Optional: ``point_at_next()`` moves the pointer onto Next without
-    # pressing it, so the item can be checked again before :meth:`advance`.
+    # pressing it, so the item can be checked again before :meth:`advance`
+    # presses it there. ``point_at_copy()`` does the same for Copy before
+    # :meth:`copy_body`, and ``point_at_body()`` brings the pointer onto the
+    # body of an item that is skipped, so a copy label a hover shows tells
+    # it apart from the next.
 
     def next_state(self) -> bool | None:
         """True: Next enabled. False: Next disabled. None: no Next control (scroll)."""
@@ -2205,7 +2209,9 @@ def collect_paginated(
     ``point_at_copy`` has the pointer brought onto the body before the copy,
     and the copy controls a hover shows then are the item's from there on:
     one that turns into another item's as it is pressed halts ``STALE_PAGE``.
-    Items whose status is in ``skip_statuses`` are skipped. The body is copied through the clipboard
+    Items whose status is in ``skip_statuses`` are skipped (with
+    ``point_at_body``, after the pointer is brought onto their body, so a
+    copy label a hover shows is in their page digest). The body is copied through the clipboard
     with a sentinel written first; a copy that leaves the sentinel or differs
     from the visible body in anything but spacing is retried, then escalates
     ``STALE_CLIPBOARD``. ``copy_retries=0`` (a copy control that commits)
@@ -2306,14 +2312,15 @@ def collect_paginated(
         require_same_item("item changed during the read")
         point_at_copy = getattr(pager, "point_at_copy", None)
         hover_copy = wanted and callable(point_at_copy)
+        point_at_body = getattr(pager, "point_at_body", None)
 
-        def point_at_copy_checked() -> None:
+        def hover_checked(point: Callable[[], None]) -> None:
             # A copy control shown only on hover is seen before it is
             # pressed: one that turns into another item's as it is pressed
             # ("Copy note 1" gone, "Copy note 2" shown) is caught. The
             # pointer rests on Copy itself, so a page that changes as it
             # arrives there (on Copy's own pointerenter) is caught too.
-            point_at_copy()
+            point()
             if not same_page(pager.page_digest()):
                 raise Escalation("STALE_PAGE", "page changed as Copy came up")
             # The hover may change what the page digest leaves out: the
@@ -2322,8 +2329,16 @@ def collect_paginated(
                 raise Escalation("WRONG_RECORD", "identity header changed on hover")
             require_same_item("item changed as Copy came up")
 
+        def point_at_copy_checked() -> None:
+            hover_checked(point_at_copy)
+
         if hover_copy:
             point_at_copy_checked()
+        elif not wanted and callable(point_at_copy) and callable(point_at_body):
+            # A skipped item is never copied, but a hover over its body shows
+            # the copy label it may be told apart by only ("Copy note 2"
+            # after "Copy note 1", both in error): its page digest has it.
+            hover_checked(point_at_body)
         # The page as read, its copy control's label included once a hover
         # showed it: "Copy note 2" after "Copy note 1" is a new page.
         if any(_same_page(digest, seen) for seen in seen_digests):
@@ -2379,14 +2394,18 @@ def collect_paginated(
         if not _poll(
             pager, lambda: _next_page_loaded(pager, digest), settle_polls, settle_s
         ):
+            # A page told apart only by a copy label a hover shows is looked
+            # for first, in scroll mode too: the page "stopped moving" may be
+            # the next one with its label hidden.
+            if _next_page_shown_on_hover(pager, digest):
+                continue
             if (
                 state is None
                 and not pager.is_empty()
                 and _same_page(pager.page_digest(), digest)
             ):
                 break  # scroll mode: the page stopped moving, so the list ended
-            if not _next_page_shown_on_hover(pager, digest):
-                raise Escalation("STALE_PAGE", "Next did not load a new page")
+            raise Escalation("STALE_PAGE", "Next did not load a new page")
     return items
 
 
@@ -3486,9 +3505,10 @@ _LOOK_JS = (
   // padding box is taken on screen: a scaled ancestor's client box scaled
   // as its border box is, and a reflected one's (scaleX(-1), on it or on
   // any box around it) insets taken from the side they show on. Where
-  // text-overflow draws an ellipsis over the overflowing end, that end is
-  // cut short to the content box (its end padding off) less the ellipsis'
-  // width: ``whole`` on the result says a character there shows only whole.
+  // text-overflow draws an ellipsis, ``ells`` on the result holds each such
+  // box: a line of it that overflows its content box ends in the ellipsis,
+  // drawn at that box's end edge (inside the end padding), and keeps only
+  // the characters that end, whole, before it (``ellipsized``).
   const flips = s => {
     let m = new DOMMatrix(s.transform === 'none' ? undefined : s.transform);
     if (s.scale !== 'none') {
@@ -3508,21 +3528,28 @@ _LOOK_JS = (
     if (!reflected.has(el)) {
       const s = getComputedStyle(el);
       const [px, py] = flipped(flatParent(el));
-      const [fx, fy] = s.display === 'contents' ? [false, false] : flips(s);
+      // A plain inline box (not atomic) takes no transform.
+      const [fx, fy] = s.display === 'contents' || s.display === 'inline'
+        ? [false, false] : flips(s);
       reflected.set(el, [px !== fx, py !== fy]);
     }
     return reflected.get(el);
   };
+  // The ellipsis' width as layout sets it: in 1/64 px, rounded up, and
+  // 1/64 px more, so a character it may cover is never taken as shown.
   const ellipsisWidth = s => {
     const ctx = document.createElement('canvas').getContext('2d');
     ctx.font = s.font;
-    return ctx.measureText(s.textOverflow === 'ellipsis' ? '\\u2026' : '').width;
+    const w = ctx.measureText(s.textOverflow === 'ellipsis' ? '\\u2026' : '').width;
+    return (Math.ceil(w * 64) + 1) / 64;
   };
-  const clipBox = node => {
+  // With inside, node's own box clips too (for text rendered in it: its
+  // ::before or ::after).
+  const clipBox = (node, inside = false) => {
     let [l, t, r, b] = [-Infinity, -Infinity, Infinity, Infinity];
-    let whole = false;
-    let pos = node.nodeType === 1 ? getComputedStyle(node).position : 'static';
-    for (let a = flatParent(node); a && a !== document.body
+    const ells = [];
+    let pos = node.nodeType === 1 && !inside ? getComputedStyle(node).position : 'static';
+    for (let a = inside ? node : flatParent(node); a && a !== document.body
          && a !== document.documentElement; a = flatParent(a)) {
       const s = getComputedStyle(a);
       if (s.display === 'contents') continue;
@@ -3537,33 +3564,61 @@ _LOOK_JS = (
       const sx = Math.abs(box.width - a.offsetWidth) > 1 ? box.width / a.offsetWidth : 1;
       const sy = Math.abs(box.height - a.offsetHeight) > 1 ? box.height / a.offsetHeight : 1;
       const [fx, fy] = flipped(a);
-      const insetX = fx ? a.offsetWidth - a.clientLeft - a.clientWidth : a.clientLeft;
-      const insetY = fy ? a.offsetHeight - a.clientTop - a.clientHeight : a.clientTop;
-      const left = box.left + insetX * sx, top = box.top + insetY * sy;
+      // The padding box's insets from the border box's fractional edges
+      // (client sizes are whole pixels): each side's border, and any
+      // scrollbar there, swapped on screen where the box is reflected.
+      const inset = (side, whole) => {
+        const border = parseFloat(s[`border${side}Width`]) || 0;
+        return border + Math.max(0, whole - Math.round(border));
+      };
+      let [il, ir] = [inset('Left', a.clientLeft),
+        inset('Right', a.offsetWidth - a.clientLeft - a.clientWidth)];
+      let [it, ib] = [inset('Top', a.clientTop),
+        inset('Bottom', a.offsetHeight - a.clientTop - a.clientHeight)];
+      if (fx) [il, ir] = [ir, il];
+      if (fy) [it, ib] = [ib, it];
       if (CLIPS.has(s.overflowX)) {
-        let [from, to] = [left, left + a.clientWidth * sx];
+        const [from, to] = [box.left + il * sx, box.right - ir * sx];
         if (s.textOverflow !== 'clip' && a.scrollWidth > a.clientWidth) {
-          // The ellipsis takes the end text overflows at, on screen, drawn
-          // at the content box's edge: inside the padding at that end.
-          const rtl = s.direction === 'rtl';
+          // The content box's end edge on screen: the end padding in from
+          // the padding box's, on the side the end shows on.
+          const rtl = s.direction === 'rtl', leftward = rtl !== fx;
           const pad = parseFloat(rtl ? s.paddingLeft : s.paddingRight) || 0;
-          const cut = (ellipsisWidth(s) + pad) * sx + 0.5;
-          if (rtl !== fx) from += cut; else to -= cut;
-          whole = true;
+          ells.push({box: a, leftward, width: ellipsisWidth(s) * sx,
+            edge: leftward ? from + pad * sx : to - pad * sx});
         }
         l = Math.max(l, from);
         r = Math.min(r, to);
       }
       if (CLIPS.has(s.overflowY)) {
-        t = Math.max(t, top);
-        b = Math.min(b, top + a.clientHeight * sy);
+        t = Math.max(t, box.top + it * sy);
+        b = Math.min(b, box.bottom - ib * sy);
       }
     }
-    return Object.assign([l, t, r, b], {whole});
+    return Object.assign([l, t, r, b], {ells});
   };
   // Whether some of rect is left inside clip, a clipBox.
   const within = (rect, [l, t, r, b]) => Math.min(r, rect.right) > Math.max(l, rect.left)
     && Math.min(b, rect.bottom) > Math.max(t, rect.top);
+  // Whether an ellipsis of clip covers rect, a character's box: its line
+  // (any box of the ellipsis' box's content level with it, rect included)
+  // overflows the content box's end edge by more than layout's 1/64 px,
+  // and the character does not end, whole, the ellipsis' width before that
+  // edge. A line that fits shows whole: only one that overflows ends in the
+  // ellipsis.
+  const ellipsized = (rect, clip) => clip.ells.some(e => {
+    const past = q => (e.leftward ? e.edge - q.left : q.right - e.edge) > 0.02;
+    if (!e.lines) {
+      const range = document.createRange();
+      range.selectNodeContents(e.box);
+      e.lines = [...range.getClientRects()].filter(q => q.width || q.height);
+    }
+    const mid = (rect.top + rect.bottom) / 2;
+    if (!past(rect) && !e.lines.some(q => q.top <= mid && mid <= q.bottom && past(q))) {
+      return false;
+    }
+    return (e.leftward ? e.edge - (rect.left - e.width) : rect.right + e.width - e.edge) > 0.01;
+  });
   const showsBox = (node, rects) => {
     const clip = clipBox(node);
     return [...rects].some(r => within(r, clip));
@@ -3589,15 +3644,15 @@ _LOOK_JS = (
     const clip = clipBox(n), range = document.createRange();
     range.selectNodeContents(n);
     const [l, t, r, b] = clip;
-    if ([...range.getClientRects()].every(x => x.left >= l && x.right <= r
-        && x.top >= t && x.bottom <= b)) return n.data;
+    if (!clip.ells.length && [...range.getClientRects()].every(x => x.left >= l
+        && x.right <= r && x.top >= t && x.bottom <= b)) return n.data;
     let out = '', at = 0;
     for (const ch of n.data) {
       range.setStart(n, at);
       range.setEnd(n, at + ch.length);
       at += ch.length;
       if (/\\s/.test(ch) || [...range.getClientRects()].some(x => within(x, clip)
-          && (!clip.whole || (x.left >= l - 0.5 && x.right <= r + 0.5)))) out += ch;
+          && !ellipsized(x, clip))) out += ch;
     }
     return out;
   };
@@ -3678,8 +3733,13 @@ _LOOK_JS = (
   const clickIn = (row, el, controls) => {
     if (!shown(el)) return null;
     if (ownBoxShown(el)) {
-      if (el === row) return [el, null, null];
-      const found = pointOn(row, el, el, el.getClientRects(), controls);
+      // The row's own box is clicked at its middle, as Playwright clicks
+      // it: only where that is the row, not a control in it (a Preview
+      // button beside the label's text).
+      if (el === row && (controls || pointOn(row, el, el, el.getClientRects(), false))) {
+        return [el, null, null];
+      }
+      const found = el !== row && pointOn(row, el, el, el.getClientRects(), controls);
       if (found) return found;
     }
     for (const c of flatKids(el)) {
@@ -3792,21 +3852,40 @@ _LOOK_JS = (
     }
     return out;
   };
-  // The part of text, the ::before or ::after (style ps) of el with no box
-  // (display: contents), left inside the clip around it. It renders where
-  // el's content starts or ends, which no Range measures there: it is set
-  // after the end of the text or box rendered before it in the box around
-  // it, else before the start of the one after it, else at the start of
-  // that box's content, each character as wide as its font draws it. A
-  // character is kept as shownText keeps one.
+  // The width, on screen (scaled by sx), of el's ::before or ::after text,
+  // 0 when none renders.
+  const pseudoWidth = (el, which, sx) => {
+    const s = getComputedStyle(el, which);
+    const c = s.content;
+    if (!c || c === 'none' || c === 'normal' || s.display === 'none') return 0;
+    const ctx = document.createElement('canvas').getContext('2d');
+    ctx.font = s.font;
+    const text = transformed(contentText(el, c), s.textTransform, '', langOf(el));
+    return ctx.measureText(text).width * sx;
+  };
+  // The part of text, the ::before or ::after (style ps) of el, left inside
+  // the clip around it: el's own clip as well when it has a box, in whose
+  // content it renders. It renders where el's content starts or ends, which
+  // no Range measures there: it is set after the end of the text or box
+  // rendered before it, else before the start of the one after it, else at
+  // the start of the content of the box it renders in, each character as
+  // wide as its font draws it. Between it and a text or box outside el is
+  // el's other generated text, if any (an empty el's ::before pushes its
+  // ::after along). A character is kept as shownText keeps one. Generated
+  // text out of the flow (positioned, floated, or a block) of a boxed el is
+  // taken whole, as before.
   const clippedGenerated = (el, which, text, ps) => {
-    const box = boxed(el);
-    const clip = clipBox(el), [l, t, r, b] = clip;
+    const own = getComputedStyle(el).display !== 'contents';
+    if (own && (ps.display !== 'inline' || ps.float !== 'none'
+        || !['static', 'relative'].includes(ps.position))) return text;
+    const box = own ? el : boxed(el);
+    const clip = clipBox(el, own), [l, t, r, b] = clip;
     if (!box || !text || [l, t, r, b].every(v => Math.abs(v) === Infinity)) return text;
-    const order = [];
+    // el's content runs from the START marker to the END one.
+    const START = {}, END = {}, order = own ? [START] : [];
     const walk = node => {
       for (const c of flatKids(node)) {
-        if (c === el && which === '::before') order.push(null);
+        if (c === el) order.push(START);
         if (c.nodeType === 3) {
           order.push(c);
         } else if (c.nodeType === 1) {
@@ -3814,11 +3893,13 @@ _LOOK_JS = (
           if (d === 'contents' || d === 'inline') walk(c);
           else if (d !== 'none') order.push(c);
         }
-        if (c === el && which === '::after') order.push(null);
+        if (c === el) order.push(END);
       }
     };
     walk(box);
+    if (own) order.push(END);
     const rectsOf = n => {
+      if (n === START || n === END) return [];
       const range = document.createRange();
       if (n.nodeType === 3) range.selectNodeContents(n);
       return [...(n.nodeType === 3 ? range : n).getClientRects()]
@@ -3827,15 +3908,25 @@ _LOOK_JS = (
     const bs = getComputedStyle(box), bb = box.getBoundingClientRect();
     const sx = box.offsetWidth ? bb.width / box.offsetWidth : 1;
     const leftward = (bs.direction === 'rtl') !== flipped(box)[0];
-    const at = order.indexOf(null);
-    let x = null, top = 0, bottom = 0, after = true;
+    const first = order.indexOf(START), last = order.indexOf(END);
+    const at = which === '::before' ? first : last;
+    // The other generated text's width, where it lies between this one and
+    // the text or box found outside el.
+    const other = pseudoWidth(el, which === '::before' ? '::after' : '::before', sx);
+    let x = null, top = 0, bottom = 0, after = true, shift = 0;
     for (let k = at - 1; k >= 0 && x === null; k--) {
       const q = rectsOf(order[k]).pop();
-      if (q) [x, top, bottom] = [leftward ? q.left : q.right, q.top, q.bottom];
+      if (q) {
+        [x, top, bottom] = [leftward ? q.left : q.right, q.top, q.bottom];
+        if (which === '::after' && k < first) shift = other;
+      }
     }
     for (let k = at + 1; k < order.length && x === null; k++) {
       const q = rectsOf(order[k])[0];
-      if (q) [x, top, bottom, after] = [leftward ? q.right : q.left, q.top, q.bottom, false];
+      if (q) {
+        [x, top, bottom, after] = [leftward ? q.right : q.left, q.top, q.bottom, false];
+        if (which === '::before' && k > last) shift = other;
+      }
     }
     if (x === null) {
       const pad = parseFloat(leftward ? bs.paddingRight : bs.paddingLeft) || 0;
@@ -3843,7 +3934,11 @@ _LOOK_JS = (
         : bb.left + (box.clientLeft + pad) * sx;
       top = bb.top + (box.clientTop + (parseFloat(bs.paddingTop) || 0)) * sx;
       bottom = top + (parseFloat(ps.lineHeight) || 1.2 * parseFloat(ps.fontSize)) * sx;
+      if (which === '::after') shift = other;
     }
+    // Pushed along the way the text runs when set after what is found, back
+    // against it when set before.
+    x += (after ? 1 : -1) * (leftward ? -shift : shift);
     const ctx = document.createElement('canvas').getContext('2d');
     ctx.font = ps.font;
     const widths = [...text].map(ch => ctx.measureText(ch).width * sx);
@@ -3854,8 +3949,7 @@ _LOOK_JS = (
       const [from, to] = leftward ? [pos - widths[i], pos] : [pos, pos + widths[i]];
       pos = leftward ? from : to;
       const q = {left: from, right: to, top, bottom};
-      if (/\s/.test(ch) || (within(q, clip)
-          && (!clip.whole || (from >= l - 0.5 && to <= r + 0.5)))) out += ch;
+      if (/\s/.test(ch) || (within(q, clip) && !ellipsized(q, clip))) out += ch;
     });
     return out;
   };
@@ -3865,7 +3959,7 @@ _LOOK_JS = (
     if (!c || c === 'none' || c === 'normal' || s.display === 'none'
         || s.visibility !== 'visible' || parseFloat(s.opacity) <= 0) return '';
     const text = transformed(contentText(el, c), s.textTransform, before, langOf(el));
-    return el.nodeType === 1 && getComputedStyle(el).display === 'contents'
+    return which === '::before' || which === '::after'
       ? clippedGenerated(el, which, text, s) : text;
   };
   // Text an element with no box shows through ::before/::after; one that
@@ -3881,14 +3975,17 @@ _LOOK_JS = (
   // The text of a list item's marker (style s): its ::marker content, else,
   // with no image drawn in its place, its list-style-type when that is a
   // string ("10 ") or a bullet (none). A counter style ("10." for
-  // <ol start="10">) numbers it: Unreadable, never left out.
+  // <ol start="10">) numbers it: Unreadable, never left out. Only a
+  // gradient is sure to draw in its place: a url() image that fails to
+  // load leaves the counter shown, and whether it loaded cannot be told.
   const BULLETS = new Set(['none', 'disc', 'circle', 'square', 'disclosure-open',
     'disclosure-closed']);
+  const GRADIENT = /^(repeating-)?(linear|radial|conic)-gradient\(/;
   const markerText = (el, s, before) => {
     if (getComputedStyle(el, '::marker').content !== 'normal') {
       return pseudoText(el, '::marker', before);
     }
-    if (s.listStyleImage !== 'none' || BULLETS.has(s.listStyleType)) return '';
+    if (GRADIENT.test(s.listStyleImage) || BULLETS.has(s.listStyleType)) return '';
     if (/^["']/.test(s.listStyleType)) return contentText(el, s.listStyleType);
     throw new Unreadable('counter list marker');
   };
@@ -3901,13 +3998,23 @@ _LOOK_JS = (
     if (tag === 'input') return NO_VALUE.has(el.type) ? '' : el.value;
     return null;
   };
+  // An atomic inline box (inline-block, inline-flex, a replaced element):
+  // its text starts a new word, as does the text after one that shows no
+  // text; after one that does, the text goes on from its last character.
+  const REPLACED = new Set(['img', 'video', 'canvas', 'svg', 'iframe', 'embed',
+    'object']);
+  const atomic = (el, s) => /^inline-/.test(s.display)
+    || (s.display === 'inline' && REPLACED.has(el.localName));
+  const BREAK = {};
   const renderedText = (root, skip) => {
     const out = [];
     // The last character rendered so far, '' for none: an inline box
     // ("micro<span>gram</span>") goes on with the word it ends, a block's
-    // edge (a space) does not.
+    // edge (a space) or an atomic inline's (BREAK, an object replacement
+    // character) does not.
     const before = () => {
       for (let k = out.length - 1; k >= 0; k--) {
+        if (out[k] === BREAK) return '\ufffc';
         if (out[k]) return [...out[k].slice(-2)].pop();
       }
       return '';
@@ -3936,6 +4043,8 @@ _LOOK_JS = (
       const on = shown(el);
       const block = !s.display.startsWith('inline') && s.display !== 'contents';
       if (block) out.push(' ');
+      const breaks = atomic(el, s), from = out.length;
+      if (breaks) out.push(BREAK);
       if (on && s.display.includes('list-item')) out.push(markerText(el, s, before()));
       if (on) out.push(pseudoText(el, '::before', before()));
       const value = fieldText(el);
@@ -3947,10 +4056,11 @@ _LOOK_JS = (
         kids(el);
       }
       if (on) out.push(pseudoText(el, '::after', before()));
+      if (breaks && !out.slice(from + 1).some(x => x && x !== BREAK)) out.push(BREAK);
       if (block) out.push(' ');
     };
     visit(root);
-    return out.join('');
+    return out.filter(x => x !== BREAK).join('');
   };
   // Every element in the order Playwright matches CSS: a root's own
   // elements first, then each open shadow root in it, in tree order.
@@ -4265,10 +4375,31 @@ _SNAPSHOT_JS = (
 )
 
 
+#: Whether the point ``[x, y]`` hits the element or something inside it
+#: (through open shadow roots, and the slot a node renders in).
+_UNDER_POINT_JS = """(el, [x, y]) => {
+  let hit = document.elementFromPoint(x, y);
+  while (hit && hit.shadowRoot) {
+    const inner = hit.shadowRoot.elementFromPoint(x, y);
+    if (!inner || inner === hit) break;
+    hit = inner;
+  }
+  for (let e = hit; e; e = e.assignedSlot || e.parentElement
+       || (e.parentNode && e.parentNode.host) || null) {
+    if (e === el) return true;
+  }
+  return false;
+}"""
+
+
 class _PlaywrightPager:
     def __init__(self, kernel: PlaywrightAnchorKernel, **anchors: Any) -> None:
         self.k = kernel
         self.a = anchors
+        #: Where the pointer was brought onto Copy, and onto Next: they are
+        #: pressed there, the pointer never moved onto them again.
+        self._copy_point: tuple[float, float] | None = None
+        self._next_point: tuple[float, float] | None = None
 
     def _look(self, anchor_id: str, *, pick: bool) -> Any:
         """:data:`_SHOWN_JS` for an anchor, on the authorized origin."""
@@ -4433,39 +4564,112 @@ class _PlaywrightPager:
         digest = item_digest_of(fields, body, item_text)
         return identity, fields, body, digest, item_text
 
+    def _point_at(self, anchor_id: str) -> tuple[float, float]:
+        """Bring the pointer onto the middle of the anchor's first shown
+        element, pressing nothing; the point it rests on.
+
+        The point must hit that element (or something in it): one under
+        another element is never pointed at.
+        """
+        k = self.k
+        handle = self._shown_element(anchor_id)
+        if handle is None:
+            raise Escalation("STALE_PAGE", "the control is not on screen")
+        handle.scroll_into_view_if_needed(timeout=k.timeout_ms)
+        box = handle.bounding_box()
+        if not box or box["width"] <= 0 or box["height"] <= 0:
+            raise Escalation("STALE_PAGE", "the control is not on screen")
+        x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+        if not handle.evaluate(_UNDER_POINT_JS, [x, y]):
+            raise Escalation("STALE_PAGE", "the control is covered")
+        k.page.mouse.move(x, y)
+        return x, y
+
+    def _still_under(self, anchor_id: str, point: tuple[float, float]) -> Any:
+        """The anchor's first shown element, still where the pointer rests
+        on it; ``STALE_PAGE`` when it moved, went or is covered."""
+        handle = self._shown_element(anchor_id)
+        if handle is None or not handle.evaluate(_UNDER_POINT_JS, list(point)):
+            raise Escalation(
+                "STALE_PAGE", "the control is no longer where the pointer rests"
+            )
+        return handle
+
+    def _press_in_place(self, anchor_id: str, point: tuple[float, float]) -> None:
+        """Press where the pointer rests, on the anchor, without moving it:
+        moving it away and back would bring it onto the control again,
+        unchecked. Writes are watched from the press itself."""
+        k = self.k
+        self._still_under(anchor_id, point)
+        if k.catalog.spec(anchor_id).commits:
+            k._arm_commit_watch()
+        k.page.mouse.down()
+        k.page.mouse.up()
+
     def copy_body(self, sentinel: str) -> str:
         page = self.k.page
         page.evaluate("s => navigator.clipboard.writeText(s)", sentinel)
         timeout = self.k.timeout_ms
+        anchor = self.a["copy_anchor"]
+        point, self._copy_point = self._copy_point, None
+        if point is not None:
+            # Copy must still be where :meth:`point_at_copy` left the
+            # pointer, checked before the write fence counts a commit.
+            self._still_under(anchor, point)
 
         def click() -> None:
-            # Pressed where :meth:`point_at_copy` left the pointer, on Copy:
-            # moving it away and back would bring it onto Copy again,
-            # unchecked.
-            self.k._act(self.a["copy_anchor"], lambda h: h.click(timeout=timeout))
+            if point is not None:
+                self._press_in_place(anchor, point)
+            else:
+                self.k._act(anchor, lambda h: h.click(timeout=timeout))
 
         # The copy control goes through the same write fence as any other
         # control the catalog marks as committing.
-        self.k._step(click, settle=True, anchor_id=self.a["copy_anchor"])
+        self.k._step(click, settle=True, anchor_id=anchor)
         return str(page.evaluate("() => navigator.clipboard.readText()"))
+
+    def point_at_body(self) -> None:
+        """Bring the pointer onto the body shown, pressing nothing: a copy
+        control shown only while the pointer is over the note shows. Nothing
+        when no body shows (a note marked in error may have none)."""
+        handle = self._shown_element(self.a["body_anchor"])
+        if handle is not None:
+            self.k._step(lambda: handle.hover(timeout=self.k.timeout_ms), settle=True)
 
     def _point_at_body(self) -> None:
         # Many apps show a copy button only while the pointer is over the
-        # text, so point at the text first, as a person would.
-        timeout = self.k.timeout_ms
-        self.k._act(self.a["body_anchor"], lambda h: h.hover(timeout=timeout))
+        # text, so point at the text first, as a person would: the first
+        # body shown (a cached pane hidden before it is never waited on).
+        handle = self._shown_element(self.a["body_anchor"])
+        if handle is None:
+            raise Escalation("STALE_PAGE", "the body is not on screen")
+        handle.hover(timeout=self.k.timeout_ms)
 
     def point_at_copy(self) -> None:
         """Bring the pointer onto the body, then onto Copy, pressing nothing:
         a copy control shown only on hover shows, and the caller checks the
-        page again, the pointer already where :meth:`copy_body` presses."""
-        timeout = self.k.timeout_ms
+        page again, the pointer already where :meth:`copy_body` presses.
 
-        def point() -> None:
+        The copy controls the body's hover shows must be those shown once
+        the pointer is on Copy: one that turns into another note's as the
+        pointer reaches it ("Copy note 1" to "Copy note 2") halts
+        ``WRONG_RECORD``, nothing pressed.
+        """
+        self._copy_point = None
+
+        def point() -> tuple[float, float]:
             self._point_at_body()
-            self.k._act(self.a["copy_anchor"], lambda h: h.hover(timeout=timeout))
+            self.k.settle()
+            shown = self.page_digest()
+            at = self._point_at(self.a["copy_anchor"])
+            self.k.settle()
+            if not _same_page(self.page_digest(), shown):
+                raise Escalation(
+                    "WRONG_RECORD", "the note changed as the pointer reached Copy"
+                )
+            return at
 
-        self.k._step(point, settle=True)
+        self._copy_point = self.k._step(point, settle=True)
 
     def next_state(self) -> bool | None:
         # Only a Next control on screen counts: a hidden one, disabled or
@@ -4480,28 +4684,33 @@ class _PlaywrightPager:
     def point_at_next(self) -> None:
         """Move the pointer onto the shown Next control, without pressing it.
 
-        The caller checks the item again before :meth:`advance` presses it:
-        a page that changes the item as the pointer arrives is caught.
+        The caller checks the item again before :meth:`advance` presses it,
+        there, the pointer not moved again: a page that changes the item as
+        the pointer arrives is caught.
         """
-        k = self.k
-
-        def hover() -> None:
-            handle = self._shown_element(self.a["next_anchor"])
-            if handle is None:
-                raise Escalation("STALE_PAGE", "Next is not on screen")
-            handle.hover(timeout=k.timeout_ms)
-
-        k._step(hover, settle=True)
+        self._next_point = None
+        self._next_point = self.k._step(
+            lambda: self._point_at(self.a["next_anchor"]), settle=True
+        )
 
     def advance(self) -> None:
         anchor = self.a["next_anchor"]
         k = self.k
+        point, self._next_point = self._next_point, None
         if not self._visible(anchor):
             k.page.mouse.wheel(0, 600)
             return
+        if point is not None:
+            # Next must still be where :meth:`point_at_next` left the
+            # pointer: one moved there brought another item up.
+            self._still_under(anchor, point)
 
         def click() -> Any:
-            handle = self._shown_element(anchor)
+            handle = (
+                self._still_under(anchor, point)
+                if point is not None
+                else self._shown_element(anchor)
+            )
             if handle is None:
                 raise Escalation("STALE_PAGE", "Next is not on screen")
             # Playwright takes aria-disabled from the DOM parent, not the slot
@@ -4511,6 +4720,8 @@ class _PlaywrightPager:
                     "NEXT_UNKNOWN",
                     "Next reads enabled but the browser will not press it",
                 )
+            if point is not None:
+                return self._press_in_place(anchor, point)
             return k._click_now(handle, anchor)
 
         k._step(click, settle=True, anchor_id=anchor)
