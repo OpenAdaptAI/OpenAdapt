@@ -4300,6 +4300,198 @@ def test_a_marker_string_or_number_with_an_image_url_is_never_verified(
         context.close()
 
 
+# --- Codex R22: unpainted generated text, a host of no size, spaces, hidden --
+# --- generated text by an ellipsis, a control that fades, disables or moves --
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        # A ::after of no width that contains its paint: nothing shows.
+        '<style>.h::after{content:"Rivera, Ana";display:inline-block;width:0;'
+        'contain:paint}</style><span class="h">Other | </span>',
+        # A ::after at font size 0.
+        '<style>.h::after{content:"Rivera, Ana";font-size:0}</style>'
+        '<span class="h">Other | </span>',
+        # A ::after whose content is skipped.
+        '<style>.h::after{content:"Rivera, Ana";display:inline-block;'
+        'content-visibility:hidden}</style><span class="h">Other | </span>',
+        # A host whose content is skipped, its box of a size.
+        '<style>.h::after{content:"Rivera, Ana"}</style>Other | <span class="h"'
+        ' style="display:inline-block;width:20ch;height:1em;'
+        'content-visibility:hidden"></span>',
+        # A ::after masked out.
+        '<style>.h::after{content:"Rivera, Ana";mask-image:linear-gradient('
+        "transparent,transparent);-webkit-mask-image:linear-gradient("
+        'transparent,transparent)}</style><span class="h">Other | </span>',
+        # The body cut down to its first 8ch: the name past them never shows.
+        "<style>body{clip-path:inset(0 calc(100% - 8ch) 0 0)}.h::after{content:"
+        '"Rivera, Ana"}</style><span class="h" style="font-family:monospace">'
+        "Other | </span>",
+        # A space set out of flow between "Other" and "Rivera", which show
+        # joined: "OtherRivera, Ana".
+        '<style>.h::before{content:" ";position:absolute}</style>Other<span'
+        ' class="h">Rivera,</span> Ana',
+    ],
+    ids=[
+        "contain-paint-no-width",
+        "font-size-zero",
+        "content-visibility-on-the-pseudo",
+        "content-visibility-on-the-host",
+        "masked",
+        "clip-path-on-body",
+        "out-of-flow-space",
+    ],
+)
+def test_identity_text_generated_where_nothing_paints_it_halts(
+    env: Env, header: str
+) -> None:
+    site = _status_site(
+        '<span id="status">Final</span>',
+        f"document.getElementById('header').innerHTML = '{header}';",
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        with pytest.raises(Escalation) as exc:
+            _collect_with_status(kernel)
+        assert exc.value.code == "STALE_PAGE"
+        assert kernel.commits_sent == 0
+        assert kernel.page.evaluate("window.copies") == 0
+    finally:
+        context.close()
+
+
+def test_a_status_after_a_host_of_no_height_is_read_as_shown(env: Env) -> None:
+    # "In Error" overflows a status box of no height: the note is skipped.
+    site = _status_site(
+        '<style>#status::after{content:"In Error"}</style>'
+        '<div id="status" style="height:0"></div>'
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        assert _collect_with_status(kernel) == []
+        assert kernel.page.evaluate("window.copies") == 0
+    finally:
+        context.close()
+
+
+def test_a_status_moved_off_a_host_of_no_height_halts(env: Env) -> None:
+    # Moved by a relative offset, "In Error" still shows: never read by hand.
+    site = _status_site(
+        '<style>#status::after{content:"In Error";position:relative;top:2px}'
+        '</style><div id="status" style="height:0"></div>'
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        with pytest.raises(Escalation) as exc:
+            _collect_with_status(kernel)
+        assert exc.value.code == "STALE_PAGE"
+        assert kernel.page.evaluate("window.copies") == 0
+    finally:
+        context.close()
+
+
+def test_a_hidden_out_of_flow_pseudo_element_leaves_an_ellipsis_status_read(
+    env: Env,
+) -> None:
+    # "Final" fits its ellipsis box whole; the hidden ::after, set
+    # absolutely, takes no room on its line.
+    site = _status_site(
+        '<style>#status::after{content:"In Error";position:absolute;'
+        'visibility:hidden}</style><span id="status" style="display:inline-block;'
+        "position:relative;width:30ch;overflow:hidden;white-space:nowrap;"
+        'text-overflow:ellipsis">Final</span>'
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        assert _collect_with_status(kernel) == [{"text": "Body A"}]
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "hover",
+    [
+        "copy.style.opacity = '0';",
+        "copy.style.position = 'relative'; copy.style.left = '150px';",
+    ],
+    ids=["fades-to-nothing", "moves-away"],
+)
+def test_a_committing_control_that_fades_or_moves_as_the_pointer_comes_is_not_pressed(
+    env: Env, hover: str
+) -> None:
+    import dataclasses
+
+    site = _status_site(
+        '<span id="status">Final</span>',
+        "window.downs = 0; const copy = document.getElementById('copy');"
+        "copy.addEventListener('pointerdown', () => { window.downs++; });"
+        f"copy.onpointerenter = () => {{ {hover} }};",
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        anchors = kernel.catalog.anchors
+        anchors["copy"] = dataclasses.replace(anchors["copy"], commits=True)
+        with pytest.raises(Escalation) as exc:
+            kernel.click("copy")
+        assert exc.value.code == "STALE_PAGE"
+        assert kernel.commits_sent == 0
+        assert kernel.page.evaluate("window.downs") == 0
+        assert kernel.page.evaluate("window.copies") == 0
+    finally:
+        context.close()
+
+
+def test_a_committing_row_clicked_by_its_label_disabled_as_the_pointer_comes(
+    env: Env,
+) -> None:
+    import dataclasses
+
+    # Row 2, of no height, is opened by its label; it sets aria-disabled
+    # as the pointer reaches it.
+    site = _zero_height_rows_site("height:0").replace(
+        "</script>",
+        "const row = document.querySelectorAll('#list .item')[1];"
+        " window.opens = 0; row.addEventListener('pointerdown',"
+        " () => { window.opens++; }); row.addEventListener('pointerenter',"
+        " () => row.setAttribute('aria-disabled', 'true'));</script>",
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(
+            context,
+            site,
+            ("item", "next", "next_off", "header", "dheader", "title", "back"),
+            {
+                "item": "#list .item",
+                "next": "#next:not([disabled])",
+                "next_off": "#next[disabled]",
+                "dheader": ".dhdr",
+                "header": ".hdr",
+            },
+        )
+        kernel.timeout_ms = 2000
+        anchors = kernel.catalog.anchors
+        anchors["item"] = dataclasses.replace(anchors["item"], commits=True)
+        with pytest.raises(Escalation) as exc:
+            kernel.collect_list_and_detail(
+                item_anchor="item",
+                next_anchor="next",
+                next_disabled_anchor="next_off",
+                identity_anchor="header",
+                detail_identity_anchor="dheader",
+                detail_ready_anchor="title",
+                back_anchor="back",
+                fields={"title": "title"},
+                identity={"last": "Rivera", "unit": "A12"},
+            )
+        assert exc.value.code == "STALE_PAGE"
+        assert kernel.page.evaluate("window.opens") == 0
+        assert kernel.commits_sent == 1
+    finally:
+        context.close()
+
+
 # ---------------------------------------------------------------------------
 # Gate 4: 30-row batch with crystallization
 # ---------------------------------------------------------------------------

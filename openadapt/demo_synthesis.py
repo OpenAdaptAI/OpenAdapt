@@ -3269,24 +3269,55 @@ class PlaywrightAnchorKernel:
     def _click_now(self, handle: Any, anchor_id: str) -> Any:
         """Click ``handle``; a committing control is hovered first.
 
-        Once the pointer is on it, a committing control must still show,
-        take a press and be under the pointer, or this halts
-        (``STALE_PAGE``) with nothing pressed: one that disabled or moved
-        itself as the pointer came is never counted as written. The write
-        is counted, and watched, from the press itself: a write the app
-        sends on lookup or hover never confirms the click.
+        The pointer is brought once onto the middle of the control as it
+        was before the pointer came, and the control is pressed there,
+        without moving it again: it must still show (at an opacity above
+        0), take a press and be under the pointer, or this halts
+        (``STALE_PAGE``) with nothing pressed. One that disabled, faded or
+        moved itself as the pointer came is never followed or counted as
+        written. The write is counted, and watched, from the press itself:
+        a write the app sends on lookup or hover never confirms the click.
         """
         self.pointer_at = None
         if not self.catalog.spec(anchor_id).commits:
             return handle.click(timeout=self.timeout_ms)
-        handle.wait_for_element_state("enabled", timeout=self.timeout_ms)
-        handle.hover(timeout=self.timeout_ms)
+        # Shown, still and in view, the pointer not yet on it: a trial hover
+        # would move it there.
+        for state in ("visible", "enabled", "stable"):
+            handle.wait_for_element_state(state, timeout=self.timeout_ms)
+        handle.scroll_into_view_if_needed(timeout=self.timeout_ms)
         box = handle.bounding_box()
         if box is None:
             raise Escalation("STALE_PAGE", "the control went as the pointer came")
         x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
         self.page.mouse.move(x, y)
-        if not handle.is_visible() or not handle.evaluate(_UNDER_POINT_JS, [x, y]):
+        if not handle.is_visible():
+            raise Escalation(
+                "STALE_PAGE", "the control is no longer where the pointer rests"
+            )
+        self._press_here(handle, x, y)
+        return None
+
+    def _click_point(self, handle: Any, x: float, y: float, anchor_id: str) -> None:
+        """:meth:`_click_now` at a point on ``handle`` (text with no box of
+        its own to click): a committing one is hovered there first, then
+        pressed in place once it still shows there and takes a press."""
+        self.pointer_at = None
+        if not self.catalog.spec(anchor_id).commits:
+            self.page.mouse.click(x, y)
+            return
+        self.page.mouse.move(x, y)
+        self._press_here(handle, x, y)
+
+    def _press_here(self, handle: Any, x: float, y: float) -> None:
+        """Press where the pointer rests, at ``(x, y)`` on ``handle``,
+        counting the write just before: the control must still be painted
+        (no opacity 0 on it or around it, visible), under the pointer and
+        take a press, or this halts (``STALE_PAGE``) with nothing counted
+        or pressed."""
+        if not handle.evaluate(_PAINTED_JS) or not handle.evaluate(
+            _UNDER_POINT_JS, [x, y]
+        ):
             raise Escalation(
                 "STALE_PAGE", "the control is no longer where the pointer rests"
             )
@@ -3298,17 +3329,6 @@ class PlaywrightAnchorKernel:
         self._arm_commit_watch()
         self.page.mouse.down()
         self.page.mouse.up()
-        return None
-
-    def _click_point(self, x: float, y: float, anchor_id: str) -> None:
-        """:meth:`_click_now` at a point on the page (text with no box of its
-        own to click): the write counted once the pointer is there."""
-        self.pointer_at = None
-        if self.catalog.spec(anchor_id).commits:
-            self.page.mouse.move(x, y)
-            self._count_commit()
-            self._arm_commit_watch()
-        self.page.mouse.click(x, y)
 
     # -- kernel API -------------------------------------------------------------
     def fill(self, anchor_id: str, text: str) -> None:
@@ -3742,8 +3762,9 @@ _LOOK_JS = (
   };
   // An element paints something on screen: its own box, or, when that is
   // of no size, clipped away, hidden or absent (display: contents), a
-  // descendant overflowing it or set back to visible. With no box,
-  // ::before/::after text renders in the box it would be in (generated()).
+  // descendant overflowing it or set back to visible, or its ::before/
+  // ::after text (generated()), which overflows a box of no size as a
+  // child would. With no box, that text renders in the box it would be in.
   const shown = el => {
     if (!el.isConnected || faded(el)) return false;
     const contents = getComputedStyle(el).display === 'contents';
@@ -3751,11 +3772,12 @@ _LOOK_JS = (
     if (ownBoxShown(el)) return true;
     if (flatKids(el).some(c => c.nodeType === 1 ? shown(c)
       : c.nodeType === 3 && textShown(c))) return true;
-    // Its generated text renders inside every clip around it: none shows
-    // in a clip cut down to no width or no height.
-    const box = contents && boxed(el);
+    // Its generated text renders inside every clip around it (its own box's
+    // too, when it has one): none shows in a clip cut down to no width or
+    // no height.
+    const box = contents ? boxed(el) : el;
     if (!box || !visibleBox(box)) return false;
-    const [l, t, r, b] = clipBox(el);
+    const [l, t, r, b] = contents ? clipBox(el) : clipBox(el, true);
     return r > l && b > t && generated(el);
   };
   const INTERACTIVE = 'button, a, input, select, textarea, [role="button"],'
@@ -3942,37 +3964,52 @@ _LOOK_JS = (
     return lines ? text.replace(/[ \t]*\n[ \t]*/g, '\n').replace(/[ \t]+/g, ' ')
       : text.replace(/[ \t\n\r\f]+/g, ' ');
   };
-  // Whether a box around el (el's own too, with inside) up to the body cuts
-  // what renders in it: clips its overflow, ends its lines in an ellipsis,
-  // or is cut to a clip-path.
+  // Whether style s cuts or masks what it paints to a shape: a clip-path,
+  // a mask, or clip.
+  const masked = s => s.clipPath !== 'none' || [s.maskImage, s.webkitMaskImage]
+    .some(v => v && v !== 'none') || (s.clip && s.clip !== 'auto');
+  // Whether a box around el (el's own too, with inside) up to the root cuts
+  // what renders in it: skips painting its content, masks it, clips its
+  // overflow (or contains its paint), or ends its lines in an ellipsis. The
+  // root and body clip their overflow only as the viewport does.
   const clipped = (el, inside) => {
-    for (let a = inside ? el : flatParent(el); a && a !== document.body
-         && a !== document.documentElement; a = flatParent(a)) {
+    for (let a = inside ? el : flatParent(el); a; a = flatParent(a)) {
       const s = getComputedStyle(a);
-      if (s.display === 'contents') continue;
-      if (CLIPS.has(s.overflowX) || CLIPS.has(s.overflowY) || s.clipPath !== 'none'
+      if ((s.contentVisibility && s.contentVisibility !== 'visible') || masked(s)) {
+        return true;
+      }
+      if (s.display === 'contents' || a === document.body
+          || a === document.documentElement) continue;
+      if (CLIPS.has(s.overflowX) || CLIPS.has(s.overflowY)
+          || /paint|strict|content/.test(s.contain)
           || s.textOverflow === 'ellipsis') return true;
     }
     return false;
   };
   // No Range measures ::before/::after text, so where it renders is never
   // worked out here: it is read only where nothing can move, cut or hide
-  // part of it. Its box (style ps) is static, in flow, untransformed, cuts
-  // none of its own text, and renders in a box that is no flex or grid
-  // container, under no box that clips. Anything else is Unreadable: the
-  // reader halts rather than guess what layout shows.
+  // part of it. Its box (style ps) is static, in flow, untransformed, of a
+  // readable font size, contains nothing, cuts or masks none of its own
+  // text, and renders in a box that is no flex or grid container, under no
+  // box up to the root that clips, masks or skips its content. Anything
+  // else is Unreadable: the reader halts rather than guess what layout
+  // shows.
   const plainGenerated = (el, ps) => {
     const host = getComputedStyle(el).display === 'contents' ? boxed(el) : el;
     return !host || ([ps.transform, ps.translate, ps.rotate, ps.scale]
       .every(v => !v || v === 'none')
       && ps.float === 'none' && ps.position === 'static'
+      && parseFloat(ps.fontSize) >= 0.5
+      && (!ps.contentVisibility || ps.contentVisibility === 'visible')
+      && (!ps.contain || ps.contain === 'none')
       && !CLIPS.has(ps.overflowX) && !CLIPS.has(ps.overflowY)
-      && ps.textOverflow !== 'ellipsis' && ps.clipPath === 'none'
+      && ps.textOverflow !== 'ellipsis' && !masked(ps)
       && !/flex|grid/.test(getComputedStyle(host).display) && !clipped(host, true));
   };
   // Whether ::before/::after text is laid out in box's lines (box's own, or
-  // any element's in it): hidden or not, it takes room on its line, and
-  // where that line ends, for an ellipsis, no Range measures.
+  // any element's in it): hidden or not, in flow it takes room on its line,
+  // and where that line ends, for an ellipsis, no Range measures. Set
+  // absolutely and hidden, it takes none and shows nothing.
   const generatedIn = box => [box, ...box.querySelectorAll('*')].some(el => {
     for (let e = el; e && e !== box; e = flatParent(e)) {
       if (getComputedStyle(e).display === 'none') return false;
@@ -3980,6 +4017,8 @@ _LOOK_JS = (
     return ['::before', '::after'].some(which => {
       const ps = getComputedStyle(el, which);
       const c = ps.content;
+      if (/^(absolute|fixed)$/.test(ps.position) && (ps.visibility !== 'visible'
+          || parseFloat(ps.opacity) <= 0)) return false;
       return c && c !== 'none' && c !== 'normal' && ps.display !== 'none'
         && contentText(el, c).trim() !== '';
     });
@@ -3991,7 +4030,8 @@ _LOOK_JS = (
         || s.visibility !== 'visible' || parseFloat(s.opacity) <= 0) return '';
     const text = transformed(collapsed(contentText(el, c), s), s.textTransform, before,
       langOf(el));
-    if ((which === '::before' || which === '::after') && text.trim()
+    // A space set out of flow may join or split words: any text counts.
+    if ((which === '::before' || which === '::after') && text
         && !plainGenerated(el, s)) {
       throw new Unreadable('generated text set where no Range measures it');
     }
@@ -4445,6 +4485,19 @@ _PRESSABLE_JS = """el => {
   return true;
 }"""
 
+#: Whether a control paints: visible, and at an opacity above 0, as is
+#: every box it renders in (through the slot it renders in and across
+#: shadow hosts).
+_PAINTED_JS = """el => {
+  if (getComputedStyle(el).visibility !== 'visible') return false;
+  for (let e = el; e; e = e.assignedSlot || e.parentElement
+       || (e.parentNode && e.parentNode.host) || null) {
+    const s = getComputedStyle(e);
+    if (s.display !== 'contents' && parseFloat(s.opacity) <= 0) return false;
+  }
+  return true;
+}"""
+
 #: A point in the viewport off the element (the corners first, then beside
 #: it), where the pointer can rest before coming onto it again; null for
 #: none.
@@ -4671,13 +4724,18 @@ class _PlaywrightPager:
         self, anchor_id: str, point: tuple[float, float], disabled: str = "STALE_PAGE"
     ) -> Any:
         """The anchor's first shown element, still where the pointer rests
-        on it and still taking a press; ``STALE_PAGE`` when it moved, went
-        or is covered, or the pointer was moved off it (a dialog answered),
-        and ``disabled`` when it no longer takes a press."""
+        on it and still taking a press; ``STALE_PAGE`` when it moved, went,
+        faded to nothing or is covered, or the pointer was moved off it (a
+        dialog answered), and ``disabled`` when it no longer takes a
+        press."""
         if self.k.pointer_at != point:
             raise Escalation("STALE_PAGE", "the pointer was moved off the control")
         handle = self._shown_element(anchor_id)
-        if handle is None or not handle.evaluate(_UNDER_POINT_JS, list(point)):
+        if (
+            handle is None
+            or not handle.evaluate(_PAINTED_JS)
+            or not handle.evaluate(_UNDER_POINT_JS, list(point))
+        ):
             raise Escalation(
                 "STALE_PAGE", "the control is no longer where the pointer rests"
             )
@@ -4893,7 +4951,7 @@ class _PlaywrightListDetailPager(_PlaywrightPager):
             )
             if x is None:
                 return self.k._click_now(target, anchor)
-            return self.k._click_point(float(x), float(y), anchor)
+            return self.k._click_point(target, float(x), float(y), anchor)
 
         self.k._step(click, settle=True, anchor_id=anchor, count_at_press=True)
 

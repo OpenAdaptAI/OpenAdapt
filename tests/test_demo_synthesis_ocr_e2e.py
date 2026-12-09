@@ -2976,6 +2976,114 @@ def test_the_press_point_gradients_tell_a_circled_plus_from_a_minus() -> None:
     assert not _same_press_shape(minus, plus)
 
 
+# --- Codex R22: a thin icon in a bold ring, a word beside the point, ------
+# --- edges cut off by the alignment -------------------------------------
+
+#: A thin gray + and - in a bold black ring: the ring's edges outweigh
+#: the icon's over the whole patch.
+_RINGED_PLUS = (
+    '<svg width="22" height="22"><circle cx="11" cy="11" r="10.5" fill="none"'
+    ' stroke="#000" stroke-width="2"/><path d="M5.5 11.5 H17.5 M11.5 5.5 V17.5"'
+    ' stroke="#999" stroke-width="1"/></svg>'
+)
+_RINGED_MINUS = _RINGED_PLUS.replace(" M11.5 5.5 V17.5", "")
+
+
+def _ringed(plus: bool) -> Callable[[Any], None]:
+    def draw(pen: Any) -> None:
+        pen.ellipse((49, 29, 71, 51), outline=0, width=2)
+        pen.line((55, 40, 65, 40), fill=0x55, width=1)
+        if plus:
+            pen.line((60, 35, 60, 45), fill=0x55, width=1)
+
+    return draw
+
+
+def test_the_press_point_core_tells_a_thin_plus_from_a_minus_in_a_bold_ring() -> None:
+    from openadapt.demo_synthesis_pixel import _press_shape, _same_press_shape
+
+    at = (60, 40)
+    plus = _press_shape(_icon_png(_ringed(True)), at)
+    tinted = _press_shape(_icon_png(_ringed(True), 0xE0), at)
+    minus = _press_shape(_icon_png(_ringed(False)), at)
+    assert _same_press_shape(plus, tinted)
+    assert not _same_press_shape(plus, minus)
+    assert not _same_press_shape(minus, plus)
+
+
+def test_patches_whose_edges_the_alignment_cuts_off_never_match() -> None:
+    from openadapt.demo_synthesis_pixel import _press_shape, _same_press_shape
+
+    # A line at the patch's left edge, against one at its right: shifted a
+    # pixel, both are cut off, leaving nothing to compare.
+    at = (60, 40)
+    left = _press_shape(_icon_png(lambda pen: pen.line((48, 0, 48, 79), fill=0)), at)
+    right = _press_shape(_icon_png(lambda pen: pen.line((72, 0, 72, 79), fill=0)), at)
+    assert left is not None and right is not None
+    assert _same_press_shape(left, left)
+    assert not _same_press_shape(left, right)
+    assert not _same_press_shape(right, left)
+
+
+def test_a_point_beside_a_word_is_read_by_its_own_shape() -> None:
+    from types import SimpleNamespace
+
+    from openadapt_flow.pixel_prepare_card import OcrWord
+
+    from openadapt.demo_synthesis_pixel import _PixelPager, _same_press_read
+
+    # "Copy" ends 4px left of the point; the icon at the point turns from a
+    # vertical stroke to a horizontal one as the pointer comes.
+    class Kernel:
+        catalog = SimpleNamespace(
+            spec=lambda _a: SimpleNamespace(selector="region:0,0,120,80")
+        )
+
+        def _find(self, _anchor: str, _png: Any = None) -> list[Any]:
+            return [OcrWord(text="Copy", x=26, y=34, width=30, height=12)]
+
+    pager = _PixelPager(Kernel())  # type: ignore[arg-type]
+    at = (60, 40)
+    vertical = _icon_png(lambda pen: pen.line((63, 32, 63, 48), fill=0, width=2))
+    across = _icon_png(lambda pen: pen.line((58, 37, 70, 37), fill=0, width=2))
+    before = pager._region_read("copy", vertical, at)
+    now = pager._region_read("copy", across, at)
+    assert before is not None and now is not None
+    assert before[2][0] == "patch"
+    assert _same_press_read(before, pager._region_read("copy", vertical, at))
+    assert not _same_press_read(before, now)
+
+
+@pytest.mark.parametrize(
+    ("swap", "pressed"), [(True, 0), (False, 3)], ids=["turns-minus", "only-tints"]
+)
+def test_an_unlabeled_ocr_region_thin_plus_in_a_bold_ring_is_checked_by_its_core(
+    env: Env, swap: bool, pressed: int
+) -> None:
+    hover = (
+        "let swapped = false; document.getElementById('copy').onpointerenter ="
+        " e => { if (!swapped) { swapped = true;"
+        f" e.currentTarget.innerHTML = '{_RINGED_MINUS}'; }} }};"
+        if swap
+        else ""
+    )
+    body = _unlabeled_copy_page(hover, decoy=False, icon=_RINGED_PLUS)
+    context = env.browser.new_context(
+        viewport=VIEWPORT, permissions=["clipboard-read", "clipboard-write"]
+    )
+    try:
+        page, kernel = _ocr_hover_kernel(context, body, _unlabeled_copy_catalog())
+        if swap:
+            with pytest.raises(Escalation) as exc:
+                _collect_ocr_notes(kernel)
+            assert exc.value.code == "STALE_PAGE"
+        else:
+            assert len(_collect_ocr_notes(kernel)) == 3
+        assert page.evaluate("window.copies") == pressed
+    finally:
+        context.close()
+
+
 class _NoInPlaceScreen(pixel.PlaywrightPixelScreen):
     """A Playwright screen that can move the pointer and click, but not
     press where the pointer rests."""

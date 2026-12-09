@@ -1555,9 +1555,9 @@ class PixelAnchorKernel:
 #: What a region anchor reads: all its words (spacing and case aside,
 #: punctuation kept), the word nearest the press point, by its text and box
 #: (None for an empty region), and what is at the point itself, tagged:
-#: ``("word", (text, box))`` for a word whose box holds it (within
-#: :data:`_PRESS_WORD_SLACK`), else ``("patch", shape)`` for the shape
-#: around it (:func:`_press_shape`), else ``("flat", None)``: no word and
+#: ``("word", (text, box))`` for a word whose box holds it (its edges
+#: included, never a point beside it), else ``("patch", shape)`` for the
+#: shape around it (:func:`_press_shape`), else ``("flat", None)``: no word and
 #: no edge there, nothing to tell one control from another by.
 _RegionRead = tuple[
     str,
@@ -1591,6 +1591,10 @@ _PRESS_EDGE_STEP = 24
 #: best alignment, for the two to show the same control.
 _PRESS_GRADIENT_MATCH = 0.95
 
+#: How much (0-1) of each patch's gradient an alignment must keep for the
+#: two to be compared there.
+_PRESS_KEPT = 0.6
+
 
 def _press_shape(png: bytes, at: tuple[int, int]) -> Any | None:
     """The signed brightness gradients across (``gx``) and down (``gy``)
@@ -1623,35 +1627,59 @@ def _same_press_shape(before: Any | None, now: Any | None) -> bool:
     """Whether two patches (:func:`_press_shape`) show the same shape: at
     some alignment within a pixel (a hover may restyle a control by one),
     their gradients across alike and their gradients down alike, each
-    compared on its own. A gradient with no edge in either patch matches;
-    one with an edge in only one does not. A patch with no shape never
-    matches."""
+    compared on its own, over the whole patch and over its core (the middle
+    half), so a bold outline never outweighs a thin icon inside it. A
+    gradient with no edge in either matches; one with an edge in only one
+    does not, nor one whose edges the alignment cuts off (a line at one
+    side of the patch, against another at the other). A patch with no
+    shape never matches."""
     import numpy as np
 
     if before is None or now is None or before[0].shape != now[0].shape:
         return False
     h, w = before[0].shape
+    core = h // 4, w // 4
 
-    def alike(a: Any, b: Any) -> bool:
-        edged = np.abs(a).max() >= _PRESS_EDGE_STEP, np.abs(b).max() >= _PRESS_EDGE_STEP
+    def norm(a: Any) -> float:
+        return float(np.sqrt((a * a).sum()))
+
+    def alike(a: Any, b: Any, whole_a: Any, whole_b: Any) -> bool:
+        # a, b: the parts of whole_a, whole_b the alignment overlaps.
+        edged = (
+            np.abs(whole_a).max() >= _PRESS_EDGE_STEP,
+            np.abs(whole_b).max() >= _PRESS_EDGE_STEP,
+        )
         if not any(edged):
             return True
         if not all(edged):
             return False
-        cos = float((a * b).sum()) / float(np.sqrt((a * a).sum() * (b * b).sum()))
-        return cos >= _PRESS_GRADIENT_MATCH
+        na, nb = norm(a), norm(b)
+        if na < _PRESS_KEPT * norm(whole_a) or nb < _PRESS_KEPT * norm(whole_b):
+            return False
+        return float((a * b).sum()) / (na * nb) >= _PRESS_GRADIENT_MATCH
+
+    def pair(lo: int, hi: int, d: int, n: int) -> tuple[slice, slice]:
+        # Rows (or columns) lo..hi of before, against those d before them
+        # in now, within both.
+        lo, hi = max(lo, d, 0), min(hi, n + d, n)
+        return slice(lo, hi), slice(lo - d, hi - d)
 
     for dy in (-1, 0, 1):
         for dx in (-1, 0, 1):
-            ours = (
-                slice(max(0, dy), h + min(0, dy)),
-                slice(max(0, dx), w + min(0, dx)),
-            )
-            theirs = (
-                slice(max(0, -dy), h + min(0, -dy)),
-                slice(max(0, -dx), w + min(0, -dx)),
-            )
-            if all(alike(b[ours], n[theirs]) for b, n in zip(before, now)):
+            ours_y, theirs_y = pair(0, h, dy, h)
+            ours_x, theirs_x = pair(0, w, dx, w)
+            mid_y, mid_now_y = pair(core[0], h - core[0], dy, h)
+            mid_x, mid_now_x = pair(core[1], w - core[1], dx, w)
+            if all(
+                alike(b[ours_y, ours_x], n[theirs_y, theirs_x], b, n)
+                and alike(
+                    b[mid_y, mid_x],
+                    n[mid_now_y, mid_now_x],
+                    b[mid_y, mid_x],
+                    n[mid_now_y, mid_now_x],
+                )
+                for b, n in zip(before, now)
+            ):
                 return True
     return False
 
@@ -1848,7 +1876,7 @@ class _PixelPager:
             near = min(words, key=gap)
             box = (float(near.x), float(near.y), float(near.width), float(near.height))
             nearest = (_spaced(near.text), box)
-            if gap(near) <= _PRESS_WORD_SLACK**2:
+            if gap(near) == 0:
                 point = ("word", nearest)
         if point[0] != "word":
             shape = _press_shape(png, at)
