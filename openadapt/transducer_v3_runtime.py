@@ -57,6 +57,7 @@ from openadapt.transducer_obligations import (
     build_micro_handoff,
     evaluate_readback_with_completeness,
     is_multi_record_list_view,
+    label_names_obligation,
     mark_drafted_from_action,
     merge_obligations_from_document,
 )
@@ -250,10 +251,20 @@ _LIST_MARK = r"(?:(?:[-*•·–—]|\d{1,3}[.)])[^\S\n]+)?"
 #: The start of a line or field, where a label counts, after any list mark.
 _FIELD_START = rf"(?:^|[\n\r|;,])[^\S\n]*{_LIST_MARK}"
 
-#: A comma that starts another field: a ``Label:`` beginning with a letter
-#: and followed by a space (``, Dose: 5``, ``, 2. Dose: 5``), not a time
-#: (``, 24:7 Services``).
-_NEXT_FIELD = rf",(?=[^\S\n]*{_LIST_MARK}[a-z][a-z0-9 _-]{{0,30}}[:=](?:\s|$))"
+#: A ``Label:`` beginning with a letter and followed by a space (``Dose: 5``,
+#: ``2. Dose: 5``), not a time (``24:7 Services``).
+_LABEL_AHEAD = rf"[^\S\n]*{_LIST_MARK}[a-z][a-z0-9 _-]{{0,30}}[:=](?:\s|$)"
+
+#: A comma or semicolon that starts another field (``, Dose: 5``, ``; Status:
+#: Active``), not one inside a free-text value (``Ships Monday; call first.``).
+_NEXT_FIELD = rf"[,;](?={_LABEL_AHEAD})"
+
+#: A field value: up to the end of the line, a ``|``, or the next field.
+_VALUE = rf"((?:[^\n\r|;,]|(?!{_NEXT_FIELD})[;,])*)"
+
+#: The value of a label alone on its line: the next non-empty line, unless
+#: that line is another ``Label:``.
+_NEXT_LINE_VALUE = re.compile(rf"[^\S\n]*[\n\r]\s*?(?=\S)(?!{_LABEL_AHEAD}){_VALUE}")
 
 
 def _label_pattern(label: str) -> str:
@@ -263,24 +274,44 @@ def _label_pattern(label: str) -> str:
 def _field_values(text: str, label: str) -> list[str]:
     """Every value ``text`` shows under ``label`` at the start of a line or
     field (``Name: Delta Co``), normalized. The value ends at the end of the
-    line or field; a comma ends it only before another ``Label:`` (``Name:
-    Delta Co, Dose: 5``), so ``Name: Delta Co, West`` and ``Name: Delta Co,
-    24:7 Services`` are one value each. A longer label that ends in this one
-    (``Previous Notes:``) is not it."""
+    line or field; a comma or semicolon ends it only before another
+    ``Label:`` (``Name: Delta Co, Dose: 5``), so ``Name: Delta Co, West``,
+    ``Name: Delta Co, 24:7 Services`` and ``Notes: Ships Monday; call
+    first.`` are one value each. A label alone on its line takes the next
+    non-empty line as its value, unless that line is another ``Label:``. A
+    longer label that ends in this one (``Previous Notes:``) is not it."""
     lines = re.sub(r"[^\S\n]+", " ", str(text)).lower()
-    return [
-        _norm_text(v)
-        for v in re.findall(
-            rf"{_FIELD_START}{_label_pattern(label)}[^\S\n]*[:=][^\S\n]*"
-            rf"((?:[^\n\r|;,]|(?!{_NEXT_FIELD}),)*)",
-            lines,
-        )
-    ]
+    out: list[str] = []
+    pattern = rf"{_FIELD_START}{_label_pattern(label)}[^\S\n]*[:=][^\S\n]*{_VALUE}"
+    for m in re.finditer(pattern, lines):
+        value = m.group(1)
+        if not value.strip():
+            below = _NEXT_LINE_VALUE.match(lines, m.end())
+            value = below.group(1) if below else ""
+        out.append(_norm_text(value))
+    return out
 
 
 def _is_value(shown: str, value: str) -> bool:
     """``shown`` is the whole ``value``, perhaps ending a sentence (``MRN: 12.``)."""
     return re.fullmatch(rf"{re.escape(value)}\.?", shown) is not None
+
+
+def _contradicts(text: str, label: str, value: str) -> bool:
+    """``text`` shows the field ``label`` with a value, and none of the
+    values it shows there is the whole ``value``."""
+    own = [v for v in _field_values(text, label) if v] if label else []
+    return bool(own) and not any(_is_value(v, value) for v in own)
+
+
+def _names_other_record(text: str, pins: Mapping[str, str]) -> bool:
+    """``text`` shows a pinned field's own label with another value (``Name:
+    Echo Co`` when ``Delta Co`` is pinned): it is another record's screen,
+    not one that merely omits the identity."""
+    return any(
+        _contradicts(text, _norm_text(str(key).replace("_", " ")), _norm_text(value))
+        for key, value in pins.items()
+    )
 
 
 def _shows_pins(text: str, pins: Mapping[str, str]) -> bool:
@@ -311,17 +342,17 @@ def _read_back_in(w: SavedWrite, text: str) -> bool:
     start of a line or field (``Dose: 5``, ``| Dose: 5``), so a short value is
     not found by chance elsewhere, nor under a longer label that ends in its
     own (``Previous Notes: PA-77`` is not ``Notes: PA-77``). Where the text
-    shows the write's own field with a value, one such value must be it: a
-    long value found elsewhere (``Previous Notes: Ships Monday``) never
-    stands against its own field reading another (``Notes: Rejected``)."""
+    shows the write's own field with a value, one such value must be it
+    (:func:`_contradicts`): a value found elsewhere (``Previous Notes: Ships
+    Monday``) never stands against its own field reading another (``Notes:
+    Rejected``, ``Notes: Ships Monday; canceled``)."""
     value = _norm_text(w.value)
     if not value or not _norm_text(text):
         return False
     label = _norm_text(w.field_key.split("|", 1)[-1].rstrip(" :"))
+    if _contradicts(text, label, value):
+        return False
     if len(value) >= _MIN_VERBATIM_CHARS:
-        own = [v for v in _field_values(text, label) if v] if label else []
-        if own and not any(_is_value(v, value) for v in own):
-            return False
         return _whole_token(value, _norm_text(text))
     if not label:
         return False
@@ -366,6 +397,13 @@ def _same_form(saved: Mapping[Control, str], current: Mapping[Control, str]) -> 
 def _current_confirmed(writes: Sequence[SavedWrite]) -> list[str]:
     """Confirmed values of the latest write to each control: a value a later
     commit overwrote (``5`` saved, then ``50``) is no longer on the record."""
+    return [value for _label, value in _confirmed_fields(writes)]
+
+
+def _confirmed_fields(writes: Sequence[SavedWrite]) -> list[tuple[str, str]]:
+    """``(own field label, value)`` of each :func:`_current_confirmed` value,
+    the label ``""`` for a control with none, so a write to an obligation's
+    own field is told from another field's (``Count = 5`` for ``Dose = 5``)."""
     latest: list[SavedWrite] = []
     for w in writes:
         if w.field_key:  # writes with no field key never collapse
@@ -375,7 +413,11 @@ def _current_confirmed(writes: Sequence[SavedWrite]) -> list[str]:
                 continue
             latest = [p for p in latest if not _same_write(w, p)]
         latest.append(w)
-    return [w.value for w in latest if w.confirmed and not w.superseded]
+    return [
+        (_label_of(_control_of(w)), w.value)
+        for w in latest
+        if w.confirmed and not w.superseded
+    ]
 
 
 def _field_key(el: Mapping[str, Any]) -> str:
@@ -454,6 +496,10 @@ class SavedWrite:
     # screen's fields, so not ``confirmed``): the save showed it on the pinned
     # record, and a later screen that omits it does not make it unseen again.
     read_back: bool = False
+    # The screen at commit time showed another record (a pinned field's own
+    # label with another value, ``Name: Echo Co``): the save went there, so
+    # the pinned record showing the same value never confirms it.
+    off_record: bool = False
 
 
 @dataclass
@@ -487,20 +533,26 @@ class V3EpisodeState:
     # (form or frame) are kept.
     drafts: dict[Control, str] = field(default_factory=dict)
     writes: list[SavedWrite] = field(default_factory=list)
-    typed_keys_since_commit: set[str] = field(default_factory=set)
     identity_seen: bool = False
     # Keys typed since the last non-commit click: the form a commit saves.
     # The current screen's controls: selector -> (field key, container). The
     # container (frame or form, when the read-back provider reports one) tells
     # which fields a save button submits.
     screen_map: dict[str, tuple[str, str]] = field(default_factory=dict)
-    # The current screen's controls by DOM id: id -> (selector, container).
-    screen_ids: dict[str, tuple[str, str]] = field(default_factory=dict)
+    # The current screen's controls, and those with a DOM id by id: two frames
+    # may each hold a control with the same id.
+    screen_controls: list[Control] = field(default_factory=list)
+    screen_ids: dict[str, list[Control]] = field(default_factory=dict)
     # selector -> field label a fill-and-submit plan named, for a control the
     # screen shows with no label of its own.
     plan_labels: dict[str, str] = field(default_factory=dict)
     writes_restored: bool = False
     screen_on_record: bool = False
+    # The current screen shows another record than the pinned one.
+    screen_off_record: bool = False
+    # (own label, value) of each reopened control on the current screen, when
+    # it shows the pinned record.
+    reopened_fields: list[tuple[str, str]] = field(default_factory=list)
     duplicate_warned: set[int] = field(default_factory=set)
     reconciled_notified: set[int] = field(default_factory=set)
     # The step whose fill-and-submit fields the commit already noted as drafts.
@@ -892,6 +944,7 @@ class TransducerV3Hooks:
             self._note_drafts(ep, observation, action)
             ep.drafts_noted_step = state.step_count
         form = self._form_of(ep, action)
+        submit = self._submit_container(ep, action)
         new = [
             SavedWrite(
                 key,
@@ -902,9 +955,12 @@ class TransducerV3Hooks:
                 dom_id=dom_id,
                 selector=selector,
                 container=container,
+                off_record=ep.screen_off_record,
             )
             for draft, value in ep.drafts.items()
-            for key, dom_id, selector, container in [self._saved_control(ep, draft)]
+            for key, dom_id, selector, container in [
+                self._saved_control(ep, draft, submit)
+            ]
         ]
         for w in ep.writes:
             # Only a control this save submitted, in the form it submitted,
@@ -917,7 +973,6 @@ class TransducerV3Hooks:
         # drafts, for the save of their own form.
         kept = self._other_form_drafts(ep, action, form)
         ep.drafts = {d: v for d, v in ep.drafts.items() if d in kept}
-        ep.typed_keys_since_commit = {draft[0] for draft in ep.drafts}
         raw = _raw(action) or {}
         remote = (
             raw.get("wire_mutation") is True
@@ -1384,7 +1439,6 @@ class TransducerV3Hooks:
             for old in [d for d in ep.drafts if _same_either(d, draft)]:
                 del ep.drafts[old]
             ep.drafts[draft] = str(value)
-            ep.typed_keys_since_commit.add(key)
 
     @staticmethod
     def _screen_map(
@@ -1410,15 +1464,32 @@ class TransducerV3Hooks:
         return out
 
     @staticmethod
-    def _screen_ids(observation: Any) -> dict[str, tuple[str, str]]:
-        """DOM id -> (selector, container) for the screen's controls with an id."""
+    def _screen_controls(
+        observation: Any, labels: Mapping[str, str] | None = None
+    ) -> list[Control]:
+        """The screen's controls, keyed as :meth:`_screen_map` keys them."""
         raw_obs = _get(observation, "raw_observation")
         dom = raw_obs.get("dom_elements") if isinstance(raw_obs, Mapping) else None
-        return {
-            str(el["id"]): (str(el.get("selector") or ""), _container_of(el))
-            for el in dom or []
-            if isinstance(el, Mapping) and el.get("id")
-        }
+        out: list[Control] = []
+        for el in dom or []:
+            if not isinstance(el, Mapping):
+                continue
+            selector = str(el.get("selector") or "")
+            key = _field_key(el)
+            if not key and selector in (labels or {}):
+                key = _field_key({"tag": el.get("tag"), "text": labels[selector]})
+            out.append((key, str(el.get("id") or ""), selector, _container_of(el)))
+        return out
+
+    @staticmethod
+    def _screen_ids(controls: Sequence[Control]) -> dict[str, list[Control]]:
+        """DOM id -> every screen control with that id: a record frame and a
+        toolbar frame may each hold one."""
+        out: dict[str, list[Control]] = {}
+        for control in controls:
+            if control[1]:
+                out.setdefault(control[1], []).append(control)
+        return out
 
     def _form_of(self, ep: V3EpisodeState, action: Any) -> set[Control]:
         """Draft fields that a save submits: still on screen when the save is
@@ -1429,7 +1500,7 @@ class TransducerV3Hooks:
         target_container = self._submit_container(ep, action)
         form: set[Control] = set()
         for draft in ep.drafts:
-            shown = self._draft_on_screen(ep, draft)
+            shown = self._draft_on_screen(ep, draft, target_container)
             if shown is None:
                 continue
             cont = draft[3] or shown
@@ -1439,35 +1510,89 @@ class TransducerV3Hooks:
         return form
 
     @staticmethod
-    def _draft_on_screen(ep: V3EpisodeState, draft: Control) -> str | None:
-        """The container of the screen control a draft was typed into, ``""``
-        when it reports none, or ``None`` when that control is not on screen.
-        Its stable DOM id finds it first, wherever it moved (an unrelated
-        toolbar box may reuse its old selector); then its selector, so a
-        control whose label appeared after the typing (an unlabelled ``#n``
-        now ``Notes``) is still the same control; one whose locator the screen
-        no longer shows or that has none is found by field key."""
-        key, dom_id, selector, _cont = draft
-        if dom_id and dom_id in ep.screen_ids:
-            return ep.screen_ids[dom_id][1]
-        if selector and selector in ep.screen_map:
-            return ep.screen_map[selector][1]
-        on_screen = {k: cont for k, cont in ep.screen_map.values()}
-        return on_screen.get(key)
+    def _on_screen(
+        ep: V3EpisodeState, draft: Control, submit_container: str = ""
+    ) -> Control | None:
+        """The screen control a draft was typed into, or ``None`` when it is
+        not on screen. Never one with another label of its own (a ``Search``
+        box is not the ``Notes`` field) or another DOM id. Its stable DOM id
+        finds it first, wherever it moved (a toolbar box may reuse its old
+        selector); then its selector, so a control whose label appeared after
+        the typing (an unlabelled ``#n`` now ``Notes``) is still the same
+        control; then its field key. Among several (two frames may share an
+        id), the one in the draft's own container, else in the form the save
+        submits, else at its selector."""
+        key, dom_id, selector, cont = draft
+        own = _label_of(draft)
 
-    @staticmethod
-    def _saved_control(ep: V3EpisodeState, draft: Control) -> Control:
+        def fits(c: Control) -> bool:
+            if own and _label_of(c) and c[0] != key:
+                return False
+            return not (dom_id and c[1] and c[1] != dom_id)
+
+        def best(found: list[Control]) -> Control | None:
+            return max(
+                found,
+                key=lambda c: (
+                    bool(cont) and c[3] == cont,
+                    bool(submit_container) and c[3] == submit_container,
+                    bool(selector) and c[2] == selector,
+                ),
+                default=None,
+            )
+
+        def named(c: Control) -> Control:
+            # The key the screen map holds: a control named since (a plan's
+            # field name for an unlabelled one).
+            return ep.screen_map.get(c[2], (c[0], ""))[0] or c[0], c[1], c[2], c[3]
+
+        listed = {c[2] for c in ep.screen_controls}
+        controls = [named(c) for c in ep.screen_controls] + [
+            # A plan field the observation omits is still typed, by its plan name.
+            (k, "", sel, c)
+            for sel, (k, c) in ep.screen_map.items()
+            if sel not in listed
+        ]
+        by_id = [named(c) for c in ep.screen_ids.get(dom_id, [])] if dom_id else []
+        for found in (
+            [c for c in by_id if fits(c)],
+            [c for c in controls if selector and c[2] == selector and fits(c)],
+            [c for c in controls if key and c[0] == key and fits(c)],
+        ):
+            if found:
+                return best(found)
+        return None
+
+    def _draft_on_screen(
+        self, ep: V3EpisodeState, draft: Control, submit_container: str = ""
+    ) -> str | None:
+        """The container of the screen control a draft was typed into
+        (:meth:`_on_screen`), ``""`` when it reports none, or ``None`` when
+        that control is not on screen."""
+        at = self._on_screen(ep, draft, submit_container)
+        return None if at is None else at[3]
+
+    def _saved_control(
+        self, ep: V3EpisodeState, draft: Control, submit_container: str = ""
+    ) -> Control:
         """(field key, DOM id, selector, container) a save records for a draft:
-        the selector the save screen shows its DOM id at, so a selector it
-        moved off (and another control took) never stands for it later. An
-        unlabelled control's key names its selector, so it moves with it."""
-        key, dom_id, selector, container = draft
-        at = ep.screen_ids.get(dom_id, ("", ""))[0] if dom_id else ""
-        if not at or at == selector:
+        the save screen's control for it (:meth:`_on_screen`). Its selector
+        there, so a selector it moved off (and another control took) never
+        stands for it later; an unlabelled control's key names its selector,
+        so it moves with it, and takes the label the save screen shows for it
+        (``#x`` now ``Dose``); and the container the save screen shows, when
+        the typing saw none."""
+        at = self._on_screen(ep, draft, submit_container)
+        if at is None:
             return draft
-        if key and not _label_of(draft):
-            key = f"{key.split('|', 1)[0]}|{_norm_text(at)}"
-        return key, dom_id, at, container
+        key, dom_id, selector, container = draft
+        if at[2] and at[2] != selector:
+            selector = at[2]
+            if key and not _label_of(draft):
+                key = f"{key.split('|', 1)[0]}|{_norm_text(selector)}"
+        if not _label_of(draft) and _label_of(at):
+            key = at[0]
+        return key, dom_id, selector, container or at[3]
 
     @staticmethod
     def _submit_container(ep: V3EpisodeState, action: Any) -> str:
@@ -1498,7 +1623,7 @@ class TransducerV3Hooks:
             draft
             for draft in ep.drafts
             if draft not in form
-            and (draft[3] or self._draft_on_screen(ep, draft) or "")
+            and (draft[3] or self._draft_on_screen(ep, draft, target_container) or "")
             not in ("", target_container)
         }
 
@@ -1517,6 +1642,7 @@ class TransducerV3Hooks:
                 "dom_id": w.dom_id,
                 "selector": w.selector,
                 "container": w.container,
+                "off_record": w.off_record,
             }
             for w in ep.writes
             if w.commit_index == commit_index and not w.restored
@@ -1545,6 +1671,7 @@ class TransducerV3Hooks:
                         dom_id=str(fw.get("dom_id") or ""),
                         selector=str(fw.get("selector") or ""),
                         container=str(fw.get("container") or ""),
+                        off_record=bool(fw.get("off_record", False)),
                         # A commit verified before the restart read its values back.
                         read_back=rec.state is SagaState.VERIFIED,
                     )
@@ -1622,12 +1749,14 @@ class TransducerV3Hooks:
             ep = copy.copy(ep)
             for name in ("drafts", "plan_labels", "screen_map", "screen_ids"):
                 setattr(ep, name, dict(getattr(ep, name)))
-            ep.typed_keys_since_commit = set(ep.typed_keys_since_commit)
             self._note_drafts(ep, observation, action)
         form = self._form_of(ep, action)
-        # Keyed as :meth:`_form_groups` is, in most-recent-write order.
+        submit = self._submit_container(ep, action)
+        # Keyed as :meth:`_form_groups` is, by the control the save would
+        # record (the save screen's locator, not the typing screen's), in
+        # most-recent-write order.
         return {
-            k: _norm_text(v)
+            self._saved_control(ep, k, submit): _norm_text(v)
             for k, v in ep.drafts.items()
             if k in form and str(v).strip()
         }
@@ -1748,14 +1877,23 @@ class TransducerV3Hooks:
         """
         ep = self.ep(state)
         ep.screen_map = self._screen_map(observation, ep.plan_labels)
-        ep.screen_ids = self._screen_ids(observation)
+        ep.screen_controls = self._screen_controls(observation, ep.plan_labels)
+        ep.screen_ids = self._screen_ids(ep.screen_controls)
         self._restore_writes(state, ep)
         pins = self._pins()
+        ep.screen_off_record = False
+        ep.reopened_fields = []
         if not pins:
             return
         # Only this screen's own text: a verifier's answer is judged at DONE
         # on its observed fetches, never here as a reopened record.
         back = self.screen_readback(observation)
+        if back is not None and not _declares_separate_session(back):
+            # Even an editable form names its record: a save made on a screen
+            # of another record went to that record.
+            ep.screen_off_record = _names_other_record(
+                str(back.get("readback_text") or ""), pins
+            )
         raw_obs = _get(observation, "raw_observation")
         if isinstance(raw_obs, Mapping) and any(raw_obs.get(k) for k in _SCREEN_FLAGS):
             # This screen's own fields are read below, so an editable form or
@@ -1792,6 +1930,7 @@ class TransducerV3Hooks:
                     _container_of(el),
                 )
                 shown_value = _norm_text(el.get("value") or "")
+                ep.reopened_fields.append((_label_of(control), shown_value))
                 if key:
                     reopened.setdefault(key, []).append((control, shown_value))
                 if control[1] or control[2]:
@@ -1799,10 +1938,13 @@ class TransducerV3Hooks:
         for w in ep.writes:
             if w.superseded or not w.value.strip():
                 continue
-            if w.field_key in ep.typed_keys_since_commit or any(
-                _same_either(_control_of(w), d) for d in ep.drafts
-            ):
-                continue  # typed again since the save: the screen may echo it
+            if w.off_record:
+                continue  # saved on another record: the pinned one never shows it
+            if any(_same_either(_control_of(w), d) for d in ep.drafts):
+                # Typed again since the save, into this same control: the
+                # screen may echo it. A draft in another control or form
+                # (another ``Dose`` box) says nothing about this one.
+                continue
             value = _norm_text(w.value)
             controls = reopened.get(w.field_key, []) + [
                 (c, v)
@@ -1820,6 +1962,11 @@ class TransducerV3Hooks:
             if shown and shown != {value}:
                 # Its own control, reopened, shows another value: whatever an
                 # earlier view or read-back showed is no longer what is saved.
+                w.confirmed = w.read_back = False
+            elif not shown and _contradicts(raw_text, _label_of(_control_of(w)), value):
+                # Its own control is not here, but the record's text shows its
+                # own field with another value (``Notes: Rejected``): that is
+                # what is saved now, whatever an earlier view showed.
                 w.confirmed = w.read_back = False
             elif w.confirmed:
                 continue  # a screen that omits it does not unconfirm it
@@ -1907,7 +2054,8 @@ class TransducerV3Hooks:
         be verified. A value that was dropped, cut, or rewritten on save is
         caught here even when no instruction obligation names it. A value a
         later commit overwrote (superseded) is no longer the saved one. A value
-        in ``readback_text`` (an admitted verifier's or fresh view's read-back)
+        saved on a screen of another record (``off_record``) is never read
+        back on the pinned one. A value in ``readback_text`` (an admitted verifier's or fresh view's read-back)
         counts as read back without being marked confirmed on this screen,
         only for the commits ``commit_ids`` when that read-back names them.
         """
@@ -1921,12 +2069,17 @@ class TransducerV3Hooks:
             for w in self.ep(state).writes
             if w.in_form
             and w.value.strip()
-            and not w.confirmed
-            and not w.read_back
             and not w.superseded
-            and not (
-                (commit_ids is None or w.commit_index in commit_ids)
-                and _read_back_in(w, readback_text)
+            and (
+                w.off_record
+                or not (
+                    w.confirmed
+                    or w.read_back
+                    or (
+                        (commit_ids is None or w.commit_index in commit_ids)
+                        and _read_back_in(w, readback_text)
+                    )
+                )
             )
         ]
 
@@ -1947,7 +2100,11 @@ class TransducerV3Hooks:
         for w in self.ep(state).writes:
             if commit_ids is not None and w.commit_index not in commit_ids:
                 continue
-            if not w.superseded and _read_back_in(w, readback_text):
+            if (
+                not w.superseded
+                and not w.off_record
+                and _read_back_in(w, readback_text)
+            ):
                 w.read_back = True
 
     def names_another_record(self, result: Any) -> bool:
@@ -2028,9 +2185,16 @@ class TransducerV3Hooks:
             return  # the latest save wrote nothing seen: earlier values don't cover it
         if not all(w.confirmed for w in open_writes):
             return  # a save not yet verified has a value this screen doesn't show
+        text = str(back.get("readback_text") or "")
+        if not all(
+            self._met_by_saved_writes(ob, ep, text)
+            for ob in ep.obligations
+            if ob.required and ob.kind == "write"
+        ):
+            return  # another field's value never stands for the one asked for
         verdict = evaluate_reopened_record(
             ep.obligations,
-            str(back.get("readback_text") or ""),
+            text,
             _current_confirmed(ep.writes),
             [str(v) for v in owner.pinned.values()],
         )
@@ -2053,7 +2217,8 @@ class TransducerV3Hooks:
         pins = [str(v).strip() for v in self.owner.pinned.values() if str(v).strip()]
         if not pins:
             return ""
-        unmet = [ob for ob in missing if not self._met_by_saved_writes(ob, ep.writes)]
+        text = str((back or {}).get("readback_text") or "")
+        unmet = [ob for ob in missing if not self._met_by_saved_writes(ob, ep, text)]
         if not unmet:
             return ""
         saved = _norm_text((back or {}).get("readback_text") or "")
@@ -2081,18 +2246,41 @@ class TransducerV3Hooks:
         return "\n".join(lines)
 
     def _met_by_saved_writes(
-        self, ob: CompiledFieldObligation, writes: Sequence[SavedWrite]
+        self, ob: CompiledFieldObligation, ep: V3EpisodeState, text: str = ""
     ) -> bool:
         """The obligation is a pinned identity value (the caller checks it was
         seen on a saved screen), or its value sits whole inside a confirmed
         write: ``units 1`` is not met by ``units 12``. A value to write is met
-        only by a confirmed write, never by a pinned identity value."""
+        only by a confirmed write, never by a pinned identity value. Writes to
+        the obligation's own field, when there are any, alone decide; and
+        where this screen shows its own field with another value (``Dose:
+        50``, in ``text`` or a reopened control), no other field's value
+        (``Count: 5``) stands for it."""
         pins = [str(v) for v in self.owner.pinned.values()]
+        if ob.kind == "write" and self._field_contradicted(ob, ep, text):
+            return False
+        fields = _confirmed_fields(ep.writes)
+        own = [v for label, v in fields if label and label_names_obligation(ob, label)]
         return value_in_confirmed_writes(
             ob.expected_value,
-            _current_confirmed(writes),
+            own or [v for _label, v in fields],
             pins if ob.kind != "write" else (),
         )
+
+    @staticmethod
+    def _field_contradicted(
+        ob: CompiledFieldObligation, ep: V3EpisodeState, text: str
+    ) -> bool:
+        """This screen of the pinned record shows the obligation's own field,
+        in ``text`` or a reopened control, and no value it shows there holds
+        the expected one."""
+        want = _norm_text(ob.expected_value)
+        shown = [v for v in _field_values(text, _norm_text(ob.label)) if v] + [
+            v
+            for label, v in ep.reopened_fields
+            if v and label and label_names_obligation(ob, label)
+        ]
+        return bool(shown) and not any(_whole_token(want, v) for v in shown)
 
     # -- done gate --------------------------------------------------------
     def readback(
@@ -2228,12 +2416,17 @@ class TransducerV3Hooks:
                         return held
                     self._release_unverified(state, commit_idx, sop_res.reason)
                     return action
-                sop_ok = True
+                # A read-back scoped to other commits (or to none) speaks for
+                # none of this one's.
+                sop_ok = owner._scope_names(state, back, commit_idx)
 
         required = [o for o in ep.obligations if o.required]
         if required or self.completeness_auditor is not None:
             back = self.readback(state, observation, task)
             if back is not None:
+                # A read-back whose scope does not name this commit (``[]``,
+                # ``null``, another commit) verifies nothing here.
+                scoped = owner._scope_names(state, back, commit_idx)
                 intake = "\n\n".join([self._instruction(state, task), *ep.intake_docs])
                 diff = evaluate_readback_with_completeness(
                     ep.obligations,
@@ -2251,13 +2444,14 @@ class TransducerV3Hooks:
                     )
                     return action
                 if (
-                    not diff.all_verified
+                    scoped
+                    and not diff.all_verified
                     and self.completeness_auditor is None
                     and ep.identity_seen
                     and diff.missing_obligations
                 ):
                     if all(
-                        self._met_by_saved_writes(ob, ep.writes)
+                        self._met_by_saved_writes(ob, ep, str(back["readback_text"]))
                         for ob in diff.missing_obligations
                     ):
                         gated = self._typed_values_gate(
@@ -2274,12 +2468,15 @@ class TransducerV3Hooks:
                         )
                         if gated is not None:
                             return gated
-                        self._verified(
+                        if self._certify(
                             state, commit_idx, 1, "persisted_state_reacquisition",
                             "Every compiled field obligation is the pinned identity or a "
                             "write confirmed on a saved screen of the pinned record.",
-                        )  # fmt: skip
-                        return action
+                        ):  # fmt: skip
+                            return action
+                        # Only an attached verifier may certify: its refusal
+                        # at DONE must stand, so nothing is released here.
+                        return None
                 if not diff.all_verified:
                     held = self._hold(
                         state, observation, task, history, budget,
@@ -2328,7 +2525,7 @@ class TransducerV3Hooks:
                         note = f" ({verdict.reason})"
                         if verdict.fresh_view.kind == "separate_session":
                             strength = "independent_session"
-                if self._certify(
+                if scoped and self._certify(
                     state, commit_idx, 1, strength,
                     "All compiled field obligations found in the saved read-back." + note,
                 ):  # fmt: skip

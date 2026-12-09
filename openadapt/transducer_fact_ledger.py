@@ -689,7 +689,9 @@ class FactLedgerHooks:
                 state.form_latch.note_typed(typed)
             return
         digest = frame_digest(observation)
-        commit_idx = max(1, state.next_commit_index - 1)
+        commit_idx = state.last_executed_commit_index or max(
+            1, state.next_commit_index - 1
+        )
         state.fact_ledger.invalidate_on_mutation(
             state.step_count, commit_index=commit_idx, frame_digest=digest
         )
@@ -879,7 +881,17 @@ class FactLedgerHooks:
         run_id, task_id = owner._resolve_ids(observation, task)
         state = owner.get_state(run_id, task_id)
         self.on_observation(state, observation)
-        commit_idx = max(1, state.next_commit_index - 1)
+        v3 = getattr(owner, "_v3", None)
+        if v3 is not None:
+            # The final screen re-checks every saved write as any other does:
+            # a reopened control or the record's text showing another value
+            # unconfirms it.
+            v3.observe_saved(state, observation, task)
+        # The save that ran last, a retry included; not the cursor, which a
+        # retry moves past later commits already verified.
+        commit_idx = state.last_executed_commit_index or max(
+            1, state.next_commit_index - 1
+        )
         tampered = self._oracle_tampered(state)
         if tampered:
             return owner._emit_receipt(
@@ -915,7 +927,6 @@ class FactLedgerHooks:
         # Never promote to VERIFIED at step cap if compiled obligations are still open.
         # The v3 hooks live at ``owner._v3``; each episode's compiled
         # obligations hang off its state (``v3.ep(state)``).
-        v3 = getattr(owner, "_v3", None)
         # With the fresh-view rule on, a save verifies only when a fresh read
         # proves every required obligation, which the checks below enforce.
         if v3 is not None and not owner._save_gate_applies(state):
@@ -978,7 +989,11 @@ class FactLedgerHooks:
             result = verifier(observation, task, state)
             if v3 is not None:
                 result = v3.flag_check(state, result, observation)
-            if owner._admit_verifier_result(state, result):
+            # A result whose scope does not name this commit (``[]``, ``null``,
+            # another commit) verifies nothing here.
+            if owner._admit_verifier_result(state, result) and owner._scope_names(
+                state, result, commit_idx
+            ):
                 unseen = v3.unseen_writes(state) if v3 is not None else []
                 if unseen:
                     # No budget left to read them: release unverified.

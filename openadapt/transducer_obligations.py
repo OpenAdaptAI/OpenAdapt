@@ -36,6 +36,7 @@ __all__ = [
     "diff_readback_against_obligations",
     "evaluate_readback_with_completeness",
     "is_multi_record_list_view",
+    "label_names_obligation",
     "mark_drafted_from_action",
     "merge_obligations_from_document",
 ]
@@ -251,6 +252,12 @@ def _label_names_obligation(ob: CompiledFieldObligation, label: str) -> bool:
     return (
         head in _KIND_LABEL_WORDS["phrase"] and not modifiers & _OTHER_RECORD_MODIFIERS
     )
+
+
+def label_names_obligation(ob: CompiledFieldObligation, label: str) -> bool:
+    """A field ``label`` names the obligation ``ob`` (:func:`_label_names_obligation`)."""
+
+    return _label_names_obligation(ob, label)
 
 
 def _abbreviated_label(label: str) -> str:

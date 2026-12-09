@@ -1736,6 +1736,10 @@ class EpisodeState:
     receipts: list[TransducerReceipt] = field(default_factory=list)
     step_count: int = 0
     next_commit_index: int = 1
+    # The commit the latest save ran as, a retry of a pending one included
+    # (0: none this process): after a retry of commit 1 the cursor is past a
+    # verified commit 2, but the save that just ran is commit 1.
+    last_executed_commit_index: int = 0
     pending_verification: bool = False
     verification_subgoal_issued: bool = False
     last_reopen_steps: list[dict[str, Any]] = field(default_factory=list)
@@ -3795,6 +3799,8 @@ class SimplexTransducer:
         res: Any, pending_records: list[SagaCommitRecord]
     ) -> list[int]:
         if isinstance(res, Mapping):
+            if res.get("verified") is False:
+                return []  # a refusal verifies nothing, whatever it names
             named = _named_commits(res, pending_records)
             if named is not None:
                 pending_set = {rec.commit_index for rec in pending_records}
@@ -4380,6 +4386,7 @@ class SimplexTransducer:
                     state.dirty_fields.clear()
                     state.pending_verification = True
                     state.verification_subgoal_issued = False
+                    state.last_executed_commit_index = commit_index
                     # Past any later commit already verified (before a
                     # restart), so the next distinct save is not refused as it.
                     state.next_commit_index = self.wal.resume_point(
