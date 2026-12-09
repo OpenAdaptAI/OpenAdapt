@@ -58,12 +58,13 @@ def test_demo_signer_for_refuses_a_non_demo_key(tmp_path: Path):
 
 
 def test_the_seal_key_refuses_a_demo_key(tmp_path: Path):
-    from openadapt_flow.offline_seal import signer_for
+    from openadapt_flow.offline_seal import LocalSealError, signer_for
 
     key = load_or_create_private_key(tmp_path)
     bind_key_role(tmp_path, key, demo=True)
-    with pytest.raises(ValueError):
+    with pytest.raises(LocalSealError) as caught:
         signer_for(tmp_path, spec="generated")
+    assert caught.value.code == "key_role_conflict"
 
 
 def test_demo_reward_seeding_signs_nothing_with_a_non_demo_key(tmp_path: Path):

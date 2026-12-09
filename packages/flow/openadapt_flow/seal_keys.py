@@ -146,19 +146,34 @@ def resolve_signer(
     home: Path,
     env: Optional[Mapping[str, str]] = None,
 ) -> SealSigner:
-    """Open the key ``spec`` names. ``None`` or ``generated`` is the runner's key."""
+    """Open the key ``spec`` names. ``None`` or ``generated`` is the runner's key.
+
+    Every software key is checked for its role the same way, wherever it
+    comes from: a key bound or archived as the demo key, or whose role
+    record cannot be read, stops with ``key_role_conflict``.
+    """
     env = os.environ if env is None else env
     if spec is None or spec == "generated":
         from openadapt_flow.execute.keys import load_or_create_private_key
 
-        return SoftwareSigner(load_or_create_private_key(home, demo=False), "generated")
+        try:
+            key = load_or_create_private_key(home, demo=False)
+        except ValueError as exc:
+            raise KeyUnavailable("key_role_conflict", str(exc)) from exc
+        return SoftwareSigner(key, "generated")
     kind, sep, rest = spec.partition(":")
     if not sep or not rest:
         raise KeyUnavailable(
             "key_config_invalid", "use file:PATH, keychain:NAME or pkcs11:URI"
         )
     if kind == "file":
-        return _file_signer(Path(rest).expanduser(), env)
+        signer = _file_signer(Path(rest).expanduser(), env)
+        # The key directory it sits in, as a generated key's would be.
+        real = Path(rest).expanduser().resolve()
+        _check_role(
+            signer, key_dir=real.parent, archives=(real.parent.parent.parent, home)
+        )
+        return signer
     if kind == "keychain":
         return _keychain_signer(rest)
     if kind == "pkcs11":
@@ -167,6 +182,20 @@ def resolve_signer(
         "key_config_invalid",
         f"unknown key source {kind!r}; use file, keychain or pkcs11",
     )
+
+
+def _check_role(
+    signer: "SoftwareSigner", *, key_dir: Path, archives: tuple[Path, ...]
+) -> None:
+    """Refuse ``signer``'s key as the Seal key when it is a demo key, by
+    the check :func:`openadapt_flow.execute.keys.bind_key_role` makes, but
+    writing nothing, so a key file in a read-only directory still opens."""
+    from openadapt_flow.execute.keys import check_key_role
+
+    try:
+        check_key_role(signer._key, demo=False, key_dir=key_dir, archives=archives)
+    except (OSError, ValueError) as exc:
+        raise KeyUnavailable("key_role_conflict", str(exc)) from exc
 
 
 def _check_file_mode(path: Path) -> None:

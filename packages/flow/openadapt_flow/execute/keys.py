@@ -60,6 +60,7 @@ def load_or_create_private_key(
     ``demo``, the key is bound to that role (:func:`bind_key_role`) before it
     is returned, so it never signs anything under the other role.
     """
+    data_dir = Path(data_dir).resolve()
     key = _load_or_create(data_dir)
     if demo is not None:
         bind_key_role(data_dir, key, demo=demo)
@@ -623,17 +624,57 @@ def bind_key_role(directory: Path, key: Ed25519PrivateKey, *, demo: bool) -> Non
     directory, so workers with different data dirs sharing it cannot give
     it opposite roles. A key an issuer archive beside or above ``directory``
     already records with the other role (one used before role records
-    existed) is refused rather than given a new role."""
+    existed), or records in a way that cannot be read, is refused rather
+    than given a new role. ``directory`` is resolved first, so ``.`` finds
+    the same archive above it as its absolute path."""
+    directory = Path(directory).resolve()
+    check_key_role(
+        key, demo=demo, key_dir=key_dir(directory), archives=(directory.parent,)
+    )
+    _publish_role_record(key_dir(directory) / _ROLE_NAME, key, demo=demo)
+
+
+def check_key_role(
+    key: Ed25519PrivateKey,
+    *,
+    demo: bool,
+    key_dir: Path,
+    archives: tuple[Path, ...] = (),
+) -> None:
+    """Refuse ``key`` for this role, writing nothing, when the role record
+    in ``key_dir`` or an issuer archive in ``key_dir``, its parent, or any
+    of ``archives`` records it with the other role, or cannot be read. Only
+    a record that is not there at all is no record. A role record in
+    ``key_dir`` that names another key is that slot's key, not this one."""
+    key_dir = Path(key_dir).resolve()
+    public_key_hex = _pub_line(key).decode("ascii").strip()
+    path = key_dir / _ROLE_NAME
+    try:
+        _check_role_record(path, public_key_hex, demo=demo)
+    except FileNotFoundError:
+        pass
+    except ValueError:
+        if _record_names(path, public_key_hex):
+            raise
     fingerprint = fingerprint_of(key.public_key())
-    for data_dir in dict.fromkeys((directory, directory.parent)):
-        archived = archived_issuer(data_dir, fingerprint)
-        if archived is not None and archived[1] is not bool(demo):
+    dirs = (key_dir, key_dir.parent, *(Path(a).resolve() for a in archives))
+    for data_dir in dict.fromkeys(dirs):
+        recorded = _archived_role(data_dir, fingerprint)
+        if recorded is not None and recorded is not bool(demo):
             raise ValueError(
                 f"{_issuer_path(data_dir, fingerprint)} records this key as a "
-                f"{'demo' if archived[1] else 'non-demo'} key; a key never"
+                f"{'demo' if recorded else 'non-demo'} key; a key never"
                 " changes role"
             )
-    _publish_role_record(key_dir(directory) / _ROLE_NAME, key, demo=demo)
+
+
+def _record_names(path: Path, public_key_hex: str) -> bool:
+    """Whether the role record at ``path`` may be about this key: true
+    unless it reads cleanly and names another one."""
+    try:
+        return _read_record(path)["public_key_hex"] == public_key_hex  # type: ignore[index]
+    except (OSError, ValueError, RecursionError, KeyError, TypeError):
+        return True
 
 
 def remember_issuer(data_dir: Path, key: Ed25519PrivateKey, *, demo: bool) -> None:
@@ -649,18 +690,40 @@ def archived_issuer(
 ) -> tuple[Ed25519PublicKey, bool] | None:
     """The public key and recorded role of an issuer ``data_dir`` archived;
     ``None`` for a key it never recorded, or one archived without a role (a
-    bare ``.pub``), whose receipts are ambiguous."""
+    bare ``.pub``), or unreadably, whose receipts are ambiguous."""
     try:
-        record = _read_record(_issuer_path(data_dir, fingerprint))
+        return _read_issuer(data_dir, fingerprint)
+    except (FileNotFoundError, ValueError):
+        return None
+
+
+def _archived_role(data_dir: Path, fingerprint: str) -> bool | None:
+    """The role ``data_dir`` archived for ``fingerprint``; ``None`` only when
+    there is no such record. One that cannot be read, or is damaged, raises
+    ``ValueError``: binding a role never treats it as absent."""
+    try:
+        return _read_issuer(data_dir, fingerprint)[1]
+    except FileNotFoundError:
+        return None
+
+
+def _read_issuer(data_dir: Path, fingerprint: str) -> tuple[Ed25519PublicKey, bool]:
+    """``FileNotFoundError`` when ``data_dir`` archived no such issuer;
+    ``ValueError`` for any record there that cannot be read or is damaged."""
+    path = _issuer_path(data_dir, fingerprint)
+    try:
+        record = _read_record(path)
         demo = record["demo"]  # type: ignore[index]
         public_key = Ed25519PublicKey.from_public_bytes(
             bytes.fromhex(record["public_key_hex"])  # type: ignore[index]
         )
-    except (OSError, ValueError, RecursionError, KeyError, TypeError):
-        return None
+    except FileNotFoundError:
+        raise
+    except (OSError, ValueError, RecursionError, KeyError, TypeError) as exc:
+        raise ValueError(f"issuer record {path} is unreadable or damaged") from exc
     # A record named for this issuer that holds another key is no issuer.
     if not isinstance(demo, bool) or fingerprint_of(public_key) != fingerprint:
-        return None
+        raise ValueError(f"issuer record {path} is damaged")
     return public_key, demo
 
 
