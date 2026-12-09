@@ -103,7 +103,13 @@ from openadapt.demo_synthesis import (
 
 
 class PixelScreen(Protocol):
-    """Everything the pixel kernel may do to the app."""
+    """Everything the pixel kernel may do to the app.
+
+    A screen may also have ``click_in_place(x, y)``: press and release where
+    the pointer already rests at ``(x, y)``, sending no pointer move (see
+    :meth:`PlaywrightPixelScreen.click_in_place`). One without it is sent
+    ``click(x, y)`` there instead.
+    """
 
     def screenshot(self) -> bytes: ...
 
@@ -517,6 +523,23 @@ class PlaywrightPixelScreen:
         if self._generation != expected_generation:
             raise Escalation("NAVIGATED", "the page changed before the click")
         self.page.mouse.click(x, y)
+
+    def click_in_place(
+        self, x: int, y: int, expected_generation: int | None = None
+    ) -> None:
+        """Press and release where the pointer rests at ``[x, y]``, checked as
+        :meth:`click` is. No pointer move is sent: Chromium dispatches a
+        ``pointermove`` for ``mouse.click(x, y)`` even with the pointer
+        already there, and a page may change the item on it."""
+        if expected_generation is None:
+            expected_generation = self._generation
+        if self._generation != expected_generation:
+            raise Escalation("NAVIGATED", "the page changed before the click")
+        self._require_input_origin((x, y))
+        if self._generation != expected_generation:
+            raise Escalation("NAVIGATED", "the page changed before the click")
+        self.page.mouse.down()
+        self.page.mouse.up()
 
     def move(self, x: int, y: int, expected_generation: int | None = None) -> None:
         """Move the pointer to ``[x, y]``, pressing nothing; checked as
@@ -960,6 +983,10 @@ class PixelAnchorKernel:
             raise ValueError("a pixel screen must report generation()")
         self._click_takes_generation = _takes_generation(screen, "click")
         self._move_takes_generation = _takes_generation(screen, "move")
+        self._in_place_takes_generation = _takes_generation(screen, "click_in_place")
+        #: Where the pointer was last moved to, pressing nothing; None once a
+        #: click (a dialog answered) may have taken it elsewhere.
+        self.pointer_at: tuple[int, int] | None = None
         self._keys_take_generation = _takes_generation(
             screen, "type_text"
         ) and _takes_generation(screen, "press")
@@ -1070,17 +1097,38 @@ class PixelAnchorKernel:
         only while checking the input origin halts ``NAVIGATED`` before the
         click is sent.
         """
+        self.pointer_at = None
         if self._click_takes_generation:
             self.screen.click(*point, expected_generation=doc[1])  # type: ignore[call-arg]
         else:
             self.screen.click(*point)
 
+    def _send_press_in_place(
+        self, point: tuple[int, int], doc: tuple[str, int]
+    ) -> None:
+        """Press at ``point`` on document ``doc`` where :meth:`_send_move` left
+        the pointer, moving it nowhere; ``STALE_PAGE`` once anything else may
+        have moved it (a dialog's answer clicked), nothing pressed."""
+        if self.pointer_at != point:
+            raise Escalation("STALE_PAGE", "the pointer was moved off the control")
+        press = getattr(self.screen, "click_in_place", None)
+        if not callable(press):
+            self._send_click(point, doc)
+            return
+        self.pointer_at = None
+        if self._in_place_takes_generation:
+            press(*point, expected_generation=doc[1])
+        else:
+            press(*point)
+
     def _send_move(self, point: tuple[int, int], doc: tuple[str, int]) -> None:
         """Move the pointer to ``point`` on document ``doc``; see :meth:`_send_click`."""
+        self.pointer_at = None
         if self._move_takes_generation:
             self.screen.move(*point, expected_generation=doc[1])  # type: ignore[call-arg]
         else:
             self.screen.move(*point)
+        self.pointer_at = point
 
     def settle(self) -> None:
         """Wait until two screenshots in a row are the same, of one document.
@@ -1500,6 +1548,11 @@ class PixelAnchorKernel:
         self.screen.wait(seconds)
 
 
+#: Where the pointer was brought onto a control: the point, the document,
+#: and what a region anchor read just before (None for a label anchor).
+_Pointed = tuple[tuple[int, int], tuple[str, int], str | None]
+
+
 class _PixelPager:
     def __init__(self, kernel: PixelAnchorKernel, **anchors: Any) -> None:
         self.k = kernel
@@ -1507,10 +1560,11 @@ class _PixelPager:
         #: Where the item's copy control was last read by its label, as
         #: ``(left, top, right, bottom)``; None before it is.
         self._copy_box: tuple[int, int, int, int] | None = None
-        #: Where :meth:`point_at_copy` left the pointer on Copy, and the
-        #: document it was on: Copy is pressed there, nowhere else.
-        self._copy_point: tuple[tuple[int, int], tuple[str, int]] | None = None
-        self._next_point: tuple[tuple[int, int], tuple[str, int]] | None = None
+        #: Where :meth:`point_at_copy` left the pointer on Copy, the document
+        #: it was on, and what a region anchor read before (:meth:`_point_at`):
+        #: Copy is pressed there, nowhere else.
+        self._copy_point: _Pointed | None = None
+        self._next_point: _Pointed | None = None
 
     def _identity(self, anchor_id: str) -> str:
         labels = self.k.catalog.spec(anchor_id).identity_labels
@@ -1643,32 +1697,48 @@ class _PixelPager:
         self._copy_point = None
         self._copy_point = self._point_at(self.a["copy_anchor"])
 
-    def _point_at(self, anchor_id: str) -> tuple[tuple[int, int], tuple[str, int]]:
-        """Move the pointer onto an anchor, pressing nothing: where it
-        rests, and the document it rests on."""
+    def _region_read(self, anchor_id: str, png: bytes) -> str | None:
+        """What a region anchor reads (its words, spacing and case aside);
+        None for any other anchor, found by its label."""
+        sel = _parse_selector(self.k.catalog.spec(anchor_id).selector)
+        if sel.kind != "region":
+            return None
+        return _compact(" ".join(w.text for w in self.k._find(anchor_id, png)))
 
-        def point() -> tuple[tuple[int, int], tuple[str, int]]:
+    def _point_at(self, anchor_id: str) -> _Pointed:
+        """Move the pointer onto an anchor, pressing nothing: where it
+        rests, the document it rests on, and what a region anchor read
+        just before."""
+
+        def point() -> _Pointed:
             at, doc = self.k._anchor_point(anchor_id, 0)
+            read = self._region_read(anchor_id, self.k.screenshot())
             self.k.require_same_document(doc, "the screen changed page during OCR")
             self.k._send_move(at, doc)
-            return at, doc
+            return at, doc, read
 
         return self.k._step(point, settle=True)
 
-    def _press_at(
-        self, anchor_id: str, pointed: tuple[tuple[int, int], tuple[str, int]]
-    ) -> None:
+    def _press_at(self, anchor_id: str, pointed: _Pointed) -> None:
         """Press where :meth:`_point_at` left the pointer, without moving
-        it: the anchor must still read there, on the same document, or this
-        halts (``STALE_PAGE``, ``NAVIGATED``) with nothing pressed."""
-        at, doc = pointed
+        it: the anchor must still read there, on the same document, with the
+        pointer still there, or this halts (``STALE_PAGE``, ``NAVIGATED``)
+        with nothing pressed."""
+        at, doc, read = pointed
 
         def press() -> None:
             # Read again where it shows: its label's box (a hover may restyle
-            # it by a pixel) must still hold the point. A region is a point.
-            sel = _parse_selector(self.k.catalog.spec(anchor_id).selector)
-            if sel.kind != "region":
-                found = self.k._find(anchor_id, self.k.screenshot())
+            # it by a pixel) must still hold the point. A region is a point:
+            # it must read as it did before the pointer came (a control the
+            # hover moved aside leaves another, or none, there).
+            png = self.k.screenshot()
+            if read is not None:
+                if self._region_read(anchor_id, png) != read:
+                    raise Escalation(
+                        "STALE_PAGE", "the control moved from under the pointer"
+                    )
+            else:
+                found = self.k._find(anchor_id, png)
                 w = found[0] if len(found) == 1 else None
                 if w is None or not (
                     w.x <= at[0] <= w.x + w.width and w.y <= at[1] <= w.y + w.height
@@ -1677,7 +1747,7 @@ class _PixelPager:
                         "STALE_PAGE", "the control moved from under the pointer"
                     )
             self.k.require_same_document(doc, "the screen changed page under it")
-            self.k._send_click(at, doc)
+            self.k._send_press_in_place(at, doc)
 
         self.k._step(press, settle=True)
 

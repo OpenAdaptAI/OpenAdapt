@@ -2793,6 +2793,9 @@ class PlaywrightAnchorKernel:
         #: Called just before a committing click is dispatched; the runner
         #: uses it to write a durable write-intent marker first.
         self.before_commit: Callable[[], None] | None = None
+        #: Where a pager last brought the pointer, pressing nothing; None once
+        #: anything else may have moved it (a dialog answered, a click).
+        self.pointer_at: tuple[float, float] | None = None
         #: Text read since the last committing click, for the row check.
         self.reads_since_commit: list[str] = []
         #: Of those, the lines that were not on screen before the click: the
@@ -3025,6 +3028,7 @@ class PlaywrightAnchorKernel:
         for attempt in range(3):
             left = self._left_origin
             handle = self._handle(anchor_id)
+            self.pointer_at = None
             try:
                 return action(self._bind(handle, left))
             except PlaywrightError as exc:
@@ -3119,6 +3123,9 @@ class PlaywrightAnchorKernel:
             raise Escalation("ERROR_BANNER", "an error message is on screen")
         for button in root.query_selector_all(self.catalog.modal_option_selector):
             if " ".join(button.inner_text().split()) == option:
+                # The answer's click takes the pointer away from any control
+                # a pager left it on.
+                self.pointer_at = None
                 try:
                     self._bind(button, left).click(timeout=self.timeout_ms)
                 except PlaywrightError:
@@ -3182,11 +3189,21 @@ class PlaywrightAnchorKernel:
         *,
         settle: bool = False,
         anchor_id: str | None = None,
+        check: Callable[[], Any] | None = None,
     ) -> Any:
+        """Run one UI step between dialog checks.
+
+        ``check`` runs once the dialogs before the step are answered and
+        before any write is counted: one that halts leaves
+        ``commits_sent`` as it was.
+        """
+
         def run() -> Any:
             # Act only on the authorized origin, on a screen with no error.
             self.require_origin()
             self._halt_if_refused(self.rejections)
+            if check is not None:
+                check()
             commits = anchor_id is not None and self.catalog.spec(anchor_id).commits
             if commits:
                 # What the screen showed before the write, so a confirmation
@@ -3232,6 +3249,7 @@ class PlaywrightAnchorKernel:
 
         A write the app sends on lookup or hover never confirms the click.
         """
+        self.pointer_at = None
         if self.catalog.spec(anchor_id).commits:
             handle.hover(timeout=self.timeout_ms)
             self._arm_commit_watch()
@@ -3240,6 +3258,7 @@ class PlaywrightAnchorKernel:
     def _click_point(self, x: float, y: float, anchor_id: str) -> None:
         """:meth:`_click_now` at a point on the page (text with no box of its
         own to click)."""
+        self.pointer_at = None
         if self.catalog.spec(anchor_id).commits:
             self.page.mouse.move(x, y)
             self._arm_commit_watch()
@@ -3544,11 +3563,13 @@ _LOOK_JS = (
     return (Math.ceil(w * 64) + 1) / 64;
   };
   // With inside, node's own box clips too (for text rendered in it: its
-  // ::before or ::after).
-  const clipBox = (node, inside = false) => {
+  // ::before or ::after). ``from``, when given, is how the box clipped is
+  // positioned (generated text set absolutely), in place of node's own.
+  const clipBox = (node, inside = false, from = null) => {
     let [l, t, r, b] = [-Infinity, -Infinity, Infinity, Infinity];
     const ells = [];
-    let pos = node.nodeType === 1 && !inside ? getComputedStyle(node).position : 'static';
+    let pos = from
+      || (node.nodeType === 1 && !inside ? getComputedStyle(node).position : 'static');
     for (let a = inside ? node : flatParent(node); a && a !== document.body
          && a !== document.documentElement; a = flatParent(a)) {
       const s = getComputedStyle(a);
@@ -3579,9 +3600,12 @@ _LOOK_JS = (
       if (fy) [it, ib] = [ib, it];
       if (CLIPS.has(s.overflowX)) {
         const [from, to] = [box.left + il * sx, box.right - ir * sx];
-        if (s.textOverflow !== 'clip' && a.scrollWidth > a.clientWidth) {
-          // The content box's end edge on screen: the end padding in from
-          // the padding box's, on the side the end shows on.
+        if (s.textOverflow !== 'clip') {
+          // Whether a line overflows is measured in fractions of a pixel
+          // (``ellipsized``): whole-pixel scroll and client widths can be
+          // equal with the last character under the ellipsis. The content
+          // box's end edge on screen: the end padding in from the padding
+          // box's, on the side the end shows on.
           const rtl = s.direction === 'rtl', leftward = rtl !== fx;
           const pad = parseFloat(rtl ? s.paddingLeft : s.paddingRight) || 0;
           ells.push({box: a, leftward, width: ellipsisWidth(s) * sx,
@@ -3601,7 +3625,8 @@ _LOOK_JS = (
   const within = (rect, [l, t, r, b]) => Math.min(r, rect.right) > Math.max(l, rect.left)
     && Math.min(b, rect.bottom) > Math.max(t, rect.top);
   // Whether an ellipsis of clip covers rect, a character's box: its line
-  // (any box of the ellipsis' box's content level with it, rect included)
+  // (any box of the ellipsis' box's content level with it, rect included,
+  // its ::before and ::after text too, which no Range measures)
   // overflows the content box's end edge by more than layout's 1/64 px,
   // and the character does not end, whole, the ellipsis' width before that
   // edge. A line that fits shows whole: only one that overflows ends in the
@@ -3611,7 +3636,8 @@ _LOOK_JS = (
     if (!e.lines) {
       const range = document.createRange();
       range.selectNodeContents(e.box);
-      e.lines = [...range.getClientRects()].filter(q => q.width || q.height);
+      e.lines = [...range.getClientRects()].filter(q => q.width || q.height)
+        .concat(generatedLines(e.box));
     }
     const mid = (rect.top + rect.bottom) / 2;
     if (!past(rect) && !e.lines.some(q => q.top <= mid && mid <= q.bottom && past(q))) {
@@ -3863,24 +3889,23 @@ _LOOK_JS = (
     const text = transformed(contentText(el, c), s.textTransform, '', langOf(el));
     return ctx.measureText(text).width * sx;
   };
-  // The part of text, the ::before or ::after (style ps) of el, left inside
-  // the clip around it: el's own clip as well when it has a box, in whose
-  // content it renders. It renders where el's content starts or ends, which
-  // no Range measures there: it is set after the end of the text or box
-  // rendered before it, else before the start of the one after it, else at
-  // the start of the content of the box it renders in, each character as
-  // wide as its font draws it. Between it and a text or box outside el is
-  // el's other generated text, if any (an empty el's ::before pushes its
-  // ::after along). A character is kept as shownText keeps one. Generated
-  // text out of the flow (positioned, floated, or a block) of a boxed el is
-  // taken whole, as before.
-  const clippedGenerated = (el, which, text, ps) => {
+  // Where text, the ::before or ::after (style ps) of el, renders on
+  // screen, as {pos, top, bottom, leftward, widths}: pos is where its first
+  // character starts, going the way the text runs, each character as wide
+  // as its font draws it. Null when el has no box to render it in. It
+  // renders where el's content starts or ends, which no Range measures
+  // there: it is set after the end of the text or box rendered before it,
+  // else before the start of the one after it, else at the start of the
+  // content of the box it renders in. Between it and a text or box outside
+  // el is el's other generated text, if any (an empty el's ::before pushes
+  // its ::after along). Unless flow (where layout set it, as a line's end
+  // is measured), it is then moved as it is positioned: by its relative
+  // offsets, or, set absolutely (or fixed), against its containing block's
+  // padding box, and by any translation of a box it gets.
+  const placeGenerated = (el, which, text, ps, flow = false) => {
     const own = getComputedStyle(el).display !== 'contents';
-    if (own && (ps.display !== 'inline' || ps.float !== 'none'
-        || !['static', 'relative'].includes(ps.position))) return text;
     const box = own ? el : boxed(el);
-    const clip = clipBox(el, own), [l, t, r, b] = clip;
-    if (!box || !text || [l, t, r, b].every(v => Math.abs(v) === Infinity)) return text;
+    if (!box || !text) return null;
     // el's content runs from the START marker to the END one.
     const START = {}, END = {}, order = own ? [START] : [];
     const walk = node => {
@@ -3898,16 +3923,31 @@ _LOOK_JS = (
     };
     walk(box);
     if (own) order.push(END);
-    const rectsOf = n => {
+    // The box of n's first (or last) character or line box. A text node's
+    // own rects stop where an ellipsis cuts it; its characters' do not.
+    const rectsOf = (n, last) => {
       if (n === START || n === END) return [];
-      const range = document.createRange();
-      if (n.nodeType === 3) range.selectNodeContents(n);
-      return [...(n.nodeType === 3 ? range : n).getClientRects()]
-        .filter(q => q.width || q.height);
+      const some = q => q.width || q.height;
+      if (n.nodeType !== 3) return [...n.getClientRects()].filter(some);
+      const range = document.createRange(), ends = [];
+      for (let i = 0; i < n.data.length;) {
+        const len = n.data.codePointAt(i) > 0xffff ? 2 : 1;
+        ends.push([i, i + len]);
+        i += len;
+      }
+      if (last) ends.reverse();
+      for (const [from, to] of ends) {
+        range.setStart(n, from);
+        range.setEnd(n, to);
+        const qs = [...range.getClientRects()].filter(some);
+        if (qs.length) return qs;
+      }
+      return [];
     };
     const bs = getComputedStyle(box), bb = box.getBoundingClientRect();
     const sx = box.offsetWidth ? bb.width / box.offsetWidth : 1;
-    const leftward = (bs.direction === 'rtl') !== flipped(box)[0];
+    const [fx, fy] = flipped(box);
+    const leftward = (bs.direction === 'rtl') !== fx;
     const first = order.indexOf(START), last = order.indexOf(END);
     const at = which === '::before' ? first : last;
     // The other generated text's width, where it lies between this one and
@@ -3915,14 +3955,14 @@ _LOOK_JS = (
     const other = pseudoWidth(el, which === '::before' ? '::after' : '::before', sx);
     let x = null, top = 0, bottom = 0, after = true, shift = 0;
     for (let k = at - 1; k >= 0 && x === null; k--) {
-      const q = rectsOf(order[k]).pop();
+      const q = rectsOf(order[k], true).pop();
       if (q) {
         [x, top, bottom] = [leftward ? q.left : q.right, q.top, q.bottom];
         if (which === '::after' && k < first) shift = other;
       }
     }
     for (let k = at + 1; k < order.length && x === null; k++) {
-      const q = rectsOf(order[k])[0];
+      const q = rectsOf(order[k], false)[0];
       if (q) {
         [x, top, bottom, after] = [leftward ? q.right : q.left, q.top, q.bottom, false];
         if (which === '::before' && k > last) shift = other;
@@ -3943,14 +3983,115 @@ _LOOK_JS = (
     ctx.font = ps.font;
     const widths = [...text].map(ch => ctx.measureText(ch).width * sx);
     const total = widths.reduce((u, v) => u + v, 0);
-    // Where the first character starts, going the way the text runs.
-    let pos = after ? x : leftward ? x + total : x - total, out = '';
+    let pos = after ? x : leftward ? x + total : x - total;
+    if (flow) return {pos, top, bottom, leftward, widths};
+    // Offsets are in el's box's own axes: a reflected box moves them back.
+    const [ux, uy] = [(fx ? -1 : 1) * sx, (fy ? -1 : 1) * sx];
+    const px = v => (v === 'auto' ? null : parseFloat(v) || 0);
+    const [L, R, T, B] = [px(ps.left), px(ps.right), px(ps.top), px(ps.bottom)];
+    let [dx, dy] = [0, 0];
+    if (ps.position === 'relative') {
+      dx = L !== null && (R === null || ps.direction !== 'rtl') ? L : R !== null ? -R : 0;
+      dy = T !== null ? T : B !== null ? -B : 0;
+    } else if (ps.position === 'absolute' || ps.position === 'fixed') {
+      // The containing block: the nearest positioned box around (a fixed
+      // one's, only a transformed or contained box), else the viewport.
+      let cb = null;
+      for (let a = own ? el : flatParent(el); a && a !== document.documentElement;
+           a = flatParent(a)) {
+        const s = getComputedStyle(a);
+        if (s.display === 'contents' || s.display === 'inline') continue;
+        const holdsFixed = [s.transform, s.scale, s.rotate, s.translate,
+          s.perspective, s.filter].some(v => v !== 'none')
+          || /paint|layout|strict|content/.test(s.contain);
+        if (holdsFixed || (ps.position === 'absolute' && s.position !== 'static')) {
+          cb = a;
+          break;
+        }
+      }
+      let [cl, ct, cw, ch] = [0, 0, innerWidth, innerHeight];
+      if (cb) {
+        const cr = cb.getBoundingClientRect();
+        const cs = cb.offsetWidth ? cr.width / cb.offsetWidth : 1;
+        [cl, ct, cw, ch] = [cr.left + (cb.clientLeft - cb.scrollLeft) * cs,
+          cr.top + (cb.clientTop - cb.scrollTop) * cs, cb.clientWidth * cs,
+          cb.clientHeight * cs];
+      } else if (ps.position === 'absolute') {
+        [cl, ct] = [-scrollX, -scrollY];
+      }
+      const margin = side => (parseFloat(ps[`margin${side}`]) || 0) * sx;
+      const height = bottom - top;
+      // Set by an offset, else left where layout put it (its static place).
+      const lx = L !== null ? cl + L * sx + margin('Left')
+        : R !== null ? cl + cw - R * sx - margin('Right') - total : null;
+      if (lx !== null) pos = leftward ? lx + total : lx;
+      const ty = T !== null ? ct + T * sx + margin('Top')
+        : B !== null ? ct + ch - B * sx - margin('Bottom') - height : null;
+      if (ty !== null) [top, bottom] = [ty, ty + height];
+    }
+    if (ps.display !== 'inline') {
+      // A box takes a transform's translation (an inline box no transform).
+      const m = new DOMMatrix(ps.transform === 'none' ? undefined : ps.transform);
+      const [tx = '0', ty = '0'] = ps.translate === 'none' ? [] : ps.translate.split(/\s+/);
+      dx += m.e + (parseFloat(tx) || 0);
+      dy += m.f + (parseFloat(ty) || 0);
+    }
+    return {pos: pos + dx * ux, top: top + dy * uy, bottom: bottom + dy * uy,
+      leftward, widths};
+  };
+  // The part of text, the ::before or ::after (style ps) of el, left inside
+  // the clip around it (placeGenerated): el's own clip as well when it has a
+  // box, in whose content it renders, but for generated text set
+  // absolutely, which only a positioned box clips. A character is kept as
+  // shownText keeps one. Generated text out of the flow by a float or as a
+  // block (but set absolutely), or sticky, of a boxed el is taken whole, as
+  // before.
+  const clippedGenerated = (el, which, text, ps) => {
+    const own = getComputedStyle(el).display !== 'contents';
+    const placed = ['absolute', 'fixed'].includes(ps.position);
+    if (own && (ps.float !== 'none' || (ps.display !== 'inline' && !placed)
+        || !['static', 'relative', 'absolute', 'fixed'].includes(ps.position))) return text;
+    const clip = clipBox(el, own, placed ? ps.position : null);
+    const [l, t, r, b] = clip;
+    if ([l, t, r, b].every(v => Math.abs(v) === Infinity)) return text;
+    const at = placeGenerated(el, which, text, ps);
+    if (!at) return text;
+    const {leftward, widths, top, bottom} = at;
+    let pos = at.pos, out = '';
     [...text].forEach((ch, i) => {
       const [from, to] = leftward ? [pos - widths[i], pos] : [pos, pos + widths[i]];
       pos = leftward ? from : to;
       const q = {left: from, right: to, top, bottom};
       if (/\s/.test(ch) || (within(q, clip) && !ellipsized(q, clip))) out += ch;
     });
+    return out;
+  };
+  // The boxes of the ::before and ::after text set in box's lines (box's
+  // own, and any element's in it that renders in its flow), where layout
+  // set them: a line's end, for an ellipsis, is measured with them.
+  const generatedLines = box => {
+    const out = [];
+    for (const el of [box, ...box.querySelectorAll('*')]) {
+      for (const which of ['::before', '::after']) {
+        const ps = getComputedStyle(el, which);
+        const c = ps.content;
+        if (!c || c === 'none' || c === 'normal' || ps.display === 'none'
+            || ps.float !== 'none' || ['absolute', 'fixed'].includes(ps.position)) continue;
+        let text;
+        try {
+          text = contentText(el, c);
+        } catch (e) {
+          if (e instanceof Unreadable) continue;
+          throw e;
+        }
+        const at = placeGenerated(el, which, text, ps, true);
+        if (!at) continue;
+        const total = at.widths.reduce((u, v) => u + v, 0);
+        const [left, right] = at.leftward ? [at.pos - total, at.pos] : [at.pos, at.pos + total];
+        out.push({left, right, top: at.top, bottom: at.bottom, width: total,
+          height: at.bottom - at.top});
+      }
+    }
     return out;
   };
   const pseudoText = (el, which, before) => {
@@ -3978,6 +4119,8 @@ _LOOK_JS = (
   // <ol start="10">) numbers it: Unreadable, never left out. Only a
   // gradient is sure to draw in its place: a url() image that fails to
   // load leaves the counter shown, and whether it loaded cannot be told.
+  // A string is left out whenever a url() image is set: one that loads
+  // hides it, and text the screen may not show is never read.
   const BULLETS = new Set(['none', 'disc', 'circle', 'square', 'disclosure-open',
     'disclosure-closed']);
   const GRADIENT = /^(repeating-)?(linear|radial|conic)-gradient\(/;
@@ -3986,7 +4129,11 @@ _LOOK_JS = (
       return pseudoText(el, '::marker', before);
     }
     if (GRADIENT.test(s.listStyleImage) || BULLETS.has(s.listStyleType)) return '';
-    if (/^["']/.test(s.listStyleType)) return contentText(el, s.listStyleType);
+    // A string drawn only when no image is: never read with a url() image,
+    // which may have loaded in its place.
+    if (/^["']/.test(s.listStyleType)) {
+      return s.listStyleImage === 'none' ? contentText(el, s.listStyleType) : '';
+    }
     throw new Unreadable('counter list marker');
   };
   const NO_VALUE = new Set(['password', 'hidden', 'checkbox', 'radio', 'file',
@@ -4391,13 +4538,53 @@ _UNDER_POINT_JS = """(el, [x, y]) => {
   return false;
 }"""
 
+#: Whether a control takes a press: not :disabled, and no aria-disabled
+#: "true" on it or, nearest first, up the tree it renders in.
+_PRESSABLE_JS = """el => {
+  if (el.matches(':disabled')) return false;
+  for (let e = el; e; e = e.assignedSlot || e.parentElement
+       || (e.parentNode && e.parentNode.host) || null) {
+    if (e.hasAttribute('aria-disabled')) {
+      return e.getAttribute('aria-disabled').trim().toLowerCase() !== 'true';
+    }
+  }
+  return true;
+}"""
+
+#: A point in the viewport off the element (the corners first, then beside
+#: it), where the pointer can rest before coming onto it again; null for
+#: none.
+_OFF_POINT_JS = """el => {
+  const r = el.getBoundingClientRect(), w = innerWidth, h = innerHeight;
+  const cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
+  const on = (x, y) => {
+    let hit = document.elementFromPoint(x, y);
+    while (hit && hit.shadowRoot) {
+      const inner = hit.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
+    for (let e = hit; e; e = e.assignedSlot || e.parentElement
+         || (e.parentNode && e.parentNode.host) || null) {
+      if (e === el) return true;
+    }
+    return false;
+  };
+  for (const [x, y] of [[0, 0], [w - 1, 0], [0, h - 1], [w - 1, h - 1],
+       [r.left - 2, cy], [r.right + 2, cy], [cx, r.top - 2], [cx, r.bottom + 2]]) {
+    if (x >= 0 && y >= 0 && x < w && y < h && !on(x, y)) return [x, y];
+  }
+  return null;
+}"""
+
 
 class _PlaywrightPager:
     def __init__(self, kernel: PlaywrightAnchorKernel, **anchors: Any) -> None:
         self.k = kernel
         self.a = anchors
         #: Where the pointer was brought onto Copy, and onto Next: they are
-        #: pressed there, the pointer never moved onto them again.
+        #: pressed there, the pointer never moved onto them again, and only
+        #: while it still rests there (:attr:`PlaywrightAnchorKernel.pointer_at`).
         self._copy_point: tuple[float, float] | None = None
         self._next_point: tuple[float, float] | None = None
 
@@ -4583,24 +4770,37 @@ class _PlaywrightPager:
         if not handle.evaluate(_UNDER_POINT_JS, [x, y]):
             raise Escalation("STALE_PAGE", "the control is covered")
         k.page.mouse.move(x, y)
+        k.pointer_at = (x, y)
         return x, y
 
-    def _still_under(self, anchor_id: str, point: tuple[float, float]) -> Any:
+    def _still_under(
+        self, anchor_id: str, point: tuple[float, float], disabled: str = "STALE_PAGE"
+    ) -> Any:
         """The anchor's first shown element, still where the pointer rests
-        on it; ``STALE_PAGE`` when it moved, went or is covered."""
+        on it and still taking a press; ``STALE_PAGE`` when it moved, went
+        or is covered, or the pointer was moved off it (a dialog answered),
+        and ``disabled`` when it no longer takes a press."""
+        if self.k.pointer_at != point:
+            raise Escalation("STALE_PAGE", "the pointer was moved off the control")
         handle = self._shown_element(anchor_id)
         if handle is None or not handle.evaluate(_UNDER_POINT_JS, list(point)):
             raise Escalation(
                 "STALE_PAGE", "the control is no longer where the pointer rests"
             )
+        # Playwright takes aria-disabled from the DOM parent, not the slot a
+        # control renders in: both are asked.
+        if not handle.is_enabled() or not handle.evaluate(_PRESSABLE_JS):
+            raise Escalation(disabled, "the control does not take a press")
         return handle
 
-    def _press_in_place(self, anchor_id: str, point: tuple[float, float]) -> None:
+    def _press_in_place(
+        self, anchor_id: str, point: tuple[float, float], disabled: str = "STALE_PAGE"
+    ) -> None:
         """Press where the pointer rests, on the anchor, without moving it:
         moving it away and back would bring it onto the control again,
         unchecked. Writes are watched from the press itself."""
         k = self.k
-        self._still_under(anchor_id, point)
+        self._still_under(anchor_id, point, disabled)
         if k.catalog.spec(anchor_id).commits:
             k._arm_commit_watch()
         k.page.mouse.down()
@@ -4612,10 +4812,13 @@ class _PlaywrightPager:
         timeout = self.k.timeout_ms
         anchor = self.a["copy_anchor"]
         point, self._copy_point = self._copy_point, None
-        if point is not None:
+
+        def check() -> None:
             # Copy must still be where :meth:`point_at_copy` left the
-            # pointer, checked before the write fence counts a commit.
-            self._still_under(anchor, point)
+            # pointer, enabled, the pointer still on it once any dialog is
+            # answered: checked before the write fence counts a commit.
+            if point is not None:
+                self._still_under(anchor, point)
 
         def click() -> None:
             if point is not None:
@@ -4625,7 +4828,7 @@ class _PlaywrightPager:
 
         # The copy control goes through the same write fence as any other
         # control the catalog marks as committing.
-        self.k._step(click, settle=True, anchor_id=anchor)
+        self.k._step(click, settle=True, anchor_id=anchor, check=check)
         return str(page.evaluate("() => navigator.clipboard.readText()"))
 
     def point_at_body(self) -> None:
@@ -4634,7 +4837,18 @@ class _PlaywrightPager:
         when no body shows (a note marked in error may have none)."""
         handle = self._shown_element(self.a["body_anchor"])
         if handle is not None:
-            self.k._step(lambda: handle.hover(timeout=self.k.timeout_ms), settle=True)
+            self.k._step(lambda: self._enter(handle), settle=True)
+
+    def _enter(self, handle: Any) -> None:
+        """Bring the pointer onto ``handle`` from off it: a pointer left on
+        the body across a scroll would never enter the item now there, whose
+        copy control shows only as the pointer enters."""
+        k = self.k
+        k.pointer_at = None
+        off = handle.evaluate(_OFF_POINT_JS)
+        if off is not None:
+            k.page.mouse.move(*off)
+        handle.hover(timeout=k.timeout_ms)
 
     def _point_at_body(self) -> None:
         # Many apps show a copy button only while the pointer is over the
@@ -4643,7 +4857,7 @@ class _PlaywrightPager:
         handle = self._shown_element(self.a["body_anchor"])
         if handle is None:
             raise Escalation("STALE_PAGE", "the body is not on screen")
-        handle.hover(timeout=self.k.timeout_ms)
+        self._enter(handle)
 
     def point_at_copy(self) -> None:
         """Bring the pointer onto the body, then onto Copy, pressing nothing:
@@ -4697,20 +4911,22 @@ class _PlaywrightPager:
         anchor = self.a["next_anchor"]
         k = self.k
         point, self._next_point = self._next_point, None
-        if not self._visible(anchor):
+        # Only a page with no Next pointed at turns by scrolling: a Next the
+        # pointer was brought onto that is gone now halts (_still_under).
+        if point is None and not self._visible(anchor):
             k.page.mouse.wheel(0, 600)
             return
-        if point is not None:
+
+        def check() -> None:
             # Next must still be where :meth:`point_at_next` left the
             # pointer: one moved there brought another item up.
-            self._still_under(anchor, point)
+            if point is not None:
+                self._still_under(anchor, point, "NEXT_UNKNOWN")
 
         def click() -> Any:
-            handle = (
-                self._still_under(anchor, point)
-                if point is not None
-                else self._shown_element(anchor)
-            )
+            if point is not None:
+                return self._press_in_place(anchor, point, "NEXT_UNKNOWN")
+            handle = self._shown_element(anchor)
             if handle is None:
                 raise Escalation("STALE_PAGE", "Next is not on screen")
             # Playwright takes aria-disabled from the DOM parent, not the slot
@@ -4720,11 +4936,9 @@ class _PlaywrightPager:
                     "NEXT_UNKNOWN",
                     "Next reads enabled but the browser will not press it",
                 )
-            if point is not None:
-                return self._press_in_place(anchor, point)
             return k._click_now(handle, anchor)
 
-        k._step(click, settle=True, anchor_id=anchor)
+        k._step(click, settle=True, anchor_id=anchor, check=check)
 
     def wait(self, seconds: float) -> None:
         self.k.wait(seconds)

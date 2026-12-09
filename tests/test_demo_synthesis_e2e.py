@@ -3655,6 +3655,239 @@ def test_skipped_notes_told_apart_only_by_a_hover_label_are_passed(
         context.close()
 
 
+# --- Codex R18: pointer reset, disabled Copy, vanishing Next, clipped text ------
+
+
+class _AnyDialog:
+    """A branch table that approves every dialog, answered "OK"."""
+
+    def match(self, **_kw: Any) -> Any:
+        from types import SimpleNamespace
+
+        return SimpleNamespace(branch_id="ok", chosen_option="OK")
+
+
+def test_a_dialog_answered_after_copy_is_pointed_at_never_presses_elsewhere(
+    env: Env,
+) -> None:
+    import dataclasses
+
+    # Copy's first pointerenter opens a known dialog; its OK sits over
+    # another button, where the pointer rests once OK is pressed.
+    site = _status_site(
+        '<span id="status">Final</span>',
+        "document.body.insertAdjacentHTML('beforeend', `"
+        '<button id="other" style="position:fixed;left:400px;top:300px;'
+        'width:80px;height:30px">Other</button><div class="modal" hidden'
+        ' style="position:fixed;left:380px;top:280px;width:200px;height:80px;'
+        'background:#fff;z-index:9"><span class="modal-title">Session note'
+        '</span><button class="option" style="position:absolute;left:20px;'
+        'top:20px;width:80px;height:30px">OK</button></div>'
+        "`);"
+        "let shown = false; window.copies = 0; window.others = 0;"
+        "const copy = document.getElementById('copy');"
+        "const modal = document.querySelector('.modal');"
+        "copy.addEventListener('click', () => { window.copies++; });"
+        "document.getElementById('other').onclick = () => { window.others++; };"
+        "modal.querySelector('.option').onclick = () => { modal.hidden = true; };"
+        "copy.onpointerenter = () => { if (!shown) { shown = true;"
+        " modal.hidden = false; } };",
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        kernel.interrupts = InterruptState(
+            table=_AnyDialog(), portal_origin="review.example"
+        )
+        anchors = kernel.catalog.anchors
+        anchors["copy"] = dataclasses.replace(anchors["copy"], commits=True)
+        with pytest.raises(Escalation) as exc:
+            _collect_with_status(kernel)
+        assert exc.value.code == "STALE_PAGE"
+        assert kernel.commits_sent == 0
+        assert kernel.page.evaluate("[window.copies, window.others]") == [0, 0]
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "attribute", ["aria-disabled", "disabled"], ids=["aria", "native"]
+)
+def test_a_disabled_copy_is_never_pressed(env: Env, attribute: str) -> None:
+    import dataclasses
+
+    site = _status_site(
+        '<span id="status">Final</span>',
+        "window.copies = 0; const copy = document.getElementById('copy');"
+        "copy.addEventListener('click', () => { window.copies++; });"
+        f"copy.setAttribute('{attribute}', 'true');",
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        anchors = kernel.catalog.anchors
+        anchors["copy"] = dataclasses.replace(anchors["copy"], commits=True)
+        with pytest.raises(Escalation) as exc:
+            _collect_with_status(kernel)
+        assert exc.value.code == "STALE_PAGE"
+        assert kernel.commits_sent == 0
+        assert kernel.page.evaluate("window.copies") == 0
+    finally:
+        context.close()
+
+
+def test_a_next_that_vanishes_as_the_pointer_reaches_it_never_turns_to_scrolling(
+    env: Env,
+) -> None:
+    # Next hides on the pointer's arrival; a scroll would turn the page,
+    # unasked for, to a note the pointer was never brought to Next for.
+    site = _THREE_NOTES_SITE.replace(
+        "show(1);</script>",
+        "let hid = false; const nx = document.getElementById('next');"
+        "nx.onpointerenter = () => { if (!hid) { hid = true;"
+        " nx.style.display = 'none'; } };"
+        "window.addEventListener('wheel', () => { if (at < 3) show(at + 1); });"
+        "show(1);</script>",
+    )
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        kernel = _site_kernel(
+            context, site, ("item", "next", "copy", "body", "header", "title"), {}
+        )
+        with pytest.raises(Escalation) as exc:
+            _collect_notes(kernel)
+        assert exc.value.code == "STALE_PAGE"
+        assert kernel.page.inner_text("#title") == "Title 1"
+    finally:
+        context.close()
+
+
+#: A 1x1 PNG that loads.
+_PNG_1X1 = (
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4"
+    "2mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+)
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        # A fifth of a pixel too narrow: the ellipsis covers the last "a",
+        # though the whole-pixel scroll and client widths are equal.
+        '<span style="display:inline-block;font-family:monospace;'
+        "width:calc(10ch - .2px);overflow:hidden;white-space:nowrap;"
+        'text-overflow:ellipsis;vertical-align:top">Rivera,Ana</span>',
+        # ::after pushes the line past the edge: the ellipsis covers the
+        # last "a", which fits on its own.
+        '<style>.h::after{content:"|"}</style><span class="h" style="'
+        "display:inline-block;font-family:monospace;width:10ch;overflow:hidden;"
+        'white-space:nowrap;text-overflow:ellipsis;vertical-align:top">'
+        "Rivera,Ana</span>",
+        # Generated text moved past its own clip by a relative offset.
+        '<style>.h::after{content:"Rivera, Ana";position:relative;left:30ch}'
+        '</style><span class="h" style="display:inline-block;font-family:'
+        "monospace;width:30ch;overflow:hidden;white-space:nowrap;"
+        'vertical-align:top">Other | </span>',
+        # ... below it.
+        '<style>.h::after{content:"Rivera, Ana";position:relative;top:3em}'
+        '</style><span class="h" style="display:inline-block;font-family:'
+        "monospace;width:30ch;overflow:hidden;white-space:nowrap;"
+        'vertical-align:top">Other | </span>',
+        # ... back before it, from the right.
+        '<style>.h::before{content:"Rivera, Ana ";position:relative;right:40ch}'
+        '</style><span class="h" style="display:inline-block;font-family:'
+        "monospace;width:30ch;overflow:hidden;white-space:nowrap;"
+        'vertical-align:top">Other | </span>',
+        # Generated text with no box, moved past the clip around it.
+        '<style>.g::after{content:"Rivera, Ana";position:relative;left:30ch}'
+        '</style><span style="display:inline-block;font-family:monospace;'
+        'width:30ch;overflow:hidden;white-space:nowrap;vertical-align:top">'
+        'Other | <span class="g" style="display:contents"></span></span>',
+        # ... set past it absolutely.
+        '<style>.g::after{content:"Rivera, Ana";position:absolute;left:30ch;'
+        'top:0}</style><span style="display:inline-block;position:relative;'
+        "font-family:monospace;width:30ch;overflow:hidden;white-space:nowrap;"
+        'vertical-align:top">Other | <span class="g" style="display:contents">'
+        "</span></span>",
+        # A boxed element's generated text set past its clip absolutely.
+        '<style>.h::after{content:"Rivera, Ana";position:absolute;left:30ch;'
+        'top:0}</style><span class="h" style="display:inline-block;position:'
+        "relative;font-family:monospace;width:30ch;overflow:hidden;"
+        'white-space:nowrap;vertical-align:top">Other | </span>',
+        # A marker image that loads shows in place of the string.
+        '<ul style="margin:0"><li style="list-style-type:\\\'Rivera, Ana \\\';'
+        f'list-style-image:url({_PNG_1X1})">Other Record</li></ul>',
+    ],
+    ids=[
+        "fractional-ellipsis",
+        "ellipsis-pushed-by-generated-text",
+        "relative-left-past-the-clip",
+        "relative-top-below-the-clip",
+        "relative-right-before-the-clip",
+        "relative-past-the-clip-no-box",
+        "absolute-past-the-clip-no-box",
+        "absolute-past-its-own-clip",
+        "loaded-image-marker",
+    ],
+)
+def test_identity_text_the_screen_does_not_paint_is_never_read(
+    env: Env, header: str
+) -> None:
+    site = _status_site(
+        '<span id="status">Final</span>',
+        f"document.getElementById('header').innerHTML = '{header}';",
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        with pytest.raises(Escalation) as exc:
+            _collect_with_status(kernel)
+        assert exc.value.code == "WRONG_RECORD"
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        # Moved by a relative offset, still inside its clip.
+        '<style>.h::after{content:"Rivera, Ana";position:relative;left:2ch}'
+        '</style><span class="h" style="display:inline-block;font-family:'
+        "monospace;width:30ch;overflow:hidden;white-space:nowrap;"
+        'vertical-align:top">Other | </span>',
+        # Set absolutely inside the clip around it.
+        '<style>.g::after{content:"Rivera, Ana";position:absolute;left:12ch;'
+        'top:0}</style><span style="display:inline-block;position:relative;'
+        "font-family:monospace;width:30ch;overflow:hidden;white-space:nowrap;"
+        'vertical-align:top">Other | <span class="g" style="display:contents">'
+        "</span></span>",
+    ],
+    ids=["relative-inside-the-clip", "absolute-inside-the-clip-no-box"],
+)
+def test_positioned_identity_text_inside_its_clip_is_read(
+    env: Env, header: str
+) -> None:
+    site = _status_site(
+        '<span id="status">Final</span>',
+        f"document.getElementById('header').innerHTML = '{header}';",
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        assert _collect_with_status(kernel) == [{"text": "Body A"}]
+    finally:
+        context.close()
+
+
+def test_skipped_scrolled_notes_told_apart_only_by_a_hover_label_are_passed(
+    env: Env,
+) -> None:
+    # The pointer rests on the body across the scroll: note 2's label shows
+    # only once the pointer leaves the body and comes back.
+    site = _status_hover_site(["In Error", "In Error", "Final"], "", scroll=True)
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        assert _collect_with_status(kernel) == [{"text": "Stable."}]
+    finally:
+        context.close()
+
+
 # ---------------------------------------------------------------------------
 # Gate 4: 30-row batch with crystallization
 # ---------------------------------------------------------------------------

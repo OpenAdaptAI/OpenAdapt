@@ -2495,6 +2495,157 @@ def test_an_ocr_note_that_changes_as_the_pointer_reaches_copy_is_never_copied(
         context.close()
 
 
+# --- Codex R18: pressed in place, a region's control moved, dialogs ----------
+
+
+def _ocr_hover_kernel(context: Any, body: str, catalog: Any = None) -> Any:
+    context.route(
+        "https://pixel-notes.example/",
+        lambda route: route.fulfill(content_type="text/html", body=body),
+    )
+    page = context.new_page()
+    kernel = PixelAnchorKernel(
+        pixel.PlaywrightPixelScreen(page),
+        catalog or pixel_catalog(),
+        InterruptState(table=LivingBranchTable(), portal_origin=PORTAL),
+    )
+    kernel.goto("https://pixel-notes.example/")
+    return page, kernel
+
+
+def _collect_ocr_notes(kernel: Any) -> list[dict[str, str]]:
+    return kernel.collect_paginated(
+        item_anchor="note_item",
+        next_anchor="note_next",
+        copy_anchor="note_copy",
+        body_anchor="note_body",
+        identity_anchor="chart_header",
+        fields={"date": "note_date", "status": "note_status"},
+        identity={"last": "Hartwell", "mrn": "123"},
+    )
+
+
+@pytest.mark.parametrize("control", ["copy", "next"])
+def test_an_ocr_press_sends_no_second_pointer_move(env: Env, control: str) -> None:
+    # The control's second pointermove brings up note 2: a press that moves
+    # the pointer there again (as mouse.click does) copies note 2's body or
+    # skips note 2. Pressed where the pointer rests, all three are read.
+    body = _HOVER_NOTES_PAGE.replace(
+        '<button class="btn" style="left:20px;top:250px"',
+        '<button class="btn" id="copy" style="left:20px;top:250px"',
+    ).replace(
+        "document.getElementById('next').onpointerenter = () => {"
+        " if (!entered) { entered = true; show(2); } };",
+        f"let moves = 0; document.getElementById('{control}').onpointermove ="
+        " () => { if (++moves === 2) show(2); };",
+    )
+    context = env.browser.new_context(
+        viewport=VIEWPORT, permissions=["clipboard-read", "clipboard-write"]
+    )
+    try:
+        _page, kernel = _ocr_hover_kernel(context, body)
+        notes = _collect_ocr_notes(kernel)
+        assert [n["text"] for n in notes] == [
+            "Pressure ulcer reviewed.",
+            "Wound dressing changed.",
+            "Discharge plan agreed.",
+        ]
+    finally:
+        context.close()
+
+
+def test_an_ocr_region_copy_that_moves_aside_on_hover_is_never_pressed(
+    env: Env,
+) -> None:
+    import dataclasses
+
+    # Copy moves aside as the pointer reaches it, uncovering an unlabeled
+    # button in the region declared for Copy.
+    body = _HOVER_NOTES_PAGE.replace(
+        '<button class="btn" style="left:20px;top:250px"',
+        '<button class="btn" id="decoy" style="left:20px;top:250px;width:80px;'
+        'height:36px" onclick="window.decoys++"></button>'
+        '<button class="btn" id="copy" style="left:20px;top:250px;z-index:1"',
+    ).replace(
+        "document.getElementById('next').onpointerenter = () => {"
+        " if (!entered) { entered = true; show(2); } };",
+        "window.decoys = 0; document.getElementById('copy').onpointerenter ="
+        " e => { e.target.style.top = '320px'; };",
+    )
+    cat = pixel_catalog()
+    copy = dataclasses.replace(cat.anchors["note_copy"], selector="region:15,245,90,45")
+    cat = dataclasses.replace(cat, anchors={**cat.anchors, "note_copy": copy})
+    context = env.browser.new_context(
+        viewport=VIEWPORT, permissions=["clipboard-read", "clipboard-write"]
+    )
+    try:
+        page, kernel = _ocr_hover_kernel(context, body, cat)
+        with pytest.raises(Escalation) as exc:
+            _collect_ocr_notes(kernel)
+        assert exc.value.code == "STALE_PAGE"
+        assert page.evaluate("window.decoys") == 0
+    finally:
+        context.close()
+
+
+def test_an_ocr_dialog_answered_after_copy_is_pointed_at_never_presses_elsewhere(
+    env: Env,
+) -> None:
+    from types import SimpleNamespace
+
+    from openadapt.demo_synthesis import ModalSnapshot
+
+    # Copy's first pointerenter opens a known dialog; answering it leaves the
+    # pointer over another button. Copy is pressed only where the pointer
+    # was brought onto it.
+    body = _HOVER_NOTES_PAGE.replace(
+        '<button class="btn" style="left:20px;top:250px"',
+        '<button class="btn" id="other" style="left:500px;top:400px"'
+        ' onclick="window.others++">Other</button>'
+        '<button class="btn" id="copy" style="left:20px;top:250px"',
+    ).replace(
+        "document.getElementById('next').onpointerenter = () => {"
+        " if (!entered) { entered = true; show(2); } };",
+        "window.others = 0; window.dialog = false;"
+        " document.getElementById('copy').onpointerenter = () => {"
+        " if (!entered) { entered = true; window.dialog = true; } };",
+    )
+    context = env.browser.new_context(
+        viewport=VIEWPORT, permissions=["clipboard-read", "clipboard-write"]
+    )
+    try:
+        page, kernel = _ocr_hover_kernel(context, body)
+        page.evaluate(
+            "window.copies = 0; document.getElementById('copy')"
+            ".addEventListener('click', () => { window.copies++; })"
+        )
+        kernel.interrupts = InterruptState(
+            table=SimpleNamespace(
+                match=lambda **_kw: SimpleNamespace(branch_id="ok", chosen_option="OK")
+            ),
+            portal_origin=PORTAL,
+        )
+
+        def probe() -> Any:
+            if page.evaluate("window.dialog"):
+                return ModalSnapshot(words=[], options=["OK"])
+            return None
+
+        def choose(_option: str) -> None:
+            # As an answer's click does: the pointer goes to the dialog.
+            page.evaluate("window.dialog = false")
+            kernel._send_click((520, 410), kernel.require_document())
+
+        kernel.probe_modal = probe  # type: ignore[method-assign]
+        kernel.choose_modal_option = choose  # type: ignore[method-assign]
+        with pytest.raises(Escalation) as exc:
+            _collect_ocr_notes(kernel)
+        assert exc.value.code == "STALE_PAGE"
+        assert page.evaluate("[window.copies, window.others]") == [0, 1]
+    finally:
+        context.close()
+
+
 # --- a click goes only to the document its capture showed --------------------------
 
 
