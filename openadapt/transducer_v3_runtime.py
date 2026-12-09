@@ -310,19 +310,35 @@ def _is_value(shown: str, value: str) -> bool:
 
 
 def _contradicts(text: str, label: str, value: str) -> bool:
-    """``text`` shows the field ``label`` with a value, and none of the
-    values it shows there is the whole ``value``."""
-    own = [v for v in _field_values(text, label) if v] if label else []
+    """``text`` shows the field ``label``, and none of the values it shows
+    there is the whole ``value``: an explicitly empty field (``Notes:`` then
+    ``Previous Notes: Ships Monday``) reads ``""``, not its history."""
+    own = _field_values(text, label) if label else []
     return bool(own) and not any(_is_value(v, value) for v in own)
+
+
+#: Where :attr:`V3EpisodeState.reopened_fields` keeps a field the record's
+#: read-back text showed, apart from any form's control.
+_TEXT = "\x00text"
+
+
+def _not_refused(back: Mapping[str, Any]) -> bool:
+    """A read-back with no ``verified`` flag, or one whose flag is exactly
+    ``True``: ``"false"``, ``0`` or ``None`` is a refusal, as ``False`` is
+    (:func:`~openadapt.transducer_fact_ledger.verifier_passed`)."""
+    return back.get("verified", True) is True
 
 
 def _names_other_record(text: str, pins: Mapping[str, str]) -> bool:
     """``text`` shows a pinned field's own label with another value (``Name:
     Echo Co`` when ``Delta Co`` is pinned): it is another record's screen,
-    not one that merely omits the identity."""
+    not one that merely omits the identity. A screen that also names the
+    pinned record (``Name: Echo Co`` beside ``Name: Delta Co``) still names
+    another: which record it saves is not known."""
     return any(
-        _contradicts(text, _norm_text(str(key).replace("_", " ")), _norm_text(value))
+        v and not _is_value(v, _norm_text(value))
         for key, value in pins.items()
+        for v in _field_values(text, _norm_text(str(key).replace("_", " ")))
     )
 
 
@@ -566,9 +582,10 @@ class V3EpisodeState:
     screen_on_record: bool = False
     # The current screen shows another record than the pinned one.
     screen_off_record: bool = False
-    # (own label, value) of each reopened control on the current screen, when
-    # it shows the pinned record.
-    reopened_fields: list[tuple[str, str]] = field(default_factory=list)
+    # (own label, container, value) of each reopened control the pinned
+    # record's screens showed since the latest save, and (label, _TEXT, value)
+    # of each obligation field their read-back text showed.
+    reopened_fields: list[tuple[str, str, str]] = field(default_factory=list)
     # Commits saved on a screen of another record (this process's, or the
     # WAL's after a restart), with or without a typed value.
     off_record_commits: set[int] = field(default_factory=set)
@@ -1396,7 +1413,8 @@ class TransducerV3Hooks:
         """Remember which control each typed or selected value went into."""
         kind = _type(action)
         raw = _raw(action) or {}
-        pairs: list[tuple[Any, Any]] = []
+        # (selector, value, what names the control: the action, or its plan field)
+        pairs: list[tuple[Any, Any, Any]] = []
         labels: dict[str, str] = {}
         if kind in ("fill", "type", "input", "set_value", "select"):
             target = (
@@ -1412,7 +1430,7 @@ class TransducerV3Hooks:
                 or (raw.get("parsed_json") or {}).get("value")
                 or (raw.get("parsed_json") or {}).get("text")
             )
-            pairs.append((target, value))
+            pairs.append((target, value, action))
             on_screen = self._screen_map(observation)
             if (
                 target
@@ -1424,7 +1442,7 @@ class TransducerV3Hooks:
                 ep.plan_labels[str(target)] = _norm_text(str(target))
         elif kind == "fill_form":
             for write in _plan_fields(raw):
-                pairs.append((write.get("selector"), write.get("value")))
+                pairs.append((write.get("selector"), write.get("value"), write))
                 # A field with no name of its own is keyed by its selector.
                 label = _norm_text(
                     write.get("field_name")
@@ -1450,12 +1468,12 @@ class TransducerV3Hooks:
         by_selector = self._screen_index(
             self._screen_controls(observation, ep.plan_labels), 2
         )
-        for target, value in pairs:
+        for target, value, source in pairs:
             selector = str(target or "")
             hit = smap.get(selector)
             if hit is None or not hit[0] or value is None:
                 continue
-            at = self._typed_control(ep, by_selector.get(selector, []), action)
+            at = self._typed_control(ep, by_selector.get(selector, []), source)
             key, dom_id, container = (
                 (at[0], at[1], at[3]) if at is not None else (hit[0], "", hit[1])
             )
@@ -1471,7 +1489,8 @@ class TransducerV3Hooks:
         ep: V3EpisodeState, found: Sequence[Control], action: Any
     ) -> Control | None:
         """The control a fill typed into, among the labelled screen controls
-        at its selector: the one with the DOM id or label the action names,
+        at its selector: the one with the DOM id or label the action (or its
+        form plan's field) names,
         else the one in the form the agent is filling (its latest draft's),
         else the first listed."""
         raw = _raw(action) or {}
@@ -1693,13 +1712,14 @@ class TransducerV3Hooks:
             w for w in ep.writes if w.commit_index == commit_index and not w.restored
         ]
         # A retry of a commit from before a restart keeps the writes the WAL
-        # already holds for it, except a control this retry typed again.
+        # already holds for it, except a control this retry typed again into
+        # the form it saved (one typed outside it was not submitted).
         kept = [
             w
             for w in ep.writes
             if w.commit_index == commit_index
             and w.restored
-            and not any(_overwrites(n, w) for n in new)
+            and not any(n.in_form and _overwrites(n, w) for n in new)
         ]
         return [
             {
@@ -2007,7 +2027,7 @@ class TransducerV3Hooks:
         # write is found by its locator even when the control's label changed
         # since the save (an unlabelled ``#n`` that now reads ``Notes``).
         located: list[tuple[Control, str]] = []
-        shown_fields: list[tuple[str, str]] = []
+        shown_fields: list[tuple[str, str, str]] = []
         for el in dom or []:
             if isinstance(el, Mapping) and el.get("reopened") is True:
                 key = _field_key(el)
@@ -2018,7 +2038,7 @@ class TransducerV3Hooks:
                     _container_of(el),
                 )
                 shown_value = _norm_text(el.get("value") or "")
-                shown_fields.append((_label_of(control), shown_value))
+                shown_fields.append((_label_of(control), control[3], shown_value))
                 if key:
                     reopened.setdefault(key, []).append((control, shown_value))
                 if control[1] or control[2]:
@@ -2027,10 +2047,34 @@ class TransducerV3Hooks:
         # record showed for it; one it does not render (an identity-only
         # page) keeps it: an empty Dose seen on the reopened form is still
         # empty there until a screen shows it filled or another save runs.
-        labels_now = {label for label, _v in shown_fields}
-        ep.reopened_fields = [
-            f for f in ep.reopened_fields if f[0] not in labels_now
-        ] + shown_fields
+        # A control replaces what its own form showed (another form's ``Dose``
+        # says nothing of the record's) and the record's text, a summary of
+        # the field it is; the text replaces every earlier view of its field.
+        # A screen whose scope does not name the latest save only adds what
+        # was not seen: it clears nothing.
+        text_fields = [
+            (label, _TEXT, v)
+            for label in {_norm_text(ob.label) for ob in ep.obligations}
+            if label
+            for v in _field_values(raw_text, label)
+            if v
+        ]
+        if self.owner._scope_names(state, back, self.owner._latest_commit_index(state)):
+            controls_now = {(label, place) for label, place, _v in shown_fields}
+            text_now = {label for label, _p, _v in text_fields}
+            kept = [
+                f
+                for f in ep.reopened_fields
+                if f[:2] not in controls_now
+                and f[0] not in text_now
+                and not (f[1] == _TEXT and any(f[0] == c[0] for c in controls_now))
+            ]
+        else:
+            kept = list(ep.reopened_fields)
+            seen = {f[:2] for f in kept}
+            shown_fields = [f for f in shown_fields if f[:2] not in seen]
+            text_fields = [f for f in text_fields if f[:2] not in seen]
+        ep.reopened_fields = kept + shown_fields + text_fields
         for w in ep.writes:
             if w.superseded or not w.value.strip():
                 continue
@@ -2400,13 +2444,20 @@ class TransducerV3Hooks:
         shows there holds the expected one."""
         want = _norm_text(ob.expected_value)
         # A reopened control is the field itself: shown empty, it holds no
-        # value, so another field's value never stands for it.
-        shown = [v for v in _field_values(text, _norm_text(ob.label)) if v] + [
-            v
-            for label, v in ep.reopened_fields
-            if label and label_names_obligation(ob, label)
-        ]
-        return bool(shown) and not any(_whole_token(want, v) for v in shown)
+        # value, so another field's value never stands for it. Each form (and
+        # the record's text) that showed the field must hold the value: one
+        # form's ``Dose: 5`` never stands for the record form's empty Dose,
+        # nor this ``text`` for what the record's text showed before.
+        groups: dict[str, list[str]] = {
+            "\x00now": [v for v in _field_values(text, _norm_text(ob.label)) if v]
+        }
+        for label, place, v in ep.reopened_fields:
+            if label and label_names_obligation(ob, label):
+                groups.setdefault(place, []).append(v)
+        return any(
+            shown and not any(_whole_token(want, v) for v in shown)
+            for shown in groups.values()
+        )
 
     # -- done gate --------------------------------------------------------
     def readback(
@@ -2431,8 +2482,9 @@ class TransducerV3Hooks:
             "is_editable": bool(raw_obs.get("is_editable") or raw_obs.get("editable")),
             "is_toast": bool(raw_obs.get("is_toast") or raw_obs.get("toast")),
         }
-        if raw_obs.get("verified") is False:
-            out["verified"] = False
+        verified = raw_obs.get("verified", True)
+        if verified is not True:  # judged by :func:`_not_refused`
+            out["verified"] = verified
         if raw_obs.get("fresh_view") is not None:
             out["fresh_view"] = raw_obs.get("fresh_view")
         for key in ("verified_commit_indices", "verified_keys"):
@@ -2545,10 +2597,21 @@ class TransducerV3Hooks:
                         return held
                     self._release_unverified(state, commit_idx, sop_res.reason)
                     return action
-                # A read-back scoped to other commits (or to none), or one the
-                # check refused, speaks for none of this one's.
-                sop_ok = back.get("verified") is not False and owner._scope_names(
-                    state, back, commit_idx
+                # A read-back scoped to other commits (or to none), one the
+                # check refused, or one of another record speaks for none of
+                # this one's.
+                pins = self._pins()
+                text = str(back["readback_text"])
+                sop_ok = (
+                    _not_refused(back)
+                    and owner._scope_names(state, back, commit_idx)
+                    and (
+                        not pins
+                        or (
+                            _shows_pins(text, pins)
+                            and not _names_other_record(text, pins)
+                        )
+                    )
                 )
 
         required = [o for o in ep.obligations if o.required]
@@ -2558,7 +2621,7 @@ class TransducerV3Hooks:
                 # A read-back whose scope does not name this commit (``[]``,
                 # ``null``, another commit), or one the check refused
                 # (``verified: false``), verifies nothing here.
-                scoped = back.get("verified") is not False and owner._scope_names(
+                scoped = _not_refused(back) and owner._scope_names(
                     state, back, commit_idx
                 )
                 intake = "\n\n".join([self._instruction(state, task), *ep.intake_docs])

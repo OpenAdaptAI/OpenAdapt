@@ -1299,6 +1299,21 @@ class OpaqueCredentialVault:
         return f"OpaqueCredentialVault(keys={keys!r})"
 
 
+def _executed_seq(rec: SagaCommitRecord) -> int:
+    """When ``rec``'s commit last ran, in the order its episode's saves ran."""
+    try:
+        return int(rec.action_summary.get("executed_seq") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _last_executed_commit(commits: Sequence[SagaCommitRecord]) -> int:
+    """The commit the WAL shows ran last (a retry of commit 1 after commit 2
+    is commit 1), or 0 when no record carries the order."""
+    latest = max(commits, key=_executed_seq, default=None)
+    return latest.commit_index if latest is not None and _executed_seq(latest) else 0
+
+
 class WriteAheadSagaLog:
     """Durable write-ahead saga log with ``F_FULLFSYNC`` (macOS) / ``fsync``.
 
@@ -1923,6 +1938,9 @@ class SimplexTransducer:
                 # Recover resume point from WAL if prior commits exist.
                 state.saga_commits = self.wal.commits_for(run_id, task_id)
                 state.loaded_from_cold_wal = bool(state.saga_commits)
+                state.last_executed_commit_index = _last_executed_commit(
+                    state.saga_commits
+                )
                 state.next_commit_index = self.wal.resume_point(run_id, task_id)
                 for k, v in self.pinned.items():
                     redacted = str(self.vault.redact(str(v)))
@@ -4368,6 +4386,12 @@ class SimplexTransducer:
                     # Saved on a screen of another record: a restart never
                     # verifies it either, typed values or not.
                     safe_summary["off_record"] = True
+                # The order saves ran in, a retry included, so a restart knows
+                # which commit ran last (:func:`_last_executed_commit`).
+                safe_summary["executed_seq"] = 1 + max(
+                    (_executed_seq(c) for c in self.wal.commits_for(run_id, task_id)),
+                    default=0,
+                )
                 existing_rec = self.wal.get(run_id, task_id, commit_index)
                 if existing_rec is None:
                     self.wal.record_intent(
