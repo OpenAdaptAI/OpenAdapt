@@ -894,3 +894,179 @@ def test_a_non_ascii_header_mac_refuses(tmp_path, monkeypatch, field):
             report_bytes_or_refuse(run)
     finally:
         at_rest._reset_for_tests()
+
+
+# -- 19. ciphertext, legacy headers and adoption are read as they are ----------
+
+
+def _envelope() -> bytes:
+    from openadapt_flow import crypto
+
+    return crypto.encrypt_bytes(
+        json.dumps({**REPORT, "synthetic_app": True}).encode(),
+        "another-store",
+        aad=b"another-store",
+    )
+
+
+def test_resume_refuses_a_report_that_is_still_an_encrypted_envelope(
+    tmp_path, monkeypatch
+):
+    """The envelope's JSON object is not a report: it never says synthetic."""
+    resume_mod, leased = _resume_up_to_lease(monkeypatch)
+    run = _paused(tmp_path)
+    (run / "report.json").write_bytes(_envelope())
+    replayer = SimpleNamespace(synthetic_app=False)
+    with pytest.raises(ManifestUnreadable):
+        resume_mod.resume(run, replayer)
+    assert leased == [] and replayer.synthetic_app is False
+
+
+def test_an_adopted_external_report_is_never_returned_as_report_json(
+    seal_home, tmp_path, monkeypatch
+):
+    from openadapt_flow import at_rest, crypto, sealed_set
+    from openadapt_flow.receipt_record import receipt_after_run, report_bytes_or_refuse
+
+    from .test_synthetic_receipts import _encrypted_env
+
+    _encrypted_env(tmp_path, monkeypatch)
+    try:
+        run = tmp_path / "adopted"
+        writer = sealed_set.SealedSetWriter(run, "run", crypto.resolve_key(None))
+        (run / "report.json").write_bytes(_envelope())
+        writer.finalize(adopt_external=True)
+        assert sealed_set.open_set(run).codec("report.json") == "external"
+        with pytest.raises(ManifestUnreadable):
+            report_bytes_or_refuse(run)
+        note = receipt_after_run(run, {"OPENADAPT_RECEIPT": "on"})
+        assert note.startswith("receipt not written")
+        assert not (run / "receipt.json").exists()
+    finally:
+        at_rest._reset_for_tests()
+
+
+def test_a_second_finalize_keeps_a_report_the_first_published(tmp_path, monkeypatch):
+    from openadapt_flow import at_rest, crypto, sealed_set
+    from openadapt_flow.receipt_record import report_bytes_or_refuse
+
+    from .test_synthetic_receipts import _encrypted_env
+
+    _encrypted_env(tmp_path, monkeypatch)
+    try:
+        run = tmp_path / "twice"
+        writer = sealed_set.SealedSetWriter(run, "run", crypto.resolve_key(None))
+        (run / "report.json").write_bytes(_envelope())
+        writer.finalize(adopt_external=True)
+        assert sealed_set.open_set(run).recorded("report.json")
+        (run / "report.json").unlink()
+        writer.finalize(adopt_external=True)
+        assert sealed_set.open_set(run).recorded("report.json")
+        with pytest.raises(ManifestUnreadable):
+            report_bytes_or_refuse(run)
+    finally:
+        at_rest._reset_for_tests()
+
+
+def test_adoption_hashes_the_bytes_it_classified(tmp_path, monkeypatch):
+    """Ciphertext replaced by plaintext between two reads is never sealed as
+    another store's ciphertext."""
+    from openadapt_flow import at_rest, crypto, sealed_set
+
+    from .test_synthetic_receipts import _encrypted_env
+
+    _encrypted_env(tmp_path, monkeypatch)
+    try:
+        run = tmp_path / "swapped"
+        writer = sealed_set.SealedSetWriter(run, "run", crypto.resolve_key(None))
+        target = run / "report.json"
+        target.write_bytes(_envelope())
+        real = Path.read_bytes
+
+        def swap_after_first_read(self):
+            data = real(self)
+            if self == target:
+                target.write_bytes(b'{"synthetic_app": false}')
+            return data
+
+        monkeypatch.setattr(Path, "read_bytes", swap_after_first_read)
+        with pytest.raises(sealed_set.SealedSetError):
+            writer.finalize(adopt_external=True)
+        monkeypatch.undo()
+        if sealed_set.read_header(run).get("index") is not None:
+            assert not sealed_set.open_set(run).recorded("report.json")
+    finally:
+        at_rest._reset_for_tests()
+
+
+def _legacy_header(run: Path, version: int, **changes) -> None:
+    from openadapt_flow import sealed_set
+
+    run.mkdir(parents=True, exist_ok=True)
+    header: dict = {"format": sealed_set.FORMAT, "version": version, "kind": "run"}
+    if version == 1:
+        header.update(salt="A" * 22 + "==", kdf="scrypt", kdf_n=32768, kdf_r=8)
+        header.update(kdf_p=1)
+    else:
+        header.update(wrapped_key="AAAA", key_id="k2", data_key_id="0" * 32)
+    header.update(changes)
+    (run / sealed_set.HEADER).write_text(json.dumps(header))
+
+
+@pytest.mark.parametrize(
+    "version,field,value",
+    [
+        (1, "salt", None),
+        (1, "salt", ""),
+        (1, "kdf", None),
+        (1, "kdf_n", None),
+        (1, "kdf_n", "32768"),
+        (1, "kdf_r", 0),
+        (1, "kdf_p", True),
+        (2, "wrapped_key", None),
+        (2, "key_id", ""),
+        (2, "data_key_id", 7),
+    ],
+)
+def test_a_legacy_header_with_invalid_values_refuses(tmp_path, version, field, value):
+    from openadapt_flow import sealed_set
+    from openadapt_flow.receipt_record import report_bytes_or_refuse
+
+    run = tmp_path / "legacy"
+    _legacy_header(run, 1)
+    assert report_bytes_or_refuse(run) is None  # a valid unfinished v1: none
+    _legacy_header(run, version, **{field: value})
+    with pytest.raises(sealed_set.SealedSetError):
+        sealed_set.read_header(run)
+    with pytest.raises(ManifestUnreadable):
+        report_bytes_or_refuse(run)
+
+
+def test_an_indexless_v2_header_refuses(tmp_path):
+    """Only rotating a finished set writes version 2: no index is damage."""
+    from openadapt_flow import sealed_set
+    from openadapt_flow.receipt_record import report_bytes_or_refuse
+
+    run = tmp_path / "v2"
+    _legacy_header(run, 2)
+    assert sealed_set.read_header(run)["version"] == 2
+    with pytest.raises(ManifestUnreadable):
+        report_bytes_or_refuse(run)
+
+
+def test_deep_nesting_at_an_external_path_refuses(tmp_path, monkeypatch):
+    from openadapt_flow import at_rest, crypto
+    from openadapt_flow.receipt_record import report_bytes_or_refuse
+
+    from .test_synthetic_receipts import _encrypted_env
+
+    deep = b"[" * 200_000
+    assert crypto.is_encrypted(deep) is False
+    _encrypted_env(tmp_path, monkeypatch)
+    try:
+        run = _adopted_report_gone(tmp_path)
+        (run / "report.json").write_bytes(deep)
+        with pytest.raises(ManifestUnreadable):
+            report_bytes_or_refuse(run)
+    finally:
+        at_rest._reset_for_tests()

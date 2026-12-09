@@ -736,9 +736,9 @@ def _write_locked(
     except ManifestUnreadable as exc:
         raise ReceiptRecordError(exc.code, str(exc)) from exc
     try:
-        raw = sealed_set.read_bytes(path)
+        raw = _plaintext_report(sealed_set.read_bytes(path), path)
         report = parse_report(raw)  # the one parse the signer choice reads
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, ManifestUnreadable) as exc:
         raise ReceiptRecordError("report_unreadable", str(path)) from exc
     if expected_report is not None and expected_report.report_bytes() != raw:
         raise ReceiptRecordError(
@@ -1051,7 +1051,7 @@ def receipt_after_run(
 
 def _report_bytes(run_dir: Optional[str | Path]) -> Optional[bytes]:
     """``run_dir/report.json``'s bytes, or None when there is none."""
-    from openadapt_flow import at_rest, sealed_set
+    from openadapt_flow import at_rest, crypto, sealed_set
     from openadapt_flow.crypto import CryptoError
     from openadapt_flow.offline_seal import ManifestUnreadable, refuse_two_reports
 
@@ -1059,11 +1059,24 @@ def _report_bytes(run_dir: Optional[str | Path]) -> Optional[bytes]:
         return None
     try:
         refuse_two_reports(Path(run_dir) / "report.json")
-        return sealed_set.read_bytes(Path(run_dir) / "report.json")
+        raw = sealed_set.read_bytes(Path(run_dir) / "report.json")
     except (OSError, ValueError, CryptoError, at_rest.AtRestRefused):
         return None  # unreadable: nothing to sign
     except ManifestUnreadable:
         return None  # two reports: no one report to sign
+    # Another store's ciphertext, returned as stored: no report to sign.
+    return None if crypto.is_encrypted(raw) else raw
+
+
+def _plaintext_report(raw: bytes, path: Path) -> bytes:
+    """``raw``, unless it is still ciphertext (an ``external`` entry is
+    returned as stored): its JSON envelope is never the report."""
+    from openadapt_flow import crypto
+    from openadapt_flow.offline_seal import ManifestUnreadable
+
+    if crypto.is_encrypted(raw):
+        raise ManifestUnreadable(str(path))
+    return raw
 
 
 def report_bytes_or_refuse(
@@ -1085,7 +1098,7 @@ def report_bytes_or_refuse(
     refuse_two_reports(path)  # plaintext beside ciphertext: no one report
     unreadable = (OSError, ValueError, CryptoError, at_rest.AtRestRefused)
     try:
-        return sealed_set.read_bytes(path)
+        return _plaintext_report(sealed_set.read_bytes(path), path)
     except unreadable as exc:
         error = exc
     # A finished set's authenticated index (or the writer reopened on it)
@@ -1094,9 +1107,10 @@ def report_bytes_or_refuse(
     opened, rel = _finished_set(path, key, unreadable)
     if opened is not None and opened.recorded(rel):
         try:
-            return opened.read_bytes(rel)
+            raw = opened.read_bytes(rel)
         except unreadable as exc:
             raise ManifestUnreadable(str(path)) from exc
+        return _plaintext_report(raw, path)
     # Only both names confirmed absent mean no report (e.g. a paused run's
     # set, not finished, or a finished one whose index has none). A dangling
     # link, a directory, a name that can't be looked at, or ciphertext no set
@@ -1127,6 +1141,12 @@ def _finished_set(path: Path, key: Optional[str], unreadable: tuple) -> tuple[An
         header = sealed_set.authenticate_header(root)
     except unreadable as exc:
         raise ManifestUnreadable(str(path)) from exc
+    if header.get("version") == 2 and not (
+        isinstance(header.get("index"), str) and "set_digest" in header
+    ):
+        # Only rotating a finished set writes version 2: one without its
+        # index is damaged, never unfinished.
+        raise ManifestUnreadable(str(path))
     if not isinstance(header.get("index"), str):
         if "index" in header or "set_digest" in header:
             raise ManifestUnreadable(str(path))  # finished, but no index

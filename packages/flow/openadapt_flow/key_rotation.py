@@ -14,7 +14,7 @@ import re
 import secrets
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from openadapt_flow import crypto, sealed_set
 from openadapt_flow.retention import RetentionTarget, _root, _snapshot, _tree
@@ -238,8 +238,11 @@ def key_coverage(roots: list[Path | str], *, keys: dict[str, str]) -> dict[str, 
             raise RotationError("duplicate_coverage_root")
         seen.add(base)
         header_bytes = (base / sealed_set.HEADER).read_bytes()
-        header = sealed_set.read_header(base)
-        key_id = header.get("key_id") if header.get("version") == 2 else None
+        try:
+            header: Optional[dict[str, object]] = sealed_set.read_header(base)
+        except sealed_set.SealedSetError:
+            header = None  # damaged: reported uncovered, never raised
+        key_id = header.get("key_id") if header and header.get("version") == 2 else None
         entry: dict[str, Any] = {
             "root": str(base),
             "header_sha256": hashlib.sha256(header_bytes).hexdigest(),
@@ -247,7 +250,9 @@ def key_coverage(roots: list[Path | str], *, keys: dict[str, str]) -> dict[str, 
             "covered": False,
             "reason": "legacy_unlabelled" if key_id is None else "key_unavailable",
         }
-        if isinstance(key_id, str) and keys.get(key_id):
+        if header is None:
+            entry["reason"] = "authentication_failed"
+        elif isinstance(key_id, str) and keys.get(key_id):
             try:
                 opened, _, snapshot = _verified(base, keys[key_id])
                 if snapshot.sha256 != entry["header_sha256"]:

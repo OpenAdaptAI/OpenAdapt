@@ -545,7 +545,24 @@ def read_header(root: Path | str) -> dict[str, object]:
         raise SealedSetError(
             f"sealed-set version {version} header has the wrong fields for its version"
         )
+    if version != ENVELOPE_VERSION and not _legacy_values_valid(header):
+        raise SealedSetError(f"sealed-set version {version} header has invalid values")
     return header
+
+
+def _legacy_values_valid(header: dict[str, object]) -> bool:
+    """Whether a version 1 or 2 header's key metadata has usable values:
+    non-empty strings, and positive integer scrypt factors."""
+    if header.get("version") == FORMAT_VERSION:
+        strings: tuple[str, ...] = ("salt", "kdf")
+        factors = [header.get(name) for name in ("kdf_n", "kdf_r", "kdf_p")]
+        if not all(
+            isinstance(f, int) and not isinstance(f, bool) and f > 0 for f in factors
+        ):
+            return False
+    else:
+        strings = tuple(sorted(_V2_WRAPPING_FIELDS))
+    return all(isinstance(header.get(name), str) and header[name] for name in strings)
 
 
 def authenticate_header(root: Path | str) -> dict[str, object]:
@@ -937,14 +954,15 @@ class SealedSet:
             self.read_bytes(rel)
 
 
-def _adoptable(root: Path, kind: str, rel: str) -> Optional[Codec]:
-    """How a file another component wrote directly may join a run set:
-    ``plain`` for a structural file the inventory names, ``external`` for
-    ciphertext of another keyed store, ``None`` for plaintext (refused)."""
+def _adoptable(kind: str, rel: str, raw: bytes) -> Optional[Codec]:
+    """How a file another component wrote directly, read once as ``raw``
+    (the bytes that are then hashed), may join a run set: ``plain`` for a
+    structural file the inventory names, ``external`` for ciphertext of
+    another keyed store, ``None`` for plaintext (refused)."""
     entry = classify(kind, rel)  # type: ignore[arg-type]
     if entry is not None and entry.classification in ("structural", "export"):
         return "plain"
-    if crypto.is_encrypted((root / rel).read_bytes()):
+    if crypto.is_encrypted(raw):
         return "external"
     return None
 
@@ -969,12 +987,12 @@ def _reconcile_run_files(
     for rel in present:
         if rel in sealed_physical:
             continue
-        codec = _adoptable(root, "run", rel)
+        raw = (root / rel).read_bytes()
+        codec = _adoptable("run", rel, raw)
         if codec is None:
             raise SealedSetError(
                 f"{root} holds {rel} in plaintext, outside its sealed index"
             )
-        raw = (root / rel).read_bytes()
         out[rel] = {"codec": codec, "sha256": _sha256(raw)}
     for rel, entry in out.items():
         if entry["codec"] != "set":
@@ -1187,7 +1205,7 @@ class SealedSetWriter:
                     ) from exc
                 files[rel] = "set"
             else:
-                codec = _adoptable(self.root, "run", physical)
+                codec = _adoptable("run", physical, raw)
                 if codec is None:
                     raise SealedSetError(
                         f"{self.root} holds {physical} in plaintext, outside its "
@@ -1325,14 +1343,15 @@ class SealedSetWriter:
         for rel in _disk_files(self.root):
             if rel in sealed_physical:
                 continue
-            codec = _adoptable(self.root, self.kind, rel)
+            raw = (self.root / rel).read_bytes()  # one read: classified, hashed
+            codec = _adoptable(self.kind, rel, raw)
             if codec is None:
                 raise SealedSetError(
                     f"refusing to seal {self.root}: {rel} was written in "
                     "plaintext outside the sealed writer"
                 )
             self._codecs[rel] = codec
-            self._hashes[rel] = _sha256((self.root / rel).read_bytes())
+            self._hashes[rel] = _sha256(raw)
 
     def finalize(self, *, adopt_external: bool = False) -> str:
         """Check the directory holds exactly what was written, seal the index,
@@ -1383,6 +1402,8 @@ class SealedSetWriter:
             if self._new and isinstance(self._key, V3Key) and self.kind != "bundle":
                 self._close_bucket()
             self._write_header()
+            # A later finalize on this writer keeps what this one published.
+            self._indexed = frozenset(indexed)
             return digest
 
     def _close_bucket(self) -> None:
