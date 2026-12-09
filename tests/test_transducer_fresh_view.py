@@ -5042,7 +5042,11 @@ def test_r12_fill_form_fields_sharing_a_selector_keep_their_own_names() -> None:
 def test_r12_a_bulleted_value_below_its_label_is_read_back() -> None:
     from openadapt.transducer_v3_runtime import SavedWrite, _field_values, _read_back_in
 
-    assert _field_values("Notes:\n• Ships Monday", "notes") == ["ships monday"]
+    for bullet in "•▪◦-":
+        assert _field_values(f"Notes:\n{bullet} Ships Monday", "notes") == [
+            "ships monday"
+        ]
+    assert _field_values("Dose:\n5. ", "dose") == ["5."]  # a number, not a bullet
     assert _field_values("Notes:\n• Previous Notes: Ships Monday", "notes") == [""]
     assert _field_values("Notes:\nPrevious Notes: Ships Monday", "notes") == [""]
     w = SavedWrite(field_key="input|notes", value="Ships Monday", commit_index=1)

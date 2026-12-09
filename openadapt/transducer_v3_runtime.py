@@ -271,9 +271,10 @@ _NEXT_FIELD = rf"[,;](?={_LABEL_AHEAD})"
 _VALUE = rf"((?:[^\n\r|;,]|(?!{_NEXT_FIELD})[;,])*)"
 
 #: The value of a label alone on its line: the next non-empty line, after any
-#: list bullet (``• Ships Monday``), unless that line is another ``Label:``.
+#: list bullet (``• Ships Monday``; a number, ``5.``, is a value), unless that
+#: line is another ``Label:``.
 _NEXT_LINE_VALUE = re.compile(
-    rf"[^\S\n]*[\n\r]\s*?(?=\S)(?!{_LABEL_AHEAD}){_LIST_MARK}{_VALUE}"
+    rf"[^\S\n]*[\n\r]\s*?(?=\S)(?!{_LABEL_AHEAD})(?:[-*•·▪◦–—][^\S\n]+)?{_VALUE}"
 )
 
 
