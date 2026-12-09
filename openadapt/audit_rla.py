@@ -56,9 +56,9 @@ from __future__ import annotations
 
 import math
 import random
-import sys
 from dataclasses import dataclass
 from enum import Enum
+from fractions import Fraction
 from typing import Dict, List, Optional, Sequence, Tuple
 
 __all__ = [
@@ -85,7 +85,18 @@ _COIN_GRID = 2.0**53
 # Per-verdict bound on the rounding error of a computed log wealth, so the
 # interval search never rejects a mean that exact arithmetic accepts.
 _LOG_SLACK = 1e-12
-_LOG_MAX = math.log(sys.float_info.max)
+
+
+def _float_up(value: Fraction) -> float:
+    """Convert an exact Fraction to a float rounded toward +inf."""
+    x = float(value)
+    return math.nextafter(x, math.inf) if Fraction(x) < value else x
+
+
+def _float_down(value: Fraction) -> float:
+    """Convert an exact Fraction to a float rounded toward -inf."""
+    x = float(value)
+    return math.nextafter(x, -math.inf) if Fraction(x) > value else x
 
 
 def _unit(name: str, value: object, low_ok: bool, high_ok: bool) -> float:
@@ -116,7 +127,10 @@ def _coin_rate(q: float) -> float:
 
 def _exp(log_value: float) -> float:
     """``exp`` that returns ``inf`` instead of raising on overflow."""
-    return math.exp(log_value) if log_value < _LOG_MAX else math.inf
+    try:
+        return math.exp(log_value)
+    except OverflowError:
+        return math.inf
 
 
 def _log1p_ratio(a: float, num: float, den: float) -> float:
@@ -156,17 +170,39 @@ def log_wealth(n: int, k: int, m: float, side: str) -> float:
     bets they are rarer (tests rate >= m; factor ``1 + a (m - x) / (1 - m)``),
     nondecreasing in ``m``. At the tested mean its expectation is 1.
     """
-    if not (0 <= k <= n) or side not in ("up", "down"):
+    if (
+        isinstance(n, bool)
+        or isinstance(k, bool)
+        or not isinstance(n, int)
+        or not isinstance(k, int)
+        or not (0 <= k <= n)
+        or n > 10**15
+        or side not in ("up", "down")
+    ):
         raise ValueError(f"bad arguments: n={n}, k={k}, side={side!r}")
-    hits, misses = (k, n - k) if side == "up" else (n - k, k)
-    edge = m if side == "up" else 1.0 - m
-    if n == 0 or edge >= 1.0:
+    if n == 0:
         return 0.0
-    if edge <= 0.0:
-        return math.inf if hits else 0.0
+    if side == "up":
+        hits, misses = k, n - k
+        if m <= 0.0:
+            return math.inf if hits else 0.0
+        if m >= 1.0:
+            return _log_mean_exp(
+                [misses * math.log1p(-a) if misses else 0.0 for a in BET_FRACTIONS]
+            )
+        num, den = 1.0 - m, m
+    else:
+        hits, misses = n - k, k
+        if m >= 1.0:
+            return math.inf if hits else 0.0
+        if m <= 0.0:
+            return _log_mean_exp(
+                [misses * math.log1p(-a) if misses else 0.0 for a in BET_FRACTIONS]
+            )
+        num, den = m, 1.0 - m
     return _log_mean_exp(
         [
-            (hits * _log1p_ratio(a, 1.0 - edge, edge) if hits else 0.0)
+            (hits * _log1p_ratio(a, num, den) if hits else 0.0)
             + (misses * math.log1p(-a) if misses else 0.0)
             for a in BET_FRACTIONS
         ]
@@ -195,6 +231,16 @@ def interval_endpoints(
 ) -> Tuple[float, float]:
     """Means accepted at level ``delta`` (``delta / 2`` per side), using
     ``k_lo`` flags for the lower end and ``k_hi`` for the upper end."""
+    if (
+        isinstance(n, bool)
+        or isinstance(k_lo, bool)
+        or isinstance(k_hi, bool)
+        or not (isinstance(n, int) and isinstance(k_lo, int) and isinstance(k_hi, int))
+        or not (0 <= k_lo <= n and 0 <= k_hi <= n)
+        or n > 10**15
+    ):
+        raise ValueError(f"bad counts: n={n}, k_lo={k_lo}, k_hi={k_hi}")
+    _unit("delta", delta, False, False)
     thresh = math.log(2.0) - math.log(delta)
     lower = _boundary(n, k_lo, "up", thresh) if k_lo > 0 else 0.0
     upper = _boundary(n, k_hi, "down", thresh) if k_hi < n else 1.0
@@ -220,24 +266,36 @@ class ReviewerNoiseModel:
             _unit(name, getattr(self, name), True, False)
         if self.fn_min > self.fn_max or self.fp_min > self.fp_max:
             raise ValueError("each *_min must be <= its *_max")
-        if self.fn_max + self.fp_max >= 1.0:
+        if Fraction(self.fn_max) + Fraction(self.fp_max) >= 1:
             raise ValueError("fn_max + fp_max must be < 1")
 
     def null_obs_upper(self, alpha: float) -> float:
         """Largest observed flag rate when the true rate is at most ``alpha``."""
-        return min(1.0, self.fp_max + (1.0 - self.fn_min - self.fp_max) * alpha)
+        a = Fraction(alpha)
+        fp = Fraction(self.fp_max)
+        fn = Fraction(self.fn_min)
+        exact = min(Fraction(1), fp + (Fraction(1) - fn - fp) * a)
+        return _float_up(exact)
 
     def null_obs_lower(self, alpha: float) -> float:
         """Smallest observed flag rate when the true rate is at least ``alpha``."""
-        return min(1.0, self.fp_min + (1.0 - self.fn_max - self.fp_min) * alpha)
+        a = Fraction(alpha)
+        fp = Fraction(self.fp_min)
+        fn = Fraction(self.fn_max)
+        exact = min(Fraction(1), fp + (Fraction(1) - fn - fp) * a)
+        return _float_down(exact)
 
     def true_upper(self, obs_upper: float) -> float:
-        slope = 1.0 - self.fn_max - self.fp_min
-        return min(1.0, max(0.0, obs_upper - self.fp_min) / slope)
+        fp = Fraction(self.fp_min)
+        slope = Fraction(1) - Fraction(self.fn_max) - fp
+        num = max(Fraction(0), Fraction(obs_upper) - fp)
+        return _float_up(min(Fraction(1), num / slope))
 
     def true_lower(self, obs_lower: float) -> float:
-        slope = 1.0 - self.fn_min - self.fp_max
-        return min(1.0, max(0.0, obs_lower - self.fp_max) / slope)
+        fp = Fraction(self.fp_max)
+        slope = Fraction(1) - Fraction(self.fn_min) - fp
+        num = max(Fraction(0), Fraction(obs_lower) - fp)
+        return _float_down(min(Fraction(1), num / slope))
 
 
 @dataclass(frozen=True)

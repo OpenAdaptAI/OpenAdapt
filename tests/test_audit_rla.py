@@ -500,6 +500,37 @@ def test_reported_halt_wealth_agrees_with_the_decision():
     assert math.isfinite(big.bounds().log_e_halt)
 
 
+def test_reviewer_noise_exact_safe_rounding_at_extreme_box():
+    # Exact Codex counterexample: 1.0 - fn_max rounds to 1.0 in float,
+    # which previously under-estimated true_upper (0.5 instead of >= 0.64).
+    nm = ReviewerNoiseModel(
+        fn_min=2.0**-54,
+        fn_max=2.0**-54,
+        fp_min=1.0 - 2.0**-52,
+        fp_max=1.0 - 2.0**-52,
+    )
+    a = RiskLimitingAuditor(delta=7e-16, reviewer=nm)
+    _feed(a, [False])
+    b = a.bounds()
+    assert b.true_upper >= 0.66
+
+
+def test_exp_and_log_wealth_tiny_m_and_huge_n_edges():
+    from openadapt.audit_rla import _exp
+
+    # Still finite in math.exp
+    assert math.isfinite(_exp(709.782712893384))
+    assert _exp(710.0) == math.inf
+
+    # Tiny m on side="down" must reflect the flag penalty, not 0.0
+    lw = log_wealth(2, 1, 2.0**-60, "down")
+    assert lw < -0.35
+
+    # Huge n in interval_endpoints raises ValueError instead of OverflowError
+    with pytest.raises(ValueError):
+        interval_endpoints(10**309, 1, 1, 0.05)
+
+
 def test_requalify_also_retires_ids_seen_only_by_the_monitor():
     gov = AutonomyGovernor(seed=9)
     gov.monitor.observe_commit("x", gov.audit_sample_rate, False)
