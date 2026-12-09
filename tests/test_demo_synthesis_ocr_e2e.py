@@ -509,6 +509,8 @@ class NoDomPage:
             "mouse",
             "keyboard",
             "goto",
+            # The browser's Back button: no DOM read.
+            "go_back",
             "wait_for_timeout",
             "url",
             "on",
@@ -4615,10 +4617,115 @@ def test_a_prompt_read_across_a_control_keeps_its_order_for_a_card_builder(
     monkeypatch.setattr(card, "OcrWord", OcrWord)
     spread = card_ocr_words(words)
     assert [w.text for w in spread] == [w.text for w in words]
-    for before, after in zip(words, spread):
-        if not before.interactive:
-            assert after == before
+    assert [w.y for w in spread] == [w.y for w in words]
     assert segments(spread) == [["Help", "Discard changes?"], ["Cancel", "OK"]]
+
+
+@pytest.mark.parametrize(
+    ("words", "prompt", "options"),
+    [
+        (
+            # Codex R38: Draft and Final are inline controls in the prompt.
+            [
+                ("Move", 20, 20, 44, False),
+                ("from", 70, 20, 40, False),
+                ("Draft", 116, 16, 50, True),
+                ("to", 172, 20, 18, False),
+                ("Final", 196, 16, 46, True),
+                ("?", 248, 20, 8, False),
+                ("Cancel", 20, 70, 70, True),
+                ("OK", 100, 70, 40, True),
+            ],
+            "Move from Draft to Final ?",
+            ["Cancel", "OK"],
+        ),
+        (
+            [
+                ("Discard", 20, 20, 60, False),
+                ("changes?", 86, 20, 70, False),
+                ("Cancel", 20, 70, 70, True),
+                ("Discard", 100, 70, 70, True),
+            ],
+            "Discard changes?",
+            ["Cancel", "Discard"],
+        ),
+        (
+            # Continue a control box, Dismiss a word no box was found for.
+            [
+                ("Visit", 20, 20, 40, False),
+                ("reminder:", 66, 20, 80, False),
+                ("Continue", 20, 70, 90, True),
+                ("Dismiss", 120, 70, 70, False),
+            ],
+            "Visit reminder:",
+            ["Continue", "Dismiss"],
+        ),
+        (
+            # Staggered controls a few pixels off one line, 10 px apart.
+            [
+                ("Leave", 20, 20, 50, False),
+                ("page?", 76, 20, 50, False),
+                ("Approve", 20, 60, 70, True),
+                ("Back", 100, 68, 70, True),
+                ("Cancel", 180, 74, 70, True),
+            ],
+            "Leave page?",
+            ["Approve", "Back", "Cancel"],
+        ),
+    ],
+    ids=["inline-controls", "discard", "control-then-word", "staggered"],
+)
+def test_a_card_builder_without_the_mark_reads_the_prompt_as_shown(
+    words: list[tuple[str, int, int, int, bool]], prompt: str, options: list[str]
+) -> None:
+    # Codex R38: openadapt-flow 4.2.0 (the launcher's lock) or this tree's,
+    # whichever is installed, builds the same card from these words: each
+    # control its own option, and the prompt read in its order, inline
+    # controls where they are ("Move from Draft to Final ?", never "Draft
+    # Final Move from to ?").
+    import openadapt_flow.pixel_prepare_card as card
+
+    from openadapt.demo_synthesis import card_ocr_words, ocr_word
+
+    shown = [
+        ocr_word(text=t, x=x, y=y, width=w, height=20 if not on else 28, interactive=on)
+        for t, x, y, w, on in words
+    ]
+    built = [card._normalize_ocr_word(w) for w in card_ocr_words(shown)]
+    got = card._split_prompt_and_options(card._group_ocr_rows(built), field_label="x")
+    assert got == (prompt, options, True)
+
+
+def test_a_list_and_detail_screen_goes_back_with_no_back_control(env: Env) -> None:
+    # Codex R38: with no back_anchor, the pager goes back as the browser's
+    # Back button does: no key Playwright sends (Alt+ArrowLeft, or Cmd+[ on
+    # macOS) reaches headless Chromium's own shortcuts.
+    from openadapt.demo_synthesis_pixel import _PixelListDetailPager
+
+    p = next(p for p in PATIENTS if p.orders)
+    kernel = env.kernel(InterruptState(table=LivingBranchTable(), portal_origin=PORTAL))
+    mrn = urllib.parse.quote(p.mrn)
+    kernel.goto(f"/orders?mrn={mrn}&page=1")
+    kernel.goto(f"/order?mrn={mrn}&id=0&page=1")
+    pager = _PixelListDetailPager(kernel, item_anchor="order_rows", fields={})
+    pager.back()
+    assert urllib.parse.urlsplit(env.screens[-1].page.url).path == "/orders"
+
+
+@pytest.mark.parametrize(
+    ("platform", "key"),
+    [("darwin", "Meta+BracketLeft"), ("linux", "Alt+ArrowLeft")],
+)
+def test_a_screen_with_no_back_of_its_own_is_sent_the_platform_back_key(
+    monkeypatch: pytest.MonkeyPatch, platform: str, key: str
+) -> None:
+    from openadapt.demo_synthesis_pixel import _PixelListDetailPager
+
+    screen = _FakeScreen()
+    kernel = _fake_kernel(screen, pixel_catalog())
+    monkeypatch.setattr(pixel.sys, "platform", platform)
+    _PixelListDetailPager(kernel, item_anchor="order_rows", fields={}).back()
+    assert screen.keys == [key]
 
 
 @pytest.mark.parametrize("list_detail", [False, True], ids=["pager", "list-detail"])

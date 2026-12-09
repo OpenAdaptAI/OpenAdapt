@@ -2789,9 +2789,13 @@ def test_dialog_words_take_interactive_with_flow_4_2_ocr_words(
     assert isinstance(word, OcrWord)
     assert (word.text, word.width, word.interactive) == ("Continue", 3, True)
     assert ocr_word(text="Save changes?").interactive is False
-    # Flow's own OcrWord with the field is used as it is.
+    # Flow's own OcrWord is used as it is when it has the field (4.3 on);
+    # 4.2.0's, which has not, gets a subclass of it that has.
     monkeypatch.undo()
-    assert type(ocr_word(text="Continue", interactive=True)) is card.OcrWord
+    word = ocr_word(text="Continue", interactive=True)
+    assert isinstance(word, card.OcrWord) and word.interactive is True
+    if any(f.name == "interactive" for f in dataclasses.fields(card.OcrWord)):
+        assert type(word) is card.OcrWord
 
 
 def test_paging_waits_for_a_first_page_still_loading() -> None:

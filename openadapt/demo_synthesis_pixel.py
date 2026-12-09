@@ -80,6 +80,7 @@ import io
 import json
 import math
 import re
+import sys
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -112,6 +113,10 @@ class PixelScreen(Protocol):
     :meth:`PlaywrightPixelScreen.click_in_place`). One without it never
     presses a control the pointer was brought onto and checked: its click
     would move the pointer again first, so that halts ``STALE_PAGE``.
+
+    A screen may also have ``back()``: go back a page as its own Back
+    control does (:meth:`PlaywrightPixelScreen.back`). One without it is
+    sent the platform's Back keys (:data:`_BACK_KEYS`).
     """
 
     def screenshot(self) -> bytes: ...
@@ -583,6 +588,20 @@ class PlaywrightPixelScreen:
         if self._generation != expected_generation:
             raise Escalation("NAVIGATED", "the page changed before the key press")
         self.page.keyboard.press(key)
+
+    def back(self, expected_generation: int | None = None) -> None:
+        """Go back a page, as the browser's Back button does, if the screen
+        still shows the expected document. No key does it: Playwright's keys
+        reach the page, never the browser's own shortcuts (``Alt+Left``, or
+        ``Cmd+[`` on macOS), so headless Chromium stays where it is."""
+        if expected_generation is None:
+            expected_generation = self._generation
+        if self._generation != expected_generation:
+            raise Escalation("NAVIGATED", "the page changed before going back")
+        self._require_input_origin(None)
+        if self._generation != expected_generation:
+            raise Escalation("NAVIGATED", "the page changed before going back")
+        self.page.go_back()
 
     def clipboard_write(self, text: str) -> None:
         self.page.evaluate("s => navigator.clipboard.writeText(s)", text)
@@ -2219,6 +2238,11 @@ class _PixelPager:
         self.k.wait(seconds)
 
 
+#: The key that goes back a page in a browser, by platform: ``Alt+Left``
+#: goes nowhere on macOS, where ``Cmd+[`` does.
+_BACK_KEYS = {"darwin": "Meta+BracketLeft", "other": "Alt+ArrowLeft"}
+
+
 class _PixelListDetailPager(_PixelPager):
     def detail_identity_text(self) -> str:
         return self._identity(self.a["detail_identity_anchor"])
@@ -2256,11 +2280,19 @@ class _PixelListDetailPager(_PixelPager):
         return self.read_fields()
 
     def back(self) -> None:
+        """Back to the list: its Back control, else the screen's own Back
+        (``back()``), else the platform's Back keys."""
         back = self.a.get("back_anchor")
         if back:
             self.k._step(lambda: self.k._click_anchor(back), settle=True)
+            return
+        screen = self.k.screen
+        go = getattr(screen, "back", None)
+        if callable(go):
+            self.k._step(go, settle=True)
         else:
-            self.k._step(lambda: self.k.screen.press("Alt+ArrowLeft"), settle=True)
+            key = _BACK_KEYS["darwin" if sys.platform == "darwin" else "other"]
+            self.k._step(lambda: screen.press(key), settle=True)
 
     def next_state(self) -> bool | None:
         return self._next_state_on(self.k.screenshot())

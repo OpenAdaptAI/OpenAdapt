@@ -808,6 +808,11 @@ class DemoTrace:
         return {"record": self.record, "events": self.events, "output": self.output}
 
 
+#: Kernel arguments that name fields of a collector's ``fields`` (a list
+#: of names): kept and aliased as those keys are, so each still names its
+#: field.
+_FIELD_NAME_LISTS = ("status_fields",)
+
 #: Keyword names of kernel calls; any other argument name is screen text.
 _KERNEL_ARG_NAMES = frozenset(
     {
@@ -887,6 +892,8 @@ def shift_trace(
                 out[key] = {fn(f, "arg_name"): fn(x, "text") for f, x in v.items()}
             elif k == "fields" and isinstance(v, Mapping):
                 out[key] = {fn(f, "arg_name"): anchor_arg(a, fn) for f, a in v.items()}
+            elif k in _FIELD_NAME_LISTS and isinstance(v, (list, tuple)):
+                out[key] = [fn(f, "arg_name") for f in v]
             elif isinstance(k, str) and k.endswith("_anchor"):
                 out[key] = anchor_arg(v, fn)
             else:
@@ -1818,10 +1825,10 @@ def ocr_word(cls: type | None = None, **fields: Any) -> Any:
     return _ocr_word_type(cls)(**fields)
 
 
-#: How far apart :func:`card_ocr_words` sets each control box from every
-#: other word: past any gap openadapt-flow 4.2.0 reads as one label's (at
-#: most 1.5 lines' height, for a line of OCR words), wherever on screen the
-#: words started.
+#: How far apart :func:`card_ocr_words` sets the words on each side of a
+#: control box's edge: past any gap openadapt-flow 4.2.0 reads as one
+#: label's (at most 1.5 lines' height, for a line of OCR words), wherever
+#: on screen the words started.
 _CONTROL_APART = 10_000
 
 
@@ -1832,19 +1839,23 @@ def card_ocr_words(words: Sequence[Any]) -> list[Any]:
     the launcher locks, drops the mark and joins boxes closer than its gap
     rule (two buttons 10 px apart read "Continue Dismiss"), on rows it
     groups by a running middle, so staggered controls a line apart may share
-    one. There each control box, in reading order, is moved left to a band
-    of its own, :data:`_CONTROL_APART` apart, the last that far before every
-    word, its line kept; no other word moves, so a prompt read across a
-    control between its words ("Discard", a Help button, "changes?") still
-    reads in order, a word after a control (a "Dismiss" no box was found
-    for) still reads after it, and no two controls, nor a control and any
-    other word, are ever near enough to join, on whatever row Flow puts
-    them (Flow takes x for that alone)."""
+    one. There, in reading order, every word is moved right by
+    :data:`_CONTROL_APART` for each control edge before it: a control starts
+    a band of its own and the word after it another, its line kept. Order
+    on a line never changes, so a prompt read across inline controls ("Move
+    from", Draft, "to", Final, "?") reads as shown, never with the controls
+    first; and no control is near enough to join a neighbor, a control or a
+    word, on whatever row Flow puts them (Flow takes x for that alone)."""
     from openadapt_flow.pixel_prepare_card import OcrWord
 
-    if not words or (
-        dataclasses.is_dataclass(OcrWord)
-        and any(f.name == "interactive" for f in dataclasses.fields(OcrWord))
+    if (
+        not words
+        or (
+            dataclasses.is_dataclass(OcrWord)
+            and any(f.name == "interactive" for f in dataclasses.fields(OcrWord))
+        )
+        # With no boxes at all, Flow sets each word apart as it is.
+        or not any(w.x or w.y or w.width or w.height for w in words)
     ):
         return list(words)
     # Lines in reading order: a word joins a line whose middle is within 0.6
@@ -1860,18 +1871,26 @@ def card_ocr_words(words: Sequence[Any]) -> list[Any]:
                 break
         else:
             lines.append([w])
-    controls = [
-        w
-        for line in lines
-        for w in sorted(line, key=lambda w: w.x)
-        if getattr(w, "interactive", False)
+    ordered = [w for line in lines for w in sorted(line, key=lambda w: w.x)]
+    edges = [
+        i > 0
+        and (
+            getattr(w, "interactive", False)
+            or getattr(ordered[i - 1], "interactive", False)
+        )
+        for i, w in enumerate(ordered)
     ]
-    start = min(w.x for w in words) - len(controls) * _CONTROL_APART
-    moved = {
-        id(w): dataclasses.replace(w, x=start + i * _CONTROL_APART)
-        for i, w in enumerate(controls)
-    }
-    return [moved.get(id(w), w) for w in words]
+    moved: dict[int, Any] = {}
+    band = 0
+    for i, w in enumerate(ordered):
+        band += edges[i]
+        # Flow 4.2.0 never parts a word from one of no width before it: a
+        # word on an edge's near side is given one.
+        width = max(w.width, 1) if i + 1 < len(ordered) and edges[i + 1] else w.width
+        moved[id(w)] = dataclasses.replace(
+            w, x=w.x + band * _CONTROL_APART, width=width
+        )
+    return [moved[id(w)] for w in words]
 
 
 @dataclass
@@ -5517,17 +5536,25 @@ def _unquote(raw: str) -> tuple[str, str] | None:
     return None
 
 
+def _pw_spaces(text: str) -> str:
+    """``text`` with its whitespace collapsed as Playwright's text engine
+    collapses it, zero-width and soft hyphens dropped."""
+    return " ".join(re.sub("[\u200b\u00ad]", "", text).split())
+
+
 def _selector_text(selector: str) -> list[str] | None:
     """What a Playwright selector asks of the text of what it matches, as
-    ``[how, text, flags]``: ``exact`` for a quoted ``text=`` (whitespace
-    collapsed, case kept) or ``:text-is``, ``contains`` (any case) for an
-    unquoted ``text=``, ``:text`` or ``:has-text``, ``regex`` for a
-    ``/.../`` one or ``:text-matches``; None for a selector that asks
-    nothing of its text, or one not read here."""
+    ``[how, text, flags]``: ``runs`` for a quoted ``text=`` (some run of
+    text right in the element, whitespace collapsed, case kept, as
+    Playwright matches it: "No rows" in ``<div>No rows <span>i</span>``),
+    ``exact`` for ``:text-is`` or a quoted ``internal:text=`` (all its text),
+    ``contains`` (any case) for an unquoted ``text=``, ``:text`` or
+    ``:has-text``, ``regex`` for a ``/.../`` one or ``:text-matches``; None
+    for a selector that asks nothing of its text, or one not read here."""
     last = selector.split(">>")[-1].strip()
     quoted = _unquote(last)
     if quoted is not None and not quoted[1]:
-        return ["exact", " ".join(quoted[0].split()), ""]
+        return ["runs", _pw_spaces(quoted[0]), ""]
     m = _TEXT_SELECTOR.search(last)
     if not m:
         return None
@@ -5538,10 +5565,11 @@ def _selector_text(selector: str) -> list[str] | None:
             return ["regex", rx.group(1), rx.group(2)]
         quoted = _unquote(body)
         if quoted is None:
-            return ["contains", " ".join(body.split()), ""]
+            return ["contains", _pw_spaces(body), ""]
         text, suffix = quoted
-        how = "contains" if suffix == "i" else "exact"
-        return [how, " ".join(text.split()), ""]
+        internal = m.group("engine").startswith("internal:")
+        how = "contains" if suffix == "i" else "exact" if internal else "runs"
+        return [how, _pw_spaces(text), ""]
     pseudo, arg = m.group("pseudo"), m.group("arg").strip()
     if pseudo == "text-matches":
         quoted = _unquote(arg)
@@ -5557,33 +5585,152 @@ def _selector_text(selector: str) -> list[str] | None:
     return ["exact" if pseudo == "text-is" else "contains", text, ""]
 
 
+def _text_engine(selector: str) -> list[str] | None:
+    """A selector that is one Playwright text query alone (``text=...``,
+    ``internal:text=...`` or a bare quoted string), as ``[how, text,
+    flags]`` for :data:`_EMPTY_ALONE_JS` to match as Playwright does, in
+    the task it looks in: ``runs`` (quoted: some run of text right in the
+    element), ``exact`` (``internal:text`` quoted: all of it), ``contains``
+    (any case) or ``regex``. None for any other selector."""
+    raw = selector.strip()
+    if ">>" in raw:
+        return None
+    m = re.fullmatch(r"(internal:)?text=(.*)", raw, re.S)
+    internal = bool(m and m.group(1))
+    body = m.group(2).strip() if m else raw
+    if not m and (len(body) < 2 or body[0] not in "\"'" or body[-1] != body[0]):
+        return None
+    if body[:1] == "/" and body.rfind("/") > 0:
+        cut = body.rfind("/")
+        return ["regex", body[1:cut], body[cut + 1 :]]
+    quoted = _unquote(body)
+    if quoted is not None and internal and quoted[1] in ("", "i", "s"):
+        how = "contains" if quoted[1] == "i" else "exact"
+        return [how, _pw_spaces(quoted[0]), ""]
+    if quoted is not None and not internal and not quoted[1]:
+        return ["runs", _pw_spaces(quoted[0]), ""]
+    return ["contains", _pw_spaces(body), ""]
+
+
+#: Where :data:`_WATCH_JS` keeps its watch of the page, on the document.
+_WATCH_KEY = "openadapt:watch"
+
+#: Watch the page (the document and each open shadow root in it) for any
+#: change to its nodes, attributes or text, until :data:`_EMPTY_ALONE_JS`
+#: reads it: what changed between a Playwright query and that read, even
+#: changed back, makes the query's elements no account of the page.
+_WATCH_JS = (
+    "() => {"
+    f"const key = Symbol.for({json.dumps(_WATCH_KEY)});"
+    """
+  if (document[key]) document[key].obs.disconnect();
+  const w = {seen: false};
+  w.obs = new MutationObserver(() => { w.seen = true; });
+  const roots = [document];
+  for (let i = 0; i < roots.length; i++) {
+    for (const e of roots[i].querySelectorAll('*')) if (e.shadowRoot) roots.push(e.shadowRoot);
+  }
+  for (const r of roots) {
+    w.obs.observe(r, {subtree: true, childList: true, attributes: true,
+      characterData: true});
+  }
+  document[key] = w;
+}"""
+)
+
 #: Whether, in one task, the empty marker shows and no item does, each
-#: given as ``[selector, found]`` as :data:`_SHOWN_JS` takes them; a
-#: marker only Playwright finds must still say, in that task, what its
-#: selector asks of its text (``says``, :func:`_selector_text`): one turned
-#: "Loading" since its query is no end. :data:`_NOT_CSS` for a selector
-#: only Playwright parses, none found.
+#: given as ``[selector, found, text]`` as :data:`_SHOWN_JS` takes the
+#: first two: a selector that is one Playwright text query (``text``,
+#: :func:`_text_engine`) is matched here as Playwright matches it, in this
+#: task, never by elements an earlier query found: a row shown since a
+#: "Loading" page was queried is shown. A marker only Playwright finds must
+#: still say, in that task, what its selector asks of its text (``says``,
+#: :func:`_selector_text`): one turned "Loading" since its query is no end;
+#: and with ``watched``, nothing on the page may have changed since
+#: :data:`_WATCH_JS` began watching, before those queries (``moved``).
+#: :data:`_NOT_CSS` for a selector only Playwright parses, none found.
 _EMPTY_ALONE_JS = (
-    "([empty, item, says]) => {"
+    "([empty, item, says, watched]) => {"
     + _LOOK_JS
+    + f"const watchKey = Symbol.for({json.dumps(_WATCH_KEY)});"
     + """
   const NOT_CSS = {};
+  const spaces = t => t.replace(/[\u200b\u00ad]/g, '').trim().replace(/\\s+/g, ' ');
+  // Text as Playwright's text engine takes it from the DOM: all of an
+  // element's text (open shadow roots too) and each run of text right in
+  // it; nothing of a script, style or noscript, or of the head.
+  const cache = new Map();
+  const skipped = e => ['SCRIPT', 'NOSCRIPT', 'STYLE'].includes(e.nodeName)
+    || !!(e.ownerDocument.head && e.ownerDocument.head.contains(e));
+  const domText = root => {
+    let v = cache.get(root);
+    if (v) return v;
+    v = {full: '', runs: []};
+    if (root.nodeType === 1 && skipped(root)) {
+      // none
+    } else if (root.localName === 'input' && ['submit', 'button'].includes(root.type)) {
+      v = {full: root.value, runs: [root.value]};
+    } else {
+      let run = '';
+      for (let c = root.firstChild; c; c = c.nextSibling) {
+        if (c.nodeType === 3) {
+          v.full += c.nodeValue || '';
+          run += c.nodeValue || '';
+        } else if (c.nodeType !== 8) {
+          if (run) v.runs.push(run);
+          run = '';
+          if (c.nodeType === 1) v.full += domText(c).full;
+        }
+      }
+      if (run) v.runs.push(run);
+      if (root.shadowRoot) v.full += domText(root.shadowRoot).full;
+    }
+    v.spaced = spaces(v.full);
+    cache.set(root, v);
+    return v;
+  };
+  // Whether text t asks (how, want, flags) holds, as Playwright's matches.
+  const asks = ([how, want, flags]) => {
+    const rx = how === 'regex' ? new RegExp(want, flags) : null;
+    return t => how === 'regex' ? rx.test(t.full)
+      : how === 'runs' ? (!want && !t.runs.length) || t.runs.some(r => spaces(r) === want)
+      : how === 'exact' ? t.spaced === want
+      : t.spaced.toLowerCase().includes(want.toLowerCase());
+  };
+  // The elements a text query matches, as Playwright's text engine: each
+  // whose text holds and none of whose children's does, or, for a quoted
+  // text= ('runs'), any whose own runs hold, children's or not.
+  const textMatches = text => {
+    const holds = asks(text);
+    return everything(document, []).filter(el => {
+      if (skipped(el) || !holds(domText(el))) return false;
+      if (text[0] === 'runs') return true;
+      for (let c = el.firstChild; c; c = c.nextSibling) {
+        if (c.nodeType === 1 && holds(domText(c))) return false;
+      }
+      return !(el.shadowRoot && holds(domText(el.shadowRoot)));
+    });
+  };
   // Whether a marker found by a selector only Playwright parses still says
   // what that selector asks of its text (says: [how, text, flags], from
-  // _selector_text), read as rendered in this task: 'exact' its whole
-  // text, 'contains' any case, 'regex' a match; any with no ask.
+  // _selector_text), read in this task: 'runs' a run of its DOM text or
+  // all it renders, 'exact' all it renders, 'contains' any case, 'regex' a
+  // match; any with no ask.
   const saying = el => {
     if (!says) return true;
     const [how, want, flags] = says;
     const text = renderedText(el).split(/\\s+/).filter(Boolean).join(' ');
+    if (how === 'runs') return text === want || asks(says)(domText(el));
     if (how === 'exact') return text === want;
     if (how === 'contains') return text.toLowerCase().includes(want.toLowerCase());
     return new RegExp(want, flags).test(text);
   };
-  // A CSS selector is matched anew in this task, elements found for it or
-  // not; one only Playwright parses takes those found (null: none, and
-  // NOT_CSS), each shown, and a marker saying what it asks.
-  const any = ([sel, found], check = () => true) => {
+  // A text query or CSS selector is matched anew in this task, elements
+  // found for it or not; one only Playwright parses takes those found
+  // (null: none, and NOT_CSS), each shown, and a marker saying what it
+  // asks.
+  const any = ([sel, found, text], check = () => true) => {
+    if (text) return textMatches(text).some(shown);
     try {
       return shownMatching(sel, true);
     } catch (e) {
@@ -5592,8 +5739,15 @@ _EMPTY_ALONE_JS = (
     }
     return found.some(el => shown(el) && check(el));
   };
+  const watch = document[watchKey];
+  const moved = !watch || watch.seen || watch.obs.takeRecords().length > 0;
+  if (watch) {
+    watch.obs.disconnect();
+    delete document[watchKey];
+  }
   try {
-    return any(empty, saying) && !any(item);
+    const alone = any(empty, saying) && !any(item);
+    return watched && moved ? 'openadapt:moved' : alone;
   } catch (e) {
     if (e instanceof Unreadable) return 'openadapt:unreadable';
     if (e === NOT_CSS) return 'openadapt:not-css';
@@ -5703,12 +5857,32 @@ _MODAL_READ_JS = (
       : s[b] !== 'auto' ? -(parseFloat(s[b]) || 0) : 0;
     return [off('left', 'right'), off('top', 'bottom')];
   };
+  // How wide text is set in a pseudo-element's style ps, a canvas measuring
+  // it: no Range measures generated text. An inline-block one sized in CSS
+  // takes its own content width.
+  const canvas = document.createElement('canvas').getContext('2d');
+  const textWidth = (text, ps) => {
+    const set = parseFloat(ps.width);
+    if (/^inline-/.test(ps.display) && Number.isFinite(set)) {
+      return ps.boxSizing !== 'border-box' ? set : Math.max(0, set
+        - ['paddingLeft', 'paddingRight', 'borderLeftWidth', 'borderRightWidth']
+          .reduce((n, k) => n + (parseFloat(ps[k]) || 0), 0));
+    }
+    canvas.font = ps.font
+      || `${ps.fontStyle} ${ps.fontWeight} ${ps.fontSize} ${ps.fontFamily}`;
+    return canvas.measureText(text).width
+      + text.length * (parseFloat(ps.letterSpacing) || 0)
+      + (text.split(' ').length - 1) * (parseFloat(ps.wordSpacing) || 0);
+  };
   // Where an element's ::before or ::after text (which) is drawn, as a
   // piece: no Range places it, but pseudoText() reads only such text laid
   // out in flow, just before the element's first child in flow (::before)
   // or after its last (::after), where that child is laid out: a span set
   // 68px left of its place (position: relative) is drawn there, but leaves
-  // the generated text where layout put it. With no such child, or one
+  // the generated text where layout put it, its own box (margin, border,
+  // padding, text) between them: a "From" with a 24px right margin ends
+  // 24px left of where the span is laid out, so a span drawn 8px left of
+  // its place still reads after it. With no such child, or one
   // moved past knowing, at the start (::before) or end (::after) of the
   // element's own content box; on its box with none.
   const pseudoPiece = (el, which) => {
@@ -5717,6 +5891,7 @@ _MODAL_READ_JS = (
     if (!text) return null;
     const before = which === '::before';
     const left = before !== (getComputedStyle(el).direction === 'rtl');
+    const ps = getComputedStyle(el, which), pp = k => parseFloat(ps[k]) || 0;
     const range = document.createRange();
     const kids = flatKids(el);
     for (const c of before ? kids : kids.reverse()) {
@@ -5738,8 +5913,16 @@ _MODAL_READ_JS = (
       const shift = displaced(c);
       if (!shift) break;
       const q = before ? rs[0] : rs[rs.length - 1];
-      return [text, (left ? q.left - 0.01 : q.right + 0.01) - shift[0],
-        q.top - shift[1], q.height];
+      const cm = k => c.nodeType === 1 ? parseFloat(getComputedStyle(c)[k]) || 0 : 0;
+      // Set left of the child: its text ends at the child's margin edge,
+      // less its own right margin, border and padding; set right, it
+      // starts past the child's margin edge and its own left ones.
+      const x = left
+        ? q.left - cm('marginLeft') - pp('marginRight') - pp('borderRightWidth')
+          - pp('paddingRight') - textWidth(text, ps) - 0.01
+        : q.right + cm('marginRight') + pp('marginLeft') + pp('borderLeftWidth')
+          + pp('paddingLeft') + 0.01;
+      return [text, x - shift[0], q.top - shift[1], q.height];
     }
     const own = [...el.getClientRects()].filter(q => q.width > 0 && q.height > 0);
     if (!own.length) {
@@ -6527,9 +6710,10 @@ _TEXT_SHOWN_JS = (
 #: Run on an element (``this``), in a closed shadow root too: where its
 #: ``::before`` or ``::after`` (``which``), drawn in DevTools' content
 #: ``quads`` (each eight numbers, on the viewport), shows: ``[x, y,
-#: height, dx, dy]`` of the first quad of it left inside every box around
-#: it that clips it (its own box too, unless the text is set out of it, as
-#: :data:`_LOOK_JS` cuts generated text), ``dx, dy`` that quad's offset
+#: height, dx, dy]`` of the quads of it left inside every box around it
+#: that clips it (its own box too, unless the text is set out of it, as
+#: :data:`_LOOK_JS` cuts generated text), all of them together: a second
+#: line shown on hover is more of the label. ``dx, dy`` their offset
 #: from ``origin``, the top left corner of the control it is pressed as (or
 #: of the element hit), in whole pixels, then ``cx, cy, cw, ch``, what of
 #: its bounds every such box leaves, from ``origin`` too: a 5ch span
@@ -6546,19 +6730,27 @@ _PSEUDO_PLACE_JS = (
     + """
   const clip = clipBox(this, true, getComputedStyle(this, which).position);
   const own = {left: origin[0], top: origin[1]};
+  // Every quad left shown, one per line it is set on: a second line that
+  // shows on hover ("Share" to "Share all") widens what is shown.
+  let x0 = Infinity, y0 = Infinity, y1 = -Infinity;
+  let l = Infinity, t = Infinity, r = -Infinity, b = -Infinity;
   for (const q of quads) {
     const P = [[q[0], q[1]], [q[2], q[3]], [q[4], q[5]], [q[6], q[7]]];
     if (shownArea(P, clip.quads, clip) > 0.25) {
       const xs = P.map(p => p[0]), ys = P.map(p => p[1]);
-      const [l, t] = [Math.max(clip[0], Math.min(...xs)), Math.max(clip[1], Math.min(...ys))];
-      const [r, b] = [Math.min(clip[2], Math.max(...xs)), Math.min(clip[3], Math.max(...ys))];
-      return [Math.min(...xs), Math.min(...ys), Math.max(...ys) - Math.min(...ys),
-        Math.round(Math.min(...xs) - own.left), Math.round(Math.min(...ys) - own.top),
-        Math.round(l - own.left), Math.round(t - own.top), Math.round(r - l),
-        Math.round(b - t)];
+      x0 = Math.min(x0, ...xs);
+      y0 = Math.min(y0, ...ys);
+      y1 = Math.max(y1, ...ys);
+      l = Math.min(l, Math.max(clip[0], Math.min(...xs)));
+      t = Math.min(t, Math.max(clip[1], Math.min(...ys)));
+      r = Math.max(r, Math.min(clip[2], Math.max(...xs)));
+      b = Math.max(b, Math.min(clip[3], Math.max(...ys)));
     }
   }
-  return null;
+  if (x0 === Infinity) return null;
+  return [x0, y0, y1 - y0, Math.round(x0 - own.left), Math.round(y0 - own.top),
+    Math.round(l - own.left), Math.round(t - own.top), Math.round(r - l),
+    Math.round(b - t)];
 }"""
 )
 
@@ -7108,7 +7300,9 @@ class _PlaywrightPager:
     def empty_without_items(self) -> bool:
         """Whether the empty marker shows and no item does, both in one
         task (:data:`_EMPTY_ALONE_JS`): a row gone between two looks never
-        reads as an empty list."""
+        reads as an empty list. A CSS selector or a Playwright text query
+        (``text="Data row"``) is matched in that task; only another
+        selector takes elements a query found before it."""
         empty = self.a.get("empty_anchor")
         if not empty:
             return False
@@ -7118,31 +7312,29 @@ class _PlaywrightPager:
         left = k._left_origin
         k._mark_closed_hidden()
         says = _selector_text(sels[0])
-        got = k.page.evaluate(_EMPTY_ALONE_JS, [[sels[0], None], [sels[1], None], says])
+        looks = [[sel, None, _text_engine(sel)] for sel in sels]
+        got = k.page.evaluate(_EMPTY_ALONE_JS, [*looks, says, False])
         if got == _NOT_CSS:
             # A selector only Playwright parses: the elements it finds now,
             # each still checked for being shown in the one task, a marker
-            # found by its text for still saying it there, a CSS selector
-            # matched anew there. Its queries are separate looks, so the
-            # whole is taken twice: a marker whose text changed between
-            # them ('text="No rows"' gone to "Loading" as the rows went), or
-            # back again, no longer says it in the task, or matches other
-            # elements the second time, and is no end.
-            def look() -> tuple[list[Any], Any]:
-                found = [
-                    [sel, [k._bind(h, left) for h in k.page.query_selector_all(sel)]]
-                    for sel in sels
+            # found by its text for still saying it there, the rest matched
+            # anew there. Its queries are separate looks, so the page is
+            # watched from before them to that task: any change to it
+            # between (a "Loading" page queried for rows, both marker and
+            # rows shown by the task), even one changed back, and the
+            # elements found are no account of it, and no end.
+            k.page.evaluate(_WATCH_JS)
+            found = [
+                [
+                    sel,
+                    None
+                    if text
+                    else [k._bind(h, left) for h in k.page.query_selector_all(sel)],
+                    text,
                 ]
-                return found, k.page.evaluate(_EMPTY_ALONE_JS, [*found, says])
-
-            before, got = look()
-            if got is True:
-                after, got = look()
-                if got is True and not k.page.evaluate(
-                    "([a, b]) => a.length === b.length && a.every((e, i) => e === b[i])",
-                    [before[0][1], after[0][1]],
-                ):
-                    got = False
+                for sel, _none, text in looks
+            ]
+            got = k.page.evaluate(_EMPTY_ALONE_JS, [*found, says, True])
         k._still_home(left)
         if got == _UNREADABLE:
             raise Escalation("STALE_PAGE", "the page shows text that cannot be read")
@@ -8742,7 +8934,9 @@ class _UnaliasKeywords(ast.NodeTransformer):
 
 
 def _trace_arg_names(traces: Sequence[DemoTrace]) -> set[str]:
-    """``fields`` and ``identity`` keys and item keys of paged results."""
+    """``fields`` and ``identity`` keys, field names a collector's
+    arguments list (:data:`_FIELD_NAME_LISTS`) and item keys of paged
+    results."""
     out: set[str] = set()
     for t in traces:
         for ev in t.events:
@@ -8750,6 +8944,9 @@ def _trace_arg_names(traces: Sequence[DemoTrace]) -> set[str]:
             if isinstance(args, Mapping):
                 for k in ("fields", "identity"):
                     if isinstance(args.get(k), Mapping):
+                        out.update(f for f in args[k] if isinstance(f, str))
+                for k in _FIELD_NAME_LISTS:
+                    if isinstance(args.get(k), (list, tuple)):
                         out.update(f for f in args[k] if isinstance(f, str))
             if ev.get("op") in CTX_COLLECT_METHODS and isinstance(
                 ev.get("result"), list
@@ -8800,6 +8997,8 @@ def _alias_trace(
                     args[k] = {arg_name(f): anchor(a) for f, a in v.items()}
                 elif k == "identity" and isinstance(v, Mapping):
                     args[k] = {arg_name(f): x for f, x in v.items()}
+                elif k in _FIELD_NAME_LISTS and isinstance(v, (list, tuple)):
+                    args[k] = [arg_name(f) for f in v]
             out["args"] = args
         if ev.get("op") in CTX_COLLECT_METHODS and isinstance(out.get("result"), list):
             out["result"] = [

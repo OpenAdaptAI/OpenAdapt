@@ -887,6 +887,81 @@ def test_stop_codes_pass_the_egress_guard_on_retry(code: str, tmp_path: Any) -> 
     assert f"replay_held_out:escalated:{code}" in sent[1]
 
 
+def test_status_fields_keep_naming_their_field_through_synthesis(
+    tmp_path: Any,
+) -> None:
+    # Codex R38: "review_stage" is a field the collector reads and the one
+    # whose status it checks. Its name goes out aliased in both places, the
+    # same alias, and comes back as "review_stage" in the program.
+    import datetime as dt
+    import json
+
+    pytest.importorskip("openadapt_kernel.egress_guard")
+    from openadapt.demo_synthesis import FormatPreservingPhiShifter, TraceSynthesizer
+
+    args = {
+        "item_anchor": "issue_link",
+        "next_anchor": "next_link",
+        "next_disabled_anchor": "next_disabled",
+        "identity_anchor": "repo_header",
+        "detail_identity_anchor": "repo_header",
+        "detail_ready_anchor": "issue_title",
+        "back_anchor": "back_link",
+        "fields": {"review_stage": "issue_state", "title": "issue_title"},
+        "identity": {"repo": "acme"},
+        "skip_statuses": ["closed"],
+        "status_fields": ["review_stage"],
+    }
+    sent: list[str] = []
+    programs: list[str] = []
+
+    def transport(prompt: str) -> str:
+        sent.append(prompt)
+        wire = json.loads(prompt[prompt.index("{") :])
+        got = wire["demonstrations"][0]["events"][0]["args"]
+        kw = ", ".join(
+            f"{k}={json.dumps(v)}" for k, v in got.items() if k != "identity"
+        )
+        return (
+            "```python\ndef process_record(record, ctx):\n"
+            f"    ctx.collect_list_and_detail({kw}, identity={{}})\n"
+            '    return {"status": "OK"}\n```'
+        )
+
+    def replay(program: str, trace: DemoTrace) -> dict[str, Any]:
+        programs.append(program)
+        return {"status": "OK"}
+
+    traces = [
+        DemoTrace(
+            record={"row_id": f"D{i}"},
+            events=[{"op": "collect_list_and_detail", "args": args, "result": []}],
+            output={"status": "OK"},
+        )
+        for i in range(1, 4)
+    ]
+    synthesizer = TraceSynthesizer(
+        transport=transport,
+        egress_ledger=tmp_path / "egress.jsonl",
+        shifter=FormatPreservingPhiShifter(
+            b"list-detail-status-fields-0001", today_ref=dt.date(2026, 12, 1)
+        ),
+        catalog=_catalog(),
+        input_schema={"row_id": "label"},
+        output_schema={"status": "label"},
+        narration="Collect the issues.",
+    )
+    synthesizer.synthesize(traces, replay=replay, allowed_literals=["OK", "closed"])
+    wire = json.loads(sent[0][sent[0].index("{") :])
+    got = wire["demonstrations"][0]["events"][0]["args"]
+    stage = next(f for f, a in got["fields"].items() if a != got["detail_ready_anchor"])
+    assert "review_stage" not in sent[0]
+    assert got["status_fields"] == [stage]
+    assert programs and 'status_fields=["review_stage"]' in programs[0].replace(
+        "'", '"'
+    )
+
+
 class FlickerPager(ScriptedPager):
     """Item 2 shows for one look, then the pane reverts to item 1."""
 

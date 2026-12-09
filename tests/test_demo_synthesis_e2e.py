@@ -7984,7 +7984,8 @@ def test_an_empty_marker_whose_text_changes_between_queries_is_no_end(
             context,
             site,
             ("item", "next", "copy", "body", "header", "empty"),
-            {"empty": 'text="No rows"'},
+            # Chained, it is no text query alone: Playwright finds it.
+            {"empty": 'p >> text="No rows"'},
         )
         pager = _PlaywrightPager(
             kernel, item_anchor="item", identity_anchor="header", empty_anchor="empty"
@@ -8005,7 +8006,7 @@ def test_an_empty_marker_whose_text_changes_between_queries_is_no_end(
 
         page.query_selector_all = racing  # type: ignore[method-assign]
         assert pager.empty_without_items() is False
-        assert calls[0] == 'text="No rows"'
+        assert calls[0] == 'p >> text="No rows"'
     finally:
         context.close()
 
@@ -8178,7 +8179,7 @@ def test_an_identity_under_its_ellipsis_box_s_own_cover_halts_alike(
         context.close()
 
 
-@pytest.mark.parametrize("sel", ['text="No rows"', "text=No rows"])
+@pytest.mark.parametrize("sel", ['p >> text="No rows"', "p >> text=No rows"])
 def test_an_empty_marker_trading_states_with_each_query_is_no_end(
     env: Env, sel: str
 ) -> None:
@@ -8218,6 +8219,182 @@ def test_an_empty_marker_trading_states_with_each_query_is_no_end(
 
         page.query_selector_all = racing  # type: ignore[method-assign]
         assert pager.empty_without_items() is False
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("which", ["before", "after"])
+def test_the_option_pressed_is_drawn_with_the_answer_generated_box_and_all(
+    env: Env, which: str
+) -> None:
+    # Codex R38: a ::before/::after's own margin keeps it apart from the
+    # span beside it, moved aside (position: relative) as it is. "#a"
+    # draws "From To", "#b" "To From". ::before: "From" ends 24px left of
+    # where the span is laid out, the span drawn 8px left of it: "From"
+    # still reads first. ::after: the span drawn 40px right of its place,
+    # "To" 24px past where it was laid out: still after it.
+    if which == "before":
+        style = (
+            '#a::before{content:"From ";margin-right:24px}'
+            '#b::before{content:"To ";margin-right:24px}'
+            ".m{position:relative;left:-8px}"
+        )
+        a, b = "To", "From"
+    else:
+        style = (
+            '#a::after{content:" To";margin-left:24px}'
+            '#b::after{content:" From";margin-left:24px}'
+            ".m{position:relative;left:40px}"
+        )
+        a, b = "From", "To"
+    site = _modal_site(
+        f"<style>button{{font:16px monospace;padding:0 60px;text-align:left}}{style}"
+        "</style>"
+        '<span class="modal-title">Copy which way?</span>'
+        f'<button id="a" class="option"><span class="m">{a}</span></button> '
+        f'<button id="b" class="option"><span class="m">{b}</span></button>'
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header",), {})
+        snap = kernel.probe_modal()
+        assert snap is not None and snap.options == ["From To", "To From"]
+        kernel.choose_modal_option("From To")
+        assert kernel.page.evaluate("window.presses") == ["a"]
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("grow", [True, False], ids=["second-line", "held"])
+def test_a_closed_button_whose_clip_shows_a_second_generated_line_is_not_pressed(
+    env: Env, grow: bool
+) -> None:
+    # Codex R38: "Share" and "all" are two lines of one ::before in a closed
+    # shadow root's button, its 20px clip showing the first: the pointer's
+    # arrival grows it to 40px, "Share" to "Share all".
+    site = (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        '<div id="open" style="display:inline-block"></div><script>'
+        "window.opens = 0;"
+        "const host = document.getElementById('open');"
+        "const root = host.attachShadow({mode: 'closed'});"
+        "root.innerHTML = '<style>button{padding:0;border:0;font:16px monospace;"
+        "line-height:20px}span{display:inline-block;width:6ch;height:20px;"
+        "overflow:hidden;vertical-align:top}span.on{height:40px}"
+        'span::before{content:"Share all"}</style><button><span></span></button>\';'
+        "const b = root.querySelector('button'); b.onclick = () => window.opens++;"
+        + (
+            "host.addEventListener('pointerenter', () => {"
+            " root.querySelector('span').className = 'on'; }, {once: true});"
+            if grow
+            else ""
+        )
+        + "</script></body></html>"
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "open"), {})
+        if grow:
+            with pytest.raises(Escalation) as exc:
+                kernel.click("open")
+            assert exc.value.code == "STALE_PAGE"
+            assert kernel.page.evaluate("window.opens") == 0
+        else:
+            kernel.click("open")
+            assert kernel.page.evaluate("window.opens") == 1
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    ("marker", "alone"),
+    [
+        ('<div id="empty">No rows <span>&#9432;</span></div>', True),
+        ('<div id="empty">No rows yet</div>', False),
+        ('<div id="empty"><b>No rows</b></div>', True),
+    ],
+    ids=["icon-beside", "longer-text", "in-a-child"],
+)
+def test_an_empty_marker_is_matched_by_its_text_as_playwright_matches_it(
+    env: Env, marker: str, alone: bool
+) -> None:
+    # Codex R38: 'text="No rows"' matches a run of text right in an element,
+    # as Playwright does: "No rows" beside an icon is the marker, "No rows
+    # yet" is not; in one task, no Playwright query.
+    from openadapt.demo_synthesis import _PlaywrightPager
+
+    site = _scroll_site("", marker)
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        kernel = _site_kernel(
+            context,
+            site,
+            ("item", "next", "copy", "body", "header", "empty"),
+            {"empty": 'text="No rows"', "item": ".row"},
+        )
+        pager = _PlaywrightPager(
+            kernel, item_anchor="item", identity_anchor="header", empty_anchor="empty"
+        )
+        assert pager.empty_shown() is alone
+        calls: list[str] = []
+        query = kernel.page.query_selector_all
+        kernel.page.query_selector_all = (  # type: ignore[method-assign]
+            lambda sel: calls.append(sel) or query(sel)
+        )
+        assert pager.empty_without_items() is alone
+        assert calls == []
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "item", ['text="Data row"', "xpath=//div[@id='row']"], ids=["text", "xpath"]
+)
+def test_rows_gone_only_while_they_are_queried_are_no_empty_list(
+    env: Env, item: str
+) -> None:
+    # Codex R38: the page shows "No rows" beside a "Data row" except while
+    # the rows are queried ("Loading", none). A text query is matched in the
+    # one task that reads the page, never queried apart; any other selector
+    # Playwright alone finds is queried while the page is watched, and a
+    # page that changed meanwhile, even back, is no empty list.
+    from openadapt.demo_synthesis import _PlaywrightPager
+
+    site = _scroll_site("", '<p id="empty">No rows</p><div id="row">Data row</div>')
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        kernel = _site_kernel(
+            context,
+            site,
+            ("item", "next", "copy", "body", "header", "empty"),
+            {"item": item},
+        )
+        pager = _PlaywrightPager(
+            kernel, item_anchor="item", identity_anchor="header", empty_anchor="empty"
+        )
+        page = kernel.page
+        query = page.query_selector_all
+        calls: list[str] = []
+
+        def racing(sel: str) -> Any:
+            calls.append(sel)
+            if sel != item:
+                return query(sel)
+            page.evaluate(
+                "() => { window.row = document.getElementById('row');"
+                " window.row.remove(); }"
+            )
+            found = query(sel)
+            page.evaluate("() => document.body.appendChild(window.row)")
+            return found
+
+        page.query_selector_all = racing  # type: ignore[method-assign]
+        assert pager.empty_without_items() is False
+        assert (item in calls) is item.startswith("xpath")
+        # With the row truly gone, the list is empty.
+        page.query_selector_all = query  # type: ignore[method-assign]
+        page.evaluate("() => document.getElementById('row').remove()")
+        assert pager.empty_without_items() is True
     finally:
         context.close()
 
