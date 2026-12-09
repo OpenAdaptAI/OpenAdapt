@@ -2407,6 +2407,8 @@ def collect_paginated(
             # for first, in scroll mode too: the page "stopped moving" may be
             # the next one with its label hidden.
             if _next_page_shown_on_hover(pager, digest):
+                if page_no + 1 >= max_pages:
+                    raise Escalation("LOOP_GUARD_EXCEEDED", f"max_pages={max_pages}")
                 continue
             if (
                 state is None
@@ -2415,6 +2417,11 @@ def collect_paginated(
             ):
                 break  # scroll mode: the page stopped moving, so the list ended
             raise Escalation("STALE_PAGE", "Next did not load a new page")
+        if page_no + 1 >= max_pages:
+            # Scroll mode, the last page allowed read: the scroll was a probe
+            # of whether the list ends, and it brought up a page past the
+            # bound, never read.
+            raise Escalation("LOOP_GUARD_EXCEEDED", f"max_pages={max_pages}")
     return items
 
 
@@ -2760,10 +2767,11 @@ def _origin_of(url: str) -> str:
 #: What DevTools finds at a point (:func:`_flat_tree_node`): the element
 #: hit there (its ``backendNodeId``, in a closed shadow root too), the text
 #: of the control it is in (the element itself when in none), case kept,
-#: whether it, or a box around it inside the same closed shadow root, is a
-#: control of its own (:func:`_is_control`), and whether it takes a press
-#: (False only for such a control that is disabled: a row is pressed beside
-#: it, nothing on it).
+#: only what shows, whether it, or a box around it inside a closed shadow
+#: root (up through the slot a light-DOM node renders in), is a control of
+#: its own (:func:`_is_control`), and whether it takes a press (False only
+#: for such a control, or a closed disabled fieldset, that is disabled: a
+#: row is pressed beside it, nothing on it).
 FlatHit = tuple[int, str, bool, bool]
 
 #: A point locked on before the pointer comes (``_lock_on``): ``(x, y, hit,
@@ -3164,13 +3172,17 @@ class PlaywrightAnchorKernel:
         if self.error_banner_visible(in_modal=True):
             self.rejections += 1
             raise Escalation("ERROR_BANNER", "an error message is on screen")
+        # The dialog as read for the answer (its prompt, title and options,
+        # as probe_modal reads them): one that turns "Discard changes?" as
+        # the pointer comes is another dialog.
+        prompt = self._modal_text(root)
         for button in root.query_selector_all(self.catalog.modal_option_selector):
             if " ".join(button.inner_text().split()) == option:
                 # The answer's click takes the pointer away from any control
                 # a pager left it on.
                 self.pointer_at = None
                 try:
-                    self._answer(self._bind(button, left), option)
+                    self._answer(self._bind(button, left), option, root, prompt)
                 except PlaywrightError:
                     self._still_home(left)
                     raise
@@ -3178,13 +3190,30 @@ class PlaywrightAnchorKernel:
                 return
         raise Escalation("OPTION_MISSING", "approved option not on screen")
 
-    def _answer(self, button: Any, option: str) -> None:
+    def _modal_text(self, root: Any) -> list[str]:
+        """Dialog ``root``'s text as :meth:`probe_modal` reads it: each
+        prompt, title and option node's, spacing collapsed, case kept."""
+        nodes = root.query_selector_all(
+            f"{self.catalog.modal_text_selector}, {self.catalog.modal_option_selector}"
+        )
+        return [" ".join(node.inner_text().split()) for node in nodes]
+
+    def _answer(
+        self,
+        button: Any,
+        option: str,
+        root: Any = None,
+        prompt: list[str] | None = None,
+    ) -> None:
         """Press dialog ``button``, labelled ``option``, as any control is
         pressed: the pointer brought to a point checked before it comes
         (:meth:`_lock_on`), the screen let settle, and the button pressed
         there in place (:meth:`_press_here`) only while it still reads
-        ``option`` with no error shown: one renamed as the pointer came
-        ("Continue" to "Dismiss") halts ``STALE_PAGE``, nothing pressed."""
+        ``option``, dialog ``root`` still on the page reads ``prompt``
+        (:meth:`_modal_text`), and no error shows: an option renamed as the
+        pointer came ("Continue" to "Dismiss"), or a dialog retitled ("Save
+        changes?" to "Discard changes?"), halts ``STALE_PAGE``, nothing
+        pressed."""
         if not button.evaluate(_FRAMES_SHOWN_JS):
             raise Escalation("STALE_PAGE", "the frame the control is in is hidden")
         for state in ("visible", "enabled", "stable"):
@@ -3200,6 +3229,11 @@ class PlaywrightAnchorKernel:
                 raise Escalation(
                     "STALE_PAGE", "the dialog option changed as the pointer came"
                 )
+            if root is not None and (
+                not root.evaluate("e => e.isConnected")
+                or self._modal_text(root) != prompt
+            ):
+                raise Escalation("STALE_PAGE", "the dialog changed as the pointer came")
             if self.error_banner_visible(in_modal=True):
                 self.rejections += 1
                 raise Escalation("ERROR_BANNER", "an error message is on screen")
@@ -3962,7 +3996,7 @@ _QUAD_JS = """
     }
     return m;
   };
-  const paddingQuad = (a, s, q) => {
+  const paddingQuad = (a, s, q, cx = true, cy = true) => {
     const m = linear(a);
     if (!m) return null;
     const W = a.offsetWidth, H = a.offsetHeight;
@@ -3973,7 +4007,9 @@ _QUAD_JS = """
         || Math.abs(Math.max(...ys) - Math.min(...ys) - q.height) > 1) return null;
     const tx = q.left - Math.min(...xs), ty = q.top - Math.min(...ys);
     const b = k => parseFloat(s[`border${k}Width`]) || 0;
-    const [l, t, r, d] = [b('Left'), b('Top'), W - b('Right'), H - b('Bottom')];
+    // An axis it does not clip on is left open: a strip, cut as a quad.
+    const [l, r] = cx ? [b('Left'), W - b('Right')] : [-1e6, 1e6];
+    const [t, d] = cy ? [b('Top'), H - b('Bottom')] : [-1e6, 1e6];
     if (r <= l || d <= t) return [];
     return [[l, t], [r, t], [r, d], [l, d]].map(p => {
       const [u, v] = map(p);
@@ -4169,8 +4205,8 @@ _LOOK_JS = (
   // padding box: overflow-x cuts left and right, overflow-y top and bottom,
   // each alone, so a row of no height whose overflow-y is visible still
   // shows a label below it; paint containment cuts both, whatever its
-  // overflow; a turned or skewed box clipping both ways cuts to its padding
-  // box as shown (paddingQuad), as a press is aimed. Only an ancestor holding the node's box clips
+  // overflow; a turned or skewed box cuts to its padding box as shown
+  // (paddingQuad), as a press is aimed, on the axes it clips. Only an ancestor holding the node's box clips
   // it: a positioned box escapes static ancestors (a fixed one all but a
   // transformed or contained one), and an inline box clips nothing. The
   // root clips only as the viewport, which counts as shown, unless it has
@@ -4245,10 +4281,10 @@ _LOOK_JS = (
         paint || (own && CLIPS.has(s.overflowY))];
       if (!cx && !cy) continue;
       const box = a.getBoundingClientRect();
-      // Turned or skewed and clipped both ways: cut to its padding box as
-      // shown (paddingQuad), as a press is aimed, the bounds here and each
-      // box tried against it (within).
-      const quad = !facing(a) && cx && cy ? paddingQuad(a, s, box) : null;
+      // Turned or skewed: cut to its padding box as shown (paddingQuad), as
+      // a press is aimed, the bounds here and each box tried against it
+      // (within); clipped one way only, to the strip of it on that axis.
+      const quad = !facing(a) ? paddingQuad(a, s, box, cx, cy) : null;
       if (quad) {
         quads.push(quad);
         const us = quad.map(p => p[0]), vs = quad.map(p => p[1]);
@@ -5500,7 +5536,9 @@ _CLOSED_BOX_JS = """function () {
 #: or paint containment), a padding box of no size on that axis, its
 #: borders aside); if so, each node assigned to it, an element as well as
 #: text, is marked in the set :data:`_LOOK_JS` reads (``closedHidden``), so
-#: text slotted into a wrapper at opacity 0 is never read as shown. Under a
+#: text slotted into a wrapper at opacity 0 is never read as shown. If not,
+#: each node assigned that a box around it of some size clips away whole
+#: (none of its boxes, nor its text's, inside the clip) is marked alone. Under a
 #: ``url()`` filter, which may hide or show it, each node assigned to it is
 #: marked in ``closedUnknown`` instead: a read of it halts, while an empty
 #: slot, or one whose nodes are never read, stops nothing.
@@ -5509,6 +5547,13 @@ _CLOSED_SLOT_HIDDEN_JS = (
     + _FILTER_HIDES_JS
     + """
   let hidden = getComputedStyle(this).visibility !== 'visible', unknown = false;
+  // Each node assigned, how it is positioned up the walk, and what is left
+  // of the clip of every box around it that holds it: a positioned box
+  // escapes static ancestors (a fixed one all but a transformed or
+  // contained one).
+  const assigned = this.assignedNodes({flatten: true}).map(n => ({n,
+    pos: n.nodeType === 1 ? getComputedStyle(n).position : 'static',
+    clip: [-Infinity, -Infinity, Infinity, Infinity]}));
   for (let e = this; e && !hidden; e = e.assignedSlot || e.parentElement
        || (e.parentNode && e.parentNode.host) || null) {
     const s = getComputedStyle(e);
@@ -5527,6 +5572,40 @@ _CLOSED_SLOT_HIDDEN_JS = (
       const h = r.height - (b('Top') + b('Bottom')) * sy;
       hidden = parseFloat(s.opacity) <= 0 || filterZero(s.filter)
         || (cx && w <= 0.01) || (cy && h <= 0.01);
+      const holds = [s.transform, s.scale, s.rotate, s.translate, s.perspective,
+        s.filter].some(v => v && v !== 'none')
+        || /paint|layout|strict|content/.test(s.contain);
+      for (const a of assigned) {
+        if (a.pos === 'fixed' && !holds) continue;
+        if (a.pos === 'absolute' && s.position === 'static' && !holds) continue;
+        a.pos = s.position;
+        // The root's overflow, and the body's, may be the viewport's.
+        if (e === document.documentElement || e === document.body) continue;
+        if (cx) {
+          a.clip[0] = Math.max(a.clip[0], r.left + b('Left') * sx);
+          a.clip[2] = Math.min(a.clip[2], r.right - b('Right') * sx);
+        }
+        if (cy) {
+          a.clip[1] = Math.max(a.clip[1], r.top + b('Top') * sy);
+          a.clip[3] = Math.min(a.clip[3], r.bottom - b('Bottom') * sy);
+        }
+      }
+    }
+  }
+  // A node clipped away whole by a box of some size ("Draft" set 80px
+  // right of a 12px clip): no box of it, nor of the text in it, is left
+  // inside the clip. Each such node is marked hidden on its own.
+  const gone = document[Symbol.for('"""
+    + _CLOSED_HIDDEN_KEY
+    + """')];
+  for (const {n, clip: [l, t, r, d]} of hidden || !gone ? [] : assigned) {
+    const range = document.createRange();
+    range.selectNodeContents(n);
+    const rects = [...(n.nodeType === 1 ? n.getClientRects() : []),
+      ...range.getClientRects()].filter(q => q.width > 0 && q.height > 0);
+    if (rects.length && !rects.some(q => Math.min(r, q.right) > Math.max(l, q.left)
+        && Math.min(d, q.bottom) > Math.max(t, q.top))) {
+      gone.add(n);
     }
   }
   const key = hidden ? '"""
@@ -5599,17 +5678,44 @@ def _closed_control(node: Any) -> bool:
     return isinstance(node, tuple) and bool(node[2])
 
 
-def _flat_text(node: Any, nodes: Mapping[int, Any]) -> str:
+#: Run on an element (``this``), in a closed shadow root too: ``[gone,
+#: shown]``, ``gone`` when it and all in it render nothing (not displayed,
+#: or a box at opacity 0 or filtered to it), ``shown`` when text right in
+#: it is visible (``visibility`` neither hidden nor collapse).
+_TEXT_SHOWN_JS = (
+    "function () {"
+    + _FILTER_HIDES_JS
+    + """
+  const s = getComputedStyle(this);
+  const gone = s.display === 'none' || (s.display !== 'contents'
+    && (parseFloat(s.opacity) <= 0 || filterZero(s.filter)));
+  return [gone, s.visibility === 'visible'];
+}"""
+)
+
+
+def _flat_text(
+    node: Any,
+    nodes: Mapping[int, Any],
+    style: Callable[[int], tuple[bool, bool]] | None = None,
+) -> str:
     """The text DevTools ``node`` renders, in flat tree order, case and
     spacing kept: a shadow host's shadow root in place of its children, a
     slot's assigned nodes (``nodes`` by ``backendNodeId``) in place of its
-    own."""
+    own. With ``style`` (an element's ``backendNodeId`` to its ``[gone,
+    shown]``, :data:`_TEXT_SHOWN_JS`), only the text that shows: a
+    ``hidden`` "Preview" beside "Open" is left out, so the two trading
+    places on hover is another label."""
     out: list[str] = []
-    stack = [node]
+    stack: list[tuple[Any, bool]] = [(node, True)]
     while stack:
-        n = stack.pop()
-        if n.get("nodeType") == 3:
+        n, shown = stack.pop()
+        if n.get("nodeType") == 3 and shown:
             out.append(str(n.get("nodeValue", "")))
+        if n.get("nodeType") == 1 and style is not None:
+            gone, shown = style(n["backendNodeId"])
+            if gone:
+                continue
         kids = n.get("shadowRoots") or n.get("children", [])
         if n.get("localName") == "slot" and n.get("distributedNodes"):
             kids = [
@@ -5617,7 +5723,7 @@ def _flat_text(node: Any, nodes: Mapping[int, Any]) -> str:
                 for d in n["distributedNodes"]
                 if d.get("backendNodeId") in nodes
             ]
-        stack.extend(reversed(kids))
+        stack.extend((kid, shown) for kid in reversed(kids))
     return "".join(out)
 
 
@@ -5625,10 +5731,12 @@ def _flat_tree_node(devtools: Any, px: float, py: float) -> FlatHit | None:
     """What the browser hits at ``(px, py)`` in the page's viewport, as
     :data:`FlatHit`: the element there (its ``backendNodeId``, in a closed
     shadow root too), the text of the control it is in, else its own
-    (:func:`_flat_text`: a button whose "Open" turns "Preview" in place,
-    keeping its nodes, is another, the pointer on its "+" icon too), and
-    whether it or a box around it inside the same closed shadow root is a
-    control of its own (:func:`_is_control`), when it and every
+    (:func:`_flat_text`, only what shows: a button whose "Open" turns
+    "Preview" in place, keeping its nodes, or a hidden "Preview" trading
+    places with it, is another, the pointer on its "+" icon too), and
+    whether it or a box around it inside a closed shadow root, up through
+    the slot a light-DOM node renders in too, is a control of its own
+    (:func:`_is_control`), when it and every
     element it renders in up to the page's root takes a press and shows, as
     Chromium's DOM tree has it: the slot a node renders in, in a closed
     shadow root too (where ``assignedSlot`` is null to the page's scripts,
@@ -5638,8 +5746,9 @@ def _flat_tree_node(devtools: Any, px: float, py: float) -> FlatHit | None:
     its first legend), the nearest ``aria-disabled`` not "true", and each
     element in a closed shadow root shown as laid out
     (:data:`_CLOSED_BOX_JS`). None when not, or when the browser answers
-    none of it; a disabled control inside a closed shadow root is a hit
-    that takes no press (a row is pressed beside it)."""
+    none of it; a hit in a control inside a closed shadow root that is
+    disabled, in a disabled fieldset, inert or aria-disabled is a hit that
+    takes no press (a row is pressed beside it)."""
     from playwright.sync_api import Error as PlaywrightError
 
     unanswered = (PlaywrightError, KeyError, TypeError)
@@ -5687,8 +5796,51 @@ def _flat_tree_node(devtools: Any, px: float, py: float) -> FlatHit | None:
             stack.append((node["contentDocument"], key, hidden))
     if hit not in nodes:
         return None
+    key: int | None
+    # Whether the hit is in a control inside a closed shadow root, up
+    # through the slot a light-DOM node renders in too: a "+" slotted into
+    # a closed root's switch is on the switch.
+    control, key = False, hit
+    while key is not None and not control:
+        control = key in closed and _is_control(nodes[key])
+        key = up.get(key)
+    # The text of the control the hit is in (its "+" icon renders in a
+    # button whose "Open" may turn "Preview"), else the hit's own: only
+    # what shows of it.
+    shown, key = nodes[hit], hit
+    while key is not None:
+        if _is_control(nodes[key]):
+            shown = nodes[key]
+            break
+        key = up.get(key)
+    styles: dict[int, tuple[bool, bool]] = {}
+
+    def style(key: int) -> tuple[bool, bool]:
+        if key not in styles:
+            found = devtools.send("DOM.resolveNode", {"backendNodeId": key})
+            object_id = found["object"]["objectId"]
+            gone, visible = devtools.send(
+                "Runtime.callFunctionOn",
+                {
+                    "objectId": object_id,
+                    "functionDeclaration": _TEXT_SHOWN_JS,
+                    "returnByValue": True,
+                },
+            )["result"]["value"]
+            devtools.send("Runtime.releaseObject", {"objectId": object_id})
+            styles[key] = (bool(gone), bool(visible))
+        return styles[key]
+
+    try:
+        text = _flat_text(shown, nodes, style)
+    except unanswered + (ValueError,):
+        return None
+    # A disabled control inside a closed shadow root (disabled, in a
+    # disabled fieldset, inert or aria-disabled) is a hit that takes no
+    # press: a row is pressed beside it.
+    pressless = (hit, text, True, False) if control else None
     aria: bool | None = None
-    key: int | None = hit
+    key = hit
     below: int | None = None
     while key is not None:
         node = nodes[key]
@@ -5696,12 +5848,10 @@ def _flat_tree_node(devtools: Any, px: float, py: float) -> FlatHit | None:
             pairs = node.get("attributes", [])
             attrs = dict(zip(pairs[::2], pairs[1::2]))
             if "inert" in attrs:
-                return None
+                return pressless
             name = str(node.get("localName", "")).lower()
             if "disabled" in attrs and name in _DISABLES:
-                if key in closed and _is_control(node):
-                    return hit, _flat_text(node, nodes), True, False
-                return None
+                return pressless
             if "disabled" in attrs and name == "fieldset":
                 legend = next(
                     (
@@ -5713,7 +5863,11 @@ def _flat_tree_node(devtools: Any, px: float, py: float) -> FlatHit | None:
                     None,
                 )
                 if legend is None or legend != below:
-                    return None
+                    # A disabled fieldset inside a closed shadow root is a
+                    # group of controls that take no press: passed over too.
+                    if pressless is None and key in closed:
+                        return hit, text, True, False
+                    return pressless
             if aria is None and "aria-disabled" in attrs:
                 aria = attrs["aria-disabled"].strip().lower() == "true"
             if key in closed:
@@ -5737,20 +5891,8 @@ def _flat_tree_node(devtools: Any, px: float, py: float) -> FlatHit | None:
                     return None
         below, key = key, up.get(key)
     if aria is True:
-        return None
-    control, key = False, hit
-    while key is not None and key in closed and not control:
-        control = _is_control(nodes[key])
-        key = up.get(key)
-    # The text of the control the hit is in (its "+" icon renders in a
-    # button whose "Open" may turn "Preview"), else the hit's own.
-    shown, key = nodes[hit], hit
-    while key is not None:
-        if _is_control(nodes[key]):
-            shown = nodes[key]
-            break
-        key = up.get(key)
-    return hit, _flat_text(shown, nodes), control, True
+        return pressless
+    return hit, text, control, True
 
 
 #: Whether ``el``, pressed at ``[x, y]`` in its own document, ``[px, py]``

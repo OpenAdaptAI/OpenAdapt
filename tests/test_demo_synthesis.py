@@ -2616,6 +2616,52 @@ def test_paging_never_turns_past_max_pages() -> None:
     assert run(Pager(["note one", "note two"]), 2) == ["note one", "note two"]
 
 
+def test_scrolling_never_reads_past_max_pages() -> None:
+    class Pager(_CopyPager):
+        def __init__(self, pages: list[str]) -> None:
+            super().__init__("", "")
+            self.pages, self.at, self.copies = pages, 0, 0
+
+        def empty_shown(self) -> bool:
+            return False
+
+        def page_digest(self) -> str:
+            return self.pages[self.at]
+
+        def visible_body(self) -> str:
+            return self.pages[self.at]
+
+        def copy_body(self, sentinel: str) -> str:
+            self.copies += 1
+            return self.pages[self.at]
+
+        def next_state(self) -> None:
+            return None
+
+        def advance(self) -> None:
+            self.at = min(self.at + 1, len(self.pages) - 1)
+
+    def run(pager: Pager, max_pages: int) -> list[str]:
+        out = collect_paginated(
+            pager,  # type: ignore[arg-type]
+            identity={"last": "Long", "mrn": "123"},
+            settle_polls=3,
+            settle_s=0,
+            max_pages=max_pages,
+        )
+        return [o["text"] for o in out]
+
+    # Scroll mode, one page allowed: the scroll brings up a second page,
+    # never read or copied.
+    pager = Pager(["note one", "note two"])
+    with pytest.raises(Escalation, match="LOOP_GUARD_EXCEEDED"):
+        run(pager, 1)
+    assert pager.copies == 1
+    # The scroll leaves the one page in place: the list ended within bound.
+    assert run(Pager(["note one"]), 1) == ["note one"]
+    assert run(Pager(["note one", "note two"]), 2) == ["note one", "note two"]
+
+
 def test_paging_waits_for_a_first_page_still_loading() -> None:
     class Pager(_CopyPager):
         def __init__(self, body: str, loading: int, marker: bool) -> None:

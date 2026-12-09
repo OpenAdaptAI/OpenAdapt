@@ -6889,6 +6889,156 @@ def test_an_out_of_flow_pseudo_element_that_paints_nothing_leaves_status_read(
         context.close()
 
 
+# --- Codex R32: dialog prompt, slotted switch, shown text, clips, rows -------
+
+
+def test_a_dialog_retitled_as_the_pointer_comes_is_not_answered(env: Env) -> None:
+    # "Continue" was approved for "Save changes?"; on pointerenter the
+    # dialog turns "Discard changes?", its button unchanged.
+    site = (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        '<div class="modal"><span class="modal-title">Save changes?</span>'
+        '<button class="option" style="width:120px;height:40px">Continue</button>'
+        "</div><script>window.presses = [];"
+        "const b = document.querySelector('.option');"
+        "b.addEventListener('pointerenter', () => {"
+        " document.querySelector('.modal-title').textContent = 'Discard changes?';"
+        " });"
+        "b.onclick = () => window.presses.push("
+        "document.querySelector('.modal-title').textContent);"
+        "</script></body></html>"
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header",), {})
+        with pytest.raises(Escalation) as exc:
+            kernel.choose_modal_option("Continue")
+        assert exc.value.code == "STALE_PAGE"
+        assert kernel.page.evaluate("window.presses") == []
+    finally:
+        context.close()
+
+
+def test_a_list_item_is_opened_beside_a_closed_switch_around_a_slotted_icon(
+    env: Env,
+) -> None:
+    from openadapt.demo_synthesis import _PlaywrightListDetailPager
+
+    # The "+" is light DOM, slotted into a closed root's switch: a press on
+    # it toggles the switch, so the row is opened beside it.
+    site = (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        '<div id="item" style="position:relative;width:300px;height:40px"'
+        ' onclick="window.opens++">Note 1<span id="host" style="position:absolute;'
+        'left:140px;top:10px;width:20px;height:20px"><b style="display:block;'
+        'width:20px;height:20px">+</b></span></div><script>'
+        "window.opens = 0; window.toggles = 0;"
+        "const root = document.getElementById('host').attachShadow({mode: 'closed'});"
+        'root.innerHTML = \'<span role="switch" style="display:block;width:20px;'
+        "height:20px\"><slot></slot></span>';"
+        "root.firstChild.onclick = e => { e.stopPropagation(); window.toggles++; };"
+        "</script></body></html>"
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "item"), {})
+        _PlaywrightListDetailPager(kernel, item_anchor="item").open_item(0)
+        assert kernel.page.evaluate("[window.opens, window.toggles]") == [1, 0]
+    finally:
+        context.close()
+
+
+def test_a_closed_button_showing_a_hidden_label_on_hover_is_not_pressed(
+    env: Env,
+) -> None:
+    # "Open" and a hidden "Preview" trade places as the pointer comes to
+    # rest on the "+" icon: both are in the button all along, laid out in
+    # the same place; only the one shown changes.
+    site = _closed_button_site(
+        "host.addEventListener('pointerenter', () => {"
+        " const [o, p] = root.firstChild.children;"
+        " o.hidden = true; p.hidden = false; }, {once: true});",
+        button='<button style="position:relative;width:120px;height:40px;padding:0">'
+        '<span style="position:absolute;left:0;top:0">Open</span>'
+        '<span hidden style="position:absolute;left:0;top:0">Preview</span>'
+        '<span style="position:absolute;left:40px;top:0;width:40px;height:40px">'
+        "+</span></button>",
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "open"), {})
+        with pytest.raises(Escalation) as exc:
+            kernel.click("open")
+        assert exc.value.code == "STALE_PAGE"
+        assert kernel.page.evaluate("[window.enters, window.opens]") == [1, 0]
+    finally:
+        context.close()
+
+
+def test_slotted_text_set_wholly_outside_a_closed_clip_is_not_read(env: Env) -> None:
+    # "Draft" is set 80px right of a 12px clip: it paints nothing, so only
+    # "In Error" shows and the note is skipped.
+    site = _status_site(
+        '<span id="status">In Error<span id="host"><span style="position:relative;'
+        'left:80px">Draft</span></span></span>',
+        "document.getElementById('host').attachShadow({mode: 'closed'})"
+        ".innerHTML = '<span style=\"display:inline-block;width:12px;"
+        "overflow:clip\"><slot></slot></span>';",
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        assert _collect_with_status(kernel) == []
+        assert kernel.page.evaluate("window.copies") == 0
+    finally:
+        context.close()
+
+
+def test_text_outside_a_turned_one_axis_clip_is_not_read(env: Env) -> None:
+    # The box clips across only, and is turned 90deg: its clipped axis runs
+    # down the screen, and "Draft", set 40px along it, paints nothing.
+    site = _status_site(
+        '<span id="status">In Error<span style="display:inline-block;width:20px;'
+        "height:28px;overflow-x:clip;overflow-y:visible;transform:rotate(90deg);"
+        'white-space:nowrap"><span style="position:relative;left:40px">Draft'
+        "</span></span></span>"
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        assert _collect_with_status(kernel) == []
+        assert kernel.page.evaluate("window.copies") == 0
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "inner",
+    [
+        '<span role="switch" aria-disabled="true">Box</span>',
+        "<fieldset disabled><button>Box</button></fieldset>",
+    ],
+    ids=["aria-disabled-switch", "button-in-disabled-fieldset"],
+)
+def test_a_row_is_clicked_beside_a_disabled_closed_control(
+    env: Env, inner: str
+) -> None:
+    site = (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        '<table id="results"><tbody><tr onclick="window.opens++">'
+        '<td style="width:300px;height:40px;text-align:center">'
+        '<span id="host" style="display:inline-block"></span></td></tr></tbody>'
+        "</table><script>window.opens = 0;"
+        "const root = document.getElementById('host').attachShadow({mode: 'closed'});"
+        f"root.innerHTML = '{inner}';</script></body></html>"
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "results"), {})
+        kernel.click_row("results", 0)
+        assert kernel.page.evaluate("window.opens") == 1
+    finally:
+        context.close()
+
+
 # ---------------------------------------------------------------------------
 # Gate 4: 30-row batch with crystallization
 # ---------------------------------------------------------------------------
