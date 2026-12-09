@@ -15,7 +15,11 @@ from typing import Any
 import pytest
 
 import openadapt
-from openadapt.simplex_transducer import SimplexTransducer, TransducerAction
+from openadapt.simplex_transducer import (
+    SimplexTransducer,
+    SupervisorConfig,
+    TransducerAction,
+)
 from openadapt.transducer_concurrency import (
     BoundedSettleAndReconcile,
     ClaimDecision,
@@ -697,6 +701,8 @@ def test_transducer_second_worker_waits_then_skips_committed_item(
     worker_a = openadapt.wrap(
         _Agent([_save(), _Act(type="click", raw_action={"nav": 1})]),
         work_lease=lease_a,
+        # A bare verdict, not a fresh-view read-back: this covers the lease.
+        supervisor_config=SupervisorConfig(require_fresh_view_for_saves=False),
         rung3_verifier=lambda o, t, s: {"verified": verified["a"]},
     )
     worker_b = SimplexTransducer(_Agent([_save(), _save()]), work_lease=lease_b)

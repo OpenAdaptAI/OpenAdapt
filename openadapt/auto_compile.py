@@ -1,4 +1,4 @@
-"""Run an agent once, then replay what it did with no agent and no YAML.
+"""Run an agent, then replay what it did with no agent and no YAML.
 
 ``auto_compile(agent, workflow_id=...)`` returns an ``AutoCompiler``. Its
 ``run(driver, params)`` does one of two things:
@@ -2076,7 +2076,8 @@ class AutoCompiler:
         except ImportError as exc:
             raise ImportError(
                 "auto_compile checks saves with openadapt-flow's verdict kernel. "
-                "Install with: pip install 'openadapt-flow>=4.1' (Python 3.11 or 3.12)"
+                "Install with: pip install 'openadapt-flow>=4.2' (Python 3.11 to 3.14; "
+                "3.11 to 3.13 on an Intel Mac)"
             ) from exc
         self._receipt_key()  # before the form, so a key problem changes nothing
         params = dict(params)

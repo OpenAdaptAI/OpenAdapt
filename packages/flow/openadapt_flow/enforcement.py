@@ -19,7 +19,9 @@ shadow mode); ``shadow`` keeps every contract in shadow. The log lives under
 ``OPENADAPT_GATE_DIR`` (default ``<OPENADAPT_LEDGER_DIR>/gates``, else
 ``~/.openadapt/gates``), one JSON line per
 check, names and outcomes only, never values. A log that can't be written
-never changes a verdict; it only leaves the contract in shadow.
+never changes a verdict; it only leaves the contract where it was. A log
+that can't be read gates (unless the environment forces a mode), since it
+can't show the contract is still in shadow.
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sqlite3
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -83,16 +86,21 @@ def _append(digest: str, entry: dict[str, Any]) -> None:
 
 
 def _entries(digest: str) -> list[dict[str, Any]]:
-    path = _file(digest)
-    if not path.exists():
+    # Only a missing log is an empty history. A log that can't be read
+    # (``Path.exists()`` says False on a PermissionError) or holds a line that
+    # isn't a record (a corrupted ``enable``) raises, so ``observe`` gates.
+    try:
+        text = _file(digest).read_text(encoding="utf-8")
+    except FileNotFoundError:
         return []
     out = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        try:
-            item = json.loads(line)
-        except ValueError:
+    for line in text.splitlines():
+        if not line.strip():
             continue
-        if isinstance(item, dict) and item.get("contract") == digest:
+        item = json.loads(line)
+        if not isinstance(item, dict):
+            raise ValueError("gate log line is not a record")
+        if item.get("contract") == digest:
             out.append(item)
     return out
 
@@ -160,10 +168,16 @@ def status(digest: str) -> GateStatus:
     )
 
 
+# A locked or corrupt log database raises sqlite3.Error; a log failure of any
+# of these kinds leaves the verdict alone.
+_LOG_ERRORS = (OSError, TypeError, ValueError, sqlite3.Error)
+
+
 def observe(digest: str, result: Any) -> str:
-    """Record one check and return the contract's mode for it. Never raises:
-    a log that can't be read or written leaves the contract where it was
-    (``shadow`` unless gating was on, or forced by the environment)."""
+    """Record one check and return the contract's mode for it. A log that
+    can't be written leaves the contract where it was. A log that can't be
+    read can't show the contract is still in shadow, so it gates unless the
+    environment forces a mode."""
 
     try:
         _append(
@@ -176,13 +190,15 @@ def observe(digest: str, result: Any) -> str:
                 "tier": str(getattr(result, "tier", "")),
             },
         )
-    except (OSError, TypeError, ValueError):  # the log never changes a verdict
+    except _LOG_ERRORS:  # the log never changes a verdict
         pass
     try:
         return status(digest).mode
-    except (OSError, TypeError, ValueError):
+    except _LOG_ERRORS:
         forced = os.environ.get("OPENADAPT_ENFORCEMENT", "").strip().lower()
-        return forced if forced in MODES else "shadow"
+        # Gating may have been turned on in the log just read: stop rather
+        # than let a REFUTED write through as shadow.
+        return forced if forced in MODES else "gating"
 
 
 def label(digest: str, write_id: str, verdict: str) -> None:

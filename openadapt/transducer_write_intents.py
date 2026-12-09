@@ -1,0 +1,377 @@
+"""Compile only the values an instruction asks to be written or set.
+
+A task prompt often carries more than the work: a pasted letter, a form, call
+notes, a referral. Every date, amount, code and ID in that text is a fact the
+agent may read, not a value it must save. Treating those facts as things the
+saved record must show blocks correct saves (the record never holds them) and,
+worse, lets a read-back that happens to show them stand in for the save.
+
+:func:`compile_write_obligations` reads the instruction for write intents only,
+with no per-app vocabulary:
+
+- ``set``/``change``/``update``/``make``/``switch``/``move``/``correct``/
+  ``amend`` ... ``<Label>`` ... ``to <value>`` (an old value in
+  ``from <value> to <value>`` is not a write), and a following ``and <Label>
+  to <value>`` in the same sentence;
+- ``<Label> should be / must be / needs to be / is set to <value>``;
+- ``enter/type/put/write/input/fill in/add <value> in/into/as/for <Label>``
+  and ``enter/... <Label> (exactly) as <value>``, and a following ``and
+  <Label> <value>`` in the same sentence;
+- ``select/choose/pick <value> as/for/in <Label>``;
+- ``with <Label> <value>, <Label> <value> and <Label> <value>``;
+- numbered or bulleted ``<Label>: <value>`` lines right under a line that asks
+  for a write (``create``, ``fill``, ``set``, ``enter``, ``update``, ``add``,
+  ``record``, ``use``);
+- ``check``/``tick`` (value ``1``) and ``uncheck``/``untick`` (value ``0``)
+  ``<Label>``.
+
+Values must be quoted (``'x'`` or ``"x"``), a date (``2026-12-16``,
+``12/16/2026``) or a plain number, except in the numbered or bulleted lines,
+where the rest of the line is the value. An
+apostrophe inside a word (``customer's``) never opens a quote.
+
+The record a write targets is compiled too, as a ``record_identity``
+obligation: ``<noun> named/called <value>``, ``with code/ID/number/name
+<value>``, ``whose <Label> is <value>``, ``for company/organization <value>``
+and ``the <noun> <value>``. It must be the whole value of some field on the
+fresh read-back, so a correct save on the wrong record never verifies.
+
+Plain declarative text (a letter's ``our new number is ...``, a form's
+``Phone: ...`` lines without a numbered list under a write request) compiles
+to nothing.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping
+from typing import Any
+
+from openadapt.transducer_obligations import CompiledFieldObligation
+
+__all__ = ["compile_write_obligations"]
+
+_WRITE_VERBS = r"(?:set|change|update|make|switch|move|correct|amend)"
+_ENTER_VERBS = r"(?:enter|type|put|write|input|fill\s+in|add)"
+_SELECT_VERBS = r"(?:select|choose|pick)"
+# "and the balance exceeds 500" or "and the balance over 500" compares a value;
+# it is not a field to write. A comparison word right before the value counts
+# ("over 500"), but not one that starts a label ("the Over Limit Fee 25").
+_PREDICATE = re.compile(
+    r"\b(?:is|are|was|were|equals|exceeds?|totals|matches|contains|includes"
+    r"|reaches|remains|stays|than|at\s+(?:least|most))\b"
+    r"|\b(?:over|under|above|below)\s*$",
+    re.I,
+)
+_LIST_CUE = re.compile(
+    r"\b(?:create|fill|set|enter|update|add|record|register|use|new|following|values?|fields?)\b",
+    re.I,
+)
+# An opening quote follows the start, a space or an opening bracket; a closing
+# quote is followed by a non-word character. "customer's" never opens a quote.
+_QUOTED = re.compile(
+    r"""(?:(?<=^)|(?<=[\s(\[{:,]))(?P<q>['"])(?P<v>[^'"\n]{1,240}?)(?P=q)(?![\w])"""
+)
+_PH = r"⟦(?P<{name}>\d+)⟧"
+_DATE = r"(?P<{name}>\d{{4}}-\d{{2}}-\d{{2}}|\d{{1,2}}/\d{{1,2}}/\d{{4}})(?![\w/-])"
+_NUM = r"(?P<{name}>[-+]?\d[\d,]*(?:\.\d+)?)(?=\s*(?:[.,;:!?)]|$|\band\b|\bthen\b))"
+_LIST_LINE = re.compile(
+    r"^\s*(?:\d{1,2}[.)]|[-*•])\s*(?P<label>[^:\n]{1,60}?)\s*:\s*(?P<v>.+?)\s*$"
+)
+_CLAUSE_SPLIT = re.compile(
+    r"(?:(?<!\bto)(?<!\bbe)(?<!\bas):\s+|;\s*|,\s+and\s+|,\s+then\s+|\s+and\s+|\s+then\s+|\s+\(|\)\s*)",
+    re.I,
+)
+_SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+|\n+")
+_LEADING = re.compile(
+    r"^(?:(?:the|its|their|his|her|this|that|a|an|it|also|then|and|please|"
+    r"new|record'?s?)\s+)+",
+    re.I,
+)
+_TRAILING = re.compile(r"\s+(?:field|value|box|checkbox|check\s+box|setting)s?$", re.I)
+_OWNER = re.compile(r"^.*?\b\w+'s\s+", re.I)
+_OF_RECORD = re.compile(
+    r"\s+(?:of|for|on)\s+(?:(?:the|this|that|its|their|a|an)\b|[a-z]+\s+⟦\d+⟧).*$", re.I
+)
+_CREATE_BEFORE_WITH = re.compile(
+    r"\b(?:create|add|register|new|set\s+up|make|set|update|change|fill)\b", re.I
+)
+#: Words for parts of a screen, not records: "the button 'Save'", "the value 'x'".
+_UI_NOUNS = (
+    "value|text|phrase|word|button|tab|link|option|menu|field|label|section|page|list"
+)
+_PRONOUN_START = frozenset(
+    {"our", "my", "your", "we", "us", "i", "you", "they", "them"}
+)
+
+
+def _protect(text: str) -> tuple[str, list[str]]:
+    """Replace each quoted value with a placeholder; return text and values."""
+
+    values: list[str] = []
+
+    def sub(m: re.Match[str]) -> str:
+        values.append(m.group("v").strip())
+        return f"⟦{len(values) - 1}⟧"
+
+    return _QUOTED.sub(sub, text), values
+
+
+def _value(m: re.Match[str], values: list[str], name: str = "v") -> str | None:
+    ph = m.groupdict().get(f"{name}_ph")
+    if ph is not None:
+        return values[int(ph)]
+    date = m.groupdict().get(f"{name}_date")
+    if date is not None:
+        return date
+    num = m.groupdict().get(f"{name}_num")
+    return num.replace(",", "") if num and "," in num and "." not in num else num
+
+
+def _val_rx(name: str = "v") -> str:
+    return (
+        f"(?:{_PH.format(name=name + '_ph')}|{_DATE.format(name=name + '_date')}"
+        f"|{_NUM.format(name=name + '_num')})"
+    )
+
+
+def _clean_label(raw: str, values: list[str] | None = None) -> str | None:
+    label = raw.strip().strip(",:;.-").strip()
+    old_value = r"(?:⟦\d+⟧|\d[\d/.,-]*)"
+    from_tail = re.search(rf"\bfrom\s+(?:the\s+)?{old_value}\s+(?P<l>.+)$", label, re.I)
+    if from_tail:
+        label = from_tail.group("l")
+    label = re.sub(rf"\s+from\s+(?:the\s+)?{old_value}.*$", "", label, flags=re.I)
+    label = _OWNER.sub("", label)
+    label = _OF_RECORD.sub("", label)
+    label = _LEADING.sub("", label)
+    label = _TRAILING.sub("", label).strip().strip(",:;.-").strip()
+    only = re.fullmatch(r"⟦(\d+)⟧", label)
+    if only and values is not None:
+        label = values[int(only.group(1))]  # a quoted label: "the 'Level' value"
+    if not label or "⟦" in label or not re.match(r"[^\W\d_]", label):
+        return None
+    words = label.split()
+    if len(words) > 5 or words[0].lower() in _PRONOUN_START:
+        return None
+    return label
+
+
+def _sentences(text: str) -> list[str]:
+    return [s for s in _SENTENCE_SPLIT.split(text) if s and s.strip()]
+
+
+def compile_write_obligations(
+    task_instruction: str,
+    structured_fields: Mapping[str, Any] | None = None,
+) -> list[CompiledFieldObligation]:
+    """Obligations for the values the instruction asks to be written or set,
+    plus the identity of the record they go to. Facts that are only mentioned
+    (a pasted document's dates, amounts, IDs, phone numbers) compile to
+    nothing."""
+
+    out: list[CompiledFieldObligation] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    def add(kind: str, label: str, value: str | None) -> None:
+        if value is None:
+            return
+        value = (
+            str(value).strip().rstrip(".") if kind != "write" else str(value).strip()
+        )
+        if not value:
+            return
+        key = (kind, label.lower(), value.lower())
+        if key in seen:
+            return
+        seen.add(key)
+        out.append(
+            CompiledFieldObligation(
+                field_id=f"{kind}:{label}:{value}",
+                kind=kind,
+                label=label,
+                expected_value=value,
+                exact_match=True,
+            )
+        )
+
+    for key, val in (structured_fields or {}).items():
+        if val is None or isinstance(val, (Mapping, list, tuple, set, bool)):
+            continue
+        add("write", str(key), str(val))
+
+    text = task_instruction or ""
+    protected, values = _protect(text)
+
+    # Numbered or bulleted "Label: value" lines under a write request.
+    lines = protected.splitlines()
+    cue_open = False
+    for line in lines:
+        m = _LIST_LINE.match(line)
+        if m:
+            if cue_open:
+                label = _clean_label(m.group("label"), values)
+                raw = m.group("v")
+                for i, v in enumerate(values):
+                    raw = raw.replace(f"⟦{i}⟧", v)
+                if label:
+                    add("write", label, raw.strip().rstrip("."))
+            continue
+        if line.strip():
+            cue_open = bool(_LIST_CUE.search(line))
+
+    set_rx = re.compile(rf"\b(?:to|be)\s*:?\s+{_val_rx()}", re.I)
+    verb_rx = re.compile(rf"\b{_WRITE_VERBS}\b", re.I)
+    should_rx = re.compile(
+        rf"^(?P<label>.+?)\s+(?:field\s+)?(?:should|must|needs\s+to|has\s+to)\s+be"
+        rf"(?:\s+(?:set|changed|updated)\s+to)?\s*:?\s+{_val_rx()}",
+        re.I,
+    )
+    is_set_rx = re.compile(
+        rf"^(?P<label>.+?)\s+(?:field\s+)?(?:is|gets)\s+(?:set|changed|updated)\s+to"
+        rf"\s*:?\s+{_val_rx()}",
+        re.I,
+    )
+    enter_rx = re.compile(
+        rf"\b{_ENTER_VERBS}\s+{_val_rx()}\s+(?:in|into|as|for|under)\s+(?P<label>.+)$",
+        re.I,
+    )
+    # "enter the comments exactly as: 'x'": the label follows the verb. A
+    # leading "two entries, each with" is not part of the label.
+    enter_as_rx = re.compile(
+        rf"\b{_ENTER_VERBS}\s+(?P<label>.+?)\s+(?:exactly\s+)?as\s*:?\s+{_val_rx()}$",
+        re.I,
+    )
+    # "... and the start date 2026-12-16" right after a write in the sentence.
+    # The label must open with "the"/"its"/...: "and call extension 4421" is
+    # another step, not a field.
+    continued_rx = re.compile(
+        rf"^(?:the|its|their|his|her|a|an)\s+(?P<label>[^\W\d_][\w /&.-]{{0,60}}?)"
+        rf"\s+(?:as\s*:?\s+|of\s+)?{_val_rx()}$",
+        re.I,
+    )
+    select_rx = re.compile(
+        rf"\b{_SELECT_VERBS}\s+{_val_rx()}\s+(?:as|for|in)\s+(?P<label>.+)$", re.I
+    )
+    check_rx = re.compile(
+        r"\b(?P<un>un)?(?:check|tick)(?:ing)?\s+(?:the\s+)?(?:⟦(?P<ph>\d+)⟧|(?P<label>[A-Z][\w ]{0,40}?))"
+        r"(?:\s+(?:checkbox|check\s+box|box|field))?\s*$",
+        re.I,
+    )
+    with_pair_rx = re.compile(
+        rf"(?P<label>[A-Za-z][\w/&.-]*(?:\s+[A-Za-z][\w/&.-]*){{0,4}})\s+{_val_rx()}"
+    )
+
+    for sentence in _sentences(protected):
+        clauses = [c for c in _CLAUSE_SPLIT.split(sentence) if c and c.strip()]
+        writing = False
+        with_list = False
+        for clause in clauses:
+            clause = clause.strip().rstrip(".!?,;").strip()
+            hit = False
+            m = should_rx.search(clause) or is_set_rx.search(clause)
+            if m:
+                label = _clean_label(m.group("label"), values)
+                if label:
+                    add("write", label, _value(m, values))
+                    hit = True
+            if not hit:
+                m = enter_rx.search(clause) or select_rx.search(clause)
+                if m:
+                    label = _clean_label(m.group("label"), values)
+                    if label:
+                        add("write", label, _value(m, values))
+                        hit = True
+            if not hit:
+                m = enter_as_rx.search(clause)
+                if m:
+                    raw = re.split(r",|\bwith\b", m.group("label"), flags=re.I)[-1]
+                    label = _clean_label(raw, values)
+                    if label:
+                        add("write", label, _value(m, values))
+                        hit = True
+            if not hit:
+                # "set A to x, B to y": the first label follows the verb, each
+                # later one follows the previous value.
+                start = 0
+                for n, m in enumerate(set_rx.finditer(clause)):
+                    before = clause[start : m.start()]
+                    start = m.end()
+                    verbs = list(verb_rx.finditer(before))
+                    if verbs:
+                        label = _clean_label(before[verbs[-1].end() :], values)
+                    elif writing or hit or n > 0:
+                        label = _clean_label(before.strip(" ,"), values)
+                    else:
+                        label = None
+                    if label:
+                        add("write", label, _value(m, values))
+                        hit = True
+                    elif not hit:
+                        break
+            if not hit and writing:
+                m = continued_rx.search(clause)
+                if m and not _PREDICATE.search(m.group("label")):
+                    label = _clean_label(m.group("label"), values)
+                    if label:
+                        add("write", label, _value(m, values))
+                        hit = True
+            if not hit:
+                m = check_rx.search(clause)
+                if m:
+                    label = (
+                        values[int(m.group("ph"))]
+                        if m.group("ph")
+                        else m.group("label")
+                    )
+                    label = _clean_label(label or "")
+                    if label:
+                        add("write", label, "0" if m.group("un") else "1")
+                        hit = True
+            with_at = re.search(r"\bwith\b", clause, re.I)
+            if not hit and (
+                with_list
+                or (with_at and _CREATE_BEFORE_WITH.search(clause[: with_at.start()]))
+            ):
+                tail = re.split(r"\bwith\b", clause, maxsplit=1, flags=re.I)
+                segment = tail[1] if len(tail) == 2 else clause
+                for part in re.split(r",\s*", segment):
+                    pm = with_pair_rx.search(part.strip())
+                    if pm and pm.start() == 0:
+                        label = _clean_label(pm.group("label"), values)
+                        if label:
+                            add("write", label, _value(pm, values))
+                            hit = True
+                with_list = with_list or hit
+            writing = hit
+            if not hit:
+                with_list = False
+
+    # The record the writes go to.
+    ident_rxs = (
+        re.compile(
+            rf"\b[a-z]+\s+(?:named|called|titled)\s+{_PH.format(name='v_ph')}", re.I
+        ),
+        re.compile(
+            rf"\bwith\s+(?:\w+\s+)?(?:code|id|number|name)\s+{_PH.format(name='v_ph')}",
+            re.I,
+        ),
+        re.compile(
+            rf"\bfor\s+(?!(?:{_UI_NOUNS})\b)[a-z]+\s+{_PH.format(name='v_ph')}", re.I
+        ),
+        re.compile(rf"\bwhose\s+[\w ]{{1,40}}?\s+is\s+{_PH.format(name='v_ph')}", re.I),
+        re.compile(
+            rf"\bfor\s+(?:company|organization|organisation)\s+{_PH.format(name='v_ph')}",
+            re.I,
+        ),
+        re.compile(
+            rf"\bthe\s+(?!(?:{_UI_NOUNS})\b)[a-z]+\s+{_PH.format(name='v_ph')}", re.I
+        ),
+    )
+    written = {o.expected_value.lower() for o in out if o.kind == "write"}
+    for rx in ident_rxs:
+        for m in rx.finditer(protected):
+            value = values[int(m.group("v_ph"))]
+            if value.lower() not in written:
+                add("record_identity", "record", value)
+    return out

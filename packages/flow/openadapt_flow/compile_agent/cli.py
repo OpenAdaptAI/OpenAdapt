@@ -1,6 +1,6 @@
 """``openadapt-flow compile-agent``: compile an agent's first verified run.
 
-A computer-use agent does the task once in the app at ``--url``. That run is
+A computer-use agent does the task in the app at ``--url``. That run is
 real: the agent makes the entry in that app. Point ``--url`` at a test copy
 with test records. If the system of record shows exactly the record the task
 named, the run is compiled into a program that later runs with no model calls.
@@ -327,8 +327,16 @@ def _terminal_review(
             prompt = "Type ok to confirm you reviewed every step: "
         else:
             for canary in shown["canaries"]:
+                stamp = canary.get("stamp") or {}
+                # The suffix tells the person which record the canary saved.
+                suffix = (
+                    f" ({stamp['param']} ends in {stamp['suffix']})"
+                    if stamp.get("param") and stamp.get("suffix")
+                    else ""
+                )
                 print(
-                    f"Canary: {canary['status']}, receipt {canary['receipt_outcome']}"
+                    f"Canary: {canary['status']}, receipt "
+                    f"{canary['receipt_outcome']}{suffix}"
                 )
             prompt = "Type ok to admit this program: "
         return ask(prompt).strip().lower() == "ok"

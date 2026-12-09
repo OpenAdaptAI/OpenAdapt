@@ -472,7 +472,7 @@ class ShadowModeService:
                         "draft_path": str(path),
                         "episodes": len(export["episodes"]),
                         "next": (
-                            "This is a draft, not an automation. Record the task once "
+                            "This is a draft, not an automation. Record the task "
                             "to start; a person reviews and admits it before it can run."
                         ),
                     }

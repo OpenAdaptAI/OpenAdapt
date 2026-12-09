@@ -1,6 +1,6 @@
 # Compile an agent's first verified run
 
-`compile-agent` lets a computer-use agent do a task once, checks the record
+`compile-agent` lets a computer-use agent do a task, checks the record
 it wrote, and compiles that run into a program. Every later run executes the
 program: no model calls, every save read back from the system of record.
 

@@ -1,6 +1,6 @@
 # Code as action: the run-1 agent works through a terminal
 
-Before OpenAdapt compiles a task, an agent does it once
+Before OpenAdapt compiles a task, an agent does it
 ([COMPILE_AGENT.md](COMPILE_AGENT.md)). Code as action is the default for that
 first run: `ClaudeAgent()` and `openadapt-flow compile-agent` use
 `vision="code"` on `claude-sonnet-5-5`, and the MCP teach tools offer

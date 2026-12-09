@@ -1,6 +1,6 @@
 # Turn a browser task into a tool for your AI agent
 
-Your coding agent does a browser task once. OpenAdapt records it and gives the agent a new tool that repeats the task with new values, with no model calls, and checks the result. This guide uses a small reports portal that runs on your computer, so the first run is real and nothing leaves your machine.
+Your coding agent does a browser task. OpenAdapt records it and gives the agent a new tool that repeats the task with new values, with no model calls, and checks the result. This guide uses a small reports portal that runs on your computer, so the first run is real and nothing leaves your machine.
 
 This version teaches read-only tasks that end in a downloaded file, such as a CSV export. While it records and when the tool runs, the browser sends no POST, PUT, PATCH or DELETE request and stays on the site you started on.
 

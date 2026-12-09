@@ -2548,6 +2548,7 @@ def wrap(
     compounding_handoff: Any = None,
     work_lease: Any = None,
     auto_compile: Mapping[str, Any] | str | None = None,
+    fetch_observer: Any = None,
 ) -> Any:
     """Wrap a Python function, coroutine, tool, or agent with commit-boundary checks.
 
@@ -2572,7 +2573,7 @@ def wrap(
     ``work_item_key`` before its first commit, waits while another worker holds
     it, and stops instead of saving an item another worker already committed.
 
-    ``auto_compile`` turns a browser agent into one that runs once and is then
+    ``auto_compile`` turns a browser agent's first good run into a program that is then
     replayed with no agent: ``openadapt.wrap(agent, auto_compile="new-member")``
     (the workflow id) or ``auto_compile={"workflow_id": ..., **options}``
     returns an ``openadapt.auto_compile.AutoCompiler``; call
@@ -2677,6 +2678,7 @@ def wrap(
                 rung3_verifier=rung3_verifier,
                 rung2_verifier=rung2_verifier,
                 reopen_executor=reopen_executor,
+                fetch_observer=fetch_observer,
                 pinned=resolved_pinned,
                 macro_store=macro_store,
                 regression_test_runner=regression_test_runner,

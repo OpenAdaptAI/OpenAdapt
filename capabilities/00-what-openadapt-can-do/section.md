@@ -1,6 +1,6 @@
 # What OpenAdapt can do
 
-OpenAdapt turns a task that a person or an AI agent does once in an
+OpenAdapt turns a task that a person or an AI agent does in an
 application into a program that repeats it with new inputs. The program makes
 the same entry every time with no calls to a hosted AI model, checks that the
 entry landed in the right record by reading it back, and stops instead of

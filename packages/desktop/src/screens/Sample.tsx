@@ -188,7 +188,7 @@ export function Sample({
           <section className="sample-next">
             <h2>Now try your own workflow</h2>
             <p>
-              Do a workflow once in the app where it's normally done, or have
+              Do a workflow in the app where it's normally done, or have
               an AI agent do it. Use a test record.
             </p>
             <div className="row">

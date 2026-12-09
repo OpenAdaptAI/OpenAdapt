@@ -6,6 +6,10 @@ for compile-ready browser demonstrations. The transport remains available for
 development while it gains authenticated session binding, acknowledged
 ordering, source-time secret exclusion, and exact event/frame evidence.
 
+It is unauthenticated: the server accepts any local WebSocket client, and the
+extension sends page content to whatever listens on the port. It is not in
+the published wheel or source archive. Use synthetic data only.
+
 This module provides the BrowserBridge WebSocket server that connects to
 the Chrome extension for capturing browser DOM events. It handles:
 - Client connections/disconnections

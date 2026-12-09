@@ -81,7 +81,7 @@ jobs:
     steps:
       - name: Create a repository-scoped release App token
         id: release-app
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ vars.OPENADAPT_RELEASE_APP_ID }}
           private-key: ${{ secrets.OPENADAPT_RELEASE_APP_PRIVATE_KEY }}
@@ -299,7 +299,7 @@ jobs:
             --launcher-candidate
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.11.29"
           enable-cache: false
@@ -352,7 +352,7 @@ jobs:
 
       - name: Create a repository-scoped release App token for the preflight
         id: release-app
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ vars.OPENADAPT_RELEASE_APP_ID }}
           private-key: ${{ secrets.OPENADAPT_RELEASE_APP_PRIVATE_KEY }}
@@ -460,7 +460,7 @@ jobs:
 
       - name: Create a repository-scoped release App token for GitHub publication
         id: release-app
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ vars.OPENADAPT_RELEASE_APP_ID }}
           private-key: ${{ secrets.OPENADAPT_RELEASE_APP_PRIVATE_KEY }}

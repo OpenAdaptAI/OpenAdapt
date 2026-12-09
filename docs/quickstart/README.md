@@ -17,30 +17,40 @@
   the quickstart ran before) against the new quickstart, three rounds each,
   interleaved, from `scripts/quickstart_timing.py`.
 
-## The three acts on MockMed
+## The quickstart on MockMed
 
 ```bash
 uvx --python 3.12 openadapt@latest quickstart
 ```
 
-- **Act 1, show it once.** A demonstration in MockMed, a synthetic clinic
-  app, compiled into a program.
-- **Act 2, run it.** The program on a new note, checked in the app's
+- **Record the task, then compile a program.** A script records the task in
+  MockMed, a synthetic clinic app, and OpenAdapt compiles the recording.
+- **Run it on a new note.** The save is checked twice: the screen after the save (the form closed, no
+  error shown), then the record reopened with the typed note read back under
+  its label. The program is compiled from a copy of the demonstration with no
+  database snapshots, certified under the `screen-write` policy, and run with
+  the on-screen read-back as its only verifier; nothing reads the app's
   database.
-- **Act 3, stop it mid-batch, then restart.** A batch of two new notes runs
+- **Run it against a faulty server.** The demo server keeps the encounter
+  but drops its note and still reports success. The screen after the save
+  looks right and shows the note; the reopened record doesn't have it.
+  OpenAdapt stops, doesn't mark the save done, and leaves the record for a
+  person to check.
+- **Kill the runner mid-batch, then restart it.** A batch of two new notes runs
   in a separate worker process. Each note's run reserves its key in the
   engine's write ledger (`IdempotencyLedger`, in `restart/ledger/` under the
   output folder) before its first action and records the outcome after the
-  record check. When note 1 is saved and checked, the quickstart stops the
+  check. When note 1 is saved and checked, the quickstart stops the
   worker with SIGKILL, before note 2 starts. It then runs the batch again in
   its own process with the same ledger: the replayer finds note 1's key and
   sends no save for it (its report shows an idempotent replay with 0
-  actions), and note 2 runs and saves. Last, it reads each note's database
-  and counts the note there. That count alone would not catch a resend:
-  MockMed's demo save carries a fixed key the app de-duplicates on. The
-  evidence that no second save was sent is note 1's restart report. Each note has its own copy of the
-  clinic's database, as in Act 2, because the tutorial program writes one
-  record per patient. `--no-restart` skips this act.
+  actions), and note 2 runs and saves. Last, it reopens each patient's chart
+  in a browser and counts the encounters showing the note. That count alone
+  would not catch a resend: MockMed's demo save carries a fixed key the app
+  de-duplicates on. The evidence that no second save was sent is note 1's
+  restart report. Each note has its own copy of the clinic app, as in Act 2,
+  because the program reads the first encounter on the chart.
+  `--no-restart` skips this act.
 
 ## On a real app: `--app openemr`
 
@@ -72,7 +82,7 @@ about 30 seconds.
   if they're missing (about 2.6 GB unpacked), installs OpenEMR, and adds
   synthetic API clients. Later runs reuse the running copy and restore its
   baseline.
-- **Act 1, show it once.** The referral as it was demonstrated once in
+- **Act 1, show it.** The referral as it was demonstrated in
   OpenEMR: the recorded actions of the certified referral program, the same
   program behind the site's OpenEMR Seals
   (`benchmark/openemr_local/referral_program/`). It was compiled with the

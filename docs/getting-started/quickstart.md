@@ -9,7 +9,8 @@
 uvx --python 3.12 openadapt flow tutorial
 ```
 
-uv fetches Python 3.12 for the run. On Python 3.11 or 3.12,
+uv fetches Python 3.12 for the run. On Python 3.11 to 3.14 (3.11 to 3.13
+on an Intel Mac, or on Apple Silicon with macOS 13),
 `python -m pip install --upgrade openadapt` and then `openadapt flow tutorial`
 do the same.
 
@@ -41,7 +42,7 @@ After the tutorial run, the quickstart starts a batch of two notes in a
 separate worker process and stops that process with SIGKILL after note 1 is
 saved and checked. It restarts the batch with the same write ledger on disk.
 The restart finds note 1 in the ledger and sends no save for it, then saves
-note 2. Each note is in its database once.
+note 2. Reopening each chart shows each note once.
 
 ## Run the manual demo lifecycle
 

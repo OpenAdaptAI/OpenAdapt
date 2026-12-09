@@ -1,8 +1,10 @@
-"""The quickstart in three acts: show it once, run it, stop and restart it.
+"""The quickstart: show it, run it, catch a bad save, stop and restart it.
 
-On MockMed, Act 3 stops the runner partway through a batch and restarts it
-(:mod:`openadapt.quickstart.restart`); on OpenEMR it runs a referral that
-matches an existing chart, where the program stops before saving.
+On MockMed, after the program's first run, one run saves on an app that drops
+the note but still says it saved: the reopened record catches it. The last act
+stops the runner partway through a batch and restarts it
+(:mod:`openadapt.quickstart.restart`). On OpenEMR the last act runs a referral
+that matches an existing chart, where the program stops before saving.
 
 This module decides what happens and in what order. The engine adapter
 (:mod:`openadapt.quickstart.engine`) does the work and measures it; the view
@@ -21,6 +23,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional, Protocol, Sequence
 from openadapt.quickstart.engine import (
     RUN_NOTES,
     BreakFacts,
+    CatchFacts,
     DemoStep,
     RunFacts,
     SealFacts,
@@ -133,6 +136,8 @@ class Outcome:
     act1_seconds: float = 0.0
     runs: list[RunFacts] = field(default_factory=list)
     act2_seconds: float = 0.0
+    #: MockMed: the save that only looks fine (the app drops the note).
+    catch: Optional[CatchFacts] = None
     #: OpenEMR's Act 3: the referral that matches an existing chart.
     broken: Optional[BreakFacts] = None
     #: MockMed's Act 3: the batch, the hard stop and the restart.
@@ -157,6 +162,8 @@ class Outcome:
     @property
     def model_calls(self) -> int:
         calls = sum(run.model_calls for run in self.runs)
+        if self.catch is not None:
+            calls += self.catch.model_calls
         if self.broken is not None:
             calls += self.broken.model_calls
         if self.restart is not None:
@@ -201,6 +208,10 @@ class View(Protocol):
 
     def break_result(self, broken: BreakFacts) -> None: ...
 
+    def looks_fine_running(self) -> Any: ...
+
+    def looks_fine_result(self, facts: CatchFacts) -> None: ...
+
     def restart_result(self, facts: "RestartFacts") -> None: ...
 
     def finale(self, outcome: Outcome, steps: NextSteps) -> None: ...
@@ -239,13 +250,13 @@ def run_story(
         ready = getattr(engine, "setup_summary", None)
         if ready:
             view.setup_done(ready)
-        # Act 1: show it once. Act 2's workers, and Act 3's, get ready
+        # Act 1: show it. Act 2's workers, and Act 3's, get ready
         # meanwhile.
         engine.start_workers()
         prepare_restart = getattr(engine, "prepare_restart", None)
         if last_act and prepare_restart is not None:
             prepare_restart()
-        view.act(1, "Show it once", _act1_subtitle(engine.visible, scene))
+        view.act(1, "Record the task", _act1_subtitle(engine.visible, scene))
         act_start = clock()
         outcome.demo_steps = engine.record(view.demo_step)
         with view.compiling():
@@ -310,11 +321,24 @@ def run_story(
         # Sign the checked runs' reports while Act 3 runs; the finale waits.
         sealing = _in_background(lambda: engine.seal(list(outcome.runs)))
 
-        # Act 3: stop it mid-batch and restart it (MockMed), or a referral
+        # A save that only looks fine (MockMed): the app keeps the record but
+        # drops the note and still says it saved.
+        act = 3
+        looks_fine = getattr(engine, "looks_fine", None)
+        if looks_fine is not None and scene.looks_fine_title and not skip_break:
+            view.act(act, scene.looks_fine_title, scene.looks_fine_setup)
+            with view.looks_fine_running():
+                outcome.catch = looks_fine()
+            view.looks_fine_result(outcome.catch)
+            if verbose:
+                view.detail(_catch_detail(outcome.catch))
+            act += 1
+
+        # Last: stop it mid-batch and restart it (MockMed), or a referral
         # that matches an existing chart (OpenEMR).
         paging = None
         if last_act and not skip_break:
-            view.act(3, scene.act3_title, scene.act3_subtitle)
+            view.act(act, scene.act3_title, scene.act3_subtitle)
             view.act3_setup()
             if interactive:
                 waited = clock()
@@ -348,6 +372,18 @@ def run_story(
     outcome.total_seconds = clock() - started - paused
     view.finale(outcome, steps)
     return outcome
+
+
+def _catch_detail(facts: CatchFacts) -> list[str]:
+    check = facts.check
+    return [
+        f"execution {facts.execution_outcome}, transaction "
+        f"{facts.transaction_outcome}, checked {check.checked_how}, fields "
+        f"{check.fields_matched}/{check.fields_intended} matched "
+        f"({check.fields_read} read), form closed {check.left_edit_mode}, "
+        f"error shown {check.error_shown}, escalated {facts.escalated}",
+        f"report {facts.report_md}",
+    ]
 
 
 def _break_act(

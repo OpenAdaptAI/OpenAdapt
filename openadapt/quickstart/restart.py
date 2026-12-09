@@ -2,21 +2,22 @@
 
 A batch of two new notes runs in a separate worker process. Each note's run
 goes through the same governed path as Act 2 (the Standard run gate, the
-record check against the app's database) and, in addition, through the
-engine's at-most-once write ledger (``IdempotencyLedger``, kept on disk in the
-output folder): the replayer reserves the note's key in the ledger before its
-first action and records the outcome after the record check.
+check on the save's screen and in the reopened record) and, in addition,
+through the engine's at-most-once write ledger (``IdempotencyLedger``, kept on
+disk in the output folder): the replayer reserves the note's key in the
+ledger before its first action and records the outcome after the check.
 
 When note 1's run has returned, the worker is stopped with ``SIGKILL``
 before it starts note 2. The batch then starts again in this process with the
 same ledger. The replayer finds note 1's key already reserved and does not run
-it (``idempotent_replay``); note 2 runs and saves. Last, each note's database
-is read out of band and the note is counted there.
+it (``idempotent_replay``); note 2 runs and saves. Last, each patient's chart
+is reopened in a browser and the encounters showing each note are counted on
+screen.
 
-Each note has its own copy of the clinic's database, as each run in Act 2
-does: the tutorial program writes one logical record per patient, so two
-notes can't both be checked in one database. Every number shown comes from
-the run reports, the ledger and the databases; nothing is scripted output.
+Each note has its own copy of the clinic app, as each run in Act 2 does: the
+program reads the first encounter on the chart, so two notes on one chart
+can't both be checked. Every number shown comes from the run reports, the
+ledger and the reopened charts; nothing is scripted output.
 """
 
 from __future__ import annotations
@@ -32,7 +33,7 @@ from multiprocessing.connection import Connection
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 
-from openadapt.quickstart.engine import RUN_NOTES
+from openadapt.quickstart.engine import RUN_NOTES, says_verified
 
 #: The batch: two new notes, not ones Act 2 used.
 RESTART_NOTES = RUN_NOTES[2:4]
@@ -48,26 +49,16 @@ RESTART_DIR = "restart"
 _log = logging.getLogger(__name__)
 
 
-def says_verified(value: object) -> bool:
-    """True when an outcome the engine already settled reads ``VERIFIED``.
-
-    The act only reads verdicts the replayer, the record check and the ledger
-    settled; it never decides one. One comparison, used everywhere.
-    """
-
-    return str(value) == "VERIFIED"
-
-
 @dataclass
 class NoteRun:
-    """One note's run, read from its report, the ledger and its database."""
+    """One note's run, read from its report and the ledger."""
 
     index: int
     note: str
     run_dir: Path
     execution_outcome: str
     transaction_outcome: Optional[str]
-    #: Saved, and the record check confirmed it in the database.
+    #: Saved, and the check confirmed it on screen and in the reopened record.
     checked: bool
     #: The replayer found this note's key in the ledger and did not run it.
     skipped: bool
@@ -97,8 +88,9 @@ class RestartFacts:
     signal: str = ""
     #: The runs after the restart, one per note.
     after: list[NoteRun] = field(default_factory=list)
-    #: How many records hold each note, in that note's database.
-    copies: list[int] = field(default_factory=list)
+    #: How many encounters show each note on its reopened chart (None when
+    #: the chart couldn't be read).
+    copies: list[Optional[int]] = field(default_factory=list)
     seconds: float = 0.0
     #: Why the act couldn't run (no second process, for example), if so.
     error: Optional[str] = None
@@ -112,7 +104,7 @@ class RestartFacts:
     @property
     def held(self) -> bool:
         """Note 1 saved, the worker stopped, note 1 skipped, note 2 saved,
-        and each note in its database exactly once."""
+        and each note on its reopened chart exactly once."""
 
         if self.error or self.restart_error or not self.killed:
             return False
@@ -143,38 +135,12 @@ def ledger_key(batch: str, index: int) -> str:
     return f"quickstart-batch/{batch}/note-{index}"
 
 
-def _verifier(base_url: str) -> Any:
-    """The tutorial's record check: it reads the app's database over HTTP."""
+def note_count(base_url: str, note: str) -> Optional[int]:
+    """How many encounters on the reopened chart at ``base_url`` show ``note``."""
 
-    from openadapt_flow import tutorial
+    from openadapt.quickstart.screen_check import chart_copies
 
-    build = getattr(tutorial, "_build_demo_effect_verifier", None)
-    if build is not None:
-        return build(base_url)
-    from openadapt_flow.deployment import EffectsConfig, build_effect_verifier
-    from openadapt_flow.mockmed.fault_server import MOCKMED_RECORDS_READ_CONTRACT
-
-    verifier = build_effect_verifier(
-        EffectsConfig.model_validate(
-            {
-                **MOCKMED_RECORDS_READ_CONTRACT,
-                "base_url": base_url,
-                "timeout_s": 2.0,
-                "poll_interval_s": 0.05,
-            }
-        )
-    )
-    if verifier is None:
-        raise RuntimeError("the record contract built no verifier")
-    return verifier
-
-
-def note_count(base_url: str, note: str) -> int:
-    """How many records in the database at ``base_url`` hold ``note``."""
-
-    from openadapt_flow.tutorial import _records
-
-    return sum(1 for record in _records(base_url) if record.get("note") == note)
+    return chart_copies(base_url, note)
 
 
 def run_note(
@@ -191,75 +157,52 @@ def run_note(
 ) -> NoteRun:
     """Run the program once for ``note`` under the ledger key ``key``.
 
-    The tutorial's own run (the Standard run gate, the record check), with
-    the engine's at-most-once ledger attached, and without resetting the
-    database first.
+    The quickstart's own run (the Standard run gate, the check on screen and
+    in the reopened record), with the engine's at-most-once ledger attached,
+    and without resetting the app first.
     """
 
-    from openadapt_flow.backends.playwright_backend import PlaywrightBackend
-    from openadapt_flow.deployment import DeploymentConfig, PolicySection
-    from openadapt_flow.execution_profiles import (
-        ExecutionProfile,
-        execution_profile_contract,
-    )
-    from openadapt_flow.run_gate import build_runtime_authorization, evaluate_run_gate
-    from openadapt_flow.runtime import Replayer
     from openadapt_flow.transaction import IdempotencyLedger
-    from openadapt_flow.tutorial import TUTORIAL_ENTRY_QUERY, TUTORIAL_POLICY
 
-    base = base_url.rstrip("/")
-    entry_url = f"{base}/{TUTORIAL_ENTRY_QUERY}"
-    verifier = _verifier(base_url)
-    gate = evaluate_run_gate(
-        workflow,
-        bundle_dir=bundle_dir,
-        deployment=DeploymentConfig(policy=PolicySection(policy=TUTORIAL_POLICY)),
-        effect_verifier=verifier,
-        profile_contract=execution_profile_contract(ExecutionProfile.STANDARD),
-        effective_durable=True,
-        effective_require_settled=True,
+    from openadapt.quickstart.screen_check import (
+        all_saves_reopened,
+        read_report,
+        run_checked,
     )
-    if not gate.passed:
-        raise RuntimeError(
-            f"the standard run gate refused the program:\n{gate.render()}"
-        )
-    params = {"note": note}
-    authorization = build_runtime_authorization(
-        workflow, gate, approval_source="openadapt-quickstart", params=params
-    )
+
     ledger = IdempotencyLedger(ledger_path)
     started = time.monotonic()
-    backend, close = PlaywrightBackend.launch(entry_url, headless=not visible)
     try:
-        report = Replayer(
-            backend,
-            effect_verifier=verifier,
-            governed_authorization=authorization,
-            durable=True,
-            require_settled=True,
-            idempotency_ledger=ledger,
-        ).run(
-            workflow.model_copy(deep=True),
-            params=params,
+        report = run_checked(
+            base_url=base_url,
+            workflow=workflow,
             bundle_dir=bundle_dir,
             run_dir=run_dir,
-            execution_target_kind="web",
-            execution_origin=base,
-            execution_entry_url=entry_url,
+            params={"note": note},
+            visible=visible,
+            reset=False,
+            ledger=ledger,
             idempotency_key=key,
+            approval_source="openadapt-quickstart",
         )
-    finally:
-        close()
-    seconds = time.monotonic() - started
-    try:
-        from openadapt_flow.report import render_run_report
+        seconds = time.monotonic() - started
+        try:
+            from openadapt_flow.report import render_run_report
 
-        render_run_report(run_dir)
-    except (ImportError, OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
-        # REPORT.md is a convenience; report.json is the record either way.
-        _log.debug("REPORT.md not rendered for %s: %s", run_dir, exc)
-    record = ledger.lookup(key)
-    ledger.close()
+            render_run_report(run_dir)
+        except (
+            ImportError,
+            OSError,
+            ValueError,
+            KeyError,
+            TypeError,
+            RuntimeError,
+        ) as exc:
+            # REPORT.md is a convenience; report.json is the record either way.
+            _log.debug("REPORT.md not rendered for %s: %s", run_dir, exc)
+        record = ledger.lookup(key)
+    finally:
+        ledger.close()
     envelope = getattr(report, "outcome_envelope", None)
     required = int(envelope.required_contracts.effect) if envelope else 0
     confirmed = int(envelope.passed_contracts.effect) if envelope else 0
@@ -275,7 +218,7 @@ def run_note(
         and says_verified(report.transaction_outcome)
         and required > 0
         and confirmed == required
-        and note_count(base_url, note) >= 1
+        and all_saves_reopened(read_report(run_dir))
     )
     return NoteRun(
         index=index,
