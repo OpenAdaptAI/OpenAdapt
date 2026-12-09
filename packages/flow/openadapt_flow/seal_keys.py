@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import base64
 import os
-import stat
 import sys
 from pathlib import Path
 from typing import Any, Literal, Mapping, Optional
@@ -171,7 +170,7 @@ def _open_signer(
             key = load_or_create_private_key(
                 home, demo=False, extra_key_dirs=_home_key_dirs(home)
             )
-        except ValueError as exc:
+        except (OSError, ValueError) as exc:
             raise KeyUnavailable("key_role_conflict", str(exc)) from exc
         return SoftwareSigner(key, "generated"), (key_dir(home),)
     kind, sep, rest = spec.partition(":")
@@ -183,13 +182,19 @@ def _open_signer(
         # Resolved once, as the OS opens it (a ``..`` after a symlink is the
         # target's parent): the key is read from the file whose directory,
         # as written and resolved, is checked, never from a later resolution.
+        from openadapt_flow.execute.keys import _logical_path
+
         named = Path(rest).expanduser()
-        real = named.resolve()
-        if ".." in named.parts:  # written, it names no one directory
-            logical = named.parent.resolve()
-        else:
-            logical = Path(os.path.abspath(named)).parent
-        return _file_signer(real, env, label=str(named)), (real.parent, logical)
+        try:
+            logical = _logical_path(named)
+            real = logical.resolve(strict=True)
+        except (FileNotFoundError, NotADirectoryError) as exc:
+            raise KeyUnavailable("key_unavailable", f"no key file at {named}") from exc
+        except (OSError, RuntimeError) as exc:  # a symlink loop, a denied lookup
+            raise KeyUnavailable(
+                "key_unavailable", f"{named} is not a readable PEM private key ({exc})"
+            ) from exc
+        return _file_signer(real, env, label=str(named)), (real.parent, logical.parent)
     if kind == "keychain":
         return _keychain_signer(rest), ()
     if kind == "pkcs11":
@@ -241,124 +246,50 @@ def _check_file_mode(label: str, mode: int) -> None:
         )
 
 
-#: Opens a key file or role record without following a symlink there and
-#: without waiting on a FIFO, so its ``fstat`` always runs.
-_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-
-
-def _open_regular(name: str | Path, label: str, *, dir_fd: int | None = None) -> int:
-    """``name`` opened read-only as a regular file, its ``fstat`` taken
-    before anything reads it: a directory, FIFO or device is no key file."""
-    try:
-        fd = os.open(name, _OPEN_FLAGS, dir_fd=dir_fd)
-    except (FileNotFoundError, NotADirectoryError) as exc:
-        raise KeyUnavailable("key_unavailable", f"no key file at {label}") from exc
-    except OSError as exc:  # ELOOP: swapped for a symlink since it was resolved
-        raise KeyUnavailable(
-            "key_unavailable", f"{label} is not a readable PEM private key ({exc})"
-        ) from exc
-    try:
-        mode = os.fstat(fd).st_mode
-    except OSError:
-        mode = 0
-    if not stat.S_ISREG(mode):
-        os.close(fd)
-        raise KeyUnavailable("key_unavailable", f"no key file at {label}")
-    return fd
-
-
-def _read_fd(fd: int) -> bytes:
-    with os.fdopen(fd, "rb") as handle:
-        return handle.read()
-
-
-def _read_sibling_role(dir_fd: int, where: Path) -> bytes | None:
-    """The role record beside the key file, read through the directory the
-    key file was opened in; ``None`` when there is none. One that is a
-    symlink, or no regular file, or cannot be read, is refused."""
-    from openadapt_flow.execute.keys import _ROLE_NAME
-
-    try:
-        fd = os.open(_ROLE_NAME, _OPEN_FLAGS, dir_fd=dir_fd)
-    except FileNotFoundError:
-        return None
-    except OSError as exc:  # ELOOP: a symlink, dangling or not
-        raise KeyUnavailable(
-            "key_role_conflict", f"key role record {where} cannot be read ({exc})"
-        ) from exc
-    try:
-        regular = stat.S_ISREG(os.fstat(fd).st_mode)
-    except OSError:
-        regular = False
-    if not regular:
-        os.close(fd)
-        raise KeyUnavailable(
-            "key_role_conflict", f"key role record {where} is not a regular file"
-        )
-    try:
-        return _read_fd(fd)
-    except OSError as exc:
-        raise KeyUnavailable(
-            "key_role_conflict", f"key role record {where} cannot be read ({exc})"
-        ) from exc
-
-
 def _file_signer(path: Path, env: Mapping[str, str], *, label: str) -> SealSigner:
-    """Read the key at ``path``, opened once without following a symlink
-    there, so the file checked and the file read are the same file. Where
-    the OS opens files relative to a directory, the role record beside it
-    is read through the same open directory, so a directory swapped
-    meanwhile cannot pair one directory's key with another's record."""
+    """Read the key at ``path`` (resolved), opened once without following a
+    symlink there, so the file checked and the file read are the same file.
+    Its directory, parent and grandparent stay open until the role record
+    beside it and the issuer archives at all three levels are checked, so a
+    directory swapped meanwhile cannot pair one directory's key with
+    another's records."""
     from cryptography.hazmat.primitives import serialization
 
-    from openadapt_flow.execute.keys import _ROLE_NAME, check_role_slot
+    from openadapt_flow.execute.keys import NotRegularFile, PinnedKeyDir
 
     unreadable = f"{label} is not a readable PEM private key"
-    role: bytes | None = None
-    pinned = os.open in os.supports_dir_fd and hasattr(os, "O_DIRECTORY")
-    if pinned:
-        try:
-            dir_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        except (FileNotFoundError, NotADirectoryError) as exc:
-            raise KeyUnavailable("key_unavailable", f"no key file at {label}") from exc
-        except OSError as exc:
-            raise KeyUnavailable("key_unavailable", f"{unreadable} ({exc})") from exc
-        try:
-            fd = _open_regular(path.name, label, dir_fd=dir_fd)
+    try:
+        with PinnedKeyDir(path.parent) as pinned:
             try:
-                role = _read_sibling_role(dir_fd, path.parent / _ROLE_NAME)
-            except BaseException:
-                os.close(fd)
-                raise
-        finally:
-            os.close(dir_fd)
-    else:
-        fd = _open_regular(path, label)
-    try:
-        _check_file_mode(label, os.fstat(fd).st_mode)
-    except BaseException:
-        os.close(fd)
-        raise
-    try:
-        data = _read_fd(fd)
+                data, mode = pinned.read_key(path.name)
+            except (FileNotFoundError, NotADirectoryError, NotRegularFile) as exc:
+                raise KeyUnavailable(
+                    "key_unavailable", f"no key file at {label}"
+                ) from exc
+            except OSError as exc:  # ELOOP: swapped for a symlink since resolved
+                raise KeyUnavailable(
+                    "key_unavailable", f"{unreadable} ({exc})"
+                ) from exc
+            _check_file_mode(label, mode)
+            passphrase = env.get(ENV_KEY_PASSPHRASE)
+            try:
+                key = serialization.load_pem_private_key(
+                    data,
+                    password=passphrase.encode("utf-8") if passphrase else None,
+                )
+            except (OSError, TypeError, ValueError) as exc:
+                raise KeyUnavailable(
+                    "key_unavailable", f"{unreadable} ({exc})"
+                ) from exc
+            signer = SoftwareSigner(key, "file", label)
+            try:
+                pinned.check_role(signer._key, demo=False)
+            except (OSError, ValueError) as exc:
+                raise KeyUnavailable("key_role_conflict", str(exc)) from exc
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        raise KeyUnavailable("key_unavailable", f"no key file at {label}") from exc
     except OSError as exc:
         raise KeyUnavailable("key_unavailable", f"{unreadable} ({exc})") from exc
-    passphrase = env.get(ENV_KEY_PASSPHRASE)
-    try:
-        key = serialization.load_pem_private_key(
-            data,
-            password=passphrase.encode("utf-8") if passphrase else None,
-        )
-    except (OSError, TypeError, ValueError) as exc:
-        raise KeyUnavailable("key_unavailable", f"{unreadable} ({exc})") from exc
-    signer = SoftwareSigner(key, "file", label)
-    if role is not None:
-        try:
-            check_role_slot(
-                signer._key, path.parent / _ROLE_NAME, demo=False, data=role
-            )
-        except ValueError as exc:
-            raise KeyUnavailable("key_role_conflict", str(exc)) from exc
     return signer
 
 

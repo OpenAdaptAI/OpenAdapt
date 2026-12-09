@@ -254,13 +254,15 @@ def demo_signer_for(home: Optional[Path] = None) -> "SealSigner":
     and never a key from ``OPENADAPT_SEAL_KEY``: whoever pins it does so with
     the ``demo`` role, whose verdict says it checks only inside that demo.
     """
-    from openadapt_flow.execute.keys import load_or_create_private_key
+    from openadapt_flow.execute.keys import key_dir, load_or_create_private_key
     from openadapt_flow.seal_keys import SoftwareSigner
 
-    root = (home or seal_home()) / DEMO_KEY_DIR
-    return SoftwareSigner(
-        load_or_create_private_key(root, demo=True), "generated", "demo"
+    base = home or seal_home()
+    # The Seal key's own slot is checked too, before the demo role is bound.
+    key = load_or_create_private_key(
+        base / DEMO_KEY_DIR, demo=True, extra_key_dirs=(key_dir(base),)
     )
+    return SoftwareSigner(key, "generated", "demo")
 
 
 def _on_disk(path: Path) -> bool:

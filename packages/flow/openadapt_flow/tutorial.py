@@ -1010,10 +1010,15 @@ def seed_demo_reward_signed(
     from openadapt_flow.execute.keys import (
         DEMO_KEY_DIR,
         fingerprint_of,
+        key_dir,
         load_or_create_private_key,
     )
 
-    demo_signer = load_or_create_private_key(Path(data_dir) / DEMO_KEY_DIR, demo=True)
+    demo_signer = load_or_create_private_key(
+        Path(data_dir) / DEMO_KEY_DIR,
+        demo=True,
+        extra_key_dirs=(key_dir(Path(data_dir)),),
+    )
     issuer = "self_signed:" + fingerprint_of(demo_signer.public_key())
     paths, store_db, store_screen = seed_demo_reward(data_dir, demo_signer, issuer)
     return paths, (store_db, store_screen), contract or str(paths["tier2"])
