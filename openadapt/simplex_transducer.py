@@ -3152,8 +3152,9 @@ class SimplexTransducer:
         Returns ``(verified, reason, observed_effect_strength)``.
         """
         original = frame
-        if _extract_attr_or_key(frame, "verified", None) is False:
-            # A refusal verifies nothing, whatever status or scope it carries.
+        if _extract_attr_or_key(frame, "verified", True) is not True:
+            # A refusal (``False``, ``"false"``, ``0``, ``None``) verifies
+            # nothing, whatever status or scope it carries.
             return False, "The verification frame refuses verification.", None
         if not isinstance(frame, Mapping):
             # Support object attributes too
@@ -3836,7 +3837,7 @@ class SimplexTransducer:
         res: Any, pending_records: list[SagaCommitRecord]
     ) -> list[int]:
         if isinstance(res, Mapping):
-            if res.get("verified") is False:
+            if res.get("verified", True) is not True:
                 return []  # a refusal verifies nothing, whatever it names
             named = _named_commits(res, pending_records)
             if named is not None:

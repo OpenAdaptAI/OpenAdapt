@@ -4830,3 +4830,220 @@ def test_r11_another_forms_control_never_clears_a_text_contradiction() -> None:
     state = tr.get_state("r", "r11-text-other-form")
     assert "VERIFIED" not in _outcomes(state)
     assert not tr.wal.is_commit_verified("r", "r11-text-other-form", 1)
+
+
+# -- form ownership, WAL order, strict flags, empty text, bullets (Codex R12) --
+
+
+def _r12_text_then(
+    name: str, saved_form: str, reopen: list[dict[str, Any]], shown: str
+) -> Any:
+    """Save Count = 5 (in ``saved_form``), read ``shown`` on the record, show
+    each screen of ``reopen`` controls twice, then DONE on identity-only screens."""
+    tr = SimplexTransducer(
+        _Agent(
+            [{"type": "fill", "target_name": "#c", "text": "5"}, _commit()]
+            + [{"type": "click"}] * 5
+            + [{"type": "done"}] * 4
+        ),  # fmt: skip
+        pinned={"name": "Delta Co"},
+    )
+    task = _task(name)  # asks for Dose = 5
+    form = {"form": saved_form} if saved_form else {}
+    tr.act(_screen(_input("#c", "Count", **form)), task)
+    tr.act(_screen(_input("#c", "Count", "5", **form)), task)  # save
+    tr.act(_screen(_input("#c", "Count", "5", reopened=True, **form), text=shown), task)
+    for _ in range(2):
+        tr.act(_screen(*reopen), task)
+    for _ in range(4):
+        tr.act(_screen(), task)
+    return tr
+
+
+@pytest.mark.parametrize("saved_form", ["", "record"])
+@pytest.mark.parametrize("other_form", ["other", ""])
+def test_r12_an_unsaved_forms_control_seen_twice_keeps_a_text_contradiction(
+    saved_form: str, other_form: str
+) -> None:
+    name = f"r12-twice-{saved_form}-{other_form}"
+    form = {"form": other_form} if other_form else {}
+    dose = _input("#x", "Dose", "5", reopened=True, **form)
+    tr = _r12_text_then(name, saved_form, [dose], "Name: Delta Co\nDose: 50")
+    assert "VERIFIED" not in _outcomes(tr.get_state("r", name))
+    assert not tr.wal.is_commit_verified("r", name, 1)
+
+
+def test_r12_another_forms_text_never_erases_an_empty_record_control() -> None:
+    filled = _screen(text="Name: Delta Co\nDose: 5")
+    assert "VERIFIED" not in _r11_empty_dose_run("r12-text-erases-empty", filled)
+
+
+def _r12_notes_run(name: str, screens: list[dict[str, Any]]) -> Any:
+    """Save Notes = Ships Monday morning in the record form, show ``screens``,
+    then DONE on identity-only screens."""
+    tr = SimplexTransducer(
+        _Agent(
+            [{"type": "fill", "target_name": "#n", "text": "Ships Monday morning"}]
+            + [_commit()]
+            + [{"type": "click"}] * len(screens)
+            + [{"type": "done"}] * 4
+        ),  # fmt: skip
+        pinned={"name": "Delta Co"},
+    )
+    task = {
+        "run_id": "r",
+        "task_id": name,
+        "instruction": "Open the record named 'Delta Co' and set Notes to "
+        "'Ships Monday morning'. Save it.",
+        "max_steps": 12,
+    }
+    tr.act(_screen(_input("#n", "Notes", form="record")), task)
+    tr.act(_screen(_input("#n", "Notes", "Ships Monday morning", form="record")), task)
+    for screen in screens:
+        tr.act(screen, task)
+    for _ in range(4):
+        tr.act(_screen(), task)
+    return tr
+
+
+def test_r12_reopening_the_saved_control_clears_its_truncated_text_at_once() -> None:
+    name = "r12-truncated-reopen"
+    full = _input("#n", "Notes", "Ships Monday morning", reopened=True, form="record")
+    tr = _r12_notes_run(
+        name,
+        [_screen(text="Name: Delta Co\nNotes: Ships Mon…"), _screen(full)],
+    )
+    assert "VERIFIED" in _outcomes(tr.get_state("r", name))
+
+
+def test_r12_an_unrelated_forms_empty_control_never_vetoes_a_saved_one() -> None:
+    tr = SimplexTransducer(
+        _Agent(
+            [{"type": "fill", "target_name": "#d", "text": "5"}, _commit()]
+            + [{"type": "click"}]
+            + [{"type": "done"}] * 4
+        ),  # fmt: skip
+        pinned={"name": "Delta Co"},
+    )
+    name = "r12-unrelated-empty"
+    task = _task(name)  # asks for Dose = 5
+    tr.act(_screen(_input("#d", "Dose", form="record")), task)
+    tr.act(_screen(_input("#d", "Dose", "5", form="record")), task)  # save
+    tr.act(
+        _screen(
+            _input("#d", "Dose", "5", reopened=True, form="record"),
+            _input("#o", "Dose", "", reopened=True, form="other"),
+        ),
+        task,
+    )
+    for _ in range(4):
+        tr.act(_screen(), task)
+    assert "VERIFIED" in _outcomes(tr.get_state("r", name))
+
+
+def test_r12_a_restart_replays_writes_in_the_order_their_saves_ran() -> None:
+    from openadapt.simplex_transducer import SagaCommitRecord, SagaState
+    from openadapt.transducer_v3_runtime import _confirmed_fields
+
+    def rec(index: int, seq: int, value: str) -> Any:
+        fw = {"field_key": "input|notes", "value": value, "selector": "#n"}
+        summary = {"field_writes": [fw], "executed_seq": seq}
+        return SagaCommitRecord(
+            "r", "r12-wal-order", index, SagaState.PENDING_EFFECT, summary
+        )
+
+    tr = SimplexTransducer(_Agent([]))
+    state = tr.get_state("r", "r12-wal-order")
+    # Commit 1 was retried (``Retried note``) after commit 2 ran.
+    state.saga_commits = [rec(1, 3, "Retried note"), rec(2, 2, "Second note")]
+    state.loaded_from_cold_wal = True
+    ep = tr._v3.ep(state)
+    tr._v3._restore_writes(state, ep)
+    assert [w.value for w in ep.writes if not w.superseded] == ["Retried note"]
+    for w in ep.writes:
+        w.confirmed = True
+    assert _confirmed_fields(ep.writes) == [("notes", "Retried note")]
+
+
+@pytest.mark.parametrize("verified", ["false", 0, None])
+def test_r12_a_malformed_flag_refuses_on_every_path(verified: Any) -> None:
+    tr = SimplexTransducer(
+        _Agent([{"type": "fill", "target_name": "#d", "text": "5"}, _commit()]),
+        pinned={"name": "Delta Co"},
+    )
+    name = f"r12-malformed-screen-{verified}"
+    task = _task(name)
+    tr.act(_screen(_input("#d", "Dose")), task)
+    tr.act(_screen(_input("#d", "Dose", "5")), task)  # save
+    reopened = _screen(_input("#d", "Dose", "5", reopened=True), text=MATCH)
+    reopened["raw_observation"]["verified"] = verified
+    tr.act(reopened, task)
+    assert not any(w.confirmed for w in _r8_writes(tr, name))
+    result = {"verified": verified, "readback_text": MATCH}
+    assert readback_refusal(result) is not None
+    assert not evaluate_save_evidence(_obligations(), result, _seen()).ok
+
+
+@pytest.mark.parametrize("done_text", ["Name: Delta Co", "empty"])
+def test_r12_an_explicitly_empty_field_is_never_met_by_another_field(
+    done_text: str,
+) -> None:
+    empty = "Name: Delta Co\nDose:\nPrevious Dose: 5"
+    name = f"r12-empty-text-{done_text[:4]}"
+    tr = SimplexTransducer(
+        _Agent(
+            [{"type": "fill", "target_name": "#c", "text": "5"}, _commit()]
+            + [{"type": "click"}]
+            + [{"type": "done"}] * 4
+        ),  # fmt: skip
+        pinned={"name": "Delta Co"},
+    )
+    task = _task(name)  # asks for Dose = 5
+    tr.act(_screen(_input("#c", "Count")), task)
+    tr.act(_screen(_input("#c", "Count", "5")), task)  # save
+    tr.act(_screen(_input("#c", "Count", "5", reopened=True), text=empty), task)
+    for _ in range(4):
+        tr.act(_screen(text=empty if done_text == "empty" else done_text), task)
+    assert "VERIFIED" not in _outcomes(tr.get_state("r", name))
+    assert not tr.wal.is_commit_verified("r", name, 1)
+
+
+def test_r12_an_unsubmitted_draft_never_hides_a_confirmed_write() -> None:
+    from openadapt.transducer_v3_runtime import SavedWrite, _confirmed_fields
+
+    kept = SavedWrite("input|notes", "Ships Monday", 1, confirmed=True)
+    draft = SavedWrite("input|notes", "Ships Friday", 1, in_form=False)
+    assert _confirmed_fields([kept, draft]) == [("notes", "Ships Monday")]
+
+
+def test_r12_fill_form_fields_sharing_a_selector_keep_their_own_names() -> None:
+    def screen(dose: str = "", count: str = "") -> dict[str, Any]:
+        dom = [
+            _input(".inp", "", dose, id="dose", form="record"),
+            _input(".inp", "", count, id="count", form="record"),
+        ]
+        return _screen(*dom)
+
+    fields = [
+        {"selector": ".inp", "field_name": "Dose", "dom_id": "dose", "value": "5"},
+        {"selector": ".inp", "field_name": "Count", "dom_id": "count", "value": "7"},
+    ]
+    plan = {"type": "fill_form", "raw_action": {"form_plan": {"fields": fields}}}
+    tr = SimplexTransducer(_Agent([plan, _commit()]), pinned={"name": "Delta Co"})
+    task = _task("r12-fill-form-shared")
+    tr.act(screen(), task)
+    tr.act(screen("5", "7"), task)  # save
+    writes = {
+        (w.field_key, w.dom_id, w.value) for w in _r8_writes(tr, "r12-fill-form-shared")
+    }
+    assert writes == {("input|dose", "dose", "5"), ("input|count", "count", "7")}
+
+
+def test_r12_a_bulleted_value_below_its_label_is_read_back() -> None:
+    from openadapt.transducer_v3_runtime import SavedWrite, _field_values, _read_back_in
+
+    assert _field_values("Notes:\n• Ships Monday", "notes") == ["ships monday"]
+    assert _field_values("Notes:\n• Previous Notes: Ships Monday", "notes") == [""]
+    assert _field_values("Notes:\nPrevious Notes: Ships Monday", "notes") == [""]
+    w = SavedWrite(field_key="input|notes", value="Ships Monday", commit_index=1)
+    assert _read_back_in(w, "Name: Delta Co\nNotes:\n• Ships Monday")

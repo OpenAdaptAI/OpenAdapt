@@ -270,9 +270,11 @@ _NEXT_FIELD = rf"[,;](?={_LABEL_AHEAD})"
 #: A field value: up to the end of the line, a ``|``, or the next field.
 _VALUE = rf"((?:[^\n\r|;,]|(?!{_NEXT_FIELD})[;,])*)"
 
-#: The value of a label alone on its line: the next non-empty line, unless
-#: that line is another ``Label:``.
-_NEXT_LINE_VALUE = re.compile(rf"[^\S\n]*[\n\r]\s*?(?=\S)(?!{_LABEL_AHEAD}){_VALUE}")
+#: The value of a label alone on its line: the next non-empty line, after any
+#: list bullet (``• Ships Monday``), unless that line is another ``Label:``.
+_NEXT_LINE_VALUE = re.compile(
+    rf"[^\S\n]*[\n\r]\s*?(?=\S)(?!{_LABEL_AHEAD}){_LIST_MARK}{_VALUE}"
+)
 
 
 def _label_pattern(label: str) -> str:
@@ -399,6 +401,21 @@ def _read_back_in(w: SavedWrite, text: str) -> bool:
     return re.search(pattern, lines) is not None
 
 
+#: Where :attr:`V3EpisodeState.plan_labels` keeps a plan field's name by its
+#: control's DOM id, apart from any selector.
+_ID_LABEL = "\x00id:"
+
+
+def _plan_key(el: Mapping[str, Any], labels: Mapping[str, str] | None) -> str:
+    """The field key a plan names for unlabelled control ``el``: by its DOM
+    id, else by its selector, else ``""``."""
+    labels, el_id = labels or {}, str(el.get("id") or "")
+    label = (el_id and labels.get(_ID_LABEL + el_id)) or labels.get(
+        str(el.get("selector") or "")
+    )
+    return _field_key({"tag": el.get("tag"), "text": label}) if label else ""
+
+
 def _plan_fields(raw: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     """The fields a fill-and-submit plan types."""
     spec = raw.get("form_plan") if isinstance(raw.get("form_plan"), Mapping) else {}
@@ -434,9 +451,13 @@ def _current_confirmed(writes: Sequence[SavedWrite]) -> list[str]:
 def _confirmed_fields(writes: Sequence[SavedWrite]) -> list[tuple[str, str]]:
     """``(own field label, value)`` of each :func:`_current_confirmed` value,
     the label ``""`` for a control with none, so a write to an obligation's
-    own field is told from another field's (``Count = 5`` for ``Dose = 5``)."""
+    own field is told from another field's (``Count = 5`` for ``Dose = 5``).
+    A value typed but not submitted, or one a later save replaced, is not on
+    the record, so it never hides the one that is."""
     latest: list[SavedWrite] = []
     for w in writes:
+        if not w.in_form or w.superseded:
+            continue
         if w.field_key:  # writes with no field key never collapse
             if any(
                 _overwrites(p, w) and p.commit_index > w.commit_index for p in latest
@@ -1441,6 +1462,7 @@ class TransducerV3Hooks:
                 # selector, as a fill-and-submit plan field is.
                 ep.plan_labels[str(target)] = _norm_text(str(target))
         elif kind == "fill_form":
+            at_selector: dict[str, set[str]] = {}
             for write in _plan_fields(raw):
                 pairs.append((write.get("selector"), write.get("value"), write))
                 # A field with no name of its own is keyed by its selector.
@@ -1451,13 +1473,22 @@ class TransducerV3Hooks:
                     or write.get("selector")
                     or ""
                 )
+                if write.get("dom_id") and label:
+                    labels[_ID_LABEL + str(write["dom_id"])] = label
                 if write.get("selector") and label:
-                    labels[str(write["selector"])] = label
+                    at_selector.setdefault(str(write["selector"]), set()).add(label)
+            # A selector names a field only when every plan field at it has
+            # the same name: unlabelled Dose and Count boxes may share ``.inp``.
+            labels.update(
+                {sel: next(iter(n)) for sel, n in at_selector.items() if len(n) == 1}
+            )
         if not pairs:
             return
         ep.plan_labels.update(labels)
         smap = self._screen_map(observation, ep.plan_labels)
         for selector, label in labels.items():
+            if selector.startswith(_ID_LABEL):
+                continue
             # A plan field the observation omits is still typed, by its plan name.
             smap.setdefault(selector, (_field_key({"tag": "input", "text": label}), ""))
         for selector, hit in smap.items():  # an unlabelled control, now named
@@ -1526,8 +1557,8 @@ class TransducerV3Hooks:
                 continue
             selector = str(el.get("selector") or "")
             key = _field_key(el)
-            if not key and selector in (labels or {}):
-                key = _field_key({"tag": el.get("tag"), "text": labels[selector]})
+            if not key:
+                key = _plan_key(el, labels)
             if selector:
                 out[selector] = (key, _container_of(el))
         return out
@@ -1545,8 +1576,8 @@ class TransducerV3Hooks:
                 continue
             selector = str(el.get("selector") or "")
             key = _field_key(el)
-            if not key and selector in (labels or {}):
-                key = _field_key({"tag": el.get("tag"), "text": labels[selector]})
+            if not key:
+                key = _plan_key(el, labels)
             out.append((key, str(el.get("id") or ""), selector, _container_of(el)))
         return out
 
@@ -1751,9 +1782,14 @@ class TransducerV3Hooks:
         if ep.writes_restored or not state.loaded_from_cold_wal:
             return
         ep.writes_restored = True
-        from openadapt.simplex_transducer import SagaState
+        from openadapt.simplex_transducer import SagaState, _executed_seq
 
-        for rec in sorted(state.saga_commits, key=lambda c: c.commit_index):
+        # In the order the saves ran: a retry of commit 1 after commit 2 is
+        # the later save.
+        commits = sorted(
+            state.saga_commits, key=lambda c: (_executed_seq(c), c.commit_index)
+        )
+        for rec in commits:
             summary = (
                 rec.action_summary if isinstance(rec.action_summary, Mapping) else {}
             )
@@ -1775,15 +1811,11 @@ class TransducerV3Hooks:
                         # A commit verified before the restart read its values back.
                         read_back=rec.state is SagaState.VERIFIED,
                     )
-                    # A later commit that submitted the control, in the same
+                    # A later save that submitted the control, in the same
                     # form, overwrote it (note_commit); one typed there but
                     # not submitted did not.
                     for w in ep.writes:
-                        if (
-                            new.in_form
-                            and _overwrites(new, w)
-                            and w.commit_index < rec.commit_index
-                        ):
+                        if new.in_form and _overwrites(new, w):
                             w.superseded, w.confirmed = True, False
                     ep.writes.append(new)
 
@@ -2028,6 +2060,12 @@ class TransducerV3Hooks:
         # since the save (an unlabelled ``#n`` that now reads ``Notes``).
         located: list[tuple[Control, str]] = []
         shown_fields: list[tuple[str, str, str]] = []
+        # Labels shown by a control of the record: one in a form a save
+        # submitted, or a saved write's own control. Another form's or an
+        # unsaved loose control says nothing of the record's text.
+        saved = [w for w in ep.writes if w.in_form and not w.superseded]
+        saved_forms = {w.container for w in saved if w.container}
+        record_controls: set[str] = set()
         for el in dom or []:
             if isinstance(el, Mapping) and el.get("reopened") is True:
                 key = _field_key(el)
@@ -2039,6 +2077,10 @@ class TransducerV3Hooks:
                 )
                 shown_value = _norm_text(el.get("value") or "")
                 shown_fields.append((_label_of(control), control[3], shown_value))
+                if control[3] in saved_forms or any(
+                    _same_control(_control_of(w), control) for w in saved
+                ):
+                    record_controls.add(_label_of(control))
                 if key:
                     reopened.setdefault(key, []).append((control, shown_value))
                 if control[1] or control[2]:
@@ -2048,10 +2090,9 @@ class TransducerV3Hooks:
         # page) keeps it: an empty Dose seen on the reopened form is still
         # empty there until a screen shows it filled or another save runs.
         # A control replaces what its own form showed (another form's ``Dose``
-        # says nothing of the record's) and, when its form is the one that
-        # showed the field before (or it has no form), the record's text, a
-        # summary of the field it is; the text replaces every earlier view of
-        # its field.
+        # says nothing of the record's) and, when it is a control of the
+        # record, the record's text, a summary of the field it is; the text
+        # replaces only what the text showed before, never a form's control.
         # A screen whose scope does not name the latest save only adds what
         # was not seen: it clears nothing.
         text_fields = [
@@ -2059,22 +2100,15 @@ class TransducerV3Hooks:
             for label in {_norm_text(ob.label) for ob in ep.obligations}
             if label
             for v in _field_values(raw_text, label)
-            if v
         ]
         if self.owner._scope_names(state, back, self.owner._latest_commit_index(state)):
             controls_now = {(label, place) for label, place, _v in shown_fields}
             text_now = {label for label, _p, _v in text_fields}
-            own_form = {
-                label
-                for label, place in controls_now
-                if not place or (label, place) in {f[:2] for f in ep.reopened_fields}
-            }
             kept = [
                 f
                 for f in ep.reopened_fields
                 if f[:2] not in controls_now
-                and f[0] not in text_now
-                and not (f[1] == _TEXT and f[0] in own_form)
+                and not (f[1] == _TEXT and f[0] in text_now | record_controls)
             ]
         else:
             kept = list(ep.reopened_fields)
@@ -2455,12 +2489,23 @@ class TransducerV3Hooks:
         # the record's text) that showed the field must hold the value: one
         # form's ``Dose: 5`` never stands for the record form's empty Dose,
         # nor this ``text`` for what the record's text showed before.
+        # A field saved in a known form is that form's: an empty ``Dose`` in
+        # another form says nothing of it.
+        forms = {
+            w.container
+            for w in ep.writes
+            if w.in_form
+            and not w.superseded
+            and w.container
+            and label_names_obligation(ob, _label_of(_control_of(w)))
+        }
         groups: dict[str, list[str]] = {
-            "\x00now": [v for v in _field_values(text, _norm_text(ob.label)) if v]
+            "\x00now": _field_values(text, _norm_text(ob.label))
         }
         for label, place, v in ep.reopened_fields:
             if label and label_names_obligation(ob, label):
-                groups.setdefault(place, []).append(v)
+                if not forms or place == _TEXT or place in forms:
+                    groups.setdefault(place, []).append(v)
         return any(
             shown and not any(_whole_token(want, v) for v in shown)
             for shown in groups.values()
