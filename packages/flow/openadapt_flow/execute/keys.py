@@ -141,6 +141,8 @@ def _publish_exclusive(path: Path, data: bytes, *, mode: int) -> bool:
 #: version that crashed between creating it and recording its owner.
 _STALE_PUBLISH_LOCK_S = 30.0
 _OWNER_PREFIX = "owner."
+#: Before owner files, a lock recorded its holder's PID in this file.
+_LEGACY_PID = "pid"
 
 
 def _pid_alive(pid: int) -> bool:
@@ -185,12 +187,14 @@ def _acquire_owned_dir(lock_dir: Path) -> str | None:
         try:
             os.rename(staging, lock_dir)
         except OSError as exc:
-            if isinstance(exc, (FileExistsError, PermissionError)) or exc.errno in (
+            if isinstance(exc, FileExistsError) or exc.errno in (
                 errno.EEXIST,
                 errno.ENOTEMPTY,
             ):
                 return None
-            raise
+            if lock_dir.exists():
+                return None  # Windows: renaming onto a held lock is denied
+            raise  # nobody holds it, so retrying would never succeed
         return token
     finally:
         if staging.exists():
@@ -223,6 +227,9 @@ def _break_stale_lock(lock_dir: Path) -> None:
             with contextlib.suppress(OSError):
                 os.rmdir(lock_dir)  # fails if a holder filled it meanwhile
         return
+    if _LEGACY_PID in entries:
+        _break_legacy_lock(lock_dir)
+        return
     for name in entries:
         if not name.startswith(_OWNER_PREFIX):
             continue
@@ -233,6 +240,31 @@ def _break_stale_lock(lock_dir: Path) -> None:
         if _pid_alive(pid):
             continue  # age alone never evicts a live holder
         _release_owned_dir(lock_dir, name)
+
+
+def _break_legacy_lock(lock_dir: Path) -> None:
+    """Clear a lock an older version left holding ``pid``, once that PID is
+    dead, or unreadable past the stale window."""
+    try:
+        pid: int | None = int((lock_dir / _LEGACY_PID).read_text(encoding="ascii"))
+    except FileNotFoundError:
+        return  # released meanwhile
+    except (OSError, ValueError):
+        pid = None
+    if pid is not None and _pid_alive(pid):
+        return
+    if pid is None:
+        try:
+            age = time.time() - lock_dir.stat().st_mtime
+        except FileNotFoundError:
+            return
+        if age <= _STALE_PUBLISH_LOCK_S:
+            return
+    for name in (_LEGACY_PID, f"{_LEGACY_PID}.tmp"):
+        with contextlib.suppress(FileNotFoundError):
+            (lock_dir / name).unlink()
+    with contextlib.suppress(OSError):
+        os.rmdir(lock_dir)  # fails if a holder filled it meanwhile
 
 
 @contextlib.contextmanager

@@ -94,9 +94,15 @@ def create_app(
         authorization: Optional[str] = Header(default=None),
     ) -> JSONResponse:
         _require_bearer(store, authorization)
-        body = store.receipt_body(execution_id)
+        # One status snapshot judges both the body and its seal.
+        status = store.get_status(execution_id)
+        body = store.receipt_body(execution_id, status=status)
         try:
-            fingerprint, demo = store.seal_issuer(execution_id, expected_receipt=body)
+            fingerprint, demo = store.seal_issuer(
+                execution_id,
+                expected_receipt=body,
+                expected_receipt_id=status.evidence_receipt_id,
+            )
         except (OSError, ValueError):
             fingerprint, demo = None, False
         if fingerprint is None:
@@ -347,8 +353,8 @@ def _call_mcp_tool(store: ExecuteService, name: str, arguments: dict[str, Any]) 
         status = store.get_status(str(arguments.get("execution_id") or ""))
         return json.dumps(status.model_dump(mode="json"))
     if name == "get_execution_receipt":
-        receipt = store.get_receipt(str(arguments.get("execution_id") or ""))
-        return json.dumps(receipt.model_dump(mode="json"))
+        # As stored, like the HTTP endpoint: no defaults a seal never held.
+        return json.dumps(store.receipt_body(str(arguments.get("execution_id") or "")))
     raise ExecuteServiceError(404, "unknown_tool", f"no MCP tool named {name!r}")
 
 

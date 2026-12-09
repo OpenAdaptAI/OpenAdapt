@@ -205,8 +205,8 @@ def test_receipt_is_checked_against_the_body_it_serves(tmp_path: Path, monkeypat
     b_dir = tmp_path / "executions" / b.receipt["execution_id"]
     real_receipt_body = store.receipt_body
 
-    def read_then_swap(execution_id: str):
-        receipt = real_receipt_body(execution_id)
+    def read_then_swap(execution_id: str, **kwargs: Any):
+        receipt = real_receipt_body(execution_id, **kwargs)
         for name in ("receipt.json", "seal.json"):
             shutil.copyfile(b_dir / name, a_dir / name)
         return receipt
@@ -476,3 +476,163 @@ def test_a_late_waiter_never_clears_a_fresh_holders_lock(tmp_path: Path, monkeyp
     assert second.wait(5)
     intruder.join(5)
     assert not lock_dir.exists()
+
+
+def _resealed_as(directory: Path, receipt_id: str) -> None:
+    """Rewrite this run's receipt and seal to name ``receipt_id`` instead."""
+    for name in ("receipt.json", "seal.json"):
+        stored = json.loads((directory / name).read_text(encoding="utf-8"))
+        receipt = stored["receipt"] if name == "seal.json" else stored
+        receipt["receipt_id"] = receipt_id
+        (directory / name).write_text(json.dumps(stored), encoding="utf-8")
+
+
+def test_the_receipt_endpoint_judges_one_status_snapshot(tmp_path, monkeypatch):
+    """A later read showing no receipt id never lets another receipt through."""
+    from openadapt_types.execute import ExecuteLifecycleStateV1, ExecuteStatusV1
+
+    client, store = _client(tmp_path)
+    seal = _seal(client, "caller_key_onestatus1")
+    execution_id = seal.receipt["execution_id"]
+    _resealed_as(tmp_path / "executions" / execution_id, "receipt_swapped0001")
+    real_get_status = store.get_status
+    reads: list[int] = []
+
+    def terminal_then_running(eid: str):
+        reads.append(1)
+        if len(reads) == 1:
+            return real_get_status(eid)
+        return ExecuteStatusV1(
+            execution_id=eid,
+            state=ExecuteLifecycleStateV1.RUNNING,
+            updated_at=real_get_status(eid).updated_at,
+        )
+
+    monkeypatch.setattr(store, "get_status", terminal_then_running)
+    response = client.get(f"/v1/executions/{execution_id}/receipt")
+    assert response.status_code == 409
+    assert response.json()["error"] == "seal_unavailable"
+    assert "X-OpenAdapt-Issuer-Fingerprint" not in response.headers
+    assert len(reads) == 1
+
+
+def test_a_seal_page_serves_only_the_receipt_the_status_names(tmp_path: Path):
+    client, _ = _client(tmp_path)
+    seal = _seal(client, "caller_key_statusname")
+    execution_id = seal.receipt["execution_id"]
+    path = tmp_path / "executions" / execution_id / "status.json"
+    status = json.loads(path.read_text(encoding="utf-8"))
+    status["evidence_receipt_id"] = "receipt_newer000001"
+    path.write_text(json.dumps(status), encoding="utf-8")
+    assert client.get(f"/v1/executions/{execution_id}/receipt").status_code == 409
+    for query in ("?format=json", ""):
+        page = client.get(f"/seals/{execution_id}{query}")
+        assert page.status_code == 409
+        assert page.json()["error"] == "seal_unavailable"
+        assert "X-OpenAdapt-Issuer-Fingerprint" not in page.headers
+
+
+def test_another_runs_seal_index_never_labels_this_seal_demo(tmp_path: Path):
+    def runner(admission, request, run_dir):
+        return _verified(request, demo_app=False)
+
+    client, store = _client(
+        tmp_path,
+        seed_admissions=(*mockmed_admissions(), _real_admission()),
+        runner=runner,
+    )
+    demo = _seal(client, "caller_key_indexdemo1")
+    real = _seal(client, "caller_key_indexreal1", environment_id=REAL_ENVIRONMENT)
+    assert real.issuer_key_fingerprint == store.fingerprint
+    a = tmp_path / "executions" / real.receipt["execution_id"]
+    b = tmp_path / "executions" / demo.receipt["execution_id"]
+    index = json.loads((b / "seal-index.json").read_text(encoding="utf-8"))
+    assert index["issuer_key_fingerprint"] == store.demo_fingerprint
+    shutil.copyfile(b / "seal-index.json", a / "seal-index.json")
+    for query in ("?format=json", ""):
+        page = client.get(f"/seals/{real.receipt['receipt_id']}{query}")
+        assert page.status_code == 200
+        assert "X-OpenAdapt-Demo" not in page.headers
+        assert "Demo key." not in page.text
+    receipt = client.get(f"/v1/executions/{real.receipt['execution_id']}/receipt")
+    assert receipt.status_code == 200
+    assert "X-OpenAdapt-Demo" not in receipt.headers
+
+
+def test_mcp_serves_a_legacy_receipt_as_stored(tmp_path: Path):
+    client, _ = _client(tmp_path)
+    seal = _seal(client, "caller_key_mcplegacy1")
+    execution_id = seal.receipt["execution_id"]
+    directory = tmp_path / "executions" / execution_id
+    for name in ("receipt.json", "seal.json"):
+        stored = json.loads((directory / name).read_text(encoding="utf-8"))
+        receipt = stored["receipt"] if name == "seal.json" else stored
+        receipt.pop("seal_signature", None)
+        (directory / name).write_text(json.dumps(stored), encoding="utf-8")
+    rpc = client.post(
+        "/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "get_execution_receipt",
+                "arguments": {"execution_id": execution_id},
+            },
+        },
+    ).json()
+    served = json.loads(rpc["result"]["content"][0]["text"])
+    stored = json.loads((directory / "receipt.json").read_text(encoding="utf-8"))
+    assert served == stored
+    assert "seal_signature" not in served
+
+
+@pytest.mark.parametrize("pid_text", ["dead", "unreadable"])
+def test_a_legacy_pid_publish_lock_is_recovered(tmp_path: Path, pid_text: str):
+    """A lock an older version left holding ``pid`` never blocks forever."""
+    import subprocess
+    import sys
+
+    lock = tmp_path / "ed25519.pem.publish.lock"
+    lock.mkdir()
+    if pid_text == "dead":
+        child = subprocess.Popen([sys.executable, "-c", "pass"])
+        child.wait()
+        (lock / "pid").write_text(str(child.pid), encoding="ascii")
+    else:
+        (lock / "pid").write_text("not a pid", encoding="ascii")
+        stale = time.time() - 3600
+        os.utime(lock, (stale, stale))
+    acquired, release = threading.Event(), threading.Event()
+    release.set()
+    waiter = threading.Thread(
+        target=_try_lock, args=(tmp_path / "ed25519.pem", acquired, release)
+    )
+    waiter.daemon = True
+    waiter.start()
+    assert acquired.wait(5)
+    waiter.join(5)
+    assert not lock.exists()
+
+
+def test_a_legacy_pid_lock_held_by_a_live_process_is_kept(tmp_path: Path):
+    lock = tmp_path / "ed25519.pem.publish.lock"
+    lock.mkdir()
+    (lock / "pid").write_text(str(os.getpid()), encoding="ascii")
+    stale = time.time() - 3600
+    os.utime(lock, (stale, stale))
+    keys._break_stale_lock(lock)
+    assert (lock / "pid").is_file()
+
+
+def test_a_permanent_rename_failure_is_raised_not_retried(tmp_path, monkeypatch):
+    lock = tmp_path / "ed25519.pem.publish.lock"
+
+    def denied(src, dst):
+        raise PermissionError(errno.EACCES, "denied", str(dst))
+
+    monkeypatch.setattr(keys.os, "rename", denied)
+    with pytest.raises(PermissionError):
+        keys._acquire_owned_dir(lock)
+    assert not lock.exists()
+    assert not list(tmp_path.glob("*.tmp.*"))
