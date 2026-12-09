@@ -2048,8 +2048,10 @@ class TransducerV3Hooks:
         # page) keeps it: an empty Dose seen on the reopened form is still
         # empty there until a screen shows it filled or another save runs.
         # A control replaces what its own form showed (another form's ``Dose``
-        # says nothing of the record's) and the record's text, a summary of
-        # the field it is; the text replaces every earlier view of its field.
+        # says nothing of the record's) and, when its form is the one that
+        # showed the field before (or it has no form), the record's text, a
+        # summary of the field it is; the text replaces every earlier view of
+        # its field.
         # A screen whose scope does not name the latest save only adds what
         # was not seen: it clears nothing.
         text_fields = [
@@ -2062,12 +2064,17 @@ class TransducerV3Hooks:
         if self.owner._scope_names(state, back, self.owner._latest_commit_index(state)):
             controls_now = {(label, place) for label, place, _v in shown_fields}
             text_now = {label for label, _p, _v in text_fields}
+            own_form = {
+                label
+                for label, place in controls_now
+                if not place or (label, place) in {f[:2] for f in ep.reopened_fields}
+            }
             kept = [
                 f
                 for f in ep.reopened_fields
                 if f[:2] not in controls_now
                 and f[0] not in text_now
-                and not (f[1] == _TEXT and any(f[0] == c[0] for c in controls_now))
+                and not (f[1] == _TEXT and f[0] in own_form)
             ]
         else:
             kept = list(ep.reopened_fields)

@@ -4803,3 +4803,30 @@ def test_r11_a_malformed_verifier_refusal_never_certifies(
     state = tr.get_state("r", name)
     assert "VERIFIED" not in _outcomes(state)
     assert not tr.wal.is_commit_verified("r", name, 1)
+
+
+def test_r11_another_forms_control_never_clears_a_text_contradiction() -> None:
+    tr = SimplexTransducer(
+        _Agent(
+            [{"type": "fill", "target_name": "#c", "text": "5"}, _commit()]
+            + [{"type": "click"}] * 2
+            + [{"type": "done"}] * 4
+        ),  # fmt: skip
+        pinned={"name": "Delta Co"},
+    )
+    task = _task("r11-text-other-form")  # asks for Dose = 5
+    tr.act(_screen(_input("#c", "Count")), task)
+    tr.act(_screen(_input("#c", "Count", "5")), task)  # save
+    tr.act(
+        _screen(
+            _input("#c", "Count", "5", reopened=True),
+            text="Name: Delta Co\nCount: 5\nDose: 50",
+        ),
+        task,
+    )
+    tr.act(_screen(_input("#x", "Dose", "5", reopened=True, form="other")), task)
+    for _ in range(4):  # DONE on a screen showing only the identity
+        tr.act(_screen(), task)
+    state = tr.get_state("r", "r11-text-other-form")
+    assert "VERIFIED" not in _outcomes(state)
+    assert not tr.wal.is_commit_verified("r", "r11-text-other-form", 1)
