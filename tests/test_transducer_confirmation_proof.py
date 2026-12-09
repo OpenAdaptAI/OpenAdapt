@@ -37,8 +37,8 @@ from openadapt.transducer_write_intents import compile_write_obligations
 
 QUEUE = "https://app.test/work/queue"
 INSTRUCTION = (
-    "Open item ITEM-1042, send the packet to the reviewer, then clear ITEM-1042 "
-    "from the queue."
+    "Open item ITEM-1042, send packet ITEM-1042 to the reviewer, then clear "
+    "ITEM-1042 from the queue."
 )
 ROWS = ["ITEM-1040", "ITEM-1041", "ITEM-1042", "ITEM-1043"]
 AFTER_ROWS = ["ITEM-1040", "ITEM-1041", "ITEM-1043"]
@@ -55,25 +55,26 @@ def _view(url: str = QUEUE, ids: list[str] | None = None, present: bool = True) 
 def _reload(**after: Any) -> dict[str, Any]:
     return {
         "pinned_id": "ITEM-1042",
+        "session": "verifier",
         "before": _view(),
         "after": {**_view(ids=AFTER_ROWS), **after},
         "error_banners": 0,
     }
 
 
-def _proof(effect: str, conf_id: str, **reload: Any) -> dict[str, Any]:
+def _proof(effect: str, conf_id: str, commit: int = 1, **reload: Any) -> dict:
     return {
         "effect": effect,
-        "commit_index": 1,
+        "commit_index": commit,
         "confirmation": {"text": f"{effect} confirmed", "id": conf_id},
         "reload": {**_reload(), **reload},
     }
 
 
-GOOD = [_proof("send", "TX-88"), _proof("clear", "CL-12")]
+GOOD = [_proof("send", "TX-88"), _proof("clear", "CL-12", 2)]
 
 
-def _fetch(url: str = QUEUE, session: str = "") -> list[ObservedFetch]:
+def _fetch(url: str = QUEUE, session: str = "verifier") -> list[ObservedFetch]:
     return [ObservedFetch("GET", url, 200, time.time(), session=session)]
 
 
@@ -82,9 +83,9 @@ def _judge(
     proofs: Any,
     instruction: str = INSTRUCTION,
     observed: list[ObservedFetch] | None = None,
-    commits: tuple[int, ...] = (1,),
+    commits: tuple[int, ...] = (1, 2),
 ) -> Any:
-    """Judge ``proofs`` with the reload observed and commit 1 recorded."""
+    """Judge ``proofs`` with the reload observed and commits 1 and 2 recorded."""
     return evaluate_confirmation_proof(
         effects,
         {"confirmation_proof": proofs},
@@ -227,7 +228,7 @@ def test_pasted_intake_block_compiles_no_required_write_or_effect() -> None:
 def test_good_proof_covers_every_effect() -> None:
     verdict = _judge(compile_effect_obligations(INSTRUCTION), GOOD)
     assert verdict.ok, verdict.reason
-    assert verdict.commits == (1,)
+    assert verdict.commits == (1, 2)
 
 
 @pytest.mark.parametrize(
@@ -313,8 +314,12 @@ def test_one_proof_cannot_cover_two_actions_of_the_same_kind() -> None:
 
     only_a = _judge(effects, [proof("A-1", "CL-1")], text)
     assert not only_a.ok and "no confirmation proof for: clear" in only_a.reason
-    both = _judge(effects, [proof("A-1", "CL-1"), proof("B-2", "CL-2")], text)
+    b_2 = {**proof("B-2", "CL-2"), "commit_index": 2}
+    both = _judge(effects, [proof("A-1", "CL-1"), b_2], text)
     assert both.ok, both.reason
+    # One click can't be both actions.
+    same = _judge(effects, [proof("A-1", "CL-1"), proof("B-2", "CL-2")], text)
+    assert not same.ok and "same commit" in same.reason
 
 
 def test_proof_for_another_item_does_not_cover_the_action() -> None:
@@ -343,23 +348,26 @@ def test_proof_must_be_observed_and_tied_to_a_recorded_commit() -> None:
     assert not no_commit.ok and "no commit was recorded" in no_commit.reason
     stray = _judge(effects, GOOD, commits=(2,))
     assert not stray.ok and "not tied to a commit" in stray.reason
-    # A reload from another session than the one the proof names is not it.
-    named = [{**p, "reload": {**p["reload"], "session": "verifier"}} for p in GOOD]
-    assert not _judge(effects, named, observed=_fetch(session="agent")).ok
-    assert _judge(effects, named, observed=_fetch(session="verifier")).ok
-    # The reload's fragment never reaches the server, so the observed GET of
-    # the page matches a hash-route list.
+    # A reload from another session than the one the proof names is not it,
+    # and a proof that names no session can't be matched to any.
+    assert not _judge(effects, GOOD, observed=_fetch(session="agent")).ok
+    unnamed = [{**p, "reload": {**p["reload"], "session": ""}} for p in GOOD]
+    assert not _judge(effects, unnamed).ok
+    # The fragment never reaches the server: a GET of the page shell can't
+    # show which hash-routed list rendered.
     hashed = "https://app.test/#/queue"
     spa = [
         _proof(
             p["effect"],
             p["confirmation"]["id"],
+            p["commit_index"],
             before=_view(url=hashed),
             after=_view(url=hashed, ids=AFTER_ROWS),
         )
         for p in GOOD
     ]
-    assert _judge(effects, spa, observed=_fetch("https://app.test/")).ok
+    shell = _judge(effects, spa, observed=_fetch("https://app.test/"))
+    assert not shell.ok and "fragment" in shell.reason
 
 
 def test_refusal_reasons_quote_no_url_or_item_id() -> None:
@@ -389,19 +397,19 @@ def test_save_evidence_accepts_a_proof_when_no_value_is_written() -> None:
         _fetch(),
         effects=effects,
         instruction=INSTRUCTION,
-        commit_indices={1},
+        commit_indices={1, 2},
     )
     assert ok.ok, ok.reason
     # Without the runtime seeing a reload, the proof alone is not enough.
     assert not evaluate_save_evidence(
         obligations, {"confirmation_proof": GOOD}, [], effects=effects,
-        instruction=INSTRUCTION, commit_indices={1},
+        instruction=INSTRUCTION, commit_indices={1, 2},
     ).ok  # fmt: skip
     # Nor is an unrelated read the runtime saw while the check ran.
     assert not evaluate_save_evidence(
         obligations, {"confirmation_proof": GOOD},
         _fetch("https://app.test/api/ping"), effects=effects,
-        instruction=INSTRUCTION, commit_indices={1},
+        instruction=INSTRUCTION, commit_indices={1, 2},
     ).ok  # fmt: skip
     # Without a proof it is still refused, as before.
     bare = evaluate_save_evidence(
@@ -433,8 +441,8 @@ def test_written_values_do_not_prove_a_separate_action() -> None:
     # "Set Priority to 3, then send the packet": the saved priority shows
     # the write, never the send.
     text = (
-        "Set the Priority of the record named 'ITEM-1042' to '3', then send the "
-        "packet to the reviewer."
+        "Set the Priority of the record named 'ITEM-1042' to '3', then send "
+        "packet ITEM-1042 to the reviewer."
     )
     obligations = compile_write_obligations(text)
     assert any(o.kind == "write" for o in obligations if o.required)
@@ -484,7 +492,9 @@ class _Observer:
         self.fetches: list[ObservedFetch] = []
 
     def see(self) -> None:
-        self.fetches.append(ObservedFetch("GET", QUEUE, 200, time.time()))
+        self.fetches.append(
+            ObservedFetch("GET", QUEUE, 200, time.time(), session="verifier")
+        )
 
     def fetches_between(self, start: float, end: float) -> list[ObservedFetch]:
         return [f for f in self.fetches if start <= f.at <= end]
@@ -503,6 +513,13 @@ def _obs(url: str = QUEUE) -> dict[str, Any]:
     return {"url": url, "raw_observation": {"dom_elements": dom}}
 
 
+# Two actions, two clicks: each proof names its own commit.
+SEND_THEN_CLEAR = [
+    {"type": "click", "target_name": "Send", "is_commit": True},
+    {"type": "click", "target_name": "Clear", "is_commit": True},
+]
+
+
 def _run_to_step_cap(
     answer: dict[str, Any], *, fresh_view_rule: bool, final_url: str = QUEUE
 ) -> str:
@@ -518,12 +535,13 @@ def _run_to_step_cap(
         return dict(answer)
 
     tr = SimplexTransducer(
-        _Agent([{"type": "click", "target_name": "Send", "is_commit": True}]),
+        _Agent(SEND_THEN_CLEAR),
         config=SupervisorConfig(require_fresh_view_for_saves=fresh_view_rule),
         rung2_verifier=check,
         fetch_observer=observer,
     )
     task = {"run_id": "r", "task_id": "t", "instruction": INSTRUCTION, "max_steps": 5}
+    tr.act(_obs(), task)
     tr.act(_obs(), task)
     armed["on"] = True
     return str(tr.finalize_on_step_cap(_obs(final_url), task).outcome)
@@ -592,13 +610,11 @@ def _run_to_done(answer: dict[str, Any]) -> list[str]:
         return dict(answer)
 
     tr = SimplexTransducer(
-        _Agent([{"type": "click", "target_name": "Send", "is_commit": True}]),
-        rung2_verifier=check,
-        fetch_observer=observer,
+        _Agent(SEND_THEN_CLEAR), rung2_verifier=check, fetch_observer=observer
     )
     task = {"run_id": "r", "task_id": "d", "instruction": INSTRUCTION, "max_steps": 10}
-    tr.act(_obs(), task)
-    tr.act(_obs(), task)
+    for _ in range(3):
+        tr.act(_obs(), task)
     return [str(r.outcome) for r in tr.get_state("r", "d").receipts]
 
 
@@ -657,8 +673,8 @@ def test_wal_reconciliation_needs_the_proof_too() -> None:
     # With the fresh-view rule off, a check naming the pending commit used to
     # mark it verified before DONE ever reached the proof check.
     for answer, verified in (
-        ({"verified": True, "verified_commit_indices": [1]}, False),
-        ({"verified": True, "verified_commit_indices": [1], "confirmation_proof": GOOD}, True),
+        ({"verified": True, "verified_commit_indices": [1, 2]}, False),
+        ({"verified": True, "verified_commit_indices": [1, 2], "confirmation_proof": GOOD}, True),
     ):  # fmt: skip
         observer = _Observer()
 
@@ -667,27 +683,27 @@ def test_wal_reconciliation_needs_the_proof_too() -> None:
             return dict(answer)
 
         tr = SimplexTransducer(
-            _Agent(
-                [
-                    {"type": "click", "target_name": "Send", "is_commit": True},
-                    {"type": "click", "target_name": "Send"},
-                ]
-            ),
+            _Agent([*SEND_THEN_CLEAR, {"type": "click", "target_name": "Send"}]),
             config=SupervisorConfig(require_fresh_view_for_saves=False),
             rung2_verifier=check,
             fetch_observer=observer,
         )
         task = {"run_id": "r", "task_id": "w", "instruction": INSTRUCTION}
         tr.act(_obs(), task)
+        tr.act(_obs(), task)
         state = tr.get_state("r", "w")
         state.pending_verification = True
         reconciled = tr._reconcile_pending_commits(state, _obs(), task)
         record = tr.wal.get("r", "w", 1)
-        assert (reconciled == [1]) is verified
+        assert (reconciled == [1, 2]) is verified
         assert (record is not None and record.state.name == "VERIFIED") is verified
 
 
-def _done_with_readback(instruction: str, readback: str, answer: dict) -> list[str]:
+def _done_with_readback(
+    instruction: str, readback: str, answer: dict, *, fresh_view_rule: bool = True
+) -> list[str]:
+    """Click one commit button, then call DONE on a screen showing
+    ``readback`` with a Rung 2 check that answers ``answer``."""
     observer = _Observer()
 
     def check(*_args: Any) -> Any:
@@ -696,6 +712,7 @@ def _done_with_readback(instruction: str, readback: str, answer: dict) -> list[s
 
     tr = SimplexTransducer(
         _Agent([{"type": "click", "target_name": "Send", "is_commit": True}]),
+        config=SupervisorConfig(require_fresh_view_for_saves=fresh_view_rule),
         rung2_verifier=check,
         fetch_observer=observer,
     )
@@ -720,8 +737,8 @@ def test_identity_only_read_back_reaches_the_proof() -> None:
 
 def test_saved_field_values_do_not_verify_a_separate_send() -> None:
     text = (
-        "Set the Priority of the record named 'ITEM-1042' to '3', then send the "
-        "packet to the reviewer."
+        "Set the Priority of the record named 'ITEM-1042' to '3', then send "
+        "packet ITEM-1042 to the reviewer."
     )
     readback = "Name: ITEM-1042\nPriority: 3"
     bare = _done_with_readback(
@@ -822,3 +839,108 @@ def test_a_verifier_refusal_quoting_a_url_never_reaches_the_receipt() -> None:
     logged = " ".join(str(r.reason) for r in state.receipts)
     logged += " ".join(n.hint + n.delta_note for n in state.intervention_log)
     assert "S3CR3T" not in logged
+
+
+# -- round 2: each action its own words, item, commit and evidence --------------
+
+
+def test_send_and_resend_of_one_packet_are_two_actions() -> None:
+    text = (
+        "Send packet A-1 to the primary recipient, then resend packet A-1 to the "
+        "backup recipient."
+    )
+    effects = compile_effect_obligations(text)
+    assert [(e.effect, e.targets) for e in effects] == [
+        ("send", ("A-1",)),
+        ("send", ("A-1",)),
+    ]
+    one = _proof("send", "TX-1", pinned_id="A-1", before=_view(ids=["A-1", "B-2"]),
+                 after=_view(ids=["B-2"]))  # fmt: skip
+    assert not _judge(effects, [one], text).ok
+    two = {**one, "commit_index": 2, "confirmation": {"text": "resent", "id": "TX-2"}}
+    assert _judge(effects, [one, two], text).ok
+
+
+def test_an_action_that_names_no_item_takes_no_proof_for_another() -> None:
+    # "Read A-1, then clear the old entry": A-1 leaving the list says nothing
+    # about which entry the action meant.
+    text = "Read A-1, then clear the old entry."
+    effects = compile_effect_obligations(text)
+    assert [(e.effect, e.targets) for e in effects] == [("clear", ())]
+    proof = _proof("clear", "CL-1", pinned_id="A-1", before=_view(ids=["A-1", "B-2"]),
+                   after=_view(ids=["B-2"]))  # fmt: skip
+    verdict = _judge(effects, [proof], text)
+    assert not verdict.ok and "names no item" in verdict.reason
+
+
+@pytest.mark.parametrize(
+    "tail", ["then send it.", "then approve the record.", "then submit the record."]
+)
+def test_only_submitting_the_form_is_shown_by_written_values(tail: str) -> None:
+    text = f"Set the Priority of the record named 'ITEM-1042' to '3', {tail}"
+    effects = compile_effect_obligations(text)
+    assert effects and effects_to_prove(effects, True, ["ITEM-1042", "3"]) == effects
+    form = compile_effect_obligations("Set Dose to '5', then submit the form.")
+    assert effects_to_prove(form, True, ["5"]) == []
+
+
+MIXED = (
+    "Set the Priority of the record named 'ITEM-1042' to '3', then send packet "
+    "ITEM-1042 to the reviewer."
+)
+MIXED_READBACK = "Name: ITEM-1042\nPriority: 3"
+
+
+def test_mixed_task_needs_both_read_back_and_proof_without_the_fresh_view_rule() -> (
+    None
+):
+    proof = [_proof("send", "TX-1")]
+    proof_only = _done_with_readback(
+        MIXED, "Open work queue", {"verified": True, "confirmation_proof": proof},
+        fresh_view_rule=False,
+    )  # fmt: skip
+    assert "VERIFIED" not in proof_only, proof_only
+    both = _done_with_readback(
+        MIXED,
+        "Open work queue",
+        {
+            "verified": True,
+            "readback_text": MIXED_READBACK,
+            "confirmation_proof": proof,
+        },
+        fresh_view_rule=False,
+    )
+    assert "VERIFIED" in both, both
+
+
+def test_queue_screen_does_not_block_a_mixed_task_check() -> None:
+    # After the send the agent is back on the queue, which shows none of the
+    # written values; the attached check carries both kinds of evidence.
+    answer = {
+        "verified": True,
+        "readback_text": MIXED_READBACK,
+        "confirmation_proof": [_proof("send", "TX-1")],
+    }
+    outcomes = _done_with_readback(MIXED, "Open work queue", answer)
+    assert "VERIFIED" in outcomes, outcomes
+
+
+@pytest.mark.parametrize(
+    "leak",
+    [
+        "/partner/login?session=S3CR3T-TOKEN",
+        "(see https://app.test/a_(b)?session=S3CR3T-TOKEN)",
+        "https://app.test/a?x=(S3CR3T-TOKEN)",
+    ],
+)
+def test_relative_and_parenthesized_urls_never_reach_the_agent(leak: str) -> None:
+    tr = SimplexTransducer(_Agent([]))
+    state = tr.get_state("r", "p")
+    tr._deliver_intervention(
+        state, kind="HOLD_DONE_REPAIR", hint=f"redirected to {leak}", delta_note=leak
+    )
+    note = state.intervention_log[-1]
+    assert "S3CR3T" not in note.hint + note.delta_note
+    # The verifier's own refusal text is never repeated at all.
+    outcomes = _run_to_done({"verified": False, "reason": f"redirected to {leak}"})
+    assert "VERIFIED" not in outcomes

@@ -46,17 +46,20 @@ from openadapt.transducer_fresh_view import (
     FetchObserver,
     SaveEvidenceVerdict,
     evaluate_save_evidence,
+    readback_refusal,
 )
 from openadapt.transducer_macros import MacroStore, StallRecoveryPlan
 from openadapt.transducer_obligations import (
     MicroHandoffResolution,
     MicroHandoffTicket,
+    diff_readback_against_obligations,
 )
 from openadapt.transducer_v3_runtime import (
     TransducerV3Hooks,
     observation_state_prefix,
     with_screen_flags,
 )
+from openadapt.transducer_write_intents import compile_write_obligations
 
 try:
     import fcntl
@@ -332,7 +335,11 @@ def _canonical_json_bytes(payload: Any) -> bytes:
     ).encode("utf-8")
 
 
-_URL_RX = re.compile(r"\b[a-z][a-z0-9+.-]*://[^\s'\"<>)]+", re.I)
+# An absolute URL, or a path that carries a query (``/login?session=...``).
+_URL_RX = re.compile(
+    r"\b[a-z][a-z0-9+.-]*://\S+|(?<![\w/])/[^\s?#]*[?#]\S*",
+    re.I,
+)
 
 
 def _scrub_urls(text: str) -> str:
@@ -3322,10 +3329,25 @@ class SimplexTransducer:
         is not a clearance), and the instruction's value-less actions still
         need one."""
 
-        if proof_refusal(result, self._v3.ep(state).instruction_text) is not None:
+        ep = self._v3.ep(state)
+        if proof_refusal(result, ep.instruction_text) is not None:
             return False
         effect = self._admit_effect_evidence(state, result)
-        return effect is None or effect.ok
+        if effect is None:
+            return True
+        if not effect.ok:
+            return False
+        # A task that also writes values needs their read-back too: a proof
+        # of the send says nothing about the saved priority.
+        required = self._required_obligations(state)
+        if not any(o.kind == "write" for o in required):
+            return True
+        text = result.get("readback_text") if isinstance(result, Mapping) else None
+        return (
+            readback_refusal(result) is None
+            and isinstance(text, str)
+            and diff_readback_against_obligations(required, text).all_verified
+        )
 
     def _effects_to_prove(self, state: EpisodeState) -> list[Any]:
         """The instruction's value-less actions a confirmation proof must
@@ -3337,12 +3359,21 @@ class SimplexTransducer:
             state.saga_commits and self._v3._only_workspace_commits(state, ep)
         ):
             return []
-        required = [o for o in ep.obligations if o.required]
+        required = self._required_obligations(state)
         return effects_to_prove(
             ep.effects,
             any(o.kind == "write" for o in required),
             [o.expected_value for o in required],
         )
+
+    def _required_obligations(self, state: EpisodeState) -> list[Any]:
+        """The instruction's required field obligations, compiled here when
+        the config compiled none: whether a task also writes values decides
+        what its actions' proof must come with."""
+
+        ep = self._v3.ep(state)
+        obligations = ep.obligations or compile_write_obligations(ep.instruction_text)
+        return [o for o in obligations if o.required]
 
     def _admit_effect_evidence(
         self, state: EpisodeState, result: Any

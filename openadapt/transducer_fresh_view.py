@@ -188,8 +188,9 @@ def readback_refusal(result: Any) -> str | None:
     if not isinstance(result, Mapping):
         return "the check returned no read-back of the saved record"
     if result.get("verified") is False:
-        why = str(result.get("reason") or "").strip()
-        return "the check refused" + (f": {why[:300]}" if why else "")
+        # The check's own words may quote a URL or a record; they never
+        # reach the agent, a log or a receipt.
+        return "the check refused"
     if result.get("is_toast") or result.get("toast"):
         return "the read-back is a toast, not the record"
     if result.get("is_editable") or result.get("editable"):

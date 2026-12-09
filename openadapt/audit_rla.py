@@ -10,7 +10,9 @@ Signed commits are checked by people, not by a background database poller:
   - Anytime-valid confidence sequences (CS) for the deployed silent error
     rate (SER) among signed commits, valid however often they are checked:
       1. Ville's inequality with an exact Beta-Binomial mixture e-process and
-         a predictable betting martingale (Waudby-Smith & Ramdas, JRSS-B 2024).
+         a predictable betting martingale (Waudby-Smith & Ramdas, JRSS-B 2024)
+         whose bet fractions don't depend on the tested mean, so its wealth
+         is convex in that mean and the confidence set is an interval.
       2. Predictable plug-in empirical Bernstein CS (Howard et al. 2021;
          Waudby-Smith & Ramdas 2024).
       3. Fixed-sample Clopper-Pearson interval, for comparison only (it is
@@ -28,7 +30,9 @@ Assumptions the bounds rest on:
     order they come back. A verdict that arrives before an earlier sampled
     commit's verdict is held until the earlier one arrives, so a reviewer
     who returns flagged commits faster than clean ones cannot push the
-    count over a threshold.
+    count over a threshold. When one late verdict releases a batch, the
+    bounds and the halt e-value are updated after each verdict in the
+    batch, so a crossing partway through it still halts.
   - Given every earlier sampled verdict, each verdict's chance of being a
     flag is at most the rate under test (for halting) or at least it (for
     certifying). The bounds are about that rate, not a finite cohort.
@@ -45,7 +49,7 @@ import math
 import random
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 
 class GovernorMode(str, Enum):
@@ -279,7 +283,10 @@ def one_sided_halt_evalue_mixture(
     if not alts:
         mid = 0.5 * (m0 + 1.0)
         if not (m0 < mid < 1.0):
-            raise ValueError(f"no alternative lies strictly between m0={m0} and 1")
+            # m0 is the last float below 1: no rate above it is representable,
+            # so nothing can be shown to exceed it. A neutral e-value never
+            # halts and never raises.
+            return 1.0
         alts = [mid]
 
     log_terms: List[float] = []
@@ -391,19 +398,40 @@ def betting_mixture_cs(
 # ---------------------------------------------------------------------------
 
 
+# Constant bet fractions mixed into each side of the betting wealth.
+_BET_FRACTIONS: Tuple[float, ...] = (0.02, 0.05, 0.10, 0.20, 0.35, 0.50, 0.75)
+
+
+def _log_mean_exp(logs: Sequence[float]) -> float:
+    mx = max(logs)
+    if mx == -math.inf:
+        return -math.inf
+    return mx + math.log(sum(math.exp(v - mx) for v in logs) / len(logs))
+
+
 def predictable_betting_wealth(
     outcomes: Sequence[int],
     m: float,
     direction: str = "two_sided",
     c_cap: float = 0.75,
 ) -> float:
-    """Evaluate predictable Kelly-betting wealth K_n(m) (Ville's inequality).
+    """Evaluate predictable betting wealth K_n(m) (Ville's inequality).
 
-    At each step t, the bet lambda_t depends strictly on outcomes[:t-1] (so
-    K_t(m) is a nonnegative martingale under E[X_t | F_{t-1}] = m).
-    For direction == "two_sided", uses an equal 50/50 split of a positive
-    (betting X > m) and negative (betting X < m) betting martingale:
-        K_t(m) = 0.5 * K_t^+(m) + 0.5 * K_t^-(m).
+    Each side mixes bets whose *fractions* never depend on ``m``: a fixed
+    grid of constant fractions plus one predictable plug-in fraction that
+    depends only on outcomes[:t-1]. The fraction ``a`` turns into the bet
+    ``lambda = a / m`` for X > m and ``gamma = a / (1 - m)`` for X < m, so
+    every factor stays positive (``a <= c_cap < 1``) and K_t(m) is a
+    nonnegative martingale under E[X_t | F_{t-1}] = m.
+
+    With fractions free of ``m``, each factor of the X > m side is positive,
+    convex and nonincreasing in ``m`` (``1 - a + a x / m``), and each factor
+    of the X < m side is positive, convex and nondecreasing
+    (``1 + a (m - x) / (1 - m)``). A product of such factors keeps those
+    properties, so K_n(m) is convex in ``m`` and {m : K_n(m) < 1 / delta}
+    is an interval: :func:`predictable_betting_cs` inverts it exactly.
+
+    For direction == "two_sided", K_t(m) = 0.5 * K_t^+(m) + 0.5 * K_t^-(m).
     """
     if not outcomes:
         return 1.0
@@ -411,42 +439,45 @@ def predictable_betting_wealth(
         return math.inf if any(x > 0 for x in outcomes) else 1.0
     if m >= 1.0:
         return math.inf if any(x < 1 for x in outcomes) else 1.0
+    if not (0.0 < c_cap < 1.0):
+        raise ValueError(f"c_cap must be in (0, 1), got {c_cap}")
 
+    n = len(outcomes)
+    k = sum(1 for x in outcomes if x)
+    up = 1.0 / m - 1.0  # x / m - 1 at x = 1
+    down = m / (1.0 - m)  # (m - x) / (1 - m) at x = 0
+    fracs = [min(f, c_cap) for f in _BET_FRACTIONS]
+    # Constant fractions have a closed form in (n, k).
+    logs_pos = [k * math.log1p(a * up) + (n - k) * math.log1p(-a) for a in fracs]
+    logs_neg = [(n - k) * math.log1p(a * down) + k * math.log1p(-a) for a in fracs]
+
+    # Plug-in fractions from the past mean only: bet on flags in proportion
+    # to the flag rate seen so far, and on clean verdicts in proportion to
+    # the clean rate.
     log_kp = 0.0
     log_km = 0.0
     s_prev = 0.0
-    v_sum = 0.0
-
     for idx, x in enumerate(outcomes):
-        t = idx + 1  # 1-indexed
-        mu_hat = (s_prev + 0.5) / t
-        var_hat = (v_sum + 0.25) / t
-
-        # Predictable plug-in Kelly bet for X > m (positive lambda in [0, c_cap / m])
-        raw_pos = (mu_hat - m) / max(var_hat + (mu_hat - m) ** 2, 1e-6)
-        lam_pos = max(0.0, min(c_cap / m, raw_pos))
-
-        # Predictable plug-in Kelly bet for X < m (gamma = -lambda in [0, c_cap / (1 - m)])
-        raw_neg = (m - mu_hat) / max(var_hat + (m - mu_hat) ** 2, 1e-6)
-        gam_neg = max(0.0, min(c_cap / (1.0 - m), raw_neg))
-
-        fac_pos = 1.0 + lam_pos * (x - m)
-        fac_neg = 1.0 + gam_neg * (m - x)
-        log_kp += math.log(max(fac_pos, 1e-300))
-        log_km += math.log(max(fac_neg, 1e-300))
-
+        mu_hat = (s_prev + 0.5) / (idx + 1)
+        a_pos = min(c_cap, mu_hat)
+        a_neg = min(c_cap, 1.0 - mu_hat)
+        if x:
+            log_kp += math.log1p(a_pos * up)
+            log_km += math.log1p(-a_neg)
+        else:
+            log_kp += math.log1p(-a_pos)
+            log_km += math.log1p(a_neg * down)
         s_prev += x
-        v_sum += (x - mu_hat) ** 2
+    logs_pos.append(log_kp)
+    logs_neg.append(log_km)
 
+    lp = _log_mean_exp(logs_pos)
+    lm = _log_mean_exp(logs_neg)
     if direction == "upper_exceeds":  # testing H0: mu <= m (halt)
-        return math.exp(min(log_kp, 700.0))
+        return math.exp(min(lp, 700.0))
     if direction == "lower_below":  # testing H0: mu >= m (certify)
-        return math.exp(min(log_km, 700.0))
-    # two_sided: 0.5 * K^+ + 0.5 * K^-
-    mx = max(log_kp, log_km)
-    return math.exp(
-        min(mx + math.log(0.5 * (math.exp(log_kp - mx) + math.exp(log_km - mx))), 700.0)
-    )
+        return math.exp(min(lm, 700.0))
+    return math.exp(min(_log_mean_exp([lp, lm]), 700.0))
 
 
 def predictable_betting_cs(
@@ -454,10 +485,14 @@ def predictable_betting_cs(
     delta: float = 0.05,
     grid_size: int = 200,
 ) -> Tuple[float, float]:
-    """Anytime-valid confidence sequence via predictable Kelly betting martingale.
+    """Anytime-valid confidence sequence via the predictable betting wealth.
 
-    Computes the convex hull [L_n, U_n] of {m in [0, 1] : K_n(m) < 1 / delta}
-    using a fine grid plus bisection refinement.
+    Returns {m in [0, 1] : K_n(m) < 1 / delta}. K_n is convex in ``m``
+    (:func:`predictable_betting_wealth`), so that set is an interval: a
+    golden-section search finds its lowest point and bisection finds each
+    endpoint, returning the rejected side of the final bracket so the
+    interval is never narrower than the true set. ``grid_size`` sets the
+    starting grid for the lowest point.
     """
     n = len(outcomes)
     if n == 0:
@@ -466,46 +501,53 @@ def predictable_betting_cs(
         raise ValueError(f"delta must be in (0, 1), got {delta}")
 
     thresh = 1.0 / delta
+
+    def wealth(m: float) -> float:
+        return predictable_betting_wealth(outcomes, m)
+
+    # Start the search for the lowest point from the best grid point (a
+    # convex function is lowest within one grid step of it).
+    grid = [i / grid_size for i in range(1, grid_size)]
     phat = sum(outcomes) / n
-
-    def accepts(m: float) -> bool:
-        return predictable_betting_wealth(outcomes, m) < thresh
-
-    # A uniform grid can step over a narrow acceptance region, so add a fine
-    # grid around the sample mean, scaled to its standard error.
-    width = 6.0 * math.sqrt(max(phat * (1.0 - phat), 1.0 / n) / n) + 2.0 / n
-    a, b = max(0.0, phat - width), min(1.0, phat + width)
-    local = [a + (b - a) * i / grid_size for i in range(grid_size + 1)]
-    cands = sorted({i / grid_size for i in range(grid_size + 1)} | set(local) | {phat})
-    accepted = [i for i, m in enumerate(cands) if accepts(m)]
-    if not accepted:
-        # The search found no endpoint: report the whole range rather than
-        # a single point that claims no uncertainty.
+    if 0.0 < phat < 1.0:
+        grid.append(phat)
+    best = min(grid, key=wealth)
+    step = 1.0 / grid_size
+    a, b = max(0.0, best - step), min(1.0, best + step)
+    golden = (math.sqrt(5.0) - 1.0) / 2.0
+    for _ in range(60):
+        c = b - golden * (b - a)
+        d = a + golden * (b - a)
+        if wealth(c) <= wealth(d):
+            b = d
+        else:
+            a = c
+    m_star = min((best, 0.5 * (a + b)), key=wealth)
+    if not wealth(m_star) < thresh:
+        # Every mean is rejected (probability at most delta under the
+        # null). Report the whole range rather than an empty or one-point
+        # set that claims no uncertainty.
         return (0.0, 1.0)
 
-    # Each endpoint lies between a rejected and an accepted candidate.
-    # Bisection keeps that bracket and the rejected side is returned, so the
-    # interval is never narrower than the true hull.
-    first, last = accepted[0], accepted[-1]
-    if first == 0:
+    if wealth(0.0) < thresh:
         lower = 0.0
     else:
-        a, b = cands[first - 1], cands[first]
-        for _ in range(40):
+        a, b = 0.0, m_star  # rejected, accepted
+        for _ in range(60):
             mid = 0.5 * (a + b)
-            if accepts(mid):
+            if wealth(mid) < thresh:
                 b = mid
             else:
                 a = mid
         lower = a
 
-    if last == len(cands) - 1:
+    if wealth(1.0) < thresh:
         upper = 1.0
     else:
-        a, b = cands[last], cands[last + 1]
-        for _ in range(40):
+        a, b = m_star, 1.0  # accepted, rejected
+        for _ in range(60):
             mid = 0.5 * (a + b)
-            if accepts(mid):
+            if wealth(mid) < thresh:
                 a = mid
             else:
                 b = mid
@@ -707,6 +749,9 @@ class RiskLimitingAuditor:
         self._outcomes: List[int] = []
         self._running_obs_lower: float = 0.0
         self._running_obs_upper: float = 1.0
+        # Largest halt e-value over every counted prefix: by Ville's
+        # inequality the e-process may be stopped at its first crossing.
+        self._max_e_halt: float = 1.0
 
     def register_signed_commit(
         self,
@@ -722,21 +767,28 @@ class RiskLimitingAuditor:
         # clean verdicts.
         if commit_id in self._seen_ids:
             raise ValueError(f"Duplicate commit_id: {commit_id}")
-        self._seen_ids.add(commit_id)
-        self.total_signed_commits += 1
+        if force_sample is not None and not isinstance(force_sample, bool):
+            raise TypeError(f"force_sample must be a bool, got {force_sample!r}")
+        if metadata is not None and not isinstance(metadata, Mapping):
+            raise TypeError(f"metadata must be a mapping, got {type(metadata)!r}")
+        # Everything is checked and built before any state changes, so a
+        # rejected call leaves the queue, counters and sample order intact.
         sampled = (
             force_sample
             if force_sample is not None
             else (self._rng.random() < sample_rate)
         )
+        audit = PendingAudit(
+            commit_id=commit_id,
+            submitted_at_commit=self.total_signed_commits + 1,
+            sampling_prob=sample_rate,
+            metadata=dict(metadata or {}),
+        )
+        self._seen_ids.add(commit_id)
+        self.total_signed_commits += 1
         if sampled:
             self._sample_order.append(commit_id)
-            self.pending[commit_id] = PendingAudit(
-                commit_id=commit_id,
-                submitted_at_commit=self.total_signed_commits,
-                sampling_prob=sample_rate,
-                metadata=dict(metadata or {}),
-            )
+            self.pending[commit_id] = audit
         return sampled
 
     def record_human_verdict(
@@ -760,13 +812,20 @@ class RiskLimitingAuditor:
             raise TypeError(
                 f"human_flagged_error must be a bool, got {human_flagged_error!r}"
             )
-        item = self.pending.pop(commit_id)
+        item = self.pending[commit_id]
         now = (
             resolved_at_commit
             if resolved_at_commit is not None
             else self.total_signed_commits
         )
-        delay = max(0, now - item.submitted_at_commit)
+        if isinstance(now, bool) or not isinstance(now, int):
+            raise TypeError(f"resolved_at_commit must be an int, got {now!r}")
+        if now < item.submitted_at_commit:
+            raise ValueError(
+                f"resolved_at_commit {now} precedes submission at "
+                f"{item.submitted_at_commit}"
+            )
+        delay = now - item.submitted_at_commit
         rec = ResolvedAudit(
             commit_id=commit_id,
             submitted_at_commit=item.submitted_at_commit,
@@ -776,6 +835,7 @@ class RiskLimitingAuditor:
             delay_commits=delay,
             metadata=item.metadata,
         )
+        del self.pending[commit_id]
         self.held[commit_id] = rec
         while self._next_in_order < len(self._sample_order):
             ready = self.held.pop(self._sample_order[self._next_in_order], None)
@@ -784,7 +844,24 @@ class RiskLimitingAuditor:
             self.resolved.append(ready)
             self._outcomes.append(1 if ready.human_flagged_error else 0)
             self._next_in_order += 1
+            # A late verdict can release many at once. Each newly counted
+            # prefix updates the bounds and the halt e-value in sample order,
+            # so a crossing partway through the batch is not skipped.
+            self._update_bounds()
         return rec
+
+    def _update_bounds(self) -> None:
+        """Fold the bounds of the counted prefix into the running
+        intersection and the running maximum of the halt e-value."""
+        n = len(self._outcomes)
+        if n == 0:
+            return
+        obs_lo, obs_hi = self._raw_obs_bounds(self._outcomes)
+        self._running_obs_lower = max(self._running_obs_lower, obs_lo)
+        self._running_obs_upper = min(self._running_obs_upper, obs_hi)
+        m0_halt = self.reviewer.null_obs_upper(self.alpha_max)
+        e_halt = one_sided_halt_evalue_mixture(n, sum(self._outcomes), m0_halt)
+        self._max_e_halt = max(self._max_e_halt, e_halt)
 
     @property
     def n_awaiting(self) -> int:
@@ -818,11 +895,10 @@ class RiskLimitingAuditor:
         k = sum(self._outcomes)
         n_pending = self.n_awaiting
 
-        obs_lo, obs_hi = self._raw_obs_bounds(self._outcomes)
-        # Running intersection preserves anytime validity for all CS methods
+        obs_lo, obs_hi = 0.0, 1.0
+        # Running intersection over every counted prefix (updated as each
+        # verdict is counted) preserves anytime validity for all CS methods
         if n > 0:
-            self._running_obs_lower = max(self._running_obs_lower, obs_lo)
-            self._running_obs_upper = min(self._running_obs_upper, obs_hi)
             if self._running_obs_lower > self._running_obs_upper:
                 mid = 0.5 * (self._running_obs_lower + self._running_obs_upper)
                 obs_lo, obs_hi = mid, mid
@@ -847,8 +923,7 @@ class RiskLimitingAuditor:
             pending_worst_true_hi = true_hi
 
         # One-sided exact anytime-valid e-value for H0: mu_true <= alpha_max
-        m0_halt = self.reviewer.null_obs_upper(self.alpha_max)
-        e_halt = one_sided_halt_evalue_mixture(n, k, m0_halt)
+        e_halt = self._max_e_halt
 
         return ConfidenceInterval(
             method=self.method.value,

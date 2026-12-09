@@ -499,3 +499,101 @@ def test_replay_keeps_verdicts_due_after_the_stream_pending() -> None:
     )
     assert res["total_human_audits_resolved"] == 0
     assert res["total_human_audits_pending"] == 1
+
+
+# ---------------------------------------------------------------------------
+# 6. Round-two review: batches, betting inversion, rejected inputs, edges
+# ---------------------------------------------------------------------------
+
+
+def test_late_first_verdict_releasing_a_batch_still_halts() -> None:
+    """Flags on the first two commits halt in order; returning review 1 last
+    releases all 100 at once, and the crossing inside that batch still
+    halts."""
+    ids = [f"c-{i}" for i in range(1, 101)]
+    flags = {"c-1", "c-2"}
+
+    in_order = AutonomyGovernor(alpha_max=0.05, delta=0.05, base_sample_rate=1.0)
+    for cid in ids:
+        in_order.observe_signed_commit(cid, force_sample=True)
+    halted_in_order = False
+    for cid in ids:
+        halted_in_order |= in_order.ingest_human_audit(cid, cid in flags).halted
+    assert halted_in_order
+
+    late = AutonomyGovernor(alpha_max=0.05, delta=0.05, base_sample_rate=1.0)
+    for cid in ids:
+        late.observe_signed_commit(cid, force_sample=True)
+    for cid in ids[1:]:
+        assert late.ingest_human_audit(cid, cid in flags).halted is False
+    dec = late.ingest_human_audit("c-1", True)
+    assert dec.halted is True
+    assert dec.mode == GovernorMode.HALTED_REQUALIFY
+
+    # The auditor alone keeps the crossing too.
+    aud = RiskLimitingAuditor(alpha_max=0.05, delta=0.05)
+    for cid in ids:
+        aud.register_signed_commit(cid, sample_rate=1.0, force_sample=True)
+    for cid in ids[1:] + ["c-1"]:
+        aud.record_human_verdict(cid, cid in flags)
+    assert aud.current_bounds().e_value_halt >= 20.0
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_predictable_betting_cs_holds_every_accepted_mean(seed: int) -> None:
+    rng = random.Random(seed)
+    n = rng.choice([5, 37, 233, 600])
+    p = rng.choice([0.0, 0.01, 0.1, 0.5, 0.9, 0.97])
+    delta = rng.choice([0.01, 0.05, 0.3, 0.9231])
+    outcomes = [1 if rng.random() < p else 0 for _ in range(n)]
+    lo, hi = predictable_betting_cs(outcomes, delta=delta)
+    assert lo < hi
+    for i in range(1, 2000):
+        m = i / 2000
+        if predictable_betting_wealth(outcomes, m) < 1.0 / delta:
+            assert lo <= m <= hi, (m, lo, hi)
+
+
+def test_predictable_betting_wealth_is_convex_in_the_mean() -> None:
+    rng = random.Random(7)
+    outcomes = [1 if rng.random() < 0.9 else 0 for _ in range(233)]
+    ms = [i / 400 for i in range(1, 400)]
+    w = [math.log(predictable_betting_wealth(outcomes, m)) for m in ms]
+    # A convex function has no interior strict local maximum.
+    assert not any(w[i] > w[i - 1] and w[i] > w[i + 1] for i in range(1, len(w) - 1))
+
+
+def test_rejected_registration_changes_nothing() -> None:
+    aud = RiskLimitingAuditor()
+    with pytest.raises(TypeError):
+        aud.register_signed_commit("x", sample_rate=1.0, metadata=["bad"])  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        aud.register_signed_commit("x", sample_rate=1.0, force_sample="yes")  # type: ignore[arg-type]
+    assert aud.total_signed_commits == 0 and not aud.pending
+    # The same ID can still be registered, and later verdicts aren't blocked.
+    aud.register_signed_commit("x", sample_rate=1.0, force_sample=True)
+    aud.register_signed_commit("y", sample_rate=1.0, force_sample=True)
+    aud.record_human_verdict("x", False)
+    aud.record_human_verdict("y", False)
+    assert [r.commit_id for r in aud.resolved] == ["x", "y"]
+
+
+@pytest.mark.parametrize("bad", ["3", 1.5, True, -1])
+def test_rejected_resolution_time_keeps_the_review_pending(bad: object) -> None:
+    aud = RiskLimitingAuditor()
+    aud.register_signed_commit("x", sample_rate=1.0, force_sample=True)
+    with pytest.raises((TypeError, ValueError)):
+        aud.record_human_verdict("x", False, resolved_at_commit=bad)  # type: ignore[arg-type]
+    assert "x" in aud.pending and not aud.resolved and not aud.held
+    aud.record_human_verdict("x", False, resolved_at_commit=1)
+    assert [r.commit_id for r in aud.resolved] == ["x"]
+
+
+def test_halt_mixture_at_the_last_float_below_one_is_neutral() -> None:
+    edge = math.nextafter(1.0, 0.0)
+    assert one_sided_halt_evalue_mixture(3, 1, edge) == 1.0
+    gov = AutonomyGovernor(alpha_max=edge, delta=0.05, base_sample_rate=1.0)
+    for cid, flag in (("a", True), ("b", False), ("c", True)):
+        gov.observe_signed_commit(cid, force_sample=True)
+        dec = gov.ingest_human_audit(cid, human_flagged_error=flag)
+    assert dec.halted is False

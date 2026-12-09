@@ -15,8 +15,10 @@ This module adds the check a careful person makes instead:
 2. A fresh reload of the *same* list shows the pinned item gone while the
    list itself is still there, with no error banner.
 3. The runtime's own observer saw that reload: a successful, uncached ``GET``
-   of the list's route while the check ran. A reload the verifier only
-   reports does not count.
+   of the list's route, from the session the proof names, while the check
+   ran. A reload the verifier only reports does not count, and neither does
+   a list whose view is named only in the URL fragment (the server never
+   sees it).
 
 The list check (:func:`evaluate_list_clearance`) is also the only valid
 reading of a "row disappeared" signal. Rows vanish for many reasons that are
@@ -35,10 +37,10 @@ load. So a clearance counts only when:
 Effects are compiled from plain English action verbs (``send``, ``submit``,
 ``clear`` ...) with no per-app vocabulary, one per requested action and
 target: "clear A-1, then clear B-2" needs two proofs, one pinning ``A-1`` and
-one pinning ``B-2``. When an action names IDs, its proof must pin exactly
-those IDs; when it names none ("send the packet"), its proof must pin an ID
-the instruction names. An action on the form being saved ("submit the form"),
-or submitting the record the values are written to, is shown by the written
+one pinning ``B-2``, each tied to its own recorded commit. A proof must pin
+exactly the IDs its action names; an action that names none ("clear the old
+entry") can't be proven this way, since nothing ties a vanished row to it. Submitting the form being saved ("submit the form"), or
+submitting the record the values are written to, is shown by the written
 values when the instruction writes some; every other action needs its own
 proof whether or not values are written.
 
@@ -51,6 +53,7 @@ mapping or a list of them)::
         "confirmation": {"text": "...", "id": "...", "timestamp": "..."},
         "reload": {
             "pinned_id": "<the ID the action names>",
+            "session": "<the session that reloaded the list>",
             "before": {"url": "...", "item_ids": [...]},
             "after": {"url": "...", "item_ids": [...], "list_present": True},
             "error_banners": 0,
@@ -133,8 +136,7 @@ _HOUSEKEEPING = re.compile(
 # The form being edited: submitting it is how written values are saved, so
 # those values show it.
 _ON_FORM = re.compile(
-    r"^(?:the|this|that|your|my|these|those)?\s*"
-    r"(?:form|changes?|edits?|updates?|entry|entries|page|screen|record|details|it)\b",
+    r"^(?:the|this|your|my)?\s*(?:form|changes|edits)\s*$",
     re.I,
 )
 # An ID an action names: a quoted value, a token holding both a letter and a
@@ -213,13 +215,9 @@ def compile_effect_obligations(instruction: str) -> list[EffectObligation]:
         verb = m.group("verb").lower()
         effect = _EFFECT_VERBS[verb]
         targets, _ = _targets(obj, text[m.end() :])
-        # The same action on the same targets, or on the same unnamed object,
-        # is one obligation however often it is mentioned.
-        key = (
-            (effect, *targets)
-            if targets
-            else (effect, "", re.sub(r"\s+", " ", obj).lower())
-        )
+        # Only a repeat of the very same words is the same action: "send
+        # packet A-1 to X, then resend packet A-1 to Y" is two.
+        key = (verb, re.sub(r"\s+", " ", obj).lower())
         if key in seen:
             continue
         seen.add(key)
@@ -228,7 +226,7 @@ def compile_effect_obligations(instruction: str) -> list[EffectObligation]:
                 effect,
                 f"{verb} {obj}",
                 tuple(targets),
-                on_form=bool(_ON_FORM.match(obj)) and not targets,
+                on_form=effect == "submit" and bool(_ON_FORM.match(obj)),
             )
         )
     return out
@@ -424,8 +422,8 @@ def _check_one(proof: Mapping[str, Any], instruction: str) -> ClearanceVerdict:
 
 def _reload_observed(proof: Mapping[str, Any], observed: Sequence[Any]) -> bool:
     """The runtime's observer saw a successful, uncached ``GET`` of the
-    proof's reloaded route (the fragment never reaches the server), from the
-    session the proof names, if it names one."""
+    proof's reloaded route from the session the proof names (it must name
+    one, so a read by some other session never stands in for it)."""
 
     reload = proof.get("reload")
     after = reload.get("after") if isinstance(reload, Mapping) else None
@@ -435,6 +433,8 @@ def _reload_observed(proof: Mapping[str, Any], observed: Sequence[Any]) -> bool:
     if not route:
         return False
     session = str(reload.get("session") or "") if isinstance(reload, Mapping) else ""
+    if not session:
+        return False
     for fetch in observed:
         try:
             status_ok = 200 <= int(getattr(fetch, "status", 0)) < 300
@@ -445,21 +445,20 @@ def _reload_observed(proof: Mapping[str, Any], observed: Sequence[Any]) -> bool:
             and status_ok
             and not getattr(fetch, "from_cache", False)
             and normalize_route(getattr(fetch, "url", ""), keep_fragment=False) == route
-            and (not session or str(getattr(fetch, "session", "")) == session)
+            and str(getattr(fetch, "session", "")) == session
         ):
             return True
     return False
 
 
-def _matches(
-    obligation: EffectObligation, proof: Mapping[str, Any], instruction: str
-) -> bool:
+def _matches(obligation: EffectObligation, proof: Mapping[str, Any]) -> bool:
     if _proof_effect(proof) != obligation.effect:
         return False
-    pinned = _pinned(proof)
-    if obligation.targets:
-        return sorted(set(pinned)) == sorted(set(obligation.targets))
-    return bool(pinned) and all(_whole_token(p, instruction) for p in pinned)
+    # An action that names no item ("clear the old entry") has no target a
+    # list could show gone, so no proof covers it.
+    return bool(obligation.targets) and sorted(set(_pinned(proof))) == sorted(
+        set(obligation.targets)
+    )
 
 
 def evaluate_confirmation_proof(
@@ -498,6 +497,18 @@ def evaluate_confirmation_proof(
     seen: set[tuple[str, str]] = set()
     cited: list[int] = []
     for proof in proofs:
+        after = (proof.get("reload") or {}).get("after")
+        if (
+            isinstance(after, Mapping)
+            and urlsplit(str(after.get("url") or "")).fragment
+        ):
+            # The server never sees a fragment, so an observed GET can't show
+            # which hash-routed list rendered.
+            return ClearanceVerdict(
+                False,
+                "the list's view is named only in the URL fragment, which the "
+                "runtime can't observe being reloaded",
+            )
         verdict = _check_one(proof, instruction)
         if not verdict.ok:
             return ClearanceVerdict(False, verdict.reason)
@@ -514,27 +525,37 @@ def evaluate_confirmation_proof(
             return ClearanceVerdict(
                 False, "the confirmation is not tied to a commit the runtime recorded"
             )
+        # Each action is its own click: one recorded commit can't stand for
+        # two actions.
+        if commit in cited:
+            return ClearanceVerdict(
+                False, "two effects cite the same commit; each action needs its own"
+            )
         if not _reload_observed(proof, observed or ()):
             return ClearanceVerdict(
                 False, "the runtime did not observe the reload of the list"
             )
         cited.append(int(commit))
-    # Each action takes its own proof; an action naming IDs is matched first,
-    # so an action naming none can't take the proof one of them needs.
+    # Each action takes its own proof.
     unused = list(range(len(proofs)))
     missing: list[str] = []
-    for obligation in sorted(needed, key=lambda e: not e.targets):
-        hit = next(
-            (i for i in unused if _matches(obligation, proofs[i], instruction)), None
-        )
+    for obligation in needed:
+        hit = next((i for i in unused if _matches(obligation, proofs[i])), None)
         if hit is None:
             missing.append(obligation.effect)
         else:
             unused.remove(hit)
     if missing:
+        unnamed = [e.effect for e in needed if not e.targets]
         return ClearanceVerdict(
             False,
-            "no confirmation proof for: " + ", ".join(missing),
+            "no confirmation proof for: "
+            + ", ".join(missing)
+            + (
+                " (an action that names no item can't be shown gone from a list)"
+                if unnamed
+                else ""
+            ),
             missing=tuple(missing),
         )
     return ClearanceVerdict(
