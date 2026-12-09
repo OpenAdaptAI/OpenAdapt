@@ -144,8 +144,8 @@ def test_a_vault_renamed_during_first_use_is_locked_where_the_key_was_read(
             vault.rename(moved)
             vault.mkdir()
 
-    def acquire(lock_dir):
-        token = real_acquire(lock_dir)
+    def acquire(lock_dir, **kwargs):
+        token = real_acquire(lock_dir, **kwargs)
         if token is not None and lock_dir.name == keys._ROLE_LOCK_NAME:
             locked.append(os.stat(lock_dir.parent).st_ino)
         return token
@@ -248,8 +248,8 @@ def test_a_record_renamed_into_place_is_registered_before_the_lock_is_released(
 
     real_release = keys._release_owned_dir
 
-    def release(lock_dir, token):
-        real_release(lock_dir, token)
+    def release(lock_dir, token, **kwargs):
+        real_release(lock_dir, token, **kwargs)
         if lock_dir.name.endswith(".publish.lock"):
             raise OSError(errno.EIO, "lock release failed", str(lock_dir))
 
