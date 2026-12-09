@@ -203,15 +203,15 @@ def test_receipt_is_checked_against_the_body_it_serves(tmp_path: Path, monkeypat
     b = _seal(client, "caller_key_snapshot0b")
     a_dir = tmp_path / "executions" / a.receipt["execution_id"]
     b_dir = tmp_path / "executions" / b.receipt["execution_id"]
-    real_get_receipt = store.get_receipt
+    real_receipt_body = store.receipt_body
 
     def read_then_swap(execution_id: str):
-        receipt = real_get_receipt(execution_id)
+        receipt = real_receipt_body(execution_id)
         for name in ("receipt.json", "seal.json"):
             shutil.copyfile(b_dir / name, a_dir / name)
         return receipt
 
-    monkeypatch.setattr(store, "get_receipt", read_then_swap)
+    monkeypatch.setattr(store, "receipt_body", read_then_swap)
     response = client.get(f"/v1/executions/{a.receipt['execution_id']}/receipt")
     assert response.status_code == 409
     assert response.json()["error"] == "seal_unavailable"
@@ -287,7 +287,7 @@ def test_a_dead_holders_publish_lock_is_recovered(tmp_path: Path):
     child.wait()
     lock = tmp_path / "ed25519.pem.publish.lock"
     lock.mkdir()
-    (lock / "pid").write_text(str(child.pid), encoding="ascii")  # fresh mtime
+    (lock / f"owner.{child.pid}.0").touch()  # fresh mtime
     acquired, release = threading.Event(), threading.Event()
     release.set()
     waiter = threading.Thread(
@@ -298,3 +298,181 @@ def test_a_dead_holders_publish_lock_is_recovered(tmp_path: Path):
     waiter.join(5)
     assert not lock.exists()
     assert not list(tmp_path.glob("*.stale"))
+
+
+def test_a_receipt_from_another_run_is_refused_in_this_runs_directory(tmp_path):
+    """B's matching receipt and seal under A's directory never answer for A."""
+    client, _ = _client(tmp_path)
+    a = _seal(client, "caller_key_execbind0a")
+    b = _seal(client, "caller_key_execbind0b")
+    a_dir = tmp_path / "executions" / a.receipt["execution_id"]
+    b_dir = tmp_path / "executions" / b.receipt["execution_id"]
+    for name in ("receipt.json", "seal.json"):
+        shutil.copyfile(b_dir / name, a_dir / name)
+    response = client.get(f"/v1/executions/{a.receipt['execution_id']}/receipt")
+    assert response.status_code == 409
+    assert response.json()["error"] == "seal_unavailable"
+    assert "X-OpenAdapt-Issuer-Fingerprint" not in response.headers
+
+
+def test_a_seal_naming_no_execution_is_refused(tmp_path: Path):
+    client, _ = _client(tmp_path)
+    seal = _seal(client, "caller_key_noexecid01")
+    directory = tmp_path / "executions" / seal.receipt["execution_id"]
+    for name in ("receipt.json", "seal.json"):
+        stored = json.loads((directory / name).read_text(encoding="utf-8"))
+        receipt = stored["receipt"] if name == "seal.json" else stored
+        del receipt["execution_id"]
+        (directory / name).write_text(json.dumps(stored), encoding="utf-8")
+    for query in ("?format=json", ""):
+        page = client.get(f"/seals/{seal.receipt['receipt_id']}{query}")
+        assert page.status_code == 409
+        assert page.json()["error"] == "seal_unavailable"
+
+
+def test_the_seal_page_demo_flag_comes_from_the_seal_it_serves(
+    tmp_path: Path, monkeypatch
+):
+    """seal.json vanishing after the seal is read never drops the demo flag."""
+    client, store = _client(tmp_path)
+    seal = _seal(client, "caller_key_demoonce01")
+    assert seal.issuer_key_fingerprint == store.demo_fingerprint
+    path = tmp_path / "executions" / seal.receipt["execution_id"] / "seal.json"
+    saved = path.read_bytes()
+    real_stored_seal = store._stored_seal
+
+    def read_once(execution_id: str):
+        found = real_stored_seal(execution_id)
+        path.unlink(missing_ok=True)
+        return found
+
+    monkeypatch.setattr(store, "_stored_seal", read_once)
+    for query in ("?format=json", ""):
+        path.write_bytes(saved)
+        page = client.get(f"/seals/{seal.receipt['receipt_id']}{query}")
+        assert page.status_code == 200
+        assert page.headers["X-OpenAdapt-Demo"] == "synthetic-demo-app"
+        assert page.headers["X-OpenAdapt-Issuer-Fingerprint"] == (
+            store.demo_fingerprint
+        )
+        if not query:
+            assert "Demo key." in page.text
+
+
+def test_a_receipt_sealed_before_seal_signature_existed_is_served(tmp_path):
+    client, _ = _client(tmp_path)
+    seal = _seal(client, "caller_key_preseal001")
+    directory = tmp_path / "executions" / seal.receipt["execution_id"]
+    for name in ("receipt.json", "seal.json"):
+        stored = json.loads((directory / name).read_text(encoding="utf-8"))
+        receipt = stored["receipt"] if name == "seal.json" else stored
+        receipt.pop("seal_signature", None)
+        (directory / name).write_text(json.dumps(stored), encoding="utf-8")
+    response = client.get(f"/v1/executions/{seal.receipt['execution_id']}/receipt")
+    assert response.status_code == 200
+    assert "seal_signature" not in response.json()
+    assert response.json()["execution_id"] == seal.receipt["execution_id"]
+    page = client.get(f"/seals/{seal.receipt['receipt_id']}?format=json")
+    assert page.status_code == 200
+
+
+def _pause_when_lock_appears(monkeypatch, lock_dir: Path):
+    """Pause the publishing thread the moment ``lock_dir`` first exists."""
+    appeared, resume = threading.Event(), threading.Event()
+    real_mkdir, real_rename = os.mkdir, os.rename
+
+    def check(target) -> None:
+        if Path(target) == lock_dir and not appeared.is_set():
+            appeared.set()
+            resume.wait(10)
+
+    def mkdir(path, *a, **k):
+        real_mkdir(path, *a, **k)
+        check(path)
+
+    def rename(src, dst, *a, **k):
+        real_rename(src, dst, *a, **k)
+        check(dst)
+
+    monkeypatch.setattr(keys.os, "mkdir", mkdir)
+    monkeypatch.setattr(keys.os, "rename", rename)
+    return appeared, resume
+
+
+def test_a_publish_lock_is_never_visible_without_its_owner(tmp_path: Path, monkeypatch):
+    """A holder paused just as its lock appears is never evicted by age."""
+    final = tmp_path / "ed25519.pem"
+    lock_dir = tmp_path / "ed25519.pem.publish.lock"
+    appeared, resume = _pause_when_lock_appears(monkeypatch, lock_dir)
+    acquired, release = threading.Event(), threading.Event()
+    holder = threading.Thread(target=_try_lock, args=(final, acquired, release))
+    holder.start()
+    try:
+        assert appeared.wait(5)
+        real_time = time.time
+        monkeypatch.setattr(keys.time, "time", lambda: real_time() + 3600)
+        keys._break_stale_lock(lock_dir)
+        assert lock_dir.is_dir()
+        assert any(entry.name.startswith("owner.") for entry in lock_dir.iterdir())
+    finally:
+        resume.set()
+    assert acquired.wait(5)
+    release.set()
+    holder.join(5)
+    assert not lock_dir.exists()
+
+
+def test_a_late_waiter_never_clears_a_fresh_holders_lock(tmp_path: Path, monkeypatch):
+    """A waiter paused after judging the old owner dead resumes harmlessly."""
+    import subprocess
+    import sys
+
+    final = tmp_path / "ed25519.pem"
+    lock_dir = tmp_path / "ed25519.pem.publish.lock"
+    code = (
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "from openadapt_flow.execute import keys\n"
+        "held = keys._publish_dir_lock(Path(sys.argv[1]))\n"
+        "held.__enter__()\n"
+        "os._exit(0)\n"
+    )
+    child = subprocess.run([sys.executable, "-c", code, str(final)], check=True)
+    assert child.returncode == 0 and lock_dir.is_dir()  # held by a dead PID
+    judged, resume = threading.Event(), threading.Event()
+    real_pid_alive = keys._pid_alive
+    late = threading.current_thread()  # replaced by the late waiter below
+
+    def pid_alive(pid: int) -> bool:
+        alive = real_pid_alive(pid)
+        if threading.current_thread() is late and not alive:
+            judged.set()
+            resume.wait(10)
+        return alive
+
+    monkeypatch.setattr(keys, "_pid_alive", pid_alive)
+    late = threading.Thread(target=keys._break_stale_lock, args=(lock_dir,))
+    late.start()
+    assert judged.wait(5)
+    acquired, release = threading.Event(), threading.Event()
+    fresh = threading.Thread(target=_try_lock, args=(final, acquired, release))
+    fresh.start()
+    try:
+        assert acquired.wait(5)  # another waiter recovered it and holds it now
+        resume.set()
+        late.join(5)
+        assert not late.is_alive()
+        assert lock_dir.is_dir()
+        assert any(entry.name.startswith("owner.") for entry in lock_dir.iterdir())
+        second, done = threading.Event(), threading.Event()
+        done.set()
+        intruder = threading.Thread(target=_try_lock, args=(final, second, done))
+        intruder.start()
+        assert not second.wait(0.5)  # the fresh holder still excludes others
+    finally:
+        resume.set()
+        release.set()
+    fresh.join(5)
+    assert second.wait(5)
+    intruder.join(5)
+    assert not lock_dir.exists()

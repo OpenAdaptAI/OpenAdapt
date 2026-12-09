@@ -94,8 +94,7 @@ def create_app(
         authorization: Optional[str] = Header(default=None),
     ) -> JSONResponse:
         _require_bearer(store, authorization)
-        receipt = store.get_receipt(execution_id)
-        body = receipt.model_dump(mode="json")
+        body = store.receipt_body(execution_id)
         try:
             fingerprint, demo = store.seal_issuer(execution_id, expected_receipt=body)
         except (OSError, ValueError):
@@ -121,9 +120,8 @@ def create_app(
     ) -> Response:
         # Local analog of a public verify page: the seal has no PHI.
         del authorization
-        seal = store.get_seal(seal_id)
         # The stored seal's own issuer, never the key this worker holds now.
-        demo = store.is_demo_seal(seal_id)
+        seal, demo = store.get_seal_with_demo(seal_id)
         fingerprint = seal.issuer_key_fingerprint
         accept = request.headers.get("accept", "")
         want_json = request.query_params.get("format") == "json" or (

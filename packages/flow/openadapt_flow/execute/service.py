@@ -160,6 +160,12 @@ class ExecuteService:
         return ExecuteStatusV1.model_validate(json.loads(path.read_text("utf-8")))
 
     def get_receipt(self, execution_id: str) -> ExecuteEvidenceReceiptV1:
+        return ExecuteEvidenceReceiptV1.model_validate(self.receipt_body(execution_id))
+
+    def receipt_body(self, execution_id: str) -> dict[str, Any]:
+        """The stored receipt exactly as on disk, validated: no defaults are
+        added, so a receipt sealed before a later optional field still
+        matches its seal byte for byte."""
         status = self.get_status(execution_id)
         if status.state is not ExecuteLifecycleStateV1.TERMINAL:
             raise ExecuteServiceError(
@@ -176,7 +182,8 @@ class ExecuteService:
             )
         payload = json.loads(path.read_text(encoding="utf-8"))
         assert_no_forbidden_keys(payload)
-        return ExecuteEvidenceReceiptV1.model_validate(payload)
+        ExecuteEvidenceReceiptV1.model_validate(payload)
+        return cast(dict[str, Any], payload)
 
     def is_demo_execution(self, execution_id: str) -> bool:
         """Whether this execution's seal was signed with the demo key."""
@@ -207,13 +214,18 @@ class ExecuteService:
         seal = self._stored_seal(execution_id)
         if seal is None:
             return None, False
-        if expected_receipt is not None and not _same_receipt(
-            expected_receipt, seal.receipt
+        if expected_receipt is not None and (
+            not _same_receipt(expected_receipt, seal.receipt)
+            or seal.receipt.get("execution_id") != execution_id
+            or self.get_status(execution_id).evidence_receipt_id
+            not in (None, seal.receipt.get("receipt_id"))
         ):
             raise ExecuteServiceError(
                 409, "seal_unavailable", "the stored seal is for another receipt"
             )
-        fingerprint = seal.issuer_key_fingerprint
+        return seal.issuer_key_fingerprint, self._sealed_as_demo(directory, seal)
+
+    def _sealed_as_demo(self, directory: Path, seal: SelfSignedSealV1) -> bool:
         try:
             index = json.loads(
                 (directory / "seal-index.json").read_text(encoding="utf-8")
@@ -221,10 +233,14 @@ class ExecuteService:
         except (OSError, ValueError):
             index = {}
         recorded = isinstance(index, dict) and index.get("demo") is True
-        demo = recorded or fingerprint == self.demo_fingerprint
-        return fingerprint, demo
+        return recorded or seal.issuer_key_fingerprint == self.demo_fingerprint
 
     def get_seal(self, seal_id: str) -> SelfSignedSealV1:
+        return self.get_seal_with_demo(seal_id)[0]
+
+    def get_seal_with_demo(self, seal_id: str) -> tuple[SelfSignedSealV1, bool]:
+        """The validated seal and whether it is a demo seal, from one read of
+        seal.json, so the demo flag always describes the seal served."""
         execution_id = self._execution_id_for_seal(seal_id)
         seal = self._stored_seal(execution_id)
         if seal is None:
@@ -242,7 +258,7 @@ class ExecuteService:
         if (
             not receipt
             or seal_id not in (receipt.get("receipt_id"), receipt.get("execution_id"))
-            or receipt.get("execution_id", execution_id) != execution_id
+            or receipt.get("execution_id") != execution_id
             or not isinstance(stored, dict)
             or not _same_receipt(stored, receipt)
         ):
@@ -250,7 +266,7 @@ class ExecuteService:
                 409, "seal_unavailable", "the stored seal is for another receipt"
             )
         assert_no_forbidden_keys(receipt)
-        return seal
+        return seal, self._sealed_as_demo(self._execution_path(execution_id), seal)
 
     def _stored_seal(self, execution_id: str) -> Optional[SelfSignedSealV1]:
         """The validated stored seal, ``None`` while there is none."""

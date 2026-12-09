@@ -7,6 +7,7 @@ OpenAdapt Cloud or to ``openadapt.ai``.
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import os
 import shutil
@@ -136,10 +137,10 @@ def _publish_exclusive(path: Path, data: bytes, *, mode: int) -> bool:
         tmp.unlink(missing_ok=True)
 
 
-#: A publish lock directory that recorded no PID and is older than this was
-#: left by a caller that crashed between creating it and recording its PID.
+#: An empty publish lock directory older than this was left by an older
+#: version that crashed between creating it and recording its owner.
 _STALE_PUBLISH_LOCK_S = 30.0
-_LOCK_PID = "pid"
+_OWNER_PREFIX = "owner."
 
 
 def _pid_alive(pid: int) -> bool:
@@ -169,85 +170,85 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
-def _make_owned_dir(path: Path) -> None:
-    """``mkdir`` ``path`` (FileExistsError when held) and record our PID."""
-    os.mkdir(path)
-    tmp = path / f"{_LOCK_PID}.tmp"
+def _acquire_owned_dir(lock_dir: Path) -> str | None:
+    """Publish ``lock_dir`` already holding our ``owner.<pid>.<nonce>`` file;
+    the owner token on success, ``None`` while somebody else holds it.
+
+    The directory is filled before it is renamed into place, and a rename
+    onto a non-empty directory fails, so ``lock_dir`` never exists without
+    its owner and a held lock is never replaced."""
+    token = f"{_OWNER_PREFIX}{os.getpid()}.{os.urandom(8).hex()}"
+    staging = lock_dir.with_name(f"{lock_dir.name}.tmp.{token}")
+    os.mkdir(staging, 0o700)
     try:
-        tmp.write_text(str(os.getpid()), encoding="ascii")
-        os.replace(tmp, path / _LOCK_PID)
-    except BaseException:
-        shutil.rmtree(path, ignore_errors=True)
-        raise
+        (staging / token).touch(exist_ok=False)
+        try:
+            os.rename(staging, lock_dir)
+        except OSError as exc:
+            if isinstance(exc, (FileExistsError, PermissionError)) or exc.errno in (
+                errno.EEXIST,
+                errno.ENOTEMPTY,
+            ):
+                return None
+            raise
+        return token
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
 
 
-def _remove_owned_dir(path: Path) -> None:
-    """Release ``path``; a lock somebody already cleaned up is released."""
+def _release_owned_dir(lock_dir: Path, token: str) -> None:
+    """Remove our owner file, then the directory only while it is empty, so a
+    lock somebody else now holds is never removed."""
     with contextlib.suppress(FileNotFoundError):
-        (path / _LOCK_PID).unlink()
-    with contextlib.suppress(FileNotFoundError):
-        os.rmdir(path)
-
-
-def _owner_exited(path: Path) -> bool:
-    """True only on evidence the holder of ``path`` is gone: its recorded PID
-    is dead, or it recorded none within the grace window. Age alone never
-    evicts a holder whose PID is alive."""
-    try:
-        pid = int((path / _LOCK_PID).read_text(encoding="ascii"))
-    except FileNotFoundError:
-        pid = None
-    except (OSError, ValueError):
-        return False
-    if pid is not None:
-        return not _pid_alive(pid)
-    try:
-        age = time.time() - path.stat().st_mtime
-    except FileNotFoundError:
-        return False  # released meanwhile
-    return age > _STALE_PUBLISH_LOCK_S
+        (lock_dir / token).unlink()
+    with contextlib.suppress(OSError):
+        os.rmdir(lock_dir)
 
 
 def _break_stale_lock(lock_dir: Path) -> None:
-    """Remove ``lock_dir`` if its owner exited, under a break lock so two
-    waiters never both clear it (the second would clear a new live lock)."""
-    guard = lock_dir.with_name(f"{lock_dir.name}.break")
+    """Clear ``lock_dir`` only on evidence its owner is gone. Each step names
+    the exact dead owner file and removes only an empty directory, so a
+    waiter that resumes late can never clear a fresh holder's lock."""
     try:
-        _make_owned_dir(guard)
-    except FileExistsError:
-        if _owner_exited(guard):
-            shutil.rmtree(guard, ignore_errors=True)
+        entries = os.listdir(lock_dir)
+    except (FileNotFoundError, NotADirectoryError):
         return
-    try:
-        if _owner_exited(lock_dir):
-            # Rename first: only this exact stale directory is deleted.
-            tomb = lock_dir.with_name(
-                f"{lock_dir.name}.{os.getpid()}.{threading.get_ident()}.stale"
-            )
-            try:
-                os.rename(lock_dir, tomb)
-            except FileNotFoundError:
-                return
-            shutil.rmtree(tomb, ignore_errors=True)
-    finally:
-        _remove_owned_dir(guard)
+    if not entries:
+        try:
+            age = time.time() - lock_dir.stat().st_mtime
+        except FileNotFoundError:
+            return
+        if age > _STALE_PUBLISH_LOCK_S:
+            with contextlib.suppress(OSError):
+                os.rmdir(lock_dir)  # fails if a holder filled it meanwhile
+        return
+    for name in entries:
+        if not name.startswith(_OWNER_PREFIX):
+            continue
+        try:
+            pid = int(name[len(_OWNER_PREFIX) :].split(".", 1)[0])
+        except ValueError:
+            continue
+        if _pid_alive(pid):
+            continue  # age alone never evicts a live holder
+        _release_owned_dir(lock_dir, name)
 
 
 @contextlib.contextmanager
 def _publish_dir_lock(path: Path) -> Iterator[None]:
-    """Hold ``<path>.publish.lock``: ``mkdir`` is atomic on every filesystem."""
+    """Hold ``<path>.publish.lock``, published already owned (see above)."""
     lock_dir = path.with_name(f"{path.name}.publish.lock")
     while True:
-        try:
-            _make_owned_dir(lock_dir)
+        token = _acquire_owned_dir(lock_dir)
+        if token is not None:
             break
-        except FileExistsError:
-            _break_stale_lock(lock_dir)
-            time.sleep(0.01)
+        _break_stale_lock(lock_dir)
+        time.sleep(0.01)
     try:
         yield
     finally:
-        _remove_owned_dir(lock_dir)
+        _release_owned_dir(lock_dir, token)
 
 
 def _load(path: Path) -> Ed25519PrivateKey:
