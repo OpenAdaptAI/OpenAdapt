@@ -43,6 +43,7 @@ _OPTIONAL = frozenset(
         "constants",
         "allow_origins",
         "headless",
+        "unique_canaries",
     }
 )
 _MAX_TASK_BYTES = 65_536
@@ -197,6 +198,8 @@ def load_task(
             strings[name] = value
     if type(task.get("headless", True)) is not bool:
         raise TaskSetupError("INVALID_TASK_OPTIONS")
+    if type(task.get("unique_canaries", True)) is not bool:
+        raise TaskSetupError("INVALID_TASK_OPTIONS")
     constants = _strings(task.get("constants", []))
     origins = _strings(task.get("allow_origins", []))
     from openadapt_flow.compile_agent.pipeline import check_target
@@ -244,6 +247,10 @@ def load_task(
         "on_screen": on_screen,
         "offer": offer if offer is not None else (lambda _proposal: None),
         "canary_params": canaries,
+        # Each attempt suffixes one text input of its canary, so a second wrap
+        # of this task, or a retry, doesn't find the earlier canary's record
+        # too. ``"unique_canaries": false`` saves the values exactly as given.
+        "unique_canaries": task.get("unique_canaries", True),
         "cache_dir": cache_dir,
         "key_dir": key_dir,
         "admitter": admitter,

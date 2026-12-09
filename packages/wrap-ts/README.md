@@ -1,6 +1,6 @@
 # @openadapt/wrap
 
-Run a TypeScript browser agent once, then replay what it did with no agent.
+Run a TypeScript browser agent, then replay what it did with no agent.
 
 The first run of a task (Run 1) goes through your agent: a Stagehand or
 Browser Use loop, a model that returns actions, or a plain Playwright script.

@@ -301,6 +301,8 @@ def test_wpf_fixture_uses_signalled_handle_and_owned_window(
         native, "pytest", SimpleNamespace(importorskip=lambda name: auto)
     )
     monkeypatch.setattr(native, "subprocess", SimpleNamespace(Popen=spawn))
+    raised = []
+    monkeypatch.setattr(native, "_raise_windows_hwnd", raised.append)
     fixture = native.wpf_worklist.__wrapped__(tmp_path)
     try:
         _, start = next(fixture)
@@ -310,6 +312,7 @@ def test_wpf_fixture_uses_signalled_handle_and_owned_window(
             with pytest.raises(startup.NativeAppStartupError, match="owned worklist"):
                 start([{}, {}])
         assert calls == [5678]
+        assert raised == ([5678] if identity == "owned" else [])
     finally:
         fixture.close()
     assert proc.poll() == -15
@@ -483,6 +486,7 @@ def _probe_sequence(tmp_path, monkeypatch, fixture_state, states):
         native, "pytest", SimpleNamespace(importorskip=lambda name: auto)
     )
     monkeypatch.setattr(native, "subprocess", SimpleNamespace(Popen=spawn))
+    monkeypatch.setattr(native, "_raise_windows_hwnd", lambda hwnd: None)
     fixture = native.wpf_worklist.__wrapped__(tmp_path)
     result, error = None, None
     try:
@@ -571,3 +575,78 @@ def test_no_discovery_has_no_attributed_probe(fixture_state):
     assert "latest_probe_started_s=None;" in error
     assert "latest_probe_finished_s=None;" in error
     assert "latest_probe_outcome=not_attempted;" in error
+
+
+def test_wpf_fixture_asks_to_stay_on_top_before_signalling_ready():
+    from tests import test_native_census_real_apps as native
+
+    script = native._WPF_APP
+    for setting in (
+        "$window.WindowStartupLocation = 'Manual'",
+        "$window.Topmost = $true",
+        "$window.ShowActivated = $true",
+    ):
+        assert setting in script
+    rendered = script.index("add_ContentRendered")
+    assert rendered < script.index("$window.Activate()", rendered)
+    assert script.index("$window.Activate()", rendered) < script.index(
+        "WriteAllText", rendered
+    )
+
+
+class _User32:
+    def __init__(self, fail=None):
+        self.calls, self.fail = [], fail
+
+    def __getattr__(self, name):
+        def call(*args):
+            self.calls.append((name, *(getattr(a, "value", a) for a in args)))
+            if name == self.fail:
+                raise OSError("access denied")
+            return 1
+
+        return call
+
+
+def test_raise_windows_hwnd_restores_and_tops_the_owned_window():
+    import ctypes
+
+    from tests import test_native_census_real_apps as native
+
+    user32 = _User32()
+    native._raise_windows_hwnd(5678, user32)
+    assert user32.calls == [
+        ("ShowWindow", 5678, 9),
+        ("SetWindowPos", 5678, ctypes.c_void_p(-1).value, 0, 0, 0, 0, 0x0043),
+        ("SetForegroundWindow", 5678),
+    ]
+
+
+@pytest.mark.parametrize("fail", ["ShowWindow", "SetForegroundWindow"])
+def test_raise_windows_hwnd_tolerates_refusal(fail):
+    from tests import test_native_census_real_apps as native
+
+    user32 = _User32(fail)
+    native._raise_windows_hwnd(5678, user32)
+    assert [call[0] for call in user32.calls] == [
+        "ShowWindow",
+        "SetWindowPos",
+        "SetForegroundWindow",
+    ]
+    native._raise_windows_hwnd(5678, SimpleNamespace())  # no user32 functions
+    if sys.platform != "win32":
+        native._raise_windows_hwnd(5678)  # no ctypes.windll at all
+
+
+def test_foreign_point_names_the_occluding_window():
+    from tests import test_native_census_real_apps as native
+
+    rect = SimpleNamespace(left=10, top=20, right=100, bottom=30)
+    item = SimpleNamespace(
+        GetChildren=lambda: [SimpleNamespace(BoundingRectangle=rect)]
+    )
+    hit = SimpleNamespace(ProcessId=999, ControlTypeName="TextControl", Name="x" * 80)
+    auto = SimpleNamespace(ControlFromPoint=lambda *point: hit)
+    ready, detail = native._wpf_points_ready(auto, [item], 1234)
+    assert ready is False
+    assert f"hit_name={'x' * 60!r} is outside the owned process" in detail

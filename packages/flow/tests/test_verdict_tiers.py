@@ -11,6 +11,7 @@ row, a removed row, a duplicate) still stops it. Records are made up.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 from pathlib import Path
@@ -526,3 +527,177 @@ def test_settling_ignores_motion_outside_the_scope(
         stop.set()
         t.join(timeout=5)
     assert r.outcome.value == "CONFIRMED", r.reasons
+
+
+# -- failures inside the helpers that must not fail a check (#2825) ---------------------
+
+
+def test_the_retry_wait_ends_on_a_database_error_instead_of_raising(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    c = Contract.from_dict(contract(store), name="c")
+
+    class Locked:
+        def capture_pre_state(self) -> Any:
+            raise sqlite3.OperationalError("database is locked")
+
+    import openadapt_flow.verify_run as verify_run
+
+    monkeypatch.setattr(verify_run, "_build_verifier", lambda cfg, params: Locked())
+    # Only a wait: the error ends it, and the judge that follows reads again.
+    assert (
+        await_effects(
+            c, {"note": "New", "user": ACTOR}, budget_s=8, sleep=lambda s: None
+        )
+        == 0
+    )
+
+
+def test_the_retry_wait_ends_when_building_the_reader_hits_a_database_error(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    c = Contract.from_dict(contract(store), name="c")
+
+    def locked(cfg: Any, params: Any) -> Any:
+        raise sqlite3.OperationalError("database is locked")
+
+    import openadapt_flow.verify_run as verify_run
+
+    monkeypatch.setattr(verify_run, "_build_verifier", locked)
+    assert (
+        await_effects(
+            c, {"note": "New", "user": ACTOR}, budget_s=8, sleep=lambda s: None
+        )
+        == 0
+    )
+
+
+def test_the_enforcement_log_never_raises_on_a_database_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class R:
+        write_id = "a"
+        outcome = type("O", (), {"value": "CONFIRMED"})()
+        tier = ""
+
+    def locked(*args: Any, **kwargs: Any) -> Any:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.delenv("OPENADAPT_ENFORCEMENT", raising=False)
+    monkeypatch.setattr(enforcement, "_append", locked)
+    monkeypatch.setattr(enforcement, "status", locked)
+    # An unreadable log can't show the contract is still in shadow (#2825).
+    assert enforcement.observe("sha256:" + "1" * 64, R()) == "gating"
+    monkeypatch.setenv("OPENADAPT_ENFORCEMENT", "shadow")
+    assert enforcement.observe("sha256:" + "1" * 64, R()) == "shadow"
+    monkeypatch.setenv("OPENADAPT_ENFORCEMENT", "gating")
+    assert enforcement.observe("sha256:" + "1" * 64, R()) == "gating"
+
+
+def test_a_gating_contract_whose_log_becomes_unreadable_still_blocks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#2825: gating turned on in the log, then the log read fails on
+    observe: a REFUTED write must block, not pass as shadow."""
+
+    import dataclasses
+
+    from openadapt_flow.verifier import Outcome, Scope, Window, WriteResult
+
+    monkeypatch.delenv("OPENADAPT_ENFORCEMENT", raising=False)
+    monkeypatch.setenv("OPENADAPT_GATE_CLEAN_RUNS", "20")
+    digest = "sha256:" + "2" * 64
+    for i in range(20):
+        enforcement.observe(
+            digest,
+            type(
+                "R",
+                (),
+                {"write_id": f"w{i}", "outcome": Outcome.CONFIRMED, "tier": "clean"},
+            )(),
+        )
+    enforcement.enable(digest, "A. Reviewer")
+    assert enforcement.status(digest).mode == "gating"
+
+    def locked(*args: Any, **kwargs: Any) -> Any:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(enforcement, "_entries", locked)
+    scope = Scope((), (), (), Window(None, None, None), "unchecked", ())
+    refuted = WriteResult(outcome=Outcome.REFUTED, scope=scope)
+    mode = enforcement.observe(digest, refuted)
+    assert mode == "gating"
+    result = dataclasses.replace(refuted, enforcement=mode)
+    assert result.blocks is True
+
+
+def _gated_contract(digest: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from openadapt_flow.verifier import Outcome
+
+    monkeypatch.delenv("OPENADAPT_ENFORCEMENT", raising=False)
+    monkeypatch.setenv("OPENADAPT_GATE_CLEAN_RUNS", "20")
+    for i in range(20):
+        enforcement.observe(
+            digest,
+            type(
+                "R",
+                (),
+                {"write_id": f"w{i}", "outcome": Outcome.CONFIRMED, "tier": "clean"},
+            )(),
+        )
+    enforcement.enable(digest, "A. Reviewer")
+    assert enforcement.status(digest).mode == "gating"
+
+
+def _refuted_blocks(digest: str) -> None:
+    import dataclasses
+
+    from openadapt_flow.verifier import Outcome, Scope, Window, WriteResult
+
+    scope = Scope((), (), (), Window(None, None, None), "unchecked", ())
+    refuted = WriteResult(outcome=Outcome.REFUTED, scope=scope)
+    mode = enforcement.observe(digest, refuted)
+    assert mode == "gating"
+    assert dataclasses.replace(refuted, enforcement=mode).blocks is True
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "geteuid") or os.geteuid() == 0,
+    reason="root reads through directory permissions",
+)
+def test_a_gating_contract_behind_an_unreadable_directory_still_blocks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#2825: ``Path.exists()`` says False on a PermissionError, which read
+    as an empty history and let a gated contract fall back to shadow."""
+
+    digest = "sha256:" + "3" * 64
+    _gated_contract(digest, monkeypatch)
+    # Python 3.14's Path.exists() is os.path.exists(): False on any OSError.
+    monkeypatch.setattr(Path, "exists", lambda self, **kw: os.path.exists(self))
+    gates = enforcement.gate_dir()
+    os.chmod(gates, 0o000)
+    try:
+        with pytest.raises(PermissionError):
+            enforcement.status(digest)
+        _refuted_blocks(digest)
+    finally:
+        os.chmod(gates, 0o700)
+
+
+@pytest.mark.parametrize("corrupt", ['{"event": "enable", "contr', "[1, 2]"])
+def test_a_gating_contract_with_a_corrupted_log_line_still_blocks(
+    corrupt: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2825: a malformed line (here the ``enable`` record itself) was
+    skipped, so the contract silently fell back to shadow."""
+
+    digest = "sha256:" + "4" * 64
+    _gated_contract(digest, monkeypatch)
+    path = enforcement._file(digest)
+    lines = path.read_text(encoding="utf-8").splitlines()
+    lines = [corrupt if '"enable"' in line else line for line in lines]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        enforcement.status(digest)
+    _refuted_blocks(digest)

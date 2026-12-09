@@ -1,4 +1,4 @@
-"""Run an agent once, then repeat its work with no agent and no YAML.
+"""Run an agent, then repeat its work with no agent and no YAML.
 
 Run 1 calls the agent and compiles what it did. Run 2 replays the program with
 new values in 0 agent calls. Run 3 repeats Run 2's record and is skipped.

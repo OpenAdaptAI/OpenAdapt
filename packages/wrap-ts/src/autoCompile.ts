@@ -19,7 +19,7 @@ import { buildReceipt, loadSigningKey, type CheckedHow, type Receipt, type Recei
 import { settleOnce, type ReadBack, type SettleOptions, type SettleResult } from './settle.js'
 
 /**
- * Run a browser agent once, then replay what it did with no agent.
+ * Run a browser agent, then replay what it did with no agent.
  *
  * `autoCompile(agent, { workflowId })` returns an `AutoCompiler`. Its
  * `run(driver, params)` does one of two things:

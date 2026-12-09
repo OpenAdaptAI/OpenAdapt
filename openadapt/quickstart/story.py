@@ -1,4 +1,4 @@
-"""The quickstart: show it once, run it, catch a bad save, stop and restart it.
+"""The quickstart: show it, run it, catch a bad save, stop and restart it.
 
 On MockMed, after the program's first run, one run saves on an app that drops
 the note but still says it saved: the reopened record catches it. The last act
@@ -250,7 +250,7 @@ def run_story(
         ready = getattr(engine, "setup_summary", None)
         if ready:
             view.setup_done(ready)
-        # Act 1: show it once. Act 2's workers, and Act 3's, get ready
+        # Act 1: show it. Act 2's workers, and Act 3's, get ready
         # meanwhile.
         engine.start_workers()
         prepare_restart = getattr(engine, "prepare_restart", None)

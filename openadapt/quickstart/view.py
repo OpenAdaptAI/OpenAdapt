@@ -1,7 +1,7 @@
 """How the quickstart looks: a short story in the terminal, or plain lines.
 
 Five steps, each a plain-English line and a dim detail: the app starts, the
-task is shown once, it becomes a program, the program runs on new inputs, and
+task is shown, it becomes a program, the program runs on new inputs, and
 the last act (on MockMed, the runner stopped mid-batch and restarted). Then
 the person's Seal and one next step.
 

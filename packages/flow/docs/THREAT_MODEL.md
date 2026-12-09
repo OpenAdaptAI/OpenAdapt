@@ -1,6 +1,6 @@
 # Threat model: demonstration, teach, repair and run
 
-OpenAdapt lets an agent do a task once and compiles that run into a program
+OpenAdapt lets an agent do a task and compiles that run into a program
 that makes no model calls. Before each save the program checks that the right
 record is open; after the save it reads the record back through the strongest
 path the deployment provides, and the run's report names how it was checked. This page
@@ -126,7 +126,7 @@ test that layer instead.
 | Phase | Who acts | What it reads | Model calls |
 | --- | --- | --- | --- |
 | **Demonstration** | A person records a task | The live app | None |
-| **Teach** (run 1) | An agent does the task once while Flow records it: `compile_agent` (`openadapt_flow.jit`), `compile-agent` (`openadapt_flow.compile_agent`), teach over MCP (`openadapt-agent serve --teach`), the airbag guard on an agent's own browser (`openadapt-flow guard`), or an agent working through a guarded save (`openadapt_flow.guard`) | The live app: every screen, note, banner, tooltip and server response | The customer's agent, with the customer's key |
+| **Teach** (run 1) | An agent does the task while Flow records it: `compile_agent` (`openadapt_flow.jit`), `compile-agent` (`openadapt_flow.compile_agent`), teach over MCP (`openadapt-agent serve --teach`), the airbag guard on an agent's own browser (`openadapt-flow guard`), or an agent working through a guarded save (`openadapt_flow.guard`) | The live app: every screen, note, banner, tooltip and server response | The customer's agent, with the customer's key |
 | **Repair** | An agent proposes one corrected action for a step that halted (`openadapt_flow.repair.self_repair`) | The live screen at the halt, scrubbed by default | The customer's agent, with the customer's key |
 | **Run** | The compiled program | The live app, through the recorded checks | None |
 

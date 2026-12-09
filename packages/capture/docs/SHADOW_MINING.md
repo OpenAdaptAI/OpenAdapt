@@ -351,7 +351,7 @@ episodes to Flow's existing multi-trace induction. The result is a candidate,
 not a program you can run:
 
 - Its anchors are placeholders, because shadow mining keeps no pixels. The
-  first item on its record-next worklist is to record the task once with
+  first item on its record-next worklist is to record the task with
   Capture.
 - Checks it suggests, such as "a file saved from Excel changes", are
   proposals. The episodes that suggested a check can't approve it.
