@@ -29,7 +29,12 @@ from pathlib import Path
 from typing import Any, Literal, TypeVar
 
 from openadapt.transducer_concurrency import SharedWorkLease, WorkLeaseHooks
-from openadapt.transducer_confirmation_proof import proof_refusal
+from openadapt.transducer_confirmation_proof import (
+    ClearanceVerdict,
+    effects_to_prove,
+    evaluate_confirmation_proof,
+    proof_refusal,
+)
 from openadapt.transducer_fact_ledger import (
     FactLedgerHooks,
     FormCommitLatch,
@@ -325,6 +330,15 @@ def _canonical_json_bytes(payload: Any) -> bytes:
         ensure_ascii=True,
         default=str,
     ).encode("utf-8")
+
+
+_URL_RX = re.compile(r"\b[a-z][a-z0-9+.-]*://[^\s'\"<>)]+", re.I)
+
+
+def _scrub_urls(text: str) -> str:
+    """``text`` with every URL replaced by ``<url>``."""
+
+    return _URL_RX.sub("<url>", text)
 
 
 def _sha256_hex(payload: Any) -> str:
@@ -1710,6 +1724,10 @@ class EpisodeState:
     save_evidence_commit: int = 0
     save_evidence: Any = field(default=None, repr=False)
     save_evidence_refusal: str = ""
+    # Commits a confirmation proof covers for the instruction's value-less
+    # actions (send, submit, clear ...), and why the last proof was refused.
+    effect_evidence_commits: set[int] = field(default_factory=set)
+    effect_evidence_refusal: str = ""
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
     def record_entity(self, anchor: SpanAnchor) -> None:
@@ -2386,8 +2404,10 @@ class SimplexTransducer:
         delta_note: str,
         fast_forward_obs: Any = None,
     ) -> None:
-        safe_hint = str(self.vault.redact(hint))
-        safe_delta = str(self.vault.redact(delta_note))
+        # The vault only redacts values it holds; a URL can carry a session
+        # token or a record number it never saw, so none reaches the agent.
+        safe_hint = _scrub_urls(str(self.vault.redact(hint)))
+        safe_delta = _scrub_urls(str(self.vault.redact(delta_note)))
         with state._lock:
             state.intervention_log.append(
                 InterventionNote(
@@ -2959,6 +2979,19 @@ class SimplexTransducer:
             postcondition_passed = False
             delivery_uncertain = True
             reason = f"VERIFIED withheld: {why}. Withheld claim: {reason}"
+        if outcome == ReceiptOutcome.VERIFIED.value and not self._effects_cover(
+            state, commit_index
+        ):
+            why = state.effect_evidence_refusal or (
+                "no confirmation proof covered the actions the instruction asks for"
+            )
+            outcome = "COMPLETED_UNVERIFIED"
+            oracle_tier = 0
+            observed_effect_strength = None
+            effect_passed = False
+            postcondition_passed = False
+            delivery_uncertain = True
+            reason = f"VERIFIED withheld: {why}. Withheld claim: {reason}"
         safe_reason = str(self.vault.redact(reason))
         evidence_payload = {
             "run_id": state.run_id,
@@ -3139,6 +3172,14 @@ class SimplexTransducer:
                 and verdict.fresh_view.kind == "separate_session"
                 else "persisted_state_reacquisition"
             )
+        elif state is not None and self._effects_to_prove(state):
+            evidence = dict(original) if isinstance(original, Mapping) else dict(frame)
+            proofs = _extract_attr_or_key(original, "confirmation_proof", None)
+            if proofs is not None and "confirmation_proof" not in evidence:
+                evidence["confirmation_proof"] = proofs
+            self._relink_check(state, original, evidence)
+            if not self._admit_outside_save_gate(state, evidence):
+                return False, f"Not verified: {state.effect_evidence_refusal}.", None
         return (
             True,
             f"Verified persisted frame status={status_str or 'persisted'}.",
@@ -3220,9 +3261,12 @@ class SimplexTransducer:
             result,
             self._observed_fetches(state, result),
             agent_session=self._agent_session(),
-            effects=ep.effects,
+            effects=self._effects_to_prove(state),
             instruction=ep.instruction_text,
+            commit_indices={c.commit_index for c in state.saga_commits},
         )
+        if verdict.ok:
+            self._admit_effect_evidence(state, result)
         named = (
             result.get("verified_commit_indices")
             if isinstance(result, Mapping)
@@ -3267,15 +3311,72 @@ class SimplexTransducer:
         """A Rung 2 / Rung 3 verifier result counts: the verifier passed and,
         for a save, its read-back passes the fresh-view save check."""
 
-        if not self._save_gate_applies(state):
-            # A confirmation proof the result offers must hold even here: a
-            # row that vanished because the agent left the list is not a
-            # clearance.
-            instruction = self._v3.ep(state).instruction_text
-            return (
-                verifier_passed(result) and proof_refusal(result, instruction) is None
-            )
-        return self._admit_save_evidence(state, result).ok
+        if self._save_gate_applies(state):
+            return self._admit_save_evidence(state, result).ok
+        return verifier_passed(result) and self._admit_outside_save_gate(state, result)
+
+    def _admit_outside_save_gate(self, state: EpisodeState, result: Any) -> bool:
+        """Outside the fresh-view rule, a confirmation proof the result offers
+        must still hold (a row that vanished because the agent left the list
+        is not a clearance), and the instruction's value-less actions still
+        need one."""
+
+        if proof_refusal(result, self._v3.ep(state).instruction_text) is not None:
+            return False
+        effect = self._admit_effect_evidence(state, result)
+        return effect is None or effect.ok
+
+    def _effects_to_prove(self, state: EpisodeState) -> list[Any]:
+        """The instruction's value-less actions a confirmation proof must
+        cover (:func:`effects_to_prove`). None when every commit is a
+        workspace write seen this episode: the workspace checks prove those."""
+
+        ep = self._v3.ep(state)
+        if not ep.effects or (
+            state.saga_commits and self._v3._only_workspace_commits(state, ep)
+        ):
+            return []
+        required = [o for o in ep.obligations if o.required]
+        return effects_to_prove(
+            ep.effects,
+            any(o.kind == "write" for o in required),
+            [o.expected_value for o in required],
+        )
+
+    def _admit_effect_evidence(
+        self, state: EpisodeState, result: Any
+    ) -> ClearanceVerdict | None:
+        """Judge ``result``'s confirmation proofs against the actions to
+        prove, the fetches observed while it ran and the recorded commits;
+        on success, record which commits they cover. ``None`` when there is
+        nothing to prove."""
+
+        to_prove = self._effects_to_prove(state)
+        if not to_prove:
+            return None
+        verdict = evaluate_confirmation_proof(
+            to_prove,
+            result,
+            self._v3.ep(state).instruction_text,
+            observed=self._observed_fetches(state, result),
+            commit_indices={c.commit_index for c in state.saga_commits},
+        )
+        with state._lock:
+            if verdict.ok:
+                state.effect_evidence_commits.update(verdict.commits)
+                state.effect_evidence_refusal = ""
+            else:
+                state.effect_evidence_refusal = verdict.reason
+        return verdict
+
+    def _effects_cover(self, state: EpisodeState, commit_index: int) -> bool:
+        """``commit_index`` may be marked verified as far as the value-less
+        actions go: there are none to prove, or a proof named that commit."""
+
+        return (
+            not self._effects_to_prove(state)
+            or commit_index in state.effect_evidence_commits
+        )
 
     def _save_evidence_covers(self, state: EpisodeState) -> bool:
         """Fresh-view evidence was admitted after the latest commit."""
@@ -3540,12 +3641,18 @@ class SimplexTransducer:
 
     def _mark_verified(
         self, state: EpisodeState, commit_index: int, *, tier: int
-    ) -> None:
+    ) -> bool:
+        """Mark ``commit_index`` verified; ``False`` when the evidence the
+        save or its actions need is missing, and nothing was marked."""
+
         if self._save_gate_applies(state) and not self._save_evidence_covers(state):
             # Every path that verifies a save goes through here: without a
             # fresh-view read-back admitted since the latest commit, nothing
             # is marked verified.
-            return
+            return False
+        if not self._effects_cover(state, commit_index):
+            # Nor is a commit whose value-less actions no proof covers.
+            return False
         with state._lock:
             state.pending_verification = False
             for ob in state.accrued_obligations:
@@ -3572,6 +3679,7 @@ class SimplexTransducer:
                     state.run_id, state.task_id
                 )
         self._lease.on_verified(state)
+        return True
 
     def _check_stream_disconnect(
         self, state: EpisodeState, observation: Any
@@ -3670,6 +3778,15 @@ class SimplexTransducer:
             return [rec.commit_index for rec in pending if rec.commit_index in wanted]
         return [rec.commit_index for rec in pending]
 
+    def _admit_reconciled(self, state: EpisodeState, result: Any) -> bool:
+        """A verifier result that names pending commits may reconcile them by
+        the same rules as at DONE: the fresh-view save check for a save, and a
+        confirmation proof for every value-less action."""
+
+        if self._save_gate_applies(state):
+            return self._admit_save_evidence(state, result).ok
+        return self._admit_outside_save_gate(state, result)
+
     def _reconcile_pending_commits(
         self,
         state: EpisodeState,
@@ -3689,12 +3806,11 @@ class SimplexTransducer:
                 state, self.rung3_verifier(observation, task, state), observation
             )
             matched = self._extract_verified_indices(res, pending)
-            if matched and self._save_gate_applies(state):
-                if not self._admit_save_evidence(state, res).ok:
-                    matched = []
+            if matched and not self._admit_reconciled(state, res):
+                matched = []
             for idx in matched:
-                self._mark_verified(state, idx, tier=2)
-                verified_indices.append(idx)
+                if self._mark_verified(state, idx, tier=2):
+                    verified_indices.append(idx)
             pending = self.wal.pending_reconcile(state.run_id, state.task_id)
 
         if pending and self.rung2_verifier is not None:
@@ -3702,12 +3818,11 @@ class SimplexTransducer:
                 state, self.rung2_verifier(observation, task, state), observation
             )
             matched = self._extract_verified_indices(res, pending)
-            if matched and self._save_gate_applies(state):
-                if not self._admit_save_evidence(state, res).ok:
-                    matched = []
+            if matched and not self._admit_reconciled(state, res):
+                matched = []
             for idx in matched:
-                self._mark_verified(state, idx, tier=1)
-                verified_indices.append(idx)
+                if self._mark_verified(state, idx, tier=1):
+                    verified_indices.append(idx)
             pending = self.wal.pending_reconcile(state.run_id, state.task_id)
 
         if pending and self.reopen_executor is not None:
@@ -3723,8 +3838,8 @@ class SimplexTransducer:
                         if ok and strength is not None:
                             tier = 1 if strength == "independent_session" else 0
                             for idx in self._frame_indices(frame, pending):
-                                self._mark_verified(state, idx, tier=tier)
-                                verified_indices.append(idx)
+                                if self._mark_verified(state, idx, tier=tier):
+                                    verified_indices.append(idx)
                             pending = self.wal.pending_reconcile(
                                 state.run_id, state.task_id
                             )
@@ -3748,8 +3863,8 @@ class SimplexTransducer:
                             state, observation, state.last_reopen_steps
                         )
                     for idx in self._frame_indices(verif_frame, pending):
-                        self._mark_verified(state, idx, tier=tier)
-                        verified_indices.append(idx)
+                        if self._mark_verified(state, idx, tier=tier):
+                            verified_indices.append(idx)
 
         return verified_indices
 

@@ -27,7 +27,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from openadapt.transducer_confirmation_proof import evaluate_confirmation_proof
 from openadapt.transducer_shell_and_egress import ImmutableOracleGuard
 from openadapt.transducer_v3_runtime import observation_state_prefix
 
@@ -956,26 +955,11 @@ class FactLedgerHooks:
                 commit_index=commit_idx,
                 reason=f"Step cap reached with unproven facts: {', '.join(missing)}.",
             )
-        # Value-less actions (send, submit, clear ...) compile no obligation,
-        # so the check above can't see them. Outside the fresh-view rule
-        # (which checks them itself), each still needs a confirmation proof:
-        # a bare "verified" from a check that diffed two different pages
-        # never stands in for an action the agent may not have taken.
-        effects: list[Any] = []
-        if v3 is not None and not owner._save_gate_applies(state):
-            ep = v3.ep(state)
-            writes = [
-                o
-                for o in getattr(ep, "obligations", None) or ()
-                if getattr(o, "required", True) and getattr(o, "kind", "") == "write"
-            ]
-            effects = [] if writes else list(getattr(ep, "effects", None) or ())
         oracles = (
             (owner.rung3_verifier, 2, "Rung 3 system-of-record"),
             (owner.rung2_verifier, 1, "Rung 2 independent-session"),
         )
         attached = False
-        unproven_effects = ""
         for verifier, tier, label in oracles:
             if verifier is None:
                 continue
@@ -985,14 +969,13 @@ class FactLedgerHooks:
             result = verifier(observation, task, state)
             if v3 is not None:
                 result = v3.flag_check(state, result, observation)
-            if owner._admit_verifier_result(state, result):
-                if effects:
-                    proof = evaluate_confirmation_proof(
-                        effects, result, getattr(v3.ep(state), "instruction_text", "")
-                    )
-                    if not proof.ok:
-                        unproven_effects = proof.reason
-                        continue
+            # Value-less actions (send, submit, clear ...) compile no
+            # obligation, so the checks above can't see them: admitting the
+            # result also requires a confirmation proof for each, and a
+            # commit no proof names is never marked verified.
+            if owner._admit_verifier_result(state, result) and owner._effects_cover(
+                state, commit_idx
+            ):
                 owner._mark_verified(state, commit_idx, tier=tier)
                 return self._emit_verified(
                     state,
@@ -1012,8 +995,8 @@ class FactLedgerHooks:
             delivery_uncertain=True,
             commit_index=commit_idx,
             reason=(
-                f"Step cap reached; {unproven_effects}."
-                if unproven_effects
+                f"Step cap reached; {state.effect_evidence_refusal}."
+                if state.effect_evidence_refusal
                 else "Step cap reached with no read-only check holding."
                 if attached
                 else "Step cap reached with no Rung 2 or Rung 3 verifier attached."

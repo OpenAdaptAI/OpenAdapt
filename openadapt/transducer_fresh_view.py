@@ -24,23 +24,24 @@ and that view shows every value the instruction asked to be written:
    again there). Facts only mentioned in the instruction or in a document
    are not required, so they can neither block nor grant VERIFIED.
 
-   When the instruction names no value to write but asks for actions whose
-   record leaves the list once done (send, submit, clear ...), each action
-   instead needs a confirmation proof: a confirmation seen at submit time
-   and a reload of the same list showing the pinned item gone
-   (:mod:`openadapt.transducer_confirmation_proof`).
+   When the instruction also asks for actions whose record leaves the list
+   once done (send, submit, clear ...), each action the written values
+   can't show needs a confirmation proof as well: a confirmation seen at
+   submit time and an observed reload of the same list showing the pinned
+   item gone (:mod:`openadapt.transducer_confirmation_proof`).
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
 from openadapt.transducer_confirmation_proof import (
     EffectObligation,
+    effects_to_prove,
     evaluate_confirmation_proof,
     proof_refusal,
 )
@@ -204,13 +205,16 @@ def evaluate_save_evidence(
     agent_session: str = "",
     effects: Sequence[EffectObligation] = (),
     instruction: str = "",
+    commit_indices: Collection[int] | None = None,
 ) -> SaveEvidenceVerdict:
     """Whether ``result`` (a verifier's answer or a verification frame) may
     verify a save against ``obligations``. ``observed`` holds the fetches the
     runtime's observer saw while that check ran; a ``fresh_view`` entry in
     ``result`` is ignored. ``effects`` are the instruction's value-less
-    actions, checked against ``result``'s confirmation proofs only when no
-    value is to be written."""
+    actions: each one the written values can't show
+    (:func:`effects_to_prove`) needs a confirmation proof whose reload the
+    observer saw and that names one of ``commit_indices``, on top of the
+    read-back of any written values."""
 
     refusal = readback_refusal(result) or proof_refusal(result, instruction)
     if refusal is not None:
@@ -223,20 +227,32 @@ def evaluate_save_evidence(
             "while the check ran",
         )
     required = [o for o in obligations if o.required]
-    if effects and not any(o.kind == "write" for o in required):
-        proof = evaluate_confirmation_proof(effects, result, instruction)
-        if proof.ok:
-            return SaveEvidenceVerdict(True, proof.reason, view)
-        return SaveEvidenceVerdict(
-            False,
-            "the instruction names no value to write and " + proof.reason,
-            view,
-            missing=list(proof.missing),
+    writes = any(o.kind == "write" for o in required)
+    to_prove = effects_to_prove(effects, writes, [o.expected_value for o in required])
+    proof_reason = ""
+    if to_prove:
+        proof = evaluate_confirmation_proof(
+            to_prove,
+            result,
+            instruction,
+            observed=observed,
+            commit_indices=commit_indices,
         )
+        if not proof.ok:
+            return SaveEvidenceVerdict(
+                False,
+                ("the written values can't show every action, and " if writes else "")
+                + proof.reason,
+                view,
+                missing=list(proof.missing),
+            )
+        if not writes:
+            return SaveEvidenceVerdict(True, proof.reason, view)
+        proof_reason = f"; {proof.reason}"
     text = result.get("readback_text")
     if not isinstance(text, str) or not text.strip():
         return SaveEvidenceVerdict(False, "the fresh view has no read-back text", view)
-    if not any(o.kind == "write" for o in required):
+    if not writes:
         return SaveEvidenceVerdict(
             False,
             "the instruction names no value to write, so a read-back can't show the save",
@@ -255,7 +271,7 @@ def evaluate_save_evidence(
     return SaveEvidenceVerdict(
         True,
         f"a fresh {view.kind.replace('_', ' ')} of the saved record shows all "
-        f"{len(required)} required value(s)",
+        f"{len(required)} required value(s)" + proof_reason,
         view,
         list(diff.verified_ids),
     )

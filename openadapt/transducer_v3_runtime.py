@@ -1746,7 +1746,16 @@ class TransducerV3Hooks:
                 sop_ok = True
 
         required = [o for o in ep.obligations if o.required]
-        if required or self.completeness_auditor is not None:
+        # Actions the written values can't show (send, clear ...) are left to
+        # an attached verifier's confirmation proof: a read-back of field
+        # values may hold a missing value but never verifies them. With no
+        # value to write there is nothing for it to hold either (the cleared
+        # item's ID is meant to be gone), so the proof decides alone.
+        effects_pending = bool(owner._effects_to_prove(state))
+        writes = any(o.kind == "write" for o in required)
+        if (required or self.completeness_auditor is not None) and (
+            writes or not effects_pending
+        ):
             back = self.readback(state, observation, task)
             if back is not None:
                 intake = "\n\n".join([self._instruction(state, task), *ep.intake_docs])
@@ -1767,6 +1776,7 @@ class TransducerV3Hooks:
                     return action
                 if (
                     not diff.all_verified
+                    and not effects_pending
                     and self.completeness_auditor is None
                     and ep.identity_seen
                     and diff.missing_obligations
@@ -1791,7 +1801,9 @@ class TransducerV3Hooks:
                         return held
                     self._release_unverified(state, commit_idx, diff.reason)
                     return action
-                if not required:
+                if effects_pending:
+                    pass  # an attached verifier must prove the actions
+                elif not required:
                     # Nothing the instruction asked to write is on the list:
                     # an audit alone, or facts only mentioned in a document,
                     # can't show a saved result.
@@ -1802,32 +1814,33 @@ class TransducerV3Hooks:
                         "the read-back can't show the saved result.",
                     )
                     return action
-                strength = "persisted_state_reacquisition"
-                note = ""
-                if owner._save_gate_applies(state):
-                    # The reopened record, seen since the latest save, already
-                    # covers it; otherwise this read-back must be a fresh view.
-                    verdict = (
-                        state.save_evidence
-                        if owner._save_evidence_covers(state)
-                        else owner._admit_save_evidence(state, back)
-                    )
-                    if not verdict.ok:
-                        self._release_unverified(
-                            state, commit_idx, f"Not verified: {verdict.reason}."
+                else:
+                    strength = "persisted_state_reacquisition"
+                    note = ""
+                    if owner._save_gate_applies(state):
+                        # The reopened record, seen since the latest save, already
+                        # covers it; otherwise this read-back must be a fresh view.
+                        verdict = (
+                            state.save_evidence
+                            if owner._save_evidence_covers(state)
+                            else owner._admit_save_evidence(state, back)
                         )
+                        if not verdict.ok:
+                            self._release_unverified(
+                                state, commit_idx, f"Not verified: {verdict.reason}."
+                            )
+                            return action
+                        if verdict.fresh_view is not None:
+                            note = f" ({verdict.reason})"
+                            if verdict.fresh_view.kind == "separate_session":
+                                strength = "independent_session"
+                    if self._certify(
+                        state, commit_idx, 1, strength,
+                        "All compiled field obligations found in the saved read-back." + note,
+                    ):  # fmt: skip
                         return action
-                    if verdict.fresh_view is not None:
-                        note = f" ({verdict.reason})"
-                        if verdict.fresh_view.kind == "separate_session":
-                            strength = "independent_session"
-                if self._certify(
-                    state, commit_idx, 1, strength,
-                    "All compiled field obligations found in the saved read-back." + note,
-                ):  # fmt: skip
-                    return action
 
-        if sop_ok and self._certify(
+        if sop_ok and not effects_pending and self._certify(
             state, commit_idx, 1, "persisted_state_reacquisition",
             "Saved read-back satisfies every declarative SOP rule.",
         ):  # fmt: skip

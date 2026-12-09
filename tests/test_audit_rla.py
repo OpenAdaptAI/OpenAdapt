@@ -379,3 +379,110 @@ def test_audit_sample_re_exports_the_audit_module() -> None:
         "simulate_stream_replay",
     ):
         assert getattr(audit_sample, name) is getattr(audit_rla, name)
+
+
+# ---------------------------------------------------------------------------
+# 5. Review findings: arrival order, replays, pending, endpoints, cutoff
+# ---------------------------------------------------------------------------
+
+
+def test_flagged_verdicts_arriving_first_do_not_halt() -> None:
+    """Verdicts count in sample order, so flags returned before the clean
+    verdicts of earlier commits cannot cross the halt threshold early."""
+    gov = AutonomyGovernor(alpha_max=0.05, delta=0.05, base_sample_rate=1.0)
+    ids = [f"c-{i}" for i in range(1, 101)]
+    for cid in ids:
+        gov.observe_signed_commit(cid, force_sample=True)
+    for cid in ("c-99", "c-100"):
+        dec = gov.ingest_human_audit(cid, human_flagged_error=True)
+        assert dec.halted is False
+        assert dec.bounds.n_resolved == 0
+        assert dec.bounds.n_pending == 100
+    for cid in ids[:98]:
+        dec = gov.ingest_human_audit(cid, human_flagged_error=False)
+        assert dec.halted is False
+    assert dec.bounds.n_resolved == 100
+    assert dec.bounds.n_errors == 2
+    assert dec.bounds.n_pending == 0
+    assert [r.commit_id for r in gov.auditor.resolved] == ids
+
+
+def test_replaying_one_clean_commit_cannot_certify() -> None:
+    gov = AutonomyGovernor(alpha_max=0.05, delta=0.05, base_sample_rate=1.0)
+    gov.observe_signed_commit("same", force_sample=True)
+    gov.ingest_human_audit("same", human_flagged_error=False)
+    for _ in range(120):
+        with pytest.raises(ValueError):
+            gov.observe_signed_commit("same", force_sample=True)
+        with pytest.raises(KeyError):
+            gov.ingest_human_audit("same", human_flagged_error=False)
+    assert gov.mode != GovernorMode.CERTIFIED_AUTO
+    assert gov.auditor.total_signed_commits == 1
+    assert gov.auditor.current_bounds().n_resolved == 1
+
+    # An unsampled commit can't be registered again either.
+    aud = RiskLimitingAuditor()
+    aud.register_signed_commit("u", sample_rate=0.5, force_sample=False)
+    with pytest.raises(ValueError):
+        aud.register_signed_commit("u", sample_rate=0.5, force_sample=True)
+
+
+@pytest.mark.parametrize("bad", [None, "no", 2, 0.5])
+def test_invalid_verdict_is_rejected_and_stays_pending(bad: object) -> None:
+    aud = RiskLimitingAuditor()
+    aud.register_signed_commit("c-1", sample_rate=1.0, force_sample=True)
+    with pytest.raises(TypeError):
+        aud.record_human_verdict("c-1", bad)  # type: ignore[arg-type]
+    assert "c-1" in aud.pending
+    assert aud.current_bounds().n_resolved == 0
+
+
+def test_strict_certification_waits_for_pending_reviews() -> None:
+    gov2 = AutonomyGovernor(
+        alpha_max=0.05,
+        delta=0.05,
+        base_sample_rate=1.0,
+        method=BoundMethod.EMPIRICAL_BERNSTEIN,
+        strict_pending_for_cert=True,
+    )
+    for i in range(200):
+        gov2.observe_signed_commit(f"c-{i}", force_sample=True)
+        gov2.ingest_human_audit(f"c-{i}", human_flagged_error=False)
+    for j in range(20):
+        _, dec = gov2.observe_signed_commit(f"p-{j}", force_sample=True)
+    assert dec.bounds.n_pending == 20
+    assert dec.certified is False
+    assert dec.mode != GovernorMode.CERTIFIED_AUTO
+    # The worst case is the bound at the end of that stream, not the clean
+    # prefix's tighter one: 20 errors in 220 can't be shown below 5%.
+    assert dec.bounds.pending_worst_true_upper > 0.05
+
+
+def test_predictable_betting_cs_never_collapses_to_a_point() -> None:
+    outcomes = [1 if (i + 1) % 400 == 0 else 0 for i in range(30_000)]
+    lo, hi = predictable_betting_cs(outcomes, delta=0.05)
+    assert hi > lo
+    assert lo <= 0.0025 <= hi
+    # 0.0035 passes the wealth test, so it must be inside the interval.
+    assert predictable_betting_wealth(outcomes, 0.0035) < 20.0
+    assert lo <= 0.0035 <= hi
+
+
+def test_halt_mixture_alternatives_stay_above_the_null() -> None:
+    # Near the upper edge, every alternative must still bet on flags.
+    assert one_sided_halt_evalue_mixture(2, 0, 0.9999) < 1.0
+    gov = AutonomyGovernor(alpha_max=0.9999, delta=0.05, base_sample_rate=1.0)
+    for cid in ("a", "b"):
+        gov.observe_signed_commit(cid, force_sample=True)
+        dec = gov.ingest_human_audit(cid, human_flagged_error=False)
+    assert dec.halted is False
+    with pytest.raises(ValueError):
+        one_sided_halt_evalue_mixture(5, 1, 0.1, grid_points=(0.5, 1.0))
+
+
+def test_replay_keeps_verdicts_due_after_the_stream_pending() -> None:
+    res = simulate_stream_replay(
+        [0], sample_rate=1.0, delay_commits=100, fixed_sample_rate=True
+    )
+    assert res["total_human_audits_resolved"] == 0
+    assert res["total_human_audits_pending"] == 1

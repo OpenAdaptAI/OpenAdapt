@@ -20,6 +20,21 @@ Signed commits are checked by people, not by a background database poller:
     halts the workflow for re-qualification as soon as the e-process or the
     lower bound shows SER > alpha_max.
 
+Assumptions the bounds rest on:
+
+  - Which commits are sampled does not depend on whether they are wrong
+    (the sampling coin is drawn before anyone knows the outcome).
+  - Verdicts are counted in the order their commits were sampled, not the
+    order they come back. A verdict that arrives before an earlier sampled
+    commit's verdict is held until the earlier one arrives, so a reviewer
+    who returns flagged commits faster than clean ones cannot push the
+    count over a threshold.
+  - Given every earlier sampled verdict, each verdict's chance of being a
+    flag is at most the rate under test (for halting) or at least it (for
+    certifying). The bounds are about that rate, not a finite cohort.
+  - With strict pending handling (the default), no certification is
+    granted while any sampled commit still waits for a verdict.
+
 Zero dependencies beyond the standard library and zero per-app logic.
 :mod:`openadapt.audit_sample` re-exports the public names.
 """
@@ -243,6 +258,9 @@ def one_sided_halt_evalue_mixture(
     for the composite null H0: p <= m0, and satisfies Ville's inequality:
         sup_{p <= m0} P_p(exists n >= 1 : E_n >= 1 / delta) <= delta.
     """
+    for p in grid_points:
+        if not (0.0 < p < 1.0):
+            raise ValueError(f"grid point {p} must be in (0, 1)")
     if n <= 0:
         return 1.0
     if m0 >= 1.0:
@@ -250,15 +268,19 @@ def one_sided_halt_evalue_mixture(
     if m0 <= 0.0:
         return math.inf if k > 0 else 1.0
 
-    # Build strictly above-null alternatives (adaptive grid above m0)
-    alts = [p for p in grid_points if p > m0 + 1e-6]
-    # Add geometric steps just above m0 so small excesses are also caught fast
+    # Every alternative must sit strictly between m0 and 1: one at or below
+    # m0 bets on clean verdicts and would halt a perfect workflow.
+    alts = [p for p in grid_points if m0 + 1e-6 < p < 1.0]
+    # Steps just above m0 so small excesses are also caught fast
     for mult in (1.5, 2.0, 3.0):
         cand = min(0.99, m0 * mult + 0.01)
-        if cand > m0 + 1e-6:
+        if m0 + 1e-6 < cand < 1.0:
             alts.append(cand)
     if not alts:
-        alts = [min(0.999, 0.5 * (m0 + 1.0))]
+        mid = 0.5 * (m0 + 1.0)
+        if not (m0 < mid < 1.0):
+            raise ValueError(f"no alternative lies strictly between m0={m0} and 1")
+        alts = [mid]
 
     log_terms: List[float] = []
     for p in alts:
@@ -444,40 +466,49 @@ def predictable_betting_cs(
         raise ValueError(f"delta must be in (0, 1), got {delta}")
 
     thresh = 1.0 / delta
-    # Evaluate on a dense grid to find the accepted region safely
-    grid = [i / grid_size for i in range(grid_size + 1)]
-    accepted = [m for m in grid if predictable_betting_wealth(outcomes, m) < thresh]
+    phat = sum(outcomes) / n
+
+    def accepts(m: float) -> bool:
+        return predictable_betting_wealth(outcomes, m) < thresh
+
+    # A uniform grid can step over a narrow acceptance region, so add a fine
+    # grid around the sample mean, scaled to its standard error.
+    width = 6.0 * math.sqrt(max(phat * (1.0 - phat), 1.0 / n) / n) + 2.0 / n
+    a, b = max(0.0, phat - width), min(1.0, phat + width)
+    local = [a + (b - a) * i / grid_size for i in range(grid_size + 1)]
+    cands = sorted({i / grid_size for i in range(grid_size + 1)} | set(local) | {phat})
+    accepted = [i for i, m in enumerate(cands) if accepts(m)]
     if not accepted:
-        phat = sum(outcomes) / n
-        return (phat, phat)
+        # The search found no endpoint: report the whole range rather than
+        # a single point that claims no uncertainty.
+        return (0.0, 1.0)
 
-    lo_acc = accepted[0]
-    hi_acc = accepted[-1]
-
-    # Refine lower endpoint between max(0, lo_acc - step) and lo_acc
-    step = 1.0 / grid_size
-    if lo_acc <= 0.0:
+    # Each endpoint lies between a rejected and an accepted candidate.
+    # Bisection keeps that bracket and the rejected side is returned, so the
+    # interval is never narrower than the true hull.
+    first, last = accepted[0], accepted[-1]
+    if first == 0:
         lower = 0.0
     else:
-        a, b = max(0.0, lo_acc - step), lo_acc
-        for _ in range(30):
+        a, b = cands[first - 1], cands[first]
+        for _ in range(40):
             mid = 0.5 * (a + b)
-            if predictable_betting_wealth(outcomes, mid) >= thresh:
-                a = mid
-            else:
+            if accepts(mid):
                 b = mid
+            else:
+                a = mid
         lower = a
 
-    if hi_acc >= 1.0:
+    if last == len(cands) - 1:
         upper = 1.0
     else:
-        a, b = hi_acc, min(1.0, hi_acc + step)
-        for _ in range(30):
+        a, b = cands[last], cands[last + 1]
+        for _ in range(40):
             mid = 0.5 * (a + b)
-            if predictable_betting_wealth(outcomes, mid) >= thresh:
-                b = mid
-            else:
+            if accepts(mid):
                 a = mid
+            else:
+                b = mid
         upper = b
 
     return (_clip01(lower), _clip01(upper))
@@ -496,6 +527,7 @@ def empirical_bernstein_cs(
     outcomes: Sequence[int],
     delta: float = 0.05,
     c_cap: float = 0.5,
+    running_intersection: bool = True,
 ) -> Tuple[float, float]:
     """Anytime-valid predictable plug-in Empirical Bernstein CS (WSR 2024, Thm 2).
 
@@ -503,6 +535,10 @@ def empirical_bernstein_cs(
       E[exp(lambda_i (mu - X_i) - (X_i - mu_hat_i)^2 psi_E(lambda_i)) | F_{i-1}] <= 1
     and symmetrically for (X_i - mu). Taking the running intersection across
     t = 1..n preserves strict anytime validity at level 1 - delta.
+
+    With ``running_intersection=False`` only the bound at time n is returned,
+    for a hypothetical stream whose last outcomes must not be hidden behind
+    an earlier, tighter bound.
     """
     if not outcomes:
         return (0.0, 1.0)
@@ -537,8 +573,12 @@ def empirical_bernstein_cs(
         center = sum_lam_x / sum_lam
         margin = (log_term + sum_v_psi) / sum_lam
 
-        best_lower = max(best_lower, _clip01(center - margin))
-        best_upper = min(best_upper, _clip01(center + margin))
+        if running_intersection:
+            best_lower = max(best_lower, _clip01(center - margin))
+            best_upper = min(best_upper, _clip01(center + margin))
+        else:
+            best_lower = _clip01(center - margin)
+            best_upper = _clip01(center + margin)
 
         s_prev += x
         v_sum += sq_err
@@ -654,8 +694,16 @@ class RiskLimitingAuditor:
         self._rng = random.Random(seed)
 
         self.total_signed_commits: int = 0
+        # Sampled commits with no verdict yet.
         self.pending: Dict[str, PendingAudit] = {}
+        # Verdicts counted so far, in the order their commits were sampled.
         self.resolved: List[ResolvedAudit] = []
+        # Verdicts that arrived before an earlier sampled commit's verdict;
+        # they are counted once every earlier one is in.
+        self.held: Dict[str, ResolvedAudit] = {}
+        self._seen_ids: set = set()
+        self._sample_order: List[str] = []
+        self._next_in_order: int = 0
         self._outcomes: List[int] = []
         self._running_obs_lower: float = 0.0
         self._running_obs_upper: float = 1.0
@@ -670,6 +718,11 @@ class RiskLimitingAuditor:
         """Record a new signed commit and decide whether to route it for human audit."""
         if not (0.0 < sample_rate <= 1.0):
             raise ValueError(f"sample_rate must be in (0, 1], got {sample_rate}")
+        # A commit counts once: replaying one clean commit must not add
+        # clean verdicts.
+        if commit_id in self._seen_ids:
+            raise ValueError(f"Duplicate commit_id: {commit_id}")
+        self._seen_ids.add(commit_id)
         self.total_signed_commits += 1
         sampled = (
             force_sample
@@ -677,8 +730,7 @@ class RiskLimitingAuditor:
             else (self._rng.random() < sample_rate)
         )
         if sampled:
-            if commit_id in self.pending:
-                raise ValueError(f"Duplicate pending commit_id: {commit_id}")
+            self._sample_order.append(commit_id)
             self.pending[commit_id] = PendingAudit(
                 commit_id=commit_id,
                 submitted_at_commit=self.total_signed_commits,
@@ -693,9 +745,21 @@ class RiskLimitingAuditor:
         human_flagged_error: bool,
         resolved_at_commit: Optional[int] = None,
     ) -> ResolvedAudit:
-        """Ingest a (possibly delayed) human screen-check verdict for a sampled commit."""
+        """Ingest a (possibly delayed) human screen-check verdict for a sampled commit.
+
+        The verdict is counted once the verdicts of every commit sampled
+        before it are in; until then it is held and still counts as pending.
+        """
         if commit_id not in self.pending:
             raise KeyError(f"commit_id {commit_id!r} is not in pending audit queue")
+        if isinstance(human_flagged_error, bool):
+            flagged = human_flagged_error
+        elif isinstance(human_flagged_error, int) and human_flagged_error in (0, 1):
+            flagged = bool(human_flagged_error)
+        else:
+            raise TypeError(
+                f"human_flagged_error must be a bool, got {human_flagged_error!r}"
+            )
         item = self.pending.pop(commit_id)
         now = (
             resolved_at_commit
@@ -707,14 +771,35 @@ class RiskLimitingAuditor:
             commit_id=commit_id,
             submitted_at_commit=item.submitted_at_commit,
             resolved_at_commit=now,
-            human_flagged_error=bool(human_flagged_error),
+            human_flagged_error=flagged,
             sampling_prob=item.sampling_prob,
             delay_commits=delay,
             metadata=item.metadata,
         )
-        self.resolved.append(rec)
-        self._outcomes.append(1 if human_flagged_error else 0)
+        self.held[commit_id] = rec
+        while self._next_in_order < len(self._sample_order):
+            ready = self.held.pop(self._sample_order[self._next_in_order], None)
+            if ready is None:
+                break
+            self.resolved.append(ready)
+            self._outcomes.append(1 if ready.human_flagged_error else 0)
+            self._next_in_order += 1
         return rec
+
+    @property
+    def n_awaiting(self) -> int:
+        """Sampled commits whose verdict is not counted yet (no verdict, or
+        one held behind an earlier sampled commit)."""
+        return len(self.pending) + len(self.held)
+
+    def _final_obs_upper(self, outcomes: Sequence[int]) -> float:
+        """The upper bound at the end of ``outcomes`` alone, without a running
+        intersection that would keep an earlier, tighter bound."""
+        if self.method == BoundMethod.EMPIRICAL_BERNSTEIN:
+            return empirical_bernstein_cs(
+                outcomes, delta=self.delta, running_intersection=False
+            )[1]
+        return self._raw_obs_bounds(outcomes)[1]
 
     def _raw_obs_bounds(self, outcomes: Sequence[int]) -> Tuple[float, float]:
         n = len(outcomes)
@@ -731,7 +816,7 @@ class RiskLimitingAuditor:
         """Compute current anytime-valid observed and debiased true SER bounds."""
         n = len(self._outcomes)
         k = sum(self._outcomes)
-        n_pending = len(self.pending)
+        n_pending = self.n_awaiting
 
         obs_lo, obs_hi = self._raw_obs_bounds(self._outcomes)
         # Running intersection preserves anytime validity for all CS methods
@@ -749,11 +834,15 @@ class RiskLimitingAuditor:
         true_hi = self.reviewer.upper_bound_true_ser(obs_hi)
         true_pt = self.reviewer.point_estimate_true_ser(p_obs_hat)
 
-        # Pending-adjusted conservative upper bound: what if all pending audits are errors?
+        # Pending-adjusted upper bound: what if every pending audit is an
+        # error? Computed at the end of that stream, never kept down by the
+        # clean prefix's tighter bound.
         if n_pending > 0:
             worst_outcomes = self._outcomes + [1] * n_pending
-            _, worst_obs_hi = self._raw_obs_bounds(worst_outcomes)
-            pending_worst_true_hi = self.reviewer.upper_bound_true_ser(worst_obs_hi)
+            worst_obs_hi = self._final_obs_upper(worst_outcomes)
+            pending_worst_true_hi = max(
+                true_hi, self.reviewer.upper_bound_true_ser(worst_obs_hi)
+            )
         else:
             pending_worst_true_hi = true_hi
 
@@ -781,7 +870,7 @@ class RiskLimitingAuditor:
         """Compute all three methods + fixed-sample Clopper-Pearson side by side."""
         n = len(self._outcomes)
         k = sum(self._outcomes)
-        n_pending = len(self.pending)
+        n_pending = self.n_awaiting
         m0_halt = self.reviewer.null_obs_upper(self.alpha_max)
         e_halt = one_sided_halt_evalue_mixture(n, k, m0_halt)
         p_obs_hat = (k / n) if n > 0 else 0.0
@@ -836,8 +925,9 @@ class AutonomyGovernor:
         anytime-valid lower bound on true SER exceeds `alpha_max`.
       - Certifies (`mode = CERTIFIED_AUTO`, `auto_sign_rate -> 1.0`,
         `audit_sample_rate -> min_sample_rate`) only when the anytime-valid
-        upper bound on true SER (including pending-audit adjustment when
-        `strict_pending_for_cert=True`) falls at or below `alpha_max`.
+        upper bound on true SER falls at or below `alpha_max`. With
+        `strict_pending_for_cert=True` (the default) no certification is
+        granted while any sampled commit still awaits a counted verdict.
       - Throttles (`mode = THROTTLED`) whenever the debiased empirical SER
         exceeds `alpha_max` or the upper bound is far above `alpha_max` with
         observed errors, raising `audit_sample_rate` and scaling down
@@ -973,11 +1063,16 @@ class AutonomyGovernor:
         e_cert = one_sided_certify_evalue_mixture(
             bounds.n_resolved, bounds.n_errors, m0_cert
         )
-        cert_via_e = (e_cert >= halt_threshold) and (
-            not self.strict_pending_for_cert or bounds.n_pending == 0
-        )
+        cert_via_e = e_cert >= halt_threshold
+        # An unresolved review could be an error; a strict governor waits for
+        # it rather than certify on the verdicts that happened to come back.
+        pending_blocks = self.strict_pending_for_cert and bounds.n_pending > 0
 
-        if bounds.n_resolved > 0 and (cert_upper <= self.alpha_max or cert_via_e):
+        if (
+            bounds.n_resolved > 0
+            and not pending_blocks
+            and (cert_upper <= self.alpha_max or cert_via_e)
+        ):
             self.mode = GovernorMode.CERTIFIED_AUTO
             self.auto_sign_rate = 1.0
             self.audit_sample_rate = self.min_sample_rate
@@ -1091,9 +1186,9 @@ def simulate_stream_replay(
 
     Models:
       - Random Bernoulli sampling at `sample_rate` (either fixed or governor-adapted).
-      - Delayed human verdicts arriving `delay_commits` commits after submission
-        (flushed at stream end only if `delay_commits == 0`; delayed items still
-        in flight at end of stream remain in `pending` until resolved).
+      - Delayed human verdicts arriving `delay_commits` commits after submission.
+        A verdict due after the last commit has not arrived when the replay
+        ends, so its audit stays pending.
       - Imperfect human reviewer verdicts sampled from `ReviewerNoiseModel`.
     """
     rev = reviewer or ReviewerNoiseModel()
@@ -1151,17 +1246,6 @@ def simulate_stream_replay(
         if gov.halted:
             break
 
-    # Flush any audits that arrive within delay_commits after stream end (if not halted)
-    if not gov.halted and in_flight:
-        for due_t, cid, terr in sorted(in_flight, key=lambda x: x[0]):
-            if terr == 1:
-                human_flag = rng.random() >= rev.eta_fn
-            else:
-                human_flag = rng.random() < rev.eta_fp
-            gov.ingest_human_audit(cid, human_flag, resolved_at_commit=due_t)
-            if gov.halted:
-                break
-
     final_bounds = gov.auditor.current_bounds()
     n_tot = len(signed_commit_errors)
     true_ser = sum(signed_commit_errors) / n_tot if n_tot else 0.0
@@ -1185,6 +1269,7 @@ def simulate_stream_replay(
         "commits_processed_before_halt": commits_processed_before_halt,
         "total_human_audits_resolved": final_bounds.n_resolved,
         "total_human_errors_flagged": final_bounds.n_errors,
+        "total_human_audits_pending": final_bounds.n_pending,
         "final_true_lower": round(final_bounds.true_lower, 4),
         "final_true_upper": round(final_bounds.true_upper, 4),
         "final_e_value_halt": round(final_bounds.e_value_halt, 3),
