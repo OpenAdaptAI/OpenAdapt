@@ -17,6 +17,7 @@ from typing import Any, Iterator
 
 from openadapt._evidence import (
     EvidenceKind,
+    FieldEvidence,
     Verdict,
     evaluate_field,
     has_negation_or_modal,
@@ -355,8 +356,7 @@ def _labelled_by_page(ob: CompiledFieldObligation, text: str) -> bool:
     labels = dict.fromkeys(m.group(1).strip() for m in _PAGE_LABEL_RE.finditer(text))
     scanned = _label_scan_text(ob.expected_value, text)
     results = {
-        label: evaluate_field(ob.expected_value, scanned, label=label, kind=kind)
-        for label in labels
+        label: _bound_field(ob.expected_value, scanned, label, kind) for label in labels
     }
     prefix = _id_prefix(ob)
     if prefix is not None:
@@ -408,6 +408,26 @@ def _other_ids_with_prefix(ob: CompiledFieldObligation, text: str) -> bool:
     return any(
         p == prefix and value.lower() != want for p, value in _structured_ids(text)
     )
+
+
+def _bound_field(
+    expected: str, text: str, label: str | None, kind: EvidenceKind = "auto"
+) -> FieldEvidence:
+    """The shared matcher's reading of ``expected`` in ``text`` under
+    ``label``, never where a tab parts the label's words: a tab ends a
+    ``Label<tab>value`` field's label (:func:`~openadapt.transducer_fields.
+    field_match`), so ``Zone\tCode: 7`` is ``Zone`` of ``Code: 7``, never
+    ``Zone Code`` of ``7``, as every field reader reads it. Each such
+    showing is masked, one ``_`` for each character."""
+    words = (label or "").strip().rstrip(":=#").split()
+    if len(words) > 1:
+        shown = re.compile(
+            r"(?<![\w-])" + r"\s+".join(map(re.escape, words)) + r"(?![\w-])", re.I
+        )
+        text = shown.sub(
+            lambda m: "_" * len(m.group()) if "\t" in m.group() else m.group(), text
+        )
+    return evaluate_field(expected, text, label=label, kind=kind)
 
 
 def _label_scan_text(expected: str, text: str) -> str:
@@ -462,7 +482,7 @@ def _value_in_text(
         return whole.verdict is Verdict.MATCH or _labelled_by_page(ob, text)
     scanned = _label_scan_text(ob.expected_value, text)
     results = [
-        evaluate_field(ob.expected_value, scanned, label=label, kind=kind)
+        _bound_field(ob.expected_value, scanned, label, kind)
         for label in _bind_labels(ob) or [None]
     ]
     bound = {r.verdict for r in results if r.basis == "label"}
@@ -615,7 +635,7 @@ def _write_value_proven(ob: CompiledFieldObligation, text: str) -> bool:
         if _has_unit_note(label):
             continue  # the shared matcher binds a label in any case: ``(mg)``
         scanned = _label_scan_text(ob.expected_value, text)
-        result = evaluate_field(ob.expected_value, scanned, label=label)
+        result = _bound_field(ob.expected_value, scanned, label)
         if result.basis == "label":
             # Each value bound to the label, a unit's case kept (``\u2212123
             # Mg per shipment`` is not ``\u2212123 mg per shipment``), a unit

@@ -288,7 +288,8 @@ def compile_write_obligations(
     )
     check_rx = re.compile(
         r"\b(?P<un>un)?(?:check|tick)(?:ing)?\s+(?:the\s+)?"
-        rf"(?:⟦(?P<ph>\d+)⟧|(?P<label>{_LABEL_LEAD}[\w{COMBINING_MARKS} /&-]{{0,40}}?))"
+        rf"(?:⟦(?P<ph>\d+)⟧|(?P<label>{_LABEL_LEAD}"
+        rf"(?:[\w{COMBINING_MARKS} /&-]|\.(?=\w)){{0,40}}?))"
         r"(?:\s+(?:checkbox|check\s+box|box|field))?\s*$",
         re.I,
     )

@@ -108,10 +108,11 @@ _LABEL_SEP = r"[:=](?!//)"
 
 #: What may follow a label's separator: a space, the end of the line, a
 #: letter or digit, a signed number (``Total:-1``, ``Total:\u22121``), or a
-#: quote opening a value (``R&D ID:'C'``, ``Note:"Albion"``), so a field
-#: shown with no space after its separator parts its line as one with a
-#: space does (``| R&D ID:'C'`` as ``| R&D ID: 'C'``).
-_AFTER_SEP = r"(?=\s|$|[^\W_]|[-+\u2212][\d.]|['\"][^\s'\"])"
+#: quote opening a value, a space inside it or not (``R&D ID:'C'``,
+#: ``Note:"Albion"``, ``Batch ID:' C'``), so a field shown with no space
+#: after its separator parts its line as one with a space does (``| R&D
+#: ID:'C'`` as ``| R&D ID: 'C'``).
+_AFTER_SEP = r"(?=\s|$|[^\W_]|[-+\u2212][\d.]|['\"][^\S\n]*[^\s'\"])"
 
 #: How a label starts: a letter in any script or a digit, perhaps after a
 #: ``%`` or ``#`` (``% Complete``, ``# Units``, ``\u00c9tage Code``, ``2nd
@@ -428,18 +429,32 @@ def _open_quotes(text: str) -> set[str]:
     open, read forward: one opens at the start or after a space or what
     :data:`_QUOTE_OPENS_AFTER` holds (``'See ``, ``Note: "See ``) and closes
     before no letter or digit; one inside a word is an apostrophe
-    (``Bob's Ref: ``, ``'Don't see ``), opening nothing nor closing."""
+    (``Bob's Ref: ``, ``'Don't see ``), opening nothing nor closing, and so
+    is a plural's possessive one before more words (``'See users' guide
+    at ``: :func:`_possessive`)."""
     open_: set[str] = set()
     for i, ch in enumerate(text):
         if ch not in "'\"":
             continue
         prev, nxt = text[i - 1 : i], text[i + 1 : i + 2]
         if ch in open_:
-            if not (nxt.isalnum() or nxt == "_"):
+            if not (nxt.isalnum() or nxt == "_" or _possessive(text, i)):
                 open_.discard(ch)
         elif not prev or prev.isspace() or prev in _QUOTE_OPENS_AFTER:
             open_.add(ch)
     return open_
+
+
+def _possessive(text: str, i: int) -> bool:
+    """The ``'`` at ``i`` of ``text`` is a plural's possessive apostrophe:
+    right after a word ending in ``s`` and before a space and another word
+    (``users' guide``), never a quote closing what it opened (``'tag'
+    Ref``, ``'See users'``)."""
+    return (
+        text[i] == "'"
+        and re.search(r"[^\W\d_][sS]\Z", text[:i]) is not None
+        and re.match(r"[^\S\n]+\w", text[i + 1 :]) is not None
+    )
 
 
 def _open_depth(text: str, opener: str, closer: str) -> int:
@@ -504,9 +519,14 @@ def uri_ends_as_asked(uri: str, text: str, a: int, b: int) -> bool:
 
 
 #: A ``;`` or ``,`` that separates a clause or field going on after it on
-#: its line (``See https://r.test/X., next item``), never one ending its
-#: line or field (``Ref: https://r.test/X.,``), which is the URI's own.
-_CLAUSE_SEPARATOR = re.compile(rf"[;,][^\S{LINE_BREAKS}]+[^\s|{FIELD_BARRIER}]")
+#: its line (``See https://r.test/X., next item``), or before a blanked
+#: label (:data:`FIELD_BARRIER`: ``Ref: https://r.test/X., Phase: Done``
+#: with ``Phase:`` blanked), never one ending its line or field (``Ref:
+#: https://r.test/X.,``), which is the URI's own.
+_CLAUSE_SEPARATOR = re.compile(
+    rf"[;,](?:[^\S{LINE_BREAKS}]+[^\s|{FIELD_BARRIER}]"
+    rf"|[^\S{LINE_BREAKS}]*{FIELD_BARRIER})"
+)
 
 
 def mask_uris(text: str) -> str:
@@ -547,6 +567,18 @@ def _uri_as_compared(token: str) -> str:
         nid, colon, nss = rest.partition(":")
         rest = f"{nid.lower()}{colon}{nss}"
     return f"{scheme.lower()}:{rest}"
+
+
+def fold_outside_uris(text: str) -> str:
+    """``text`` in one case, its space squashed, but for each URI in it
+    (:func:`iter_uri_spans`), kept as URIs compare (:func:`_uri_as_compared`):
+    ``Route: urn:demo:a to urn:demo:A`` reads ``route: urn:demo:a to
+    urn:demo:A``, never two of one URN."""
+    out, at = [], 0
+    for a, b in iter_uri_spans(text):
+        out += [text[at:a].lower(), _uri_as_compared(text[a:b])]
+        at = b
+    return " ".join("".join([*out, text[at:].lower()]).split())
 
 
 def uris_of(text: str) -> set[str]:

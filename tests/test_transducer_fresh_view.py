@@ -14349,3 +14349,132 @@ def test_r55_a_spaced_quantity_never_shifts_where_a_uri_ends(rate: str) -> None:
     assert not value_in_confirmed_writes(
         "urn:demo:A)B)", [f"Rate: {rate} (urn:demo:A)B)"]
     )
+
+
+def test_r56_a_tab_ends_a_label_in_runtime_and_obligations_alike() -> None:
+    from openadapt.transducer_v3_runtime import (
+        SavedWrite,
+        _field_entries,
+        _read_back_in,
+    )
+
+    row = "Zone\tCode: 7"
+    assert _field_entries(row, "Zone Code") == []
+    assert _field_entries(row, "Zone") == [("Zone", "Code: 7")]
+    assert not _read_back_in(SavedWrite("input|zone code", "7", 1, confirmed=True), row)
+    assert _read_back_in(
+        SavedWrite("input|zone code", "7", 1, confirmed=True), "Zone Code: 7"
+    )
+    obs = compile_write_obligations("Set Zone Code to '7'.")
+    assert not _r44_ok(obs, row)
+    assert _r44_ok(obs, "Zone Code: 7")
+
+
+@pytest.mark.parametrize("shown", ["' C'", '" C"'])
+def test_r56_an_inline_quoted_value_with_a_leading_space_is_its_own(
+    shown: str,
+) -> None:
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    pins = {"id": "B"}
+    write = CompiledFieldObligation("w", "write", "Phase", "Done")
+    text = f"Batch ID: B\nCarrier: Copper | Batch ID:{shown}\nPhase: Done"
+    assert not _shows_pins(text, pins)
+    assert not evaluate_reopened_record([write], text, ["Done"], pins).ok
+    clean = "Batch ID: B\nCarrier: Copper\nPhase: Done"
+    assert evaluate_reopened_record([write], clean, ["Done"], pins).ok
+
+
+@pytest.mark.parametrize("label", ["TLS 1.3", "v2.0", "Node.js"])
+def test_r56_a_checkbox_label_keeps_its_inner_period(label: str) -> None:
+    obs = compile_write_obligations(f"Check the {label} box. Set Phase to 'Done'.")
+    writes = [o.label for o in obs if o.kind == "write"]
+    assert label in writes and "Phase" in writes
+    assert not _r44_ok(obs, f"{label}: 0\nPhase: Done")
+    ends = compile_write_obligations("Check the Agree box. Set Phase to 'Done'.")
+    assert {o.label for o in ends if o.kind == "write"} == {"Agree", "Phase"}
+
+
+def test_r56_a_long_spelling_of_a_label_still_contradicts() -> None:
+    from openadapt.transducer_v3_runtime import SavedWrite, _read_back_in
+
+    w = SavedWrite("input|a b", "1", 1, confirmed=True)
+    assert not _read_back_in(w, "A B: 1\nA" + "_" * 16 + "B: 0")
+    assert not _read_back_in(w, "A B: 1\nA" + " " * 40 + "B: 0")
+    assert _read_back_in(w, "A B: 1")
+
+
+def test_r56_a_plural_possessive_never_closes_a_prose_quote() -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    uri = "urn:demo:X'"
+    row = "'See users' guide at urn:demo:X'"
+    assert not value_in_confirmed_writes(uri, [row])
+    assert not _shows_pins(row, {"record": uri})
+    assert value_in_confirmed_writes(uri, ["Bob's Ref: urn:demo:X'"])
+    assert value_in_confirmed_writes(uri, ["'tag' Ref: urn:demo:X'"])
+
+
+def test_r56_a_composite_uri_pin_keeps_each_uris_case_and_order() -> None:
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    text = "Route: urn:demo:a to urn:demo:A"
+    assert not _shows_pins(text, {"record": "urn:demo:A to urn:demo:a"})
+    assert _shows_pins(text, {"record": "urn:demo:a to urn:demo:A"})
+    write = CompiledFieldObligation("w", "write", "Phase", "Done")
+    pins = {"record": "urn:demo:A to urn:demo:a"}
+    assert not evaluate_reopened_record(
+        [write], text + "\nPhase: Done", ["Done"], pins
+    ).ok
+
+
+@pytest.mark.parametrize("sep", [",", ";"])
+def test_r56_a_uri_pin_with_its_period_before_another_field(sep: str) -> None:
+    pins = {"ref": "https://r.test/x/."}
+    write = CompiledFieldObligation("w", "write", "Phase", "Done")
+    text = f"Ref: https://r.test/x/.{sep} Phase: Done"
+    assert evaluate_reopened_record([write], text, ["Done"], pins).ok
+    eol = f"Ref: https://r.test/x/.{sep}\nPhase: Done"
+    assert not evaluate_reopened_record([write], eol, ["Done"], pins).ok
+
+
+def _r56_reopen_relabelled(saved: str, reopened: str) -> list[str]:
+    fill = {
+        "type": "fill_form",
+        "raw_action": {
+            "form_plan": {"fields": [{"selector": "#w", "name": saved, "value": "5"}]}
+        },
+    }
+    tr = SimplexTransducer(
+        _Agent([fill, _commit(), {"type": "click"}, {"type": "done"}]),
+        pinned={"name": "Delta Co"},
+    )
+    task = _task("relabelled")
+
+    def obs(value: str, label: str, **extra: Any) -> dict[str, Any]:
+        dom = [
+            {"selector": "#w", "tag": "input", "text": label, "value": value, **extra}
+        ]
+        return {"url": "https://app.test", "raw_observation": {
+            "dom_elements": dom + [{"selector": "Save", "tag": "button", "text": "Save"}],
+            "readback_text": "Name: Delta Co",
+        }}  # fmt: skip
+
+    tr.act(obs("", saved), task)
+    tr.act(obs("5", saved), task)
+    tr.act(obs("", saved), task)
+    for _ in range(3):
+        tr.act(obs("5", reopened, reopened=True), task)
+    return [str(r.outcome) for r in tr.get_state("r", "relabelled").receipts]
+
+
+@pytest.mark.parametrize(
+    "saved, reopened", [("Straße", "STRASSE"), ("Record ID", "Record_ID")]
+)
+def test_r56_a_reopened_control_matches_its_label_as_labels_compare(
+    saved: str, reopened: str
+) -> None:
+    assert "VERIFIED" in _r56_reopen_relabelled(saved, saved)
+    assert "VERIFIED" in _r56_reopen_relabelled(saved, reopened)
+    assert "VERIFIED" not in _r56_reopen_relabelled(saved, "Other")

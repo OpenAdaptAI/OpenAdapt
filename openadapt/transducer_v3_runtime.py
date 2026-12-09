@@ -39,8 +39,10 @@ from openadapt.transducer_fields import (
     _LIST_MARK,
     _VALUE,
     COMBINING_MARKS,
+    TAB_FIELD,
     _field_spans,
     current_fields,
+    fold_outside_uris,
     label_key,
     mask_uris,
     mask_uris_but,
@@ -380,9 +382,13 @@ def _bare_label(control: Control) -> str:
 def _norm_key(key: str) -> str:
     """A field key as keys compare: without its label's separator
     (``input|dose:`` is ``input|dose``, a separator shown on one screen only)
-    and in any case (``input|weight (Mg)``, a sibling's key,
-    :func:`_sibling_keys`, is the field ``input|weight (mg)``)."""
-    return key.rstrip(" :").lower()
+    and its label as labels compare (:func:`~openadapt.transducer_fields.
+    label_key`: ``input|weight (Mg)``, a sibling's key,
+    :func:`_sibling_keys`, is the field ``input|weight (mg)``,
+    ``input|STRASSE`` is ``input|stra\u00dfe``, ``input|Record_ID`` is
+    ``input|record id``)."""
+    tag, bar, label = key.rpartition("|")
+    return f"{tag.lower()}{bar}{label_key(label)}".rstrip(" :")
 
 
 def _cased_key(key: str, label: str) -> str:
@@ -608,14 +614,18 @@ def _labelled_at(part: str, at: int, want: str) -> int | None:
     (``C\u1ea5p``, ``C\u00e2\u0301p``, ``Ca\u0302\u0301p``), each case
     (``STRASSE`` is ``Stra\u00dfe``), its words apart by spaces or
     underscores (``Start Date`` is ``start_date``); a combining mark after
-    it is still its own (``Cafe\u0301`` is no ``Cafe``)."""
+    it is still its own (``Cafe\u0301`` is no ``Cafe``), however many spaces
+    or underscores apart (``A________B`` is ``A B``)."""
     if at >= len(part) or part[at].isspace() or part[at] == "_":
         return None
-    for end in range(at + 1, min(len(part), at + 3 * len(want) + 4) + 1):
+    for end in range(at + 1, len(part) + 1):
         if part[end - 1] in " _" or re.match(f"[{COMBINING_MARKS}]", part[end:]):
             continue
-        if label_key(part[at:end]) == want:
+        key = label_key(part[at:end])
+        if key == want:
             return end
+        if len(key) > len(want):
+            return None  # a key only grows as its label goes on
     return None
 
 
@@ -666,6 +676,15 @@ def _field_entries(text: str, label: str, bare: bool = True) -> list[tuple[str, 
     # obligation matcher reads them.
     for n, row in enumerate(rows):
         for a, b in _row_fields(row):
+            # A ``Label<tab>value`` field is read as shown (:func:`~openadapt.
+            # transducer_fields.field_match`), its tab never squashed into
+            # its label: ``Zone\tCode: 7`` is ``Zone`` of ``Code: 7``, never
+            # ``Zone Code`` of ``7``, as the obligation matcher reads it.
+            tab = TAB_FIELD.match(row[a:b])
+            if tab and tab["label"].strip():
+                if label_key(tab["label"]) == want and tab["value"].strip():
+                    out.append((tab["label"].strip(), _squash(tab["value"])))
+                continue
             part = re.sub(r"[^\S\n]+", " ", row[a:b])
             rest = row[b:]
             out += _part_entries(part, want, rest, rows[n + 1 :], bare)
@@ -1112,13 +1131,16 @@ def _shows_pins(text: str, pins: Mapping[str, str]) -> bool:
         # ``'``) shows only with it, never the bracket or quote around one
         # (``(urn:example:P)`` is no ``urn:example:P)``): :func:`~openadapt.
         # transducer_fields.shows_whole_uri`.
+        # A pin holding a URI is compared with each URI in its own case on
+        # both sides (:func:`~openadapt.transducer_fields.fold_outside_uris`):
+        # ``urn:demo:A to urn:demo:a`` is never ``urn:demo:a to urn:demo:A``.
         if uri_spans(value):
             raw = mask_uris_but(values, uris_of(value))
+            pin, shown = fold_outside_uris(str(value)), fold_outside_uris(raw)
         else:
             raw = mask_uris(values)
-        if not (
-            _whole_token(pin, _norm_text(raw)) and shows_whole_uri(str(value), values)
-        ):
+            shown = _norm_text(raw)
+        if not (_whole_token(pin, shown) and shows_whole_uri(str(value), values)):
             return False
         if has_quantity(str(value)) and not quantity_count(str(value), raw):
             # A unit in the case it was pinned in, read whole on the text as
