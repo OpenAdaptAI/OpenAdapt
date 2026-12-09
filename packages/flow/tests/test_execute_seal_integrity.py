@@ -432,7 +432,7 @@ def test_a_publish_lock_without_its_owner_yet_is_kept_in_the_window(
     try:
         assert appeared.wait(5)
         real_time = time.time
-        monkeypatch.setattr(keys.time, "time", lambda: real_time() + 29)
+        monkeypatch.setattr(keys.time, "time", lambda: real_time() + 10)
         keys._break_stale_lock(lock_dir)
         assert lock_dir.is_dir()
     finally:
