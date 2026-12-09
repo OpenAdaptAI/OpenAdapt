@@ -796,6 +796,45 @@ def _synthetic_scrub_off():
             os.environ["OPENADAPT_FLOW_SCRUB"] = scrub
 
 
+def _flow_signs_synthetic_with_demo_key() -> bool:
+    """Whether the installed Flow signs a synthetic run's receipt with its
+    demo key (``demo_signer_for`` and ``receipt_after_run(synthetic=...)``)."""
+    import inspect
+
+    try:
+        from openadapt_flow.offline_seal import demo_signer_for  # noqa: F401
+        from openadapt_flow.receipt_record import receipt_after_run
+    except ImportError:
+        return False
+    try:
+        return "synthetic" in inspect.signature(receipt_after_run).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+@contextmanager
+def _older_flow_receipts_off():
+    """Turn receipts off for a Flow that has no demo key.
+
+    Such a Flow (4.2.0 and earlier) signs the tutorial's receipt with this
+    computer's Seal key, and a run on the synthetic app is never signed with
+    that key. Receipts are off even when the operator turned them on; the
+    previous value is restored afterwards.
+    """
+    if _flow_signs_synthetic_with_demo_key():
+        yield
+        return
+    previous = os.environ.get("OPENADAPT_RECEIPT")
+    os.environ["OPENADAPT_RECEIPT"] = "off"
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("OPENADAPT_RECEIPT", None)
+        else:
+            os.environ["OPENADAPT_RECEIPT"] = previous
+
+
 def _quickstart_root(out: Optional[Path]) -> Path:
     if out is None:
         root = Path(_DEFAULT_QUICKSTART_DIR).resolve()
@@ -1352,7 +1391,7 @@ def _engine_tutorial(
         argv.append("--break-it")
     argv.extend(extra)
     try:
-        with _synthetic_scrub_off():
+        with _synthetic_scrub_off(), _older_flow_receipts_off():
             code = _invoke_flow(argv)
     except Exception as error:
         if _is_externally_managed_error(error):

@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -1396,3 +1397,57 @@ def test_an_older_flow_never_signs_a_synthetic_run_with_the_seal_key(
     assert engine.write_run_receipts([real], synthetic=False) == 1
     assert signed == [real]
     assert verify_run_receipt(real, local_registry()).ok
+
+
+@pytest.mark.parametrize("operator", [None, "on"])
+def test_guided_quickstart_on_an_older_flow_signs_no_receipt(
+    tmp_path, monkeypatch, operator
+):
+    """``quickstart --guided`` runs Flow's own tutorial. A Flow without a demo
+    key (4.2.0) would sign it with this computer's Seal key, so receipts are
+    off for that run, even when the operator turned them on."""
+    import openadapt_flow.offline_seal as offline_seal
+    import openadapt_flow.receipt_record as receipt_record
+
+    import openadapt.cli as cli
+
+    def older_receipt_after_run(run_dir, env=None, *, require_opt_in=False):
+        return None
+
+    monkeypatch.delattr(offline_seal, "demo_signer_for")
+    monkeypatch.setattr(receipt_record, "receipt_after_run", older_receipt_after_run)
+    if operator is None:
+        monkeypatch.delenv("OPENADAPT_RECEIPT", raising=False)
+    else:
+        monkeypatch.setenv("OPENADAPT_RECEIPT", operator)
+    seen = []
+
+    def tutorial(argv):
+        seen.append((list(argv), os.environ.get("OPENADAPT_RECEIPT")))
+        return 0
+
+    monkeypatch.setattr(cli, "_invoke_flow", tutorial)
+    out = tmp_path / "qs"
+    result = CliRunner().invoke(main, ["quickstart", "--guided", "--out", str(out)])
+    assert result.exit_code == 0, result.output
+    assert len(seen) == 1
+    argv, mode = seen[0]
+    assert argv[0] == "tutorial" and "--guided" in argv
+    assert mode == "off"
+    assert os.environ.get("OPENADAPT_RECEIPT") == operator
+
+
+def test_guided_quickstart_on_a_current_flow_keeps_receipts(tmp_path, monkeypatch):
+    import openadapt.cli as cli
+
+    monkeypatch.delenv("OPENADAPT_RECEIPT", raising=False)
+    seen = []
+    monkeypatch.setattr(
+        cli,
+        "_invoke_flow",
+        lambda argv: seen.append(os.environ.get("OPENADAPT_RECEIPT")) or 0,
+    )
+    out = tmp_path / "qs"
+    result = CliRunner().invoke(main, ["quickstart", "--guided", "--out", str(out)])
+    assert result.exit_code == 0, result.output
+    assert seen == [None]

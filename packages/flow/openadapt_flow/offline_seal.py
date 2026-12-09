@@ -266,15 +266,24 @@ def parse_report(raw: bytes) -> dict[str, Any]:
 
     Strict UTF-8 (a byte-order mark refuses), no repeated key, an object:
     every reader that signs, or picks a signer, parses a report this one way.
-    Nested deeper than the parser goes is a ``ValueError`` too.
+    Nested deeper than the parser goes is a ``ValueError`` too, and so is
+    ``NaN``, ``Infinity`` or ``-Infinity``, which JSON doesn't have.
     """
     try:
-        report = loads_strict(raw.decode("utf-8"))
+        report = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_no_duplicate_keys,
+            parse_constant=_reject_nonstandard_json_constant,
+        )
     except RecursionError:
         raise ValueError("report.json is nested too deeply") from None
     if not isinstance(report, dict):
         raise ValueError("report.json is not an object")
     return report
+
+
+def _reject_nonstandard_json_constant(name: str) -> Any:
+    raise ValueError(f"report.json holds {name}, which is not JSON")
 
 
 def is_synthetic_run_report(report_bytes: bytes) -> bool:

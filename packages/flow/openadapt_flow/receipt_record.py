@@ -1059,15 +1059,20 @@ def report_bytes_or_refuse(
     from openadapt_flow.offline_seal import ManifestUnreadable
 
     path = Path(run_dir) / "report.json"
+    sealed = Path(f"{path}{sealed_set.SEALED_SUFFIX}")
+    if not _both_absent(path) and not _both_absent(sealed):
+        # Plaintext beside ciphertext: two reports, so no one report to read.
+        raise ManifestUnreadable(f"{path} and {sealed} are both present")
     unreadable = (OSError, ValueError, CryptoError, at_rest.AtRestRefused)
     try:
         return sealed_set.read_bytes(path)
     except unreadable as exc:
-        # Only both names confirmed absent mean no report (e.g. a paused
-        # run's set, not finished). A dangling link, a directory, a name that
-        # can't be looked at, or ciphertext no set header names is a report
-        # that can't be read.
-        if _both_absent(path, Path(f"{path}{sealed_set.SEALED_SUFFIX}")):
+        # Only both names confirmed absent, with no finished set that may
+        # have recorded one, mean no report (e.g. a paused run's set, not
+        # finished). A dangling link, a directory, a name that can't be
+        # looked at, ciphertext no set header names, or a finished set that
+        # doesn't match its index is a report that can't be read.
+        if _both_absent(path, sealed) and not _finished_set_failed(path, exc):
             return None
         root = sealed_set.sealed_root(path)
         if key and root is not None:
@@ -1077,6 +1082,23 @@ def report_bytes_or_refuse(
             except unreadable:
                 pass
         raise ManifestUnreadable(str(path)) from exc
+
+
+def _finished_set_failed(path: Path, exc: BaseException) -> bool:
+    """Whether reading ``path`` failed inside a finished sealed set for any
+    reason but "not in its index": a report it recorded may be missing."""
+    from openadapt_flow import sealed_set
+
+    if isinstance(exc, FileNotFoundError):
+        return False
+    root = sealed_set.sealed_root(path)
+    if root is None:
+        return False
+    try:
+        header = sealed_set.read_header(root)
+    except (OSError, ValueError):
+        return True
+    return isinstance(header.get("index"), str)
 
 
 def _both_absent(*paths: Path) -> bool:

@@ -333,3 +333,85 @@ def test_resume_command_refuses_a_manifest_with_a_repeated_key(
     monkeypatch.setattr(CheckpointStore, "read_pending", lambda _self: pause)
     assert main(["resume", str(run)]) == 3
     assert "Resume REFUSED" in capsys.readouterr().out
+
+
+# -- 10. plaintext beside ciphertext, or a finished set missing its report -----
+
+
+def test_resume_refuses_a_plaintext_report_beside_ciphertext(tmp_path, monkeypatch):
+    resume_mod, leased = _resume_up_to_lease(monkeypatch)
+    run = _paused(tmp_path)
+    (run / "report.json").write_bytes(json.dumps(REPORT).encode())
+    (run / "report.json.enc").write_bytes(b"\x00ciphertext")
+    replayer = SimpleNamespace(synthetic_app=False)
+    with pytest.raises(ManifestUnreadable):
+        resume_mod.resume(run, replayer)
+    assert leased == [] and replayer.synthetic_app is False
+
+
+def test_a_finished_set_missing_its_recorded_report_refuses(tmp_path, monkeypatch):
+    from openadapt_flow import at_rest
+    from openadapt_flow.receipt_record import report_bytes_or_refuse
+
+    from .test_synthetic_receipts import (
+        _encrypted_env,
+        _encrypted_run,
+        _unfinished_encrypted_run,
+    )
+
+    _encrypted_env(tmp_path, monkeypatch)
+    try:
+        run = _encrypted_run(tmp_path, "finished", synthetic=True)
+        assert report_bytes_or_refuse(run) is not None
+        (run / "report.json.enc").unlink()
+        with pytest.raises(ManifestUnreadable):
+            report_bytes_or_refuse(run)
+        # A set never finished still has no report.
+        unfinished = _unfinished_encrypted_run(tmp_path, "unfinished")
+        for name in ("report.json", "report.json.enc"):
+            (unfinished / name).unlink(missing_ok=True)
+        assert report_bytes_or_refuse(unfinished) is None
+    finally:
+        at_rest._reset_for_tests()
+
+
+# -- 11. NaN and Infinity are not JSON ------------------------------------------
+
+
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+def test_resume_refuses_a_report_with_a_nonstandard_constant(
+    tmp_path, monkeypatch, constant
+):
+    resume_mod, leased = _resume_up_to_lease(monkeypatch)
+    run = _paused(tmp_path)
+    (run / "report.json").write_bytes(
+        b'{"synthetic_app": false, "score": ' + constant.encode() + b"}"
+    )
+    replayer = SimpleNamespace(synthetic_app=False)
+    with pytest.raises(ManifestUnreadable):
+        resume_mod.resume(run, replayer)
+    assert leased == [] and replayer.synthetic_app is False
+
+
+# -- 12. the resume command calls resume() after its module was imported -------
+
+
+def test_resume_command_survives_an_earlier_import_of_the_resume_module(
+    tmp_path, monkeypatch, capsys, approver
+):
+    """Importing ``runtime.durable.resume`` first binds the package's
+    ``resume`` name to that module; the command still calls the function."""
+    import importlib
+
+    from openadapt_flow.__main__ import main
+
+    from .test_cli_new_commands import _approve, _install_fake_browser, _paused_run
+
+    importlib.import_module("openadapt_flow.runtime.durable.resume")
+    run = _paused_run(tmp_path)
+    assert _approve(run, approver) == 0
+    (run / "report.json").symlink_to(run / "gone.json")
+    _install_fake_browser(monkeypatch, {})
+    rc = main(["resume", str(run), "--require-approval", "--url", "http://app"])
+    assert rc == 3
+    assert "Resume REFUSED" in capsys.readouterr().out

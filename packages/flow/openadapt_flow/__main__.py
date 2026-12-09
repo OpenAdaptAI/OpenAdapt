@@ -4678,8 +4678,8 @@ def _was_rolled_back(run_dir: Path) -> bool:
 
 def _cmd_resume(args: argparse.Namespace) -> int:
     from openadapt_flow import crypto
-    from openadapt_flow.runtime.durable import resume, resume_point
     from openadapt_flow.runtime.durable.checkpoint import CheckpointStore
+    from openadapt_flow.runtime.durable.resume import resume, resume_point
 
     run_dir = Path(args.run_dir)
     # Encrypted runs (OPENADAPT_BUNDLE_KEY set) need the key to read the pause;
