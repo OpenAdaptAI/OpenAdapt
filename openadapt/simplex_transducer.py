@@ -1333,11 +1333,23 @@ class OpaqueCredentialVault:
                         if m.end() > m.start()
                     ]
             out, at = [], 0
-            # Leftmost first, the longest of those: none overlaps another.
-            for start, end, handle in sorted(spans, key=lambda s: (s[0], s[0] - s[1])):
-                if start >= at:
-                    out += [value[at:start], handle]
-                    at = end
+            # Leftmost first, the longest of those. Overlapping spans (``abc``
+            # and ``cdefghij`` in ``abcdefghij``) are one: the whole of their
+            # union becomes the handle of each secret that reaches past the
+            # rest, so no character of any secret is ever left in the text.
+            ordered = sorted(spans, key=lambda s: (s[0], s[0] - s[1]))
+            i = 0
+            while i < len(ordered):
+                start, end, handle = ordered[i]
+                handles = [handle]
+                i += 1
+                while i < len(ordered) and ordered[i][0] < end:
+                    if ordered[i][1] > end:
+                        end = ordered[i][1]
+                        handles.append(ordered[i][2])
+                    i += 1
+                out += [value[at:start], *dict.fromkeys(handles)]
+                at = end
             return "".join(out) + value[at:]
         if isinstance(value, dict):
             return {
@@ -4594,12 +4606,13 @@ class SimplexTransducer:
                     # Saved on a screen of another record: a restart never
                     # verifies it either, typed values or not.
                     safe_summary["off_record"] = True
-                if self._v3.submitted_form(state):
-                    # The form it submitted, typed into or not, so a restart
-                    # judges only that form's fields for a save-only commit.
-                    safe_summary["submitted_form"] = self.vault.redact(
-                        self._v3.submitted_form(state)
-                    )
+                # The form it submitted, typed into or not, so a restart
+                # judges only that form's fields for a save-only commit; ``""``
+                # when not known, so a retry never keeps a form an earlier run
+                # of this commit logged.
+                safe_summary["submitted_form"] = self.vault.redact(
+                    self._v3.submitted_form(state)
+                )
                 # The order saves ran in, a retry included, so a restart knows
                 # which commit ran last (:func:`_last_executed_commit`).
                 safe_summary["executed_seq"] = 1 + max(

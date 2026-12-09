@@ -7392,3 +7392,409 @@ def test_r20_a_cold_restart_keeps_a_save_only_commits_form(tmp_path: Path) -> No
     state = second.get_state("r", name)
     assert second._v3.ep(state).submitted_form == "A"
     assert not second._v3.has_contradicted_obligation(state)
+
+
+# -- vanished labels, URLs, ambiguous saves, dedup, forms, units, WAL, vault (Codex R21) --
+
+
+def test_r21_a_vanished_label_still_contradicts_its_write() -> None:
+    fill = {"type": "fill", "target_name": "field_7", "text": "Ready"}
+    tr = SimplexTransducer(
+        _Agent([fill, _commit(), {"type": "click"}, {"type": "click"}]),
+        pinned={"name": "Delta Co"},
+        config=_R15_CONFIG,
+    )
+    name = "r21-vanished-label"
+    task = _r18_task(name)
+    tr.act(_screen(_input("field_7", "Notes", id="n7")), task)
+    tr.act(_screen(_input("field_7", "Notes", "Ready", id="n7")), task)  # save
+    assert [w.named for w in _r8_writes(tr, name)] == [True]
+    # The same element, its label gone and its HTML name its selector.
+    gone = {"id": "n7", "name": "field_7", "reopened": True}
+    tr.act(_screen(_input("field_7", "", "Rejected", **gone)), task)
+    state = tr.get_state("r", name)
+    assert [w.contradicted for w in _r8_writes(tr, name)] == [True]
+    assert tr._v3.has_contradiction(state)
+    # Matching, it still confirms nothing: no label says it is the field.
+    tr.act(_screen(_input("field_7", "", "Ready", **gone)), task)
+    assert [w.confirmed for w in _r8_writes(tr, name)] == [False]
+
+
+def test_r21_a_url_is_never_the_rest_of_a_longer_label() -> None:
+    from openadapt.transducer_v3_runtime import (
+        SavedWrite,
+        _field_entries,
+        _read_back_in,
+    )
+
+    text = "Name: Delta Co\nWebsite https://wrong.test\nHistory: https://right.test"
+    assert _field_entries(text, "website") == [("Website", "https://wrong.test")]
+    w = SavedWrite(
+        field_key="input|website", value="https://right.test", commit_index=1
+    )
+    assert not _read_back_in(w, text)
+    for shown in ("mailto:a@b.test", "tel:5550100", "ftp://files.test"):
+        assert _field_entries(f"Contact {shown}", "contact") == [("Contact", shown)]
+
+
+def _r21_ambiguous(dose: str, note: str, reopened: bool = False) -> dict[str, Any]:
+    """Form A's Dose and form B's Notes, their Save buttons at one selector
+    and with no DOM id."""
+    dom = [
+        _input("#a", "Dose", dose, form="A", reopened=reopened),
+        {"selector": "Save", "tag": "button", "text": "Save", "form": "A"},
+        _input("#n", "Notes", note, form="B", reopened=reopened),
+        {"selector": "Save", "tag": "button", "text": "Save", "form": "B"},
+    ]
+    raw = {"dom_elements": dom, "readback_text": "Name: Delta Co"}
+    return {"url": "https://app.test", "raw_observation": raw}
+
+
+def test_r21_an_ambiguous_save_never_verifies_both_forms_drafts() -> None:
+    fill_d = {"type": "fill", "target_name": "#a", "text": "5"}
+    fill_n = {"type": "fill", "target_name": "#n", "text": "Ready"}
+    save = {"type": "click", "target_name": "Save", "is_commit": True}
+    tr = SimplexTransducer(
+        _Agent([fill_d, fill_n, save, {"type": "click"}] + [{"type": "done"}] * 3),
+        pinned={"name": "Delta Co"},
+        config=_R15_CONFIG,
+        rung2_verifier=_r15_verifier("Name: Delta Co\nDose: 5\nNotes: Ready"),
+    )
+    name = "r21-ambiguous-save"
+    task = {**_task(name), "instruction": R14_TWO + " Save it."}
+    tr.act(_r21_ambiguous("", ""), task)
+    tr.act(_r21_ambiguous("5", ""), task)
+    tr.act(_r21_ambiguous("5", "Ready"), task)  # one click on an ambiguous Save
+    state = tr.get_state("r", name)
+    assert tr._v3.ep(state).submitted_form == ""
+    tr.act(_r21_ambiguous("5", "Ready", reopened=True), task)
+    assert {w.commit_index for w in tr._v3.unseen_writes(state)} == {1}
+    for _ in range(3):
+        tr.act(_r14_blank(), task)
+    assert "VERIFIED" not in _outcomes(state)
+
+
+def test_r21_a_refused_view_keeps_a_case_or_view_distinct_value() -> None:
+    from openadapt.transducer_v3_runtime import _newly_shown
+
+    kept = [("weight (Mg)", "", "5", 1)]
+    assert _newly_shown(kept, [("weight (mg)", "", "5", 2)]) == [
+        ("weight (mg)", "", "5", 2)
+    ]
+    kept = [("order status", "", "Ready", 1), ("status", "", "Cancelled", 1)]
+    assert _newly_shown(kept, [("status", "", "Cancelled", 2)]) == [
+        ("status", "", "Cancelled", 2)
+    ]
+    tr = SimplexTransducer(
+        _Agent([_commit(), {"type": "click"}, {"type": "click"}]),
+        config=_R15_CONFIG,
+    )
+    name = "r21-refused-view"
+    task = _r18_task(name, _R18_ORDER)
+    tr.act(_screen(_input("#o", "Order Status", "Ready")), task)  # save
+    both = (
+        _input("#o", "Order Status", "Ready", reopened=True),
+        _input("#s", "Status", "Cancelled", reopened=True),
+    )
+    tr.act(_screen(*both), task)
+    state = tr.get_state("r", name)
+    assert not tr._v3.has_contradicted_obligation(state)
+    alone = [_input("#s", "Status", "Cancelled", reopened=True)]
+    refused = {"dom_elements": alone, "verified": False, "verified_commit_indices": [1]}
+    tr.act({"url": "https://app.test", "raw_observation": refused}, task)
+    assert tr._v3.has_contradicted_obligation(state)
+
+
+def _r21_order_forms(
+    status: str, note: str, text: str = "Name: Delta Co", reopened: bool = False
+) -> dict[str, Any]:
+    """Form A's Order Status; form B's Notes and a Status of its own."""
+    dom = [
+        _input("#os", "Order Status", status, form="A", reopened=reopened),
+        {"selector": "SaveA", "tag": "button", "text": "Save A", "form": "A"},
+        _input("#n", "Notes", note, form="B", reopened=reopened),
+        _input("#bs", "Status", "Ready", form="B", reopened=reopened),
+        {"selector": "SaveB", "tag": "button", "text": "Save B", "form": "B"},
+    ]
+    raw = {"dom_elements": dom, "readback_text": text}
+    return {"url": "https://app.test", "raw_observation": raw}
+
+
+def test_r21_another_forms_control_never_clears_the_records_text() -> None:
+    save_a = {"type": "click", "target_name": "SaveA", "is_commit": True}
+    save_b = {"type": "click", "target_name": "SaveB", "is_commit": True}
+    fill_s = {"type": "fill", "target_name": "#os", "text": "Ready"}
+    fill_n = {"type": "fill", "target_name": "#n", "text": "Late"}
+    tr = SimplexTransducer(
+        _Agent([fill_s, save_a, fill_n, save_b, {"type": "click"}, {"type": "click"}]),
+        pinned={"name": "Delta Co"},
+        config=_R15_CONFIG,
+    )
+    name = "r21-text-owner"
+    task = {
+        **_task(name),
+        "instruction": "Open the record named 'Delta Co' and set Order Status "
+        "to 'Ready' and Notes to 'Late'. Save it.",
+    }
+    tr.act(_r21_order_forms("", ""), task)
+    tr.act(_r21_order_forms("Ready", ""), task)  # save A
+    tr.act(_r21_order_forms("Ready", ""), task)
+    tr.act(_r21_order_forms("Ready", "Late"), task)  # save B
+    state = tr.get_state("r", name)
+    tr.act(_r21_order_forms("Ready", "Late", "Name: Delta Co\nStatus: Cancelled"), task)
+    assert tr._v3.has_contradicted_obligation(state)
+    only_b = [_input("#bs", "Status", "Ready", form="B", reopened=True)]
+    tr.act(_screen(*only_b), task)
+    assert tr._v3.has_contradicted_obligation(state)
+
+
+def test_r21_a_plan_name_never_names_another_forms_control() -> None:
+    save_a = {"type": "click", "target_name": "SaveA", "is_commit": True}
+    save_b = {"type": "click", "target_name": "SaveB", "is_commit": True}
+    plan = _r13_plan(_r13_field("notes", "Notes", "", "Ready"))
+    fill = {"type": "fill", "target_name": "notes", "text": "Late"}
+    tr = SimplexTransducer(
+        _Agent([plan, save_a, fill, save_b]),
+        pinned={"name": "Delta Co"},
+        config=SupervisorConfig(require_fresh_view_for_saves=False),
+    )
+    name = "r21-plan-form"
+    for obs in (
+        _r20_notes("A", ""),
+        _r20_notes("A", "", "Ready"),  # save form A
+        _r20_notes("B", ""),
+        _r20_notes("B", "Comment", "Late"),  # save form B
+    ):
+        tr.act(obs, _task(name))
+    writes = [(w.field_key, w.container, w.named) for w in _r8_writes(tr, name)]
+    assert writes == [("input|notes", "A", True), ("input|comment", "B", True)]
+
+
+def test_r21_an_id_less_sibling_never_lends_its_label() -> None:
+    fill = {
+        "type": "fill",
+        "target_name": ".input",
+        "label": "Weight (Mg)",
+        "text": "5",
+    }
+    tr = SimplexTransducer(
+        _Agent([fill, _commit(), {"type": "click"}]),
+        pinned={"name": "Delta Co"},
+        config=SupervisorConfig(require_fresh_view_for_saves=False),
+    )
+    name = "r21-sibling-label"
+
+    def screen(weight: str, shown: str = "Weight (Mg)", reopened: bool = False) -> Any:
+        return _screen(
+            _input(".input", shown, weight, form="A", reopened=reopened),
+            _input(".input", "Notes", "", form="A", reopened=reopened),
+        )
+
+    tr.act(screen(""), _task(name))
+    tr.act(screen("5"), _task(name))  # save
+    assert [w.label for w in _r8_writes(tr, name)] == ["Weight (Mg)"]
+    tr.act(screen("5", "Weight (mg)", reopened=True), _task(name))
+    assert [w.confirmed for w in _r8_writes(tr, name)] == [False]
+
+
+def test_r21_a_plan_names_its_unit_in_its_own_case() -> None:
+    from openadapt.transducer_v3_runtime import _read_back_in
+
+    plan = _r13_plan(_r13_field("#w", "Weight (Mg)", "", "5"))
+    tr = SimplexTransducer(
+        _Agent([plan, _commit(), {"type": "click"}]),
+        pinned={"name": "Delta Co"},
+        config=SupervisorConfig(require_fresh_view_for_saves=False),
+    )
+    name = "r21-plan-unit"
+    tr.act(_screen(_input("#w")), _task(name))
+    tr.act(_screen(_input("#w", "", "5")), _task(name))  # save
+    (w,) = _r8_writes(tr, name)
+    assert w.label == "Weight (Mg)"
+    assert not _read_back_in(w, "Name: Delta Co\nWeight (mg): 5")
+    tr.act(_screen(_input("#w", "Weight (mg)", "5", reopened=True)), _task(name))
+    assert [w.confirmed for w in _r8_writes(tr, name)] == [False]
+
+
+def test_r21_a_unit_inside_the_value_keeps_its_case() -> None:
+    from openadapt.transducer_v3_runtime import (
+        _all_are,
+        _value_is,
+        _values_equal_or_same_date,
+    )
+
+    for want, seen in (("5 Mg", "5 mg"), ("5 mL", "5 ML"), ("5 mm", "5 Mm")):
+        assert not _value_is(seen, want), (want, seen)
+        assert not _values_equal_or_same_date(want, seen), (want, seen)
+        assert _value_is(want, want)
+    assert not _value_is("5 ms.", "5 Ms")
+    assert not _all_are([("Weight (Mg)", "5 mg")], "5 Mg", "Weight (Mg)")
+    assert _value_is("ready", "Ready")
+
+
+def test_r21_every_commit_logs_its_form_even_an_unknown_one(tmp_path: Path) -> None:
+    import json as _json
+
+    from openadapt.simplex_transducer import WriteAheadSagaLog
+
+    wal = tmp_path / "wal.jsonl"
+    name = "r21-form-log"
+    task = {**_task(name), "instruction": _R20_DOSE}
+    save_a = {"type": "click", "target_name": "SaveA", "is_commit": True}
+    first = SimplexTransducer(
+        _Agent([save_a, _commit()]),
+        pinned={"name": "Delta Co"},
+        config=_R15_CONFIG,
+        wal=WriteAheadSagaLog(wal),
+    )
+    first.act(_r19_forms("5", ""), task)  # save form A
+    first.act(_screen(_input("#x", "Dose", "5")), task)  # a save of no known form
+    rows = [_json.loads(x) for x in wal.read_text().splitlines() if x]
+    assert rows[-1]["action_summary"]["submitted_form"] == ""
+    # A retry's update with an unknown form overwrites a stale one.
+    log = WriteAheadSagaLog(tmp_path / "merge.jsonl")
+    log.record_intent("r", "t", 1, {"submitted_form": "A"})
+    first_summary = {"submitted_form": ""}
+    rec = log.record_pending_effect("r", "t", 1, first_summary)
+    assert rec.action_summary["submitted_form"] == ""
+    second = SimplexTransducer(
+        _Agent([{"type": "click"}]),
+        pinned={"name": "Delta Co"},
+        config=_R15_CONFIG,
+        wal=WriteAheadSagaLog(wal),
+    )
+    second.act(_r19_forms("5", "50", reopened=True), task)
+    state = second.get_state("r", name)
+    assert second._v3.ep(state).submitted_form == ""
+    assert second._v3.has_contradicted_obligation(state)
+
+
+def test_r21_a_redacted_form_id_keeps_its_scope_after_restart(tmp_path: Path) -> None:
+    from openadapt.simplex_transducer import OpaqueCredentialVault, WriteAheadSagaLog
+
+    wal = tmp_path / "wal.jsonl"
+    name = "r21-redacted-form"
+    task = {**_task(name), "instruction": _R20_DOSE}
+    form = "form-S3CRETX"
+
+    def forms(a: str, b: str, reopened: bool = False) -> dict[str, Any]:
+        dom = [
+            _input("#a", "Dose", a, form=form, reopened=reopened),
+            {"selector": "SaveA", "tag": "button", "text": "Save A", "form": form},
+            _input("#b", "Dose", b, form="B", reopened=reopened),
+            {"selector": "SaveB", "tag": "button", "text": "Save B", "form": "B"},
+        ]
+        raw = {"dom_elements": dom, "readback_text": "Name: Delta Co"}
+        return {"url": "https://app.test", "raw_observation": raw}
+
+    save_a = {"type": "click", "target_name": "SaveA", "is_commit": True}
+    first = SimplexTransducer(
+        _Agent([save_a]),
+        pinned={"name": "Delta Co"},
+        config=_R15_CONFIG,
+        wal=WriteAheadSagaLog(wal),
+        vault=OpaqueCredentialVault({"test": "S3CRETX"}),
+    )
+    first.act(forms("5", ""), task)  # save the secret-named form, nothing typed
+    assert "S3CRETX" not in wal.read_text()
+    second = SimplexTransducer(
+        _Agent([{"type": "click"}]),
+        pinned={"name": "Delta Co"},
+        config=_R15_CONFIG,
+        wal=WriteAheadSagaLog(wal),
+        vault=OpaqueCredentialVault({"test": "S3CRETX"}),
+    )
+    second.act(forms("50", "5", reopened=True), task)
+    assert second._v3.has_contradicted_obligation(second.get_state("r", name))
+
+
+def test_r21_overlapping_vault_spans_leave_no_secret_character() -> None:
+    from openadapt.simplex_transducer import OpaqueCredentialVault
+
+    vault = OpaqueCredentialVault({"long": "cdefghij", "synthetic": "abc"})
+    out = vault.redact("x abcdefghij y")
+    assert out == "x vault://syntheticvault://long y"
+    for secret in ("abc", "cdefghij", "defghij", "c"):
+        assert secret not in out.replace("vault://synthetic", "").replace(
+            "vault://long", ""
+        )
+    vault = OpaqueCredentialVault({"demo-code": "code", "code": "demo"})
+    assert vault.redact("demo code") == "vault://code vault://demo-code"
+    # One inside another is covered by the longer one alone.
+    vault = OpaqueCredentialVault({"long": "abcdef", "short": "cd"})
+    assert vault.redact("abcdef") == "vault://long"
+
+
+def test_r21_another_relabelled_forms_control_never_stands_for_a_draft() -> None:
+    save_a = {"type": "click", "target_name": "SaveA", "is_commit": True}
+    plan = _r13_plan(_r13_field("#old", "Dose", "d", "5"))
+    tr = SimplexTransducer(
+        _Agent([plan, save_a, {"type": "click"}]),
+        pinned={"name": "Delta Co"},
+        config=SupervisorConfig(require_fresh_view_for_saves=False),
+    )
+    name = "r21-relabel-form"
+    typing = [
+        _input("#old", "Dose", id="d", form="A"),
+        {"selector": "SaveA", "tag": "button", "text": "Save A", "form": "A"},
+    ]
+    saving = [
+        _input("#b", "Dose", id="d", form="B"),
+        {"selector": "SaveB", "tag": "button", "text": "Save B", "form": "B"},
+        _input("#new", "Search", "5", id="d", form="A"),
+        {"selector": "SaveA", "tag": "button", "text": "Save A", "form": "A"},
+    ]
+    for dom in (typing, saving):
+        raw = {"dom_elements": dom, "readback_text": "Name: Delta Co"}
+        tr.act({"url": "https://app.test", "raw_observation": raw}, _task(name))
+    writes = [(w.field_key, w.selector, w.container) for w in _r8_writes(tr, name)]
+    assert writes == [("input|dose", "#new", "A")]
+
+
+def test_r21_a_compact_field_ends_inline_history() -> None:
+    from openadapt.transducer_v3_runtime import (
+        SavedWrite,
+        _field_entries,
+        _read_back_in,
+    )
+
+    w = SavedWrite(field_key="input|notes", value="Ships Monday", commit_index=1)
+    assert not _read_back_in(
+        w, "Name: Delta Co\nPrevious Notes: Prior entry\n  Ships Monday"
+    )
+    assert _read_back_in(
+        w, "Name: Delta Co\nPrevious Notes: Old\nDescription:Ships Monday"
+    )
+    assert _read_back_in(
+        w, "Name: Delta Co\nPrevious Notes: Old\nDescription=Ships Monday"
+    )
+    # A time is never a label: it neither ends a value nor history.
+    assert _field_entries("Notes: Ships Monday, call at 10:30", "notes") == [
+        ("Notes", "Ships Monday, call at 10:30")
+    ]
+    assert not _read_back_in(
+        w, "Name: Delta Co\nPrevious Notes: Old\nShips Monday at 10:30"
+    )
+
+
+def test_r21_a_compact_label_with_digits_or_a_note_is_never_bare() -> None:
+    from openadapt.transducer_v3_runtime import (
+        TransducerV3Hooks,
+        V3EpisodeState,
+        _field_entries,
+        _text_fields,
+    )
+
+    assert _field_entries("Order ID (local):12345", "order") == []
+    assert _field_entries("Order 2:12345", "order") == []
+    assert _field_entries("Website https://wrong.test", "website") == [
+        ("Website", "https://wrong.test")
+    ]
+    assert _field_entries("Dose 24:7 Services", "dose") == [("Dose", "24:7 Services")]
+    ob = CompiledFieldObligation("write:order", "write", "Order Status", "Ready")
+    ep = V3EpisodeState(obligations=[ob])
+    for text in ("Order ID (local):12345", "Order 2:12345"):
+        ep.reopened_fields = _text_fields(
+            ep, f"Name: Delta Co\n{text}\nStatus Ready", 1
+        )
+        assert not TransducerV3Hooks._field_contradicted(ob, ep, ""), text
