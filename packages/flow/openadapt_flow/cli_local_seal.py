@@ -161,16 +161,29 @@ def _refused(exc: Any) -> int:
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
-    from openadapt_flow.offline_seal import LocalSealError, seal_run
-    from openadapt_flow.receipt_record import report_is_synthetic
+    from openadapt_flow.offline_seal import (
+        LocalSealError,
+        ManifestUnreadable,
+        run_is_synthetic,
+        seal_run,
+    )
+    from openadapt_flow.receipt_record import _report_bytes
     from openadapt_flow.run_authorization import seal_authorized
 
     if bool(args.authorization) != bool(args.item):
         print("--authorization and --item go together", file=sys.stderr)
         return 2
-    if report_is_synthetic(Path(args.run_dir)):
-        # Before any key is opened or made: only the demo key signs such a run.
-        return _refused(LocalSealError("synthetic_run", "a run on a synthetic app"))
+    # Before any key is opened or made: a report that can't be read, a run on
+    # a synthetic app (only the demo key signs it) and a manifest that can't
+    # be read all refuse here.
+    raw = _report_bytes(args.run_dir)
+    if raw is None:
+        return _refused(LocalSealError("report_unreadable", str(args.run_dir)))
+    try:
+        if run_is_synthetic(Path(args.run_dir), raw):
+            return _refused(LocalSealError("synthetic_run", "a run on a synthetic app"))
+    except ManifestUnreadable as exc:
+        return _refused(LocalSealError(exc.code, str(exc)))
     try:
         if args.authorization:
             seal = seal_authorized(
@@ -186,7 +199,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             seal = seal_run(
                 Path(args.run_dir),
                 home=_home(args),
-                signer=_signer(args),
+                signer_factory=lambda: _signer(args),
                 allow_unredacted=args.allow_unredacted,
             )
     except LocalSealError as exc:

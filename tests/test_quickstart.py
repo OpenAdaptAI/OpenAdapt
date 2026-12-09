@@ -1432,8 +1432,12 @@ def test_real_quickstart(tmp_path, monkeypatch, capfd):
     assert f"{runs} of {runs} {checked_word()}" in output
     from openadapt_flow import sealed_set
     from openadapt_flow.offline_seal import demo_signer_for, seal_home
+    from openadapt_flow.receipt_record import verify_run_receipt
+    from openadapt_types.receipt import RoleKey
 
-    demo = demo_signer_for(seal_home()).key_id
+    demo_key = demo_signer_for(seal_home()).registry_entry()
+    demo = demo_key["key_id"]
+    pinned = [RoleKey(demo, demo_key["public_key"], "demo")]
     notes = []
     for index in range(1, runs + 1):
         run_dir = root / f"run-{index}"
@@ -1446,6 +1450,9 @@ def test_real_quickstart(tmp_path, monkeypatch, capfd):
         # MockMed is synthetic: the demo key signs the receipt, no machine Seal.
         envelope = json.loads(sealed_set.read_bytes(run_dir / "receipt.json"))
         assert [s["keyid"] for s in envelope["signatures"]] == [demo]
+        # The signature verifies under the pinned demo key, over this report.
+        verdict = verify_run_receipt(run_dir, pinned)
+        assert verdict.ok and verdict.demo, (run_dir, verdict)
         assert not (run_dir / "seal.json").exists()
     checkpoints = root / "run-1" / "checkpoints"
     assert list(checkpoints.glob("*.enc"))

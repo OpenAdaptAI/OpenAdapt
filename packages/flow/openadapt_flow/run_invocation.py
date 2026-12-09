@@ -137,6 +137,8 @@ def serialize_report_compatible(report: Any, handler: Any) -> dict[str, Any]:
         data.pop("observed_surface_environments", None)
     if report.invocation_context is None:
         data.pop("invocation_context", None)
+    if not report.synthetic_app:
+        data.pop("synthetic_app", None)
     return data
 
 

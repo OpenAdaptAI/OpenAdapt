@@ -51,7 +51,16 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, Literal, Mapping, Optional, Sequence
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Final,
+    Literal,
+    Mapping,
+    Optional,
+    Sequence,
+)
 
 from openadapt_types.seal import (
     SealPublicKey,
@@ -62,6 +71,7 @@ from openadapt_types.seal import (
 from pydantic import BaseModel, ConfigDict, Field, StrictStr
 
 if TYPE_CHECKING:
+    from openadapt_flow.runtime.durable.checkpoint import RunManifest
     from openadapt_flow.seal_anchor import AnchorVerification, LogKey
     from openadapt_flow.seal_keys import SealSigner
 
@@ -131,6 +141,13 @@ class LocalSealError(RuntimeError):
     def __init__(self, code: str, detail: str = "") -> None:
         super().__init__(f"{code}: {detail}" if detail else code)
         self.code = code
+
+
+class ManifestUnreadable(Exception):
+    """A durable manifest is there but can't be read: whether the run was
+    synthetic is unknown, so no machine key signs it."""
+
+    code = "manifest_unreadable"
 
 
 class LocalSealV1(BaseModel):
@@ -260,14 +277,23 @@ def is_synthetic_run_report(report_bytes: bytes) -> bool:
 LEGACY_SYNTHETIC_MARKER = ".synthetic_app"
 
 
-def run_is_synthetic(run_dir: Path | str, report_bytes: Optional[bytes] = None) -> bool:
+def run_is_synthetic(
+    run_dir: Path | str,
+    report_bytes: Optional[bytes] = None,
+    *,
+    manifest: Optional["RunManifest"] = None,
+) -> bool:
     """Whether a run folder was a run on a synthetic app. Read-only.
 
     Any one says so: the report's ``synthetic_app`` (``report_bytes`` when
     given), the legacy ``.synthetic_app`` marker (a link counts), or the
     durable manifest's ``synthetic_app``, which is written when the run starts
-    and so holds for a paused run whose report was never saved. An absent or
-    unreadable manifest says no; the report and the marker still decide.
+    and so holds for a paused run whose report was never saved. An absent
+    manifest says no; the report and the marker still decide. A manifest that
+    is there but can't be read, decrypted or validated raises
+    :class:`ManifestUnreadable`: it may be the only record that the run was
+    synthetic, so it never stands for "not synthetic". ``manifest``: one the
+    caller already read with the run's key, used instead of reading it here.
     """
     run = Path(run_dir)
     if report_bytes is not None and is_synthetic_run_report(report_bytes):
@@ -275,12 +301,22 @@ def run_is_synthetic(run_dir: Path | str, report_bytes: Optional[bytes] = None) 
     if os.path.lexists(run / LEGACY_SYNTHETIC_MARKER):
         return True
     from openadapt_flow.crypto import CryptoError
-    from openadapt_flow.runtime.durable.checkpoint import CheckpointStore
+    from openadapt_flow.runtime.durable.checkpoint import (
+        ENC_SUFFIX,
+        MANIFEST_FILENAME,
+        CheckpointStore,
+    )
 
+    if manifest is not None:
+        return bool(getattr(manifest, "synthetic_app", False))
+    store = CheckpointStore(run)
     try:
-        manifest = CheckpointStore(run).read_manifest()
-    except (OSError, ValueError, RuntimeError, CryptoError):
-        manifest = None  # unreadable: the report and the marker decide
+        manifest = store.read_manifest()
+    except (OSError, ValueError, RuntimeError, CryptoError) as exc:
+        path = store.checkpoints_dir / MANIFEST_FILENAME
+        if os.path.lexists(path) or os.path.lexists(f"{path}{ENC_SUFFIX}"):
+            raise ManifestUnreadable(str(path)) from exc
+        manifest = None  # no manifest here: the report and the marker decide
     return manifest is not None and manifest.synthetic_app
 
 
@@ -451,6 +487,7 @@ def seal_run(
     replace_unanchored: bool = False,
     allow_unredacted: bool = False,
     expected_report_sha256: Optional[str] = None,
+    signer_factory: Optional[Callable[[], "SealSigner"]] = None,
 ) -> LocalSealV1:
     """Write ``run_dir/seal.json`` over the exact bytes of ``report.json``.
 
@@ -471,6 +508,10 @@ def seal_run(
     app: only the demo key signs those. ``expected_report_sha256``: the bytes
     read here must be exactly those (``report_changed`` otherwise), so a report
     another process replaced after the caller checked it is never sealed.
+    ``signer_factory`` opens the key only once the run is known to be
+    sealable by it (``signer`` given wins), so a refused run never opens or
+    makes one. A durable manifest that can't be read refuses
+    (``manifest_unreadable``).
     """
     from openadapt_flow import sealed_set
 
@@ -490,8 +531,15 @@ def seal_run(
         raise LocalSealError(
             "report_changed", "report.json is not the report this run wrote"
         )
-    if run_is_synthetic(run_dir, raw):
+    try:
+        synthetic = run_is_synthetic(run_dir, raw)
+    except ManifestUnreadable as exc:
+        raise LocalSealError(exc.code, str(exc)) from exc
+    if synthetic:
         raise LocalSealError("synthetic_run", "a run on a synthetic app")
+    if signer is None and signer_factory is not None:
+        # Only now, with the run known to be this key's to seal.
+        signer = signer_factory()
     # Before the idempotent return too: a Seal already here never vouches for
     # a run whose receipt another key signed, or that covers other bytes.
     signer = _check_receipt_provenance(run_dir, raw, signer, home)
@@ -667,7 +715,7 @@ def seal_after_run(
         seal = seal_run(
             Path(run_dir),
             home=home,
-            signer=signer_for(home, env=env),
+            signer_factory=lambda: signer_for(home, env=env),
             expected_report_sha256=expected_report_sha256,
         )
     except LocalSealError as exc:

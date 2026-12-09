@@ -1142,45 +1142,50 @@ def resume(
     manifest = coordinator.store.read_manifest()
     if manifest is None:
         raise ApprovalRequired("the durable manifest is missing")
-    from openadapt_flow.receipt_record import report_is_synthetic
+    from openadapt_flow.offline_seal import run_is_synthetic
+    from openadapt_flow.receipt_record import _report_bytes
 
-    if report_is_synthetic(run_dir) or getattr(manifest, "synthetic_app", False):
+    prior_synthetic = getattr(replayer, "synthetic_app", False)
+    if run_is_synthetic(run_dir, _report_bytes(run_dir), manifest=manifest):
         # A run that started on a bundled synthetic app stays one, even if it
         # stopped before its report was saved: the manifest says so from the
         # start. The resumed report says so too: only the demo key signs it.
         replayer.synthetic_app = True
-    if manifest.delivery_authority_kind == "cloud_runner":
-        binding = getattr(replayer, "managed_dispatch_binding", None)
-        if (
-            binding is None
-            or binding.run_id != manifest.remote_delivery_run_id
-            or binding.authorization != manifest.governed_authorization
-            or binding.binding_sha256 != manifest.managed_dispatch_binding_sha256
-        ):
-            raise ApprovalRequired(
-                "managed resume requires the exact validated dispatch binding"
-            )
-    with coordinator.lease(operation="resume", now=now) as token:
-        prior_guard = getattr(replayer, "_durable_continuation_guard", None)
-        replayer._durable_continuation_guard = ContinuationGuard(coordinator, token)
-        try:
-            return _resume_under_lease(
-                run_dir,
-                replayer,
-                approval=approval,
-                bundle_dir=bundle_dir,
-                params=params,
-                worklists=worklists,
-                save_healed_to=save_healed_to,
-                execution_target_kind=execution_target_kind,
-                execution_origin=execution_origin,
-                execution_target_origin=execution_target_origin,
-                surface_override=surface_override,
-                now=now,
-                key=resolved_key,
-            )
-        finally:
-            replayer._durable_continuation_guard = prior_guard
+    try:  # only for this resume: the replayer's later runs are its own
+        if manifest.delivery_authority_kind == "cloud_runner":
+            binding = getattr(replayer, "managed_dispatch_binding", None)
+            if (
+                binding is None
+                or binding.run_id != manifest.remote_delivery_run_id
+                or binding.authorization != manifest.governed_authorization
+                or binding.binding_sha256 != manifest.managed_dispatch_binding_sha256
+            ):
+                raise ApprovalRequired(
+                    "managed resume requires the exact validated dispatch binding"
+                )
+        with coordinator.lease(operation="resume", now=now) as token:
+            prior_guard = getattr(replayer, "_durable_continuation_guard", None)
+            replayer._durable_continuation_guard = ContinuationGuard(coordinator, token)
+            try:
+                return _resume_under_lease(
+                    run_dir,
+                    replayer,
+                    approval=approval,
+                    bundle_dir=bundle_dir,
+                    params=params,
+                    worklists=worklists,
+                    save_healed_to=save_healed_to,
+                    execution_target_kind=execution_target_kind,
+                    execution_origin=execution_origin,
+                    execution_target_origin=execution_target_origin,
+                    surface_override=surface_override,
+                    now=now,
+                    key=resolved_key,
+                )
+            finally:
+                replayer._durable_continuation_guard = prior_guard
+    finally:
+        replayer.synthetic_app = prior_synthetic
 
 
 def _resume_under_lease(

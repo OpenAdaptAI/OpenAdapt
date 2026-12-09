@@ -117,9 +117,14 @@ def test_quickstart_on_a_fresh_machine_seals_every_run(
     for folder in sealed:
         assert _unindexed(folder) == [], folder
 
-    from openadapt_flow.offline_seal import demo_signer_for, seal_home
+    from openadapt_types.receipt import RoleKey
 
-    demo = demo_signer_for(seal_home()).key_id
+    from openadapt_flow.offline_seal import demo_signer_for, seal_home
+    from openadapt_flow.receipt_record import verify_run_receipt
+
+    demo_key = demo_signer_for(seal_home()).registry_entry()
+    demo = demo_key["key_id"]
+    pinned = [RoleKey(demo, demo_key["public_key"], "demo")]
     for index in range(1, runs + 1):
         run_dir = root / f"run-{index}"
         report = sealed_set.read_bytes(run_dir / "report.json")
@@ -128,5 +133,8 @@ def test_quickstart_on_a_fresh_machine_seals_every_run(
         # is synthetic, so the demo key signs its receipt and no machine Seal.
         envelope = json.loads(sealed_set.read_bytes(run_dir / "receipt.json"))
         assert [s["keyid"] for s in envelope["signatures"]] == [demo]
+        # The signature verifies under the pinned demo key, over this report.
+        verdict = verify_run_receipt(run_dir, pinned)
+        assert verdict.ok and verdict.demo, (run_dir, verdict)
         assert not (run_dir / "seal.json").exists()
         assert sealed_set.open_set(run_dir).is_file("run-summary.json")

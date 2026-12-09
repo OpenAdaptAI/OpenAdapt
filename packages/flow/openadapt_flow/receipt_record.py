@@ -731,9 +731,13 @@ def _write_locked(
         raise ReceiptRecordError("report_unreadable", "report.json is not an object")
     # The report's own word, in an encrypted run too, and on a settled resume;
     # or the durable manifest's, or the legacy marker's.
-    from openadapt_flow.offline_seal import run_is_synthetic
+    from openadapt_flow.offline_seal import ManifestUnreadable, run_is_synthetic
 
-    synthetic = synthetic or run_is_synthetic(run_dir, raw)
+    try:
+        synthetic = synthetic or run_is_synthetic(run_dir, raw)
+    except ManifestUnreadable as exc:
+        # It may be the only record that the run was synthetic.
+        raise ReceiptRecordError(exc.code, str(exc)) from exc
     if synthetic and signer is not None:
         raise ReceiptRecordError(
             "synthetic_signer", "a synthetic run is signed only with the demo key"
@@ -1009,7 +1013,7 @@ def receipt_after_run(
         return f"receipt not written: {exc.code}"
     except Exception as exc:  # a receipt failure must never change the run's result
         return f"receipt not written: {type(exc).__name__}"
-    if synthetic or report_is_synthetic(run_dir):
+    if synthetic or _synthetic_or_unknown(run_dir):
         return (
             f"receipt (demo key, synthetic app; it proves nothing about a real "
             f"system): {Path(run_dir) / RECEIPT_FILE}"
@@ -1031,12 +1035,24 @@ def _report_bytes(run_dir: Optional[str | Path]) -> Optional[bytes]:
 
 def report_is_synthetic(run_dir: Optional[str | Path]) -> bool:
     """Whether ``run_dir`` was a run on a synthetic app: its report, durable
-    manifest or legacy marker says so (:func:`~.offline_seal.run_is_synthetic`)."""
+    manifest or legacy marker says so (:func:`~.offline_seal.run_is_synthetic`).
+    Raises :class:`~.offline_seal.ManifestUnreadable` like it does."""
     from openadapt_flow.offline_seal import run_is_synthetic
 
     if not isinstance(run_dir, (str, Path)) or not run_dir:
         return False
     return run_is_synthetic(run_dir, _report_bytes(run_dir))
+
+
+def _synthetic_or_unknown(run_dir: Optional[str | Path]) -> bool:
+    """:func:`report_is_synthetic`, with an unreadable manifest counted as
+    synthetic: no machine key is offered for a run that may be one."""
+    from openadapt_flow.offline_seal import ManifestUnreadable
+
+    try:
+        return report_is_synthetic(run_dir)
+    except ManifestUnreadable:
+        return True
 
 
 def after_run_notes(
@@ -1055,10 +1071,21 @@ def after_run_notes(
     or one whose receipt another key signed. ``expected_report_sha256``: the
     Seal covers only those exact report bytes (see ``seal_run``).
     """
-    from openadapt_flow.offline_seal import seal_after_run
+    from openadapt_flow.offline_seal import ManifestUnreadable, seal_after_run
 
     folder = Path(run_dir) if isinstance(run_dir, (str, Path)) and run_dir else None
-    demo = demo or report_is_synthetic(folder)
+    try:
+        demo = demo or report_is_synthetic(folder)
+    except ManifestUnreadable as exc:
+        from openadapt_flow import offline_seal
+
+        # Only for what is on: a mode that's off says nothing, as before.
+        refused = []
+        if offline_seal.mode_enabled():
+            refused.append(f"offline seal not written: {exc.code}")
+        if include_receipt and mode_enabled():
+            refused.append(f"receipt not written: {exc.code}")
+        return refused
     notes = []
     if not demo:
         notes.append(
@@ -1079,7 +1106,6 @@ def post_command_notes(args: Any) -> list[str]:
     check is never sealed. ``--demo-app`` never gets the Seal key, refused or not.
     """
     from openadapt_flow import report_writes
-    from openadapt_flow.offline_seal import run_is_synthetic
 
     if getattr(args, "command", None) not in ("run", "replay"):
         return []
@@ -1089,7 +1115,8 @@ def post_command_notes(args: Any) -> list[str]:
         return []  # triage plan's --run-dir is a list: not a run folder
     if not report_writes.written_here(run_dir, raw):
         return []
-    demo = bool(getattr(args, "demo_app", False)) or run_is_synthetic(run_dir, raw)
+    # after_run_notes reads the manifest too, and refuses one it can't read.
+    demo = bool(getattr(args, "demo_app", False))
     return after_run_notes(
         run_dir,
         include_receipt=False,

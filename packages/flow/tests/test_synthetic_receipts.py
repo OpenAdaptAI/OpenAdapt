@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
@@ -559,23 +560,29 @@ def test_resume_keeps_a_synthetic_runs_provenance(tmp_path, monkeypatch):
         def read_manifest(self):
             return SimpleNamespace(delivery_authority_kind="customer_local")
 
+    seen: list[bool] = []
+
+    def under_lease(_run, replayer, **_k):
+        seen.append(getattr(replayer, "synthetic_app", False))
+
     class Coordinator:
         def __init__(self, *_a, **_k):
             self.store = Store()
+
+        def lease(self, **_k):
+            return nullcontext("token")
 
     monkeypatch.setattr(
         "openadapt_flow.runtime.durable.continuation.ContinuationCoordinator",
         Coordinator,
     )
     monkeypatch.setattr(resume_mod, "was_compensated", lambda _r: False)
+    monkeypatch.setattr(resume_mod, "_resume_under_lease", under_lease)
     for synthetic in (True, False):
         replayer = SimpleNamespace()
         run = _run(tmp_path, f"paused-{synthetic}", synthetic=synthetic)
-        try:
-            resume_mod.resume(run, replayer)
-        except Exception:  # noqa: BLE001 - only the flag set before the run matters
-            pass
-        assert getattr(replayer, "synthetic_app", False) is synthetic
+        resume_mod.resume(run, replayer)
+        assert seen.pop() is synthetic
 
 
 def test_a_refused_replay_never_seals_a_concurrent_writers_report(
@@ -929,23 +936,29 @@ def test_resume_keeps_provenance_when_the_report_was_never_saved(tmp_path, monke
                 delivery_authority_kind="customer_local", synthetic_app=True
             )
 
+    seen: list[bool] = []
+
     class Coordinator:
         def __init__(self, *_a, **_k):
             self.store = Store()
+
+        def lease(self, **_k):
+            return nullcontext("token")
 
     monkeypatch.setattr(
         "openadapt_flow.runtime.durable.continuation.ContinuationCoordinator",
         Coordinator,
     )
     monkeypatch.setattr(resume_mod, "was_compensated", lambda _r: False)
+    monkeypatch.setattr(
+        resume_mod,
+        "_resume_under_lease",
+        lambda _r, replayer, **_k: seen.append(replayer.synthetic_app),
+    )
     run = tmp_path / "paused"
     run.mkdir()
-    replayer = SimpleNamespace()
-    try:
-        resume_mod.resume(run, replayer)
-    except Exception:  # noqa: BLE001 - only the flag set before the run matters
-        pass
-    assert getattr(replayer, "synthetic_app", False) is True
+    resume_mod.resume(run, SimpleNamespace())
+    assert seen == [True]
 
 
 def test_a_report_saved_after_a_synthetic_pause_is_never_machine_signed(home, tmp_path):

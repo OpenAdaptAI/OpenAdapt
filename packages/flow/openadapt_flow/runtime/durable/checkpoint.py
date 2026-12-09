@@ -191,7 +191,7 @@ class RunManifest(BaseModel):
     #: A run on a bundled synthetic app, written when the run starts so a
     #: resume keeps it even when the report was never saved: only the demo key
     #: signs it. Present only when true, so every other manifest is unchanged.
-    synthetic_app: bool = Field(default=False, exclude_if=lambda value: not value)
+    synthetic_app: bool = False
     #: Cumulative calls made across every executed leg of this logical run.
     #: Checkpoint reconstruction must not erase calls made by a step that
     #: halted before it could produce a verified checkpoint.
@@ -202,6 +202,15 @@ class RunManifest(BaseModel):
     #: Optional healed-bundle output path, mirrored from the original run.
     save_healed_to: Optional[str] = None
     created_at: str = Field(default_factory=_now)
+
+    @model_serializer(mode="wrap")
+    def _serialize_compatible(self, handler):  # type: ignore[no-untyped-def]
+        # Pydantic before 2.12 can't drop a field by value: omit the default here
+        # so a manifest written before ``synthetic_app`` keeps its digest.
+        data = handler(self)
+        if isinstance(data, dict) and not self.synthetic_app:
+            data.pop("synthetic_app", None)
+        return data
 
     @model_validator(mode="after")
     def _delivery_authority_binding_is_exact(self) -> "RunManifest":

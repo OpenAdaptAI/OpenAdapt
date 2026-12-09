@@ -6621,7 +6621,7 @@ class RunReport(BaseModel):
     # A run on a bundled synthetic app (the tutorial, ``replay --demo-app``,
     # the quickstart): only the demo key signs it, never this computer's Seal
     # key. Present only when true, so every other report serializes as before.
-    synthetic_app: bool = Field(default=False, exclude_if=lambda value: not value)
+    synthetic_app: bool = False
     # Session tokens and credentials removed when the report was written
     # (openadapt_flow.report_redaction). Present only when something was
     # redacted, so every other report serializes exactly as before.
