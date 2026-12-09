@@ -1279,8 +1279,10 @@ class OpaqueCredentialVault:
         if isinstance(value, str):
             out = value
             for key_name, secret in items:
-                if secret and secret in out:
-                    out = out.replace(secret, f"{self.HANDLE_PREFIX}{key_name}")
+                # In any case: a screen may show a secret upper- or lowercased.
+                if secret and secret.lower() in out.lower():
+                    handle = f"{self.HANDLE_PREFIX}{key_name}"
+                    out = re.sub(re.escape(secret), lambda _m: handle, out, flags=re.I)
             return out
         if isinstance(value, dict):
             return {
@@ -1305,6 +1307,15 @@ def _executed_seq(rec: SagaCommitRecord) -> int:
         return int(rec.action_summary.get("executed_seq") or 0)
     except (TypeError, ValueError):
         return 0
+
+
+def _latest_saved(commits: Sequence[SagaCommitRecord]) -> SagaCommitRecord | None:
+    """The record of the save that ran last: the latest ``executed_seq``,
+    then the highest commit index, so a legacy WAL that records no order
+    (every seq 0) picks its last commit. What the record showed since is
+    logged on this record and read back from it after a restart, so both
+    pick the same one."""
+    return max(commits, key=lambda c: (_executed_seq(c), c.commit_index), default=None)
 
 
 def _last_executed_commit(commits: Sequence[SagaCommitRecord]) -> int:
@@ -3052,6 +3063,20 @@ class SimplexTransducer:
         commit_index: int,
         reason: str,
     ) -> TransducerReceipt:
+        if outcome == ReceiptOutcome.VERIFIED.value and self._v3.has_contradiction(
+            state
+        ):
+            # Nor over a field the record shows with another value than the
+            # one to write or the one saved, whichever path claims it (facts
+            # proven across views, a cached verification).
+            outcome, oracle_tier = "COMPLETED_UNVERIFIED", 0
+            observed_effect_strength = None
+            effect_passed = postcondition_passed = False
+            delivery_uncertain = True
+            reason = (
+                "VERIFIED withheld: the record shows a field to write, or a saved "
+                f"value, as another value. Withheld claim: {reason}"
+            )
         unseen = self._v3.unseen_writes(state)
         if outcome == ReceiptOutcome.VERIFIED.value and unseen:
             # Every path that claims VERIFIED ends here: a value typed into a
@@ -3791,8 +3816,10 @@ class SimplexTransducer:
             return "a value this commit saved was never read back as saved"
         if commit_index in self._v3.off_record_commits(state):
             return "it was saved on a screen showing another record"
-        if self._v3.has_contradicted_obligation(state, readback_text):
-            return "the record shows a field to write with another value"
+        if self._v3.has_contradiction(state, readback_text):
+            return (
+                "the record shows a field to write, or a saved value, as another value"
+            )
         return ""
 
     def _done_refused(
@@ -4497,8 +4524,9 @@ class SimplexTransducer:
                         self._v3.field_writes_for(state, commit_index)
                     ),
                     # Nothing on screen yet speaks for this save (a retry's
-                    # earlier screens included).
-                    "reopened_fields": [],
+                    # earlier screens included); a write an earlier screen
+                    # contradicted still stands against it.
+                    **self.vault.redact(self._v3.contradiction_markers(state)),
                 }
                 if self._v3.commit_off_record(state, commit_index):
                     # Saved on a screen of another record: a restart never

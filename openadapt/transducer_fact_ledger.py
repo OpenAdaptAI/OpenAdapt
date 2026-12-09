@@ -771,7 +771,7 @@ class FactLedgerHooks:
         if prior is None or not self.holds_verified_commit(state, commit_idx):
             return None
         v3 = self.owner._v3
-        if v3.unseen_writes(state) or v3.has_contradicted_obligation(state):
+        if v3.unseen_writes(state) or v3.has_contradiction(state):
             return None
         return self._emit_verified(
             state,
@@ -818,6 +818,14 @@ class FactLedgerHooks:
                 # nor an attached verifier's verdict.
                 return None
             if owner._v3.release_off_record(state, commit_idx):
+                return action
+            why = owner._verification_refused(state, commit_idx)
+            if why:
+                # Facts proven across views never stand over a field the
+                # record shows with another value, nor an unseen write.
+                owner._v3._release_unverified(
+                    state, commit_idx, f"Not verified: {why}."
+                )
                 return action
             owner._mark_verified(state, commit_idx, tier=0)
             self._emit_verified(
