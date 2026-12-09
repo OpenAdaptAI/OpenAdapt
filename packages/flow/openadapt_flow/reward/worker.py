@@ -347,6 +347,13 @@ class RewardWorker:
                 )
             key_dir = demo_dir
         self.key_dir = Path(key_dir).expanduser() if key_dir else self.data_dir
+        if not self.synthetic_app and (
+            self.key_dir.resolve() == (self.data_dir / DEMO_KEY_DIR).resolve()
+        ):
+            raise ValueError(
+                "the demo key signs only contracts about a bundled synthetic "
+                "app; give this contract another key_dir"
+            )
         self._key: Ed25519PrivateKey = load_or_create_private_key(self.key_dir)
         self.token = load_or_create_token(self.data_dir, token)
         self.fingerprint = fingerprint_of(self._key.public_key())
@@ -539,11 +546,14 @@ class RewardWorker:
             raise RewardWorkerError(404, "not_found", "no such reward receipt")
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(payload, dict):
-                raise ValueError("envelope.json is not an object")
-            assert_no_forbidden_keys(payload.get("receipt") or {})
+            if not isinstance(payload, dict) or not isinstance(
+                payload.get("receipt"), dict
+            ):
+                raise ValueError("envelope.json or its receipt is not an object")
+            assert_no_forbidden_keys(payload["receipt"])
             envelope = SelfSignedRewardEnvelopeV1.model_validate(payload)
-        except (OSError, ValueError, RecursionError, AttributeError) as exc:
+            receipt = RewardEvidenceReceiptV1.model_validate(envelope.receipt)
+        except (OSError, ValueError, RecursionError, AttributeError, TypeError) as exc:
             raise RewardWorkerError(
                 409, "receipt_unavailable", "the stored reward envelope is malformed"
             ) from exc
@@ -555,7 +565,9 @@ class RewardWorker:
             or issuer is None
             or envelope.receipt.get("issuer_key_id")
             != "self_signed:" + envelope.issuer_key_fingerprint
-            or not self._signed_by(issuer[0], envelope.receipt)
+            or not _verify_with(issuer[0], receipt)
+            # Outside both signatures: it must say what the receipt says.
+            or envelope.unscored is not (receipt.scalar_reward is None)
             or not verify_role_binding(
                 issuer[0],
                 envelope.role_signature,
@@ -578,13 +590,6 @@ class RewardWorker:
         if fingerprint == self.fingerprint:
             return self._key.public_key(), self.synthetic_app
         return archived_issuer(self.data_dir, fingerprint)
-
-    def _signed_by(self, public_key: Ed25519PublicKey, receipt: dict[str, Any]) -> bool:
-        try:
-            parsed = RewardEvidenceReceiptV1.model_validate(receipt)
-        except ValueError:
-            return False
-        return _verify_with(public_key, parsed)
 
     def verify_receipt(self, receipt: RewardEvidenceReceiptV1) -> bool:
         """Check a receipt's signature against this worker's key."""

@@ -173,11 +173,16 @@ class ExecuteService:
         if not path.is_file():
             raise ExecuteServiceError(404, "not_found", "no such execution")
         try:
-            return ExecuteStatusV1.model_validate(json.loads(path.read_text("utf-8")))
+            status = ExecuteStatusV1.model_validate(json.loads(path.read_text("utf-8")))
         except _UNREADABLE as exc:
             raise ExecuteServiceError(
                 409, "status_unavailable", "the execution's status is unreadable"
             ) from exc
+        if status.execution_id != execution_id:
+            raise ExecuteServiceError(
+                409, "status_unavailable", "the stored status is another execution's"
+            )
+        return status
 
     def get_receipt(self, execution_id: str) -> ExecuteEvidenceReceiptV1:
         """The receipt only as HTTP, MCP and /seals serve it: sealed."""

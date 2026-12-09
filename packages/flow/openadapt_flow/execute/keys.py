@@ -7,6 +7,7 @@ OpenAdapt Cloud or to ``openadapt.ai``.
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -129,11 +130,37 @@ def _publish_exclusive(path: Path, data: bytes, *, mode: int) -> bool:
             with _publish_dir_lock(path):
                 if path.exists():
                     return False
-                os.replace(tmp, path)
+                try:  # never replacing, even if the lock was deleted
+                    _rename_noreplace(tmp, path)
+                except FileExistsError:
+                    return False
         os.chmod(path, mode)
         return True
     finally:
         tmp.unlink(missing_ok=True)
+
+
+def _rename_noreplace(src: Path, dst: Path) -> None:
+    """Rename ``src`` to ``dst`` atomically, raising ``FileExistsError``
+    rather than replacing an existing ``dst``. Only where the platform has
+    no such rename does it fall back to a plain replace."""
+    if os.name == "nt":
+        os.rename(src, dst)  # never replaces on Windows
+        return
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    old, new = os.fsencode(src), os.fsencode(dst)
+    if hasattr(libc, "renamex_np"):  # macOS: RENAME_EXCL
+        code = libc.renamex_np(old, new, 0x4) and ctypes.get_errno()
+    elif hasattr(libc, "renameat2"):  # Linux: AT_FDCWD, RENAME_NOREPLACE
+        code = libc.renameat2(-100, old, -100, new, 1) and ctypes.get_errno()
+    else:
+        code = errno.ENOSYS
+    if code in (errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
+        os.replace(src, dst)
+    elif code:
+        raise OSError(code, os.strerror(code), str(dst))
 
 
 #: An empty publish lock directory older than this was left by a publisher
@@ -524,7 +551,8 @@ def _issuer_path(data_dir: Path, fingerprint: str) -> Path:
 
 def remember_issuer(data_dir: Path, key: Ed25519PrivateKey, *, demo: bool) -> None:
     """Record ``key``'s public half and its role, written atomically
-    together, so neither is ever read without the other."""
+    together, so neither is ever read without the other. A key archived
+    with the other role is refused: its role never changes."""
     path = _issuer_path(data_dir, fingerprint_of(key.public_key()))
     path.parent.mkdir(parents=True, exist_ok=True)
     record = (
@@ -538,6 +566,15 @@ def remember_issuer(data_dir: Path, key: Ed25519PrivateKey, *, demo: bool) -> No
         current = path.read_bytes()
     except OSError:
         current = None
+    try:
+        recorded = json.loads(current).get("demo") if current else None
+    except (ValueError, RecursionError, AttributeError):
+        recorded = None
+    if isinstance(recorded, bool) and recorded is not demo:
+        raise ValueError(
+            f"issuer {path.stem} is archived as a {'demo' if recorded else 'non-demo'}"
+            " key; a key never changes role"
+        )
     if current != record:
         _atomic_write(path, record, mode=0o644)
 
