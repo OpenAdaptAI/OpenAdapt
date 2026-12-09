@@ -1171,3 +1171,12 @@ def test_seal_runs_counts_only_runs_the_demo_key_signed(tmp_path):
     sealed = engine.seal_runs([machine, demo], synthetic=True)
     assert sealed == engine.SealFacts(demo_signer_for(seal_home()).key_id, 1)
     assert engine.seal_runs([machine], synthetic=True) is None
+
+
+def test_a_quickstart_with_receipts_off_counts_no_demo_run(tmp_path, monkeypatch):
+    from openadapt.quickstart import engine
+
+    monkeypatch.setenv("OPENADAPT_RECEIPT", "off")
+    run = _quickstart_facts(_run(tmp_path, "VERIFIED", "run-1"))
+    assert engine.FlowEngine(tmp_path, visible=False).seal([run]) is None
+    assert not (tmp_path / engine.DEMO_KEYS_FILE).exists()
