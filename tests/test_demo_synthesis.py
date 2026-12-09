@@ -3403,3 +3403,24 @@ def test_aliased_keywords_beside_a_pair_list_and_canonical_keys(
     assert holder["output"]["row_id"] == "r1"
     assert wrapped.last_receipt is not None
     assert wrapped.last_receipt.outcome == "confirmed"
+
+
+@pytest.mark.parametrize(
+    ("selector", "want"),
+    [
+        ('internal:text="Caf\\u00e9"s', ["exact", "Café", ""]),
+        ('text="say \\"hi\\""', ["runs", 'say "hi"', ""]),
+        ("text='it\\'s'", ["runs", "it's", ""]),
+        ('internal:text="No\\trows"i', ["contains", "No rows", ""]),
+    ],
+    ids=["unicode-escape", "escaped-quote", "single-quoted", "tab-escape"],
+)
+def test_a_quoted_text_query_is_read_with_its_escapes_undone(
+    selector: str, want: list[str]
+) -> None:
+    # Codex R39: Playwright reads a double-quoted text as JSON reads it, so
+    # "Café" is "Café", never "Cafu00e9".
+    from openadapt.demo_synthesis import _selector_text, _text_engine
+
+    assert _text_engine(selector) == want
+    assert _selector_text(selector) == want

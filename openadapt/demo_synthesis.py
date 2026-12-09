@@ -813,20 +813,29 @@ class DemoTrace:
 #: field.
 _FIELD_NAME_LISTS = ("status_fields",)
 
-#: Keyword names of kernel calls; any other argument name is screen text.
+#: Keyword names of kernel calls (with any ``*_anchor`` name); any other
+#: argument name is screen text. Each is a parameter of the op, never text
+#: on the screen: an identifier "st" shifted inside "status_fields" would
+#: leave the collector's field list unaliased.
 _KERNEL_ARG_NAMES = frozenset(
     {
-        "item_anchor",
-        "next_anchor",
-        "copy_anchor",
-        "body_anchor",
-        "identity_anchor",
-        "empty_anchor",
         "fields",
         "identity",
         "skip_statuses",
+        "status_field",
+        "max_pages",
+        *_FIELD_NAME_LISTS,
     }
 )
+
+
+def _kernel_arg_name(key: Any) -> bool:
+    """Whether ``key`` names a parameter of a kernel call
+    (:data:`_KERNEL_ARG_NAMES`, or an anchor's)."""
+    return isinstance(key, str) and (
+        key in _KERNEL_ARG_NAMES or key.endswith("_anchor")
+    )
+
 
 #: Output field types the runner and shifter understand.
 OUTPUT_ITEM_TYPES = ("label", "identifier", "date", "free_text")
@@ -887,7 +896,7 @@ def shift_trace(
             return any_value(args, fn)
         out: dict[Any, Any] = {}
         for k, v in args.items():
-            key = k if k in _KERNEL_ARG_NAMES else fn(k, "text")
+            key = k if _kernel_arg_name(k) else fn(k, "text")
             if k == "identity" and isinstance(v, Mapping):
                 out[key] = {fn(f, "arg_name"): fn(x, "text") for f, x in v.items()}
             elif k == "fields" and isinstance(v, Mapping):
@@ -1845,7 +1854,9 @@ def card_ocr_words(words: Sequence[Any]) -> list[Any]:
     on a line never changes, so a prompt read across inline controls ("Move
     from", Draft, "to", Final, "?") reads as shown, never with the controls
     first; and no control is near enough to join a neighbor, a control or a
-    word, on whatever row Flow puts them (Flow takes x for that alone)."""
+    word, on whatever row Flow puts them (Flow takes x for that alone).
+    Each line is centered on a band of its own, the lines as far apart, so
+    Flow's running middle never moves a word to another line."""
     from openadapt_flow.pixel_prepare_card import OcrWord
 
     if (
@@ -1858,20 +1869,32 @@ def card_ocr_words(words: Sequence[Any]) -> list[Any]:
         or not any(w.x or w.y or w.width or w.height for w in words)
     ):
         return list(words)
-    # Lines in reading order: a word joins a line whose middle is within 0.6
-    # of the shorter height (10 px at least) of its own.
+    # Lines in reading order, as Flow groups its rows: a word joins the
+    # first line whose running middle (the mean of its words' middles) is
+    # within 0.6 of the shorter of its height and the line's mean height
+    # (10 px at least), from the top word down.
     lines: list[list[Any]] = []
+    marks: list[list[float]] = []
     for w in sorted(words, key=lambda w: (w.y, w.x)):
-        h = w.height if w.height > 0 else 16
-        for line in lines:
-            lh = line[0].height if line[0].height > 0 else 16
-            mid = line[0].y + lh / 2
-            if abs(w.y + h / 2 - mid) <= max(10.0, 0.6 * min(h, lh)):
+        h = float(w.height) if w.height > 0 else 16.0
+        mid = float(w.y) + h / 2
+        for line, mark in zip(lines, marks):
+            if abs(mid - mark[0]) <= max(10.0, 0.6 * min(h, mark[1])):
                 line.append(w)
+                n = len(line)
+                mark[0] = (mark[0] * (n - 1) + mid) / n
+                mark[1] = (mark[1] * (n - 1) + h) / n
                 break
         else:
             lines.append([w])
+            marks.append([mid, h])
     ordered = [w for line in lines for w in sorted(line, key=lambda w: w.x)]
+    # Each line's words centered on a band of their own, heights kept
+    # (Flow measures its gaps by them): however Flow takes their middles,
+    # no word of one line falls on another, so "Archive" (16 px down, 28
+    # tall), Draft (36 tall) and "now?" (12 px down, 16 tall) read on one
+    # line in the order shown.
+    line_of = {id(w): i for i, line in enumerate(lines) for w in line}
     edges = [
         i > 0
         and (
@@ -1887,8 +1910,12 @@ def card_ocr_words(words: Sequence[Any]) -> list[Any]:
         # Flow 4.2.0 never parts a word from one of no width before it: a
         # word on an edge's near side is given one.
         width = max(w.width, 1) if i + 1 < len(ordered) and edges[i + 1] else w.width
+        h = w.height if w.height > 0 else 16
         moved[id(w)] = dataclasses.replace(
-            w, x=w.x + band * _CONTROL_APART, width=width
+            w,
+            x=w.x + band * _CONTROL_APART,
+            y=(line_of[id(w)] + 1) * _CONTROL_APART - h // 2,
+            width=width,
         )
     return [moved[id(w)] for w in words]
 
@@ -5522,18 +5549,39 @@ def _unquote(raw: str) -> tuple[str, str] | None:
     raw = raw.strip()
     if len(raw) < 2 or raw[0] not in "\"'":
         return None
-    q, out, i = raw[0], [], 1
+    q, i = raw[0], 1
     while i < len(raw):
         c = raw[i]
         if c == "\\" and i + 1 < len(raw):
-            out.append(raw[i + 1])
             i += 2
             continue
         if c == q:
-            return "".join(out), raw[i + 1 :].strip()
-        out.append(c)
+            return _unescape(raw[1:i], q), raw[i + 1 :].strip()
         i += 1
     return None
+
+
+def _unescape(body: str, quote: str) -> str:
+    """A quoted string's ``body`` with its escapes undone as Playwright's
+    selector parser undoes them, JSON's (``"Caf\\u00e9"`` is "Café"), a
+    single-quoted one's ``\\'`` too; where JSON reads none, a backslash
+    keeps the character after it."""
+    if quote == "'":
+        # As the same string double-quoted: \' is ', " needs its escape.
+        out, i = [], 0
+        while i < len(body):
+            c = body[i]
+            if c == "\\" and i + 1 < len(body):
+                out.append("'" if body[i + 1] == "'" else body[i : i + 2])
+                i += 2
+                continue
+            out.append('\\"' if c == '"' else c)
+            i += 1
+        body = "".join(out)
+    try:
+        return str(json.loads(f'"{body}"', strict=False))
+    except ValueError:
+        return re.sub(r"\\(.)", r"\1", body, flags=re.S)
 
 
 def _pw_spaces(text: str) -> str:
@@ -5658,40 +5706,59 @@ _EMPTY_ALONE_JS = (
   const spaces = t => t.replace(/[\u200b\u00ad]/g, '').trim().replace(/\\s+/g, ' ');
   // Text as Playwright's text engine takes it from the DOM: all of an
   // element's text (open shadow roots too) and each run of text right in
-  // it; nothing of a script, style or noscript, or of the head.
-  const cache = new Map();
-  const skipped = e => ['SCRIPT', 'NOSCRIPT', 'STYLE'].includes(e.nodeName)
+  // it; nothing of a script, style or noscript, or of the head; a button
+  // or submit input's value. Read as shown (seen), as a person reads it: a
+  // reset input's value too, and nothing of an element not rendered
+  // (hidden, display: none, a template) nor text set visibility: hidden:
+  // "No rows" in two hidden spans beside a shown "Loading" is none of it.
+  const caches = [new Map(), new Map()];
+  const skipped = e => ['SCRIPT', 'NOSCRIPT', 'STYLE', 'TEMPLATE'].includes(e.nodeName)
     || !!(e.ownerDocument.head && e.ownerDocument.head.contains(e));
-  const domText = root => {
+  const unseen = e => {
+    const s = getComputedStyle(e);
+    return s.display === 'none' || s.contentVisibility === 'hidden';
+  };
+  const seenText = c => {
+    const p = c.parentElement;
+    return !p || getComputedStyle(p).visibility === 'visible';
+  };
+  const domText = (root, seen = false) => {
+    const cache = caches[seen ? 1 : 0];
     let v = cache.get(root);
     if (v) return v;
     v = {full: '', runs: []};
-    if (root.nodeType === 1 && skipped(root)) {
+    if (root.nodeType === 1 && (skipped(root) || (seen && unseen(root)))) {
       // none
-    } else if (root.localName === 'input' && ['submit', 'button'].includes(root.type)) {
-      v = {full: root.value, runs: [root.value]};
+    } else if (root.localName === 'input' && (['submit', 'button'].includes(root.type)
+        || (seen && root.type === 'reset'))) {
+      const value = seen && getComputedStyle(root).visibility !== 'visible'
+        ? '' : root.value;
+      v = {full: value, runs: value ? [value] : []};
     } else {
       let run = '';
       for (let c = root.firstChild; c; c = c.nextSibling) {
         if (c.nodeType === 3) {
-          v.full += c.nodeValue || '';
-          run += c.nodeValue || '';
+          const t = !seen || seenText(c) ? c.nodeValue || '' : '';
+          v.full += t;
+          run += t;
         } else if (c.nodeType !== 8) {
           if (run) v.runs.push(run);
           run = '';
-          if (c.nodeType === 1) v.full += domText(c).full;
+          if (c.nodeType === 1) v.full += domText(c, seen).full;
         }
       }
       if (run) v.runs.push(run);
-      if (root.shadowRoot) v.full += domText(root.shadowRoot).full;
+      if (root.shadowRoot) v.full += domText(root.shadowRoot, seen).full;
     }
     v.spaced = spaces(v.full);
     cache.set(root, v);
     return v;
   };
-  // Whether text t asks (how, want, flags) holds, as Playwright's matches.
+  // Whether text t asks (how, want, flags) holds, as Playwright's matches:
+  // a regex with no state kept from one test to the next (its g or y flag
+  // would skip a match after a hidden one).
   const asks = ([how, want, flags]) => {
-    const rx = how === 'regex' ? new RegExp(want, flags) : null;
+    const rx = how === 'regex' ? new RegExp(want, flags.replace(/[gy]/g, '')) : null;
     return t => how === 'regex' ? rx.test(t.full)
       : how === 'runs' ? (!want && !t.runs.length) || t.runs.some(r => spaces(r) === want)
       : how === 'exact' ? t.spaced === want
@@ -5699,16 +5766,18 @@ _EMPTY_ALONE_JS = (
   };
   // The elements a text query matches, as Playwright's text engine: each
   // whose text holds and none of whose children's does, or, for a quoted
-  // text= ('runs'), any whose own runs hold, children's or not.
-  const textMatches = text => {
+  // text= ('runs'), any whose own runs hold, children's or not; with seen,
+  // its text as shown.
+  const textMatches = (text, seen = false) => {
     const holds = asks(text);
+    const read = n => domText(n, seen);
     return everything(document, []).filter(el => {
-      if (skipped(el) || !holds(domText(el))) return false;
+      if (skipped(el) || !holds(read(el))) return false;
       if (text[0] === 'runs') return true;
       for (let c = el.firstChild; c; c = c.nextSibling) {
-        if (c.nodeType === 1 && holds(domText(c))) return false;
+        if (c.nodeType === 1 && holds(read(c))) return false;
       }
-      return !(el.shadowRoot && holds(domText(el.shadowRoot)));
+      return !(el.shadowRoot && holds(read(el.shadowRoot)));
     });
   };
   // Whether a marker found by a selector only Playwright parses still says
@@ -5720,17 +5789,22 @@ _EMPTY_ALONE_JS = (
     if (!says) return true;
     const [how, want, flags] = says;
     const text = renderedText(el).split(/\\s+/).filter(Boolean).join(' ');
-    if (how === 'runs') return text === want || asks(says)(domText(el));
+    if (how === 'runs') return text === want || asks(says)(domText(el, true));
     if (how === 'exact') return text === want;
     if (how === 'contains') return text.toLowerCase().includes(want.toLowerCase());
-    return new RegExp(want, flags).test(text);
+    return asks(says)({full: text});
   };
   // A text query or CSS selector is matched anew in this task, elements
   // found for it or not; one only Playwright parses takes those found
   // (null: none, and NOT_CSS), each shown, and a marker saying what it
-  // asks.
-  const any = ([sel, found, text], check = () => true) => {
-    if (text) return textMatches(text).some(shown);
+  // asks. A text query's marker is matched by its text as shown (seen),
+  // never by hidden text; an item by either, as Playwright finds it or as
+  // a person reads it: none is missed.
+  const any = ([sel, found, text], check = () => true, seen = false) => {
+    if (text) {
+      return textMatches(text, true).some(shown)
+        || (!seen && textMatches(text).some(shown));
+    }
     try {
       return shownMatching(sel, true);
     } catch (e) {
@@ -5746,7 +5820,7 @@ _EMPTY_ALONE_JS = (
     delete document[watchKey];
   }
   try {
-    const alone = any(empty, saying) && !any(item);
+    const alone = any(empty, saying, true) && !any(item);
     return watched && moved ? 'openadapt:moved' : alone;
   } catch (e) {
     if (e instanceof Unreadable) return 'openadapt:unreadable';
@@ -5858,21 +5932,38 @@ _MODAL_READ_JS = (
     return [off('left', 'right'), off('top', 'bottom')];
   };
   // How wide text is set in a pseudo-element's style ps, a canvas measuring
-  // it: no Range measures generated text. An inline-block one sized in CSS
-  // takes its own content width.
+  // it: no Range measures generated text.
   const canvas = document.createElement('canvas').getContext('2d');
-  const textWidth = (text, ps) => {
-    const set = parseFloat(ps.width);
-    if (/^inline-/.test(ps.display) && Number.isFinite(set)) {
-      return ps.boxSizing !== 'border-box' ? set : Math.max(0, set
-        - ['paddingLeft', 'paddingRight', 'borderLeftWidth', 'borderRightWidth']
-          .reduce((n, k) => n + (parseFloat(ps[k]) || 0), 0));
-    }
+  const measured = (text, ps) => {
     canvas.font = ps.font
       || `${ps.fontStyle} ${ps.fontWeight} ${ps.fontSize} ${ps.fontFamily}`;
     return canvas.measureText(text).width
       + text.length * (parseFloat(ps.letterSpacing) || 0)
       + (text.split(' ').length - 1) * (parseFloat(ps.wordSpacing) || 0);
+  };
+  // The content width of an inline-block one sized in CSS; null for any
+  // other, as wide as its text.
+  const setWidth = ps => {
+    const set = parseFloat(ps.width);
+    if (!/^inline-/.test(ps.display) || !Number.isFinite(set)) return null;
+    return ps.boxSizing !== 'border-box' ? set : Math.max(0, set
+      - ['paddingLeft', 'paddingRight', 'borderLeftWidth', 'borderRightWidth']
+        .reduce((n, k) => n + (parseFloat(ps[k]) || 0), 0));
+  };
+  const textWidth = (text, ps) => setWidth(ps) ?? measured(text, ps);
+  // How far right of its content box's left edge the text is drawn: in a
+  // box wider than the text, as its text-align sets it (a "From" set right
+  // in a 150px ::before is drawn at its right end), then its text-indent.
+  const inset = (text, ps) => {
+    const rtl = ps.direction === 'rtl';
+    const indent = parseFloat(ps.textIndent) || 0;
+    const cw = setWidth(ps);
+    const free = cw === null ? 0 : Math.max(0, cw - measured(text, ps));
+    const align = ps.textAlign.replace(/^-webkit-/, '');
+    const right = align === 'right' || (align === 'end' && !rtl)
+      || (align === 'start' && rtl);
+    const off = align === 'center' ? free / 2 : right ? free : 0;
+    return rtl ? off - indent : off + indent;
   };
   // Where an element's ::before or ::after text (which) is drawn, as a
   // piece: no Range places it, but pseudoText() reads only such text laid
@@ -5922,7 +6013,7 @@ _MODAL_READ_JS = (
           - pp('paddingRight') - textWidth(text, ps) - 0.01
         : q.right + cm('marginRight') + pp('marginLeft') + pp('borderLeftWidth')
           + pp('paddingLeft') + 0.01;
-      return [text, x - shift[0], q.top - shift[1], q.height];
+      return [text, x + inset(text, ps) - shift[0], q.top - shift[1], q.height];
     }
     const own = [...el.getClientRects()].filter(q => q.width > 0 && q.height > 0);
     if (!own.length) {
@@ -5935,9 +6026,13 @@ _MODAL_READ_JS = (
     const bottom = q.bottom - px('borderBottomWidth') - px('paddingBottom');
     const h = Math.max(0, Math.min(bottom - top,
       parseFloat(s.lineHeight) || px('fontSize') * 1.2));
-    return [text, left ? q.left + px('borderLeftWidth') + px('paddingLeft')
-      : q.right - px('borderRightWidth') - px('paddingRight'),
-    before ? top : bottom - h, h];
+    // Set at the start, its text drawn past its own margin, border and
+    // padding, where its text-align puts it in its box.
+    const x = left
+      ? q.left + px('borderLeftWidth') + px('paddingLeft') + pp('marginLeft')
+        + pp('borderLeftWidth') + pp('paddingLeft') + inset(text, ps)
+      : q.right - px('borderRightWidth') - px('paddingRight');
+    return [text, x, before ? top : bottom - h, h];
   };
   const pieces = el => {
     const out = [];
@@ -6723,7 +6818,10 @@ _TEXT_SHOWN_JS = (
 #: 4ch button, "Save" to "Drop" on show, moves by that offset, the pseudo
 #: itself or any box between it and the button moved (a span sliding in
 #: the button carries its ::before with it), while a page scrolled under
-#: an unchanged button moves both alike.
+#: an unchanged button moves both alike. Last, how its text is set in its
+#: box and the element's (text-indent, alignment, spacing, font size,
+#: padding, transform...): "SaveDrop" slid 4ch left by a text-indent on
+#: hover, its box held, shows "Drop".
 _PSEUDO_PLACE_JS = (
     "function (which, quads, origin) {"
     + _LOOK_JS
@@ -6748,9 +6846,18 @@ _PSEUDO_PLACE_JS = (
     }
   }
   if (x0 === Infinity) return null;
+  // How its text is set in its box, and the element's: a text-indent
+  // sliding "SaveDrop" 4ch left in its own clipped box draws "Drop" where
+  // "Save" was, its quads and clip unchanged.
+  const setting = ['textIndent', 'textAlign', 'letterSpacing', 'wordSpacing',
+    'direction', 'whiteSpace', 'fontSize', 'fontWeight', 'lineHeight',
+    'textTransform', 'overflow', 'clipPath', 'transform', 'paddingLeft',
+    'paddingTop', 'paddingRight', 'paddingBottom', 'marginLeft', 'marginTop'];
+  const set = [getComputedStyle(this, which), getComputedStyle(this)]
+    .map(st => setting.map(k => st[k]).join(';')).join('|');
   return [x0, y0, y1 - y0, Math.round(x0 - own.left), Math.round(y0 - own.top),
     Math.round(l - own.left), Math.round(t - own.top), Math.round(r - l),
-    Math.round(b - t)];
+    Math.round(b - t), set];
 }"""
 )
 
@@ -6957,8 +7064,10 @@ def _flat_tree_node(devtools: Any, px: float, py: float) -> FlatHit | None:
                     # Where in its element it is drawn: generated text that
                     # slides within a clipping button ("Save" to "Drop" of
                     # "SaveDrop") shows other text, its string alike.
-                    dx, dy, cx, cy, cw, ch = places[which][3:9]
-                    texts[which] += f"\u2063@{dx},{dy}:{cx},{cy},{cw}x{ch}\u2063"
+                    dx, dy, cx, cy, cw, ch, setting = places[which][3:10]
+                    texts[which] += (
+                        f"\u2063@{dx},{dy}:{cx},{cy},{cw}x{ch}:{setting}\u2063"
+                    )
             devtools.send("Runtime.releaseObject", {"objectId": object_id})
             first, last = texts["before"], texts["after"]
             if (
@@ -7335,6 +7444,13 @@ class _PlaywrightPager:
                 for sel, _none, text in looks
             ]
             got = k.page.evaluate(_EMPTY_ALONE_JS, [*found, says, True])
+            if got is True and found[1][1] is not None:
+                # The rows queried again after that task: a state no node
+                # records (a checkbox's checked set by script, a value, the
+                # focus) shows a row the watch never saw come.
+                rows = [k._bind(h, left) for h in k.page.query_selector_all(sels[1])]
+                shows = k.page.evaluate(_SHOWN_JS, [sels[1], rows, "any"])
+                got = shows if shows == _UNREADABLE else got and shows is False
         k._still_home(left)
         if got == _UNREADABLE:
             raise Escalation("STALE_PAGE", "the page shows text that cannot be read")

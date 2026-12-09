@@ -2243,6 +2243,15 @@ class _PixelPager:
 _BACK_KEYS = {"darwin": "Meta+BracketLeft", "other": "Alt+ArrowLeft"}
 
 
+def _screen_platform(screen: Any) -> str | None:
+    """The platform a screen says it shows (its ``platform``), as a key of
+    :data:`_BACK_KEYS`; None when it says none."""
+    said = getattr(screen, "platform", None)
+    if not isinstance(said, str) or not said:
+        return None
+    return "darwin" if said.lower().startswith(("darwin", "mac")) else "other"
+
+
 class _PixelListDetailPager(_PixelPager):
     def detail_identity_text(self) -> str:
         return self._identity(self.a["detail_identity_anchor"])
@@ -2281,7 +2290,10 @@ class _PixelListDetailPager(_PixelPager):
 
     def back(self) -> None:
         """Back to the list: its Back control, else the screen's own Back
-        (``back()``), else the platform's Back keys."""
+        (``back()``), else the Back keys of the platform the screen shows.
+        One that says none (a remote or simulated Windows screen driven
+        from a Mac) is sent ``Alt+Left`` first, and only from a Mac, the
+        screen unchanged by it, ``Cmd+[`` after."""
         back = self.a.get("back_anchor")
         if back:
             self.k._step(lambda: self.k._click_anchor(back), settle=True)
@@ -2290,9 +2302,16 @@ class _PixelListDetailPager(_PixelPager):
         go = getattr(screen, "back", None)
         if callable(go):
             self.k._step(go, settle=True)
-        else:
-            key = _BACK_KEYS["darwin" if sys.platform == "darwin" else "other"]
+            return
+        said = _screen_platform(screen)
+        if said is not None:
+            key = _BACK_KEYS[said]
             self.k._step(lambda: screen.press(key), settle=True)
+            return
+        before = self.k.screenshot()
+        self.k._step(lambda: screen.press(_BACK_KEYS["other"]), settle=True)
+        if sys.platform == "darwin" and self.k.screenshot() == before:
+            self.k._step(lambda: screen.press(_BACK_KEYS["darwin"]), settle=True)
 
     def next_state(self) -> bool | None:
         return self._next_state_on(self.k.screenshot())

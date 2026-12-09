@@ -8399,6 +8399,188 @@ def test_rows_gone_only_while_they_are_queried_are_no_empty_list(
         context.close()
 
 
+# --- Codex R39: aligned generated text, indented labels, text= as shown ----
+
+
+def test_the_option_pressed_is_drawn_with_the_answer_generated_text_set_right(
+    env: Env,
+) -> None:
+    # Codex R39: each button's ::before is a 150px inline-block whose text
+    # is set at its right end; the span after it is drawn 130px left of its
+    # place. "#a" draws "To" (at 20px) then "From" (at its box's right
+    # end): "To From"; "#b" "From To".
+    site = _modal_site(
+        "<style>button{font:16px monospace;padding:0;text-align:left}"
+        "button::before{display:inline-block;width:150px;text-align:right}"
+        '#a::before{content:"From"}#b::before{content:"To"}'
+        ".m{position:relative;left:-130px}</style>"
+        '<span class="modal-title">Copy which way?</span>'
+        '<button id="a" class="option"><span class="m">To</span></button> '
+        '<button id="b" class="option"><span class="m">From</span></button>'
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header",), {})
+        snap = kernel.probe_modal()
+        assert snap is not None and snap.options == ["To From", "From To"]
+        kernel.choose_modal_option("From To")
+        assert kernel.page.evaluate("window.presses") == ["b"]
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("indent", [True, False], ids=["indents", "held"])
+def test_a_closed_button_whose_generated_label_is_indented_away_is_not_pressed(
+    env: Env, indent: bool
+) -> None:
+    # Codex R39: "SaveDrop" fills an 8ch ::before in a 4ch span that clips
+    # it: "Save" shows. The pointer's arrival sets a -4ch text-indent: the
+    # box and the clip held, "Drop" shows.
+    site = (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        '<div id="open" style="display:inline-block"></div><script>'
+        "window.opens = 0;"
+        "const host = document.getElementById('open');"
+        "const root = host.attachShadow({mode: 'closed'});"
+        "root.innerHTML = '<style>button{padding:0;border:0;font:16px monospace;"
+        "height:30px}span{display:inline-block;width:4ch;overflow:hidden;"
+        'white-space:nowrap;vertical-align:top}span::before{content:"SaveDrop";'
+        "display:inline-block;width:8ch}span.on::before{text-indent:-4ch}"
+        "</style><button><span></span></button>';"
+        "const b = root.querySelector('button'); b.onclick = () => window.opens++;"
+        + (
+            "host.addEventListener('pointerenter', () => {"
+            " root.querySelector('span').className = 'on'; }, {once: true});"
+            if indent
+            else ""
+        )
+        + "</script></body></html>"
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "open"), {})
+        if indent:
+            with pytest.raises(Escalation) as exc:
+                kernel.click("open")
+            assert exc.value.code == "STALE_PAGE"
+            assert kernel.page.evaluate("window.opens") == 0
+        else:
+            kernel.click("open")
+            assert kernel.page.evaluate("window.opens") == 1
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    ("item", "rows"),
+    [
+        ('internal:text="Caf\\u00e9"s', '<div id="row">Caf&eacute;</div>'),
+        ('text="Data row"', '<input id="row" type="reset" value="Data row">'),
+        ("text=/Data row/g", '<div hidden>Data row</div><div id="row">Data row</div>'),
+    ],
+    ids=["json-escape", "reset-input", "global-regex"],
+)
+def test_a_row_its_text_query_names_is_found_in_one_task(
+    env: Env, item: str, rows: str
+) -> None:
+    # Codex R39: an escaped "Caf\u00e9", a reset input showing "Data row",
+    # and a /g regex whose first match is hidden: each row shows, so "No
+    # rows" beside it is no empty list. With the row gone it is one.
+    from openadapt.demo_synthesis import _PlaywrightPager
+
+    site = _scroll_site("", f'<p id="empty">No rows</p>{rows}')
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        kernel = _site_kernel(
+            context,
+            site,
+            ("item", "next", "copy", "body", "header", "empty"),
+            {"item": item},
+        )
+        pager = _PlaywrightPager(
+            kernel, item_anchor="item", identity_anchor="header", empty_anchor="empty"
+        )
+        assert pager.empty_without_items() is False
+        kernel.page.evaluate("() => document.getElementById('row').remove()")
+        assert pager.empty_without_items() is True
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("marker", ["text=No rows", 'text="No rows"'])
+def test_an_empty_marker_only_hidden_text_spells_is_no_end(
+    env: Env, marker: str
+) -> None:
+    # Codex R39: "No " and "rows" are hidden spans beside a shown "Loading":
+    # a person reads "Loading", no empty list. Shown, they are the marker.
+    from openadapt.demo_synthesis import _PlaywrightPager
+
+    site = _scroll_site(
+        "",
+        '<div id="empty"><span hidden>No </span><span hidden>rows</span>'
+        "<strong>Loading</strong></div>",
+    )
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        kernel = _site_kernel(
+            context,
+            site,
+            ("item", "next", "copy", "body", "header", "empty"),
+            {"empty": marker, "item": ".row"},
+        )
+        pager = _PlaywrightPager(
+            kernel, item_anchor="item", identity_anchor="header", empty_anchor="empty"
+        )
+        assert pager.empty_without_items() is False
+        kernel.page.evaluate(
+            "() => { document.getElementById('empty').innerHTML = 'No rows'; }"
+        )
+        assert pager.empty_without_items() is True
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("checks", [True, False], ids=["checked-meanwhile", "never"])
+def test_a_row_shown_by_a_state_no_node_records_is_no_empty_list(
+    env: Env, checks: bool
+) -> None:
+    # Codex R39: the rows are role=checkbox[checked=true]. The box is
+    # checked by script (no attribute, no mutation) right after the rows
+    # are queried: a row shows beside "No rows", no empty list.
+    from openadapt.demo_synthesis import _PlaywrightPager
+
+    site = _scroll_site("", '<p id="empty">No rows</p><input id="row" type="checkbox">')
+    item = "role=checkbox[checked=true]"
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        kernel = _site_kernel(
+            context,
+            site,
+            ("item", "next", "copy", "body", "header", "empty"),
+            {"item": item},
+        )
+        pager = _PlaywrightPager(
+            kernel, item_anchor="item", identity_anchor="header", empty_anchor="empty"
+        )
+        page = kernel.page
+        query = page.query_selector_all
+        queried: list[str] = []
+
+        def checking(sel: str) -> Any:
+            found = query(sel)
+            if sel == item and item not in queried and checks:
+                page.evaluate(
+                    "() => { document.getElementById('row').checked = true; }"
+                )
+            queried.append(sel)
+            return found
+
+        page.query_selector_all = checking  # type: ignore[method-assign]
+        assert pager.empty_without_items() is (not checks)
+    finally:
+        context.close()
+
+
 def test_a_still_dialog_with_no_box_in_a_fixed_overlay_is_answered(
     env: Env,
 ) -> None:

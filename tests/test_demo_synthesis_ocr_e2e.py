@@ -4499,7 +4499,8 @@ def test_staggered_dialog_controls_stand_apart_for_a_card_builder_without_the_ma
     # Codex R36: Approve, Back and Cancel a few pixels off one line each.
     # openadapt-flow 4.2.0 groups rows by a running middle, so all three
     # share one row, 10 px apart: no two controls may be left near enough
-    # to join, whichever line each was read on.
+    # to join, whichever line each was read on. Codex R39: read on that one
+    # row, across, as this tree's builder reads them.
     import dataclasses
 
     import openadapt_flow.pixel_prepare_card as card
@@ -4540,7 +4541,7 @@ def test_staggered_dialog_controls_stand_apart_for_a_card_builder_without_the_ma
     monkeypatch.setattr(card, "OcrWord", OcrWord)
     spread = card_ocr_words(words)
     assert [w.text for w in spread] == [w.text for w in words]
-    assert segments(spread) == [["Leave page?"], ["Approve", "Back", "Cancel"]]
+    assert segments(spread) == [["Leave page?"], ["Approve", "Cancel", "Back"]]
 
 
 def test_a_tables_header_row_is_no_list_item() -> None:
@@ -4575,9 +4576,9 @@ def test_a_prompt_read_across_a_control_keeps_its_order_for_a_card_builder(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Codex R37: "Discard" and "changes?" a line apart, a Help button left
-    # of and between them. Only the controls move for openadapt-flow 4.2.0
-    # (each to a band left of every word): the prompt reads "Discard
-    # changes?" in order, each control apart.
+    # of and between them. For openadapt-flow 4.2.0 each line is set on a
+    # band of its own: the prompt reads "Discard changes?" in order, each
+    # control apart.
     import dataclasses
 
     import openadapt_flow.pixel_prepare_card as card
@@ -4617,7 +4618,10 @@ def test_a_prompt_read_across_a_control_keeps_its_order_for_a_card_builder(
     monkeypatch.setattr(card, "OcrWord", OcrWord)
     spread = card_ocr_words(words)
     assert [w.text for w in spread] == [w.text for w in words]
-    assert [w.y for w in spread] == [w.y for w in words]
+    # The three words of the first line share one middle, the controls
+    # under them another.
+    assert len({w.y + w.height // 2 for w in spread[:3]}) == 1
+    assert len({w.y + w.height // 2 for w in spread}) == 2
     assert segments(spread) == [["Help", "Discard changes?"], ["Cancel", "OK"]]
 
 
@@ -4696,6 +4700,31 @@ def test_a_card_builder_without_the_mark_reads_the_prompt_as_shown(
     assert got == (prompt, options, True)
 
 
+def test_a_card_builder_without_the_mark_keeps_a_line_whose_middles_drift() -> None:
+    # Codex R39: "Archive", the control Draft and "now?" share a line, their
+    # middles 30, 34 and 20 px down: Flow's running middle takes all three
+    # on one line, as this tree's builder or 4.2.0's (the launcher's lock)
+    # reads them, never "now?" before Draft.
+    import openadapt_flow.pixel_prepare_card as card
+
+    from openadapt.demo_synthesis import card_ocr_words, ocr_word
+
+    words = [
+        ("Archive", 10, 16, 28, False),
+        ("Draft", 70, 16, 36, True),
+        ("now?", 130, 12, 16, False),
+        ("Cancel", 10, 70, 28, True),
+        ("OK", 70, 70, 28, True),
+    ]
+    shown = [
+        ocr_word(text=t, x=x, y=y, width=52, height=h, interactive=on)
+        for t, x, y, h, on in words
+    ]
+    built = [card._normalize_ocr_word(w) for w in card_ocr_words(shown)]
+    got = card._split_prompt_and_options(card._group_ocr_rows(built), field_label="x")
+    assert got == ("Archive Draft now?", ["Cancel", "OK"], True)
+
+
 def test_a_list_and_detail_screen_goes_back_with_no_back_control(env: Env) -> None:
     # Codex R38: with no back_anchor, the pager goes back as the browser's
     # Back button does: no key Playwright sends (Alt+ArrowLeft, or Cmd+[ on
@@ -4713,19 +4742,53 @@ def test_a_list_and_detail_screen_goes_back_with_no_back_control(env: Env) -> No
 
 
 @pytest.mark.parametrize(
-    ("platform", "key"),
-    [("darwin", "Meta+BracketLeft"), ("linux", "Alt+ArrowLeft")],
+    ("platform", "changing", "keys"),
+    [
+        ("darwin", False, ["Alt+ArrowLeft", "Meta+BracketLeft"]),
+        ("darwin", True, ["Alt+ArrowLeft"]),
+        ("linux", False, ["Alt+ArrowLeft"]),
+    ],
+    ids=["mac-unmoved", "mac-moved", "linux"],
 )
 def test_a_screen_with_no_back_of_its_own_is_sent_the_platform_back_key(
-    monkeypatch: pytest.MonkeyPatch, platform: str, key: str
+    monkeypatch: pytest.MonkeyPatch, platform: str, changing: bool, keys: list[str]
 ) -> None:
+    # Codex R39: a screen that names no platform is sent Alt+Left first, the
+    # Back of Windows and Linux; only from a Mac, the screen unmoved by it,
+    # Cmd+[ after.
     from openadapt.demo_synthesis_pixel import _PixelListDetailPager
 
     screen = _FakeScreen()
+    if changing:
+        # The screen Alt+Left goes back to: the list.
+        def press(key: str) -> None:
+            screen.keys.append(key)
+            screen.png += b"list"
+
+        screen.press = press  # type: ignore[method-assign]
     kernel = _fake_kernel(screen, pixel_catalog())
     monkeypatch.setattr(pixel.sys, "platform", platform)
     _PixelListDetailPager(kernel, item_anchor="order_rows", fields={}).back()
-    assert screen.keys == [key]
+    assert screen.keys == keys
+
+
+@pytest.mark.parametrize(
+    ("said", "keys"),
+    [("win32", ["Alt+ArrowLeft"]), ("darwin", ["Meta+BracketLeft"])],
+)
+def test_a_screen_naming_its_platform_is_sent_that_platform_s_back_key(
+    monkeypatch: pytest.MonkeyPatch, said: str, keys: list[str]
+) -> None:
+    # Codex R39: a simulated Windows screen driven from a Mac, its own
+    # press and no back(), goes back with Alt+Left, never Cmd+[.
+    from openadapt.demo_synthesis_pixel import _PixelListDetailPager
+
+    screen = _FakeScreen()
+    screen.platform = said  # type: ignore[attr-defined]
+    kernel = _fake_kernel(screen, pixel_catalog())
+    monkeypatch.setattr(pixel.sys, "platform", "darwin")
+    _PixelListDetailPager(kernel, item_anchor="order_rows", fields={}).back()
+    assert screen.keys == keys
 
 
 @pytest.mark.parametrize("list_detail", [False, True], ids=["pager", "list-detail"])

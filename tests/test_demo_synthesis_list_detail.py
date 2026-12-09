@@ -887,12 +887,15 @@ def test_stop_codes_pass_the_egress_guard_on_retry(code: str, tmp_path: Any) -> 
     assert f"replay_held_out:escalated:{code}" in sent[1]
 
 
+@pytest.mark.parametrize("prefix", ["D", "st"], ids=["plain", "id-in-arg-name"])
 def test_status_fields_keep_naming_their_field_through_synthesis(
-    tmp_path: Any,
+    tmp_path: Any, prefix: str
 ) -> None:
     # Codex R38: "review_stage" is a field the collector reads and the one
     # whose status it checks. Its name goes out aliased in both places, the
-    # same alias, and comes back as "review_stage" in the program.
+    # same alias, and comes back as "review_stage" in the program. Codex
+    # R39: a record ID "st" inside the argument name "status_fields" leaves
+    # that name as it is, the program's parameter, never screen text.
     import datetime as dt
     import json
 
@@ -934,7 +937,7 @@ def test_status_fields_keep_naming_their_field_through_synthesis(
 
     traces = [
         DemoTrace(
-            record={"row_id": f"D{i}"},
+            record={"row_id": prefix if i == 1 else f"{prefix}{i}"},
             events=[{"op": "collect_list_and_detail", "args": args, "result": []}],
             output={"status": "OK"},
         )
@@ -947,7 +950,7 @@ def test_status_fields_keep_naming_their_field_through_synthesis(
             b"list-detail-status-fields-0001", today_ref=dt.date(2026, 12, 1)
         ),
         catalog=_catalog(),
-        input_schema={"row_id": "label"},
+        input_schema={"row_id": "identifier" if prefix == "st" else "label"},
         output_schema={"status": "label"},
         narration="Collect the issues.",
     )
