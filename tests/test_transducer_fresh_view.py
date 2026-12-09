@@ -13095,3 +13095,124 @@ def test_r46_a_spaced_minus_is_part_of_the_amount(shown: str) -> None:
 
     value = shown.replace(" - ", " ").replace("- ", "").replace(" − ", " ")
     assert not same_money(shown, value)
+
+
+@pytest.mark.parametrize(
+    ("label", "other"),
+    [("Shipping Code", "Billing Code"), ("Record ID", "Parent ID")],
+)
+def test_r47_a_multi_word_identity_needs_every_word(label: str, other: str) -> None:
+    obs = compile_write_obligations(
+        f"Open the record whose {label} is 'A'. Set Status to 'Ready'."
+    )
+    assert ("record_identity", label, "A") in [
+        (o.kind, o.label, o.expected_value) for o in obs
+    ]
+    assert not _r44_ok(obs, f"{other}: A\nStatus: Ready")
+    assert _r44_ok(obs, f"{label}: A\nStatus: Ready")
+    one = compile_write_obligations(
+        "Open the record with ID 'A'. Set Status to 'Ready'."
+    )
+    assert _r44_ok(one, "Patient ID: A\nStatus: Ready")
+
+
+def test_r47_a_pin_never_proves_a_named_identity_another_field_shows() -> None:
+    obs = compile_write_obligations(
+        "Open the record with Ref 'A'. Set Status to 'Ready'."
+    )
+    text = "Note: A\nStatus: Ready"
+    assert not _r44_ok(obs, text)
+    assert not evaluate_reopened_record(obs, text, ["Ready"], ["A"]).ok
+    assert evaluate_reopened_record(obs, "Ref: A\nStatus: Ready", ["Ready"], ["A"]).ok
+    assert evaluate_reopened_record(obs, "Record A\nStatus: Ready", ["Ready"], ["A"]).ok
+
+
+def test_r47_a_written_field_never_proves_a_fallback_identity() -> None:
+    obs = compile_write_obligations(
+        "Open the record named 'Alpha'. Set Note to 'Alpha'."
+    )
+    text = "Name: Beta\nNote: Alpha"
+    assert not _r44_ok(obs, text)
+    assert not evaluate_reopened_record(obs, text, ["Alpha"], ["Alpha"]).ok
+    assert _r44_ok(obs, "Name: Alpha\nNote: Alpha")
+    shown = "Name: Alpha\nNote: Alpha"
+    assert evaluate_reopened_record(obs, shown, ["Alpha"], ["Alpha"]).ok
+
+
+def test_r47_a_quoted_urls_punctuation_is_its_own_alone_too() -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+    from openadapt.transducer_quantity import url_text_count, urls_shown
+
+    u, quoted = "https://a.test/P", '"https://a.test/P,"'
+    assert url_text_count(u, quoted) == 0
+    assert not urls_shown(u, quoted)
+    assert not value_in_confirmed_writes(u, [quoted])
+    assert value_in_confirmed_writes(u, [f'"{u}"'])
+    ident = CompiledFieldObligation("id", "record_identity", "Ref", R46_A)
+    write = CompiledFieldObligation("w", "write", "Link", u)
+    text = f"Ref: {R46_A}\nLink: {quoted}"
+    assert not evaluate_reopened_record([ident, write], text, [quoted], [R46_A]).ok
+
+
+@pytest.mark.parametrize("sign", ["+", "-", "−"])
+def test_r47_a_spaced_sign_suffix_amount_is_read_whole(sign: str) -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+    from openadapt.transducer_quantity import money_count, same_money
+
+    spaced, tight = f"{sign} 5 EUR", f"{sign}5 EUR"
+    assert same_money(tight, spaced)
+    assert money_count(tight, spaced) == 1
+    assert value_in_confirmed_writes(tight, [spaced])
+    assert not value_in_confirmed_writes("5 EUR", [spaced])
+    v = f"https://a.test/P for {spaced}"
+    assert not value_in_confirmed_writes(v, [f"{v} / 10 kg"])
+    assert value_in_confirmed_writes(v, [f"Sent {v}."])
+    kg = f"https://a.test/P for {sign} 5 kg"
+    assert not value_in_confirmed_writes(kg, [f"{kg} / 10 mL"])
+    assert value_in_confirmed_writes(kg, [f"Sent {kg}."])
+
+
+def test_r47_a_rate_after_a_spaced_sign_amount_authorizes_no_repeat() -> None:
+    v = "https://a.test/P for + 5 EUR"
+    assert not _r23_repeat(v, f"Save {v} then {v} / 10 kg")
+    assert _r23_repeat(v, f"Save {v} then {v} again.")
+
+
+def test_r47_folding_that_lengthens_text_keeps_a_codes_case() -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    v = "https://a.test/P for EUR 5"
+    assert not value_in_confirmed_writes(v, [f"İşlem {v} %"])
+    assert value_in_confirmed_writes(v, [f"İşlem {v}"])
+
+
+def test_r47_the_repeat_gate_reads_a_code_in_its_own_case() -> None:
+    v = "https://a.test/P for EUR 5"
+    assert not _r23_repeat(v, f"Save {v} then {v} / 10 kg")
+    assert _r23_repeat(v, f"Save {v} then {v} again.")
+
+
+def test_r47_a_bulleted_quoted_value_keeps_its_period() -> None:
+    obs = compile_write_obligations(
+        "Fill in these fields:\n- Link: 'https://a.test/P?op=.'"
+    )
+    assert [o.expected_value for o in obs if o.kind == "write"] == [
+        "https://a.test/P?op=."
+    ]
+    obs = compile_write_obligations("Fill in these fields:\n- Note: Ready.")
+    assert [o.expected_value for o in obs if o.kind == "write"] == ["Ready"]
+
+
+def test_r47_a_quoted_uri_ending_in_a_comma_is_that_uri() -> None:
+    from openadapt.transducer_fields import iter_uri_spans, uris_of
+
+    url = "https://a.test/P,"
+    assert iter_uri_spans(url) == [(0, len(url))]
+    assert uris_of(f"See {url} now") == {"https://a.test/P"}
+    obs = compile_write_obligations(f"Set Link to '{url}'.")
+    assert ("write", "Link", url) in [(o.kind, o.label, o.expected_value) for o in obs]
+    assert _r44_ok(obs, f"Link: '{url}'")
+    assert not _r44_ok(obs, "Link: https://a.test/P")
+    urn = compile_write_obligations("Set Ref to 'urn:example:A,'.")
+    assert _r44_ok(urn, "Ref: 'urn:example:A,'")
+    assert not _r44_ok(urn, "Ref: urn:example:A")

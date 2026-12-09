@@ -423,7 +423,11 @@ def _label_scan_text(expected: str, text: str) -> str:
     )
 
 
-def _value_in_text(ob: CompiledFieldObligation, text: str) -> bool:
+def _value_in_text(
+    ob: CompiledFieldObligation,
+    text: str,
+    written: Sequence[CompiledFieldObligation] = (),
+) -> bool:
     """True only when ``text`` proves the value (the shared strict matcher).
 
     The value must be bound to the obligation's label (``Dose: 5 mg``), be
@@ -432,7 +436,9 @@ def _value_in_text(ob: CompiledFieldObligation, text: str) -> bool:
     found in longer text, a label with two values, a value inside a longer
     token (``250`` in ``$1,250.00``) or an ID next to another ID with the
     same prefix is not proof. Callers that only need to locate a value use
-    :func:`_value_located`.
+    :func:`_value_located`. ``written`` are the instruction's other
+    obligations, whose writes never prove a fallback identity
+    (:func:`_identity_proven`).
     """
 
     if not ob.expected_value:
@@ -440,7 +446,7 @@ def _value_in_text(ob: CompiledFieldObligation, text: str) -> bool:
     if ob.kind == "write":
         return _write_value_proven(ob, text)
     if ob.kind == "record_identity":
-        return _identity_proven(ob, text)
+        return _identity_proven(ob, text, written)
     if ob.kind == "identifier" and _other_ids_with_prefix(ob, text):
         return False
     kind = _evidence_kind(ob)
@@ -697,40 +703,75 @@ def field_value_matches(expected: str, value: str) -> bool:
     return _whole_line_value_matches(expected, value)
 
 
-def _identity_proven(ob: CompiledFieldObligation, text: str) -> bool:
+def _identity_proven(
+    ob: CompiledFieldObligation,
+    text: str,
+    written: Sequence[CompiledFieldObligation] = (),
+) -> bool:
     """The record's identity is the whole value of some field on the read-back,
     a URI in it as URIs compare and a unit in its own case
     (:func:`~openadapt.transducer_quantity._unit_case_differs`):
     ``urn:example:abc`` is not ``urn:example:ABC``. A past field (``Previous
     Ref = urn:example:ABC``, :func:`~openadapt.transducer_fields.
     without_history_fields`) names no record now, and the identity's own
-    field showing another value (``Ref: urn:example:abc``) refutes it."""
+    field showing another value (``Ref: urn:example:abc``) refutes it. A
+    fallback identity (``named 'Alpha'``) is never shown by a field one of
+    ``written``, the instruction's writes, names (``Note: Alpha`` for ``Set
+    Note to 'Alpha'``): that is the value written, not the record's name."""
 
     want = ob.expected_value
     text = without_history_fields(current_fields(text))
     if identity_contradicted(ob, text):
         return False
-    parts = _field_parts(text)
-    own = set() if ob.fallback else _identity_label_tokens(ob.label or "")
-    if not own <= {"record"}:
-        # An identity the instruction names a field for (``with Ref 'A'``)
-        # shows in a field its label names (``Ref``, ``Record ID`` for
-        # ``ID``) or in text no field holds (a heading, ``Record #A``),
-        # never in another field (``Note: A``). A ``record`` one has none.
-        own -= {"record"}
-        parts = [(lb, v) for lb, v in parts if _identity_label_tokens(lb) & own]
-        text = _unlabeled(text)
+    other = _not_identity_field(ob, written)
+    parts = [(lb, v) for lb, v in _field_parts(text) if not (other and other(lb))]
+    if other and not ob.fallback:
+        text = _unlabeled(text)  # its own fields are ``parts``
+    elif other:
+        text = _unlabeled(text, other)
     return _shows_identity(want, text) or any(
         value.strip() and _shows_identity(want, value) for _l, value in parts
     )
 
 
-def _unlabeled(text: str) -> str:
+def _not_identity_field(
+    ob: CompiledFieldObligation, written: Sequence[CompiledFieldObligation] = ()
+) -> Callable[[str], bool] | None:
+    """Which field labels never show ``ob``'s identity, if any. One the
+    instruction names a field for (``with Ref 'A'``) shows in a field whose
+    label holds every word of its own (``Ref``, ``Record ID`` for ``ID``,
+    never ``Billing Code`` for ``Shipping Code`` nor ``Parent ID`` for
+    ``Record ID``) or in text no field holds (a heading, ``Record #A``),
+    never in another field (``Note: A``); a ``record`` one in any. A
+    fallback one (``named 'Alpha'``) never in a field one of ``written``
+    names (``Note: Alpha`` for ``Set Note to 'Alpha'``)."""
+    own = set() if ob.fallback else _identity_label_tokens(ob.label or "")
+    if not own <= {"record"}:
+        return lambda label: not own <= _identity_label_tokens(label)
+    mine = [_label_tokens(w.label or "") for w in written if w.kind == "write"]
+    if not (ob.fallback and any(mine)):
+        return None
+    return lambda label: any(w and w <= _label_tokens(label) for w in mine)
+
+
+def identity_scope(
+    ob: CompiledFieldObligation,
+    text: str,
+    written: Sequence[CompiledFieldObligation] = (),
+) -> str:
+    """``text`` with each field that never shows ``ob``'s identity blanked
+    (:func:`_not_identity_field`): where a pinned value may stand for it."""
+    other = _not_identity_field(ob, written)
+    return _unlabeled(text, other) if other else text
+
+
+def _unlabeled(text: str, blank: Callable[[str], bool] | None = None) -> str:
     """``text`` with every ``Label: value`` field blanked
-    (:data:`~openadapt.transducer_fields.FIELD_PART`), one space for each
-    character, and so the value on the next non-empty line of one shown
-    with none on its own (``Note:`` then ``A``), unless that line starts
-    another field: what is left is text no field holds."""
+    (:data:`~openadapt.transducer_fields.FIELD_PART`), or only those whose
+    label ``blank`` takes, one space for each character, and so the value
+    on the next non-empty line of one shown with none on its own (``Note:``
+    then ``A``), unless that line starts another field: what is left is
+    text no such field holds."""
     lines = []
     below = False  # a field above left its value to this line
     for line in str(text).splitlines():
@@ -740,7 +781,7 @@ def _unlabeled(text: str) -> str:
                 line = " " * len(line)
         for a, b in _field_spans(line):
             m = FIELD_PART.match(line[a:b])
-            if m:
+            if m and (blank is None or blank(m["label"])):
                 line = line[:a] + " " * (b - a) + line[b:]
                 below = not m["value"] and b == len(line)
         lines.append(line)
@@ -1010,11 +1051,14 @@ def diff_readback_against_obligations(
     *,
     is_editable: bool = False,
     is_toast: bool = False,
+    written: Sequence[CompiledFieldObligation] = (),
 ) -> ObligationDiffResult:
     """Compare a read-back to obligations; verified only at 100% coverage.
 
     Each value must be proven by the shared strict matcher: bound to its
     label or the whole read-back, never only found somewhere in the text.
+    A write, one of ``obligations`` or of ``written``, never proves a
+    fallback identity (:func:`_identity_proven`).
     """
     required = [o for o in obligations if o.required]
     if is_toast or is_editable:
@@ -1028,8 +1072,9 @@ def diff_readback_against_obligations(
         )
     verified: list[str] = []
     missing: list[CompiledFieldObligation] = []
+    writes = [*obligations, *written]
     for ob in required:
-        if _value_in_text(ob, readback_text or ""):
+        if _value_in_text(ob, readback_text or "", writes):
             ob.status = ObligationStatus.VERIFIED
             ob.observed_value = ob.expected_value
             verified.append(ob.field_id)

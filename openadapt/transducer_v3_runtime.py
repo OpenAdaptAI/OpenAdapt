@@ -1225,8 +1225,8 @@ def _plan_fields(action: Any) -> list[Mapping[str, Any]]:
 
 def _by_field_key(form: Mapping[Control, str]) -> dict[str, str]:
     """``form`` with one value per field key (``Dose:`` is ``Dose``): the last
-    one written."""
-    return {_norm_key(control[0]): value for control, value in form.items()}
+    one written, as values compare (:func:`_norm_value`)."""
+    return {_norm_key(control[0]): _norm_value(v) for control, v in form.items()}
 
 
 def _identity(control: Control, label: str) -> Control:
@@ -1238,7 +1238,8 @@ def _identity(control: Control, label: str) -> Control:
 
 
 def _same_form(saved: Mapping[Control, str], current: Mapping[Control, str]) -> bool:
-    """Two forms hold the same values. When every control in both has a DOM id
+    """Two forms hold the same values, each as values compare
+    (:func:`_norm_value`). When every control in both has a DOM id
     or a selector they compare control by control (:func:`_same_control`), so
     the same value saved to another form is not the same form; otherwise (a
     legacy WAL has neither) they compare the latest value per field key."""
@@ -1246,7 +1247,9 @@ def _same_form(saved: Mapping[Control, str], current: Mapping[Control, str]) -> 
         return _by_field_key(saved) == _by_field_key(current)
     return len(saved) == len(current) and all(
         any(
-            _same_control(a, b) and not _sibling_controls(a, b) and va == vb
+            _same_control(a, b)
+            and not _sibling_controls(a, b)
+            and _norm_value(va) == _norm_value(vb)
             for b, vb in current.items()
         )
         for a, va in saved.items()
@@ -3417,7 +3420,8 @@ class TransducerV3Hooks:
         ep: V3EpisodeState, *, on_record_only: bool = False
     ) -> dict[tuple[int, bool], dict[Control, str]]:
         """(commit index, restored) -> {control: value} of what that commit's
-        form saved, in write order."""
+        form saved, in write order, each value as typed (its code's case kept:
+        ``EUR 5``, :meth:`_times_task_names`)."""
         groups: dict[tuple[int, bool], dict[Control, str]] = {}
         for w in ep.writes:
             if on_record_only and not w.on_record:
@@ -3426,7 +3430,7 @@ class TransducerV3Hooks:
                 group = groups.setdefault((w.commit_index, w.restored), {})
                 control = _identity(_control_of(w), w.label)
                 group.pop(control, None)
-                group[control] = _norm_value(w.value)
+                group[control] = w.value
         return groups
 
     def _reconcile_restored(
@@ -3501,7 +3505,7 @@ class TransducerV3Hooks:
         return {
             _identity(
                 self._saved_control(ep, k, submit), self._saved_label(ep, k, submit)
-            ): _norm_value(v)
+            ): str(v)
             for k, v in ep.drafts.items()
             if k in form and str(v).strip()
         }

@@ -43,6 +43,7 @@ from openadapt.transducer_obligations import (
     CompiledFieldObligation,
     diff_readback_against_obligations,
     identity_contradicted,
+    identity_scope,
 )
 from openadapt.transducer_quantity import (
     _norm_value,
@@ -393,15 +394,29 @@ def evaluate_reopened_record(
             # A written value is proven only by a confirmed write: a pinned
             # MRN ``5`` never stands for ``Dose = 5``.
             ok = value_in_confirmed_writes(ob.expected_value, confirmed)
+        elif ob.kind == "record_identity":
+            # A pin stands for it only where it may show (:func:`~openadapt.
+            # transducer_obligations.identity_scope`): its own field or text
+            # no field holds, never another field (``Note: A`` for ``with
+            # Ref 'A'``) nor one a write names (``Note: Alpha`` for ``named
+            # 'Alpha'`` and ``Set Note to 'Alpha'``), as the fresh view reads
+            # it; and never where a current field names another record
+            # (``Ref: urn:example:abc`` for a pinned ``urn:example:ABC``).
+            pinned_here = value_in_confirmed_writes(
+                ob.expected_value, (), pins
+            ) and has_whole_token(
+                ob.expected_value, identity_scope(ob, current, required)
+            )
+            ok = (
+                pinned_here
+                or diff_readback_against_obligations(
+                    [ob], readback_text, written=required
+                ).all_verified
+            ) and not identity_contradicted(ob, readback_text)
         else:
-            # Never where a current field names another record (``Ref:
-            # urn:example:abc`` for a pinned ``urn:example:ABC``).
             ok = (
                 value_in_confirmed_writes(ob.expected_value, (), pins)
                 or diff_readback_against_obligations([ob], readback_text).all_verified
-            ) and not (
-                ob.kind == "record_identity"
-                and identity_contradicted(ob, readback_text)
             )
         if ok:
             verified.append(ob.field_id)

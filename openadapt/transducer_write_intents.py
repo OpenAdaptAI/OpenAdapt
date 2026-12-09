@@ -219,11 +219,13 @@ def compile_write_obligations(
         if m:
             if cue_open:
                 label = _clean_label(m.group("label"), values)
-                raw = m.group("v")
+                # A sentence's period ends an unquoted value, never a quoted
+                # one's own (``'https://a.test/P?op=.'``).
+                raw = m.group("v").strip().rstrip(".")
                 for i, v in enumerate(values):
                     raw = raw.replace(f"⟦{i}⟧", v)
                 if label:
-                    add("write", label, raw.strip().rstrip("."))
+                    add("write", label, raw.strip())
             continue
         if line.strip():
             cue_open = bool(_LIST_CUE.search(line))

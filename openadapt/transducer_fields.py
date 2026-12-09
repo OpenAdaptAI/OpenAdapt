@@ -181,7 +181,10 @@ def iter_uri_spans(text: str) -> list[tuple[int, int]]:
     quotes inside it its own (``data:text/plain,'$1234.00'``), without the
     period, separator, closing bracket or quote after it
     (:data:`_URI_TRAIL`), but for a ``.`` right after a query's ``=``,
-    ``&``, ``?`` or ``#``: that value's own (``?op=.``)."""
+    ``&``, ``?`` or ``#``: that value's own (``?op=.``). One that is all of
+    ``text``, nothing before it and no space or ``|`` in it (a value
+    already unquoted), keeps a ``,`` or ``;`` ending it, which no sentence
+    put there (``https://a.test/P,``)."""
     spans: list[tuple[int, int]] = []
     at = 0
     for m in _URI_START.finditer(text):
@@ -195,9 +198,10 @@ def iter_uri_spans(text: str) -> list[tuple[int, int]]:
                 spans.append((start, end))
                 at = end
                 continue
-        end = _URI_BODY.match(text, start).end()
+        alone = start == 0 and not re.search(r"[\s|]", text)
+        end = len(text) if alone else _URI_BODY.match(text, start).end()
         trail = _URI_TRAIL.search(text, start, end)
-        if trail:
+        if trail and not (alone and re.fullmatch(r"[,;]+", trail.group())):
             own = re.match(r"\.*", trail.group()).end()
             keep = own if text[trail.start() - 1] in "=&?#" else 0
             end = trail.start() + keep
