@@ -2662,6 +2662,69 @@ def test_scrolling_never_reads_past_max_pages() -> None:
     assert run(Pager(["note one", "note two"]), 2) == ["note one", "note two"]
 
 
+class _OneItemScrollPager(_CopyPager):
+    """Scroll mode, one item then ``after`` ("" for the empty marker)."""
+
+    def __init__(self, pages: list[str]) -> None:
+        super().__init__("", "")
+        self.pages, self.at, self.copies = pages, 0, 0
+
+    def is_empty(self) -> bool:
+        return not self.pages[self.at]
+
+    def empty_shown(self) -> bool:
+        return not self.pages[self.at]
+
+    def page_digest(self) -> str:
+        return self.pages[self.at]
+
+    def visible_body(self) -> str:
+        return self.pages[self.at]
+
+    def copy_body(self, sentinel: str) -> str:
+        self.copies += 1
+        return self.pages[self.at]
+
+    def next_state(self) -> None:
+        return None
+
+    def advance(self) -> None:
+        self.at = min(self.at + 1, len(self.pages) - 1)
+
+
+def _scroll_run(pager: _OneItemScrollPager, max_pages: int) -> list[str]:
+    out = collect_paginated(
+        pager,  # type: ignore[arg-type]
+        identity={"last": "Long", "mrn": "123"},
+        settle_polls=3,
+        settle_s=0,
+        max_pages=max_pages,
+    )
+    return [o["text"] for o in out]
+
+
+@pytest.mark.parametrize("max_pages", [0, -1])
+def test_no_page_allowed_reads_and_copies_nothing(max_pages: int) -> None:
+    # Codex R33: max_pages=0 never reads or copies page 1: an item on
+    # screen halts, an empty list ends.
+    pager = _OneItemScrollPager(["note one"])
+    with pytest.raises(Escalation, match="LOOP_GUARD_EXCEEDED"):
+        _scroll_run(pager, max_pages)
+    assert pager.copies == 0
+    assert _scroll_run(_OneItemScrollPager([""]), max_pages) == []
+
+
+@pytest.mark.parametrize("max_pages", [1, 2])
+def test_a_scroll_to_the_empty_marker_on_the_last_page_ends_the_list(
+    max_pages: int,
+) -> None:
+    # Codex R33: the probe scroll past the one page allowed brings up the
+    # empty marker: the list ended there, its one item kept.
+    pager = _OneItemScrollPager(["note one", ""])
+    assert _scroll_run(pager, max_pages) == ["note one"]
+    assert pager.copies == 1
+
+
 def test_paging_waits_for_a_first_page_still_loading() -> None:
     class Pager(_CopyPager):
         def __init__(self, body: str, loading: int, marker: bool) -> None:

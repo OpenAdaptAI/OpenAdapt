@@ -6783,6 +6783,7 @@ def test_a_dialog_option_renamed_as_the_pointer_comes_is_not_pressed(
     context = env.browser.new_context()
     try:
         kernel = _site_kernel(context, site, ("header",), {})
+        assert kernel.probe_modal() is not None
         with pytest.raises(Escalation) as exc:
             kernel.choose_modal_option("Continue")
         assert exc.value.code == "STALE_PAGE"
@@ -6911,6 +6912,7 @@ def test_a_dialog_retitled_as_the_pointer_comes_is_not_answered(env: Env) -> Non
     context = env.browser.new_context()
     try:
         kernel = _site_kernel(context, site, ("header",), {})
+        assert kernel.probe_modal() is not None
         with pytest.raises(Escalation) as exc:
             kernel.choose_modal_option("Continue")
         assert exc.value.code == "STALE_PAGE"
@@ -7029,6 +7031,207 @@ def test_a_row_is_clicked_beside_a_disabled_closed_control(
         "</table><script>window.opens = 0;"
         "const root = document.getElementById('host').attachShadow({mode: 'closed'});"
         f"root.innerHTML = '{inner}';</script></body></html>"
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "results"), {})
+        kernel.click_row("results", 0)
+        assert kernel.page.evaluate("window.opens") == 1
+    finally:
+        context.close()
+
+
+# --- Codex R33: probed dialog, shown dialog text, closed clips, scroll digest --
+
+
+_DIALOG_SITE = (
+    '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+    '<div class="modal">{titles}'
+    '<button class="option" style="width:120px;height:40px">Continue</button>'
+    "</div><script>window.presses = [];"
+    "const b = document.querySelector('.option');"
+    "b.onclick = () => window.presses.push([...document.querySelectorAll("
+    "'.modal-title')].filter(t => !t.hidden).map(t => t.textContent).join());"
+    "{script}</script></body></html>"
+)
+
+
+def test_a_dialog_retitled_after_its_probe_is_not_answered(env: Env) -> None:
+    # "Continue" was approved for "Save changes?", as probed; the dialog
+    # then turns "Discard changes?" before the answer.
+    site = _DIALOG_SITE.format(
+        titles='<span class="modal-title">Save changes?</span>', script=""
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header",), {})
+        assert kernel.probe_modal() is not None
+        kernel.page.evaluate(
+            "document.querySelector('.modal-title').textContent = 'Discard changes?'"
+        )
+        with pytest.raises(Escalation) as exc:
+            kernel.choose_modal_option("Continue")
+        assert exc.value.code == "DIALOG_CHANGED"
+        # The approval went with that answer: none is left to press.
+        with pytest.raises(Escalation) as exc:
+            kernel.choose_modal_option("Continue")
+        assert exc.value.code == "OPTION_MISSING"
+        assert kernel.page.evaluate("window.presses") == []
+    finally:
+        context.close()
+
+
+def test_a_dialog_trading_hidden_titles_on_hover_is_not_answered(env: Env) -> None:
+    # Both titles are in the dialog all along; the pointer's arrival hides
+    # "Save changes?" and shows "Discard changes?".
+    site = _DIALOG_SITE.format(
+        titles='<span class="modal-title">Save changes?</span>'
+        '<span class="modal-title" hidden>Discard changes?</span>',
+        script="b.addEventListener('pointerenter', () => {"
+        " const [s, d] = document.querySelectorAll('.modal-title');"
+        " s.hidden = true; d.hidden = false; });",
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header",), {})
+        snap = kernel.probe_modal()
+        assert snap is not None and snap.text() == "Save changes? Continue"
+        with pytest.raises(Escalation) as exc:
+            kernel.choose_modal_option("Continue")
+        assert exc.value.code == "STALE_PAGE"
+        assert kernel.page.evaluate("window.presses") == []
+    finally:
+        context.close()
+
+
+def test_a_closed_button_whose_generated_label_changes_on_hover_is_not_pressed(
+    env: Env,
+) -> None:
+    # The button's only label is its ::before text: "Open" turns "Preview"
+    # as the pointer comes, every node and box in place.
+    site = (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        '<div id="open" style="display:inline-block"></div><script>'
+        "window.opens = 0; window.enters = 0;"
+        "const host = document.getElementById('open');"
+        "const root = host.attachShadow({mode: 'closed'});"
+        "root.innerHTML = '<style>button{width:120px;height:40px;padding:0}"
+        'button::before{content:"Open"}button.on::before{content:"Preview"}'
+        "</style><button></button>';"
+        "const b = root.querySelector('button'); b.onclick = () => window.opens++;"
+        "host.addEventListener('pointerenter', () => { window.enters++;"
+        " b.className = 'on'; }, {once: true});</script></body></html>"
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "open"), {})
+        with pytest.raises(Escalation) as exc:
+            kernel.click("open")
+        assert exc.value.code == "STALE_PAGE"
+        assert kernel.page.evaluate("[window.enters, window.opens]") == [1, 0]
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    ("slotted", "clip"),
+    [
+        # A 5px wrapper inside the 12px clip holds "Draft", set 80px right.
+        (
+            '<span style="display:inline-block;width:5px"><span style="'
+            'position:relative;left:80px">Draft</span></span>',
+            "display:inline-block;width:12px;overflow:clip",
+        ),
+        # The clip is turned a quarter round and clips across only: its
+        # clipped axis runs down the screen, and "Draft" is set 80px along it.
+        (
+            '<span style="position:relative;left:80px">Draft</span>',
+            "display:inline-block;width:12px;height:28px;overflow-x:clip;"
+            "overflow-y:visible;transform:rotate(90deg);white-space:nowrap",
+        ),
+    ],
+    ids=["slotted-wrapper", "turned-one-axis"],
+)
+def test_slotted_text_a_closed_clip_cuts_away_is_not_read(
+    env: Env, slotted: str, clip: str
+) -> None:
+    site = _status_site(
+        f'<span id="status">In Error<span id="host">{slotted}</span></span>',
+        "document.getElementById('host').attachShadow({mode: 'closed'})"
+        f".innerHTML = '<span style=\"{clip}\"><slot></slot></span>';",
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        assert _collect_with_status(kernel) == []
+        assert kernel.page.evaluate("window.copies") == 0
+    finally:
+        context.close()
+
+
+def test_a_scroll_that_turns_only_a_status_beside_the_item_reads_the_next(
+    env: Env,
+) -> None:
+    # The status sits outside the item; Next never shows. The scroll turns
+    # "In Error" to "Final", the body and Copy alike: another note.
+    site = (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        '<span id="status">In Error</span><div id="item"><div class="wrap">'
+        '<pre id="body">Body A</pre><button id="copy">Copy</button></div></div>'
+        '<button id="next" style="display:none">Next</button><script>'
+        "window.copies = 0; document.getElementById('copy').onclick = () => {"
+        " window.copies++; navigator.clipboard"
+        ".writeText(document.getElementById('body').innerText); };"
+        "window.addEventListener('wheel', () => {"
+        " document.getElementById('status').textContent = 'Final'; });"
+        "</script></body></html>"
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        assert _collect_with_status(kernel) == [{"text": "Body A"}]
+        assert kernel.page.evaluate("window.copies") == 1
+    finally:
+        context.close()
+
+
+def test_a_control_in_a_turned_one_axis_clip_is_pressed_in_its_strip(
+    env: Env,
+) -> None:
+    # The clip, turned a quarter round, clips across only: the control
+    # shows in the strip 490..504 down the page, all 42px of it across.
+    site = (
+        '<!doctype html><html><body style="margin:0"><h1 id="header"'
+        ' style="position:absolute;left:300px;top:0">Rivera, Ana</h1>'
+        '<div style="position:absolute;left:140px;top:90px;width:14px;height:42px;'
+        "border-left:400px solid #345;overflow-x:clip;overflow-y:visible;"
+        'transform:rotate(90deg);transform-origin:0 0"><button id="open"'
+        ' style="position:relative;left:-600px;width:2000px;height:42px"'
+        ' onclick="window.opens++; window.at = [event.clientX, event.clientY]">'
+        "Open</button></div><script>window.opens = 0;</script></body></html>"
+    )
+    context = env.browser.new_context(viewport={"width": 800, "height": 600})
+    try:
+        kernel = _site_kernel(context, site, ("header", "open"), {})
+        kernel.click("open")
+        assert kernel.page.evaluate("window.opens") == 1
+        x, y = kernel.page.evaluate("window.at")
+        assert 98 <= x <= 140 and 490 <= y <= 504
+    finally:
+        context.close()
+
+
+def test_a_row_is_clicked_beside_a_transformed_disabled_closed_switch(
+    env: Env,
+) -> None:
+    site = (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        '<table id="results"><tbody><tr onclick="window.opens++">'
+        '<td style="width:300px;height:40px;text-align:center">'
+        '<span id="host" style="display:inline-block"></span></td></tr></tbody>'
+        "</table><script>window.opens = 0;"
+        "const root = document.getElementById('host').attachShadow({mode: 'closed'});"
+        'root.innerHTML = \'<span role="switch" aria-disabled="true" style="'
+        "display:inline-block;transform:translateZ(0)\">Box</span>';"
+        "</script></body></html>"
     )
     context = env.browser.new_context()
     try:

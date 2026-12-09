@@ -583,6 +583,25 @@ def test_max_pages_is_never_passed_to_turn_a_page() -> None:
     assert [i["title"] for i in _collect(pager, max_pages=2)] == ["Item 0", "Item 1"]
 
 
+@pytest.mark.parametrize("max_pages", [0, -1])
+def test_no_page_allowed_opens_no_item(max_pages: int) -> None:
+    # Codex R33: max_pages=0 opens nothing on page 1; an empty list ends.
+    opened: list[int] = []
+
+    class Pager(ScriptedPager):
+        def open_item(self, index: int) -> None:
+            opened.append(index)
+            super().open_item(index)
+
+    with pytest.raises(Escalation) as exc:
+        _collect(Pager([[_item(0)]]), max_pages=max_pages)
+    assert exc.value.code == "LOOP_GUARD_EXCEEDED"
+    assert opened == []
+    pager = Pager([[]])
+    pager.empty_marker = True
+    assert _collect(pager, max_pages=max_pages) == []
+
+
 def _catalog() -> AnchorCatalog:
     names = (
         "issue_link",
