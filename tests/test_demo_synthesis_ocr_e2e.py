@@ -4857,6 +4857,34 @@ def test_a_screen_alt_left_took_to_another_document_is_sent_no_second_back(
     assert screen.keys == ["Alt+ArrowLeft"]
 
 
+def test_a_screen_that_moves_on_while_read_again_is_sent_no_second_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Codex R42: the screen's generation grows while it is read after
+    # Alt+Left, its words alike: Back went through as it was read, and
+    # Cmd+[ after it would go back a second page.
+    from openadapt.demo_synthesis_pixel import _PixelListDetailPager
+
+    screen = _FakeScreen()
+    kernel = _fake_kernel(screen, pixel_catalog())
+    monkeypatch.setattr(pixel.sys, "platform", "darwin")
+    pager = _PixelListDetailPager(kernel, item_anchor="order_rows", fields={})
+    read = pager._screen_read
+    reads: list[str] = []
+
+    def reading() -> str:
+        got = read()
+        reads.append(got)
+        if len(reads) == 2:
+            screen.gen += 1
+        return got
+
+    pager._screen_read = reading  # type: ignore[method-assign]
+    pager.back()
+    assert len(reads) == 2
+    assert screen.keys == ["Alt+ArrowLeft"]
+
+
 @pytest.mark.parametrize(
     ("said", "keys"),
     [("win32", ["Alt+ArrowLeft"]), ("darwin", ["Meta+BracketLeft"])],

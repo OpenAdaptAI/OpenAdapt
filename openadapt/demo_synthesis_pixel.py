@@ -2296,7 +2296,8 @@ class _PixelListDetailPager(_PixelPager):
         screen still on the document it showed (``generation()``: one it
         left has gone back, whatever the page it lands on reads) and still
         reading as it did (:meth:`_screen_read`: one pixel that flickered
-        meanwhile is no Back), ``Cmd+[`` after."""
+        meanwhile is no Back), ``Cmd+[`` after; the document asked after
+        that read too (one left while it was read has gone back)."""
         back = self.a.get("back_anchor")
         if back:
             self.k._step(lambda: self.k._click_anchor(back), settle=True)
@@ -2314,11 +2315,12 @@ class _PixelListDetailPager(_PixelPager):
         before = self._screen_read()
         shown = screen.generation()
         self.k._step(lambda: screen.press(_BACK_KEYS["other"]), settle=True)
-        if (
-            sys.platform == "darwin"
-            and screen.generation() == shown
-            and self._screen_read() == before
-        ):
+        if sys.platform != "darwin" or screen.generation() != shown:
+            return
+        same = self._screen_read() == before
+        # Read again, then asked again: a document left while it was read
+        # has gone back, whatever it reads.
+        if same and screen.generation() == shown:
             self.k._step(lambda: screen.press(_BACK_KEYS["darwin"]), settle=True)
 
     def _screen_read(self) -> str:

@@ -3470,6 +3470,31 @@ def test_a_text_query_is_unquoted_whole_as_playwright_unquotes_it(
     assert _selector_text(f"{selector} >> visible=true") == want
 
 
+@pytest.mark.parametrize(
+    ("selector", "want"),
+    [
+        ('text="Invoice\ufeffrow"', ["runs", "Invoice row", ""]),
+        ("text=Invoice\u3000\u00a0row", ["contains", "Invoice row", ""]),
+        ('text="Invoice\x1crow"', ["runs", "Invoice\x1crow", ""]),
+        ('internal:text="i', None),
+        ('internal:text="s', None),
+        ('internal:text="', ["contains", '"', ""]),
+    ],
+    ids=["bom", "ideographic-nbsp", "file-separator", "bad-i", "bad-s", "lone-quote"],
+)
+def test_a_text_query_is_spaced_and_parsed_as_playwright_s_javascript_does(
+    selector: str, want: list[str] | None
+) -> None:
+    # Codex R42: Playwright collapses JavaScript's whitespace (\s: U+FEFF
+    # too, never U+001C), and reads internal:text="i as the "..."i form
+    # around an unterminated JSON string, which it refuses: never matched
+    # here. A lone quote is plain text to it.
+    from openadapt.demo_synthesis import _selector_text, _text_engine
+
+    assert _text_engine(selector) == want
+    assert _selector_text(selector) == want
+
+
 def test_an_argument_named_after_a_record_id_is_no_anchor_parameter() -> None:
     # Codex R40: "R123_anchor" ends like an anchor parameter but is none of
     # the ops': its name is screen text, shifted with the record's ID, while

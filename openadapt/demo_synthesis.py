@@ -5637,10 +5637,18 @@ def _unescape(body: str, quote: str) -> str:
         return re.sub(r"\\(.)", r"\1", body, flags=re.S)
 
 
+#: JavaScript's whitespace (``\\s``, what ``trim()`` strips), which
+#: Playwright's text engine collapses: U+FEFF and the no-break spaces too,
+#: never U+001C to U+001F or U+0085, which Python's ``str.split`` takes.
+_JS_SPACE = "[\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]"
+
+
 def _pw_spaces(text: str) -> str:
     """``text`` with its whitespace collapsed as Playwright's text engine
-    collapses it, zero-width and soft hyphens dropped."""
-    return " ".join(re.sub("[\u200b\u00ad]", "", text).split())
+    collapses it (:data:`_JS_SPACE`), zero-width and soft hyphens
+    dropped."""
+    bare = re.sub("[\u200b\u00ad]", "", text)
+    return re.sub(f"{_JS_SPACE}+", " ", bare).strip(" ")
 
 
 def _text_query(body: str, internal: bool) -> list[str] | None:
@@ -5659,8 +5667,10 @@ def _text_query(body: str, internal: bool) -> list[str] | None:
         cut = body.rfind("/")
         return ["regex", body[1:cut], body[cut + 1 :]]
     wrapped = len(body) > 1 and body[0] == body[-1] and body[0] in "\"'"
+    # As Playwright reads it: "..."i or "..."s from two characters on, so
+    # "i is an unterminated JSON string, refused.
     suffixed = (
-        internal and len(body) > 2 and body[0] == body[-2] == '"' and body[-1] in "is"
+        internal and len(body) > 1 and body[0] == body[-2] == '"' and body[-1] in "is"
     )
     if not wrapped and not suffixed:
         return ["contains", _pw_spaces(body), ""]
@@ -5714,7 +5724,7 @@ def _selector_text(selector: str) -> list[str] | None:
     if rx:
         return ["regex", rx.group(1), rx.group(2)]
     quoted = _unquote(arg)
-    text = " ".join((quoted[0] if quoted else arg).split())
+    text = _pw_spaces(quoted[0] if quoted else arg)
     return ["exact" if pseudo == "text-is" else "contains", text, ""]
 
 
@@ -5797,9 +5807,13 @@ _WATCH_JS = (
 #: :func:`_selector_text`): one turned "Loading" since its query is no end;
 #: and with ``watched``, nothing on the page may have changed since
 #: :data:`_WATCH_JS` began watching, before those queries (``moved``).
-#: :data:`_NOT_CSS` for a selector only Playwright parses, none found.
+#: A marker given ``strict`` (its selector ended ``>> visible=true``) is
+#: held to Playwright's visible=true too; with ``union`` (what one
+#: ``Locator.or_`` query of both found) each shown one must be a marker
+#: found, and one must show. :data:`_NOT_CSS` for a selector only
+#: Playwright parses, none found.
 _EMPTY_ALONE_JS = (
-    "([empty, item, says, watched]) => {"
+    "([empty, item, says, watched, union]) => {"
     + _LOOK_JS
     + f"const watchKey = Symbol.for({json.dumps(_WATCH_KEY)});"
     + """
@@ -5823,11 +5837,23 @@ _EMPTY_ALONE_JS = (
       || (s.display !== 'contents'
         && (parseFloat(s.opacity) <= 0 || filterZero(s.filter)));
   };
+  // Text is painted in the style of the element it renders in, in the
+  // flat tree: a node slotted into a shadow root renders in its slot, not
+  // its light-DOM parent, and in each box between that slot and its host
+  // (nested slots too), which a walk of the light tree never meets: "No
+  // rows" slotted into a clear or faded slot shows nothing.
+  const slotUnseen = n => {
+    const root = n.getRootNode();
+    for (let a = n.assignedSlot; a && a.getRootNode() !== root; a = flatParent(a)) {
+      if (unseen(a)) return true;
+    }
+    return false;
+  };
   const seenText = c => {
-    const p = c.parentElement;
+    const p = flatParent(c);
     if (!p) return true;
     const s = getComputedStyle(p);
-    return s.visibility === 'visible' && inked(s);
+    return s.visibility === 'visible' && inked(s) && !slotUnseen(c);
   };
   const domText = (root, seen = false) => {
     const cache = caches[seen ? 1 : 0];
@@ -5851,7 +5877,9 @@ _EMPTY_ALONE_JS = (
         } else if (c.nodeType !== 8) {
           if (run) v.runs.push(run);
           run = '';
-          if (c.nodeType === 1) v.full += domText(c, seen).full;
+          if (c.nodeType === 1 && !(seen && slotUnseen(c))) {
+            v.full += domText(c, seen).full;
+          }
         }
       }
       if (run) v.runs.push(run);
@@ -5894,36 +5922,71 @@ _EMPTY_ALONE_JS = (
   };
   // Whether a marker found by a selector only Playwright parses still says
   // what that selector asks of its text (says: [how, text, flags], from
-  // _selector_text), read in this task: 'runs' a run of its DOM text or
-  // all it renders, 'exact' all it renders, 'contains' any case, 'regex' a
-  // match; any with no ask.
+  // _selector_text), read in this task by its text as shown (seen), the
+  // walk a direct text= takes: 'runs' a run of it or all of it, 'exact'
+  // all of it, 'contains' any case, 'regex' a match; any with no ask. A
+  // clear "No rows" beside a shown "Loading" says none of it.
   const saying = el => {
     if (!says) return true;
-    const [how, want, flags] = says;
-    const text = renderedText(el).split(/\\s+/).filter(Boolean).join(' ');
-    if (how === 'runs') return text === want || asks(says)(domText(el, true));
-    if (how === 'exact') return text === want;
-    if (how === 'contains') return text.toLowerCase().includes(want.toLowerCase());
-    return asks(says)({full: text});
+    const seen = domText(el, true);
+    return asks(says)(seen) || (says[0] === 'runs' && seen.spaced === says[1]);
+  };
+  // Whether an element is visible as Playwright's visible=true takes it:
+  // its own box of some size, its visibility visible (with no box,
+  // display: contents, a child of its that is): a 0x0 flag whose
+  // "Loading" overflows it is not, whatever shows of it.
+  const pwVisible = el => {
+    const s = getComputedStyle(el);
+    if (s.display === 'contents') {
+      for (let c = el.firstChild; c; c = c.nextSibling) {
+        if (c.nodeType === 1 && pwVisible(c)) return true;
+        if (c.nodeType === 3) {
+          const range = document.createRange();
+          range.selectNodeContents(c);
+          const r = range.getBoundingClientRect();
+          if (r.width > 0 && r.height > 0) return true;
+        }
+      }
+      return false;
+    }
+    if (s.visibility !== 'visible') return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
   };
   // A text query or CSS selector is matched anew in this task, elements
   // found for it or not; one only Playwright parses takes those found
   // (null: none, and NOT_CSS), each shown, and a marker saying what it
   // asks. A text query's marker is matched by its text as shown (seen),
   // never by hidden text; an item by either, as Playwright finds it or as
-  // a person reads it: none is missed.
-  const any = ([sel, found, text], check = () => true, seen = false) => {
+  // a person reads it: none is missed. One that ended ">> visible=true"
+  // (strict) takes only what Playwright's visible=true takes too
+  // (pwVisible, pwFits).
+  const pwFits = strict => el => shown(el) && (!strict || pwVisible(el));
+  const any = ([sel, found, text, strict], check = () => true, seen = false) => {
+    const ok = pwFits(strict);
     if (text) {
-      return textMatches(text, true).some(shown)
-        || (!seen && textMatches(text).some(shown));
+      return textMatches(text, true).some(ok)
+        || (!seen && textMatches(text).some(ok));
     }
     try {
-      return shownMatching(sel, true);
+      return matching(sel).some(ok);
     } catch (e) {
       if (e instanceof Unreadable) throw e;
       if (found === null) throw NOT_CSS;
     }
-    return found.some(el => shown(el) && check(el));
+    return found.some(el => ok(el) && check(el));
+  };
+  // With union, what Playwright found for marker or item at one instant
+  // (one query of both): some shown, and each shown one a marker found
+  // (the elements the marker's query found, else its text query's
+  // matches): a row shown beside it then, or neither shown, is no end,
+  // whatever each query alone found before or after.
+  const together = () => {
+    if (!union) return true;
+    const marks = new Set(empty[1] || (empty[2] ? textMatches(empty[2], true) : []));
+    const showing = union.filter(shown);
+    return showing.some(el => marks.has(el) && pwFits(empty[3])(el))
+      && showing.every(el => marks.has(el));
   };
   const watch = document[watchKey];
   const moved = !watch || watch.seen || watch.obs.takeRecords().length > 0;
@@ -5932,7 +5995,7 @@ _EMPTY_ALONE_JS = (
     delete document[watchKey];
   }
   try {
-    const alone = any(empty, saying, true) && !any(item);
+    const alone = any(empty, saying, true) && !any(item) && together();
     return watched && moved ? 'openadapt:moved' : alone;
   } catch (e) {
     if (e instanceof Unreadable) return 'openadapt:unreadable';
@@ -6070,16 +6133,27 @@ _MODAL_READ_JS = (
   // when it overflows: a "From" set right in a 150px ::before indented
   // 90px still ends at the box's right end. An indent in percent is of the
   // box's own content width (the one value Chromium leaves in percent):
-  // 40% of a 250px ::before is 100px.
+  // 40% of a 250px ::before is 100px. Chromium gives a computed length and
+  // percent as a sum of the two, each term signed: "8px", "40%",
+  // "calc(40% + 1px)", "calc(40% - 8px)" (lengthPct: [percent, pixels]).
+  const lengthPct = v => {
+    let pct = 0, px = 0;
+    const rx = /([+-])?\s*(\d*\.?\d+(?:e[+-]?\d+)?)(px|%)/gi;
+    for (const [, sign, n, unit] of String(v || '').matchAll(rx)) {
+      const x = (sign === '-' ? -1 : 1) * parseFloat(n);
+      if (unit === '%') pct += x;
+      else px += x;
+    }
+    return [pct / 100, px];
+  };
   const inset = (text, ps) => {
     const rtl = ps.direction === 'rtl';
     const tw = measured(text, ps);
-    const pct = /%/.test(ps.textIndent) ? (parseFloat(ps.textIndent) || 0) / 100 : null;
-    const fixed = pct === null ? parseFloat(ps.textIndent) || 0 : 0;
-    // A box sized by its text is as wide as the text and a fixed indent (a
-    // percent one counts for nothing as it is sized).
+    const [pct, fixed] = lengthPct(ps.textIndent);
+    // A box sized by its text is as wide as the text and the indent's
+    // pixels (its percent counts for nothing as it is sized).
     const cw = setWidth(ps) ?? Math.max(0, tw + fixed);
-    const indent = pct === null ? fixed : pct * cw;
+    const indent = pct * cw + fixed;
     const last = ps.textAlignLast.replace(/^-webkit-/, '');
     let align = last !== 'auto' ? last : ps.textAlign.replace(/^-webkit-/, '');
     if (align === 'justify' || align === 'match-parent') align = 'start';
@@ -6936,8 +7010,9 @@ _TEXT_SHOWN_JS = (
 #: turned clear, or faded to opacity 0, is hidden; one dimmed to 0.8 still
 #: reads. And whether its text puts any ink down (``inked``,
 #: :data:`_INK_JS`): a clear "Save" shown by its shadow alone is hidden
-#: once the hover takes the shadow away. ``digest(text)``: two 32-bit
-#: hashes of it, kept short.
+#: once the hover takes the shadow away, or moves it: a clear text's
+#: shadows count where they fall, their colors not. ``digest(text)``: two
+#: 32-bit hashes of it, kept short.
 _SETTING_JS = """
   const PAINT_ONLY = new RegExp('(^|-)color$|^(cursor|outline(-.*)?'
     + '|box-shadow|text-shadow|text-decoration(-(line|style|thickness))?'
@@ -6947,9 +7022,16 @@ _SETTING_JS = """
     opacity: v => parseFloat(v) <= 0};
   const setting = st => {
     const out = [];
+    // Text in a clear fill shows only where its shadows fall: their
+    // offsets, blur and spread place what is read ("SaveDrop" in a 4ch
+    // clip, its shadow moved 4ch left, shows "Drop"), their colors not.
+    const clear = clearInk(st.webkitTextFillColor || st.color);
+    const COLORS = new RegExp('(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)'
+      + '\\\\([^)]*\\\\)|transparent', 'g');
     for (let i = 0; i < st.length; i++) {
       const k = st.item(i), v = st.getPropertyValue(k);
       if (CLEAR[k]) out.push(`${k}:${CLEAR[k](v)}`);
+      else if (clear && k === 'text-shadow') out.push(`${k}:${v.replace(COLORS, '')}`);
       else if (!k.startsWith('--') && !PAINT_ONLY.test(k)) out.push(`${k}:${v}`);
     }
     out.push(`ink:${inked(st)}`);
@@ -7184,6 +7266,27 @@ def _flat_tree_node(devtools: Any, px: float, py: float) -> FlatHit | None:
         key = up.get(key)
     styles: dict[int, tuple[bool, bool, str, str]] = {}
     control_box: list[float] = []
+    in_closed: dict[int, bool] = {}
+
+    def renders_closed(key: int) -> bool:
+        # Whether a node renders inside a closed shadow root: in one, or a
+        # light-DOM node slotted (up through its slot) into one, whose
+        # text the closed control shows all the same.
+        seen: list[int] = []
+        at: int | None = key
+        found = False
+        while at is not None:
+            if at in in_closed:
+                found = in_closed[at]
+                break
+            seen.append(at)
+            if at in closed:
+                found = True
+                break
+            at = up.get(at)
+        for k in seen:
+            in_closed[k] = found
+        return found
 
     def call(object_id: str, js: str, *args: Any) -> Any:
         return devtools.send(
@@ -7206,11 +7309,14 @@ def _flat_tree_node(devtools: Any, px: float, py: float) -> FlatHit | None:
             object_id = found["object"]["objectId"]
             gone, visible, before, after = call(object_id, _TEXT_SHOWN_JS)
             # How text is set in each element of the closed root it renders
-            # in (its own and its boxes'): a hover sliding ordinary text out
-            # of a clip by a text-indent, or turning its ink clear, shows
-            # other text, its nodes held.
+            # in (its own and its boxes', a light-DOM span slotted into it
+            # too): a hover sliding ordinary text out of a clip by a
+            # text-indent, or turning its ink clear, shows other text, its
+            # nodes held.
             set_in = (
-                "" if gone or key not in closed else call(object_id, _SETTING_OF_JS)
+                ""
+                if gone or not renders_closed(key)
+                else call(object_id, _SETTING_OF_JS)
             )
             texts = {"before": str(before), "after": str(after)}
             places: dict[str, Any] = {}
@@ -7602,15 +7708,19 @@ class _PlaywrightPager:
         if not empty:
             return False
         k = self.k
-        sels = [
-            _visible_bare(k.catalog.spec(a).selector)
-            for a in (empty, self.a["item_anchor"])
-        ]
+        raws = [k.catalog.spec(a).selector for a in (empty, self.a["item_anchor"])]
+        sels = [_visible_bare(raw) for raw in raws]
+        # A marker that ended ">> visible=true" is held to Playwright's own
+        # visible=true there (its box of some size); a row is any shown.
+        strict = [sels[0] != raws[0].strip(), False]
         k.require_origin()
         left = k._left_origin
         k._mark_closed_hidden()
         says = _selector_text(sels[0])
-        looks = [[sel, None, _text_engine(sel)] for sel in sels]
+        looks = [
+            [sel, None, _text_engine(sel), tight]
+            for sel, tight in zip(sels, strict, strict=True)
+        ]
         got = k.page.evaluate(_EMPTY_ALONE_JS, [*looks, says, False])
         if got == _NOT_CSS:
             # A selector only Playwright parses: the elements it finds now,
@@ -7629,8 +7739,9 @@ class _PlaywrightPager:
                     if text
                     else [k._bind(h, left) for h in k.page.query_selector_all(sel)],
                     text,
+                    tight,
                 ]
-                for sel, _none, text in looks
+                for sel, _none, text, tight in looks
             ]
             got = k.page.evaluate(_EMPTY_ALONE_JS, [*found, says, True])
             if got is True and (found[0][1] is not None or found[1][1] is not None):
@@ -7651,8 +7762,21 @@ class _PlaywrightPager:
                     marker = [
                         k._bind(h, left) for h in k.page.query_selector_all(sels[0])
                     ]
-                again = [[sels[0], marker, looks[0][2]], [sels[1], rows, looks[1][2]]]
-                got = k.page.evaluate(_EMPTY_ALONE_JS, [*again, says, False])
+                # Then both at one instant: Playwright queries marker or
+                # item as one (Locator.or_), so a marker and row shown and
+                # cleared together (1,1 then 0,0 then 1,1) are never read as
+                # the marker alone: then either none shows or a row does.
+                union = [
+                    k._bind(h, left)
+                    for h in k.page.locator(sels[0])
+                    .or_(k.page.locator(sels[1]))
+                    .element_handles()
+                ]
+                again = [
+                    [sels[0], marker, looks[0][2], strict[0]],
+                    [sels[1], rows, looks[1][2], False],
+                ]
+                got = k.page.evaluate(_EMPTY_ALONE_JS, [*again, says, False, union])
         k._still_home(left)
         if got == _UNREADABLE:
             raise Escalation("STALE_PAGE", "the page shows text that cannot be read")
