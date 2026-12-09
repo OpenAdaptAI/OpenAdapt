@@ -106,14 +106,6 @@ _URI = (
 )
 _LABEL_SEP = r"[:=](?!//)"
 
-#: What may follow a label's separator: a space, the end of the line, a
-#: letter or digit, a signed number (``Total:-1``, ``Total:\u22121``), or a
-#: quote opening a value, a space inside it or not (``R&D ID:'C'``,
-#: ``Note:"Albion"``, ``Batch ID:' C'``), so a field shown with no space
-#: after its separator parts its line as one with a space does (``| R&D
-#: ID:'C'`` as ``| R&D ID: 'C'``).
-_AFTER_SEP = r"(?=\s|$|[^\W_]|[-+\u2212][\d.]|['\"][^\S\n]*[^\s'\"])"
-
 #: How a label starts: a letter in any script or a digit, perhaps after a
 #: ``%`` or ``#`` (``% Complete``, ``# Units``, ``\u00c9tage Code``, ``2nd
 #: Previous Ref``).
@@ -135,21 +127,22 @@ _LABEL_CHAR = r"[^\n\r\t|;,:=]"
 
 def _label_ahead(in_label: str = _IN_LABEL) -> str:
     """:data:`_LABEL_AHEAD`, each of its characters not the start of what
-    ``in_label`` refuses: up to 41 characters, as a label shown at the
+    ``in_label`` refuses: a label of any length, as a label shown at the
     start of a line is read (``Discount (%)``, ``Weight (Mg) per shipment
-    in bins (kg)``)."""
+    in bins (kg)``, ``Zone`` and 36 spaces then ``Code``), its separator
+    followed by any value or none (``Batch ID:'"C"'``, ``Tag:(C)``,
+    ``Note:``): a URI or a time is never a label (``in_label``)."""
     return (
         rf"[^\S\n]*{_LIST_MARK}{in_label}{_LABEL_HEAD}"
-        rf"(?:{in_label}{_LABEL_CHAR}){{0,40}}?"
-        rf"[^\S\n]*{_LABEL_SEP}{_AFTER_SEP}"
+        rf"(?:{in_label}{_LABEL_CHAR})*?"
+        rf"[^\S\n]*{_LABEL_SEP}"
     )
 
 
 #: A ``Label:`` beginning with a letter (or ``%``/``#`` and a letter: ``%
-#: Complete``), its separator followed by a space, the end of the line, a
-#: letter, a digit or a signed number (``Dose: 5``, ``2. Dose: 5``,
-#: ``Description:Ships Monday``, ``Order 2:12345``, ``order
-#: status:Cancelled``, ``Total:-1``), never a time (``24:7 Services``, ``call at 10:30``)
+#: Complete``), its separator followed by anything (``Dose: 5``, ``2. Dose:
+#: 5``, ``Description:Ships Monday``, ``Order 2:12345``, ``order
+#: status:Cancelled``, ``Total:-1``, ``R&D ID:'C'``), never a time (``24:7 Services``, ``call at 10:30``)
 #: nor one holding a URI (:data:`_URI`: ``https://right.test``, ``contact
 #: mailto:team@example.test``, ``Contact XMPP:room``).
 _LABEL_AHEAD = _label_ahead()
@@ -447,13 +440,14 @@ def _open_quotes(text: str) -> set[str]:
 
 def _possessive(text: str, i: int) -> bool:
     """The ``'`` at ``i`` of ``text`` is a plural's possessive apostrophe:
-    right after a word ending in ``s`` and before a space and another word
-    (``users' guide``), never a quote closing what it opened (``'tag'
-    Ref``, ``'See users'``)."""
+    right after a word ending in ``s`` and before a space and more of its
+    line, whatever that starts with (``users' guide``, ``users' (revised)
+    guide``), never a quote closing what it opened (``'tag' Ref``, ``'See
+    users'``)."""
     return (
         text[i] == "'"
         and re.search(r"[^\W\d_][sS]\Z", text[:i]) is not None
-        and re.match(r"[^\S\n]+\w", text[i + 1 :]) is not None
+        and re.match(r"[^\S\n]+\S", text[i + 1 :]) is not None
     )
 
 

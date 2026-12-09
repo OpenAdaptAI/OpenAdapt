@@ -14478,3 +14478,97 @@ def test_r56_a_reopened_control_matches_its_label_as_labels_compare(
     assert "VERIFIED" in _r56_reopen_relabelled(saved, saved)
     assert "VERIFIED" in _r56_reopen_relabelled(saved, reopened)
     assert "VERIFIED" not in _r56_reopen_relabelled(saved, "Other")
+
+
+def test_r57_a_composite_uri_pin_never_prefixes_a_longer_uri() -> None:
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    pins = {"record": "urn:demo:A/1 to urn:demo:A"}
+    assert not _shows_pins("Route: urn:demo:A/1 to urn:demo:A/1", pins)
+    assert not _shows_pins("Route: urn:demo:A/1 to urn:demo:A?x", pins)
+    assert not _shows_pins("Route: urn:demo:A/1/2 to urn:demo:A", pins)
+    assert _shows_pins("Route: urn:demo:A/1 to urn:demo:A", pins)
+    assert _shows_pins("Route: urn:demo:A/1 to urn:demo:A.", pins)
+
+
+def test_r57_a_tab_inside_a_value_is_never_masked_into_it() -> None:
+    obs = compile_write_obligations("Set Zone Code to 'Ready _________'.")
+    assert not _r44_ok(obs, '"Zone Code": Ready Zone\tCode')
+    assert _r44_ok(obs, '"Zone Code": Ready _________')
+
+
+@pytest.mark.parametrize("row", ["Carrier\t\tZone ID: 7", "Carrier\tZone ID: 7"])
+def test_r57_a_label_inside_a_tab_fields_value_binds_nothing(row: str) -> None:
+    obs = compile_write_obligations("Set Zone ID to '7'.")
+    assert not _r44_ok(obs, row)
+    assert not _r44_ok(
+        compile_write_obligations("Set Zone Code to '7'."), "Zone\tCode: 7"
+    )
+    assert _r44_ok(obs, "Zone ID: 7")
+    assert _r44_ok(obs, "Zone ID\t7")
+    assert _r44_ok(obs, "Carrier\tCopper | Zone ID\t7")
+
+
+def test_r57_an_empty_tab_field_is_its_own_empty_value() -> None:
+    from openadapt.transducer_v3_runtime import (
+        SavedWrite,
+        _field_entries,
+        _read_back_in,
+    )
+
+    w = SavedWrite("input|zone", "abcdef", 1, confirmed=True)
+    assert not _read_back_in(w, "Zone\t\nNote: abcdef")
+    assert not _read_back_in(w, "Zone:\nNote: abcdef")
+    assert _field_entries("Zone\t\nNote: abcdef", "Zone") == [("Zone", "")]
+    assert _field_entries("Zone\t\nabcdef", "Zone") == [("Zone", "abcdef")]
+    assert _read_back_in(w, "Zone\tabcdef")
+
+
+@pytest.mark.parametrize(
+    "label",
+    ["TLS 1.3+", "C++", "2-Factor", "Option 100%", "A/B", "R&D", "Option (v2)"],
+)
+def test_r57_a_checkbox_label_keeps_any_symbol_inside_its_words(label: str) -> None:
+    obs = compile_write_obligations(f"Check the {label} box. Set Phase to 'Done'.")
+    writes = [o.label for o in obs if o.kind == "write"]
+    assert label in writes and "Phase" in writes
+    assert not _r44_ok(obs, f"{label}: 0\nPhase: Done")
+
+
+def test_r57_a_long_inline_label_still_contradicts() -> None:
+    obs = compile_write_obligations("Set Zone Code to '1'.")
+    text = "Zone Code: 1\nCarrier: Copper | Zone" + " " * 36 + "Code: 0"
+    assert not _r44_ok(obs, text)
+    assert _r44_ok(obs, "Zone Code: 1\nCarrier: Copper")
+
+
+@pytest.mark.parametrize("shown", ["'\"C\"'", '"[C]"', "(C)", "_C", "#C"])
+def test_r57_any_inline_value_after_a_separator_parts_the_field(shown: str) -> None:
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    pins = {"id": "B"}
+    write = CompiledFieldObligation("w", "write", "Phase", "Done")
+    text = f"Batch ID: B\nCarrier: Copper | Batch ID:{shown}\nPhase: Done"
+    assert not _shows_pins(text, pins)
+    assert not evaluate_reopened_record([write], text, ["Done"], pins).ok
+
+
+def test_r57_a_plural_possessive_before_any_word_keeps_its_quote_open() -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    uri = "urn:demo:X'"
+    for row in ("'See the users' (revised) guide at urn:demo:X'",
+                "'See users' guide at urn:demo:X'"):  # fmt: skip
+        assert not value_in_confirmed_writes(uri, [row])
+        assert not _shows_pins(row, {"record": uri})
+    assert value_in_confirmed_writes(uri, ["Bob's Ref: urn:demo:X'"])
+    assert value_in_confirmed_writes(uri, ["'tag' Ref: urn:demo:X'"])
+
+
+def test_r57_a_reopened_control_label_holding_a_bar_stays_whole() -> None:
+    from openadapt.transducer_v3_runtime import _norm_key
+
+    assert _norm_key("input|Location | Code:") == "input|location | code"
+    assert _norm_key("Record_ID") == "record id"
+    assert "VERIFIED" in _r56_reopen_relabelled("Location | Code", "Location | Code")

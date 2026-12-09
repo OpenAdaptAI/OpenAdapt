@@ -133,6 +133,36 @@ def _protect(text: str) -> tuple[str, list[str]]:
     return _QUOTED.sub(sub, text), values
 
 
+#: A word of a checkbox's label: any characters but space, a clause's ``,``
+#: or ``;`` or a placeholder, never ending a sentence (``TLS 1.3+``, ``C++``,
+#: ``(v2)``).
+_BOX_WORD = r"[^\s,;⟦]*[^\s,;⟦.!?]"
+
+#: A checkbox named before its ``box`` (``check the Option (v2) box``).
+_BOX_LABEL = re.compile(
+    rf"\b((?:un)?(?:check|tick)(?:ing)?\s+(?:the\s+)?)"
+    rf"(?P<label>(?={_LABEL_LEAD}){_BOX_WORD}(?:[^\S\n]+{_BOX_WORD})*?)"
+    r"(?=[^\S\n]+(?:checkbox|check\s+box|box)\b)",
+    re.I,
+)
+
+
+def _protect_box_labels(text: str, values: list[str]) -> str:
+    """``text`` with each checkbox label a clause break would part
+    (:data:`_CLAUSE_SPLIT`: ``Option (v2)``, ``Terms and Conditions``) put
+    in ``values`` and replaced with its placeholder, as a quoted one is
+    (:func:`_protect`): ``box`` ends it, so it is read whole."""
+
+    def sub(m: re.Match[str]) -> str:
+        label = m.group("label")
+        if not _CLAUSE_SPLIT.search(label) or not _clean_label(label):
+            return m.group()
+        values.append(label)
+        return f"{m.group(1)}⟦{len(values) - 1}⟧"
+
+    return _BOX_LABEL.sub(sub, text)
+
+
 def _value(m: re.Match[str], values: list[str], name: str = "v") -> str | None:
     ph = m.groupdict().get(f"{name}_ph")
     if ph is not None:
@@ -232,6 +262,7 @@ def compile_write_obligations(
     # (``'https://r.test/Cafe\u0301'`` is not ``'https://r.test/Caf\u00e9'``).
     text = task_instruction or ""
     protected, values = _protect(text)
+    protected = _protect_box_labels(protected, values)
 
     # Numbered or bulleted "Label: value" lines under a write request.
     lines = protected.splitlines()
@@ -286,10 +317,12 @@ def compile_write_obligations(
     select_rx = re.compile(
         rf"\b{_SELECT_VERBS}\s+{_val_rx()}\s+(?:as|for|in)\s+(?P<label>.+)$", re.I
     )
+    # A checkbox's label: words of any characters but space (``TLS 1.3+``,
+    # ``C++``, ``A/B``, ``Option (v2)``), the clause already parted at its
+    # sentence and clause breaks; :func:`_clean_label` wants a letter in it.
     check_rx = re.compile(
         r"\b(?P<un>un)?(?:check|tick)(?:ing)?\s+(?:the\s+)?"
-        rf"(?:⟦(?P<ph>\d+)⟧|(?P<label>{_LABEL_LEAD}"
-        rf"(?:[\w{COMBINING_MARKS} /&-]|\.(?=\w)){{0,40}}?))"
+        rf"(?:⟦(?P<ph>\d+)⟧|(?P<label>{_LABEL_LEAD}\S*(?:\s+\S+)*?))"
         r"(?:\s+(?:checkbox|check\s+box|box|field))?\s*$",
         re.I,
     )

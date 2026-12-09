@@ -355,10 +355,20 @@ def _norm_text(text: str) -> str:
     return re.sub(r"\s+", " ", str(text)).strip().lower()
 
 
-def _whole_token(value: str, text: str) -> bool:
+def _whole_token(value: str, text: str, uris: bool = False) -> bool:
     """``value`` appears in ``text`` as a whole token: ``units 1`` is not found
-    inside ``units 12``, nor ``PA1468922`` inside ``PA14689226``."""
-    return re.search(rf"(?<![\w.-]){re.escape(value)}(?![\w-]|\.\w)", text) is not None
+    inside ``units 12``, nor ``PA1468922`` inside ``PA14689226``. With
+    ``uris``, each URI ``value`` holds is a whole URI of ``text`` there
+    (:func:`~openadapt.transducer_fields.uri_spans`), starting and
+    ending where it does: ``urn:demo:A/1 to urn:demo:A`` is never the start
+    of ``urn:demo:A/1 to urn:demo:A/1``, nor of ``... urn:demo:A?x``."""
+    rx = rf"(?=(?<![\w.-]){re.escape(value)}(?![\w-]|\.\w))"
+    want = uri_spans(value) if uris else []
+    shown = set(uri_spans(text)) if want else set()
+    return any(
+        all((m.start() + a, m.start() + b) in shown for a, b in want)
+        for m in re.finditer(rx, text)
+    )
 
 
 #: A control a value was typed into: (field key, DOM id, selector, container).
@@ -386,8 +396,9 @@ def _norm_key(key: str) -> str:
     label_key`: ``input|weight (Mg)``, a sibling's key,
     :func:`_sibling_keys`, is the field ``input|weight (mg)``,
     ``input|STRASSE`` is ``input|stra\u00dfe``, ``input|Record_ID`` is
-    ``input|record id``)."""
-    tag, bar, label = key.rpartition("|")
+    ``input|record id``), the kind before its first ``|`` and the label all
+    after it (``input|Location | Code`` is ``Location | Code``'s)."""
+    tag, bar, label = key.partition("|") if "|" in key else ("", "", key)
     return f"{tag.lower()}{bar}{label_key(label)}".rstrip(" :")
 
 
@@ -459,7 +470,7 @@ def _write_label(w: SavedWrite) -> str:
     """A saved write's own label (:func:`_label_of`): the one a plan named
     for it, even when that name is its selector."""
     return (
-        _norm_key(w.field_key.split("|", 1)[-1])
+        label_key(w.field_key.split("|", 1)[-1]).rstrip(" :")
         if w.named
         else _label_of(_control_of(w))
     )
@@ -680,10 +691,19 @@ def _field_entries(text: str, label: str, bare: bool = True) -> list[tuple[str, 
             # transducer_fields.field_match`), its tab never squashed into
             # its label: ``Zone\tCode: 7`` is ``Zone`` of ``Code: 7``, never
             # ``Zone Code`` of ``7``, as the obligation matcher reads it.
+            # One shown with no value (``Zone<tab>``) holds the next
+            # non-empty line's (:func:`~openadapt.transducer_fields.
+            # value_below`) when it ends its line, else none: it is still
+            # its field, as ``Zone:`` is, never left for another to stand in.
             tab = TAB_FIELD.match(row[a:b])
             if tab and tab["label"].strip():
-                if label_key(tab["label"]) == want and tab["value"].strip():
-                    out.append((tab["label"].strip(), _squash(tab["value"])))
+                if label_key(tab["label"]) == want:
+                    value = tab["value"]
+                    if not value.strip() and not row[b:].strip():
+                        nxt = next((r for r in rows[n + 1 :] if r.strip()), "")
+                        span = value_below(nxt)
+                        value = nxt[span[0] : span[1]] if span else ""
+                    out.append((tab["label"].strip(), _squash(value)))
                 continue
             part = re.sub(r"[^\S\n]+", " ", row[a:b])
             rest = row[b:]
@@ -929,7 +949,7 @@ _CONTRADICTED = "\x00contradicted"
 #: A ``Label:`` at the start of a line or field, for the label it shows,
 #: with or without a space after its separator (``Status:Cancelled``).
 _SHOWN_LABEL = re.compile(
-    rf"{_FIELD_START}({_IN_LABEL}{_LABEL_HEAD}(?:{_IN_LABEL}[\w ()/%#.+-]){{0,40}}?)"
+    rf"{_FIELD_START}({_IN_LABEL}{_LABEL_HEAD}(?:{_IN_LABEL}[\w ()/%#.+-])*?)"
     rf"[^\S\n]*{_LABEL_SEP}",
     re.I,
 )
@@ -1133,14 +1153,17 @@ def _shows_pins(text: str, pins: Mapping[str, str]) -> bool:
         # transducer_fields.shows_whole_uri`.
         # A pin holding a URI is compared with each URI in its own case on
         # both sides (:func:`~openadapt.transducer_fields.fold_outside_uris`):
-        # ``urn:demo:A to urn:demo:a`` is never ``urn:demo:a to urn:demo:A``.
+        # ``urn:demo:A to urn:demo:a`` is never ``urn:demo:a to urn:demo:A``,
+        # and each URI it holds is a whole URI shown, never the start of a
+        # longer one (``urn:demo:A`` of ``urn:demo:A/1``: :func:`_whole_token`).
         if uri_spans(value):
             raw = mask_uris_but(values, uris_of(value))
             pin, shown = fold_outside_uris(str(value)), fold_outside_uris(raw)
         else:
             raw = mask_uris(values)
             shown = _norm_text(raw)
-        if not (_whole_token(pin, shown) and shows_whole_uri(str(value), values)):
+        whole = _whole_token(pin, shown, uris=bool(uri_spans(value)))
+        if not (whole and shows_whole_uri(str(value), values)):
             return False
         if has_quantity(str(value)) and not quantity_count(str(value), raw):
             # A unit in the case it was pinned in, read whole on the text as

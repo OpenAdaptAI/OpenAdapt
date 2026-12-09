@@ -28,6 +28,7 @@ from openadapt.transducer_fields import (
     COMBINING_MARKS,
     FIELD_BARRIER,
     HISTORY_WORDS,
+    TAB_FIELD,
     _field_spans,
     _own_uri_end,
     _replace_uris,
@@ -414,19 +415,23 @@ def _bound_field(
     expected: str, text: str, label: str | None, kind: EvidenceKind = "auto"
 ) -> FieldEvidence:
     """The shared matcher's reading of ``expected`` in ``text`` under
-    ``label``, never where a tab parts the label's words: a tab ends a
-    ``Label<tab>value`` field's label (:func:`~openadapt.transducer_fields.
-    field_match`), so ``Zone\tCode: 7`` is ``Zone`` of ``Code: 7``, never
-    ``Zone Code`` of ``7``, as every field reader reads it. Each such
-    showing is masked, one ``_`` for each character."""
-    words = (label or "").strip().rstrip(":=#").split()
-    if len(words) > 1:
-        shown = re.compile(
-            r"(?<![\w-])" + r"\s+".join(map(re.escape, words)) + r"(?![\w-])", re.I
-        )
-        text = shown.sub(
-            lambda m: "_" * len(m.group()) if "\t" in m.group() else m.group(), text
-        )
+    ``label``, each line read as its fields (:func:`~openadapt.
+    transducer_fields.field_match`): a ``Label<tab>value`` field under
+    another label is blanked whole (:func:`_blank`), so ``label`` never
+    binds inside its value (``Carrier\t\tZone ID: 7`` is ``Carrier``'s,
+    ``Zone\tCode: 7`` is ``Zone``'s, never ``Zone Code``'s), as every field
+    reader reads it. Every other character stays as shown: a tab inside a
+    value is that value's (``"Zone Code": Ready Zone\tCode``)."""
+    if label:
+        want = label_key(label.strip().rstrip(":=#"))
+        lines = []
+        for line in text.split("\n"):
+            for a, b in _field_spans(line):
+                tab = TAB_FIELD.match(line[a:b])
+                if tab and tab["label"].strip() and label_key(tab["label"]) != want:
+                    line = _blank(line, a, b)
+            lines.append(line)
+        text = "\n".join(lines)
     return evaluate_field(expected, text, label=label, kind=kind)
 
 
