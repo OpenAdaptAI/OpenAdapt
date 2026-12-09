@@ -10,6 +10,7 @@ fields here.
 
 from __future__ import annotations
 
+import json
 import re
 import unicodedata
 from collections.abc import Callable
@@ -113,8 +114,9 @@ _LABEL_SEP = r"(?::(?!//)|=)"
 #: Previous Ref``).
 _LABEL_HEAD = r"(?:[%#][^\S\n]*)?[^\W_]"
 
-#: A time (``10:30``, ``24:7``): never the end of a label.
-_TIME = r"(?<![\w.])\d{1,2}[:=]\d{1,2}(?!\d)"
+#: A time (``10:30``, ``24:7``) or an ISO-8601 date and time
+#: (``2026-12-10T08:45:00Z``, ``2026-12-10 08:45``): never the end of a label.
+_TIME = r"(?<![\w.])(?:\d{4}-\d{1,2}-\d{1,2}[T ])?\d{1,2}[:=]\d{1,2}(?!\d)"
 
 #: What each character of a label is not the start of: a URI or a time.
 _IN_LABEL = rf"(?!{_URI}|{_TIME})"
@@ -447,19 +449,30 @@ def _possessive(text: str, opened: int, i: int) -> bool:
     ending in ``s`` (``users'``, ``MP3s'``, ``1990s'``) and before a space
     and more of its line, when a space is already inside that quote,
     whatever follows (``'See users' guide``, ``'The MP3s' metadata``,
-    ``'See the users' (revised) guide``), or when what follows is a word in
-    lower case that is no field's label (``'Drivers' guide``); never a
+    ``'See the users' (revised) guide``), or when what follows is a word,
+    in any case, that starts no field's label (``'Drivers' guide``,
+    ``'Drivers' Guide to urn:demo:X'``, a URI's ``:`` no label's); never a
     quote closing a word it opened before anything else (``'Settings'
-    (current)``, ``'tag' Ref:``, ``'tag' ref: x``) nor one ending its line
-    (``'See users'``)."""
+    (current)``, ``'tag' Ref:``, ``'tag' ref: x``, ``'tag' Ref<tab>x``)
+    nor one ending its line (``'See users'``)."""
     if text[i] != "'" or re.search(r"\w[sS]\Z", text[:i]) is None:
         return False
-    after = re.match(r"[^\S\n]+(\S)(?:\w*([^\S\n]*[:=])?)?", text[i + 1 :])
+    rest = mask_uris(text[i + 1 :])
+    after = re.match(r"[^\S\n]+(\S)", rest)
     if after is None:
         return False
     if re.search(r"\s", text[opened + 1 : i]):
         return True
-    return after.group(1).islower() and after.group(2) is None
+    return after.group(1).isalpha() and _POSSESSIVE_LABEL.match(rest) is None
+
+
+#: A field's label right after a quote (``'tag' Ref:``, ``'tag' Customer
+#: Ref =``, ``'tag' Ref<tab>x``): up to four words before its separator,
+#: none inside a masked URI (``\\x01``, :data:`URI_MASK`).
+_POSSESSIVE_LABEL = re.compile(
+    r"[^\S\n]+[^\W_][^\s:=|;,\x01]*(?:[^\S\n]+[^\W_][^\s:=|;,\x01]*){0,3}"
+    r"(?:\t|[^\S\n]*[:=])"
+)
 
 
 def _open_depth(text: str, opener: str, closer: str) -> int:
@@ -682,6 +695,75 @@ def field_match(part: str) -> re.Match[str] | None:
     past its field (``Carrier\tCopper | Previous Ref: N7`` is two)."""
     tab = TAB_FIELD.match(part)
     return tab if tab and tab["label"].strip() else FIELD_PART.match(part)
+
+
+def names_a_field(label: str) -> bool:
+    """``label``, read before a separator (:func:`field_match`), is a
+    field's: it holds a letter and is no time (``10:30``) nor the start of
+    an ISO-8601 date and time (``2026-12-10T08`` of
+    ``2026-12-10T08:45:00Z``, :data:`_TIME`)."""
+    return any(ch.isalpha() for ch in label) and not re.match(
+        rf"[^\S\n]*{_TIME}", f"{label}:00"
+    )
+
+
+#: The quotes a label may be shown in, each opener with its closer.
+_LABEL_QUOTES = {'"': '"', "'": "'", "\u201c": "\u201d", "\u2018": "\u2019"}
+
+
+def unquoted_label(label: str) -> str:
+    """``label`` without one pair of quotes around all of it, as every
+    reader reads a label: ``"Dose"``, ``'Zone'`` and ``\u201cWeight
+    (Mg)\u201d`` are ``Dose``, ``Zone`` and ``Weight (Mg)``; a quote only
+    at one end (``Bob's``) is part of it."""
+    shown = label.strip()
+    if len(shown) > 1 and _LABEL_QUOTES.get(shown[0]) == shown[-1]:
+        return shown[1:-1].strip()
+    return label
+
+
+class _Pairs(list):  # type: ignore[type-arg]
+    """A JSON object's ``(key, value)`` pairs in order, a repeated key
+    kept (:func:`json_fields`)."""
+
+
+def _json_text(value: object) -> str:
+    """A JSON value as a field shows it: a string as itself, ``null`` as
+    nothing, any other value as JSON (``2``, ``true``, ``{"a": 1}``)."""
+    if isinstance(value, str):
+        return value
+    if value is None:
+        return ""
+    if isinstance(value, _Pairs):
+        inner = ", ".join(f"{json.dumps(k)}: {_json_value(v)}" for k, v in value)
+        return "{" + inner + "}"
+    if isinstance(value, list):
+        return "[" + ", ".join(_json_value(v) for v in value) + "]"
+    return json.dumps(value)
+
+
+def _json_value(value: object) -> str:
+    return json.dumps(value) if isinstance(value, str) else _json_text(value)
+
+
+def json_fields(line: str) -> list[tuple[str, str]] | None:
+    """``(key, value)`` of each top-level key of ``line`` when all of it is
+    one JSON object (``{"Revision":2,"Zone":"Wrong"}`` shows ``Revision``
+    ``2`` and ``Zone`` ``Wrong``), each value as a field shows it
+    (:func:`_json_text`), a repeated key each time; else ``None``. What a
+    string holds is that key's value, never a field of its own: ``{"Note":
+    "{Zone: Ready; extra"}`` shows only ``Note``."""
+    shown = line.strip()
+    if not (shown.startswith("{") and shown.endswith("}")):
+        return None
+    try:
+        # A masked URI's characters (:data:`URI_MASK`) are still a string's.
+        pairs = json.loads(shown, object_pairs_hook=_Pairs, strict=False)
+    except ValueError:
+        return None
+    if not isinstance(pairs, _Pairs):
+        return None
+    return [(str(k), _json_text(v)) for k, v in pairs]
 
 
 #: Words that mark a field's history (``Previous Weight``, ``Old Dose``,

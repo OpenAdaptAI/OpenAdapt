@@ -37,10 +37,13 @@ from openadapt.transducer_fields import (
     field_match,
     history_header,
     iter_uri_spans,
+    json_fields,
     label_fold,
     label_key,
     mask_uris,
+    names_a_field,
     shows_whole_uri,
+    unquoted_label,
     uris_of,
     value_below,
     without_history_fields,
@@ -442,12 +445,19 @@ def _bound_field(
     if label:
         lines = []
         for line in text.split("\n"):
+            pairs = json_fields(line)
+            if pairs is not None:
+                # A JSON object is read as JSON: each top-level key its own
+                # field, what a string holds no field of its own.
+                whole += [v for k, v in pairs if key(k) == key(label)]
+                lines.append(_blank(line, 0, len(line)))
+                continue
             out, at = [], 0
             for a, b in _field_spans(line):
                 if line[a:b].lstrip().startswith("{"):
                     continue
                 m = field_match(mask_uris(line[a:b]))
-                if m is None or not any(ch.isalpha() for ch in m["label"]):
+                if m is None or not names_a_field(m["label"]):
                     continue
                 if key(m["label"]) != key(label):
                     part = _blank(line[a:b], 0, b - a)
@@ -455,7 +465,11 @@ def _bound_field(
                     v, w = m.span("value")
                     value = line[a + v : a + w]
                     tabbed = re.sub(r"[ \t]*\t[ \t]*", " ", value)
-                    if tabbed != value and re.search(r"[:=]", mask_uris(tabbed)):
+                    empty = re.fullmatch(r"[ \t]*([\"'])[ \t]*\1[ \t]*", tabbed)
+                    if empty or re.search(r"[:=]", mask_uris(tabbed)):
+                        # Read whole: a separator inside it, tab or space
+                        # before it (``Ready State: Closed``), or quotes
+                        # around nothing (``"Zone": ""``).
                         whole.append(tabbed)
                         part = _blank(line[a:b], 0, b - a)
                     else:
@@ -577,15 +591,21 @@ def _field_parts(text: str) -> list[tuple[str, str]]:
     out: list[tuple[str, str]] = []
     shown = current_fields(text).split("\n")
     for n, raw in enumerate(shown):
+        pairs = json_fields(raw)
+        if pairs is not None:
+            out += [(_squash(unquoted_label(k)), _squash(v)) for k, v in pairs]
+            continue
         spans = _field_spans(raw)
         for i, (a, b) in enumerate(spans):
             part = raw[a:b]
             if history_header(part):
                 break  # the rest of the line is history
             m = field_match(part)
-            if not m or _in_uri(part, m):
+            if not m or _in_uri(part, m) or not names_a_field(m["label"]):
                 continue
             value = _squash(m.group("value"))
+            if re.fullmatch(r"([\"'])\s*\1", value):
+                value = ""  # ``"Zone": ""`` shows ``Zone`` empty
             if not value and i == len(spans) - 1:
                 # Only the value the next line holds, isolated as every
                 # reader isolates it (:func:`~openadapt.transducer_fields.
@@ -594,7 +614,7 @@ def _field_parts(text: str) -> list[tuple[str, str]]:
                 nxt = next((ln for ln in shown[n + 1 :] if ln.strip()), "")
                 span = value_below(nxt)
                 value = _squash(nxt[span[0] : span[1]]) if span else ""
-            out.append((_squash(m.group("label")), value))
+            out.append((_squash(unquoted_label(m.group("label"))), value))
     return out
 
 

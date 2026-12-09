@@ -43,10 +43,12 @@ from openadapt.transducer_fields import (
     _field_spans,
     current_fields,
     fold_outside_uris,
+    json_fields,
     label_key,
     mask_uris,
     mask_uris_but,
     shows_whole_uri,
+    unquoted_label,
     uri_spans,
     uris_of,
     value_below,
@@ -645,23 +647,26 @@ def _labelled_at(part: str, at: int, want: str) -> int | None:
     return None
 
 
-#: The rest of a longer label after a label shown with no separator: words,
-#: any number of them (``International Distribution Reference Number:``),
-#: then perhaps one note in parentheses, then the separator (``2:``,
-#: ``Count: 7``, ``(mg): 5``), never a value with a note in it (``50 (note:
-#: provisional)``).
-_LABEL_REST = re.compile(r"[\w \-]*(?:\([^()\n]*\))?[^\S\n]*[:=](?:\s|$)")
+#: The rest of a longer label after a label shown with no separator: words
+#: of any label's characters (:data:`~openadapt.transducer_fields.
+#: _LABEL_CHAR`), any number of them (``International Distribution
+#: Reference Number:``, ``R&D:``, ``A/B:``), then perhaps one note in
+#: parentheses, then the separator (``2:``, ``Count: 7``, ``(mg): 5``),
+#: never a value with a note in it (``50 (note: provisional)``).
+_LABEL_REST = re.compile(
+    rf"(?:{_IN_LABEL}[^\n\r\t|;,:=()])*(?:\([^()\n]*\))?[^\S\n]*[:=](?:\s|$)"
+)
 
 
 #: The rest of a longer label shown with its value right after its separator
 #: (``ID:12345``, ``ID (local):12345``, ``(local):12345``, ``2:12345`` or
 #: ``Status:Cancelled`` after ``Order``, so ``Order 2:12345`` is not
-#: ``Order``): words and digits, any number of them, and perhaps one note
-#: in parentheses, or the note alone, never a time (``24:7 Services``) or a URI (:data:`_URI`:
-#: ``https://wrong.test`` after ``Website``, or ``XMPP:12345`` after
-#: ``Contact``, is its value).
+#: ``Order``): words of any label's characters (``R&D:``), any number of
+#: them, and perhaps one note in parentheses, or the note alone, never a
+#: time (``24:7 Services``) or a URI (:data:`_URI`: ``https://wrong.test``
+#: after ``Website``, or ``XMPP:12345`` after ``Contact``, is its value).
 _COLON_LABEL_REST = re.compile(
-    rf"(?:{_IN_LABEL}\w(?:{_IN_LABEL}[\w ./+-])*(?:\([^()\n]*\))?"
+    rf"(?:{_IN_LABEL}\w(?:{_IN_LABEL}[^\n\r\t|;,:=()])*(?:\([^()\n]*\))?"
     rf"|\([^()\n]*\))[^\S\n]*{_LABEL_SEP}",
     re.I,
 )
@@ -692,6 +697,19 @@ def _field_entries(text: str, label: str, bare: bool = True) -> list[tuple[str, 
     # two fields, never one ``Note`` of ``Albion | Ref N7``, as the
     # obligation matcher reads them.
     for n, row in enumerate(rows):
+        pairs = json_fields(row)
+        if pairs is not None:
+            # A JSON object is read as JSON (:func:`~openadapt.
+            # transducer_fields.json_fields`): each top-level key its own
+            # field (``{"Revision":2,"Zone":"Wrong"}`` shows ``Zone``), what
+            # a string holds no field of its own, as the obligation matcher
+            # reads it.
+            out += [
+                (unquoted_label(k).strip(), _squash(v))
+                for k, v in pairs
+                if label_key(unquoted_label(k)) == want
+            ]
+            continue
         for a, b in _row_fields(row):
             # A ``Label<tab>value`` field is read as shown (:func:`~openadapt.
             # transducer_fields.field_match`), its tab never squashed into
@@ -703,13 +721,13 @@ def _field_entries(text: str, label: str, bare: bool = True) -> list[tuple[str, 
             # its field, as ``Zone:`` is, never left for another to stand in.
             tab = TAB_FIELD.match(row[a:b])
             if tab and tab["label"].strip():
-                if label_key(tab["label"]) == want:
+                if label_key(unquoted_label(tab["label"])) == want:
                     value = tab["value"]
                     if not value.strip() and not row[b:].strip():
                         nxt = next((r for r in rows[n + 1 :] if r.strip()), "")
                         span = value_below(nxt)
                         value = nxt[span[0] : span[1]] if span else ""
-                    out.append((tab["label"].strip(), _squash(value)))
+                    out.append((unquoted_label(tab["label"]).strip(), _squash(value)))
                 continue
             part = re.sub(r"[^\S\n]+", " ", row[a:b])
             rest = row[b:]
@@ -730,9 +748,10 @@ def _part_entries(
     uris = uri_spans(part)
     done = 0
     for start in _LABEL_STARTS.finditer(part):
-        # A list mark before a label, or the label's own start (``2FA``).
+        # A list mark before a label, or the label's own start (``2FA``),
+        # the label in quotes or not (``"Dose": 9`` is ``Dose``'s).
         for at in dict.fromkeys((start.end(), start.start(1))):
-            end = _labelled_at(part, at, want) if at >= done else None
+            end = _quoted_label_end(part, at, want) if at >= done else None
             m = _AFTER_LABEL.match(part, end) if end is not None else None
             if m and not any(a <= at < b for a, b in uris):
                 break
@@ -760,8 +779,22 @@ def _part_entries(
             alone = not (part[m.end() :] + rest).strip()
             span = value_below(nxt) if alone else None
             value = nxt[span[0] : span[1]] if span else ""
-        out.append((part[at:end], _squash(value)))
+        out.append((unquoted_label(part[at:end]), _squash(value)))
     return out
+
+
+def _quoted_label_end(part: str, at: int, want: str) -> int | None:
+    """Where a label that is ``want`` starting at ``at`` of ``part`` ends
+    (:func:`_labelled_at`), in one pair of quotes or none, as every reader
+    reads a label (:func:`~openadapt.transducer_fields.unquoted_label`:
+    ``"Dose"`` and ``'Dose'`` are ``Dose``); else ``None``."""
+    quote = part[at : at + 1]
+    if quote in ('"', "'", "\u201c", "\u2018"):
+        end = _labelled_at(part, at + 1, want)
+        if end is not None and unquoted_label(part[at : end + 1]) != part[at : end + 1]:
+            return end + 1
+        return None
+    return _labelled_at(part, at, want)
 
 
 def _field_values(text: str, label: str, bare: bool = True) -> list[str]:
