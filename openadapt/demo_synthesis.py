@@ -1832,12 +1832,14 @@ def card_ocr_words(words: Sequence[Any]) -> list[Any]:
     the launcher locks, drops the mark and joins boxes closer than its gap
     rule (two buttons 10 px apart read "Continue Dismiss"), on rows it
     groups by a running middle, so staggered controls a line apart may share
-    one. There each control box, in reading order, is moved right to a band
-    of its own, :data:`_CONTROL_APART` past every band before it, as are the
-    words after it on its line (to the next band): the words, their order
-    and their lines are kept, and no two controls, nor a control and any
+    one. There each control box, in reading order, is moved left to a band
+    of its own, :data:`_CONTROL_APART` apart, the last that far before every
+    word, its line kept; no other word moves, so a prompt read across a
+    control between its words ("Discard", a Help button, "changes?") still
+    reads in order, a word after a control (a "Dismiss" no box was found
+    for) still reads after it, and no two controls, nor a control and any
     other word, are ever near enough to join, on whatever row Flow puts
-    them."""
+    them (Flow takes x for that alone)."""
     from openadapt_flow.pixel_prepare_card import OcrWord
 
     if not words or (
@@ -1858,17 +1860,18 @@ def card_ocr_words(words: Sequence[Any]) -> list[Any]:
                 break
         else:
             lines.append([w])
-    moved: dict[int, Any] = {}
-    band = 0
-    for line in lines:
-        shift, prev = 0, None
-        for w in sorted(line, key=lambda w: w.x):
-            if getattr(w, "interactive", False) or getattr(prev, "interactive", False):
-                band += 1
-                shift = band * _CONTROL_APART
-            moved[id(w)] = dataclasses.replace(w, x=w.x + shift) if shift else w
-            prev = w
-    return [moved[id(w)] for w in words]
+    controls = [
+        w
+        for line in lines
+        for w in sorted(line, key=lambda w: w.x)
+        if getattr(w, "interactive", False)
+    ]
+    start = min(w.x for w in words) - len(controls) * _CONTROL_APART
+    moved = {
+        id(w): dataclasses.replace(w, x=start + i * _CONTROL_APART)
+        for i, w in enumerate(controls)
+    }
+    return [moved.get(id(w), w) for w in words]
 
 
 @dataclass
@@ -4162,10 +4165,10 @@ _FILTER_HIDES_JS = r"""
 
 #: Whether a box of computed style ``s`` holds a fixed descendant as its
 #: containing block, whatever its own ``position``, as Chromium lays it
-#: out: a transform (or a scale, rotate or translate), a perspective, a
-#: filter or a backdrop filter, layout or paint containment (``contain``,
-#: ``content-visibility`` auto or hidden), or a ``will-change`` naming any
-#: of them (``holdsFixed``); an absolute one, a box positioned or with
+#: out: a transform (or a scale, rotate or translate), ``transform-style:
+#: preserve-3d``, a perspective, a filter or a backdrop filter, layout or
+#: paint containment (``contain``, ``content-visibility`` auto or hidden),
+#: or a ``will-change`` naming any of them (``holdsFixed``); an absolute one, a box positioned or with
 #: ``will-change: position`` too (``holdsAbsolute``). A size container
 #: (``container-type``) contains only its size and style: it holds
 #: neither, and a "Draft" set 80px past a 12px clip inside one shows. One
@@ -4176,9 +4179,10 @@ _HOLDS_FIXED_JS = r"""
   const holdsFixed = s => [s.transform, s.scale, s.rotate, s.translate,
     s.perspective, s.filter, s.backdropFilter, s.webkitBackdropFilter]
     .some(v => v && v !== 'none')
+    || s.transformStyle === 'preserve-3d'
     || /\b(paint|layout|strict|content)\b/.test(s.contain || '')
     || s.contentVisibility === 'auto' || s.contentVisibility === 'hidden'
-    || /(^|[\s,])(transform|scale|rotate|translate|perspective|filter|backdrop-filter|contain)([\s,]|$)/
+    || /(^|[\s,])(transform|scale|rotate|translate|perspective|filter|backdrop-filter|contain|transform-style)([\s,]|$)/
       .test(s.willChange || '');
   const holdsAbsolute = s => s.position !== 'static' || holdsFixed(s)
     || /(^|[\s,])position([\s,]|$)/.test(s.willChange || '');
@@ -4441,6 +4445,73 @@ _CONTENT_TEXT_JS = r"""
       i = j;
     }
     return out;
+  };
+"""
+
+#: Whether a box paints anything of its own (``paintsBox``: a background,
+#: a border, a border image, an outline, a shadow or a text decoration;
+#: ``paintsOutside`` past its box), and its painted size (``paintedSize``,
+#: padding and borders included). One rule for every ``::before`` or
+#: ``::after`` box, in an open shadow root or a closed one: a content ""
+#: overlay with a white background hides the text under it alike.
+_PAINTS_JS = r"""
+  // Whether a computed color is fully transparent: its alpha (after a
+  // slash, or rgba()'s fourth part) is 0.
+  const clear = c => {
+    if (!c || c === 'transparent') return true;
+    const m = /^[\w-]+\((.*)\)$/.exec(c.trim());
+    if (!m) return false;
+    const parts = m[1].includes('/') ? m[1].split('/') : m[1].split(',');
+    return (m[1].includes('/') || parts.length === 4)
+      && parseFloat(parts[parts.length - 1]) === 0;
+  };
+  // A box's painted size, [width, height]: its border box, padding and
+  // borders included (content "" with width 0 and wide padding paints).
+  const paintedSize = s => [['Left', 'Right', 'width'], ['Top', 'Bottom', 'height']]
+    .map(([a, b, d]) => (parseFloat(s[d]) || 0) + (parseFloat(s[`padding${a}`]) || 0)
+      + (parseFloat(s[`padding${b}`]) || 0) + (parseFloat(s[`border${a}Width`]) || 0)
+      + (parseFloat(s[`border${b}Width`]) || 0));
+  // Whether pseudo-element style s paints anything of its own box: a
+  // background, a border side of some width, style and color, outline,
+  // shadow or text decoration.
+  // A border image paints whatever the border's color (a transparent
+  // border with a fill image paints over the whole box).
+  const paintsBox = s => s.backgroundImage !== 'none' || !clear(s.backgroundColor)
+    || ['Top', 'Right', 'Bottom', 'Left'].some(k => parseFloat(s[`border${k}Width`]) > 0
+      && !['none', 'hidden'].includes(s[`border${k}Style`])
+      && !clear(s[`border${k}Color`]))
+    || (!!s.borderImageSource && s.borderImageSource !== 'none')
+    || paintsOutside(s) || (s.textDecorationLine || 'none') !== 'none';
+  // Whether style s paints past its box, so even a box of no size paints:
+  // a shadow (spread 200px around a 0x0 box), an outline, or a border image
+  // set past the box by an outset above 0 on some side (a bare number is
+  // that many border widths).
+  const outsetPast = s => {
+    const v = (s.borderImageOutset || '0').trim().split(/\s+/);
+    const sides = [v[0], v[1] || v[0], v[2] || v[0], v[3] || v[1] || v[0]];
+    return ['Top', 'Right', 'Bottom', 'Left'].some((k, i) => {
+      const n = parseFloat(sides[i]) || 0;
+      return /^[\d.]+$/.test(sides[i])
+        ? n * (parseFloat(s[`border${k}Width`]) || 0) > 0 : n > 0;
+    });
+  };
+  const paintsOutside = s => (!!s.boxShadow && s.boxShadow !== 'none')
+    || (!!s.borderImageSource && s.borderImageSource !== 'none' && outsetPast(s))
+    || (s.outlineStyle !== 'none' && parseFloat(s.outlineWidth) > 0);
+  // Whether el's ::before or ::after box (which) is laid out in its lines,
+  // or paints over them: in flow, any; set absolutely or fixed, one that
+  // shows (not hidden, faded, its own opacity or fadedEl()'s) and has text,
+  // or a box that paints (content "" with a white background over the
+  // text hides it).
+  const generatedCounts = (el, which, fadedEl = () => false) => {
+    const ps = getComputedStyle(el, which);
+    const c = ps.content;
+    const bare = c === '""' && !paintsOutside(ps)
+      && (paintedSize(ps).some(v => v <= 0) || !paintsBox(ps));
+    if (/^(absolute|fixed)$/.test(ps.position) && (bare
+        || ps.visibility !== 'visible' || parseFloat(ps.opacity) <= 0
+        || filterZero(ps.filter) || fadedEl())) return false;
+    return !!c && c !== 'none' && c !== 'normal' && ps.display !== 'none';
   };
 """
 
@@ -5046,60 +5117,12 @@ _LOOK_JS = (
     for (let e = el; e && e !== box; e = flatParent(e)) {
       if (getComputedStyle(e).display === 'none') return false;
     }
-    return ['::before', '::after'].some(which => {
-      const ps = getComputedStyle(el, which);
-      const c = ps.content;
-      const bare = c === '""' && !paintsOutside(ps)
-        && (paintedSize(ps).some(v => v <= 0) || !paintsBox(ps));
-      if (/^(absolute|fixed)$/.test(ps.position) && (bare
-          || ps.visibility !== 'visible' || parseFloat(ps.opacity) <= 0
-          || filterZero(ps.filter) || faded(el))) return false;
-      return c && c !== 'none' && c !== 'normal' && ps.display !== 'none';
-    });
+    return ['::before', '::after'].some(which => generatedCounts(el, which,
+      () => faded(el)));
   });
-  // Whether a computed color is fully transparent: its alpha (after a
-  // slash, or rgba()'s fourth part) is 0.
-  const clear = c => {
-    if (!c || c === 'transparent') return true;
-    const m = /^[\w-]+\((.*)\)$/.exec(c.trim());
-    if (!m) return false;
-    const parts = m[1].includes('/') ? m[1].split('/') : m[1].split(',');
-    return (m[1].includes('/') || parts.length === 4)
-      && parseFloat(parts[parts.length - 1]) === 0;
-  };
-  // A box's painted size, [width, height]: its border box, padding and
-  // borders included (content "" with width 0 and wide padding paints).
-  const paintedSize = s => [['Left', 'Right', 'width'], ['Top', 'Bottom', 'height']]
-    .map(([a, b, d]) => (parseFloat(s[d]) || 0) + (parseFloat(s[`padding${a}`]) || 0)
-      + (parseFloat(s[`padding${b}`]) || 0) + (parseFloat(s[`border${a}Width`]) || 0)
-      + (parseFloat(s[`border${b}Width`]) || 0));
-  // Whether pseudo-element style s paints anything of its own box: a
-  // background, a border side of some width, style and color, outline,
-  // shadow or text decoration.
-  // A border image paints whatever the border's color (a transparent
-  // border with a fill image paints over the whole box).
-  const paintsBox = s => s.backgroundImage !== 'none' || !clear(s.backgroundColor)
-    || ['Top', 'Right', 'Bottom', 'Left'].some(k => parseFloat(s[`border${k}Width`]) > 0
-      && !['none', 'hidden'].includes(s[`border${k}Style`])
-      && !clear(s[`border${k}Color`]))
-    || (!!s.borderImageSource && s.borderImageSource !== 'none')
-    || paintsOutside(s) || (s.textDecorationLine || 'none') !== 'none';
-  // Whether style s paints past its box, so even a box of no size paints:
-  // a shadow (spread 200px around a 0x0 box), an outline, or a border image
-  // set past the box by an outset above 0 on some side (a bare number is
-  // that many border widths).
-  const outsetPast = s => {
-    const v = (s.borderImageOutset || '0').trim().split(/\s+/);
-    const sides = [v[0], v[1] || v[0], v[2] || v[0], v[3] || v[1] || v[0]];
-    return ['Top', 'Right', 'Bottom', 'Left'].some((k, i) => {
-      const n = parseFloat(sides[i]) || 0;
-      return /^[\d.]+$/.test(sides[i])
-        ? n * (parseFloat(s[`border${k}Width`]) || 0) > 0 : n > 0;
-    });
-  };
-  const paintsOutside = s => (!!s.boxShadow && s.boxShadow !== 'none')
-    || (!!s.borderImageSource && s.borderImageSource !== 'none' && outsetPast(s))
-    || (s.outlineStyle !== 'none' && parseFloat(s.outlineWidth) > 0);
+"""
+    + _PAINTS_JS
+    + r"""
   // The text a pseudo-element (which) shows: its content, or, for a list
   // marker with none, its list-style-type string (content). Hidden, at
   // opacity 0 (or filtered to it) or not displayed, it shows none; under a
@@ -5464,24 +5487,113 @@ _SHOWN_JS = (
 """
 )
 
+#: Playwright text selectors, as the last ``>>`` part of one ends: ``text=``
+#: (or a bare quoted string), ``internal:text=`` and the ``:text*`` and
+#: ``:has-text`` pseudo-classes.
+_TEXT_SELECTOR = re.compile(
+    r"""(?:^|:)(?:(?P<engine>(?:internal:)?text)=(?P<body>.*)$"""
+    r"""|(?P<pseudo>has-text|text-is|text-matches|text)\((?P<arg>.*)\)\s*$)""",
+    re.S,
+)
+
+
+def _unquote(raw: str) -> tuple[str, str] | None:
+    """A quoted string and what follows it (``"No rows"i`` is ``No rows``,
+    ``i``), escapes undone; None when ``raw`` is not one."""
+    raw = raw.strip()
+    if len(raw) < 2 or raw[0] not in "\"'":
+        return None
+    q, out, i = raw[0], [], 1
+    while i < len(raw):
+        c = raw[i]
+        if c == "\\" and i + 1 < len(raw):
+            out.append(raw[i + 1])
+            i += 2
+            continue
+        if c == q:
+            return "".join(out), raw[i + 1 :].strip()
+        out.append(c)
+        i += 1
+    return None
+
+
+def _selector_text(selector: str) -> list[str] | None:
+    """What a Playwright selector asks of the text of what it matches, as
+    ``[how, text, flags]``: ``exact`` for a quoted ``text=`` (whitespace
+    collapsed, case kept) or ``:text-is``, ``contains`` (any case) for an
+    unquoted ``text=``, ``:text`` or ``:has-text``, ``regex`` for a
+    ``/.../`` one or ``:text-matches``; None for a selector that asks
+    nothing of its text, or one not read here."""
+    last = selector.split(">>")[-1].strip()
+    quoted = _unquote(last)
+    if quoted is not None and not quoted[1]:
+        return ["exact", " ".join(quoted[0].split()), ""]
+    m = _TEXT_SELECTOR.search(last)
+    if not m:
+        return None
+    if m.group("engine"):
+        body = m.group("body").strip()
+        rx = re.fullmatch(r"/(.*)/([a-z]*)", body, re.S)
+        if rx:
+            return ["regex", rx.group(1), rx.group(2)]
+        quoted = _unquote(body)
+        if quoted is None:
+            return ["contains", " ".join(body.split()), ""]
+        text, suffix = quoted
+        how = "contains" if suffix == "i" else "exact"
+        return [how, " ".join(text.split()), ""]
+    pseudo, arg = m.group("pseudo"), m.group("arg").strip()
+    if pseudo == "text-matches":
+        quoted = _unquote(arg)
+        if quoted is None:
+            return None
+        flags = _unquote(quoted[1].lstrip(",")) if quoted[1] else None
+        return ["regex", quoted[0], flags[0] if flags else ""]
+    rx = re.fullmatch(r"/(.*)/([a-z]*)", arg, re.S)
+    if rx:
+        return ["regex", rx.group(1), rx.group(2)]
+    quoted = _unquote(arg)
+    text = " ".join((quoted[0] if quoted else arg).split())
+    return ["exact" if pseudo == "text-is" else "contains", text, ""]
+
+
 #: Whether, in one task, the empty marker shows and no item does, each
-#: given as ``[selector, found]`` as :data:`_SHOWN_JS` takes them, no text
-#: read; :data:`_NOT_CSS` for a selector only Playwright parses.
+#: given as ``[selector, found]`` as :data:`_SHOWN_JS` takes them; a
+#: marker only Playwright finds must still say, in that task, what its
+#: selector asks of its text (``says``, :func:`_selector_text`): one turned
+#: "Loading" since its query is no end. :data:`_NOT_CSS` for a selector
+#: only Playwright parses, none found.
 _EMPTY_ALONE_JS = (
-    "([empty, item]) => {"
+    "([empty, item, says]) => {"
     + _LOOK_JS
     + """
   const NOT_CSS = {};
-  const any = ([sel, found]) => {
-    if (found !== null) return found.some(shown);
+  // Whether a marker found by a selector only Playwright parses still says
+  // what that selector asks of its text (says: [how, text, flags], from
+  // _selector_text), read as rendered in this task: 'exact' its whole
+  // text, 'contains' any case, 'regex' a match; any with no ask.
+  const saying = el => {
+    if (!says) return true;
+    const [how, want, flags] = says;
+    const text = renderedText(el).split(/\\s+/).filter(Boolean).join(' ');
+    if (how === 'exact') return text === want;
+    if (how === 'contains') return text.toLowerCase().includes(want.toLowerCase());
+    return new RegExp(want, flags).test(text);
+  };
+  // A CSS selector is matched anew in this task, elements found for it or
+  // not; one only Playwright parses takes those found (null: none, and
+  // NOT_CSS), each shown, and a marker saying what it asks.
+  const any = ([sel, found], check = () => true) => {
     try {
       return shownMatching(sel, true);
     } catch (e) {
-      throw e instanceof Unreadable ? e : NOT_CSS;
+      if (e instanceof Unreadable) throw e;
+      if (found === null) throw NOT_CSS;
     }
+    return found.some(el => shown(el) && check(el));
   };
   try {
-    return any(empty) && !any(item);
+    return any(empty, saying) && !any(item);
   } catch (e) {
     if (e instanceof Unreadable) return 'openadapt:unreadable';
     if (e === NOT_CSS) return 'openadapt:not-css';
@@ -5549,11 +5661,20 @@ _MODAL_READ_JS = (
   // Where the dialog is: each place below is also taken from its top left
   // corner, which a scroll of the page moves with everything in it. A
   // dialog with no box of its own (display: contents, at 0,0 wherever the
-  // page is scrolled) takes the page's corner, which a scroll moves alike.
+  // page is scrolled) takes the top left corner of the boxes its content
+  // renders in, which move with it: scrolled with the page, or held still
+  // in a fixed overlay as the page scrolls under it.
   const rootBox = root ? root.getBoundingClientRect() : null;
+  const contentCorner = () => {
+    const range = document.createRange();
+    range.selectNodeContents(root);
+    const rs = [...range.getClientRects()].filter(q => q.width > 0 || q.height > 0);
+    return rs.length ? {left: Math.min(...rs.map(q => q.left)),
+      top: Math.min(...rs.map(q => q.top))}
+      : {left: -window.scrollX, top: -window.scrollY};
+  };
   const origin = !rootBox ? {left: 0, top: 0}
-    : rootBox.width > 0 || rootBox.height > 0 ? rootBox
-    : {left: -window.scrollX, top: -window.scrollY};
+    : rootBox.width > 0 || rootBox.height > 0 ? rootBox : contentCorner();
   const box = el => {
     const r = el.getBoundingClientRect();
     if (r.width > 0 && r.height > 0) return [r.left, r.top, r.width, r.height];
@@ -5569,25 +5690,71 @@ _MODAL_READ_JS = (
     const q = (b || el).getBoundingClientRect();
     return [q.left, q.top, q.width, q.height];
   };
+  // How far child c of el is drawn from where it is laid out: its relative
+  // offset; null when it is moved otherwise (sticky, or transformed), past
+  // knowing.
+  const displaced = c => {
+    if (c.nodeType !== 1) return [0, 0];
+    const s = getComputedStyle(c);
+    if (s.position === 'sticky' || [s.transform, s.translate, s.rotate, s.scale]
+      .some(v => v && v !== 'none')) return null;
+    if (s.position !== 'relative') return [0, 0];
+    const off = (a, b) => s[a] !== 'auto' ? parseFloat(s[a]) || 0
+      : s[b] !== 'auto' ? -(parseFloat(s[b]) || 0) : 0;
+    return [off('left', 'right'), off('top', 'bottom')];
+  };
   // Where an element's ::before or ::after text (which) is drawn, as a
   // piece: no Range places it, but pseudoText() reads only such text laid
-  // out in flow, at the start of the element's first line (::before) or
-  // the end of its last (::after), so just before or after the text of
-  // that line; on the element's own box with no other text in it.
+  // out in flow, just before the element's first child in flow (::before)
+  // or after its last (::after), where that child is laid out: a span set
+  // 68px left of its place (position: relative) is drawn there, but leaves
+  // the generated text where layout put it. With no such child, or one
+  // moved past knowing, at the start (::before) or end (::after) of the
+  // element's own content box; on its box with none.
   const pseudoPiece = (el, which) => {
     if (!shown(el)) return null;
     const text = pseudoText(el, which, '').split(/\s+/).filter(Boolean).join(' ');
     if (!text) return null;
+    const before = which === '::before';
+    const left = before !== (getComputedStyle(el).direction === 'rtl');
     const range = document.createRange();
-    range.selectNodeContents(el);
-    const lines = [...range.getClientRects()].filter(q => q.width > 0 && q.height > 0);
-    if (!lines.length) {
+    const kids = flatKids(el);
+    for (const c of before ? kids : kids.reverse()) {
+      let rs;
+      if (c.nodeType === 3) {
+        if (!shownText(c).trim()) continue;
+        range.selectNodeContents(c);
+        rs = [...range.getClientRects()];
+      } else if (c.nodeType === 1) {
+        const s = getComputedStyle(c);
+        if (s.display === 'none' || /^(absolute|fixed)$/.test(s.position)
+            || s.float !== 'none') continue;
+        rs = [...c.getClientRects()];
+      } else {
+        continue;
+      }
+      rs = rs.filter(q => q.width > 0 && q.height > 0);
+      if (!rs.length) continue;
+      const shift = displaced(c);
+      if (!shift) break;
+      const q = before ? rs[0] : rs[rs.length - 1];
+      return [text, (left ? q.left - 0.01 : q.right + 0.01) - shift[0],
+        q.top - shift[1], q.height];
+    }
+    const own = [...el.getClientRects()].filter(q => q.width > 0 && q.height > 0);
+    if (!own.length) {
       const [l, t, , h] = box(el);
       return [text, l, t, h];
     }
-    const q = which === '::before' ? lines[0] : lines[lines.length - 1];
-    const left = (which === '::before') !== (getComputedStyle(el).direction === 'rtl');
-    return [text, left ? q.left - 0.01 : q.right + 0.01, q.top, q.height];
+    const q = before ? own[0] : own[own.length - 1];
+    const s = getComputedStyle(el), px = k => parseFloat(s[k]) || 0;
+    const top = q.top + px('borderTopWidth') + px('paddingTop');
+    const bottom = q.bottom - px('borderBottomWidth') - px('paddingBottom');
+    const h = Math.max(0, Math.min(bottom - top,
+      parseFloat(s.lineHeight) || px('fontSize') * 1.2));
+    return [text, left ? q.left + px('borderLeftWidth') + px('paddingLeft')
+      : q.right - px('borderRightWidth') - px('paddingRight'),
+    before ? top : bottom - h, h];
   };
   const pieces = el => {
     const out = [];
@@ -6092,6 +6259,7 @@ _CLOSED_BOX_JS = """function () {
 _CLOSED_SLOT_HIDDEN_JS = (
     "function () {"
     + _FILTER_HIDES_JS
+    + _PAINTS_JS
     + _HOLDS_FIXED_JS
     + _QUAD_JS
     + """
@@ -6110,13 +6278,11 @@ _CLOSED_SLOT_HIDDEN_JS = (
     ctx.font = s.font;
     const width = (Math.ceil(ctx.measureText('\u2026').width * 64) + 1) / 64 * sx;
     const lines = [], range = document.createRange();
-    // In flow, ::before/::after text of the box itself, or of any box in
-    // it, takes room on its lines ("XXX" after "Alpha Beta" in a 10ch box).
-    const inFlow = c => ['::before', '::after'].some(w => {
-      const ps = getComputedStyle(c, w);
-      return !['none', 'normal'].includes(ps.content) && ps.display !== 'none'
-        && !/^(absolute|fixed)$/.test(ps.position);
-    });
+    // ::before/::after text of the box itself, or of any box in it, takes
+    // room on its lines in flow ("XXX" after "Alpha Beta" in a 10ch box),
+    // and one set absolutely that paints covers them (content "" with a
+    // white background over the text), as the reader's generatedIn has it.
+    const inFlow = c => ['::before', '::after'].some(w => generatedCounts(c, w));
     let generated = inFlow(e);
     const walk = node => {
       const kids = node.localName === 'slot' && node.assignedNodes({flatten: true}).length
@@ -6365,7 +6531,10 @@ _TEXT_SHOWN_JS = (
 #: it that clips it (its own box too, unless the text is set out of it, as
 #: :data:`_LOOK_JS` cuts generated text), ``dx, dy`` that quad's offset
 #: from ``origin``, the top left corner of the control it is pressed as (or
-#: of the element hit), in whole pixels; null for none: one clipped outside
+#: of the element hit), in whole pixels, then ``cx, cy, cw, ch``, what of
+#: its bounds every such box leaves, from ``origin`` too: a 5ch span
+#: clipping a "Share all" widened to 9ch on hover shows more of it, the
+#: text where it was; null for none: one clipped outside
 #: its button is no part of the label. A "SaveDrop" shifted 4ch left in a
 #: 4ch button, "Save" to "Drop" on show, moves by that offset, the pseudo
 #: itself or any box between it and the button moved (a span sliding in
@@ -6381,8 +6550,12 @@ _PSEUDO_PLACE_JS = (
     const P = [[q[0], q[1]], [q[2], q[3]], [q[4], q[5]], [q[6], q[7]]];
     if (shownArea(P, clip.quads, clip) > 0.25) {
       const xs = P.map(p => p[0]), ys = P.map(p => p[1]);
+      const [l, t] = [Math.max(clip[0], Math.min(...xs)), Math.max(clip[1], Math.min(...ys))];
+      const [r, b] = [Math.min(clip[2], Math.max(...xs)), Math.min(clip[3], Math.max(...ys))];
       return [Math.min(...xs), Math.min(...ys), Math.max(...ys) - Math.min(...ys),
-        Math.round(Math.min(...xs) - own.left), Math.round(Math.min(...ys) - own.top)];
+        Math.round(Math.min(...xs) - own.left), Math.round(Math.min(...ys) - own.top),
+        Math.round(l - own.left), Math.round(t - own.top), Math.round(r - l),
+        Math.round(b - t)];
     }
   }
   return null;
@@ -6592,8 +6765,8 @@ def _flat_tree_node(devtools: Any, px: float, py: float) -> FlatHit | None:
                     # Where in its element it is drawn: generated text that
                     # slides within a clipping button ("Save" to "Drop" of
                     # "SaveDrop") shows other text, its string alike.
-                    dx, dy = places[which][3:5]
-                    texts[which] += f"\u2063@{dx},{dy}\u2063"
+                    dx, dy, cx, cy, cw, ch = places[which][3:9]
+                    texts[which] += f"\u2063@{dx},{dy}:{cx},{cy},{cw}x{ch}\u2063"
             devtools.send("Runtime.releaseObject", {"objectId": object_id})
             first, last = texts["before"], texts["after"]
             if (
@@ -6944,20 +7117,23 @@ class _PlaywrightPager:
         k.require_origin()
         left = k._left_origin
         k._mark_closed_hidden()
-        got = k.page.evaluate(_EMPTY_ALONE_JS, [[sel, None] for sel in sels])
+        says = _selector_text(sels[0])
+        got = k.page.evaluate(_EMPTY_ALONE_JS, [[sels[0], None], [sels[1], None], says])
         if got == _NOT_CSS:
             # A selector only Playwright parses: the elements it finds now,
-            # each still checked for being shown in the one task. Its
-            # queries are separate looks, so the whole is taken twice: a
-            # marker whose text changed between them ('text="No rows"' gone
-            # to "Loading" as the rows went) no longer matches the second
-            # time, or matches other elements, and is no end.
+            # each still checked for being shown in the one task, a marker
+            # found by its text for still saying it there, a CSS selector
+            # matched anew there. Its queries are separate looks, so the
+            # whole is taken twice: a marker whose text changed between
+            # them ('text="No rows"' gone to "Loading" as the rows went), or
+            # back again, no longer says it in the task, or matches other
+            # elements the second time, and is no end.
             def look() -> tuple[list[Any], Any]:
                 found = [
                     [sel, [k._bind(h, left) for h in k.page.query_selector_all(sel)]]
                     for sel in sels
                 ]
-                return found, k.page.evaluate(_EMPTY_ALONE_JS, found)
+                return found, k.page.evaluate(_EMPTY_ALONE_JS, [*found, says])
 
             before, got = look()
             if got is True:

@@ -1960,12 +1960,19 @@ class _PixelPager:
         return self._item_on(self.k.screenshot())
 
     def _item_on(self, png: bytes) -> bool:
+        """Whether an item shows on capture ``png``: a word in the item's
+        region, or for a table a row of words under its column headers,
+        which are no item (as :meth:`_PixelListDetailPager.item_count`
+        counts), the empty marker's words apart."""
         empty = self.a.get("empty_anchor")
+        anchor = self.a["item_anchor"]
         marker = self.k._find(empty, png) if empty else []
-        return any(
-            not any(w is m for m in marker)
-            for w in self.k._find(self.a["item_anchor"], png)
-        )
+        words = [
+            w for w in self.k._find(anchor, png) if not any(w is m for m in marker)
+        ]
+        if _parse_selector(self.k.catalog.spec(anchor).selector).kind == "table":
+            return len(_rows(words)) > 1
+        return bool(words)
 
     def empty_without_items(self) -> bool:
         """Whether the empty marker shows and no item does, both on one

@@ -4567,3 +4567,96 @@ def test_a_tables_header_row_is_no_list_item() -> None:
     with pytest.raises(Escalation) as exc:
         kernel._anchor_read("doses", 1, png)
     assert exc.value.code == "UNKNOWN_ANCHOR"
+
+
+def test_a_prompt_read_across_a_control_keeps_its_order_for_a_card_builder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Codex R37: "Discard" and "changes?" a line apart, a Help button left
+    # of and between them. Only the controls move for openadapt-flow 4.2.0
+    # (each to a band left of every word): the prompt reads "Discard
+    # changes?" in order, each control apart.
+    import dataclasses
+
+    import openadapt_flow.pixel_prepare_card as card
+
+    from openadapt.demo_synthesis import card_ocr_words, ocr_word
+
+    real = card.OcrWord
+
+    @dataclasses.dataclass(frozen=True)
+    class OcrWord:
+        text: str
+        x: int = 0
+        y: int = 0
+        width: int = 0
+        height: int = 0
+        confidence: float = 1.0
+
+    def control(text: str, x: int, y: int) -> Any:
+        return ocr_word(
+            OcrWord, text=text, x=x, y=y, width=60, height=20, interactive=True
+        )
+
+    words = [
+        ocr_word(OcrWord, text="Discard", x=110, y=20, width=56, height=20),
+        control("Help", 10, 28),
+        ocr_word(OcrWord, text="changes?", x=171, y=34, width=64, height=20),
+        control("Cancel", 20, 80),
+        control("OK", 90, 80),
+    ]
+
+    def segments(ws: list[Any]) -> list[list[str]]:
+        plain = [
+            real(text=w.text, x=w.x, y=w.y, width=w.width, height=w.height) for w in ws
+        ]
+        return card._group_ocr_rows(plain)
+
+    monkeypatch.setattr(card, "OcrWord", OcrWord)
+    spread = card_ocr_words(words)
+    assert [w.text for w in spread] == [w.text for w in words]
+    for before, after in zip(words, spread):
+        if not before.interactive:
+            assert after == before
+    assert segments(spread) == [["Help", "Discard changes?"], ["Cancel", "OK"]]
+
+
+@pytest.mark.parametrize("list_detail", [False, True], ids=["pager", "list-detail"])
+def test_a_table_showing_only_its_headers_beside_the_marker_ends_empty(
+    list_detail: bool,
+) -> None:
+    # Codex R37: an OCR table with its column headers and no row under
+    # them, "No rows" shown apart: no item shows, and the list ends empty.
+    import dataclasses
+
+    from openadapt_flow.pixel_prepare_card import OcrWord
+
+    from openadapt.demo_synthesis import _ends_empty
+    from openadapt.demo_synthesis_pixel import _PixelListDetailPager, _PixelPager
+
+    cat = pixel_catalog()
+    table = AnchorSpec("doses", "table:0,0,400,100", "control", "Dose table")
+    empty = AnchorSpec("none", "text:No rows@0,120,400,60", "control", "None")
+    cat = dataclasses.replace(
+        cat, anchors={**cat.anchors, "doses": table, "none": empty}
+    )
+    words = [
+        OcrWord(text="Dose", x=40, y=20, width=60, height=20),
+        OcrWord(text="Status", x=200, y=20, width=60, height=20),
+        OcrWord(text="No rows", x=40, y=140, width=80, height=20),
+    ]
+    kernel = _fake_kernel(_FakeScreen(), cat, words=words)
+    cls = _PixelListDetailPager if list_detail else _PixelPager
+    pager = cls(kernel, item_anchor="doses", empty_anchor="none", fields={})
+    assert pager.has_item() is False
+    assert pager.is_empty() is True
+    assert pager.empty_without_items() is True
+    assert _ends_empty(pager) is True
+    if list_detail:
+        assert pager.item_count() == 0
+    # One data row under the headers is an item.
+    row = OcrWord(text="Dose A", x=40, y=50, width=60, height=20)
+    kernel = _fake_kernel(_FakeScreen(), cat, words=[*words, row])
+    pager = cls(kernel, item_anchor="doses", empty_anchor="none", fields={})
+    assert pager.has_item() is True
+    assert _ends_empty(pager) is False
