@@ -256,6 +256,34 @@ def is_synthetic_run_report(report_bytes: bytes) -> bool:
     return isinstance(report, dict) and report.get("synthetic_app") is True
 
 
+#: Written beside the report by Flow before #2832; read, never written.
+LEGACY_SYNTHETIC_MARKER = ".synthetic_app"
+
+
+def run_is_synthetic(run_dir: Path | str, report_bytes: Optional[bytes] = None) -> bool:
+    """Whether a run folder was a run on a synthetic app. Read-only.
+
+    Any one says so: the report's ``synthetic_app`` (``report_bytes`` when
+    given), the legacy ``.synthetic_app`` marker (a link counts), or the
+    durable manifest's ``synthetic_app``, which is written when the run starts
+    and so holds for a paused run whose report was never saved. An absent or
+    unreadable manifest says no; the report and the marker still decide.
+    """
+    run = Path(run_dir)
+    if report_bytes is not None and is_synthetic_run_report(report_bytes):
+        return True
+    if os.path.lexists(run / LEGACY_SYNTHETIC_MARKER):
+        return True
+    from openadapt_flow.crypto import CryptoError
+    from openadapt_flow.runtime.durable.checkpoint import CheckpointStore
+
+    try:
+        manifest = CheckpointStore(run).read_manifest()
+    except (OSError, ValueError, RuntimeError, CryptoError):
+        manifest = None  # unreadable: the report and the marker decide
+    return manifest is not None and manifest.synthetic_app
+
+
 def public_key_entry(
     home: Optional[Path] = None, *, signer: Optional["SealSigner"] = None
 ) -> dict[str, str]:
@@ -462,7 +490,7 @@ def seal_run(
         raise LocalSealError(
             "report_changed", "report.json is not the report this run wrote"
         )
-    if report.get("synthetic_app") is True:
+    if run_is_synthetic(run_dir, raw):
         raise LocalSealError("synthetic_run", "a run on a synthetic app")
     # Before the idempotent return too: a Seal already here never vouches for
     # a run whose receipt another key signed, or that covers other bytes.
@@ -567,9 +595,10 @@ def _check_receipt_provenance(
 
 #: ``verify_receipt`` refusals that mean another key signed (or co-signed)
 #: the receipt. Any other refusal is a receipt this key can't read as one.
+#: An envelope with no signature (``unsigned``) is a broken receipt, not
+#: another key's, so it refuses ``receipt_unreadable`` and the sweep reports it.
 _SIGNED_ELSEWHERE = frozenset(
     {
-        "unsigned",
         "unknown_signer",
         "unknown_role",
         "revoked_key",
@@ -630,9 +659,10 @@ def seal_after_run(
         return None
     from openadapt_flow import sealed_set
 
-    if not sealed_set.is_file(Path(run_dir) / "report.json"):
-        return None
     try:
+        # Inside the boundary: an unfinished encrypted set refuses here too.
+        if not sealed_set.is_file(Path(run_dir) / "report.json"):
+            return None
         home = seal_home(env)
         seal = seal_run(
             Path(run_dir),

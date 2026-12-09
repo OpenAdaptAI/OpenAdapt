@@ -142,9 +142,11 @@ signed with this computer's key would read like proof about a real system.
   Seal key. `--demo-app` with a non-web backend is refused before anything
   runs.
 - The run's own `report.json` says so (`"synthetic_app": true`), in an
-  encrypted run folder too, and a resumed run keeps it. `seal` and the
-  on-prem sweep refuse such a report (`synthetic_run`) without opening the
-  Seal key.
+  encrypted run folder too. The durable manifest says so from the moment the
+  run starts, so a resumed run keeps it even if it stopped before its report
+  was saved. A folder from an older Flow with a `.synthetic_app` marker file
+  counts too. `seal`, `local-seal run` and the on-prem sweep refuse such a
+  run (`synthetic_run`) without opening or creating the Seal key.
 
 ## Check one
 

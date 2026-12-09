@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -832,3 +833,344 @@ def test_one_unreadable_encrypted_run_never_stops_the_sweep(
     sealed, errors = seal_unsealed_runs(runs, home)
     assert sealed == 1 and errors == ["a-unfinished-encrypted: SealedSetError"]
     assert (real / "seal.json").is_file()
+
+
+def test_overlapping_invocations_never_claim_each_others_reports(tmp_path):
+    """Two invocations in two threads: neither sees nor erases the other's writes."""
+    import threading
+
+    from openadapt_flow import report_writes
+
+    run, payload = tmp_path / "run", b'{"run": "a"}'
+    a_in, b_in, a_noted, b_out = (threading.Event() for _ in range(4))
+    seen: dict[str, bool] = {}
+
+    def first() -> None:
+        with report_writes.invocation():
+            a_in.set()
+            b_in.wait(5)
+            report_writes.note(run, payload)
+            a_noted.set()
+            b_out.wait(5)
+            seen["a_after_b_exit"] = report_writes.written_here(run, payload)
+
+    def second() -> None:
+        a_in.wait(5)
+        with report_writes.invocation():
+            b_in.set()
+            a_noted.wait(5)
+            seen["b_sees_a"] = report_writes.written_here(run, payload)
+        b_out.set()
+
+    threads = [threading.Thread(target=first), threading.Thread(target=second)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert seen == {"b_sees_a": False, "a_after_b_exit": True}
+
+
+def _synthetic_manifest(run: Path) -> None:
+    """The durable manifest a demo run writes when it starts, and nothing else."""
+    from openadapt_flow.runtime.durable.checkpoint import CheckpointStore, RunManifest
+
+    manifest = RunManifest(workflow_name="w", bundle_dir=str(run), synthetic_app=True)
+    CheckpointStore(run).write_manifest(manifest)
+
+
+def test_the_manifest_keeps_synthetic_provenance_without_a_report(tmp_path):
+    """A pause saved before report.json still says the run was synthetic."""
+    from openadapt_flow.receipt_record import report_is_synthetic
+    from openadapt_flow.runtime.durable.checkpoint import CheckpointStore, RunManifest
+
+    run = tmp_path / "paused-before-report"
+    run.mkdir()
+    _synthetic_manifest(run)
+    assert not (run / "report.json").exists()
+    assert report_is_synthetic(run)
+    assert CheckpointStore(run).read_manifest().synthetic_app is True
+    plain = RunManifest(workflow_name="w", bundle_dir=str(run))
+    assert "synthetic_app" not in plain.model_dump()  # serialized as before
+
+
+def test_a_durable_run_writes_synthetic_app_into_its_manifest(tmp_path):
+    from openadapt_flow.ir import Workflow
+    from openadapt_flow.runtime.durable import DurableRun
+    from openadapt_flow.runtime.durable.checkpoint import CheckpointStore
+
+    bundle = tmp_path / "bundle"
+    Workflow(name="w", steps=[]).save(bundle)
+    for synthetic in (True, False):
+        run = tmp_path / f"durable-{synthetic}"
+        DurableRun(
+            run,
+            run_id=f"r-{synthetic}",
+            workflow_name="w",
+            bundle_dir=bundle,
+            params={},
+            worklists={},
+            synthetic_app=synthetic,
+        )
+        assert CheckpointStore(run).read_manifest().synthetic_app is synthetic
+
+
+def test_resume_keeps_provenance_when_the_report_was_never_saved(tmp_path, monkeypatch):
+    import importlib
+    from types import SimpleNamespace
+
+    resume_mod = importlib.import_module("openadapt_flow.runtime.durable.resume")
+
+    class Store:
+        def read_pending(self):
+            return SimpleNamespace(status="pending")
+
+        def read_manifest(self):
+            return SimpleNamespace(
+                delivery_authority_kind="customer_local", synthetic_app=True
+            )
+
+    class Coordinator:
+        def __init__(self, *_a, **_k):
+            self.store = Store()
+
+    monkeypatch.setattr(
+        "openadapt_flow.runtime.durable.continuation.ContinuationCoordinator",
+        Coordinator,
+    )
+    monkeypatch.setattr(resume_mod, "was_compensated", lambda _r: False)
+    run = tmp_path / "paused"
+    run.mkdir()
+    replayer = SimpleNamespace()
+    try:
+        resume_mod.resume(run, replayer)
+    except Exception:  # noqa: BLE001 - only the flag set before the run matters
+        pass
+    assert getattr(replayer, "synthetic_app", False) is True
+
+
+def test_a_report_saved_after_a_synthetic_pause_is_never_machine_signed(home, tmp_path):
+    """The resumed report lost its flag; the manifest still refuses the Seal key."""
+    from openadapt_flow.offline_seal import LocalSealError, seal_run
+
+    run = _run(tmp_path, "resumed")  # an unflagged report
+    _synthetic_manifest(run)
+    with pytest.raises(LocalSealError) as refused:
+        seal_run(run, home=home)
+    assert refused.value.code == "synthetic_run"
+    assert receipt_after_run(run)
+    assert _signer_ids(run) == [demo_signer_for(home).key_id]
+    assert not (run / "seal.json").exists()
+
+
+@pytest.mark.parametrize("link", [False, True])
+def test_a_legacy_demo_folder_is_never_machine_signed(home, tmp_path, link):
+    """An R5 demo folder with receipts off: .synthetic_app, an unflagged report."""
+    from openadapt_flow.offline_seal import LocalSealError, seal_run
+    from openadapt_flow.onprem_service import seal_unsealed_runs
+
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    run = _run(runs, "legacy-demo")
+    marker = run / ".synthetic_app"
+    if link:
+        marker.symlink_to(tmp_path / "nowhere")
+    else:
+        marker.write_text("")
+    with pytest.raises(LocalSealError) as refused:
+        seal_run(run, home=home)
+    assert refused.value.code == "synthetic_run"
+    assert seal_unsealed_runs(runs, home) == (0, [])
+    assert not (run / "seal.json").exists()
+    assert os.path.lexists(marker)  # read, never rewritten
+
+
+def _encrypted_env(tmp_path: Path, monkeypatch) -> None:
+    from openadapt_flow import at_rest, crypto, sealed_set
+
+    for name in (
+        at_rest.OPT_OUT_ENV,
+        at_rest.MODE_ENV,
+        at_rest.ENCRYPT_ENV,
+        crypto.ENV_KEY,
+        sealed_set.RECORDING_ENV_KEY,
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(at_rest.HOME_ENV, str(tmp_path / "at-rest-home"))
+    at_rest._reset_for_tests()
+
+
+def _encrypted_run(root: Path, name: str, *, synthetic: bool = False) -> Path:
+    from openadapt_flow import crypto, sealed_set
+
+    run = root / name
+    report = {**REPORT, "synthetic_app": True} if synthetic else REPORT
+    with sealed_set.writing(run, "run", crypto.resolve_key(None)):
+        sealed_set.write_bytes(run / "report.json", json.dumps(report).encode())
+    assert not (run / "report.json").exists()
+    return run
+
+
+def test_the_sweep_seals_a_finalized_encrypted_run(home, tmp_path, monkeypatch):
+    from openadapt_flow import at_rest
+    from openadapt_flow.onprem_service import seal_unsealed_runs
+
+    _encrypted_env(tmp_path, monkeypatch)
+    try:
+        runs = tmp_path / "runs"
+        runs.mkdir()
+        real = _encrypted_run(runs, "a-encrypted")
+        demo = _encrypted_run(runs, "b-encrypted-demo", synthetic=True)
+        assert seal_unsealed_runs(runs, home) == (1, [])
+        assert (real / "seal.json").is_file()
+        assert not (demo / "seal.json").exists()
+    finally:
+        at_rest._reset_for_tests()
+
+
+def _unfinished_encrypted_run(root: Path, name: str) -> Path:
+    from openadapt_flow import crypto, sealed_set
+
+    run = root / name
+    with pytest.raises(RuntimeError, match="stopped"):
+        with sealed_set.writing(run, "run", crypto.resolve_key(None)):
+            sealed_set.write_bytes(run / "report.json", json.dumps(REPORT).encode())
+            raise RuntimeError("stopped before the set was finished")
+    with pytest.raises(sealed_set.SealedSetError):
+        sealed_set.is_file(run / "report.json")
+    return run
+
+
+def test_the_sweep_reports_an_unfinished_encrypted_run_and_goes_on(
+    home, tmp_path, monkeypatch
+):
+    from openadapt_flow import at_rest
+    from openadapt_flow.onprem_service import seal_unsealed_runs
+
+    _encrypted_env(tmp_path, monkeypatch)
+    try:
+        runs = tmp_path / "runs"
+        runs.mkdir()
+        _unfinished_encrypted_run(runs, "a-unfinished")
+        real = _run(runs, "b-real")
+        assert seal_unsealed_runs(runs, home) == (1, ["a-unfinished: SealedSetError"])
+        assert (real / "seal.json").is_file()
+    finally:
+        at_rest._reset_for_tests()
+
+
+def test_an_unfinished_encrypted_set_never_raises_from_the_after_run_hooks(
+    home, tmp_path, monkeypatch
+):
+    """The CLI's exit code is the run's: a receipt or Seal lookup never raises."""
+    from openadapt_flow import at_rest
+    from openadapt_flow.offline_seal import seal_after_run
+
+    _encrypted_env(tmp_path, monkeypatch)
+    try:
+        run = _unfinished_encrypted_run(tmp_path, "unfinished")
+        assert receipt_after_run(run) == "receipt not written: SealedSetError"
+        assert seal_after_run(run) == "offline seal not written: SealedSetError"
+    finally:
+        at_rest._reset_for_tests()
+
+
+def test_an_unsigned_receipt_is_reported_by_the_sweep(home, tmp_path):
+    """No signature is a broken receipt, not another key's: the sweep says so."""
+    from openadapt_flow.offline_seal import LocalSealError, seal_run
+    from openadapt_flow.onprem_service import seal_unsealed_runs
+
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    run = _run(runs, "unsigned")
+    assert receipt_after_run(run)
+    envelope = json.loads((run / "receipt.json").read_text())
+    envelope["signatures"] = []
+    (run / "receipt.json").write_text(json.dumps(envelope))
+    with pytest.raises(LocalSealError) as refused:
+        seal_run(run, home=home)
+    assert refused.value.code == "receipt_unreadable"
+    assert seal_unsealed_runs(runs, home) == (0, ["unsigned: receipt_unreadable"])
+    assert not (run / "seal.json").exists()
+
+
+@pytest.mark.parametrize("how", ["report", "marker", "manifest"])
+def test_local_seal_run_refuses_a_synthetic_run_without_key_access(
+    tmp_path, monkeypatch, capsys, how
+):
+    from openadapt_flow.__main__ import main
+
+    monkeypatch.delenv("OPENADAPT_SEAL_KEY", raising=False)
+    monkeypatch.delenv("OPENADAPT_SEAL_KEY_FILE", raising=False)
+
+    def no_key(*_a, **_k):
+        raise AssertionError("a key was opened for a synthetic run")
+
+    monkeypatch.setattr("openadapt_flow.offline_seal.signer_for", no_key)
+    monkeypatch.setattr("openadapt_flow.offline_seal.demo_signer_for", no_key)
+    run = _run(tmp_path, "demo", synthetic=how == "report")
+    if how == "marker":
+        (run / ".synthetic_app").write_text("")
+    elif how == "manifest":
+        _synthetic_manifest(run)
+    seal_home = tmp_path / "seal-home"
+    assert main(["local-seal", "--home", str(seal_home), "run", str(run)]) == 1
+    assert "synthetic_run" in capsys.readouterr().err
+    assert not seal_home.exists()
+    assert not (run / "seal.json").exists()
+
+
+def test_the_tutorial_never_signs_a_report_put_in_place_of_its_own(
+    home, tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from openadapt_flow import tutorial
+    from openadapt_flow.ir import RunReport
+
+    run_dir = tmp_path / "run"
+    ran = RunReport(
+        workflow_name="w",
+        started_at="2026-12-09T00:00:00Z",
+        execution_outcome="VERIFIED",
+        results=[],
+        synthetic_app=True,
+    )
+
+    def run_workflow(**_k):
+        ran.save(run_dir)
+        replaced = ran.model_copy(update={"workflow_name": "replaced"})
+        (run_dir / "report.json").write_bytes(replaced.report_bytes())
+        return ran
+
+    monkeypatch.setattr(
+        "openadapt_flow.mockmed.fault_server.serve",
+        lambda: ("http://127.0.0.1:1", None, lambda: None),
+    )
+    monkeypatch.setattr(tutorial, "record_tutorial", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        "openadapt_flow.compiler.compile_recording", lambda *_a, **_k: object()
+    )
+    monkeypatch.setattr(
+        tutorial, "consequential_step", lambda _w: SimpleNamespace(effects=[], id="s1")
+    )
+    monkeypatch.setattr(tutorial, "certify_tutorial", lambda _w: None)
+    monkeypatch.setattr(tutorial, "run_tutorial_workflow", run_workflow)
+    monkeypatch.setattr(
+        "openadapt_flow.report.render_run_report", lambda *_a, **_k: None
+    )
+    monkeypatch.setattr(tutorial, "_records", lambda _u: [])
+    tutorial._run_tutorial_stages(
+        tmp_path,
+        recording_dir=tmp_path / "recording",
+        bundle_dir=tmp_path / "bundle",
+        run_dir=run_dir,
+        headed=False,
+        visible=False,
+        name="w",
+        emit_receipt=False,
+        interactive_record=False,
+        delay=0.0,
+        say=lambda _line: None,
+        break_it=False,
+    )
+    assert not (run_dir / "receipt.json").exists()

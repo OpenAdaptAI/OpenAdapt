@@ -1144,9 +1144,10 @@ def resume(
         raise ApprovalRequired("the durable manifest is missing")
     from openadapt_flow.receipt_record import report_is_synthetic
 
-    if report_is_synthetic(run_dir):
-        # A run that started on a bundled synthetic app stays one: the resumed
-        # report says so too, so only the demo key ever signs it.
+    if report_is_synthetic(run_dir) or getattr(manifest, "synthetic_app", False):
+        # A run that started on a bundled synthetic app stays one, even if it
+        # stopped before its report was saved: the manifest says so from the
+        # start. The resumed report says so too: only the demo key signs it.
         replayer.synthetic_app = True
     if manifest.delivery_authority_kind == "cloud_runner":
         binding = getattr(replayer, "managed_dispatch_binding", None)

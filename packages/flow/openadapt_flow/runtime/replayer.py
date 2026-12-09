@@ -1569,10 +1569,9 @@ class Replayer(
             workflow = self._execution_workflow_snapshot
 
         # Claim or validate the durable namespace before report output,
-        # screenshots, overlay callbacks, idempotency state, or any other
-        # execution side effect can touch the run directory. A fresh invocation
-        # must never overwrite an existing run's report before discovering that
-        # the directory is already owned.
+        # screenshots, overlay callbacks, idempotency state, or any other side
+        # effect touches the run directory: a fresh invocation never overwrites
+        # an owned run's report.
         durable_run = None
         if self.durable:
             from openadapt_flow.runtime.durable import DurableRun
@@ -1598,6 +1597,7 @@ class Replayer(
                 screenshots_may_leave_box=(
                     self._screenshots_may_leave_box or prior_screenshots_may_leave_box
                 ),
+                synthetic_app=getattr(self, "synthetic_app", False) is True,
                 model_calls=prior_model_calls,
                 external_network_calls=prior_external_network_calls,
                 resume_existing=durable_resume,

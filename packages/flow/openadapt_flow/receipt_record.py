@@ -729,8 +729,11 @@ def _write_locked(
         )
     if not isinstance(report, dict):
         raise ReceiptRecordError("report_unreadable", "report.json is not an object")
-    # The report's own word, in an encrypted run too, and on a settled resume.
-    synthetic = synthetic or report.get("synthetic_app") is True
+    # The report's own word, in an encrypted run too, and on a settled resume;
+    # or the durable manifest's, or the legacy marker's.
+    from openadapt_flow.offline_seal import run_is_synthetic
+
+    synthetic = synthetic or run_is_synthetic(run_dir, raw)
     if synthetic and signer is not None:
         raise ReceiptRecordError(
             "synthetic_signer", "a synthetic run is signed only with the demo key"
@@ -985,9 +988,10 @@ def receipt_after_run(
         return None
     from openadapt_flow import sealed_set
 
-    if not sealed_set.is_file(Path(run_dir) / "report.json"):
-        return None
     try:
+        # Inside the boundary: an unfinished encrypted set refuses here too.
+        if not sealed_set.is_file(Path(run_dir) / "report.json"):
+            return None
         from openadapt_flow.handoffs.registry import ledgers_for
         from openadapt_flow.offline_seal import seal_home
 
@@ -1026,11 +1030,13 @@ def _report_bytes(run_dir: Optional[str | Path]) -> Optional[bytes]:
 
 
 def report_is_synthetic(run_dir: Optional[str | Path]) -> bool:
-    """Whether ``run_dir/report.json`` says the run was on a synthetic app."""
-    from openadapt_flow.offline_seal import is_synthetic_run_report
+    """Whether ``run_dir`` was a run on a synthetic app: its report, durable
+    manifest or legacy marker says so (:func:`~.offline_seal.run_is_synthetic`)."""
+    from openadapt_flow.offline_seal import run_is_synthetic
 
-    raw = _report_bytes(run_dir)
-    return raw is not None and is_synthetic_run_report(raw)
+    if not isinstance(run_dir, (str, Path)) or not run_dir:
+        return False
+    return run_is_synthetic(run_dir, _report_bytes(run_dir))
 
 
 def after_run_notes(
@@ -1073,7 +1079,7 @@ def post_command_notes(args: Any) -> list[str]:
     check is never sealed. ``--demo-app`` never gets the Seal key, refused or not.
     """
     from openadapt_flow import report_writes
-    from openadapt_flow.offline_seal import is_synthetic_run_report
+    from openadapt_flow.offline_seal import run_is_synthetic
 
     if getattr(args, "command", None) not in ("run", "replay"):
         return []
@@ -1083,7 +1089,7 @@ def post_command_notes(args: Any) -> list[str]:
         return []  # triage plan's --run-dir is a list: not a run folder
     if not report_writes.written_here(run_dir, raw):
         return []
-    demo = bool(getattr(args, "demo_app", False)) or is_synthetic_run_report(raw)
+    demo = bool(getattr(args, "demo_app", False)) or run_is_synthetic(run_dir, raw)
     return after_run_notes(
         run_dir,
         include_receipt=False,

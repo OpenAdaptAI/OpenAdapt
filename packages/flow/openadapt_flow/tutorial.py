@@ -739,8 +739,9 @@ def _run_tutorial_stages(
     from openadapt_flow.receipt_record import receipt_after_run
 
     # The signed receipt, for any outcome; the run summary below is separate.
-    # The report says MockMed is synthetic, so the demo key signs it.
-    receipt_after_run(run_dir)
+    # The report says MockMed is synthetic, so the demo key signs it; only the
+    # report this tutorial ran, never one put in its place meanwhile.
+    receipt_after_run(run_dir, expected_report=report)
 
     if emit_receipt:
         # One rail, one rule: the shareable artifact is the SUCCESS rail, and

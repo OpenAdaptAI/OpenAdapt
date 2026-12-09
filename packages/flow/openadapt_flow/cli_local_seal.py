@@ -162,11 +162,15 @@ def _refused(exc: Any) -> int:
 
 def _cmd_run(args: argparse.Namespace) -> int:
     from openadapt_flow.offline_seal import LocalSealError, seal_run
+    from openadapt_flow.receipt_record import report_is_synthetic
     from openadapt_flow.run_authorization import seal_authorized
 
     if bool(args.authorization) != bool(args.item):
         print("--authorization and --item go together", file=sys.stderr)
         return 2
+    if report_is_synthetic(Path(args.run_dir)):
+        # Before any key is opened or made: only the demo key signs such a run.
+        return _refused(LocalSealError("synthetic_run", "a run on a synthetic app"))
     try:
         if args.authorization:
             seal = seal_authorized(

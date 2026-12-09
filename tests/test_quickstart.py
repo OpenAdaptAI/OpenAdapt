@@ -1431,7 +1431,9 @@ def test_real_quickstart(tmp_path, monkeypatch, capfd):
     assert restart.after[0].ledger_outcome == "VERIFIED"
     assert f"{runs} of {runs} {checked_word()}" in output
     from openadapt_flow import sealed_set
+    from openadapt_flow.offline_seal import demo_signer_for, seal_home
 
+    demo = demo_signer_for(seal_home()).key_id
     notes = []
     for index in range(1, runs + 1):
         run_dir = root / f"run-{index}"
@@ -1441,7 +1443,10 @@ def test_real_quickstart(tmp_path, monkeypatch, capfd):
         assert report["params"]["note"] in output
         notes.append(report["params"]["note"].encode("utf-8"))
         assert sealed_set.is_sealed(run_dir)
-        assert (run_dir / "seal.json").is_file()
+        # MockMed is synthetic: the demo key signs the receipt, no machine Seal.
+        envelope = json.loads(sealed_set.read_bytes(run_dir / "receipt.json"))
+        assert [s["keyid"] for s in envelope["signatures"]] == [demo]
+        assert not (run_dir / "seal.json").exists()
     checkpoints = root / "run-1" / "checkpoints"
     assert list(checkpoints.glob("*.enc"))
     assert not list(checkpoints.glob("*.json"))

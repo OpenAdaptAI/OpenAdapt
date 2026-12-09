@@ -16,6 +16,7 @@ that folder's index.
 from __future__ import annotations
 
 import io
+import json
 import os
 import sys
 from pathlib import Path
@@ -116,11 +117,16 @@ def test_quickstart_on_a_fresh_machine_seals_every_run(
     for folder in sealed:
         assert _unindexed(folder) == [], folder
 
+    from openadapt_flow.offline_seal import demo_signer_for, seal_home
+
+    demo = demo_signer_for(seal_home()).key_id
     for index in range(1, runs + 1):
         run_dir = root / f"run-{index}"
         report = sealed_set.read_bytes(run_dir / "report.json")
         assert b'"execution_outcome":"VERIFIED"' in report.replace(b" ", b"")
-        # The run sealed: this is the step that failed on Flow 4.0.0.
-        assert (run_dir / "seal.json").is_file()
-        assert (run_dir / "receipt.json").is_file()
+        # The run signed: this is the step that failed on Flow 4.0.0. MockMed
+        # is synthetic, so the demo key signs its receipt and no machine Seal.
+        envelope = json.loads(sealed_set.read_bytes(run_dir / "receipt.json"))
+        assert [s["keyid"] for s in envelope["signatures"]] == [demo]
+        assert not (run_dir / "seal.json").exists()
         assert sealed_set.open_set(run_dir).is_file("run-summary.json")

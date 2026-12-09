@@ -188,6 +188,10 @@ class RunManifest(BaseModel):
     #: local-only replayer, but that must not erase that an earlier leg was
     #: configured with an egress-capable screenshot consumer.
     screenshots_may_leave_box: bool = False
+    #: A run on a bundled synthetic app, written when the run starts so a
+    #: resume keeps it even when the report was never saved: only the demo key
+    #: signs it. Present only when true, so every other manifest is unchanged.
+    synthetic_app: bool = Field(default=False, exclude_if=lambda value: not value)
     #: Cumulative calls made across every executed leg of this logical run.
     #: Checkpoint reconstruction must not erase calls made by a step that
     #: halted before it could produce a verified checkpoint.

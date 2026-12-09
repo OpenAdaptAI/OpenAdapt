@@ -169,7 +169,9 @@ def seal_unsealed_runs(runs_dir: Path, seal_home: Path) -> "tuple[int, list[str]
         return 0, []
     for run in sorted(p for p in runs_dir.iterdir() if p.is_dir()):
         try:
-            if not (run / "report.json").is_file() or (run / SEAL_FILE).exists():
+            # Through the sealed set: an encrypted run's report is report.json.enc.
+            report = sealed_set.is_file(run / "report.json")
+            if not report or (run / SEAL_FILE).exists():
                 continue
             seal_run(run, home=seal_home)
             sealed += 1
