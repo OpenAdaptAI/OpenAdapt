@@ -173,6 +173,9 @@ def write_bundle(
         # About the synthetic environment: a worker serving it signs with its
         # demo key, never its own.
         _write(directory / SYNTHETIC_APP_FILE, {"synthetic_app": True})
+    else:
+        # A rewrite in place must not inherit an earlier synthetic marker.
+        (directory / SYNTHETIC_APP_FILE).unlink(missing_ok=True)
     if certify:
         calibration = calibrate_bundle(directory)
         certificate = self_signed_certificate(

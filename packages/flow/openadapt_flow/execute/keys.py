@@ -65,20 +65,51 @@ def load_or_create_private_key(data_dir: Path) -> Ed25519PrivateKey:
             format=serialization.PrivateFormat.PKCS8,
             encryption_algorithm=serialization.NoEncryption(),
         )
-        pub_hex = (
-            key.public_key()
-            .public_bytes(
-                encoding=serialization.Encoding.Raw,
-                format=serialization.PublicFormat.Raw,
-            )
-            .hex()
-            .encode("ascii")
-            + b"\n"
-        )
         # The public half first: the private key's name is what readers test.
-        _atomic_write(directory / _PUB_NAME, pub_hex, mode=0o644)
-        _atomic_write(path, pem, mode=0o600)
+        _atomic_write(directory / _PUB_NAME, _pub_line(key), mode=0o644)
+        # Published by exclusive create, so one key wins even where no
+        # cross-process lock exists; a loser adopts the winner's key.
+        if not _publish_exclusive(path, pem, mode=0o600):
+            key = _load(path)
+            _atomic_write(directory / _PUB_NAME, _pub_line(key), mode=0o644)
         return key
+
+
+def _pub_line(key: Ed25519PrivateKey) -> bytes:
+    raw = key.public_key().public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    )
+    return raw.hex().encode("ascii") + b"\n"
+
+
+def _publish_exclusive(path: Path, data: bytes, *, mode: int) -> bool:
+    """Create ``path`` holding ``data`` only if it does not exist yet.
+
+    The bytes are written to a temporary file first and hard-linked into
+    place, so a reader never sees a partial key. False when another caller
+    already published ``path``.
+    """
+
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_bytes(data)
+    try:
+        os.chmod(tmp, mode | stat.S_IRUSR | stat.S_IWUSR)
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            return False
+        except OSError:  # no hard links here: exclusive create instead
+            try:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+            except FileExistsError:
+                return False
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+        os.chmod(path, mode)
+        return True
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _load(path: Path) -> Ed25519PrivateKey:
@@ -95,14 +126,32 @@ def _first_use_lock(directory: Path) -> Iterator[None]:
     with lock, open(directory / _LOCK_NAME, "a+b") as handle:
         try:
             import fcntl
-        except ImportError:  # pragma: no cover - Windows: this process only
+        except ImportError:
+            fcntl = None  # type: ignore[assignment]
+        if fcntl is not None:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            return
+        try:
+            import msvcrt
+        except ImportError:  # no OS lock: the exclusive publish decides
             yield
             return
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        handle.seek(0)
+        while True:
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+                break
+            except OSError:  # LK_LOCK gives up after ~10 s; keep waiting
+                continue
         try:
             yield
         finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 def sign_bytes(key: Ed25519PrivateKey, payload: bytes) -> str:

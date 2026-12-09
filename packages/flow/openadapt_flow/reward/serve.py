@@ -145,9 +145,11 @@ def create_app(worker: RewardWorker) -> FastAPI:
         authorization: Optional[str] = Header(default=None),
     ) -> JSONResponse:
         _require_bearer(worker, authorization)
-        return JSONResponse(
-            content=worker.get_receipt(receipt_id), headers=_issuer_headers(worker)
-        )
+        envelope = worker.get_receipt(receipt_id)
+        # The stored envelope's own issuer, never the key this worker holds now.
+        headers = _issuer_headers(worker)
+        headers["X-OpenAdapt-Issuer-Fingerprint"] = envelope["issuer_key_fingerprint"]
+        return JSONResponse(content=envelope, headers=headers)
 
     @app.post(OPENAI_GRADER_ROUTE, response_model=None)
     async def openai_grader(

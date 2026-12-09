@@ -435,3 +435,173 @@ def test_a_receipt_without_its_seal_never_names_the_worker_key(tmp_path: Path):
     assert response.status_code == 409
     assert response.json()["error"] == "seal_unavailable"
     assert store.fingerprint not in response.headers.values()
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [[], {"issuer_key_fingerprint": "incomplete"}, "not json"],
+)
+def test_a_malformed_seal_is_refused_not_advertised(tmp_path: Path, stored: Any):
+    """A non-object or unsigned seal.json names no issuer: 409, never 200/500."""
+    client, store = _client(tmp_path)
+    seal = _seal(client, "caller_key_badseal001")
+    execution_id = seal.receipt["execution_id"]
+    path = tmp_path / "executions" / execution_id / "seal.json"
+    text = stored if isinstance(stored, str) else json.dumps(stored)
+    path.write_text(text, encoding="utf-8")
+    response = client.get(f"/v1/executions/{execution_id}/receipt")
+    assert response.status_code == 409
+    assert response.json()["error"] == "seal_unavailable"
+    assert "X-OpenAdapt-Issuer-Fingerprint" not in response.headers
+    if stored == []:
+        receipt_id = seal.receipt["receipt_id"]
+        page = client.get(f"/seals/{receipt_id}?format=json")
+        assert page.status_code == 409
+        assert page.json()["error"] == "seal_unavailable"
+
+
+def _race_for_the_key(home: str, barrier: Any, out: Any) -> None:
+    """Child process: no fcntl, and generation waits until every racer has
+    passed its "no key yet" checks, so each one publishes its own key."""
+    import sys
+
+    sys.modules["fcntl"] = None  # type: ignore[assignment]
+    sys.modules["msvcrt"] = None  # type: ignore[assignment]
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+
+    from openadapt_flow.execute import keys
+
+    generate = ed25519.Ed25519PrivateKey.generate
+
+    def racing_generate() -> Any:
+        key = generate()
+        barrier.wait(timeout=30)
+        return key
+
+    ed25519.Ed25519PrivateKey.generate = staticmethod(racing_generate)  # type: ignore[method-assign]
+    key = keys.load_or_create_private_key(Path(home))
+    out.put(keys.fingerprint_of(key.public_key()))
+
+
+def test_first_use_without_an_os_lock_publishes_one_key_across_processes(
+    tmp_path: Path,
+):
+    """With neither fcntl nor msvcrt, racing processes still agree on one key."""
+    import multiprocessing
+
+    from openadapt_flow.execute.keys import fingerprint_of, key_dir
+
+    racers = 4
+    context = multiprocessing.get_context("spawn")
+    barrier = context.Barrier(racers)
+    out = context.Queue()
+    procs = [
+        context.Process(target=_race_for_the_key, args=(str(tmp_path), barrier, out))
+        for _ in range(racers)
+    ]
+    for proc in procs:
+        proc.start()
+    seen = [out.get(timeout=120) for _ in procs]
+    for proc in procs:
+        proc.join(timeout=60)
+        assert proc.exitcode == 0
+    on_disk = fingerprint_of(load_or_create_private_key(tmp_path).public_key())
+    assert set(seen) == {on_disk}
+    public = (key_dir(tmp_path) / "ed25519.pub").read_text(encoding="ascii").strip()
+    raw = load_or_create_private_key(tmp_path).public_key().public_bytes_raw()
+    assert public == raw.hex()
+    assert not list(key_dir(tmp_path).glob("*.tmp"))
+
+
+def test_a_stored_reward_names_its_own_issuer_after_a_restart(tmp_path: Path):
+    """GET /v1/rewards/{id} names the envelope's key, not the current worker's."""
+    from fastapi.testclient import TestClient
+
+    from openadapt_flow.execute.keys import fingerprint_of
+    from openadapt_flow.mockmed.reward_seed import (
+        _SEED_BUNDLE_IDS,
+        MOCKMED_HONEST_PATIENT,
+        MOCKMED_QUERY,
+        mockmed_episode,
+        seed_mockmed,
+        write_mockmed_encounter,
+    )
+    from openadapt_flow.reward.bundle import write_bundle
+    from openadapt_flow.reward.serve import create_app
+    from openadapt_flow.reward.worker import RewardWorker
+
+    data = tmp_path / "reward"
+    key = load_or_create_private_key(data)
+    issuer = "self_signed:" + fingerprint_of(key.public_key())
+    seeded = seed_mockmed(data, key, issuer)
+    demo_worker = RewardWorker(seeded["tier2"], data, token="test-token")
+    client = TestClient(create_app(demo_worker))
+    client.headers["Authorization"] = "Bearer test-token"
+    begun = client.post(
+        "/v1/episodes",
+        json={
+            "episode_id": "episode_restart_01",
+            "oracle_identity": {"patient_id": MOCKMED_HONEST_PATIENT},
+        },
+    )
+    assert begun.status_code == 200, begun.text
+    write_mockmed_encounter(data / "mockmed" / "records.db", MOCKMED_HONEST_PATIENT)
+    created = client.post(
+        "/v1/rewards",
+        json=mockmed_episode(
+            MOCKMED_HONEST_PATIENT,
+            episode_id="episode_restart_01",
+            contract_digest=demo_worker.contract.digest,
+        ),
+    )
+    assert created.status_code == 200, created.text
+    demo = created.json()["issuer_key_fingerprint"]
+    assert demo == demo_worker.fingerprint
+    receipt_id = created.json()["receipt"]["receipt_id"]
+    # Restart on an ordinary contract over the same data directory.
+    contract = tmp_path / "real-contract"
+    write_bundle(
+        contract,
+        contract_id="reward_contract_real_app",
+        oracle={
+            "kind": "sqlite",
+            "path": str(data / "mockmed" / "records.db"),
+            "query": MOCKMED_QUERY,
+        },
+        channel="db",
+        key=key,
+        issuer_key_id=issuer,
+        certify=False,
+        **{**_SEED_BUNDLE_IDS, "environment_id": REAL_ENVIRONMENT},
+    )
+    ordinary = RewardWorker(contract, data, token="test-token")
+    assert ordinary.fingerprint != demo
+    restarted = TestClient(create_app(ordinary))
+    restarted.headers["Authorization"] = "Bearer test-token"
+    fetched = restarted.get(f"/v1/rewards/{receipt_id}")
+    assert fetched.status_code == 200
+    assert fetched.json()["issuer_key_fingerprint"] == demo
+    assert fetched.headers["X-OpenAdapt-Issuer-Fingerprint"] == demo
+
+
+def test_rewriting_a_bundle_as_non_synthetic_drops_the_stale_marker(tmp_path: Path):
+    """A synthetic bundle rewritten in place for a real app is not synthetic."""
+    from openadapt_flow.execute.keys import fingerprint_of
+    from openadapt_flow.reward.bundle import write_bundle
+    from openadapt_flow.reward.models import SYNTHETIC_APP_FILE, RewardBundle
+
+    key = load_or_create_private_key(tmp_path / "reward")
+    contract = tmp_path / "contract"
+    common: dict[str, Any] = {
+        "contract_id": "reward_contract_rewrite",
+        "oracle": {"kind": "screen_dump", "path": str(tmp_path / "screen.txt")},
+        "channel": "ocr",
+        "key": key,
+        "issuer_key_id": "self_signed:" + fingerprint_of(key.public_key()),
+        "certify": False,
+    }
+    write_bundle(contract, **common)
+    assert (contract / SYNTHETIC_APP_FILE).is_file()
+    write_bundle(contract, environment_id="environment_independent", **common)
+    assert not (contract / SYNTHETIC_APP_FILE).exists()
+    assert RewardBundle.load(contract).synthetic_app is False

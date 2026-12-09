@@ -364,8 +364,9 @@ def write_seal_page(
             else:
                 demo_key = demo_signer_for(seal_home()).registry_entry()
         # A demo receipt is checked against the demo key alone: this
-        # computer's Seal key never signs it, so it is not opened for it.
-        keys = [] if demo_key is not None else local_keys()
+        # computer's Seal key never signs it, so it is not opened for it,
+        # even when an older openadapt-flow has no demo key to pin.
+        keys = [] if synthetic else local_keys()
         # A page forwarded to someone else stays a local check, not third-party proof.
         host = {
             "trustWords": "checked against this computer's signing key",

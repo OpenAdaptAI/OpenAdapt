@@ -198,8 +198,16 @@ class ExecuteService:
         path = directory / "seal.json"
         if not path.is_file():
             return None, False
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        fingerprint = payload.get("issuer_key_fingerprint")
+        try:
+            seal = SelfSignedSealV1.model_validate(
+                json.loads(path.read_text(encoding="utf-8"))
+            )
+        except (OSError, ValueError) as exc:
+            # A malformed or unsigned seal names no issuer anyone can trust.
+            raise ExecuteServiceError(
+                409, "seal_unavailable", "the stored seal is malformed or incomplete"
+            ) from exc
+        fingerprint = seal.issuer_key_fingerprint
         try:
             index = json.loads(
                 (directory / "seal-index.json").read_text(encoding="utf-8")
@@ -208,7 +216,7 @@ class ExecuteService:
             index = {}
         recorded = isinstance(index, dict) and index.get("demo") is True
         demo = recorded or fingerprint == self.demo_fingerprint
-        return (fingerprint if isinstance(fingerprint, str) else None), demo
+        return fingerprint, demo
 
     def get_seal(self, seal_id: str) -> SelfSignedSealV1:
         execution_id = self._execution_id_for_seal(seal_id)
@@ -216,6 +224,10 @@ class ExecuteService:
         if not path.is_file():
             raise ExecuteServiceError(404, "not_found", "no such seal")
         payload = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            raise ExecuteServiceError(
+                409, "seal_unavailable", "the stored seal is malformed or incomplete"
+            )
         assert_no_forbidden_keys(payload.get("receipt") or {})
         return SelfSignedSealV1.model_validate(payload)
 
