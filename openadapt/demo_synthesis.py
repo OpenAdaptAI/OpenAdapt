@@ -2796,6 +2796,9 @@ class PlaywrightAnchorKernel:
         #: Where a pager last brought the pointer, pressing nothing; None once
         #: anything else may have moved it (a dialog answered, a click).
         self.pointer_at: tuple[float, float] | None = None
+        #: The element hit where :attr:`pointer_at` is, before the pointer
+        #: came: the press there checks it is still the one hit.
+        self.pointer_hit: Any = None
         #: Text read since the last committing click, for the row check.
         self.reads_since_commit: list[str] = []
         #: Of those, the lines that were not on screen before the click: the
@@ -3266,61 +3269,65 @@ class PlaywrightAnchorKernel:
         self._commit_writes.clear()
         self._watch_writes = True
 
-    def _click_now(self, handle: Any, anchor_id: str) -> Any:
+    def _aim(self, handle: Any) -> tuple[float, float, Any]:
+        """Where to press ``handle`` (:data:`_AIM_JS`), and the element hit
+        there, before the pointer comes; ``STALE_PAGE`` for a control with
+        no point of its own in view."""
+        found = handle.evaluate_handle(_AIM_JS)
+        x, y = (found.get_property(i).json_value() for i in ("0", "1"))
+        hit = found.get_property("2").as_element()
+        if x is None or hit is None:
+            raise Escalation("STALE_PAGE", "the control is covered")
+        return float(x), float(y), hit
+
+    def _click_now(
+        self,
+        handle: Any,
+        anchor_id: str,
+        at: tuple[float, float, Any] | None = None,
+        row: Any = None,
+    ) -> Any:
         """Click ``handle``, hovered first, committing or not.
 
-        The pointer is brought once onto the middle of the control as it
-        was before the pointer came, and the control is pressed there,
-        without moving it again: it must still show (at an opacity above
-        0), take a press and be under the pointer, or this halts
-        (``STALE_PAGE``) with nothing pressed. One that disabled, faded or
-        moved itself as the pointer came is never followed, pressed or
-        counted as written. A committing control's write is counted, and
-        watched, from the press itself: a write the app sends on lookup or
-        hover never confirms the click.
+        The pointer is brought once to a point on the control where it is
+        hit, as the page was before the pointer came (``at``, as ``(x, y,
+        hit)``, a point on a list row's text, in list ``row``, when given),
+        and the control is pressed there, without moving it again: the
+        element hit there must still be the one hit before (no label or
+        Preview button come up over it or into it), the control must still
+        be on the page (in ``row``), show (at an opacity above 0) and take a
+        press, or this halts (``STALE_PAGE``) with nothing pressed. One that
+        disabled, faded, moved or put another element under the pointer as
+        it came is never followed, pressed or counted as written. A
+        committing control's write is counted, and watched, from the press
+        itself: a write the app sends on lookup or hover never confirms the
+        click.
         """
         self.pointer_at = None
-        # Shown, still and in view, the pointer not yet on it: a trial hover
-        # would move it there.
-        for state in ("visible", "enabled", "stable"):
-            handle.wait_for_element_state(state, timeout=self.timeout_ms)
-        handle.scroll_into_view_if_needed(timeout=self.timeout_ms)
-        box = handle.bounding_box()
-        if box is None:
-            raise Escalation("STALE_PAGE", "the control went as the pointer came")
-        x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+        if at is None:
+            # Shown, still and in view, the pointer not yet on it: a trial
+            # hover would move it there.
+            for state in ("visible", "enabled", "stable"):
+                handle.wait_for_element_state(state, timeout=self.timeout_ms)
+            handle.scroll_into_view_if_needed(timeout=self.timeout_ms)
+            at = self._aim(handle)
+        x, y, hit = at
         self.page.mouse.move(x, y)
-        if not handle.is_visible():
-            raise Escalation(
-                "STALE_PAGE", "the control is no longer where the pointer rests"
-            )
-        self._press_here(handle, x, y, self.catalog.spec(anchor_id).commits)
+        self._press_here(handle, x, y, hit, self.catalog.spec(anchor_id).commits, row)
         return None
 
-    def _click_point(
-        self, handle: Any, x: float, y: float, anchor_id: str, row: Any = None
+    def _press_here(
+        self, handle: Any, x: float, y: float, hit: Any, commits: bool, row: Any = None
     ) -> None:
-        """:meth:`_click_now` at a point on ``handle`` (text with no box of
-        its own to click), in list ``row`` when given: hovered there first,
-        then pressed in place once it is still in that row, still the
-        element hit there (no control come up over it, or into it, there),
-        still shows there and takes a press."""
-        self.pointer_at = None
-        self.page.mouse.move(x, y)
-        if row is not None and not handle.evaluate(_ROW_POINT_JS, [row, x, y]):
-            raise Escalation(
-                "STALE_PAGE", "the row changed under the pointer as it came"
-            )
-        self._press_here(handle, x, y, self.catalog.spec(anchor_id).commits)
-
-    def _press_here(self, handle: Any, x: float, y: float, commits: bool) -> None:
         """Press where the pointer rests, at ``(x, y)`` on ``handle``,
-        counting a committing control's write just before: the control must
-        still be painted (no opacity 0 on it or around it, visible), under
-        the pointer and take a press, or this halts (``STALE_PAGE``) with
-        nothing counted or pressed."""
-        if not handle.evaluate(_PAINTED_JS) or not handle.evaluate(
-            _UNDER_POINT_JS, [x, y]
+        counting a committing control's write just before: the element hit
+        there must still be ``hit``, the one hit before the pointer came
+        (:data:`_STILL_HIT_JS`, in list ``row`` when given), and the control
+        still painted (no opacity 0 on it or around it, visible) and take a
+        press, or this halts (``STALE_PAGE``) with nothing counted or
+        pressed."""
+        if not handle.evaluate(_STILL_HIT_JS, [hit, row, x, y]) or not handle.evaluate(
+            _PAINTED_JS
         ):
             raise Escalation(
                 "STALE_PAGE", "the control is no longer where the pointer rests"
@@ -3768,8 +3775,9 @@ _LOOK_JS = (
   // An element paints something on screen: its own box, or, when that is
   // of no size, clipped away, hidden or absent (display: contents), a
   // descendant overflowing it or set back to visible, or its ::before/
-  // ::after text (generatedShows()), which overflows a box of no size as a
-  // child would. With no box, that text renders in the box it would be in.
+  // ::after text or a list item's marker text (generatedShows()), which
+  // overflows a box of no size as a child would. With no box, that text
+  // renders in the box it would be in.
   const shown = el => {
     if (!el.isConnected || faded(el)) return false;
     const contents = getComputedStyle(el).display === 'contents';
@@ -3783,7 +3791,8 @@ _LOOK_JS = (
     // height.
     const box = contents ? boxed(el) : el;
     if (!box || !visibleBox(box)) return false;
-    return ['::before', '::after'].some(which => {
+    const marked = getComputedStyle(el).display.includes('list-item');
+    return ['::before', '::after', ...(marked ? ['::marker'] : [])].some(which => {
       const pos = getComputedStyle(el, which).position;
       const [l, t, r, b] = clipBox(el, !contents, pos);
       return r > l && b > t && generatedShows(el, which);
@@ -3791,16 +3800,16 @@ _LOOK_JS = (
   };
   const INTERACTIVE = 'button, a, input, select, textarea, [role="button"],'
     + ' [role="link"], [tabindex]';
-  // Where a person clicks a shown element, as [element, x, y] (x, y null
-  // for the element's own box): its own box, else what of it shows (a row
-  // of no height whose label overflows it), in its order: a descendant's
-  // box or the middle of its own text, a control in it (Preview) only when
-  // nothing else shows. A point counts only where the element itself is hit,
-  // and, but for a control, under no control of the row (a Preview button
-  // inside a plain span): a box whose middle is a control is looked into,
-  // for its text or a box beside the control ("<span><button>Preview
-  // </button> Note 2</span>"). The row is first brought to the middle of the
-  // viewport, where a point on it can be hit. Null for none.
+  // Where a person clicks a shown element, as [element, x, y, hit], hit
+  // the element hit there: its own box, else what of it shows (a row of no
+  // height whose label overflows it), in its order: a descendant's box or
+  // the middle of its own text, a control in it (Preview) only when nothing
+  // else shows. A point counts only where the element itself is hit, and,
+  // but for a control, under no control of the row (a Preview button inside
+  // a plain span): a box whose middle is a control is looked into, for its
+  // text or a box beside the control ("<span><button>Preview</button> Note
+  // 2</span>"). The row is first brought to the middle of the viewport,
+  // where a point on it can be hit. Null for none.
   const clickTarget = row => {
     let e = row;
     while (e && getComputedStyle(e).display === 'contents') {
@@ -3819,9 +3828,9 @@ _LOOK_JS = (
     }
     return hit;
   };
-  const hits = (row, el, x, y, controls) => {
+  const hits = (row, el, hit, controls) => {
     let mine = false;
-    for (let e = hitAt(x, y); e; e = flatParent(e)) {
+    for (let e = hit; e; e = flatParent(e)) {
       if (e === el) mine = true;
       if (e === row) return mine;
       if (!controls && e.matches(INTERACTIVE)) return false;
@@ -3829,26 +3838,25 @@ _LOOK_JS = (
     return false;
   };
   // The middle of each part of node's rects left inside its clip, where it
-  // is hit; null for none.
+  // is hit, and the element hit there; null for none.
   const pointOn = (row, el, node, rects, controls) => {
     const [l, t, r, b] = clipBox(node);
     for (const x of rects) {
       const px = (Math.max(l, x.left) + Math.min(r, x.right)) / 2;
       const py = (Math.max(t, x.top) + Math.min(b, x.bottom)) / 2;
-      if (within(x, [l, t, r, b]) && hits(row, el, px, py, controls)) return [el, px, py];
+      const hit = hitAt(px, py);
+      if (within(x, [l, t, r, b]) && hits(row, el, hit, controls)) {
+        return [el, px, py, hit];
+      }
     }
     return null;
   };
   const clickIn = (row, el, controls) => {
     if (!shown(el)) return null;
     if (ownBoxShown(el)) {
-      // The row's own box is clicked at its middle, as Playwright clicks
-      // it: only where that is the row, not a control in it (a Preview
-      // button beside the label's text).
-      if (el === row && (controls || pointOn(row, el, el, el.getClientRects(), false))) {
-        return [el, null, null];
-      }
-      const found = el !== row && pointOn(row, el, el, el.getClientRects(), controls);
+      // The row's own box too only where that is the row, not a control in
+      // it (a Preview button beside the label's text).
+      const found = pointOn(row, el, el, el.getClientRects(), controls);
       if (found) return found;
     }
     for (const c of flatKids(el)) {
@@ -4019,12 +4027,20 @@ _LOOK_JS = (
       && ps.textOverflow !== 'ellipsis' && !masked(ps)
       && !/flex|grid/.test(getComputedStyle(host).display) && !clipped(host, true));
   };
+  // Box and every element rendered in it, through the slots and open
+  // shadow roots it renders.
+  const renderedIn = box => {
+    const out = [box];
+    for (const c of flatKids(box)) if (c.nodeType === 1) out.push(...renderedIn(c));
+    return out;
+  };
   // Whether ::before/::after text is laid out in box's lines (box's own, or
-  // any element's in it): hidden or not, in flow it takes room on its line,
-  // and where that line ends, for an ellipsis, no Range measures (a space
-  // as much as any text). Set absolutely and hidden (or at opacity 0, its
-  // own or a box's around it), it takes none and shows nothing.
-  const generatedIn = box => [box, ...box.querySelectorAll('*')].some(el => {
+  // any element's rendered in it, in an open shadow root too): hidden or
+  // not, in flow it takes room on its line, and where that line ends, for
+  // an ellipsis, no Range measures (a space as much as any text). Set
+  // absolutely and hidden (or at opacity 0, its own or a box's around it),
+  // it takes none and shows nothing.
+  const generatedIn = box => renderedIn(box).some(el => {
     for (let e = el; e && e !== box; e = flatParent(e)) {
       if (getComputedStyle(e).display === 'none') return false;
     }
@@ -4037,13 +4053,28 @@ _LOOK_JS = (
         && contentText(el, c) !== '';
     });
   });
-  const pseudoText = (el, which, before) => {
+  // Whether pseudo-element style s paints anything of its own box: a
+  // background, border, outline, shadow or text decoration.
+  const paintsBox = s => s.backgroundImage !== 'none'
+    || !/^(transparent|rgba\(.*,\s*0\))$/.test(s.backgroundColor)
+    || ['Top', 'Right', 'Bottom', 'Left'].some(k => parseFloat(s[`border${k}Width`]) > 0
+      && s[`border${k}Style`] !== 'none')
+    || (s.outlineStyle !== 'none' && parseFloat(s.outlineWidth) > 0)
+    || s.boxShadow !== 'none' || (s.textDecorationLine || 'none') !== 'none';
+  // The text a pseudo-element (which) shows: its content, or, for a list
+  // marker with none, its list-style-type string (content). Hidden, at
+  // opacity 0 or not displayed, it shows none. For shows (is any text
+  // painted?), plain spaces in a box that paints nothing show none,
+  // wherever they are set.
+  const pseudoText = (el, which, before, content = null, shows = false) => {
     const s = getComputedStyle(el, which);
-    const c = s.content;
-    if (!c || c === 'none' || c === 'normal' || s.display === 'none'
-        || s.visibility !== 'visible' || parseFloat(s.opacity) <= 0) return '';
-    const text = transformed(collapsed(contentText(el, c), s), s.textTransform, before,
-      langOf(el));
+    const c = content === null ? s.content : content;
+    if (!c || c === 'none' || (content === null && c === 'normal')
+        || s.display === 'none' || s.visibility !== 'visible'
+        || parseFloat(s.opacity) <= 0) return '';
+    const raw = contentText(el, c);
+    if (shows && !raw.trim() && !paintsBox(s)) return '';
+    const text = transformed(collapsed(raw, s), s.textTransform, before, langOf(el));
     // A space set out of flow may join or split words: any text counts. A
     // list marker's text is checked as ::before/::after text is.
     if (text && !plainGenerated(el, s)) {
@@ -4051,12 +4082,15 @@ _LOOK_JS = (
     }
     return text;
   };
-  // Whether an element with no box shows text through its ::before or
-  // ::after (which): plain spaces there paint nothing; text that cannot be
-  // read counts as shown, for the reader to halt on.
+  // Whether an element with no box shows text through its ::before,
+  // ::after or ::marker (which): plain spaces there paint nothing; text
+  // that cannot be read counts as shown, for the reader to halt on.
   const generatedShows = (el, which) => {
     try {
-      return pseudoText(el, which, '').trim() !== '';
+      const text = which === '::marker'
+        ? markerText(el, getComputedStyle(el), '', true)
+        : pseudoText(el, which, '', null, true);
+      return text.trim() !== '';
     } catch (e) {
       if (e instanceof Unreadable) return true;
       throw e;
@@ -4064,8 +4098,9 @@ _LOOK_JS = (
   };
   // The text of a list item's marker (style s): its ::marker content, else,
   // with no image drawn in its place, its list-style-type when that is a
-  // string ("10 ") or a bullet (none). A counter style ("10." for
-  // <ol start="10">) numbers it: Unreadable, never left out. Only a
+  // string ("10 ") or a bullet (none); either read as pseudoText() reads
+  // ::before text, and a hidden item's marker shows none. A counter style
+  // ("10." for <ol start="10">) numbers it: Unreadable, never left out. Only a
   // gradient is sure to draw in its place: a url() image that fails to
   // load leaves the counter shown, and whether it loaded cannot be told.
   // A string with a url() image set is Unreadable too: one that loads
@@ -4073,19 +4108,19 @@ _LOOK_JS = (
   const BULLETS = new Set(['none', 'disc', 'circle', 'square', 'disclosure-open',
     'disclosure-closed']);
   const GRADIENT = /^(repeating-)?(linear|radial|conic)-gradient\(/;
-  const markerText = (el, s, before) => {
-    if (getComputedStyle(el, '::marker').content !== 'normal') {
-      return pseudoText(el, '::marker', before);
+  const markerText = (el, s, before, shows = false) => {
+    const ms = getComputedStyle(el, '::marker');
+    // Hidden, faded or not displayed, it paints nothing, whatever it holds.
+    if (ms.display === 'none' || ms.visibility !== 'visible'
+        || parseFloat(ms.opacity) <= 0) return '';
+    if (ms.content !== 'normal') {
+      return pseudoText(el, '::marker', before, null, shows);
     }
     if (GRADIENT.test(s.listStyleImage) || BULLETS.has(s.listStyleType)) return '';
     // A string drawn only when no image is: with a url() image, which may
     // or may not have loaded in its place, neither read nor left out.
     if (/^["']/.test(s.listStyleType) && s.listStyleImage === 'none') {
-      const text = contentText(el, s.listStyleType);
-      if (text && !plainGenerated(el, getComputedStyle(el, '::marker'))) {
-        throw new Unreadable('marker text set where no Range measures it');
-      }
-      return text;
+      return pseudoText(el, '::marker', before, s.listStyleType, shows);
     }
     throw new Unreadable('list marker the screen may or may not show');
   };
@@ -4402,12 +4437,12 @@ _RENDERED_JS = (
 #: away, a descendant that shows.
 _ROW_SHOWN_JS = "el => {" + _LOOK_JS + "return shown(el);\n}"
 
-#: Where to click one list row (:data:`_LOOK_JS`), as ``[element, x, y]``:
-#: the row, or, when its own box does not show (no height), what of it
-#: shows: a descendant's box (``x``, ``y`` null), or a point on its own text
-#: (``clickTarget``). All three null for none.
+#: Where to click one list row (:data:`_LOOK_JS`), as ``[element, x, y,
+#: hit]``: a point on the row, or, when its own box does not show (no
+#: height), on what of it shows: a descendant's box or its own text
+#: (``clickTarget``), with the element hit there. All four null for none.
 _CLICK_TARGET_JS = (
-    "el => {" + _LOOK_JS + "return clickTarget(el) || [null, null, null];\n}"
+    "el => {" + _LOOK_JS + "return clickTarget(el) || [null, null, null, null];\n}"
 )
 
 #: The item's page digest material, in one task: the rendered text of its
@@ -4475,54 +4510,69 @@ _SNAPSHOT_JS = (
 )
 
 
-#: Whether the point ``[x, y]`` hits the element or something inside it
-#: (through open shadow roots, and the slot a node renders in).
-_UNDER_POINT_JS = """(el, [x, y]) => {
-  let hit = document.elementFromPoint(x, y);
-  while (hit && hit.shadowRoot) {
-    const inner = hit.shadowRoot.elementFromPoint(x, y);
-    if (!inner || inner === hit) break;
-    hit = inner;
-  }
-  for (let e = hit; e; e = e.assignedSlot || e.parentElement
-       || (e.parentNode && e.parentNode.host) || null) {
-    if (e === el) return true;
-  }
-  return false;
-}"""
+#: The element hit at a point, through open shadow roots, and whether a
+#: node is an element or inside it, up the tree it renders in (through the
+#: slot a node renders in, and across shadow hosts).
+_HIT_JS = """
+  const hitAt = (x, y) => {
+    let hit = document.elementFromPoint(x, y);
+    while (hit && hit.shadowRoot) {
+      const inner = hit.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
+    return hit;
+  };
+  const inside = (n, el) => {
+    for (let e = n; e; e = e.assignedSlot || e.parentElement
+         || (e.parentNode && e.parentNode.host) || null) {
+      if (e === el) return true;
+    }
+    return false;
+  };
+"""
 
-#: Whether ``el``, the part of list row ``row`` clicked at ``[x, y]``, is
-#: still in that row (through the slot it renders in and across shadow
-#: hosts) and still hit there: the element hit is ``el`` or inside it, with
-#: no control (a Preview button) between the two, nor, for an ``el`` that
-#: is no control, between ``el`` and the row.
-_ROW_POINT_JS = """(el, [row, x, y]) => {
-  const up = e => e.assignedSlot || e.parentElement
-    || (e.parentNode && e.parentNode.host) || null;
-  const controls = 'button, a, input, select, textarea, [role="button"],'
-    + ' [role="link"], [tabindex]';
-  if (!row.isConnected || !el.isConnected) return false;
-  let e = el;
-  while (e && e !== row) e = up(e);
-  if (!e) return false;
-  let hit = document.elementFromPoint(x, y);
-  while (hit && hit.shadowRoot) {
-    const inner = hit.shadowRoot.elementFromPoint(x, y);
-    if (!inner || inner === hit) break;
-    hit = inner;
-  }
-  let mine = false;
-  for (e = hit; e; e = up(e)) {
-    if (e === row) return mine || e === el;
-    if (e === el) {
-      if (el.matches(controls)) return true;
-      mine = true;
-    } else if (e.matches(controls)) {
-      return false;
+#: Where to press an element, before the pointer comes, as ``[x, y, hit]``:
+#: a point in one of its boxes (a wrapped link has one per line) as far as
+#: the viewport shows it, its middle first, where the element hit is the
+#: element or inside it; ``hit`` is that element. All three null for none.
+_AIM_JS = (
+    "el => {"
+    + _HIT_JS
+    + """
+  let rects = [...el.getClientRects()];
+  if (!rects.length) rects = [el.getBoundingClientRect()];
+  for (const r of rects) {
+    const l = Math.max(0, r.left), t = Math.max(0, r.top);
+    const w = Math.min(innerWidth, r.right) - l, h = Math.min(innerHeight, r.bottom) - t;
+    if (w <= 0 || h <= 0) continue;
+    const points = [[0.5, 0.5]];
+    for (const fy of [0.25, 0.5, 0.75]) {
+      for (const fx of [0.1, 0.3, 0.5, 0.7, 0.9]) points.push([fx, fy]);
+    }
+    for (const [fx, fy] of points) {
+      const x = l + w * fx, y = t + h * fy, hit = hitAt(x, y);
+      if (hit && inside(hit, el)) return [x, y, hit];
     }
   }
-  return false;
+  return [null, null, null];
 }"""
+)
+
+#: Whether ``el``, pressed at ``[x, y]`` where ``hit`` was hit before the
+#: pointer came, is still there as it was: still on the page (in list row
+#: ``row``, when given), and the element hit there still ``hit``, inside
+#: ``el``. Anything a hover brings up or puts there instead (a label, a
+#: Preview button, inside ``el`` or not) is another element hit.
+_STILL_HIT_JS = (
+    "(el, [hit, row, x, y]) => {"
+    + _HIT_JS
+    + """
+  if (!el.isConnected || !hit.isConnected) return false;
+  if (row && (!row.isConnected || !inside(el, row))) return false;
+  return hitAt(x, y) === hit && inside(hit, el);
+}"""
+)
 
 #: Whether a control takes a press: not :disabled, and no aria-disabled
 #: "true" on it or, nearest first, up the tree it renders in.
@@ -4751,25 +4801,17 @@ class _PlaywrightPager:
         return identity, fields, body, digest, item_text
 
     def _point_at(self, anchor_id: str) -> tuple[float, float]:
-        """Bring the pointer onto the middle of the anchor's first shown
-        element, pressing nothing; the point it rests on.
-
-        The point must hit that element (or something in it): one under
-        another element is never pointed at.
-        """
+        """Bring the pointer onto the anchor's first shown element where it
+        is hit (:meth:`PlaywrightAnchorKernel._aim`), pressing nothing; the
+        point it rests on. One under another element is never pointed at."""
         k = self.k
         handle = self._shown_element(anchor_id)
         if handle is None:
             raise Escalation("STALE_PAGE", "the control is not on screen")
         handle.scroll_into_view_if_needed(timeout=k.timeout_ms)
-        box = handle.bounding_box()
-        if not box or box["width"] <= 0 or box["height"] <= 0:
-            raise Escalation("STALE_PAGE", "the control is not on screen")
-        x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
-        if not handle.evaluate(_UNDER_POINT_JS, [x, y]):
-            raise Escalation("STALE_PAGE", "the control is covered")
+        x, y, hit = k._aim(handle)
         k.page.mouse.move(x, y)
-        k.pointer_at = (x, y)
+        k.pointer_at, k.pointer_hit = (x, y), hit
         return x, y
 
     def _still_under(
@@ -4777,8 +4819,9 @@ class _PlaywrightPager:
     ) -> Any:
         """The anchor's first shown element, still where the pointer rests
         on it and still taking a press; ``STALE_PAGE`` when it moved, went,
-        faded to nothing or is covered, or the pointer was moved off it (a
-        dialog answered), and ``disabled`` when it no longer takes a
+        faded to nothing, or another element is hit there than before the
+        pointer came (:data:`_STILL_HIT_JS`), or the pointer was moved off
+        it (a dialog answered), and ``disabled`` when it no longer takes a
         press."""
         if self.k.pointer_at != point:
             raise Escalation("STALE_PAGE", "the pointer was moved off the control")
@@ -4786,7 +4829,7 @@ class _PlaywrightPager:
         if (
             handle is None
             or not handle.evaluate(_PAINTED_JS)
-            or not handle.evaluate(_UNDER_POINT_JS, list(point))
+            or not handle.evaluate(_STILL_HIT_JS, [self.k.pointer_hit, None, *point])
         ):
             raise Escalation(
                 "STALE_PAGE", "the control is no longer where the pointer rests"
@@ -4994,17 +5037,13 @@ class _PlaywrightListDetailPager(_PlaywrightPager):
             # what a person clicks, and the click reaches the row.
             found = items[int(index)].evaluate_handle(_CLICK_TARGET_JS)
             target = found.get_property("0").as_element()
-            if target is None:
+            hit = found.get_property("3").as_element()
+            if target is None or hit is None:
                 raise Escalation("STALE_PAGE", "the list item shows nothing to click")
             target = self.k._bind(target, left)
-            x, y = (
-                found.get_property("1").json_value(),
-                found.get_property("2").json_value(),
-            )
-            if x is None:
-                return self.k._click_now(target, anchor)
-            return self.k._click_point(
-                target, float(x), float(y), anchor, items[int(index)]
+            x, y = (found.get_property(i).json_value() for i in ("1", "2"))
+            return self.k._click_now(
+                target, anchor, (float(x), float(y), hit), items[int(index)]
             )
 
         self.k._step(click, settle=True, anchor_id=anchor, count_at_press=True)

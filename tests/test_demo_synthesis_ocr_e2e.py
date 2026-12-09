@@ -4001,3 +4001,79 @@ def test_a_point_just_past_a_words_right_or_bottom_edge_is_not_in_it() -> None:
     for past in ((62, 40), (55, 46)):
         read = pager._region_read("copy", png, past)
         assert read is not None and read[2][0] != "word"
+
+
+# --- Codex R24: a public click checked after the pointer comes, edge energy ---
+# --- kept before any axis is skipped -------------------------------------------
+
+
+@pytest.mark.parametrize("moves", [True, False], ids=["moves-away", "stays-put"])
+def test_a_public_click_presses_only_a_control_still_under_the_pointer(
+    env: Env, moves: bool
+) -> None:
+    import dataclasses
+
+    # Copy sits over another control and moves aside as the pointer comes:
+    # the press would reach the control uncovered.
+    hover = "e.target.style.top = '300px';" if moves else ""
+    context = env.browser.new_context(viewport=VIEWPORT)
+    try:
+        page = context.new_page()
+        doc = (
+            '<body style="margin:0;background:#fff">'
+            '<button id="under" style="position:absolute;left:600px;top:400px;'
+            'width:72px;height:28px;font:16px sans-serif">Erase</button>'
+            '<button id="copy" style="position:absolute;left:600px;top:400px;'
+            'width:72px;height:28px;font:16px sans-serif">Copy</button><script>'
+            "window.unders = 0; window.copies = 0;"
+            "document.getElementById('under').addEventListener('pointerdown',"
+            " () => { window.unders++; });"
+            "document.getElementById('copy').onclick = () => { window.copies++; };"
+            f"document.getElementById('copy').onpointerenter = e => {{ {hover} }};"
+            "</script></body>"
+        )
+        page.route(
+            "http://hover.example/**",
+            lambda route: route.fulfill(content_type="text/html", body=doc),
+        )
+        screen = pixel.PlaywrightPixelScreen(page)
+        cat = pixel_catalog()
+        anchors = dict(cat.anchors)
+        anchors["copy"] = AnchorSpec("copy", "text:Copy", "control", "Copy")
+        kernel = PixelAnchorKernel(
+            screen,
+            dataclasses.replace(cat, anchors=anchors),
+            InterruptState(table=LivingBranchTable(), portal_origin=PORTAL),
+        )
+        kernel.goto("http://hover.example/")
+        if moves:
+            with pytest.raises(Escalation) as exc:
+                kernel.click("copy")
+            assert exc.value.code == "STALE_PAGE"
+            assert page.evaluate("window.copies") == 0
+        else:
+            kernel.click("copy")
+            assert page.evaluate("window.copies") == 1
+        assert page.evaluate("window.unders") == 0
+    finally:
+        context.close()
+
+
+def test_an_alignment_dropping_a_faint_edge_axis_keeps_its_energy_checked() -> None:
+    import numpy as np
+
+    from openadapt.demo_synthesis_pixel import _same_press_shape
+
+    # Across: one strong step in the middle. Down: a faint step (under the
+    # edge threshold) along the top row, most of the patch's squared
+    # gradient, which the one-pixel shift matching the strong step cuts off.
+    gx = np.zeros((24, 24))
+    gy = np.zeros((24, 24))
+    gx[12, 12] = 100.0
+    gy[0, :] = 23.0
+    before = (gx, gy)
+    moved = np.zeros((24, 24))
+    moved[11, 12] = 100.0
+    now = (moved, np.zeros((24, 24)))
+    assert not _same_press_shape(before, now)
+    assert not _same_press_shape(now, before)

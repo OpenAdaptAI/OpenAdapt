@@ -4712,6 +4712,250 @@ def test_a_row_clicked_by_its_label_changed_as_the_pointer_comes_is_not_pressed(
         context.close()
 
 
+# --- Codex R24: the element hit before the pointer came, visible client ------
+# --- rects, hidden and zero-height markers, open shadow roots, spaces in a ---
+# --- scroll container --------------------------------------------------------
+
+
+def _list_detail(kernel: PlaywrightAnchorKernel) -> list[dict[str, str]]:
+    return kernel.collect_list_and_detail(
+        item_anchor="item",
+        next_anchor="next",
+        next_disabled_anchor="next_off",
+        identity_anchor="header",
+        detail_identity_anchor="dheader",
+        detail_ready_anchor="title",
+        back_anchor="back",
+        fields={"title": "title"},
+        identity={"last": "Rivera", "unit": "A12"},
+    )
+
+
+#: Brought up inside the hovered element ``target``, over all of it: a
+#: ``<label>`` (no control) or a Preview button; each counts its presses.
+_HOVER_UP = {
+    "label": "const up = document.createElement('label'); up.textContent = 'Pick';",
+    "preview": "const up = document.createElement('button');"
+    " up.textContent = 'Preview';",
+}
+
+
+def _bring_up(kind: str, target: str) -> str:
+    return (
+        "window.downs = 0; window.opened = []; let done = false;"
+        f" {target}.addEventListener('pointerenter', () => {{ if (done) return;"
+        f" done = true; {_HOVER_UP[kind]}"
+        " up.style.cssText = 'position:absolute;inset:0;background:#fff';"
+        " up.addEventListener('pointerdown', () => { window.downs++; });"
+        " up.onclick = e => { e.stopPropagation(); e.preventDefault(); };"
+        f" {target}.style.position = 'relative'; {target}.appendChild(up); }});"
+    )
+
+
+@pytest.mark.parametrize("kind", ["label", "preview"])
+@pytest.mark.parametrize("commits", [True, False], ids=["committing", "plain"])
+@pytest.mark.parametrize(
+    "row_style", ["height:0", "height:40px"], ids=["no-height", "ordinary-height"]
+)
+def test_a_row_whose_hover_brings_up_another_element_is_not_pressed(
+    env: Env, kind: str, commits: bool, row_style: str
+) -> None:
+    import dataclasses
+
+    # Row 2's label (a row of no height) or the row itself: whatever is hit
+    # there as the pointer comes is not what was hit before it came.
+    target = "label" if row_style == "height:0" else "row"
+    site = _zero_height_rows_site(
+        row_style, '<span id="label" style="display:block">Note 2</span>'
+    ).replace(
+        "</script>",
+        "const label = document.getElementById('label');"
+        " const row = label.parentElement; const shown = window.show;"
+        " window.show = n => { window.opened.push(n); shown(n); };"
+        + _bring_up(kind, target)
+        + "</script>",
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(
+            context,
+            site,
+            ("item", "next", "next_off", "header", "dheader", "title", "back"),
+            {
+                "item": "#list .item",
+                "next": "#next:not([disabled])",
+                "next_off": "#next[disabled]",
+                "dheader": ".dhdr",
+                "header": ".hdr",
+            },
+        )
+        kernel.timeout_ms = 2000
+        anchors = kernel.catalog.anchors
+        anchors["item"] = dataclasses.replace(anchors["item"], commits=commits)
+        with pytest.raises(Escalation) as exc:
+            _list_detail(kernel)
+        assert exc.value.code == "STALE_PAGE"
+        assert kernel.page.evaluate("window.downs") == 0
+        assert kernel.page.evaluate("window.opened") == [1]
+        assert kernel.commits_sent == (1 if commits else 0)
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("kind", ["label", "preview"])
+@pytest.mark.parametrize("commits", [True, False], ids=["committing", "plain"])
+def test_a_control_whose_hover_brings_up_another_element_in_it_is_not_pressed(
+    env: Env, kind: str, commits: bool
+) -> None:
+    import dataclasses
+
+    site = (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        '<a id="open" href="#" style="display:inline-block;padding:6px"'
+        ' onclick="window.opens++; return false">Open note</a><script>'
+        "window.opens = 0; const open = document.getElementById('open');"
+        + _bring_up(kind, "open")
+        + "</script></body></html>"
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "open"), {})
+        anchors = kernel.catalog.anchors
+        anchors["open"] = dataclasses.replace(anchors["open"], commits=commits)
+        with pytest.raises(Escalation) as exc:
+            kernel.click("open")
+        assert exc.value.code == "STALE_PAGE"
+        assert kernel.commits_sent == 0
+        assert kernel.page.evaluate("window.downs") == 0
+        assert kernel.page.evaluate("window.opens") == 0
+    finally:
+        context.close()
+
+
+def test_a_row_opened_by_a_control_wrapped_in_a_span_is_pressed(env: Env) -> None:
+    # Row 2, of no height, shows only its Open button, inside a plain span
+    # whose middle it is: the button is what a person presses, and the press
+    # reaches the row.
+    context = env.browser.new_context()
+    try:
+        kernel = _zero_height_rows_kernel(
+            context,
+            "height:0",
+            '<span style="display:inline-block"><button>Open</button></span>',
+        )
+        assert _list_detail(kernel) == [{"title": "Body 1"}, {"title": "Body 2"}]
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "control",
+    [
+        # Wrapped: the middle of its box is beside the short second line.
+        '<div style="width:260px;font:16px sans-serif"><a id="open" href="#"'
+        ' onclick="window.opens++; return false">This is the last small word'
+        "<br>x</a></div>",
+        # Wider than the viewport: its middle is off screen.
+        '<button id="open" style="width:2000px" onclick="window.opens++">Open</button>',
+    ],
+    ids=["wrapped-link", "wide-button"],
+)
+def test_a_control_whose_middle_is_off_it_is_pressed_where_it_shows(
+    env: Env, control: str
+) -> None:
+    site = (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        f"{control}<script>window.opens = 0;</script></body></html>"
+    )
+    context = env.browser.new_context(viewport={"width": 500, "height": 400})
+    try:
+        kernel = _site_kernel(context, site, ("header", "open"), {})
+        kernel.click("open")
+        assert kernel.page.evaluate("window.opens") == 1
+    finally:
+        context.close()
+
+
+def test_a_hidden_list_items_marker_string_is_never_read_as_identity(
+    env: Env,
+) -> None:
+    # The item is hidden, so its marker is not painted: the screen shows
+    # "Other" only.
+    site = _status_site(
+        '<span id="status">Final</span>',
+        "document.getElementById('header').innerHTML = '<li style=\""
+        "visibility:hidden;list-style-position:inside;"
+        'list-style-type:&quot;Rivera, Ana &quot;"><span style="'
+        "visibility:visible\">Other</span></li>';",
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        assert kernel.page.evaluate(
+            "getComputedStyle(document.querySelector('#header li')).listStyleType"
+        ).startswith('"Rivera')
+        with pytest.raises(Escalation) as exc:
+            _collect_with_status(kernel)
+        assert exc.value.code == "WRONG_RECORD"
+        assert kernel.page.evaluate("window.copies") == 0
+    finally:
+        context.close()
+
+
+def test_a_marker_status_on_an_item_of_no_height_is_read_as_shown(env: Env) -> None:
+    # "In Error" shows in the marker of a list item of no height.
+    site = _status_site(
+        '<style>#status::marker{content:"In Error"}</style>'
+        '<li id="status" style="height:0;list-style-position:inside"></li>'
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        assert _collect_with_status(kernel) == []
+        assert kernel.page.evaluate("window.copies") == 0
+    finally:
+        context.close()
+
+
+def test_a_hidden_in_flow_space_in_an_open_shadow_root_on_an_ellipsis_halts(
+    env: Env,
+) -> None:
+    # The hidden space, inside an open shadow root in the status, takes 5ch
+    # on the line: "Final" ends in the ellipsis.
+    site = _status_site(
+        '<span id="status" style="font-family:monospace;display:inline-block;'
+        'width:5ch;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">'
+        'Final<span id="spacer"></span></span>',
+        "document.getElementById('spacer').attachShadow({mode: 'open'})"
+        '.innerHTML = \'<style>b::after{content:" ";display:inline-block;'
+        "width:5ch;visibility:hidden}</style><b></b>';",
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        with pytest.raises(Escalation) as exc:
+            _collect_with_status(kernel)
+        assert exc.value.code == "STALE_PAGE"
+        assert kernel.page.evaluate("window.copies") == 0
+    finally:
+        context.close()
+
+
+def test_a_space_after_a_host_of_no_height_in_a_scroll_container_is_passed(
+    env: Env,
+) -> None:
+    # A plain space generated in an empty box of no height paints nothing,
+    # in a scroll container too: the status shown is "In Error".
+    site = _status_site(
+        '<div style="overflow:auto"><style>#empty{height:0}'
+        '#empty::after{content:" "}</style><div id="empty" class="status"></div>'
+        '<span class="status">In Error</span></div>'
+    )
+    context, kernel = _status_kernel(env, site, ".status")
+    try:
+        assert _collect_with_status(kernel) == []
+        assert kernel.page.evaluate("window.copies") == 0
+    finally:
+        context.close()
+
+
 # ---------------------------------------------------------------------------
 # Gate 4: 30-row batch with crystallization
 # ---------------------------------------------------------------------------

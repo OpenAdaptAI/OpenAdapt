@@ -1316,17 +1316,100 @@ class PixelAnchorKernel:
             state=self.interrupts,
         )
 
+    def _focus_anchor(self, anchor_id: str) -> None:
+        """Click a field where the capture it was found on showed it, to
+        type into it: an empty field reads flat, nothing to check the
+        pointer's arrival by (:meth:`_click_anchor`), so the click is sent
+        in one, only while the screen still shows the document that capture
+        was taken of (``NAVIGATED``, ``CROSS_ORIGIN`` off the bound origin,
+        before any click)."""
+        point, doc = self._anchor_point(anchor_id, 0)
+        self.require_same_document(doc, "the screen changed page during OCR")
+        self._send_click(point, doc)
+
     def _click_anchor(self, anchor_id: str, index: int = 0) -> None:
         """Click an anchor where the capture it was found on showed it.
 
-        The click is sent only if the screen still shows the document that
-        capture was taken of: a page change during OCR halts ``NAVIGATED``
-        (``CROSS_ORIGIN`` off the bound origin) before any click. A text
-        label on more than one control halts ``ANCHOR_AMBIGUOUS``.
+        The pointer is brought there first, pressing nothing, and the
+        control pressed in place only once a capture taken after it came
+        still reads there as before (:meth:`_still_reads`): one that moved
+        aside, went or changed as the pointer came, uncovering another
+        control, halts ``STALE_PAGE`` with nothing pressed, as does a screen
+        that cannot move the pointer alone or press without moving it. Input
+        is sent only while the screen still shows the document that capture
+        was taken of: a page change during OCR halts ``NAVIGATED``
+        (``CROSS_ORIGIN`` off the bound origin) first. A text label on more
+        than one control halts ``ANCHOR_AMBIGUOUS``.
         """
-        point, doc = self._anchor_point(anchor_id, index)
+        if not self._can_move() or not callable(
+            getattr(self.screen, "click_in_place", None)
+        ):
+            raise Escalation(
+                "STALE_PAGE", "the screen cannot check a control before pressing it"
+            )
+        png = self.screenshot()
+        point, doc = self._anchor_point(anchor_id, index, png)
+        read = self._press_read(anchor_id, index, png, point)
         self.require_same_document(doc, "the screen changed page during OCR")
-        self._send_click(point, doc)
+        self._send_move(point, doc)
+        self.settle()
+        self.require_same_document(doc, "the screen changed page under the pointer")
+        self._still_reads(anchor_id, index, self.screenshot(), point, read)
+        self.require_same_document(doc, "the screen changed page under it")
+        self._send_press_in_place(point, doc)
+
+    def _can_move(self) -> bool:
+        """Whether the screen can move the pointer alone.
+
+        A class declared a PixelScreen that leaves out ``move`` inherits the
+        protocol's empty one, which moves nothing.
+        """
+        return callable(getattr(self.screen, "move", None)) and (
+            getattr(type(self.screen), "move", None) is not PixelScreen.move
+        )
+
+    def _press_read(
+        self, anchor_id: str, index: int, png: bytes, at: tuple[int, int]
+    ) -> _RegionRead | str:
+        """What the anchor reads at its press point ``at`` on capture
+        ``png``: a region's words and what is at the point
+        (:func:`_region_read`), else the text of the word ``at`` is on."""
+        region = _region_read(self, anchor_id, png, at)
+        if region is not None:
+            return region
+        return _spaced(self._anchor_word(anchor_id, index, png).text)
+
+    def _still_reads(
+        self,
+        anchor_id: str,
+        index: int,
+        png: bytes,
+        at: tuple[int, int],
+        read: _RegionRead | str,
+    ) -> None:
+        """``STALE_PAGE`` unless the anchor reads on capture ``png`` as it
+        did (``read``, :meth:`_press_read`) before the pointer came to
+        ``at``: a region as before, the word nearest the point included (a
+        control the hover moved aside leaves another, or none, there), else
+        the same word, its box (a hover may restyle it by a pixel) still
+        holding the point."""
+        if not isinstance(read, str):
+            now = _region_read(self, anchor_id, png, at)
+            if now is not None and _same_press_read(read, now):
+                return
+        else:
+            try:
+                w = self._anchor_word(anchor_id, index, png)
+            except Escalation:
+                w = None
+            if (
+                w is not None
+                and _spaced(w.text) == read
+                and w.x <= at[0] < w.x + w.width
+                and w.y <= at[1] < w.y + w.height
+            ):
+                return
+        raise Escalation("STALE_PAGE", "the control moved from under the pointer")
 
     def _point_at_anchor(self, anchor_id: str) -> None:
         """Move the pointer onto an anchor, found as :meth:`_click_anchor`
@@ -1336,30 +1419,40 @@ class PixelAnchorKernel:
         self._send_move(point, doc)
 
     def _anchor_point(
-        self, anchor_id: str, index: int
+        self, anchor_id: str, index: int, png: bytes | None = None
     ) -> tuple[tuple[int, int], tuple[str, int]]:
-        """Where an anchor shows, and the document the capture showed."""
+        """Where an anchor shows (on capture ``png``, else a new one), and
+        the document the capture showed."""
         sel = _parse_selector(self.catalog.spec(anchor_id).selector)
         doc = self.require_document()
         if sel.kind == "region" and sel.region is not None:
             x, y, w, h = sel.region
             point = (x + w // 2, y + h // 2)
         else:
-            found = self._find(anchor_id, self.screenshot())
-            if sel.kind in ("rows", "table"):
-                rows = _rows(found)
-                if sel.kind == "table":
-                    rows = rows[1:]
-                if not 0 <= index < len(rows):
-                    raise Escalation("UNKNOWN_ANCHOR", "row is not on screen")
-                point = _center(rows[index][0])
-            elif not found:
-                raise Escalation("UNKNOWN_ANCHOR", "control is not on screen")
-            elif len(found) > 1:
-                raise Escalation("ANCHOR_AMBIGUOUS", "the label is on several controls")
-            else:
-                point = _center(found[0])
+            point = _center(
+                self._anchor_word(
+                    anchor_id, index, self.screenshot() if png is None else png
+                )
+            )
         return point, doc
+
+    def _anchor_word(self, anchor_id: str, index: int, png: bytes) -> Any:
+        """The word a label anchor is clicked on, on capture ``png``: its
+        one label, or the first word of row ``index``."""
+        sel = _parse_selector(self.catalog.spec(anchor_id).selector)
+        found = self._find(anchor_id, png)
+        if sel.kind in ("rows", "table"):
+            rows = _rows(found)
+            if sel.kind == "table":
+                rows = rows[1:]
+            if not 0 <= index < len(rows):
+                raise Escalation("UNKNOWN_ANCHOR", "row is not on screen")
+            return rows[index][0]
+        if not found:
+            raise Escalation("UNKNOWN_ANCHOR", "control is not on screen")
+        if len(found) > 1:
+            raise Escalation("ANCHOR_AMBIGUOUS", "the label is on several controls")
+        return found[0]
 
     # -- kernel API ---------------------------------------------------------
     def fill(self, anchor_id: str, text: str) -> None:
@@ -1370,7 +1463,7 @@ class PixelAnchorKernel:
             doc = self.require_document()
             self.settle()
             self.require_same_document(doc, "the page changed before the focus click")
-            self._click_anchor(anchor_id)
+            self._focus_anchor(anchor_id)
             self.settle()
             self.require_same_document(doc, "the focus click opened another page")
             self._send_press("ControlOrMeta+A", doc)
@@ -1566,8 +1659,9 @@ _RegionRead = tuple[
 ]
 
 #: Where the pointer was brought onto a control: the point, the document,
-#: and what a region anchor read just before (None for a label anchor).
-_Pointed = tuple[tuple[int, int], tuple[str, int], _RegionRead | None]
+#: and what the anchor read there just before
+#: (:meth:`PixelAnchorKernel._press_read`).
+_Pointed = tuple[tuple[int, int], tuple[str, int], _RegionRead | str]
 
 #: How far (pixels) a hover may restyle the word under the pointer before it
 #: counts as moved.
@@ -1630,11 +1724,13 @@ def _same_press_shape(before: Any | None, now: Any | None) -> bool:
     compared on its own, over the whole patch and over each patch's core
     (the middle half, against the window of the other the alignment puts
     there), so a bold outline never outweighs a thin icon inside it and
-    ``_same_press_shape(a, b)`` is ``_same_press_shape(b, a)``. A gradient
-    with no edge in either matches; one with an edge in only one does not,
-    nor one of which the alignment cuts off more than 40% of the squared
-    gradient (a line at one side of the patch, against another at the
-    other). A patch with no shape never matches."""
+    ``_same_press_shape(a, b)`` is ``_same_press_shape(b, a)``. No
+    alignment that cuts off more than 40% of either patch's squared
+    gradient, across and down together, is compared (a line at one side of
+    the patch, against another at the other), whatever the size of each
+    step. Then a gradient with no edge in either matches; one with an edge
+    in only one does not, nor one of which the alignment cuts off more than
+    40% of its own squared gradient. A patch with no shape never matches."""
     import numpy as np
 
     if before is None or now is None or before[0].shape != now[0].shape:
@@ -1660,6 +1756,11 @@ def _same_press_shape(before: Any | None, now: Any | None) -> bool:
             return False
         return float((a * b).sum()) / float(np.sqrt(ea * eb)) >= _PRESS_GRADIENT_MATCH
 
+    def kept(crop: Any, whole: Any) -> bool:
+        # Of a patch's squared gradient across and down together, how much
+        # the alignment keeps.
+        return sum(map(energy, crop)) >= _PRESS_KEPT * sum(map(energy, whole))
+
     def pair(lo: int, hi: int, d: int, n: int) -> tuple[slice, slice]:
         # Rows (or columns) lo..hi of before, against those d before them
         # in now, within both.
@@ -1676,6 +1777,10 @@ def _same_press_shape(before: Any | None, now: Any | None) -> bool:
             mx = pair(core[1], w - core[1], dx, w)
             ny = pair(core[0], h - core[0], -dy, h)
             nx = pair(core[1], w - core[1], -dx, w)
+            if not kept([g[ours_y, ours_x] for g in before], before) or not kept(
+                [g[theirs_y, theirs_x] for g in now], now
+            ):
+                continue
             if all(
                 alike(b[ours_y, ours_x], n[theirs_y, theirs_x], b, n)
                 and alike(
@@ -1712,6 +1817,40 @@ def _same_press_read(before: _RegionRead, now: _RegionRead) -> bool:
     if kind == "word":
         return same_word(at, at_now)
     return _same_press_shape(at, at_now)
+
+
+def _region_read(
+    kernel: Any, anchor_id: str, png: bytes, at: tuple[int, int]
+) -> _RegionRead | None:
+    """What a region anchor reads, around the press point ``at`` (see
+    :data:`_RegionRead`); None for any other anchor, found by its
+    label."""
+    sel = _parse_selector(kernel.catalog.spec(anchor_id).selector)
+    if sel.kind != "region":
+        return None
+    words = kernel._find(anchor_id, png)
+    text = _spaced(" ".join(w.text for w in words))
+
+    def gap(w: Any) -> float:
+        # Distance from the point to the word's box: 0 inside it. A word
+        # ``width`` wide at ``x`` covers pixels x .. x + width - 1.
+        dx = max(w.x - at[0], 0, at[0] - (w.x + w.width - 1))
+        dy = max(w.y - at[1], 0, at[1] - (w.y + w.height - 1))
+        return float(dx * dx + dy * dy)
+
+    nearest = None
+    point: tuple[str, Any] = ("flat", None)
+    if words:
+        near = min(words, key=gap)
+        box = (float(near.x), float(near.y), float(near.width), float(near.height))
+        nearest = (_spaced(near.text), box)
+        if gap(near) == 0:
+            point = ("word", nearest)
+    if point[0] != "word":
+        shape = _press_shape(png, at)
+        if shape is not None:
+            point = ("patch", shape)
+    return text, nearest, point
 
 
 class _PixelPager:
@@ -1831,15 +1970,7 @@ class _PixelPager:
         return identity, fields, body, digest, item_text
 
     def _can_move(self) -> bool:
-        """Whether the screen can move the pointer alone.
-
-        A class declared a PixelScreen that leaves out ``move`` inherits the
-        protocol's empty one, which moves nothing.
-        """
-        screen = self.k.screen
-        return callable(getattr(screen, "move", None)) and (
-            getattr(type(screen), "move", None) is not PixelScreen.move
-        )
+        return self.k._can_move()
 
     def point_at_copy(self) -> None:
         """Move the pointer onto Copy, pressing nothing.
@@ -1861,35 +1992,8 @@ class _PixelPager:
     def _region_read(
         self, anchor_id: str, png: bytes, at: tuple[int, int]
     ) -> _RegionRead | None:
-        """What a region anchor reads, around the press point ``at`` (see
-        :data:`_RegionRead`); None for any other anchor, found by its
-        label."""
-        sel = _parse_selector(self.k.catalog.spec(anchor_id).selector)
-        if sel.kind != "region":
-            return None
-        words = self.k._find(anchor_id, png)
-        text = _spaced(" ".join(w.text for w in words))
-
-        def gap(w: Any) -> float:
-            # Distance from the point to the word's box: 0 inside it. A word
-            # ``width`` wide at ``x`` covers pixels x .. x + width - 1.
-            dx = max(w.x - at[0], 0, at[0] - (w.x + w.width - 1))
-            dy = max(w.y - at[1], 0, at[1] - (w.y + w.height - 1))
-            return float(dx * dx + dy * dy)
-
-        nearest = None
-        point: tuple[str, Any] = ("flat", None)
-        if words:
-            near = min(words, key=gap)
-            box = (float(near.x), float(near.y), float(near.width), float(near.height))
-            nearest = (_spaced(near.text), box)
-            if gap(near) == 0:
-                point = ("word", nearest)
-        if point[0] != "word":
-            shape = _press_shape(png, at)
-            if shape is not None:
-                point = ("patch", shape)
-        return text, nearest, point
+        """:func:`_region_read`, on this pager's kernel."""
+        return _region_read(self.k, anchor_id, png, at)
 
     def _point_at(self, anchor_id: str) -> _Pointed:
         """Move the pointer onto an anchor, pressing nothing: where it
@@ -1897,8 +2001,9 @@ class _PixelPager:
         just before."""
 
         def point() -> _Pointed:
-            at, doc = self.k._anchor_point(anchor_id, 0)
-            read = self._region_read(anchor_id, self.k.screenshot(), at)
+            png = self.k.screenshot()
+            at, doc = self.k._anchor_point(anchor_id, 0, png)
+            read = self.k._press_read(anchor_id, 0, png, at)
             self.k.require_same_document(doc, "the screen changed page during OCR")
             self.k._send_move(at, doc)
             return at, doc, read
@@ -1913,27 +2018,7 @@ class _PixelPager:
         at, doc, read = pointed
 
         def press() -> None:
-            # Read again where it shows: its label's box (a hover may restyle
-            # it by a pixel) must still hold the point. A region is a point:
-            # it must read as it did before the pointer came, the word nearest
-            # the point included (a control the hover moved aside leaves
-            # another, or none, there).
-            png = self.k.screenshot()
-            if read is not None:
-                now = self._region_read(anchor_id, png, at)
-                if now is None or not _same_press_read(read, now):
-                    raise Escalation(
-                        "STALE_PAGE", "the control moved from under the pointer"
-                    )
-            else:
-                found = self.k._find(anchor_id, png)
-                w = found[0] if len(found) == 1 else None
-                if w is None or not (
-                    w.x <= at[0] < w.x + w.width and w.y <= at[1] < w.y + w.height
-                ):
-                    raise Escalation(
-                        "STALE_PAGE", "the control moved from under the pointer"
-                    )
+            self.k._still_reads(anchor_id, 0, self.k.screenshot(), at, read)
             self.k.require_same_document(doc, "the screen changed page under it")
             self.k._send_press_in_place(at, doc)
 
