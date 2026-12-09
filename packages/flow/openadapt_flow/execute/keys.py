@@ -51,18 +51,22 @@ def fingerprint_of(public_key: Ed25519PublicKey) -> str:
 
 
 def load_or_create_private_key(
-    data_dir: Path, *, demo: bool | None = None
+    data_dir: Path,
+    *,
+    demo: bool | None = None,
+    extra_key_dirs: tuple[Path, ...] = (),
 ) -> Ed25519PrivateKey:
     """Return the local signing key, generating it on first start.
 
     First use is serialized per key directory, across threads and processes:
     every caller racing on an empty directory gets the one key on disk. With
-    ``demo``, the key is bound to that role (:func:`bind_key_role`) before it
-    is returned, so it never signs anything under the other role.
+    ``demo``, the key is bound to that role (:func:`bind_key_role`, checking
+    ``extra_key_dirs`` too) before it is returned, so it never signs
+    anything under the other role.
     """
     key = _load_or_create(Path(data_dir).resolve())
     if demo is not None:
-        bind_key_role(data_dir, key, demo=demo)
+        bind_key_role(data_dir, key, demo=demo, extra_key_dirs=extra_key_dirs)
     return key
 
 
@@ -571,26 +575,42 @@ def _no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return out
 
 
-def _read_record(path: Path) -> object:
-    """``path`` parsed as JSON, refusing a repeated key, whose meaning
-    depends on the parser. ``FileNotFoundError`` only when nothing is
-    there: a symlink to nothing, at ``path`` or a directory above it, is a
-    record that cannot be read (``ValueError``), never an absent one."""
-    try:
-        text = path.read_text("ascii")
-    except FileNotFoundError:
-        for name in (path, *path.parents):
-            if os.path.islink(name) and not os.path.exists(name):
-                raise ValueError(f"{name} is a symlink to nothing") from None
-        raise
-    return json.loads(text, object_pairs_hook=_no_duplicate_keys)
+def _reject_json_constant(name: str) -> object:
+    raise ValueError(f"{name} is not JSON")
+
+
+def _read_record(path: Path, data: bytes | None = None) -> object:
+    """``path`` (or ``data``, already read from it) parsed as JSON, refusing
+    a repeated key, whose meaning depends on the parser, and ``NaN`` or
+    ``Infinity``, which are not JSON. ``FileNotFoundError`` only when
+    nothing is there: a symlink to nothing, at ``path`` or a directory above
+    it, is a record that cannot be read (``ValueError``), never an absent
+    one."""
+    if data is None:
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError:
+            for name in (path, *path.parents):
+                if os.path.islink(name) and not os.path.exists(name):
+                    raise ValueError(f"{name} is a symlink to nothing") from None
+            raise
+    return json.loads(
+        data.decode("ascii"),
+        object_pairs_hook=_no_duplicate_keys,
+        parse_constant=_reject_json_constant,
+    )
 
 
 def _spellings(path: Path) -> tuple[Path, ...]:
     """``path`` as written, made absolute with its symlinks kept, and
     resolved: a directory reached through a symlink has an archive beside
-    it under each spelling."""
-    return tuple(dict.fromkeys((Path(os.path.abspath(path)), Path(path).resolve())))
+    it under each spelling. A ``..`` after a symlink names the symlink
+    target's parent, never the one written, so a path holding ``..`` has
+    only its resolved spelling."""
+    resolved = Path(path).resolve()
+    if ".." in Path(path).parts:
+        return (resolved,)
+    return tuple(dict.fromkeys((Path(os.path.abspath(path)), resolved)))
 
 
 def _publish_role_record(path: Path, key: Ed25519PrivateKey, *, demo: bool) -> None:
@@ -598,51 +618,57 @@ def _publish_role_record(path: Path, key: Ed25519PrivateKey, *, demo: bool) -> N
     create, never replacing it. A record already there must name this key
     with this role, and then nothing is written; one that names another, or
     cannot be read, is refused and left in place."""
-    public_key_hex = _public_hex(key)
+    public_raw = _public_raw(key)
     try:
-        _check_role_record(path, public_key_hex, demo=demo)
+        _check_role_record(path, public_raw, demo=demo)
         return
     except FileNotFoundError:
         pass
-    record = {"public_key_hex": public_key_hex, "demo": bool(demo)}
+    record = {"public_key_hex": public_raw.hex(), "demo": bool(demo)}
     path.parent.mkdir(parents=True, exist_ok=True)
     data = (json.dumps(record, sort_keys=True) + "\n").encode("ascii")
     if not _publish_exclusive(path, data, mode=0o644):
         # another caller published first
-        _check_role_record(path, public_key_hex, demo=demo)
+        _check_role_record(path, public_raw, demo=demo)
 
 
-def _public_hex(key: Ed25519PrivateKey | Ed25519PublicKey) -> str:
+def _public_raw(key: Ed25519PrivateKey | Ed25519PublicKey) -> bytes:
     public = key.public_key() if isinstance(key, Ed25519PrivateKey) else key
     return public.public_bytes(
         encoding=serialization.Encoding.Raw, format=serialization.PublicFormat.Raw
-    ).hex()
+    )
 
 
-def _read_role_record(path: Path) -> tuple[str, bool]:
-    """The key and role the record at ``path`` names. ``FileNotFoundError``
-    when there is none; ``ValueError`` for one that cannot be read, repeats
-    a key, or does not name one Ed25519 public key and a boolean role."""
+def _read_role_record(path: Path, data: bytes | None = None) -> tuple[bytes, bool]:
+    """The raw public key and role the record at ``path`` (or ``data``,
+    already read from it) names, so one key is one key however its hex is
+    spelled. ``FileNotFoundError`` when there is none; ``ValueError`` for
+    one that cannot be read, repeats a key, or does not name one Ed25519
+    public key and a boolean role."""
     try:
-        current = _read_record(path)
-        recorded = (current["public_key_hex"], current["demo"])  # type: ignore[index]
-        if not isinstance(recorded[0], str) or not isinstance(recorded[1], bool):
+        current = _read_record(path, data)
+        hex_key, demo = current["public_key_hex"], current["demo"]  # type: ignore[index]
+        if not isinstance(hex_key, str) or not isinstance(demo, bool):
             raise TypeError("public_key_hex must be a string and demo a boolean")
-        Ed25519PublicKey.from_public_bytes(bytes.fromhex(recorded[0]))
+        raw = bytes.fromhex(hex_key)
+        Ed25519PublicKey.from_public_bytes(raw)
     except FileNotFoundError:
         raise
     except (OSError, ValueError, RecursionError, KeyError, TypeError) as exc:
         raise ValueError(
             f"key role record {path} is unreadable or damaged; refusing to replace it"
         ) from exc
-    return recorded
+    return raw, demo
 
 
-def _check_role_record(path: Path, public_key_hex: str, *, demo: bool) -> None:
-    """Refuse the role record at ``path`` unless it names this key with this
-    role. ``FileNotFoundError`` when there is none."""
-    recorded = _read_role_record(path)
-    if recorded[0] != public_key_hex:
+def _check_role_record(
+    path: Path, public_raw: bytes, *, demo: bool, data: bytes | None = None
+) -> None:
+    """Refuse the role record at ``path`` (or ``data``, already read from
+    it) unless it names this key with this role. ``FileNotFoundError`` when
+    there is none."""
+    recorded = _read_role_record(path, data)
+    if recorded[0] != public_raw:
         raise ValueError(f"key role record {path} names another key")
     if recorded[1] is not bool(demo):
         raise ValueError(
@@ -651,7 +677,13 @@ def _check_role_record(path: Path, public_key_hex: str, *, demo: bool) -> None:
         )
 
 
-def bind_key_role(directory: Path, key: Ed25519PrivateKey, *, demo: bool) -> None:
+def bind_key_role(
+    directory: Path,
+    key: Ed25519PrivateKey,
+    *,
+    demo: bool,
+    extra_key_dirs: tuple[Path, ...] = (),
+) -> None:
     """Bind ``key``, loaded from ``directory`` by
     :func:`load_or_create_private_key`, to one role inside its own key
     directory, so workers with different data dirs sharing it cannot give
@@ -660,15 +692,16 @@ def bind_key_role(directory: Path, key: Ed25519PrivateKey, *, demo: bool) -> Non
     existed), or records in a way that cannot be read, is refused rather
     than given a new role. ``directory`` is checked as written and resolved,
     so ``.`` finds the same archive above it as its absolute path, and a
-    ``keys`` reached through a symlink finds the archives on both sides."""
+    ``keys`` reached through a symlink finds the archives on both sides.
+    So is the directory an ``ed25519.pem`` symlink points into, and each of
+    ``extra_key_dirs``, all before anything is written: a refused key
+    leaves no role record."""
     spellings = _spellings(directory)
-    check_key_role(
-        key,
-        demo=demo,
-        key_dir=key_dir(spellings[0]),
-        archives=tuple(d.parent for d in spellings),
-    )
-    _publish_role_record(key_dir(spellings[-1]).resolve() / _ROLE_NAME, key, demo=demo)
+    slot = key_dir(spellings[-1]).resolve()
+    pem_dir = (slot / _KEY_NAME).resolve().parent
+    for checked in dict.fromkeys((key_dir(spellings[0]), pem_dir, *extra_key_dirs)):
+        check_key_role(key, demo=demo, key_dir=checked)
+    _publish_role_record(slot / _ROLE_NAME, key, demo=demo)
 
 
 def check_key_role(
@@ -679,26 +712,18 @@ def check_key_role(
     archives: tuple[Path, ...] = (),
 ) -> None:
     """Refuse ``key`` for this role, writing nothing, when the role record
-    in ``key_dir`` or an issuer archive in ``key_dir``, its parent, or any
-    of ``archives`` records it with the other role, or cannot be read. Only
-    a record that is not there at all is no record. A role record in
-    ``key_dir`` that reads cleanly and names another key is that slot's
-    key, not this one. Each directory is checked as written and resolved."""
+    in ``key_dir`` or an issuer archive in ``key_dir``, its parent, its
+    grandparent (the data dir's parent, where a demo key's worker archives
+    it), or any of ``archives`` records it with the other role, or cannot be
+    read. Only a record that is not there at all is no record. A role record
+    in ``key_dir`` that reads cleanly and names another key is that slot's
+    key, not this one. Each directory is checked as written and resolved,
+    with the same ancestors on both sides of a symlink."""
     public = key.public_key() if isinstance(key, Ed25519PrivateKey) else key
-    public_key_hex = _public_hex(public)
-    path = Path(key_dir).resolve() / _ROLE_NAME
-    try:
-        _check_role_record(path, public_key_hex, demo=demo)
-    except FileNotFoundError:
-        pass
-    except ValueError:
-        if not _names_another_key(path, public_key_hex):
-            raise
+    check_role_slot(public, Path(key_dir).resolve() / _ROLE_NAME, demo=demo)
     fingerprint = fingerprint_of(public)
-    key_dirs = _spellings(key_dir)
     dirs = (
-        *key_dirs,
-        *(d.parent for d in key_dirs),
+        *(p for d in _spellings(key_dir) for p in (d, d.parent, d.parent.parent)),
         *(s for a in archives for s in _spellings(a)),
     )
     for data_dir in dict.fromkeys(dirs):
@@ -711,12 +736,32 @@ def check_key_role(
             )
 
 
-def _names_another_key(path: Path, public_key_hex: str) -> bool:
-    """Whether the role record at ``path`` is a whole, valid record that
-    names a key other than this one. Any record that cannot be read or is
-    damaged may be about this key, so it is not."""
+def check_role_slot(
+    key: Ed25519PrivateKey | Ed25519PublicKey,
+    path: Path,
+    *,
+    demo: bool,
+    data: bytes | None = None,
+) -> None:
+    """Refuse ``key`` for this role when the role record at ``path`` (or
+    ``data``, already read from it) records it with the other role, or
+    cannot be read. No record, or a valid one naming another key, passes."""
+    public_raw = _public_raw(key)
     try:
-        return _read_role_record(path)[0] != public_key_hex
+        _check_role_record(path, public_raw, demo=demo, data=data)
+    except FileNotFoundError:
+        pass
+    except ValueError:
+        if not _names_another_key(path, public_raw, data):
+            raise
+
+
+def _names_another_key(path: Path, public_raw: bytes, data: bytes | None) -> bool:
+    """Whether the role record at ``path`` (or ``data``) is a whole, valid
+    record that names a key other than this one. Any record that cannot be
+    read or is damaged may be about this key, so it is not."""
+    try:
+        return _read_role_record(path, data)[0] != public_raw
     except (OSError, ValueError):
         return False
 

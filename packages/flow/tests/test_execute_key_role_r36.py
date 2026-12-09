@@ -68,7 +68,8 @@ def test_a_legacy_demo_pem_archived_under_the_seal_home_is_refused(tmp_path: Pat
     key = load_or_create_private_key(far)
     remember_issuer(tmp_path, key, demo=True)
     pem = keys.key_dir(far) / "ed25519.pem"
-    resolve_signer(f"file:{pem}", home=tmp_path / "seal")  # no record there
+    # No record there: the home's keys dir is read up to the home's parent.
+    resolve_signer(f"file:{pem}", home=tmp_path / "x" / "seal")
     with pytest.raises(KeyUnavailable):
         resolve_signer(f"file:{pem}", home=tmp_path)
 
