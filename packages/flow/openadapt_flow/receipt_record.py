@@ -723,24 +723,26 @@ def _write_locked(
         raise ReceiptRecordError(
             "restartable_run", "the durable run can still continue"
         )
+    from openadapt_flow.offline_seal import (
+        ManifestUnreadable,
+        parse_report,
+        run_is_synthetic,
+    )
+
     path = run_dir / "report.json"
     try:
         raw = sealed_set.read_bytes(path)
-        report = r.loads_strict(raw)
+        report = parse_report(raw)  # the one parse the signer choice reads
     except (OSError, ValueError) as exc:
         raise ReceiptRecordError("report_unreadable", str(path)) from exc
     if expected_report is not None and expected_report.report_bytes() != raw:
         raise ReceiptRecordError(
             "report_changed", "the saved report differs from this run"
         )
-    if not isinstance(report, dict):
-        raise ReceiptRecordError("report_unreadable", "report.json is not an object")
     # The report's own word, in an encrypted run too, and on a settled resume;
     # or the durable manifest's, or the legacy marker's.
-    from openadapt_flow.offline_seal import ManifestUnreadable, run_is_synthetic
-
     try:
-        synthetic = synthetic or run_is_synthetic(run_dir, raw)
+        synthetic = synthetic or run_is_synthetic(run_dir, raw, report=report)
     except ManifestUnreadable as exc:
         # It may be the only record that the run was synthetic.
         raise ReceiptRecordError(exc.code, str(exc)) from exc

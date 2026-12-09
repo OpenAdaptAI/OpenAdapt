@@ -893,7 +893,7 @@ def test_cli_run_verify_authorize_and_profile(tmp_path, rekor):
     assert held.returncode == 1 and "auth_live_unavailable" in held.stderr
 
 
-@pytest.mark.parametrize("report", ["{not json", "[1, 2]", "null"])
+@pytest.mark.parametrize("report", ["{not json", "[1, 2]", "null", "bom"])
 def test_cli_authorized_run_refuses_a_bad_report_before_opening_a_key(
     tmp_path, monkeypatch, capsys, report
 ):
@@ -908,7 +908,10 @@ def test_cli_authorized_run_refuses_a_bad_report_before_opening_a_key(
 
     monkeypatch.setattr("openadapt_flow.offline_seal.signer_for", no_key)
     run = _run(tmp_path, "r3")
-    (run / "report.json").write_text(report)
+    if report == "bom":  # in scope and synthetic, behind a UTF-8 byte-order mark
+        fits = {**json.loads((run / "report.json").read_text()), "synthetic_app": True}
+        report = "\ufeff" + json.dumps(fits)
+    (run / "report.json").write_text(report, encoding="utf-8")
     seal_home = tmp_path / "cli-home"
     argv = ["local-seal", "--home", str(seal_home), "run", str(run)]
     argv += ["--authorization", str(tmp_path / "auth"), "--item", "r3"]

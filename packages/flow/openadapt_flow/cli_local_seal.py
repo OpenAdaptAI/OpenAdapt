@@ -164,6 +164,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     from openadapt_flow.offline_seal import (
         LocalSealError,
         ManifestUnreadable,
+        parse_report,
         run_is_synthetic,
         seal_run,
     )
@@ -177,10 +178,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
     # a synthetic app (only the demo key signs it) and a manifest that can't
     # be read all refuse here.
     raw = _report_bytes(args.run_dir)
-    if raw is None:
+    try:
+        report = parse_report(raw if raw is not None else b"")
+    except ValueError:
         return _refused(LocalSealError("report_unreadable", str(args.run_dir)))
     try:
-        if run_is_synthetic(Path(args.run_dir), raw):
+        if run_is_synthetic(Path(args.run_dir), raw, report=report):
             return _refused(LocalSealError("synthetic_run", "a run on a synthetic app"))
     except ManifestUnreadable as exc:
         return _refused(LocalSealError(exc.code, str(exc)))

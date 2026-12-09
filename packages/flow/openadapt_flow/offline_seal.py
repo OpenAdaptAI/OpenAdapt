@@ -48,6 +48,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -260,6 +261,18 @@ def demo_signer_for(home: Optional[Path] = None) -> "SealSigner":
     return SoftwareSigner(load_or_create_private_key(root), "generated", "demo")
 
 
+def parse_report(raw: bytes) -> dict[str, Any]:
+    """``report.json``'s bytes as one JSON object; ``ValueError`` otherwise.
+
+    Strict UTF-8 (a byte-order mark refuses), no repeated key, an object:
+    every reader that signs, or picks a signer, parses a report this one way.
+    """
+    report = loads_strict(raw.decode("utf-8"))
+    if not isinstance(report, dict):
+        raise ValueError("report.json is not an object")
+    return report
+
+
 def is_synthetic_run_report(report_bytes: bytes) -> bool:
     """Whether a ``report.json``'s bytes say the run was on a synthetic app.
 
@@ -267,10 +280,29 @@ def is_synthetic_run_report(report_bytes: bytes) -> bool:
     so it holds in an encrypted run folder too. Unreadable bytes say no.
     """
     try:
-        report = loads_strict(report_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+        report = parse_report(report_bytes)
+    except ValueError:
         return False
-    return isinstance(report, dict) and report.get("synthetic_app") is True
+    return report.get("synthetic_app") is True
+
+
+def _manifest_entry(path: Path) -> bool:
+    """Whether a manifest path holds an entry; raises :class:`ManifestUnreadable`
+    for one that isn't a readable regular file (or link to one), or that
+    can't be looked at: only "no such file" means no manifest."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        raise ManifestUnreadable(str(path)) from exc
+    try:
+        regular = stat.S_ISREG(os.stat(path).st_mode)
+    except OSError as exc:
+        raise ManifestUnreadable(str(path)) from exc
+    if not regular:
+        raise ManifestUnreadable(str(path))
+    return True
 
 
 #: Written beside the report by Flow before #2832; read, never written.
@@ -282,6 +314,7 @@ def run_is_synthetic(
     report_bytes: Optional[bytes] = None,
     *,
     manifest: Optional["RunManifest"] = None,
+    report: Optional[Mapping[str, Any]] = None,
 ) -> bool:
     """Whether a run folder was a run on a synthetic app. Read-only.
 
@@ -294,8 +327,13 @@ def run_is_synthetic(
     :class:`ManifestUnreadable`: it may be the only record that the run was
     synthetic, so it never stands for "not synthetic". ``manifest``: one the
     caller already read with the run's key, used instead of reading it here.
+    ``report``: the report already parsed with :func:`parse_report`, so the
+    caller's parse and this one can't disagree. Both manifest names are
+    looked at: two at once, or one that isn't a regular file, is unreadable.
     """
     run = Path(run_dir)
+    if report is not None and report.get("synthetic_app") is True:
+        return True
     if report_bytes is not None and is_synthetic_run_report(report_bytes):
         return True
     if os.path.lexists(run / LEGACY_SYNTHETIC_MARKER):
@@ -310,18 +348,19 @@ def run_is_synthetic(
     if manifest is not None:
         return bool(getattr(manifest, "synthetic_app", False))
     store = CheckpointStore(run)
-    error: Optional[Exception] = None
+    path = store.checkpoints_dir / MANIFEST_FILENAME
+    present = [p for p in (path, Path(f"{path}{ENC_SUFFIX}")) if _manifest_entry(p)]
+    if not present:
+        return False  # no manifest here: the report and the marker decided
+    if len(present) > 1:
+        # The reader prefers one; the other may be the record that says so.
+        raise ManifestUnreadable(str(path))
     try:
         manifest = store.read_manifest()
     except (OSError, ValueError, RuntimeError, CryptoError) as exc:
-        manifest, error = None, exc
-    if manifest is None:
-        # Read as nothing (JSON null, a directory, a dangling link) or not
-        # read at all: only a manifest path with nothing on it means "none".
-        path = store.checkpoints_dir / MANIFEST_FILENAME
-        if os.path.lexists(path) or os.path.lexists(f"{path}{ENC_SUFFIX}"):
-            raise ManifestUnreadable(str(path)) from error
-        return False  # no manifest here: the report and the marker decided
+        raise ManifestUnreadable(str(path)) from exc
+    if manifest is None:  # JSON null, or gone since it was looked at
+        raise ManifestUnreadable(str(path))
     return manifest.synthetic_app
 
 
@@ -526,18 +565,16 @@ def seal_run(
         # The receipt covers the plaintext report bytes, in an encrypted run
         # directory too (docs/phi_at_rest.md, "Receipts").
         raw = sealed_set.read_bytes(report_path)
-        report = loads_strict(raw.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        report = parse_report(raw)
+    except (OSError, ValueError) as exc:
         raise LocalSealError("report_unreadable", str(report_path)) from exc
-    if not isinstance(report, dict):
-        raise LocalSealError("report_unreadable", "report.json is not an object")
     digest = hashlib.sha256(raw).hexdigest()
     if expected_report_sha256 is not None and digest != expected_report_sha256:
         raise LocalSealError(
             "report_changed", "report.json is not the report this run wrote"
         )
     try:
-        synthetic = run_is_synthetic(run_dir, raw)
+        synthetic = run_is_synthetic(run_dir, raw, report=report)
     except ManifestUnreadable as exc:
         raise LocalSealError(exc.code, str(exc)) from exc
     if synthetic:
