@@ -2801,6 +2801,13 @@ def _zero_height_rows_kernel(
         ),
         # Below the viewport: the row is brought into view to be clicked.
         ("height:0;position:relative;top:200vh", "Note 2"),
+        # Preview and the label's text in one span: its middle is Preview,
+        # its text is not.
+        (
+            "height:0",
+            '<span><button style="width:180px" onclick="event.stopPropagation();'
+            ' return false">Preview</button> Note 2</span>',
+        ),
     ],
     ids=[
         "clip-x-only",
@@ -2809,6 +2816,7 @@ def _zero_height_rows_kernel(
         "bare-text",
         "preview-in-a-span",
         "bare-text-below-the-viewport",
+        "preview-and-text-in-a-span",
     ],
 )
 def test_a_zero_height_row_showing_its_label_is_counted_and_opened(
@@ -3029,12 +3037,19 @@ def test_a_body_with_a_css_counter_is_never_verified_without_it(env: Env) -> Non
             " o'brien x'y '<span>gamma</span></span>",
             "'Alpha \u2019Beta O'brien X'y 'Gamma",
         ),
+        # An apostrophe goes on with a word only after a letter.
+        (
+            "<span style=\"text-transform:capitalize\">123'ab12 a1'b a''b"
+            " don't micro-gram a_b 123'<span>ab</span> ab'<span>cd</span></span>",
+            "123'Ab12 A1'B A''B Don't Micro-Gram A_b 123'Ab Ab'Cd",
+        ),
     ],
     ids=[
         "turkish-uppercase",
         "capitalize-across-span",
         "capitalize-word-breaks",
         "capitalize-leading-apostrophe",
+        "capitalize-apostrophe-after-a-digit",
     ],
 )
 def test_a_body_is_read_in_its_language_and_across_inline_boxes(
@@ -3081,6 +3096,24 @@ def test_a_body_is_read_in_its_language_and_across_inline_boxes(
         '<span style="display:inline-block;font-family:monospace;width:10ch;'
         "overflow:hidden;white-space:nowrap;text-overflow:ellipsis;"
         'vertical-align:top">Rivera,AnaLong</span>',
+        # Generated text with no box, wholly past the edge of a clip of a
+        # size.
+        '<style>.g::before{content:"Rivera, Ana"}</style><span style="display:'
+        "inline-block;font-family:monospace;width:12ch;overflow:hidden;"
+        'white-space:nowrap;vertical-align:top">Other Record | <span class="g"'
+        ' style="display:contents"></span></span>',
+        # Reflected by a wrapper around the clip box.
+        '<span style="display:inline-block;transform:scaleX(-1);vertical-align:'
+        'top"><span style="display:inline-block;font-family:monospace;width:12ch;'
+        "border-right:14ch solid transparent;overflow:hidden;white-space:nowrap;"
+        'vertical-align:top">Other Record | Rivera, Ana</span></span>',
+        # The ellipsis is drawn at the content edge, before the padding.
+        '<span style="display:inline-block;font-family:monospace;width:8ch;'
+        "padding-right:7ch;overflow:hidden;white-space:nowrap;"
+        'text-overflow:ellipsis;vertical-align:top">Rivera, Ana | LongSuffix</span>',
+        # An image marker shows in place of the string.
+        '<ul style="margin:0"><li style="list-style-type:\\\'Rivera, Ana \\\';'
+        'list-style-image:linear-gradient(red, red)">Other Record</li></ul>',
     ],
     ids=[
         "partly-clipped-text",
@@ -3089,6 +3122,10 @@ def test_a_body_is_read_in_its_language_and_across_inline_boxes(
         "reflected-clip",
         "standalone-scale",
         "ellipsis",
+        "generated-text-past-the-clip-edge",
+        "reflected-wrapper",
+        "ellipsis-before-padding",
+        "image-marker",
     ],
 )
 def test_identity_text_past_a_clip_edge_is_never_read(env: Env, header: str) -> None:
@@ -3130,8 +3167,9 @@ def test_a_status_shown_only_as_generated_content_is_read(env: Env) -> None:
             '<style>li{list-style-type:"10 "}</style><ul><li>mg</li></ul>',
             "STALE_CLIPBOARD",
         ),
+        ('<ol start="10"><li>mg</li></ol>', "STALE_PAGE"),
     ],
-    ids=["counter-marker", "string-list-style-type"],
+    ids=["counter-marker", "string-list-style-type", "numbered-list"],
 )
 def test_a_body_with_a_counter_in_its_list_marker_is_never_verified(
     env: Env, body: str, code: str
@@ -3239,6 +3277,144 @@ def test_a_copy_label_a_hover_shows_tells_the_next_note_apart(env: Env) -> None:
             {"title": "Follow-up", "text": "Stable."},
             {"title": "Follow-up", "text": "Stable."},
         ]
+    finally:
+        context.close()
+
+
+# --- Codex R16: hover onto Copy, clipped generated text, hover-only labels ----
+
+
+def test_a_header_change_as_the_pointer_reaches_copy_never_presses_it(
+    env: Env,
+) -> None:
+    import dataclasses
+
+    site = _status_site(
+        '<span id="status">Final</span>',
+        "window.copies = 0;"
+        "document.getElementById('copy').addEventListener('click',"
+        " () => { window.copies++; });"
+        "document.getElementById('copy').onpointerenter = () => {"
+        " document.getElementById('header').innerText = 'Other Record'; };",
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        anchors = kernel.catalog.anchors
+        anchors["copy"] = dataclasses.replace(anchors["copy"], commits=True)
+        with pytest.raises(Escalation) as exc:
+            _collect_with_status(kernel)
+        assert exc.value.code == "WRONG_RECORD"
+        assert kernel.commits_sent == 0
+        assert kernel.page.evaluate("window.copies") == 0
+    finally:
+        context.close()
+
+
+def test_a_header_change_as_the_pointer_reaches_copy_again_never_presses_it(
+    env: Env,
+) -> None:
+    # The first copy leaves the clipboard alone; the pointer reaching Copy
+    # for the retry brings up another record.
+    site = _status_site(
+        '<span id="status">Final</span>',
+        "let enters = 0; window.copies = 0; const copy ="
+        " document.getElementById('copy'); copy.onclick = () => {"
+        " window.copies++; };"
+        "copy.onpointerenter = () => { if (++enters === 2)"
+        " document.getElementById('header').innerText = 'Other Record'; };",
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        with pytest.raises(Escalation) as exc:
+            _collect_with_status(kernel)
+        assert exc.value.code == "WRONG_RECORD"
+        assert kernel.page.evaluate("window.copies") == 1
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        # Generated text with no box, inside its clip.
+        '<style>.g::before{content:"Rivera, Ana"}</style><span style="display:'
+        "inline-block;font-family:monospace;width:30ch;overflow:hidden;"
+        'white-space:nowrap;vertical-align:top">Other Record | <span class="g"'
+        ' style="display:contents"></span></span>',
+        # Reflected twice: shown as it is laid out.
+        '<span style="display:inline-block;transform:scaleX(-1);vertical-align:'
+        'top"><span style="display:inline-block;font-family:monospace;width:12ch;'
+        "border-right:14ch solid transparent;overflow:hidden;white-space:nowrap;"
+        'transform:scaleX(-1);vertical-align:top">Rivera, Ana | Other</span></span>',
+        # Padding wide, but the content box shows "Rivera, Ana…" whole.
+        '<span style="display:inline-block;font-family:monospace;width:13ch;'
+        "padding-right:7ch;overflow:hidden;white-space:nowrap;"
+        'text-overflow:ellipsis;vertical-align:top">Rivera, Ana | LongSuffix</span>',
+    ],
+    ids=["generated-text-inside-its-clip", "reflected-twice", "ellipsis-past-padding"],
+)
+def test_identity_text_inside_its_clip_is_read(env: Env, header: str) -> None:
+    site = _status_site(
+        '<span id="status">Final</span>',
+        f"document.getElementById('header').innerHTML = '{header}';",
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        assert _collect_with_status(kernel) == [{"text": "Body A"}]
+    finally:
+        context.close()
+
+
+def _hover_label_site(next_page: str) -> str:
+    """Notes alike but for their Copy label, "Copy note n", which shows
+    only while the pointer is over the note. Next shows ``next_page``."""
+    return (
+        "<!doctype html><html><head><style>#copy{visibility:hidden}"
+        ".wrap:hover #copy{visibility:visible}"
+        "#copy::after{content:attr(data-label)}</style></head><body>"
+        '<h1 id="header">Rivera, Ana</h1><div id="item"><span id="title">'
+        'Follow-up</span><div class="wrap"><pre id="body">Stable.</pre>'
+        '<button id="copy"></button></div></div><button id="next">Next</button>'
+        "<script>let at = 1, pages = 0; const copy = document.getElementById('copy');"
+        "window.show = n => { at = n; pages++; copy.dataset.label = `Copy note ${n}`;"
+        f" document.getElementById('next').disabled = pages === 3; }};"
+        "copy.onclick = () => navigator.clipboard"
+        ".writeText(document.getElementById('body').innerText);"
+        f"document.getElementById('next').onclick = () => show({next_page});"
+        "show(1);</script></body></html>"
+    )
+
+
+def test_a_copy_label_shown_only_on_hover_tells_the_next_note_apart(
+    env: Env,
+) -> None:
+    # Three notes, told apart only by the label a hover shows.
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        kernel = _site_kernel(
+            context,
+            _hover_label_site("at + 1"),
+            ("item", "next", "copy", "body", "header", "title"),
+            {},
+        )
+        assert _collect_notes(kernel) == [{"title": "Follow-up", "text": "Stable."}] * 3
+    finally:
+        context.close()
+
+
+def test_a_note_shown_again_with_a_hover_only_label_halts(env: Env) -> None:
+    # Note 1, note 2, then note 1 again: never read twice.
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        kernel = _site_kernel(
+            context,
+            _hover_label_site("3 - at"),
+            ("item", "next", "copy", "body", "header", "title"),
+            {},
+        )
+        with pytest.raises(Escalation) as exc:
+            _collect_notes(kernel)
+        assert exc.value.code == "STALE_PAGE"
     finally:
         context.close()
 

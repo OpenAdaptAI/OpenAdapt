@@ -752,16 +752,23 @@ def _inside(word: Any, region: tuple[int, int, int, int] | None) -> bool:
 
 
 def _label_extent(
-    found: Sequence[Any], words: Sequence[Any]
+    found: Sequence[Any],
+    words: Sequence[Any],
+    region: tuple[int, int, int, int] | None = None,
 ) -> tuple[int, int, int, int]:
     """The box, ``(left, top, right, bottom)``, of a label read as ``found``
     and the ``words`` on its line that run on from it, each less than a
     line's height from the last: OCR may read "Copy note 1" as words apart,
-    only "Copy" matching the selector."""
+    only "Copy" matching the selector. A declared ``region`` no taller than
+    two of the label's lines is the control's own box: every word on the
+    label's line in it is the label, however far apart ("Copy note    1").
+    A taller one is only where to look, the label's line shared with
+    others (a status beside it)."""
     left = min(w.x for w in found)
     top = min(w.y for w in found)
     right = max(w.x + w.width for w in found)
     bottom = max(w.y + w.height for w in found)
+    own_box = region is not None and region[3] <= 2 * (bottom - top)
     grown = True
     while grown:
         grown = False
@@ -770,8 +777,7 @@ def _label_extent(
             cy = w.y + w.height / 2
             if (
                 top <= cy <= bottom
-                and w.x <= right + gap
-                and w.x + w.width >= left - gap
+                and (own_box or (w.x <= right + gap and w.x + w.width >= left - gap))
                 and (w.x < left or w.x + w.width > right)
             ):
                 left, right = min(left, w.x), max(right, w.x + w.width)
@@ -1551,7 +1557,7 @@ class _PixelPager:
         region = _parse_selector(self.k.catalog.spec(copy_id).selector).region
         if found:
             self._copy_box = _label_extent(
-                found, [w for w in self.k._words(png) if _inside(w, region)]
+                found, [w for w in self.k._words(png) if _inside(w, region)], region
             )
         if self._copy_box is None:
             return found
