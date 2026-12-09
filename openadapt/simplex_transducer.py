@@ -3741,6 +3741,8 @@ class SimplexTransducer:
             return False  # a value this commit saved was never read back as saved
         if commit_index in self._v3.off_record_commits(state):
             return False  # saved on a screen of another record
+        if self._v3.has_contradicted_obligation(state):
+            return False  # a reopened control of the record shows another value
         transitioned = False
         with state._lock:
             state.pending_verification = False
@@ -3869,6 +3871,8 @@ class SimplexTransducer:
         if not matched or self._v3.names_another_record(res):
             return []
         self._v3.mark_read_back(state, _readback_text(res), matched)
+        if self._v3.has_contradicted_obligation(state, _readback_text(res)):
+            return []  # a value to write shows another value, here or reopened
         unseen = {w.commit_index for w in self._v3.unseen_writes(state)}
         unseen |= self._v3.off_record_commits(state)
         return [idx for idx in matched if idx not in unseen]

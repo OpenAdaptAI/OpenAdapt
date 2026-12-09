@@ -451,6 +451,14 @@ def _whole_line_value_matches(expected: str, value: str) -> bool:
     )
 
 
+def field_value_matches(expected: str, value: str) -> bool:
+    """``value``, a field's whole value on a read-back, is ``expected`` as the
+    obligation matcher reads it (``12/16/2026`` for ``2026-12-16``, ``5 mg``
+    for ``5``)."""
+
+    return _whole_line_value_matches(expected, value)
+
+
 def _identity_proven(ob: CompiledFieldObligation, text: str) -> bool:
     """The record's identity is the whole value of some field on the read-back."""
 

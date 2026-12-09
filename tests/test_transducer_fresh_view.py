@@ -5270,3 +5270,233 @@ def test_r13_reopening_the_saved_control_clears_its_stale_text(label: str) -> No
     for _ in range(4):
         tr.act(_screen(), task)
     assert "VERIFIED" in _outcomes(tr.get_state("r", name))
+
+
+# -- plan field matching, legacy order, contradicted fields (Codex R14) --
+
+
+def test_r14_an_omitted_id_never_lets_one_control_take_two_plan_fields() -> None:
+    plan = _r13_plan(
+        _r13_field(".inp", "Dose", "d", "5"),
+        _r13_field(".inp", "Count", "c", "7"),
+        is_commit=True,
+    )
+    tr = SimplexTransducer(_Agent([plan]), pinned={"name": "Delta Co"})
+    name = "r14-omitted-id"
+    tr.act(_screen(_input(".inp", "Count")), _task(name))  # no DOM id, no Dose
+    assert {(k, v) for k, _i, v, _f in _r13_writes(tr, name)} == {
+        ("input|dose", "5"),
+        ("input|count", "7"),
+    }
+
+
+def test_r14_plan_fields_with_no_ids_or_controls_are_each_recorded() -> None:
+    plan = _r13_plan(
+        {"selector": ".inp", "field_name": "Dose", "value": "5"},
+        {"selector": ".inp", "field_name": "Count", "value": "7"},
+        is_commit=True,
+    )
+    tr = SimplexTransducer(_Agent([plan]), pinned={"name": "Delta Co"})
+    name = "r14-no-ids"
+    tr.act(_screen(), _task(name))
+    assert {(k, v) for k, _i, v, _f in _r13_writes(tr, name)} == {
+        ("input|dose", "5"),
+        ("input|count", "7"),
+    }
+
+
+def test_r14_a_previous_plans_locator_never_names_the_current_forms_control() -> None:
+    def screen(form: str, value: str = "") -> dict[str, Any]:
+        dom = [
+            _input("#x", "", value, id="x", form=form),
+            {"selector": f"Save{form}", "tag": "button", "text": "Save", "form": form},
+        ]
+        raw = {"dom_elements": dom, "readback_text": "Name: Delta Co"}
+        return {"url": "https://app.test", "raw_observation": raw}
+
+    tr = SimplexTransducer(
+        _Agent(
+            [
+                _r13_plan(_r13_field("#x", "Dose", "x", "5")),
+                {"type": "click", "target_name": "SaveA", "is_commit": True},
+                _r13_plan(_r13_field(".new", "Count", "x", "7")),
+                {"type": "click", "target_name": "SaveB", "is_commit": True},
+            ]
+        ),
+        pinned={"name": "Delta Co"},
+        config=SupervisorConfig(require_fresh_view_for_saves=False),
+    )
+    name = "r14-stale-pair"
+    for obs in (screen("A"), screen("A", "5"), screen("B"), screen("B", "7")):
+        tr.act(obs, _task(name))
+    count = [w for w in _r8_writes(tr, name) if w.value == "7"]
+    assert [(w.field_key, w.in_form) for w in count] == [("input|count", True)]
+
+
+def test_r14_a_second_restart_keeps_a_legacy_writes_order(tmp_path: Path) -> None:
+    import json as _json
+
+    from openadapt.simplex_transducer import SagaState, WriteAheadSagaLog
+
+    wal = tmp_path / "wal.jsonl"
+    pinned = {"name": "Delta Co"}
+    config = SupervisorConfig(require_fresh_view_for_saves=False)
+    name = "r14-legacy-seq"
+    task = {"run_id": "r", "task_id": name, "instruction": "Save it."}
+    save_a = {"type": "click", "target_name": "SaveA", "is_commit": True}
+    save_b = {"type": "click", "target_name": "SaveB", "is_commit": True}
+    fill = [{"type": "fill", "target_name": "#d", "text": v} for v in ("5", "50")]
+    first = SimplexTransducer(
+        _Agent([fill[0], save_a, fill[1], save_a]),
+        pinned=pinned, config=config, wal=WriteAheadSagaLog(wal),
+    )  # fmt: skip
+    first.act(_r13_forms(), task)
+    first.act(_r13_forms("5"), task)  # commit 1: Dose 5
+    first.act(_r13_forms("5"), task)
+    first.act(_r13_forms("50"), task)  # commit 2: Dose 50
+    first.wal.record_outcome("r", name, 2, SagaState.VERIFIED, evidence={"tier": 1})
+    rows = [_json.loads(x) for x in wal.read_text().splitlines() if x]
+    for r in rows:  # a legacy WAL records no save order
+        summary = r.get("action_summary") or {}
+        summary.pop("executed_seq", None)
+        for fw in summary.get("field_writes") or []:
+            fw.pop("executed_seq", None)
+    wal.write_text("".join(_json.dumps(r) + "\n" for r in rows))
+    second = SimplexTransducer(
+        _Agent([{"type": "fill", "target_name": "#q", "text": "7"}, save_b]),
+        pinned=pinned, config=config, wal=WriteAheadSagaLog(wal),
+    )  # fmt: skip
+    second.act(_r13_forms("50"), task)
+    second.act(_r13_forms("50", "7"), task)  # form B retries commit 1, crash
+    assert second.get_state("r", name).last_executed_commit_index == 1
+    third = SimplexTransducer(_Agent([]), pinned=pinned, wal=WriteAheadSagaLog(wal))
+    state = third.get_state("r", name)
+    third._v3.off_record_commits(state)  # replays the WAL
+    current = [
+        w.value
+        for w in third._v3.ep(state).writes
+        if w.field_key == "input|dose" and w.in_form and not w.superseded
+    ]
+    assert current == ["50"]
+
+
+R14_TWO = "Open the record named 'Delta Co' and set Dose to '5' and Notes to 'Ready'."
+
+
+def test_r14_done_never_bypasses_an_empty_control_with_another_source() -> None:
+    tr = SimplexTransducer(
+        _Agent(
+            [_fill("#n", "Ready"), _commit()]
+            + [{"type": "click"}] * 2
+            + [{"type": "done"}] * 4
+        ),  # fmt: skip
+        pinned={"name": "Delta Co"},
+    )
+    name = "r14-done-combined"
+    task = {**_task(name), "instruction": R14_TWO + " Save it."}
+    tr.act(_screen(_input("#n", "Notes")), task)
+    tr.act(_screen(_input("#n", "Notes", "Ready")), task)  # save
+    tr.act(_screen(_input("#n", "Notes", "Ready", reopened=True)), task)
+    tr.act(_screen(_input("#d", "Dose", "", reopened=True)), task)
+    for _ in range(4):
+        tr.act(_screen(text="Name: Delta Co\nDose: 5"), task)
+    state = tr.get_state("r", name)
+    assert "VERIFIED" not in _outcomes(state)
+    # Not even a VERIFIED claim the fresh-view rule then withholds.
+    assert not any("Withheld claim" in r.reason for r in state.receipts)
+    assert not tr.wal.is_commit_verified("r", name, 1)
+
+
+def test_r14_another_frames_control_with_the_same_id_never_clears_the_text() -> None:
+    from openadapt.transducer_v3_runtime import _TEXT
+
+    def screen(dose: str = "", count: str = "") -> dict[str, Any]:
+        return _screen(
+            _input("#f1", "", dose, id="x", frame="f1"),
+            _input("#f2", "", count, id="x", frame="f2"),
+        )
+
+    plan = _r13_plan(
+        _r13_field("#f1", "Dose", "x", "5"), _r13_field("#f2", "Count", "x", "7")
+    )
+    tr = SimplexTransducer(
+        _Agent([plan, _commit()] + [{"type": "click"}] * 2),
+        pinned={"name": "Delta Co"},
+    )
+    name = "r14-frame-id"
+    task = _task(name)  # asks for Dose = 5
+    tr.act(screen(), task)
+    tr.act(screen("5", "7"), task)  # save
+    tr.act(_screen(text="Name: Delta Co\nDose: 50"), task)
+    tr.act(_screen(_input("#f2", "", "7", id="x", reopened=True)), task)
+    ep = tr._v3.ep(tr.get_state("r", name))
+    assert ("dose", _TEXT, "50") in ep.reopened_fields
+
+
+def _r14_late_verifier(ready: list[bool]) -> Any:
+    """A passing verifier that reads ``Dose: 5`` once ``ready`` is set."""
+
+    def verify(_o: Any, _t: Any, _s: Any) -> Any:
+        if not ready:
+            return None
+        return {"verified": True, "readback_text": "Name: Delta Co\nDose: 5"}
+
+    return verify
+
+
+def _r14_blank() -> dict[str, Any]:
+    return {"url": "https://app.test", "raw_observation": {"dom_elements": []}}
+
+
+@pytest.mark.parametrize("form", ["", "A"])
+def test_r14_an_empty_reopened_control_blocks_every_verification(form: str) -> None:
+    ready: list[bool] = []
+    tr = SimplexTransducer(
+        _Agent(
+            [_fill("#d", "5"), _commit(), {"type": "click"}] + [{"type": "done"}] * 4
+        ),
+        pinned={"name": "Delta Co"},
+        config=SupervisorConfig(
+            require_fresh_view_for_saves=False, enable_obligation_compiler=True
+        ),
+        rung2_verifier=_r14_late_verifier(ready),
+    )
+    name = f"r14-empty-{form}"
+    task = _task(name)  # asks for Dose = 5
+    tr.act(_screen(_input("#d", "Dose", form="A")), task)
+    tr.act(_screen(_input("#d", "Dose", "5", form="A")), task)  # save
+    extra = {"form": form} if form else {}
+    tr.act(_screen(_input("#d", "Dose", "", reopened=True, **extra)), task)
+    ready.append(True)
+    for _ in range(4):
+        tr.act(_r14_blank(), task)
+    assert "VERIFIED" not in _outcomes(tr.get_state("r", name))
+    assert not tr.wal.is_commit_verified("r", name, 1)
+
+
+def test_r14_an_equivalent_date_is_never_a_contradiction() -> None:
+    from openadapt.transducer_v3_runtime import TransducerV3Hooks, V3EpisodeState
+
+    ob = _obligations(
+        "Open the record named 'Delta Co' and set Start Date to '2026-12-16'."
+    )
+    writes = [o for o in ob if o.kind == "write"]
+    assert writes
+    ep = V3EpisodeState()
+    text = "Name: Delta Co\nStart Date: 12/16/2026"
+    assert not any(TransducerV3Hooks._field_contradicted(o, ep, text) for o in writes)
+    assert TransducerV3Hooks._field_contradicted(
+        writes[0], ep, "Name: Delta Co\nStart Date: 12/17/2026"
+    )
+
+
+def test_r14_a_separator_added_on_reopen_is_the_same_control() -> None:
+    tr = SimplexTransducer(
+        _Agent([_fill("#d", "5"), _commit()]), pinned={"name": "Delta Co"}
+    )
+    name = "r14-colon"
+    task = _task(name)
+    tr.act(_screen(_input("#d", "Dose", form="A")), task)
+    tr.act(_screen(_input("#d", "Dose", "5", form="A")), task)  # save
+    tr.act(_screen(_input("#d", "Dose:", "5", reopened=True, form="A")), task)
+    assert [w.confirmed for w in _r8_writes(tr, name)] == [True]

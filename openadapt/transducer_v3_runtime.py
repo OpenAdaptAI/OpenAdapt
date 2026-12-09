@@ -56,6 +56,7 @@ from openadapt.transducer_obligations import (
     apply_human_resolution,
     build_micro_handoff,
     evaluate_readback_with_completeness,
+    field_value_matches,
     is_multi_record_list_view,
     label_names_obligation,
     mark_drafted_from_action,
@@ -218,8 +219,11 @@ def _same_control(a: Control, b: Control) -> bool:
     forms may each hold a ``Notes`` input with no id. A write restored from a
     legacy WAL (``a``) has no id, selector or container, so it matches the key
     alone; a saved control with any of them needs an id or a selector both
-    share, so a control on screen with none never matches it."""
+    share, so a control on screen with none never matches it. A trailing
+    separator is no part of a label (``Dose:`` is ``Dose``)."""
     (key_a, id_a, sel_a, cont_a), (key_b, id_b, sel_b, cont_b) = a, b
+    # ``Dose`` and ``Dose:`` are one label: a separator shown on reopen only.
+    key_a, key_b = key_a.rstrip(" :"), key_b.rstrip(" :")
     if not (id_a or sel_a or cont_a):
         return key_a == key_b
     if _label_of(a) and _label_of(b) and key_a != key_b:
@@ -1497,6 +1501,22 @@ class TransducerV3Hooks:
                 ep.plan_labels[str(target)] = _norm_text(str(target))
         elif kind == "fill_form":
             names: dict[str, set[str]] = {}
+            # A locator this plan uses names what this plan says, never what
+            # an earlier form's plan said: drop every earlier name at any of
+            # its selectors or DOM ids (pairs included).
+            sels = {str(w.get("selector") or "") for w in _plan_fields(raw)} - {""}
+            ids = {str(w.get("dom_id") or "") for w in _plan_fields(raw)} - {""}
+            for at in list(ep.plan_labels):
+                pair_id, _, pair_sel = at[len("\x00pair:") :].partition("\x00")
+                if (
+                    at in sels
+                    or (at.startswith(_ID_LABEL) and at[len(_ID_LABEL) :] in ids)
+                    or (
+                        at.startswith("\x00pair:")
+                        and (pair_id in ids or pair_sel in sels)
+                    )
+                ):
+                    del ep.plan_labels[at]
             for write in _plan_fields(raw):
                 pairs.append((write.get("selector"), write.get("value"), write))
                 # A field with no name of its own is keyed by its selector.
@@ -1549,6 +1569,12 @@ class TransducerV3Hooks:
         # Every control at a selector, not the last one listed: a toolbar
         # Search may share the record's Notes selector.
         by_selector = self._screen_index(controls, 2)
+        at_selector: dict[str, int] = {}
+        for selector, _v, _s in pairs:
+            at_selector[str(selector or "")] = (
+                at_selector.get(str(selector or ""), 0) + 1
+            )
+        claimed: set[Control] = set()
         for target, value, source in pairs:
             selector = str(target or "")
             hit = smap.get(selector)
@@ -1560,17 +1586,48 @@ class TransducerV3Hooks:
                 for c in by_selector.get(selector, [])
                 if not (want_id and c[1] and c[1] != want_id)
             ]
+            if kind == "fill_form":
+                name = _norm_text(
+                    source.get("field_name")
+                    or source.get("name")
+                    or source.get("label")
+                    or ""
+                ).rstrip(" :")
+                # Each plan field takes its own control, never one another
+                # field took: one with its DOM id, else (at a selector shared
+                # with another plan field, or for a field with a DOM id) only
+                # one whose label is its name.
+                found = [
+                    c
+                    for c in found
+                    if c not in claimed
+                    and (
+                        (want_id and c[1] == want_id)
+                        or (
+                            not (want_id and c[1])
+                            and (
+                                (not want_id and at_selector[selector] < 2)
+                                or bool(name and _bare_label(c) == name)
+                            )
+                        )
+                    )
+                ]
             at = self._typed_control(ep, found, source)
             if at is None and kind == "fill_form":
                 # A plan field the observation omits is still typed, by its
                 # plan name and its own DOM id: never dropped, and never
                 # another field's at its selector.
                 el = {"tag": "input", "id": want_id, "selector": selector}
-                key = _plan_key(el, ep.plan_labels)
+                key = _field_key({"tag": "input", "text": name}) if name else ""
+                key = key or _plan_key(el, ep.plan_labels)
+                if not key:
+                    key = _field_key({"tag": "input", "text": selector})
                 if not key:
                     continue
                 at = (key, want_id, selector, "")
                 plan_controls.append(at)
+            if at is not None:
+                claimed.add(at)
             elif kind != "fill_form" and (hit is None or not hit[0]):
                 continue
             key, dom_id, container = (
@@ -1834,7 +1891,13 @@ class TransducerV3Hooks:
                 "off_record": w.off_record,
                 # A kept write keeps when it was saved; a new one takes this
                 # commit's ``executed_seq`` (:meth:`_restore_writes`).
-                **({"executed_seq": w.executed_seq} if w.executed_seq else {}),
+                # A kept write's seq is kept even when it is 0 (a legacy WAL
+                # recorded none): a restart must not give it this retry's.
+                **(
+                    {"executed_seq": w.executed_seq}
+                    if w.restored or w.executed_seq
+                    else {}
+                ),
             }
             for w in [*kept, *new]
         ]
@@ -1870,7 +1933,11 @@ class TransducerV3Hooks:
                 ep.off_record_commits.add(rec.commit_index)
             for fw in summary.get("field_writes") or []:
                 if isinstance(fw, Mapping) and fw.get("field_key"):
-                    seq = _int(fw.get("executed_seq")) or _executed_seq(rec)
+                    seq = (
+                        _int(fw["executed_seq"])
+                        if "executed_seq" in fw
+                        else _executed_seq(rec)
+                    )
                     entries.append((seq, rec.commit_index, rec, fw))
         for seq, _idx, rec, fw in sorted(entries, key=lambda e: e[:2]):
             new = SavedWrite(
@@ -2159,7 +2226,21 @@ class TransducerV3Hooks:
                     _container_of(el),
                 )
                 shown_value = _norm_text(el.get("value") or "")
-                own = [w for w in saved if _same_control(_control_of(w), control)]
+                # Saved writes this is the control of. Where both report a
+                # selector they must share it (two frames may reuse a DOM id);
+                # one that names two fields names neither.
+                own = [
+                    w
+                    for w in saved
+                    if _same_control(_control_of(w), control)
+                    and not (w.selector and control[2] and w.selector != control[2])
+                ]
+                if len({_bare_label(_control_of(w)) for w in own}) > 1:
+                    own = []
+                if own and not control[3]:
+                    # A saved control reopened with no container is still in
+                    # the form it was saved in.
+                    control = (*control[:3], own[-1].container)
                 # A saved write's own control with no label of its own (one
                 # a plan named) is that write's field.
                 label = _bare_label(control) or next(
@@ -2593,10 +2674,62 @@ class TransducerV3Hooks:
             if label and label_names_obligation(ob, label):
                 if not forms or place == _TEXT or place in forms:
                     groups.setdefault(place, []).append(v)
+        # An equivalent value (``12/16/2026`` for ``2026-12-16``) holds it, as
+        # it meets the obligation.
         return any(
-            shown and not any(_whole_token(want, v) for v in shown)
+            shown
+            and not any(
+                _whole_token(want, v) or (v and field_value_matches(want, v))
+                for v in shown
+            )
             for shown in groups.values()
         )
+
+    def has_contradicted_obligation(self, state: EpisodeState, text: str = "") -> bool:
+        """A value to write is contradicted on this screen of the pinned record
+        (in ``text``) or in a reopened control of it, even an empty one."""
+        ep = self.ep(state)
+        return any(
+            ob.kind == "write" and self._field_contradicted(ob, ep, text)
+            for ob in ep.obligations
+        )
+
+    def _contradiction_gate(
+        self,
+        state: EpisodeState,
+        observation: Any,
+        task: Any,
+        history: Sequence[Any] | None,
+        budget: bool,
+        commit_idx: int,
+        action: Any,
+        back: Mapping[str, Any],
+    ) -> Any | None:
+        """Hold, then release unverified, when ``back``'s text or a reopened
+        control of the record (even an empty one) shows a field to write
+        without its value; ``None`` when none does."""
+        ep = self.ep(state)
+        text = str(back["readback_text"])
+        contradicted = [
+            ob
+            for ob in ep.obligations
+            if ob.kind == "write" and self._field_contradicted(ob, ep, text)
+        ]
+        if not contradicted:
+            return None
+        why = (
+            "Not verified: a reopened field of the record shows another value "
+            "than the one asked for."
+        )
+        held = self._hold(
+            state, observation, task, history, budget,
+            commit_idx + 10_000, "FIELD_OBLIGATIONS_MISSING",
+            self._hold_hint(ep, contradicted, back) or why,
+        )  # fmt: skip
+        if held is not None:
+            return held
+        self._release_unverified(state, commit_idx, why)
+        return action
 
     # -- done gate --------------------------------------------------------
     def readback(
@@ -2790,6 +2923,14 @@ class TransducerV3Hooks:
                         self._met_by_saved_writes(ob, ep, str(back["readback_text"]))
                         for ob in diff.missing_obligations
                     ):
+                        # A value found in the text never stands against a
+                        # reopened control of the record that shows it empty.
+                        refused = self._contradiction_gate(
+                            state, observation, task, history, budget,
+                            commit_idx, action, back,
+                        )  # fmt: skip
+                        if refused is not None:
+                            return refused
                         gated = self._typed_values_gate(
                             state,
                             observation,
@@ -2842,28 +2983,11 @@ class TransducerV3Hooks:
                 )  # fmt: skip
                 if gated is not None:
                     return gated
-                text = str(back["readback_text"])
-                contradicted = [
-                    ob
-                    for ob in ep.obligations
-                    if ob.kind == "write" and self._field_contradicted(ob, ep, text)
-                ]
-                if contradicted:
-                    # This text shows each field, but a reopened control of the
-                    # record (even an empty one) showed one without its value.
-                    why = (
-                        "Not verified: a reopened field of the record shows "
-                        "another value than the one asked for."
-                    )
-                    held = self._hold(
-                        state, observation, task, history, budget,
-                        commit_idx + 10_000, "FIELD_OBLIGATIONS_MISSING",
-                        self._hold_hint(ep, contradicted, back) or why,
-                    )  # fmt: skip
-                    if held is not None:
-                        return held
-                    self._release_unverified(state, commit_idx, why)
-                    return action
+                refused = self._contradiction_gate(
+                    state, observation, task, history, budget, commit_idx, action, back
+                )
+                if refused is not None:
+                    return refused
                 strength = "persisted_state_reacquisition"
                 note = ""
                 if owner._save_gate_applies(state):
