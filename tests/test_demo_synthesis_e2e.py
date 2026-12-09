@@ -7165,8 +7165,8 @@ def test_a_closed_button_whose_generated_label_changes_on_hover_is_not_pressed(
             "overflow-y:visible;transform:rotate(35deg);white-space:nowrap",
         ),
         # Codex R35: a wrapper that holds absolute boxes by another CSS
-        # trigger than its position (will-change, a size container, a
-        # backdrop filter) keeps "Draft" inside the clip alike.
+        # trigger than its position (will-change, a backdrop filter) keeps
+        # "Draft" inside the clip alike.
         *(
             (
                 f'<span style="{holder};display:inline-block;width:5px;'
@@ -7176,7 +7176,7 @@ def test_a_closed_button_whose_generated_label_changes_on_hover_is_not_pressed(
             )
             for holder in (
                 "will-change:transform",
-                "container-type:inline-size",
+                "will-change:position",
                 "backdrop-filter:blur(1px)",
             )
         ),
@@ -7187,7 +7187,7 @@ def test_a_closed_button_whose_generated_label_changes_on_hover_is_not_pressed(
         "positioned-in-wrapper",
         "turned-35-degrees",
         "will-change-wrapper",
-        "container-wrapper",
+        "will-change-position-wrapper",
         "backdrop-filter-wrapper",
     ],
 )
@@ -7816,6 +7816,219 @@ def test_no_page_allowed_halts_on_counted_rows_in_two_trees(env: Env) -> None:
             _paged(pager, 0)
         assert exc.value.code == "LOOP_GUARD_EXCEEDED"
         assert kernel.page.evaluate("window.copies") == 0
+    finally:
+        context.close()
+
+
+# --- Codex R36: generated words as drawn, sliding spans, empty looks ------
+
+
+def test_the_option_pressed_is_drawn_with_the_answer_generated_words_included(
+    env: Env,
+) -> None:
+    # Codex R36: "From" is a span's ::before, "To" a text node; each button
+    # draws its two children reversed (row-reverse), in opposite DOM orders.
+    flex = (
+        'class="option" style="display:inline-flex;flex-direction:row-reverse;gap:4px"'
+    )
+    site = _modal_site(
+        '<style>.f::before{content:"From"}</style>'
+        '<span class="modal-title">Copy which way?</span>'
+        f'<button id="tf" {flex}><span class="f"></span>To</button> '
+        f'<button id="ft" {flex}>To<span class="f"></span></button>'
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header",), {})
+        snap = kernel.probe_modal()
+        assert snap is not None and snap.options == ["To From", "From To"]
+        kernel.choose_modal_option("From To")
+        assert kernel.page.evaluate("window.presses") == ["ft"]
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("slide", [True, False], ids=["slides", "held"])
+def test_a_closed_button_whose_span_slides_its_generated_label_is_not_pressed(
+    env: Env, slide: bool
+) -> None:
+    # Codex R36: "SaveDrop" is the ::before of a span in a 4ch button that
+    # clips it; the pointer's arrival slides the span, not the ::before,
+    # 4ch left: "Save" turns "Drop".
+    site = (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        '<div id="open" style="display:inline-block"></div><script>'
+        "window.opens = 0;"
+        "const host = document.getElementById('open');"
+        "const root = host.attachShadow({mode: 'closed'});"
+        "root.innerHTML = '<style>button{width:4ch;height:30px;padding:0;"
+        "border:0;overflow:hidden;white-space:nowrap;font:16px monospace}"
+        "span{position:relative;left:0}span.on{left:-4ch}"
+        'span::before{content:"SaveDrop"}</style><button><span></span></button>\';'
+        "const b = root.querySelector('button'); b.onclick = () => window.opens++;"
+        + (
+            "host.addEventListener('pointerenter', () => {"
+            " root.querySelector('span').className = 'on'; }, {once: true});"
+            if slide
+            else ""
+        )
+        + "</script></body></html>"
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "open"), {})
+        if slide:
+            with pytest.raises(Escalation) as exc:
+                kernel.click("open")
+            assert exc.value.code == "STALE_PAGE"
+            assert kernel.page.evaluate("window.opens") == 0
+        else:
+            kernel.click("open")
+            assert kernel.page.evaluate("window.opens") == 1
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    ("holder", "shows"),
+    [("will-change:position", False), ("container-type:inline-size", True)],
+    ids=["will-change-position-holds", "size-container-does-not"],
+)
+def test_a_closed_clip_keeps_absolute_text_as_chromium_lays_it_out(
+    env: Env, holder: str, shows: bool
+) -> None:
+    # Codex R36: "Draft" set absolutely 80px right in a 5px wrapper inside a
+    # 12px closed clip. Chromium holds it in a will-change: position wrapper
+    # (clipped away: "In Error", skipped), but not in a size container,
+    # which contains no layout ("In Error Draft" shows, and is copied).
+    site = _status_site(
+        f'<span id="status">In Error<span id="host"><span style="{holder};'
+        'display:inline-block;width:5px;height:10px"><span id="draft" style="'
+        'position:absolute;left:80px">Draft</span></span></span></span>',
+        "document.getElementById('host').attachShadow({mode: 'closed'})"
+        ".innerHTML = '<span style=\"display:inline-block;width:12px;"
+        "overflow:clip\"><slot></slot></span>';",
+    )
+    context, kernel = _status_kernel(env, site, "#status")
+    try:
+        draft = kernel.page.evaluate(
+            "() => { const d = document.getElementById('draft');"
+            " const r = d.getBoundingClientRect();"
+            " return document.elementFromPoint(r.left + r.width / 2,"
+            " r.top + r.height / 2) === d; }"
+        )
+        assert draft is shows
+        got = _collect_with_status(kernel)
+        assert len(got) == (1 if shows else 0)
+        assert kernel.page.evaluate("window.copies") == (1 if shows else 0)
+    finally:
+        context.close()
+
+
+#: "Alpha Beta" in a 10ch box that ends an overflowing line in an ellipsis,
+#: whose own ::after adds "XXX": the line overflows, so "Alpha Bet" shows.
+_ELLIPSIS_AFTER = (
+    "<style>.ell{display:block;width:10ch;overflow:hidden;white-space:nowrap;"
+    'text-overflow:ellipsis;font:16px monospace}.ell::after{content:"XXX"}</style>'
+)
+
+
+@pytest.mark.parametrize("last", ["Beta", "Betx"])
+def test_an_ellipsized_identity_whose_box_adds_generated_text_halts_alike(
+    env: Env, last: str
+) -> None:
+    # Codex R36: plain, slotted into an open shadow root's box, or a closed
+    # one's: the box's own ::after takes room on the line, so where it ends,
+    # and what the ellipsis hides ("a" or "x"), is never read as shown.
+    from openadapt.demo_synthesis import _PlaywrightPager
+
+    def slotted(anchor: str, mode: str) -> str:
+        return (
+            f"document.getElementById('{anchor}').attachShadow({{mode: '{mode}'}})"
+            f".innerHTML = '{_ELLIPSIS_AFTER}<div class=\"ell\"><slot></slot></div>';"
+        )
+
+    site = (
+        f'<!doctype html><html><body>{_ELLIPSIS_AFTER}<h1 id="header" class="ell">'
+        f'Alpha {last}</h1><h1 id="hopen">Alpha {last}</h1>'
+        f'<h1 id="hclosed">Alpha {last}</h1><div id="item">x</div>'
+        f"<script>{slotted('hopen', 'open')}{slotted('hclosed', 'closed')}"
+        "</script></body></html>"
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "hopen", "hclosed", "item"), {})
+        codes = []
+        for anchor in ("header", "hopen", "hclosed"):
+            pager = _PlaywrightPager(kernel, identity_anchor=anchor, item_anchor="item")
+            with pytest.raises(Escalation) as exc:
+                pager.identity_text()
+            codes.append(exc.value.code)
+        assert codes == ["STALE_PAGE"] * 3
+    finally:
+        context.close()
+
+
+def test_an_empty_marker_whose_text_changes_between_queries_is_no_end(
+    env: Env,
+) -> None:
+    # Codex R36: 'text="No rows"' only Playwright parses. Between its query
+    # and the rows', the marker turns "Loading" and the row goes: the
+    # marker found first still shows, but no longer says the list is empty.
+    site = _scroll_site("", '<p id="empty">No rows</p>')
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        from openadapt.demo_synthesis import _PlaywrightPager
+
+        kernel = _site_kernel(
+            context,
+            site,
+            ("item", "next", "copy", "body", "header", "empty"),
+            {"empty": 'text="No rows"'},
+        )
+        pager = _PlaywrightPager(
+            kernel, item_anchor="item", identity_anchor="header", empty_anchor="empty"
+        )
+        page = kernel.page
+        query = page.query_selector_all
+        calls: list[str] = []
+
+        def racing(sel: str) -> Any:
+            found = query(sel)
+            calls.append(sel)
+            if len(calls) == 1:
+                page.evaluate(
+                    "() => { document.getElementById('empty').textContent = 'Loading';"
+                    " document.getElementById('item').remove(); }"
+                )
+            return found
+
+        page.query_selector_all = racing  # type: ignore[method-assign]
+        assert pager.empty_without_items() is False
+        assert calls[0] == 'text="No rows"'
+    finally:
+        context.close()
+
+
+def test_a_tall_dialog_with_no_box_scrolled_to_its_option_is_answered(
+    env: Env,
+) -> None:
+    # Codex R36: the dialog is display: contents, its box 0x0 at the
+    # viewport's corner however far the page scrolls: the press's own
+    # scroll to Continue leaves the dialog as probed.
+    site = _modal_site(
+        "<style>.modal{display:contents}</style>"
+        '<span class="modal-title">Save changes?</span>'
+        '<div style="height:600px"></div>'
+        '<button id="go" class="option">Continue</button>'
+    )
+    context = env.browser.new_context(viewport={"width": 800, "height": 300})
+    try:
+        kernel = _site_kernel(context, site, ("header",), {})
+        assert kernel.probe_modal() is not None
+        kernel.choose_modal_option("Continue")
+        assert kernel.page.evaluate("window.presses") == ["go"]
+        assert kernel.page.evaluate("window.scrollY") > 0
     finally:
         context.close()
 

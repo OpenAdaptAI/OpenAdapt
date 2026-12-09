@@ -1818,9 +1818,10 @@ def ocr_word(cls: type | None = None, **fields: Any) -> Any:
     return _ocr_word_type(cls)(**fields)
 
 
-#: How far apart :func:`card_ocr_words` sets each control box from its
-#: neighbors on its line: past any gap openadapt-flow 4.2.0 reads as one
-#: label's (at most 1.5 lines' height, for a line of OCR words).
+#: How far apart :func:`card_ocr_words` sets each control box from every
+#: other word: past any gap openadapt-flow 4.2.0 reads as one label's (at
+#: most 1.5 lines' height, for a line of OCR words), wherever on screen the
+#: words started.
 _CONTROL_APART = 10_000
 
 
@@ -1829,10 +1830,14 @@ def card_ocr_words(words: Sequence[Any]) -> list[Any]:
     control box (``interactive``) to be its own option. Flow 4.3 on keeps
     such a box apart itself: the words go as they are. Flow 4.2.0, which
     the launcher locks, drops the mark and joins boxes closer than its gap
-    rule (two buttons 10 px apart read "Continue Dismiss"), so there each
-    control box, and every word after it on its line, is moved right
-    :data:`_CONTROL_APART` past its neighbor: the words, their order and
-    their lines are kept, and each control stands alone on its line."""
+    rule (two buttons 10 px apart read "Continue Dismiss"), on rows it
+    groups by a running middle, so staggered controls a line apart may share
+    one. There each control box, in reading order, is moved right to a band
+    of its own, :data:`_CONTROL_APART` past every band before it, as are the
+    words after it on its line (to the next band): the words, their order
+    and their lines are kept, and no two controls, nor a control and any
+    other word, are ever near enough to join, on whatever row Flow puts
+    them."""
     from openadapt_flow.pixel_prepare_card import OcrWord
 
     if not words or (
@@ -1840,8 +1845,8 @@ def card_ocr_words(words: Sequence[Any]) -> list[Any]:
         and any(f.name == "interactive" for f in dataclasses.fields(OcrWord))
     ):
         return list(words)
-    # Lines as Flow 4.2.0 groups them: a word joins a line whose middle is
-    # within 0.6 of the shorter height (10 px at least) of its own.
+    # Lines in reading order: a word joins a line whose middle is within 0.6
+    # of the shorter height (10 px at least) of its own.
     lines: list[list[Any]] = []
     for w in sorted(words, key=lambda w: (w.y, w.x)):
         h = w.height if w.height > 0 else 16
@@ -1854,13 +1859,13 @@ def card_ocr_words(words: Sequence[Any]) -> list[Any]:
         else:
             lines.append([w])
     moved: dict[int, Any] = {}
+    band = 0
     for line in lines:
         shift, prev = 0, None
         for w in sorted(line, key=lambda w: w.x):
-            if prev is not None and (
-                getattr(w, "interactive", False) or getattr(prev, "interactive", False)
-            ):
-                shift += _CONTROL_APART
+            if getattr(w, "interactive", False) or getattr(prev, "interactive", False):
+                band += 1
+                shift = band * _CONTROL_APART
             moved[id(w)] = dataclasses.replace(w, x=w.x + shift) if shift else w
             prev = w
     return [moved[id(w)] for w in words]
@@ -2756,8 +2761,9 @@ def collect_list_and_detail(
             raise Escalation("LOOP_GUARD_EXCEEDED", "too many items on one page")
         if count == 0:
             # Rows were seen a moment ago: no rows now is an end of the list
-            # only with the empty marker shown, for the same record.
-            if not pager.empty_shown():
+            # only with the empty marker shown and no item beside it, both in
+            # one look (_ends_empty), for the same record.
+            if not _ends_empty(pager):
                 raise Escalation("STALE_PAGE", "the page shows no rows")
             if not _identity_matches(pager.identity_text(), expected):
                 raise Escalation("WRONG_RECORD", "list identity header does not match")
@@ -4154,23 +4160,28 @@ _FILTER_HIDES_JS = r"""
   const filterHides = f => filterUnknown(f) || filterZero(f);
 """
 
-#: Whether a box of computed style ``s`` holds a fixed or absolute
-#: descendant as its containing block, whatever its own ``position``: by
-#: every trigger CSS has, a transform (or a scale, rotate or translate), a
-#: perspective, a filter or a backdrop filter, layout or paint containment
-#: (``contain``, a size container's, ``content-visibility: auto``), or a
-#: ``will-change`` naming any of them. One rule for every clip walk: a
-#: ``will-change: transform`` wrapper inside a closed shadow root's 12px
-#: clip keeps a "Draft" set 80px past it as surely as a relative one.
+#: Whether a box of computed style ``s`` holds a fixed descendant as its
+#: containing block, whatever its own ``position``, as Chromium lays it
+#: out: a transform (or a scale, rotate or translate), a perspective, a
+#: filter or a backdrop filter, layout or paint containment (``contain``,
+#: ``content-visibility`` auto or hidden), or a ``will-change`` naming any
+#: of them (``holdsFixed``); an absolute one, a box positioned or with
+#: ``will-change: position`` too (``holdsAbsolute``). A size container
+#: (``container-type``) contains only its size and style: it holds
+#: neither, and a "Draft" set 80px past a 12px clip inside one shows. One
+#: rule for every clip walk: a ``will-change: transform`` (or ``position``)
+#: wrapper inside a closed shadow root's 12px clip keeps that "Draft" as
+#: surely as a relative one.
 _HOLDS_FIXED_JS = r"""
   const holdsFixed = s => [s.transform, s.scale, s.rotate, s.translate,
     s.perspective, s.filter, s.backdropFilter, s.webkitBackdropFilter]
     .some(v => v && v !== 'none')
     || /\b(paint|layout|strict|content)\b/.test(s.contain || '')
-    || (!!s.containerType && s.containerType !== 'normal')
-    || s.contentVisibility === 'auto'
+    || s.contentVisibility === 'auto' || s.contentVisibility === 'hidden'
     || /(^|[\s,])(transform|scale|rotate|translate|perspective|filter|backdrop-filter|contain)([\s,]|$)/
       .test(s.willChange || '');
+  const holdsAbsolute = s => s.position !== 'static' || holdsFixed(s)
+    || /(^|[\s,])position([\s,]|$)/.test(s.willChange || '');
 """
 
 #: The ARIA roles of a control of its own: an element any of whose
@@ -4597,9 +4608,8 @@ _LOOK_JS = (
          || bodyOwn) && (a !== root || rootOwn); a = flatParent(a)) {
       const s = getComputedStyle(a);
       if (s.display === 'contents') continue;
-      const holds = holdsFixed(s);
-      if (pos === 'fixed' && !holds) continue;
-      if (pos === 'absolute' && s.position === 'static' && !holds) continue;
+      if (pos === 'fixed' && !holdsFixed(s)) continue;
+      if (pos === 'absolute' && !holdsAbsolute(s)) continue;
       pos = s.position;
       if (s.display === 'inline') continue;
       // The root's overflow is the viewport's: it clips as its own box only
@@ -5525,8 +5535,10 @@ _SHOWN_TEXTS_JS = (
 #: y]``, where it is drawn, and ``place``, its box's corner: these two
 #: from the top left corner of dialog ``root`` (of the viewport with none),
 #: so a scroll that brings an option into view moves none of them. Text the layout reorders (flex ``order``) is
-#: read in the order drawn, down the screen and then across; with
-#: generated text among it, which no Range places, Unreadable. Then the
+#: read in the order drawn, down the screen and then across, ``::before``
+#: and ``::after`` text among it where it is laid out (a "From" in a span's
+#: ``::before`` drawn right of a "To" reads after it); with text no piece
+#: places (a list marker), Unreadable. Then the
 #: text each of ``options`` renders, read as drawn alike, null for one not
 #: shown.
 #: :data:`_UNREADABLE` when text cannot be read.
@@ -5535,8 +5547,13 @@ _MODAL_READ_JS = (
     + _LOOK_JS
     + r"""
   // Where the dialog is: each place below is also taken from its top left
-  // corner, which a scroll of the page moves with everything in it.
-  const origin = root ? root.getBoundingClientRect() : {left: 0, top: 0};
+  // corner, which a scroll of the page moves with everything in it. A
+  // dialog with no box of its own (display: contents, at 0,0 wherever the
+  // page is scrolled) takes the page's corner, which a scroll moves alike.
+  const rootBox = root ? root.getBoundingClientRect() : null;
+  const origin = !rootBox ? {left: 0, top: 0}
+    : rootBox.width > 0 || rootBox.height > 0 ? rootBox
+    : {left: -window.scrollX, top: -window.scrollY};
   const box = el => {
     const r = el.getBoundingClientRect();
     if (r.width > 0 && r.height > 0) return [r.left, r.top, r.width, r.height];
@@ -5552,12 +5569,40 @@ _MODAL_READ_JS = (
     const q = (b || el).getBoundingClientRect();
     return [q.left, q.top, q.width, q.height];
   };
+  // Where an element's ::before or ::after text (which) is drawn, as a
+  // piece: no Range places it, but pseudoText() reads only such text laid
+  // out in flow, at the start of the element's first line (::before) or
+  // the end of its last (::after), so just before or after the text of
+  // that line; on the element's own box with no other text in it.
+  const pseudoPiece = (el, which) => {
+    if (!shown(el)) return null;
+    const text = pseudoText(el, which, '').split(/\s+/).filter(Boolean).join(' ');
+    if (!text) return null;
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const lines = [...range.getClientRects()].filter(q => q.width > 0 && q.height > 0);
+    if (!lines.length) {
+      const [l, t, , h] = box(el);
+      return [text, l, t, h];
+    }
+    const q = which === '::before' ? lines[0] : lines[lines.length - 1];
+    const left = (which === '::before') !== (getComputedStyle(el).direction === 'rtl');
+    return [text, left ? q.left - 0.01 : q.right + 0.01, q.top, q.height];
+  };
   const pieces = el => {
     const out = [];
+    const generated = (node, which) => {
+      const p = pseudoPiece(node, which);
+      if (p) out.push(p);
+    };
     const walk = node => {
       for (const c of flatKids(node)) {
         if (c.nodeType === 1) {
-          if (getComputedStyle(c).display !== 'none') walk(c);
+          if (getComputedStyle(c).display !== 'none') {
+            generated(c, '::before');
+            walk(c);
+            generated(c, '::after');
+          }
         } else if (c.nodeType === 3) {
           const text = shownText(c).split(/\s+/).filter(Boolean).join(' ');
           if (!text) continue;
@@ -5568,7 +5613,9 @@ _MODAL_READ_JS = (
         }
       }
     };
+    generated(el, '::before');
     walk(el);
+    generated(el, '::after');
     return out;
   };
   // Down the screen, then across, as _reading_order reads a dialog's
@@ -6063,7 +6110,14 @@ _CLOSED_SLOT_HIDDEN_JS = (
     ctx.font = s.font;
     const width = (Math.ceil(ctx.measureText('\u2026').width * 64) + 1) / 64 * sx;
     const lines = [], range = document.createRange();
-    let generated = false;
+    // In flow, ::before/::after text of the box itself, or of any box in
+    // it, takes room on its lines ("XXX" after "Alpha Beta" in a 10ch box).
+    const inFlow = c => ['::before', '::after'].some(w => {
+      const ps = getComputedStyle(c, w);
+      return !['none', 'normal'].includes(ps.content) && ps.display !== 'none'
+        && !/^(absolute|fixed)$/.test(ps.position);
+    });
+    let generated = inFlow(e);
     const walk = node => {
       const kids = node.localName === 'slot' && node.assignedNodes({flatten: true}).length
         ? node.assignedNodes({flatten: true}) : [...node.childNodes];
@@ -6073,11 +6127,7 @@ _CLOSED_SLOT_HIDDEN_JS = (
           lines.push(...range.getClientRects());
         } else if (c.nodeType === 1 && getComputedStyle(c).display !== 'none') {
           lines.push(...c.getClientRects());
-          generated = generated || ['::before', '::after'].some(w => {
-            const ps = getComputedStyle(c, w);
-            return !['none', 'normal'].includes(ps.content) && ps.display !== 'none'
-              && !/^(absolute|fixed)$/.test(ps.position);
-          });
+          generated = generated || inFlow(c);
           walk(c);
         }
       }
@@ -6113,7 +6163,8 @@ _CLOSED_SLOT_HIDDEN_JS = (
       // not clip on.
       const quad = (cx || cy) && !facing(e) ? paddingQuad(e, s, r, cx, cy) : null;
       const x = cx && [r.left + b('Left') * sx, r.right - b('Right') * sx];
-      boxes.push({e, position: s.position, holds: holdsFixed(s), quad, x,
+      boxes.push({e, position: s.position, holds: holdsFixed(s),
+        holdsAbs: holdsAbsolute(s), quad, x,
         y: cy && [r.top + b('Top') * sy, r.bottom - b('Bottom') * sy],
         ell: x && !quad && s.overflowX !== 'visible' && s.textOverflow !== 'clip'
           ? ellipsis(e, s, x, sx) : null});
@@ -6125,9 +6176,9 @@ _CLOSED_SLOT_HIDDEN_JS = (
   // root's overflow, and the body's, may be the viewport's.
   const clipFor = pos => {
     const clip = [-Infinity, -Infinity, Infinity, Infinity], quads = [], ells = [];
-    for (const {e, position, holds, quad, x, y, ell} of boxes) {
+    for (const {e, position, holds, holdsAbs, quad, x, y, ell} of boxes) {
       if (pos === 'fixed' && !holds) continue;
-      if (pos === 'absolute' && position === 'static' && !holds) continue;
+      if (pos === 'absolute' && !holdsAbs) continue;
       pos = position;
       if (e === document.documentElement || e === document.body) continue;
       if (quad) {
@@ -6151,7 +6202,7 @@ _CLOSED_SLOT_HIDDEN_JS = (
       const s = getComputedStyle(e);
       if (s.display !== 'contents'
           && !(pos === 'fixed' && !holdsFixed(s))
-          && !(pos === 'absolute' && s.position === 'static' && !holdsFixed(s))) {
+          && !(pos === 'absolute' && !holdsAbsolute(s))) {
         pos = s.position;
       }
       if (e === n) break;
@@ -6313,16 +6364,19 @@ _TEXT_SHOWN_JS = (
 #: height, dx, dy]`` of the first quad of it left inside every box around
 #: it that clips it (its own box too, unless the text is set out of it, as
 #: :data:`_LOOK_JS` cuts generated text), ``dx, dy`` that quad's offset
-#: from the element's own box, in whole pixels; null for none: one clipped
-#: outside its button is no part of the label. A "SaveDrop" shifted 4ch
-#: left in a 4ch button, "Save" to "Drop" on show, moves by that offset,
-#: while a page scrolled under an unchanged button moves both alike.
+#: from ``origin``, the top left corner of the control it is pressed as (or
+#: of the element hit), in whole pixels; null for none: one clipped outside
+#: its button is no part of the label. A "SaveDrop" shifted 4ch left in a
+#: 4ch button, "Save" to "Drop" on show, moves by that offset, the pseudo
+#: itself or any box between it and the button moved (a span sliding in
+#: the button carries its ::before with it), while a page scrolled under
+#: an unchanged button moves both alike.
 _PSEUDO_PLACE_JS = (
-    "function (which, quads) {"
+    "function (which, quads, origin) {"
     + _LOOK_JS
     + """
   const clip = clipBox(this, true, getComputedStyle(this, which).position);
-  const own = this.getBoundingClientRect();
+  const own = {left: origin[0], top: origin[1]};
   for (const q of quads) {
     const P = [[q[0], q[1]], [q[2], q[3]], [q[4], q[5]], [q[6], q[7]]];
     if (shownArea(P, clip.quads, clip) > 0.25) {
@@ -6334,6 +6388,14 @@ _PSEUDO_PLACE_JS = (
   return null;
 }"""
 )
+
+
+#: Run on an element (``this``), in a closed shadow root too: its box's top
+#: left corner on the viewport, ``[x, y]``.
+_CORNER_JS = """function () {
+  const r = this.getBoundingClientRect();
+  return [r.left, r.top];
+}"""
 
 
 def _drawn_first(a: Sequence[float], b: Sequence[float]) -> bool:
@@ -6474,6 +6536,7 @@ def _flat_tree_node(devtools: Any, px: float, py: float) -> FlatHit | None:
             break
         key = up.get(key)
     styles: dict[int, tuple[bool, bool, str, str]] = {}
+    control_box: list[float] = []
 
     def call(object_id: str, js: str, *args: Any) -> Any:
         return devtools.send(
@@ -6506,7 +6569,23 @@ def _flat_tree_node(devtools: Any, px: float, py: float) -> FlatHit | None:
                 ).get("quads", [])
                 if not quads:
                     continue
-                places[which] = call(object_id, _PSEUDO_PLACE_JS, f"::{which}", quads)
+                if not control_box:
+                    # The control's own corner (the element hit, with none):
+                    # generated text is placed from it, whatever box between
+                    # moved.
+                    corner = shown["backendNodeId"]
+                    while nodes[corner].get("pseudoType") or (
+                        nodes[corner]["nodeType"] != 1
+                    ):
+                        corner = up[corner]
+                    held = devtools.send("DOM.resolveNode", {"backendNodeId": corner})[
+                        "object"
+                    ]["objectId"]
+                    control_box.extend(call(held, _CORNER_JS))
+                    devtools.send("Runtime.releaseObject", {"objectId": held})
+                places[which] = call(
+                    object_id, _PSEUDO_PLACE_JS, f"::{which}", quads, control_box
+                )
                 if places[which] is None:
                     texts[which] = ""
                 else:
@@ -6868,12 +6947,26 @@ class _PlaywrightPager:
         got = k.page.evaluate(_EMPTY_ALONE_JS, [[sel, None] for sel in sels])
         if got == _NOT_CSS:
             # A selector only Playwright parses: the elements it finds now,
-            # each still checked for being shown in the one task.
-            found = [
-                [sel, [k._bind(h, left) for h in k.page.query_selector_all(sel)]]
-                for sel in sels
-            ]
-            got = k.page.evaluate(_EMPTY_ALONE_JS, found)
+            # each still checked for being shown in the one task. Its
+            # queries are separate looks, so the whole is taken twice: a
+            # marker whose text changed between them ('text="No rows"' gone
+            # to "Loading" as the rows went) no longer matches the second
+            # time, or matches other elements, and is no end.
+            def look() -> tuple[list[Any], Any]:
+                found = [
+                    [sel, [k._bind(h, left) for h in k.page.query_selector_all(sel)]]
+                    for sel in sels
+                ]
+                return found, k.page.evaluate(_EMPTY_ALONE_JS, found)
+
+            before, got = look()
+            if got is True:
+                after, got = look()
+                if got is True and not k.page.evaluate(
+                    "([a, b]) => a.length === b.length && a.every((e, i) => e === b[i])",
+                    [before[0][1], after[0][1]],
+                ):
+                    got = False
         k._still_home(left)
         if got == _UNREADABLE:
             raise Escalation("STALE_PAGE", "the page shows text that cannot be read")

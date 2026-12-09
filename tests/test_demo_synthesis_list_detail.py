@@ -1026,3 +1026,25 @@ def test_the_empty_marker_over_a_counted_row_is_no_end() -> None:
     with pytest.raises(Escalation) as exc:
         _collect(pager)
     assert exc.value.code == "STALE_PAGE"
+
+
+class RowBackAtTheEndPager(ScriptedPager):
+    """Codex R36: the row is hidden as the rows are counted, then shows
+    again beside the empty marker: one look (``empty_without_items``) sees
+    both."""
+
+    def item_count(self) -> int:
+        return 0
+
+    def empty_shown(self) -> bool:
+        return True
+
+    def empty_without_items(self) -> bool:
+        return False
+
+
+def test_no_rows_counted_ends_the_list_only_on_one_look_at_marker_and_rows() -> None:
+    pager = RowBackAtTheEndPager([[_item(1)]])
+    with pytest.raises(Escalation) as exc:
+        _collect(pager)
+    assert exc.value.code == "STALE_PAGE"

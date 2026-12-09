@@ -2224,7 +2224,13 @@ class _PixelListDetailPager(_PixelPager):
         return _ordered_digest([" ".join(w.text for w in row) for row in rows])
 
     def item_count(self) -> int:
-        return len(_rows(self.k._find(self.a["item_anchor"])))
+        """The rows :meth:`open_item` can open: a table's first row holds its
+        column headers, no item, as the kernel reads and clicks it."""
+        anchor = self.a["item_anchor"]
+        rows = len(_rows(self.k._find(anchor)))
+        if _parse_selector(self.k.catalog.spec(anchor).selector).kind == "table":
+            return max(0, rows - 1)
+        return rows
 
     def open_item(self, index: int) -> None:
         anchor = self.a["item_anchor"]

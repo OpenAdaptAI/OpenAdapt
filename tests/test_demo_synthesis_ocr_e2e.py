@@ -4474,6 +4474,96 @@ def test_dialog_controls_stand_apart_for_a_card_builder_without_the_mark(
     spread = card_ocr_words(words)
     assert [w.text for w in spread] == [w.text for w in words]
     assert segments(spread) == [["Visit reminder: confirm"], ["Continue", "Dismiss"]]
-    # Flow's own OcrWord keeps the mark: the words go as they are.
-    monkeypatch.undo()
+
+    # A Flow whose OcrWord keeps the mark (4.3 on): the words go as they
+    # are, whichever Flow is installed here.
+    @dataclasses.dataclass(frozen=True)
+    class MarkedOcrWord:
+        text: str
+        x: int = 0
+        y: int = 0
+        width: int = 0
+        height: int = 0
+        confidence: float = 1.0
+        interactive: bool = False
+
+    monkeypatch.setattr(card, "OcrWord", MarkedOcrWord)
     assert card_ocr_words(words) == words
+
+
+def test_staggered_dialog_controls_stand_apart_for_a_card_builder_without_the_mark(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Codex R36: Approve, Back and Cancel a few pixels off one line each.
+    # openadapt-flow 4.2.0 groups rows by a running middle, so all three
+    # share one row, 10 px apart: no two controls may be left near enough
+    # to join, whichever line each was read on.
+    import dataclasses
+
+    import openadapt_flow.pixel_prepare_card as card
+
+    from openadapt.demo_synthesis import card_ocr_words, ocr_word
+
+    real = card.OcrWord
+
+    @dataclasses.dataclass(frozen=True)
+    class OcrWord:
+        text: str
+        x: int = 0
+        y: int = 0
+        width: int = 0
+        height: int = 0
+        confidence: float = 1.0
+
+    def control(text: str, x: int, y: int) -> Any:
+        return ocr_word(
+            OcrWord, text=text, x=x, y=y, width=70, height=20, interactive=True
+        )
+
+    words = [
+        ocr_word(OcrWord, text="Leave", x=20, y=20, width=50, height=20),
+        ocr_word(OcrWord, text="page?", x=76, y=20, width=50, height=20),
+        control("Approve", 20, 60),
+        control("Back", 180, 68),
+        control("Cancel", 100, 74),
+    ]
+
+    def segments(ws: list[Any]) -> list[list[str]]:
+        plain = [
+            real(text=w.text, x=w.x, y=w.y, width=w.width, height=w.height) for w in ws
+        ]
+        return card._group_ocr_rows(plain)
+
+    assert segments(words) == [["Leave page?"], ["Approve Cancel Back"]]
+    monkeypatch.setattr(card, "OcrWord", OcrWord)
+    spread = card_ocr_words(words)
+    assert [w.text for w in spread] == [w.text for w in words]
+    assert segments(spread) == [["Leave page?"], ["Approve", "Back", "Cancel"]]
+
+
+def test_a_tables_header_row_is_no_list_item() -> None:
+    # Codex R36: a table's first row holds its column headers: one data row
+    # under it is one item, as the kernel opens it.
+    import dataclasses
+
+    from openadapt_flow.pixel_prepare_card import OcrWord
+
+    from openadapt.demo_synthesis_pixel import _PixelListDetailPager
+
+    cat = pixel_catalog()
+    table = AnchorSpec("doses", "table:0,0,400,100", "control", "Dose table")
+    cat = dataclasses.replace(cat, anchors={**cat.anchors, "doses": table})
+    words = [
+        OcrWord(text="Dose", x=40, y=20, width=60, height=20),
+        OcrWord(text="Status", x=200, y=20, width=60, height=20),
+        OcrWord(text="Dose A", x=40, y=50, width=60, height=20),
+        OcrWord(text="Open", x=200, y=50, width=60, height=20),
+    ]
+    kernel = _fake_kernel(_FakeScreen(), cat, words=words)
+    pager = _PixelListDetailPager(kernel, item_anchor="doses", fields={})
+    assert pager.item_count() == 1
+    png = kernel.screenshot()
+    assert kernel._anchor_read("doses", 0, png)[1] == "Dose A Open"
+    with pytest.raises(Escalation) as exc:
+        kernel._anchor_read("doses", 1, png)
+    assert exc.value.code == "UNKNOWN_ANCHOR"
