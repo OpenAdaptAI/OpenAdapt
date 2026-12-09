@@ -260,8 +260,10 @@ def _file_signer(path: Path, env: Mapping[str, str], *, label: str) -> SealSigne
     unreadable = f"{label} is not a readable PEM private key"
     try:
         with PinnedKeyDir(path.parent) as pinned:
-            try:
-                data, mode = pinned.read_key(path.name)
+            try:  # its mode is checked before any of it is read
+                data, _ = pinned.read_key(
+                    path.name, check_mode=lambda mode: _check_file_mode(label, mode)
+                )
             except (FileNotFoundError, NotADirectoryError, NotRegularFile) as exc:
                 raise KeyUnavailable(
                     "key_unavailable", f"no key file at {label}"
@@ -270,7 +272,6 @@ def _file_signer(path: Path, env: Mapping[str, str], *, label: str) -> SealSigne
                 raise KeyUnavailable(
                     "key_unavailable", f"{unreadable} ({exc})"
                 ) from exc
-            _check_file_mode(label, mode)
             passphrase = env.get(ENV_KEY_PASSPHRASE)
             try:
                 key = serialization.load_pem_private_key(

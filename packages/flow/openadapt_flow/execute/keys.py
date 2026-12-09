@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import functools
 import hashlib
 import json
 import os
@@ -15,9 +16,10 @@ import stat
 import sys
 import threading
 import time
-from collections.abc import Iterator
-from pathlib import Path
+from collections.abc import Callable, Iterable, Iterator
+from pathlib import Path, PurePath
 from types import TracebackType
+from typing import TypeVar
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
@@ -35,6 +37,9 @@ _PUB_NAME = "ed25519.pub"
 _ROLE_NAME = "ed25519.role.json"
 #: Held while a key is generated, so callers racing on first use get one key.
 _LOCK_NAME = ".ed25519.lock"
+#: Held in a data dir while a role is bound in its own or its demo key slot,
+#: so a key copied into both cannot be given both roles at once.
+_ROLE_LOCK_NAME = ".key-role.lock"
 _THREAD_LOCKS: dict[str, threading.Lock] = {}
 _THREAD_LOCKS_GUARD = threading.Lock()
 
@@ -63,24 +68,36 @@ def load_or_create_private_key(
     every caller racing on an empty directory gets the one key on disk. With
     ``demo``, the key is bound to that role (:func:`bind_key_role`, checking
     ``extra_key_dirs`` too) before it is returned, so it never signs
-    anything under the other role.
+    anything under the other role. The role is bound while the directory
+    the key was read from is still held open, so the key file is resolved
+    once.
     """
-    key = _load_or_create(_logical_path(Path(data_dir)).resolve(), demo=demo)
+    bind = None
     if demo is not None:
-        bind_key_role(data_dir, key, demo=demo, extra_key_dirs=extra_key_dirs)
-    return key
+        bind = functools.partial(
+            bind_key_role, data_dir, demo=demo, extra_key_dirs=extra_key_dirs
+        )
+    return _load_or_create(
+        _logical_path(Path(data_dir)).resolve(), demo=demo, bind=bind
+    )
 
 
-def _load_or_create(data_dir: Path, *, demo: bool | None = None) -> Ed25519PrivateKey:
+#: Binds a key's role, given the key and the directory it was read from.
+_Bind = Callable[..., None]
+
+
+def _load_or_create(
+    data_dir: Path, *, demo: bool | None = None, bind: _Bind | None = None
+) -> Ed25519PrivateKey:
 
     directory = key_dir(data_dir)
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / _KEY_NAME
     if os.path.lexists(path):  # a FIFO or a dangling link is refused, not replaced
-        return _with_public_half(directory, _load(path, demo=demo))
+        return _with_public_half(directory, _load(path, demo=demo, bind=bind))
     with _first_use_lock(directory):
         if os.path.lexists(path):  # another caller generated it meanwhile
-            return _with_public_half(directory, _load(path, demo=demo))
+            return _with_public_half(directory, _load(path, demo=demo, bind=bind))
         key = Ed25519PrivateKey.generate()
         pem = key.private_bytes(
             encoding=serialization.Encoding.PEM,
@@ -90,9 +107,10 @@ def _load_or_create(data_dir: Path, *, demo: bool | None = None) -> Ed25519Priva
         # The private key first, published by exclusive create, so one key
         # wins even where no cross-process lock exists; a loser adopts the
         # winner's key. Only then the public half, always derived from the
-        # key on disk, so a caller stopped mid-race never leaves its own.
-        if not _publish_exclusive(path, pem, mode=0o600):
-            key = _load(path, demo=demo)
+        # key on disk, so a caller stopped mid-race never leaves its own. A
+        # role is bound to the key read back from disk.
+        if not _publish_exclusive(path, pem, mode=0o600) or bind is not None:
+            key = _load(path, demo=demo, bind=bind)
         return _with_public_half(directory, key)
 
 
@@ -418,7 +436,14 @@ def _break_legacy_lock(lock_dir: Path) -> None:
 @contextlib.contextmanager
 def _publish_dir_lock(path: Path) -> Iterator[None]:
     """Hold ``<path>.publish.lock``, published already owned (see above)."""
-    lock_dir = path.with_name(f"{path.name}.publish.lock")
+    with _owned_dir_lock(path.with_name(f"{path.name}.publish.lock")):
+        yield
+
+
+@contextlib.contextmanager
+def _owned_dir_lock(lock_dir: Path) -> Iterator[None]:
+    """Hold ``lock_dir``, published already owned, waiting for a live holder
+    and clearing one that died (see above)."""
     while True:
         token = _acquire_owned_dir(lock_dir)
         if token is not None:
@@ -431,22 +456,28 @@ def _publish_dir_lock(path: Path) -> Iterator[None]:
         _release_owned_dir(lock_dir, token)
 
 
-def _load(path: Path, *, demo: bool | None = None) -> Ed25519PrivateKey:
+def _load(
+    path: Path, *, demo: bool | None = None, bind: _Bind | None = None
+) -> Ed25519PrivateKey:
     """The key at ``path``, read from its resolved directory held open, so
     with ``demo`` its role record and the issuer archives in that directory,
     its parent and its grandparent are checked in the same directories the
-    key came from, before the directory is let go."""
-    try:
-        real = Path(path).resolve(strict=True)
-        with PinnedKeyDir(real.parent) as pinned:
+    key came from, and with ``bind`` its role is bound there (given the key
+    and the :class:`PinnedKeyDir`), before the directory is let go."""
+    with contextlib.ExitStack() as stack:
+        try:
+            real = Path(path).resolve(strict=True)
+            pinned = stack.enter_context(PinnedKeyDir(real.parent))
             data, _ = pinned.read_key(real.name)
             loaded = serialization.load_pem_private_key(data, password=None)
             if not isinstance(loaded, Ed25519PrivateKey):
                 raise ValueError(f"execute-ref key is not Ed25519: {path}")
             if demo is not None:
                 pinned.check_role(loaded, demo=demo)
-    except OSError as exc:
-        raise ValueError(f"execute-ref key {path} cannot be read ({exc})") from exc
+        except OSError as exc:
+            raise ValueError(f"execute-ref key {path} cannot be read ({exc})") from exc
+        if bind is not None:
+            bind(loaded, pinned=pinned)
     return loaded
 
 
@@ -462,15 +493,23 @@ _SEARCH_FLAG: int = getattr(os, "O_SEARCH", 0) or getattr(os, "O_PATH", 0)
 _DIR_FDS = os.open in os.supports_dir_fd and hasattr(os, "O_DIRECTORY")
 
 
-def _read_regular(path: str | Path, *, dir_fd: int | None = None) -> tuple[bytes, int]:
+def _read_regular(
+    path: str | Path,
+    *,
+    dir_fd: int | None = None,
+    check_mode: Callable[[int], None] | None = None,
+) -> tuple[bytes, int]:
     """The bytes and mode of the regular file at ``path``. Its ``fstat`` is
     taken before anything is read: a directory, FIFO or device raises
-    :class:`NotRegularFile` at once, and a symlink there raises ``OSError``."""
+    :class:`NotRegularFile` at once, a symlink there raises ``OSError``, and
+    ``check_mode`` sees the mode before the first byte is read."""
     fd = os.open(path, _READ_FLAGS, dir_fd=dir_fd)
     try:
         mode = os.fstat(fd).st_mode
         if not stat.S_ISREG(mode):
             raise NotRegularFile(errno.EINVAL, "not a regular file", str(path))
+        if check_mode is not None:
+            check_mode(mode)
         chunks = []
         while chunk := os.read(fd, 1 << 16):
             chunks.append(chunk)
@@ -507,6 +546,8 @@ class PinnedKeyDir:
         parent = self.directory.parent
         self.levels = (self.directory, parent, parent.parent)
         self.fds: tuple[int, ...] | None = None
+        #: The key file last read, whose own role record is checked too.
+        self.key_name = _KEY_NAME
 
     def __enter__(self) -> PinnedKeyDir:
         if not _DIR_FDS:
@@ -537,32 +578,34 @@ class PinnedKeyDir:
             os.close(fd)
         self.fds = None
 
-    def read_key(self, name: str) -> tuple[bytes, int]:
-        """The key file ``name`` in the directory, and its mode."""
+    def read_key(
+        self, name: str, *, check_mode: Callable[[int], None] | None = None
+    ) -> tuple[bytes, int]:
+        """The key file ``name`` in the directory, and its mode, which
+        ``check_mode`` sees before any of it is read."""
+        self.key_name = name
         if self.fds is None:
-            return _read_regular(self.directory / name)
-        return _read_regular(name, dir_fd=self.fds[0])
+            return _read_regular(self.directory / name, check_mode=check_mode)
+        return _read_regular(name, dir_fd=self.fds[0], check_mode=check_mode)
 
     def check_role(
         self, key: Ed25519PrivateKey | Ed25519PublicKey, *, demo: bool
     ) -> None:
         """:func:`check_key_role` for the directory, read through the held
-        descriptors: ``ValueError`` when its role record or an issuer
-        archive at any level records ``key`` with the other role, or cannot
-        be read."""
+        descriptors: ``ValueError`` when its role records (the directory's
+        and the key file's own) or an issuer archive at any level records
+        ``key`` with the other role, or cannot be read."""
         if self.fds is None:
-            check_key_role(key, demo=demo, key_dir=self.directory)
+            check_key_role(
+                key, demo=demo, key_dir=self.directory, pem_name=self.key_name
+            )
             return
         public = key.public_key() if isinstance(key, Ed25519PrivateKey) else key
-        where = self.directory / _ROLE_NAME
-        try:
-            role: bytes | None = _read_regular_bytes(_ROLE_NAME, dir_fd=self.fds[0])
-        except FileNotFoundError:
-            role = None
-        except OSError as exc:
-            raise ValueError(f"key role record {where} cannot be read ({exc})") from exc
-        if role is not None:
-            check_role_slot(public, where, demo=demo, data=role)
+        for name in _role_names(self.key_name):
+            where = self.directory / name
+            role = _role_bytes(where, self.fds[0])
+            if role is not None:
+                check_role_slot(public, where, demo=demo, data=role)
         fingerprint = fingerprint_of(public)
         for fd, data_dir in zip(self.fds, self.levels):
             data = _read_issuer_at(fd, data_dir, fingerprint)
@@ -757,13 +800,7 @@ def _read_record(path: Path, data: bytes | None = None) -> object:
     it, is a record that cannot be read (``ValueError``), never an absent
     one."""
     if data is None:
-        try:
-            data = _read_regular_bytes(path)
-        except FileNotFoundError:
-            for name in (path, *path.parents):
-                if os.path.islink(name) and not os.path.exists(name):
-                    raise ValueError(f"{name} is a symlink to nothing") from None
-            raise
+        data = _read_record_bytes(path)
     return json.loads(
         data.decode("ascii"),
         object_pairs_hook=_no_duplicate_keys,
@@ -771,29 +808,74 @@ def _read_record(path: Path, data: bytes | None = None) -> object:
     )
 
 
-def _logical_path(raw: Path) -> Path:
+def _read_record_bytes(path: Path) -> bytes:
+    """The bytes of the record at ``path``; ``FileNotFoundError`` only when
+    nothing is there, never for a symlink to nothing at ``path`` or above."""
+    try:
+        return _read_regular_bytes(path)
+    except FileNotFoundError:
+        for name in (path, *path.parents):
+            if os.path.islink(name) and not os.path.exists(name):
+                raise ValueError(f"{name} is a symlink to nothing") from None
+        raise
+
+
+_P = TypeVar("_P", bound=PurePath)
+
+
+def _logical_path(
+    raw: _P,
+    *,
+    cwd: _P | None = None,
+    drive_cwd: Callable[[str], str] = os.path.abspath,
+) -> _P:
     """``raw`` made absolute the way the OS walks it, with its symlinks
-    kept: each ``..`` steps out of the directory reached so far as resolved
-    (so ``link/..`` is the link target's parent), while every other
-    component stays as written, so ``sub/../alias/key.pem`` keeps ``alias``
-    and the archive beside it. A ``..`` after a name that is missing or no
-    directory raises ``FileNotFoundError`` or ``NotADirectoryError``, as the
-    OS refuses to open it; the last component need not exist."""
-    raw = Path(raw)
-    cur = Path(raw.anchor) if raw.is_absolute() else Path(os.getcwd())
+    kept. A ``..`` steps out of the directory reached so far: a symlink's
+    target's parent (so ``link/..`` is resolved, as the OS walks it), an
+    ordinary directory's parent as written (so ``alias/sub/..`` keeps
+    ``alias``). Every other component stays as written, so
+    ``sub/../alias/key.pem`` keeps ``alias`` and the archive beside it. A
+    ``..`` out of a name that is missing, no directory, or not searchable
+    raises ``FileNotFoundError``, ``NotADirectoryError`` or
+    ``PermissionError``, as the OS refuses to walk it; the last component
+    need not exist. A Windows path keeps its anchor: ``\\vault`` is on the
+    current (``cwd``) drive, and ``D:item`` is relative to drive ``D:``'s
+    own current directory (``drive_cwd``)."""
+    cur = _walk_start(raw, cwd, drive_cwd)
     for part in raw.parts[1:] if raw.anchor else raw.parts:
         if part == ".":
             continue
         if part == "..":
-            real = cur.resolve(strict=True)
-            if not real.is_dir():
-                raise NotADirectoryError(
-                    errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(cur)
-                )
-            cur = real.parent
+            here = Path(cur)
+            os.stat(here / "..")  # as the OS walks it: exists, a dir, searchable
+            if here.is_symlink():
+                cur = type(raw)(here.resolve(strict=True).parent)
+            else:
+                cur = cur.parent
         else:
             cur = cur / part
     return cur
+
+
+def _walk_start(raw: _P, cwd: _P | None, drive_cwd: Callable[[str], str]) -> _P:
+    """Where the OS starts walking ``raw``: its anchor, the current drive's
+    root for a rooted path with no drive, a drive's current directory for a
+    drive-relative path, or the current directory."""
+    cls = type(raw)
+
+    def here() -> _P:
+        return cls(os.getcwd()) if cwd is None else cwd
+
+    if raw.is_absolute():
+        return cls(raw.anchor)
+    if raw.root:  # \vault: rooted on the current drive
+        return cls(here().drive + raw.root)
+    if raw.drive:  # D:item: relative to that drive's current directory
+        current = here()
+        if raw.drive.casefold() == current.drive.casefold():
+            return current
+        return cls(drive_cwd(raw.drive))
+    return here()
 
 
 def _spellings(path: Path) -> tuple[Path, ...]:
@@ -804,17 +886,43 @@ def _spellings(path: Path) -> tuple[Path, ...]:
     return tuple(dict.fromkeys((logical, logical.resolve())))
 
 
+def _role_names(pem_name: str) -> tuple[str, ...]:
+    """The role records read for the key file ``pem_name``: its directory's
+    and, for a key not named ``ed25519.pem``, its own."""
+    return tuple(dict.fromkeys((_ROLE_NAME, _role_name(pem_name))))
+
+
+def _role_name(pem_name: str) -> str:
+    """The role record bound for the key file ``pem_name``: ``ed25519.pem``
+    keeps ``ed25519.role.json``; any other name has its own, so keys
+    provisioned side by side never share one."""
+    return _ROLE_NAME if pem_name == _KEY_NAME else f"{pem_name}.role.json"
+
+
+def _role_bytes(path: Path, dir_fd: int | None = None) -> bytes | None:
+    """The role record at ``path`` (read by name through the open directory
+    ``dir_fd``, where given); ``None`` only when nothing is there. One that
+    cannot be read raises ``ValueError``."""
+    try:
+        if dir_fd is None:
+            return _read_record_bytes(path)
+        return _read_regular_bytes(path.name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ValueError(f"key role record {path} cannot be read ({exc})") from exc
+
+
 def _publish_role_record(path: Path, key: Ed25519PrivateKey, *, demo: bool) -> None:
     """Publish ``key``'s public half and role at ``path`` by exclusive
     create, never replacing it. A record already there must name this key
     with this role, and then nothing is written; one that names another, or
     cannot be read, is refused and left in place."""
     public_raw = _public_raw(key)
-    try:
-        _check_role_record(path, public_raw, demo=demo)
+    current = _role_bytes(path)
+    if current is not None:
+        _check_role_record(path, public_raw, demo=demo, data=current)
         return
-    except FileNotFoundError:
-        pass
     record = {"public_key_hex": public_raw.hex(), "demo": bool(demo)}
     path.parent.mkdir(parents=True, exist_ok=True)
     data = (json.dumps(record, sort_keys=True) + "\n").encode("ascii")
@@ -874,6 +982,7 @@ def bind_key_role(
     *,
     demo: bool,
     extra_key_dirs: tuple[Path, ...] = (),
+    pinned: PinnedKeyDir | None = None,
 ) -> None:
     """Bind ``key``, loaded from ``directory`` by
     :func:`load_or_create_private_key`, to one role inside its own key
@@ -884,31 +993,79 @@ def bind_key_role(
     than given a new role. ``directory`` is checked as written and resolved,
     so ``.`` finds the same archive above it as its absolute path, and a
     ``keys`` reached through a symlink finds the archives on both sides.
-    So are the directory an ``ed25519.pem`` symlink points into, the other
-    role's slot beside it (``demo/keys`` under a data dir, ``keys`` beside
-    a ``demo`` one), and each of ``extra_key_dirs``, all before anything is
-    written: a refused key leaves no role record. A key reached through an
-    ``ed25519.pem`` symlink is bound in its target's directory first, so
-    every slot that links to one key shares that one first binding; where
-    that directory cannot take the record, the key is refused."""
+    So are the directory the key was read from (``pinned``, held open since;
+    without it, where ``ed25519.pem`` resolves now), the other role's slot
+    beside each spelling (``demo/keys`` under a data dir, ``keys`` beside a
+    ``demo`` one, so an alias of ``worker/demo`` checks ``worker/keys``),
+    and each of ``extra_key_dirs``. The records about to be written must be
+    absent or already name this key with this role. All of that is checked
+    before anything is written: a refused key leaves no record anywhere.
+
+    A key read through a symlink is bound in its target's directory first,
+    so every slot that links to one key shares that one first binding (an
+    ``ed25519.pem`` in ``ed25519.role.json``, any other key file in its own
+    ``<name>.role.json``); where that directory cannot take the record, the
+    key is refused. Publication holds a lock in each data dir involved, so a
+    key copied into both of one data dir's slots gets one role."""
     spellings = _spellings(directory)
     slot = key_dir(spellings[-1]).resolve()
-    pem_dir = (slot / _KEY_NAME).resolve().parent
-    logical = spellings[0]
-    others = [key_dir(logical / DEMO_KEY_DIR)]
-    if logical.name == DEMO_KEY_DIR:
-        others.append(key_dir(logical.parent))
-    checked = (key_dir(logical), pem_dir, *others, *extra_key_dirs)
-    for one in dict.fromkeys(checked):
-        check_key_role(key, demo=demo, key_dir=one)
+    if pinned is None:
+        pem = (slot / _KEY_NAME).resolve()
+        pem_dir, pem_name = pem.parent, pem.name
+    else:
+        pem_dir, pem_name = pinned.directory, pinned.key_name
+    others: list[Path] = []
+    for one in spellings:
+        others.append(key_dir(one / DEMO_KEY_DIR))
+        if one.name == DEMO_KEY_DIR:
+            others.append(key_dir(one.parent))
+    checked = (key_dir(spellings[0]), *others, *extra_key_dirs)
+    records = [slot / _ROLE_NAME]
     if pem_dir != slot:
-        try:
-            _publish_role_record(pem_dir / _ROLE_NAME, key, demo=demo)
-        except OSError as exc:
-            raise ValueError(
-                f"{pem_dir} cannot record the role of the key it holds ({exc})"
-            ) from exc
-    _publish_role_record(slot / _ROLE_NAME, key, demo=demo)
+        records.insert(0, pem_dir / _role_name(pem_name))
+    public_raw = _public_raw(key)
+
+    def unwritten() -> list[Path]:
+        for one in dict.fromkeys(checked):
+            check_key_role(key, demo=demo, key_dir=one)
+        if pinned is not None:
+            pinned.check_role(key, demo=demo)
+        else:
+            check_key_role(key, demo=demo, key_dir=pem_dir, pem_name=pem_name)
+        missing = []
+        for path in records:
+            data = _role_bytes(path)
+            if data is None:
+                missing.append(path)
+            else:
+                _check_role_record(path, public_raw, demo=demo, data=data)
+        return missing
+
+    if not unwritten():
+        return
+    homes = (one.parent if one.name == DEMO_KEY_DIR else one for one in spellings)
+    with _role_locks(home.resolve() for home in homes):
+        for path in unwritten():
+            if path.parent == slot:
+                _publish_role_record(path, key, demo=demo)
+                continue
+            try:
+                _publish_role_record(path, key, demo=demo)
+            except OSError as exc:
+                raise ValueError(
+                    f"{pem_dir} cannot record the role of the key it holds ({exc})"
+                ) from exc
+
+
+@contextlib.contextmanager
+def _role_locks(homes: Iterable[Path]) -> Iterator[None]:
+    """Hold each data dir's role lock, in one order, so binders never
+    deadlock."""
+    with contextlib.ExitStack() as stack:
+        for home in sorted(set(homes), key=str):
+            home.mkdir(parents=True, exist_ok=True)
+            stack.enter_context(_owned_dir_lock(home / _ROLE_LOCK_NAME))
+        yield
 
 
 def check_key_role(
@@ -917,9 +1074,10 @@ def check_key_role(
     demo: bool,
     key_dir: Path,
     archives: tuple[Path, ...] = (),
+    pem_name: str = _KEY_NAME,
 ) -> None:
     """Refuse ``key`` for this role, writing nothing, when the role record
-    in ``key_dir`` or an issuer archive in ``key_dir``, its parent, its
+    in ``key_dir`` (or the key file ``pem_name``'s own) or an issuer archive in ``key_dir``, its parent, its
     grandparent (the data dir's parent, where a demo key's worker archives
     it), or any of ``archives`` records it with the other role, or cannot be
     read. Only a record that is not there at all is no record. A role record
@@ -927,7 +1085,8 @@ def check_key_role(
     key, not this one. Each directory is checked as written and resolved,
     with the same ancestors on both sides of a symlink."""
     public = key.public_key() if isinstance(key, Ed25519PrivateKey) else key
-    check_role_slot(public, Path(key_dir).resolve() / _ROLE_NAME, demo=demo)
+    for name in _role_names(pem_name):
+        check_role_slot(public, Path(key_dir).resolve() / name, demo=demo)
     fingerprint = fingerprint_of(public)
     dirs = (
         *(p for d in _spellings(key_dir) for p in (d, d.parent, d.parent.parent)),

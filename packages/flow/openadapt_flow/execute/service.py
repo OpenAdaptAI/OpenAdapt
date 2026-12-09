@@ -37,7 +37,6 @@ from openadapt_flow.execute.dispatch import (
 from openadapt_flow.execute.keys import (
     DEMO_KEY_DIR,
     archived_issuer,
-    bind_key_role,
     fingerprint_of,
     load_or_create_private_key,
     load_or_create_token,
@@ -95,18 +94,20 @@ class ExecuteService:
         self.data_dir = Path(data_dir).expanduser()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self._key: Ed25519PrivateKey = load_or_create_private_key(self.data_dir)
+        # Each key's role is bound as it is loaded, checked in the directory
+        # it was read from.
+        self._key: Ed25519PrivateKey = load_or_create_private_key(
+            self.data_dir, demo=False
+        )
         self.token = load_or_create_token(self.data_dir, token)
         self.fingerprint = fingerprint_of(self._key.public_key())
         # Runs on the bundled synthetic demo app are signed with a separate
         # demo key, so a client that pins this worker's key never accepts a
         # seal about a synthetic app as proof about a real system.
         self._demo_key: Ed25519PrivateKey = load_or_create_private_key(
-            self.data_dir / DEMO_KEY_DIR
+            self.data_dir / DEMO_KEY_DIR, demo=True
         )
         self.demo_fingerprint = fingerprint_of(self._demo_key.public_key())
-        bind_key_role(self.data_dir, self._key, demo=False)
-        bind_key_role(self.data_dir / DEMO_KEY_DIR, self._demo_key, demo=True)
         remember_issuer(self.data_dir, self._key, demo=False)
         remember_issuer(self.data_dir, self._demo_key, demo=True)
         self.runner = runner or functools.partial(

@@ -50,7 +50,6 @@ from pydantic import ValidationError
 from openadapt_flow.execute.keys import (
     DEMO_KEY_DIR,
     archived_issuer,
-    bind_key_role,
     fingerprint_of,
     load_or_create_private_key,
     load_or_create_token,
@@ -355,14 +354,16 @@ class RewardWorker:
                 "the demo key signs only contracts about a bundled synthetic "
                 "app; give this contract another key_dir"
             )
-        self._key: Ed25519PrivateKey = load_or_create_private_key(self.key_dir)
+        # The role is bound in the key directory itself, as the key is read
+        # from it, so a worker with another data dir sharing it can never
+        # give the key the other role; and in the same issuer archive Execute
+        # keeps, so an envelope signed by a key since replaced still verifies
+        # under its recorded role.
+        self._key: Ed25519PrivateKey = load_or_create_private_key(
+            self.key_dir, demo=self.synthetic_app
+        )
         self.token = load_or_create_token(self.data_dir, token)
         self.fingerprint = fingerprint_of(self._key.public_key())
-        # The role is bound in the key directory itself, so a worker with
-        # another data dir sharing it can never give the key the other role;
-        # and in the same issuer archive Execute keeps, so an envelope signed
-        # by a key since replaced still verifies under its recorded role.
-        bind_key_role(self.key_dir, self._key, demo=self.synthetic_app)
         remember_issuer(self.data_dir, self._key, demo=self.synthetic_app)
         self.oracle: OracleAdapter = oracle or build_oracle(
             self.bundle.oracle, self.bundle.directory
