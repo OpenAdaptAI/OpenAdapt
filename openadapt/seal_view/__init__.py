@@ -358,9 +358,12 @@ def write_seal_page(
     if keys is None:
         keys = local_keys()
         if synthetic:
-            from openadapt_flow.offline_seal import demo_signer_for, seal_home
-
-            demo_key = demo_signer_for(seal_home()).registry_entry()
+            try:
+                from openadapt_flow.offline_seal import demo_signer_for, seal_home
+            except ImportError:  # an older openadapt-flow: no demo key to pin
+                pass
+            else:
+                demo_key = demo_signer_for(seal_home()).registry_entry()
         # A page forwarded to someone else stays a local check, not third-party proof.
         host = {
             "trustWords": "checked against this computer's signing key",

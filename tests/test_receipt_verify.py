@@ -29,6 +29,28 @@ from openadapt.cli import main
 BUNDLE = "2" * 64
 
 
+def _synthetic_flow() -> bool:
+    """The installed openadapt-flow signs synthetic runs with the demo key."""
+    import inspect
+
+    from openadapt_flow import offline_seal
+    from openadapt_flow.ir import RunReport
+
+    return (
+        hasattr(offline_seal, "demo_signer_for")
+        and "synthetic_app" in RunReport.model_fields
+        and "synthetic" in inspect.signature(receipt_after_run).parameters
+    )
+
+
+# Launcher CI installs the released openadapt-flow from uv.lock, which may
+# predate synthetic-run receipts.
+_REQUIRES_SYNTHETIC_FLOW = pytest.mark.skipif(
+    not _synthetic_flow(),
+    reason="synthetic-run receipts (demo key) not in installed openadapt-flow",
+)
+
+
 @pytest.fixture(autouse=True)
 def _isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENADAPT_SEAL_HOME", str(tmp_path / "seal-home"))
@@ -525,8 +547,9 @@ def test_completed_unverified_no_write_uses_actual_report_serialization(
         sign.assert_called_once_with(
             tmp_path, require_opt_in=False, expected_report=report
         )
-        # A real run (its report doesn't say synthetic_app): never the demo key.
-        assert report.synthetic_app is False
+        if _synthetic_flow():
+            # A real run (its report doesn't say synthetic_app): never the demo key.
+            assert report.synthetic_app is False
     else:
         from openadapt_flow.cli_worklist_pool import _item_run
 
@@ -562,8 +585,11 @@ def test_cli_refusal_cannot_sign_a_prior_report(tmp_path, monkeypatch):
     monkeypatch.setattr(offline_seal, "seal_after_run", legacy)
     result = cli.main(["replay", str(tmp_path / "unused"), "--run-dir", str(run)])
     assert result == 2
-    # The report is the earlier run's, byte for byte: neither Seal nor receipt.
-    legacy.assert_not_called()
+    if _synthetic_flow():
+        # The report is the earlier run's, byte for byte: neither Seal nor receipt.
+        legacy.assert_not_called()
+    else:
+        legacy.assert_called_once_with(run)
     assert not (run / r.RECEIPT_FILE).exists()
 
 
@@ -1001,6 +1027,7 @@ def _signer_ids(run: Path) -> list[str]:
     return [s["keyid"] for s in envelope["signatures"]]
 
 
+@_REQUIRES_SYNTHETIC_FLOW
 def test_quickstart_mockmed_receipts_use_the_demo_key(tmp_path, monkeypatch):
     """The default quickstart runs on bundled MockMed: demo key, never the Seal key."""
     from openadapt_flow.offline_seal import demo_signer_for, seal_home, signer_for
@@ -1057,6 +1084,7 @@ def test_the_post_save_screen_benchmark_signs_its_synthetic_run_with_the_demo_ke
     assert marks, "the benchmark's replayer is never told the app is synthetic"
 
 
+@_REQUIRES_SYNTHETIC_FLOW
 @pytest.mark.parametrize("synthetic", [True, False])
 def test_the_quickstart_page_checks_a_demo_receipt_as_demo(tmp_path, synthetic):
     """The MockMed page pins this computer's demo key as ``demo``, a real page doesn't."""
@@ -1080,6 +1108,7 @@ def test_the_quickstart_page_checks_a_demo_receipt_as_demo(tmp_path, synthetic):
         assert not checked.ok and checked.reason == "unknown_signer"
 
 
+@_REQUIRES_SYNTHETIC_FLOW
 def test_the_mockmed_quickstart_writes_no_legacy_seal_and_still_gets_its_page(
     tmp_path, monkeypatch
 ):
@@ -1146,6 +1175,7 @@ def _quickstart_facts(run_dir: Path):
     )
 
 
+@_REQUIRES_SYNTHETIC_FLOW
 def test_the_printed_verify_command_checks_a_demo_quickstart_run(tmp_path):
     """The command quickstart prints exits 0 on its own demo-signed runs.
 
@@ -1176,6 +1206,7 @@ def test_the_printed_verify_command_checks_a_demo_quickstart_run(tmp_path):
     assert "unknown" in plain.output.lower()
 
 
+@_REQUIRES_SYNTHETIC_FLOW
 def test_seal_runs_counts_only_runs_the_demo_key_signed(tmp_path):
     """A run already machine-signed keeps that receipt and is not counted as demo."""
     from openadapt_flow.offline_seal import demo_signer_for, seal_home
@@ -1199,6 +1230,7 @@ def test_a_quickstart_with_receipts_off_counts_no_demo_run(tmp_path, monkeypatch
     assert not (tmp_path / engine.DEMO_KEYS_FILE).exists()
 
 
+@_REQUIRES_SYNTHETIC_FLOW
 def test_quickstart_more_prints_a_verify_command_that_passes(tmp_path):
     """The public ``quickstart --more`` names the demo key registry it wrote."""
     import shlex
@@ -1244,6 +1276,7 @@ def test_a_synthetic_quickstart_with_receipts_off_never_opens_key_storage(
     assert blocker.is_file()
 
 
+@_REQUIRES_SYNTHETIC_FLOW
 def test_the_seal_page_is_a_run_the_demo_key_signed(tmp_path, monkeypatch):
     """In a mixed set the page is never a machine-signed run left out of the count."""
     import dataclasses
@@ -1266,6 +1299,7 @@ def test_the_seal_page_is_a_run_the_demo_key_signed(tmp_path, monkeypatch):
     assert not (machine.run_dir / "seal.html").exists()
 
 
+@_REQUIRES_SYNTHETIC_FLOW
 def test_quickstart_more_finds_a_signed_retried_run(tmp_path):
     """Run 1 retried: its signed receipt is in run-1-retry, not run-1."""
     from openadapt.quickstart import engine
@@ -1282,6 +1316,7 @@ def test_quickstart_more_finds_a_signed_retried_run(tmp_path):
     assert any("Check every receipt" in line for line in more.output.splitlines())
 
 
+@_REQUIRES_SYNTHETIC_FLOW
 def test_receipts_off_never_opens_key_storage_beside_an_old_receipt(
     tmp_path, monkeypatch
 ):
@@ -1299,6 +1334,7 @@ def test_receipts_off_never_opens_key_storage_beside_an_old_receipt(
     assert blocker.is_file()
 
 
+@_REQUIRES_SYNTHETIC_FLOW
 def test_the_seal_page_is_only_a_run_seal_counted(tmp_path, monkeypatch):
     """A receipt that arrives after seal() never picks the page."""
     import dataclasses
@@ -1322,3 +1358,41 @@ def test_the_seal_page_is_only_a_run_seal_counted(tmp_path, monkeypatch):
     # A fresh engine that never sealed writes no page at all.
     fresh = engine.FlowEngine(tmp_path, visible=False).seal_pages([first, late])
     assert fresh.verified is None
+
+
+def test_an_older_flow_never_signs_a_synthetic_run_with_the_seal_key(
+    tmp_path, monkeypatch
+):
+    """Released openadapt-flow without the demo key: real runs still get
+    receipts, synthetic runs get none rather than this computer's Seal key."""
+    from unittest.mock import Mock
+
+    from openadapt_flow import offline_seal, receipt_record
+
+    from openadapt.quickstart import engine
+
+    signed: list[Path] = []
+
+    def older_receipt_after_run(run_dir):  # no ``synthetic`` keyword
+        signed.append(run_dir)
+        return receipt_after_run(run_dir)
+
+    monkeypatch.setattr(receipt_record, "receipt_after_run", older_receipt_after_run)
+    monkeypatch.delattr(offline_seal, "demo_signer_for", raising=False)
+    seal_run = Mock(side_effect=AssertionError("signed with the Seal key"))
+    monkeypatch.setattr(offline_seal, "seal_run", seal_run)
+
+    mock = _quickstart_facts(_run(tmp_path, "VERIFIED", "mock"))
+    assert engine.write_run_receipts([mock.run_dir], synthetic=True) == 0
+    assert engine.seal_runs([mock], synthetic=True) is None
+    assert engine.FlowEngine(tmp_path, visible=False).seal([mock]) is None
+    assert signed == []
+    seal_run.assert_not_called()
+    assert not (mock.run_dir / r.RECEIPT_FILE).exists()
+    assert not (mock.run_dir / "seal.json").exists()
+    assert not (tmp_path / "seal-home").exists()  # no key opened or made
+
+    real = _run(tmp_path, "VERIFIED", "real")
+    assert engine.write_run_receipts([real], synthetic=False) == 1
+    assert signed == [real]
+    assert verify_run_receipt(real, local_registry()).ok

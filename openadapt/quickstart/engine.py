@@ -923,10 +923,17 @@ def seal_runs(runs: list[RunFacts], *, synthetic: bool = False) -> Optional[Seal
     """
 
     try:
-        from openadapt_flow.offline_seal import demo_signer_for, seal_home, seal_run
+        from openadapt_flow.offline_seal import seal_home, seal_run
         from openadapt_flow.receipt_record import mode_enabled
     except ImportError:
         return None
+    if synthetic:
+        try:
+            from openadapt_flow.offline_seal import demo_signer_for
+        except ImportError:
+            # An older openadapt-flow has no demo key: a synthetic run is
+            # never signed with this computer's Seal key instead.
+            return None
     # Every run gets a receipt, whatever its outcome; signing isn't grading.
     write_run_receipts([run.run_dir for run in runs], synthetic=synthetic)
     checked = [run for run in runs if run.checked]
@@ -1023,12 +1030,19 @@ def write_run_receipts(run_dirs: list[Path], *, synthetic: bool = False) -> int:
         return 0
     if not mode_enabled():
         return 0
+    flags: dict[str, Any] = {}
+    if _accepts(receipt_after_run, "synthetic"):
+        flags["synthetic"] = synthetic
+    elif synthetic:
+        # An older openadapt-flow can only sign with this computer's Seal key,
+        # never right for a run on a synthetic app.
+        return 0
     written = 0
     for run_dir in run_dirs:
         if not _artifact_is_file(Path(run_dir) / "report.json"):
             continue
         try:
-            note = receipt_after_run(Path(run_dir), synthetic=synthetic)
+            note = receipt_after_run(Path(run_dir), **flags)
         except Exception:  # noqa: BLE001 - a receipt failure never ends the finale
             continue
         if note and note.startswith(("receipt: ", "receipt (demo key")):
