@@ -718,6 +718,9 @@ def _read_issuer(data_dir: Path, fingerprint: str) -> tuple[Ed25519PublicKey, bo
             bytes.fromhex(record["public_key_hex"])  # type: ignore[index]
         )
     except FileNotFoundError:
+        # Windows reports an ``issuers`` that is a file this way too.
+        if path.parent.exists() and not path.parent.is_dir():
+            raise ValueError(f"{path.parent} is not a directory") from None
         raise
     except (OSError, ValueError, RecursionError, KeyError, TypeError) as exc:
         raise ValueError(f"issuer record {path} is unreadable or damaged") from exc

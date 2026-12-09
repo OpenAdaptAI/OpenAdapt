@@ -64,13 +64,21 @@ def test_a_demo_pem_configured_as_the_seal_key_is_refused(tmp_path: Path):
 
 
 def test_a_legacy_demo_pem_archived_under_the_seal_home_is_refused(tmp_path: Path):
+    far = tmp_path / "a" / "b" / "c" / "d"  # beyond the walk up from the file
+    key = load_or_create_private_key(far)
+    remember_issuer(tmp_path, key, demo=True)
+    pem = keys.key_dir(far) / "ed25519.pem"
+    resolve_signer(f"file:{pem}", home=tmp_path / "seal")  # no record there
+    with pytest.raises(KeyUnavailable):
+        resolve_signer(f"file:{pem}", home=tmp_path)
+
+
+def test_a_legacy_demo_pem_archived_above_its_directory_is_refused(tmp_path):
     key = load_or_create_private_key(tmp_path / "elsewhere")
     remember_issuer(tmp_path, key, demo=True)
     pem = keys.key_dir(tmp_path / "elsewhere") / "ed25519.pem"
     with pytest.raises(KeyUnavailable):
         resolve_signer(f"file:{pem}", home=tmp_path / "seal")
-    with pytest.raises(KeyUnavailable):
-        resolve_signer(f"file:{pem}", home=tmp_path)
 
 
 def test_a_demo_pem_named_by_a_relative_path_is_refused(tmp_path, monkeypatch):
