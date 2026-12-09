@@ -230,3 +230,33 @@ def test_a_wrong_deployment_key_refuses_report_unreadable(
         assert not (run / SEAL_FILE).exists()
     finally:
         at_rest._reset_for_tests()
+
+
+def _report_as_envelope(run) -> None:
+    """report.json replaced by another store's encrypted envelope of it."""
+    from openadapt_flow import crypto
+
+    plain = (run / "report.json").read_bytes()
+    envelope = crypto.encrypt_bytes(plain, "another-store", aad=b"another-store")
+    assert crypto.is_encrypted(envelope)
+    (run / "report.json").write_bytes(envelope)
+
+
+def test_an_encrypted_envelope_report_is_never_sealed(tmp_path):
+    """Neither seal path, nor the on-prem sweep, signs the envelope's JSON."""
+    from openadapt_flow.offline_seal import seal_run
+    from openadapt_flow.onprem_service import seal_unsealed_runs
+
+    home, signer = _signed(tmp_path)
+    run = _run(tmp_path, "r3")
+    _report_as_envelope(run)
+    for seal in (
+        lambda: seal_run(run, home=home),
+        lambda: seal_run(run, signer=signer, home=home),
+        lambda: seal_authorized(run, tmp_path / "auth", "r3", signer, home=home),
+    ):
+        with pytest.raises(LocalSealError) as exc:
+            seal()
+        assert exc.value.code == "report_unreadable"
+    assert seal_unsealed_runs(tmp_path / "runs", home) == (0, ["r3: report_unreadable"])
+    assert not (run / SEAL_FILE).exists()

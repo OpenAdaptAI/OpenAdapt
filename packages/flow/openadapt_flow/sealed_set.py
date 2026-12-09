@@ -527,13 +527,13 @@ def read_header(root: Path | str) -> dict[str, object]:
         raise SealedSetError(f"unreadable sealed-set header: {exc}") from exc
     if not isinstance(header, dict) or header.get("format") != FORMAT:
         raise SealedSetError("not an openadapt-flow sealed set")
-    if header.get("version") not in (FORMAT_VERSION, 2, ENVELOPE_VERSION):
-        raise SealedSetError(
-            f"sealed-set format version {header.get('version')!r} is not supported"
-        )
-    if header.get("kind") not in _INVENTORIES:
-        raise SealedSetError("sealed-set header has no valid kind")
     version = header.get("version")
+    # Exact types first: a bool is no version, a list no kind (and no TypeError).
+    if type(version) is not int or version not in (FORMAT_VERSION, 2, ENVELOPE_VERSION):
+        raise SealedSetError(f"sealed-set format version {version!r} is not supported")
+    kind = header.get("kind")
+    if not isinstance(kind, str) or kind not in _INVENTORIES:
+        raise SealedSetError("sealed-set header has no valid kind")
     if version != ENVELOPE_VERSION and (
         _V3_ONLY_FIELDS.intersection(header)
         or not (
@@ -551,18 +551,39 @@ def read_header(root: Path | str) -> dict[str, object]:
 
 
 def _legacy_values_valid(header: dict[str, object]) -> bool:
-    """Whether a version 1 or 2 header's key metadata has usable values:
-    non-empty strings, and positive integer scrypt factors."""
+    """Whether a version 1 or 2 header's key metadata is what its opener
+    accepts: scrypt with a base64 salt and positive integer factors (v1); a
+    base64 wrapped key, a key id and a 32-hex data key id (v2), and, since
+    only rotating a finished set writes v2, its index and set digest."""
     if header.get("version") == FORMAT_VERSION:
-        strings: tuple[str, ...] = ("salt", "kdf")
         factors = [header.get(name) for name in ("kdf_n", "kdf_r", "kdf_p")]
-        if not all(
-            isinstance(f, int) and not isinstance(f, bool) and f > 0 for f in factors
-        ):
-            return False
-    else:
-        strings = tuple(sorted(_V2_WRAPPING_FIELDS))
-    return all(isinstance(header.get(name), str) and header[name] for name in strings)
+        return (
+            header.get("kdf") == "scrypt"
+            and _b64_bytes(header.get("salt"))
+            and all(type(f) is int and f > 0 for f in factors)
+        )
+    data_key_id = header.get("data_key_id")
+    return (
+        _b64_bytes(header.get("wrapped_key"))
+        and isinstance(header.get("key_id"), str)
+        and bool(header["key_id"])
+        and isinstance(data_key_id, str)
+        and len(data_key_id) == 32
+        and all(char in "0123456789abcdef" for char in data_key_id)
+        and _b64_bytes(header.get("index"))
+        and isinstance(header.get("set_digest"), str)
+        and bool(header["set_digest"])
+    )
+
+
+def _b64_bytes(value: object) -> bool:
+    """Whether ``value`` is strict base64 of at least one byte."""
+    if not isinstance(value, str) or not value:
+        return False
+    try:
+        return bool(base64.b64decode(value, validate=True))
+    except ValueError:  # binascii.Error
+        return False
 
 
 def authenticate_header(root: Path | str) -> dict[str, object]:

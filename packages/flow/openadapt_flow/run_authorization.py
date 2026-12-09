@@ -551,7 +551,7 @@ def seal_authorized(
     ``signer_factory``, then this machine's Seal key), so a refused run never
     opens or makes one; the report sealed is exactly the one checked here.
     """
-    from openadapt_flow import at_rest, sealed_set
+    from openadapt_flow import at_rest, crypto, sealed_set
     from openadapt_flow.crypto import CryptoError
     from openadapt_flow.offline_seal import (
         LocalSealError,
@@ -573,6 +573,8 @@ def seal_authorized(
     try:
         # The plaintext report, in an encrypted run folder too.
         raw = sealed_set.read_bytes(Path(run_dir) / "report.json")
+        if crypto.is_encrypted(raw):  # an envelope is never the report
+            raise ValueError("report.json is still encrypted")
         report = parse_report(raw)
     except (OSError, ValueError, CryptoError, at_rest.AtRestRefused) as exc:
         raise LocalSealError("report_unreadable", str(run_dir)) from exc

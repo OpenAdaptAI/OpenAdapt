@@ -1141,12 +1141,8 @@ def _finished_set(path: Path, key: Optional[str], unreadable: tuple) -> tuple[An
         header = sealed_set.authenticate_header(root)
     except unreadable as exc:
         raise ManifestUnreadable(str(path)) from exc
-    if header.get("version") == 2 and not (
-        isinstance(header.get("index"), str) and "set_digest" in header
-    ):
-        # Only rotating a finished set writes version 2: one without its
-        # index is damaged, never unfinished.
-        raise ManifestUnreadable(str(path))
+    # A version 2 header without its index never gets here: read_header
+    # refuses it (only rotating a finished set writes version 2).
     if not isinstance(header.get("index"), str):
         if "index" in header or "set_digest" in header:
             raise ManifestUnreadable(str(path))  # finished, but no index

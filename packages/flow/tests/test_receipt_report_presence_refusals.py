@@ -999,7 +999,7 @@ def test_adoption_hashes_the_bytes_it_classified(tmp_path, monkeypatch):
         at_rest._reset_for_tests()
 
 
-def _legacy_header(run: Path, version: int, **changes) -> None:
+def _legacy_header(run: Path, version: int, /, **changes) -> None:
     from openadapt_flow import sealed_set
 
     run.mkdir(parents=True, exist_ok=True)
@@ -1009,6 +1009,7 @@ def _legacy_header(run: Path, version: int, **changes) -> None:
         header.update(kdf_p=1)
     else:
         header.update(wrapped_key="AAAA", key_id="k2", data_key_id="0" * 32)
+        header.update(index="AAAA", set_digest="d" * 64)
     header.update(changes)
     (run / sealed_set.HEADER).write_text(json.dumps(header))
 
@@ -1026,6 +1027,18 @@ def _legacy_header(run: Path, version: int, **changes) -> None:
         (2, "wrapped_key", None),
         (2, "key_id", ""),
         (2, "data_key_id", 7),
+        (1, "kdf", "pbkdf2"),
+        (1, "salt", "not base64!"),
+        (2, "data_key_id", "Z" * 32),
+        (2, "data_key_id", "0" * 31),
+        (2, "wrapped_key", "not base64!"),
+        (2, "index", None),
+        (2, "index", {"files": {}}),
+        (2, "set_digest", None),
+        (2, "set_digest", ""),
+        (1, "kind", ["run"]),
+        (1, "version", True),
+        (2, "version", [2]),
     ],
 )
 def test_a_legacy_header_with_invalid_values_refuses(tmp_path, version, field, value):
@@ -1042,16 +1055,50 @@ def test_a_legacy_header_with_invalid_values_refuses(tmp_path, version, field, v
         report_bytes_or_refuse(run)
 
 
-def test_an_indexless_v2_header_refuses(tmp_path):
-    """Only rotating a finished set writes version 2: no index is damage."""
+@pytest.mark.parametrize("missing", ["index", "set_digest"])
+def test_an_incomplete_v2_header_refuses_in_read_header(tmp_path, missing):
+    """Only rotating a finished set writes version 2: no index or set digest
+    is damage, for every reader of the header alike."""
     from openadapt_flow import sealed_set
     from openadapt_flow.receipt_record import report_bytes_or_refuse
 
     run = tmp_path / "v2"
     _legacy_header(run, 2)
-    assert sealed_set.read_header(run)["version"] == 2
+    assert sealed_set.read_header(run)["version"] == 2  # complete: reads
+    header = json.loads((run / sealed_set.HEADER).read_text())
+    del header[missing]
+    (run / sealed_set.HEADER).write_text(json.dumps(header))
+    with pytest.raises(sealed_set.SealedSetError):
+        sealed_set.read_header(run)
+    with pytest.raises(sealed_set.SealedSetError):
+        sealed_set.open_set(run, "any-key")
     with pytest.raises(ManifestUnreadable):
         report_bytes_or_refuse(run)
+
+
+def test_key_coverage_isolates_a_missing_or_damaged_header(tmp_path):
+    """One root whose header is gone or malformed is that root uncovered;
+    the roots after it are still inventoried."""
+    from openadapt_flow import sealed_set
+    from openadapt_flow.key_rotation import key_coverage
+
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    listed_kind = tmp_path / "listed-kind"
+    _legacy_header(listed_kind, 1, kind=["run"])
+    legacy = tmp_path / "legacy"
+    _legacy_header(legacy, 1)
+    with pytest.raises(sealed_set.SealedSetError):
+        sealed_set.read_header(listed_kind)
+    out = key_coverage([gone, listed_kind, legacy], keys={"k2": "a-key"})
+    reasons = [entry["reason"] for entry in out["sets"]]
+    assert reasons == [
+        "authentication_failed",
+        "authentication_failed",
+        "legacy_unlabelled",
+    ]
+    assert out["sets"][0]["header_sha256"] is None
+    assert out["complete"] is False
 
 
 def test_deep_nesting_at_an_external_path_refuses(tmp_path, monkeypatch):

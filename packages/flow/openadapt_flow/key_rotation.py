@@ -237,15 +237,19 @@ def key_coverage(roots: list[Path | str], *, keys: dict[str, str]) -> dict[str, 
         if base in seen:
             raise RotationError("duplicate_coverage_root")
         seen.add(base)
-        header_bytes = (base / sealed_set.HEADER).read_bytes()
+        header_bytes: Optional[bytes] = None
+        header: Optional[dict[str, object]] = None
         try:
-            header: Optional[dict[str, object]] = sealed_set.read_header(base)
-        except sealed_set.SealedSetError:
-            header = None  # damaged: reported uncovered, never raised
+            header_bytes = (base / sealed_set.HEADER).read_bytes()
+            header = sealed_set.read_header(base)
+        except (OSError, ValueError, crypto.CryptoError):
+            pass  # missing or damaged: this root uncovered, the others still read
         key_id = header.get("key_id") if header and header.get("version") == 2 else None
         entry: dict[str, Any] = {
             "root": str(base),
-            "header_sha256": hashlib.sha256(header_bytes).hexdigest(),
+            "header_sha256": (
+                hashlib.sha256(header_bytes).hexdigest() if header_bytes else None
+            ),
             "key_id": key_id,
             "covered": False,
             "reason": "legacy_unlabelled" if key_id is None else "key_unavailable",

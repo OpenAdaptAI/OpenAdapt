@@ -599,7 +599,7 @@ def seal_run(
     makes one. A durable manifest that can't be read refuses
     (``manifest_unreadable``).
     """
-    from openadapt_flow import sealed_set
+    from openadapt_flow import crypto, sealed_set
     from openadapt_flow.crypto import CryptoError
 
     run_dir = Path(run_dir)
@@ -612,6 +612,10 @@ def seal_run(
         # The receipt covers the plaintext report bytes, in an encrypted run
         # directory too (docs/phi_at_rest.md, "Receipts").
         raw = sealed_set.read_bytes(report_path)
+        if crypto.is_encrypted(raw):
+            # Another store's ciphertext, returned as stored: its JSON
+            # envelope is never the report, so never signed as one.
+            raise ValueError("report.json is still encrypted")
         report = parse_report(raw)
     except (OSError, ValueError, CryptoError) as exc:
         raise LocalSealError("report_unreadable", str(report_path)) from exc
