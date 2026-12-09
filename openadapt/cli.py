@@ -812,29 +812,6 @@ def _flow_signs_synthetic_with_demo_key() -> bool:
         return False
 
 
-@contextmanager
-def _older_flow_receipts_off():
-    """Turn receipts off for a Flow that has no demo key.
-
-    Such a Flow (4.2.0 and earlier) signs the tutorial's receipt with this
-    computer's Seal key, and a run on the synthetic app is never signed with
-    that key. Receipts are off even when the operator turned them on; the
-    previous value is restored afterwards.
-    """
-    if _flow_signs_synthetic_with_demo_key():
-        yield
-        return
-    previous = os.environ.get("OPENADAPT_RECEIPT")
-    os.environ["OPENADAPT_RECEIPT"] = "off"
-    try:
-        yield
-    finally:
-        if previous is None:
-            os.environ.pop("OPENADAPT_RECEIPT", None)
-        else:
-            os.environ["OPENADAPT_RECEIPT"] = previous
-
-
 def _quickstart_root(out: Optional[Path]) -> Path:
     if out is None:
         root = Path(_DEFAULT_QUICKSTART_DIR).resolve()
@@ -1381,7 +1358,20 @@ def _flow_runs_quickstart() -> bool:
 def _engine_tutorial(
     root: Path, announce: bool, headed: bool, break_it: bool, extra: list[str]
 ) -> None:
-    """Run the engine's own tutorial with engine-only flags, as before."""
+    """Run the engine's own tutorial with engine-only flags, as before.
+
+    Refused, before anything runs, on a Flow with no demo key (4.2.0 and
+    earlier): it can't mark the tutorial's run as synthetic, so a later sweep
+    could sign that run with this computer's Seal key.
+    """
+    if not _flow_signs_synthetic_with_demo_key():
+        click.echo(
+            "This tutorial needs a newer openadapt-flow, one that marks a run "
+            "on its synthetic app. Upgrade it (pip install -U openadapt-flow) "
+            "and run this again. Nothing ran.",
+            err=True,
+        )
+        raise click.exceptions.Exit(2)
     if announce:
         click.echo(f"Using output directory: {root}")
     argv = ["tutorial", "--out", str(root), "--name", "local-quickstart"]
@@ -1391,7 +1381,7 @@ def _engine_tutorial(
         argv.append("--break-it")
     argv.extend(extra)
     try:
-        with _synthetic_scrub_off(), _older_flow_receipts_off():
+        with _synthetic_scrub_off():
             code = _invoke_flow(argv)
     except Exception as error:
         if _is_externally_managed_error(error):

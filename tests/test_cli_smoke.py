@@ -40,6 +40,10 @@ try:
 except ModuleNotFoundError:  # pragma: no cover - exercised on Python 3.10 CI
     import tomli as tomllib
 
+# The engine tutorial is stubbed here: any installed Flow stands in for one
+# that marks its runs synthetic (see conftest.flow_marks_synthetic_runs).
+pytestmark = pytest.mark.usefixtures("flow_marks_synthetic_runs")
+
 # Namespace attributes cli.py's serve command provides to cmd_serve.
 # Keep in sync with openadapt/cli.py::serve.
 SERVE_NAMESPACE_ATTRS = {

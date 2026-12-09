@@ -17,6 +17,10 @@ from openadapt import cli
 from openadapt.cli import main as cli_main
 from openadapt.quickstart.story import Outcome
 
+# The engine tutorial is stubbed here: any installed Flow stands in for one
+# that marks its runs synthetic (see conftest.flow_marks_synthetic_runs).
+pytestmark = pytest.mark.usefixtures("flow_marks_synthetic_runs")
+
 
 @pytest.fixture()
 def engine_calls(monkeypatch):

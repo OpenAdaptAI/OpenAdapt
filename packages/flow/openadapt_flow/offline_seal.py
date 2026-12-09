@@ -261,6 +261,28 @@ def demo_signer_for(home: Optional[Path] = None) -> "SealSigner":
     return SoftwareSigner(load_or_create_private_key(root), "generated", "demo")
 
 
+def _on_disk(path: Path) -> bool:
+    """Whether ``os.lstat`` finds ``path``; a name it can't look at counts."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        pass
+    return True
+
+
+def refuse_two_reports(report_path: Path) -> None:
+    """Raise :class:`ManifestUnreadable` when ``report.json`` and its sealed
+    name ``report.json.enc`` are both on disk: two reports, so no one report
+    to read, or to choose a signer by."""
+    from openadapt_flow import sealed_set
+
+    sealed = Path(f"{report_path}{sealed_set.SEALED_SUFFIX}")
+    if _on_disk(report_path) and _on_disk(sealed):
+        raise ManifestUnreadable(f"{report_path} and {sealed} are both present")
+
+
 def parse_report(raw: bytes) -> dict[str, Any]:
     """``report.json``'s bytes as one JSON object; ``ValueError`` otherwise.
 
@@ -582,6 +604,10 @@ def seal_run(
 
     run_dir = Path(run_dir)
     report_path = run_dir / "report.json"
+    try:
+        refuse_two_reports(report_path)
+    except ManifestUnreadable as exc:
+        raise LocalSealError(exc.code, str(exc)) from exc
     try:
         # The receipt covers the plaintext report bytes, in an encrypted run
         # directory too (docs/phi_at_rest.md, "Receipts").

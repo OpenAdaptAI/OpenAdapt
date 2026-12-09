@@ -415,3 +415,116 @@ def test_resume_command_survives_an_earlier_import_of_the_resume_module(
     rc = main(["resume", str(run), "--require-approval", "--url", "http://app"])
     assert rc == 3
     assert "Resume REFUSED" in capsys.readouterr().out
+
+
+# -- 13. plaintext beside ciphertext: neither signing path picks a key ---------
+
+
+def _two_reports(tmp_path: Path, name: str, maker=_plain_run) -> Path:
+    run = maker(tmp_path, name)
+    (run / "report.json.enc").write_bytes(b"\x00ciphertext")
+    return run
+
+
+def test_a_receipt_refuses_a_plaintext_report_beside_ciphertext(seal_home, tmp_path):
+    from openadapt_flow.receipt_record import receipt_after_run
+
+    run = _two_reports(tmp_path, "run")
+    note = receipt_after_run(run, {"OPENADAPT_RECEIPT": "on"})
+    assert note == "receipt not written: manifest_unreadable"
+    assert not (run / "receipt.json").exists()
+    assert not seal_home.exists()  # no key opened or made
+
+
+def test_seal_run_refuses_a_plaintext_report_beside_ciphertext(seal_home, tmp_path):
+    run = _two_reports(tmp_path, "run")
+    with pytest.raises(LocalSealError) as exc:
+        seal_run(run, signer_factory=_no_key)
+    assert exc.value.code == "manifest_unreadable"
+    assert not (run / SEAL_FILE).exists()
+
+
+def test_seal_authorized_refuses_a_plaintext_report_beside_ciphertext(tmp_path):
+    home, _signer = _authorized(tmp_path)
+    run = _two_reports(tmp_path, "r3", _run)
+    with pytest.raises(LocalSealError) as exc:
+        seal_authorized(run, tmp_path / "auth", "r3", home=home, signer_factory=_no_key)
+    assert exc.value.code == "manifest_unreadable"
+    assert not (run / SEAL_FILE).exists()
+
+
+# -- 14. a finished set's authenticated index decides "no report" --------------
+
+
+def test_an_indexed_report_gone_before_its_read_refuses(tmp_path, monkeypatch):
+    """The index lists ``report.json``; its file goes between the index check
+    and the read (a ``FileNotFoundError``): never "no report"."""
+    from openadapt_flow import at_rest, sealed_set
+    from openadapt_flow.receipt_record import report_bytes_or_refuse
+
+    from .test_synthetic_receipts import _encrypted_env, _encrypted_run
+
+    _encrypted_env(tmp_path, monkeypatch)
+    try:
+        run = _encrypted_run(tmp_path, "finished", synthetic=True)
+        original = sealed_set.SealedSet.read_bytes
+
+        def vanishing(self, rel):
+            if rel == "report.json":
+                (run / "report.json.enc").unlink(missing_ok=True)
+            return original(self, rel)
+
+        monkeypatch.setattr(sealed_set.SealedSet, "read_bytes", vanishing)
+        with pytest.raises(ManifestUnreadable):
+            report_bytes_or_refuse(run)
+    finally:
+        at_rest._reset_for_tests()
+
+
+def test_an_explicit_key_opening_a_set_with_no_report_means_none(tmp_path, monkeypatch):
+    """Sealed under ``key``, with the configured key another: a finished set
+    whose authenticated index lists no report has none."""
+    from openadapt_flow import at_rest, crypto, sealed_set
+    from openadapt_flow.receipt_record import report_bytes_or_refuse
+
+    from .test_synthetic_receipts import _encrypted_env
+
+    _encrypted_env(tmp_path, monkeypatch)
+    try:
+        run = tmp_path / "no-report"
+        with sealed_set.writing(run, "run", "the-run-key"):
+            pass
+        monkeypatch.setenv(crypto.ENV_KEY, "the-configured-key")
+        with pytest.raises(ManifestUnreadable):  # the configured key can't tell
+            report_bytes_or_refuse(run)
+        assert report_bytes_or_refuse(run, "the-run-key") is None
+        with pytest.raises(ManifestUnreadable):  # neither key opens it
+            report_bytes_or_refuse(run, "a-wrong-key")
+    finally:
+        at_rest._reset_for_tests()
+
+
+# -- 15. the package's resume export stays the function ------------------------
+
+
+def test_durable_resume_is_callable_after_the_resume_command_imported_it():
+    """``_cmd_resume`` imports ``runtime.durable.resume``; the package's
+    ``resume`` name is still the function, in a fresh interpreter."""
+    import subprocess
+    import sys
+
+    code = (
+        "import argparse\n"
+        "from openadapt_flow.__main__ import _cmd_resume\n"
+        "_cmd_resume(argparse.Namespace(run_dir='/nonexistent-run'))\n"
+        "from openadapt_flow.runtime.durable import resume\n"
+        "import openadapt_flow.runtime.durable as durable\n"
+        "assert callable(resume) and callable(durable.resume), resume\n"
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        text=True,
+    )
+    assert out.returncode == 0, out.stderr

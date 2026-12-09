@@ -726,10 +726,15 @@ def _write_locked(
     from openadapt_flow.offline_seal import (
         ManifestUnreadable,
         parse_report,
+        refuse_two_reports,
         run_is_synthetic,
     )
 
     path = run_dir / "report.json"
+    try:
+        refuse_two_reports(path)  # before a signer is chosen by either one
+    except ManifestUnreadable as exc:
+        raise ReceiptRecordError(exc.code, str(exc)) from exc
     try:
         raw = sealed_set.read_bytes(path)
         report = parse_report(raw)  # the one parse the signer choice reads
@@ -1035,13 +1040,17 @@ def _report_bytes(run_dir: Optional[str | Path]) -> Optional[bytes]:
     """``run_dir/report.json``'s bytes, or None when there is none."""
     from openadapt_flow import at_rest, sealed_set
     from openadapt_flow.crypto import CryptoError
+    from openadapt_flow.offline_seal import ManifestUnreadable, refuse_two_reports
 
     if not isinstance(run_dir, (str, Path)) or not run_dir:
         return None
     try:
+        refuse_two_reports(Path(run_dir) / "report.json")
         return sealed_set.read_bytes(Path(run_dir) / "report.json")
     except (OSError, ValueError, CryptoError, at_rest.AtRestRefused):
         return None  # unreadable: nothing to sign
+    except ManifestUnreadable:
+        return None  # two reports: no one report to sign
 
 
 def report_bytes_or_refuse(
@@ -1056,49 +1065,60 @@ def report_bytes_or_refuse(
     """
     from openadapt_flow import at_rest, sealed_set
     from openadapt_flow.crypto import CryptoError
-    from openadapt_flow.offline_seal import ManifestUnreadable
+    from openadapt_flow.offline_seal import ManifestUnreadable, refuse_two_reports
 
     path = Path(run_dir) / "report.json"
     sealed = Path(f"{path}{sealed_set.SEALED_SUFFIX}")
-    if not _both_absent(path) and not _both_absent(sealed):
-        # Plaintext beside ciphertext: two reports, so no one report to read.
-        raise ManifestUnreadable(f"{path} and {sealed} are both present")
+    refuse_two_reports(path)  # plaintext beside ciphertext: no one report
     unreadable = (OSError, ValueError, CryptoError, at_rest.AtRestRefused)
     try:
         return sealed_set.read_bytes(path)
     except unreadable as exc:
-        # Only both names confirmed absent, with no finished set that may
-        # have recorded one, mean no report (e.g. a paused run's set, not
-        # finished). A dangling link, a directory, a name that can't be
-        # looked at, ciphertext no set header names, or a finished set that
-        # doesn't match its index is a report that can't be read.
-        if _both_absent(path, sealed) and not _finished_set_failed(path, exc):
-            return None
-        root = sealed_set.sealed_root(path)
-        if key and root is not None:
-            rel = Path(os.path.abspath(path)).relative_to(root).as_posix()
-            try:
-                return sealed_set.open_set(root, key).read_bytes(rel)
-            except unreadable:
-                pass
-        raise ManifestUnreadable(str(path)) from exc
+        error = exc
+    # A finished set's authenticated index says whether it recorded a report;
+    # one it recorded that can't be read, for any reason, is never "none".
+    opened, rel = _finished_set(path, key, unreadable)
+    if opened is not None and opened.is_file(rel):
+        try:
+            return opened.read_bytes(rel)
+        except unreadable as exc:
+            raise ManifestUnreadable(str(path)) from exc
+    # Only both names confirmed absent mean no report (e.g. a paused run's
+    # set, not finished, or a finished one whose index has none). A dangling
+    # link, a directory, a name that can't be looked at, or ciphertext no set
+    # header names is a report that can't be read.
+    if _both_absent(path, sealed):
+        return None
+    raise ManifestUnreadable(str(path)) from error
 
 
-def _finished_set_failed(path: Path, exc: BaseException) -> bool:
-    """Whether reading ``path`` failed inside a finished sealed set for any
-    reason but "not in its index": a report it recorded may be missing."""
+def _finished_set(path: Path, key: Optional[str], unreadable: tuple) -> tuple[Any, str]:
+    """The finished sealed set holding ``path``, opened and authenticated
+    with the configured key or then with ``key``, and ``path`` within it;
+    None when ``path`` is in no finished set (or one this process is still
+    writing). Raises :class:`~.offline_seal.ManifestUnreadable` when no key
+    opens it: whether it recorded a report is unknown."""
     from openadapt_flow import sealed_set
+    from openadapt_flow.offline_seal import ManifestUnreadable
 
-    if isinstance(exc, FileNotFoundError):
-        return False
     root = sealed_set.sealed_root(path)
     if root is None:
-        return False
+        return None, ""
+    rel = Path(os.path.abspath(path)).relative_to(root).as_posix()
+    if sealed_set.active_writer(root) is not None:
+        return None, rel
     try:
         header = sealed_set.read_header(root)
-    except (OSError, ValueError):
-        return True
-    return isinstance(header.get("index"), str)
+    except (OSError, ValueError) as exc:
+        raise ManifestUnreadable(str(path)) from exc
+    if not isinstance(header.get("index"), str):
+        return None, rel
+    for candidate in (None, key) if key else (None,):
+        try:
+            return sealed_set.open_set(root, candidate), rel
+        except unreadable as exc:
+            error = exc
+    raise ManifestUnreadable(str(path)) from error
 
 
 def _both_absent(*paths: Path) -> bool:

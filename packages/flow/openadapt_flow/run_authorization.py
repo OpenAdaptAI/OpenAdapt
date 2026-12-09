@@ -557,6 +557,7 @@ def seal_authorized(
         LocalSealError,
         ManifestUnreadable,
         parse_report,
+        refuse_two_reports,
         run_is_synthetic,
         seal_run,
         signer_for,
@@ -565,6 +566,10 @@ def seal_authorized(
     auth = verify(target)
     if not auth.ok or auth.statement is None:
         raise LocalSealError(str(auth.reason or "auth_malformed"), auth.detail)
+    try:
+        refuse_two_reports(Path(run_dir) / "report.json")
+    except ManifestUnreadable as exc:
+        raise LocalSealError(exc.code, str(exc)) from exc
     try:
         # The plaintext report, in an encrypted run folder too.
         raw = sealed_set.read_bytes(Path(run_dir) / "report.json")

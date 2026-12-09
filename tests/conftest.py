@@ -55,6 +55,20 @@ def _no_real_quickstart_runs(request, monkeypatch):
     yield
 
 
+@pytest.fixture()
+def flow_marks_synthetic_runs(monkeypatch):
+    """Stand in a Flow that marks a tutorial run synthetic.
+
+    The launcher refuses to delegate ``quickstart``'s engine tutorial to a
+    Flow without a demo key (the published 4.2.0). Tests that stub the
+    engine and check what the launcher forwards use this, so they pass on
+    either Flow; the refusal itself is tested in test_receipt_verify.py.
+    """
+    from openadapt import cli
+
+    monkeypatch.setattr(cli, "_flow_signs_synthetic_with_demo_key", lambda: True)
+
+
 def pytest_configure(config):
     config.addinivalue_line(
         "markers", "real_quickstart: runs the real quickstart in a browser"

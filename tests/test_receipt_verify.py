@@ -1399,13 +1399,14 @@ def test_an_older_flow_never_signs_a_synthetic_run_with_the_seal_key(
     assert verify_run_receipt(real, local_registry()).ok
 
 
-@pytest.mark.parametrize("operator", [None, "on"])
-def test_guided_quickstart_on_an_older_flow_signs_no_receipt(
-    tmp_path, monkeypatch, operator
-):
+@pytest.mark.parametrize("operator", [None, "off", "on"])
+def test_guided_quickstart_refuses_an_older_flow(tmp_path, monkeypatch, operator):
     """``quickstart --guided`` runs Flow's own tutorial. A Flow without a demo
-    key (4.2.0) would sign it with this computer's Seal key, so receipts are
-    off for that run, even when the operator turned them on."""
+    key (4.2.0) can't mark that run synthetic, so with receipts off it would
+    leave an unsigned run a later sweep could sign with this computer's Seal
+    key. The launcher refuses before the tutorial runs, whatever receipts are."""
+    from unittest.mock import Mock
+
     import openadapt_flow.offline_seal as offline_seal
     import openadapt_flow.receipt_record as receipt_record
 
@@ -1414,32 +1415,29 @@ def test_guided_quickstart_on_an_older_flow_signs_no_receipt(
     def older_receipt_after_run(run_dir, env=None, *, require_opt_in=False):
         return None
 
-    monkeypatch.delattr(offline_seal, "demo_signer_for")
+    monkeypatch.delattr(offline_seal, "demo_signer_for", raising=False)
     monkeypatch.setattr(receipt_record, "receipt_after_run", older_receipt_after_run)
     if operator is None:
         monkeypatch.delenv("OPENADAPT_RECEIPT", raising=False)
     else:
         monkeypatch.setenv("OPENADAPT_RECEIPT", operator)
-    seen = []
-
-    def tutorial(argv):
-        seen.append((list(argv), os.environ.get("OPENADAPT_RECEIPT")))
-        return 0
-
+    tutorial = Mock(side_effect=AssertionError("ran an older Flow's tutorial"))
     monkeypatch.setattr(cli, "_invoke_flow", tutorial)
     out = tmp_path / "qs"
     result = CliRunner().invoke(main, ["quickstart", "--guided", "--out", str(out)])
-    assert result.exit_code == 0, result.output
-    assert len(seen) == 1
-    argv, mode = seen[0]
-    assert argv[0] == "tutorial" and "--guided" in argv
-    assert mode == "off"
+    assert result.exit_code == 2, result.output
+    assert "openadapt-flow" in result.output and "Nothing ran" in result.output
+    tutorial.assert_not_called()
+    assert not out.exists()
     assert os.environ.get("OPENADAPT_RECEIPT") == operator
 
 
 def test_guided_quickstart_on_a_current_flow_keeps_receipts(tmp_path, monkeypatch):
     import openadapt.cli as cli
 
+    # A Flow that marks the tutorial's run synthetic (the installed one may
+    # be the published 4.2.0, which doesn't).
+    monkeypatch.setattr(cli, "_flow_signs_synthetic_with_demo_key", lambda: True)
     monkeypatch.delenv("OPENADAPT_RECEIPT", raising=False)
     seen = []
     monkeypatch.setattr(

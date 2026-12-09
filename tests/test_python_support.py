@@ -39,6 +39,10 @@ try:
 except ModuleNotFoundError:  # pragma: no cover - exercised on Python 3.10 CI
     import tomli as tomllib
 
+# The engine tutorial is stubbed here: any installed Flow stands in for one
+# that marks its runs synthetic (see conftest.flow_marks_synthetic_runs).
+pytestmark = pytest.mark.usefixtures("flow_marks_synthetic_runs")
+
 ROOT = Path(__file__).resolve().parents[1]
 PROJECT = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
 ENGINE_PACKAGES = {"openadapt-flow", "openadapt-agent"}
