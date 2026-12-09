@@ -407,6 +407,19 @@ def test_flagged_verdicts_arriving_first_do_not_halt() -> None:
     assert [r.commit_id for r in gov.auditor.resolved] == ids
 
 
+def test_unsampled_commit_between_two_sampled_does_not_hold_the_later_verdict() -> None:
+    aud = RiskLimitingAuditor()
+    aud.register_signed_commit("c1", sample_rate=0.5, force_sample=True)
+    aud.register_signed_commit("c2", sample_rate=0.5, force_sample=False)
+    aud.register_signed_commit("c3", sample_rate=0.5, force_sample=True)
+    aud.record_human_verdict("c3", human_flagged_error=True)
+    # c3 waits for c1, the earlier sampled commit, not for unsampled c2.
+    assert aud.n_awaiting == 2 and not aud.resolved
+    aud.record_human_verdict("c1", human_flagged_error=False)
+    assert [r.commit_id for r in aud.resolved] == ["c1", "c3"]
+    assert aud.n_awaiting == 0
+
+
 def test_replaying_one_clean_commit_cannot_certify() -> None:
     gov = AutonomyGovernor(alpha_max=0.05, delta=0.05, base_sample_rate=1.0)
     gov.observe_signed_commit("same", force_sample=True)

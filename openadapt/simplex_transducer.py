@@ -2992,7 +2992,8 @@ class SimplexTransducer:
             postcondition_passed = False
             delivery_uncertain = True
             reason = f"VERIFIED withheld: {why}. Withheld claim: {reason}"
-        safe_reason = str(self.vault.redact(reason))
+        # A verifier's own refusal text may quote a URL; receipts never do.
+        safe_reason = _scrub_urls(str(self.vault.redact(reason)))
         evidence_payload = {
             "run_id": state.run_id,
             "task_id": state.task_id,

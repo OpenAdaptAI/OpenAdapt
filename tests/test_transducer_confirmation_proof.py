@@ -798,3 +798,27 @@ def test_submitting_the_written_record_is_shown_by_its_values() -> None:
         instruction=text,
     )
     assert ok.ok, ok.reason
+
+
+def test_a_verifier_refusal_quoting_a_url_never_reaches_the_receipt() -> None:
+    secret = "https://app.test/partner/login?session=S3CR3T-TOKEN"
+    outcomes = _run_to_done({"verified": False, "reason": f"rows vanished at {secret}"})
+    assert "VERIFIED" not in outcomes
+    observer = _Observer()
+
+    def check(*_args: Any) -> Any:
+        observer.see()
+        return {"verified": False, "reason": f"rows vanished at {secret}"}
+
+    tr = SimplexTransducer(
+        _Agent([{"type": "click", "target_name": "Send", "is_commit": True}]),
+        rung2_verifier=check,
+        fetch_observer=observer,
+    )
+    task = {"run_id": "r", "task_id": "q", "instruction": INSTRUCTION, "max_steps": 10}
+    tr.act(_obs(), task)
+    tr.act(_obs(), task)
+    state = tr.get_state("r", "q")
+    logged = " ".join(str(r.reason) for r in state.receipts)
+    logged += " ".join(n.hint + n.delta_note for n in state.intervention_log)
+    assert "S3CR3T" not in logged
