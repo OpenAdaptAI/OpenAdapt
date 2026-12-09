@@ -784,3 +784,152 @@ def format_sample_table(manifest: dict[str, Any]) -> str:
     for row in rows:
         lines.append(_fmt(row))
     return "\n".join(lines)
+
+
+AUDIT_STATUS_SCHEMA = "audit_status_v1"
+_CLEAN_VERDICTS = frozenset({"clean", "pass", "passed", "ok"})
+_FLAGGED_VERDICTS = frozenset({"flagged", "fail", "failed", "error"})
+_THROTTLED_SAMPLE_RATE = 0.5
+
+
+def load_audit_verdicts(path: Path) -> list[dict[str, Any]]:
+    """Read verdict rows from JSONL or an ``audit_sample_v1`` JSON manifest."""
+    if not path.is_file():
+        raise AuditSampleError(f"Verdicts file not found: {path}")
+    text = path.read_text(encoding="utf-8")
+    if path.suffix.lower() == ".jsonl":
+        rows = []
+        for line_no, line in enumerate(text.splitlines(), 1):
+            if not line.strip():
+                continue
+            try:
+                rows.append(json.loads(line))
+            except ValueError as exc:
+                raise AuditSampleError(
+                    f"line {line_no}: malformed JSON: {exc}"
+                ) from None
+        return rows
+    try:
+        doc = json.loads(text)
+    except ValueError as exc:
+        raise AuditSampleError(f"Malformed JSON in {path}: {exc}") from None
+    if isinstance(doc, dict) and isinstance(doc.get("samples"), list):
+        return doc["samples"]
+    raise AuditSampleError(f"{path}: expected a manifest with samples")
+
+
+def _row_field(row: dict[str, Any], key: str) -> Any:
+    spot = row.get("spot_check")
+    if key in row or not isinstance(spot, dict):
+        return row.get(key)
+    return spot.get(key)
+
+
+def _parse_verdict_row(
+    row: Any,
+) -> tuple[str, bool, Optional[bool], Optional[datetime]]:
+    if not isinstance(row, dict):
+        raise AuditSampleError("row must be a JSON object")
+    commit_id = row.get("commit_id", row.get("run_id"))
+    if not isinstance(commit_id, str) or not commit_id:
+        raise AuditSampleError("row needs a non-empty commit_id or run_id")
+    sampled = row.get("sampled", True)
+    if not isinstance(sampled, bool):
+        raise AuditSampleError(f"sampled must be true or false, got {sampled!r}")
+    raw = _row_field(row, "verdict")
+    if raw is None:
+        flagged = None
+    elif isinstance(raw, str) and raw.strip().lower() in _CLEAN_VERDICTS:
+        flagged = False
+    elif isinstance(raw, str) and raw.strip().lower() in _FLAGGED_VERDICTS:
+        flagged = True
+    else:
+        raise AuditSampleError(
+            f'verdict must be "clean", "flagged" or null, got {raw!r}'
+        )
+    if flagged is not None and not sampled:
+        raise AuditSampleError("a commit that was not sampled cannot have a verdict")
+    raw_at = _row_field(row, "reviewed_at")
+    reviewed_at = parse_timestamp(raw_at)
+    if raw_at is not None and reviewed_at is None:
+        raise AuditSampleError(f"reviewed_at is not an ISO timestamp: {raw_at!r}")
+    return commit_id, sampled, flagged, reviewed_at
+
+
+def evaluate_audit_verdicts(
+    verdicts: Iterable[Any],
+    *,
+    alpha_max: float = 0.05,
+    delta: float = 0.05,
+    arl: float = 500.0,
+    reviewer: Optional[ReviewerNoiseModel] = None,
+    sample_rate: float = DEFAULT_RATE,
+) -> dict[str, Any]:
+    """Replay recorded commits and reviewer verdicts; return a governance summary.
+
+    Rows are signed commits in signing order: ``commit_id`` (or ``run_id``),
+    ``sampled`` (default true) and ``verdict`` (``"clean"``, ``"flagged"`` or
+    null while pending) with optional ``reviewed_at``, read from the row or its
+    ``spot_check``. Verdicts apply in ``reviewed_at`` order, undated ones last.
+    The tests use only sampled verdicts (uniform-weight alarm) and assume one
+    coin per commit, which a fixed-size ``openadapt audit sample`` draw is not.
+    The mode follows :meth:`AutonomyGovernor.evaluate`; ``next_sample_rate`` is
+    ``sample_rate``, at least 0.5 when throttled and 1.0 when halted.
+    """
+    try:
+        auditor = RiskLimitingAuditor(alpha_max, delta, reviewer)
+        monitor = RegressionMonitor(alpha_max, arl, reviewer, weighting="uniform")
+        if not 1e-9 <= sample_rate <= 1.0:
+            raise ValueError(f"sample_rate must be in [1e-9, 1], got {sample_rate!r}")
+    except (TypeError, ValueError) as exc:
+        raise AuditSampleError(str(exc)) from None
+    parsed = []
+    seen: set[str] = set()
+    for line_no, row in enumerate(verdicts, 1):
+        try:
+            item = _parse_verdict_row(row)
+        except AuditSampleError as exc:
+            raise AuditSampleError(f"row {line_no}: {exc}") from None
+        if item[0] in seen:
+            raise AuditSampleError(f"row {line_no}: duplicate commit_id {item[0]!r}")
+        seen.add(item[0])
+        parsed.append(item)
+    for commit_id, sampled, _flag, _at in parsed:
+        # Uniform weighting never reads the rate; 1.0 is always accepted.
+        auditor.register_commit(commit_id, 1.0, sampled)
+        monitor.observe_commit(commit_id, 1.0, sampled)
+    done = [p for p in parsed if p[2] is not None]
+    far_future = datetime.max.replace(tzinfo=timezone.utc)
+    done.sort(key=lambda p: p[3] or far_future)
+    for commit_id, _sampled, flagged, _at in done:
+        auditor.record_verdict(commit_id, flagged)
+        monitor.record_verdict(commit_id, flagged)
+
+    b = auditor.bounds()
+    halted, alarmed, certified = auditor.halted, monitor.alarmed, auditor.certified
+    # Same precedence and thresholds as AutonomyGovernor.evaluate().
+    if halted or alarmed:
+        mode, next_rate = GovernorMode.HALTED_REQUALIFY, 1.0
+    elif b.log_e_halt_now >= -0.5 * math.log(auditor.delta) or (
+        monitor.log_current >= 0.5 * math.log(monitor.arl)
+    ):
+        mode, next_rate = (
+            GovernorMode.THROTTLED,
+            max(sample_rate, _THROTTLED_SAMPLE_RATE),
+        )
+    elif certified:
+        mode, next_rate = GovernorMode.CERTIFIED_AUTO, float(sample_rate)
+    else:
+        mode, next_rate = GovernorMode.PROBATION, float(sample_rate)
+    counts = ("n_sampled", "n_resolved", "n_flagged", "n_pending")
+    bounds = ("obs_lower", "obs_upper", "true_lower", "true_upper")
+    return {
+        "schema": AUDIT_STATUS_SCHEMA,
+        "mode": mode.value,
+        "n_commits": auditor.total_commits,
+        **{key: getattr(b, key) for key in counts + bounds},
+        "halted": halted,
+        "certified": certified,
+        "alarmed": alarmed,
+        "next_sample_rate": next_rate,
+    }

@@ -2806,6 +2806,94 @@ def audit_sample(
             click.echo(f"\nManifest written to {out_path}")
 
 
+@audit.command("status")
+@click.argument("verdicts_path", type=click.Path(path_type=Path))
+@click.option(
+    "--alpha-max",
+    default=0.05,
+    type=float,
+    show_default=True,
+    help="Highest acceptable share of wrong signed commits, in (0, 1).",
+)
+@click.option(
+    "--delta",
+    default=0.05,
+    type=float,
+    show_default=True,
+    help="Chance of a wrong halt or a wrong certification, in (0, 1).",
+)
+@click.option(
+    "--arl",
+    default=500.0,
+    type=float,
+    show_default=True,
+    help="Mean number of sampled verdicts between false regression alarms, above 1.",
+)
+@click.option(
+    "--sample-rate",
+    default=0.05,
+    type=float,
+    show_default=True,
+    help="Sample rate to report while the workflow is on probation or certified.",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    default=False,
+    help="Print the audit_status_v1 summary as JSON.",
+)
+def audit_status(
+    verdicts_path: Path,
+    alpha_max: float,
+    delta: float,
+    arl: float,
+    sample_rate: float,
+    as_json: bool,
+) -> None:
+    """Decide halt, certify or keep sampling from recorded reviewer verdicts.
+
+    VERDICTS_PATH is a JSONL file with one row per signed commit, in signing
+    order, or an audit sample JSON manifest with verdicts filled in.
+    """
+    from openadapt.audit_sample import (
+        AuditSampleError,
+        evaluate_audit_verdicts,
+        load_audit_verdicts,
+    )
+
+    for name, value in (("--alpha-max", alpha_max), ("--delta", delta)):
+        if not 0.0 < value < 1.0:
+            raise click.BadParameter(f"must be in (0, 1), got {value}", param_hint=name)
+    if not 1.0 < arl < float("inf"):
+        raise click.BadParameter(f"must be above 1, got {arl}", param_hint="--arl")
+    if not 1e-9 <= sample_rate <= 1.0:
+        raise click.BadParameter(
+            f"must be in [1e-9, 1], got {sample_rate}", param_hint="--sample-rate"
+        )
+    try:
+        summary = evaluate_audit_verdicts(
+            load_audit_verdicts(verdicts_path),
+            alpha_max=alpha_max,
+            delta=delta,
+            arl=arl,
+            sample_rate=sample_rate,
+        )
+    except AuditSampleError as exc:
+        raise click.ClickException(f"{verdicts_path}: {exc}") from None
+
+    if as_json:
+        click.echo(json.dumps(summary, indent=2, sort_keys=True))
+        return
+    click.echo(
+        f"Mode: {summary['mode']}, next sample rate {summary['next_sample_rate']:g}\n"
+        f"{summary['n_flagged']} flagged of {summary['n_resolved']} reviewed, "
+        f"{summary['n_pending']} pending, {summary['n_commits']} commits\n"
+        f"Error rate between {summary['true_lower']:.4f} and "
+        f"{summary['true_upper']:.4f} (target {alpha_max:g})"
+    )
+
+
 @main.group("trust")
 def trust() -> None:
     """Manage customer-owned Ed25519 signing keys."""
