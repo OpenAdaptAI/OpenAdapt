@@ -1939,6 +1939,26 @@ def test_a_label_on_two_controls_is_never_clicked() -> None:
     assert screen.clicks == []
 
 
+def test_a_dialog_option_whose_label_swaps_as_the_pointer_comes_is_not_pressed() -> (
+    None
+):
+    # Continue and Dismiss trade labels on pointerenter: the press would land
+    # on Dismiss, so nothing is pressed.
+    kernel, screen, words = _dialog_kernel(TWO_BUTTONS)
+    assert kernel.probe_modal() is not None
+    swapped = [("Dismiss", 300), ("Continue", 480)]
+
+    def move(x: int, y: int) -> None:
+        screen.png = _dialog_png(swapped)
+        words[:] = _dialog_words("Save the changes?", swapped)
+
+    screen.move = move  # type: ignore[method-assign]
+    with pytest.raises(Escalation) as exc:
+        kernel.choose_modal_option("Continue")
+    assert exc.value.code == "STALE_PAGE"
+    assert screen.clicks == []
+
+
 def test_an_answer_without_a_probed_dialog_is_refused() -> None:
     kernel, screen, _words = _dialog_kernel(TWO_BUTTONS)
     with pytest.raises(Escalation) as exc:

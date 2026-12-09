@@ -1243,7 +1243,13 @@ class PixelAnchorKernel:
         The dialog is read again first. Its prompt and every control label,
         compared as read before any redaction, must be the ones the branch
         table approved (``DIALOG_CHANGED``), and exactly one control may
-        carry the label (``OPTION_AMBIGUOUS``).
+        carry the label (``OPTION_AMBIGUOUS``). The pointer is brought to
+        it first, pressing nothing, and the control pressed in place only
+        once a capture taken after it came still shows the approved dialog
+        with ``option`` the one control under the pointer: a label that
+        swapped or went as the pointer came halts ``STALE_PAGE``, nothing
+        pressed, as does a screen that cannot move the pointer alone or
+        press without moving it.
         """
         self.require_origin()
         approved, self._probed = self._probed, None
@@ -1270,7 +1276,36 @@ class PixelAnchorKernel:
             code = "OPTION_AMBIGUOUS" if controls else "OPTION_MISSING"
             raise Escalation(code, "approved option is not one control on screen")
         self.require_same_document(doc, "the dialog's page changed")
-        self._send_click(_center(controls[0]), doc)
+        if not self._can_move() or not callable(
+            getattr(self.screen, "click_in_place", None)
+        ):
+            raise Escalation(
+                "STALE_PAGE", "the screen cannot check a control before pressing it"
+            )
+        point = _center(controls[0])
+        self._send_move(point, doc)
+        self.settle()
+        self.require_same_document(doc, "the dialog's page changed under the pointer")
+        hovered = self._read_dialog(self._capture_of(doc))
+        if (
+            hovered is None
+            or _dialog_key(hovered) != approved_key
+            or hovered.options != approved.options
+        ):
+            raise Escalation("STALE_PAGE", "the dialog changed as the pointer came")
+        under = [
+            w
+            for w in hovered.words
+            if getattr(w, "interactive", False)
+            and w.x <= point[0] < w.x + w.width
+            and w.y <= point[1] < w.y + w.height
+        ]
+        if len(under) != 1 or _spaced(under[0].text) != _spaced(option):
+            raise Escalation(
+                "STALE_PAGE", "the approved option is no longer under the pointer"
+            )
+        self.require_same_document(doc, "the dialog's page changed")
+        self._send_press_in_place(point, doc)
         self.settle()
 
     def clear_interrupts(self) -> int:
