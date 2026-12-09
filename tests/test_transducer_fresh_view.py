@@ -5051,3 +5051,222 @@ def test_r12_a_bulleted_value_below_its_label_is_read_back() -> None:
     assert _field_values("Notes:\nPrevious Notes: Ships Monday", "notes") == [""]
     w = SavedWrite(field_key="input|notes", value="Ships Monday", commit_index=1)
     assert _read_back_in(w, "Name: Delta Co\nNotes:\n• Ships Monday")
+
+
+# -- plan field identity, per-write WAL order, per-label forms (Codex R13) --
+
+
+def _r13_plan(*fields: dict[str, Any], **extra: Any) -> dict[str, Any]:
+    raw = {"form_plan": {"fields": list(fields)}, **extra}
+    return {"type": "fill_form", "raw_action": raw, **extra}
+
+
+def _r13_field(selector: str, name: str, dom_id: str, value: str) -> dict[str, Any]:
+    return {"selector": selector, "field_name": name, "dom_id": dom_id, "value": value}
+
+
+def _r13_writes(tr: SimplexTransducer, name: str) -> set[tuple[str, str, str, bool]]:
+    return {(w.field_key, w.dom_id, w.value, w.in_form) for w in _r8_writes(tr, name)}
+
+
+def test_r13_an_atomic_fill_form_keeps_every_shared_selector_field_in_the_form() -> (
+    None
+):
+    def screen(notes: str = "", dose: str = "") -> dict[str, Any]:
+        return _screen(
+            _input(".inp", "", notes, id="n", form="record"),
+            _input(".inp", "", dose, id="d", form="record"),
+        )
+
+    plan = _r13_plan(
+        _r13_field(".inp", "Notes", "n", "Ships Monday"),
+        _r13_field(".inp", "Dose", "d", "5"),
+        is_commit=True,
+    )
+    tr = SimplexTransducer(_Agent([plan]), pinned={"name": "Delta Co"})
+    name = "r13-atomic-shared"
+    tr.act(screen(), _task(name))  # fill and submit at once
+    assert _r13_writes(tr, name) == {
+        ("input|notes", "n", "Ships Monday", True),
+        ("input|dose", "d", "5", True),
+    }
+
+
+def test_r13_plan_fields_the_observation_omits_are_each_recorded() -> None:
+    plan = _r13_plan(
+        _r13_field(".inp", "Notes", "n", "Ships Monday"),
+        _r13_field(".inp", "Count", "c", "7"),
+        _r13_field("#d", "Dose", "d", "5"),
+        is_commit=True,
+    )
+    tr = SimplexTransducer(_Agent([plan]), pinned={"name": "Delta Co"})
+    name = "r13-omitted"
+    tr.act(_screen(_input("#d", "", id="d")), _task(name))  # .inp not observed
+    assert _r13_writes(tr, name) == {
+        ("input|notes", "n", "Ships Monday", True),
+        ("input|count", "c", "7", True),
+        ("input|dose", "d", "5", True),
+    }
+
+
+def test_r13_a_dom_id_reused_across_frames_keeps_each_plan_name() -> None:
+    def screen(dose: str = "", count: str = "") -> dict[str, Any]:
+        return _screen(
+            _input("#f1", "", dose, id="x", frame="f1"),
+            _input("#f2", "", count, id="x", frame="f2"),
+        )
+
+    plan = _r13_plan(
+        _r13_field("#f1", "Dose", "x", "5"), _r13_field("#f2", "Count", "x", "7")
+    )
+    tr = SimplexTransducer(_Agent([plan, _commit()]), pinned={"name": "Delta Co"})
+    name = "r13-reused-id"
+    tr.act(screen(), _task(name))
+    tr.act(screen("5", "7"), _task(name))  # save
+    assert {(k, v) for k, _i, v, _f in _r13_writes(tr, name)} == {
+        ("input|dose", "5"),
+        ("input|count", "7"),
+    }
+
+
+def _r13_forms(dose: str = "", qty: str = "") -> dict[str, Any]:
+    """A Dose form (A) and a Qty form (B), each with its own Save button."""
+    dom = [
+        _input("#d", "Dose", dose, form="A"),
+        {"selector": "SaveA", "tag": "button", "text": "Save A", "form": "A"},
+        _input("#q", "Qty", qty, form="B"),
+        {"selector": "SaveB", "tag": "button", "text": "Save B", "form": "B"},
+    ]
+    raw = {"dom_elements": dom, "readback_text": "Name: Delta Co"}
+    return {"url": "https://app.test", "raw_observation": raw}
+
+
+def test_r13_a_second_restart_never_resurrects_a_value_a_later_save_replaced(
+    tmp_path: Path,
+) -> None:
+    from openadapt.simplex_transducer import SagaState, WriteAheadSagaLog
+
+    wal = tmp_path / "wal.jsonl"
+    pinned = {"name": "Delta Co"}
+    config = SupervisorConfig(require_fresh_view_for_saves=False)
+    name = "r13-wal-seq"
+    task = {"run_id": "r", "task_id": name, "instruction": "Save it."}
+    save_a = {"type": "click", "target_name": "SaveA", "is_commit": True}
+    save_b = {"type": "click", "target_name": "SaveB", "is_commit": True}
+    fill = [{"type": "fill", "target_name": "#d", "text": v} for v in ("5", "50")]
+    first = SimplexTransducer(
+        _Agent([fill[0], save_a, fill[1], save_a]),
+        pinned=pinned, config=config, wal=WriteAheadSagaLog(wal),
+    )  # fmt: skip
+    first.act(_r13_forms(), task)
+    first.act(_r13_forms("5"), task)  # commit 1: Dose 5
+    first.act(_r13_forms("5"), task)
+    first.act(_r13_forms("50"), task)  # commit 2: Dose 50
+    # Commit 2 was verified, so the next save retries commit 1.
+    first.wal.record_outcome("r", name, 2, SagaState.VERIFIED, evidence={"tier": 1})
+    second = SimplexTransducer(
+        _Agent([{"type": "fill", "target_name": "#q", "text": "7"}, save_b]),
+        pinned=pinned, config=config, wal=WriteAheadSagaLog(wal),
+    )  # fmt: skip
+    second.act(_r13_forms("50"), task)
+    second.act(_r13_forms("50", "7"), task)  # form B retries commit 1, crash
+    assert second.get_state("r", name).last_executed_commit_index == 1
+    third = SimplexTransducer(_Agent([]), pinned=pinned, wal=WriteAheadSagaLog(wal))
+    state = third.get_state("r", name)
+    third._v3.off_record_commits(state)  # replays the WAL
+    current = [
+        w.value
+        for w in third._v3.ep(state).writes
+        if w.field_key == "input|dose" and w.in_form and not w.superseded
+    ]
+    assert current == ["50"]
+
+
+def test_r13_another_forms_empty_control_never_erases_a_text_contradiction() -> None:
+    def forms(dose: str = "", notes: str = "", **extra: Any) -> list[dict[str, Any]]:
+        return [
+            _input("#d", "Dose", dose, form="A", **extra),
+            {"selector": "SaveA", "tag": "button", "text": "Save A", "form": "A"},
+            _input("#n", "Notes", notes, form="B", **extra),
+            {"selector": "SaveB", "tag": "button", "text": "Save B", "form": "B"},
+        ]
+
+    tr = SimplexTransducer(
+        _Agent(
+            [
+                {"type": "fill", "target_name": "#d", "text": "5"},
+                {"type": "click", "target_name": "SaveA", "is_commit": True},
+                {"type": "fill", "target_name": "#n", "text": "Ships Monday"},
+                {"type": "click", "target_name": "SaveB", "is_commit": True},
+            ]
+            + [{"type": "click"}] * 3
+            + [{"type": "done"}] * 4
+        ),  # fmt: skip
+        pinned={"name": "Delta Co"},
+    )
+    name = "r13-per-label-forms"
+    task = _task(name)  # asks for Dose = 5
+    tr.act(_screen(*forms()), task)
+    tr.act(_screen(*forms("5")), task)  # save A
+    tr.act(_screen(*forms("5")), task)
+    tr.act(_screen(*forms("5", "Ships Monday")), task)  # save B
+    shown = "Name: Delta Co\nDose: 50"
+    tr.act(_screen(*forms("5", "Ships Monday", reopened=True), text=shown), task)
+    for _ in range(2):
+        tr.act(_screen(_input("#bd", "Dose", "", reopened=True, form="B")), task)
+    for _ in range(4):
+        tr.act(_screen(), task)
+    assert "VERIFIED" not in _outcomes(tr.get_state("r", name))
+    assert not tr.wal.is_commit_verified("r", name, 2)
+
+
+def test_r13_done_never_bypasses_a_retained_empty_control() -> None:
+    tr = SimplexTransducer(
+        _Agent(
+            [{"type": "fill", "target_name": "#c", "text": "5"}, _commit()]
+            + [{"type": "click"}] * 2
+            + [{"type": "done"}] * 4
+        ),  # fmt: skip
+        pinned={"name": "Delta Co"},
+    )
+    name = "r13-done-empty"
+    task = _task(name)  # asks for Dose = 5
+    shown = "Name: Delta Co\nDose: 5"
+    tr.act(_screen(_input("#c", "Count")), task)
+    tr.act(_screen(_input("#c", "Count", "5")), task)  # save
+    tr.act(_screen(_input("#c", "Count", "5", reopened=True), text=shown), task)
+    tr.act(_screen(_input("#d", "Dose", "", reopened=True)), task)
+    for _ in range(4):
+        tr.act(_screen(text=shown), task)
+    assert "VERIFIED" not in _outcomes(tr.get_state("r", name))
+    assert not tr.wal.is_commit_verified("r", name, 1)
+
+
+@pytest.mark.parametrize("bullet", ["▪", "◦", "•", "-"])
+def test_r13_every_supported_bullet_keeps_a_history_field_out(bullet: str) -> None:
+    from openadapt.transducer_v3_runtime import _field_values
+
+    assert _field_values(f"Dose:\n{bullet} Previous Dose: 5", "dose") == [""]
+    assert _field_values(f"Dose:\n{bullet} 5", "dose") == ["5"]
+
+
+@pytest.mark.parametrize("label", ["", "Dose:"])
+def test_r13_reopening_the_saved_control_clears_its_stale_text(label: str) -> None:
+    fill: dict[str, Any] = (
+        _r13_plan({"selector": "#d", "field_name": "Dose", "value": "5"})
+        if not label
+        else {"type": "fill", "target_name": "#d", "text": "5"}
+    )
+    tr = SimplexTransducer(
+        _Agent([fill, _commit()] + [{"type": "click"}] * 2 + [{"type": "done"}] * 4),
+        pinned={"name": "Delta Co"},
+    )
+    name = f"r13-saved-label-{label[:4]}"
+    task = _task(name)  # asks for Dose = 5
+    tr.act(_screen(_input("#d", label, form="record")), task)
+    tr.act(_screen(_input("#d", label, "5", form="record")), task)  # save
+    tr.act(_screen(text="Name: Delta Co\nDose: 50"), task)
+    tr.act(_screen(_input("#d", label, "5", reopened=True, form="record")), task)
+    for _ in range(4):
+        tr.act(_screen(), task)
+    assert "VERIFIED" in _outcomes(tr.get_state("r", name))

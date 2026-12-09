@@ -202,6 +202,12 @@ def _label_of(control: Control) -> str:
     return "" if label == _norm_text(selector) else label
 
 
+def _bare_label(control: Control) -> str:
+    """A control's own label without its separator: ``Dose:`` reads ``Dose``,
+    as the record's text does."""
+    return _label_of(control).rstrip(" :")
+
+
 def _same_control(a: Control, b: Control) -> bool:
     """The saved control ``a`` and the control ``b`` are the same control of
     the same form: the same field key when both have a label of their own
@@ -249,12 +255,22 @@ def _overwrites(new: SavedWrite, old: SavedWrite) -> bool:
     return new.off_record == old.off_record and _same_write(new, old)
 
 
+def _int(value: Any) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _container_of(el: Mapping[str, Any]) -> str:
     return str(el.get("container") or el.get("form") or el.get("frame") or "")
 
 
+#: A list bullet, one class for every pattern that reads one.
+_BULLET = r"[-*•·▪◦–—]"
+
 #: A list bullet or number before a field (``• Name:``, ``1. Name:``, ``2) Name:``).
-_LIST_MARK = r"(?:(?:[-*•·–—]|\d{1,3}[.)])[^\S\n]+)?"
+_LIST_MARK = rf"(?:(?:{_BULLET}|\d{{1,3}}[.)])[^\S\n]+)?"
 
 #: The start of a line or field, where a label counts, after any list mark.
 _FIELD_START = rf"(?:^|[\n\r|;,])[^\S\n]*{_LIST_MARK}"
@@ -274,7 +290,7 @@ _VALUE = rf"((?:[^\n\r|;,]|(?!{_NEXT_FIELD})[;,])*)"
 #: list bullet (``• Ships Monday``; a number, ``5.``, is a value), unless that
 #: line is another ``Label:``.
 _NEXT_LINE_VALUE = re.compile(
-    rf"[^\S\n]*[\n\r]\s*?(?=\S)(?!{_LABEL_AHEAD})(?:[-*•·▪◦–—][^\S\n]+)?{_VALUE}"
+    rf"[^\S\n]*[\n\r]\s*?(?=\S)(?!{_LABEL_AHEAD})(?:{_BULLET}[^\S\n]+)?{_VALUE}"
 )
 
 
@@ -407,12 +423,22 @@ def _read_back_in(w: SavedWrite, text: str) -> bool:
 _ID_LABEL = "\x00id:"
 
 
+def _pair_label(selector: str, dom_id: str) -> str:
+    """Where :attr:`V3EpisodeState.plan_labels` keeps a plan field's name by
+    its control's selector and DOM id together."""
+    return f"\x00pair:{dom_id}\x00{selector}"
+
+
 def _plan_key(el: Mapping[str, Any], labels: Mapping[str, str] | None) -> str:
-    """The field key a plan names for unlabelled control ``el``: by its DOM
-    id, else by its selector, else ``""``."""
-    labels, el_id = labels or {}, str(el.get("id") or "")
-    label = (el_id and labels.get(_ID_LABEL + el_id)) or labels.get(
-        str(el.get("selector") or "")
+    """The field key a plan names for unlabelled control ``el``: by its
+    selector and DOM id together, else its DOM id, else its selector, else
+    ``""``. Two frames may reuse one DOM id, and two fields share a selector."""
+    labels = labels or {}
+    el_id, selector = str(el.get("id") or ""), str(el.get("selector") or "")
+    label = (
+        (el_id and selector and labels.get(_pair_label(selector, el_id)))
+        or (el_id and labels.get(_ID_LABEL + el_id))
+        or (selector and labels.get(selector))
     )
     return _field_key({"tag": el.get("tag"), "text": label}) if label else ""
 
@@ -553,6 +579,10 @@ class SavedWrite:
     # label with another value, ``Name: Echo Co``): the save went there, so
     # the pinned record showing the same value never confirms it.
     off_record: bool = False
+    # When the save that wrote it ran (the WAL's ``executed_seq``), for a
+    # write rebuilt after a restart: a retry of its commit on another form
+    # carries it forward without saving it again.
+    executed_seq: int = 0
 
 
 @dataclass
@@ -600,6 +630,9 @@ class V3EpisodeState:
     # selector -> field label a fill-and-submit plan named, for a control the
     # screen shows with no label of its own.
     plan_labels: dict[str, str] = field(default_factory=dict)
+    # One control per field the current fill-and-submit plan types that the
+    # screen omits, by its plan name, DOM id and selector.
+    plan_controls: list[Control] = field(default_factory=list)
     writes_restored: bool = False
     screen_on_record: bool = False
     # The current screen shows another record than the pinned one.
@@ -1463,7 +1496,7 @@ class TransducerV3Hooks:
                 # selector, as a fill-and-submit plan field is.
                 ep.plan_labels[str(target)] = _norm_text(str(target))
         elif kind == "fill_form":
-            at_selector: dict[str, set[str]] = {}
+            names: dict[str, set[str]] = {}
             for write in _plan_fields(raw):
                 pairs.append((write.get("selector"), write.get("value"), write))
                 # A field with no name of its own is keyed by its selector.
@@ -1474,38 +1507,72 @@ class TransducerV3Hooks:
                     or write.get("selector")
                     or ""
                 )
-                if write.get("dom_id") and label:
-                    labels[_ID_LABEL + str(write["dom_id"])] = label
-                if write.get("selector") and label:
-                    at_selector.setdefault(str(write["selector"]), set()).add(label)
-            # A selector names a field only when every plan field at it has
-            # the same name: unlabelled Dose and Count boxes may share ``.inp``.
-            labels.update(
-                {sel: next(iter(n)) for sel, n in at_selector.items() if len(n) == 1}
-            )
+                sel, dom_id = (
+                    str(write.get("selector") or ""),
+                    str(write.get("dom_id") or ""),
+                )
+                for at in (
+                    sel and dom_id and _pair_label(sel, dom_id),
+                    dom_id and _ID_LABEL + dom_id,
+                    sel,
+                ):
+                    if at and label:
+                        names.setdefault(at, set()).add(label)
+            # A locator names a field only when every plan field at it has the
+            # same name: unlabelled Dose and Count boxes may share ``.inp``,
+            # and two frames may reuse one DOM id.
+            for at, n in names.items():
+                if len(n) == 1:
+                    labels[at] = next(iter(n))
+                else:
+                    ep.plan_labels.pop(at, None)
         if not pairs:
             return
         ep.plan_labels.update(labels)
         smap = self._screen_map(observation, ep.plan_labels)
         for selector, label in labels.items():
-            if selector.startswith(_ID_LABEL):
+            if selector.startswith("\x00"):
                 continue
             # A plan field the observation omits is still typed, by its plan name.
             smap.setdefault(selector, (_field_key({"tag": "input", "text": label}), ""))
         for selector, hit in smap.items():  # an unlabelled control, now named
             if not ep.screen_map.get(selector, ("", ""))[0]:
                 ep.screen_map[selector] = hit
+        controls = self._screen_controls(observation, ep.plan_labels)
+        plan_controls: list[Control] = []
+        if kind == "fill_form":
+            # The screen as the plan names it, so its save finds each field's
+            # own control, not the last name given at a shared selector.
+            ep.screen_controls = controls
+            ep.screen_ids = self._screen_index(controls, 1)
+            ep.screen_selectors = self._screen_index(controls, 2)
         # Every control at a selector, not the last one listed: a toolbar
         # Search may share the record's Notes selector.
-        by_selector = self._screen_index(
-            self._screen_controls(observation, ep.plan_labels), 2
-        )
+        by_selector = self._screen_index(controls, 2)
         for target, value, source in pairs:
             selector = str(target or "")
             hit = smap.get(selector)
-            if hit is None or not hit[0] or value is None:
+            if value is None:
                 continue
-            at = self._typed_control(ep, by_selector.get(selector, []), source)
+            want_id = str(source.get("dom_id") or "") if kind == "fill_form" else ""
+            found = [
+                c
+                for c in by_selector.get(selector, [])
+                if not (want_id and c[1] and c[1] != want_id)
+            ]
+            at = self._typed_control(ep, found, source)
+            if at is None and kind == "fill_form":
+                # A plan field the observation omits is still typed, by its
+                # plan name and its own DOM id: never dropped, and never
+                # another field's at its selector.
+                el = {"tag": "input", "id": want_id, "selector": selector}
+                key = _plan_key(el, ep.plan_labels)
+                if not key:
+                    continue
+                at = (key, want_id, selector, "")
+                plan_controls.append(at)
+            elif kind != "fill_form" and (hit is None or not hit[0]):
+                continue
             key, dom_id, container = (
                 (at[0], at[1], at[3]) if at is not None else (hit[0], "", hit[1])
             )
@@ -1515,6 +1582,8 @@ class TransducerV3Hooks:
             for old in [d for d in ep.drafts if _same_either(d, draft)]:
                 del ep.drafts[old]
             ep.drafts[draft] = str(value)
+        if kind == "fill_form":
+            ep.plan_controls = plan_controls
 
     @staticmethod
     def _typed_control(
@@ -1652,14 +1721,14 @@ class TransducerV3Hooks:
                 return c
             return ep.screen_map.get(c[2], ("", ""))[0], c[1], c[2], c[3]
 
-        listed = {c[2] for c in ep.screen_controls}
-        controls = [named(c) for c in ep.screen_controls] + [
-            # A plan field the observation omits is still typed, by its plan name.
-            (k, "", sel, c)
-            for sel, (k, c) in ep.screen_map.items()
-            if sel not in listed
-        ]
-        by_id = [named(c) for c in ep.screen_ids.get(dom_id, [])] if dom_id else []
+        # A plan field the observation omits is still typed, by its plan name.
+        controls = [named(c) for c in ep.screen_controls] + ep.plan_controls
+        by_id = (
+            [named(c) for c in ep.screen_ids.get(dom_id, [])]
+            + [c for c in ep.plan_controls if c[1] == dom_id]
+            if dom_id
+            else []
+        )
         for found in (
             [c for c in by_id if fits(c)],
             [c for c in controls if selector and c[2] == selector and fits(c)],
@@ -1763,6 +1832,9 @@ class TransducerV3Hooks:
                 "selector": w.selector,
                 "container": w.container,
                 "off_record": w.off_record,
+                # A kept write keeps when it was saved; a new one takes this
+                # commit's ``executed_seq`` (:meth:`_restore_writes`).
+                **({"executed_seq": w.executed_seq} if w.executed_seq else {}),
             }
             for w in [*kept, *new]
         ]
@@ -1785,12 +1857,12 @@ class TransducerV3Hooks:
         ep.writes_restored = True
         from openadapt.simplex_transducer import SagaState, _executed_seq
 
-        # In the order the saves ran: a retry of commit 1 after commit 2 is
-        # the later save.
-        commits = sorted(
-            state.saga_commits, key=lambda c: (_executed_seq(c), c.commit_index)
-        )
-        for rec in commits:
+        # Each write in the order the save that wrote it ran: a retry of
+        # commit 1 after commit 2 is the later save, but a value it carried
+        # forward from commit 1's first run (retried on another form) was
+        # saved before commit 2's.
+        entries: list[tuple[int, int, Any, Mapping[str, Any]]] = []
+        for rec in state.saga_commits:
             summary = (
                 rec.action_summary if isinstance(rec.action_summary, Mapping) else {}
             )
@@ -1798,27 +1870,31 @@ class TransducerV3Hooks:
                 ep.off_record_commits.add(rec.commit_index)
             for fw in summary.get("field_writes") or []:
                 if isinstance(fw, Mapping) and fw.get("field_key"):
-                    new = SavedWrite(
-                        str(fw["field_key"]),
-                        str(fw.get("value") or ""),
-                        rec.commit_index,
-                        in_form=bool(fw.get("in_form", True)),
-                        restored=True,
-                        on_record=bool(fw.get("on_record", False)),
-                        dom_id=str(fw.get("dom_id") or ""),
-                        selector=str(fw.get("selector") or ""),
-                        container=str(fw.get("container") or ""),
-                        off_record=bool(fw.get("off_record", False)),
-                        # A commit verified before the restart read its values back.
-                        read_back=rec.state is SagaState.VERIFIED,
-                    )
-                    # A later save that submitted the control, in the same
-                    # form, overwrote it (note_commit); one typed there but
-                    # not submitted did not.
-                    for w in ep.writes:
-                        if new.in_form and _overwrites(new, w):
-                            w.superseded, w.confirmed = True, False
-                    ep.writes.append(new)
+                    seq = _int(fw.get("executed_seq")) or _executed_seq(rec)
+                    entries.append((seq, rec.commit_index, rec, fw))
+        for seq, _idx, rec, fw in sorted(entries, key=lambda e: e[:2]):
+            new = SavedWrite(
+                str(fw["field_key"]),
+                str(fw.get("value") or ""),
+                rec.commit_index,
+                in_form=bool(fw.get("in_form", True)),
+                restored=True,
+                on_record=bool(fw.get("on_record", False)),
+                dom_id=str(fw.get("dom_id") or ""),
+                selector=str(fw.get("selector") or ""),
+                container=str(fw.get("container") or ""),
+                off_record=bool(fw.get("off_record", False)),
+                # A commit verified before the restart read its values back.
+                read_back=rec.state is SagaState.VERIFIED,
+                executed_seq=seq,
+            )
+            # A later save that submitted the control, in the same form,
+            # overwrote it (note_commit); one typed there but not submitted
+            # did not.
+            for w in ep.writes:
+                if new.in_form and _overwrites(new, w):
+                    w.superseded, w.confirmed = True, False
+            ep.writes.append(new)
 
     @staticmethod
     def _form_groups(
@@ -2026,6 +2102,7 @@ class TransducerV3Hooks:
         ep.screen_controls = self._screen_controls(observation, ep.plan_labels)
         ep.screen_ids = self._screen_index(ep.screen_controls, 1)
         ep.screen_selectors = self._screen_index(ep.screen_controls, 2)
+        ep.plan_controls = []
         self._restore_writes(state, ep)
         pins = self._pins()
         ep.screen_off_record = False
@@ -2062,10 +2139,15 @@ class TransducerV3Hooks:
         located: list[tuple[Control, str]] = []
         shown_fields: list[tuple[str, str, str]] = []
         # Labels shown by a control of the record: one in a form a save
-        # submitted, or a saved write's own control. Another form's or an
-        # unsaved loose control says nothing of the record's text.
+        # submitted that same field in, or a saved write's own control.
+        # Another form's (even one that saved Notes, for Dose) or an unsaved
+        # loose control says nothing of the record's text.
         saved = [w for w in ep.writes if w.in_form and not w.superseded]
-        saved_forms = {w.container for w in saved if w.container}
+        saved_forms: dict[str, set[str]] = {}
+        for w in saved:
+            if w.container:
+                label = _bare_label(_control_of(w))
+                saved_forms.setdefault(label, set()).add(w.container)
         record_controls: set[str] = set()
         for el in dom or []:
             if isinstance(el, Mapping) and el.get("reopened") is True:
@@ -2077,11 +2159,15 @@ class TransducerV3Hooks:
                     _container_of(el),
                 )
                 shown_value = _norm_text(el.get("value") or "")
-                shown_fields.append((_label_of(control), control[3], shown_value))
-                if control[3] in saved_forms or any(
-                    _same_control(_control_of(w), control) for w in saved
-                ):
-                    record_controls.add(_label_of(control))
+                own = [w for w in saved if _same_control(_control_of(w), control)]
+                # A saved write's own control with no label of its own (one
+                # a plan named) is that write's field.
+                label = _bare_label(control) or next(
+                    (_bare_label(_control_of(w)) for w in own), ""
+                )
+                shown_fields.append((label, control[3], shown_value))
+                if label and (own or control[3] in saved_forms.get(label, ())):
+                    record_controls.add(label)
                 if key:
                     reopened.setdefault(key, []).append((control, shown_value))
                 if control[1] or control[2]:
@@ -2756,6 +2842,28 @@ class TransducerV3Hooks:
                 )  # fmt: skip
                 if gated is not None:
                     return gated
+                text = str(back["readback_text"])
+                contradicted = [
+                    ob
+                    for ob in ep.obligations
+                    if ob.kind == "write" and self._field_contradicted(ob, ep, text)
+                ]
+                if contradicted:
+                    # This text shows each field, but a reopened control of the
+                    # record (even an empty one) showed one without its value.
+                    why = (
+                        "Not verified: a reopened field of the record shows "
+                        "another value than the one asked for."
+                    )
+                    held = self._hold(
+                        state, observation, task, history, budget,
+                        commit_idx + 10_000, "FIELD_OBLIGATIONS_MISSING",
+                        self._hold_hint(ep, contradicted, back) or why,
+                    )  # fmt: skip
+                    if held is not None:
+                        return held
+                    self._release_unverified(state, commit_idx, why)
+                    return action
                 strength = "persisted_state_reacquisition"
                 note = ""
                 if owner._save_gate_applies(state):
