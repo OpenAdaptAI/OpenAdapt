@@ -1123,17 +1123,13 @@ def _finished_set(path: Path, key: Optional[str], unreadable: tuple) -> tuple[An
     writer = sealed_set.active_writer(root)
     if writer is not None:
         return writer, rel
-    try:
-        header = sealed_set.read_header(root)
-    except (OSError, ValueError) as exc:
+    try:  # one authenticated header snapshot, classified as read
+        header = sealed_set.authenticate_header(root)
+    except unreadable as exc:
         raise ManifestUnreadable(str(path)) from exc
     if not isinstance(header.get("index"), str):
         if "index" in header or "set_digest" in header:
             raise ManifestUnreadable(str(path))  # finished, but no index
-        try:  # unfinished only if its header authenticates
-            sealed_set.authenticate_header(root)
-        except unreadable as exc:
-            raise ManifestUnreadable(str(path)) from exc
         return None, rel
     for candidate in (None, key) if key else (None,):
         try:

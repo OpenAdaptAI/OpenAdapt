@@ -766,3 +766,131 @@ def test_a_receipt_refuses_a_recorded_report_thats_gone(
         assert not seal_home.exists()  # no key opened or made
     finally:
         at_rest._reset_for_tests()
+
+
+# -- 18. membership, codecs and headers are checked once, as recorded ----------
+
+
+def _adopted_report(tmp_path: Path) -> Path:
+    from openadapt_flow import crypto, sealed_set
+
+    run = tmp_path / "adopted"
+    writer = sealed_set.SealedSetWriter(run, "run", crypto.resolve_key(None))
+    (run / "report.json").write_bytes(
+        crypto.encrypt_bytes(b"{}", "another-store", aad=b"another-store")
+    )
+    writer.finalize(adopt_external=True)
+    return run
+
+
+def test_refinalizing_never_erases_a_report_gone_after_reopen(tmp_path, monkeypatch):
+    from openadapt_flow import at_rest, crypto, sealed_set
+    from openadapt_flow.receipt_record import report_bytes_or_refuse
+
+    from .test_synthetic_receipts import _encrypted_env
+
+    _encrypted_env(tmp_path, monkeypatch)
+    try:
+        run = _adopted_report(tmp_path)
+        writer = sealed_set.SealedSetWriter(
+            run, "run", crypto.resolve_key(None), resume=True
+        )
+        (run / "report.json").unlink()
+        writer.finalize(adopt_external=True)
+        assert sealed_set.open_set(run).recorded("report.json")
+        with pytest.raises(ManifestUnreadable):
+            report_bytes_or_refuse(run)
+    finally:
+        at_rest._reset_for_tests()
+
+
+def test_plaintext_reappearing_at_an_external_path_refuses(tmp_path, monkeypatch):
+    from openadapt_flow import at_rest, sealed_set
+    from openadapt_flow.receipt_record import report_bytes_or_refuse
+
+    from .test_synthetic_receipts import _encrypted_env
+
+    _encrypted_env(tmp_path, monkeypatch)
+    try:
+        run = _adopted_report_gone(tmp_path)
+        (run / "report.json").write_bytes(b'{"synthetic_app": true}')
+        with pytest.raises(sealed_set.SealedSetError, match="plaintext"):
+            sealed_set.open_set(run)
+        with pytest.raises(ManifestUnreadable):
+            report_bytes_or_refuse(run)
+    finally:
+        at_rest._reset_for_tests()
+
+
+def test_an_unfinished_check_classifies_the_header_it_authenticated(
+    tmp_path, monkeypatch
+):
+    """A finalization landing between two header reads: the snapshot that
+    authenticates is the one classified."""
+    from openadapt_flow import at_rest, sealed_set
+    from openadapt_flow.receipt_record import report_bytes_or_refuse
+
+    from .test_synthetic_receipts import _encrypted_env, _unfinished_encrypted_run
+
+    _encrypted_env(tmp_path, monkeypatch)
+    try:
+        run = _unfinished_encrypted_run(tmp_path, "unfinished")
+        for name in ("report.json", "report.json.enc"):
+            (run / name).unlink(missing_ok=True)
+        real = sealed_set.authenticate_header
+
+        def finalized_meanwhile(root):  # set_digest is outside the header MAC
+            return {**real(root), "set_digest": "0" * 64}
+
+        monkeypatch.setattr(sealed_set, "authenticate_header", finalized_meanwhile)
+        with pytest.raises(ManifestUnreadable):
+            report_bytes_or_refuse(run)
+    finally:
+        at_rest._reset_for_tests()
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_a_v3_header_relabelled_legacy_refuses(tmp_path, monkeypatch, version):
+    from openadapt_flow import at_rest, sealed_set
+    from openadapt_flow.receipt_record import report_bytes_or_refuse
+
+    from .test_synthetic_receipts import _encrypted_env, _unfinished_encrypted_run
+
+    _encrypted_env(tmp_path, monkeypatch)
+    try:
+        run = _unfinished_encrypted_run(tmp_path, "unfinished")
+        for name in ("report.json", "report.json.enc"):
+            (run / name).unlink(missing_ok=True)
+        header_path = run / sealed_set.HEADER
+        header = json.loads(header_path.read_text())
+        header["version"] = version
+        header["mac"] = "0" * 64
+        header_path.write_text(json.dumps(header))
+        with pytest.raises(sealed_set.SealedSetError):
+            sealed_set.read_header(run)
+        with pytest.raises(ManifestUnreadable):
+            report_bytes_or_refuse(run)
+    finally:
+        at_rest._reset_for_tests()
+
+
+@pytest.mark.parametrize("field", ["mac", "bucket_mac"])
+def test_a_non_ascii_header_mac_refuses(tmp_path, monkeypatch, field):
+    from openadapt_flow import at_rest, sealed_set
+    from openadapt_flow.receipt_record import report_bytes_or_refuse
+
+    from .test_synthetic_receipts import _encrypted_env, _unfinished_encrypted_run
+
+    _encrypted_env(tmp_path, monkeypatch)
+    try:
+        run = _unfinished_encrypted_run(tmp_path, "unfinished")
+        for name in ("report.json", "report.json.enc"):
+            (run / name).unlink(missing_ok=True)
+        header_path = run / sealed_set.HEADER
+        header = json.loads(header_path.read_text())
+        header[field] = "é" * 64
+        header_path.write_text(json.dumps(header))
+        with pytest.raises(ManifestUnreadable):
+            report_bytes_or_refuse(run)
+    finally:
+        at_rest._reset_for_tests()

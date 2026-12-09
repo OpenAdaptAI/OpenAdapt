@@ -70,6 +70,15 @@ ENVELOPE_VERSION: Final[int] = 3
 _LEGACY_DERIVATION_FIELDS: Final[frozenset[str]] = frozenset(
     {"salt", "kdf", "kdf_n", "kdf_r", "kdf_p"}
 )
+_V2_WRAPPING_FIELDS: Final[frozenset[str]] = frozenset(
+    {"wrapped_key", "key_id", "data_key_id"}
+)
+#: Fields only a version 3 header carries: a legacy label on a header with
+#: any of them would skip its MAC check.
+_V3_ONLY_FIELDS: Final[frozenset[str]] = frozenset(
+    {"set_id", "key_ref", "stanzas", "mac", "bucket_mac", "bucket_record"}
+    | {"payload", "records", "key_archive", "shredded", "shred_record"}
+)
 
 Kind = Literal["bundle", "recording", "run", "library", "sanitized"]
 Codec = Literal["set", "plain", "external"]
@@ -524,6 +533,18 @@ def read_header(root: Path | str) -> dict[str, object]:
         )
     if header.get("kind") not in _INVENTORIES:
         raise SealedSetError("sealed-set header has no valid kind")
+    version = header.get("version")
+    if version != ENVELOPE_VERSION and (
+        _V3_ONLY_FIELDS.intersection(header)
+        or not (
+            _LEGACY_DERIVATION_FIELDS
+            if version == FORMAT_VERSION
+            else _V2_WRAPPING_FIELDS
+        ).issubset(header)
+    ):
+        raise SealedSetError(
+            f"sealed-set version {version} header has the wrong fields for its version"
+        )
     return header
 
 
@@ -650,8 +671,10 @@ class V3Key:
         got, bucket_got = header.get("mac"), header.get("bucket_mac")
         if not (
             isinstance(got, str)
+            and got.isascii()
             and hmac.compare_digest(got, want)
             and isinstance(bucket_got, str)
+            and bucket_got.isascii()
             and bucket_want is not None
             and hmac.compare_digest(bucket_got, bucket_want)
         ):
@@ -958,7 +981,13 @@ def _reconcile_run_files(
             owned = root / rel
             if owned.is_file():
                 # Owned and authenticated by its own store; track its bytes.
-                entry["sha256"] = _sha256(owned.read_bytes())
+                raw = owned.read_bytes()
+                if entry["codec"] == "external" and not crypto.is_encrypted(raw):
+                    raise SealedSetError(
+                        f"{root} holds {rel} in plaintext where its sealed index "
+                        "records another store's ciphertext"
+                    )
+                entry["sha256"] = _sha256(raw)
     return out
 
 
@@ -1284,7 +1313,13 @@ class SealedSetWriter:
         }
         for rel in list(self._codecs):
             if self._codecs[rel] != "set" and not (self.root / rel).is_file():
-                # A lock or checkpoint its owner removed.
+                # A lock or checkpoint its owner removed; one the reopened
+                # index listed stays listed, like those gone at reopen.
+                if rel in self._indexed:
+                    self._gone[rel] = {
+                        "codec": self._codecs[rel],
+                        "sha256": self._hashes[rel],
+                    }
                 del self._codecs[rel]
                 self._hashes.pop(rel, None)
         for rel in _disk_files(self.root):
