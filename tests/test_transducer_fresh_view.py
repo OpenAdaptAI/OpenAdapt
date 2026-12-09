@@ -13565,6 +13565,7 @@ def test_r50_a_label_never_shows_a_pin_beside_another_pinned_value() -> None:
 
 
 def test_r50_a_tab_field_is_a_field_fresh_and_reopened() -> None:
+    from openadapt.transducer_fields import FIELD_BARRIER
     from openadapt.transducer_obligations import _field_parts, field_values_only
 
     obs = compile_write_obligations(
@@ -13581,7 +13582,8 @@ def test_r50_a_tab_field_is_a_field_fresh_and_reopened() -> None:
     assert evaluate_reopened_record(obs, whole, ["Processed"], ["N7"]).ok
     assert _field_parts("Note\turn:example:AX") == [("Note", "urn:example:AX")]
     assert _field_parts("See urn:example:AX") == []
-    assert field_values_only("Note\turn:example:AX").strip(" |") == "urn:example:AX"
+    values = field_values_only("Note\turn:example:AX")
+    assert values.strip(" " + FIELD_BARRIER) == "urn:example:AX"
 
 
 @pytest.mark.parametrize("own, other", [("α", "β"), ("β", "α"), ("é", "è")])
@@ -13677,3 +13679,136 @@ def test_r50_a_compact_bar_row_shows_each_url() -> None:
     assert urls_shown("https://left.test/P", row)
     assert not _shows_pins(row, {"ref": "https://right.test/A"})
     assert not urls_shown("https://other.test", "see /https://other.test")
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        "Delivery Note: Albion",
+        "Delivery Note:\nAlbion",
+        "Delivery Note\nAlbion",
+        "Delivery Note\tAlbion",
+    ],
+)
+def test_r51_a_field_holding_a_written_value_never_proves_a_fallback(
+    layout: str,
+) -> None:
+    obs = compile_write_obligations(
+        "Open the record named 'Albion'. Set Shipping Note to 'Albion'."
+    )
+    text = f"Name: Beta\n{layout}"
+    assert not _r44_ok(obs, text)
+    assert not evaluate_reopened_record(obs, text, ["Albion"], ["Albion"]).ok
+    obs = compile_write_obligations(
+        "Open the record named 'North'. Set Account Status to 'Processed'."
+    )
+    kept = "Account Name: North\nAccount Status: Processed"
+    assert _r44_ok(obs, kept)
+    assert evaluate_reopened_record(obs, kept, ["Processed"], ["North"]).ok
+
+
+@pytest.mark.parametrize("pin", ["Copper Bay", "Copper | Bay"])
+def test_r51_a_blanked_label_leaves_no_printable_barrier(pin: str) -> None:
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    assert not _shows_pins("Carrier: Copper\nRegion: Bay", {"record": pin})
+    write = CompiledFieldObligation("w", "write", "Status", "Ready")
+    split = "Carrier: Copper\nRegion: Bay\nStatus: Ready"
+    assert not evaluate_reopened_record([write], split, ["Ready"], [pin]).ok
+
+
+def test_r51_a_heading_label_with_another_value_never_heads_the_record() -> None:
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    pins = {"name": "Batch", "id": "B"}
+    text = "Batch ID: B\nBatch ID: C"
+    assert not _shows_pins(text, pins)
+    write = CompiledFieldObligation("w", "write", "Status", "Ready")
+    both = text + "\nStatus: Ready"
+    assert not evaluate_reopened_record([write], both, ["Ready"], pins).ok
+    one = "Batch ID: B\nStatus: Ready"
+    assert _shows_pins(one, pins)
+    assert evaluate_reopened_record([write], one, ["Ready"], pins).ok
+
+
+def test_r51_a_tab_field_ends_at_the_next_bar_field() -> None:
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    assert not _shows_pins("Carrier\tCopper | Previous Ref: N7", {"record": "N7"})
+    assert _shows_pins("Carrier\tCopper | Ref: N7", {"record": "N7"})
+
+
+@pytest.mark.parametrize(
+    "above", ["Previous Note:\nRef\tQ8", "State\tArchived\n  Ref: Q8"]
+)
+def test_r51_a_current_tab_field_is_never_history(above: str) -> None:
+    obs = compile_write_obligations(
+        "Open the record with Ref 'N7'. Set Status to 'Ready'."
+    )
+    text = f"{above}\nRef: N7\nStatus: Ready"
+    assert not _r44_ok(obs, text)
+    assert not evaluate_reopened_record(obs, text, ["Ready"], ["N7"]).ok
+    clean = "Ref: N7\nStatus: Ready"
+    assert _r44_ok(obs, clean)
+    assert evaluate_reopened_record(obs, clean, ["Ready"], ["N7"]).ok
+
+
+def test_r51_a_decomposed_qualifier_compiles_like_a_precomposed_one() -> None:
+    def ids(text: str) -> list[tuple[str, str]]:
+        obs = compile_write_obligations(text)
+        return [(o.label, o.expected_value) for o in obs if o.kind != "write"]
+
+    task = "Open the record whose Zone {} Code is 'N7'. Set Status to 'Ready'."
+    assert ids(task.format("e\u0301")) == ids(task.format("\u00e9")) != []
+    for typed, shown in (("\u00e9", "e\u0301"), ("e\u0301", "\u00e9")):
+        obs = compile_write_obligations(task.format(typed))
+        text = f"Zone {shown} Code: N7\nStatus: Ready"
+        assert _r44_ok(obs, text)
+        assert evaluate_reopened_record(obs, text, ["Ready"], ["N7"]).ok
+        other = f"Zone {shown} Code: Q8\nRef: N7\nStatus: Ready"
+        assert not _r44_ok(obs, other)
+
+
+def test_r51_a_period_url_pin_shows_on_one_standalone_occurrence() -> None:
+    from openadapt.transducer_quantity import urls_shown
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    u = "https://inventory.test/Box"
+    text = u + "\nNext: /" + u + "."
+    assert not urls_shown(u + ".", text)
+    assert not _shows_pins(text, {"record": u + "."})
+    assert urls_shown(u + ".", f"Ref: '{u}.'")
+    assert urls_shown(u + ".", f"See {u}.")
+
+
+@pytest.mark.parametrize("uri", ["urn:example:A,", "https://a.test/A,"])
+def test_r51_a_following_semicolon_field_keeps_a_uris_comma(uri: str) -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    text = f"Status: OK; Ref: {uri}; Stage: Ready"
+    assert value_in_confirmed_writes(uri, [text])
+    assert not value_in_confirmed_writes(uri.rstrip(","), [text])
+
+
+def test_r51_an_enclosing_bracket_never_ends_a_runtime_urn_pin() -> None:
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    assert not _shows_pins("See (urn:example:P)", {"record": "urn:example:P)"})
+    assert _shows_pins("See (urn:example:P)", {"record": "urn:example:P"})
+
+
+def test_r51_a_closing_bracket_after_punctuation_is_the_wrappers() -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    text = "See (urn:example:part.)"
+    assert not value_in_confirmed_writes("urn:example:part.)", [text])
+    assert value_in_confirmed_writes("urn:example:part.", ["Ref: urn:example:part."])
+
+
+def test_r51_a_tab_aligning_a_separator_keeps_the_field() -> None:
+    obs = compile_write_obligations(
+        "Open the record with Ref 'N7'. Set Status to 'Ready'."
+    )
+    text = "Ref\t: N7\nStatus: Ready"
+    assert _r44_ok(obs, text)
+    assert evaluate_reopened_record(obs, text, ["Ready"], ["N7"]).ok

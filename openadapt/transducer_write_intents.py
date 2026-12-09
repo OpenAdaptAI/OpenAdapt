@@ -44,6 +44,7 @@ to nothing.
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Mapping
 from typing import Any
 
@@ -208,7 +209,9 @@ def compile_write_obligations(
             continue
         add("write", str(key), str(val))
 
-    text = task_instruction or ""
+    # One spelling of each character (NFC): a decomposed ``e\u0301`` reads
+    # as ``\u00e9`` does (``whose Zone e\u0301 Code is 'N7'``).
+    text = unicodedata.normalize("NFC", task_instruction or "")
     protected, values = _protect(text)
 
     # Numbered or bulleted "Label: value" lines under a write request.

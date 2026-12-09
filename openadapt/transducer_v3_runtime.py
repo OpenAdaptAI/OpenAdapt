@@ -1010,7 +1010,8 @@ def _shows_pins(text: str, pins: Mapping[str, str]) -> bool:
     ``date_of_birth``): :func:`~openadapt.transducer_obligations.
     field_values_only`. A URL pin ending in its own ``.`` shows only with
     it (``https://q.test/AX.``: :func:`~openadapt.transducer_fields.
-    shows_whole_uri`)."""
+    shows_whole_uri`), and a URN pin ending in a bracket or quote only with
+    it, never the one around it (``(urn:example:P)``)."""
     text = without_history_fields(current_fields(text))
     if not _norm_text(text):
         return False
@@ -1037,11 +1038,15 @@ def _shows_pins(text: str, pins: Mapping[str, str]) -> bool:
         # a link's parameter names no record; a URI pin (``tel:123456``)
         # only as a URI token whole, never inside another
         # (``https://a.test/?to=tel:123456``).
+        # A URI pin ending in what a URI in running text never keeps (``)``,
+        # ``'``) shows only with it, never the bracket or quote around one
+        # (``(urn:example:P)`` is no ``urn:example:P)``): :func:`~openadapt.
+        # transducer_fields.shows_whole_uri`.
         if uri_spans(value):
             shown = _norm_text(mask_uris_but(values, uris_of(value)))
         else:
             shown = masked
-        if not _whole_token(pin, shown):
+        if not (_whole_token(pin, shown) and shows_whole_uri(str(value), values)):
             return False
         # Every occurrence of the label is read (``Name: Delta Co, Name: Echo
         # Co``); a pin with a comma still matches whole.

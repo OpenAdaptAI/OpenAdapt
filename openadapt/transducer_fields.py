@@ -178,6 +178,21 @@ _URI_OPENERS = {")": "(", "]": "[", "}": "{"}
 #: ``\x85`` too): one ends a field's value wherever it is.
 LINE_BREAKS = "\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
 
+#: What a blanked field leaves where its label stood (``Carrier: Copper``
+#: then ``Region: Bay``): a control character no value holds, no space, so
+#: what stands either side of it never reads as one run of words (``Copper
+#: Bay``, nor ``Copper | Bay``), and the start of a field's value after it.
+FIELD_BARRIER = "\x00"
+
+#: Where a URI that is all of its field's value ends at the latest: a line
+#: break, a ``|``, a blanked label (:data:`FIELD_BARRIER`) or a ``;`` with a
+#: space after it that starts another field (``Ref: urn:example:A,; Stage:
+#: Ready``), as :data:`_NEXT_FIELD` reads one.
+_VALUE_STOP = re.compile(
+    rf"[{LINE_BREAKS}|{FIELD_BARRIER}]"
+    rf"|;(?=[^\S\n]+{FIELD_BARRIER})|(?=;[^\S\n])(?i:{_NEXT_FIELD})"
+)
+
 #: What may stand before a URI that is all of its line's value: nothing, or
 #: a ``Label:`` after any list mark (``Ref: https://a.test/P,``, ``- Link:
 #: https://a.test/P;``), as :data:`FIELD_PART` reads one.
@@ -189,16 +204,18 @@ _VALUE_HEAD = re.compile(
 def _whole_value_end(text: str, start: int) -> int | None:
     """Where the URI at ``start`` ends when it is all of a value: all of
     ``text`` or of its field's value, a field being a line or a part of one
-    between ``|`` bars (any line break :data:`LINE_BREAKS` ends a line),
-    or after a ``;`` that starts a ``Label:``
+    between ``|`` bars (any line break :data:`LINE_BREAKS` ends a line)
+    or a blanked label (:data:`FIELD_BARRIER`), up to a ``;`` that starts
+    another field (:data:`_VALUE_STOP`), or after a ``;`` that starts a ``Label:``
     (:data:`_VALUE_HEAD`), nothing but space after it in that field and no
     space inside it; else ``None``. Such a URI was put there whole, so a
     ``,`` or ``;`` ending it is its own (``https://a.test/P,``, ``Ref:
     https://a.test/P,``, ``Status: Ready | Ref: https://a.test/P,``,
-    ``Status: Done; Ref: urn:example:AX,``): no list or clause goes on
+    ``Status: Done; Ref: urn:example:AX,``, ``Ref: urn:example:A,; Stage:
+    Ready``): no list or clause goes on
     after it. A ``;`` before no label is a clause's (``Ships Monday; see
     https://a.test/P,``): the comma after it is that sentence's."""
-    head = max(text.rfind(c, 0, start) for c in LINE_BREAKS + "|") + 1
+    head = max(text.rfind(c, 0, start) for c in LINE_BREAKS + "|" + FIELD_BARRIER) + 1
     semi = text.rfind(";", head, start) + 1
     if semi:
         field = _VALUE_HEAD.fullmatch(text, semi, start)
@@ -206,7 +223,8 @@ def _whole_value_end(text: str, start: int) -> int | None:
             head = semi
     if not _VALUE_HEAD.fullmatch(text, head, start):
         return None
-    rest = re.compile(rf"[^{LINE_BREAKS}|]*").match(text, start).group().rstrip()
+    stop = _VALUE_STOP.search(text, start)
+    rest = text[start : stop.start() if stop else len(text)].rstrip()
     return None if re.search(r"\s", rest) else start + len(rest)
 
 
@@ -286,16 +304,20 @@ def _own_uri_end(value: str) -> str:
     return token if cut else ""
 
 
-def wrapper_closes(text: str, a: int, b: int) -> bool:
-    """``text[b]``, right after the URI ``text[a:b]`` (:func:`iter_uri_spans`),
-    closes what wraps it: the quote it opens with (``'urn:example:AX'``), or
-    the bracket before it, one the URI does not open itself
-    (``(urn:example:AX)``). Such a closer is never the URI's own."""
-    before, after = text[a - 1 : a] if a else "", text[b : b + 1]
+def wrapper_closes(text: str, a: int, b: int, end: int | None = None) -> bool:
+    """``text[b:end]``, after the URI ``text[a:b]`` (:func:`iter_uri_spans`)
+    and up to ``end`` (one past ``b`` by default), holds what closes what
+    wraps it, after any punctuation: the quote it opens with
+    (``'urn:example:AX'``), or the bracket before it, one no bracket inside
+    ``text[a:end]`` opens itself (``(urn:example:AX)``, ``(urn:example:part.)``).
+    Such a closer is never the URI's own."""
+    end = b + 1 if end is None else end
+    before, tail = text[a - 1 : a] if a else "", text[b:end]
     if before in ("'", '"'):
-        return after == before
+        return before in tail
     closer = {"(": ")", "[": "]", "{": "}"}.get(before)
-    return bool(closer) and after == closer
+    body = text[a:end]
+    return bool(closer) and closer in tail and body.count(closer) > body.count(before)
 
 
 def shows_whole_uri(value: str, text: str) -> bool:
@@ -308,19 +330,23 @@ def shows_whole_uri(value: str, text: str) -> bool:
     ``urn:example:AX'``, ``(urn:example:AX)`` not ``urn:example:AX)``). A
     value that asks for no such end holds nothing this checks."""
     uri = _own_uri_end(value)
-    if not uri:
-        return True
-    want = _uri_as_compared(uri)
-    # One URI of ``text``, its span ``(a, b)`` ending at that end or before
-    # it, short of only what running text never keeps (the ``.`` of
-    # ``See https://kb.test/file.``), never running on past it
-    # (``https://kb.test/file.csv``, ``'https://kb.test/file.,'``), nor
-    # what it is short of the closer of its quotes or brackets.
-    return any(
-        (b == a + len(uri) or (b < a + len(uri) and not wrapper_closes(text, a, b)))
-        and _uri_as_compared(text[a : a + len(uri)]) == want
-        for a, b in iter_uri_spans(text)
+    return not uri or any(
+        uri_ends_as_asked(uri, text, a, b) for a, b in iter_uri_spans(text)
     )
+
+
+def uri_ends_as_asked(uri: str, text: str, a: int, b: int) -> bool:
+    """The URI ``text[a:b]`` (:func:`iter_uri_spans`) is ``uri``, one that
+    asks for its own end (:func:`_own_uri_end`), with that end: its span
+    ending at that end or before it, short of only what running text never
+    keeps (the ``.`` of ``See https://kb.test/file.``), never running on
+    past it (``https://kb.test/file.csv``, ``'https://kb.test/file.,'``),
+    nor what it is short of the closer of its quotes or brackets
+    (:func:`wrapper_closes`)."""
+    end = a + len(uri)
+    return (
+        b == end or (b < end and not wrapper_closes(text, a, b, end))
+    ) and _uri_as_compared(text[a:end]) == _uri_as_compared(uri)
 
 
 def mask_uris(text: str) -> str:
@@ -408,10 +434,23 @@ FIELD_PART = re.compile(
 
 #: A ``Label<tab>value`` field (``Note\tAlbion``, ``Note\turn:example:AX``),
 #: after any list mark: read before :data:`FIELD_PART`, as its label holds
-#: no ``:`` or ``=`` and a colon in its value (a URI's) is no separator.
+#: no ``:`` or ``=`` and a colon in its value (a URI's) is no separator. A
+#: tab that only aligns a separator (``Ref\t: N7``) is none: that is a
+#: :data:`FIELD_PART`.
 TAB_FIELD = re.compile(
-    rf"^[ \t]*{_LIST_MARK}(?P<label>[^\t:=\n]{{1,80}}?)[ ]*\t[ \t]*(?P<value>.*?)[ \t]*$"
+    rf"^[ \t]*{_LIST_MARK}(?P<label>[^\t:=\n]{{1,80}}?)[ ]*\t(?![ \t]*[:=])[ \t]*"
+    r"(?P<value>.*?)[ \t]*$"
 )
+
+
+def field_match(part: str) -> re.Match[str] | None:
+    """``part``, one field of a line (:func:`split_fields`), read as a field:
+    a ``Label<tab>value`` one first (:data:`TAB_FIELD`), else a ``Label:
+    value`` one (:data:`FIELD_PART`), else ``None``. A tab field never runs
+    past its field (``Carrier\tCopper | Previous Ref: N7`` is two)."""
+    tab = TAB_FIELD.match(part)
+    return tab if tab and tab["label"].strip() else FIELD_PART.match(part)
+
 
 #: Words that mark a field's history (``Previous Weight``, ``Old Dose``,
 #: ``Original Notes``, ``Weight (Mg) history``): such a field never proves
@@ -429,8 +468,9 @@ def history_header(part: str) -> bool:
     """``part``, one field of a line (:func:`split_fields`), is a history
     header: a label alone, or with no value (``Previous:``, ``Prior
     values``), naming history (:data:`HISTORY_WORDS`). Every field after one
-    on its line is that history, never the record's current state."""
-    m = FIELD_PART.match(part)
+    on its line is that history, never the record's current state. A tab
+    field with a value is none, whatever its value (``State\tArchived``)."""
+    m = field_match(part)
     header = part if m is None else "" if m.group("value") else m["label"]
     return bool(set(re.findall(r"[a-z0-9]+", header.lower())) & HISTORY_WORDS)
 
@@ -455,7 +495,7 @@ def _history_heading(line: str) -> bool:
         return False
     if history_header(line):
         return True
-    m = FIELD_PART.match(line)
+    m = field_match(line)
     words = set(re.findall(r"[a-z0-9]+", m["label"].lower())) if m else set()
     return bool(m and not m["value"] and words & _HISTORY_HEADING_WORDS)
 
@@ -515,8 +555,9 @@ def value_below(line: str) -> tuple[int, int] | None:
     no value, holds that value, as :data:`_NEXT_LINE_VALUE` reads it: its
     first field (:func:`_field_spans`), up to a ``|``, ``,`` or ``;`` that
     starts another (``A`` of ``A | Status: Ready``), unless the line starts
-    a field itself (``Status: Ready``); else ``None``."""
-    if not line.strip() or _STARTS_FIELD.match(line):
+    a field itself (``Status: Ready``, ``Ref\tQ8``); else ``None``."""
+    tab = TAB_FIELD.match(line)
+    if not line.strip() or _STARTS_FIELD.match(line) or (tab and tab["label"].strip()):
         return None
     return _field_spans(line)[0]
 
@@ -529,7 +570,9 @@ def without_history_fields(text: str) -> str:
     (``Previous URL:`` then ``https://a.test/Case``, as
     :data:`_NEXT_LINE_VALUE` reads it), unless that line starts another
     field: a value shown only there names no record now. A tab field is
-    read as a field too (:data:`TAB_FIELD`: ``Previous Ref\tN8``)."""
+    read as a field too, up to the next field on its line
+    (:func:`field_match`: ``Previous Ref\tN8``, ``Carrier\tCopper |
+    Previous Ref: N7``)."""
     lines = []
     below = False  # a history field above left its value to this line
     for line in str(text).splitlines():
@@ -539,16 +582,8 @@ def without_history_fields(text: str) -> str:
             if span:
                 a, b = span
                 line = line[:a] + " " * (b - a) + line[b:]
-        tab = TAB_FIELD.match(line)
-        if tab and tab["label"].strip():
-            words = set(re.findall(r"[a-z0-9]+", tab["label"].lower()))
-            if words & _HISTORY_LABEL_WORDS:
-                below = not tab["value"]
-                line = " " * len(line)
-            lines.append(line)
-            continue
         for a, b in _field_spans(line):
-            m = FIELD_PART.match(line[a:b])
+            m = field_match(line[a:b])
             words = set(re.findall(r"[a-z0-9]+", m["label"].lower())) if m else set()
             if words & _HISTORY_LABEL_WORDS:
                 line = line[:a] + " " * (b - a) + line[b:]

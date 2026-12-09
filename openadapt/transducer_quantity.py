@@ -26,6 +26,7 @@ from openadapt.transducer_fields import (
     _uri_as_compared,
     iter_uri_spans,
     shows_whole_uri,
+    uri_ends_as_asked,
     wrapper_closes,
 )
 
@@ -760,8 +761,12 @@ def urls_shown(value: str, text: str) -> bool:
     is all of with its own last ``.`` (:func:`~openadapt.transducer_fields.
     _own_uri_end`: ``https://q.test/File.``) shows with it, quoted
     (``'https://q.test/File.'``) or not (:func:`~openadapt.
-    transducer_fields.shows_whole_uri`)."""
+    transducer_fields.shows_whole_uri`), on one URL that stands alone,
+    never its end from another inside a path (``https://q.test/File`` then
+    ``/https://q.test/File.``)."""
     shown = set()
+    own = _own_uri_end(value)
+    own_shown = False  # one standalone URL shows it with its own end
     # Each line read apart, as a field's value shows a URL whole (``Ref:
     # https://a.test/P,`` holds ``https://a.test/P,``: :func:`~openadapt.
     # transducer_fields.iter_uri_spans`).
@@ -774,6 +779,9 @@ def urls_shown(value: str, text: str) -> bool:
             if not _URL.match(token) or "://" not in token:
                 continue
             shown.add(url_as_compared(token))
+            own_shown = own_shown or bool(
+                own and uri_ends_as_asked(own, squashed, start, end)
+            )
             last = i == len(lines) - 1 and end == len(squashed)
             if last and _ends_prose_line(text, token):
                 # Unquoted, ending running prose, a ``!`` or ``?`` ends its
@@ -782,9 +790,10 @@ def urls_shown(value: str, text: str) -> bool:
                 bare = token.rstrip("!?")
                 if not bare.endswith(_QUERY_ENDS):
                     shown.add(url_as_compared(bare))
-    own = _own_uri_end(value)
-    if own and url_as_compared(own) in shown:
-        return True  # shown whole with its own end (``'https://q.test/File.'``)
+    if own:
+        # Shown whole with its own end (``'https://q.test/File.'``, ``See
+        # https://q.test/File.``) on that same standalone URL.
+        return own_shown
     core = _bare(value)
     nested = iter_uri_spans(core)
     # Only its top-level URLs: one inside another URI of it
@@ -928,7 +937,7 @@ def _owns_end(
     end = ends_at.get(at, -1)
     if not m.start() + b <= end <= m.end():
         return False
-    return end == m.end() or not wrapper_closes(normed, at, end)
+    return end == m.end() or not wrapper_closes(normed, at, end, m.end())
 
 
 def _whole_quantities(text: str) -> list[tuple[re.Pattern[str], int, int]]:
