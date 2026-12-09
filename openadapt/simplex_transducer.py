@@ -52,6 +52,7 @@ from openadapt.transducer_obligations import (
 from openadapt.transducer_v3_runtime import (
     _PLAN_SUBMIT_TYPES,
     TransducerV3Hooks,
+    _plan_submit,
     observation_state_prefix,
     with_screen_flags,
 )
@@ -2837,11 +2838,9 @@ class SimplexTransducer:
             return True
         if raw.get("is_commit") is True:
             return True
-        # A fill-and-submit with a submit control saves the form it fills.
-        spec = raw.get("form_plan") if isinstance(raw.get("form_plan"), Mapping) else {}
-        if _action_type_str(action) in _PLAN_SUBMIT_TYPES and (
-            spec.get("submit_selector") or raw.get("submit_selector")
-        ):
+        # A fill-and-submit with a submit control, by selector or DOM id, in
+        # its plan wherever the action carries it, saves the form it fills.
+        if _action_type_str(action) in _PLAN_SUBMIT_TYPES and any(_plan_submit(action)):
             return True
         # 2. Attached wire / OS mutation signals
         if _extract_attr_or_key(action, "wire_mutation", False) is True:

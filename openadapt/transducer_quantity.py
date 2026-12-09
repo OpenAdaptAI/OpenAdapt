@@ -67,12 +67,15 @@ def _unit_as_compared(unit: str) -> str:
 #: A sign a quantity may carry (``-5``, ``\u22125``, ``\u00b15``).
 _SIGN = "[-+\u2212\u2013\u2014\u00b1]"
 
-#: A whole quantity's number: its sign, thousands groups and decimals with
-#: it (``\u2212123``, ``1,123``, ``1,234,567.89``, ``.5``), one decimal
-#: point at most (``1.2.3`` is none). The runtime's values and the form
-#: latch read a number the same way, so ``\u2212123 Mg`` and ``1,123 Mg``
-#: keep their unit's case wherever they are compared.
-_QUANTITY_NUMBER = rf"{_SIGN}?(?:(?:\d{{1,3}}(?:,\d{{3}})+(?!\d)|\d+)(?:\.\d+)?|\.\d+)"
+#: A whole quantity's number: its sign, thousands groups, decimals and
+#: exponent with it (``\u2212123``, ``1,123``, ``1,234,567.89``, ``.5``,
+#: ``1.5e3``), one decimal point at most (``1.2.3`` is none). The runtime's
+#: values and the form latch read a number the same way, so ``\u2212123
+#: Mg`` and ``1.5e3 Mg`` keep their unit's case wherever they are compared.
+_QUANTITY_NUMBER = (
+    rf"{_SIGN}?(?:(?:\d{{1,3}}(?:,\d{{3}})+(?!\d)|\d+)(?:\.\d+)?|\.\d+)"
+    r"(?:[eE][-+]?\d+)?"
+)
 
 #: A whole number (:data:`_QUANTITY_NUMBER`): the only value a unit may follow.
 _NUMBER = re.compile(_QUANTITY_NUMBER)
@@ -92,12 +95,12 @@ _QUANTITY_END = r"(?![\w/-]|\.\w)"
 
 
 #: A number and the unit after it anywhere in a value, with or without a
-#: space, a compound unit whole (``\u2212123 Mg per shipment``, ``1,123
-#: Mg``, ``5 mg/dL``), bounded as :data:`_QUANTITY_START` and
-#: :data:`_QUANTITY_END` bound it.
+#: space, a compound unit whole however many parts it has (``\u2212123 Mg
+#: per shipment``, ``1,123 Mg``, ``5 mg/dL``, ``123 Mg/kg/day``), bounded as
+#: :data:`_QUANTITY_START` and :data:`_QUANTITY_END` bound it.
 _EMBEDDED_QUANTITY = re.compile(
     rf"{_QUANTITY_START}({_QUANTITY_NUMBER})[^\S\n]*"
-    r"((?:[^\W\d_]|[%\u00b0])+(?:/(?:[^\W\d_]|[%\u00b0])+)?)"
+    r"((?:[^\W\d_]|[%\u00b0])+(?:/(?:[^\W\d_]|[%\u00b0])+)*)"
     rf"{_QUANTITY_END}"
 )
 
@@ -123,7 +126,7 @@ def _value_unit(text: str) -> tuple[str, str]:
     without a space between (``5 mg``, ``5Mg``), perhaps ending a sentence,
     the unit's case kept; else ``("", "")``."""
     m = re.fullmatch(rf"({_NUMBER.pattern})[^\S\n]*(\S+?)\.?", _unquoted(_squash(text)))
-    return (m.group(1), m.group(2)) if m and m.group(2).lower() in _UNITS else ("", "")
+    return (m.group(1), m.group(2)) if m and _is_unit(m.group(2)) else ("", "")
 
 
 def _norm_value(text: str) -> str:
@@ -152,21 +155,37 @@ def _bare(text: str) -> str:
     return _unquoted(re.sub(r"[.!?]$", "", once).rstrip())
 
 
+def _units(text: str) -> list[str]:
+    """Each unit after a number in ``text``, a word that is no unit in prose
+    (``min``, ``in`` of ``5 in stock``) included, its case kept."""
+    _number, unit = _value_unit(text)
+    if unit:
+        return [unit]
+    return [
+        m.group(2)
+        for m in _EMBEDDED_QUANTITY.finditer(_squash(text))
+        if _is_unit(m.group(2))
+    ]
+
+
 def _cased_units(text: str) -> list[str]:
     """Each unit after a number in ``text`` whose case is part of it
     (``Mg``, ``mL``, ``%``), never a word that is no unit in prose (``in``
     of ``5 in stock``, :data:`_PROSE_UNITS`)."""
-    _number, unit = _value_unit(text)
-    found = (
-        [unit]
-        if unit
-        else [
-            m.group(2)
-            for m in _EMBEDDED_QUANTITY.finditer(_squash(text))
-            if _is_unit(m.group(2))
-        ]
-    )
-    return [u for u in found if u.lower() not in _PROSE_UNITS]
+    return [u for u in _units(text) if u.lower() not in _PROSE_UNITS]
+
+
+def _spaced_pattern(core: str) -> str:
+    """``core`` as a pattern, each quantity in it with or without a space
+    between its number and its unit (``123mg per shipment`` for ``123 mg per
+    shipment``), every other character as it is."""
+    squashed, out, at = _squash(core), [], 0
+    for m in _EMBEDDED_QUANTITY.finditer(squashed):
+        if _is_unit(m.group(2)):
+            number, unit = re.escape(m.group(1)), re.escape(m.group(2))
+            out += [re.escape(squashed[at : m.start()]), rf"{number}[^\S\n]*{unit}"]
+            at = m.end()
+    return "".join([*out, re.escape(squashed[at:])])
 
 
 def quantity_count(value: str, text: str) -> int:
@@ -189,10 +208,45 @@ def quantity_count(value: str, text: str) -> int:
         )
         return len(re.findall(found, squashed, flags))
     want = _norm_value(core)
-    found = rf"{_QUANTITY_START}{re.escape(_squash(core))}{_QUANTITY_END}"
+    found = rf"{_QUANTITY_START}{_spaced_pattern(core)}{_QUANTITY_END}"
     return sum(
         _norm_value(m.group()) == want for m in re.finditer(found, squashed, re.I)
     )
+
+
+def has_quantity(value: str) -> bool:
+    """``value`` holds a unit after a number, in whatever case it compares
+    (``123 min``, ``5 in stock``, ``5 Mg``, :func:`_units`): it is found in
+    running text only whole, as :func:`quantity_count` reads it, never
+    inside a signed, grouped or compound quantity (``1,123 min``)."""
+    return bool(_units(_bare(value)))
+
+
+def unit_case_conflict(value: str, text: str) -> bool:
+    """``text`` shows a unit of ``value`` (:func:`_cased_units`) only in
+    another case (``\u2212123 Mg per shipment | Tag: X`` for ``\u2212123 mg
+    per shipment``), and never ``value`` itself (:func:`quantity_count`):
+    whatever part of ``text`` a matcher takes for the value, it is another."""
+    want = _cased_units(_bare(value))
+    if not want or quantity_count(value, text):
+        return False
+    shown = _cased_units(_squash(text))
+    lowered = {u.lower() for u in shown}
+    return any(u not in shown and u.lower() in lowered for u in want)
+
+
+def unit_label_key(label: str) -> str:
+    """``label`` as labels compare (one line, in any case, without its
+    separator), but for each unit it names in parentheses, wherever it is,
+    whose case is kept: ``Weight (Mg) per shipment`` reads ``weight (Mg) per
+    shipment``, never the ``Weight (mg) per shipment`` field's key."""
+    text, out, at = _squash(str(label).replace("_", " ")).rstrip(" :="), [], 0
+    for m in re.finditer(r"\(([^()]+)\)", text):
+        unit = _squash(m.group(1))
+        if _is_unit(unit):
+            out += [text[at : m.start()].lower(), f"({unit})"]
+            at = m.end()
+    return "".join([*out, text[at:].lower()])
 
 
 def has_cased_quantity(value: str) -> bool:

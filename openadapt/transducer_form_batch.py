@@ -64,6 +64,8 @@ class FormSubmitPlan:
     fields: list[FormFieldWrite]
     submit_selector: str = ""
     target_url: str = ""
+    #: The submit control's DOM id, when the plan names it by that alone.
+    submit_dom_id: str = ""
 
 
 @dataclass
@@ -143,7 +145,7 @@ def validate_form_plan(
     # empty field, so it is refused. A plan with no submit writes nothing durable
     # (clearing a search box before typing a new query, say); the save that
     # follows is its own commit and gets its own checks.
-    if plan.submit_selector:
+    if plan.submit_selector or plan.submit_dom_id:
         for name in blank:
             problems.append(f"{name}: blank value")
     for name in missing:

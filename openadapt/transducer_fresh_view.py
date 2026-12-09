@@ -37,6 +37,7 @@ from openadapt.transducer_obligations import (
     CompiledFieldObligation,
     diff_readback_against_obligations,
 )
+from openadapt.transducer_quantity import has_quantity, quantity_count
 
 __all__ = [
     "FetchObserver",
@@ -247,6 +248,11 @@ def has_whole_token(value: str, text: str) -> bool:
     want = _norm(value)
     if not want:
         return False
+    if has_quantity(value):
+        # A unit after a number, in its own case, read whole: ``\u2212123 mg
+        # per shipment`` is not ``\u2212123 Mg per shipment``, nor ``123 Mg``
+        # part of ``1,123 Mg`` (:func:`quantity_count`).
+        return quantity_count(value, text) > 0
     token = re.compile(rf"(?<![\w.-]){re.escape(want)}(?![\w-]|\.\w)")
     return token.search(_norm(text)) is not None
 
@@ -263,7 +269,8 @@ def value_in_confirmed_writes(
         return False
     if any(want == _norm(p) for p in pinned):
         return True
-    return any(has_whole_token(want, v) for v in confirmed)
+    # ``expected`` as written, a unit's case kept (:func:`has_whole_token`).
+    return any(has_whole_token(expected, v) for v in confirmed)
 
 
 def evaluate_reopened_record(
@@ -292,7 +299,8 @@ def evaluate_reopened_record(
     if not pins:
         return SaveEvidenceVerdict(False, "no record identity was pinned to reopen")
     saved = _norm(readback_text or "")
-    if not saved or not all(has_whole_token(p, saved) for p in pins):
+    # The text as shown, a unit's case kept (:func:`has_whole_token`).
+    if not saved or not all(has_whole_token(p, readback_text) for p in pins):
         return SaveEvidenceVerdict(False, "the screen doesn't show the pinned record")
     view = FreshView("reopened_record", tuple(pins))
     required = [o for o in obligations if o.required]

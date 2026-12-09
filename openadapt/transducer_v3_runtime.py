@@ -69,8 +69,9 @@ from openadapt.transducer_quantity import (
     _squash,
     _unit_case_differs,
     _unquoted,
-    has_cased_quantity,
+    has_quantity,
     quantity_count,
+    unit_label_key,
 )
 from openadapt.transducer_shell_and_egress import (
     ImmutableOracleGuard,
@@ -103,17 +104,43 @@ _UI_SUBMIT_TYPES = frozenset({"click", "left_click", "double_click", "tap", "sub
 _PLAN_SUBMIT_TYPES = frozenset({"fill_form", "form_plan"})
 
 
+#: What a fill-and-submit plan holds: its fields and its submit control.
+_PLAN_KEYS = ("fields", "submit_selector", "submit_dom_id")
+
+
+def _nested_plans(action: Any) -> list[Mapping[str, Any]]:
+    """The ``form_plan`` an action's ``raw_action`` carries, then the one
+    the action itself carries."""
+    raw = _get(action, "raw_action")
+    at_raw = raw.get("form_plan") if isinstance(raw, Mapping) else None
+    plans = (at_raw, _get(action, "form_plan"))
+    return [p for p in plans if isinstance(p, Mapping)]
+
+
+def _form_plan(action: Any) -> dict[str, Any]:
+    """The one plan a fill-and-submit carries (``fields``, ``submit_selector``,
+    ``submit_dom_id``), every check reading it here (its validation, the
+    fields it records, its submit control, the commit it is): the
+    ``form_plan`` on its ``raw_action`` or on the action itself, the first
+    that holds fields or a submit control (an empty ``raw_action`` never
+    hides the action's own), each part it lacks read flat on the
+    ``raw_action`` or the action."""
+    raw = _get(action, "raw_action")
+    raw = raw if isinstance(raw, Mapping) else {}
+    flat = action if isinstance(action, Mapping) else {}
+    plans = _nested_plans(action)
+    spec = next((p for p in plans if any(p.get(k) for k in _PLAN_KEYS)), {})
+    return {k: spec.get(k) or raw.get(k) or flat.get(k) for k in _PLAN_KEYS}
+
+
 def _plan_submit(action: Any) -> tuple[str, str]:
-    """(selector, DOM id) of the submit control a fill-and-submit plan names,
-    in its ``form_plan`` or flat on its ``raw_action`` (``submit_selector``)
-    alike, else ``("", "")``."""
-    raw = _raw(action) or {}
-    plan = raw.get("form_plan") or _get(action, "form_plan")
-    spec = plan if isinstance(plan, Mapping) else {}
-    return (
-        str(spec.get("submit_selector") or raw.get("submit_selector") or ""),
-        str(spec.get("submit_dom_id") or raw.get("submit_dom_id") or ""),
-    )
+    """(selector, DOM id) of the submit control a fill-and-submit plan names
+    (:func:`_form_plan`), else ``("", "")``: an ordinary click never has
+    one, whatever ``submit_selector`` its ``raw_action`` carries."""
+    if _type(action) not in _PLAN_SUBMIT_TYPES:
+        return "", ""
+    plan = _form_plan(action)
+    return str(plan["submit_selector"] or ""), str(plan["submit_dom_id"] or "")
 
 
 def _ui_submit(action: Any) -> bool:
@@ -280,13 +307,14 @@ def _norm_key(key: str) -> str:
 
 def _cased_key(key: str, label: str) -> str:
     """``key`` with the unit its control's ``label`` names in that label's
-    case (``input|weight (Mg)`` for ``Weight (Mg)``)."""
+    case, wherever it is in the label (``input|weight (Mg)`` for ``Weight
+    (Mg)``, ``input|weight (Mg) per shipment`` for ``Weight (Mg) per
+    shipment``)."""
     unit = _label_unit(label)
     if not unit:
         return key
-    return re.sub(
-        rf"\({re.escape(unit.lower())}\)(?=[ :]*$)", lambda _m: f"({unit})", key
-    )
+    low = re.escape(f"({unit.lower()})")
+    return re.sub(rf"{low}(?!.*{low})", lambda _m: f"({unit})", key)
 
 
 def _sibling_keys(rows: Sequence[tuple[Control, str]]) -> list[str]:
@@ -459,7 +487,10 @@ def _int(value: Any) -> int:
 
 
 def _container_of(el: Mapping[str, Any]) -> str:
-    return str(el.get("container") or el.get("form") or el.get("frame") or "")
+    """The form or frame a control is in: its own ``form`` first, which no
+    ``container`` it also reports overrides (a button with ``form="B"`` in
+    container ``A`` submits form B)."""
+    return str(el.get("form") or el.get("container") or el.get("frame") or "")
 
 
 #: A list bullet, one class for every pattern that reads one.
@@ -523,7 +554,7 @@ def _label_ahead(in_label: str = _IN_LABEL) -> str:
     """:data:`_LABEL_AHEAD`, each of its characters not the start of what
     ``in_label`` refuses."""
     return (
-        rf"[^\S\n]*{_LIST_MARK}{in_label}[a-z](?:{in_label}[\w ()/.-]){{0,30}}?"
+        rf"[^\S\n]*{_LIST_MARK}{in_label}[a-z](?:{in_label}[\w ()/.+-]){{0,30}}?"
         rf"[^\S\n]*{_LABEL_SEP}(?=\s|$|[^\W_])"
     )
 
@@ -589,7 +620,7 @@ _LABEL_REST = re.compile(r"[\w \-]{0,30}(?:\([^()\n]*\))?[^\S\n]*[:=](?:\s|$)")
 #: ``https://wrong.test`` after ``Website``, or ``XMPP:12345`` after
 #: ``Contact``, is its value).
 _COLON_LABEL_REST = re.compile(
-    rf"(?:{_IN_LABEL}\w(?:{_IN_LABEL}[\w ./-]){{0,30}}(?:\([^()\n]*\))?"
+    rf"(?:{_IN_LABEL}\w(?:{_IN_LABEL}[\w ./+-]){{0,30}}(?:\([^()\n]*\))?"
     rf"|\([^()\n]*\))[^\S\n]*{_LABEL_SEP}",
     re.I,
 )
@@ -650,11 +681,16 @@ def _is_value(shown: str, value: str) -> bool:
 
 
 def _label_unit(label: str) -> str:
-    """The unit a field label names for its value, as the label spells it
-    (``Dose (mg)`` reads ``mg``), or ``""`` when it names none."""
-    m = re.search(r"\(([^()]+)\)$", label.strip().rstrip(" :"))
-    unit = _squash(m.group(1)) if m else ""
-    return unit if unit.lower() in _UNITS else ""
+    """The unit a field label names for its value in parentheses, wherever
+    it is, as the label spells it (``Dose (mg)`` and ``Weight (Mg) per
+    shipment`` read ``mg`` and ``Mg``; of two, the last), or ``""`` when it
+    names none."""
+    units = [
+        _squash(n)
+        for n in re.findall(r"\(([^()]+)\)", label)
+        if _squash(n).lower() in _UNITS
+    ]
+    return units[-1] if units else ""
 
 
 def _with_unit(want: str, observed: str, label: str) -> bool:
@@ -676,7 +712,9 @@ def _usual_units(label: str) -> str:
     if not unit:
         return label
     usual = _UNITS[unit.lower()]
-    return re.sub(r"\([^()]+\)$", lambda _m: f"({usual})", label.strip().rstrip(" :"))
+    return re.sub(
+        rf"\({re.escape(unit)}\)", lambda _m: f"({usual})", label.strip().rstrip(" :")
+    )
 
 
 def _unit_source(w: SavedWrite) -> str:
@@ -793,20 +831,18 @@ _CONTRADICTED = "\x00contradicted"
 #: A ``Label:`` at the start of a line or field, for the label it shows,
 #: with or without a space after its separator (``Status:Cancelled``).
 _SHOWN_LABEL = re.compile(
-    rf"{_FIELD_START}({_IN_LABEL}[a-z](?:{_IN_LABEL}[\w ()/%#.-]){{0,40}}?)"
+    rf"{_FIELD_START}({_IN_LABEL}[a-z](?:{_IN_LABEL}[\w ()/%#.+-]){{0,40}}?)"
     rf"[^\S\n]*{_LABEL_SEP}",
     re.I,
 )
 
 
 def _unit_label(label: str) -> str:
-    """``label`` as labels compare (:func:`_norm_label`), but for the unit it
-    names in parentheses, whose case is kept (``weight (Mg)``): ``Mg`` is not
-    ``mg``."""
-    norm, unit = _norm_label(label), _label_unit(label)
-    if not unit:
-        return norm
-    return re.sub(rf"\({re.escape(unit.lower())}\)$", f"({unit})", norm)
+    """``label`` as labels compare (:func:`_norm_label`), but for each unit
+    it names in parentheses, wherever it is, whose case is kept (``weight
+    (Mg)``, ``weight (Mg) per shipment``, :func:`unit_label_key`): ``Mg`` is
+    not ``mg``."""
+    return unit_label_key(label)
 
 
 def _shorter_labels(ob: CompiledFieldObligation) -> list[str]:
@@ -989,11 +1025,12 @@ def _read_back_in(w: SavedWrite, text: str, siblings: Collection[str] = ()) -> b
     rest = _without_fields_naming(text, label) if label else text
     if len(value) < _MIN_VERBATIM_CHARS:
         return False
-    if has_cased_quantity(w.value):
-        # A unit after a number in it, in the case it was saved in, the rest
-        # in any case, read whole: ``123 mg`` is not ``123 Mg``, and never
-        # part of a signed, grouped or compound quantity (``-123 Mg``,
-        # ``\u2212123 Mg``, ``1,123 Mg``, ``123Mg/kg``, ``1/123 Mg``).
+    if has_quantity(w.value):
+        # A unit after a number in it, in the case it was saved in (a word
+        # that is no unit in prose, ``min``, in any), the rest in any case,
+        # read whole: ``123 mg`` is not ``123 Mg``, and never part of a
+        # signed, grouped or compound quantity (``-123 Mg``, ``\u2212123
+        # Mg``, ``1,123 Mg``, ``1,123 min``, ``123Mg/kg``, ``1/123 Mg``).
         return quantity_count(w.value, rest) > 0
     return _whole_token(value, _norm_text(rest))
 
@@ -1094,12 +1131,12 @@ def _label_at(labels: Mapping[Control, set[str]], at: Control) -> str:
     return next(iter(found)) if len(found) == 1 else ""
 
 
-def _plan_fields(raw: Mapping[str, Any]) -> list[Mapping[str, Any]]:
-    """The fields a fill-and-submit plan types."""
-    spec = raw.get("form_plan") if isinstance(raw.get("form_plan"), Mapping) else {}
-    return [
-        w for w in spec.get("fields", raw.get("fields")) or [] if isinstance(w, Mapping)
-    ]
+def _plan_fields(action: Any) -> list[Mapping[str, Any]]:
+    """The fields a fill-and-submit plan types (:func:`_form_plan`)."""
+    fields = _form_plan(action)["fields"]
+    if not isinstance(fields, Sequence) or isinstance(fields, (str, bytes)):
+        return []
+    return [w for w in fields if isinstance(w, Mapping)]
 
 
 def _by_field_key(form: Mapping[Control, str]) -> dict[str, str]:
@@ -1598,11 +1635,8 @@ class TransducerV3Hooks:
         for attempt in range(2):
             if _type(action) not in _PLAN_SUBMIT_TYPES:
                 return self.shell_gate(state, action, observation, task, history)
-            raw = _raw(action)
-            spec = raw.get("form_plan")
-            if not isinstance(spec, Mapping):
-                spec = {}
-            fields = spec.get("fields", raw.get("fields"))
+            spec = _form_plan(action)
+            fields = spec["fields"]
             if (
                 not isinstance(fields, Sequence)
                 or isinstance(fields, (str, bytes))
@@ -1623,9 +1657,8 @@ class TransducerV3Hooks:
                     )
                     for write in fields
                 ],
-                submit_selector=str(
-                    spec.get("submit_selector") or raw.get("submit_selector") or ""
-                ),
+                submit_selector=str(spec["submit_selector"] or ""),
+                submit_dom_id=str(spec["submit_dom_id"] or ""),
             )
             res = validate_form_plan(
                 plan, pinned_entities=self.owner.pinned, required_obligations=()
@@ -2287,7 +2320,7 @@ class TransducerV3Hooks:
             # its selector (``Notes`` at ``notes``): a label all the same.
             shown_by = self._screen_labels(observation)
             elements = list(shown_by)
-            for write in _plan_fields(raw):
+            for write in _plan_fields(action):
                 pairs.append((write.get("selector"), write.get("value"), write))
                 # A field with no name of its own is keyed by its selector.
                 label = _norm_text(
@@ -2599,10 +2632,15 @@ class TransducerV3Hooks:
         (:func:`_is_button`) reporting a form of their own: their own
         ``form``, never their frame or container, nor what other elements on
         the screen report."""
+        elements = self._screen_elements(observation, labels)
+        # One locator two elements share (an id-less search box and a submit
+        # input with one selector, name and form) is a button only when
+        # every element at it is one: a click there may be on either.
+        other = {c for c, el in elements if not _is_button(el)}
         return {
             c
-            for c, el in self._screen_elements(observation, labels)
-            if _is_button(el) and str(el.get("form") or "").strip()
+            for c, el in elements
+            if _is_button(el) and str(el.get("form") or "").strip() and c not in other
         }
 
     def _screen_map(
@@ -2974,7 +3012,7 @@ class TransducerV3Hooks:
         box it fills)."""
         raw = _raw(action) or {}
         plan_selector, plan_id = _plan_submit(action)
-        spec = raw.get("form_plan") if isinstance(raw.get("form_plan"), Mapping) else {}
+        spec = bool(_nested_plans(action))
         target = (
             plan_selector
             if plan_selector or plan_id
@@ -3374,11 +3412,12 @@ class TransducerV3Hooks:
             return 1
 
         def count(text: str) -> int:
-            if has_cased_quantity(raw):
+            if has_quantity(raw):
                 # A unit after a number in it, in its own case, read whole as
-                # the page's read-back reads it (:func:`quantity_count`):
-                # ``\u2212123 Mg per shipment`` is not ``\u2212123 mg per
-                # shipment``, nor ``123 Mg`` part of ``1,123 Mg``.
+                # the page's read-back reads it (:func:`quantity_count`),
+                # with or without a space before its unit: ``\u2212123 Mg per
+                # shipment`` is not ``\u2212123 mg per shipment``, nor ``123
+                # min`` part of ``1,123 min``; ``123mg`` is ``123 mg``.
                 return quantity_count(raw, text)
             return _norm_text(text).count(longest)
 

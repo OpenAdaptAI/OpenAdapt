@@ -22,7 +22,12 @@ from openadapt._evidence import (
     has_negation_or_modal,
     occurrences,
 )
-from openadapt.transducer_quantity import _unit_case_differs
+from openadapt.transducer_quantity import (
+    _is_unit,
+    _unit_case_differs,
+    unit_case_conflict,
+    unit_label_key,
+)
 
 __all__ = [
     "CompiledFieldObligation",
@@ -111,14 +116,35 @@ def _evidence_kind(ob: CompiledFieldObligation) -> EvidenceKind:
 
 def _labels(ob: CompiledFieldObligation) -> list[str]:
     """The label as written and with ``_`` read as a space, without a
-    ``(document)`` source note."""
+    ``(document)`` source note; a unit it names in parentheses is part of it
+    (``Weight (Mg)``), so such a label is given whole first, then without
+    its unit (``Weight``)."""
 
-    base = re.sub(r"\s*\([^)]*\)\s*$", "", ob.label or "").strip()
+    whole = (ob.label or "").strip()
+    note = re.search(r"\s*\(([^)]*)\)\s*$", whole)
+    base = whole[: note.start()].strip() if note else whole
+    kept = whole if note and _is_unit(" ".join(note.group(1).split())) else ""
     out: list[str] = []
-    for label in (base, base.replace("_", " ")):
+    for label in (kept, kept.replace("_", " "), base, base.replace("_", " ")):
         if label and label not in out:
             out.append(label)
     return out
+
+
+def _has_unit_note(label: str) -> bool:
+    """``label`` names a unit in parentheses anywhere (``Weight (Mg) per
+    shipment``): its case is part of it."""
+    return any(_is_unit(n) for n in _label_notes(label))
+
+
+def _bind_labels(ob: CompiledFieldObligation) -> list[str]:
+    """:func:`_labels` without a trailing unit, as the shared matcher binds
+    a label (``Weight`` of ``Weight (Mg)``)."""
+    return [
+        label
+        for label in _labels(ob)
+        if not re.search(r"\(([^)]*)\)\s*$", label) or not _has_unit_note(label)
+    ]
 
 
 #: Kinds whose label comes from the prompt ("date", "CPT code", an ID's own
@@ -382,7 +408,7 @@ def _value_in_text(ob: CompiledFieldObligation, text: str) -> bool:
         return whole.verdict is Verdict.MATCH or _labelled_by_page(ob, text)
     results = [
         evaluate_field(ob.expected_value, text, label=label, kind=kind)
-        for label in _labels(ob) or [None]
+        for label in _bind_labels(ob) or [None]
     ]
     bound = {r.verdict for r in results if r.basis == "label"}
     if bound:
@@ -426,18 +452,22 @@ def _write_value_proven(ob: CompiledFieldObligation, text: str) -> bool:
     """
 
     lines = _field_lines(text)
-    names = {" ".join(label.lower().split()) for label in _labels(ob)}
-    exact = [
-        value for label, value in lines if " ".join(label.lower().split()) in names
-    ]
+    # Labels as labels compare, each unit in parentheses in its own case
+    # wherever it is (``weight (Mg) per shipment``): ``Weight (mg) per
+    # shipment`` is another field's.
+    names = {unit_label_key(label) for label in _labels(ob)}
+    exact = [value for label, value in lines if unit_label_key(label) in names]
     if exact:
         # One field per line: the whole rest of the line is the field's value,
-        # including any ";" or run of spaces in it, and it alone decides.
+        # including any ";" or run of spaces in it, and every one of them
+        # must be it (``Weight (Mg): 9`` beside ``Weight (Mg): 5`` is not).
         for value in exact:
             if not _whole_line_value_matches(ob.expected_value, value):
                 return False
         return True
-    for label in _labels(ob):
+    for label in _bind_labels(ob):
+        if _has_unit_note(label):
+            continue  # the shared matcher binds a label in any case: ``(mg)``
         result = evaluate_field(ob.expected_value, text, label=label)
         if result.basis == "label":
             # Each value bound to the label, a unit's case kept (``\u2212123
@@ -446,9 +476,12 @@ def _write_value_proven(ob: CompiledFieldObligation, text: str) -> bool:
             return result.verdict is Verdict.MATCH and not any(
                 _unit_case_differs(v, ob.expected_value) for v in bound
             )
-    wanted = set().union(*(_label_tokens(label) for label in _labels(ob))) or set()
+    wanted = set().union(*(_label_tokens(lb) for lb in _bind_labels(ob))) or set()
     own_words = _label_tokens(ob.label or "")
     notes = _label_notes(ob.label or "")
+    # Every line of one label must hold the value: ``Weight (Mg): 9`` stands
+    # against ``Weight (Mg): 5``, whichever comes first.
+    by_label: dict[str, list[str]] = {}
     for label, value in lines:
         if not (wanted & _label_tokens(label) and value.strip()):
             continue
@@ -459,7 +492,12 @@ def _write_value_proven(ob: CompiledFieldObligation, text: str) -> bool:
             # (mg)`` or ``Weight (mg) per shipment`` for ``Weight (Mg)``):
             # another field's.
             continue
-        if _whole_line_value_matches(ob.expected_value, value, strict=True):
+        by_label.setdefault(unit_label_key(label), []).append(value)
+    for values in by_label.values():
+        for value in values:
+            if not _whole_line_value_matches(ob.expected_value, value, strict=True):
+                break
+        else:
             return True
     return False
 
@@ -477,7 +515,10 @@ def _whole_line_value_matches(expected: str, value: str, strict: bool = False) -
     is not ``\u2212123 mg per shipment``, quoted or ending a sentence or
     not: :func:`~openadapt.transducer_quantity._unit_case_differs`)."""
 
-    if _unit_case_differs(value, expected):
+    if _unit_case_differs(value, expected) or unit_case_conflict(expected, value):
+        # A unit in another case, in the whole line or in whatever part of
+        # it a match below takes for the value (``\u2212123 Mg per shipment |
+        # Tag: X``, ``"\u2212123 Mg per shipment" but expired``).
         return False
     if evaluate_field(expected, value).verdict is Verdict.MATCH:
         return True

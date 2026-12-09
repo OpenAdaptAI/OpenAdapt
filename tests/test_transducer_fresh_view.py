@@ -10246,15 +10246,13 @@ _R29_IANA_PERMANENT = (
 
 @pytest.mark.parametrize("scheme", _R29_IANA_PERMANENT)
 def test_r29_every_permanent_iana_scheme_stays_in_its_value(scheme: str) -> None:
-    import re
-
     from openadapt.transducer_v3_runtime import _field_entries
 
     text = f"Notes: Ships Monday; see {scheme}:10.1234/example"
     assert _field_entries(text, "notes") == [("Notes", text[len("Notes: ") :])]
-    if re.fullmatch(r"[a-z][\w.-]*", scheme):
-        # A label spelled as a scheme, a space after its separator, is a label.
-        assert _field_entries(f"Dose: 5; {scheme}: High", scheme) == [(scheme, "High")]
+    # A label spelled as a scheme, a space after its separator, is a label.
+    assert _field_entries(f"Dose: 5; {scheme}: High", scheme) == [(scheme, "High")]
+    assert _field_entries(f"Notes: Old; {scheme}: High", "notes") == [("Notes", "Old")]
 
 
 def test_r29_an_embedded_quantity_is_read_back_whole_and_in_case() -> None:
@@ -10366,3 +10364,249 @@ def test_r29_each_unkeyed_typing_keeps_its_own_slot(first: str, second: str) -> 
     latch.latch_now("k", typed(first, "unchanged"), step_index=1, commit_index=1)
     assert latch.match("k", typed(second, "unchanged")) is None
     assert latch.match("k", typed(first, "unchanged")) is not None
+
+
+# -- every quantity's boundaries, reopened and fallback unit case, exponents
+# and multi-part units, repeat spacing, plan-only submit, unambiguous
+# buttons, form over container, DOM-id and outer plans, units anywhere in a
+# label, exact fields, ``+`` scheme labels (Codex R30) --
+
+
+def test_r30_a_prose_unit_quantity_is_read_whole() -> None:
+    from openadapt.transducer_v3_runtime import SavedWrite, _read_back_in
+
+    w = SavedWrite(field_key="input|total", value="123 min", commit_index=1)
+    assert not _read_back_in(w, "Name: Delta Co\nOther: 1,123 min")
+    assert not _read_back_in(w, "Name: Delta Co\nOther: −123 min")
+    assert _read_back_in(w, "Name: Delta Co\nOther: 123 min")
+    assert _read_back_in(w, "Name: Delta Co\nOther: 123 MIN")
+    form = {("input|notes", "", "#n", ""): "123 min"}
+    tr = SimplexTransducer(_Agent([{"type": "click"}]), pinned={"name": "Delta Co"})
+    instruction = "Add Notes '1,123 min', then add Notes '1,123 min' again."
+    task = {**_task("r30-min"), "instruction": instruction}
+    tr.act(_screen(_input("#n", "Notes")), task)
+    state = tr.get_state("r", "r30-min")
+    assert tr._v3._times_task_names(state, task, form) == 1
+
+
+def test_r30_a_reopened_record_keeps_a_quantitys_case_and_bounds() -> None:
+    from openadapt.transducer_fresh_view import (
+        evaluate_reopened_record,
+        value_in_confirmed_writes,
+    )
+
+    low, up = "−123 mg per shipment", "−123 Mg per shipment"
+    assert not value_in_confirmed_writes(low, [up])
+    assert value_in_confirmed_writes(low, [low])
+    grouped = "1,123 Mg per shipment"
+    assert not value_in_confirmed_writes("123 Mg per shipment", [grouped])
+    assert value_in_confirmed_writes("123 Mg per shipment", ["123 Mg per shipment"])
+    ob = CompiledFieldObligation("write:d", "write", "Description", low)
+    shown = f"Name: Delta Co\nDescription: {up}"
+    assert not evaluate_reopened_record([ob], shown, [up], ["Delta Co"]).ok
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["Notes: −123 Mg per shipment | Tag: X",
+     'Notes: "−123 Mg per shipment" but expired'],
+)  # fmt: skip
+def test_r30_save_evidence_checks_the_units_case_of_what_it_found(line: str) -> None:
+    from openadapt.transducer_obligations import field_value_matches
+
+    notes = CompiledFieldObligation("write:n", "write", "Notes", "−123 mg per shipment")
+    text = f"Name: Delta Co\n{line}"
+    assert not evaluate_save_evidence([notes], {"readback_text": text}, _seen()).ok
+    assert not field_value_matches("−123 mg per shipment", line.split(": ", 1)[1])
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [("1.5e3 Mg per shipment", "1.5e3 mg per shipment"),
+     ("123 Mg/kg/day", "123 mg/kg/day")],
+)  # fmt: skip
+def test_r30_exponents_and_multi_part_units_keep_their_case(
+    first: str, second: str
+) -> None:
+    from openadapt.transducer_v3_runtime import SavedWrite, _norm_value, _read_back_in
+
+    assert _norm_value(first) != _norm_value(second)
+    w = SavedWrite(field_key="input|total", value=first, commit_index=1)
+    assert not _read_back_in(w, f"Name: Delta Co\nOther: {second}")
+    assert _read_back_in(w, f"Name: Delta Co\nOther: {first}")
+
+
+def test_r30_task_mentions_read_a_quantity_with_or_without_a_space() -> None:
+    form = {("input|notes", "", "#n", ""): "123 mg per shipment"}
+
+    def times(instruction: str) -> int:
+        tr = SimplexTransducer(_Agent([{"type": "click"}]), pinned={"name": "Delta Co"})
+        task = {**_task("r30-spacing"), "instruction": instruction}
+        tr.act(_screen(_input("#n", "Notes")), task)
+        state = tr.get_state("r", "r30-spacing")
+        return tr._v3._times_task_names(state, task, form)
+
+    low, up = "'123mg per shipment'", "'123Mg per shipment'"
+    assert times(f"Add Notes {low}, then add Notes {low} again.") == 2
+    assert times(f"Add Notes {up}, then add Notes {up} again.") == 1
+    assert times("Add Notes '1,123mg per shipment', then '1,123mg per shipment'.") == 1
+
+
+def test_r30_a_click_never_reads_a_stray_submit_selector(tmp_path: Path) -> None:
+    fill = {"type": "fill", "target_name": "#a", "text": "6"}
+    click = {
+        "type": "click",
+        "target_name": "#q",
+        "raw_action": {
+            "target_name": "#q",
+            "selector": "#q",
+            "submit_selector": "Save",
+        },
+        "is_commit": True,
+    }
+    screens = [_r29_form_a("5", _R29_SEARCH), _r29_form_a("6", _R29_SEARCH)]
+    got = _r28_ambiguity_after(tmp_path, "r30-stray", [fill, click], screens)
+    assert got == (1, 1)
+
+
+def test_r30_a_locator_shared_with_a_search_box_is_no_button(tmp_path: Path) -> None:
+    fill = {"type": "fill", "target_name": "#a", "text": "6"}
+    click = {"type": "click", "target_name": "#q", "is_commit": True}
+    search = _input("#q", "Search", "", form="A", type="search")
+    submit = {"selector": "#q", "tag": "input", "type": "submit", "text": "Search",
+              "form": "A"}  # fmt: skip
+    screens = [_r29_form_a("5", search, submit), _r29_form_a("6", search, submit)]
+    got = _r28_ambiguity_after(tmp_path, "r30-shared", [fill, click], screens)
+    assert got == (1, 1)
+
+
+def test_r30_a_buttons_own_form_wins_over_its_container(tmp_path: Path) -> None:
+    from openadapt.transducer_v3_runtime import _container_of
+
+    button = {"selector": "#go", "tag": "button", "text": "Go", "form": "B",
+              "container": "A"}  # fmt: skip
+    assert _container_of(button) == "B"
+    fill = {"type": "fill", "target_name": "#a", "text": "6"}
+    click = {"type": "click", "target_name": "#go", "is_commit": True}
+    screens = [_r29_form_a("5", button), _r29_form_a("6", button)]
+    got = _r28_ambiguity_after(tmp_path, "r30-form-wins", [fill, click], screens)
+    assert got == (1, 1)
+
+
+@pytest.mark.parametrize(
+    "plan",
+    [{"type": "fill_form", "raw_action": {"form_plan": {
+         "fields": [{"selector": "#a", "name": "Dose", "value": "6"}],
+         "submit_dom_id": "save"}}, "is_commit": True},
+     {"type": "fill_form", "raw_action": {}, "form_plan": {
+         "fields": [{"selector": "#a", "name": "Dose", "value": "6"}],
+         "submit_selector": "Save"}, "is_commit": True}],
+    ids=["dom_id_only", "outer_plan"],
+)  # fmt: skip
+def test_r30_a_dom_id_or_outer_plan_is_one_plan(
+    tmp_path: Path, plan: dict[str, Any]
+) -> None:
+    import json as _json
+
+    bare = {k: v for k, v in plan.items() if k != "is_commit"}
+    assert SimplexTransducer(_Agent([]))._is_commit_boundary(bare)
+    save = {"selector": "Save", "tag": "button", "text": "Save", "form": "A",
+            "id": "save"}  # fmt: skip
+    screens = [_r29_form_a("5", save), _r29_form_a("6", save)]
+    name = f"r30-plan-{sorted(plan)}"
+    fill = {"type": "fill", "target_name": "#a", "text": "11"}
+    assert _r28_ambiguity_after(tmp_path, name, [fill, plan], screens) == (0, 0)
+    rows = [
+        _json.loads(x) for x in (tmp_path / "wal.jsonl").read_text().splitlines() if x
+    ]
+    last = [
+        fw
+        for r in rows
+        for fw in (r.get("action_summary") or {}).get("field_writes") or []
+        if fw.get("field_key") == "input|dose" and fw.get("in_form")
+    ][-1]
+    assert last["value"] == "6"
+
+
+def test_r30_a_unit_inside_a_label_keeps_its_case() -> None:
+    from openadapt.transducer_obligations import _write_value_proven
+    from openadapt.transducer_v3_runtime import _unit_case_sibling, _unit_label
+
+    big, small = "Weight (Mg) per shipment", "Weight (mg) per shipment"
+    assert _unit_label(big) != _unit_label(small)
+    assert _unit_case_sibling(big, small)
+    ob = CompiledFieldObligation("write:big", "write", big, "5")
+    assert not _write_value_proven(ob, f"Name: Delta Co\n{small}: 5")
+    assert not _write_value_proven(ob, f"Name: Delta Co\n{small}: 5\n{big}: 9")
+    assert _write_value_proven(ob, f"Name: Delta Co\n{big}: 5")
+
+
+def test_r30_a_qualified_siblings_contradiction_survives_a_restart(
+    tmp_path: Path,
+) -> None:
+    from openadapt.simplex_transducer import WriteAheadSagaLog
+
+    big_label, small_label = "Weight (Mg) per shipment", "Weight (mg) per shipment"
+    big = CompiledFieldObligation("write:big", "write", big_label, "5")
+    small = CompiledFieldObligation("write:small", "write", small_label, "7")
+
+    def screen(b: str, s: str) -> Any:
+        return _screen(
+            _input(".input", big_label, b, form="A"),
+            _input(".input", small_label, s, form="A"),
+        )
+
+    fills = [
+        {"type": "fill", "target_name": ".input", "label": big_label, "text": "5"},
+        {"type": "fill", "target_name": ".input", "label": small_label, "text": "7"},
+    ]
+    wal = tmp_path / "wal.jsonl"
+    name = "r30-qualified-sibling"
+    tr = SimplexTransducer(
+        _Agent([*fills, _commit()] + [{"type": "click"}] * 3),
+        pinned={"name": "Delta Co"},
+        config=SupervisorConfig(require_fresh_view_for_saves=False),
+        wal=WriteAheadSagaLog(wal),
+    )
+    tr.act(screen("", ""), _task(name))
+    tr.act(screen("5", ""), _task(name))
+    tr.act(screen("5", "7"), _task(name))  # save
+    state = tr.get_state("r", name)
+    tr._v3.ep(state).obligations = [big, small]
+    tr._v3.mark_read_back(state, f"Name: Delta Co\n{big_label}: 99")
+    tr._v3.mark_read_back(state, f"Name: Delta Co\n{small_label}: 7")
+    assert tr._v3.has_contradicted_obligation(state)
+    markers = tr._v3.contradiction_markers(state)["contradicted_fields"]
+    assert [m[0] for m in markers] == ["weight (Mg) per shipment"], markers
+    again = SimplexTransducer(
+        _Agent([{"type": "click"}]),
+        pinned={"name": "Delta Co"},
+        config=SupervisorConfig(require_fresh_view_for_saves=False),
+        wal=WriteAheadSagaLog(wal),
+    )
+    again.act(_r14_blank(), _task(name))
+    cold = again.get_state("r", name)
+    again._v3.ep(cold).obligations = [big, small]
+    assert again._v3.has_contradicted_obligation(cold)
+    got = again._v3.contradiction_markers(cold)["contradicted_fields"]
+    assert [m[0] for m in got] == ["weight (Mg) per shipment"], got
+
+
+def test_r30_every_exact_field_must_match() -> None:
+    from openadapt.transducer_obligations import _labels, _write_value_proven
+
+    ob = CompiledFieldObligation("write:big", "write", "Weight (Mg)", "5")
+    assert "Weight (Mg)" in _labels(ob)
+    assert not _write_value_proven(ob, "Name: Delta Co\nWeight (Mg): 9\nWeight (Mg): 5")
+    assert not _write_value_proven(ob, "Name: Delta Co\nWeight (Mg): 5\nWeight (Mg): 9")
+    assert _write_value_proven(ob, "Name: Delta Co\nWeight (Mg): 5")
+    doc = CompiledFieldObligation("write:n", "write", "Notes (document)", "Ready")
+    assert "Notes" in _labels(doc) and "Notes (document)" not in _labels(doc)
+
+
+def test_r30_a_plus_scheme_label_ends_the_field_before_it() -> None:
+    from openadapt.transducer_v3_runtime import _field_entries
+
+    text = "Notes: Old; coap+tcp: High"
+    assert _field_entries(text, "notes") == [("Notes", "Old")]
+    assert _field_entries(text, "coap+tcp") == [("coap+tcp", "High")]

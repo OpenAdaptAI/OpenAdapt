@@ -737,3 +737,22 @@ def test_longer_saved_value_on_screen_does_not_confirm_a_shorter_typed_one(reope
     receipt = _fb_run(dom, f"{_HEADER}\n{shown}")
     assert receipt is not None  # the run finished
     assert receipt.outcome != ReceiptOutcome.VERIFIED
+
+
+@pytest.mark.parametrize(
+    "form",
+    [{"type": "fill_form", "raw_action": {"form_plan": {
+         "fields": [{"selector": "#note", "name": "Details", "value": ""}],
+         "submit_dom_id": "save"}}},
+     {"type": "fill_form", "raw_action": {}, "form_plan": {
+         "fields": [{"selector": "#note", "name": "Details", "value": ""}],
+         "submit_selector": "#save"}}],
+    ids=["dom_id_only", "outer_plan"],
+)  # fmt: skip
+def test_r30_a_dom_id_or_outer_plan_refuses_a_blank_field(form):
+    wrapped, _agent = _wrap(
+        form, form, config=SupervisorConfig(enable_obligation_compiler=True)
+    )
+    action = wrapped.act(_observation(), {"instruction": "Set Details to 'REF-20'."})
+    assert action.is_abstained and action.raw_action["trap_code"] == "FORM_PLAN_INVALID"
+    assert "blank value" in action.raw_action["reason"]
