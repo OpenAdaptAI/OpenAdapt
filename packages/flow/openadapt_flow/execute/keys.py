@@ -106,6 +106,7 @@ def _load_or_create(
             # died left behind: read it again then.
             if not isinstance(exc.__cause__, HardLinkedKey):
                 raise
+            _clear_dead_staging_beside(path, directory)
     with _first_use_lock(directory):
         if os.path.lexists(path):  # another caller generated it meanwhile
             _clear_dead_staging(directory, path.name)
@@ -260,6 +261,22 @@ def _clear_dead_staging(directory: Path, name: str) -> None:
                 return
 
 
+def _clear_dead_staging_beside(path: Path, directory: Path) -> None:
+    """:func:`_clear_dead_staging` for the key file a symlink at ``path``
+    names, in the directory that file is in, where its publisher staged it,
+    under that directory's own first-use lock (taken alone, never nested
+    in ``directory``'s). A key file in ``directory`` itself is cleared
+    under ``directory``'s lock by the caller."""
+    if not os.path.islink(path):
+        return
+    try:
+        real = path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return  # the key stays refused
+    with contextlib.suppress(OSError), _first_use_lock(real.parent):
+        _clear_dead_staging(real.parent, real.name)
+
+
 def _rename_noreplace(src: Path, dst: Path) -> None:
     """Rename ``src`` to ``dst`` atomically, raising ``FileExistsError``
     rather than replacing an existing ``dst``. Where the platform or file
@@ -288,6 +305,18 @@ _STALE_PUBLISH_LOCK_S = 30.0
 _OWNER_PREFIX = "owner."
 #: Before owner files, a lock recorded its holder's PID in this file.
 _LEGACY_PID = "pid"
+
+
+class LockDirReadOnly(PermissionError):
+    """A lock directory cannot be created where it goes (``mkdir`` raised
+    ``EROFS``, ``EACCES`` or ``EPERM``): nothing can be published there by
+    any caller with the same access. Raised by nothing else, so a lock that
+    exists but cannot be inspected is never mistaken for one."""
+
+
+#: An existing lock whose contents cannot be read is waited on as held for
+#: this long, then the wait fails: it is never taken for a read-only one.
+_UNREADABLE_LOCK_WAIT_S = 30.0
 
 
 def _pid_alive(pid: int) -> bool:
@@ -475,6 +504,10 @@ def _acquire_owned_dir(lock_dir: Path, *, dir_fd: int | None = None) -> str | No
         if stat.S_ISDIR(found.st_mode):
             return None  # held
         raise  # a non-directory no holder will ever release
+    except OSError as exc:
+        if exc.errno in _READ_ONLY:
+            raise LockDirReadOnly(exc.errno, exc.strerror, str(lock_dir)) from exc
+        raise
     try:
         lock.touch(token)
     except (FileNotFoundError, PermissionError):
@@ -482,18 +515,26 @@ def _acquire_owned_dir(lock_dir: Path, *, dir_fd: int | None = None) -> str | No
         # holder's, already read-only. Never held.
         return None
     try:
-        for name in _PLACEHOLDERS:
-            lock.make_placeholder(name)
-        alone = sorted(lock.listdir()) == sorted((token, *_PLACEHOLDERS))
-    except OSError:
-        alone = False
-    if not alone:  # recorded inside another holder's lock: back off
+        try:
+            for name in _PLACEHOLDERS:
+                lock.make_placeholder(name)
+            alone = sorted(lock.listdir()) == sorted((token, *_PLACEHOLDERS))
+        except OSError:
+            alone = False
+        if alone:
+            lock.chmod(0o500)
+            return token
+        # Recorded inside another holder's lock: back off.
         with contextlib.suppress(FileNotFoundError, PermissionError):
             lock.unlink(token)
         _clear_unowned(lock_dir, dir_fd=dir_fd)
         return None
-    lock.chmod(0o500)
-    return token
+    except BaseException:
+        # Our owner file is never left behind a failed acquisition, where it
+        # would block every later caller for as long as this process lives.
+        with contextlib.suppress(OSError):
+            _release_owned_dir(lock_dir, token, dir_fd=dir_fd)
+        raise
 
 
 def _release_owned_dir(
@@ -529,29 +570,33 @@ def _clear_unowned(lock_dir: Path, *, dir_fd: int | None = None) -> None:
         lock.rmdir()  # fails if a holder filled it meanwhile
 
 
-def _break_stale_lock(lock_dir: Path, *, dir_fd: int | None = None) -> None:
+def _break_stale_lock(lock_dir: Path, *, dir_fd: int | None = None) -> bool:
     """Clear ``lock_dir`` only on evidence its owner is gone. Each step names
     the exact dead owner file and removes only a directory no owner holds,
     so a waiter that resumes late can never clear a fresh holder's lock. A
     lock with no owner file still there past the stale window was left by a
-    publisher that stopped between creating it and recording its owner."""
+    publisher that stopped between creating it and recording its owner.
+    True when the lock cannot be inspected (another user's, say): it is
+    held, as far as anyone can tell."""
     lock = _Lock(lock_dir, dir_fd)
     try:
         entries = lock.listdir()
     except (FileNotFoundError, NotADirectoryError):
-        return
+        return False
+    except PermissionError:
+        return True
     owners = [name for name in entries if name.startswith(_OWNER_PREFIX)]
     if not owners:
         if any(name in entries and lock.is_file_at(name) for name in _PLACEHOLDERS):
             _break_legacy_lock(lock_dir, dir_fd=dir_fd)
-            return
+            return False
         try:
             age = time.time() - lock.mtime()
         except FileNotFoundError:
-            return
+            return False
         if age > _STALE_PUBLISH_LOCK_S:
             _clear_unowned(lock_dir, dir_fd=dir_fd)
-        return
+        return False
     for name in owners:
         try:
             pid = int(name[len(_OWNER_PREFIX) :].split(".", 1)[0])
@@ -568,6 +613,7 @@ def _break_stale_lock(lock_dir: Path, *, dir_fd: int | None = None) -> None:
         except FileNotFoundError:
             continue  # cleared by another waiter meanwhile
         _clear_unowned(lock_dir, dir_fd=dir_fd)
+    return False
 
 
 def _break_legacy_lock(lock_dir: Path, *, dir_fd: int | None = None) -> None:
@@ -619,11 +665,19 @@ def _owned_dir_lock(lock_dir: Path, *, dir_fd: int | None = None) -> Iterator[st
     """Hold ``lock_dir`` (by name in the open directory ``dir_fd``, where
     given), published already owned, waiting for a live holder and clearing
     one that died (see above); given our owner file's name."""
+    unreadable_since: float | None = None
     while True:
         token = _acquire_owned_dir(lock_dir, dir_fd=dir_fd)
         if token is not None:
             break
-        _break_stale_lock(lock_dir, dir_fd=dir_fd)
+        if not _break_stale_lock(lock_dir, dir_fd=dir_fd):
+            unreadable_since = None
+        elif unreadable_since is None:
+            unreadable_since = time.monotonic()
+        elif time.monotonic() - unreadable_since > _UNREADABLE_LOCK_WAIT_S:
+            raise OSError(
+                errno.EBUSY, "held by a lock that cannot be inspected", str(lock_dir)
+            )
         time.sleep(0.01)
     try:
         yield token
@@ -903,21 +957,25 @@ class PinnedKeyDir:
         """:meth:`check_role` for the other role's slot beside the
         directory, found through its parent and grandparent held open, never
         by a path that may name another directory now: ``demo/keys`` beside
-        a ``keys``, and ``keys`` beside a ``demo``'s ``keys``. Where those
-        are not held, the siblings are found by path
-        (:func:`_physical_siblings`)."""
-        if self.fds is None or len(self.fds) < 3:
+        a ``keys``, and ``keys`` beside a ``demo``'s ``keys``. Each held
+        ancestor is used on its own: ``demo/keys`` through a held parent
+        even where the grandparent cannot be opened. Only a sibling whose
+        ancestor is not held is found by path (:func:`_physical_siblings`)."""
+        if self.fds is None or len(self.fds) < 2:
             for one in _physical_siblings((), (self.directory,)):
                 check_key_role(key, demo=demo, key_dir=one)
             return
-        here, parent, grandparent = self.fds
+        here, parent = self.fds[:2]
         if not _entry_is(parent, "keys", here):
             return
         found: list[tuple[int, tuple[str, ...], Path]] = [
             (parent, (DEMO_KEY_DIR, "keys"), self.levels[1] / DEMO_KEY_DIR)
         ]
-        if _entry_is(grandparent, DEMO_KEY_DIR, parent):
-            found.append((grandparent, ("keys",), self.levels[2]))
+        if len(self.fds) > 2:
+            if _entry_is(self.fds[2], DEMO_KEY_DIR, parent):
+                found.append((self.fds[2], ("keys",), self.levels[2]))
+        elif _named(self.levels[1], DEMO_KEY_DIR):  # grandparent not held
+            check_key_role(key, demo=demo, key_dir=key_dir(self.levels[2]))
         for base, names, home in found:
             fd = _open_below(base, names, key_dir(home))
             if fd is None:
@@ -1304,9 +1362,11 @@ def _list_records(directory: Path, dir_fd: int | None) -> list[str]:
         return []  # opened search-only: nothing to list
     try:
         return os.listdir(directory if dir_fd is None else dir_fd)
-    except (FileNotFoundError, NotADirectoryError, PermissionError):
-        return []
     except OSError as exc:
+        # Matched by errno: EPERM (a PermissionError too) and ENOTDIR are
+        # failures, never an empty directory.
+        if exc.errno in (errno.ENOENT, errno.EACCES):
+            return []
         raise ValueError(f"{directory} cannot be listed ({exc})") from exc
 
 
@@ -1657,9 +1717,15 @@ def _bind_records(
     or else :func:`role_record_name`."""
     records: list[tuple[Path, int | None]] = [(slot / slot_record, slot_fd)]
     pem_dir, pem_name, pinned_fd = target or (None, _KEY_NAME, None)
+    # The key file's directory is the slot only when both name one directory
+    # by device and inode (through the descriptors held, where held): one
+    # held open and since replaced by name is a directory of its own.
+    same_dir = pem_dir is not None and _dir_identity(
+        pem_dir, pinned_fd
+    ) == _dir_identity(slot, slot_fd)
     if pem_dir is not None:
         name = target_record or role_record_name(pem_name, key)
-        if (pem_dir.resolve(), name) != (slot, slot_record):
+        if not same_dir or name != slot_record:
             records.insert(0, (pem_dir / name, pinned_fd))
     public_raw = _public_raw(key)
 
@@ -1699,10 +1765,14 @@ def _bind_records(
         lock_dirs = [(slot.parent, _hold_parent(stack, slot_fd))]
         if slot_fd is not None or slot.is_dir():
             lock_dirs.append((slot, slot_fd))
-        for one in checked:
+        for one in dict.fromkeys(checked):
+            # Held open before the locks are taken and closed only after
+            # they are released (the stack unwinds in reverse), so a checked
+            # slot renamed meanwhile is locked and unlocked in itself.
             if one.is_dir():
-                lock_dirs += [(one, None), (one.parent, None)]
-        if pem_dir is not None and pem_dir != slot and _writable(pem_dir, pinned_fd):
+                fd = _hold_dir(stack, one)
+                lock_dirs += [(one, fd), (one.parent, _hold_parent(stack, fd))]
+        if pem_dir is not None and not same_dir and _writable(pem_dir, pinned_fd):
             lock_dirs.append((pem_dir, pinned_fd))
         stack.enter_context(_role_locks(lock_dirs))
         # Read under the locks, so no binder relies on a record another
@@ -1710,7 +1780,7 @@ def _bind_records(
         missing = unwritten()
         try:
             for path, fd in missing:
-                if path.parent == slot:
+                if (path, fd) == records[-1]:  # the slot's own record
                     publish(path, dir_fd=fd)
                     continue
                 try:
@@ -1744,7 +1814,10 @@ def bind_machine_role(
     and ``pinned``'s other slot checked under them too. A demo slot given
     the same key later is then refused. A directory that is read-only is
     only checked: the bind succeeds wherever nothing records the key as a
-    demo key, and stops on any other failure."""
+    demo key once the Seal home's record is there; a Seal home that lacks
+    it and cannot take it (read-only) refuses the key (``PermissionError``),
+    and a record already written beside the key file is removed, so a key
+    is never returned with its machine role recorded nowhere."""
     slot = key_dir(_logical_path(Path(home)).resolve())
     try:
         slot.mkdir(parents=True, exist_ok=True)
@@ -1755,25 +1828,25 @@ def bind_machine_role(
     if pinned is not None and _writable(pinned.directory, pinned.dir_fd):
         target = (pinned.directory, pinned.key_name, pinned.dir_fd)
     with contextlib.ExitStack() as stack:
-        if not slot.is_dir():  # a read-only home: only checked
+        if not slot.is_dir():  # a read-only home with no key slot at all
             for one in dict.fromkeys(checked):
                 check_key_role(public, demo=False, key_dir=one)
-            return
-        try:
-            _bind_records(
-                public,
-                demo=False,
-                slot=slot,
-                slot_fd=_hold_dir(stack, slot),
-                target=target,
-                checked=(slot, *checked),
-                pinned=pinned,
-                slot_record=_key_record_name(public),
-                target_record=_key_record_name(public),
+            raise PermissionError(
+                errno.EACCES,
+                "the Seal home cannot record the key's machine role",
+                str(slot),
             )
-        except OSError as exc:
-            if exc.errno not in _READ_ONLY:
-                raise
+        _bind_records(
+            public,
+            demo=False,
+            slot=slot,
+            slot_fd=_hold_dir(stack, slot),
+            target=target,
+            checked=(slot, *checked),
+            pinned=pinned,
+            slot_record=_key_record_name(public),
+            target_record=_key_record_name(public),
+        )
 
 
 def _hold_parent(stack: contextlib.ExitStack, fd: int | None) -> int | None:
@@ -1803,8 +1876,10 @@ def _role_locks(homes: Iterable[tuple[Path, int | None]]) -> Iterator[None]:
     deadlock: two spellings of one directory (another case, a symlink) are
     one directory, by its device and inode, locked through its open
     descriptor wherever one is given for it (:func:`_held_role_lock`). A
-    directory that is read-only to us is not locked: nothing it lacks can
-    be written there. Any other failure stops the bind."""
+    directory where the lock cannot be created (:class:`LockDirReadOnly`)
+    is not locked: nothing it lacks can be written there. Any other failure,
+    a lock already there that cannot be inspected included, stops the
+    bind."""
     unique: dict[tuple[object, ...], tuple[Path, int | None]] = {}
     for home, fd in homes:
         home = home.resolve()
@@ -1813,11 +1888,8 @@ def _role_locks(homes: Iterable[tuple[Path, int | None]]) -> Iterator[None]:
             unique[identity] = (home, fd)
     with contextlib.ExitStack() as stack:
         for _, (home, fd) in sorted(unique.items(), key=lambda item: str(item[0])):
-            try:
+            with contextlib.suppress(LockDirReadOnly):
                 stack.enter_context(_held_role_lock(home, fd))
-            except OSError as exc:
-                if exc.errno not in _READ_ONLY:
-                    raise
         yield
 
 

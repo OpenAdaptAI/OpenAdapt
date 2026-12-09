@@ -352,6 +352,20 @@ def _manifest_entry(path: Path) -> bool:
 LEGACY_SYNTHETIC_MARKER = ".synthetic_app"
 
 
+def _legacy_marker_present(marker: Path) -> bool:
+    """Whether the legacy marker is there (any entry, a dangling link
+    included). Only "no such file" means it is absent; a marker that can't
+    be looked at (``EIO``, ``EACCES``) raises :class:`ManifestUnreadable`,
+    so unknown provenance never falls through to the machine key."""
+    try:
+        os.lstat(marker)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        raise ManifestUnreadable(str(marker)) from exc
+    return True
+
+
 def run_is_synthetic(
     run_dir: Path | str,
     report_bytes: Optional[bytes] = None,
@@ -394,7 +408,7 @@ def run_is_synthetic(
         return True
     if report_bytes is not None and is_synthetic_run_report(report_bytes):
         return True
-    if os.path.lexists(run / LEGACY_SYNTHETIC_MARKER):
+    if _legacy_marker_present(run / LEGACY_SYNTHETIC_MARKER):
         return True
     if manifest is not None:
         return bool(getattr(manifest, "synthetic_app", False))
