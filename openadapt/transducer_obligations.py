@@ -23,9 +23,11 @@ from openadapt._evidence import (
     occurrences,
 )
 from openadapt.transducer_fields import (
+    _NEXT_LINE_VALUE,
     _URI_SPAN,
     FIELD_PART,
     HISTORY_WORDS,
+    current_fields,
     history_header,
     mask_uris,
     split_fields,
@@ -42,6 +44,7 @@ from openadapt.transducer_quantity import (
     _unit_case_differs,
     _unquoted,
     _value_unit,
+    amount_in_other_unit,
     quantity_count,
     suffixed_amount,
     unit_case_conflict,
@@ -459,16 +462,31 @@ def _field_parts(text: str) -> list[tuple[str, str]]:
     on a line (``Previous: | Status: Active``, ``Prior values | Status:
     Active``, :func:`~openadapt.transducer_fields.history_header`) makes
     every field after it on that line its history, never the record's
-    current state."""
+    current state, and so does a history heading alone on its line for the
+    lines it holds below it (``History:`` then ``  Status: Inactive``,
+    :func:`~openadapt.transducer_fields.current_fields`). A label ending its
+    line with no value takes the next non-empty line as its value, unless
+    that line is another ``Label:``, as the runtime's field reader does
+    (``Total:`` then ``\u2013 $.50``, ``Notes:`` then ``\u2022 Ships
+    Monday``: :data:`~openadapt.transducer_fields._NEXT_LINE_VALUE`)."""
 
     out: list[tuple[str, str]] = []
-    for line in text.splitlines():
-        for part in split_fields(line):
+    text = re.sub(r"[^\S\n]+", " ", current_fields(text))
+    at = 0
+    for line in text.split("\n"):
+        parts = split_fields(line)
+        for i, part in enumerate(parts):
             if history_header(part):
                 break  # the rest of the line is history
             m = FIELD_PART.match(part)
-            if m:
-                out.append((m.group("label"), m.group("value")))
+            if not m:
+                continue
+            value = m.group("value")
+            if not value and i == len(parts) - 1:
+                below = _NEXT_LINE_VALUE.match(text, at + len(line))
+                value = _squash(below.group(1)) if below else ""
+            out.append((m.group("label"), value))
+        at += len(line) + 1
     return out
 
 
@@ -623,8 +641,9 @@ def _inside_quantity(expected: str, value: str) -> bool:
     if _amount(core):
         # One worth however its decimals are spelled (``$5`` for ``$5.00``,
         # as the matcher below reads it): a suffix after it (``$5%``,
-        # ``$5.00 %``) still makes it another.
-        return suffixed_amount(core, value)
+        # ``$5.00 %``) still makes it another, and so does its number under
+        # another unit with no currency sign (``5%``, ``5 mg``, ``5 \u20ac``).
+        return suffixed_amount(core, value) or amount_in_other_unit(core, value)
     suffix = rf"(?=[\w%/\u00b5\u03bc\u03a9]|{_PRODUCT}|{_SPACED_JOIN})"
     found = re.escape(core) + suffix
     return bool(re.search(found, _squash(value), re.I))

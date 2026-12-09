@@ -491,6 +491,14 @@ _RAW_TARGET_KEYS = frozenset(
 )
 
 
+def _names_target(value: Any) -> bool:
+    """``value`` names a target: it is none of ``None``, a blank string, or
+    an empty mapping or list."""
+    if isinstance(value, str):
+        return bool(value.strip())
+    return value not in (None, {}, [])
+
+
 def _commit_fingerprint(action: Any, observation: Any = None) -> str:
     """Compute a deterministic content fingerprint for a commit action."""
     raw = _action_raw_dict(action)
@@ -550,22 +558,21 @@ def _commit_fingerprint(action: Any, observation: Any = None) -> str:
         # commits, one plan given two ways one.
         canonical["form_plan"] = canonical_plan(action)
 
-    has_semantic_payload = any(
-        k in canonical
-        for k in (
-            "target_node_id",
-            "target_name",
-            "text",
-            "answer",
-            "entities",
-            "form_plan",
+    has_semantic_payload = (
+        "form_plan" in canonical
+        or any(
+            # A target the action names, never an empty one (``target_name:
+            # ""``), stands for the point a click hits.
+            _names_target(canonical.get(k))
+            for k in ("target_node_id", "target_name", "text", "answer", "entities")
         )
-    ) or any(
-        # A raw target (``selector``, ``dom_id``, ``text``), never how it is
-        # sent (``type``, ``is_commit``, ``button``) or an empty value,
-        # stands for the point a click hits.
-        k in _RAW_TARGET_KEYS and v not in (None, "", {}, [])
-        for k, v in filtered_raw.items()
+        or any(
+            # A raw target (``selector``, ``dom_id``, ``text``), never how it
+            # is sent (``type``, ``is_commit``, ``button``) or an empty value,
+            # stands for the point a click hits.
+            k in _RAW_TARGET_KEYS and _names_target(v)
+            for k, v in filtered_raw.items()
+        )
     )
     if not has_semantic_payload:
         x = _extract_attr_or_key(action, "x", None)

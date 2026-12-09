@@ -11669,3 +11669,182 @@ def test_r36_punctuation_with_more_punctuation_is_another_value(
     assert not _r32_proven("Delimiter", expected, f"Delimiter: {shown}")
     assert _r32_read_back("Delimiter", expected, f"Delimiter: {expected}")
     assert _r32_proven("Delimiter", expected, f"Delimiter: {expected}")
+
+
+# -- a tight concentration's every unit in its own case, a fractional
+# denominator and a compound numerator, a unit beside an amount's number, a
+# URL pin read standalone and cased, URLs never spaced or folded for a
+# repeat, a URL's query punctuation and in-place case, punctuation and URLs
+# on reopened writes and the latch, an empty target name, an indented
+# history block, and a value below its label (Codex R37) --
+
+
+@pytest.mark.parametrize("wrong", ["5 Mg/100 mL", "5 mg/100 ML"])
+def test_r37_a_tight_concentration_keeps_each_units_case(wrong: str) -> None:
+    from openadapt.transducer_obligations import field_value_matches
+    from openadapt.transducer_quantity import _norm_value
+
+    assert not field_value_matches("5 mg/100 mL", wrong)
+    assert _norm_value("5 mg/100 mL") != _norm_value(wrong)
+    assert field_value_matches("5 mg/100 mL", "5 mg/100 mL")
+    assert not _r32_proven("Rate", "5 mg/100 mL", f"Rate: {wrong}")
+    assert _r32_proven("Rate", "5 mg/100 mL", "Rate: 5 mg/100 mL")
+
+
+@pytest.mark.parametrize(("value", "shown"), [("123 mg", "123 mg / 1/2 L"),
+                                              ("100 mL", "5 kg·m / 100 mL"),
+                                              ("100 mL", "5 N * m / 100 mL")])  # fmt: skip
+def test_r37_a_fraction_or_compound_part_is_no_quantity_alone(
+    value: str, shown: str
+) -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    assert not value_in_confirmed_writes(value, [shown])
+    assert value_in_confirmed_writes(value, [f"{value} | Rate {shown}"])
+    assert value_in_confirmed_writes("100 mL", ["Notes / 100 mL"])
+
+
+@pytest.mark.parametrize("shown", ["5%", "5 %", "5 mg", "5 kg", "5 €", "€5.00"])
+def test_r37_an_amount_never_reads_as_its_number_with_another_unit(
+    shown: str,
+) -> None:
+    from openadapt.transducer_obligations import field_value_matches
+
+    assert not field_value_matches("$5.00", shown)
+    assert not _r32_proven("Total", "$5.00", f"Total: {shown}")
+    assert field_value_matches("$5.00", "$5")
+    assert field_value_matches("$5.00", "$5.00")
+
+
+def test_r37_a_url_pin_reads_standalone_and_cased() -> None:
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    pin = {"url": "https://a.test/Case"}
+    assert not _shows_pins("URL: https://a.test/case", pin)
+    assert not _shows_pins("https://b.test/?next=https://a.test/Case", pin)
+    assert not _shows_pins("Link https://a.test/Case | URL: https://a.test/case", pin)
+    assert _shows_pins("URL: HTTPS://A.TEST/Case", pin)
+    assert _shows_pins("Saved (see https://a.test/Case).", pin)
+
+
+def test_r37_a_quantity_inside_a_url_is_never_spaced() -> None:
+    from openadapt.transducer_fact_ledger import FormCommitLatch, submit_text
+    from openadapt.transducer_quantity import spaced_quantities
+
+    url = "https://a.test/x?size=5MB&Mode=A"
+    assert spaced_quantities(url) == url
+    assert spaced_quantities(f"Dose 5mg at {url}") == f"Dose 5 mg at {url}"
+    act = {"type": "type", "text": url, "selector": "#link"}
+    latch = FormCommitLatch()
+    latch.latch_now("#link", submit_text(act), step_index=1, commit_index=1)
+    other = {**act, "text": url.replace("Mode=A", "Mode=a")}
+    assert latch.match("#link", submit_text(other)) is None
+    assert latch.match("#link", submit_text(act))
+
+
+def test_r37_a_repeat_counts_a_urls_own_case() -> None:
+    url = "https://a.test/Case"
+    assert not _r23_repeat(url, f"Save {url} then https://a.test/case")
+    assert not _r23_repeat(url, f"Save {url} then {url}s")
+    assert _r23_repeat(url, f"Save {url} then {url} again.")
+
+
+def test_r37_a_urls_query_punctuation_is_part_of_it() -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+    from openadapt.transducer_obligations import field_value_matches
+
+    url = "https://a.test/filter?op=!"
+    assert not value_in_confirmed_writes(url, ["https://a.test/filter?op="])
+    assert not value_in_confirmed_writes("https://a.test/filter?op=", [url])
+    assert value_in_confirmed_writes("https://a.test/", ["see https://a.test/."])
+    assert not field_value_matches(url, "https://a.test/filter?op=")
+    assert not _r32_proven("Link", url, "Link: https://a.test/filter?op=")
+    assert not _r32_read_back("Link", url, "Link: https://a.test/filter?op=")
+    assert value_in_confirmed_writes(url, [url])
+    assert _r32_proven("Link", url, f"Link: {url}")
+    assert value_in_confirmed_writes(
+        "https://a.test/Case", ["See https://a.test/Case!"]
+    )
+
+
+def test_r37_text_around_a_url_compares_with_the_url_in_place() -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    value = "Open https://a.test/Case"
+    assert not value_in_confirmed_writes(
+        value, ["Open https://a.test/case (see https://a.test/Case)"]
+    )
+    assert not value_in_confirmed_writes(value, ["Open https://a.test/Case/x"])
+    assert value_in_confirmed_writes(value, ["OPEN HTTPS://A.TEST/Case."])
+    assert value_in_confirmed_writes(value, ["Then open https://a.test/Case now"])
+
+
+def test_r37_reopened_writes_read_punctuation_exactly_and_never_inside_a_url() -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    assert not value_in_confirmed_writes("/", ["/!"])
+    assert value_in_confirmed_writes("/", [" / "])
+    assert not value_in_confirmed_writes("123456", ["https://a.test/?id=123456"])
+    assert value_in_confirmed_writes("123456", ["ID 123456 at https://a.test/?id=1"])
+
+
+def test_r37_the_latch_reads_punctuation_exactly() -> None:
+    from openadapt.transducer_fact_ledger import FormCommitLatch, submit_text
+
+    act = {"type": "type", "text": "/", "dom_id": "delimiter"}
+    latch = FormCommitLatch()
+    latch.latch_now("k", submit_text(act), step_index=0, commit_index=0)
+    assert latch.match("k", submit_text({**act, "text": "/!"})) is None
+    assert latch.match("k", submit_text(act))
+
+
+@pytest.mark.parametrize("field", ["target_name", "selector", "dom_id"])
+def test_r37_an_empty_target_never_hides_a_clicks_point(field: str) -> None:
+    from openadapt.simplex_transducer import _commit_fingerprint
+
+    a = {"type": "click", "x": 120, "y": 120, field: " ",
+         "raw_action": {"role": "button"}}  # fmt: skip
+    a[field] = "" if field == "target_name" else " "
+    assert _commit_fingerprint(a) != _commit_fingerprint({**a, "x": 800})
+    named = {**a, "target_name": "Save"}
+    assert _commit_fingerprint(named) == _commit_fingerprint({**named, "x": 800})
+
+
+def test_r37_an_indented_history_block_is_never_the_field() -> None:
+    from openadapt.transducer_fields import current_fields
+
+    block = "Name: Delta Co\nStatus: Active\nHistory:\n  Status: Inactive"
+    assert "Inactive" not in current_fields(block)
+    assert _r32_proven("Status", "Active", block.split("\n", 1)[1])
+    assert _r32_read_back("Status", "Active", block.split("\n", 1)[1])
+    listed = "Status: Active\nAudit log:\n- Status: Inactive"
+    assert _r32_proven("Status", "Active", listed)
+    after = "Status: Active\nHistory:\n  Status: Inactive\n\nStatus: Pending"
+    assert not _r32_proven("Status", "Active", after)
+    tr = SimplexTransducer(
+        _Agent([_r34_plan("#save")] + [{"type": "click"}] * 3),
+        pinned={"name": "Delta Co"},
+        config=SupervisorConfig(
+            require_fresh_view_for_saves=False, enable_obligation_compiler=True
+        ),
+    )
+    name = "r37-history-block"
+    task = {**_task(name), "instruction": "Open the record named 'Delta Co' and "
+            "set Status to 'Active'. Save it."}  # fmt: skip
+    tr.act(_r34_screen(""), task)  # save
+    state = tr.get_state("r", name)
+    tr.act(_screen(text=block), task)
+    assert not tr._v3.has_contradiction(state)
+    tr.act(_screen(text="Name: Delta Co\nStatus: Inactive"), task)
+    assert tr._v3.has_contradiction(state)
+
+
+def test_r37_a_value_below_its_label_is_the_fields() -> None:
+    from openadapt.transducer_obligations import _field_parts
+
+    assert ("Total", "– $.50") in _field_parts("Total:\n– $.50")
+    assert _r32_proven("Total", "– $.50", "Total:\n– $.50")
+    assert not _r32_proven("Total", "$.50", "Total:\n– $.50")
+    assert _r32_proven("Notes", "Ships Monday", "Notes:\n• Ships Monday")
+    assert ("Dose", "") in _field_parts("Dose:\nStatus: Active")
+    assert not _r32_proven("Status", "Active", "Status:\nInactive")

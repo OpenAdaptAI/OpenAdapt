@@ -124,6 +124,22 @@ _BAR_FIELD = rf"\|(?={_LABEL_AHEAD})"
 #: Ready | on hold``).
 _VALUE = rf"((?i:{_URI_TOKEN}|[^\n\r|;,]|(?!{_NEXT_FIELD})[;,]|(?!{_BAR_FIELD})\|)*)"
 
+#: A dash before a number or amount: its sign (``\u2013 123.00 \u20ac``,
+#: ``- $5``, ``\u2013 $.50``), never a list bullet.
+_SIGN_DASH = r"[-\u2212\u2013][^\S\n]*[$\u20ac\u00a3\u00a5]?[^\S\n]*\.?\d"
+
+#: The value of a label alone on its line: the next non-empty line, after any
+#: list bullet (``• Ships Monday``; a number, ``5.``, is a value, and so is a
+#: signed one, ``\u2013 123.00 \u20ac``), unless that line is another
+#: ``Label:``. The runtime's field reader and the obligation matcher
+#: both read it here.
+_NEXT_LINE_VALUE = re.compile(
+    rf"[^\S\n]*[\n\r]\s*?(?=\S)(?!{_LABEL_AHEAD})"
+    rf"(?:(?!{_SIGN_DASH}){_BULLET}[^\S\n]+)?{_VALUE}",
+    re.I,
+)
+
+
 #: Where one field on a line ends and the next begins, for a reader that
 #: parts a line into its fields: a ``|`` before a ``Label:`` or ``Label =``
 #: (:data:`_LABEL_AHEAD`), or a ``,`` or ``;`` that starts another field
@@ -199,14 +215,52 @@ def history_header(part: str) -> bool:
     return bool(set(re.findall(r"[a-z0-9]+", header.lower())) & HISTORY_WORDS)
 
 
+#: Words a heading alone on its line may name a history section by, beyond
+#: :data:`HISTORY_WORDS` (``Audit log:``, ``Change log:``, ``Revisions:``).
+_HISTORY_HEADING_WORDS = HISTORY_WORDS | {
+    "audit", "log", "changelog", "changes", "revisions", "versions",
+}  # fmt: skip
+
+#: A line's indent, or a list mark that starts it (``  Status:``, ``-
+#: Status:``, ``1. Status:``).
+_INDENTED = re.compile(rf"([ \t]*)((?:{_BULLET}|\d{{1,3}}[.)])[ \t]+)?")
+
+
+def _history_heading(line: str) -> bool:
+    """``line`` is a history section's heading alone on its line: a history
+    header (:func:`history_header`: ``History:``, ``Previous:``, ``Prior
+    values``) or a ``Label:`` with no value naming a log (``Audit log:``,
+    ``Change log:``)."""
+    if len(_field_spans(line)) != 1 or not line.strip():
+        return False
+    if history_header(line):
+        return True
+    m = FIELD_PART.match(line)
+    words = set(re.findall(r"[a-z0-9]+", m["label"].lower())) if m else set()
+    return bool(m and not m["value"] and words & _HISTORY_HEADING_WORDS)
+
+
 def current_fields(text: str) -> str:
     """``text`` without the fields after a history header on each line
     (:func:`history_header`: ``Previous: | Status: Active`` reads
-    ``Previous:``), the header kept, so a reader that drops a history
-    field's lines below it still does: the runtime's read-back and the
-    obligation matcher read the record's current state alike."""
-    lines = []
+    ``Previous:``), the header kept, nor the lines a history heading alone
+    on its line holds below it (:func:`_history_heading`: ``History:`` then
+    ``  Status: Inactive`` or ``- Status: Inactive``), each indented past it
+    or listed, up to a blank line or a line that is neither, each left
+    blank. So a reader that drops a history field's lines below it still
+    does: the runtime's read-back and the obligation matcher read the
+    record's current state alike."""
+    lines: list[str] = []
+    heading: int | None = None  # the indent of the history heading above
     for line in str(text).splitlines():
+        m = _INDENTED.match(line)
+        if heading is not None and line.strip():
+            if len(m.group(1).expandtabs()) > heading or m.group(2):
+                lines.append("")
+                continue
+        heading = None
+        if _history_heading(line):
+            heading = len(m.group(1).expandtabs())
         spans = _field_spans(line)
         cut = next(
             (i for i, (a, b) in enumerate(spans) if history_header(line[a:b])), None

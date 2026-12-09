@@ -29,12 +29,12 @@ from openadapt._evidence import Verdict, evaluate_field, infer_kind
 from openadapt.transducer_cow_container import run_probes, synthesize_probes
 from openadapt.transducer_dual_egress import EgressDecision
 from openadapt.transducer_fields import (
-    _BULLET,
     _FIELD_START,
     _IN_LABEL,
     _LABEL_AHEAD,
     _LABEL_HEAD,
     _LABEL_SEP,
+    _NEXT_LINE_VALUE,
     _VALUE,
     current_fields,
     mask_uris,
@@ -563,21 +563,6 @@ def _container_of(el: Mapping[str, Any]) -> str:
     return str(el.get("form") or el.get("container") or el.get("frame") or "")
 
 
-#: A dash before a number or amount: its sign (``\u2013 123.00 \u20ac``,
-#: ``- $5``, ``\u2013 $.50``), never a list bullet.
-_SIGN_DASH = r"[-\u2212\u2013][^\S\n]*[$\u20ac\u00a3\u00a5]?[^\S\n]*\.?\d"
-
-#: The value of a label alone on its line: the next non-empty line, after any
-#: list bullet (``• Ships Monday``; a number, ``5.``, is a value, and so is a
-#: signed one, ``\u2013 123.00 \u20ac``), unless that line is another
-#: ``Label:``.
-_NEXT_LINE_VALUE = re.compile(
-    rf"[^\S\n]*[\n\r]\s*?(?=\S)(?!{_LABEL_AHEAD})"
-    rf"(?:(?!{_SIGN_DASH}){_BULLET}[^\S\n]+)?{_VALUE}",
-    re.I,
-)
-
-
 def _label_pattern(label: str) -> str:
     """``label`` as the text may show it: its words apart by spaces or
     underscores (``start date`` is ``start_date``), in any case."""
@@ -987,11 +972,24 @@ def _shows_pins(text: str, pins: Mapping[str, str]) -> bool:
     masked = _norm_text(mask_uris(text))
     for key, value in pins.items():
         pin = _norm_text(value)
+        label = _norm_text(str(key).replace("_", " "))
+        url = url_key(str(value))
+        if url:
+            # A URL pin stands alone, its path, query and fragment in their
+            # own case (``https://a.test/Case`` is not ``https://a.test/case``,
+            # nor inside ``?next=https://a.test/Case``), wherever its label
+            # shows it too.
+            if not urls_shown(str(value), text):
+                return False
+            if label and any(
+                url_key(v) != url for _l, v in _field_entries(text, label)
+            ):
+                return False
+            continue
         # Never only inside a URL (``https://records.test/view?id=123456``):
         # a link's parameter names no record, unless the pin is a URL.
         if not _whole_token(pin, _norm_text(text) if uri_spans(value) else masked):
             return False
-        label = _norm_text(str(key).replace("_", " "))
         # Every occurrence of the label is read (``Name: Delta Co, Name: Echo
         # Co``); a pin with a comma still matches whole.
         if label and any(not _is_value(v, pin) for v in _field_values(text, label)):
@@ -3457,6 +3455,14 @@ class TransducerV3Hooks:
             return 1
 
         def count(text: str) -> int:
+            if has_url(raw):
+                # Each URL in its own case (``https://a.test/Case`` is not
+                # ``https://a.test/case``), never the start of a longer one.
+                found = (
+                    rf"(?<![\w.-]){re.escape(_norm_value(raw))}"
+                    r"(?=[.,;:!?)\]}>'\"]*(?:\s|$))"
+                )
+                return len(re.findall(found, _norm_value(text)))
             if has_quantity(raw):
                 # A unit after a number in it, in its own case, read whole as
                 # the page's read-back reads it (:func:`quantity_count`),

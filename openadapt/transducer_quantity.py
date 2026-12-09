@@ -181,11 +181,11 @@ def _unit_alternation() -> str:
 #: A bar or product a space apart, then a unit, perhaps after a number
 #: (``125.0 N \u00b7 m``, ``\u20ac123.00 / kg``, ``5 mg / day``, ``5 mg /
 #: 100 mL``): the quantity before it is part of a compound one or a
-#: concentration, its denominator a leading decimal or not (``5 mg / .5
-#: L``). Prose after a bar or a bullet (``125.0 N / next line``,
+#: concentration, its denominator a leading decimal, a fraction or neither
+#: (``5 mg / .5 L``, ``123 mg / 1/2 L``). Prose after a bar or a bullet (``125.0 N / next line``,
 #: ``5 mg \u2022 Route: oral``, ``5 mg / 100 patients``) is none.
 _SPACED_JOIN = (
-    rf"[^\S\n]*{_UNIT_JOIN}[^\S\n]*(?:(?:\d+(?:[.,]\d+)?|\.\d+)[^\S\n]*)?"
+    rf"[^\S\n]*{_UNIT_JOIN}[^\S\n]*(?:(?:\d+/\d+|\d+(?:[.,]\d+)?|\.\d+)[^\S\n]*)?"
     rf"{_unit_alternation()}"
 )
 
@@ -228,20 +228,23 @@ _EMBEDDED_QUANTITY = re.compile(
 )
 
 #: A quantity read as one part of a concentration may be (``5 mg`` and ``100
-#: mL`` of ``5 mg / 100 mL``), each part's unit in its own case: bounded as
-#: :data:`_QUANTITY_END` bounds one, but for a bar and another quantity after
-#: it.
+#: mL`` of ``5 mg / 100 mL``, and of ``5 mg/100 mL``), each part's unit in
+#: its own case: bounded as :data:`_QUANTITY_END` bounds one, but for a bar
+#: and another quantity after it, a space apart or not; the denominator may
+#: start right after its numerator's unit and bar.
 _QUANTITY_PART = re.compile(
-    rf"{_QUANTITY_START}({_QUANTITY_NUMBER})[^\S\n]*({_UNIT})"
-    rf"(?![\w/-]|{_PRODUCT}{_UNIT_CHAR}|\.\w)"
+    rf"(?:{_QUANTITY_START}|(?<=[^\W\d_]/))({_QUANTITY_NUMBER})[^\S\n]*({_UNIT})"
+    rf"(?![\w-]|/(?![^\S\n]*\.?\d)|{_PRODUCT}{_UNIT_CHAR}|\.\w)"
 )
 
-#: A concentration's numerator, a number and its unit or a currency amount,
-#: then its bar a space apart (``5 mg / ``, ``$5 /``), ending where a
-#: quantity starts: that quantity is the denominator (``100 mL`` of ``5 mg /
-#: 100 mL``), never one alone.
+#: A concentration's numerator, a number and its unit, a compound one whole
+#: (``5 kg\u00b7m / ``, ``5 N * m / ``), or a currency amount, then its bar a
+#: space apart (``5 mg / ``, ``$5 /``), ending where a quantity starts: that
+#: quantity is the denominator (``100 mL`` of ``5 mg / 100 mL``), never one
+#: alone.
 _NUMERATOR_BAR = re.compile(
     rf"(?:{_QUANTITY_NUMBER}[^\S\n]*{_unit_alternation()}"
+    rf"(?:[^\S\n]*{_UNIT_JOIN}[^\S\n]*{_unit_alternation()})*"
     rf"|[{_CURRENCY}][^\S\n]*{_AMOUNT_NUMBER})[^\S\n]*/[^\S\n]*$"
 )
 
@@ -336,6 +339,19 @@ def suffixed_amount(value: str, text: str) -> bool:
         return False
     want = _amount_key(m)
     return any(_amount_key(f) == want for f in _SUFFIXED_AMOUNT.finditer(_squash(text)))
+
+
+def amount_in_other_unit(value: str, text: str) -> bool:
+    """``value``, a currency amount alone, shows its worth in ``text`` only
+    under another unit or currency, its own sign never there (``5%``, ``5
+    mg``, ``5 \u20ac`` for ``$5.00``): that is another quantity, whatever
+    a match of its number alone would take."""
+    m = _PREFIX_QUANTITY.fullmatch(re.sub(r"\.$", "", _unquoted(_bare(value))))
+    if not m:
+        return False
+    sign, currency, number = _amount_parts(m)
+    worth = _amount_of(f"{sign}{number}")
+    return any(u != currency and _amount_of(n) == worth for n, u in _quantities(text))
 
 
 def _number_as_compared(number: str) -> str:
@@ -474,11 +490,16 @@ def urls_shown(value: str, text: str) -> bool:
     """Each URL in ``value`` stands alone in ``text`` (:data:`_STANDALONE_URL`)
     as URLs compare (:func:`url_as_compared`), perhaps before a sentence's
     end or a closing bracket: ``https://a.test/Case`` is not
-    ``https://a.test/case``, nor inside ``?next=https://a.test/Case``."""
+    ``https://a.test/case``, nor inside ``?next=https://a.test/Case``. A
+    query's own punctuation is never a sentence's end (``?op=!`` is not
+    ``?op=``)."""
     shown = set()
     for m in _STANDALONE_URL.finditer(_squash(text)):
         token = m.group()
-        shown |= {url_as_compared(token), url_as_compared(_URL_TAIL.sub("", token))}
+        bare = _URL_TAIL.sub("", token)
+        shown.add(url_as_compared(token))
+        if not bare.endswith(("=", "&", "?", "#")):
+            shown.add(url_as_compared(bare))
     return all(url_as_compared(m.group()) in shown for m in _URL.finditer(_bare(value)))
 
 
@@ -500,9 +521,11 @@ def has_url(value: str) -> bool:
 def _bare(text: str) -> str:
     """``text`` on one line (:func:`_squash`) without the quotes around all
     of it or the sentence end after it (``"\u2212123 Mg per shipment."``
-    reads ``\u2212123 Mg per shipment``), its case kept."""
+    reads ``\u2212123 Mg per shipment``), its case kept. A URL ending it
+    loses only a period: a ``!`` or ``?`` is its own (``?op=!``)."""
     once = _unquoted(_squash(text))
-    return _unquoted(re.sub(r"[.!?]$", "", once).rstrip())
+    end = r"\.$" if re.search(r"://\S*[!?]$", once) else r"[.!?]$"
+    return _unquoted(re.sub(end, "", once).rstrip())
 
 
 def _units(text: str) -> list[str]:
@@ -523,13 +546,25 @@ def _cased_units(text: str) -> list[str]:
 def spaced_quantities(text: str) -> str:
     """``text`` with each quantity in it spaced one way, its number then one
     space then its unit, each case kept (``Dose 123Mg`` reads ``Dose 123
-    Mg``): every check reads ``123Mg`` as ``123 Mg``, never as ``123 mg``."""
+    Mg``): every check reads ``123Mg`` as ``123 Mg``, never as ``123 mg``.
+    A URL stays as it is (``?size=5MB&Mode=A``): nothing in it is a
+    quantity."""
     squashed, out, at = _squash(text), [], 0
-    for m in _EMBEDDED_QUANTITY.finditer(squashed):
+    for m in _URL.finditer(squashed):
+        out += [_spaced(squashed[at : m.start()]), m.group()]
+        at = m.end()
+    return "".join([*out, _spaced(squashed[at:])])
+
+
+def _spaced(text: str) -> str:
+    """``text``, holding no URL, each quantity in it spaced one way
+    (:func:`spaced_quantities`)."""
+    out, at = [], 0
+    for m in _EMBEDDED_QUANTITY.finditer(text):
         if _is_unit(m.group(2)):
-            out += [squashed[at : m.start()], f"{m.group(1)} {_joined(m.group(2))}"]
+            out += [text[at : m.start()], f"{m.group(1)} {_joined(m.group(2))}"]
             at = m.end()
-    return "".join([*out, squashed[at:]])
+    return "".join([*out, text[at:]])
 
 
 def _spaced_pattern(core: str) -> str:

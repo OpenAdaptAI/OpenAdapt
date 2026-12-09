@@ -512,6 +512,10 @@ def _same_field_value(old: str, new: str, similarity: float) -> bool:
     (``5`` and ``7``) are never the same."""
     if old == new:
         return True
+    if not any(ch.isalnum() for ch in old + new):
+        # Punctuation alone (``/``) has no words to overlap: exactly that,
+        # never ``/!``.
+        return old.strip() == new.strip()
     if _structured(old) != _structured(new):
         return False
     if Counter(_quantity_list(old)) != Counter(_quantity_list(new)):
