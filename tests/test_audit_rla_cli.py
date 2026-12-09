@@ -9,21 +9,22 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
-from openadapt.audit_sample import (
-    AuditSampleError,
-    evaluate_audit_verdicts,
-    load_audit_verdicts,
-)
+from openadapt.audit_sample import AuditSampleError, evaluate_audit_verdicts
 from openadapt.cli import main as cli_main
 
 SUMMARY_KEYS = set(
-    "schema mode n_commits n_sampled n_resolved n_flagged n_pending obs_lower"
-    " obs_upper true_lower true_upper halted certified alarmed next_sample_rate".split()
+    "schema mode n_commits n_sampled n_resolved n_flagged n_pending obs_lower obs_upper"
+    " true_lower true_upper consistent halted certified alarmed next_sample_rate".split()
 )
 
 
+def _row(commit_id: str, verdict=None, rate=1.0, sampled=True, **extra) -> dict:
+    row = {"commit_id": commit_id, "sample_rate": rate, "sampled": sampled}
+    return {**row, "verdict": verdict, **extra}
+
+
 def _rows(verdicts: list) -> list[dict]:
-    return [{"commit_id": f"c{i}", "verdict": v} for i, v in enumerate(verdicts)]
+    return [_row(f"c{i}", v) for i, v in enumerate(verdicts)]
 
 
 def _write_jsonl(path: Path, rows: list) -> Path:
@@ -32,7 +33,7 @@ def _write_jsonl(path: Path, rows: list) -> Path:
 
 
 def test_clean_stream_certifies() -> None:
-    rows = _rows(["clean"] * 150) + [{"commit_id": "u1", "sampled": False}]
+    rows = _rows(["clean"] * 150) + [_row("u1", rate=0.5, sampled=False)]
     summary = evaluate_audit_verdicts(rows)
     assert summary["mode"] == "CERTIFIED_AUTO"
     assert summary["certified"] and not summary["halted"]
@@ -48,12 +49,14 @@ def test_high_error_stream_halts() -> None:
     assert summary["halted"] and not summary["certified"]
     assert summary["next_sample_rate"] == 1.0
     assert summary["n_flagged"] == 20
+    summary = evaluate_audit_verdicts(_rows(["clean"] * 150 + ["flagged"] * 30))
+    assert summary["halted"] and not summary["consistent"]
 
 
 def test_pending_reviews_do_not_stall_certification() -> None:
-    summary = evaluate_audit_verdicts(_rows(["clean"] * 150 + [None] * 10))
-    assert summary["certified"]
-    assert summary["n_pending"] == 10 and summary["n_resolved"] == 150
+    summary = evaluate_audit_verdicts(_rows([None] + ["clean"] * 150 + [None] * 100))
+    assert summary["certified"] and summary["obs_upper"] < 0.06
+    assert summary["n_pending"] == 101 and summary["n_resolved"] == 150
     # Scattered pending reviews count as flags and block certification.
     verdicts = [None if i % 10 == 0 else "clean" for i in range(200)]
     summary = evaluate_audit_verdicts(_rows(verdicts))
@@ -84,27 +87,27 @@ def test_shuffled_review_order_matches_in_order(pending_every: int) -> None:
         assert actual == expected
 
 
-def test_audit_sample_manifest_rows_are_accepted(tmp_path: Path) -> None:
-    samples = [
-        {"run_id": f"r{i}", "spot_check": {"verdict": "pass", "reviewed_at": None}}
-        for i in range(150)
-    ]
-    path = tmp_path / "manifest.json"
-    path.write_text(json.dumps({"schema": "audit_sample_v1", "samples": samples}))
-    summary = evaluate_audit_verdicts(load_audit_verdicts(path))
-    assert summary["certified"] and summary["n_resolved"] == 150
+def test_regression_alarm_weights_by_sample_rate() -> None:
+    rows = [_row("c0", "flagged", rate=0.05)]
+    summary = evaluate_audit_verdicts(rows, arl=100.0)
+    assert summary["alarmed"] and not summary["halted"]
+    assert summary["mode"] == "HALTED_REQUALIFY"
 
 
 @pytest.mark.parametrize(
     ("rows", "message"),
     [
-        ([{"commit_id": "a"}, {"commit_id": "a"}], "row 2: duplicate commit_id"),
-        ([{"verdict": "clean"}], "commit_id or run_id"),
-        ([{"commit_id": "a", "verdict": "maybe"}], "verdict must be"),
-        ([{"commit_id": "a", "sampled": "yes"}], "sampled must be"),
-        ([{"commit_id": "a", "verdict": "clean", "reviewed_at": "soon"}], "ISO"),
+        ([_row("a"), _row("a")], "row 2: duplicate commit_id"),
+        ([{"verdict": "clean"}], "non-empty commit_id"),
+        ([_row("a", "maybe")], "verdict must be"),
+        ([_row("a", sampled="yes")], "sampled must be"),
+        ([_row("a", rate=True)], "sample_rate must be"),
+        ([{"commit_id": "a", "sampled": True}], "sample_rate must be"),
+        ([_row("a", "clean", reviewed_at="soon")], "ISO"),
+        ([_row("a", "clean", reviewed_at="0001-01-01T00:00:00+01:00")], "ISO"),
         (["not an object"], "JSON object"),
-        ([{"commit_id": "u", "sampled": False, "verdict": "ok"}], "not sampled"),
+        ([_row("u", "ok", sampled=False)], "not sampled"),
+        ([{"schema": "audit_sample_v1", "run_id": "r"}], "fixed-size draw"),
     ],
 )
 def test_bad_rows_rejected(rows: list, message: str) -> None:
@@ -147,12 +150,18 @@ def test_cli_status_rejects_bad_flags(tmp_path: Path, flag: list[str]) -> None:
 def test_cli_status_rejects_bad_files(tmp_path: Path) -> None:
     runner = CliRunner()
     bad = tmp_path / "bad.jsonl"
-    bad.write_text('{"commit_id": "a"}\n{not json\n', encoding="utf-8")
-    dup = _write_jsonl(tmp_path / "dup.jsonl", [{"commit_id": "a"}] * 2)
+    bad.write_text(json.dumps(_row("a")) + "\n{not json\n", encoding="utf-8")
+    dup = _write_jsonl(tmp_path / "dup.jsonl", [_row("a")] * 2)
+    twice = tmp_path / "twice.jsonl"
+    twice.write_text('{"commit_id": "a", "commit_id": "b"}\n', encoding="utf-8")
+    binary = tmp_path / "binary.jsonl"
+    binary.write_bytes(b"\xff\xfe")
     for path, message in (
         (bad, "line 2: malformed JSON"),
         (dup, "duplicate commit_id"),
-        (tmp_path / "missing.jsonl", "not found"),
+        (twice, "duplicate key"),
+        (binary, "cannot read"),
+        (tmp_path / "missing.jsonl", "cannot read"),
     ):
         result = runner.invoke(cli_main, ["audit", "status", str(path)])
         assert result.exit_code == 1

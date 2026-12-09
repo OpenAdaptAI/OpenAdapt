@@ -2820,21 +2820,21 @@ def audit_sample(
     default=0.05,
     type=float,
     show_default=True,
-    help="Chance of a wrong halt or a wrong certification, in (0, 1).",
+    help="Chance that the halt test or the certify test is wrong, in (0, 1).",
 )
 @click.option(
     "--arl",
     default=500.0,
     type=float,
     show_default=True,
-    help="Mean number of sampled verdicts between false regression alarms, above 1.",
+    help="Least mean number of commits before a false regression alarm, above 1.",
 )
 @click.option(
     "--sample-rate",
     default=0.05,
     type=float,
     show_default=True,
-    help="Sample rate to report while the workflow is on probation or certified.",
+    help="Sample rate to suggest while the workflow is on probation or certified.",
 )
 @click.option(
     "--json",
@@ -2854,7 +2854,8 @@ def audit_status(
     """Decide halt, certify or keep sampling from recorded reviewer verdicts.
 
     VERDICTS_PATH is a JSONL file with one row per signed commit, in signing
-    order, or an audit sample JSON manifest with verdicts filled in.
+    order, with the commit's sample rate, whether it was sampled, and the
+    verdict once reviewed. Fixed-size `audit sample` manifests are refused.
     """
     from openadapt.audit_sample import (
         AuditSampleError,
@@ -2889,9 +2890,11 @@ def audit_status(
         f"Mode: {summary['mode']}, next sample rate {summary['next_sample_rate']:g}\n"
         f"{summary['n_flagged']} flagged of {summary['n_resolved']} reviewed, "
         f"{summary['n_pending']} pending, {summary['n_commits']} commits\n"
-        f"Error rate between {summary['true_lower']:.4f} and "
-        f"{summary['true_upper']:.4f} (target {alpha_max:g})"
+        f"Flag rate between {summary['obs_lower']:.4f} and "
+        f"{summary['obs_upper']:.4f} (target {alpha_max:g}, reviewers assumed correct)"
     )
+    if not summary["consistent"]:
+        click.echo("Verdicts fit no single rate; the rate may have changed.")
 
 
 @main.group("trust")

@@ -792,51 +792,56 @@ _FLAGGED_VERDICTS = frozenset({"flagged", "fail", "failed", "error"})
 _THROTTLED_SAMPLE_RATE = 0.5
 
 
-def load_audit_verdicts(path: Path) -> list[dict[str, Any]]:
-    """Read verdict rows from JSONL or an ``audit_sample_v1`` JSON manifest."""
-    if not path.is_file():
-        raise AuditSampleError(f"Verdicts file not found: {path}")
-    text = path.read_text(encoding="utf-8")
-    if path.suffix.lower() == ".jsonl":
-        rows = []
-        for line_no, line in enumerate(text.splitlines(), 1):
-            if not line.strip():
-                continue
-            try:
-                rows.append(json.loads(line))
-            except ValueError as exc:
-                raise AuditSampleError(
-                    f"line {line_no}: malformed JSON: {exc}"
-                ) from None
-        return rows
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    keys = [key for key, _ in pairs]
+    if len(set(keys)) != len(keys):
+        raise ValueError(f"duplicate key in {keys}")
+    return dict(pairs)
+
+
+def load_audit_verdicts(path: Path) -> list[Any]:
+    """Read one JSON row per line from a commit and verdict log."""
     try:
-        doc = json.loads(text)
-    except ValueError as exc:
-        raise AuditSampleError(f"Malformed JSON in {path}: {exc}") from None
-    if isinstance(doc, dict) and isinstance(doc.get("samples"), list):
-        return doc["samples"]
-    raise AuditSampleError(f"{path}: expected a manifest with samples")
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise AuditSampleError(f"cannot read verdicts file: {exc}") from None
+    rows = []
+    for line_no, line in enumerate(text.split("\n"), 1):
+        if not line.strip():
+            continue
+        try:
+            rows.append(json.loads(line, object_pairs_hook=_no_duplicate_keys))
+        except ValueError as exc:
+            raise AuditSampleError(f"line {line_no}: malformed JSON: {exc}") from None
+    return rows
 
 
-def _row_field(row: dict[str, Any], key: str) -> Any:
-    spot = row.get("spot_check")
-    if key in row or not isinstance(spot, dict):
-        return row.get(key)
-    return spot.get(key)
+def _check_rate(value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise AuditSampleError(f"sample_rate must be a number, got {value!r}")
+    if not 1e-9 <= value <= 1.0:
+        raise AuditSampleError(f"sample_rate must be in [1e-9, 1], got {value!r}")
+    return float(value)
 
 
 def _parse_verdict_row(
     row: Any,
-) -> tuple[str, bool, Optional[bool], Optional[datetime]]:
+) -> tuple[str, float, bool, Optional[bool], Optional[datetime]]:
     if not isinstance(row, dict):
         raise AuditSampleError("row must be a JSON object")
-    commit_id = row.get("commit_id", row.get("run_id"))
+    if row.get("schema") == AUDIT_SAMPLE_SCHEMA:
+        raise AuditSampleError(
+            "audit sample rows are a fixed-size draw, not one coin per commit; "
+            "record sample_rate and sampled for every signed commit instead"
+        )
+    commit_id = row.get("commit_id")
     if not isinstance(commit_id, str) or not commit_id:
-        raise AuditSampleError("row needs a non-empty commit_id or run_id")
-    sampled = row.get("sampled", True)
+        raise AuditSampleError("row needs a non-empty commit_id")
+    rate = _check_rate(row.get("sample_rate"))
+    sampled = row.get("sampled")
     if not isinstance(sampled, bool):
         raise AuditSampleError(f"sampled must be true or false, got {sampled!r}")
-    raw = _row_field(row, "verdict")
+    raw = row.get("verdict")
     if raw is None:
         flagged = None
     elif isinstance(raw, str) and raw.strip().lower() in _CLEAN_VERDICTS:
@@ -849,11 +854,14 @@ def _parse_verdict_row(
         )
     if flagged is not None and not sampled:
         raise AuditSampleError("a commit that was not sampled cannot have a verdict")
-    raw_at = _row_field(row, "reviewed_at")
-    reviewed_at = parse_timestamp(raw_at)
+    raw_at = row.get("reviewed_at")
+    try:
+        reviewed_at = parse_timestamp(raw_at)
+    except (OverflowError, ValueError):
+        reviewed_at = None
     if raw_at is not None and reviewed_at is None:
         raise AuditSampleError(f"reviewed_at is not an ISO timestamp: {raw_at!r}")
-    return commit_id, sampled, flagged, reviewed_at
+    return commit_id, rate, sampled, flagged, reviewed_at
 
 
 def evaluate_audit_verdicts(
@@ -867,22 +875,15 @@ def evaluate_audit_verdicts(
 ) -> dict[str, Any]:
     """Replay recorded commits and reviewer verdicts; return a governance summary.
 
-    Rows are signed commits in signing order: ``commit_id`` (or ``run_id``),
-    ``sampled`` (default true) and ``verdict`` (``"clean"``, ``"flagged"`` or
-    null while pending) with optional ``reviewed_at``, read from the row or its
-    ``spot_check``. Verdicts apply in ``reviewed_at`` order, undated ones last.
-    The tests use only sampled verdicts (uniform-weight alarm) and assume one
-    coin per commit, which a fixed-size ``openadapt audit sample`` draw is not.
-    The mode follows :meth:`AutonomyGovernor.evaluate`; ``next_sample_rate`` is
+    Rows are signed commits in signing order: ``commit_id``, the
+    ``sample_rate`` its coin used, ``sampled`` (the coin's result) and
+    ``verdict`` (``"clean"``, ``"flagged"`` or null while pending) with
+    optional ``reviewed_at``. Verdicts apply in ``reviewed_at`` order, undated
+    ones last, each as soon as its commit is registered. The tests and the
+    ``ht`` alarm are those of :class:`AutonomyGovernor`, and the mode follows
+    :meth:`AutonomyGovernor.evaluate`. ``next_sample_rate`` is
     ``sample_rate``, at least 0.5 when throttled and 1.0 when halted.
     """
-    try:
-        auditor = RiskLimitingAuditor(alpha_max, delta, reviewer)
-        monitor = RegressionMonitor(alpha_max, arl, reviewer, weighting="uniform")
-        if not 1e-9 <= sample_rate <= 1.0:
-            raise ValueError(f"sample_rate must be in [1e-9, 1], got {sample_rate!r}")
-    except (TypeError, ValueError) as exc:
-        raise AuditSampleError(str(exc)) from None
     parsed = []
     seen: set[str] = set()
     for line_no, row in enumerate(verdicts, 1):
@@ -894,16 +895,27 @@ def evaluate_audit_verdicts(
             raise AuditSampleError(f"row {line_no}: duplicate commit_id {item[0]!r}")
         seen.add(item[0])
         parsed.append(item)
-    for commit_id, sampled, _flag, _at in parsed:
-        # Uniform weighting never reads the rate; 1.0 is always accepted.
-        auditor.register_commit(commit_id, 1.0, sampled)
-        monitor.observe_commit(commit_id, 1.0, sampled)
-    done = [p for p in parsed if p[2] is not None]
+    sample_rate = _check_rate(sample_rate)
+    q_min = min([p[1] for p in parsed] + [1.0])
+    try:
+        auditor = RiskLimitingAuditor(alpha_max, delta, reviewer)
+        monitor = RegressionMonitor(alpha_max, arl, reviewer, "ht", q_min)
+    except (TypeError, ValueError) as exc:
+        raise AuditSampleError(str(exc)) from None
+    done = [p for p in parsed if p[3] is not None]
     far_future = datetime.max.replace(tzinfo=timezone.utc)
-    done.sort(key=lambda p: p[3] or far_future)
-    for commit_id, _sampled, flagged, _at in done:
-        auditor.record_verdict(commit_id, flagged)
-        monitor.record_verdict(commit_id, flagged)
+    done.sort(key=lambda p: p[4] or far_future)
+    registered: set[str] = set()
+    next_verdict = 0
+    for commit_id, rate, sampled, _flag, _at in parsed:
+        auditor.register_commit(commit_id, rate, sampled)
+        monitor.observe_commit(commit_id, rate, sampled)
+        registered.add(commit_id)
+        while next_verdict < len(done) and done[next_verdict][0] in registered:
+            verdict_id, flagged = done[next_verdict][0], done[next_verdict][3]
+            auditor.record_verdict(verdict_id, flagged)
+            monitor.record_verdict(verdict_id, flagged)
+            next_verdict += 1
 
     b = auditor.bounds()
     halted, alarmed, certified = auditor.halted, monitor.alarmed, auditor.certified
@@ -913,16 +925,14 @@ def evaluate_audit_verdicts(
     elif b.log_e_halt_now >= -0.5 * math.log(auditor.delta) or (
         monitor.log_current >= 0.5 * math.log(monitor.arl)
     ):
-        mode, next_rate = (
-            GovernorMode.THROTTLED,
-            max(sample_rate, _THROTTLED_SAMPLE_RATE),
-        )
+        mode = GovernorMode.THROTTLED
+        next_rate = max(sample_rate, _THROTTLED_SAMPLE_RATE)
     elif certified:
-        mode, next_rate = GovernorMode.CERTIFIED_AUTO, float(sample_rate)
+        mode, next_rate = GovernorMode.CERTIFIED_AUTO, sample_rate
     else:
-        mode, next_rate = GovernorMode.PROBATION, float(sample_rate)
+        mode, next_rate = GovernorMode.PROBATION, sample_rate
     counts = ("n_sampled", "n_resolved", "n_flagged", "n_pending")
-    bounds = ("obs_lower", "obs_upper", "true_lower", "true_upper")
+    bounds = ("obs_lower", "obs_upper", "true_lower", "true_upper", "consistent")
     return {
         "schema": AUDIT_STATUS_SCHEMA,
         "mode": mode.value,
