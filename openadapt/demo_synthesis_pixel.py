@@ -93,6 +93,7 @@ from openadapt.demo_synthesis import (
     ModalSnapshot,
     _copy_matches,
     _origin_of,
+    card_ocr_words,
     clear_interrupts,
     collect_list_and_detail,
     collect_paginated,
@@ -1235,7 +1236,7 @@ class PixelAnchorKernel:
                 after_png=png,
                 portal_origin=self.catalog.portal_origin,
                 field_label="Dialog Choice",
-                ocr_fn=lambda _png: words,
+                ocr_fn=lambda _png: card_ocr_words(words),
             )
         except ZeroPhiViolationError:
             # A value on the dialog could not be redacted: stop and ask.
@@ -1956,13 +1957,25 @@ class _PixelPager:
     def has_item(self) -> bool:
         """Whether a word shows in the item's region, the empty marker's
         words apart (a marker read inside the region is no item)."""
-        png = self.k.screenshot()
+        return self._item_on(self.k.screenshot())
+
+    def _item_on(self, png: bytes) -> bool:
         empty = self.a.get("empty_anchor")
         marker = self.k._find(empty, png) if empty else []
         return any(
             not any(w is m for m in marker)
             for w in self.k._find(self.a["item_anchor"], png)
         )
+
+    def empty_without_items(self) -> bool:
+        """Whether the empty marker shows and no item does, both on one
+        capture: a row on the frame the marker was read on and gone on the
+        next, still loading, never reads as an empty list."""
+        empty = self.a.get("empty_anchor")
+        if not empty:
+            return False
+        png = self.k.screenshot()
+        return bool(self.k._find(empty, png)) and not self._item_on(png)
 
     def page_digest(self) -> str:
         """Digest of the item's region, its copy control's words apart.
@@ -2202,6 +2215,13 @@ class _PixelPager:
 class _PixelListDetailPager(_PixelPager):
     def detail_identity_text(self) -> str:
         return self._identity(self.a["detail_identity_anchor"])
+
+    def page_digest(self) -> str:
+        """Digest of the list's rows alone: a detail pane left showing the
+        item last opened ("Detail A" after Back) is no part of the list, so
+        the place in it is kept, while another page's rows change it."""
+        rows = _rows(self._item_words(self.k.screenshot()))
+        return _ordered_digest([" ".join(w.text for w in row) for row in rows])
 
     def item_count(self) -> int:
         return len(_rows(self.k._find(self.a["item_anchor"])))

@@ -4362,3 +4362,118 @@ def test_a_status_outside_the_item_region_is_part_of_the_ocr_digest() -> None:
 
     assert digest("In Error") == digest("In  Error")
     assert digest("In Error") != digest("Final")
+
+
+def test_an_empty_marker_and_no_item_are_seen_on_one_capture() -> None:
+    # Codex R35: one capture shows a row beside "No rows", the next one
+    # nothing (still loading): neither is a list ended empty.
+    import dataclasses
+
+    from openadapt_flow.pixel_prepare_card import OcrWord
+
+    from openadapt.demo_synthesis import _ends_empty
+    from openadapt.demo_synthesis_pixel import _PixelPager
+
+    cat = pixel_catalog()
+    empty = AnchorSpec("note_empty", "text:No rows@10,60,880,100", "control", "None")
+    cat = dataclasses.replace(cat, anchors={**cat.anchors, "note_empty": empty})
+    shown = [
+        OcrWord(text="Real row", x=20, y=70, width=80, height=22),
+        OcrWord(text="No rows", x=20, y=120, width=80, height=22),
+    ]
+
+    def ocr(png: bytes) -> list[Any]:
+        return shown if int.from_bytes(png[-4:], "big") % 2 else []
+
+    kernel = PixelAnchorKernel(
+        _FakeScreen(changing=True),  # type: ignore[arg-type]
+        cat,
+        InterruptState(table=LivingBranchTable(), portal_origin=PORTAL),
+        ocr_fn=ocr,
+        origin="http://127.0.0.1:1",
+    )
+    pager = _PixelPager(kernel, item_anchor="note_item", empty_anchor="note_empty")
+    assert not _ends_empty(pager)
+    assert not pager.empty_without_items()
+
+
+def test_a_detail_pane_left_showing_is_no_part_of_the_list_digest() -> None:
+    # Codex R35: the detail last opened stays on screen after Back ("Detail
+    # A" where "Previous" was): the list's rows, and so its place, alike.
+    import dataclasses
+
+    from openadapt_flow.pixel_prepare_card import OcrWord
+
+    from openadapt.demo_synthesis_pixel import _PixelListDetailPager
+
+    cat = pixel_catalog()
+    rows = AnchorSpec("doses", "rows:0,0,400,100", "control", "Dose rows")
+    pane = AnchorSpec("pane", "region:0,120,400,60", "control", "Detail pane")
+    cat = dataclasses.replace(cat, anchors={**cat.anchors, "doses": rows, "pane": pane})
+
+    def digest(texts: list[str], detail: str) -> str:
+        words = [
+            OcrWord(text=t, x=40, y=20 + 30 * i, width=80, height=20)
+            for i, t in enumerate(texts)
+        ]
+        words.append(OcrWord(text=detail, x=40, y=140, width=120, height=20))
+        kernel = _fake_kernel(_FakeScreen(), cat, words=words)
+        pager = _PixelListDetailPager(
+            kernel, item_anchor="doses", fields={"title": "pane"}
+        )
+        return pager.page_digest()
+
+    first = digest(["Dose A", "Dose B"], "Previous")
+    assert first == digest(["Dose A", "Dose B"], "Detail A")
+    assert first != digest(["Dose C", "Dose D"], "Previous")
+
+
+def test_dialog_controls_stand_apart_for_a_card_builder_without_the_mark(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Codex R35: openadapt-flow 4.2.0's card builder knows no ``interactive``
+    # and joins boxes by their gap alone: two buttons 10 px apart read
+    # "Continue Dismiss". Its words are spread so the gap alone parts them.
+    import dataclasses
+
+    import openadapt_flow.pixel_prepare_card as card
+
+    from openadapt.demo_synthesis import card_ocr_words, ocr_word
+
+    real = card.OcrWord
+
+    @dataclasses.dataclass(frozen=True)
+    class OcrWord:
+        text: str
+        x: int = 0
+        y: int = 0
+        width: int = 0
+        height: int = 0
+        confidence: float = 1.0
+
+    words = [
+        ocr_word(OcrWord, text="Visit reminder:", x=20, y=20, width=120, height=20),
+        ocr_word(OcrWord, text="confirm", x=146, y=20, width=60, height=20),
+        ocr_word(
+            OcrWord, text="Continue", x=20, y=60, width=90, height=30, interactive=True
+        ),
+        ocr_word(
+            OcrWord, text="Dismiss", x=120, y=60, width=80, height=30, interactive=True
+        ),
+    ]
+
+    def segments(ws: list[Any]) -> list[list[str]]:
+        # As 4.2.0 groups them: Flow's rows with no word marked.
+        plain = [
+            real(text=w.text, x=w.x, y=w.y, width=w.width, height=w.height) for w in ws
+        ]
+        return card._group_ocr_rows(plain)
+
+    assert segments(words) == [["Visit reminder: confirm"], ["Continue Dismiss"]]
+    monkeypatch.setattr(card, "OcrWord", OcrWord)
+    spread = card_ocr_words(words)
+    assert [w.text for w in spread] == [w.text for w in words]
+    assert segments(spread) == [["Visit reminder: confirm"], ["Continue", "Dismiss"]]
+    # Flow's own OcrWord keeps the mark: the words go as they are.
+    monkeypatch.undo()
+    assert card_ocr_words(words) == words

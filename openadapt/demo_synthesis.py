@@ -1749,8 +1749,12 @@ class _ModalNode(NamedTuple):
     height: int
     #: An option (or in one), not prompt or title text.
     option: bool
-    #: Each text of it that shows, ``(text, x, y)`` where it is drawn.
+    #: Each text of it that shows, ``(text, x, y)`` where it is drawn,
+    #: from the dialog's top left corner.
     pieces: tuple[tuple[str, int, int], ...]
+    #: Its box's top left corner, from the dialog's: a scroll of the page
+    #: that brings an option into view moves it not at all.
+    place: tuple[int, int] = (0, 0)
 
 
 def _reading_order(nodes: Sequence[_ModalNode]) -> list[_ModalNode]:
@@ -1774,8 +1778,10 @@ def _modal_layout(nodes: Sequence[_ModalNode]) -> list[Any]:
     and part (option or prompt), and where each text of it is drawn, down
     the screen then across. Words that trade places (flex ``order``) or an
     option turned prompt text make another dialog, whatever OcrWord the
-    installed openadapt-flow has."""
-    return [(n.text, n.x, n.y, n.option, n.pieces) for n in nodes]
+    installed openadapt-flow has. Places are taken in the dialog, not on
+    the viewport: the press's own scroll to an option below the fold
+    leaves the dialog as approved."""
+    return [(n.text, n.place, n.option, n.pieces) for n in nodes]
 
 
 def _ocr_word_type(cls: type) -> type:
@@ -1810,6 +1816,54 @@ def ocr_word(cls: type | None = None, **fields: Any) -> Any:
 
         cls = OcrWord
     return _ocr_word_type(cls)(**fields)
+
+
+#: How far apart :func:`card_ocr_words` sets each control box from its
+#: neighbors on its line: past any gap openadapt-flow 4.2.0 reads as one
+#: label's (at most 1.5 lines' height, for a line of OCR words).
+_CONTROL_APART = 10_000
+
+
+def card_ocr_words(words: Sequence[Any]) -> list[Any]:
+    """``words`` as openadapt-flow's card builder must take them for each
+    control box (``interactive``) to be its own option. Flow 4.3 on keeps
+    such a box apart itself: the words go as they are. Flow 4.2.0, which
+    the launcher locks, drops the mark and joins boxes closer than its gap
+    rule (two buttons 10 px apart read "Continue Dismiss"), so there each
+    control box, and every word after it on its line, is moved right
+    :data:`_CONTROL_APART` past its neighbor: the words, their order and
+    their lines are kept, and each control stands alone on its line."""
+    from openadapt_flow.pixel_prepare_card import OcrWord
+
+    if not words or (
+        dataclasses.is_dataclass(OcrWord)
+        and any(f.name == "interactive" for f in dataclasses.fields(OcrWord))
+    ):
+        return list(words)
+    # Lines as Flow 4.2.0 groups them: a word joins a line whose middle is
+    # within 0.6 of the shorter height (10 px at least) of its own.
+    lines: list[list[Any]] = []
+    for w in sorted(words, key=lambda w: (w.y, w.x)):
+        h = w.height if w.height > 0 else 16
+        for line in lines:
+            lh = line[0].height if line[0].height > 0 else 16
+            mid = line[0].y + lh / 2
+            if abs(w.y + h / 2 - mid) <= max(10.0, 0.6 * min(h, lh)):
+                line.append(w)
+                break
+        else:
+            lines.append([w])
+    moved: dict[int, Any] = {}
+    for line in lines:
+        shift, prev = 0, None
+        for w in sorted(line, key=lambda w: w.x):
+            if prev is not None and (
+                getattr(w, "interactive", False) or getattr(prev, "interactive", False)
+            ):
+                shift += _CONTROL_APART
+            moved[id(w)] = dataclasses.replace(w, x=w.x + shift) if shift else w
+            prev = w
+    return [moved[id(w)] for w in words]
 
 
 @dataclass
@@ -1914,7 +1968,8 @@ class Pager(Protocol):
 
     # Optional: ``has_item() -> bool``, whether an item shows, its text
     # never read. The empty marker ends a list only with no item shown
-    # beside it (:func:`_ends_empty`).
+    # beside it (:func:`_ends_empty`). Optional: ``empty_without_items() ->
+    # bool``, the marker shown and no item, both in one look at the screen.
 
     def page_digest(self) -> str:
         """Digest of the page as shown. It must change when another item
@@ -2170,14 +2225,19 @@ def _item_shown(pager: Any) -> bool:
 
 def _ends_empty(pager: Any) -> bool:
     """Whether the list shown has ended empty: the empty marker on screen
-    and, for a pager that can tell (``has_item``), no item beside it. An
-    item shown with the marker is no end: ``STALE_PAGE``, never a list cut
-    short before it."""
-    if not pager.empty_shown():
+    and no item beside it, both seen in one look where the pager can take
+    one (``empty_without_items``): a marker seen on one frame and no row on
+    the next, still loading, is no end. Else the marker, no item for a
+    pager that can tell (``has_item``), and no rows counted for one that
+    counts them (``item_count``). An item shown with the marker is no end:
+    the caller halts ``STALE_PAGE``, never a list cut short before it."""
+    atomic = getattr(pager, "empty_without_items", None)
+    if callable(atomic):
+        return bool(atomic())
+    if not pager.empty_shown() or _item_shown(pager):
         return False
-    if _item_shown(pager):
-        raise Escalation("STALE_PAGE", "the empty marker shows beside an item")
-    return True
+    count = getattr(pager, "item_count", None)
+    return not callable(count) or int(count()) == 0
 
 
 def _first_page_loaded(pager: Any, settle_polls: int, settle_s: float) -> None:
@@ -2528,7 +2588,7 @@ def collect_paginated(
             # of whether the list ends. One that brought up the empty marker,
             # no item beside it, for the same record, ended it on that page;
             # any other brought up a page past the bound, never read.
-            if pager.is_empty() and pager.empty_shown() and not _item_shown(pager):
+            if pager.is_empty() and _ends_empty(pager):
                 if not _identity_matches(pager.identity_text(), expected):
                     raise Escalation("WRONG_RECORD", "identity header does not match")
                 break
@@ -3328,14 +3388,14 @@ class PlaywrightAnchorKernel:
         )
         options = root.query_selector_all(self.catalog.modal_option_selector)
         self._mark_closed_hidden()
-        got = self.page.evaluate(_MODAL_READ_JS, [nodes, options])
+        got = self.page.evaluate(_MODAL_READ_JS, [nodes, options, root])
         if got == _UNREADABLE:
             raise Escalation("STALE_PAGE", "the dialog shows text that cannot be read")
         shown = []
         for read in got[0]:
             if read is None:
                 continue
-            text, x, y, width, height, option, pieces = read
+            text, x, y, width, height, option, pieces, place = read
             text = " ".join(str(text or "").split())
             if text:
                 shown.append(
@@ -3347,6 +3407,7 @@ class PlaywrightAnchorKernel:
                         round(height),
                         bool(option),
                         tuple((str(t), int(px), int(py)) for t, px, py in pieces),
+                        (int(place[0]), int(place[1])),
                     )
                 )
         shown = _reading_order(shown)
@@ -3382,8 +3443,11 @@ class PlaywrightAnchorKernel:
             self.page.mouse.move(aimed[4], aimed[5])
             self.settle()
             self._mark_closed_hidden()
-            label = button.evaluate(_RENDERED_JS)
-            if label == _UNREADABLE or " ".join(str(label).split()) != option:
+            # Read as the dialog's options are (:data:`_MODAL_READ_JS`), as
+            # drawn: the label matched is the label pressed.
+            got = self.page.evaluate(_MODAL_READ_JS, [[], [button], None])
+            label = _UNREADABLE if got == _UNREADABLE else got[1][0]
+            if label in (_UNREADABLE, None) or " ".join(str(label).split()) != option:
                 raise Escalation(
                     "STALE_PAGE", "the dialog option changed as the pointer came"
                 )
@@ -4090,6 +4154,25 @@ _FILTER_HIDES_JS = r"""
   const filterHides = f => filterUnknown(f) || filterZero(f);
 """
 
+#: Whether a box of computed style ``s`` holds a fixed or absolute
+#: descendant as its containing block, whatever its own ``position``: by
+#: every trigger CSS has, a transform (or a scale, rotate or translate), a
+#: perspective, a filter or a backdrop filter, layout or paint containment
+#: (``contain``, a size container's, ``content-visibility: auto``), or a
+#: ``will-change`` naming any of them. One rule for every clip walk: a
+#: ``will-change: transform`` wrapper inside a closed shadow root's 12px
+#: clip keeps a "Draft" set 80px past it as surely as a relative one.
+_HOLDS_FIXED_JS = r"""
+  const holdsFixed = s => [s.transform, s.scale, s.rotate, s.translate,
+    s.perspective, s.filter, s.backdropFilter, s.webkitBackdropFilter]
+    .some(v => v && v !== 'none')
+    || /\b(paint|layout|strict|content)\b/.test(s.contain || '')
+    || (!!s.containerType && s.containerType !== 'normal')
+    || s.contentVisibility === 'auto'
+    || /(^|[\s,])(transform|scale|rotate|translate|perspective|filter|backdrop-filter|contain)([\s,]|$)/
+      .test(s.willChange || '');
+"""
+
 #: The ARIA roles of a control of its own: an element any of whose
 #: whitespace-separated ``role`` tokens is one ("checkbox switch" is a
 #: switch). One set for where a row is clicked, where a list item is
@@ -4145,8 +4228,9 @@ _QUAD_JS = (
     || (e.parentNode && e.parentNode.host) || null;
   // Each node slotted into a closed shadow root, and each node in it, to
   // what the boxes around its slot do to it, out of reach of a walk from
-  // it (assignedSlot is null there): ``clip`` and ``quads``, as clipBox
-  // takes them, and, on a slotted node, ``chain``, the 2D part of the
+  // it (assignedSlot is null there): ``clip``, ``quads`` and ``ells`` (an
+  // ellipsis a box there draws), as clipBox takes them, and, on a slotted
+  // node, ``chain``, the 2D part of the
   // transforms of the boxes from its slot up to the shadow root (null on a
   // motion path or in 3D). Set by _CLOSED_SLOT_HIDDEN_JS before each read.
   const closedClips = document[Symbol.for('"""
@@ -4368,6 +4452,7 @@ _CONTENT_TEXT_JS = r"""
 _LOOK_JS = (
     _BODY_CLIPS_JS
     + _FILTER_HIDES_JS
+    + _HOLDS_FIXED_JS
     + _ROLE_JS
     + _QUAD_JS
     + """
@@ -4502,6 +4587,7 @@ _LOOK_JS = (
       [l, t, r, b] = [Math.max(l, held.clip[0]), Math.max(t, held.clip[1]),
         Math.min(r, held.clip[2]), Math.min(b, held.clip[3])];
       quads.push(...held.quads);
+      ells.push(...(held.ells || []));
     }
     let pos = from
       || (node.nodeType === 1 && !inside ? getComputedStyle(node).position : 'static');
@@ -4511,11 +4597,9 @@ _LOOK_JS = (
          || bodyOwn) && (a !== root || rootOwn); a = flatParent(a)) {
       const s = getComputedStyle(a);
       if (s.display === 'contents') continue;
-      const holdsFixed = [s.transform, s.scale, s.rotate, s.translate,
-        s.perspective, s.filter].some(v => v !== 'none')
-        || /paint|layout|strict|content/.test(s.contain);
-      if (pos === 'fixed' && !holdsFixed) continue;
-      if (pos === 'absolute' && s.position === 'static' && !holdsFixed) continue;
+      const holds = holdsFixed(s);
+      if (pos === 'fixed' && !holds) continue;
+      if (pos === 'absolute' && s.position === 'static' && !holds) continue;
       pos = s.position;
       if (s.display === 'inline') continue;
       // The root's overflow is the viewport's: it clips as its own box only
@@ -4597,11 +4681,22 @@ _LOOK_JS = (
   // leaves where it ends unknown: Unreadable.
   const ellipsized = (rect, clip) => clip.ells.some(e => {
     const past = q => (e.leftward ? e.edge - q.left : q.right - e.edge) > 0.02;
+    if (e.generated) throw new Unreadable('ellipsis after generated text');
     if (!e.lines) {
       if (generatedIn(e.box)) throw new Unreadable('ellipsis after generated text');
-      const range = document.createRange();
-      range.selectNodeContents(e.box);
-      e.lines = [...range.getClientRects()].filter(q => q.width || q.height);
+      // Its lines as rendered, through slots: text slotted into the box
+      // from outside its shadow root ("Rivera,AnaLong" in a 10ch box)
+      // is on them, as no Range over the box's own nodes has it.
+      const range = document.createRange(), lines = [];
+      for (const el of renderedIn(e.box)) {
+        if (el !== e.box) lines.push(...el.getClientRects());
+        for (const c of flatKids(el)) {
+          if (c.nodeType !== 3) continue;
+          range.selectNodeContents(c);
+          lines.push(...range.getClientRects());
+        }
+      }
+      e.lines = lines.filter(q => q.width || q.height);
     }
     const mid = (rect.top + rect.bottom) / 2;
     if (!past(rect) && !e.lines.some(q => q.top <= mid && mid <= q.bottom && past(q))) {
@@ -5302,7 +5397,10 @@ _LOOK_JS = (
   // shadow root's in place, not after the light DOM), so a list whose shown
   // matches lie in two trees and read differently is refused: the first
   // here might not be the one Playwright reads.
-  const shownMatching = raw => {
+  // With any, only whether some match shows, true at the first that does:
+  // no text of any read, a counter's ::before or a row in another tree.
+  const shownMatching = (raw, any = false) => {
+    if (any) return matching(raw).some(shown);
     const els = matching(raw).filter(shown);
     if (els.length > 1 && branches(parse(raw, false))
         && new Set(els.map(e => e.getRootNode())).size > 1
@@ -5321,8 +5419,9 @@ _NOT_CSS = "openadapt:not-css"
 #: CSS counter's value).
 _UNREADABLE = "openadapt:unreadable"
 
-#: The shown elements of one anchor, each as ``[rendered text, enabled]``, or with ``pick`` the first shown one itself (null for
-#: none). The selector is matched in the same task (:data:`_LOOK_JS`); one
+#: The shown elements of one anchor, each as ``[rendered text, enabled]``,
+#: or with ``pick`` the first shown one itself (null for none), or with
+#: ``pick`` ``'any'`` only whether one shows, no text read. The selector is matched in the same task (:data:`_LOOK_JS`); one
 #: :data:`_LOOK_JS` cannot match, or cannot be sure to order as Playwright
 #: does, takes the elements Playwright found for it, in its order (``null``
 #: when it has none: then :data:`_NOT_CSS` comes back and the caller passes
@@ -5333,20 +5432,49 @@ _SHOWN_JS = (
     + """
   try {
     let els;
+    const any = pick === 'any';
     if (found === null) {
       try {
-        els = shownMatching(sel);
+        els = shownMatching(sel, any);
       } catch (e) {
         if (e instanceof Unreadable) throw e;
         return 'openadapt:not-css';
       }
     } else {
-      els = found.filter(shown);
+      els = any ? found.some(shown) : found.filter(shown);
     }
+    if (any) return els;
     if (pick) return els[0] || null;
     return els.map(el => [renderedText(el), enabled(el)]);
   } catch (e) {
     if (e instanceof Unreadable) return 'openadapt:unreadable';
+    throw e;
+  }
+}
+"""
+)
+
+#: Whether, in one task, the empty marker shows and no item does, each
+#: given as ``[selector, found]`` as :data:`_SHOWN_JS` takes them, no text
+#: read; :data:`_NOT_CSS` for a selector only Playwright parses.
+_EMPTY_ALONE_JS = (
+    "([empty, item]) => {"
+    + _LOOK_JS
+    + """
+  const NOT_CSS = {};
+  const any = ([sel, found]) => {
+    if (found !== null) return found.some(shown);
+    try {
+      return shownMatching(sel, true);
+    } catch (e) {
+      throw e instanceof Unreadable ? e : NOT_CSS;
+    }
+  };
+  try {
+    return any(empty) && !any(item);
+  } catch (e) {
+    if (e instanceof Unreadable) return 'openadapt:unreadable';
+    if (e === NOT_CSS) return 'openadapt:not-css';
     throw e;
   }
 }
@@ -5388,20 +5516,27 @@ _SHOWN_TEXTS_JS = (
 
 #: A dialog's nodes as a person reads them, all in one task: for each of
 #: ``nodes`` (its prompt, title and option nodes) that shows, ``[text,
-#: x, y, width, height, option, pieces]`` (null for one that does not):
+#: x, y, width, height, option, pieces, place]`` (null for one that does
+#: not):
 #: the text it renders (:data:`_LOOK_JS`), its box on screen (one with
 #: none, ``display: contents``, takes the boxes its text renders in, else
 #: the box it renders in: its warning is never dropped), whether it is or
-#: is in one of ``options``, and each text of it that shows as ``[text, x,
-#: y]``, where it is drawn. Text the layout reorders (flex ``order``) is
+#: is in one of ``options``, each text of it that shows as ``[text, x,
+#: y]``, where it is drawn, and ``place``, its box's corner: these two
+#: from the top left corner of dialog ``root`` (of the viewport with none),
+#: so a scroll that brings an option into view moves none of them. Text the layout reorders (flex ``order``) is
 #: read in the order drawn, down the screen and then across; with
 #: generated text among it, which no Range places, Unreadable. Then the
-#: text each of ``options`` renders, null for one not shown.
+#: text each of ``options`` renders, read as drawn alike, null for one not
+#: shown.
 #: :data:`_UNREADABLE` when text cannot be read.
 _MODAL_READ_JS = (
-    "([nodes, options]) => {"
+    "([nodes, options, root]) => {"
     + _LOOK_JS
     + r"""
+  // Where the dialog is: each place below is also taken from its top left
+  // corner, which a scroll of the page moves with everything in it.
+  const origin = root ? root.getBoundingClientRect() : {left: 0, top: 0};
   const box = el => {
     const r = el.getBoundingClientRect();
     if (r.width > 0 && r.height > 0) return [r.left, r.top, r.width, r.height];
@@ -5452,8 +5587,10 @@ _MODAL_READ_JS = (
     return lines.flatMap(line => line.sort((a, b) => a[1] - b[1]));
   };
   const bare = t => t.replace(/\s+/g, '');
-  const read = el => {
-    if (!shown(el)) return null;
+  // The text el renders as drawn, with its pieces in that order: an option
+  // whose flex row-reverse draws "From To" as "To From" reads "To From",
+  // here and wherever it is matched or pressed.
+  const look = el => {
     let text = renderedText(el);
     const ps = pieces(el), order = drawn(ps);
     if (order.some((p, i) => p !== ps[i])) {
@@ -5462,12 +5599,20 @@ _MODAL_READ_JS = (
       }
       text = order.map(p => p[0]).join(' ');
     }
+    return [text, order];
+  };
+  const read = el => {
+    if (!shown(el)) return null;
+    const [text, order] = look(el);
     const option = options.some(o => o === el || o.contains(el));
-    return [text, ...box(el), option,
-      order.map(([t, x, y]) => [t, Math.round(x), Math.round(y)])];
+    const at = box(el);
+    return [text, ...at, option,
+      order.map(([t, x, y]) => [t, Math.round(x - origin.left),
+        Math.round(y - origin.top)]),
+      [Math.round(at[0] - origin.left), Math.round(at[1] - origin.top)]];
   };
   try {
-    return [nodes.map(read), options.map(el => shown(el) ? renderedText(el) : null)];
+    return [nodes.map(read), options.map(el => shown(el) ? look(el)[0] : null)];
   } catch (e) {
     if (e instanceof Unreadable) return 'openadapt:unreadable';
     throw e;
@@ -5892,19 +6037,58 @@ _CLOSED_BOX_JS = """function () {
 #: inside the clip); one whose containing block is outside escapes the
 #: static boxes, as layout has it. Every other node keeps what the boxes
 #: around the slot do to it (``closedClips``), so the reader keeps only the
-#: characters the clip leaves, each glyph turned as shown. Under a
+#: characters the clip leaves, each glyph turned as shown, and none an
+#: ellipsis there covers ("Rivera,A" of "Rivera,AnaLong" in a 10ch box). Under a
 #: ``url()`` filter, which may hide or show it, each node assigned to it is
 #: marked in ``closedUnknown`` instead: a read of it halts, while an empty
 #: slot, or one whose nodes are never read, stops nothing.
 _CLOSED_SLOT_HIDDEN_JS = (
     "function () {"
     + _FILTER_HIDES_JS
+    + _HOLDS_FIXED_JS
     + _QUAD_JS
     + """
   let hidden = getComputedStyle(this).visibility !== 'visible', unknown = false;
-  const holdsFixed = s => [s.transform, s.scale, s.rotate, s.translate,
-    s.perspective, s.filter].some(v => v && v !== 'none')
-    || /paint|layout|strict|content/.test(s.contain);
+  // A box around the slot whose text-overflow draws an ellipsis, as the
+  // reader's clipBox takes one (``ells``): its content box's end edge on
+  // screen, the ellipsis' width, and its lines as rendered, the text
+  // slotted into it among them, all measured here, where the walk from a
+  // slotted node never reaches; ``generated`` when ::before/::after text
+  // on them leaves where they end unknown.
+  const ellipsis = (e, s, [from, to], sx) => {
+    const m = linear(e), rtl = s.direction === 'rtl';
+    const leftward = rtl !== (!!m && m.a < 0);
+    const pad = parseFloat(rtl ? s.paddingLeft : s.paddingRight) || 0;
+    const ctx = document.createElement('canvas').getContext('2d');
+    ctx.font = s.font;
+    const width = (Math.ceil(ctx.measureText('\u2026').width * 64) + 1) / 64 * sx;
+    const lines = [], range = document.createRange();
+    let generated = false;
+    const walk = node => {
+      const kids = node.localName === 'slot' && node.assignedNodes({flatten: true}).length
+        ? node.assignedNodes({flatten: true}) : [...node.childNodes];
+      for (const c of kids) {
+        if (c.nodeType === 3) {
+          range.selectNodeContents(c);
+          lines.push(...range.getClientRects());
+        } else if (c.nodeType === 1 && getComputedStyle(c).display !== 'none') {
+          lines.push(...c.getClientRects());
+          generated = generated || ['::before', '::after'].some(w => {
+            const ps = getComputedStyle(c, w);
+            return !['none', 'normal'].includes(ps.content) && ps.display !== 'none'
+              && !/^(absolute|fixed)$/.test(ps.position);
+          });
+          walk(c);
+        }
+      }
+    };
+    walk(e);
+    return {leftward, width, generated,
+      edge: leftward ? from + pad * sx : to - pad * sx,
+      lines: lines.filter(q => q.width || q.height).map(q => ({left: q.left,
+        top: q.top, right: q.right, bottom: q.bottom, width: q.width,
+        height: q.height}))};
+  };
   // Each box around the slot, up the walk, with how it clips.
   const boxes = [];
   for (let e = this; e && !hidden; e = e.assignedSlot || e.parentElement
@@ -5928,9 +6112,11 @@ _CLOSED_SLOT_HIDDEN_JS = (
       // Turned or skewed: its padding box as shown, open on an axis it does
       // not clip on.
       const quad = (cx || cy) && !facing(e) ? paddingQuad(e, s, r, cx, cy) : null;
-      boxes.push({e, position: s.position, holds: holdsFixed(s), quad,
-        x: cx && [r.left + b('Left') * sx, r.right - b('Right') * sx],
-        y: cy && [r.top + b('Top') * sy, r.bottom - b('Bottom') * sy]});
+      const x = cx && [r.left + b('Left') * sx, r.right - b('Right') * sx];
+      boxes.push({e, position: s.position, holds: holdsFixed(s), quad, x,
+        y: cy && [r.top + b('Top') * sy, r.bottom - b('Bottom') * sy],
+        ell: x && !quad && s.overflowX !== 'visible' && s.textOverflow !== 'clip'
+          ? ellipsis(e, s, x, sx) : null});
     }
   }
   // What is left of the clip of every box around the slot that holds a
@@ -5938,8 +6124,8 @@ _CLOSED_SLOT_HIDDEN_JS = (
   // ancestors (a fixed one all but a transformed or contained one). The
   // root's overflow, and the body's, may be the viewport's.
   const clipFor = pos => {
-    const clip = [-Infinity, -Infinity, Infinity, Infinity], quads = [];
-    for (const {e, position, holds, quad, x, y} of boxes) {
+    const clip = [-Infinity, -Infinity, Infinity, Infinity], quads = [], ells = [];
+    for (const {e, position, holds, quad, x, y, ell} of boxes) {
       if (pos === 'fixed' && !holds) continue;
       if (pos === 'absolute' && position === 'static' && !holds) continue;
       pos = position;
@@ -5950,8 +6136,9 @@ _CLOSED_SLOT_HIDDEN_JS = (
       }
       if (x) [clip[0], clip[2]] = [Math.max(clip[0], x[0]), Math.min(clip[2], x[1])];
       if (y) [clip[1], clip[3]] = [Math.max(clip[1], y[0]), Math.min(clip[3], y[1])];
+      if (ell) ells.push(ell);
     }
-    return {clip, quads};
+    return {clip, quads, ells};
   };
   // How node m, in (or as) slotted node n, enters the slot: positioned as
   // its containing block is. One set absolutely in a positioned box inside
@@ -6123,21 +6310,25 @@ _TEXT_SHOWN_JS = (
 #: Run on an element (``this``), in a closed shadow root too: where its
 #: ``::before`` or ``::after`` (``which``), drawn in DevTools' content
 #: ``quads`` (each eight numbers, on the viewport), shows: ``[x, y,
-#: height]`` of the first quad of it left inside every box around it that
-#: clips it (its own box too, unless the text is set out of it, as
-#: :data:`_LOOK_JS` cuts generated text), null for none: one clipped
-#: outside its button is no part of the label.
+#: height, dx, dy]`` of the first quad of it left inside every box around
+#: it that clips it (its own box too, unless the text is set out of it, as
+#: :data:`_LOOK_JS` cuts generated text), ``dx, dy`` that quad's offset
+#: from the element's own box, in whole pixels; null for none: one clipped
+#: outside its button is no part of the label. A "SaveDrop" shifted 4ch
+#: left in a 4ch button, "Save" to "Drop" on show, moves by that offset,
+#: while a page scrolled under an unchanged button moves both alike.
 _PSEUDO_PLACE_JS = (
     "function (which, quads) {"
     + _LOOK_JS
     + """
   const clip = clipBox(this, true, getComputedStyle(this, which).position);
+  const own = this.getBoundingClientRect();
   for (const q of quads) {
     const P = [[q[0], q[1]], [q[2], q[3]], [q[4], q[5]], [q[6], q[7]]];
     if (shownArea(P, clip.quads, clip) > 0.25) {
-      const ys = P.map(p => p[1]);
-      return [Math.min(...P.map(p => p[0])), Math.min(...ys),
-        Math.max(...ys) - Math.min(...ys)];
+      const xs = P.map(p => p[0]), ys = P.map(p => p[1]);
+      return [Math.min(...xs), Math.min(...ys), Math.max(...ys) - Math.min(...ys),
+        Math.round(Math.min(...xs) - own.left), Math.round(Math.min(...ys) - own.top)];
     }
   }
   return null;
@@ -6318,6 +6509,12 @@ def _flat_tree_node(devtools: Any, px: float, py: float) -> FlatHit | None:
                 places[which] = call(object_id, _PSEUDO_PLACE_JS, f"::{which}", quads)
                 if places[which] is None:
                     texts[which] = ""
+                else:
+                    # Where in its element it is drawn: generated text that
+                    # slides within a clipping button ("Save" to "Drop" of
+                    # "SaveDrop") shows other text, its string alike.
+                    dx, dy = places[which][3:5]
+                    texts[which] += f"\u2063@{dx},{dy}\u2063"
             devtools.send("Runtime.releaseObject", {"objectId": object_id})
             first, last = texts["before"], texts["after"]
             if (
@@ -6572,16 +6769,16 @@ class _PlaywrightPager:
         self._copy_point: tuple[float, float] | None = None
         self._next_point: tuple[float, float] | None = None
 
-    def _look(self, anchor_id: str, *, pick: bool) -> Any:
+    def _look(self, anchor_id: str, *, pick: bool | str) -> Any:
         """:data:`_SHOWN_JS` for an anchor, on the authorized origin."""
         k = self.k
         selector = k.catalog.spec(anchor_id).selector
         k.require_origin()
         left = k._left_origin
-        run = k.page.evaluate_handle if pick else k.page.evaluate
+        run = k.page.evaluate_handle if pick is True else k.page.evaluate
 
         def marked(got: Any, marker: str) -> bool:
-            if pick:
+            if pick is True:
                 return got.as_element() is None and got.json_value() == marker
             return bool(got == marker)
 
@@ -6624,8 +6821,9 @@ class _PlaywrightPager:
     def _shown(self, anchor_id: str) -> bool:
         """Whether an element of the anchor shows (:data:`_LOOK_JS`), its
         text never read: a row whose ``::before`` shows a counter is on
-        screen, for ``max_pages=0`` to halt on, not unreadable."""
-        return self._look(anchor_id, pick=True).as_element() is not None
+        screen, for ``max_pages=0`` to halt on, not unreadable, matches in
+        two trees alike."""
+        return self._look(anchor_id, pick="any") is True
 
     @staticmethod
     def _one_identity(texts: Sequence[str]) -> str:
@@ -6654,6 +6852,32 @@ class _PlaywrightPager:
 
     def has_item(self) -> bool:
         return self._shown(self.a["item_anchor"])
+
+    def empty_without_items(self) -> bool:
+        """Whether the empty marker shows and no item does, both in one
+        task (:data:`_EMPTY_ALONE_JS`): a row gone between two looks never
+        reads as an empty list."""
+        empty = self.a.get("empty_anchor")
+        if not empty:
+            return False
+        k = self.k
+        sels = [k.catalog.spec(a).selector for a in (empty, self.a["item_anchor"])]
+        k.require_origin()
+        left = k._left_origin
+        k._mark_closed_hidden()
+        got = k.page.evaluate(_EMPTY_ALONE_JS, [[sel, None] for sel in sels])
+        if got == _NOT_CSS:
+            # A selector only Playwright parses: the elements it finds now,
+            # each still checked for being shown in the one task.
+            found = [
+                [sel, [k._bind(h, left) for h in k.page.query_selector_all(sel)]]
+                for sel in sels
+            ]
+            got = k.page.evaluate(_EMPTY_ALONE_JS, found)
+        k._still_home(left)
+        if got == _UNREADABLE:
+            raise Escalation("STALE_PAGE", "the page shows text that cannot be read")
+        return got is True
 
     def page_digest(self) -> str:
         """Digest of the item as shown, its copy controls' labels included.
@@ -7314,7 +7538,7 @@ class CrystallizationLoop:
             after_png=snapshot.screenshot_png,
             portal_origin=snapshot.origin or self.state.portal_origin,
             field_label=self.field_label,
-            ocr_fn=lambda _png: snapshot.words,
+            ocr_fn=lambda _png: card_ocr_words(snapshot.words),
             known_phi_values=tuple(known_phi_values),
         )
         resolution = self.resolver(card)

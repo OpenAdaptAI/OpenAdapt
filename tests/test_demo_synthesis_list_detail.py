@@ -1007,3 +1007,22 @@ def test_a_page_change_during_the_next_lookup_halts() -> None:
     with pytest.raises(Escalation) as exc:
         _collect(pager)
     assert exc.value.code == "STALE_PAGE"
+
+
+class MarkerOverRowPager(ScriptedPager):
+    """Codex R35: the empty marker shows over a row still counted; the
+    pager cannot tell whether an item shows (no ``has_item``)."""
+
+    def is_empty(self) -> bool:
+        return self.empty_shown()
+
+    def empty_shown(self) -> bool:
+        return True
+
+
+def test_the_empty_marker_over_a_counted_row_is_no_end() -> None:
+    pager = MarkerOverRowPager([[_item(1)]])
+    assert pager.item_count() == 1
+    with pytest.raises(Escalation) as exc:
+        _collect(pager)
+    assert exc.value.code == "STALE_PAGE"

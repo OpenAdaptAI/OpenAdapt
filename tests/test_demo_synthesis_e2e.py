@@ -7164,12 +7164,31 @@ def test_a_closed_button_whose_generated_label_changes_on_hover_is_not_pressed(
             "display:inline-block;width:12px;height:28px;overflow-x:clip;"
             "overflow-y:visible;transform:rotate(35deg);white-space:nowrap",
         ),
+        # Codex R35: a wrapper that holds absolute boxes by another CSS
+        # trigger than its position (will-change, a size container, a
+        # backdrop filter) keeps "Draft" inside the clip alike.
+        *(
+            (
+                f'<span style="{holder};display:inline-block;width:5px;'
+                'height:10px"><span style="position:absolute;left:80px">Draft'
+                "</span></span>",
+                "display:inline-block;width:12px;overflow:clip",
+            )
+            for holder in (
+                "will-change:transform",
+                "container-type:inline-size",
+                "backdrop-filter:blur(1px)",
+            )
+        ),
     ],
     ids=[
         "slotted-wrapper",
         "turned-one-axis",
         "positioned-in-wrapper",
         "turned-35-degrees",
+        "will-change-wrapper",
+        "container-wrapper",
+        "backdrop-filter-wrapper",
     ],
 )
 def test_slotted_text_a_closed_clip_cuts_away_is_not_read(
@@ -7629,6 +7648,174 @@ def test_a_control_in_a_diagonal_one_axis_clip_is_pressed_in_its_strip(
         assert (
             kernel.page.evaluate("document.elementFromPoint(...window.at).id") == "open"
         )
+    finally:
+        context.close()
+
+
+# --- Codex R35: options as drawn, sliding labels, slotted ellipses ---------
+
+
+def test_the_option_pressed_is_the_one_drawn_with_the_answer(env: Env) -> None:
+    # Each button's words are drawn reversed (row-reverse): "#ft" reads
+    # "From To", "#tf" "To From", their DOM order the other way about.
+    flex = (
+        'class="option" style="display:inline-flex;flex-direction:row-reverse;gap:4px"'
+    )
+    site = _modal_site(
+        '<span class="modal-title">Copy which way?</span>'
+        f'<button id="ft" {flex}><span>To</span><span>From</span></button> '
+        f'<button id="tf" {flex}><span>From</span><span>To</span></button>'
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header",), {})
+        snap = kernel.probe_modal()
+        assert snap is not None and snap.options == ["From To", "To From"]
+        kernel.choose_modal_option("To From")
+        assert kernel.page.evaluate("window.presses") == ["tf"]
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("slide", [True, False], ids=["slides", "held"])
+def test_a_closed_button_whose_clipped_generated_label_slides_is_not_pressed(
+    env: Env, slide: bool
+) -> None:
+    # Codex R35: "SaveDrop" in the ::before of a 4ch button that clips it
+    # shows "Save"; the pointer's arrival slides it 4ch left: "Drop".
+    site = (
+        '<!doctype html><html><body><h1 id="header">Rivera, Ana</h1>'
+        '<div id="open" style="display:inline-block"></div><script>'
+        "window.opens = 0;"
+        "const host = document.getElementById('open');"
+        "const root = host.attachShadow({mode: 'closed'});"
+        "root.innerHTML = '<style>button{width:4ch;height:30px;padding:0;"
+        "border:0;overflow:hidden;white-space:nowrap;font:16px monospace}"
+        'button::before{content:"SaveDrop";position:relative;left:0}'
+        "button.on::before{left:-4ch}</style><button></button>';"
+        "const b = root.querySelector('button'); b.onclick = () => window.opens++;"
+        + (
+            "host.addEventListener('pointerenter', () => { b.className = 'on'; },"
+            " {once: true});"
+            if slide
+            else ""
+        )
+        + "</script></body></html>"
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "open"), {})
+        if slide:
+            with pytest.raises(Escalation) as exc:
+                kernel.click("open")
+            assert exc.value.code == "STALE_PAGE"
+            assert kernel.page.evaluate("window.opens") == 0
+        else:
+            kernel.click("open")
+            assert kernel.page.evaluate("window.opens") == 1
+    finally:
+        context.close()
+
+
+#: "Rivera,AnaLong" in a 10ch box that ends an overflowing line in an
+#: ellipsis: plain, slotted into an open shadow root's box, or a closed one's.
+_ELLIPSIS_BOX = (
+    "display:block;width:10ch;overflow:hidden;white-space:nowrap;"
+    "text-overflow:ellipsis;font:16px monospace"
+)
+
+
+def test_an_ellipsized_identity_reads_alike_slotted_or_not(env: Env) -> None:
+    # The same header plain, slotted into an open shadow root's box, and
+    # into a closed one's: each reads what shows before the ellipsis, the
+    # three alike, however wide the font draws it.
+    from openadapt.demo_synthesis import _PlaywrightPager
+
+    def slotted(anchor: str, mode: str) -> str:
+        return (
+            f"document.getElementById('{anchor}').attachShadow({{mode: '{mode}'}})"
+            f".innerHTML = '<div style=\"{_ELLIPSIS_BOX}\"><slot></slot></div>';"
+        )
+
+    site = (
+        f'<!doctype html><html><body><h1 id="header" style="{_ELLIPSIS_BOX}">'
+        'Rivera,AnaLong</h1><h1 id="hopen">Rivera,AnaLong</h1>'
+        '<h1 id="hclosed">Rivera,AnaLong</h1><div id="item">x</div>'
+        f"<script>{slotted('hopen', 'open')}{slotted('hclosed', 'closed')}"
+        "</script></body></html>"
+    )
+    context = env.browser.new_context()
+    try:
+        kernel = _site_kernel(context, site, ("header", "hopen", "hclosed", "item"), {})
+        reads = [
+            _PlaywrightPager(
+                kernel, identity_anchor=a, item_anchor="item"
+            ).identity_text()
+            for a in ("header", "hopen", "hclosed")
+        ]
+        assert reads[0] == reads[1] == reads[2]
+        assert reads[0].startswith("Rivera,A") and len(reads[0]) < len("Rivera,Ana")
+    finally:
+        context.close()
+
+
+def test_a_tall_dialog_scrolled_to_its_option_is_answered(env: Env) -> None:
+    # Codex R35: Continue sits below a 600px spacer in a 300px viewport; the
+    # press's own scroll to it leaves the dialog as probed.
+    site = _modal_site(
+        '<span class="modal-title">Save changes?</span>'
+        '<div style="height:600px"></div>'
+        '<button id="go" class="option">Continue</button>'
+    )
+    context = env.browser.new_context(viewport={"width": 800, "height": 300})
+    try:
+        kernel = _site_kernel(context, site, ("header",), {})
+        assert kernel.probe_modal() is not None
+        kernel.choose_modal_option("Continue")
+        assert kernel.page.evaluate("window.presses") == ["go"]
+        assert kernel.page.evaluate("window.scrollY") > 0
+    finally:
+        context.close()
+
+
+def test_no_page_allowed_halts_on_counted_rows_in_two_trees(env: Env) -> None:
+    # Codex R35: "#item, .entry" matches a counted row in the document and
+    # one in an open shadow root: whether a row shows is all max_pages=0
+    # asks, no row's text read or ordered.
+    from openadapt.demo_synthesis import _PlaywrightPager
+
+    site = _scroll_site(
+        "",
+        '<div id="shadow"></div>',
+    ).replace("<body>", "<body>" + _COUNTED_ROW_STYLE)
+    site = site.replace('<div id="item">', '<div id="item" class="item">')
+    site = site.replace(
+        "window.copies = 0;",
+        "window.copies = 0; document.getElementById('shadow')"
+        ".attachShadow({mode: 'open'}).innerHTML ="
+        " '<div class=\"entry\">Body Z</div>';",
+    )
+    context = env.browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+    try:
+        kernel = _site_kernel(
+            context,
+            site,
+            ("item", "next", "copy", "body", "header"),
+            {"item": "#item, .entry"},
+        )
+        pager = _PlaywrightPager(
+            kernel,
+            item_anchor="item",
+            next_anchor="next",
+            copy_anchor="copy",
+            body_anchor="body",
+            identity_anchor="header",
+            fields={},
+        )
+        with pytest.raises(Escalation) as exc:
+            _paged(pager, 0)
+        assert exc.value.code == "LOOP_GUARD_EXCEEDED"
+        assert kernel.page.evaluate("window.copies") == 0
     finally:
         context.close()
 
