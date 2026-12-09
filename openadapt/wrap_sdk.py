@@ -2549,6 +2549,7 @@ def wrap(
     work_lease: Any = None,
     auto_compile: Mapping[str, Any] | str | None = None,
     fetch_observer: Any = None,
+    reopen_check: Any = None,
 ) -> Any:
     """Wrap a Python function, coroutine, tool, or agent with commit-boundary checks.
 
@@ -2572,6 +2573,28 @@ def wrap(
     of items. It applies to ``.act`` agents only: an episode claims the task's
     ``work_item_key`` before its first commit, waits while another worker holds
     it, and stops instead of saving an item another worker already committed.
+
+    ``reopen_check`` is the careful-person check the harness runs itself on
+    an ``.act`` agent's DONE: it reopens the saved record and reads each
+    written field, and with a snapshot taken before the edit it also
+    refuses a save that changed a field it didn't mean to
+    (``openadapt.careful_reopen``, ``openadapt.write_lens``). It is on by
+    default whenever a reader is available: pass a ``CarefulReopenCheck``
+    (``CarefulReopenCheck.from_page(page, reopen_url=..., fields=...)`` for
+    a browser) or a reader callable, or let an agent that exposes
+    ``read_reopened(fields)`` supply it. ``reopen_check=False`` opts out.
+    When the record reopens and disagrees, no other check can make the
+    receipt ``VERIFIED``. Every receipt states ``check_level``
+    (``reopened``, ``separate_session``, ``same_screen`` ... or
+    ``unchecked``), the basis the harness earned and who produced the
+    evidence; a read-back the environment put in the observation is
+    labelled ``same_screen`` at most, because the harness did not read the
+    record again itself. The fields it checks are the values the instruction
+    asks to write, compiled while ``SupervisorConfig.require_fresh_view_for_saves``
+    (the default) or the obligation compiler is on; with both off there is
+    nothing to compare and the check reports ``CANNOT_SEE``. It applies to
+    ``.act`` agents only; any other target with ``reopen_check`` raises
+    ``TypeError``.
 
     ``auto_compile`` turns a browser agent's first good run into a program that is then
     replayed with no agent: ``openadapt.wrap(agent, auto_compile="new-member")``
@@ -2679,6 +2702,7 @@ def wrap(
                 rung2_verifier=rung2_verifier,
                 reopen_executor=reopen_executor,
                 fetch_observer=fetch_observer,
+                reopen_check=reopen_check,
                 pinned=resolved_pinned,
                 macro_store=macro_store,
                 regression_test_runner=regression_test_runner,
@@ -2694,6 +2718,11 @@ def wrap(
                 dual_egress=dual_egress,
                 compounding_handoff=compounding_handoff,
                 work_lease=work_lease,
+            )
+        if reopen_check is not None and reopen_check is not False:
+            raise TypeError(
+                "reopen_check applies to agents exposing .act; for a function, "
+                "pass check= with a read of the reopened record"
             )
         if work_lease is not None:
             raise TypeError(

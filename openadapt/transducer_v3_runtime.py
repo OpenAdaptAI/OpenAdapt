@@ -306,6 +306,9 @@ class V3EpisodeState:
     started: bool = False
     oracle_snapshot: dict[str, str] | None = None
     obligations: list[CompiledFieldObligation] = field(default_factory=list)
+    #: Who supplied the latest read-back: the observation
+    #: (``environment_frame``) or the caller's Rung 2 verifier.
+    readback_source: str = "environment_frame"
     detector: NoProgressDetector = field(default_factory=NoProgressDetector)
     mutated: bool = False
     regression_passed: bool = False
@@ -1601,10 +1604,13 @@ class TransducerV3Hooks:
     def readback(
         self, state: EpisodeState, observation: Any, task: Any
     ) -> dict[str, Any] | None:
+        ep = self.ep(state)
         back = self.screen_readback(observation)
+        ep.readback_source = "environment_frame"
         if back is None and self.owner.rung2_verifier is not None:
             res = self.owner.rung2_verifier(observation, task, state)
             if isinstance(res, Mapping) and res.get("readback_text") is not None:
+                ep.readback_source = "caller_verifier"
                 return self.flag_check(state, res, observation)  # type: ignore[no-any-return]
         return back
 
@@ -1812,6 +1818,7 @@ class TransducerV3Hooks:
                 if self._certify(
                     state, commit_idx, 1, strength,
                     "All compiled field obligations found in the saved read-back." + note,
+                    check_source=ep.readback_source,
                 ):  # fmt: skip
                     return action
 
@@ -1963,6 +1970,7 @@ class TransducerV3Hooks:
         tier: Any,
         strength: str,
         reason: str,
+        check_source: str = "environment_frame",
     ) -> Any:
         self.owner._mark_verified(state, commit_idx, tier=tier)
         return self.owner._emit_receipt(
@@ -1977,6 +1985,9 @@ class TransducerV3Hooks:
             delivery_uncertain=False,
             commit_index=commit_idx,
             reason=reason,
+            # Judged from what the observation showed unless the caller's
+            # verifier supplied the read-back; never a re-read by the harness.
+            check_source=check_source,
         )
 
     def _certify(
@@ -1986,6 +1997,7 @@ class TransducerV3Hooks:
         tier: Any,
         strength: str,
         reason: str,
+        check_source: str = "environment_frame",
     ) -> bool:
         """Issue VERIFIED from a built-in DONE check, unless the config defers it.
 
@@ -1995,7 +2007,7 @@ class TransducerV3Hooks:
         """
         if self.owner.config.attached_verifier_only:
             return False
-        self._verified(state, commit_idx, tier, strength, reason)
+        self._verified(state, commit_idx, tier, strength, reason, check_source)
         return True
 
     def _release_unverified(

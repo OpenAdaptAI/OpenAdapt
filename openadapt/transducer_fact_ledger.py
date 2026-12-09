@@ -648,7 +648,12 @@ class FactLedgerHooks:
         return ReceiptOutcome.VERIFIED.value
 
     def _emit_verified(
-        self, state: EpisodeState, commit_idx: int, tier: int, reason: str
+        self,
+        state: EpisodeState,
+        commit_idx: int,
+        tier: int,
+        reason: str,
+        check_source: str = "environment_frame",
     ) -> TransducerReceipt:
         return self.owner._emit_receipt(
             state=state,
@@ -662,6 +667,9 @@ class FactLedgerHooks:
             delivery_uncertain=False,
             commit_index=commit_idx,
             reason=reason,
+            # Judged from what the observation showed, not a re-read by the
+            # harness itself, unless it restates an earlier receipt.
+            check_source=check_source,
         )
 
     # -- per step ---------------------------------------------------------
@@ -781,6 +789,7 @@ class FactLedgerHooks:
                 f"Commit {commit_idx} was verified at step {prior.verified_step} "
                 "and no state-changing action ran since."
             ),
+            check_source="prior_receipt",
         )
 
     def facts_gate(
