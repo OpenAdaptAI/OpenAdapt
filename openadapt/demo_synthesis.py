@@ -2806,6 +2806,9 @@ class PlaywrightAnchorKernel:
         #: before the pointer came (:meth:`_lock_on`): the press there checks
         #: it is still the one hit, in the same elements and frames.
         self.pointer_hit: Any = None
+        #: The DevTools session on :attr:`page` (:meth:`_devtools`), and the
+        #: page it is on.
+        self._devtools_on: tuple[Any, Any] = (None, None)
         #: Text read since the last committing click, for the row check.
         self.reads_since_commit: list[str] = []
         #: Of those, the lines that were not on screen before the click: the
@@ -3301,7 +3304,46 @@ class PlaywrightAnchorKernel:
         top = handle.evaluate(_TO_TOP_JS, [x, y])
         if top is None:
             raise Escalation("STALE_PAGE", "the frame the control is in is covered")
+        if top[2] and not self._frames_true(handle, x, y, top[0], top[1]):
+            raise Escalation(
+                "STALE_PAGE", "the frame the control is in is turned, faded or disabled"
+            )
         return x, y, hit, chain, float(top[0]), float(top[1]), top[2]
+
+    def _devtools(self) -> Any:
+        """A DevTools session on the page, None where the browser has none."""
+        from playwright.sync_api import Error as PlaywrightError
+
+        session, page = self._devtools_on
+        if page is not self.page:
+            try:
+                session = self.page.context.new_cdp_session(self.page)
+            except (PlaywrightError, AttributeError):
+                session = None
+            self._devtools_on = (session, self.page)
+        return session
+
+    def _frames_true(
+        self, handle: Any, x: float, y: float, px: float, py: float
+    ) -> bool:
+        """For ``handle`` in a frame, pressed at ``(x, y)`` in its document,
+        ``(px, py)`` on the page: whether the browser shows it where the
+        frames' boxes put it (its box on the page, through every transform
+        around it, a closed shadow root's too, is its box in its document
+        moved by the frames), and the element hit there and every one it
+        renders in takes a press and shows (:func:`_flat_tree_clear`). A
+        frame in a box the page's scripts cannot reach, reflected, faded or
+        aria-disabled, is not."""
+        box = handle.bounding_box()
+        if box is None:
+            return False
+        left, top, width, height = handle.evaluate(_RECT_JS)
+        laid_out = (left + px - x, top + py - y, width, height)
+        shown = (box["x"], box["y"], box["width"], box["height"])
+        if any(abs(a - b) > 1 for a, b in zip(laid_out, shown)):
+            return False
+        devtools = self._devtools()
+        return devtools is not None and _flat_tree_clear(devtools, px, py)
 
     def _click_now(
         self,
@@ -3329,6 +3371,9 @@ class PlaywrightAnchorKernel:
         """
         self.pointer_at = None
         if at is None:
+            # A frame around it not rendered never shows it: no wait.
+            if not handle.evaluate(_FRAMES_SHOWN_JS):
+                raise Escalation("STALE_PAGE", "the frame the control is in is hidden")
             # Shown, still and in view, the pointer not yet on it: a trial
             # hover would move it there.
             for state in ("visible", "enabled", "stable"):
@@ -3361,9 +3406,11 @@ class PlaywrightAnchorKernel:
         element hit and each up from it (:data:`_HIT_PRESSABLE_JS`), or this
         halts (``STALE_PAGE``) with nothing counted or pressed."""
         x, y, hit, chain, px, py, offsets = aimed
-        if not handle.evaluate(
-            _STILL_HIT_JS, [hit, chain, row, x, y, px, py, offsets]
-        ) or not handle.evaluate(_PAINTED_JS):
+        if (
+            not handle.evaluate(_STILL_HIT_JS, [hit, chain, row, x, y, px, py, offsets])
+            or not handle.evaluate(_PAINTED_JS)
+            or (offsets and not self._frames_true(handle, x, y, px, py))
+        ):
             raise Escalation(
                 "STALE_PAGE", "the control is no longer where the pointer rests"
             )
@@ -3872,11 +3919,15 @@ _LOOK_JS = (
     }
     return hit;
   };
+  // The row itself, or a box around it, may be the label too.
   const hits = (row, el, hit, controls) => {
     let mine = false;
     for (let e = hit; e; e = flatParent(e)) {
       if (e === el) mine = true;
-      if (e === row) return mine;
+      if (e === row) {
+        for (let a = row; a; a = flatParent(a)) if (formLabel(a)) return false;
+        return mine;
+      }
       if (formLabel(e) || (!controls && e.matches(INTERACTIVE))) return false;
     }
     return false;
@@ -4096,7 +4147,9 @@ _LOOK_JS = (
   // an ellipsis, no Range measures (a space, or content "" sized by its
   // width, as much as any text). Set absolutely or fixed, it takes none:
   // hidden (or at opacity 0, its own or a box's around it), or with no
-  // text (content ""), it puts nothing on the line.
+  // text (content "") and painting nothing (no size, or no background,
+  // border or shadow), it puts nothing on the line or over it; an opaque
+  // box over the text hides it.
   const generatedIn = box => renderedIn(box).some(el => {
     for (let e = el; e && e !== box; e = flatParent(e)) {
       if (getComputedStyle(e).display === 'none') return false;
@@ -4104,7 +4157,9 @@ _LOOK_JS = (
     return ['::before', '::after'].some(which => {
       const ps = getComputedStyle(el, which);
       const c = ps.content;
-      if (/^(absolute|fixed)$/.test(ps.position) && (c === '""'
+      const bare = c === '""' && (parseFloat(ps.width) === 0
+          || parseFloat(ps.height) === 0 || !paintsBox(ps));
+      if (/^(absolute|fixed)$/.test(ps.position) && (bare
           || ps.visibility !== 'visible' || parseFloat(ps.opacity) <= 0
           || faded(el))) return false;
       return c && c !== 'none' && c !== 'normal' && ps.display !== 'none';
@@ -4590,7 +4645,11 @@ _SNAPSHOT_JS = (
 #: first, in ``offsets``), each frame hit there in the document around it;
 #: null when one is not hit there (covered, clipped away), scaled, from
 #: another origin, or it or a box around it up to its document's root is
-#: transformed, at opacity 0, inert or (the frame) not visible.
+#: transformed (set on a motion path too), filtered, at opacity 0, inert or
+#: (the frame) not visible or not rendered. ``labelledElsewhere`` is whether
+#: a node is in a form control's label, up to its document's root, whose
+#: control is not ``el`` or inside it: pressing the label presses that
+#: control.
 _HIT_JS = (
     _FAN_JS
     + """
@@ -4620,16 +4679,40 @@ _HIT_JS = (
     }
     return null;
   };
+  // A press on interactive content in a label is that content's, not the
+  // label's.
+  const ACTIVE = 'a[href], button, input:not([type="hidden"]), select, textarea,'
+    + ' details, iframe, embed, object, audio[controls], video[controls], img[usemap]';
+  const labelledElsewhere = (n, el) => {
+    for (let e = n; e; e = flatUp(e)) {
+      if (e.localName === 'label') {
+        const c = e.control;
+        if (c && c !== el && !inside(c, el)) return true;
+      } else if (e.matches(ACTIVE)) {
+        return false;
+      }
+    }
+    return false;
+  };
   // Whether frame f is shown as laid out, from it up to the root of the
   // document around it: none of those boxes transformed (a reflected frame
-  // keeps its size), at opacity 0 or inert, and f itself visible.
+  // keeps its size; a motion path turns it), filtered (opacity(0) hides it
+  // at opacity 1), at opacity 0 or inert, and f itself visible and rendered.
+  // checkVisibility walks the boxes it renders in as layout does, through a
+  // closed shadow root's too, where the slot it is in is out of reach.
   const framePlain = f => {
     const view = f.ownerDocument.defaultView;
     if (view.getComputedStyle(f).visibility !== 'visible') return false;
+    if (f.checkVisibility && !f.checkVisibility({
+      checkOpacity: true, checkVisibilityCSS: true, contentVisibilityAuto: true,
+    })) return false;
     for (let e = f; e; e = flatUp(e)) {
       const s = view.getComputedStyle(e);
       if (e.hasAttribute('inert')) return false;
       if ([s.transform, s.translate, s.rotate, s.scale].some(v => v && v !== 'none')) {
+        return false;
+      }
+      if ((s.offsetPath && s.offsetPath !== 'none') || (s.filter && s.filter !== 'none')) {
         return false;
       }
       if (s.display !== 'contents' && parseFloat(s.opacity) <= 0) return false;
@@ -4669,12 +4752,16 @@ _HIT_JS = (
 #: around it that clips (an overflow other than visible, paint containment)
 #: show it, its middle first, where the element hit is the element or
 #: inside it; ``hit`` is that element, and ``chain`` the elements from it
-#: up to the control, taken in the same task. The body clips as any box
-#: does, unless its overflow is the viewport's (the root's is visible, and
-#: neither contains paint); the root's overflow is always the viewport's.
-#: A border is cut as the box is shown, scaled with it. A box only the
-#: viewport cuts is tried after: a control set out of a clip it is in shows
-#: past it. All four null for none.
+#: up to the control, taken in the same task; never a point in a form
+#: control's label whose control is another (``labelledElsewhere``: a row
+#: in a checkbox's label toggles the box). The body clips as any box does,
+#: unless its overflow is the viewport's (the root's is visible, and
+#: neither has any containment); the root's overflow is always the
+#: viewport's. A border is cut as the box is shown, scaled with it, on the
+#: side it shows on (a reflected box shows its left border on its right);
+#: a box turned or skewed, by its own transform or one around it, is cut at
+#: its box. A box only the viewport cuts is tried after: a control set out
+#: of a clip it is in shows past it. All four null for none.
 _AIM_JS = (
     "el => {"
     + _HIT_JS
@@ -4682,6 +4769,29 @@ _AIM_JS = (
   let [cl, ct, cr, cb] = [0, 0, innerWidth, innerHeight];
   const root = document.documentElement, rs = getComputedStyle(root);
   const paints = s => /paint|strict|content/.test(s.contain);
+  const contained = s => !!s.contain && s.contain !== 'none';
+  // How box a shows, by its transforms and those of every box around it:
+  // [fx, fy], -1 for an axis reflected; null when turned or skewed.
+  const facing = a => {
+    let fx = 1, fy = 1;
+    for (let e = a; e; e = flatUp(e)) {
+      const s = getComputedStyle(e);
+      if (s.rotate && s.rotate !== 'none') return null;
+      if (s.offsetPath && s.offsetPath !== 'none') return null;
+      if (s.scale && s.scale !== 'none') {
+        const [kx, ky = kx] = s.scale.split(/\\s+/).map(parseFloat);
+        fx *= Math.sign(kx) || 1;
+        fy *= Math.sign(ky) || 1;
+      }
+      if (s.transform && s.transform !== 'none') {
+        const m = new DOMMatrixReadOnly(s.transform);
+        if (!m.is2D || Math.abs(m.b) > 1e-6 || Math.abs(m.c) > 1e-6) return null;
+        fx *= Math.sign(m.a) || 1;
+        fy *= Math.sign(m.d) || 1;
+      }
+    }
+    return [fx, fy];
+  };
   for (let a = flatUp(el); a; a = flatUp(a)) {
     const s = getComputedStyle(a);
     if (s.display === 'contents') continue;
@@ -4689,21 +4799,25 @@ _AIM_JS = (
     let x = s.overflowX !== 'visible', y = s.overflowY !== 'visible';
     if (a === root) {
       x = y = false;
-    } else if (a === document.body && !paint && !paints(rs)
+    } else if (a === document.body && !contained(s) && !contained(rs)
         && rs.overflowX === 'visible' && rs.overflowY === 'visible') {
       x = y = false;
     }
+    if (!paint && !x && !y) continue;
     const q = a.getBoundingClientRect();
     const sx = a.offsetWidth > 0 ? q.width / a.offsetWidth : 1;
     const sy = a.offsetHeight > 0 ? q.height / a.offsetHeight : 1;
-    const side = (k, f) => (parseFloat(s[`border${k}Width`]) || 0) * f;
+    const face = facing(a);
+    const side = (k, f) => face ? (parseFloat(s[`border${k}Width`]) || 0) * f : 0;
+    const [left, right] = face && face[0] < 0 ? ['Right', 'Left'] : ['Left', 'Right'];
+    const [top, bottom] = face && face[1] < 0 ? ['Bottom', 'Top'] : ['Top', 'Bottom'];
     if (paint || x) {
-      cl = Math.max(cl, q.left + side('Left', sx));
-      cr = Math.min(cr, q.right - side('Right', sx));
+      cl = Math.max(cl, q.left + side(left, sx));
+      cr = Math.min(cr, q.right - side(right, sx));
     }
     if (paint || y) {
-      ct = Math.max(ct, q.top + side('Top', sy));
-      cb = Math.min(cb, q.bottom - side('Bottom', sy));
+      ct = Math.max(ct, q.top + side(top, sy));
+      cb = Math.min(cb, q.bottom - side(bottom, sy));
     }
   }
   let rects = [...el.getClientRects()];
@@ -4715,7 +4829,9 @@ _AIM_JS = (
       if (w <= 0 || h <= 0) continue;
       for (const [fx, fy] of FAN) {
         const x = l + w * fx, y = t + h * fy, hit = hitAt(x, y);
-        if (hit && inside(hit, el)) return [x, y, hit, chainOf(hit, el)];
+        if (hit && inside(hit, el) && !labelledElsewhere(hit, el)) {
+          return [x, y, hit, chainOf(hit, el)];
+        }
       }
     }
   }
@@ -4727,6 +4843,122 @@ _AIM_JS = (
 #: (``toTop`` in :data:`_HIT_JS`), as ``[x, y]``; null for none.
 _TO_TOP_JS = "(el, [x, y]) => {" + _HIT_JS + "return toTop(x, y);\n}"
 
+#: Whether every frame around the element, up to the page, is shown as laid
+#: out (``framePlain`` in :data:`_HIT_JS`): one not rendered (display none)
+#: never shows the control, however long it is waited for.
+_FRAMES_SHOWN_JS = (
+    "el => {"
+    + _HIT_JS
+    + """
+  for (let win = window; win !== win.top; win = win.parent) {
+    let f = null;
+    try {
+      f = win.frameElement;
+    } catch (e) {
+      return false;
+    }
+    if (!f || !framePlain(f)) return false;
+  }
+  return true;
+}"""
+)
+
+#: The element's box in its own document, as ``[left, top, width, height]``.
+_RECT_JS = """el => {
+  const r = el.getBoundingClientRect();
+  return [r.left, r.top, r.width, r.height];
+}"""
+
+#: Whether an element (``this``) in a closed shadow root, out of reach of
+#: the page's scripts, is shown as laid out: not transformed, set on a
+#: motion path or filtered, and at an opacity above 0.
+_CLOSED_BOX_JS = """function () {
+  const s = getComputedStyle(this);
+  return ![s.transform, s.translate, s.rotate, s.scale, s.offsetPath, s.filter]
+    .some(v => v && v !== 'none')
+    && (s.display === 'contents' || parseFloat(s.opacity) > 0);
+}"""
+
+
+def _flat_tree_clear(devtools: Any, px: float, py: float) -> bool:
+    """Whether the element the browser hits at ``(px, py)`` on the page, and
+    every element it renders in up to the page's root, takes a press and
+    shows, as Chromium's DOM tree has it: the slot a node renders in, in a
+    closed shadow root too (where ``assignedSlot`` is null to the page's
+    scripts, so a walk there skips the box around the slot), and the frame
+    around each document. None inert, the nearest ``aria-disabled`` not
+    "true", and each element in a closed shadow root shown as laid out
+    (:data:`_CLOSED_BOX_JS`). False when the browser answers none of it."""
+    from playwright.sync_api import Error as PlaywrightError
+
+    unanswered = (PlaywrightError, KeyError, TypeError)
+    try:
+        hit = devtools.send(
+            "DOM.getNodeForLocation",
+            {"x": round(px), "y": round(py), "includeUserAgentShadowDOM": False},
+        )["backendNodeId"]
+        root = devtools.send("DOM.getDocument", {"depth": -1, "pierce": True})["root"]
+    except unanswered:
+        return False
+    nodes: dict[int, Any] = {}
+    up: dict[int, int] = {}
+    closed: set[int] = set()
+    stack: list[tuple[Any, int | None, bool]] = [(root, None, False)]
+    while stack:
+        node, parent, hidden = stack.pop()
+        key = node["backendNodeId"]
+        nodes[key] = node
+        slot = node.get("assignedSlot")
+        if slot:
+            up[key] = slot["backendNodeId"]
+        elif parent is not None:
+            up[key] = parent
+        if hidden:
+            closed.add(key)
+        for shadow in node.get("shadowRoots", []):
+            stack.append(
+                (shadow, key, hidden or shadow.get("shadowRootType") == "closed")
+            )
+        for child in node.get("children", []):
+            stack.append((child, key, hidden))
+        if "contentDocument" in node:
+            stack.append((node["contentDocument"], key, hidden))
+    if hit not in nodes:
+        return False
+    aria: bool | None = None
+    key: int | None = hit
+    while key is not None:
+        node = nodes[key]
+        if node["nodeType"] == 1:
+            pairs = node.get("attributes", [])
+            attrs = dict(zip(pairs[::2], pairs[1::2]))
+            if "inert" in attrs:
+                return False
+            if aria is None and "aria-disabled" in attrs:
+                aria = attrs["aria-disabled"].strip().lower() == "true"
+            if key in closed:
+                try:
+                    found = devtools.send("DOM.resolveNode", {"backendNodeId": key})
+                    shown = devtools.send(
+                        "Runtime.callFunctionOn",
+                        {
+                            "objectId": found["object"]["objectId"],
+                            "functionDeclaration": _CLOSED_BOX_JS,
+                            "returnByValue": True,
+                        },
+                    )["result"].get("value")
+                    devtools.send(
+                        "Runtime.releaseObject",
+                        {"objectId": found["object"]["objectId"]},
+                    )
+                except unanswered:
+                    return False
+                if shown is not True:
+                    return False
+        key = up.get(key)
+    return aria is not True
+
+
 #: Whether ``el``, pressed at ``[x, y]`` in its own document, ``[px, py]``
 #: on the page, where ``hit`` was hit before the pointer came, is still
 #: there as it was: still on the page (in list row ``row``, when given), each
@@ -4735,7 +4967,9 @@ _TO_TOP_JS = "(el, [x, y]) => {" + _HIT_JS + "return toTop(x, y);\n}"
 #: elements from the one hit there up to ``el`` (``row``) still ``chain``,
 #: those from ``hit`` up before. Anything a hover brings up or puts there
 #: instead (a label, a Preview button, inside ``el`` or not), or wraps
-#: around ``hit`` in place, is another element hit or another chain.
+#: around ``hit`` in place, is another element hit or another chain; a label
+#: around it that takes another control as the pointer comes (``for`` set
+#: on hover) keeps the chain, and is found again (``labelledElsewhere``).
 _STILL_HIT_JS = (
     "(el, [hit, chain, row, x, y, px, py, offsets]) => {"
     + _HIT_JS
@@ -4750,13 +4984,14 @@ _STILL_HIT_JS = (
   }
   const now = chainOf(hitAt(x, y), row || el);
   return !!now && now.length === chain.length && now.every((e, i) => e === chain[i])
-    && chain[0] === hit && inside(hit, el);
+    && chain[0] === hit && inside(hit, el) && !labelledElsewhere(hit, row || el);
 }"""
 )
 
 #: Whether the element ``hit`` takes a press, as does every element up from
 #: it to the root, and on through each frame around it to the page's root:
-#: none :disabled (a disabled fieldset's buttons too) or inert, none from
+#: none :disabled (a disabled fieldset's buttons too, but for what is in
+#: its first legend, as the button there is not) or inert, none from
 #: ``hit`` to ``top`` (the control, or its list row) aria-disabled "true",
 #: and from ``top`` up, the nearest aria-disabled not "true" (a button's
 #: "false" overrides a "true" above it, as the accessibility tree has it).
@@ -4766,11 +5001,15 @@ _HIT_PRESSABLE_JS = (
     "(hit, top) => {"
     + _HIT_JS
     + """
-  let e = hit, below = true, aria = null;
+  let e = hit, below = true, aria = null, prev = null;
   while (e) {
     const own = e.hasAttribute('aria-disabled')
       ? e.getAttribute('aria-disabled').trim().toLowerCase() === 'true' : null;
-    if (e.hasAttribute('inert') || e.matches(':disabled')) return false;
+    if (e.hasAttribute('inert')) return false;
+    if (e.matches(':disabled') && !(e.localName === 'fieldset' && prev
+        && prev === [...e.children].find(c => c.localName === 'legend'))) {
+      return false;
+    }
     if (e === top) below = false;
     if (own !== null && aria === null && !below) aria = own;
     if (own && (below || e === top)) return false;
@@ -4785,6 +5024,7 @@ _HIT_PRESSABLE_JS = (
       }
       if (!up) return false;
     }
+    prev = e;
     e = up;
   }
   return aria !== true;
@@ -4807,9 +5047,15 @@ _PRESSABLE_JS = """el => {
 
 #: Whether a control paints: visible, and at an opacity above 0, as is
 #: every box it renders in (through the slot it renders in and across
-#: shadow hosts).
+#: shadow hosts; checkVisibility also through a slot in a closed shadow
+#: root, out of reach of the walk).
 _PAINTED_JS = """el => {
-  if (getComputedStyle(el).visibility !== 'visible') return false;
+  const own = getComputedStyle(el);
+  if (own.visibility !== 'visible') return false;
+  if (own.display !== 'contents' && el.checkVisibility
+      && !el.checkVisibility({checkOpacity: true, checkVisibilityCSS: true})) {
+    return false;
+  }
   for (let e = el; e; e = e.assignedSlot || e.parentElement
        || (e.parentNode && e.parentNode.host) || null) {
     const s = getComputedStyle(e);
@@ -5037,6 +5283,23 @@ class _PlaywrightPager:
         k.pointer_at, k.pointer_hit = point, aimed
         return point
 
+    def _takes_press_unhovered(self, anchor_id: str) -> None:
+        """``STALE_PAGE`` when the anchor's first shown element, the pointer
+        not on it, does not take a press where it is hit (a disabled button
+        in it too); nothing when none shows, or none of it is hit."""
+        k = self.k
+        handle = self._shown_element(anchor_id)
+        if handle is None:
+            return
+        try:
+            hit = k._aim(handle)[2]
+        except Escalation:
+            return
+        if not handle.evaluate(_PRESSABLE_JS) or not hit.evaluate(
+            _HIT_PRESSABLE_JS, handle
+        ):
+            raise Escalation("STALE_PAGE", "the control does not take a press")
+
     def _still_under(
         self, anchor_id: str, point: tuple[float, float], disabled: str = "STALE_PAGE"
     ) -> Any:
@@ -5056,6 +5319,7 @@ class _PlaywrightPager:
             or not handle.evaluate(
                 _STILL_HIT_JS, [hit, chain, None, x, y, px, py, offsets]
             )
+            or (offsets and not self.k._frames_true(handle, x, y, px, py))
         ):
             raise Escalation(
                 "STALE_PAGE", "the control is no longer where the pointer rests"
@@ -5159,6 +5423,9 @@ class _PlaywrightPager:
         self._copy_point = None
 
         def point() -> tuple[float, float]:
+            # A Copy shown on the body before the pointer comes is checked
+            # first: brought onto the body, the pointer may enter it there.
+            self._takes_press_unhovered(self.a["copy_anchor"])
             self._point_at_body()
             self.k.settle()
             shown = self.page_digest()
