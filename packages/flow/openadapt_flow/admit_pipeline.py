@@ -349,9 +349,9 @@ def prepare_admission(
     if not paths:
         return stop(
             "needs_recording",
-            "no recording yet: record this task once with OpenAdapt Capture",
+            "no recording yet: record this task with OpenAdapt Capture",
             record_next=candidate_next
-            or [{"code": "record", "instruction": "Record the task once."}],
+            or [{"code": "record", "instruction": "Record the task."}],
         )
 
     compiled: list[Path] = []

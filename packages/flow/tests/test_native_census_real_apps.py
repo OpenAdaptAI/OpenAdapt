@@ -15,6 +15,7 @@ ambiguous, distinct record ids pick the recorded row, a unique row runs.
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import subprocess
@@ -77,6 +78,12 @@ try {
     $window.Height = 360
     $window.Left = 40
     $window.Top = 40
+    # Hosted runners keep other windows open; stay above them so the test
+    # points hit this window's rows.
+    $window.WindowStartupLocation = 'Manual'
+    $window.WindowState = 'Normal'
+    $window.Topmost = $true
+    $window.ShowActivated = $true
     $list = New-Object System.Windows.Controls.ListBox
     foreach ($row in $rows) {
         $item = New-Object System.Windows.Controls.ListBoxItem
@@ -95,8 +102,12 @@ try {
         [void]$list.Items.Add($item)
     }
     $window.Content = $list
+    $window.add_Loaded({ [void]$window.Activate() })
     $window.add_ContentRendered({
         if ([System.IO.File]::Exists($ReadyPath)) { return }
+        $window.WindowState = 'Normal'
+        $window.Topmost = $true
+        [void]$window.Activate()
         $helper = [System.Windows.Interop.WindowInteropHelper]::new($window)
         $signal = @{
             event = 'content_rendered'
@@ -116,6 +127,27 @@ try {
 """.replace("__TITLE__", TITLE)
 
 
+def _raise_windows_hwnd(hwnd: int, user32: Any = None) -> None:
+    """Restore the owned window and put it above every non-topmost window.
+
+    Windows may refuse any of these calls (foreground locks, missing user32);
+    the point check that follows decides whether the window is reachable.
+    """
+    if user32 is None:
+        user32 = getattr(getattr(ctypes, "windll", None), "user32", None)
+    handle = ctypes.c_void_p(hwnd)
+    for name, args in (
+        ("ShowWindow", (handle, 9)),  # SW_RESTORE
+        # HWND_TOPMOST; SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW
+        ("SetWindowPos", (handle, ctypes.c_void_p(-1), 0, 0, 0, 0, 0x0043)),
+        ("SetForegroundWindow", (handle,)),
+    ):
+        try:
+            getattr(user32, name)(*args)
+        except (AttributeError, OSError):
+            pass
+
+
 def _wpf_points_ready(auto, items: list[Any], pid: int) -> tuple[bool, str]:
     """Require the points used by the tests to hit their owned rendered rows."""
     for index, item in enumerate(items):
@@ -132,9 +164,13 @@ def _wpf_points_ready(auto, items: list[Any], pid: int) -> tuple[bool, str]:
             if hit is None:
                 return False, f"row={index} bounds={bounds} point={point} has no hit"
             hit_pid, hit_type = hit.ProcessId, hit.ControlTypeName
+            try:
+                hit_name = str(hit.Name or "")[:60]
+            except Exception:  # The occluder's name is only a diagnostic.
+                hit_name = "<unreadable>"
             detail = (
                 f"row={index} bounds={bounds} point={point} "
-                f"hit_pid={hit_pid} hit_type={hit_type}"
+                f"hit_pid={hit_pid} hit_type={hit_type} hit_name={hit_name!r}"
             )
             if hit_pid != pid:
                 return False, detail + " is outside the owned process"
@@ -225,6 +261,7 @@ def wpf_worklist(tmp_path: Path):
                     latest_probe_state = f"row_count_mismatch: UIA exposes {len(items)} of {len(rows)} rows"
                     return None
                 latest_probe_state = "point_discovery"
+                _raise_windows_hwnd(hwnd)
                 ready, point_detail = _wpf_points_ready(auto, items, proc.pid)
                 outcome = "points_ready" if ready else "points_unproven"
                 latest_probe_state = f"{outcome}: {point_detail}"

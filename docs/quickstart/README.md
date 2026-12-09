@@ -82,7 +82,7 @@ about 30 seconds.
   if they're missing (about 2.6 GB unpacked), installs OpenEMR, and adds
   synthetic API clients. Later runs reuse the running copy and restore its
   baseline.
-- **Act 1, show it once.** The referral as it was demonstrated once in
+- **Act 1, show it.** The referral as it was demonstrated in
   OpenEMR: the recorded actions of the certified referral program, the same
   program behind the site's OpenEMR Seals
   (`benchmark/openemr_local/referral_program/`). It was compiled with the

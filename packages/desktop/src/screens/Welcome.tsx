@@ -6,7 +6,7 @@ import { ChoiceButton } from "../ui/simple";
 const STEPS = [
   {
     title: "Show it",
-    body: "Do the workflow once on test data, or have an AI agent do it, in the app where it's normally done.",
+    body: "Do the workflow on test data, or have an AI agent do it, in the app where it's normally done.",
   },
   {
     title: "Check it",
@@ -30,9 +30,9 @@ export function Welcome({
   return (
     <div className="content simple welcome">
       <section className="welcome-hero">
-        <h1>Do a workflow once. OpenAdapt repeats it.</h1>
+        <h1>Show OpenAdapt a workflow. OpenAdapt repeats it.</h1>
         <p className="welcome-lead">
-          A person or an AI agent does a workflow once, in any app. OpenAdapt
+          A person or an AI agent does a workflow in any app. OpenAdapt
           turns it into a program that repeats the workflow with new inputs
           and checks each save by reading it back. When something doesn't
           match, it stops and asks instead of guessing. It suits high-stakes
@@ -63,7 +63,7 @@ export function Welcome({
         />
         <ChoiceButton
           title="Show OpenAdapt your workflow"
-          sub="Pick the app, then do the workflow once, or have a connected AI agent do it."
+          sub="Pick the app, then do the workflow, or have a connected AI agent do it."
           onClick={onShow}
         />
       </div>

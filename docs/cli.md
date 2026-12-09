@@ -42,7 +42,7 @@ pass the same literal path to Flow.
 
 `openadapt-flow` presents the 15 shared engine tasks. Launcher operations such
 as `demo quickstart`, `record capture`, `services agent`, `setup doctor`, and
-`wrap` stay in `openadapt`. `wrap` runs an agent task once and reuses its checked
+`wrap` stay in `openadapt`. `wrap` runs an agent task and reuses its checked
 compiled tool. Run `openadapt wrap --help` for its installed options. The
 `openadapt-agent` command and other module entrypoints keep their existing grammar.
 

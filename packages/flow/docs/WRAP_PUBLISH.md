@@ -1,6 +1,6 @@
 # Publish a wrapped task as an API
 
-`openadapt wrap` runs an agent task once, compiles it into a checked program
+`openadapt wrap` runs an agent task, compiles it into a checked program
 and reuses that program. `openadapt wrap publish` uploads the program to
 OpenAdapt Cloud, which runs it for you behind an HTTPS endpoint. Each call
 returns a receipt that says whether the write was read back from the system
@@ -98,7 +98,7 @@ openadapt wrap --task task.json --request-id first-run \
    key is encrypted under `OPENADAPT_JIT_KEY_PASSPHRASE` if you set it, else
    under a passphrase derived from this computer's local key, so you aren't
    asked for one. Input values are stored as digests, never as text. The
-   agent then does the task once, and its one save goes ahead after the
+   agent then does the task, and its one save goes ahead after the
    right-record check; a second save is refused.
 2. **After the run:** it shows the record checks that decide VERIFIED from
    now on and the program's steps, and asks `Admit this program if its test
