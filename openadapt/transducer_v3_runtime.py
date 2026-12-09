@@ -83,6 +83,13 @@ _EDIT_ACTION_TYPES = frozenset(
 )
 _MAX_HANDOFFS = 3
 
+#: Actions that click or submit a control on screen: only one of these, never
+#: an API call, shell command or file write that happens to name ``Save``,
+#: tells which form a Save submitted.
+_UI_SUBMIT_TYPES = frozenset(
+    {"click", "left_click", "double_click", "tap", "press", "submit", "fill_form"}
+)
+
 
 def _no_exec(cmd: str) -> tuple[int, str, str]:
     return 1, "", "no container_exec_fn configured"
@@ -410,32 +417,27 @@ _LIST_MARK = rf"(?:(?:{_BULLET}|\d{{1,3}}[.)])[^\S\n]+)?"
 #: The start of a line or field, where a label counts, after any list mark.
 _FIELD_START = rf"(?:^|[\n\r|;,])[^\S\n]*{_LIST_MARK}"
 
-#: Words and acronyms a field label is made of (``Order ID:12345``,
-#: ``status:Cancelled``, ``DOB:1990-01-01``): never a URI's scheme, in any case.
-_LABEL_WORDS = (
-    "id|no|nr|dob|ssn|mrn|npi|qty|zip|pin|ref|code|num|date|time|type|name|"
-    "note|notes|status|dose|unit|rate|cost|role|plan|form|item|part|dept|site|"
-    "room|ward|diag|desc|text|memo|addr|city|state|phone|email|order|total|"
-    "price|count|value|level|grade|stage|phase|score|title|label|owner|group|"
-    "class|batch|alert|error|description|comment|comments|reason|priority|"
-    "route|weight|height|amount|quantity|address|account|category|subject|"
-    "message|location|contact|start|end|due|age|sex|gender"
+#: Registered and widely used URI schemes (``sms:5550101``, ``xmpp:room``,
+#: ``Matrix:room``), in any case: a ``scheme:rest`` token is a URI only for
+#: one of these or a ``://``, so any other word before a colon (``Order
+#: Number:12345``, ``status:Cancelled``) is a label's.
+_URI_SCHEMES = (
+    "https?|mailto|tel|sms|sips?|urn|ftps?|sftp|ssh|git|ircs?|xmpp|matrix|"
+    "ldaps?|data|file|geo|wss?|blob|cid|mid|news|nntp|magnet|about|slack|"
+    "teams|zoommtg|skype|facetime|whatsapp|signal|tg|discord"
 )
 
-#: A registered URI scheme (``sms:5550101``, ``mailto:a@b.test``): a single
-#: word after a semicolon spelled as one is a value, never a field
-#: (:data:`_NEXT_FIELD`).
-_KNOWN_SCHEME = r"(?i:https?|ftp|mailto|tel|sms|sip|urn|data|file)"
+#: A known scheme (:data:`_URI_SCHEMES`) as a whole word right before its colon.
+_KNOWN_SCHEME = rf"(?i:{_URI_SCHEMES})(?![A-Za-z0-9+.-])"
 
-#: A URI token (``https://x.test``, ``xmpp:12345``, ``XMPP:room``,
-#: ``Matrix:room``, ``mailto:team@example.test``), the one rule that tells a
+#: A URI token (``https://x.test``, ``custom://x``, ``xmpp:12345``,
+#: ``XMPP:room``, ``mailto:team@example.test``), the one rule that tells a
 #: value from a ``Label:``: a scheme, its rest right after its colon, that is
-#: a ``://``, or a scheme that is no label word (:data:`_LABEL_WORDS`) in any
-#: case. A label word is never a scheme (``ID:12345``, ``Status:Cancelled``,
-#: ``status:Cancelled``).
+#: a ``://`` or a known scheme (:data:`_KNOWN_SCHEME`). Any other word is a
+#: label's (``ID:12345``, ``Order Number:12345``, ``status:Cancelled``).
 _URI = (
     r"(?<![\w.+-])(?:[A-Za-z][A-Za-z0-9+.-]*:(?=//)"
-    rf"|(?!(?i:{_LABEL_WORDS}):)[A-Za-z][A-Za-z0-9+.-]*:(?=[^\s:=]))"
+    rf"|{_KNOWN_SCHEME}:(?=[^\s:=]))"
 )
 _LABEL_SEP = r"[:=](?!//)"
 
@@ -468,8 +470,9 @@ _LABEL_AHEAD = _label_ahead()
 #: (``Ships Monday; call first.``, ``Ships Monday; contact mailto:a@b.test``,
 #: ``Ships Monday; Contact XMPP:room``). After a semicolon, one word alone
 #: before its separator always starts a field (``; priority:High``, ``;
-#: route:oral``), but for a registered scheme (``; sms:5550101``) or a
-#: ``://``; a longer clause starts one only where its last word is no URI.
+#: route:oral``), but for a URI scheme (``; sms:5550101``, ``; xmpp:room``)
+#: or a ``://``; a longer clause starts one only where its last word is no
+#: URI (``; Contact XMPP:room`` stays in the value).
 _NEXT_FIELD = (
     rf"(?:;(?=[^\S\n]*(?!{_KNOWN_SCHEME}:)[A-Za-z][\w-]*[^\S\n]*{_LABEL_SEP}"
     rf"(?=[^\s:=]))|[,;](?={_LABEL_AHEAD}))"
@@ -606,9 +609,18 @@ _UNITS: dict[str, str] = {
     ).split()},
 }  # fmt: skip
 
-#: A whole number or decimal, with one decimal point at most (``1.2.3`` is
-#: none): the only value a unit may follow.
-_NUMBER = re.compile(r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)")
+#: A sign a quantity may carry (``-5``, ``\u22125``, ``\u00b15``).
+_SIGN = "[-+\u2212\u2013\u2014\u00b1]"
+
+#: A whole quantity's number: its sign, thousands groups and decimals with
+#: it (``\u2212123``, ``1,123``, ``1,234,567.89``, ``.5``), one decimal
+#: point at most (``1.2.3`` is none). The runtime's values and the form
+#: latch read a number the same way, so ``\u2212123 Mg`` and ``1,123 Mg``
+#: keep their unit's case wherever they are compared.
+_QUANTITY_NUMBER = rf"{_SIGN}?(?:(?:\d{{1,3}}(?:,\d{{3}})+(?!\d)|\d+)(?:\.\d+)?|\.\d+)"
+
+#: A whole number (:data:`_QUANTITY_NUMBER`): the only value a unit may follow.
+_NUMBER = re.compile(_QUANTITY_NUMBER)
 
 #: Where a quantity found in running text may start: never inside a longer
 #: number or word, nor after a sign, thousands separator or fraction bar
@@ -1836,13 +1848,20 @@ class TransducerV3Hooks:
         )
         if ambiguous:
             ep.ambiguous_save_commit = state.next_commit_index
-        elif found and any(n.in_form and n.container == submit for n in new):
-            # Only a click on a submit control the screen shows, in one form,
-            # that submitted that form's own fields tells what was saved. Any
-            # other commit (a file write, an API call, an ``Archive`` click
-            # the screen does not show, or one in no form beside form A's
-            # draft) says nothing of which form the ambiguous Save submitted,
-            # though a draft is still on screen, so it leaves it standing.
+        elif (
+            found
+            and submit
+            and (_type(action) in _UI_SUBMIT_TYPES or bool(raw.get("form_plan")))
+            and any(n.in_form for n in new)
+            and all(n.container == submit for n in new if n.in_form)
+        ):
+            # Only a click on a submit control the screen shows, in one named
+            # form, that submitted that form's own fields and nothing else
+            # tells what was saved. Any other commit (a file write, an API
+            # call naming ``Save``, an ``Archive`` click the screen does not
+            # show, or a toolbar button in no form beside a draft in no form,
+            # ``""`` being no form) says nothing of which form the ambiguous
+            # Save submitted, so it leaves it standing.
             ep.ambiguous_save_commit = 0
         if local and not remote:
             ep.workspace_commits += 1
@@ -4133,10 +4152,20 @@ class TransducerV3Hooks:
             forms = {w.container for w in typed if w.container}
         else:
             forms = {ep.submitted_form} if ep.submitted_form else set()
+        # Another obligation's field whose label is this one's but for its
+        # unit's case (``Weight (mg)`` beside ``Weight (Mg)``) is its own,
+        # never this one's, as for a saved write (:func:`_own_entries`).
+        siblings = {
+            _unit_label(o.label)
+            for o in ep.obligations
+            if o is not ob and _unit_case_sibling(o.label, ob.label)
+        }
         groups: dict[tuple[str, str], list[tuple[str, str]]] = {
-            ("", ""): _field_entries(text, exact)
+            ("", ""): _own_entries(text, exact, siblings)
         }
         for label, place, v, view in ep.reopened_fields:
+            if _unit_label(label) in siblings:
+                continue
             if names(label, view, place):
                 if not forms or place in ("", _TEXT) or place in forms:
                     # Judged under the label it showed (``weight (Mg)``).

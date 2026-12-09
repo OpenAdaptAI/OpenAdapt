@@ -30,8 +30,11 @@ from typing import TYPE_CHECKING, Any
 
 from openadapt.transducer_shell_and_egress import ImmutableOracleGuard
 from openadapt.transducer_v3_runtime import (
+    _QUANTITY_NUMBER,
+    _QUANTITY_START,
+    _SIGN,
     _UNITS,
-    _norm_value,
+    _squash,
     _unit_label,
     observation_state_prefix,
 )
@@ -412,18 +415,11 @@ _FIELD_VALUE_RE = re.compile("\x1e([^\x1e\x1f]*)\x1f([^\x1e]*)\x1e")
 #: (``%``, ``°C``, ``µg``).
 _UNIT_CHAR = r"(?:[^\W\d_]|[%°])"
 
-#: A sign a quantity may carry (``-5``, ``\u22125``, ``\u00b15``).
-_SIGN = "[-+\u2212\u2013\u2014\u00b1]"
-
-#: A whole quantity's number: its sign, thousands groups and decimals with
-#: it (``\u2212123``, ``1,123``, ``1,234,567.89``, ``.5``), never a part of
-#: one (``123`` of ``1,123``), starting after no word, number, sign, point,
-#: fraction bar or thousands separator; a comma after a word is a list's
-#: (``123 Mg,123 Mg``).
-_LATCH_NUMBER = (
-    rf"(?<![\w./+\-\u2212\u2013\u2014\u00b1])(?<!\d,)"
-    rf"({_SIGN}?(?:\d{{1,3}}(?:,\d{{3}})+(?!\d)|\d+)(?:\.\d+)?|{_SIGN}?\.\d+)"
-)
+#: A whole quantity's number (:data:`_QUANTITY_NUMBER`), never a part of
+#: one (``123`` of ``1,123``), starting where a quantity may
+#: (:data:`_QUANTITY_START`); a comma after a word is a list's (``123
+#: Mg,123 Mg``).
+_LATCH_NUMBER = rf"{_QUANTITY_START}({_QUANTITY_NUMBER})"
 
 #: A whole quantity, its number (:data:`_LATCH_NUMBER`) and the unit after
 #: it, with or without a space, a compound unit whole (``5 mg/dL``,
@@ -471,14 +467,40 @@ def _jaccard(a: frozenset[str], b: frozenset[str]) -> float:
     return len(a & b) / len(union) if union else 1.0
 
 
+#: A number, date or quantity in a value, read whole: its sign, every
+#: component of a date, time or grouped number in order (``2026-12-09``,
+#: ``12/09/2026``, ``1,123``, ``10:30``), and the unit after it, if any
+#: (``\u2212123 Mg``, ``5 %``, ``37 \u00b0C``, ``.5 mg``).
+_STRUCTURED_RE = re.compile(
+    rf"(?<![\w.])({_SIGN}?(?:\d+(?:[-/.:,]\d+)*|\.\d+))"
+    rf"(?:[^\S\n]*({_UNIT_CHAR}+(?:/{_UNIT_CHAR}+)?)(?![\w/%\u00b0]))?"
+)
+
+
+def _structured(text: str) -> tuple[str, ...]:
+    """Every number, date and quantity in ``text`` (:data:`_STRUCTURED_RE`),
+    in order, each exactly as shown but for spacing: ``2026-12-09`` is not
+    ``2026-09-12``, ``-5`` is not ``+5``, and ``5 Mg`` is not ``5 mg``."""
+    out = []
+    for m in _STRUCTURED_RE.finditer(text):
+        unit = m.group(2) or ""
+        known = unit.lower() in _UNITS or unit.split("/")[0].lower() in _UNITS
+        out.append(f"{m.group(1)} {unit}" if unit and known else m.group(1))
+    return tuple(out)
+
+
 def _same_field_value(old: str, new: str, similarity: float) -> bool:
-    """One field's value submitted again: the same quantities, each as often
-    and exactly (``5 Mg`` is not ``5 mg``), and words that overlap by at
-    least ``similarity`` in any order (``Yesterday, package arrived.`` for
-    ``Package arrived yesterday.``). Compared field by field, so two
-    fields' values swapped (``5`` and ``7``) are never the same."""
+    """One field's value submitted again: the same numbers, dates and
+    quantities in the same order, each exactly (``2026-12-09`` is not
+    ``2026-09-12``, ``-5`` is not ``+5``, ``5 Mg`` is not ``5 mg``:
+    :func:`_structured`), and words that overlap by at least ``similarity``
+    in any order (``Yesterday, package arrived.`` for ``Package arrived
+    yesterday.``). Compared field by field, so two fields' values swapped
+    (``5`` and ``7``) are never the same."""
     if old == new:
         return True
+    if _structured(old) != _structured(new):
+        return False
     if Counter(_quantity_list(old)) != Counter(_quantity_list(new)):
         return False
     return _jaccard(_semantic_tokens(old), _semantic_tokens(new)) >= similarity
@@ -488,7 +510,7 @@ def _field_value(source: Any, value: Any) -> str:
     """The value typed into the field ``source`` names (its label, DOM id
     and selector), bound to that field: ``""`` for a source that names no
     field (a bare ``type``). The label as labels compare, its unit's case kept
-    (``weight (Mg)``), and the value as values compare (``5 Mg``), so
+    (``weight (Mg)``), and the value with its case kept (``5 Mg``), so
     swapping two fields' values, or a unit's case, is other content."""
     raw = _get(source, "raw_action")
     raw = raw if isinstance(raw, Mapping) else {}
@@ -512,7 +534,9 @@ def _field_value(source: Any, value: Any) -> str:
         return re.sub("[\x1e\x1f]", " ", text)
 
     field_key = bare(f"{_unit_label(label)}|{dom_id}|{at}")
-    shown = bare(_norm_value(str(value)))
+    # Its case kept, a unit's anywhere in it (``Arrived, 5 Mg``): words
+    # compare in any case (:func:`_same_field_value`), a unit never.
+    shown = bare(_squash(str(value)))
     return f"{_FIELD_MARK}{field_key}{_VALUE_MARK}{shown}{_FIELD_MARK}"
 
 

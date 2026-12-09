@@ -8,12 +8,14 @@ imports and lazy optional bridges to ``openadapt_types``,
 
 from __future__ import annotations
 
+import bisect
 import copy
 import enum
 import hashlib
 import inspect
 import json
 import os
+import random
 import re
 import struct
 import sys
@@ -1268,70 +1270,93 @@ class TransducerReceipt:
         )
 
 
-class _GapText:
-    """Text edited near a cursor, as views ``(text, start, end)`` of strings
-    before it and after it (the nearest last), so moving the cursor, or
-    editing where it is, copies only what it reads or writes, never the
-    rest of the text: a run of edits that each lie near the last costs what
-    the cursor moves, not the text's length each time."""
+class _Rope:
+    """Text edited anywhere, as views ``(text, start, end)`` of strings held
+    in a balanced tree (a treap keyed by position), so reading or replacing
+    a span copies only that span and walks one path of the tree: edits far
+    apart cost no more than edits side by side, never the distance between
+    them, and never the text's length."""
+
+    __slots__ = ("_rng", "root")
 
     def __init__(self, text: str) -> None:
-        self.before: list[tuple[str, int, int]] = []
-        self.after: list[tuple[str, int, int]] = [(text, 0, len(text))] if text else []
-        self.at = 0
-        self.size = len(text)
+        # Fixed priorities: the same text always builds the same tree.
+        self._rng = random.Random(0)
+        self.root: list[Any] | None = self._node(text, 0, len(text)) if text else None
 
-    def _move(self, pos: int) -> None:
-        while self.at > pos:
-            s, a, b = self.before.pop()
-            if self.at - (b - a) >= pos:
-                self.after.append((s, a, b))
-                self.at -= b - a
-            else:
-                cut = b - (self.at - pos)
-                self.before.append((s, a, cut))
-                self.after.append((s, cut, b))
-                self.at = pos
-        while self.at < pos:
-            s, a, b = self.after.pop()
-            if self.at + (b - a) <= pos:
-                self.before.append((s, a, b))
-                self.at += b - a
-            else:
-                cut = a + (pos - self.at)
-                self.before.append((s, a, cut))
-                self.after.append((s, cut, b))
-                self.at = pos
+    @property
+    def size(self) -> int:
+        return self.root[6] if self.root else 0
+
+    def _node(self, s: str, a: int, b: int) -> list[Any]:
+        # [text, start, end, priority, left, right, size]
+        return [s, a, b, self._rng.random(), None, None, b - a]
+
+    @staticmethod
+    def _fix(t: list[Any]) -> list[Any]:
+        t[6] = (t[4][6] if t[4] else 0) + (t[2] - t[1]) + (t[5][6] if t[5] else 0)
+        return t
+
+    def _split(
+        self, t: list[Any] | None, k: int
+    ) -> tuple[list[Any] | None, list[Any] | None]:
+        """``t`` as the tree of its first ``k`` characters and the rest."""
+        if t is None:
+            return None, None
+        left = t[4][6] if t[4] else 0
+        own = t[2] - t[1]
+        if k <= left:
+            lo, t[4] = self._split(t[4], k)
+            return lo, self._fix(t)
+        if k >= left + own:
+            t[5], hi = self._split(t[5], k - left - own)
+            return self._fix(t), hi
+        # Inside this view: two views of the same string, nothing copied.
+        cut = t[1] + k - left
+        tail = self._node(t[0], cut, t[2])
+        tail[3], tail[5] = t[3], t[5]
+        t[2], t[5] = cut, None
+        return self._fix(t), self._fix(tail)
+
+    @classmethod
+    def _merge(cls, a: list[Any] | None, b: list[Any] | None) -> list[Any] | None:
+        if a is None or b is None:
+            return a or b
+        if a[3] > b[3]:
+            a[5] = cls._merge(a[5], b)
+            return cls._fix(a)
+        b[4] = cls._merge(a, b[4])
+        return cls._fix(b)
 
     def slice(self, lo: int, hi: int) -> str:
         """The text from ``lo`` to ``hi``."""
-        self._move(lo)
-        out, need, i = [], hi - lo, len(self.after) - 1
-        while need > 0 and i >= 0:
-            s, a, b = self.after[i]
-            out.append(s[a : a + min(need, b - a)])
-            need -= b - a
-            i -= 1
+        out: list[str] = []
+
+        def walk(t: list[Any] | None, lo: int, hi: int) -> None:
+            if t is None or hi <= 0 or lo >= t[6]:
+                return
+            left = t[4][6] if t[4] else 0
+            own = t[2] - t[1]
+            if lo < left:
+                walk(t[4], lo, hi)
+            a, b = max(lo - left, 0), min(hi - left, own)
+            if a < b:
+                out.append(t[0][t[1] + a : t[1] + b])
+            if hi > left + own:
+                walk(t[5], lo - left - own, hi - left - own)
+
+        walk(self.root, lo, hi)
         return "".join(out)
 
     def replace(self, lo: int, hi: int, text: str) -> None:
         """The text from ``lo`` to ``hi`` replaced with ``text``."""
-        self._move(lo)
-        need = hi - lo
-        while need > 0:
-            s, a, b = self.after.pop()
-            if b - a > need:
-                self.after.append((s, a + need, b))
-                break
-            need -= b - a
-        if text:
-            self.after.append((text, 0, len(text)))
-        self.size += len(text) - (hi - lo)
+        head, rest = self._split(self.root, lo)
+        _gone, tail = self._split(rest, hi - lo)
+        mid = self._node(text, 0, len(text)) if text else None
+        self.root = self._merge(self._merge(head, mid), tail)
 
     def __str__(self) -> str:
-        return "".join(s[a:b] for s, a, b in self.before) + "".join(
-            s[a:b] for s, a, b in reversed(self.after)
-        )
+        return self.slice(0, self.size)
 
 
 class OpaqueCredentialVault:
@@ -1425,7 +1450,7 @@ class OpaqueCredentialVault:
         )
 
         first, emitted = self._redact_pass(value, items)
-        text = _GapText(first)
+        text = _Rope(first)
 
         def whole(at: int, left: bool) -> int:
             # ``at`` moved out of any handle it falls inside.
@@ -1477,11 +1502,15 @@ class OpaqueCredentialVault:
         # A handle already in the text (``form-vault://demo-code``,
         # redacted once on screen, again for the WAL) stays as it is: no
         # secret is ever found inside one (``code`` in ``demo-code``).
-        handles = [
-            (m.start(), m.end())
-            for key_name in sorted((k for k, _s in items), key=len, reverse=True)
-            for m in re.finditer(re.escape(f"{self.HANDLE_PREFIX}{key_name}"), value)
-        ]
+        handles = _disjoint(
+            [
+                (m.start(), m.end())
+                for key_name in sorted((k for k, _s in items), key=len, reverse=True)
+                for m in re.finditer(
+                    re.escape(f"{self.HANDLE_PREFIX}{key_name}"), value
+                )
+            ]
+        )
         for key_name, secret in items:
             # In any case: a screen may show a secret upper- or lowercased,
             # by Unicode case folding (``SYNTHΣ9`` for ``Synthσ9``,
@@ -1563,18 +1592,36 @@ def _last_executed_commit(commits: Sequence[SagaCommitRecord]) -> int:
 def _outside(
     start: int, end: int, holes: Sequence[tuple[int, int]]
 ) -> list[tuple[int, int]]:
-    """The non-empty pieces of ``[start, end)`` outside every ``hole``."""
-    pieces = [(start, end)]
-    for hs, he in holes:
-        pieces = [
-            piece
-            for a, b in pieces
-            for piece in (
-                [(a, b)] if b <= hs or he <= a else [(a, min(b, hs)), (max(a, he), b)]
-            )
-            if piece[0] < piece[1]
-        ]
+    """The non-empty pieces of ``[start, end)`` outside every ``hole``,
+    ``holes`` sorted, apart and not touching (:func:`_disjoint`): found by
+    bisection, so each span reads only the holes inside it, never all of
+    them."""
+    pieces = []
+    i = bisect.bisect_right(holes, (start, end)) - 1
+    i = max(i, 0)
+    while i < len(holes) and holes[i][1] <= start:
+        i += 1
+    at = start
+    while i < len(holes) and holes[i][0] < end:
+        hs, he = holes[i]
+        if hs > at:
+            pieces.append((at, hs))
+        at = max(at, he)
+        i += 1
+    if at < end:
+        pieces.append((at, end))
     return pieces
+
+
+def _disjoint(spans: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
+    """``spans`` sorted, each overlapping or touching run of them one."""
+    out: list[tuple[int, int]] = []
+    for a, b in sorted(spans):
+        if out and a <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], b))
+        else:
+            out.append((a, b))
+    return out
 
 
 class WriteAheadSagaLog:

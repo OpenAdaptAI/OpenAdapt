@@ -8269,10 +8269,17 @@ def test_r23_a_bare_ambiguous_save_survives_a_restart_until_a_clear_save(
     assert run(wal, [{"type": "click"}], _r14_blank()) == 1  # after a restart
     clear = tmp_path / "clear.jsonl"
     fill = {"type": "fill", "target_name": "#d", "text": "5"}
+
+    def one_form(dose: str) -> Any:
+        # A Save in no form names none (Codex R27): this one is form A's.
+        obs = _screen(_input("#d", "Dose", dose, form="A"))
+        obs["raw_observation"]["dom_elements"][-1]["form"] = "A"
+        return obs
+
     screens = (
         _r21_ambiguous("5", "Ready"),
-        _screen(_input("#d", "Dose")),
-        _screen(_input("#d", "Dose", "5")),  # one form's own Save
+        one_form(""),
+        one_form("5"),  # one form's own Save
     )
     assert run(clear, [save, fill, _commit()], *screens) == 0
     assert run(clear, [{"type": "click"}], _r14_blank()) == 0  # after a restart
@@ -9467,6 +9474,235 @@ def test_r26_vault_redaction_is_linear_and_equals_the_fixed_point() -> None:
         text = "".join(
             rng.choice(["a", "Z", "b", "v", "k", "/", ":", "ß", "STRASSE9"])
             for _ in range(rng.randint(0, 24))
+        )
+        got = vault.redact(text)
+        assert got == fixed_point(vault, text), text
+        assert vault.redact(got) == got
+        assert not leaks(got, fuzz)
+
+
+# -- UI-submit clear, URI schemes, signed units, ordered latch, obligation
+# siblings, linear vault (Codex R27) --
+
+
+@pytest.mark.parametrize("kind", ["api_call_save", "formless_archive"])
+def test_r27_only_a_named_forms_ui_submit_clears_ambiguity(
+    tmp_path: Path, kind: str
+) -> None:
+    from openadapt.simplex_transducer import WriteAheadSagaLog
+
+    save = {"type": "click", "target_name": "Save", "is_commit": True}
+    if kind == "api_call_save":  # names form A's visible Save, clicks nothing
+        fill = {"type": "fill", "target_name": "#a", "text": "6"}
+        other = {"type": "api_call", "target_name": "Save", "is_commit": True}
+    else:  # a toolbar button in no form, beside a draft in no form
+        fill = {"type": "fill", "target_name": "#ref", "text": "R-1"}
+        other = {"type": "click", "target_name": "Archive", "is_commit": True}
+    name = f"r27-{kind}"
+
+    def screen(dose: str, ref: str = "") -> dict[str, Any]:
+        if kind == "api_call_save":
+            obs = _r21_ambiguous(dose, "Ready")
+            dom = obs["raw_observation"]["dom_elements"]
+            dom[:] = [el for el in dom if el.get("form") == "A"]  # form A alone
+            return obs
+        obs = _r21_ambiguous(dose, "Ready")
+        obs["raw_observation"]["dom_elements"] += [
+            _input("#ref", "Ref", ref),
+            {"selector": "Archive", "tag": "button", "text": "Archive"},
+        ]
+        return obs
+
+    task = {**_task(name), "instruction": R14_TWO + " Save it."}
+    wal = tmp_path / "wal.jsonl"
+    tr = SimplexTransducer(
+        _Agent([save, fill, other, {"type": "click"}] + [{"type": "done"}] * 3),
+        config=_R15_CONFIG,
+        rung2_verifier=_r15_verifier("Name: Delta Co\nDose: 6\nNotes: Ready"),
+        wal=WriteAheadSagaLog(wal),
+    )
+    tr.act(_r21_ambiguous("5", "Ready"), task)  # a Save two forms share
+    tr.act(screen("5"), task)  # the draft
+    after = screen("6") if kind == "api_call_save" else screen("5", "R-1")
+    tr.act(after, task)  # the unrelated commit
+    state = tr.get_state("r", name)
+    assert state.next_commit_index > 2
+    assert tr._v3.ambiguous_save(state) == 1
+    for _ in range(3):
+        tr.act(after, task)
+    assert "VERIFIED" not in _outcomes(state)
+    again = SimplexTransducer(
+        _Agent([{"type": "click"}]), config=_R15_CONFIG, wal=WriteAheadSagaLog(wal)
+    )
+    again.act(_r14_blank(), task)
+    assert again._v3.ambiguous_save(again.get_state("r", name)) == 1
+
+
+def test_r27_a_uri_is_a_known_scheme_or_a_double_slash() -> None:
+    from openadapt.transducer_v3_runtime import _field_entries
+
+    for rest in ("xmpp:room", "Contact XMPP:room", "contact xmpp:room", "sms:5550101"):
+        text = f"Notes: Ships Monday; {rest}"
+        assert _field_entries(text, "notes") == [("Notes", f"Ships Monday; {rest}")]
+    for shown in ("XMPP:12345", "XMPP:beta", "Matrix:room", "Sms:5550101"):
+        assert _field_entries(f"Contact {shown}", "contact") == [("Contact", shown)]
+    assert _field_entries("Website custom://x.test", "website") == [
+        ("Website", "custom://x.test")
+    ]
+    assert _field_entries("Order Number:12345", "order number") == [
+        ("Order Number", "12345")
+    ]
+    assert _field_entries("Order Number:12345", "order") == []
+    text = "Name: Delta Co, Order Number:12345"
+    assert _field_entries(text, "name") == [("Name", "Delta Co")]
+    assert _field_entries(text, "order number") == [("Order Number", "12345")]
+    assert _field_entries("Order Status:Cancelled", "order status") == [
+        ("Order Status", "Cancelled")
+    ]
+    for rest, label, value in (
+        ("priority:High", "priority", "High"),
+        ("order status:Cancelled", "order status", "Cancelled"),
+        ("Order Number:12345", "order number", "12345"),
+    ):
+        text = f"Dose: 5; {rest}"
+        assert _field_entries(text, "dose") == [("Dose", "5")], text
+        assert [v for _l, v in _field_entries(text, label)] == [value], text
+
+
+@pytest.mark.parametrize(
+    ("first", "second"), [("−123 Mg", "−123 mg"), ("1,123 Mg", "1,123 mg")]
+)
+def test_r27_a_signed_or_grouped_value_keeps_its_units_case(
+    first: str, second: str
+) -> None:
+    from openadapt.transducer_v3_runtime import SavedWrite, _norm_value, _read_back_in
+
+    assert _norm_value(first) != _norm_value(second)
+    w = SavedWrite(field_key="input|dose", value=first, commit_index=1)
+    assert not _read_back_in(w, f"Name: Delta Co\nDose: {second}")
+    assert _read_back_in(w, f"Name: Delta Co\nDose: {first}")
+    tr = SimplexTransducer(
+        _Agent([_fill("#d", first), _commit()]),
+        pinned={"name": "Delta Co"},
+        config=SupervisorConfig(require_fresh_view_for_saves=False),
+    )
+    name = f"r27-unit-{first}"
+    tr.act(_screen(_input("#d", "Dose")), _task(name))
+    tr.act(_screen(_input("#d", "Dose", first)), _task(name))  # save
+    state = tr.get_state("r", name)
+    obs = _screen(_input("#d", "Dose", second))
+    assert tr._v3.duplicate_of(state, _task(name), _commit(), obs) is None
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [("2026-12-09", "2026-09-12"), ("12/09/2026", "09/12/2026"), ("-5", "+5"),
+     ("−5", "5"), ("5 Mg", "5 mg"), ("−123 Mg", "−123 mg"),
+     ("1,123 Mg", "1,123 mg"), ("5 %", "50 %"), (".5 mg", ".6 mg"),
+     ("37 °C", "39 °C")],
+)  # fmt: skip
+def test_r27_a_changed_date_sign_or_quantity_never_latches(
+    first: str, second: str
+) -> None:
+    from openadapt.transducer_fact_ledger import FormCommitLatch, submit_text
+
+    def fill(text: str) -> str:
+        return submit_text({"type": "fill", "target_name": "#d", "text": text})
+
+    latch = FormCommitLatch()
+    latch.latch_now("k", fill(first), step_index=1, commit_index=1)
+    assert latch.match("k", fill(second)) is None
+    assert latch.match("k", fill(first)) is not None
+    prose = FormCommitLatch()
+    prose.latch_now(
+        "k", fill("Package arrived yesterday."), step_index=1, commit_index=1
+    )
+    assert prose.match("k", fill("Yesterday, package arrived.")) is not None
+
+
+def test_r27_compiled_unit_case_siblings_each_read_their_own_field() -> None:
+    from openadapt.transducer_v3_runtime import (
+        TransducerV3Hooks,
+        V3EpisodeState,
+        _text_fields,
+    )
+
+    big = CompiledFieldObligation("write:big", "write", "Weight (Mg)", "5")
+    small = CompiledFieldObligation("write:small", "write", "Weight (mg)", "7")
+    for text, want in (
+        ("Name: Delta Co\nWeight (Mg): 5\nWeight (mg): 7", (False, False)),
+        ("Name: Delta Co\nWeight (Mg): 5\nWeight (mg): 9", (False, True)),
+    ):
+        ep = V3EpisodeState(obligations=[big, small])
+        got = tuple(
+            TransducerV3Hooks._field_contradicted(o, ep, text) for o in ep.obligations
+        )
+        assert got == want, text
+        ep.reopened_fields = _text_fields(ep, text)
+        got = tuple(
+            TransducerV3Hooks._field_contradicted(o, ep, "") for o in ep.obligations
+        )
+        assert got == want, text
+
+
+def test_r27_vault_redaction_scales_linearly_on_separated_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import random
+
+    from openadapt import simplex_transducer as st
+
+    def fixed_point(vault: Any, text: str) -> str:
+        items = list(vault._secrets.items())
+        while (out := vault._redact_once(text, items)) != text:
+            text = out
+        return text
+
+    def leaks(text: str, secrets: dict[str, str]) -> bool:
+        bare = text.replace("vault://", "\x00").lower()
+        return any(s.lower() in bare for s in secrets.values())
+
+    work = [0]
+    split, pass_ = st._Rope._split, st.OpaqueCredentialVault._redact_pass
+
+    def counted_split(self: Any, t: Any, k: int) -> Any:
+        work[0] += 1
+        return split(self, t, k)
+
+    def counted_pass(self: Any, value: str, items: Any) -> Any:
+        work[0] += len(value)
+        return pass_(self, value, items)
+
+    monkeypatch.setattr(st._Rope, "_split", counted_split)
+    monkeypatch.setattr(st.OpaqueCredentialVault, "_redact_pass", counted_pass)
+    vault = st.OpaqueCredentialVault({"a": "aZ"})
+    costs = []
+    for k in (128, 256, 512, 1024):
+        text = "a" + "Z" * k + " " + "a" + "Z" * k
+        work[0] = 0
+        once = vault.redact(text)
+        costs.append(work[0])
+        assert once == "vault://a" * k + " " + "vault://a" * k
+        assert vault.redact(once) == once
+        assert not leaks(once, {"a": "aZ"})
+    # Twice the text, about twice the work, never four times.
+    assert all(b < 2.6 * a for a, b in zip(costs, costs[1:])), costs
+    monkeypatch.undo()
+    # Many handles already in the text: each span reads only its own.
+    vault = st.OpaqueCredentialVault({"a": "aZ", "h": "Qx"})
+    text = " ".join(["vault://a Qx"] * 4000)
+    start = time.process_time()
+    assert vault.redact(text) == " ".join(["vault://a vault://h"] * 4000)
+    assert time.process_time() - start < 0.5
+    # Longer texts than one window, distant edits included, still give the
+    # fixed point.
+    fuzz = {"a": "aZ", "b": "Za", "k": "kv", "s": "Straße9"}
+    vault = st.OpaqueCredentialVault(fuzz)
+    rng = random.Random(27)
+    for _ in range(300):
+        text = "".join(
+            rng.choice(["a", "Z", "Z", "b", "v", "k", " ", "vault://a", "STRASSE9"])
+            for _ in range(rng.randint(0, 120))
         )
         got = vault.redact(text)
         assert got == fixed_point(vault, text), text
