@@ -145,9 +145,10 @@ def create_app(worker: RewardWorker) -> FastAPI:
         authorization: Optional[str] = Header(default=None),
     ) -> JSONResponse:
         _require_bearer(worker, authorization)
-        envelope = worker.get_receipt(receipt_id)
-        # The stored envelope's own issuer, never the key this worker holds now.
-        headers = _issuer_headers(worker)
+        envelope, demo = worker.get_receipt_with_role(receipt_id)
+        # The stored envelope's own issuer and verified role, never the key
+        # this worker holds now.
+        headers = _issuer_headers(worker, demo=demo)
         headers["X-OpenAdapt-Issuer-Fingerprint"] = envelope["issuer_key_fingerprint"]
         return JSONResponse(content=envelope, headers=headers)
 
@@ -243,13 +244,20 @@ def _require_bearer(worker: RewardWorker, authorization: Optional[str]) -> None:
         raise HTTPException(status_code=401, detail="invalid bearer token")
 
 
-def _issuer_headers(worker: RewardWorker) -> dict[str, str]:
-    return {
+def _issuer_headers(
+    worker: RewardWorker, *, demo: Optional[bool] = None
+) -> dict[str, str]:
+    """``demo``: the served envelope's verified role; this worker's own
+    contract decides otherwise. Same label as Execute's demo seals."""
+    headers = {
         "X-OpenAdapt-Issuer": "self_signed",
         "X-OpenAdapt-Issuer-Fingerprint": worker.fingerprint,
         "X-OpenAdapt-Execute-Seal": "false",
         "X-OpenAdapt-Production-Seal": "false",
     }
+    if worker.synthetic_app if demo is None else demo:
+        headers["X-OpenAdapt-Demo"] = "synthetic-demo-app"
+    return headers
 
 
 async def _json_object(request: Request) -> dict[str, Any]:

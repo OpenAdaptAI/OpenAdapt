@@ -619,6 +619,12 @@ class SelfSignedRewardEnvelopeV1(_Strict):
     )
     issuer: Literal["self_signed"] = "self_signed"
     issuer_key_fingerprint: StrictStr = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    #: The issuer key's signature over its role (demo or not) for this
+    #: receipt; the receipt's own signature is unchanged. An envelope
+    #: without one predates role binding and is never served.
+    role_signature: Optional[StrictStr] = Field(
+        default=None, pattern=r"^ed25519:[0-9a-f]{128}$"
+    )
     execute_seal: Literal[False] = False
     production_seal: Literal[False] = False
     verify_host: Literal["local"] = "local"

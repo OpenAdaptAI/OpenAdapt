@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import json
 import os
 import stat
 import threading
@@ -170,10 +171,48 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+#: Names an older publisher writes into its lock by path: first ``pid.tmp``,
+#: then ``pid``. A holder makes both directories in its own lock, each kept
+#: non-empty and read-only, so an older publisher evicted while paused that
+#: resumes inside this lock fails on them (EISDIR) and never publishes, and
+#: its cleanup (a best-effort recursive delete) cannot empty the lock.
+_PLACEHOLDERS = (f"{_LEGACY_PID}.tmp", _LEGACY_PID)
+_PLACEHOLDER_SENTINEL = "sentinel"
+
+
+def _make_placeholder(path: Path) -> None:
+    """``mkdir`` ``path`` (``FileExistsError`` when anything is there), with
+    one file in it, then make it read-only so that file stays."""
+    os.mkdir(path, 0o700)
+    (path / _PLACEHOLDER_SENTINEL).touch(exist_ok=False)
+    os.chmod(path, 0o500)
+
+
+def _remove_placeholder(path: Path) -> None:
+    """Remove a placeholder directory; never a file an older publisher wrote."""
+    try:
+        if not stat.S_ISDIR(os.lstat(path).st_mode):
+            return
+        os.chmod(path, 0o700)
+        with contextlib.suppress(FileNotFoundError):
+            (path / _PLACEHOLDER_SENTINEL).unlink()
+        os.rmdir(path)
+    except OSError:
+        pass
+
+
+def _is_legacy_file(path: Path) -> bool:
+    """Whether an older publisher's ``pid`` or ``pid.tmp`` file is at ``path``."""
+    try:
+        return not stat.S_ISDIR(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
 def _acquire_owned_dir(lock_dir: Path) -> str | None:
     """Take ``lock_dir`` by creating it, then record our
-    ``owner.<pid>.<nonce>`` file in it; the owner token on success, ``None``
-    while somebody else holds it.
+    ``owner.<pid>.<nonce>`` file and the placeholders in it; the owner token
+    on success, ``None`` while somebody else holds it.
 
     ``mkdir`` never replaces anything, an empty directory an older version
     just created included, and on contention it raises ``FileExistsError``
@@ -185,7 +224,9 @@ def _acquire_owned_dir(lock_dir: Path) -> str | None:
 
     A holder stopped between ``mkdir`` and its owner file for longer than
     the stale window may be evicted: its owner file then has nowhere to go,
-    or lands beside the next holder's files, and it backs off."""
+    or lands beside the next holder's files, and it backs off. An older
+    publisher's ``pid.tmp`` or ``pid`` already there is a holder too: the
+    placeholder cannot be made, and this one backs off."""
     token = f"{_OWNER_PREFIX}{os.getpid()}.{os.urandom(8).hex()}"
     try:
         os.mkdir(lock_dir, 0o700)
@@ -202,7 +243,9 @@ def _acquire_owned_dir(lock_dir: Path) -> str | None:
     except FileNotFoundError:
         return None  # evicted before recording an owner: never held
     try:
-        alone = os.listdir(lock_dir) == [token]
+        for name in _PLACEHOLDERS:
+            _make_placeholder(lock_dir / name)
+        alone = sorted(os.listdir(lock_dir)) == sorted((token, *_PLACEHOLDERS))
     except OSError:
         alone = False
     if not alone:  # recorded inside another holder's lock: back off
@@ -212,46 +255,67 @@ def _acquire_owned_dir(lock_dir: Path) -> str | None:
 
 
 def _release_owned_dir(lock_dir: Path, token: str) -> None:
-    """Remove our owner file, then the directory only while it is empty, so a
-    lock somebody else now holds is never removed."""
+    """Remove our owner file, then the placeholders and the directory only
+    while no owner file is left, so a lock somebody else now holds is never
+    removed."""
     with contextlib.suppress(FileNotFoundError):
         (lock_dir / token).unlink()
+    _clear_unowned(lock_dir)
+
+
+def _clear_unowned(lock_dir: Path) -> None:
+    """Remove ``lock_dir``'s placeholders and then ``lock_dir`` itself, only
+    while it holds no owner file; an older publisher's files stay."""
+    try:
+        entries = os.listdir(lock_dir)
+    except OSError:
+        return
+    if any(name.startswith(_OWNER_PREFIX) for name in entries):
+        return
+    for name in _PLACEHOLDERS:
+        if name in entries:
+            _remove_placeholder(lock_dir / name)
     with contextlib.suppress(OSError):
-        os.rmdir(lock_dir)
+        os.rmdir(lock_dir)  # fails if a holder filled it meanwhile
 
 
 def _break_stale_lock(lock_dir: Path) -> None:
     """Clear ``lock_dir`` only on evidence its owner is gone. Each step names
-    the exact dead owner file and removes only an empty directory, so a
-    waiter that resumes late can never clear a fresh holder's lock. A lock
-    still empty past the stale window was left by a publisher that stopped
-    between creating it and recording its owner."""
+    the exact dead owner file and removes only a directory no owner holds,
+    so a waiter that resumes late can never clear a fresh holder's lock. A
+    lock with no owner file still there past the stale window was left by a
+    publisher that stopped between creating it and recording its owner."""
     try:
         entries = os.listdir(lock_dir)
     except (FileNotFoundError, NotADirectoryError):
         return
-    if not entries:
+    owners = [name for name in entries if name.startswith(_OWNER_PREFIX)]
+    if not owners:
+        if any(
+            name in entries and _is_legacy_file(lock_dir / name)
+            for name in _PLACEHOLDERS
+        ):
+            _break_legacy_lock(lock_dir)
+            return
         try:
             age = time.time() - lock_dir.stat().st_mtime
         except FileNotFoundError:
             return
         if age > _STALE_PUBLISH_LOCK_S:
-            with contextlib.suppress(OSError):
-                os.rmdir(lock_dir)  # fails if a holder filled it meanwhile
+            _clear_unowned(lock_dir)
         return
-    if _LEGACY_PID in entries or entries == [f"{_LEGACY_PID}.tmp"]:
-        _break_legacy_lock(lock_dir)
-        return
-    for name in entries:
-        if not name.startswith(_OWNER_PREFIX):
-            continue
+    for name in owners:
         try:
             pid = int(name[len(_OWNER_PREFIX) :].split(".", 1)[0])
         except ValueError:
             continue
         if _pid_alive(pid):
             continue  # age alone never evicts a live holder
-        _release_owned_dir(lock_dir, name)
+        try:
+            (lock_dir / name).unlink()
+        except FileNotFoundError:
+            continue  # cleared by another waiter meanwhile
+        _clear_unowned(lock_dir)
 
 
 def _break_legacy_lock(lock_dir: Path) -> None:
@@ -283,11 +347,11 @@ def _break_legacy_lock(lock_dir: Path) -> None:
             return
         if age <= _STALE_PUBLISH_LOCK_S:
             return
-    for name in (_LEGACY_PID, f"{_LEGACY_PID}.tmp"):
-        with contextlib.suppress(FileNotFoundError):
-            (lock_dir / name).unlink()
-    with contextlib.suppress(OSError):
-        os.rmdir(lock_dir)  # fails if a holder filled it meanwhile
+    for name in _PLACEHOLDERS:
+        if _is_legacy_file(lock_dir / name):
+            with contextlib.suppress(FileNotFoundError):
+                (lock_dir / name).unlink()
+    _clear_unowned(lock_dir)
 
 
 @contextlib.contextmanager
@@ -362,6 +426,124 @@ def verify_signature(
     except (ValueError, TypeError, InvalidSignature):
         return False
     return True
+
+
+#: What a role binding signs, beside the receipt itself: which role the key
+#: had when it signed this receipt. Domain-separated from every receipt.
+ROLE_BINDING_SCHEMA = "openadapt.issuer-role-binding/v1"
+#: Public halves of every key a worker has signed with, by fingerprint, each
+#: with its role (demo or not), so a receipt still verifies, and keeps its
+#: label, after its key is replaced. Outside every key directory, so
+#: replacing a key leaves it in place.
+ISSUERS_DIR = "issuers"
+
+
+def _role_binding(
+    *,
+    demo: bool,
+    issuer_key_fingerprint: str,
+    receipt_id: str,
+    execution_id: str | None,
+) -> bytes:
+    binding: dict[str, object] = {
+        "demo": bool(demo),
+        "issuer_key_fingerprint": issuer_key_fingerprint,
+        "receipt_id": receipt_id,
+        "schema": ROLE_BINDING_SCHEMA,
+    }
+    if execution_id is not None:
+        binding["execution_id"] = execution_id
+    return json.dumps(
+        binding, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode("utf-8")
+
+
+def sign_role_binding(
+    key: Ed25519PrivateKey,
+    *,
+    demo: bool,
+    receipt_id: str,
+    execution_id: str | None = None,
+) -> str:
+    """Sign, with the key that signs the receipt, that it signed
+    ``receipt_id`` (for ``execution_id``, where there is one) as a demo key
+    or not. The receipt's own signature stays over the receipt alone."""
+    return sign_bytes(
+        key,
+        _role_binding(
+            demo=demo,
+            issuer_key_fingerprint=fingerprint_of(key.public_key()),
+            receipt_id=receipt_id,
+            execution_id=execution_id,
+        ),
+    )
+
+
+def verify_role_binding(
+    public_key: Ed25519PublicKey,
+    signature: object,
+    *,
+    demo: bool,
+    receipt_id: object,
+    execution_id: str | None = None,
+) -> bool:
+    """Whether ``signature`` binds exactly this role, issuer and receipt."""
+    if not isinstance(signature, str) or not isinstance(receipt_id, str):
+        return False
+    return verify_signature(
+        public_key,
+        _role_binding(
+            demo=demo,
+            issuer_key_fingerprint=fingerprint_of(public_key),
+            receipt_id=receipt_id,
+            execution_id=execution_id,
+        ),
+        signature,
+    )
+
+
+def _issuer_path(data_dir: Path, fingerprint: str) -> Path:
+    return data_dir / ISSUERS_DIR / f"{fingerprint.split(':', 1)[-1]}.json"
+
+
+def remember_issuer(data_dir: Path, key: Ed25519PrivateKey, *, demo: bool) -> None:
+    """Record ``key``'s public half and its role, written atomically
+    together, so neither is ever read without the other."""
+    path = _issuer_path(data_dir, fingerprint_of(key.public_key()))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    record = (
+        json.dumps(
+            {"public_key_hex": _pub_line(key).decode("ascii").strip(), "demo": demo},
+            sort_keys=True,
+        )
+        + "\n"
+    ).encode("ascii")
+    try:
+        current = path.read_bytes()
+    except OSError:
+        current = None
+    if current != record:
+        _atomic_write(path, record, mode=0o644)
+
+
+def archived_issuer(
+    data_dir: Path, fingerprint: str
+) -> tuple[Ed25519PublicKey, bool] | None:
+    """The public key and recorded role of an issuer ``data_dir`` archived;
+    ``None`` for a key it never recorded, or one archived without a role (a
+    bare ``.pub``), whose receipts are ambiguous."""
+    try:
+        record = json.loads(_issuer_path(data_dir, fingerprint).read_text("ascii"))
+        demo = record["demo"]
+        public_key = Ed25519PublicKey.from_public_bytes(
+            bytes.fromhex(record["public_key_hex"])
+        )
+    except (OSError, ValueError, RecursionError, KeyError, TypeError):
+        return None
+    # A record named for this issuer that holds another key is no issuer.
+    if not isinstance(demo, bool) or fingerprint_of(public_key) != fingerprint:
+        return None
+    return public_key, demo
 
 
 def load_or_create_token(data_dir: Path, explicit: str | None = None) -> str:

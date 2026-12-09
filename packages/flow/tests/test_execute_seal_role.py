@@ -272,7 +272,7 @@ def test_a_holder_evicted_before_writing_its_owner_never_holds(
         resume.set()
     paused.join(5)
     assert outcome == [None]
-    assert os.listdir(lock) == [token]
+    assert sorted(os.listdir(lock)) == sorted([token, "pid", "pid.tmp"])
     keys._release_owned_dir(lock, token)
     assert not lock.exists()
 

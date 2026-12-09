@@ -37,17 +37,18 @@ from .test_execute_ref import _client  # noqa: E402
 def _resign(store: Any, directory: Path) -> None:
     """Re-sign an edited seal.json with the key it names, so a test reaches
     the check it is about rather than the signature check."""
-    from openadapt_flow.execute.service import _canonical_json
+    from openadapt_flow.execute.service import seal_receipt
 
     path = directory / "seal.json"
     seal = json.loads(path.read_text(encoding="utf-8"))
-    key = (
-        store._demo_key
-        if seal["issuer_key_fingerprint"] == store.demo_fingerprint
-        else store._key
+    demo = seal["issuer_key_fingerprint"] == store.demo_fingerprint
+    resealed = seal_receipt(
+        store._demo_key if demo else store._key,
+        seal["receipt"],
+        demo=demo,
+        execution_id=directory.name,
     )
-    seal["signature"] = keys.sign_bytes(key, _canonical_json(seal["receipt"]))
-    path.write_text(json.dumps(seal), encoding="utf-8")
+    path.write_text(json.dumps(resealed.model_dump(mode="json")), encoding="utf-8")
 
 
 @pytest.mark.parametrize(

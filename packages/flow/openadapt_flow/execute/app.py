@@ -272,7 +272,7 @@ def _handle_mcp(
         name = params.get("name")
         arguments = params.get("arguments") or {}
         try:
-            text = _call_mcp_tool(store, str(name), arguments)
+            text, meta = _call_mcp_tool(store, str(name), arguments)
         except ExecuteServiceError as exc:
             return {
                 "jsonrpc": "2.0",
@@ -282,11 +282,10 @@ def _handle_mcp(
                     "isError": True,
                 },
             }
-        return {
-            "jsonrpc": "2.0",
-            "id": rpc_id,
-            "result": {"content": [{"type": "text", "text": text}]},
-        }
+        result: dict[str, Any] = {"content": [{"type": "text", "text": text}]}
+        if meta is not None:
+            result["_meta"] = meta
+        return {"jsonrpc": "2.0", "id": rpc_id, "result": result}
     return {
         "jsonrpc": "2.0",
         "id": rpc_id,
@@ -327,17 +326,22 @@ def _mcp_tools() -> list[dict[str, Any]]:
     ]
 
 
-def _call_mcp_tool(store: ExecuteService, name: str, arguments: dict[str, Any]) -> str:
+def _call_mcp_tool(
+    store: ExecuteService, name: str, arguments: dict[str, Any]
+) -> tuple[str, Optional[dict[str, Any]]]:
+    """The tool's text result and its ``_meta``, where it has one."""
     if name == "create_execution":
         accepted = store.create_execution(arguments)
-        return json.dumps(accepted.model_dump(mode="json"))
+        return json.dumps(accepted.model_dump(mode="json")), None
     if name == "get_execution":
         status = store.get_status(str(arguments.get("execution_id") or ""))
-        return json.dumps(status.model_dump(mode="json"))
+        return json.dumps(status.model_dump(mode="json")), None
     if name == "get_execution_receipt":
-        # As stored and bound to its seal, exactly like the HTTP endpoint.
+        # As stored and bound to its seal, exactly like the HTTP endpoint,
+        # with the seal's verified issuer and role the HTTP headers carry.
         execution_id = str(arguments.get("execution_id") or "")
-        return json.dumps(store.sealed_receipt(execution_id)[0])
+        body, fingerprint, demo = store.sealed_receipt(execution_id)
+        return json.dumps(body), {"issuer_key_fingerprint": fingerprint, "demo": demo}
     raise ExecuteServiceError(404, "unknown_tool", f"no MCP tool named {name!r}")
 
 
