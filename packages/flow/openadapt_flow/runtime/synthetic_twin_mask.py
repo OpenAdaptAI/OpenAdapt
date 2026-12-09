@@ -883,7 +883,12 @@ class SyntheticTwinProjector:
         return out
 
     def mask_text(
-        self, text: str, *, force_fragments: bool = False, context: str = ""
+        self,
+        text: str,
+        *,
+        force_fragments: bool = False,
+        context: str = "",
+        extra_spans: Sequence[tuple[str, int, int]] = (),
     ) -> tuple[str, int]:
         """Replace known dossier values and detected PHI patterns in one pass.
 
@@ -902,6 +907,8 @@ class SyntheticTwinProjector:
             context: Text just before ``text`` on screen (the OCR box beside
                 or above it), read with it to find labeled unlisted values;
                 it is never masked or returned.
+            extra_spans: ``(kind, start, end)`` spans of ``text`` holding an
+                unlisted value found by reading the whole OCR line.
 
         Returns:
             A tuple ``(masked_text, replacement_count)``.
@@ -960,8 +967,16 @@ class SyntheticTwinProjector:
                 _add(match.start(), match.end(), cat)
         # 5. Values no dossier listed: labeled or titled names, labeled IDs and
         # birth dates, and long bare digit runs, read with the label beside.
-        for cat, start, end in self._unlisted_spans(text, context):
-            _add(start, end, cat)
+        # A value partly covered already (a dossier first name in an
+        # unlisted full name) has every uncovered piece masked too.
+        for cat, start, end in [*self._unlisted_spans(text, context), *extra_spans]:
+            for a, b in _uncovered(start, end, [(s0, e0) for s0, e0, *_ in spans]):
+                while a < b and not text[a].isalnum():
+                    a += 1
+                while b > a and not text[b - 1].isalnum():
+                    b -= 1
+                if a < b:
+                    _add(a, b, cat)
         for span in find_dates(text):
             if span.full_year:
                 _add(span.start, span.end, "date")
@@ -1122,11 +1137,12 @@ def mask_screenshot_png(
                 split_boxes.add(line[pos])
 
     # A label and its value are often separate OCR boxes ("Patient:" |
-    # "Margaret Okonkwo"): each box is read with the box before it on its
-    # line, or the label box just above it.
-    contexts = _label_contexts(ocr_boxes, lines)
+    # "Marisol" | "Quenby"): unlisted values are found on the whole line's
+    # text, read after a label box just above it, and mapped back to the
+    # part of each box they cover.
+    line_spans = _line_unlisted_spans(projector, ocr_boxes, lines)
     raw_unlisted = [
-        projector.unlisted_values(box.text, context=contexts.get(idx, ""))
+        [(kind, box.text[a:b]) for kind, a, b in line_spans.get(idx, ())]
         for idx, box in enumerate(ocr_boxes)
     ]
 
@@ -1139,7 +1155,7 @@ def mask_screenshot_png(
         masked_text, count = projector.mask_text(
             box.text,
             force_fragments=idx in split_boxes,
-            context=contexts.get(idx, ""),
+            extra_spans=line_spans.get(idx, ()),
         )
         if count == 0:
             continue
@@ -1193,9 +1209,17 @@ def mask_screenshot_png(
     for idx, found in enumerate(raw_unlisted):
         visible = painted_texts.get(idx, ocr_boxes[idx].text)
         for kind, value in found:
-            if projector.dossier_hits(value):
-                continue  # a dossier value: the audit above counts it
-            if re.search(rf"(?<!\w){re.escape(value)}(?!\w)", visible):
+            # Every word of the value is audited on its own, so a value only
+            # partly replaced still counts. A word inside a dossier value is
+            # the audit above's to count.
+            dossier = [p for hit in projector._match_hits(value) for p in hit.parts]
+            words = [
+                t.group(0)
+                for t in re.finditer(r"\w+", value)
+                if len(t.group(0)) > 1
+                and not any(a <= t.start() and t.end() <= b for a, b in dossier)
+            ]
+            if any(re.search(rf"(?<!\w){re.escape(t)}(?!\w)", visible) for t in words):
                 unlisted_leaks += 1
                 leaked_boxes.add(idx)
                 if f"unlisted:{kind}" not in unlisted_kinds:
@@ -1216,33 +1240,67 @@ def mask_screenshot_png(
     return out.getvalue(), report
 
 
-def _label_contexts(
-    ocr_boxes: Sequence[OcrTextBox], lines: Sequence[Sequence[int]]
-) -> dict[int, str]:
-    """For each box, the text read before it: the box to its left on its
-    line, or, for the first box on a line, a label box (ending in ``:``)
-    just above it that overlaps it horizontally."""
-    out: dict[int, str] = {}
-    for line in lines:
-        for pos in range(1, len(line)):
-            out[line[pos]] = ocr_boxes[line[pos - 1]].text
-    for line in lines:
-        first = line[0]
-        x, y, w, h = ocr_boxes[first].region
-        best: tuple[int, int] | None = None
-        for idx, box in enumerate(ocr_boxes):
-            if idx == first or not box.text.rstrip().endswith(":"):
+def _uncovered(
+    start: int, end: int, covered: Sequence[tuple[int, int]]
+) -> list[tuple[int, int]]:
+    """The parts of ``[start, end)`` that no span in ``covered`` overlaps."""
+    pieces = [(start, end)]
+    for c0, c1 in sorted(covered):
+        nxt: list[tuple[int, int]] = []
+        for a, b in pieces:
+            if c1 <= a or c0 >= b:
+                nxt.append((a, b))
                 continue
-            bx, by, bw, bh = box.region
-            gap = y - (by + bh)
-            if gap < 0 or gap > 1.5 * max(1, h, bh):
-                continue
-            if min(x + max(1, w), bx + max(1, bw)) <= max(x, bx):
-                continue  # not above it
-            if best is None or gap < best[0]:
-                best = (gap, idx)
-        if best is not None:
-            out[first] = ocr_boxes[best[1]].text
+            if a < c0:
+                nxt.append((a, c0))
+            if c1 < b:
+                nxt.append((c1, b))
+        pieces = nxt
+    return pieces
+
+
+def _label_above(ocr_boxes: Sequence[OcrTextBox], first: int) -> str:
+    """A label box (ending in ``:``) just above box ``first`` that overlaps
+    it horizontally, or ""."""
+    x, y, w, h = ocr_boxes[first].region
+    best: tuple[int, int] | None = None
+    for idx, box in enumerate(ocr_boxes):
+        if idx == first or not box.text.rstrip().endswith(":"):
+            continue
+        bx, by, bw, bh = box.region
+        gap = y - (by + bh)
+        if gap < 0 or gap > 1.5 * max(1, h, bh):
+            continue
+        if min(x + max(1, w), bx + max(1, bw)) <= max(x, bx):
+            continue  # not above it
+        if best is None or gap < best[0]:
+            best = (gap, idx)
+    return ocr_boxes[best[1]].text if best is not None else ""
+
+
+def _line_unlisted_spans(
+    projector: SyntheticTwinProjector,
+    ocr_boxes: Sequence[OcrTextBox],
+    lines: Sequence[Sequence[int]],
+) -> dict[int, list[tuple[str, int, int]]]:
+    """Unlisted values found on each line's space-joined text (read after a
+    label box just above the line), as ``(kind, start, end)`` spans of each
+    box they cover."""
+    out: dict[int, list[tuple[str, int, int]]] = {}
+    for line in lines:
+        joined = ""
+        bounds: list[tuple[int, int]] = []
+        for i in line:
+            if joined:
+                joined += " "
+            bounds.append((len(joined), len(joined) + len(ocr_boxes[i].text)))
+            joined += ocr_boxes[i].text
+        above = _label_above(ocr_boxes, line[0])
+        for kind, start, end in projector._unlisted_spans(joined, above):
+            for i, (lo, hi) in zip(line, bounds):
+                a, b = max(start, lo), min(end, hi)
+                if a < b:
+                    out.setdefault(i, []).append((kind, a - lo, b - lo))
     return out
 
 

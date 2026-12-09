@@ -68,11 +68,10 @@ def test_raw_value_made_of_ordinary_words_is_not_exempt() -> None:
     wire = '{"narration":"click Open View then go"}'
     assert raw_value_leaks(wire, {"Open View"}) == 1
     assert raw_value_leaks(wire, {"Open View"}, trusted_literals={"open view"}) == 0
-    # Vocabulary words exempt a single-word label, never a multi-word value.
-    vocab = {"open", "view"}
-    assert raw_value_leaks(wire, {"Open View"}, structural_words=vocab) == 1
-    assert raw_value_leaks(wire, {"View"}, structural_words=vocab) == 0
+    # A single ordinary word is not exempt either, and spacing doesn't hide one.
     assert raw_value_leaks(wire, {"View"}) == 1
+    assert raw_value_leaks('{"narration":"click Open   View"}', {"Open View"}) == 1
+    assert raw_value_leaks(wire, {"Open\tView"}) == 1
 
 
 def test_raw_value_leaks_ignores_structural_fields_only() -> None:

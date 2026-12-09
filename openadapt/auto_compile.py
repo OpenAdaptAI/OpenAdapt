@@ -515,7 +515,14 @@ def _check_reopened_page(tab: Any, response: Any, url: str) -> None:
     if isinstance(final, str) and final:
         want = urllib.parse.urlsplit(url)
         got = urllib.parse.urlsplit(final)
-        if (got.scheme, got.netloc, got.path) != (want.scheme, want.netloc, want.path):
+        # The query can name the record (``/record?id=R-1``): a redirect
+        # that changes it may have opened another record.
+        if (got.scheme, got.netloc, got.path, got.query) != (
+            want.scheme,
+            want.netloc,
+            want.path,
+            want.query,
+        ):
             raise RuntimeError("the reopened record redirected off its address")
 
 
@@ -1604,10 +1611,13 @@ class _ScreenCheck:
     reopened_floor: Mapping[str, int] = field(default_factory=dict)
     #: Each error-bearing line's count on the last reopened read.
     reopened_lines: dict[str, int] = field(default_factory=dict)
-    #: The watched-fields check (``AutoCompiler.watch_fields``): why the
-    #: save changed a field it didn't write, or "". Part of the read-back, so
-    #: a save that clobbered a sibling never settles as committed.
-    lens: Callable[[], str] | None = None
+    #: Watched fields (``AutoCompiler.watch_fields``), read in the same
+    #: reopen as the written fields, and the check over that one read: why
+    #: the save changed a field it didn't write, or "". Part of the
+    #: read-back, so a save that clobbered a sibling never settles as
+    #: committed, and both checks judge one snapshot of the record.
+    watch: tuple[str, ...] = ()
+    lens: Callable[[Mapping[str, str] | None], str] | None = None
     passed: bool = False
     refuted: bool = False
     reason: str = "not run"
@@ -1631,10 +1641,30 @@ class _ScreenCheck:
         )
 
         surfaces: list[tuple[str, Callable[[], Any]]] = [("post_save_screen", screen)]
+        shot: dict[str, Mapping[str, str] | None] = {"fields": None}
         if self.reopen is not None:
             reopen = self.reopen
             fields = {t: self.aliases.get(t) for t in self.expected}
-            surfaces.append(("reopened", lambda: reopen(fields)))
+            watch_only = tuple(w for w in self.watch if w not in fields)
+            fields.update({w: None for w in watch_only})
+
+            def read_reopened() -> Any:
+                # One read for the written and the watched fields; the
+                # watched-only fields are kept aside for the lens, so the
+                # written-field judges see what they saw before.
+                raw = reopen(fields)
+                if isinstance(raw, ReopenedRecord):
+                    shot["fields"] = {str(k): str(v) for k, v in raw.fields.items()}
+                    return ReopenedRecord(
+                        {k: v for k, v in raw.fields.items() if k not in watch_only},
+                        raw.page_text,
+                    )
+                if isinstance(raw, Mapping):
+                    shot["fields"] = {str(k): str(v) for k, v in raw.items()}
+                    return {k: v for k, v in raw.items() if k not in watch_only}
+                return raw
+
+            surfaces.append(("reopened", read_reopened))
         subjects: list[Any] = []
         results: list[Any] = []
         for surface, read in surfaces:
@@ -1791,7 +1821,7 @@ class _ScreenCheck:
             f"; failed: {', '.join(problems)}" if problems else ""
         )
         if self.passed and self.lens is not None:
-            why = self.lens()
+            why = self.lens(shot["fields"])
             if why:
                 # The written values landed, but the save changed a field it
                 # didn't write: refuted, and held for a person.
@@ -2332,6 +2362,7 @@ class AutoCompiler:
                 aliases=aliases,
                 baseline=before.value,
                 reopened_floor=_error_lines(before.value, self.error_markers)[0],
+                watch=self.watch_fields,
                 lens=self._lens_hook(reopen, lens_before, fields),
             )
             state["check"] = check
@@ -2813,6 +2844,7 @@ class AutoCompiler:
             aliases={s.identity: s.param for s in steps if s.op == "fill" and s.param},
             baseline=before.value,
             reopened_floor=program.reopened_error_lines,
+            watch=self.watch_fields,
             lens=self._lens_hook(reopen, lens_before, expected),
         )
         sent: dict[str, bool] = {}
@@ -3064,17 +3096,15 @@ class AutoCompiler:
         watched = {t: fields[t] for t in self.watch_fields}
         return WriteLens().capture_before(watched, intended_keys=()), ""
 
+    @staticmethod
     def _lens_after(
-        self,
-        reopen: Callable[[Mapping[str, str | None]], Any] | None,
-        before: LensSnapshot | None,
+        fields: Mapping[str, str] | None,
+        before: LensSnapshot,
         expected: Mapping[str, str],
     ) -> str:
-        """Why the watched fields show the save touched more than it meant
-        to, or "" when every watched field it didn't write is unchanged."""
-        if before is None or reopen is None:
-            return ""
-        fields = self._read_watched(reopen)
+        """Why the watched fields in ``fields`` (the post-save read of the
+        reopened record) show the save touched more than it meant to, or ""
+        when every watched field it didn't write is unchanged."""
         if fields is None:
             return "the watched fields could not be read after the save"
         writes = {k: v for k, v in expected.items() if k in before.sibling_keys}
@@ -3088,12 +3118,12 @@ class AutoCompiler:
         reopen: Callable[[Mapping[str, str | None]], Any] | None,
         before: LensSnapshot | None,
         expected: Mapping[str, str],
-    ) -> Callable[[], str] | None:
-        """The watched-fields check the post-save read-back runs, or None
-        when no field is watched."""
+    ) -> Callable[[Mapping[str, str] | None], str] | None:
+        """The watched-fields check the post-save read-back runs on its own
+        reopened read, or None when no field is watched."""
         if before is None or reopen is None:
             return None
-        return lambda: self._lens_after(reopen, before, expected)
+        return lambda fields: self._lens_after(fields, before, expected)
 
     # -- outcomes -----------------------------------------------------------
     @staticmethod

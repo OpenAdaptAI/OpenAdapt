@@ -123,6 +123,7 @@ def _synthesize(
     narration: str = "Search for the person and click go.",
     catalog: AnchorCatalog | None = None,
     traces: list[DemoTrace] | None = None,
+    allowed_literals: tuple[str, ...] = ("OK",),
 ) -> tuple[str, Any]:
     transport = StubTransport(PROGRAM)
     synth = TraceSynthesizer(
@@ -138,7 +139,7 @@ def _synthesize(
         traces or _traces(),
         replay=lambda code, trace: trace.output,
         held_out_index=2,
-        allowed_literals=("OK",),
+        allowed_literals=allowed_literals,
     )
     return transport.sent[0], result
 
@@ -1453,7 +1454,11 @@ def test_kernel_argument_names_are_whole_names_on_the_wire(tmp_path: Path) -> No
         "args": {"item_anchor": "go", "fields": fields, "identity": {}},
         "result": [{"visit_date": "03/02/2026", "note_status": "Draft"}],
     }
-    wire, _ = _synthesize(tmp_path, traces=_traces([event]))
+    # "Draft" is a status label the screen shows; the model may see it only
+    # because it is declared (a raw value is otherwise refused).
+    wire, _ = _synthesize(
+        tmp_path, traces=_traces([event]), allowed_literals=("OK", "Draft")
+    )
     sent = json.loads(wire)["demonstrations"][0]["events"][-1]
     alias = (set(sent["args"]["fields"]) - {"visit_date"}).pop()
     assert re.fullmatch(r"field_\d+", alias)
@@ -1941,7 +1946,7 @@ def test_kernel_argument_keys_are_aliased_whole_and_translated_back(
         _traces([event]),
         replay=lambda code, trace: trace.output,
         held_out_index=2,
-        allowed_literals=("OK",),
+        allowed_literals=("OK", "Draft"),  # a declared status label
     )
     wire = sent_prompts[0]
     sent = json.loads(wire)["demonstrations"][0]["events"][-1]

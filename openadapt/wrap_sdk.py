@@ -2582,9 +2582,11 @@ def wrap(
     default whenever a reader is available: pass a ``CarefulReopenCheck``
     (``CarefulReopenCheck.from_page(page, reopen_url=..., fields=...)`` for
     a browser) or a reader callable, or let an agent that exposes
-    ``read_reopened(fields)`` supply it. ``reopen_check=False`` opts out.
-    When the record reopens and disagrees, no other check can make the
-    receipt ``VERIFIED``. Every receipt states ``check_level``
+    ``read_reopened(fields)`` supply it; a reader the agent supplies can
+    refuse a save but never verify one, since it is the agent's word on its
+    own save. ``reopen_check=False`` opts out. When the record reopens and
+    disagrees, no other check can make the receipt ``VERIFIED`` until a
+    later reopen reads the record corrected. Every receipt states ``check_level``
     (``reopened``, ``separate_session``, ``same_screen`` ... or
     ``unchecked``), the basis the harness earned and who produced the
     evidence; a read-back the environment put in the observation is

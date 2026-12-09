@@ -12,7 +12,9 @@ A reader is any callable ``reader(fields) -> Mapping[str, str] | None``:
   the reader can see (used before the edit to snapshot sibling fields);
 - it returns each field's own value as the reopened record shows it, or
   ``None`` when the record can't be reopened. A field it can't read is left
-  out; it is never guessed.
+  out; it is never guessed. Before the edit, a record that does not exist
+  yet (the run creates it) is said with :data:`RECORD_ABSENT`; ``None``
+  there means the record could not be read.
 
 :meth:`CarefulReopenCheck.from_page` builds a reader over a Playwright page:
 it opens the record in a new tab of the same browser session and reads each
@@ -44,7 +46,7 @@ import json
 import secrets
 import unicodedata
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from openadapt.write_lens import (
@@ -56,6 +58,7 @@ from openadapt.write_lens import (
 )
 
 __all__ = [
+    "RECORD_ABSENT",
     "BaselineUnread",
     "CarefulReopenCheck",
     "ReopenOutcome",
@@ -71,14 +74,13 @@ def _fold(text: object) -> str:
 
 def _resolve(seen: Mapping[str, str], label: str) -> str | None:
     """The key of ``seen`` that holds field ``label``: the exact name, else
-    the one name that folds like it. None when no name, or more than one
-    name with different values, folds like it."""
-    if label in seen:
-        return label
+    the one name that folds like it. None when no name folds like it, or
+    when names that fold like it (the exact one included) hold different
+    values: the field is ambiguous."""
     keys = [k for k in seen if _fold(k) == _fold(label)]
     if not keys or len({_fold(seen[k]) for k in keys}) > 1:
         return None
-    return keys[0]
+    return label if label in seen else keys[0]
 
 
 def _ambiguous(seen: Mapping[str, str], label: str) -> bool:
@@ -89,6 +91,17 @@ def _ambiguous(seen: Mapping[str, str], label: str) -> bool:
 # What capture_before hands back when there is nothing to snapshot (sibling
 # watching is off, or the record does not exist yet): no sibling check.
 NOT_CHECKED: None = None
+
+
+class _RecordAbsent:
+    def __repr__(self) -> str:
+        return "RECORD_ABSENT"
+
+
+#: What a reader returns before the edit when the record does not exist yet,
+#: so there are no siblings to watch. It must be said explicitly: ``None``
+#: (could not read) is not evidence that the record is absent.
+RECORD_ABSENT: Any = _RecordAbsent()
 
 
 @dataclass(frozen=True)
@@ -237,10 +250,10 @@ class CarefulReopenCheck:
         """Snapshot every field the reader can see, before the edit.
 
         Returns None (no sibling check) when sibling watching is off or the
-        reader answers None: the record can't be reopened because it does
-        not exist yet. A reader that raises, or returns something other
-        than a mapping of fields, gives :class:`BaselineUnread`, and so does
-        an empty read: the record may exist, so a changed sibling can't be
+        reader answers :data:`RECORD_ABSENT`: the record does not exist yet.
+        A reader that raises, answers None, or returns something other than
+        a mapping of fields gives :class:`BaselineUnread`, and so does an
+        empty read: the record may exist, so a changed sibling can't be
         ruled out. With ``reads`` declared, a declared field missing from
         the snapshot (other than one the edit writes) counts as not read.
         """
@@ -252,8 +265,12 @@ class CarefulReopenCheck:
             return BaselineUnread.not_checked(
                 f"the record could not be read before the edit: {type(exc).__name__}"
             )
-        if fields is None:
+        if fields is RECORD_ABSENT:
             return NOT_CHECKED
+        if fields is None:
+            return BaselineUnread.not_checked(
+                "the record could not be reopened before the edit"
+            )
         if not isinstance(fields, Mapping) or not fields:
             return BaselineUnread.not_checked(
                 "the record showed no fields before the edit"
@@ -423,6 +440,7 @@ class CarefulReopenCheck:
         reason per identity value; empty when every value is in its field."""
         problems: list[str] = []
         declared = [k for k in (_resolve(seen, f) for f in self.identity_fields) if k]
+        unclear = [f for f in self.identity_fields if _ambiguous(seen, f)]
         for label, value in identity.items():
             if _ambiguous(seen, label):
                 problems.append(f"more than one field is labelled {label!r}")
@@ -434,7 +452,12 @@ class CarefulReopenCheck:
                         f"the reopened record's {label!r} field shows another record"
                     )
                 continue
-            if not declared:
+            if unclear:
+                problems.append(
+                    f"more than one field is labelled {unclear[0]!r}, so it can't "
+                    "identify the record"
+                )
+            elif not declared:
                 problems.append(
                     f"no field read shows the record's {label!r}, so the reopened "
                     "record can't be shown to be the pinned one"
@@ -472,3 +495,7 @@ class _EpisodeReopen:
     outcome: ReopenOutcome | None = None
     commit_index: int = -1
     step: int = -1
+    #: The mismatch seen for each commit. It vetoes every path that would
+    #: verify that commit until a later reopen reads the record and finds it
+    #: corrected; a reopen that can't read the record doesn't lift it.
+    refuted: dict[int, ReopenOutcome] = field(default_factory=dict)

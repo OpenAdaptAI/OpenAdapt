@@ -231,3 +231,43 @@ def test_screenshot_audit_flags_an_unlisted_value_painted_back(
     _png_out, report = mask_screenshot_png(_png(), boxes, projector)
     assert report.masked_box_count == 1
     assert report.unlisted_leaks == 1 and report.raw_dossier_leaks == 1
+
+
+def test_screenshot_masks_a_name_split_over_three_boxes() -> None:
+    boxes = [
+        ("Patient:", (10, 10, 60, 20)),
+        ("Marisol", (80, 10, 70, 20)),
+        ("Quenby", (160, 10, 70, 20)),
+    ]
+    ocr = [OcrTextBox(text, region) for text, region in boxes]
+    _png_out, report = mask_screenshot_png(_png(), ocr, SyntheticTwinProjector())
+    assert report.masked_box_count == 2
+    assert report.raw_dossier_leaks == 0
+
+    bare = [OcrTextBox(text, (x, y, 0, h)) for text, (x, y, _w, h) in boxes]
+    _png_out, leaked = mask_screenshot_png(_png(), bare, SyntheticTwinProjector())
+    assert leaked.unlisted_leaks == 2
+    assert leaked.leaked_box_indices == (1, 2)
+
+
+def test_a_dossier_first_name_does_not_shield_the_unlisted_surname() -> None:
+    projector = SyntheticTwinProjector({"first_name": "Marisol"})
+    masked, _ = projector.mask_text("Patient: Marisol Quenby")
+    assert "Marisol" not in masked and "Quenby" not in masked
+    assert projector.unmask_text(masked) == "Patient: Marisol Quenby"
+
+
+def test_screenshot_audit_counts_a_partly_masked_unlisted_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    projector = SyntheticTwinProjector({"first_name": "Marisol"})
+    real = projector.mask_text
+
+    def first_name_only(text: str, **_kw: object) -> tuple[str, int]:
+        masked, _count = real(text)
+        return masked.replace(projector.project("Quenby", category="name"), "Quenby"), 1
+
+    monkeypatch.setattr(projector, "mask_text", first_name_only)
+    boxes = [OcrTextBox("Patient: Marisol Quenby", (10, 10, 240, 20))]
+    _png_out, report = mask_screenshot_png(_png(), boxes, projector)
+    assert report.unlisted_leaks == 1 and report.raw_dossier_leaks >= 1

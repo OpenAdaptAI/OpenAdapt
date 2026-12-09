@@ -1780,8 +1780,8 @@ def _resolve_reopen_check(
     other callable becomes its reader. With ``None`` (the default) the check
     is on whenever the agent itself can read a reopened record: an agent
     exposing ``read_reopened(fields)`` gets the check with that reader. A
-    reader the agent supplies is not one the caller attached, so under
-    ``attached_verifier_only`` it can refuse a save but never verify one.
+    reader the agent supplies is the agent's word on its own save, so it
+    can refuse a save but never verify one.
     """
     if reopen_check is False:
         return None, True, False
@@ -3593,18 +3593,34 @@ class SimplexTransducer:
             ep.outcome = outcome
             ep.commit_index = int(commit_index)
             ep.step = state.step_count
+            if outcome.status is ReopenStatus.MISMATCH:
+                ep.refuted[int(commit_index)] = outcome
+            elif outcome.verified:
+                ep.refuted.pop(int(commit_index), None)
         return outcome
 
     @staticmethod
     def _careful_outcome_for(
         state: EpisodeState, commit_index: int
     ) -> ReopenOutcome | None:
-        """The latest reopen outcome, if it was run for ``commit_index``."""
+        """The reopen outcome that stands for ``commit_index``: a mismatch
+        seen for it and not since corrected, else the latest outcome if it
+        was run for that commit."""
         ep = state.careful_reopen
         with state._lock:
+            refuted = ep.refuted.get(int(commit_index))
+            if refuted is not None:
+                return refuted
             if ep.outcome is not None and ep.commit_index == int(commit_index):
                 return ep.outcome
         return None
+
+    def _careful_refutes(self, state: EpisodeState, commit_index: int) -> bool:
+        """True when the harness's reopen refutes ``commit_index`` (now, or
+        earlier with no successful reopen since)."""
+        self._careful_reopen_check(state, commit_index)
+        careful = self._careful_outcome_for(state, commit_index)
+        return careful is not None and careful.status is ReopenStatus.MISMATCH
 
     def _save_recorded(self, state: EpisodeState, commit_index: int) -> bool:
         """True when this episode logged a save as commit ``commit_index``."""
@@ -3645,14 +3661,17 @@ class SimplexTransducer:
 
         # 0. The harness's own careful-person reopen check, when attached.
         # It can verify only a save this episode logged, read after it on
-        # this step; a reader the agent supplied can refuse a save but, under
-        # attached_verifier_only, never verify one.
-        careful = self._careful_reopen_check(state, commit_idx)
+        # this step, by a reader the caller attached: a reader the agent
+        # supplied is the agent's word on its own save, so it can refuse a
+        # save but never verify one. A mismatch seen for this commit stands
+        # until a later reopen reads the record corrected.
+        self._careful_reopen_check(state, commit_idx)
+        careful = self._careful_outcome_for(state, commit_idx)
         if (
             careful is not None
             and careful.verified
             and self._save_recorded(state, commit_idx)
-            and not (self._reopen_from_agent and self.config.attached_verifier_only)
+            and not self._reopen_from_agent
         ):
             tier: Literal[0, 1, 2, 3] = (
                 1 if careful.check_level == "separate_session" else 0
@@ -3959,8 +3978,7 @@ class SimplexTransducer:
             # fresh-view read-back admitted since the latest commit, nothing
             # is marked verified.
             return False
-        careful = self._careful_reopen_check(state, commit_index)
-        if careful is not None and careful.status is ReopenStatus.MISMATCH:
+        if self._careful_refutes(state, commit_index):
             # The harness reopened the record and it disagrees: no path may
             # mark this commit verified, so the log, the ledger and the lease
             # keep it unverified.
@@ -3970,6 +3988,16 @@ class SimplexTransducer:
                 0: "persisted_state_reacquisition",
                 1: "independent_session",
             }.get(int(tier), "independent_system_of_record")
+        view = getattr(state.save_evidence, "fresh_view", None)
+        if (
+            check_source != "harness_reopen"
+            and self._save_gate_applies(state)
+            and getattr(view, "kind", "") == "server_reload"
+            and strength in ("independent_session", "independent_system_of_record")
+        ):
+            # The admitted evidence is a reload in the agent's own session:
+            # the record was reopened, not read in a separate session.
+            strength = "persisted_state_reacquisition"
         level, check_basis, check_source = _receipt_check_level(
             ReceiptOutcome.VERIFIED.value, strength, check_source, check_basis
         )
