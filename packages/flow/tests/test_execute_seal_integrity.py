@@ -405,28 +405,24 @@ def test_a_receipt_sealed_before_seal_signature_existed_is_served(tmp_path):
 def _pause_when_lock_appears(monkeypatch, lock_dir: Path):
     """Pause the publishing thread the moment ``lock_dir`` first exists."""
     appeared, resume = threading.Event(), threading.Event()
-    real_mkdir, real_rename = os.mkdir, os.rename
-
-    def check(target) -> None:
-        if Path(target) == lock_dir and not appeared.is_set():
-            appeared.set()
-            resume.wait(10)
+    real_mkdir = os.mkdir
 
     def mkdir(path, *a, **k):
         real_mkdir(path, *a, **k)
-        check(path)
-
-    def rename(src, dst, *a, **k):
-        real_rename(src, dst, *a, **k)
-        check(dst)
+        if Path(path) == lock_dir and not appeared.is_set():
+            appeared.set()
+            resume.wait(10)
 
     monkeypatch.setattr(keys.os, "mkdir", mkdir)
-    monkeypatch.setattr(keys.os, "rename", rename)
     return appeared, resume
 
 
-def test_a_publish_lock_is_never_visible_without_its_owner(tmp_path: Path, monkeypatch):
-    """A holder paused just as its lock appears is never evicted by age."""
+def test_a_publish_lock_without_its_owner_yet_is_kept_in_the_window(
+    tmp_path: Path, monkeypatch
+):
+    """A holder paused between creating its lock and recording its owner is
+    never evicted inside the stale window (past it, see
+    test_execute_seal_role: an evicted holder never holds)."""
     final = tmp_path / "ed25519.pem"
     lock_dir = tmp_path / "ed25519.pem.publish.lock"
     appeared, resume = _pause_when_lock_appears(monkeypatch, lock_dir)
@@ -436,10 +432,9 @@ def test_a_publish_lock_is_never_visible_without_its_owner(tmp_path: Path, monke
     try:
         assert appeared.wait(5)
         real_time = time.time
-        monkeypatch.setattr(keys.time, "time", lambda: real_time() + 3600)
+        monkeypatch.setattr(keys.time, "time", lambda: real_time() + 29)
         keys._break_stale_lock(lock_dir)
         assert lock_dir.is_dir()
-        assert any(entry.name.startswith("owner.") for entry in lock_dir.iterdir())
     finally:
         resume.set()
     assert acquired.wait(5)
@@ -576,13 +571,14 @@ def test_another_runs_seal_index_never_labels_this_seal_demo(tmp_path: Path):
     index = json.loads((b / "seal-index.json").read_text(encoding="utf-8"))
     assert index["issuer_key_fingerprint"] == store.demo_fingerprint
     shutil.copyfile(b / "seal-index.json", a / "seal-index.json")
+    # Codex R31: an index that does not describe this seal leaves its role
+    # unrecorded, so the seal is refused rather than labelled either way.
     for query in ("?format=json", ""):
         page = client.get(f"/seals/{real.receipt['receipt_id']}{query}")
-        assert page.status_code == 200
+        assert page.status_code == 409
         assert "X-OpenAdapt-Demo" not in page.headers
-        assert "Demo key." not in page.text
     receipt = client.get(f"/v1/executions/{real.receipt['execution_id']}/receipt")
-    assert receipt.status_code == 200
+    assert receipt.status_code == 409
     assert "X-OpenAdapt-Demo" not in receipt.headers
 
 
@@ -653,13 +649,13 @@ def test_a_legacy_pid_lock_held_by_a_live_process_is_kept(tmp_path: Path):
     assert (lock / "pid").is_file()
 
 
-def test_a_permanent_rename_failure_is_raised_not_retried(tmp_path, monkeypatch):
+def test_a_permanent_mkdir_failure_is_raised_not_retried(tmp_path, monkeypatch):
     lock = tmp_path / "ed25519.pem.publish.lock"
 
-    def denied(src, dst):
-        raise PermissionError(errno.EACCES, "denied", str(dst))
+    def denied(path, *args, **kwargs):
+        raise PermissionError(errno.EACCES, "denied", str(path))
 
-    monkeypatch.setattr(keys.os, "rename", denied)
+    monkeypatch.setattr(keys.os, "mkdir", denied)
     with pytest.raises(PermissionError):
         keys._acquire_owned_dir(lock)
     assert not lock.exists()
@@ -860,10 +856,7 @@ def test_a_lock_released_just_after_the_waiter_looks_is_retried(tmp_path, monkey
     lock = tmp_path / "ed25519.pem.publish.lock"
     lock.mkdir()
     (lock / "owner.1.held").touch()
-    real_rename, real_stat, real_lstat = os.rename, os.stat, os.lstat
-
-    def held(src, dst):
-        raise OSError(errno.ENOTEMPTY, "Directory not empty", str(dst))
+    real_stat, real_lstat = os.stat, os.lstat
 
     looked: list[bool] = []
 
@@ -878,7 +871,6 @@ def test_a_lock_released_just_after_the_waiter_looks_is_retried(tmp_path, monkey
 
         return look
 
-    monkeypatch.setattr(keys.os, "rename", held)
     monkeypatch.setattr(os, "stat", release_after(real_stat))
     monkeypatch.setattr(os, "lstat", release_after(real_lstat))
     assert keys._acquire_owned_dir(lock) is None
@@ -886,7 +878,6 @@ def test_a_lock_released_just_after_the_waiter_looks_is_retried(tmp_path, monkey
     monkeypatch.setattr(os, "lstat", real_lstat)
     assert not lock.exists()
     assert not list(tmp_path.glob("*.tmp.*"))
-    monkeypatch.setattr(keys.os, "rename", real_rename)
     token = keys._acquire_owned_dir(lock)
     assert token is not None and (lock / token).is_file()
 
@@ -946,9 +937,11 @@ def test_an_issuer_file_holding_another_key_is_no_issuer(tmp_path: Path):
     seal = _seal(client, "caller_key_issuerfile")
     shutil.rmtree(key_dir(tmp_path / DEMO_KEY_DIR))
     fresh = ExecuteService(tmp_path, token="test-token")
-    name = seal.issuer_key_fingerprint.split(":", 1)[1] + ".pub"
+    name = seal.issuer_key_fingerprint.split(":", 1)[1] + ".json"
     other = Ed25519PrivateKey.generate().public_key().public_bytes_raw().hex()
-    (tmp_path / "issuers" / name).write_text(other + "\n", encoding="ascii")
+    (tmp_path / "issuers" / name).write_text(
+        json.dumps({"public_key_hex": other, "demo": True}), encoding="ascii"
+    )
     with pytest.raises(ExecuteServiceError) as refused:
         fresh.get_receipt(seal.receipt["execution_id"])
     assert refused.value.error == "seal_unavailable"

@@ -59,10 +59,13 @@ from openadapt_flow.execute.registry import (
 
 logger = logging.getLogger(__name__)
 
-#: Public halves of every key this worker has signed with, by fingerprint, so
-#: a seal still verifies after its key is replaced. Outside both key
-#: directories, so replacing either key leaves it in place.
+#: Public halves of every key this worker has signed with, by fingerprint,
+#: each with its role (demo or not), so a seal still verifies, and keeps its
+#: label, after its key is replaced. Outside both key directories, so
+#: replacing either key leaves it in place.
 _ISSUERS_DIR = "issuers"
+#: What a stored file that cannot be read or parsed may raise.
+_UNREADABLE = (OSError, ValueError, RecursionError)
 
 
 class ExecuteServiceError(Exception):
@@ -104,8 +107,8 @@ class ExecuteService:
             self.data_dir / DEMO_KEY_DIR
         )
         self.demo_fingerprint = fingerprint_of(self._demo_key.public_key())
-        for key in (self._key, self._demo_key):
-            self._remember_issuer(key)
+        self._remember_issuer(self._key, demo=False)
+        self._remember_issuer(self._demo_key, demo=True)
         self.runner = runner or functools.partial(
             default_runner,
             deployment=Path(deployment).expanduser() if deployment else None,
@@ -186,7 +189,7 @@ class ExecuteService:
         matches its seal byte for byte. ``status`` is the caller's own
         snapshot, so both judge the same terminal state."""
         if status is None:
-            status = self.get_status(execution_id)
+            status = self._readable_status(execution_id)
         if status.state is not ExecuteLifecycleStateV1.TERMINAL:
             raise ExecuteServiceError(
                 409,
@@ -206,17 +209,27 @@ class ExecuteService:
                 raise ValueError("receipt.json is not an object")
             assert_no_forbidden_keys(payload)
             ExecuteEvidenceReceiptV1.model_validate(payload)
-        except (OSError, ValueError) as exc:
+        except _UNREADABLE as exc:
             raise ExecuteServiceError(
                 409, "seal_unavailable", "the stored receipt is not a valid receipt"
             ) from exc
         return cast(dict[str, Any], payload)
 
+    def _readable_status(self, execution_id: str) -> ExecuteStatusV1:
+        """``get_status`` for a receipt: an unreadable or invalid status names
+        no receipt, so it refuses with 409 rather than failing with 500."""
+        try:
+            return self.get_status(execution_id)
+        except _UNREADABLE as exc:
+            raise ExecuteServiceError(
+                409, "seal_unavailable", "the execution's status is unreadable"
+            ) from exc
+
     def sealed_receipt(self, execution_id: str) -> tuple[dict[str, Any], str, bool]:
         """The stored receipt with its seal's issuer fingerprint and demo
         flag, refused unless that seal holds exactly this receipt for this
         execution. One status snapshot judges both the body and its seal."""
-        status = self.get_status(execution_id)
+        status = self._readable_status(execution_id)
         body = self.receipt_body(execution_id, status=status)
         _bind_status(status, execution_id, body)
         try:
@@ -225,7 +238,7 @@ class ExecuteService:
                 expected_receipt=body,
                 expected_receipt_id=status.evidence_receipt_id,
             )
-        except (OSError, ValueError):
+        except _UNREADABLE:
             fingerprint, demo = None, False
         if fingerprint is None or body.get("execution_id") != execution_id:
             # No readable seal, so no issuer to name: never this worker's key,
@@ -247,9 +260,9 @@ class ExecuteService:
         """The stored seal's own issuer fingerprint, and whether the demo key
         signed it; ``(None, False)`` while there is no seal.
 
-        Demo is what was recorded when it was sealed, so a seal stays a demo
-        seal after the demo key changes. A seal recorded before that says
-        demo only when the current demo key signed it. ``expected_receipt``
+        Demo is the role recorded for the seal's issuer, so a seal stays a
+        demo seal after the demo key changes; see ``_sealed_as_demo`` for
+        when a seal is refused as ambiguous instead. ``expected_receipt``
         is the receipt the caller already read and serves: a seal that does
         not hold exactly those canonical bytes is refused, since another
         run's seal names its own issuer, not this receipt's. receipt.json is
@@ -257,9 +270,10 @@ class ExecuteService:
         ``expected_receipt_id`` is the receipt the caller's terminal status
         names; status is never read again here either.
         """
-        seal = self._stored_seal(execution_id)
-        if seal is None:
+        stored = self._stored_seal(execution_id)
+        if stored is None:
             return None, False
+        seal, issuer_demo = stored
         if expected_receipt is not None and (
             not _same_receipt(expected_receipt, seal.receipt)
             or seal.receipt.get("execution_id") != execution_id
@@ -269,25 +283,47 @@ class ExecuteService:
             raise ExecuteServiceError(
                 409, "seal_unavailable", "the stored seal is for another receipt"
             )
-        return seal.issuer_key_fingerprint, self._sealed_as_demo(execution_id, seal)
+        return seal.issuer_key_fingerprint, self._sealed_as_demo(
+            execution_id, seal, issuer_demo
+        )
 
-    def _sealed_as_demo(self, execution_id: str, seal: SelfSignedSealV1) -> bool:
-        """The index's demo flag counts only when it names this execution,
-        this seal's receipt and (when recorded) this seal's issuer."""
+    def _sealed_as_demo(
+        self, execution_id: str, seal: SelfSignedSealV1, issuer_demo: bool
+    ) -> bool:
+        """Whether ``seal`` is a demo seal, refused unless that is certain.
+
+        ``issuer_demo`` is the role recorded for the key that signed it. The
+        index written with the seal must name this execution, this receipt
+        and this issuer, and say demo or not in agreement with that role. A
+        seal sealed before demo seals had their own key has an index with no
+        demo flag, and was signed with the worker key whatever app it ran
+        on: it is ambiguous, so it is refused, never served as an ordinary
+        seal. Without an index only a demo issuer still decides, since
+        labelling a seal demo never overstates it."""
         path = self._execution_path(execution_id) / "seal-index.json"
         try:
-            index = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            index = {}
-        recorded = (
-            isinstance(index, dict)
-            and index.get("demo") is True
-            and index.get("execution_id") == execution_id
-            and index.get("receipt_id") == seal.receipt.get("receipt_id")
-            and index.get("issuer_key_fingerprint", seal.issuer_key_fingerprint)
-            == seal.issuer_key_fingerprint
-        )
-        return recorded or seal.issuer_key_fingerprint == self.demo_fingerprint
+            index: Any = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            if issuer_demo:
+                return True
+            index = None
+        except _UNREADABLE:
+            index = None
+        if (
+            not isinstance(index, dict)
+            or not isinstance(index.get("demo"), bool)
+            or index["demo"] is not issuer_demo
+            or index.get("execution_id") != execution_id
+            or index.get("receipt_id") != seal.receipt.get("receipt_id")
+            or index.get("issuer_key_fingerprint") != seal.issuer_key_fingerprint
+        ):
+            raise ExecuteServiceError(
+                409,
+                "seal_unavailable",
+                "the seal's demo role is unrecorded or contradicted, so it is "
+                "not served",
+            )
+        return issuer_demo
 
     def get_seal(self, seal_id: str) -> SelfSignedSealV1:
         return self.get_seal_with_demo(seal_id)[0]
@@ -296,9 +332,10 @@ class ExecuteService:
         """The validated seal and whether it is a demo seal, from one read of
         seal.json, so the demo flag always describes the seal served."""
         execution_id = self._execution_id_for_seal(seal_id)
-        seal = self._stored_seal(execution_id)
-        if seal is None:
+        stored_seal = self._stored_seal(execution_id)
+        if stored_seal is None:
             raise ExecuteServiceError(404, "not_found", "no such seal")
+        seal, issuer_demo = stored_seal
         receipt = seal.receipt
         try:
             stored = json.loads(
@@ -306,12 +343,12 @@ class ExecuteService:
                     encoding="utf-8"
                 )
             )
-        except (OSError, ValueError):
+        except _UNREADABLE:
             stored = None
         # The terminal status, never the seal itself, names the receipt.
         try:
             status: Optional[ExecuteStatusV1] = self.get_status(execution_id)
-        except (OSError, ValueError, ExecuteServiceError):
+        except (*_UNREADABLE, ExecuteServiceError):
             status = None
         try:
             ExecuteEvidenceReceiptV1.model_validate(receipt)
@@ -333,11 +370,14 @@ class ExecuteService:
             )
         _bind_status(status, execution_id, receipt)
         assert_no_forbidden_keys(receipt)
-        return seal, self._sealed_as_demo(execution_id, seal)
+        return seal, self._sealed_as_demo(execution_id, seal, issuer_demo)
 
-    def _stored_seal(self, execution_id: str) -> Optional[SelfSignedSealV1]:
+    def _stored_seal(
+        self, execution_id: str
+    ) -> Optional[tuple[SelfSignedSealV1, bool]]:
         """The validated stored seal whose signature verifies under the key
-        it names, ``None`` while there is none."""
+        it names, with that key's recorded demo role; ``None`` while there
+        is no seal."""
         path = self._execution_path(execution_id) / "seal.json"
         if not path.is_file():
             return None
@@ -345,50 +385,69 @@ class ExecuteService:
             seal = SelfSignedSealV1.model_validate(
                 json.loads(path.read_text(encoding="utf-8"))
             )
-        except (OSError, ValueError) as exc:
+        except _UNREADABLE as exc:
             # A malformed or unsigned seal names no issuer anyone can trust.
             raise ExecuteServiceError(
                 409, "seal_unavailable", "the stored seal is malformed or incomplete"
             ) from exc
-        public_key = self._issuer_key(seal.issuer_key_fingerprint)
-        if public_key is None or not verify_signature(
-            public_key, _canonical_json(seal.receipt), seal.signature
+        issuer = self._issuer_key_and_role(seal.issuer_key_fingerprint)
+        if issuer is None or not verify_signature(
+            issuer[0], _canonical_json(seal.receipt), seal.signature
         ):
             raise ExecuteServiceError(
                 409,
                 "seal_unavailable",
-                "the stored seal's signature does not verify under its issuer key",
+                "the stored seal's signature does not verify under a known "
+                "issuer key with a recorded role",
             )
-        return seal
+        return seal, issuer[1]
 
-    def _remember_issuer(self, key: Ed25519PrivateKey) -> None:
+    def _remember_issuer(self, key: Ed25519PrivateKey, *, demo: bool) -> None:
+        """Record ``key``'s public half and its role, written atomically
+        together, so neither is ever read without the other."""
         directory = self.data_dir / _ISSUERS_DIR
         directory.mkdir(parents=True, exist_ok=True)
         fingerprint = fingerprint_of(key.public_key())
-        path = directory / f"{fingerprint.split(':', 1)[1]}.pub"
-        line = _pub_line(key)
+        path = directory / f"{fingerprint.split(':', 1)[1]}.json"
+        record = (
+            json.dumps(
+                {
+                    "public_key_hex": _pub_line(key).decode("ascii").strip(),
+                    "demo": demo,
+                },
+                sort_keys=True,
+            )
+            + "\n"
+        ).encode("ascii")
         try:
             current = path.read_bytes()
         except OSError:
             current = None
-        if current != line:
-            _atomic_write(path, line, mode=0o644)
+        if current != record:
+            _atomic_write(path, record, mode=0o644)
 
-    def _issuer_key(self, fingerprint: str) -> Optional[Ed25519PublicKey]:
-        """The public key of an issuer this worker has held, ``None`` for a
-        key it never held."""
-        for key in (self._key, self._demo_key):
+    def _issuer_key_and_role(
+        self, fingerprint: str
+    ) -> Optional[tuple[Ed25519PublicKey, bool]]:
+        """The public key of an issuer this worker has held and whether it
+        was the demo key; ``None`` for a key it never held, or one archived
+        without a role (a bare ``.pub``), whose seals are ambiguous."""
+        for key, demo in ((self._key, False), (self._demo_key, True)):
             if fingerprint_of(key.public_key()) == fingerprint:
-                return key.public_key()
-        path = self.data_dir / _ISSUERS_DIR / f"{fingerprint.split(':', 1)[-1]}.pub"
+                return key.public_key(), demo
+        path = self.data_dir / _ISSUERS_DIR / f"{fingerprint.split(':', 1)[-1]}.json"
         try:
+            record = json.loads(path.read_text(encoding="ascii"))
+            demo = record["demo"]
             public_key = Ed25519PublicKey.from_public_bytes(
-                bytes.fromhex(path.read_text(encoding="ascii").strip())
+                bytes.fromhex(record["public_key_hex"])
             )
-        except (OSError, ValueError):
+        except (*_UNREADABLE, KeyError, TypeError):
             return None
-        # A file named for this issuer that holds another key is no issuer.
-        return public_key if fingerprint_of(public_key) == fingerprint else None
+        # A record named for this issuer that holds another key is no issuer.
+        if not isinstance(demo, bool) or fingerprint_of(public_key) != fingerprint:
+            return None
+        return public_key, demo
 
     def _start(self, execution_id: str, request: ExecuteRequestV1) -> None:
         if self.process_inline:
@@ -574,7 +633,7 @@ class ExecuteService:
                 status = ExecuteStatusV1.model_validate(
                     json.loads(status_path.read_text(encoding="utf-8"))
                 )
-            except (OSError, ValidationError, json.JSONDecodeError):
+            except _UNREADABLE:
                 continue
             if status.evidence_receipt_id == seal_id:
                 # The directory names the execution; the status it holds is

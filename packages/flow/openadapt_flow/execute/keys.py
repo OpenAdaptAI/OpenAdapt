@@ -7,10 +7,8 @@ OpenAdapt Cloud or to ``openadapt.ai``.
 from __future__ import annotations
 
 import contextlib
-import errno
 import hashlib
 import os
-import shutil
 import stat
 import threading
 import time
@@ -137,8 +135,8 @@ def _publish_exclusive(path: Path, data: bytes, *, mode: int) -> bool:
         tmp.unlink(missing_ok=True)
 
 
-#: An empty publish lock directory older than this was left by an older
-#: version that crashed between creating it and recording its owner.
+#: An empty publish lock directory older than this was left by a publisher
+#: that crashed between creating it and recording its owner.
 _STALE_PUBLISH_LOCK_S = 30.0
 _OWNER_PREFIX = "owner."
 #: Before owner files, a lock recorded its holder's PID in this file.
@@ -173,45 +171,44 @@ def _pid_alive(pid: int) -> bool:
 
 
 def _acquire_owned_dir(lock_dir: Path) -> str | None:
-    """Publish ``lock_dir`` already holding our ``owner.<pid>.<nonce>`` file;
-    the owner token on success, ``None`` while somebody else holds it.
+    """Take ``lock_dir`` by creating it, then record our
+    ``owner.<pid>.<nonce>`` file in it; the owner token on success, ``None``
+    while somebody else holds it.
 
-    The directory is filled before it is renamed into place, and a rename
-    onto a non-empty directory fails, so ``lock_dir`` never exists without
-    its owner and a held lock is never replaced.
+    ``mkdir`` never replaces anything, an empty directory an older version
+    just created included, and on contention it raises ``FileExistsError``
+    on every platform, so only a real failure (a denied permission) is
+    raised. What is at ``lock_dir`` then is judged by one ``lstat``, which
+    never follows a symlink: a real directory is a holder, nothing there is
+    a holder that just released, and anything else (a file, or a symlink
+    even to a directory) no holder will ever release.
 
-    What is at ``lock_dir`` after a failed rename is judged by one
-    ``lstat``, which never follows a symlink: a real directory is a holder,
-    nothing there is a holder that just released, and anything else (a
-    file, or a symlink even to a directory) no holder will ever release."""
+    A holder stopped between ``mkdir`` and its owner file for longer than
+    the stale window may be evicted: its owner file then has nowhere to go,
+    or lands beside the next holder's files, and it backs off."""
     token = f"{_OWNER_PREFIX}{os.getpid()}.{os.urandom(8).hex()}"
-    staging = lock_dir.with_name(f"{lock_dir.name}.tmp.{token}")
-    os.mkdir(staging, 0o700)
     try:
-        (staging / token).touch(exist_ok=False)
-        for attempt in range(2):
-            try:
-                os.rename(staging, lock_dir)
-            except OSError as exc:
-                try:
-                    found = os.lstat(lock_dir)
-                except FileNotFoundError:
-                    if isinstance(exc, FileExistsError) or exc.errno in (
-                        errno.EEXIST,
-                        errno.ENOTEMPTY,
-                    ):
-                        return None  # the holder released it meanwhile
-                    if attempt == 0:
-                        continue  # Windows: denied, then released; try again
-                    raise exc  # nobody holds it: retrying would never succeed
-                if stat.S_ISDIR(found.st_mode):
-                    return None  # held (Windows denies renaming onto it)
-                raise  # a non-directory no holder will ever release
-            return token
-        raise AssertionError("unreachable")  # pragma: no cover
-    finally:
-        if staging.exists():
-            shutil.rmtree(staging, ignore_errors=True)
+        os.mkdir(lock_dir, 0o700)
+    except FileExistsError:
+        try:
+            found = os.lstat(lock_dir)
+        except FileNotFoundError:
+            return None  # the holder released it meanwhile
+        if stat.S_ISDIR(found.st_mode):
+            return None  # held
+        raise  # a non-directory no holder will ever release
+    try:
+        (lock_dir / token).touch(exist_ok=False)
+    except FileNotFoundError:
+        return None  # evicted before recording an owner: never held
+    try:
+        alone = os.listdir(lock_dir) == [token]
+    except OSError:
+        alone = False
+    if not alone:  # recorded inside another holder's lock: back off
+        _release_owned_dir(lock_dir, token)
+        return None
+    return token
 
 
 def _release_owned_dir(lock_dir: Path, token: str) -> None:
@@ -226,7 +223,9 @@ def _release_owned_dir(lock_dir: Path, token: str) -> None:
 def _break_stale_lock(lock_dir: Path) -> None:
     """Clear ``lock_dir`` only on evidence its owner is gone. Each step names
     the exact dead owner file and removes only an empty directory, so a
-    waiter that resumes late can never clear a fresh holder's lock."""
+    waiter that resumes late can never clear a fresh holder's lock. A lock
+    still empty past the stale window was left by a publisher that stopped
+    between creating it and recording its owner."""
     try:
         entries = os.listdir(lock_dir)
     except (FileNotFoundError, NotADirectoryError):
@@ -266,7 +265,7 @@ def _break_legacy_lock(lock_dir: Path) -> None:
             pending = (lock_dir / f"{_LEGACY_PID}.tmp").read_text(encoding="ascii")
         except FileNotFoundError:
             return  # released meanwhile
-        except OSError:
+        except (OSError, ValueError):  # unreadable, non-ASCII bytes included
             pending = ""
         # Not yet renamed to ``pid``: a live holder may be publishing it now.
         with contextlib.suppress(ValueError):

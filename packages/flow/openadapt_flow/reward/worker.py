@@ -517,10 +517,26 @@ class RewardWorker:
             raise RewardWorkerError(404, "not_found", "no such reward receipt")
         payload = json.loads(path.read_text(encoding="utf-8"))
         assert_no_forbidden_keys(payload.get("receipt") or {})
-        return cast(
-            dict[str, Any],
-            SelfSignedRewardEnvelopeV1.model_validate(payload).model_dump(mode="json"),
-        )
+        envelope = SelfSignedRewardEnvelopeV1.model_validate(payload)
+        # The directory names the receipt asked for; an intact envelope moved
+        # under another id still answers only for its own.
+        if envelope.receipt.get("receipt_id") != receipt_id or (
+            envelope.issuer_key_fingerprint == self.fingerprint
+            and not self._signed_by_this_worker(envelope.receipt)
+        ):
+            raise RewardWorkerError(
+                409,
+                "receipt_unavailable",
+                "the stored reward envelope is not this receipt's",
+            )
+        return cast(dict[str, Any], envelope.model_dump(mode="json"))
+
+    def _signed_by_this_worker(self, receipt: dict[str, Any]) -> bool:
+        try:
+            parsed = RewardEvidenceReceiptV1.model_validate(receipt)
+        except ValueError:
+            return False
+        return self.verify_receipt(parsed)
 
     def verify_receipt(self, receipt: RewardEvidenceReceiptV1) -> bool:
         """Check a receipt's signature against this worker's key."""
