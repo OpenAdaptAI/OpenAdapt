@@ -9708,3 +9708,253 @@ def test_r27_vault_redaction_scales_linearly_on_separated_runs(
         assert got == fixed_point(vault, text), text
         assert vault.redact(got) == got
         assert not leaks(got, fuzz)
+
+
+# -- strict UI-submit clear, real forms, current containers, historical and
+# sibling labels, IANA schemes, embedded units, unkeyed latch (Codex R28) --
+
+
+def _r28_ambiguity_after(
+    tmp_path: Path, name: str, steps: list[Any], screens: list[Any]
+) -> tuple[int, int]:
+    """``ambiguous_save`` after a Save two forms share then ``steps`` on
+    ``screens``, live and after a cold restart."""
+    from openadapt.simplex_transducer import WriteAheadSagaLog
+
+    save = {"type": "click", "target_name": "Save", "is_commit": True}
+    task = {**_task(name), "instruction": R14_TWO + " Save it."}
+    wal = tmp_path / "wal.jsonl"
+    tr = SimplexTransducer(
+        _Agent([save, *steps] + [{"type": "done"}] * 3),
+        config=_R15_CONFIG,
+        rung2_verifier=_r15_verifier("Name: Delta Co\nDose: 6\nNotes: Ready"),
+        wal=WriteAheadSagaLog(wal),
+    )
+    tr.act(_r21_ambiguous("5", "Ready"), task)  # a Save two forms share
+    for obs in screens:
+        tr.act(obs, task)
+    state = tr.get_state("r", name)
+    assert state.next_commit_index > 2
+    live = tr._v3.ambiguous_save(state)
+    again = SimplexTransducer(
+        _Agent([{"type": "click"}]), config=_R15_CONFIG, wal=WriteAheadSagaLog(wal)
+    )
+    again.act(_r14_blank(), task)
+    return live, again._v3.ambiguous_save(again.get_state("r", name))
+
+
+@pytest.mark.parametrize(
+    "kind", ["api_call_plan", "tab_press", "fill_only_plan", "click", "submit_plan"]
+)
+def test_r28_only_a_ui_click_on_a_submit_control_clears_ambiguity(
+    tmp_path: Path, kind: str
+) -> None:
+    fill = {"type": "fill", "target_name": "#a", "text": "6"}
+    field = {"selector": "#a", "name": "Dose", "value": "6"}
+    other = {
+        "api_call_plan": {
+            "type": "api_call",
+            "raw_action": {"form_plan": {"submit_selector": "Save", "fields": []}},
+            "is_commit": True,
+        },
+        "tab_press": {
+            "type": "press", "key": "Tab", "target_name": "Save", "is_commit": True,
+        },
+        "fill_only_plan": {
+            "type": "fill_form",
+            "target_name": "Save",
+            "raw_action": {"form_plan": {"fields": [field]}, "target_name": "Save"},
+            "is_commit": True,
+        },
+        "click": {"type": "click", "target_name": "Save", "is_commit": True},
+        "submit_plan": {
+            "type": "fill_form",
+            "raw_action": {"form_plan": {"fields": [field], "submit_selector": "Save"}},
+            "is_commit": True,
+        },
+    }[kind]  # fmt: skip
+
+    def form_a(dose: str) -> Any:
+        obs = _r21_ambiguous(dose, "Ready")
+        dom = obs["raw_observation"]["dom_elements"]
+        dom[:] = [el for el in dom if el.get("form") == "A"]
+        return obs
+
+    plan = kind in ("fill_only_plan", "submit_plan")
+    steps = [other] if plan else [fill, other]
+    screens = [form_a("5"), form_a("6")][-len(steps) :]
+    want = (0, 0) if kind in ("click", "submit_plan") else (1, 1)
+    assert _r28_ambiguity_after(tmp_path, f"r28-{kind}", steps, screens) == want
+
+
+@pytest.mark.parametrize(("form", "want"), [("", (1, 1)), ("F", (0, 0))])
+def test_r28_a_shared_frame_is_no_form_to_clear_ambiguity(
+    tmp_path: Path, form: str, want: tuple[int, int]
+) -> None:
+    fill = {"type": "fill", "target_name": "#ref", "text": "R-1"}
+    archive = {"type": "click", "target_name": "Archive", "is_commit": True}
+
+    def screen(ref: str) -> Any:
+        obs = _r21_ambiguous("5", "Ready")
+        obs["raw_observation"]["dom_elements"] += [
+            _input("#ref", "Ref", ref, form=form, frame="frame:f1"),
+            {"selector": "Archive", "tag": "button", "text": "Archive",
+             "form": form, "frame": "frame:f1"},
+        ]  # fmt: skip
+        return obs
+
+    got = _r28_ambiguity_after(
+        tmp_path, f"r28-frame-{form}", [fill, archive], [screen(""), screen("R-1")]
+    )
+    assert got == want
+
+
+@pytest.mark.parametrize(("moved_to", "want"), [("B", (1, 1)), ("A", (0, 0))])
+def test_r28_a_draft_moved_to_another_form_is_not_submitted_by_the_first(
+    tmp_path: Path, moved_to: str, want: tuple[int, int]
+) -> None:
+    fill = {"type": "fill", "target_name": "#x", "text": "R-1"}
+    save_a = {"type": "click", "target_name": "#saveA", "is_commit": True}
+
+    def screen(ref: str, form: str) -> Any:
+        obs = _r21_ambiguous("5", "Ready")
+        obs["raw_observation"]["dom_elements"] += [
+            _input("#x", "Ref", ref, id="x", form=form),
+            {"selector": "#saveA", "tag": "button", "text": "Save", "form": "A"},
+        ]
+        return obs
+
+    got = _r28_ambiguity_after(
+        tmp_path,
+        f"r28-moved-{moved_to}",
+        [fill, save_a],
+        [screen("", "A"), screen("R-1", moved_to)],
+    )
+    assert got == want
+
+
+def test_r28_a_historical_label_never_proves_a_unit_case_sibling() -> None:
+    from openadapt.transducer_obligations import _write_value_proven
+
+    big = CompiledFieldObligation("write:big", "write", "Weight (Mg)", "5")
+    small = CompiledFieldObligation("write:small", "write", "Weight (mg)", "7")
+    text = "Name: Delta Co\nWeight (mg): 7\nPrevious Weight (Mg): 5"
+    assert not _write_value_proven(big, text)
+    assert _write_value_proven(small, text)
+    both = "Name: Delta Co\nWeight (Mg): 5\nWeight (mg): 7"
+    assert _write_value_proven(big, both) and _write_value_proven(small, both)
+    for old in ("Old", "Prior", "Original"):
+        assert not _write_value_proven(big, f"Name: Delta Co\n{old} Weight (Mg): 5")
+    weight = CompiledFieldObligation("write:w", "write", "Weight", "5")
+    assert not _write_value_proven(weight, "Name: Delta Co\nPrevious Weight: 5")
+    assert not _write_value_proven(big, "Name: Delta Co\nTotal Weight (mg): 5")
+
+
+def test_r28_reopening_one_sibling_keeps_the_others_contradiction() -> None:
+    from openadapt.transducer_v3_runtime import _CONTRADICTED, TransducerV3Hooks
+
+    big = CompiledFieldObligation("write:big", "write", "Weight (Mg)", "5")
+    small = CompiledFieldObligation("write:small", "write", "Weight (mg)", "7")
+    tr = SimplexTransducer(
+        _Agent([*_r24_sibling_fills("5", "7"), _commit()] + [{"type": "click"}] * 3),
+        pinned={"name": "Delta Co"},
+        config=SupervisorConfig(require_fresh_view_for_saves=False),
+    )
+    name = "r28-sibling-contradiction"
+    tr.act(_r24_weights("", ""), _task(name))
+    tr.act(_r24_weights("5", ""), _task(name))
+    tr.act(_r24_weights("5", "7"), _task(name))  # save
+    state = tr.get_state("r", name)
+    ep = tr._v3.ep(state)
+    ep.obligations = [big, small]
+    tr.act(_screen(_input(".input", "Weight (Mg)", "99", form="A", reopened=True)),
+           _task(name))  # fmt: skip
+    assert tr._v3.has_contradicted_obligation(state)
+    tr.act(_screen(_input(".input", "Weight (mg)", "7", form="A", reopened=True)),
+           _task(name))  # fmt: skip
+    assert tr._v3.has_contradicted_obligation(state)
+    markers = tr._v3.contradiction_markers(state)["contradicted_fields"]
+    assert markers == [["weight (Mg)", "A"]]
+    # As a restart rebuilds them from the WAL (:meth:`_restore_writes`).
+    ep.reopened_fields = [(str(m[0]), str(m[1]), _CONTRADICTED, 0) for m in markers]
+    assert TransducerV3Hooks._field_contradicted(big, ep, "")
+    assert not TransducerV3Hooks._field_contradicted(small, ep, "")
+
+
+@pytest.mark.parametrize("scheme", ["im", "acct", "jabber", "xmlrpc.beep", "z39.50r"])
+def test_r28_every_permanent_iana_scheme_stays_in_its_value(scheme: str) -> None:
+    from openadapt.transducer_v3_runtime import (
+        SavedWrite,
+        _field_entries,
+        _read_back_in,
+    )
+
+    text = f"Notes: Ships Monday; contact {scheme}:team@example.test"
+    assert _field_entries(text, "notes") == [("Notes", text[len("Notes: ") :])]
+    w = SavedWrite(field_key="input|notes", value="Ships Monday", commit_index=1)
+    assert not _read_back_in(w, f"Name: Delta Co\n{text}")
+    assert _field_entries("Order Number:12345", "order number") == [
+        ("Order Number", "12345")
+    ]
+    assert _field_entries("Dose: 5; priority:High", "dose") == [("Dose", "5")]
+    assert _field_entries("Dose: 5; priority:High", "priority") == [
+        ("priority", "High")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [("−123 Mg", "−123 mg"), ("1,123 Mg", "1,123 mg"),
+     ("−123 Mg per shipment", "−123 mg per shipment"),
+     ("1,123 Mg per shipment", "1,123 mg per shipment")],
+)  # fmt: skip
+def test_r28_an_embedded_quantity_keeps_its_units_case(first: str, second: str) -> None:
+    from openadapt.transducer_v3_runtime import SavedWrite, _norm_value, _read_back_in
+
+    assert _norm_value(first) != _norm_value(second)
+    assert _norm_value(first) == _norm_value(first.upper().replace("MG", "Mg"))
+    for key in ("input|dose", "input|total"):
+        w = SavedWrite(field_key=key, value=first, commit_index=1)
+        assert not _read_back_in(w, f"Name: Delta Co\nDose: {second}")
+        assert _read_back_in(w, f"Name: Delta Co\nDose: {first}")
+    tr = SimplexTransducer(
+        _Agent([_fill("#d", first), _commit()]),
+        pinned={"name": "Delta Co"},
+        config=SupervisorConfig(require_fresh_view_for_saves=False),
+    )
+    name = f"r28-unit-{first}"
+    tr.act(_screen(_input("#d", "Dose")), _task(name))
+    tr.act(_screen(_input("#d", "Dose", first)), _task(name))  # save
+    state = tr.get_state("r", name)
+    assert tr._v3.duplicate_of(
+        state, _task(name), _fill("#d", second), _screen(_input("#d", "Dose", second))
+    ) is None  # fmt: skip
+    assert tr._v3.duplicate_of(
+        state, _task(name), _fill("#d", first), _screen(_input("#d", "Dose", first))
+    ) is not None  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [("-5", "+5"), ("−5", "5"), ("2026-12-09", "2026-09-12"),
+     ("UTC-5", "UTC+5"), ("1e-5", "1e+5"), ("A-5", "A+5")],
+)  # fmt: skip
+@pytest.mark.parametrize("keyed", [False, True])
+def test_r28_unkeyed_or_letter_signed_values_never_latch(
+    first: str, second: str, keyed: bool
+) -> None:
+    from openadapt.transducer_fact_ledger import FormCommitLatch, submit_text
+
+    def typed(text: str) -> str:
+        at = {"target_name": "#d"} if keyed else {}
+        return submit_text({"type": "type", "text": text, **at})
+
+    latch = FormCommitLatch()
+    latch.latch_now("k", typed(first), step_index=1, commit_index=1)
+    assert latch.match("k", typed(second)) is None
+    assert latch.match("k", typed(first)) is not None
+    prose = FormCommitLatch()
+    prose.latch_now(
+        "k", typed("Package arrived yesterday."), step_index=1, commit_index=1
+    )
+    assert prose.match("k", typed("Yesterday, package arrived.")) is not None

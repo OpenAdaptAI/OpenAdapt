@@ -430,11 +430,27 @@ def _write_value_proven(ob: CompiledFieldObligation, text: str) -> bool:
         if result.basis == "label":
             return result.verdict is Verdict.MATCH
     wanted = set().union(*(_label_tokens(label) for label in _labels(ob))) or set()
+    own_words = _label_tokens(ob.label or "")
+    note = _label_note(ob.label or "")
     for label, value in lines:
-        if wanted & _label_tokens(label) and value.strip():
-            if evaluate_field(ob.expected_value, value).verdict is Verdict.MATCH:
-                return True
+        if not (wanted & _label_tokens(label) and value.strip()):
+            continue
+        if (_label_tokens(label) - own_words) & _OTHER_RECORD_MODIFIERS:
+            continue  # ``Previous Weight (Mg)`` is its history, never the field
+        if note and _label_note(label) not in ("", note):
+            # Another unit or note, in any case (``Weight (mg)`` for ``Weight
+            # (Mg)``): another field's.
+            continue
+        if evaluate_field(ob.expected_value, value).verdict is Verdict.MATCH:
+            return True
     return False
+
+
+def _label_note(label: str) -> str:
+    """The note in parentheses a label ends in (``Mg`` of ``Weight (Mg)``),
+    its case kept, or ``""``."""
+    m = re.search(r"\(([^()]*)\)\s*$", label.strip().rstrip(":").strip())
+    return " ".join(m.group(1).split()) if m else ""
 
 
 def _whole_line_value_matches(expected: str, value: str) -> bool:

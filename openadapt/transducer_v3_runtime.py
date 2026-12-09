@@ -84,11 +84,29 @@ _EDIT_ACTION_TYPES = frozenset(
 _MAX_HANDOFFS = 3
 
 #: Actions that click or submit a control on screen: only one of these, never
-#: an API call, shell command or file write that happens to name ``Save``,
-#: tells which form a Save submitted.
-_UI_SUBMIT_TYPES = frozenset(
-    {"click", "left_click", "double_click", "tap", "press", "submit", "fill_form"}
-)
+#: an API call, shell command, file write or key press (``Tab``) that happens
+#: to name ``Save``, tells which form a Save submitted.
+_UI_SUBMIT_TYPES = frozenset({"click", "left_click", "double_click", "tap", "submit"})
+
+#: Fill-and-submit actions: one tells which form a Save submitted only when
+#: its plan names its submit control (:func:`_ui_submit`).
+_PLAN_SUBMIT_TYPES = frozenset({"fill_form", "form_plan"})
+
+
+def _ui_submit(action: Any) -> bool:
+    """``action`` clicks or submits a control on screen
+    (:data:`_UI_SUBMIT_TYPES`), or is a fill-and-submit whose plan names its
+    submit control: never an API call carrying a plan, a key press, or a plan
+    that only fills."""
+    kind = _type(action)
+    if kind in _UI_SUBMIT_TYPES:
+        return True
+    raw = _raw(action) or {}
+    plan = raw.get("form_plan") or _get(action, "form_plan")
+    spec = plan if isinstance(plan, Mapping) else {}
+    return kind in _PLAN_SUBMIT_TYPES and bool(
+        spec.get("submit_selector") or spec.get("submit_dom_id")
+    )
 
 
 def _no_exec(cmd: str) -> tuple[int, str, str]:
@@ -418,13 +436,30 @@ _LIST_MARK = rf"(?:(?:{_BULLET}|\d{{1,3}}[.)])[^\S\n]+)?"
 _FIELD_START = rf"(?:^|[\n\r|;,])[^\S\n]*{_LIST_MARK}"
 
 #: Registered and widely used URI schemes (``sms:5550101``, ``xmpp:room``,
-#: ``Matrix:room``), in any case: a ``scheme:rest`` token is a URI only for
-#: one of these or a ``://``, so any other word before a colon (``Order
-#: Number:12345``, ``status:Cancelled``) is a label's.
-_URI_SCHEMES = (
-    "https?|mailto|tel|sms|sips?|urn|ftps?|sftp|ssh|git|ircs?|xmpp|matrix|"
-    "ldaps?|data|file|geo|wss?|blob|cid|mid|news|nntp|magnet|about|slack|"
-    "teams|zoommtg|skype|facetime|whatsapp|signal|tg|discord"
+#: ``Matrix:room``, ``im:team@example.test``), in any case: every permanent
+#: IANA scheme and the common provisional ones apps link with. A
+#: ``scheme:rest`` token is a URI only for one of these or a ``://``, so any
+#: other word before a colon (``Order Number:12345``, ``status:Cancelled``,
+#: ``priority:High``) is a label's.
+_URI_SCHEME_NAMES = (
+    # Permanent (IANA).
+    "aaa aaas about acap acct cap cid coap coap+tcp coap+ws coaps coaps+tcp "
+    "coaps+ws crid data dav dict dns example file ftp geo go gopher h323 http "
+    "https iax icap im imap info ipp ipps iris iris.beep iris.lwz iris.xpc "
+    "iris.xpcs jabber ldap leaptofrogans mailto mid msrp msrps mt mtqp mupdate "
+    "news nfs ni nih nntp opaquelocktoken pkcs11 pop pres reload rtsp rtsps "
+    "rtspu service session shttp sieve sip sips sms snmp soap.beep soap.beeps "
+    "stun stuns tag tel telnet tftp thismessage tip tn3270 turn turns tv urn "
+    "vemmi vnc ws wss xcon xcon-userid xmlrpc.beep xmlrpc.beeps xmpp z39.50r "
+    "z39.50s "
+    # Provisional and widely used.
+    "blob discord facetime ftps git irc ircs ldaps magnet matrix sftp signal "
+    "skype slack ssh teams tg whatsapp zoommtg"
+).split()
+
+#: :data:`_URI_SCHEME_NAMES` as one alternation, longest first.
+_URI_SCHEMES = "|".join(
+    re.escape(s) for s in sorted(set(_URI_SCHEME_NAMES), key=lambda s: (-len(s), s))
 )
 
 #: A known scheme (:data:`_URI_SCHEMES`) as a whole word right before its colon.
@@ -636,13 +671,30 @@ _QUANTITY_START = r"(?<![\w./+\-\u2212\u2013\u2014\u00b1])(?<!\d,)"
 _QUANTITY_END = r"(?![\w/-]|\.\w)"
 
 
+#: A number and the unit after it anywhere in a value, with or without a
+#: space, a compound unit whole (``\u2212123 Mg per shipment``, ``1,123
+#: Mg``, ``5 mg/dL``), bounded as :data:`_QUANTITY_START` and
+#: :data:`_QUANTITY_END` bound it.
+_EMBEDDED_QUANTITY = re.compile(
+    rf"{_QUANTITY_START}({_QUANTITY_NUMBER})[^\S\n]*"
+    r"((?:[^\W\d_]|[%\u00b0])+(?:/(?:[^\W\d_]|[%\u00b0])+)?)"
+    rf"{_QUANTITY_END}"
+)
+
+
+def _is_unit(unit: str) -> bool:
+    """``unit`` is a unit (:data:`_UNITS`), or a compound one of a unit
+    (``mg/dL``)."""
+    return unit.lower() in _UNITS or unit.split("/")[0].lower() in _UNITS
+
+
 def _unit_case_differs(shown: str, value: str) -> bool:
-    """``shown`` and ``value`` are each a number and a unit (``5 mg``,
-    ``5 Mg``, ``5Mg``), perhaps ending a sentence, whose units differ only in
-    case: ``Mg``, a megagram, is not ``mg``, whatever case the rest compares
-    in."""
-    a, b = _value_unit(shown)[1], _value_unit(value)[1]
-    return bool(a and b) and a != b and a.lower() == b.lower()
+    """``shown`` and ``value`` are one text but for the case of a unit after
+    a number in it (``5 mg``, ``5 Mg``, ``\u2212123 Mg per shipment``),
+    perhaps ending a sentence: ``Mg``, a megagram, is not ``mg``, whatever
+    case the rest compares in (:func:`_norm_value`)."""
+    a, b = _norm_value(shown), _norm_value(value)
+    return a != b and a.lower() == b.lower()
 
 
 def _value_unit(text: str) -> tuple[str, str]:
@@ -655,10 +707,18 @@ def _value_unit(text: str) -> tuple[str, str]:
 
 def _norm_value(text: str) -> str:
     """``text`` as values compare across saves (:func:`_norm_text`), but for
-    a unit after a number, whose case is kept (``5 Mg``): ``5 mg`` saved
-    after ``5 Mg`` is another value, never a duplicate."""
+    each unit after a number in it, whose case is kept (``5 Mg``, ``\u2212123
+    Mg per shipment``): ``5 mg`` saved after ``5 Mg`` is another value, never
+    a duplicate."""
     number, unit = _value_unit(text)
-    return f"{number} {unit}" if unit else _norm_text(text)
+    if unit:
+        return f"{number} {unit}"
+    squashed, out, at = _squash(text), [], 0
+    for m in _EMBEDDED_QUANTITY.finditer(squashed):
+        if _is_unit(m.group(2)):
+            out += [squashed[at : m.start()].lower(), f"{m.group(1)} {m.group(2)}"]
+            at = m.end()
+    return "".join([*out, squashed[at:].lower()])
 
 
 def _label_unit(label: str) -> str:
@@ -877,8 +937,10 @@ def _text_read_again(
     B's ``Status`` never reads form A's ``Order Status``, nor does form B's
     ``Order`` write own the text's ``Order Status`` when ``Order`` is another
     field to write (``others``, the exact labels of the obligations but
-    ``label``'s)."""
-    words = set(label.split())
+    ``label``'s). Labels compare with their unit's case kept
+    (:func:`_unit_label`): a reopened ``Weight (mg)`` never reads the text's
+    ``Weight (Mg)``."""
+    words = set(label.lower().split())
     # Either label within the other: form A's ``Status`` write owns the text's
     # ``Order Status`` as its ``Order Status`` write owns the text's ``Status``.
     # One a Save two forms share saved may be in either form. A shorter write
@@ -901,8 +963,10 @@ def _text_read_again(
 
 
 def _field_at(f: tuple[str, str, str, int]) -> tuple[str, str]:
-    """A remembered field's (label, place), its label as labels compare."""
-    return _norm_label(f[0]), f[1]
+    """A remembered field's (label, place), its label as labels compare with
+    its unit's case kept (:func:`_unit_label`): ``Weight (mg)`` shown again
+    never replaces what ``Weight (Mg)`` showed."""
+    return _unit_label(f[0]), f[1]
 
 
 def _newly_shown(
@@ -1008,6 +1072,14 @@ def _read_back_in(w: SavedWrite, text: str, siblings: Collection[str] = ()) -> b
             rf"{_QUANTITY_END}"
         )
         return re.search(found, _squash(rest)) is not None
+    if _norm_value(w.value) != value:
+        # A unit after a number inside it (``\u2212123 Mg per shipment``)
+        # in the case it was saved in, the rest in any case.
+        found = rf"(?<![\w.-]){re.escape(_squash(w.value))}(?![\w-]|\.\w)"
+        return any(
+            _norm_value(m.group()) == _norm_value(w.value)
+            for m in re.finditer(found, _squash(rest), re.I)
+        )
     return _whole_token(value, _norm_text(rest))
 
 
@@ -1333,6 +1405,9 @@ class V3EpisodeState:
     screen_controls: list[Control] = field(default_factory=list)
     screen_ids: dict[str, list[Control]] = field(default_factory=dict)
     screen_selectors: dict[str, list[Control]] = field(default_factory=dict)
+    # The containers of the current screen that are HTML forms (an element
+    # reported its ``form`` or ``container``), never a frame alone.
+    screen_forms: set[str] = field(default_factory=set)
     # selector -> field label a fill-and-submit plan named, for a control the
     # screen shows with no label of its own.
     plan_labels: dict[str, str] = field(default_factory=dict)
@@ -1850,18 +1925,20 @@ class TransducerV3Hooks:
             ep.ambiguous_save_commit = state.next_commit_index
         elif (
             found
-            and submit
-            and (_type(action) in _UI_SUBMIT_TYPES or bool(raw.get("form_plan")))
+            and submit in ep.screen_forms
+            and _ui_submit(action)
             and any(n.in_form for n in new)
             and all(n.container == submit for n in new if n.in_form)
         ):
-            # Only a click on a submit control the screen shows, in one named
-            # form, that submitted that form's own fields and nothing else
-            # tells what was saved. Any other commit (a file write, an API
-            # call naming ``Save``, an ``Archive`` click the screen does not
-            # show, or a toolbar button in no form beside a draft in no form,
-            # ``""`` being no form) says nothing of which form the ambiguous
-            # Save submitted, so it leaves it standing.
+            # Only a click on a submit control the screen shows, in one HTML
+            # form (:attr:`V3EpisodeState.screen_forms`), that submitted that
+            # form's own fields and nothing else tells what was saved. Any
+            # other commit (a file write, an API call naming ``Save`` or
+            # carrying a plan, a ``Tab`` press, a plan that only fills, an
+            # ``Archive`` click the screen does not show, or a toolbar button
+            # in no form beside a draft in no form, ``""`` or a shared frame
+            # being no form) says nothing of which form the ambiguous Save
+            # submitted, so it leaves it standing.
             ep.ambiguous_save_commit = 0
         if local and not remote:
             ep.workspace_commits += 1
@@ -2355,6 +2432,7 @@ class TransducerV3Hooks:
             ep.screen_ids = self._screen_index(controls, 1)
             ep.screen_selectors = self._screen_index(controls, 2)
             ep.screen_labels = typed_labels
+            ep.screen_forms = self._screen_forms(observation)
         # Every control at a selector, not the last one listed: a toolbar
         # Search may share the record's Notes selector.
         by_selector = self._screen_index(controls, 2)
@@ -2575,6 +2653,18 @@ class TransducerV3Hooks:
         disk."""
         return str(self.owner.vault.redact(_container_of(el)))
 
+    def _screen_forms(self, observation: Any) -> set[str]:
+        """The screen's containers (:meth:`_container`) that are HTML forms:
+        those of elements reporting a ``form`` or ``container``. A control
+        reporting only its frame (``frame:f1``) is in no form."""
+        raw_obs = _get(observation, "raw_observation")
+        dom = raw_obs.get("dom_elements") if isinstance(raw_obs, Mapping) else None
+        return {
+            self._container(el)
+            for el in dom or []
+            if isinstance(el, Mapping) and (el.get("container") or el.get("form"))
+        }
+
     def _screen_map(
         self, observation: Any, labels: Mapping[str, str] | None = None
     ) -> dict[str, tuple[str, str]]:
@@ -2686,7 +2776,9 @@ class TransducerV3Hooks:
             shown = self._draft_on_screen(ep, draft, target_container)
             if shown is None:
                 continue
-            cont = draft[3] or shown
+            # The form its control is in now (moved from A to B, it is B's),
+            # else, reporting none, the one it was typed in.
+            cont = shown or draft[3]
             if target_container and cont and cont != target_container:
                 continue
             form.add(draft)
@@ -2993,7 +3085,7 @@ class TransducerV3Hooks:
             draft
             for draft in ep.drafts
             if draft not in form
-            and (draft[3] or self._draft_on_screen(ep, draft, target_container) or "")
+            and (self._draft_on_screen(ep, draft, target_container) or draft[3] or "")
             not in ("", target_container)
         }
 
@@ -3322,6 +3414,14 @@ class TransducerV3Hooks:
         number, unit = _value_unit(raw)
 
         def count(text: str) -> int:
+            if not unit and _norm_value(raw) != longest:
+                # A unit after a number inside it, in its own case
+                # (``\u2212123 Mg per shipment`` is not ``\u2212123 mg per
+                # shipment``).
+                return sum(
+                    _norm_value(m.group()) == _norm_value(raw)
+                    for m in re.finditer(re.escape(_squash(raw)), _squash(text), re.I)
+                )
             if not unit:
                 return _norm_text(text).count(longest)
             # A number and a unit, the unit in its own case, with or without a
@@ -3446,6 +3546,7 @@ class TransducerV3Hooks:
         ep.screen_controls = self._screen_controls(observation, ep.plan_labels)
         ep.screen_ids = self._screen_index(ep.screen_controls, 1)
         ep.screen_selectors = self._screen_index(ep.screen_controls, 2)
+        ep.screen_forms = self._screen_forms(observation)
         ep.plan_controls = []
         raw_obs = _get(observation, "raw_observation")
         dom = raw_obs.get("dom_elements") if isinstance(raw_obs, Mapping) else None
@@ -3584,7 +3685,7 @@ class TransducerV3Hooks:
                 or control[3] in saved_forms.get(norm, ())
                 or (control[3] and control[3] == ep.submitted_form)
             ):
-                record_controls.add((norm, control[3]))
+                record_controls.add((_unit_label(label), control[3]))
             if key:
                 reopened.setdefault(_norm_key(key), []).append((control, shown_value))
             if control[1] or control[2]:
@@ -3606,7 +3707,7 @@ class TransducerV3Hooks:
         if not refused and self.owner._scope_names(state, back, latest):
             controls_now = {_field_at(f) for f in shown_fields}
             exact = {_norm_label(ob.label) for ob in ep.obligations}
-            text_now = {_norm_label(f[0]) for f in text_fields}
+            text_now = {_unit_label(f[0]) for f in text_fields}
             kept = [
                 f
                 for f in ep.reopened_fields
@@ -3614,9 +3715,9 @@ class TransducerV3Hooks:
                 and not (
                     f[1] == _TEXT
                     and (
-                        _norm_label(f[0]) in text_now
+                        _unit_label(f[0]) in text_now
                         or _text_read_again(
-                            _norm_label(f[0]),
+                            _unit_label(f[0]),
                             saved,
                             record_controls,
                             exact - {_norm_label(f[0])},
@@ -4168,9 +4269,10 @@ class TransducerV3Hooks:
                 continue
             if names(label, view, place):
                 if not forms or place in ("", _TEXT) or place in forms:
-                    # Judged under the label it showed (``weight (Mg)``).
+                    # Judged under the label it showed (``weight (Mg)``), and
+                    # kept under it, its unit's case and all, for the WAL.
                     entry = (label or ob.label, v)
-                    groups.setdefault((norm(label), place), []).append(entry)
+                    groups.setdefault((_unit_label(label), place), []).append(entry)
         # Every value a place shows there must be the expected one, whole
         # (``Previously Active`` is not ``Active``, and ``Dose: 50`` beside
         # ``Dose: 5`` is another value), or an equivalent (``12/16/2026`` for

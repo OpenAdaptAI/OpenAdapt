@@ -467,12 +467,15 @@ def _jaccard(a: frozenset[str], b: frozenset[str]) -> float:
     return len(a & b) / len(union) if union else 1.0
 
 
-#: A number, date or quantity in a value, read whole: its sign, every
-#: component of a date, time or grouped number in order (``2026-12-09``,
-#: ``12/09/2026``, ``1,123``, ``10:30``), and the unit after it, if any
-#: (``\u2212123 Mg``, ``5 %``, ``37 \u00b0C``, ``.5 mg``).
+#: A number, date or quantity in a value, read whole: its sign, even right
+#: after a letter (``UTC-5``, ``1e-5``, ``A-5``), every component of a date,
+#: time or grouped number in order (``2026-12-09``, ``12/09/2026``,
+#: ``1,123``, ``10:30``), and the unit after it, if any (``\u2212123 Mg``,
+#: ``5 %``, ``37 \u00b0C``, ``.5 mg``). A number inside a word with no sign
+#: (``PA1468922``) is none.
 _STRUCTURED_RE = re.compile(
-    rf"(?<![\w.])({_SIGN}?(?:\d+(?:[-/.:,]\d+)*|\.\d+))"
+    rf"(?:(?<![\w.])|(?<=[^\W\d_])(?={_SIGN}[\d.]))"
+    rf"({_SIGN}?(?:\d+(?:[-/.:,]\d+)*|\.\d+))"
     rf"(?:[^\S\n]*({_UNIT_CHAR}+(?:/{_UNIT_CHAR}+)?)(?![\w/%\u00b0]))?"
 )
 
@@ -508,8 +511,10 @@ def _same_field_value(old: str, new: str, similarity: float) -> bool:
 
 def _field_value(source: Any, value: Any) -> str:
     """The value typed into the field ``source`` names (its label, DOM id
-    and selector), bound to that field: ``""`` for a source that names no
-    field (a bare ``type``). The label as labels compare, its unit's case kept
+    and selector), bound to that field; for a source that names none (a bare
+    ``type``), bound to the focused field, its key empty, so its numbers,
+    dates and signs are compared in order too (:func:`_same_field_value`:
+    ``-5`` typed there after ``+5`` is other content). The label as labels compare, its unit's case kept
     (``weight (Mg)``), and the value with its case kept (``5 Mg``), so
     swapping two fields' values, or a unit's case, is other content."""
     raw = _get(source, "raw_action")
@@ -527,13 +532,13 @@ def _field_value(source: Any, value: Any) -> str:
     # Its DOM id with its selector: two fields at one ``.input`` are two.
     dom_id = first("dom_id")
     at = first("selector", "target_name")
-    if not (label or at or dom_id):
-        return ""
 
     def bare(text: str) -> str:
         return re.sub("[\x1e\x1f]", " ", text)
 
-    field_key = bare(f"{_unit_label(label)}|{dom_id}|{at}")
+    field_key = (
+        bare(f"{_unit_label(label)}|{dom_id}|{at}") if label or at or dom_id else ""
+    )
     # Its case kept, a unit's anywhere in it (``Arrived, 5 Mg``): words
     # compare in any case (:func:`_same_field_value`), a unit never.
     shown = bare(_squash(str(value)))
