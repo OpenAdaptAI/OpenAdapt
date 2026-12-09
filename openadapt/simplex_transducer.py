@@ -478,9 +478,16 @@ def _quantize_coord(val: Any) -> Any:
     return int(f // 40)
 
 
-#: What a ``raw_action`` carries beside its target: its kind, its commit
-#: flag and its point, none of which names what a click hits.
-_RAW_ENVELOPE_KEYS = frozenset({"type", "is_commit", "x", "y"})
+#: What in a ``raw_action`` names what a click hits: a locator, a target's
+#: name or text, or its box. Anything else it carries (its ``type``,
+#: ``is_commit``, ``button``, ``modifiers``, ``click_count``, ``delay``,
+#: ``timeout``, ``force``) is how it is sent, never where; its own point
+#: (``x``/``y``) is kept with it and never hides the action's.
+_RAW_TARGET_KEYS = frozenset(
+    "selector dom_id id target target_name target_node_id target_role node_id "
+    "element element_id ref locator xpath css role aria_label name label text "
+    "value url href coordinates bbox".split()
+)
 
 
 def _commit_fingerprint(action: Any, observation: Any = None) -> str:
@@ -553,10 +560,10 @@ def _commit_fingerprint(action: Any, observation: Any = None) -> str:
             "form_plan",
         )
     ) or any(
-        # A raw target (``selector``, ``dom_id``, ``text``), never its
-        # envelope (``type``, ``is_commit``) or an empty value, stands for
-        # the point a click hits.
-        k not in _RAW_ENVELOPE_KEYS and v not in (None, "", {}, [])
+        # A raw target (``selector``, ``dom_id``, ``text``), never how it is
+        # sent (``type``, ``is_commit``, ``button``) or an empty value,
+        # stands for the point a click hits.
+        k in _RAW_TARGET_KEYS and v not in (None, "", {}, [])
         for k, v in filtered_raw.items()
     )
     if not has_semantic_payload:

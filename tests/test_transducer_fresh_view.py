@@ -5249,7 +5249,11 @@ def test_r13_every_supported_bullet_keeps_a_history_field_out(bullet: str) -> No
     from openadapt.transducer_v3_runtime import _field_values
 
     assert _field_values(f"Dose:\n{bullet} Previous Dose: 5", "dose") == [""]
-    assert _field_values(f"Dose:\n{bullet} 5", "dose") == ["5"]
+    assert _field_values(f"Dose:\n{bullet} Ships Monday", "dose") == ["ships monday"]
+    # A dash before a number is its sign, never a bullet (Codex R35).
+    assert _field_values(f"Dose:\n{bullet} 5", "dose") == [
+        "- 5" if bullet == "-" else "5"
+    ]
 
 
 @pytest.mark.parametrize("label", ["", "Dose:"])
@@ -11361,3 +11365,155 @@ def test_r34_entry_points_refuse_the_repros(tmp_path: Path) -> None:
     for value in ("", "Active", "Active", "Active"):
         tr.act(_r34_screen(value), _task("r34-act"))
     assert len(wal.commits_for("r", "r34-act")) == 1
+
+
+# -- a spaced compound unit's case, a concentration's denominator, a suffix
+# after an amount's own decimals, an em dash as prose, a signed amount below
+# its label, URLs never read as fields and their paths' case kept, a click's
+# point beside raw metadata, history never stored as a contradiction, two
+# submit controls never duplicates, a punctuation value and an amount's
+# decimals on the runtime path (Codex R35) --
+
+
+@pytest.mark.parametrize(("value", "wrong"), [("5 mg / kg", "5 Mg / kg"),
+                                              ("5 N · m", "5 n · m")])  # fmt: skip
+def test_r35_a_spaced_compound_unit_keeps_its_case(value: str, wrong: str) -> None:
+    assert not _r32_proven("Rate", value, f"Rate: {wrong}")
+    assert not _r32_read_back("Rate", value, f"Rate: {wrong}")
+    assert _r32_proven("Rate", value, f"Rate: {value}")
+    assert _r32_read_back("Rate", value, f"Rate: {value}")
+
+
+@pytest.mark.parametrize("shown", ["5 mg / 100 mL", "5 mg/100 mL", "5 mg / 2.5 L"])
+def test_r35_a_concentration_never_proves_its_dose(shown: str) -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    assert not value_in_confirmed_writes("5 mg", [shown])
+    assert value_in_confirmed_writes("5 mg", ["5 mg / 100 patients said x"])
+
+
+@pytest.mark.parametrize("shown", ["$5.00%", "$5.00k", "$5.00/kg", "$5.00 / kg"])
+def test_r35_a_suffix_after_an_amounts_decimals_refuses_it(shown: str) -> None:
+    from openadapt.transducer_obligations import field_value_matches
+
+    assert not _r32_proven("Total", "$5", f"Total: {shown}")
+    assert not field_value_matches("$5", shown)
+    assert not _r32_read_back("Total", "$5", f"Total: {shown}")
+
+
+def test_r35_an_em_dash_is_never_an_amounts_sign() -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+    from openadapt.transducer_quantity import _norm_value
+
+    assert not value_in_confirmed_writes("-€123.00", ["Total — €123.00"])
+    assert value_in_confirmed_writes("€123.00", ["Total — €123.00"])
+    assert _norm_value("—€123.00") != _norm_value("-€123.00")
+    assert value_in_confirmed_writes("-€123.00", ["Total – €123.00"])
+
+
+@pytest.mark.parametrize("sign", ["–", "-", "−"])
+def test_r35_a_signed_amount_below_its_label_keeps_its_sign(sign: str) -> None:
+    assert not _r32_read_back("Total", "123.00 €", f"Total:\n{sign} 123.00 €")
+    assert not _r32_proven("Total", "123.00 €", f"Total:\n{sign} 123.00 €")
+    assert _r32_read_back("Notes", "Ships Monday", "Notes:\n- Ships Monday")
+
+
+def test_r35_a_url_never_reads_as_a_field_when_a_url_is_expected() -> None:
+    line = "Link: https://example.test/item;next=https://other.test"
+    assert not _r32_proven("Next", "https://other.test", line)
+    assert not _r32_read_back("Next", "https://other.test", line)
+    url = "https://example.test/item;next=https://other.test"
+    assert _r32_proven("Link", url, line)
+    assert _r32_read_back("Link", url, line)
+    assert _r32_proven(
+        "Next", "https://other.test", f"Next: https://other.test | {line}"
+    )
+
+
+def test_r35_a_fallback_search_never_reads_inside_a_url() -> None:
+    line = "Link: https://example.test/item?version=123456"
+    assert not _r32_read_back("Version", "123456", line)
+    assert not _r32_proven("Version", "123456", line)
+    assert _r32_read_back("Version", "123456", f"Build 123456 | {line}")
+
+
+def test_r35_a_urls_path_keeps_its_case() -> None:
+    assert not _r32_proven("Link", "https://a.test/Case", "Link: https://a.test/case")
+    assert not _r32_read_back(
+        "Link", "https://a.test/Case", "Link: https://a.test/case"
+    )
+    assert _r32_proven("Link", "https://a.test/Case", "Link: HTTPS://A.TEST/Case")
+    assert _r32_read_back("Link", "https://a.test/Case", "Link: HTTPS://A.TEST/Case")
+    assert not _r32_proven("Link", "https://a.test/x?q=A", "Link: https://a.test/x?q=a")
+
+
+def test_r35_raw_metadata_never_hides_a_clicks_point() -> None:
+    from openadapt.simplex_transducer import _commit_fingerprint
+
+    raw = {"type": "click", "is_commit": True, "form_plan": {}, "button": "left",
+           "modifiers": [], "click_count": 1}  # fmt: skip
+    a = {"type": "click", "x": 120, "y": 120, "raw_action": raw}
+    assert _commit_fingerprint(a) != _commit_fingerprint({**a, "x": 800})
+    assert _commit_fingerprint(a) == _commit_fingerprint({**a, "x": 125})
+    sel = {"type": "click", "x": 120, "y": 120,
+           "raw_action": {**raw, "selector": "#save"}}  # fmt: skip
+    assert _commit_fingerprint(sel) == _commit_fingerprint({**sel, "x": 800})
+
+
+def test_r35_history_is_never_stored_as_a_contradiction() -> None:
+    tr = SimplexTransducer(
+        _Agent([_r34_plan("#save")] + [{"type": "click"}] * 3),
+        pinned={"name": "Delta Co"},
+        config=SupervisorConfig(
+            require_fresh_view_for_saves=False, enable_obligation_compiler=True
+        ),
+    )
+    name = "r35-history"
+    task = {**_task(name), "instruction": "Open the record named 'Delta Co' and "
+            "set Status to 'Active'. Save it."}  # fmt: skip
+    tr.act(_r34_screen(""), task)  # save
+    state = tr.get_state("r", name)
+    assert any(ob.kind == "write" for ob in tr._v3.ep(state).obligations)
+    text = "Name: Delta Co\nStatus: Active | Previous: | Status: Inactive"
+    tr._v3.mark_read_back(state, text)
+    (w,) = [w for w in tr._v3.ep(state).writes if not w.superseded]
+    assert w.read_back
+    assert not tr._v3.has_contradiction(state)
+    tr._v3.mark_read_back(state, "Name: Delta Co\nStatus: Inactive")
+    assert tr._v3.has_contradiction(state)
+
+
+def test_r35_two_submit_controls_are_never_duplicate_commits() -> None:
+    tr = SimplexTransducer(
+        _Agent([_r34_plan("#save-draft"), _r34_plan("#publish")]
+               + [{"type": "click"}] * 3),
+        pinned={"name": "Delta Co"},
+        config=SupervisorConfig(require_fresh_view_for_saves=False),
+    )  # fmt: skip
+    name = "r35-two-controls"
+    for value in ("", "Active", "Active"):
+        tr.act(_r34_screen(value), _task(name))
+    state = tr.get_state("r", name)
+    assert len(tr._v3.ep(state).commit_submits) == 2
+    assert not tr._v3.has_duplicate_commits(state, _task(name))
+
+
+@pytest.mark.parametrize(("expected", "shown"), [(".", "!"), ("-", "/"), (".", "x")])
+def test_r35_a_punctuation_value_reads_back_exactly(expected: str, shown: str) -> None:
+    assert not _r32_read_back("Delimiter", expected, f"Delimiter: {shown}")
+    assert not _r32_proven("Delimiter", expected, f"Delimiter: {shown}")
+    assert _r32_read_back("Delimiter", expected, f"Delimiter: {expected}")
+
+
+@pytest.mark.parametrize(("expected", "shown"), [("$5", "$5.00"), ("€123", "€123.00"),
+                                                 ("$5.00", "$5")])  # fmt: skip
+def test_r35_an_amounts_decimals_read_back_on_the_runtime(
+    expected: str, shown: str
+) -> None:
+    from openadapt.transducer_v3_runtime import _contradicts
+
+    assert _r32_proven("Total", expected, f"Total: {shown}")
+    assert _r32_read_back("Total", expected, f"Total: {shown}")
+    assert not _contradicts(f"Name: Delta Co\nTotal: {shown}", "Total", expected)
+    assert not _r32_read_back("Total", expected, "Total: $5.01")
+    assert not _r32_read_back("Total", expected, f"Total: {shown}%")

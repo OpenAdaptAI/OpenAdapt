@@ -108,12 +108,24 @@ _PROSE_UNITS = frozenset(
 
 def _unit_as_compared(unit: str) -> str:
     """``unit`` as values compare: its case kept, but for a word that is no
-    unit in prose (:data:`_PROSE_UNITS`)."""
-    return unit.lower() if unit.lower() in _PROSE_UNITS else unit
+    unit in prose (:data:`_PROSE_UNITS`), with no space around its bars or
+    products (``mg / kg`` is ``mg/kg``, never ``Mg / kg``)."""
+    return unit.lower() if unit.lower() in _PROSE_UNITS else _joined(unit)
 
 
 #: A sign a quantity may carry (``-5``, ``\u22125``, ``\u00b15``).
 _SIGN = "[-+\u2212\u2013\u2014\u00b1]"
+
+
+def _quantity_number(sign: str) -> str:
+    """A whole quantity's number (:data:`_QUANTITY_NUMBER`) its ``sign`` may
+    go before."""
+    return (
+        rf"{sign}?(?:\d+/\d+(?!\d|/\d)"
+        r"|(?:(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?|\.\d+)"
+        r"(?:[eE][-+\u2212]?\d+)?)"
+    )
+
 
 #: A whole quantity's number: its sign, thousands groups, decimals and
 #: exponent with it (``\u2212123``, ``1,123``, ``1,234,567.89``, ``.5``,
@@ -121,11 +133,7 @@ _SIGN = "[-+\u2212\u2013\u2014\u00b1]"
 #: ``12/16/2026``), one decimal point at most (``1.2.3`` is none). The runtime's values and the form latch read a number the same
 #: way, so ``\u2212123 Mg`` and ``1.5e3 Mg`` keep their unit's case
 #: wherever they are compared.
-_QUANTITY_NUMBER = (
-    rf"{_SIGN}?(?:\d+/\d+(?!\d|/\d)"
-    r"|(?:(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?|\.\d+)"
-    r"(?:[eE][-+\u2212]?\d+)?)"
-)
+_QUANTITY_NUMBER = _quantity_number(_SIGN)
 
 #: A whole number (:data:`_QUANTITY_NUMBER`): the only value a unit may follow.
 _NUMBER = re.compile(_QUANTITY_NUMBER)
@@ -140,6 +148,10 @@ _NUMBER = re.compile(_QUANTITY_NUMBER)
 #: 123``): :data:`_SIGN` but for an em dash, which a space apart is prose's
 #: (``Total \u2014 123.00 \u20ac``).
 _SPACED_SIGN = "[-+\u2212\u2013\u00b1]"
+
+#: A currency amount's number: its sign never an em dash, which before an
+#: amount is prose's (``Total \u2014 \u20ac123.00``, ``\u2014\u20ac123.00``).
+_AMOUNT_NUMBER = _quantity_number(_SPACED_SIGN)
 
 _QUANTITY_START = (
     r"(?<![\w./+\-\u2212\u2013\u2014\u00b1])(?<!\d,)"
@@ -166,11 +178,15 @@ def _unit_alternation() -> str:
     return rf"(?!(?-i:{no})(?!\w))(?i:{alt})(?![\w\u00b5\u03bc\u03a9])"
 
 
-#: A bar or product a space apart, then a unit (``125.0 N \u00b7 m``,
-#: ``\u20ac123.00 / kg``, ``5 mg / day``): the quantity before it is part of
-#: a compound one. Prose after a bar or a bullet (``125.0 N / next line``,
-#: ``5 mg \u2022 Route: oral``) is none.
-_SPACED_JOIN = rf"[^\S\n]*{_UNIT_JOIN}[^\S\n]*{_unit_alternation()}"
+#: A bar or product a space apart, then a unit, perhaps after a number
+#: (``125.0 N \u00b7 m``, ``\u20ac123.00 / kg``, ``5 mg / day``, ``5 mg /
+#: 100 mL``): the quantity before it is part of a compound one or a
+#: concentration. Prose after a bar or a bullet (``125.0 N / next line``,
+#: ``5 mg \u2022 Route: oral``, ``5 mg / 100 patients``) is none.
+_SPACED_JOIN = (
+    rf"[^\S\n]*{_UNIT_JOIN}[^\S\n]*(?:\d+(?:[.,]\d+)?[^\S\n]*)?"
+    rf"{_unit_alternation()}"
+)
 
 #: Where a quantity found in running text ends, after its unit: never inside
 #: a longer or compound unit (``123 Mg/kg``, ``125.0 N\u00b7m``, ``123
@@ -180,8 +196,25 @@ _SPACED_JOIN = rf"[^\S\n]*{_UNIT_JOIN}[^\S\n]*{_unit_alternation()}"
 _QUANTITY_END = rf"(?![\w/-]|{_PRODUCT}{_UNIT_CHAR}|\.\w|{_SPACED_JOIN})"
 
 #: A whole unit, a compound one whole however many parts it has, joined by
-#: bars or products (``Mg/kg/day``, ``N\u00b7m``, ``kW*h``).
-_UNIT = rf"{_UNIT_CHAR}+(?:{_UNIT_JOIN}{_UNIT_CHAR}+)*"
+#: bars or products, a space apart or not when a unit follows (``Mg/kg/day``,
+#: ``N\u00b7m``, ``kW*h``, ``mg / kg``, ``N \u00b7 m``).
+_UNIT = (
+    rf"{_UNIT_CHAR}+(?:(?:{_UNIT_JOIN}|[^\S\n]*{_UNIT_JOIN}[^\S\n]*"
+    rf"(?={_unit_alternation()})){_UNIT_CHAR}+)*"
+)
+
+
+def _joined(unit: str) -> str:
+    """``unit`` with no space around its bars or products (``mg / kg`` reads
+    ``mg/kg``), each part's case kept."""
+    return re.sub(rf"[^\S\n]*({_UNIT_JOIN})[^\S\n]*", r"\1", unit)
+
+
+def _unit_pattern(unit: str) -> str:
+    """``unit`` as a pattern, a space apart or not around its bars or
+    products (``mg / kg`` for ``mg/kg``), each part in its own case."""
+    parts = re.split(rf"({_UNIT_JOIN})", _joined(unit))
+    return r"[^\S\n]*".join(map(re.escape, parts))
 
 
 #: A number and the unit after it anywhere in a value, with or without a
@@ -201,8 +234,8 @@ _EMBEDDED_QUANTITY = re.compile(
 #: ``\u20ac123.00\u00b7kg``, ``\u20ac123.00%``): ``\u20ac123.00`` is never
 #: inside any of them.
 _PREFIX_QUANTITY = re.compile(
-    rf"{_QUANTITY_START}({_SIGN}?)[^\S\n]?([{_CURRENCY}])[^\S\n]*"
-    rf"({_QUANTITY_NUMBER})"
+    rf"{_QUANTITY_START}({_SPACED_SIGN}?)[^\S\n]?([{_CURRENCY}])[^\S\n]*"
+    rf"({_AMOUNT_NUMBER})"
     rf"(?![\w/%\u00b5\u03bc\u03a9]|{_PRODUCT}{_UNIT_CHAR}|[.,]\d|{_SPACED_JOIN})"
 )
 
@@ -212,6 +245,7 @@ def _is_unit(unit: str) -> bool:
     prefix: :data:`_SI_UNITS`), in any case, or a compound one of which a
     leading run or any part is (``mg/dL``, ``mmol/L/day``, ``Mg/kg/day``):
     its case is compared apart (:func:`_norm_value`)."""
+    unit = _joined(unit)
     parts = re.split(_UNIT_JOIN, unit)
     runs = accumulate(unit.split("/"), lambda run, part: f"{run}/{part}")
     return any(map(_is_unit_part, (*runs, *parts)))
@@ -222,11 +256,37 @@ def _prefix_amount(match: re.Match[str]) -> str:
     sign, before or after its currency sign, first and a minus one way, then
     its currency sign and its number (``\u20ac\u2212123.00``,
     ``\u2013\u20ac123.00`` and ``-\u20ac123.00`` all read ``-\u20ac123.00``)."""
+    return "".join(_amount_parts(match))
+
+
+def _amount_parts(match: re.Match[str]) -> tuple[str, str, str]:
+    """``(sign, currency, number)`` of a currency amount
+    (:data:`_PREFIX_QUANTITY`), its sign first and a minus one way."""
     sign, currency, number = match.groups()
-    if not sign and re.match(_SIGN, number):
+    if not sign and re.match(_SPACED_SIGN, number):
         sign, number = number[0], number[1:]
-    sign = re.sub("[\u2212\u2013\u2014]", "-", sign)
-    return f"{sign}{currency}{_number_as_compared(number)}"
+    sign = re.sub("[\u2212\u2013]", "-", sign)
+    return sign, currency, _number_as_compared(number)
+
+
+def _amount_key(match: re.Match[str]) -> tuple[str, str, Fraction | str]:
+    """A currency amount (:data:`_PREFIX_QUANTITY`) as its worth compares:
+    its own decimals are the same amount (``$5.00`` is ``$5``, ``\u20ac123``
+    is ``\u20ac123.00``), never another (``\u20ac123.005``)."""
+    sign, currency, number = _amount_parts(match)
+    return sign, currency, _amount_of(number)
+
+
+def same_amount(shown: str, value: str) -> bool:
+    """``shown`` and ``value`` are each a currency amount alone, of one
+    worth (:func:`_amount_key`: ``$5.00`` for ``$5``), never one with a
+    suffix (``$5.00%``, ``$5.00k``): the runtime's read-back and the
+    obligation matcher read an amount's decimals alike."""
+    found = [
+        _PREFIX_QUANTITY.fullmatch(re.sub(r"\.$", "", _unquoted(_squash(t))))
+        for t in (shown, value)
+    ]
+    return all(found) and len({_amount_key(m) for m in found if m}) == 1
 
 
 def _number_as_compared(number: str) -> str:
@@ -242,10 +302,11 @@ def _number_pattern(number: str) -> str:
 
 def _unit_case_differs(shown: str, value: str) -> bool:
     """``shown`` and ``value`` are one text but for the case of a unit after
-    a number in it (``5 mg``, ``5 Mg``, ``\u2212123 Mg per shipment``),
-    either quoted or ending a sentence (``"\u2212123 Mg per shipment."``,
-    :func:`_bare`): ``Mg``, a megagram, is not ``mg``, whatever case the
-    rest compares in (:func:`_norm_value`)."""
+    a number in it (``5 mg``, ``5 Mg``, ``\u2212123 Mg per shipment``, ``5
+    mg / kg``) or of a URL's path, query or fragment (``https://a.test/Case``,
+    ``https://a.test/case``), either quoted or ending a sentence
+    (``"\u2212123 Mg per shipment."``, :func:`_bare`): ``Mg``, a megagram,
+    is not ``mg``, whatever case the rest compares in (:func:`_norm_value`)."""
     a, b = _norm_value(_bare(shown)), _norm_value(_bare(value))
     return a != b and a.lower() == b.lower()
 
@@ -259,7 +320,7 @@ def _value_unit(text: str) -> tuple[str, str]:
     value = _unquoted(_squash(text))
     m = re.fullmatch(rf"({_NUMBER.pattern})[^\S\n]*({_UNIT})\.?", value)
     if m and _is_unit(m.group(2)):
-        return m.group(1), m.group(2)
+        return m.group(1), _joined(m.group(2))
     amount = _PREFIX_QUANTITY.fullmatch(re.sub(r"\.$", "", value))
     if amount:
         sign, currency, number = amount.groups()
@@ -285,7 +346,7 @@ def _quantities(text: str) -> list[tuple[str, str]]:
         return [(_number_as_compared(number), unit)]
     squashed = _squash(text)
     found = [
-        (m.start(), _number_as_compared(m.group(1)), m.group(2))
+        (m.start(), _number_as_compared(m.group(1)), _joined(m.group(2)))
         for m in _EMBEDDED_QUANTITY.finditer(squashed)
         if _is_unit(m.group(2))
     ] + [
@@ -314,9 +375,25 @@ def _norm_value(text: str) -> str:
         if _is_unit(m.group(2)):
             number = _number_as_compared(m.group(1))
             unit = _unit_as_compared(m.group(2))
-            out += [squashed[at : m.start()].lower(), f"{number} {unit}"]
+            out += [_folded(squashed[at : m.start()]), f"{number} {unit}"]
             at = m.end()
-    return "".join([*out, squashed[at:].lower()])
+    return "".join([*out, _folded(squashed[at:])])
+
+
+#: A URL's scheme and host, in any case, then its path, query and fragment,
+#: whose case is part of it (RFC 3986).
+_URL_REST = re.compile(r"(?<![\w.+-])[a-z][a-z0-9+.-]*://[^/?#\s]*(\S*)", re.I)
+
+
+def _folded(text: str) -> str:
+    """``text`` in one case but for each URL's path, query and fragment
+    (``HTTPS://A.TEST/Case`` reads ``https://a.test/Case``, never
+    ``https://a.test/case``)."""
+    out, at = [], 0
+    for m in _URL_REST.finditer(text):
+        out += [text[at : m.start(1)].lower(), m.group(1)]
+        at = m.end(1)
+    return "".join([*out, text[at:].lower()])
 
 
 def _bare(text: str) -> str:
@@ -349,7 +426,7 @@ def spaced_quantities(text: str) -> str:
     squashed, out, at = _squash(text), [], 0
     for m in _EMBEDDED_QUANTITY.finditer(squashed):
         if _is_unit(m.group(2)):
-            out += [squashed[at : m.start()], f"{m.group(1)} {m.group(2)}"]
+            out += [squashed[at : m.start()], f"{m.group(1)} {_joined(m.group(2))}"]
             at = m.end()
     return "".join([*out, squashed[at:]])
 
@@ -361,7 +438,7 @@ def _spaced_pattern(core: str) -> str:
     squashed, out, at = _squash(core), [], 0
     for m in _EMBEDDED_QUANTITY.finditer(squashed):
         if _is_unit(m.group(2)):
-            number, unit = _number_pattern(m.group(1)), re.escape(m.group(2))
+            number, unit = _number_pattern(m.group(1)), _unit_pattern(m.group(2))
             out += [re.escape(squashed[at : m.start()]), rf"{number}[^\S\n]*{unit}"]
             at = m.end()
     return "".join([*out, re.escape(squashed[at:])])
@@ -377,19 +454,19 @@ def quantity_count(value: str, text: str) -> int:
     task's mentions and the obligation matcher all read it here."""
     core = _bare(value)
     squashed = _squash(text)
-    amount = _amount(core)
+    amount = _PREFIX_QUANTITY.fullmatch(re.sub(r"\.$", "", _unquoted(core)))
     if amount:
         # A currency amount alone, its sign part of it: ``\u20ac123.00`` is
-        # never ``\u2212\u20ac123.00``, ``$1,123.00`` or ``\u20ac123.005``.
-        return sum(
-            _prefix_amount(m) == amount for m in _PREFIX_QUANTITY.finditer(squashed)
-        )
+        # never ``\u2212\u20ac123.00``, ``$1,123.00`` or ``\u20ac123.005``;
+        # its own decimals are the same amount (``$5.00`` for ``$5``).
+        want = _amount_key(amount)
+        return sum(_amount_key(m) == want for m in _PREFIX_QUANTITY.finditer(squashed))
     number, unit = _value_unit(core)
     if unit:
         # With or without a space: ``12345Mg`` is ``12345 Mg``.
         flags = re.I if unit.lower() in _PROSE_UNITS else 0
         found = (
-            rf"{_QUANTITY_START}{_number_pattern(number)}[^\S\n]*{re.escape(unit)}"
+            rf"{_QUANTITY_START}{_number_pattern(number)}[^\S\n]*{_unit_pattern(unit)}"
             rf"{_QUANTITY_END}"
         )
         return len(re.findall(found, squashed, flags))

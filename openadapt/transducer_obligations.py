@@ -33,6 +33,7 @@ from openadapt.transducer_fields import (
 from openadapt.transducer_quantity import (
     _PRODUCT,
     _SPACED_JOIN,
+    _amount,
     _bare,
     _is_unit,
     _norm_value,
@@ -389,11 +390,19 @@ def _other_ids_with_prefix(ob: CompiledFieldObligation, text: str) -> bool:
 
 
 def _label_scan_text(expected: str, text: str) -> str:
-    """``text`` as a label scan reads it: each URL masked (:func:`~openadapt.
-    transducer_fields.mask_uris`), so a label shown only inside one
-    (``Link: https://example.test/item;version=2``) is no field of its own,
-    unless ``expected`` is itself a URL."""
-    return text if _URI_SPAN.search(expected) else mask_uris(text)
+    """``text`` as a label scan reads it: each URL masked, one ``_`` for each
+    character (:func:`~openadapt.transducer_fields.mask_uris`), so a label
+    shown only inside one (``Link: https://example.test/item;version=2``,
+    ``...;next=https://other.test``) is no field of its own, even when a URL
+    is expected. Only a URL that is ``expected`` itself stays, so the field
+    showing it reads it whole."""
+    if not _URI_SPAN.search(expected):
+        return mask_uris(text)
+    want = _norm_value(_bare(expected))
+    return _URI_SPAN.sub(
+        lambda m: m.group() if _norm_value(m.group()) == want else "_" * len(m.group()),
+        text,
+    )
 
 
 def _value_in_text(ob: CompiledFieldObligation, text: str) -> bool:
@@ -611,9 +620,12 @@ def _inside_quantity(expected: str, value: str) -> bool:
     if not _value_unit(core)[1] or quantity_count(core, value):
         return False
     # Its own decimals (``$5.00`` for ``$5``) are the same amount, as the
-    # matcher below reads it.
+    # matcher below reads it: a suffix after them (``$5.00%``) still makes it
+    # another.
+    decimals = r"(?:[.,]\d+(?!\d))?" if _amount(core) else ""
     suffix = rf"(?=[\w%/\u00b5\u03bc\u03a9]|{_PRODUCT}|{_SPACED_JOIN})"
-    return bool(re.search(re.escape(core) + suffix, _squash(value), re.I))
+    found = re.escape(core) + decimals + suffix
+    return bool(re.search(found, _squash(value), re.I))
 
 
 def _other_unit(expected: str, value: str, units: Collection[str]) -> bool:

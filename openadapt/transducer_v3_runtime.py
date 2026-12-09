@@ -37,6 +37,7 @@ from openadapt.transducer_fields import (
     _LABEL_SEP,
     _VALUE,
     current_fields,
+    mask_uris,
     uri_spans,
 )
 from openadapt.transducer_form_batch import (
@@ -84,6 +85,7 @@ from openadapt.transducer_quantity import (
     _value_unit,
     has_quantity,
     quantity_count,
+    same_amount,
     unit_label_key,
     usual_unit,
 )
@@ -558,11 +560,17 @@ def _container_of(el: Mapping[str, Any]) -> str:
     return str(el.get("form") or el.get("container") or el.get("frame") or "")
 
 
+#: A dash before a number or amount: its sign (``\u2013 123.00 \u20ac``,
+#: ``- $5``), never a list bullet.
+_SIGN_DASH = r"[-\u2212\u2013][^\S\n]*[$\u20ac\u00a3\u00a5]?[^\S\n]*\d"
+
 #: The value of a label alone on its line: the next non-empty line, after any
-#: list bullet (``• Ships Monday``; a number, ``5.``, is a value), unless that
-#: line is another ``Label:``.
+#: list bullet (``• Ships Monday``; a number, ``5.``, is a value, and so is a
+#: signed one, ``\u2013 123.00 \u20ac``), unless that line is another
+#: ``Label:``.
 _NEXT_LINE_VALUE = re.compile(
-    rf"[^\S\n]*[\n\r]\s*?(?=\S)(?!{_LABEL_AHEAD})(?:{_BULLET}[^\S\n]+)?{_VALUE}",
+    rf"[^\S\n]*[\n\r]\s*?(?=\S)(?!{_LABEL_AHEAD})"
+    rf"(?:(?!{_SIGN_DASH}){_BULLET}[^\S\n]+)?{_VALUE}",
     re.I,
 )
 
@@ -731,6 +739,8 @@ def _values_equal_or_same_date(expected: str, observed: str, label: str = "") ->
         return False
     if seen == want or _with_unit(want, observed, label):
         return True
+    if same_amount(observed, expected):
+        return True  # its own decimals: ``$5.00`` is ``$5``, never ``$5.00%``
     if _norm_value(_bare(observed)) == _norm_value(_bare(expected)):
         return True  # one quantity spaced or not: ``123Mg`` is ``123 Mg``
     return (
@@ -744,6 +754,9 @@ def _value_is(shown: str, value: str, label: str = "") -> bool:
     sentence, or the same value another way (:func:`_values_equal_or_same_date`)."""
     if _unit_case_differs(shown, value):
         return False  # ``5 mg`` is not ``5 Mg``, though the text compares in any case
+    if not _bare(value) and value.strip():
+        # Punctuation alone (``.``, ``-``, ``/``): that, never ``!`` or ``""``.
+        return _unquoted(_squash(shown)) == _unquoted(_squash(value))
     return bool(_norm_text(shown)) and (
         _is_value(shown, value) or _values_equal_or_same_date(value, shown, label)
     )
@@ -1015,6 +1028,10 @@ def _read_back_in(w: SavedWrite, text: str, siblings: Collection[str] = ()) -> b
     # Never its field's history (``Previous Notes: Ships Monday``, ``Notes
     # history: Ships Monday``): a field whose label holds its own is not it.
     rest = _without_fields_naming(text, label) if label else text
+    if not uri_spans(w.value):
+        # Never inside a URL (``https://example.test/item?version=123456``):
+        # a parameter of a link is no field's value.
+        rest = mask_uris(rest)
     if len(value) < _MIN_VERBATIM_CHARS:
         return False
     if has_quantity(w.value):
@@ -3524,11 +3541,21 @@ class TransducerV3Hooks:
     def has_duplicate_commits(self, state: EpisodeState, task: Any = None) -> bool:
         """More commits on the pinned record carried identical values than the task names."""
         ep = self.ep(state)
-        groups = [v for v in self._form_groups(ep, on_record_only=True).values() if v]
-        for g in groups:
-            if sum(1 for h in groups if _same_form(h, g)) > self._times_task_names(
-                state, task, g
-            ):
+        # As :meth:`duplicate_of` reads them: the same values sent through
+        # another submit control (``#publish`` after ``#save-draft``) are
+        # another save, never a duplicate.
+        groups = [
+            (v, ep.commit_submits.get(idx, ("", "")))
+            for (idx, _r), v in self._form_groups(ep, on_record_only=True).items()
+            if v
+        ]
+        for g, submit in groups:
+            same = sum(
+                1
+                for h, other in groups
+                if _same_form(h, g) and not _other_submit(other, submit)
+            )
+            if same > self._times_task_names(state, task, g):
                 return True
         return False
 
@@ -3986,7 +4013,11 @@ class TransducerV3Hooks:
         # One scoped to other commits than the latest only adds what was not
         # seen.
         ep.views += 1
-        shown = _text_fields(ep, readback_text, ep.views)
+        # What a history header shows on its line (``Status: Active |
+        # Previous: | Status: Inactive``) is neither remembered as the field
+        # nor contradicts it.
+        current = current_fields(readback_text)
+        shown = _text_fields(ep, current, ep.views)
         ep.view_labels[(ep.views, _TEXT)] = {_norm_label(f[0]) for f in shown}
         # Labels as labels compare, a unit's case kept (:func:`_unit_label`):
         # ``Weight (mg): 7`` never replaces what ``Weight (Mg)`` showed.
@@ -4002,9 +4033,6 @@ class TransducerV3Hooks:
             kept = list(ep.reopened_fields)
             shown = _newly_shown(kept, shown)
         ep.reopened_fields = kept + shown
-        # What a history header shows on its line (``Status: Active |
-        # Previous: | Status: Inactive``) never contradicts the field.
-        current = current_fields(readback_text)
         for w in ep.writes:
             if w.superseded or w.off_record or not w.in_form or not w.value.strip():
                 continue  # a draft in a form not saved stands for nothing
