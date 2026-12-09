@@ -13933,3 +13933,124 @@ def test_r52_a_comma_started_field_keeps_a_uris_comma(sep: str) -> None:
     row = f"Phase: Done{sep} Ref: https://r.test/K,"
     assert value_in_confirmed_writes("https://r.test/K,", [row])
     assert not value_in_confirmed_writes("https://r.test/K", [row])
+
+
+def test_r53_a_decomposed_checkbox_label_keeps_its_write() -> None:
+    obs = compile_write_obligations("Check the Café box. Set Phase to 'Done'.")
+    assert len([o for o in obs if o.kind == "write"]) == 2
+    text = "Name: Batch\nPhase: Done\nCafé: 0"
+    assert not _r44_ok(obs, text)
+    assert not evaluate_reopened_record(obs, text, ["Done"], ["Batch"]).ok
+
+
+def test_r53_a_compact_url_urn_pair_needs_both_uris() -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    v = "https://a.test/A|urn:demo:N7"
+    assert not value_in_confirmed_writes(v, ["https://a.test/A"])
+    obs = compile_write_obligations(f"Set Link to '{v}'.")
+    short = "Name: Batch\nLink: https://a.test/A"
+    assert not evaluate_reopened_record(obs, short, ["https://a.test/A"], ["Batch"]).ok
+    assert value_in_confirmed_writes(v, [v])
+    assert evaluate_reopened_record(obs, f"Name: Batch\nLink: {v}", [v], ["Batch"]).ok
+
+
+def test_r53_a_tab_field_beside_a_bulleted_write_proves_no_identity() -> None:
+    obs = compile_write_obligations(
+        "Open the record named 'Albion'. Set Note to 'Albion'."
+    )
+    text = "Name: Beta\nNote:\n• Albion | Ref\tN7"
+    assert not _r44_ok(obs, text)
+    assert not evaluate_reopened_record(obs, text, ["Albion"], ["Albion"]).ok
+
+
+def test_r53_an_accented_or_digit_inline_label_is_its_own_field() -> None:
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    obs = compile_write_obligations(
+        "Open the record whose Étage Code is 'K4'. Set Phase to 'Done'."
+    )
+    text = "Étage Code: K4\nCarrier: Copper | Étage Code: X8\nPhase: Done"
+    assert not _r44_ok(obs, text)
+    assert not evaluate_reopened_record(obs, text, ["Done"], ["K4"]).ok
+    clean = "Étage Code: K4\nCarrier: Copper\nPhase: Done"
+    assert _r44_ok(obs, clean)
+    assert not _shows_pins("Carrier\tCopper | 2nd Previous Ref\tN7", {"record": "N7"})
+    assert _shows_pins("Carrier\tCopper | Ref\tN7", {"record": "N7"})
+
+
+def test_r53_a_vowel_sign_on_a_word_qualifier_is_kept() -> None:
+    obs = compile_write_obligations(
+        "Open the record whose Zone कला Code is 'K4'. Set Phase to 'Done'."
+    )
+    other = "Zone कल Code: K4\nPhase: Done"
+    assert not _r44_ok(obs, other)
+    assert not evaluate_reopened_record(obs, other, ["Done"], ["K4"]).ok
+    own = "Zone कला Code: K4\nPhase: Done"
+    assert _r44_ok(obs, own)
+    assert evaluate_reopened_record(obs, own, ["Done"], ["K4"]).ok
+
+
+def test_r53_a_conflicting_key_label_is_not_rescued_by_another_field() -> None:
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    pins = {"name": "Batch", "id": "B"}
+    text = "Name: Batch\nBatch ID: B\nBatch ID: C\nNote: B"
+    assert not _shows_pins(text, pins)
+    write = CompiledFieldObligation("w", "write", "Status", "Ready")
+    both = text + "\nStatus: Ready"
+    assert not evaluate_reopened_record([write], both, ["Ready"], pins).ok
+
+
+def test_r53_two_spellings_of_one_label_still_conflict() -> None:
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    pins = {"id": "B"}
+    text = "Café ID: B\nCafé ID: C"
+    assert not _shows_pins(text, pins)
+    write = CompiledFieldObligation("w", "write", "Status", "Ready")
+    both = text + "\nStatus: Ready"
+    assert not evaluate_reopened_record([write], both, ["Ready"], pins).ok
+    one = "Café ID: B\nStatus: Ready"
+    assert _shows_pins(one, pins)
+    assert evaluate_reopened_record([write], one, ["Ready"], pins).ok
+
+
+def test_r53_a_list_marker_never_closes_a_later_opener() -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    assert not value_in_confirmed_writes("urn:demo:AX)", ["1) (see urn:demo:AX)"])
+    assert value_in_confirmed_writes("urn:demo:AX)", ["1) see urn:demo:AX)"])
+
+
+def test_r53_runtime_uri_pin_comes_from_one_occurrence() -> None:
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    pin = {"record": "urn:demo:AX)"}
+    assert not _shows_pins("(urn:demo:AX)\n/archive/urn:demo:AX)", pin)
+    assert _shows_pins("Ref: urn:demo:AX)", pin)
+
+
+def test_r53_a_comma_before_the_next_field_ends_the_uri() -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+    from openadapt.transducer_v3_runtime import _shows_pins
+
+    row = "Ref: https://r.test/K, Phase: Done"
+    assert value_in_confirmed_writes("https://r.test/K", [row])
+    assert not value_in_confirmed_writes("https://r.test/K,", [row])
+    assert _shows_pins(row, {"record": "https://r.test/K"})
+    assert not _shows_pins(row, {"record": "https://r.test/K,"})
+    for want, ok in (("https://r.test/K", True), ("https://r.test/K,", False)):
+        obs = compile_write_obligations(f"Set Ref to '{want}'.")
+        shown = f"Name: Batch\n{row}"
+        assert evaluate_reopened_record(obs, shown, [row], ["Batch"]).ok is ok
+    tail = "Phase: Done, Ref: https://r.test/K,"
+    assert value_in_confirmed_writes("https://r.test/K,", [tail])
+    assert not value_in_confirmed_writes("https://r.test/K", [tail])
+
+
+def test_r53_an_opener_in_an_earlier_field_never_wraps_the_uri() -> None:
+    from openadapt.transducer_fresh_view import value_in_confirmed_writes
+
+    row = "Reaction: :(; Ref: urn:demo:AX)"
+    assert value_in_confirmed_writes("urn:demo:AX)", [row])

@@ -742,8 +742,8 @@ def url_key(value: str) -> str:
 
 
 def urls_shown(value: str, text: str) -> bool:
-    """Each URL in ``value`` stands alone in ``text``, each URI of it read
-    whole as every check reads one (:func:`~openadapt.transducer_fields.
+    """Each URI in ``value``, a URL or a URN alike, stands alone in
+    ``text``, each read whole as every check reads one (:func:`~openadapt.transducer_fields.
     iter_uri_spans`), after a space, an opening bracket or quote or a
     separator (:func:`~openadapt.transducer_fields.stands_alone`), as URLs compare
     (:func:`url_as_compared`): ``https://a.test/Case`` is not
@@ -772,9 +772,7 @@ def urls_shown(value: str, text: str) -> bool:
             token = squashed[start:end]
             if not stands_alone(squashed, start):
                 continue  # inside a path, never one alone
-            if not _URL.match(token) or "://" not in token:
-                continue
-            shown.add(url_as_compared(token))
+            shown.add(uri_as_compared(token))
             own_shown = own_shown or bool(
                 own and uri_ends_as_asked(own, squashed, start, end)
             )
@@ -791,14 +789,13 @@ def urls_shown(value: str, text: str) -> bool:
         # https://q.test/File.``) on that same standalone URL.
         return own_shown
     core = _bare(value)
-    # Only its top-level URLs, each read whole as in ``text``
-    # (:func:`~openadapt.transducer_fields.iter_uri_spans`): one inside
-    # another URI of it (``data:text/plain,https://a.test/Case``) is part of
-    # that one, and a compact pair two (``https://a.test/A|https://b.test/B``).
+    # Every top-level URI of it, a URN as a URL, each read whole as in
+    # ``text`` (:func:`~openadapt.transducer_fields.iter_uri_spans`): one
+    # inside another URI of it (``data:text/plain,https://a.test/Case``) is
+    # part of that one, and a compact pair two, each shown
+    # (``https://a.test/A|urn:demo:N7`` is never ``https://a.test/A``).
     return shows_whole_uri(value, text) and all(
-        url_as_compared(core[a:b]) in shown
-        for a, b in iter_uri_spans(core)
-        if _URL.fullmatch(core[a:b]) and "://" in core[a:b]
+        uri_as_compared(core[a:b]) in shown for a, b in iter_uri_spans(core)
     )
 
 

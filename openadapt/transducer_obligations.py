@@ -532,12 +532,20 @@ def _label_units(label: str) -> set[str]:
     return {_unit_as_compared(n) for n in _label_notes(label) if _is_unit(n)}
 
 
+#: A word of a label, each letter with its combining marks (``Cafe\u0301``,
+#: ``\u0915\u0932\u093e``): a vowel sign is part of its word, so ``\u0915\u0932\u093e``
+#: is never ``\u0915\u0932``.
+_LABEL_WORD = re.compile(rf"(?:[^\W_][{COMBINING_MARKS}]*)+")
+
+
+def _label_words(label: str) -> list[str]:
+    """The words of ``label`` (:data:`_LABEL_WORD`), in one spelling of each
+    character (NFC: ``e\u0301`` reads ``\u00e9``) and one case."""
+    return _LABEL_WORD.findall(unicodedata.normalize("NFC", label).lower())
+
+
 def _label_tokens(label: str) -> set[str]:
-    return {
-        w
-        for w in re.findall(r"[^\W_]+", label.lower())
-        if len(w) > 1 and w not in _LABEL_STOPWORDS
-    }
+    return {w for w in _label_words(label) if len(w) > 1 and w not in _LABEL_STOPWORDS}
 
 
 def _own_write_label(ob: CompiledFieldObligation, label: str) -> bool:
@@ -855,29 +863,33 @@ def field_values_only(
     text no field holds (:func:`_pinned_heading`). A label naming the key
     of a pin (``Batch ID`` for ``id``) shown again with another value, as
     ``same`` compares them (``Batch ID: B`` and ``Batch ID: C``, ``Batch
-    ID: urn:demo:X`` and ``Batch ID: urn:demo:x``), names no one record:
-    each such field is blanked whole, its value shows no pin, whatever else
-    shows one (``Name: Batch``). A shown value is a pin as ``same`` compares
-    them, else in one case and spacing."""
+    ID: urn:demo:X`` and ``Batch ID: urn:demo:x``), in any spelling of it
+    (``Caf\u00e9 ID`` and ``Cafe\u0301 ID``: :func:`_label_key`), names no
+    one record: nothing then shows a pin (``""``), whatever else would
+    (``Name: Batch``, ``Note: B``). A shown value is a pin as ``same``
+    compares them, else in one case and spacing."""
     keyed = {str(k): str(v) for k, v in (pins or {}).items()}
     alike = same or (lambda shown, pin: _squash(shown).lower() == _squash(pin).lower())
     shown: dict[str, list[str]] = {}
     for lb, v in _field_parts(text) if keyed else []:
-        shown.setdefault(lb.lower(), []).append(v)
-    conflicting = {
-        name
+        shown.setdefault(_label_key(lb), []).append(v)
+    if any(
+        _names_pinned_key(name, keyed) and any(not alike(v, vals[0]) for v in vals[1:])
         for name, vals in shown.items()
-        if _names_pinned_key(name, keyed)
-        and any(not alike(v, vals[0]) for v in vals[1:])
-    }
-
-    def conflicts(label: str, _value: str | None) -> bool:
-        return _squash(label).lower() in conflicting
+    ):
+        return ""
 
     def heading(label: str, value: str) -> int:
         return _pinned_heading(label, value, keyed, alike)
 
-    return _unlabeled(text, conflicts, values=True, heading=heading)
+    return _unlabeled(text, lambda _l, _v: False, values=True, heading=heading)
+
+
+def _label_key(label: str) -> str:
+    """``label`` as a read-back's labels compare: one spelling of each
+    character (NFC: ``Cafe\u0301 ID`` is ``Caf\u00e9 ID``), any case and
+    spacing."""
+    return _squash(unicodedata.normalize("NFC", label)).casefold()
 
 
 def _names_pinned_key(label: str, pins: Mapping[str, str]) -> bool:
@@ -1023,12 +1035,13 @@ def _identity_label_tokens(label: str) -> set[str]:
     digit (``A`` of ``Zone A Code``, ``x`` of ``Zone x Code``, ``\u03b1`` of
     ``Zone \u03b1 Code``, ``2`` of ``Line 2 Ref``): ``Zone B Code``, ``Zone
     Y Code`` and ``Zone \u03b2 Code`` are other fields; ``e\u0301`` reads
-    ``\u00e9`` (NFC), and a letter keeps the marks NFC leaves on it
-    (``\u0915\u093c`` of ``Zone \u0958 Code`` is not ``\u0915``)."""
-    label = unicodedata.normalize("NFC", label)
-    words = set(re.findall(r"[^\W_]+", label.lower()))
-    one = re.findall(rf"(?<![^\W_])[^\W_][{COMBINING_MARKS}]*(?![^\W_])", label)
-    return _label_tokens(label) | (words & {"id"}) | {c.lower() for c in one}
+    ``\u00e9`` (NFC), and every word keeps the marks NFC leaves on it
+    (:data:`_LABEL_WORD`: ``\u0915\u093c`` of ``Zone \u0958 Code`` is not
+    ``\u0915``, nor ``\u0915\u0932\u093e`` of ``Zone \u0915\u0932\u093e
+    Code`` ``\u0915\u0932``)."""
+    words = set(_label_words(label))
+    one = {w for w in words if len(re.sub(f"[{COMBINING_MARKS}]", "", w)) == 1}
+    return _label_tokens(label) | (words & {"id"}) | one
 
 
 def identity_contradicted(ob: CompiledFieldObligation, text: str) -> bool:

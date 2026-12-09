@@ -91,10 +91,16 @@ _LEADING = re.compile(
     r"new|record'?s?)\s+)+",
     re.I,
 )
+#: A word of a label or noun, its combining marks part of it (``Cafe\u0301``,
+#: ``\u0915\u093e``): none is ``\w``, yet each is part of the word it marks.
+_W = rf"[\w{COMBINING_MARKS}]"
+#: A noun before a value (``record``, ``Cafe\u0301``): letters and their marks.
+_NOUN = rf"[^\W\d_](?:[^\W\d_]|[{COMBINING_MARKS}])*"
 _TRAILING = re.compile(r"\s+(?:field|value|box|checkbox|check\s+box|setting)s?$", re.I)
-_OWNER = re.compile(r"^.*?\b\w+'s\s+", re.I)
+_OWNER = re.compile(rf"^.*?\b{_W}+'s\s+", re.I)
 _OF_RECORD = re.compile(
-    r"\s+(?:of|for|on)\s+(?:(?:the|this|that|its|their|a|an)\b|[a-z]+\s+⟦\d+⟧).*$", re.I
+    rf"\s+(?:of|for|on)\s+(?:(?:the|this|that|its|their|a|an)\b|{_NOUN}\s+⟦\d+⟧).*$",
+    re.I,
 )
 _CREATE_BEFORE_WITH = re.compile(
     r"\b(?:create|add|register|new|set\s+up|make|set|update|change|fill)\b", re.I
@@ -263,7 +269,8 @@ def compile_write_obligations(
     # The label must open with "the"/"its"/...: "and call extension 4421" is
     # another step, not a field.
     continued_rx = re.compile(
-        rf"^(?:the|its|their|his|her|a|an)\s+(?P<label>[^\W\d_][\w /&.-]{{0,60}}?)"
+        rf"^(?:the|its|their|his|her|a|an)\s+"
+        rf"(?P<label>[^\W\d_][\w{COMBINING_MARKS} /&.-]{{0,60}}?)"
         rf"\s+(?:as\s*:?\s+|of\s+)?{_val_rx()}$",
         re.I,
     )
@@ -271,12 +278,14 @@ def compile_write_obligations(
         rf"\b{_SELECT_VERBS}\s+{_val_rx()}\s+(?:as|for|in)\s+(?P<label>.+)$", re.I
     )
     check_rx = re.compile(
-        r"\b(?P<un>un)?(?:check|tick)(?:ing)?\s+(?:the\s+)?(?:⟦(?P<ph>\d+)⟧|(?P<label>[A-Z][\w ]{0,40}?))"
+        r"\b(?P<un>un)?(?:check|tick)(?:ing)?\s+(?:the\s+)?"
+        rf"(?:⟦(?P<ph>\d+)⟧|(?P<label>[^\W\d_][\w{COMBINING_MARKS} ]{{0,40}}?))"
         r"(?:\s+(?:checkbox|check\s+box|box|field))?\s*$",
         re.I,
     )
     with_pair_rx = re.compile(
-        rf"(?P<label>[A-Za-z][\w/&.-]*(?:\s+[A-Za-z][\w/&.-]*){{0,4}})\s+{_val_rx()}"
+        rf"(?P<label>[^\W\d_][\w{COMBINING_MARKS}/&.-]*"
+        rf"(?:\s+[^\W\d_][\w{COMBINING_MARKS}/&.-]*){{0,4}})\s+{_val_rx()}"
     )
 
     for sentence in _sentences(protected):
@@ -367,18 +376,18 @@ def compile_write_obligations(
     # The record the writes go to.
     ident_rxs = (
         re.compile(
-            rf"\b[a-z]+\s+(?:named|called|titled)\s+{_PH.format(name='v_ph')}", re.I
+            rf"\b{_NOUN}\s+(?:named|called|titled)\s+{_PH.format(name='v_ph')}", re.I
         ),
         re.compile(
-            rf"\bwith\s+(?P<id_label>(?:\w+\s+)?(?:{_ID_NOUNS}))\s+"
+            rf"\bwith\s+(?P<id_label>(?:{_W}+\s+)?(?:{_ID_NOUNS}))\s+"
             rf"{_PH.format(name='v_ph')}",
             re.I,
         ),
         re.compile(
-            rf"\bfor\s+(?!(?:{_UI_NOUNS})\b)[a-z]+\s+{_PH.format(name='v_ph')}", re.I
+            rf"\bfor\s+(?!(?:{_UI_NOUNS})\b){_NOUN}\s+{_PH.format(name='v_ph')}", re.I
         ),
         re.compile(
-            rf"\bwhose\s+(?P<id_label>[\w{COMBINING_MARKS} ]{{1,40}}?)\s+is\s+"
+            rf"\bwhose\s+(?P<id_label>(?:{_W}| ){{1,40}}?)\s+is\s+"
             rf"{_PH.format(name='v_ph')}",
             re.I,
         ),
@@ -387,7 +396,7 @@ def compile_write_obligations(
             re.I,
         ),
         re.compile(
-            rf"\bthe\s+(?!(?:{_UI_NOUNS})\b)[a-z]+\s+{_PH.format(name='v_ph')}", re.I
+            rf"\bthe\s+(?!(?:{_UI_NOUNS})\b){_NOUN}\s+{_PH.format(name='v_ph')}", re.I
         ),
     )
     # Values as they compare, a URI in its own case (``urn:example:ABC`` is
@@ -426,7 +435,9 @@ def compile_write_obligations(
 
 
 def _label_key(label: str) -> str:
-    return " ".join(label.lower().split())
+    """``label`` as labels compare: one spelling of each character (NFC:
+    ``Cafe\u0301`` is ``Caf\u00e9``), any case and spacing."""
+    return " ".join(unicodedata.normalize("NFC", label).lower().split())
 
 
 def _identity_label(raw: str) -> str | None:
