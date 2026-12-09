@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import base64
 import os
+import stat
 import sys
 from pathlib import Path
 from typing import Any, Literal, Mapping, Optional
@@ -148,36 +149,45 @@ def resolve_signer(
 ) -> SealSigner:
     """Open the key ``spec`` names. ``None`` or ``generated`` is the runner's key.
 
-    Every software key is checked for its role the same way, wherever it
-    comes from: a key bound or archived as the demo key, or whose role
-    record cannot be read, stops with ``key_role_conflict``.
+    Every key is checked for its role the same way, wherever it comes
+    from: a key bound or archived as the demo key, beside it or in the Seal
+    home's demo key directory, or whose role record cannot be read, stops
+    with ``key_role_conflict``.
     """
     env = os.environ if env is None else env
+    signer, key_dirs = _open_signer(spec, home=home, env=env)
+    _check_role(signer, home=home, key_dirs=key_dirs)
+    return signer
+
+
+def _open_signer(
+    spec: Optional[str], *, home: Path, env: Mapping[str, str]
+) -> tuple[SealSigner, tuple[Path, ...]]:
+    """The key ``spec`` names, and the key directories it was read from."""
     if spec is None or spec == "generated":
-        from openadapt_flow.execute.keys import load_or_create_private_key
+        from openadapt_flow.execute.keys import key_dir, load_or_create_private_key
 
         try:
             key = load_or_create_private_key(home, demo=False)
         except ValueError as exc:
             raise KeyUnavailable("key_role_conflict", str(exc)) from exc
-        return SoftwareSigner(key, "generated")
+        return SoftwareSigner(key, "generated"), (key_dir(home),)
     kind, sep, rest = spec.partition(":")
     if not sep or not rest:
         raise KeyUnavailable(
             "key_config_invalid", "use file:PATH, keychain:NAME or pkcs11:URI"
         )
     if kind == "file":
-        signer = _file_signer(Path(rest).expanduser(), env)
-        # The key directory it sits in, as a generated key's would be.
-        real = Path(rest).expanduser().resolve()
-        _check_role(
-            signer, key_dir=real.parent, archives=(real.parent.parent.parent, home)
-        )
-        return signer
+        # Resolved once: the key is read from the file whose directory, as
+        # written and resolved, is checked, never from a later resolution.
+        named = Path(rest).expanduser()
+        logical = Path(os.path.abspath(named))
+        real = logical.resolve()
+        return _file_signer(real, env, label=str(named)), (real.parent, logical.parent)
     if kind == "keychain":
-        return _keychain_signer(rest)
+        return _keychain_signer(rest), ()
     if kind == "pkcs11":
-        return Pkcs11Signer.from_uri(spec, env)
+        return Pkcs11Signer.from_uri(spec, env), ()
     raise KeyUnavailable(
         "key_config_invalid",
         f"unknown key source {kind!r}; use file, keychain or pkcs11",
@@ -185,46 +195,68 @@ def resolve_signer(
 
 
 def _check_role(
-    signer: "SoftwareSigner", *, key_dir: Path, archives: tuple[Path, ...]
+    signer: SealSigner, *, home: Path, key_dirs: tuple[Path, ...] = ()
 ) -> None:
     """Refuse ``signer``'s key as the Seal key when it is a demo key, by
     the check :func:`openadapt_flow.execute.keys.bind_key_role` makes, but
-    writing nothing, so a key file in a read-only directory still opens."""
-    from openadapt_flow.execute.keys import check_key_role
+    writing nothing, so a key file in a read-only directory still opens.
+    Each of ``key_dirs`` is checked as a generated key's directory would
+    be, and so is the Seal home's demo key directory, whatever the source:
+    the demo key provisioned again as a file or keychain item is refused."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+    from openadapt_flow.execute.keys import DEMO_KEY_DIR, check_key_role, key_dir
+
+    checks = [(d, (d.parent.parent,)) for d in key_dirs]
+    checks.append((key_dir(home / DEMO_KEY_DIR), (home,)))
     try:
-        check_key_role(signer._key, demo=False, key_dir=key_dir, archives=archives)
+        public = Ed25519PublicKey.from_public_bytes(signer.public_raw())
+        for directory, archives in checks:
+            check_key_role(public, demo=False, key_dir=directory, archives=archives)
     except (OSError, ValueError) as exc:
         raise KeyUnavailable("key_role_conflict", str(exc)) from exc
 
 
-def _check_file_mode(path: Path) -> None:
+def _check_file_mode(label: str, mode: int) -> None:
     if sys.platform == "win32":
         return
-    if path.stat().st_mode & 0o077:
+    if mode & 0o077:
         raise KeyUnavailable(
             "key_file_permissions",
-            f"{path} is open to its group or other users; chmod 600 (or 400) it",
+            f"{label} is open to its group or other users; chmod 600 (or 400) it",
         )
 
 
-def _file_signer(path: Path, env: Mapping[str, str]) -> SealSigner:
+def _file_signer(path: Path, env: Mapping[str, str], *, label: str) -> SealSigner:
+    """Read the key at ``path``, opened once without following a symlink
+    there, so the file checked and the file read are the same file."""
     from cryptography.hazmat.primitives import serialization
 
-    if not path.is_file():
-        raise KeyUnavailable("key_unavailable", f"no key file at {path}")
-    _check_file_mode(path)
+    unreadable = f"{label} is not a readable PEM private key"
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        raise KeyUnavailable("key_unavailable", f"no key file at {label}") from exc
+    except OSError as exc:  # ELOOP: swapped for a symlink since it was resolved
+        raise KeyUnavailable("key_unavailable", f"{unreadable} ({exc})") from exc
+    with os.fdopen(fd, "rb") as handle:
+        mode = os.fstat(handle.fileno()).st_mode
+        if not stat.S_ISREG(mode):
+            raise KeyUnavailable("key_unavailable", f"no key file at {label}")
+        _check_file_mode(label, mode)
+        try:
+            data = handle.read()
+        except OSError as exc:
+            raise KeyUnavailable("key_unavailable", f"{unreadable} ({exc})") from exc
     passphrase = env.get(ENV_KEY_PASSPHRASE)
     try:
         key = serialization.load_pem_private_key(
-            path.read_bytes(),
+            data,
             password=passphrase.encode("utf-8") if passphrase else None,
         )
     except (OSError, TypeError, ValueError) as exc:
-        raise KeyUnavailable(
-            "key_unavailable", f"{path} is not a readable PEM private key ({exc})"
-        ) from exc
-    return SoftwareSigner(key, "file", str(path))
+        raise KeyUnavailable("key_unavailable", f"{unreadable} ({exc})") from exc
+    return SoftwareSigner(key, "file", label)
 
 
 def _keyring() -> Any:
